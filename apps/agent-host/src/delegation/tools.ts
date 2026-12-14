@@ -15,7 +15,9 @@ import {
   PARENT_REPORT_SUMMARY_MAX_LENGTH,
   type Thread,
   WRITE_SCOPE_MAX,
+  WorkspaceMode,
 } from "@suco/protocol";
+import type { Worktrees } from "../workspaces/worktree.ts";
 import { z } from "zod";
 import { atLeastAsStrict, delegatedMode } from "../harnesses/permissions.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
@@ -37,6 +39,7 @@ const ModelTarget = z.strictObject({
   effort: Effort.optional(),
 });
 const DelegateArgs = z.strictObject({
+  workspaceMode: WorkspaceMode.optional(),
   task: z.string().trim().min(1).max(TASK_MAX_LENGTH),
   target: ModelTarget,
   title: z.string().trim().min(1).max(200).optional(),
@@ -169,6 +172,12 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
             enum: PermissionMode.options,
             description: "Default: this conversation's. A looser one may need the user's approval.",
           },
+          workspaceMode: {
+            type: "string",
+            enum: WorkspaceMode.options,
+            description:
+              "Share the current checkout by default. Choose worktree for a new branch and isolated working directory.",
+          },
           projectId: { type: "string", description: "Another Suco project to run in (default: this one's)." },
           writeScope: {
             type: "array",
@@ -298,6 +307,7 @@ const RESULT_MAX_CHARS = 20_000;
 export class ToolError extends Error {}
 
 export interface SucoToolsOptions {
+  worktrees?: Worktrees;
   orchestrator: Orchestrator;
   providers: ProviderRegistry;
   log: Log;
@@ -312,6 +322,7 @@ export interface SucoToolsOptions {
 }
 
 export class SucoTools {
+  readonly #worktrees?: Worktrees;
   readonly #orchestrator: Orchestrator;
   readonly #providers: ProviderRegistry;
   readonly log: Log;
@@ -322,6 +333,7 @@ export class SucoTools {
   readonly #key = randomBytes(32);
 
   constructor(options: SucoToolsOptions) {
+    this.#worktrees = options.worktrees;
     this.#orchestrator = options.orchestrator;
     this.#providers = options.providers;
     this.log = options.log;
@@ -438,7 +450,7 @@ export class SucoTools {
       const snapshots = this.#providers.snapshots().filter((s) => !this.#providers.isDisabled(s.provider));
       switch (name) {
         case "delegate_task":
-          return this.#delegate(thread, parse(DelegateArgs, args, name, snapshots));
+          return await this.#delegate(thread, parse(DelegateArgs, args, name, snapshots));
         case "task_followup":
           return this.#followup(thread, parse(FollowupArgs, args, name, snapshots));
         case "task_status":
@@ -463,7 +475,7 @@ export class SucoTools {
     }
   }
 
-  #delegate(thread: Thread, args: z.infer<typeof DelegateArgs>) {
+  async #delegate(thread: Thread, args: z.infer<typeof DelegateArgs>) {
     const read = this.#orchestrator.readModel;
     if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
     const contextMode = args.contextMode ?? (args.summary ? "with_summary" : "task_only");
@@ -472,8 +484,6 @@ export class SucoTools {
       throw new ToolError(`contextMode with_summary needs summary. Example: ${exampleFor("delegate_task", enabled)}`);
     }
     const target = this.#target(thread, args.target);
-    // Not named: the requester's mode. Either way no looser than ask when the user set delegated models to always ask.
-    const permissionMode = delegatedMode(thread.permissionMode, read.settings(), args.permissionMode ?? null);
     const projectId = args.projectId ?? thread.projectId;
     if (args.projectId && !read.project(args.projectId)) throw new ToolError(`no project ${args.projectId}`);
     // Retried with the same clientRequestId: the same task, created once.
@@ -481,9 +491,11 @@ export class SucoTools {
       ? `task-${createHash("sha256").update(`${thread.id}\n${args.clientRequestId}`).digest("hex").slice(0, 32)}`
       : `task-${this.#newId()}`;
     const existing = read.task(taskId);
-    if (existing) return this.#created(existing);
-    // A looser mode than the conversation's own requires user approval.
-    const needsApproval = !atLeastAsStrict(permissionMode, thread.permissionMode);
+    if (existing) {
+      if ((existing.workspaceMode ?? "shared") !== (args.workspaceMode ?? "shared") || existing.projectId !== projectId)
+        throw new ToolError("command_conflict: task workspace changed");
+      return this.#created(existing);
+    }
     let writeScope: string[] | null = null;
     if (args.writeScope) {
       if (projectId === null) throw new ToolError("writeScope needs a project: this conversation has none");
@@ -491,9 +503,32 @@ export class SucoTools {
       if ("error" in normal) throw new ToolError(normal.error);
       writeScope = normal;
     }
+    let workspaceId: string | undefined;
+    if (args.workspaceMode === "worktree") {
+      if (!this.#worktrees || !projectId) throw new ToolError("isolated delegation requires a Git project");
+      const create = {
+        commandId: "suco:worktree:" + taskId,
+        projectId,
+        sourceWorkspaceId: projectId === thread.projectId ? thread.workspaceId : undefined,
+      };
+      const identity = this.#orchestrator.identity("thread:" + thread.id, { taskId, args });
+      workspaceId = (await this.#worktrees.create(create, identity)).workspace.id;
+      const concurrent = read.task(taskId);
+      if (concurrent) {
+        if (concurrent.workspaceId !== workspaceId) throw new ToolError("command_conflict: task workspace changed");
+        return this.#created(concurrent);
+      }
+    }
+    // Creating an isolated checkout yields to permission changes on the requester.
+    const current = read.thread(thread.id);
+    if (!current || current.archivedAt !== null) throw new ToolError("requesting conversation is no longer available");
+    const permissionMode = delegatedMode(current.permissionMode, read.settings(), args.permissionMode ?? null);
+    const needsApproval = !atLeastAsStrict(permissionMode, current.permissionMode);
     const title = args.title ?? firstLine(args.task);
     this.#dispatch({
       type: "task.delegate",
+      workspaceId,
+      workspaceMode: args.workspaceMode,
       taskId,
       threadId: thread.id,
       childThreadId: `thread-${this.#newId()}`,

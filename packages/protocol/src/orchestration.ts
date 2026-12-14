@@ -29,6 +29,7 @@ import {
   Task,
   TASK_MAX_LENGTH,
   TaskContextMode,
+  WorkspaceMode,
   WriteScope,
 } from "./tasks.ts";
 import { isWellFormedText, text } from "./text.ts";
@@ -48,6 +49,9 @@ export const Workspace = z.object({
   kind: z.enum(["local", "scratch", "worktree"]),
   path: z.string().min(1),
   version: z.number().int().positive(),
+  checkoutId: Id.nullable(),
+  managed: z.boolean(),
+  deliveryState: z.enum(["active", "delivered", "retained", "removed"]),
   sourceWorkspaceId: Id.nullable(),
   baseRef: z.string().nullable(),
   branch: z.string().nullable(),
@@ -302,6 +306,7 @@ const clientCommandSchemas = [
    */
   z.object({
     type: z.literal("thread.create"),
+    workspaceId: Id.optional(),
     threadId: Id,
     projectId: Id.nullable(),
     title: ThreadTitle,
@@ -423,6 +428,12 @@ const clientCommandSchemas = [
 
 /** Commands only the Host dispatches: what the provider sessions report, and recovery after a restart. */
 const internalCommandSchemas = [
+  z.object({
+    type: z.literal("worktree.commit"),
+    action: z.enum(["create", "retain", "deliver", "remove"]),
+    workspace: Workspace,
+    remove: z.boolean(),
+  }),
   z.object({ type: z.literal("artifact.publish"), publication: ArtifactPublication }),
   z.object({ type: z.literal("annotation.record"), annotation: Annotation }),
   /**
@@ -499,6 +510,8 @@ const internalCommandSchemas = [
    */
   z.object({
     type: z.literal("task.delegate"),
+    workspaceMode: WorkspaceMode.optional(),
+    workspaceId: Id.optional(),
     taskId: Id,
     threadId: Id,
     childThreadId: Id,
@@ -782,6 +795,22 @@ export const CommandRejectionCode = z.enum([
   /** A thread being deleted started a turn again after it was stopped; nothing was deleted. */
   "threads_running",
   "restore_frozen",
+  "invalid_workspace",
+  "not_managed_worktree",
+  "workspace_in_use",
+  "active_turns",
+  "dirty_worktree",
+  "target_dirty",
+  "delivery_conflict",
+  "unmerged_commits",
+  "invalid_base_ref",
+  "invalid_branch",
+  "branch_exists",
+  "target_branch_unavailable",
+  "worktree_failed",
+  "not_git_repository",
+  "worktree_retained",
+  "ignored_files",
   /** A rollback would discard a turn that worked on a delegated task: its task depends on it. */
   "turn_locked",
   /** A rollback would discard a delegation that is still running or waiting for the user's approval. */

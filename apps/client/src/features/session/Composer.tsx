@@ -112,6 +112,7 @@ import {
 import { composerSource, conversationWidthClass, openHome } from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
+import { createWorktreeIntent } from "../../stores/worktrees.ts";
 import { homeProjectId } from "../projects/actions.ts";
 import { openFork } from "./rewindActions.ts";
 import { openSettings } from "../settings/actions.ts";
@@ -141,6 +142,7 @@ import {
   ModelPickerSkeleton,
   nextPermissionMode,
   PermissionPicker,
+  WorkspacePicker,
   withModel,
   withSpeed,
 } from "./Pickers.tsx";
@@ -587,6 +589,7 @@ interface Recalled {
 interface HomeChoices {
   model: Signal<ModelSelection | null>;
   mode: Signal<PermissionMode | null>;
+  isolation: Signal<ReturnType<typeof createWorktreeIntent> | null>;
 }
 
 /**
@@ -747,7 +750,14 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
 
 /** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
-  const home: HomeChoices = { model: signal(null), mode: signal(null) };
+  const home: HomeChoices = { model: signal(null), mode: signal(null), isolation: signal(null) };
+  if (!props.thread) {
+    effect(() => {
+      const isolated = home.isolation();
+      if (isolated !== null && isolated.projectId !== homeProjectId()) home.isolation.set(null);
+    });
+    cleanup(deviceCache.onClear(() => home.isolation.set(null)));
+  }
   // A change of view (settings › general) makes the box anew, the draft converted (`inView`); the notice above stays.
   // What waits to run shows at the end of the conversation (`Queued.tsx`).
   return (
@@ -984,6 +994,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
           homeProjectId(),
           tagged,
           override,
+          props.home.isolation(),
         );
         if (threadId) {
           // No ↑ on the home page: nothing was recalled here. A newly mounted thread composer starts at editorRev 0.
@@ -1450,6 +1461,18 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
         />
         <If when={!props.thread}>
           <ProjectPicker placement="bottom" />
+          <If when={homeProjectId()}>
+            {(id) => (
+              <WorkspacePicker
+                isolated={props.home.isolation()?.projectId === id()}
+                busy={sending()}
+                onChange={(isolated) => {
+                  if (!isolated) props.home.isolation.set(null);
+                  else if (!props.home.isolation()) props.home.isolation.set(createWorktreeIntent(id()));
+                }}
+              />
+            )}
+          </If>
         </If>
         <PermissionPicker
           mode={mode()}

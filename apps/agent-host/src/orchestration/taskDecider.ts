@@ -109,7 +109,13 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
   const turn = ctx.readModel.activeTurn(requester.id);
   // The settings bound every path that creates a task, not only the tool that usually computes this.
   const permissionMode = delegatedMode(requester.permissionMode, ctx.readModel.settings(), command.permissionMode);
+  if (
+    command.workspaceMode === "worktree" &&
+    (!command.workspaceId || !ctx.readModel.workspace(command.workspaceId)?.managed)
+  )
+    throw new CommandRejected("invalid_workspace", "isolated task needs a managed worktree");
   return createTask(ctx, requester, {
+    workspaceId: command.workspaceMode === "worktree" ? command.workspaceId : undefined,
     taskId: command.taskId,
     childThreadId: command.childThreadId,
     title: command.title,
@@ -121,13 +127,14 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
     projectId: command.projectId,
     writeScope: command.writeScope ?? null,
     source: mentioned(ctx, requester, command.target) ? "user" : "agent",
-    needsApproval: command.needsApproval && !atLeastAsStrict(permissionMode, requester.permissionMode),
+    needsApproval: !atLeastAsStrict(permissionMode, requester.permissionMode),
     outerTaskId: turn?.taskId ?? null,
     outerGeneration: turn?.taskId ? turn.generation : null,
   });
 }
 
 interface NewTask {
+  workspaceId?: string | undefined;
   taskId: string;
   childThreadId: string;
   title: string;
@@ -171,6 +178,7 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
   });
   const task: Task = {
     id: input.taskId,
+    ...(input.workspaceId ? { workspaceMode: "worktree", workspaceId: input.workspaceId } : {}),
     requesterThreadId: requester.id,
     childThreadId: input.childThreadId,
     title: input.title,
@@ -254,7 +262,9 @@ function approvalRequest(
 /** `references`: those its approval settled (absent: worked out now, or as of the task's creation for an old request). */
 function spawnChild(ctx: DecideContext, task: Task, requester: Thread, references?: readonly string[]): EventDraft[] {
   const { now } = ctx;
-  const binding = bindWorkspace(ctx, task.projectId, task.childThreadId, requester);
+  if (task.workspaceMode === "worktree" && !task.workspaceId)
+    throw new CommandRejected("invalid_workspace", "missing task worktree");
+  const binding = bindWorkspace(ctx, task.projectId, task.childThreadId, requester, task.workspaceId);
   const child: Thread = {
     workspaceId: binding.workspace.id,
     id: task.childThreadId,

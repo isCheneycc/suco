@@ -1,0 +1,273 @@
+import { randomUUID } from "crypto";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
+import type { WorktreeStatus } from "@suco/protocol";
+import { Button, Icon, IconButton, Tag, TooltipText } from "../../components/index.ts";
+import { uiText } from "../../platform/fonts.ts";
+import { RequestError } from "../../services/connection.ts";
+import { connection, describeFailure } from "../../services/host.ts";
+import {
+  deviceCache,
+  onGitChanged,
+  onOrchestrationEvent,
+  orchestration,
+  orchestrationSync,
+} from "../../stores/host.ts";
+import { showToast } from "../../stores/toast.ts";
+import {
+  blockMessage,
+  createWorktreeList,
+  deliveryLabels,
+  deliveryMessage,
+  onlyUnmerged,
+  removalReasons,
+  worktreeActions,
+  worktreeSummary,
+  type WorktreeLoad,
+} from "../../stores/worktrees.ts";
+import { Section } from "../overview/parts.tsx";
+import { access, failureMessage } from "./access.ts";
+import { WorktreeDialog, type Confirmation, type Operation } from "./WorktreeDialog.tsx";
+
+// A floating overview can disappear and reopen while its command is still running.
+const pending = signal<ReadonlySet<string>>(new Set());
+deviceCache.onClear(() => pending.set(new Set()));
+
+export function WorktreeSection(props: { projectId: string; workspaceId: string; refreshGit: () => void }) {
+  // The parent keys this panel by project. The projection tells us whether to show
+  // loading/error states without flashing an empty section in ordinary projects.
+  const projectId = props.projectId;
+  const known = computed(() =>
+    [...orchestration().workspaces.values()].some(
+      (w) => w.projectId === projectId && w.kind === "worktree" && (w.managed || w.id === props.workspaceId),
+    ),
+  );
+  const state = signal<WorktreeLoad>({ status: "loading" });
+  const rows = () => {
+    const load = state();
+    return load.status === "ready" ? load.rows : [];
+  };
+  const notice = () => {
+    const load = state();
+    switch (load.status) {
+      case "loading":
+        return "读取中…";
+      case "forbidden":
+        return load.error ? `无权查看 Worktree：${load.error}` : "无权查看 Worktree";
+      case "failed":
+        return load.error;
+      case "ready":
+        return load.rows.length ? null : "暂无";
+    }
+  };
+  const list = createWorktreeList(
+    deviceCache,
+    (value) => state.set(value),
+    (id) => connection.request("worktree.list", { projectId: id }),
+    (error) => ({
+      status: error instanceof RequestError && error.code === "forbidden" ? "forbidden" : "failed",
+      error: describeFailure(error),
+    }),
+  );
+  const confirmation = signal<Confirmation | null>(null);
+  const conflicts = signal<string[] | null>(null);
+  const close = () => {
+    confirmation.set(null);
+    conflicts.set(null);
+  };
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const refresh = () => {
+    clearTimeout(timer);
+    if (!disposed) void list.load(projectId, access());
+  };
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(refresh, 150);
+  };
+  const permission = computed(access);
+  const generation = computed(() => orchestrationSync().generation);
+  effect(() => {
+    generation();
+    const grant = permission();
+    untracked(() => {
+      if (grant === "forbidden" || grant === "read") close();
+      refresh();
+    });
+  });
+  const offEvents = onOrchestrationEvent((event) => {
+    if (
+      event.type.startsWith("workspace.") ||
+      (known() &&
+        (event.type === "thread.deleted" ||
+          event.type === "thread.created" ||
+          event.type === "turn.requested" ||
+          event.type === "turn.completed" ||
+          event.type.startsWith("task.")))
+    )
+      schedule();
+  });
+  const offGit = onGitChanged(() => {
+    if (known()) schedule();
+  });
+  const offClear = deviceCache.onClear(() => {
+    clearTimeout(timer);
+    close();
+  });
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(timer);
+    list.dispose();
+    offEvents();
+    offGit();
+    offClear();
+  });
+
+  const actions = (row: WorktreeStatus) => worktreeActions(row, permission(), pending().has(row.workspace.id));
+  const execute = async (workspaceId: string, op: Operation) => {
+    const row = rows().find((r) => r.workspace.id === workspaceId);
+    if (
+      !row ||
+      !actions(row)[op.kind] ||
+      row.workspace.projectId !== projectId ||
+      row.workspace.environmentId !== connection.environmentId ||
+      disposed
+    )
+      return;
+    if (op.kind === "remove" && op.allowUnmerged !== onlyUnmerged(row)) return;
+    if (op.kind === "deliver" && op.removeAfter && !actions(row).removeAfter) return;
+    const current = deviceCache.capture();
+    const params = { workspaceId, commandId: randomUUID() };
+    pending.set(new Set(pending()).add(workspaceId));
+    try {
+      if (op.kind === "deliver") {
+        const result = await connection.request("worktree.deliver", {
+          ...params,
+          strategy: op.strategy,
+          removeAfter: op.removeAfter,
+        });
+        if (!current()) return;
+        if (result.status === "conflict") {
+          if (!disposed) conflicts.set(result.conflicts ?? []);
+          else showToast(deliveryMessage(result) + (result.conflicts ?? []).join("、"), { tone: "error" });
+          return;
+        }
+        const blocked = result.cleanupBlockedReasons?.map(blockMessage).join(" · ");
+        showToast(deliveryMessage(result) + (blocked ? ` · ${blocked}` : ""));
+      } else if (op.kind === "retain") {
+        await connection.request("worktree.retain", params);
+        if (!current()) return;
+        showToast("已标记保留，不会自动清理");
+      } else {
+        await connection.request("worktree.remove", {
+          ...params,
+          ...(op.allowUnmerged ? { allowUnmerged: true } : {}),
+        });
+        if (!current()) return;
+        showToast("已移除 Worktree（分支已保留）");
+      }
+      if (!disposed && op.kind !== "retain") close();
+    } catch (error) {
+      if (current()) showToast(failureMessage(error), { tone: "error" });
+    } finally {
+      if (current()) {
+        const next = new Set(pending());
+        next.delete(workspaceId);
+        pending.set(next);
+        if (!disposed) {
+          refresh();
+          if (op.kind !== "retain") props.refreshGit();
+        }
+      }
+    }
+  };
+  return (
+    <>
+      <If when={known() || rows().length > 0}>
+        <Section
+          title="独立 Worktree"
+          action={
+            <If when={state().status !== "forbidden"}>
+              <IconButton
+                size="sm"
+                icon="refresh"
+                label={state().status === "failed" ? "重试" : "刷新"}
+                tooltip
+                disabled={state().status === "loading"}
+                onPress={refresh}
+              />
+            </If>
+          }
+        >
+          <If when={notice()}>
+            {(text) => (
+              <Text
+                class={`${uiText("sm")} ${state().status === "failed" ? "text-destructive" : "text-muted-foreground"}`}
+              >
+                {text()}
+              </Text>
+            )}
+          </If>
+          <Each of={rows()} key={(row) => row.workspace.id}>
+            {(row) => (
+              <View class="gap-1 py-1">
+                <View class="min-h-6 flex-row items-center gap-2" tooltip={<TooltipText text={row().branch} />}>
+                  <Icon name="branch" size={12} class="text-muted-foreground" />
+                  <Text class={`min-w-0 flex-1 line-clamp-1 font-mono ${uiText("sm")} text-foreground`}>
+                    {row().branch}
+                  </Text>
+                  <Tag
+                    label={deliveryLabels[row().workspace.deliveryState]}
+                    tone={row().workspace.deliveryState === "delivered" ? "success" : "neutral"}
+                  />
+                </View>
+                <If when={worktreeSummary(row())}>
+                  {(summary) => <Text class={`${uiText("xs")} text-muted-foreground`}>{summary()}</Text>}
+                </If>
+                <If when={removalReasons(row())}>
+                  {(reason) => <Text class={`${uiText("xs")} text-warning`}>{reason()}</Text>}
+                </If>
+                <View class="flex-row flex-wrap items-center gap-1">
+                  <Button
+                    size="sm"
+                    compact
+                    label="交付改动"
+                    disabled={!actions(row()).deliver}
+                    onPress={() => confirmation.set({ kind: "deliver", row: row() })}
+                  />
+                  <Button
+                    size="sm"
+                    compact
+                    variant="ghost"
+                    label="保留"
+                    disabled={!actions(row()).retain}
+                    onPress={() => void execute(row().workspace.id, { kind: "retain" })}
+                  />
+                  <Button
+                    size="sm"
+                    compact
+                    variant="ghost-destructive"
+                    label="移除"
+                    disabled={!actions(row()).remove}
+                    onPress={() => confirmation.set({ kind: "remove", row: row() })}
+                  />
+                </View>
+              </View>
+            )}
+          </Each>
+        </Section>
+      </If>
+      <If when={confirmation()}>
+        {(confirm) => (
+          <WorktreeDialog
+            confirmation={confirm()}
+            busy={pending().has(confirm().row.workspace.id)}
+            row={rows().find((r) => r.workspace.id === confirm().row.workspace.id)}
+            conflicts={conflicts()}
+            close={close}
+            submit={(op) => void execute(confirm().row.workspace.id, op)}
+          />
+        )}
+      </If>
+    </>
+  );
+}

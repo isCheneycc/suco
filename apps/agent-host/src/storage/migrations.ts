@@ -709,6 +709,24 @@ export const MIGRATIONS: readonly Migration[] = [
   CREATE INDEX preview_expiry ON preview_sessions(expires_at);
   CREATE INDEX preview_revision ON preview_sessions(environment_id,artifact_id,revision_id);
   `,
+  // 36: A task awaiting approval must keep its isolated checkout across a restart.
+  `
+  ALTER TABLE workspaces ADD COLUMN checkout_id TEXT;
+  ALTER TABLE workspaces ADD COLUMN managed INTEGER NOT NULL DEFAULT 0 CHECK(managed IN (0,1) AND (managed=0 OR kind='worktree'));
+  ALTER TABLE workspaces ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'active'
+    CHECK(delivery_state IN ('active','delivered','retained','removed'));
+  ALTER TABLE tasks ADD COLUMN worktree_id TEXT;
+  CREATE TABLE worktree_operations (
+    operation_id TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, environment_id TEXT NOT NULL,
+    workspace_id TEXT, source_workspace_id TEXT, common_git_dir_key TEXT,
+    kind TEXT NOT NULL CHECK(kind IN ('create','deliver','retain','remove')),
+    branch TEXT, base_ref TEXT, target_branch TEXT, target_path TEXT,
+    status TEXT NOT NULL CHECK(status IN ('pending','committed','failed','conflict')),
+    result_json TEXT, error_code TEXT, error_message TEXT, actor_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX worktree_history ON worktree_operations(workspace_id,kind,status);
+  `,
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

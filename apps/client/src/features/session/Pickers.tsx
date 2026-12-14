@@ -33,6 +33,7 @@ import {
   ProviderIcon,
   TooltipText,
 } from "../../components/index.ts";
+import { canCreate } from "../worktrees/access.ts";
 import { openSettings } from "../settings/actions.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { availableFavorites, isFavorite } from "../../stores/favoriteModels.ts";
@@ -1439,6 +1440,31 @@ export const PERMISSION_HINTS: Record<PermissionMode, string> = {
   review: "原本要问你的操作先交给审查模型判断，有风险的会被拦下并转给你",
   full: "不再询问，可以读写整台电脑并联网",
 };
+
+export function WorkspacePicker(props: { isolated: boolean; busy: boolean; onChange: (isolated: boolean) => void }) {
+  return (
+    <PopupMenu
+      label="工作区模式"
+      placement="bottom"
+      trigger={<PickerTrigger text={props.isolated ? "独立 Worktree" : "共享目录"} icon="branch" />}
+    >
+      <MenuRow
+        label="共享目录"
+        radio
+        checked={!props.isolated}
+        disabled={props.busy}
+        onSelect={() => props.onChange(false)}
+      />
+      <MenuRow
+        label="独立 Worktree"
+        radio
+        checked={props.isolated}
+        disabled={props.busy || !canCreate()}
+        onSelect={() => props.onChange(true)}
+      />
+    </PopupMenu>
+  );
+}
 
 export function PermissionPicker(props: {
   mode: PermissionMode;

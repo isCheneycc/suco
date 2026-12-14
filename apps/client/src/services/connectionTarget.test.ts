@@ -18,7 +18,7 @@ const other = "51a87d63-8a5b-4353-8532-5e6aebfdf6e3";
 const welcome = Welcome.parse({
   ...ready,
   type: "welcome",
-  protocolVersion: 30,
+  protocolVersion: 31,
   hostPid: ready.pid,
   capabilities: {
     mode: "hosted",
@@ -107,14 +107,14 @@ test("reading or persisting a binding fails closed when local storage is unavail
   await assert.rejects(binding.accept(ready, welcome), /storage full/);
 });
 
-test("a v29 Host is rejected before the v30 credential exchange", async () => {
+test("a v30 Host is rejected before the v31 credential exchange", async () => {
   const binding = new EnvironmentBinding({ mode: "hosted" });
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 29, maxProtocolVersion: 29 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 30, maxProtocolVersion: 30 }, ready.pid),
     "host_too_old",
   );
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 31, maxProtocolVersion: 31 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 32, maxProtocolVersion: 32 }, ready.pid),
     "client_too_old",
   );
 });

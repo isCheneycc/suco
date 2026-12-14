@@ -1095,8 +1095,8 @@ export class SessionManager {
         workspace.version !== turn.workspaceVersion
       )
         throw new Error("turn workspace changed");
-      const cwd = workspace.path;
       await this.restoreGate.wait(workspace);
+      const cwd = threadCwd(read, thread);
       if (this.#orchestrator.restorePlans.hasFrozen()) await this.#orchestrator.restorePlans.checkWriter(workspace);
       if (!stillWanted()) return;
       authorize?.();

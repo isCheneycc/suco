@@ -5,6 +5,7 @@ import { ClientCommandId, Id, Timestamp } from "./ids.ts";
 import { LiveDelta, LiveItem, LiveSession, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
 import {
   type ClientCommand,
+  Workspace,
   DispatchResult,
   SyncCursor,
   CommandEnvelope,
@@ -63,6 +64,44 @@ export const GitStatus = z.object({
 });
 export type GitStatus = z.infer<typeof GitStatus>;
 
+const GitRef = z
+  .string()
+  .min(1)
+  .max(1024)
+  .refine(isWellFormedText)
+  .refine((v) => !v.includes("\0") && !v.startsWith("-"));
+const WorktreeCommand = z.strictObject({ commandId: ClientCommandId, workspaceId: Id });
+export const WorktreeBlock = z.enum([
+  "not_managed_worktree",
+  "workspace_in_use",
+  "restore_frozen",
+  "dirty_worktree",
+  "delivery_conflict",
+  "unmerged_commits",
+  "worktree_retained",
+  "ignored_files",
+  "worktree_failed",
+]);
+export type WorktreeBlock = z.infer<typeof WorktreeBlock>;
+export const WorktreeStatus = z.object({
+  workspace: Workspace,
+  branch: z.string(),
+  baseRef: z.string(),
+  aheadCount: z.number().int().nonnegative(),
+  dirty: z.boolean(),
+  untrackedCount: z.number().int().nonnegative(),
+  boundThreadIds: z.array(Id),
+  activeTurnCount: z.number().int().nonnegative(),
+  frozenRestore: z.boolean(),
+  removable: z.boolean(),
+  blockedReasons: z.array(WorktreeBlock),
+  /** Inspection failed. With changedCount, Git counts are verified but active writer overlap is unknown.
+   * Otherwise ignore the legacy status counters. */
+  error: z.string().optional(),
+  /** Non-ignored Git status entries (tracked and untracked). Absent on older Hosts. */
+  changedCount: z.number().int().nonnegative().optional(),
+});
+export type WorktreeStatus = z.infer<typeof WorktreeStatus>;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Client → Host frames above this are refused by the Host's WebSocket server. */
 export const MAX_CLIENT_FRAME_BYTES = 1024 * 1024;
@@ -156,6 +195,43 @@ export const RpcMethods = {
     scope: "admin",
     params: sessionTarget.extend({ scopes: Scopes }),
     result: DeviceSession,
+  },
+  "worktree.list": { scope: "read", params: z.strictObject({ projectId: Id }), result: z.array(WorktreeStatus) },
+  "worktree.create": {
+    scope: "write",
+    params: z.strictObject({
+      commandId: ClientCommandId,
+      projectId: Id,
+      sourceWorkspaceId: Id.optional(),
+      baseRef: GitRef.optional(),
+      branch: GitRef.optional(),
+      name: z.string().min(1).max(200).optional(),
+    }),
+    result: z.object({ workspace: Workspace, checkoutId: Id, branch: z.string(), baseRef: z.string() }),
+  },
+  "worktree.deliver": {
+    scope: "write",
+    params: WorktreeCommand.extend({
+      strategy: z.enum(["fast_forward", "merge", "cherry_pick"]),
+      targetBranch: GitRef.optional(),
+      removeAfter: z.boolean().optional(),
+      deleteBranch: z.boolean().optional(),
+    }),
+    result: z.object({
+      status: z.enum(["delivered", "nothing_to_deliver", "conflict"]),
+      deliveredCommit: z.string().optional(),
+      targetBranch: z.string(),
+      conflicts: z.array(z.string()).optional(),
+      removed: z.boolean().optional(),
+      branchDeleted: z.boolean().optional(),
+      cleanupBlockedReasons: z.array(WorktreeBlock).optional(),
+    }),
+  },
+  "worktree.retain": { scope: "write", params: WorktreeCommand, result: z.object({ workspace: Workspace }) },
+  "worktree.remove": {
+    scope: "write",
+    params: WorktreeCommand.extend({ deleteBranch: z.boolean().optional(), allowUnmerged: z.boolean().optional() }),
+    result: z.object({ workspaceId: Id, removed: z.literal(true), branchDeleted: z.boolean() }),
   },
   /** Answers at once; the client's heartbeat, to tell a hung Host from a quiet one. */
   "host.ping": { scope: "read", params: z.object({}), result: z.object({}) },

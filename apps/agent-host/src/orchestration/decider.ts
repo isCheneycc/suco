@@ -30,6 +30,33 @@ export interface DecideContext {
 export function decide(command: Command, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   switch (command.type) {
+    case "worktree.commit": {
+      const { workspace, action, remove } = command;
+      if (
+        !workspace.managed ||
+        workspace.kind !== "worktree" ||
+        !workspace.projectId ||
+        !readModel.project(workspace.projectId) ||
+        workspace.environmentId !== ctx.environmentId
+      )
+        throw new CommandRejected("invalid_workspace", "invalid worktree ownership");
+      const saved = readModel.workspace(workspace.id);
+      if (action === "create") {
+        if (
+          saved ||
+          !workspace.sourceWorkspaceId ||
+          readModel.workspace(workspace.sourceWorkspaceId)?.projectId !== workspace.projectId
+        )
+          throw new CommandRejected("invalid_workspace", "invalid worktree source");
+        return [{ type: "workspace.created", payload: { workspace } }];
+      }
+      if (!saved || saved.checkoutId !== workspace.checkoutId || !saved.managed)
+        throw new CommandRejected("invalid_workspace", "worktree changed");
+      const events: EventDraft[] = [];
+      if (action !== "remove") events.push({ type: "workspace.updated", payload: { workspace } });
+      if (remove) events.push({ type: "workspace.removed", payload: { workspaceId: workspace.id } });
+      return events;
+    }
     case "artifact.publish": {
       const { artifact, revision } = command.publication;
       const source = revision.sourceTurnId;
@@ -97,7 +124,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       const summary = parent && command.contextMode === "with_summary";
       const through = summary ? readModel.nextItemOrdinal(parent.id) - 1 : 0;
       const after = !summary ? 0 : parent.contextClearPending ? through : readModel.contextStart(parent.id) - 1;
-      const binding = bindWorkspace(ctx, command.projectId, command.threadId, parent);
+      const binding = bindWorkspace(ctx, command.projectId, command.threadId, parent, command.workspaceId);
       return [
         ...binding.events,
         {

@@ -10,8 +10,26 @@ export function bindWorkspace(
   projectId: string | null,
   threadId: string,
   parent: Thread | null,
+  workspaceId?: string,
 ): { workspace: Workspace; events: EventDraft[] } {
   const { readModel: read, environmentId } = ctx;
+  if (workspaceId !== undefined) {
+    const workspace = read.workspace(workspaceId);
+    if (
+      !workspace ||
+      workspace.environmentId !== environmentId ||
+      projectId === null ||
+      workspace.projectId !== projectId ||
+      workspace.deliveryState === "removed" ||
+      workspace.kind === "scratch" ||
+      (workspace.kind === "worktree" && !workspace.managed)
+    )
+      throw new CommandRejected(
+        "invalid_workspace",
+        "workspace does not belong to this project or is no longer available",
+      );
+    return { workspace, events: [] };
+  }
   if (parent?.projectId === projectId) return { workspace: read.requireWorkspace(parent.workspaceId), events: [] };
   if (projectId !== null) {
     const project = read.project(projectId);

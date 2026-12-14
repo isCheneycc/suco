@@ -3,6 +3,7 @@ import { bridgeAction } from "../resources/previewBridge.ts";
 import type { PreviewServer } from "./previewServer.ts";
 import type { ResourceStore } from "../resources/store.ts";
 import { taskChanges } from "../checkpoints/taskChanges.ts";
+import type { Worktrees } from "../workspaces/worktree.ts";
 import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
@@ -177,6 +178,7 @@ export function createRpcHandlers(
   sessions: SessionManager,
   /** Absent in tests that do not need them: the requests that do then fail. */
   extras: {
+    worktrees?: Worktrees;
     auth?: LocalAuth;
     previews?: PreviewServer;
     files?: FileIndex;
@@ -242,6 +244,10 @@ export function createRpcHandlers(
    */
   const inFlight = new Map<string, { identity: CommandIdentity; ack: Promise<CommandAck> }>();
   type WriteMethod =
+    | "worktree.create"
+    | "worktree.remove"
+    | "worktree.deliver"
+    | "worktree.retain"
     | "annotations.create"
     | "annotations.updateStatus"
     | "artifacts.create"
@@ -281,6 +287,10 @@ export function createRpcHandlers(
       return result;
     };
   }
+  function trees() {
+    if (!extras.worktrees) throw new InvalidRequest("worktrees unavailable");
+    return extras.worktrees;
+  }
   function preview(ctx?: RpcCallContext) {
     if (!ctx?.view || !extras.auth || !extras.previews) throw new Forbidden("missing preview grant");
     return { auth: extras.auth, previews: extras.previews, view: ctx.view, connectionId: ctx.connectionId };
@@ -302,6 +312,19 @@ export function createRpcHandlers(
       if (!session) throw new InvalidRequest("unknown or inactive session");
       return session;
     },
+    "worktree.list": async (params) => trees().list(params),
+    "worktree.create": write("worktree.create", (params, ctx, identity) =>
+      trees().create(params, identity, ctx?.authorize),
+    ),
+    "worktree.deliver": write("worktree.deliver", (params, ctx, identity) =>
+      trees().deliver(params, identity, ctx?.authorize),
+    ),
+    "worktree.retain": write("worktree.retain", (params, ctx, identity) =>
+      trees().retain(params, identity, ctx?.authorize),
+    ),
+    "worktree.remove": write("worktree.remove", (params, ctx, identity) =>
+      trees().remove(params, identity, ctx?.authorize),
+    ),
     "host.ping": async () => ({}),
     "data.clearPreview": async (_, ctx) => {
       ctx?.authorize?.(["admin"]);

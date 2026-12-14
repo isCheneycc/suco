@@ -20,6 +20,8 @@ import { enabledProviders, providerDirectGoalClear, providerDisplayName } from "
 import { showToast } from "../../stores/toast.ts";
 import { rememberSentDoc } from "../../stores/sentDocs.ts";
 import { openFrozenRestore } from "./rewindActions.ts";
+import { canCreate, failureMessage } from "../worktrees/access.ts";
+import { blockLabels, type createWorktreeIntent, isolatedBinding } from "../../stores/worktrees.ts";
 import { openThread } from "../../stores/ui.ts";
 
 async function run(command: ClientCommand, failure: string): Promise<boolean> {
@@ -141,6 +143,11 @@ export function defaultModel(
   return null;
 }
 
+function isolationFailed(why: string) {
+  showToast(`无法创建独立 Worktree：${why}`, { tone: "error" });
+  return null;
+}
+
 /**
  * The first message of a new conversation (home): creates the thread, opens it, then sends. `onCreated` runs
  * before the thread opens (the draft moves over, so a failed send leaves it there to edit). Resolves with the new
@@ -157,13 +164,38 @@ export async function startConversation(
   doc?: unknown,
   /** Another model that answers the first message alone (a single `@` locked to reply in place). */
   modelOverride: ModelSelection | null = null,
+  isolation: ReturnType<typeof createWorktreeIntent> | null = null,
 ): Promise<string | null> {
+  const current = deviceCache.capture();
+  let binding: { workspaceId: string } | undefined;
+  if (isolation) {
+    if (!projectId || isolation.projectId !== projectId) return isolationFailed(blockLabels.invalid_workspace);
+    if (!canCreate()) return isolationFailed("没有创建会话或发送消息的权限");
+    try {
+      const { workspace } = await connection.request("worktree.create", isolation.begin(newId));
+      isolation.finish("success");
+      if (!current()) return null;
+      if (!canCreate()) return isolationFailed("没有创建会话或发送消息的权限");
+      binding = isolatedBinding(workspace, projectId, connection.environmentId);
+    } catch (error) {
+      if (error instanceof RequestError) isolation.finish(error.code);
+      return current() ? isolationFailed(failureMessage(error)) : null;
+    }
+  }
   const threadId = newId();
   const created = await run(
-    { type: "thread.create", threadId, projectId, title: "", model, permissionMode },
+    {
+      type: "thread.create",
+      threadId,
+      projectId,
+      title: "",
+      model,
+      permissionMode,
+      ...binding,
+    },
     "新建会话失败",
   );
-  if (!created) return null;
+  if (!created || !current()) return null;
   onCreated(threadId);
   openThread(threadId);
   return (await sendMessage(threadId, text, resources, references, doc, false, modelOverride)) ? threadId : null;

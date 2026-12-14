@@ -53,6 +53,12 @@ export function project(db: Database, event: OrchestrationEvent): void {
         w.createdAt,
         w.updatedAt,
       );
+      // Migration 32 uses the same projector before the lifecycle columns exist.
+      // A lifecycle change alone must not invalidate captures pinned to the checkout version.
+      if (w.managed || w.checkoutId !== null)
+        db.prepare(
+          "UPDATE workspaces SET checkout_id=?,managed=?,delivery_state=?,updated_at=? WHERE id=? AND version=?",
+        ).run(w.checkoutId, Number(w.managed), w.deliveryState, w.updatedAt, w.id, w.version);
       return;
     }
     case "workspace.removed":
@@ -389,8 +395,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         `INSERT INTO tasks (id, requester_thread_id, child_thread_id, title, task, context, project_id, target,
            context_mode, permission_mode, source, generation, status, summary, error, outer_task_id, outer_generation,
            started_at, work_ms, result_turn_id, ordinal, created_at, updated_at, completed_at, write_scope, scope_check,
-           number, wave_id, wave_title, wave_started_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           number, wave_id, wave_title, wave_started_at, worktree_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET title = excluded.title, project_id = excluded.project_id,
            outer_task_id = excluded.outer_task_id, outer_generation = excluded.outer_generation,
            permission_mode = excluded.permission_mode, generation = excluded.generation, status = excluded.status,
@@ -428,6 +434,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         t.waveId,
         t.waveTitle,
         t.waveStartedAt,
+        t.workspaceId ?? null,
       );
       // The tree's last number moves on with each new task and never back: a deleted task's stays used.
       if (event.type === "task.created") {

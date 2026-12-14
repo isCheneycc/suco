@@ -79,7 +79,10 @@ export type TaskContextMode = z.infer<typeof TaskContextMode>;
 export const TaskSource = z.enum(["agent", "user"]);
 export type TaskSource = z.infer<typeof TaskSource>;
 
+export const WorkspaceMode = z.enum(["shared", "worktree"]);
 export const Task = z.object({
+  workspaceMode: WorkspaceMode.optional(),
+  workspaceId: Id.optional(),
   id: Id,
   requesterThreadId: Id,
   /** Created once the task may run (right away, or when the user approves). */

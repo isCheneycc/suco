@@ -847,3 +847,38 @@ test("the runtime never upgrades a v34 environment, even before its first messag
     previous.close();
   }
 });
+
+test("migration 36 preserves 1–35 byte for byte and adds strict worktree operations on fresh and upgraded databases", () => {
+  const previous = readFileSync(new URL("./migrations.ts", import.meta.url), "utf8").replace(
+    /  \/\/ 36:[\s\S]*?(?=^\];)/m,
+    "",
+  );
+  assert.equal(
+    createHash("sha256").update(previous).digest("hex"),
+    "a393ea9c2e1533719cd6e49bfabbfebc6f848e94f5046892ff72d11230d90b21",
+  );
+  for (const version of [0, 35]) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, version));
+      if (version)
+        db.exec(
+          "INSERT INTO workspaces(id,environment_id,project_id,kind,path,version,created_at,updated_at) VALUES('w','e','p','local','/repo',1,0,0)",
+        );
+      migrate(db, MIGRATIONS.slice(0, 36));
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 36);
+      for (const name of ["workspaces", "worktree_operations"]) {
+        assert.equal(db.prepare("SELECT strict FROM pragma_table_list WHERE name=?").get(name)?.strict, 1);
+      }
+      if (version) {
+        assert.deepEqual(
+          { ...db.prepare("SELECT checkout_id,managed,delivery_state FROM workspaces").get() },
+          { checkout_id: null, managed: 0, delivery_state: "active" },
+        );
+        assert.throws(() => db.exec("UPDATE workspaces SET managed=1"), /CHECK/);
+      }
+    } finally {
+      db.close();
+    }
+  }
+});

@@ -1,3 +1,4 @@
+import { contains, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { join } from "node:path";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
@@ -166,7 +167,17 @@ export class Orchestrator {
     const row = this.#db
       .prepare("SELECT last_sequence,actor_id,command_digest FROM command_receipts WHERE command_id = ?")
       .get(commandId);
-    if (!row) return;
+    if (!row) {
+      if (identity) {
+        const op = this.#db
+          .prepare(
+            "SELECT actor_id,json_extract(result_json,'$.digest') AS digest FROM worktree_operations WHERE command_id=?",
+          )
+          .get(commandId);
+        if (op) assertSameCommand({ actorId: String(op.actor_id), digest: String(op.digest) }, identity);
+      }
+      return;
+    }
     if (identity)
       assertSameCommand({ actorId: row.actor_id as string, digest: row.command_digest as string }, identity);
     return { sequence: row.last_sequence as number | null, duplicate: true };
@@ -202,6 +213,11 @@ export class Orchestrator {
     const existing = this.receipt(commandId, identity);
     if (existing) return existing;
 
+    if (
+      (command.type === "project.delete" || command.type === "data.clear") &&
+      this.#db.prepare("SELECT 1 FROM worktree_operations WHERE status='pending' LIMIT 1").get()
+    )
+      throw new CommandRejected("workspace_in_use", "worktree operation in progress");
     if (command.type === "data.clear") {
       if (command.environmentId !== this.environmentId)
         throw new CommandRejected("environment_mismatch", "wrong target environment");
@@ -209,7 +225,9 @@ export class Orchestrator {
         throw new CommandRejected("deletion_scope_changed", "environment changed since confirmation");
       }
       this.resources.clear();
-      this.#db.exec("DELETE FROM outbox; UPDATE command_receipts SET result_json = NULL WHERE result_json IS NOT NULL");
+      this.#db.exec(
+        "DELETE FROM worktree_operations; DELETE FROM outbox; UPDATE command_receipts SET result_json = NULL WHERE result_json IS NOT NULL",
+      );
     }
     const now = this.#now();
     const initialReceiptDelivery: RequestDeliveryStatus | null =
@@ -238,6 +256,49 @@ export class Orchestrator {
       if (command.type === "queue.restore" && draft.type === "queue.added") {
         const thread = this.readModel.thread(command.threadId)!;
         for (const ref of draft.payload.entry.resources) this.resources.readPinned(ref, thread.workspaceId, thread.id);
+      }
+      // A binding cannot appear between the last safety check and Git removing its directory.
+      if (
+        draft.type === "thread.created" ||
+        draft.type === "thread.forked" ||
+        draft.type === "thread.sideOpened" ||
+        draft.type === "turn.requested"
+      ) {
+        const id = draft.type === "turn.requested" ? draft.payload.turn.workspaceId : draft.payload.thread.workspaceId;
+        const w = this.readModel.requireWorkspace(id);
+        if (w.kind === "worktree") {
+          if (!w.managed || w.deliveryState === "removed" || !w.checkoutId)
+            throw new CommandRejected("invalid_workspace", "worktree unavailable");
+          try {
+            if (resolveCheckout(w).checkoutId !== w.checkoutId) throw new Error("identity mismatch");
+          } catch (error) {
+            throw new CommandRejected("invalid_workspace", "checkout changed: " + String(error));
+          }
+        }
+        // A turn requested by completing its predecessor must commit with it. The
+        // existing binding prevents removal and SessionManager waits on RestoreGate.
+        if (
+          draft.type !== "turn.requested" &&
+          w.kind === "worktree" &&
+          this.#db
+            .prepare(
+              "SELECT 1 FROM worktree_operations WHERE status='pending' AND kind IN ('remove','deliver') AND workspace_id=?",
+            )
+            .get(id)
+        )
+          throw new CommandRejected("workspace_in_use", "worktree operation in progress");
+      }
+      if (draft.type === "workspace.created" && draft.payload.workspace.kind === "local") {
+        const path = draft.payload.workspace.path;
+        if (
+          this.#db
+            .prepare(
+              "SELECT target_path FROM worktree_operations WHERE status='pending' AND kind IN ('remove','deliver')",
+            )
+            .all()
+            .some((row) => contains(String(row.target_path), path))
+        )
+          throw new CommandRejected("workspace_in_use", "worktree operation in progress");
       }
       if (draft.type === "turn.requested")
         this.restorePlans.assertWritable(this.readModel.requireWorkspace(draft.payload.turn.workspaceId));

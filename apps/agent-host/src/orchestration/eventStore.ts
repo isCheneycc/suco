@@ -34,6 +34,14 @@ function upcast(
   workMsAt: (taskId: string, sequence: number) => number,
 ): unknown {
   if (payload && typeof payload === "object") {
+    if (
+      (type === "workspace.created" || type === "workspace.updated") &&
+      "workspace" in payload &&
+      typeof payload.workspace === "object" &&
+      payload.workspace
+    ) {
+      return { workspace: { checkoutId: null, managed: false, deliveryState: "active", ...payload.workspace } };
+    }
     const { thread, project } = payload as { thread?: Record<string, unknown>; project?: Record<string, unknown> };
     if (type === "project.created" && project && !("defaultWorkspaceId" in project)) {
       return { project: { ...project, defaultWorkspaceId: localId(String(project.id)) } };

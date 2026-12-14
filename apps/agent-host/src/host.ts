@@ -1,3 +1,4 @@
+import { Worktrees } from "./workspaces/worktree.ts";
 import { reconcileRestorePlans } from "./checkpoints/restoreFiles.ts";
 import type { RestoreHook } from "./checkpoints/restorePlans.ts";
 import { maintainCheckpoints } from "./checkpoints/gc.ts";
@@ -113,7 +114,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     const scratchRoot = options.scratchRoot ?? beside("scratch");
     db = openDatabase(databasePath ?? ":memory:", scratchRoot);
     const resourcesRoot = options.resourcesRoot ?? beside("resources");
-    return await wire(options, db, { scratchRoot, resourcesRoot }, release);
+    return await wire(options, db, { scratchRoot, resourcesRoot, dataDir: dirname(beside("worktrees")) }, release);
   } catch (error) {
     try {
       db?.close();
@@ -127,7 +128,7 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
 async function wire(
   options: HostOptions,
   db: Database,
-  { scratchRoot, resourcesRoot }: { scratchRoot: string; resourcesRoot: string },
+  { scratchRoot, resourcesRoot, dataDir }: { scratchRoot: string; resourcesRoot: string; dataDir: string },
   release: () => void,
 ): Promise<RunningHost> {
   const { log } = options;
@@ -199,13 +200,7 @@ async function wire(
   const { resources } = orchestrator;
   // A "clear local data" cut short before its resources went: they go now.
   finishClear(orchestrator, resources).catch((error: unknown) => log("finishing a clear failed", error));
-  const sucoTools = new SucoTools({
-    orchestrator,
-    providers,
-    log,
-    turnChanges,
-    cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
-  });
+
   const git = new GitStatusReader({ supervisor: processes, log });
   let port = 0;
   const sessions = new SessionManager({
@@ -234,6 +229,23 @@ async function wire(
     interruptTimeoutMs: options.interruptTimeoutMs,
   });
 
+  const worktrees = new Worktrees({
+    orchestrator,
+    db,
+    processes,
+    dataDir,
+    restoreGate: sessions.restoreGate,
+    checkpoints,
+  });
+  await worktrees.reconcileWorktreeOperations();
+  const sucoTools = new SucoTools({
+    orchestrator,
+    worktrees,
+    providers,
+    log,
+    turnChanges,
+    cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
+  });
   const auth = new LocalAuth(options.secret, options.now, db);
   const previews = new PreviewServer(db, auth, identity, resources);
   const http = createHostServer(auth, () => port, resources, identity);
@@ -249,6 +261,7 @@ async function wire(
     handlers: createRpcHandlers(orchestrator, providers, sessions, {
       auth,
       previews,
+      worktrees,
       restoreHook: options.restoreHook,
       files: new FileIndex({ supervisor: processes }),
       checkpoints,

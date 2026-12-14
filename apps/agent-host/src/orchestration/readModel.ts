@@ -353,6 +353,7 @@ const toQueueEntry = (r: QueueRow): QueueEntry => ({
 });
 
 interface TaskRow {
+  worktree_id: string | null;
   id: string;
   requester_thread_id: string;
   child_thread_id: string;
@@ -386,6 +387,7 @@ interface TaskRow {
 }
 
 const toTask = (r: TaskRow): Task => ({
+  ...(r.worktree_id ? { workspaceMode: "worktree", workspaceId: r.worktree_id } : {}),
   id: r.id,
   requesterThreadId: r.requester_thread_id,
   childThreadId: r.child_thread_id,
@@ -436,7 +438,7 @@ const toRequest = (r: RequestRow): RuntimeRequestRecord => ({
   closedAt: r.closed_at,
 });
 
-const workspaceColumns = `SELECT id, environment_id AS environmentId, project_id AS projectId, kind, path, version,
+const workspaceColumns = `SELECT checkout_id AS checkoutId, managed, delivery_state AS deliveryState,id, environment_id AS environmentId, project_id AS projectId, kind, path, version,
   source_workspace_id AS sourceWorkspaceId, base_ref AS baseRef, branch, created_at AS createdAt, updated_at AS updatedAt FROM workspaces`;
 
 /** Reads the projections. Synchronous: inside a dispatch it sees the transaction's own writes. */
@@ -449,7 +451,7 @@ export class ReadModel {
 
   workspace(id: string): Workspace | undefined {
     const row = this.#db.prepare(workspaceColumns + " WHERE id=?").get(id);
-    return row && ({ ...row } as Workspace);
+    return row && ({ ...row, managed: row.managed === 1 } as Workspace);
   }
 
   requireWorkspace(id: string): Workspace {
@@ -462,7 +464,7 @@ export class ReadModel {
     return this.#db
       .prepare(workspaceColumns + " ORDER BY created_at,id")
       .all()
-      .map((row) => ({ ...row }) as Workspace);
+      .map((row) => ({ ...row, managed: row.managed === 1 }) as Workspace);
   }
 
   project(id: string): Project | undefined {

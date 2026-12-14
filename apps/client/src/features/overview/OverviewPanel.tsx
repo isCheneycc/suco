@@ -31,6 +31,7 @@ import {
   participatingModels,
   writableScope,
 } from "../../stores/overview.ts";
+import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { Line, Section, tokens } from "./parts.tsx";
 import { sendMessage } from "../session/actions.ts";
@@ -247,6 +248,16 @@ export function OverviewPanel(props: {
         </If>
         <Line icon="folder" label="可写范围" value={scope()} />
       </Section>
+
+      <Each of={thread().projectId ? [thread().projectId!] : []} key={(id) => id}>
+        {(id) => (
+          <WorktreeSection
+            projectId={id()}
+            workspaceId={thread().workspaceId}
+            refreshGit={() => void refresh(thread().id, true)}
+          />
+        )}
+      </Each>
 
       {/* Only while there are some, or the records load or fail: no section that only says there are none. */}
       <If when={unavailable() !== null || agents().length > 0}>

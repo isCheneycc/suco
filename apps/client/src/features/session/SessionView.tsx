@@ -4,7 +4,8 @@ import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { Button as BaseButton } from "nsh/base";
-import { Icon, IconButton } from "../../components/index.ts";
+import { deliveryLabels } from "../../stores/worktrees.ts";
+import { Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
 import { layout, openThread, type RightTab } from "../../stores/ui.ts";
 import { canPromoteThread, PromoteToggle } from "../threads/PromoteToggle.tsx";
@@ -87,10 +88,32 @@ export function SessionTopBar(props: {
   tools: boolean;
   leading?: import("nsh").JSX.Element;
 }) {
+  const worktree = () => {
+    const workspace = orchestration().workspaces.get(props.thread.workspaceId);
+    return workspace?.kind === "worktree" ? workspace : null;
+  };
   return (
     <View desktop={{ windowDrag: true }} class="h-12 flex-row items-center gap-2 border-b border-border px-3">
       {props.leading}
       <SessionTitle thread={props.thread} />
+      <If when={worktree()}>
+        {(w) => (
+          <View
+            class="max-w-[30%] min-w-0 shrink flex-row items-center gap-1 rounded-md bg-muted px-2 py-1"
+            tooltip={
+              <TooltipText
+                placement="bottom"
+                text={`${w().branch ?? "独立 Worktree"} · ${deliveryLabels[w().deliveryState]}`}
+              />
+            }
+          >
+            <Icon name="branch" size={12} class="text-muted-foreground" />
+            <Text class={`line-clamp-1 min-w-0 shrink font-mono ${uiText("xs")} text-muted-foreground`}>
+              {w().branch ?? "独立 Worktree"}
+            </Text>
+          </View>
+        )}
+      </If>
       {/* A delegation opened on its own: a small icon, so the top bar stays compact. */}
       <PromoteToggle threadId={props.thread.id} tooltipPlacement="bottom" tooltipAlign="end" />
       <If when={props.tools && canPromoteThread(props.thread)}>
