@@ -1,5 +1,5 @@
 // `pnpm dev`: runs the NSH client (nsh run: a client change reloads on ⌘R, NSH 0.9), which spawns the Agent Host from source itself, exactly
-// as the packaged app does (data in.suco-dev-v3/). When the Host's sources or the shared packages
+// as the packaged app does (data in .suco-dev/). When the Host's sources or the shared packages
 // change, this script ends the running Host and the client's supervisor starts a fresh one (its normal recovery
 // path). Ctrl-C, or the client exiting, stops everything; the client's exit code becomes this script's.
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";

@@ -30,6 +30,7 @@
       "read": ["${dataDir}"],
       "write": ["${dataDir}"]
     },
+    "homeDir": true,
     "application": true,
     "windows": true,
     "picker": true,
