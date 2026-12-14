@@ -6,15 +6,15 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readSync,
+  read,
   renameSync,
   rmSync,
   unlinkSync,
-  writeSync,
+  write,
   fchmodSync,
 } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { isDeepStrictEqual } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import type { CheckoutIdentity } from "@suco/protocol";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import { contains, fileKeys, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
@@ -70,8 +70,11 @@ function checkIdentity(identity: CheckoutIdentity, file: RestoreFile, created?: 
     throw new CheckpointStale("file or containing directory changed");
 }
 
+const readChunk = promisify(read);
+const writeChunk = promisify(write);
+
 /** Digest and (optionally) copy the same open inode. Never follow a link or block on a pipe. */
-function observe(path: string, copy?: string, mode = 0o600): FileState {
+async function observe(path: string, copy?: string, mode = 0o600): Promise<FileState> {
   const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!entry) return null;
   if (!entry.isFile() || entry.nlink !== 1n) throw new CheckpointUnavailable("unsupported restore entry");
@@ -88,13 +91,21 @@ function observe(path: string, copy?: string, mode = 0o600): FileState {
     const hash = createHash("sha256");
     const buf = Buffer.allocUnsafe(64 * 1024);
     for (;;) {
-      const n = readSync(fd, buf);
+      const { bytesRead: n } = await readChunk(fd, buf, 0, buf.length, null);
       if (!n) break;
       hash.update(buf.subarray(0, n));
-      if (out !== undefined) for (let pos = 0; pos < n;) pos += writeSync(out, buf, pos, n - pos);
+      if (out !== undefined) {
+        for (let pos = 0; pos < n;) {
+          const { bytesWritten } = await writeChunk(out, buf, pos, n - pos, null);
+          if (!bytesWritten) throw new Error("short restore write");
+          pos += bytesWritten;
+        }
+      }
     }
     if (out !== undefined) fchmodSync(out, mode);
     check();
+    if (objectKey(path, true) !== `${entry.dev}:${entry.ino}:${entry.ctimeNs}`)
+      throw new CheckpointStale("file changed during read");
     return { digest: hash.digest("hex"), mode: Number(entry.mode & 0o7777n) };
   } finally {
     closeSync(fd);
@@ -138,7 +149,8 @@ export async function previewFiles(checkpoints: Checkpoints, chain: RestoreChain
       identity,
       changes.map((c) => resolve(top, c.path)),
     );
-    return changes.map((change, i) => {
+    const files: RestoreFile[] = [];
+    for (const [i, change] of changes.entries()) {
       const path = change.path;
       const file = {
         ...change,
@@ -147,56 +159,64 @@ export async function previewFiles(checkpoints: Checkpoints, chain: RestoreChain
         expected: null,
         target: null,
       };
-      const expected = inspect(identity, file);
+      const expected = await inspect(identity, file);
       checkIdentity(identity, file);
-      const end = observe(safePath(after, path));
-      const target = observe(safePath(before, path));
+      const end = await observe(safePath(after, path));
+      const target = await observe(safePath(before, path));
       if (delta[i]?.repoPath !== path || !!target !== (change.action === "restore") || !!end !== delta[i].afterPresent)
         throw new CheckpointUnavailable("incomplete checkout");
       if (expected?.digest !== end?.digest || ((expected?.mode ?? 0) & 0o100) !== ((end?.mode ?? 0) & 0o100))
         throw new CheckpointStale("working tree changed during preview");
-      return { ...file, expected, target };
-    });
+      files.push({ ...file, expected, target });
+    }
+    return files;
   } finally {
     rmSync(stage, { recursive: true, force: true });
   }
 }
 
-export function verifyExpected(
+export async function verifyExpected(
   identity: CheckoutIdentity,
   file: RestoreFile,
   backup?: string,
   created?: Map<string, string>,
 ) {
   checkIdentity(identity, file, created);
-  match(inspect(identity, file, backup), file.expected);
+  match(await inspect(identity, file, backup), file.expected);
   checkIdentity(identity, file, created);
-  if (backup && file.expected && observe(backup)?.digest !== file.expected.digest)
+  if (backup && file.expected && (await observe(backup))?.digest !== file.expected.digest)
     throw new Error("backup digest mismatch");
 }
 
-export function verifyTarget(stage: string, file: RestoreFile) {
-  match(observe(safePath(stage, file.path)), file.target);
+export async function verifyTarget(stage: string, file: RestoreFile) {
+  match(await observe(safePath(stage, file.path)), file.target);
 }
-export function writeFileStep(
+export async function writeFileStep(
   identity: CheckoutIdentity,
   file: RestoreFile,
   stage: string,
   created: Map<string, string>,
+  checkHead: () => Promise<void>,
   assertHeadFile: () => void,
 ) {
-  verifyExpected(identity, file, undefined, created);
-  assertHeadFile();
+  await verifyExpected(identity, file, undefined, created);
+  const source = safePath(stage, file.path);
+  const sourceKey = objectKey(source, true);
+  if (file.target) await verifyTarget(stage, file);
+  const beforeWrite = () => {
+    checkIdentity(identity, file, created);
+    assertHeadFile();
+    if (safePath(stage, file.path) !== source || objectKey(source, true) !== sourceKey)
+      throw new CheckpointStale("staged file changed");
+  };
+  await checkHead();
+  beforeWrite();
   const full = safePath(identity.root.realpath, file.path, file.target ? created : undefined);
   if (!file.target) {
     unlinkSync(full);
     // Git has no evidence about pre-existing empty directories. Leave them intact.
     return;
   }
-  verifyTarget(stage, file);
-  const source = join(stage, file.path);
-  checkIdentity(identity, file, created);
-  assertHeadFile();
   try {
     renameSync(source, full);
   } catch (error) {
@@ -204,20 +224,30 @@ export function writeFileStep(
     // Across volumes keep the final replacement atomic too.
     const tmp = join(dirname(full), ".suco-" + randomUUID());
     try {
-      match(observe(source, tmp, file.target.mode), file.target);
-      match(observe(tmp), file.target);
-      verifyExpected(identity, file, undefined, created);
-      assertHeadFile();
+      match(await observe(source, tmp, file.target.mode), file.target);
+      const key = objectKey(tmp, true);
+      match(await observe(tmp), file.target);
+      await checkHead();
+      beforeWrite();
+      if (objectKey(tmp, true) !== key) throw new CheckpointStale("temporary copy changed");
       renameSync(tmp, full);
     } finally {
+      safePath(identity.root.realpath, file.path);
       rmSync(tmp, { force: true });
     }
   }
 }
 
-export function verifyWritten(identity: CheckoutIdentity, file: RestoreFile, created: Map<string, string>) {
+export async function verifyWritten(identity: CheckoutIdentity, file: RestoreFile, created: Map<string, string>) {
   checkIdentity(identity, file, created, true);
-  match(inspect(identity, file), file.target);
+  const observed = pathIdentity(identity, file.path, created);
+  match(await inspect(identity, file), file.target);
+  const recheck = () => {
+    if (!isDeepStrictEqual(observed, pathIdentity(identity, file.path, created)))
+      throw new CheckpointStale("restored file changed");
+  };
+  recheck();
+  return recheck;
 }
 
 /** No writes to the checkout during recovery, even when every file has reached the target. */
@@ -245,7 +275,7 @@ export async function reconcileRestorePlans(orchestrator: Orchestrator, checkpoi
       )
         throw new Error("checkout changed");
       for (const file of files) {
-        const current = inspect(identity, file);
+        const current = await inspect(identity, file);
         if (isDeepStrictEqual(current, file.expected)) {
           checkIdentity(identity, file);
           continue;
@@ -255,6 +285,15 @@ export async function reconcileRestorePlans(orchestrator: Orchestrator, checkpoi
           throw new Error("parent replaced");
         if (!isDeepStrictEqual(current, file.target)) throw new Error("unrecognized file state");
         result = "partial";
+      }
+      // Do not lift a recovery barrier if an earlier path changed while a later hash yielded.
+      if (result === "aborted") {
+        if (
+          head !== (await checkpoints.checkoutHead(identity.root.realpath, identity.gitDir.realpath)) ||
+          !isDeepStrictEqual(identity, resolveCheckout(workspace))
+        )
+          throw new Error("checkout changed");
+        for (const file of files) checkIdentity(identity, file);
       }
     } catch {
       result = "unknown";

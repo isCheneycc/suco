@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync, rmSync } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   ATTACHMENT_MAX_BYTES,
@@ -20,7 +20,7 @@ import {
   type Item,
   type RpcParams,
 } from "@suco/protocol";
-import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { inWorkspaceCheckout, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import type { Orchestrator, CommandIdentity } from "../orchestration/orchestrator.ts";
 import { type Database, transaction } from "../storage/db.ts";
@@ -275,6 +275,7 @@ export class ResourceStore extends ResourceCatalog {
     return readRegular(path, undefined, (real) => {
       this.#external(real);
       if (real !== join(root, ref.repoPath)) invalid("outside workspace");
+      if (!inWorkspaceCheckout(root, real)) invalid("outside checkout");
     });
   }
   // RPC validation before the command enters the write gate. Repeat the authoritative check at commit.
@@ -345,7 +346,17 @@ export class ResourceStore extends ResourceCatalog {
       this.db
         .prepare("INSERT OR IGNORE INTO workspace_snapshots VALUES(?,?,?,?,?,?,?,?)")
         .run(this.environmentId, workspaceId, ref.repoPath, digest, ref.size, mime, ref.mode ?? null, Date.now());
-      const pinned = { ...ref, digest, mime };
+      // The path and digest identify one immutable snapshot. A later sender's hints
+      // cannot change the metadata already used by historical messages.
+      const stored = this.db
+        .prepare(
+          "SELECT mime, mode FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
+        )
+        .get(this.environmentId, workspaceId, ref.repoPath, digest);
+      if (!stored) invalid("unknown workspace snapshot");
+      const pinned: WorkspaceFileRef = { ...ref, digest, mime: String(stored.mime) };
+      if (stored.mode === null) delete pinned.mode;
+      else pinned.mode = Number(stored.mode);
       this.read(pinned);
       return pinned;
     } else this.read(ref);
@@ -410,11 +421,7 @@ export class ResourceStore extends ResourceCatalog {
       const guard = (real: string) => {
         this.#external(real);
         if (!inside(checkout.workspaceRoot.realpath, real) || real !== path) invalid("outside workspace");
-        if (
-          checkout.kind === "git" &&
-          resolveCheckout({ ...workspace, path: dirname(real) }).checkoutId !== checkout.checkoutId
-        )
-          invalid("outside checkout");
+        if (!inWorkspaceCheckout(checkout.workspaceRoot.realpath, real)) invalid("outside checkout");
       };
       if (ref.digest) {
         this.read(ref);

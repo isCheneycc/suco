@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import type { Command } from "@suco/protocol";
+import { TASK_CHANGES_MAX_BYTES, FILE_CONFLICT_WINDOW_MS, type Command } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { createRpcHandlers, InvalidRequest } from "../api/rpc.ts";
 import { touchesReactor, TOOL_TOUCHES_EFFECT, toolTouchesHandler, TURN_TOUCHES_EFFECT } from "../git/touches.ts";
@@ -32,6 +32,8 @@ import { GitChangesReader } from "../git/changes.ts";
 import { confirmCurrent, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { ViewAuthorizer } from "../api/view.ts";
 import { captureHandler } from "./capture.ts";
+import { inspect } from "./restoreFiles.ts";
+import { fileKeys, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { Checkpoints, endCheckpoint } from "./checkpoints.ts";
 import { requireCompleteList, RestoreRefused } from "./restoreSafety.ts";
 
@@ -1281,4 +1283,68 @@ test("restoring deleted siblings accepts only the shared parent the restore itse
   await h.undo(id, (await h.undoPreview(id)).planId);
   assert.equal(h.text("sub/a"), "original");
   assert.equal(h.text("sub/b"), "second");
+});
+
+test("2B R1-5: oversized task patch retains whole files before the cutoff", async () => {
+  const h = await delegation();
+  h.write("a.txt", "visible");
+  h.write("z.txt", "z".repeat(TASK_CHANGES_MAX_BYTES));
+  edit(h.child(), [
+    { path: "a.txt", change: "add" },
+    { path: "z.txt", change: "add" },
+  ]);
+  await h.finish(h.child());
+  const result = await h.changes();
+  assert.equal(result.truncated, true);
+  assert.equal(result.files, 2);
+  assert.match(result.patch, /\+visible/);
+  assert.doesNotMatch(result.patch, /z.txt/);
+});
+
+test("2B R1-6: a long turn cannot move an early tool touch into a later conflict window", async () => {
+  const h = await setup();
+  const a = await h.start();
+  h.write("sub/a", "early");
+  edit(a, [{ path: "sub/a", change: "modify" }]);
+  await h.effects.idle();
+  const at = h.read.fileTouch("a", "sub/a")!.touchedAt;
+  h.advance();
+  const turn = await h.finish(a);
+  const workspace = h.read.requireWorkspace(h.read.turn(turn)!.workspaceId);
+  const keys = fileKeys(resolveCheckout(workspace), ["sub/a"])[0]!;
+  // Isolate the historical capture from the latest-touch projection.
+  h.db.prepare("DELETE FROM file_touches WHERE turn_id=?").run(turn);
+  const within = (since: number, until: number) => h.read.fileTouchesWithin("p", "sub/a", since, until, "b", keys);
+  assert.equal(within(at, at)[0]?.touchedAt, at);
+  const end = h.read.turn(turn)!.completedAt!;
+  assert.deepEqual(within(end - FILE_CONFLICT_WINDOW_MS, end), []);
+});
+
+test("2B R1-7: queued follow-up leaves prior task changes pending", async () => {
+  const h = await delegation();
+  h.write("task.txt", "first");
+  edit(h.child(), [{ path: "task.txt", change: "add" }]);
+  await h.finish(h.child());
+  assert.equal((await h.changes()).status, "complete");
+  const other = await h.start("child");
+  h.run({ type: "task.followup", taskId: "task", messageId: randomUUID(), message: "more" });
+  assert.equal(h.read.task("task")!.startedAt, null);
+  const result = await h.changes();
+  assert.equal(result.status, "pending");
+  assert.match(result.patch, /\+first/);
+  await h.finish(other);
+  await h.finish(h.child());
+  assert.equal((await h.changes()).status, "complete");
+});
+
+test("2C R1-9: large restore inspection yields and rejects a replacement during hashing", async () => {
+  const h = await setup();
+  const id = await h.change("a".repeat(4 * 1024 * 1024));
+  const plan = await h.undoPreview(id);
+  const file = h.orchestrator.restorePlans.files(plan.planId)[0]!;
+  const identity = resolveCheckout(h.read.requireWorkspace(h.read.thread("a")!.workspaceId));
+  const pending = inspect(identity, file);
+  renameSync(join(h.root, "sub/a"), join(h.root, "old"));
+  h.write("sub/a", "external");
+  await assert.rejects(pending, /changed/);
 });

@@ -10,7 +10,13 @@ import { forkTitle } from "@suco/shared";
 import { Button, Icon, IconButton } from "../../components/index.ts";
 import { connection } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
-import { forkUnderAllowed, rollbackDescription, rollbackFileLines, rollbackSettlement } from "../../stores/rewind.ts";
+import {
+  canReleaseFrozen,
+  forkUnderAllowed,
+  rollbackDescription,
+  rollbackFileLines,
+  rollbackSettlement,
+} from "../../stores/rewind.ts";
 import { showToast } from "../../stores/toast.ts";
 import { UNTITLED } from "../threads/ThreadList.tsx";
 import { editSentInComposer, putBackSentInComposer } from "./Composer.tsx";
@@ -68,17 +74,25 @@ const forkSource = () => {
   return id ? orchestration().threads.get(id) : undefined;
 };
 
+const canRelease = (frozen: FrozenRestore | null) =>
+  canReleaseFrozen(frozen, connection.status().phase === "ready" ? connection.resourceSession()?.scopes : undefined);
+
 function FrozenFiles(props: { frozen: FrozenRestore }) {
   return (
-    <Scroll class="max-h-[160px] shrink rounded-lg border border-border" contentClass="gap-1 px-3 py-2">
-      <Each of={props.frozen.affectedFiles}>
-        {(file) => (
-          <Text class={`min-w-0 ${uiText("xs")} text-muted-foreground`}>
-            {JSON.stringify(file().path).slice(1, -1)}
-          </Text>
-        )}
-      </Each>
-    </Scroll>
+    <>
+      <If when={!canRelease(props.frozen)}>
+        <Text class={`${uiText("sm")} text-muted-foreground`}>仅发起恢复的设备或有写入权限的管理员可解除冻结</Text>
+      </If>
+      <Scroll class="max-h-[160px] shrink rounded-lg border border-border" contentClass="gap-1 px-3 py-2">
+        <Each of={props.frozen.affectedFiles}>
+          {(file) => (
+            <Text class={`min-w-0 ${uiText("xs")} text-muted-foreground`}>
+              {JSON.stringify(file().path).slice(1, -1)}
+            </Text>
+          )}
+        </Each>
+      </Scroll>
+    </>
   );
 }
 
@@ -94,7 +108,7 @@ function FrozenRestoreDialog() {
   });
   const confirm = async () => {
     const dialog = frozenDialog();
-    if (!dialog || resolving()) return;
+    if (!dialog || resolving() || !canRelease(dialog.frozen)) return;
     resolving.set(true);
     error.set(null);
     try {
@@ -128,7 +142,15 @@ function FrozenRestoreDialog() {
             </View>
             <View class="shrink-0 flex-row justify-end gap-2">
               <Button size="sm" label="取消" variant="secondary" onPress={closeFrozen} />
-              <Button variant="primary" size="sm" label="解除冻结" busy={resolving()} onPress={() => void confirm()} />
+              <If when={canRelease(d().frozen)}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  label="解除冻结"
+                  busy={resolving()}
+                  onPress={() => void confirm()}
+                />
+              </If>
             </View>
           </Dialog>
         </>
@@ -173,7 +195,7 @@ function RollbackConfirmation() {
   };
   const resolve = async () => {
     const dialog = rollbackDialog();
-    if (!dialog || busy() || resolving()) return;
+    if (!dialog || busy() || resolving() || !canRelease(dialog.preview.frozenRestore)) return;
     resolving.set(true);
     error.set(null);
     try {
@@ -271,14 +293,16 @@ function RollbackConfirmation() {
                         <Text class={`min-w-0 flex-1 ${uiText("sm")} text-foreground`}>
                           {rollbackSettlement(frozen().status).warning}
                         </Text>
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          label="解除冻结"
-                          busy={resolving()}
-                          disabled={busy()}
-                          onPress={() => void resolve()}
-                        />
+                        <If when={canRelease(frozen())}>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            label="解除冻结"
+                            busy={resolving()}
+                            disabled={busy()}
+                            onPress={() => void resolve()}
+                          />
+                        </If>
                       </View>
                       <FrozenFiles frozen={frozen()} />
                     </View>

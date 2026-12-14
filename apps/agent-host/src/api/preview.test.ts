@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import {
   ArtifactUpload,
   PAIR_PATH,
+  PREVIEW_MESSAGE_MAX_BYTES,
   SESSION_PATH,
   WS_TICKET_PATH,
   SessionResponse,
@@ -585,4 +586,43 @@ test("R1-4 byte-bounded keyset pages preserve every mismatch, even within the sa
   } while (cursor);
   assert.ok(pages > 1);
   assert.equal(expected.size, 0);
+});
+
+test("3B R1-5: large manifest replies are refused without losing the socket", async (t) => {
+  const { preview, admin, draft } = await setup(t);
+  const bundle = await draft([html("hello")]);
+  const part = bundle.entries[0]!;
+  for (let i = 0; i < 200; i++) bundle.entries.push({ ...part, path: i + "界".repeat(70) + ".txt" });
+  const grant = await preview(
+    await rpc(admin, "artifacts.create", {
+      commandId: randomUUID(),
+      threadId: "t",
+      kind: "html",
+      title: "page",
+      draft: bundle,
+    }),
+  );
+  await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(grant)), /too large/);
+  await rpc(admin, "host.ping", {});
+});
+test("3B R1-5: preview HTTP rejects a GET with a body before serving bytes", async (t) => {
+  const { preview, create } = await setup(t);
+  const grant = await preview(await create(html("hello")));
+  assert.equal(
+    await rawStatus(grant.entryUrl, undefined, { "content-length": "9000000", "sec-fetch-mode": "cors" }),
+    413,
+  );
+});
+
+test("3B R1-5: annotation response overhead cannot leave a write behind", async (t) => {
+  const { create, preview, admin, host } = await setup(t);
+  const page = await create(html("line"));
+  const grant = await preview(page, admin, all);
+  const input = envelope(grant, { ...note, body: "" });
+  const budget = PREVIEW_MESSAGE_MAX_BYTES - Buffer.byteLength(JSON.stringify(input));
+  const body = "\u0001".repeat(Math.floor(budget / 6)) + "x".repeat(budget % 6);
+  const message = envelope(grant, { ...note, body });
+  assert.equal(Buffer.byteLength(JSON.stringify(message)), PREVIEW_MESSAGE_MAX_BYTES);
+  await assert.rejects(rpc(admin, "preview.bridgeAction", message), /too large/);
+  assert.equal(host.resources.annotations(page.revisionId).length, 0);
 });

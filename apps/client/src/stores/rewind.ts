@@ -1,7 +1,20 @@
 // Rollback, "编辑并重发" and fork: what the actions offer and say, apart from the dialogs that ask.
 // Pure (no NSH imports) so node:test can cover it.
-import type { FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol";
+import type { Scope, FrozenRestore, FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol";
 import { ACTIVE_TURN_STATUSES } from "@suco/protocol";
+
+export function canReleaseFrozen(frozen: FrozenRestore | null, scopes: readonly Scope[] | undefined) {
+  return frozen?.canResolve === true && scopes?.includes("write") === true;
+}
+
+/** Rollback, fork and frozen previews all open in the same dialog slot. */
+export function rewindOpenings() {
+  let latest = 0;
+  return () => {
+    const opening = ++latest;
+    return { opening, current: () => latest === opening };
+  };
+}
 
 /** What a refused rollback or fork says, by the Host's rejection code; others keep the Host's message. */
 export const REWIND_REFUSALS: Record<string, string> = {

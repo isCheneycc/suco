@@ -157,11 +157,11 @@ function usePopup(props: PopupProps) {
   };
 
   const closeHandler = () => {
-    const { epoch } = layout();
+    const epoch = layout().exitingEpoch ?? layout().epoch;
     return () => {
       const current = untracked(layout);
       const next = popupExited(current, epoch);
-      if (next === current || untracked(requested)) return;
+      if (next === current) return;
       batch(() => {
         layout.set(next);
         props.onHeightLimit?.(undefined);

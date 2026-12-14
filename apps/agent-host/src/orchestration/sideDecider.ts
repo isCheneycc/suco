@@ -97,6 +97,23 @@ export function promoteThrough(read: ReadModel, side: Thread): { ordinal: number
   return { ordinal: turn.ordinal, id: turn.id };
 }
 
+export function promotionRunning(read: ReadModel, side: Thread, through: ReturnType<typeof promoteThrough>) {
+  // The owner's turn that ran when the side chat opened: the side chat saw what it held then.
+  const anchor = read.sideAnchor(side.id);
+  const runningTurn = anchor?.runningTurnId ? read.turn(anchor.runningTurnId) : undefined;
+  return anchor &&
+    runningTurn &&
+    runningTurn.threadId === side.parentThreadId &&
+    (!through || runningTurn.ordinal > through.ordinal)
+    ? {
+        turnId: runningTurn.id,
+        throughOrdinal: anchor.throughOrdinal,
+        openedAt: side.createdAt,
+        partial: anchor.mainRunningPartial,
+      }
+    : null;
+}
+
 export function sideVersion(read: ReadModel, side: Thread): string {
   return createHash("sha256")
     .update(
@@ -174,9 +191,6 @@ export function promoteSide(command: Of<"side.promote">, ctx: DecideContext): Ev
     updatedAt: now,
   };
   const conversations: NativeCut[] = through ? command.conversations.filter((c) => c.to !== null) : [];
-  // The owner's turn that ran when the side chat opened: the side chat saw what it held then.
-  const anchor = read.sideAnchor(side.id);
-  const runningTurn = anchor?.runningTurnId ? read.turn(anchor.runningTurnId) : undefined;
   if (through && read.hasPendingDeliveryThrough(owner.id, through.ordinal)) {
     throw new CommandRejected(
       "thread_busy",
@@ -189,15 +203,7 @@ export function promoteSide(command: Of<"side.promote">, ctx: DecideContext): Ev
       "cannot promote side chat while an answered request in the side chat is still being delivered",
     );
   }
-  const running =
-    anchor && runningTurn && runningTurn.threadId === owner.id && (!through || runningTurn.ordinal > through.ordinal)
-      ? {
-          turnId: runningTurn.id,
-          throughOrdinal: anchor.throughOrdinal,
-          openedAt: side.createdAt,
-          partial: anchor.mainRunningPartial,
-        }
-      : null;
+  const running = promotionRunning(read, side, through);
   return [
     through
       ? {

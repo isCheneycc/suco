@@ -11,12 +11,12 @@ import {
 } from "@suco/protocol";
 import type { Checkpoints } from "../checkpoints/checkpoints.ts";
 import type { RestoreGate } from "../checkpoints/restoreSafety.ts";
-import type { CommandIdentity, Orchestrator } from "../orchestration/orchestrator.ts";
+import type { CommandIdentity, Envelope, Orchestrator } from "../orchestration/orchestrator.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import type { Database } from "../storage/db.ts";
 import { inspectRegular } from "../resources/files.ts";
-import { contains, overlap, resolveCheckout, writerOverlaps } from "./checkoutIdentity.ts";
+import { assertManagedCheckout, contains, overlap, resolveCheckout, writerOverlaps } from "./checkoutIdentity.ts";
 import { checkout, CommonRepoGate, ManagedPaths, repoKey, unmanaged, WorktreeGit } from "./worktreeGit.ts";
 import { WorktreeOperations, type Delivery, type Evidence, type Operation } from "./worktreeOperations.ts";
 
@@ -68,7 +68,14 @@ export class Worktrees {
       source.deliveryState === "removed"
     )
       throw new CommandRejected("invalid_workspace", "invalid source workspace");
-    if (source.kind === "worktree") this.#paths.verify(source);
+    if (source.kind === "worktree") {
+      this.#paths.verify(source);
+      try {
+        assertManagedCheckout(source);
+      } catch (error) {
+        unmanaged(error);
+      }
+    }
     return source;
   }
   #managed(id: string) {
@@ -112,6 +119,7 @@ export class Worktrees {
     params: Create,
     identity: CommandIdentity,
     authorize?: Authorize,
+    delegate?: (workspaceId: string) => Envelope,
   ): Promise<RpcResult<"worktree.create">> {
     const { commandId, projectId } = params;
     const previous = this.#ops.previous(commandId, identity);
@@ -165,6 +173,7 @@ export class Worktrees {
         throw fail("creation path changed");
       this.#ops.begin("create", params, identity, w, key, data);
       let created = false;
+      let verified: RpcResult<"worktree.create"> | undefined;
       try {
         mkdirSync(path, { mode: 0o700 });
         created = true;
@@ -174,14 +183,9 @@ export class Worktrees {
         if (actual.checkoutId === origin.checkoutId || repoKey(actual) !== key) unmanaged();
         await this.#verifyBranch(w);
         if ((await this.#git.head(path)) !== baseRef) throw fail("new worktree HEAD changed");
-        return this.#ops.commit(commandId, identity, "create", w, data, {
-          workspace: w,
-          checkoutId: w.checkoutId,
-          branch,
-          baseRef,
-        });
+        verified = { workspace: w, checkoutId: w.checkoutId, branch, baseRef };
+        return this.#ops.commit(commandId, identity, "create", w, data, verified, { delegation: delegate?.(w.id) });
       } catch (error) {
-        this.#ops.fail(commandId, error);
         if (created) {
           try {
             if (w.checkoutId && repoKey(this.#paths.verify(w)) === key && (await this.#git.head(path)) === baseRef) {
@@ -193,9 +197,21 @@ export class Worktrees {
             }
             this.#paths.discardEmpty(id, path);
           } catch (cleanup) {
+            // A user may already have edited the new checkout. If guarded cleanup
+            // refuses it, keep the verified binding so it can still be inspected and removed.
+            if (delegate && verified && lstatSync(path, { throwIfNoEntry: false })) {
+              try {
+                this.#paths.verify(w);
+                this.#ops.commit(commandId, identity, "create", w, data, verified);
+              } catch (preserve) {
+                this.#ops.fail(commandId, error);
+                throw fail(String(error) + "; cannot register preserved checkout: " + String(preserve));
+              }
+            } else this.#ops.fail(commandId, error);
             throw fail(String(error) + "; incomplete checkout preserved: " + String(cleanup));
           }
         }
+        this.#ops.fail(commandId, error);
         throw error;
       }
     });
@@ -400,7 +416,7 @@ export class Worktrees {
   remove(params: Remove, identity: CommandIdentity, authorize?: Authorize) {
     return this.#change("remove", params, identity, authorize, async (w, source, data) => {
       const result = await this.#remove(w, source, params, data, authorize);
-      return this.#ops.commit(params.commandId, identity, "remove", w, data, result, true);
+      return this.#ops.commit(params.commandId, identity, "remove", w, data, result, { remove: true });
     });
   }
 
@@ -518,7 +534,7 @@ export class Worktrees {
         data.delivery = result;
         this.#ops.record(params.commandId, data);
         if (result.status === "conflict")
-          return this.#ops.commit(params.commandId, identity, "deliver", w, data, result, false, true);
+          return this.#ops.commit(params.commandId, identity, "deliver", w, data, result, { conflict: true });
         if (params.removeAfter) {
           try {
             const removed = await this.#remove(w, source, params, data, authorize);
@@ -532,15 +548,9 @@ export class Worktrees {
                 : ["worktree_failed"];
           }
         }
-        return this.#ops.commit(
-          params.commandId,
-          identity,
-          "deliver",
-          this.#delivered(w),
-          data,
-          result,
-          result.removed,
-        );
+        return this.#ops.commit(params.commandId, identity, "deliver", this.#delivered(w), data, result, {
+          remove: result.removed,
+        });
       });
     });
   }
@@ -620,14 +630,22 @@ export class Worktrees {
     if (!removed) this.#managed(workspaceId);
     if (row.kind === "remove" && removed) {
       // A missing ref is not evidence that this operation deleted it.
-      this.#ops.commit(id, identity, "remove", w, data, { workspaceId, removed: true, branchDeleted: false }, true);
+      this.#ops.commit(
+        id,
+        identity,
+        "remove",
+        w,
+        data,
+        { workspaceId, removed: true, branchDeleted: false },
+        { remove: true },
+      );
       return;
     }
     if (row.kind === "deliver" && data.targetBranch && data.targetCheckoutId === checkout(source).checkoutId) {
       const head = await this.#git.head(source.path);
       if ((await this.#git.branch(source.path)) !== data.targetBranch) throw invalidTarget();
       if (data.delivery?.status === "conflict") {
-        this.#ops.commit(id, identity, "deliver", w, data, data.delivery, false, true);
+        this.#ops.commit(id, identity, "deliver", w, data, data.delivery, { conflict: true });
         return;
       }
       if (
@@ -645,7 +663,7 @@ export class Worktrees {
       }
       if (data.delivery?.deliveredCommit === head) {
         const result = { ...data.delivery, removed, ...(removed && { branchDeleted: false }) };
-        this.#ops.commit(id, identity, "deliver", this.#delivered(w), data, result, removed);
+        this.#ops.commit(id, identity, "deliver", this.#delivered(w), data, result, { remove: removed });
         return;
       }
     }

@@ -171,6 +171,34 @@ export function resolveCheckout(workspace: Location): CheckoutIdentity {
   };
 }
 
+/** The identity of a plain directory changes with every subfolder. Check the intervening
+ * boundaries directly, including gitfiles, invalid markers and repositories inside scratch. */
+export function inWorkspaceCheckout(root: string, real: string) {
+  if (!contains(root, real) || root === real) return false;
+  for (let dir = dirname(real); dir !== root; dir = dirname(dir)) {
+    if (lstatSync(join(dir, ".git"), { throwIfNoEntry: false })) return false;
+  }
+  return true;
+}
+
+/** Checkout identity survives branch switches. Execution in a managed checkout does not. */
+export function assertManagedCheckout(w: Workspace) {
+  const id = resolveCheckout(w);
+  if (
+    !w.managed ||
+    w.deliveryState === "removed" ||
+    !w.branch ||
+    id.kind !== "git" ||
+    id.checkoutId !== w.checkoutId ||
+    id.root.realpath !== w.path ||
+    id.gitDir.realpath !== join(id.gitCommonDir.realpath, "worktrees", w.id) ||
+    metadata(join(id.gitDir.realpath, "HEAD")) !== "ref: refs/heads/" + w.branch ||
+    metadata(join(id.gitDir.realpath, "gitdir")) !== join(w.path, ".git")
+  )
+    throw new Error("managed checkout or branch changed");
+  return id;
+}
+
 /** Use checkout-relative keys normally. Real paths also meet across nested repositories,
  * non-Git roots, and links into a different checkout. Keep both opaque on the wire. */
 export function fileKeys(identity: CheckoutIdentity, paths: readonly string[]) {

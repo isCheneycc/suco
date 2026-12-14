@@ -1,4 +1,4 @@
-import { WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
+import { resourceKey, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
 import type {
   LocalResourceFailure,
   ResourceActionIcon,
@@ -56,11 +56,44 @@ export interface ResourceContext {
   ref: ResourceRef;
   surface: ResourceSurface;
   deleted?: boolean;
+  localFailure?: LocalResourceFailure | undefined;
   connection: "ready" | "offline" | "mismatch" | "revoked";
   sameMachine: boolean;
   platform: "macos" | "desktop" | "web" | "mobile";
   capabilities: { download: boolean; clipboard: boolean };
   scopes: readonly Scope[];
+}
+
+/** A failed local resolution applies to all native intents for this exact resource
+ * on this connection. Copying a path and downloading a pinned version are independent. */
+export interface LocalFailures {
+  identity: object;
+  failures: ReadonlyMap<string, LocalResourceFailure>;
+}
+
+export function localFailure(state: LocalFailures | null, identity: object | undefined, ref: ResourceRef) {
+  return state && state.identity === identity ? state.failures.get(resourceKey(ref)) : undefined;
+}
+
+export function updateLocalFailures(
+  state: LocalFailures | null,
+  identity: object,
+  ref: ResourceRef,
+  reason: LocalResourceFailure | null,
+): LocalFailures {
+  const failures = new Map(state?.identity === identity ? state.failures : undefined);
+  if (reason) failures.set(resourceKey(ref), reason);
+  else failures.delete(resourceKey(ref));
+  return { identity, failures };
+}
+
+export function canRetryLocal(context: ResourceContext) {
+  return (
+    !!context.localFailure &&
+    context.localFailure !== "remote_environment" &&
+    context.localFailure !== "resource_revoked" &&
+    resolveResourceActions({ ...context, localFailure: undefined }).some((action) => action.intent && action.enabled)
+  );
 }
 
 interface Definition<Id extends string> {
@@ -132,7 +165,9 @@ export function resolveResourceActions(
                 ? reasons.remote_environment
                 : intent && context.deleted
                   ? reasons.resource_missing
-                  : undefined;
+                  : intent && context.localFailure
+                    ? reasons[context.localFailure]
+                    : undefined;
       return { id, label, icon, intent, enabled: !disabledReason, disabledReason };
     });
 }

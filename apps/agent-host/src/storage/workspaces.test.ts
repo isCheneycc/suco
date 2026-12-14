@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { OrchestrationSnapshot } from "@suco/protocol";
+import { project as projectEvent } from "../orchestration/projector.ts";
+import { ReadModel } from "../orchestration/readModel.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { threadCwd } from "../sessions/cwd.ts";
 import { makeTempDir } from "../temp.ts";
@@ -132,4 +134,56 @@ test("deleted v31 threads retain the workspace at the time of their post-upgrade
   o.dispatch({ commandId: "del", command: { type: "project.delete", projectId: "p", confirmed: confirm(["b"]) } });
   assert.equal(read.workspace(workspace.id), undefined);
   assert.deepEqual(read.formerWorkspace("b", sequence), workspace);
+});
+
+test("replay from sequence zero rebuilds both legacy project and scratch bindings from the migration baseline", (t) => {
+  const source = new DatabaseSync(":memory:");
+  const target = openDatabase(":memory:");
+  t.after(() => {
+    source.close();
+    target.close();
+  });
+  migrate(source, MIGRATIONS.slice(0, 31));
+  source.exec(`INSERT INTO projects VALUES('p','Project','/repo',1,1);
+    INSERT INTO threads(id,project_id,title,root_thread_id,depth,origin,created_at,updated_at)
+    VALUES ('a','p','a','a',0,'user',1,1),('b',NULL,'b','b',0,'user',1,1);`);
+  const event = source.prepare("INSERT INTO events(event_id,type,payload,occurred_at) VALUES(?,?,?,1)");
+  event.run(
+    randomUUID(),
+    "project.created",
+    JSON.stringify({ project: { id: "p", name: "Project", path: "/repo", createdAt: 1 } }),
+  );
+  for (const id of ["a", "b"]) {
+    event.run(
+      randomUUID(),
+      "thread.created",
+      JSON.stringify({
+        thread: {
+          id,
+          projectId: id === "a" ? "p" : null,
+          title: id,
+          parentThreadId: null,
+          rootThreadId: id,
+          depth: 0,
+          origin: "user",
+          pinnedAt: null,
+          archivedAt: null,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      }),
+    );
+  }
+  migrate(source, MIGRATIONS);
+  const { events, readModel } = new Orchestrator(source);
+  const replay = new ReadModel(target);
+  for (const entry of events.readAfter(0, 100)) projectEvent(target, entry);
+  assert.equal(replay.workspaces().length, 2);
+  assert.deepEqual(replay.workspaces(), readModel.workspaces());
+  for (const id of ["a", "b"]) {
+    const workspace = replay.requireWorkspace(replay.thread(id)!.workspaceId);
+    assert.equal(workspace.id, readModel.thread(id)!.workspaceId);
+    assert.equal(workspace.kind, id === "a" ? "local" : "scratch");
+  }
+  assert.equal(replay.requireWorkspace(replay.project("p")!.defaultWorkspaceId).path, "/repo");
 });

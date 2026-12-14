@@ -1,7 +1,7 @@
 import { signal } from "nsh";
 import type { ResourceActionIcon, ResourceRef } from "@suco/protocol";
 import { type IconButtonSize, IconMenuButton, type IconName, MenuRow } from "../../components/index.ts";
-import { actionsFor, executeResourceAction, type ResourceTarget } from "./executor.ts";
+import { canRetryResource, retryResource, actionsFor, executeResourceAction, type ResourceTarget } from "./executor.ts";
 import { orchestration } from "../../stores/host.ts";
 import { rowTarget, type WorkspaceSource } from "./registry.ts";
 import type { ResolvedResourceAction } from "./registry.ts";
@@ -33,10 +33,10 @@ export function ResourceActionMenu(props: {
   const busy = signal(false);
   const preview = () => props.surface === "image_preview" || props.surface === "tool_image";
   const target = (): ResourceTarget => ({ ref: props.resource, surface: props.surface, deleted: props.deleted });
-  const select = (id: ResolvedResourceAction["id"]) => {
-    if (busy()) return;
+  const select = (action: ResolvedResourceAction) => {
+    if (busy() || !action.enabled) return;
     busy.set(true);
-    void executeResourceAction(target(), id).finally(() => busy.set(false));
+    void executeResourceAction(target(), action.id).finally(() => busy.set(false));
   };
   return (
     <IconMenuButton
@@ -56,12 +56,25 @@ export function ResourceActionMenu(props: {
           <MenuRow
             label={action().label}
             icon={icons[action().icon]}
-            disabled={!action().enabled}
+            disabled={busy() || !action().enabled}
             description={action().disabledReason}
-            onSelect={() => select(action().id)}
+            onSelect={() => select(action())}
           />
         )}
       </Each>
+      <If when={canRetryResource(target())}>
+        <MenuRow
+          label="重试"
+          icon="refresh"
+          keepOpen
+          disabled={busy()}
+          onSelect={() => {
+            if (busy()) return;
+            busy.set(true);
+            void retryResource(target()).finally(() => busy.set(false));
+          }}
+        />
+      </If>
     </IconMenuButton>
   );
 }

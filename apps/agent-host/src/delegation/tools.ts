@@ -22,7 +22,7 @@ import { z } from "zod";
 import { atLeastAsStrict, delegatedMode } from "../harnesses/permissions.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { Log } from "../log.ts";
-import type { Orchestrator } from "../orchestration/orchestrator.ts";
+import type { Envelope, Orchestrator } from "../orchestration/orchestrator.ts";
 import { reportMessageId } from "../orchestration/taskDecider.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { CHUNK_UNITS, chunkCount, chunkOf, handoffRecords, renderRecord } from "../sessions/handoff.ts";
@@ -503,7 +503,37 @@ export class SucoTools {
       if ("error" in normal) throw new ToolError(normal.error);
       writeScope = normal;
     }
-    let workspaceId: string | undefined;
+    const delegation = (workspaceId?: string): Envelope => {
+      // Creating an isolated checkout yields to permission changes on the requester.
+      const current = read.thread(thread.id);
+      if (!current || current.archivedAt !== null)
+        throw new ToolError("requesting conversation is no longer available");
+      const permissionMode = delegatedMode(current.permissionMode, read.settings(), args.permissionMode ?? null);
+      const needsApproval = !atLeastAsStrict(permissionMode, current.permissionMode);
+      const title = args.title ?? firstLine(args.task);
+      return {
+        commandId: `suco:mcp:${this.#newId()}`,
+        command: {
+          type: "task.delegate",
+          workspaceId,
+          workspaceMode: args.workspaceMode,
+          taskId,
+          threadId: thread.id,
+          childThreadId: `thread-${this.#newId()}`,
+          title,
+          task: args.task,
+          summary: contextMode === "with_summary" ? (args.summary ?? null) : null,
+          contextMode,
+          target,
+          permissionMode,
+          projectId,
+          writeScope,
+          needsApproval,
+        },
+      };
+    };
+    // Commit the task together with its checkout. A rejected task takes the same guarded
+    // cleanup path as a failed Git creation, before any other caller can bind this workspace.
     if (args.workspaceMode === "worktree") {
       if (!this.#worktrees || !projectId) throw new ToolError("isolated delegation requires a Git project");
       const create = {
@@ -512,36 +542,16 @@ export class SucoTools {
         sourceWorkspaceId: projectId === thread.projectId ? thread.workspaceId : undefined,
       };
       const identity = this.#orchestrator.identity("thread:" + thread.id, { taskId, args });
-      workspaceId = (await this.#worktrees.create(create, identity)).workspace.id;
-      const concurrent = read.task(taskId);
-      if (concurrent) {
-        if (concurrent.workspaceId !== workspaceId) throw new ToolError("command_conflict: task workspace changed");
-        return this.#created(concurrent);
+      const { workspace } = await this.#worktrees.create(create, identity, undefined, delegation);
+      const task = read.task(taskId);
+      if (task) {
+        if (task.workspaceId !== workspace.id) throw new ToolError("command_conflict: task workspace changed");
+        return this.#created(task);
       }
-    }
-    // Creating an isolated checkout yields to permission changes on the requester.
-    const current = read.thread(thread.id);
-    if (!current || current.archivedAt !== null) throw new ToolError("requesting conversation is no longer available");
-    const permissionMode = delegatedMode(current.permissionMode, read.settings(), args.permissionMode ?? null);
-    const needsApproval = !atLeastAsStrict(permissionMode, current.permissionMode);
-    const title = args.title ?? firstLine(args.task);
-    this.#dispatch({
-      type: "task.delegate",
-      workspaceId,
-      workspaceMode: args.workspaceMode,
-      taskId,
-      threadId: thread.id,
-      childThreadId: `thread-${this.#newId()}`,
-      title,
-      task: args.task,
-      summary: contextMode === "with_summary" ? (args.summary ?? null) : null,
-      contextMode,
-      target,
-      permissionMode,
-      projectId,
-      writeScope,
-      needsApproval,
-    });
+      // Interrupted or failed work may have been preserved for manual cleanup. A retry
+      // must never silently run in a checkout that was never bound to this task.
+      throw new ToolError("command_conflict: isolated checkout has no matching task");
+    } else this.#orchestrator.dispatch(delegation());
     return this.#created(read.task(taskId)!);
   }
 

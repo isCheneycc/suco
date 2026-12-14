@@ -6,7 +6,7 @@ import type { FrozenRestore, Item, ModelSelection, RpcResult } from "@suco/proto
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
-import { PendingRollbackEdits, REWIND_REFUSALS, rollbackSettlement } from "../../stores/rewind.ts";
+import { rewindOpenings, PendingRollbackEdits, REWIND_REFUSALS, rollbackSettlement } from "../../stores/rewind.ts";
 import { showToast } from "../../stores/toast.ts";
 import { mainView, sideView, openThread } from "../../stores/ui.ts";
 import { revealChildConversation } from "../threads/actions.ts";
@@ -24,7 +24,7 @@ export interface EditedMessage {
   modelOverride: ModelSelection | null;
 }
 
-let opening = 0;
+const beginOpening = rewindOpenings();
 
 /**
  * The rollback confirmation, open for one rollback with what it discards (`thread.rollbackPreview`), or closed.
@@ -41,18 +41,18 @@ export const rollbackDialog = signal<{
 
 /** Asks what rolling back to before `fromTurnId` discards, then opens its confirmation; a refusal says why. */
 export async function openRollback(threadId: string, fromTurnId: string, edit: EditedMessage | null = null) {
-  const attempt = ++opening;
+  const attempt = beginOpening();
   const current = deviceCache.capture();
   let preview;
   try {
     preview = await connection.request("thread.rollbackPreview", { threadId, fromTurnId });
   } catch (error) {
-    if (!current() || attempt !== opening) return;
+    if (!current() || !attempt.current()) return;
     showToast(rewindFailure(error, edit ? "无法编辑并重发" : "无法回滚"), { tone: "error" });
     return;
   }
-  if (!current() || attempt !== opening) return;
-  rollbackDialog.set({ opening: attempt, threadId, fromTurnId, preview, edit, operationId: randomUUID() });
+  if (!current() || !attempt.current()) return;
+  rollbackDialog.set({ opening: attempt.opening, threadId, fromTurnId, preview, edit, operationId: randomUUID() });
 }
 
 /** Empty conversations have no turn to preview. A refused send can still open the same frozen file list. */
@@ -64,13 +64,13 @@ export async function openFrozenRestore(threadId: string) {
     return current() && ((view.kind === "thread" && view.threadId === threadId) || sideView()?.threadId === threadId);
   };
   if (!active() || rollbackDialog() || forkDialog()) return;
-  const attempt = ++opening;
+  const attempt = beginOpening();
   try {
     const { frozenRestore } = await connection.request("restore.frozen", { threadId });
-    if (active() && attempt === opening && frozenRestore)
+    if (active() && attempt.current() && frozenRestore)
       frozenDialog.set({ frozen: frozenRestore, commandId: randomUUID() });
   } catch (error) {
-    if (active() && attempt === opening) showToast(rewindFailure(error, "解除冻结"), { tone: "error" });
+    if (active() && attempt.current()) showToast(rewindFailure(error, "解除冻结"), { tone: "error" });
   }
 }
 export async function releaseFrozen(planId: string, commandId: string) {
@@ -203,7 +203,7 @@ async function checkOneEdit(
       applyCommittedEditOnce(operationId, apply, true);
     } else {
       pendingRollbackEdits.clearIfIdle(operationId);
-      if (settlement.warning) showToast(settlement.warning, { tone: "error" });
+      if (!res.resolved && settlement.warning) showToast(settlement.warning, { tone: "error" });
     }
   } catch (error) {
     if (!current()) return;
@@ -240,7 +240,7 @@ export const forkDialog = signal<{ opening: number; sourceThreadId: string; thro
 );
 
 export function openFork(sourceThreadId: string, throughTurnId: string | null = null): void {
-  forkDialog.set({ opening: ++opening, sourceThreadId, throughTurnId });
+  forkDialog.set({ opening: beginOpening().opening, sourceThreadId, throughTurnId });
 }
 
 /**
@@ -289,7 +289,7 @@ export async function forkConversation(
 }
 
 deviceCache.onClear(() => {
-  opening++;
+  beginOpening();
   frozenDialog.set(null);
   rollbackDialog.set(null);
   forkDialog.set(null);

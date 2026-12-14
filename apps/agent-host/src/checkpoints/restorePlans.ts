@@ -136,11 +136,12 @@ export class RestorePlans {
       }
     }
   }
-  frozen(w: Workspace): FrozenRestore | null {
+  frozen(w: Workspace, canResolve: (owner: string) => boolean): FrozenRestore | null {
     const plan = this.conflict(w);
     if (!plan || (plan.status !== "partial" && plan.status !== "unknown")) return null;
     return {
       planId: plan.plan_id,
+      canResolve: canResolve(plan.actor_id),
       status: plan.status,
       detail: plan.outcome_detail ?? plan.status,
       affectedFiles: this.files(plan.plan_id).map(({ path, action }) => ({ path, action })),

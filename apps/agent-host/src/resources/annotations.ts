@@ -29,6 +29,7 @@ export function createAnnotation(
   params: RpcParams<"annotations.create">,
   identity: CommandIdentity,
   authorize?: () => void,
+  validate?: (annotation: Annotation) => void,
 ) {
   const { commandId, ...input } = params;
   const { bytes } = host.resources.revisionFile(input.artifactId, input.revisionId, input.filePath);
@@ -43,6 +44,7 @@ export function createAnnotation(
     createdAt: now,
     updatedAt: now,
   };
+  validate?.(annotation);
   authorize?.();
   host.dispatch({ commandId, identity, command: { type: "annotation.record", annotation }, rpcResult: annotation });
   return annotation;

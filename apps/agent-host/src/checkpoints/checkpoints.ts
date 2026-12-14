@@ -210,9 +210,19 @@ export class Checkpoints {
     const { scope, saved } = await this.#saved(cwd, set.turnId);
     const end = await this.#tree(scope, endCheckpoint(set.turnId));
     if (!matchesCapture(set, saved, end, scope.prefix)) throw new CheckpointStale("capture changed");
-    const paths = files.flatMap(repoPaths);
-    if (!paths.length) return "";
-    if (Buffer.byteLength(JSON.stringify(paths)) > 100_000) throw new CheckpointUnavailable("too many task paths");
+    const paths: string[] = [];
+    let pathBytes = 0;
+    let truncated = false;
+    for (const file of files) {
+      const pair = repoPaths(file);
+      pathBytes += Buffer.byteLength(JSON.stringify(pair));
+      if (pathBytes > 100_000 || !maxBytes) {
+        truncated = true;
+        break;
+      }
+      paths.push(...pair);
+    }
+    if (!paths.length) return { patch: "", truncated };
     const args = [saved, end, "--", ...paths];
     const names = await this.#git(scope.top, [...DIFF, "--name-only", "-z", ...args]);
     const actual = new Set(names.split("\0").filter(Boolean));
@@ -222,9 +232,19 @@ export class Checkpoints {
       scope.top,
       [...DIFF, "-M", "--src-prefix=a/", "--dst-prefix=b/", ...args],
       {},
-      maxBytes + 1,
+      maxBytes + 16,
     );
-    return Buffer.byteLength(patch) > maxBytes ? null : patch;
+    // Include the next file header in the read so a complete patch ending exactly at
+    // the budget survives. Count JSON escapes too, even for control-heavy text.
+    if (Buffer.byteLength(JSON.stringify(patch)) - 2 <= maxBytes) return { patch, truncated };
+    let cut = 0;
+    for (const match of patch.matchAll(/^diff --git /gm)) {
+      const bytes = Buffer.byteLength(JSON.stringify(patch.slice(cut, match.index))) - 2;
+      if (bytes > maxBytes) break;
+      maxBytes -= bytes;
+      cut = match.index;
+    }
+    return { patch: patch.slice(0, cut), truncated: true };
   }
 
   /** Removes a saved checkpoint ref if present. No-op outside a git repository or when already gone. */

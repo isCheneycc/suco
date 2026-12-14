@@ -465,6 +465,12 @@ export type DeletionScope = { type: "thread.delete"; threadId: string } | { type
  * other projects). `threads.deletionPreview` and the RPC layer's stop before the delete use this too.
  */
 export function deletionTargets(readModel: ReadModel, command: DeletionScope): Thread[] {
+  // Refuse at preview, before stopping any running turns, and again in the transaction.
+  if (
+    command.type === "project.delete" &&
+    readModel.workspaces().some((w) => w.projectId === command.projectId && w.kind === "worktree" && w.managed)
+  )
+    throw new CommandRejected("workspace_in_use", "remove managed worktrees before deleting the project");
   const roots =
     command.type === "thread.delete"
       ? [readModel.thread(command.threadId)].filter((t) => t !== undefined)

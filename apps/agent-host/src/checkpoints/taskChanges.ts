@@ -13,7 +13,7 @@ export async function taskChanges(read: ReadModel, checkpoints: Checkpoints, tas
   const mark = (s: TaskChanges["status"]) => {
     if (rank[s] > rank[result.status]) result.status = s;
   };
-  if (!turns.length) mark("pending");
+  if (!turns.length || task.status === "running" || task.status === "pending_approval") mark("pending");
   const seen = new Set<string>();
   let budget = TASK_CHANGES_MAX_BYTES;
   let pathBudget = 1024 * 1024;
@@ -41,20 +41,15 @@ export async function taskChanges(read: ReadModel, checkpoints: Checkpoints, tas
     if (!set.complete) mark("incomplete");
     if (files.some((f) => f.attribution === "conflict" && f.toolEvidence.length)) mark("conflict");
     const owned = files.filter((f) => f.attribution === "confirmed");
-    let patch: string | null;
     try {
-      patch = await checkpoints.taskPatch(workspace.path, set, owned, budget);
+      const { patch, truncated } = await checkpoints.taskPatch(workspace.path, set, owned, budget);
+      result.patch += patch;
+      result.truncated ||= truncated;
+      budget = truncated ? 0 : budget - (Buffer.byteLength(JSON.stringify(patch)) - 2);
     } catch (error) {
       if (!(error instanceof CheckpointStale || error instanceof CheckpointUnavailable)) throw error;
       mark("unavailable");
       continue;
-    }
-    if (patch === null) {
-      result.truncated = true;
-      budget = 0;
-    } else {
-      result.patch += patch;
-      budget -= Buffer.byteLength(patch);
     }
     for (const { repoPath, oldRepoPath } of owned) {
       if (seen.has(repoPath)) continue;
@@ -67,7 +62,7 @@ export async function taskChanges(read: ReadModel, checkpoints: Checkpoints, tas
   }
   result.files = seen.size;
   if (
-    !read.task(task.id) ||
+    read.task(task.id)?.generation !== task.generation ||
     read
       .taskTurnsAfter(task.childThreadId, task.id, null)
       .map((t) => t.id)

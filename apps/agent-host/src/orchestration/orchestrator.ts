@@ -1,9 +1,16 @@
-import { contains, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { contains, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
 import { join } from "node:path";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { Command, type CommandAck, Id, type OrchestrationEvent, type RequestDeliveryStatus } from "@suco/protocol";
+import {
+  Command,
+  type CommandAck,
+  Id,
+  type OrchestrationEvent,
+  type RequestDeliveryStatus,
+  type Workspace,
+} from "@suco/protocol";
 import { type Database, environmentId, transaction } from "../storage/db.ts";
 import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { decide } from "./decider.ts";
@@ -203,6 +210,15 @@ export class Orchestrator {
     this.#db.prepare("UPDATE command_receipts SET delivery_status = ? WHERE command_id = ?").run(status, commandId);
   }
 
+  #verifyExecution(w: Workspace) {
+    if (w.kind !== "worktree") return;
+    try {
+      assertManagedCheckout(w);
+    } catch (error) {
+      throw new CommandRejected("invalid_workspace", "checkout changed: " + String(error));
+    }
+  }
+
   /** Runs inside the caller's transaction. */
   #apply(envelope: Envelope, committed: OrchestrationEvent[]): CommandAck {
     // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
@@ -257,6 +273,14 @@ export class Orchestrator {
         const thread = this.readModel.thread(command.threadId)!;
         for (const ref of draft.payload.entry.resources) this.resources.readPinned(ref, thread.workspaceId, thread.id);
       }
+      if (draft.type === "request.answered" && draft.payload.answer.kind === "approve") {
+        const request = this.readModel.request(draft.payload.requestId)?.request;
+        const task = request?.kind === "delegation_approval" ? this.readModel.task(request.taskId) : undefined;
+        const id = task
+          ? (task.workspaceId ?? this.readModel.thread(task.childThreadId)?.workspaceId)
+          : this.readModel.thread(draft.payload.threadId)?.workspaceId;
+        if (id) this.#verifyExecution(this.readModel.requireWorkspace(id));
+      }
       // A binding cannot appear between the last safety check and Git removing its directory.
       if (
         draft.type === "thread.created" ||
@@ -266,15 +290,12 @@ export class Orchestrator {
       ) {
         const id = draft.type === "turn.requested" ? draft.payload.turn.workspaceId : draft.payload.thread.workspaceId;
         const w = this.readModel.requireWorkspace(id);
-        if (w.kind === "worktree") {
-          if (!w.managed || w.deliveryState === "removed" || !w.checkoutId)
-            throw new CommandRejected("invalid_workspace", "worktree unavailable");
-          try {
-            if (resolveCheckout(w).checkoutId !== w.checkoutId) throw new Error("identity mismatch");
-          } catch (error) {
-            throw new CommandRejected("invalid_workspace", "checkout changed: " + String(error));
-          }
-        }
+        // Automatic wakes and queued successors must not undo a denial, cancellation or
+        // completion. SessionManager refuses execution separately on a branch switch.
+        const automatic =
+          draft.type === "turn.requested" &&
+          (draft.payload.turn.requestedBy === "system" || drafts.some((d) => d.type === "turn.completed"));
+        if (!automatic) this.#verifyExecution(w);
         // A turn requested by completing its predecessor must commit with it. The
         // existing binding prevents removal and SessionManager waits on RestoreGate.
         if (

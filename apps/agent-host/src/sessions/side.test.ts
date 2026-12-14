@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { rmSync } from "node:fs";
 import { afterEach, describe, test } from "node:test";
 import type { Command, Item, ModelSelection } from "@suco/protocol";
@@ -373,6 +374,27 @@ describe("side chats (旁聊)", () => {
     assert.equal(h.read.sideChatOf("t1")?.id, second);
     assert.deepEqual(h.texts(second), []);
   });
+
+  for (const broken of ["owner", "side"]) {
+    test(`promotion checks the ${broken} resources before copying the provider conversation`, async () => {
+      const h = await setup({ fork: {} });
+      const store = h.orchestrator.resources;
+      const input = await store.save("note.txt", "text/plain", Buffer.from("original"));
+      const send = async (threadId: string) => {
+        h.run({ type: "thread.sendMessage", threadId, messageId: randomUUID(), text: "read", resources: [input] });
+        await h.sessions.idle();
+        await h.reply(h.claude.sessions.at(-1)!);
+      };
+      if (broken === "owner") await send("t1");
+      else await h.exchange("t1", "first");
+      const sideThreadId = await h.open();
+      if (broken === "side") await send(sideThreadId);
+      rmSync(join(store.root, "blobs", input.environmentId, input.blobDigest));
+      await assert.rejects(h.rpc["thread.side.promote"]({ commandId: randomUUID(), sideThreadId }), /ENOENT/);
+      assert.equal(h.claude.forks.length, 0);
+      assert.ok(h.read.thread(sideThreadId));
+    });
+  }
 
   test("转为子会话 (Claude): the main conversation copied through where it branched, then the side chat; it goes", async () => {
     const h = await setup({ fork: { renumber: true } });

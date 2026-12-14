@@ -11,9 +11,10 @@ import {
   locateStep,
   matchesQuery,
   taskElapsedMs,
+  taskSummaryFolder,
 } from "./delegations.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
-import { thread } from "./testFixtures.ts";
+import { thread, workspace } from "./testFixtures.ts";
 
 const CODEX = { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false } as const;
 const CLAUDE = { provider: "claude", model: "opus", effort: null, speed: null, ultracode: false } as const;
@@ -323,4 +324,28 @@ describe("taskElapsedMs and childWasMade with paused workMs", () => {
       0,
     );
   });
+});
+
+test("deleted child summaries keep the actual inherited, isolated or cross-project workspace", () => {
+  const parent = thread("parent", { projectId: "p", workspaceId: "inherited" });
+  const inherited = { ...workspace, id: "inherited", path: "/inherited", kind: "worktree" as const };
+  const isolated = { ...inherited, id: "isolated", path: "/isolated" };
+  const workspaces = new Map([
+    [workspace.id, workspace],
+    [inherited.id, inherited],
+    [isolated.id, isolated],
+  ]);
+  const current = {
+    ...state([], [parent]),
+    workspaces,
+    projects: new Map([["p", { id: "p", name: "P", createdAt: 0, defaultWorkspaceId: "w" }]]),
+  };
+  const shared = task(1, "parent", "wave", { projectId: "p" });
+  const explicit = { ...shared, workspaceMode: "worktree" as const, workspaceId: isolated.id };
+  assert.equal(taskSummaryFolder(current, shared), "/inherited");
+  assert.equal(taskSummaryFolder(current, explicit), "/isolated");
+  workspaces.delete(isolated.id);
+  assert.equal(taskSummaryFolder(current, explicit), null);
+  const cross = { ...current, threads: new Map([[parent.id, { ...parent, projectId: "elsewhere" }]]) };
+  assert.equal(taskSummaryFolder(cross, shared), "/p");
 });

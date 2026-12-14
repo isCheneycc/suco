@@ -70,6 +70,7 @@ describe("popup lifecycle", () => {
   it("freezes placement, origin and height through exit, then resets exactly once", () => {
     assert.deepEqual(closing, {
       phase: "closing",
+      exitingEpoch: 1,
       epoch: 1,
       lockedPlacement: "top",
       originSide: "top",
@@ -120,14 +121,41 @@ describe("popup lifecycle", () => {
     }
   });
 
-  it("ignores a previous exit while remeasuring, after reopening and during a later exit", () => {
+  it("keeps the native exit across repeated cancelled measurements until its one cleanup", () => {
+    let state = closing;
+    for (let i = 0; i < 2; i++) {
+      const measuring = openPopup(state, "bottom", true);
+      state = closePopup(measuring);
+      assert.equal(state.phase, "closing");
+      assert.equal(state.exitingEpoch, closing.epoch);
+      assert.equal(state.lockedPlacement, "top");
+      assert.equal(state.originSide, "top");
+      assert.equal(state.maxHeight, 350);
+      assert.equal(measuredPopup(state, measuring.epoch, "bottom", 100, null), state);
+      assert.equal(popupExited(state, measuring.epoch), state);
+    }
+    const closed = popupExited(state, closing.epoch);
+    assert.deepEqual(closed, { phase: "closed", epoch: state.epoch });
+    assert.equal(popupExited(closed, closing.epoch), closed);
+  });
+
+  it("finishes the exit during remeasurement without losing the new request or requiring another exit", () => {
+    const pending = openPopup(closing, "bottom", true);
+    const measuredLater = popupExited(pending, closing.epoch);
+    assert.deepEqual(measuredLater, { phase: "measuring", epoch: pending.epoch });
+    assert.equal(popupExited(measuredLater, closing.epoch), measuredLater);
+    assert.equal(closePopup(measuredLater).phase, "closed");
+    assert.equal(measuredPopup(measuredLater, pending.epoch, "bottom", 100, null).phase, "open");
+  });
+
+  it("ignores a previous exit after reopening and during a later exit", () => {
     const measuring = openPopup(closing, "bottom", true);
     assert.equal(measuring.maxHeight, 350);
     assert.equal(measuring.lockedPlacement, "top");
     const reopened = measuredPopup(measuring, measuring.epoch, "bottom", 448, { top: 350, bottom: 560 });
     assert.equal(reopened.originSide, "bottom");
     assert.equal(reopened.maxHeight, undefined);
-    for (const state of [measuring, reopened, closePopup(reopened), openPopup(closing, "top", false)]) {
+    for (const state of [reopened, closePopup(reopened), openPopup(closing, "top", false)]) {
       assert.equal(popupExited(state, closing.epoch), state);
     }
   });

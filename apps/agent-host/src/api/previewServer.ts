@@ -280,6 +280,11 @@ export class PreviewServer {
       (req.headers.origin !== undefined && req.headers.origin !== entry.session.origin)
     )
       return fail(403, "forbidden");
+    // Static GET only. The bridge runs over the authenticated RPC connection.
+    if (req.headers["transfer-encoding"] !== undefined || Number(req.headers["content-length"] ?? 0) !== 0) {
+      res.setHeader("Connection", "close");
+      return fail(413, "preview request body not allowed");
+    }
     const prefix = "/p/" + id + "/";
     const raw = req.url?.split("?", 1)[0];
     if (!raw?.startsWith(prefix) || /%2f|%5c/i.test(raw)) return fail(404, "not found");

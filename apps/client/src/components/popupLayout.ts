@@ -14,6 +14,8 @@ export interface PopupPosition {
 export interface PopupLayout {
   phase: "closed" | "measuring" | "open" | "closing";
   epoch: number;
+  /** Native exit still owns the geometry while a newer opening is measured. */
+  exitingEpoch?: number;
   lockedPlacement?: PopupPlacement;
   originSide?: PopupSide;
   maxHeight?: number;
@@ -58,14 +60,17 @@ export function measuredPopup(
 }
 
 export function closePopup(layout: PopupLayout): PopupLayout {
-  if (layout.phase === "measuring") return { phase: "closed", epoch: layout.epoch + 1 };
-  if (layout.phase === "open") return { ...layout, phase: "closing" };
+  if (layout.phase === "measuring") {
+    const epoch = layout.epoch + 1;
+    return layout.exitingEpoch === undefined ? { phase: "closed", epoch } : { ...layout, phase: "closing", epoch };
+  }
+  if (layout.phase === "open") return { ...layout, phase: "closing", exitingEpoch: layout.epoch };
   return layout;
 }
 
 export function popupExited(layout: PopupLayout, epoch: number): PopupLayout {
-  if (layout.phase !== "closing" || layout.epoch !== epoch) return layout;
-  return { phase: "closed", epoch };
+  if (layout.exitingEpoch !== epoch) return layout;
+  return { phase: layout.phase === "measuring" ? "measuring" : "closed", epoch: layout.epoch };
 }
 
 export function positionPopup(layout: PopupLayout, event: PopupPosition, windowHeight: number): PopupLayout {

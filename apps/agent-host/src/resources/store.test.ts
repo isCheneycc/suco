@@ -125,6 +125,32 @@ test("import is an independent snapshot, refuses symlinks, folders, unsafe names
   assert.throws(() => s.read({ ...file, blobDigest: meta.blobDigest }), /mismatch/);
 });
 
+test("a repeated workspace snapshot reuses the original MIME and mode without weakening pinned checks", (t) => {
+  const { s, o, send } = setup(t);
+  const w = o.readModel.requireWorkspace(o.readModel.thread("t")!.workspaceId);
+  mkdirSync(w.path, { recursive: true });
+  for (const mode of [undefined, 0o644]) {
+    const name = mode === undefined ? "plain" : "mode";
+    writeFileSync(join(w.path, name), "abc");
+    const ref: WorkspaceFileRef = {
+      kind: "workspace_file",
+      workspaceId: w.id,
+      environmentId: o.environmentId,
+      repoPath: name,
+      name,
+      size: 3,
+      mime: "text/plain",
+      ...(mode === undefined ? {} : { mode }),
+    };
+    send([ref, { ...ref, mime: "text/markdown", mode: 0o755 }], name);
+    const item = o.readModel.item(name);
+    const refs = item?.kind === "user_message" ? item.resources : o.readModel.queue("t")[0]!.resources;
+    assert.deepEqual(refs[1], refs[0]);
+    assert.equal(s.read(refs[1]!).toString(), "abc");
+    assert.throws(() => s.read({ ...refs[1]!, mime: "text/markdown" }), /unknown workspace snapshot/);
+  }
+});
+
 test("workspace snapshot is scoped to its thread's workspace, survives edits, never reads a replacement", (t) => {
   const { dir, s, o, send } = setup(t);
   const workspace = o.readModel.requireWorkspace(o.readModel.thread("t")!.workspaceId);
@@ -651,3 +677,36 @@ for (const who of ["running", "side"]) {
     assert.ok(!o.readModel.thread("child"));
   });
 }
+
+test("3C R1-6: plain directories allow subfolders but reject nested checkout snapshots and local opens", async (t) => {
+  const { dir, s, o, run } = setup(t);
+  const root = join(dir, "plain");
+  const nested = join(root, "sub", "checkout");
+  mkdirSync(nested, { recursive: true });
+  writeFileSync(join(nested, "x"), "x");
+  run({ type: "project.create", projectId: "p", path: root, name: "project" });
+  run({ type: "thread.create", threadId: "local", projectId: "p", title: "", ...THREAD_DEFAULTS });
+  const workspaceId = o.readModel.thread("local")!.workspaceId;
+  const ref: WorkspaceFileRef = {
+    kind: "workspace_file",
+    name: "x",
+    environmentId: o.environmentId,
+    workspaceId,
+    repoPath: "sub/checkout/x",
+    size: 1,
+    mime: "text/plain",
+  };
+  assert.ok(s.resolveLocal(ref, () => {}).ok);
+  assert.ok(await s.verify(ref, "host", workspaceId));
+  mkdirSync(join(root, "sub", ".git", "objects"), { recursive: true });
+  writeFileSync(join(root, "sub", ".git", "HEAD"), "ref: refs/heads/main\n");
+  assert.deepEqual(
+    s.resolveLocal(ref, () => {}),
+    { ok: false, reason: "resource_tampered" },
+  );
+  assert.equal(await s.verify(ref, "host", workspaceId), false);
+  assert.throws(
+    () => run({ type: "thread.sendMessage", threadId: "local", messageId: "m", text: "", resources: [ref] }),
+    /checkout/,
+  );
+});

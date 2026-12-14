@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { CommandRejectionCode, type RpcParams, type RpcResult, type Workspace } from "@suco/protocol";
-import { assertSameCommand, type CommandIdentity, type Orchestrator } from "../orchestration/orchestrator.ts";
+import {
+  assertSameCommand,
+  type CommandIdentity,
+  type Envelope,
+  type Orchestrator,
+} from "../orchestration/orchestrator.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import type { Database } from "../storage/db.ts";
 
@@ -98,9 +103,9 @@ export class WorktreeOperations {
     w: Workspace,
     data: Evidence,
     result: T,
-    remove = false,
-    conflict = false,
+    options: { remove?: boolean | undefined; conflict?: boolean; delegation?: Envelope | undefined } = {},
   ): T {
+    const { remove = false, conflict = false, delegation } = options;
     this.#o.dispatchAll(
       conflict
         ? []
@@ -111,6 +116,7 @@ export class WorktreeOperations {
               command: { type: "worktree.commit", workspace: w, action: kind, remove },
               rpcResult: result,
             },
+            ...(delegation ? [delegation] : []),
           ],
       () => {
         if (conflict) this.#o.recordResult(id, identity, "worktree.deliver", result);

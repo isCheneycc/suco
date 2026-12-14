@@ -1205,7 +1205,13 @@ export class SessionManager {
       // may come before startTurn returns.
       if (inline) state.handoffAwaiting = { turnId, confirm: () => markHandoff("confirmed") };
       try {
-        authorize?.();
+        // Adapters can yield during preparation. Recheck at their actual delivery boundary
+        // even for internal turns with no issuing device.
+        const checkDelivery = () => {
+          authorize?.();
+          threadCwd(read, thread);
+        };
+        checkDelivery();
         await runtime.startTurn(
           {
             inputId: message.id,
@@ -1214,7 +1220,7 @@ export class SessionManager {
             attachments: this.#turnAttachments(message.resources),
             ...(inline ? { handoff: handoff.package } : {}),
           },
-          authorize,
+          checkDelivery,
         );
       } catch (error) {
         if (state.handoffAwaiting?.turnId === turnId) state.handoffAwaiting = null;
@@ -1910,6 +1916,7 @@ export class SessionManager {
         }
         try {
           authorize?.();
+          threadCwd(read, active);
         } catch (error) {
           // No provider input was sent. Preserve the grant on the queued message for any automatic start.
           throw new SteerRejected(errorText(error));

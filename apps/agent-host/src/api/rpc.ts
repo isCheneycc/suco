@@ -68,6 +68,7 @@ import type { ReadModel } from "../orchestration/readModel.ts";
 import {
   clipSidePartial,
   promoteThrough,
+  promotionRunning,
   requireSide,
   requireSideOwner,
   SIDE_ANCHOR_TEXT_CHARS,
@@ -204,6 +205,8 @@ export function createRpcHandlers(
     authVersion: ctx?.view?.session.authVersion ?? 1,
   });
   const journal = orchestrator.restorePlans;
+  const canResolveFrozen = (ctx: RpcCallContext | undefined, owner: string) =>
+    (!ctx?.view || ctx.view.allows("write")) && (ctx?.view?.allows("admin") || actor(ctx) === owner);
   const checkCommand = (commandId: string) => {
     const plan = journal.byCommand(commandId);
     if (plan)
@@ -341,15 +344,18 @@ export function createRpcHandlers(
       const read = orchestrator.readModel;
       const thread = read.thread(threadId);
       if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
-      return { frozenRestore: journal.frozen(read.requireWorkspace(thread.workspaceId)) };
+      return {
+        frozenRestore: journal.frozen(read.requireWorkspace(thread.workspaceId), (owner) =>
+          canResolveFrozen(ctx, owner),
+        ),
+      };
     },
     "restore.resolveFrozen": write("restore.resolveFrozen", async ({ planId, commandId }, ctx, identity) => {
       ctx?.authorize?.(["write"]);
       const plan = journal.find(planId);
       if (!plan || plan.resolved_at !== null || (plan.status !== "partial" && plan.status !== "unknown"))
         throw new InvalidRequest("restore is not frozen", "restore_stale");
-      if (plan.actor_id !== identity.actorId && !ctx?.view?.allows("admin"))
-        throw new Forbidden("another device owns the restore");
+      if (!canResolveFrozen(ctx, plan.actor_id)) throw new Forbidden("another device owns the restore");
       journal.resolve(planId, () => orchestrator.recordResult(commandId, identity, "restore.resolveFrozen", {}));
       return {};
     }),
@@ -432,7 +438,9 @@ export function createRpcHandlers(
           filesUnavailable = error.message;
         }
       }
-      const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId));
+      const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId), (owner) =>
+        canResolveFrozen(ctx, owner),
+      );
       return {
         scope: key,
         turns: scope.turns.length,
@@ -522,7 +530,10 @@ export function createRpcHandlers(
         const plan = journal.byCommand(commandId);
         if (plan && plan.actor_id !== actorId) throw new Forbidden("another device owns the restore");
         if (!plan || plan.status === "aborted") return { status: "not_started" };
-        return { status: plan.status === "partial" ? "partial" : "unknown" };
+        return {
+          status: plan.status === "partial" ? "partial" : "unknown",
+          ...(plan.resolved_at !== null ? { resolved: true } : {}),
+        };
       }),
     "thread.fork": write(
       "thread.fork",
@@ -613,6 +624,10 @@ export function createRpcHandlers(
           await sessions.awaitRequestDelivery(reqId).catch(() => {});
         }
       }
+      // Reject broken history before copying a provider session. Dispatch revalidates after the async cut.
+      ctx?.authorize?.();
+      if (through) resources.validateFork(owner.id, through.ordinal);
+      resources.validatePromotion(side.id, promotionRunning(read, side, through));
       const plans = through ? conversationPlans(read, owner.id, through.ordinal) : [];
       const conversations = await cutConversations(
         providers,

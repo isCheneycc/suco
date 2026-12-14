@@ -5,6 +5,27 @@ import type { Task } from "@suco/protocol";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
+/** Mirror bindWorkspace even after the child thread is deleted. A removed explicit
+ * Worktree must never redirect a relative path into the project's default checkout. */
+export function taskSummaryFolder(state: OrchestrationState, task: Task): string | null {
+  const child = state.threads.get(task.childThreadId);
+  const requester = state.threads.get(task.requesterThreadId);
+  const id =
+    child?.workspaceId ??
+    task.workspaceId ??
+    (task.workspaceMode === "worktree"
+      ? undefined
+      : requester?.projectId === task.projectId
+        ? requester.workspaceId
+        : task.projectId === null
+          ? undefined
+          : state.projects.get(task.projectId)?.defaultWorkspaceId);
+  const workspace = id ? state.workspaces.get(id) : undefined;
+  return workspace && workspace.projectId === task.projectId && workspace.deliveryState !== "removed"
+    ? workspace.path
+    : null;
+}
+
 export type DelegationSort = "newest" | "oldest";
 export type DelegationGrouping = "wave" | "model";
 export type DelegationFilter = "all" | "running" | "failed" | "chatted";

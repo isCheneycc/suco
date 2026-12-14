@@ -8,6 +8,7 @@ import { startHost } from "./host.ts";
 import { DataDirLocked } from "./storage/lock.ts";
 import { FakeAdapter } from "./harnesses/fake/adapter.ts";
 import { TITLE_EFFECT } from "./sessions/titles.ts";
+import { SCOPE_CHECK_EFFECT } from "./delegation/writeScope.ts";
 import { RpcMethods } from "@suco/protocol";
 import { newSecret, TestSocket } from "./testing/hostClient.ts";
 import { deferred, THREAD_DEFAULTS } from "./testing/fixtures.ts";
@@ -185,6 +186,7 @@ test("the first rollback preview sees file touches even while the earlier title 
   const result = RpcMethods["thread.rollbackPreview"].result.parse(preview.result);
   assert.equal(result.filesUnavailable, null);
   assert.deepEqual(result.files?.files, [{ path: "a", action: "restore" }]);
+  assert.equal(host.db.prepare("SELECT status FROM outbox WHERE kind = ?").get(SCOPE_CHECK_EFFECT)?.status, "done");
   const rolledBack = await socket.request("thread.rollback", {
     threadId,
     fromTurnId,

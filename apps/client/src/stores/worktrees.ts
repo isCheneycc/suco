@@ -1,5 +1,6 @@
 // No NSH dependency. The Host's blockedReasons describe removal, not delivery.
 import type { RpcParams, RpcResult, Scope, Workspace, WorktreeBlock, WorktreeStatus } from "@suco/protocol";
+import type { OrchestrationState } from "./orchestrationState.ts";
 import type { DeviceCache } from "../services/streams.ts";
 
 export const deliveryLabels: Record<Workspace["deliveryState"], string> = {
@@ -44,6 +45,17 @@ export const strategies: Record<Strategy, string> = {
 };
 
 export const conflictMessage = "合并存在冲突，目标目录已恢复原状，未清理 Worktree：";
+
+/** Paths belong to a single delivery attempt, including when its successor rejects. */
+export async function attemptDelivery(
+  request: () => Promise<RpcResult<"worktree.deliver">>,
+  publish: (paths: string[] | null) => void,
+) {
+  publish(null);
+  const result = await request();
+  if (result.status === "conflict") publish(result.conflicts ?? []);
+  return result;
+}
 
 export function deliveryMessage(result: RpcResult<"worktree.deliver">) {
   switch (result.status) {
@@ -156,6 +168,47 @@ export function worktreeActions(row: WorktreeStatus, access: WorktreeAccess, bus
   };
 }
 
+function containsPath(root: string, path: string) {
+  return root === path || path.startsWith(root.replace(/\/+$/, "") + "/");
+}
+
+export function worktreeGitChanged(state: OrchestrationState, projectId: string, top: string) {
+  return [...state.workspaces.values()].some((w) => w.projectId === projectId && containsPath(top, w.path));
+}
+
+// Compare only inputs to worktree.list, including bindings removed by the event and
+// overlapping projects mounted inside a managed tree. Snapshot ordering is immaterial.
+export function worktreeInputs(state: OrchestrationState, projectId: string) {
+  const workspaces = [...state.workspaces.values()];
+  const trees = workspaces.filter((w) => w.projectId === projectId && w.kind === "worktree" && w.managed);
+  if (!trees.length) return "";
+  const relevant = workspaces.filter(
+    (w) =>
+      w.projectId === projectId ||
+      trees.some(
+        (tree) =>
+          containsPath(tree.path, w.path) ||
+          containsPath(w.path, tree.path) ||
+          (tree.checkoutId && w.checkoutId === tree.checkoutId),
+      ),
+  );
+  const ids = new Set(relevant.map((w) => w.id));
+  return JSON.stringify([
+    relevant.map((w) => JSON.stringify([w.id, w.version, w.path, w.deliveryState, w.updatedAt])).toSorted(),
+    [...state.threads.values()]
+      .filter((t) => ids.has(t.workspaceId))
+      .map((t) => JSON.stringify([t.id, t.workspaceId]))
+      .toSorted(),
+    // A writer in a disjoint checkout may reach this tree through a link. Only
+    // the Host can rule that out. Ignore turn progress and unchanged snapshots.
+    [...state.activeTurns.values()].map((t) => t.id).toSorted(),
+    [...state.tasks.values()]
+      .filter((t) => t.workspaceId && ids.has(t.workspaceId) && t.status === "pending_approval")
+      .map((t) => t.id)
+      .toSorted(),
+  ]);
+}
+
 export type WorktreeLoad =
   | { status: "loading" }
   | { status: "forbidden"; error?: string }
@@ -168,27 +221,43 @@ export function createWorktreeList(
   read: (projectId: string) => Promise<WorktreeStatus[]>,
   failure: (error: unknown) => Extract<WorktreeLoad, { status: "failed" | "forbidden" }>,
 ) {
-  let latest = 0;
+  let pending: { projectId: string; access: WorktreeAccess; again: boolean } | undefined;
   const reset = () => {
-    latest++;
+    pending = undefined;
     publish({ status: "loading" });
   };
   const unsubscribe = cache.onClear(reset);
   return {
-    async load(projectId: string, access: WorktreeAccess) {
-      const request = ++latest;
-      if (access === "forbidden") return publish({ status: "forbidden" });
-      publish({ status: "loading" });
-      if (access === "unknown") return;
-      try {
-        const rows = await read(projectId);
-        if (latest === request) publish({ status: "ready", rows });
-      } catch (error) {
-        if (latest === request) publish(failure(error));
+    async load(projectId: string, access: WorktreeAccess, background = false) {
+      // A stream of activity must neither replace an in-flight read nor keep the
+      // panel in "loading". Collapse all changes during a read into one follow-up.
+      if (background && pending?.projectId === projectId && pending.access === access) {
+        pending.again = true;
+        return;
       }
+      pending = undefined;
+      if (access === "forbidden") return publish({ status: "forbidden" });
+      if (!background || access === "unknown") publish({ status: "loading" });
+      if (access === "unknown") return;
+      const request = { projectId, access, again: false };
+      pending = request;
+      do {
+        request.again = false;
+        try {
+          const rows = await read(projectId);
+          if (pending === request) publish({ status: "ready", rows });
+        } catch (error) {
+          if (pending !== request) return;
+          const state = failure(error);
+          publish(state);
+          if (state.status === "forbidden") break;
+        }
+        if (pending !== request) return;
+      } while (request.again);
+      if (pending === request) pending = undefined;
     },
     dispose() {
-      latest++;
+      pending = undefined;
       unsubscribe();
     },
   };

@@ -52,6 +52,18 @@ import {
 import { type MessageSearchOptions, searchMessages } from "../search/messages.ts";
 import type { Database } from "../storage/db.ts";
 
+// The captured_touches view uses turn completion for display. A conflict window must
+// use each matching tool's own time, including the two endpoints of a split rename.
+const capturedEdits = `SELECT c.thread_id,c.project_id,c.path,c.turn_id,c.physical_key,i.updated_at AS touched_at
+  FROM captured_touches c
+  JOIN turn_change_sets s ON s.turn_id=c.turn_id
+    AND s.capture_version=(SELECT max(capture_version) FROM turn_change_sets WHERE turn_id=c.turn_id)
+  JOIN turn_file_changes f ON f.change_set_id=s.id
+    AND (f.repo_path=s.scope_prefix||c.path OR f.old_repo_path=s.scope_prefix||c.path)
+  JOIN json_each(f.tool_evidence) e ON json_extract(e.value,'$.repoPath')=s.scope_prefix||c.path
+    AND json_extract(e.value,'$.physicalKey')=c.physical_key
+  JOIN items i ON i.id=json_extract(e.value,'$.itemId') AND i.turn_id=c.turn_id`;
+
 /** The latest change a conversation recorded of a file (`file_touches`). */
 export interface FileTouch {
   threadId: string;
@@ -1461,7 +1473,7 @@ export class ReadModel {
           AND (source='tool' OR physical_key IS NULL)
         UNION ALL
         SELECT thread_id, project_id, path, turn_id, 'tool',
-          touched_at,touched_at FROM captured_touches WHERE physical_key=?2
+          touched_at,touched_at FROM (${capturedEdits}) WHERE physical_key=?2
       )
       SELECT * FROM candidates WHERE touched_at BETWEEN ?5 AND ?6 AND thread_id<>?7
       ORDER BY touched_at DESC,thread_id`)
@@ -1488,7 +1500,7 @@ export class ReadModel {
       .prepare(`
       WITH input AS (SELECT json_extract(value,'$.path') AS path,json_extract(value,'$.physicalKey') AS k FROM json_each(?)),
       owners AS (
-        SELECT input.path,t.thread_id AS id,t.touched_at AS at FROM input JOIN captured_touches t
+        SELECT input.path,t.thread_id AS id,t.touched_at AS at FROM input JOIN (${capturedEdits}) t
           ON t.physical_key=input.k
         UNION ALL
         SELECT input.path,x.thread_id,x.touched_at FROM input JOIN file_touches x ON x.physical_key=input.k

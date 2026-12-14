@@ -195,7 +195,7 @@ async function wire(
   const effects = new EffectWorker(db, orchestrator, {
     handlers,
     log,
-    localKinds: [TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT],
+    localKinds: [TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, SCOPE_CHECK_EFFECT],
   });
   const { resources } = orchestrator;
   // A "clear local data" cut short before its resources went: they go now.

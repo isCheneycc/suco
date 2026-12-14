@@ -140,6 +140,8 @@ export type FileUndo = z.infer<typeof FileUndo>;
 const UndoFiles = z.object({ files: z.array(FileUndo), total: z.number().int().nonnegative() });
 const UndoPreview = UndoFiles.extend({ planId: Id, expiresAt: Timestamp });
 const FrozenRestore = z.object({
+  /** Computed for this reader only. Older Hosts omit it, which never grants access. */
+  canResolve: z.boolean().optional(),
   planId: Id,
   status: z.enum(["partial", "unknown"]),
   detail: z.string(),
@@ -413,7 +415,11 @@ export const RpcMethods = {
   "thread.rollbackStatus": {
     scope: "read",
     params: z.object({ threadId: Id, operationId: Id }),
-    result: z.object({ status: z.enum(["committed", "not_started", "partial", "unknown"]) }),
+    // Resolution lifts the write barrier without changing the historical file outcome.
+    result: z.object({
+      status: z.enum(["committed", "not_started", "partial", "unknown"]),
+      resolved: z.boolean().optional(),
+    }),
   },
   /** Also works on an empty or newly mounted conversation. */
   "restore.frozen": {

@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { WorktreeBlock, type WorktreeStatus } from "@suco/protocol";
+import { WorktreeBlock, type Turn, type WorktreeStatus } from "@suco/protocol";
 import { DeviceCache } from "../services/streams.ts";
-import { workspace } from "./testFixtures.ts";
+import { EMPTY_STATE } from "./orchestrationState.ts";
+import { thread, workspace } from "./testFixtures.ts";
 import {
+  attemptDelivery,
+  worktreeGitChanged,
+  worktreeInputs,
   blockLabels,
   canStartIsolated,
   createWorktreeIntent,
@@ -274,4 +278,93 @@ test("one isolated intent replays an unknown receipt but resets after success, r
   intent.finish("timeout");
   assert.notEqual(createWorktreeIntent("p").begin(next).commandId, third.commandId);
   assert.deepEqual(createWorktreeIntent("other").begin(next), { projectId: "other", commandId: "5" });
+});
+
+test("a failed retry drops old delivery paths immediately and keeps the original error", async () => {
+  const seen: (string[] | null)[] = [];
+  const publish = (paths: string[] | null) => seen.push(paths);
+  await attemptDelivery(async () => ({ status: "conflict", targetBranch: "main", conflicts: ["old"] }), publish);
+  const error = new Error("network");
+  const retry = attemptDelivery(async () => {
+    throw error;
+  }, publish);
+  assert.deepEqual(seen, [null, ["old"], null]);
+  await assert.rejects(retry, error);
+  assert.equal(seen.at(-1), null);
+});
+
+test("worktree refresh depends on local bindings, nested checkouts and relevant Git roots only", () => {
+  const tree = { ...row.workspace, id: "tree", path: "/trees/one" };
+  const other = { ...workspace, id: "another", projectId: "another", path: "/trees/one-other" };
+  const state = {
+    ...EMPTY_STATE,
+    workspaces: new Map([
+      [tree.id, tree],
+      [workspace.id, workspace],
+    ]),
+  };
+  const baseline = worktreeInputs(state, "p");
+  const changed = {
+    ...state,
+    workspaces: new Map([
+      [other.id, other],
+      [workspace.id, workspace],
+      [tree.id, tree],
+    ]),
+    threads: new Map([["another", thread("another", { workspaceId: other.id, projectId: other.projectId })]]),
+  };
+  assert.equal(worktreeInputs(changed, "p"), baseline);
+  assert.equal(worktreeGitChanged(changed, "p", other.path), false);
+  assert.equal(worktreeGitChanged(changed, "p", tree.path), true);
+  assert.equal(worktreeGitChanged(changed, "p", workspace.path), true);
+  changed.threads.set("bound", thread("bound", { workspaceId: tree.id }));
+  assert.notEqual(worktreeInputs(changed, "p"), baseline);
+  changed.threads.delete("bound");
+  assert.equal(worktreeInputs(changed, "p"), baseline);
+  changed.workspaces.set(other.id, { ...other, path: "/trees/one/nested" });
+  assert.notEqual(worktreeInputs(changed, "p"), baseline);
+  assert.notEqual(worktreeInputs(EMPTY_STATE, "p"), baseline);
+});
+
+test("an otherwise unrelated workspace can write through a symlink only the Host can resolve", () => {
+  const tree = { ...row.workspace, id: "tree", path: "/trees/topic" };
+  const other = { ...workspace, id: "writer", projectId: "other", path: "/elsewhere" };
+  const state = {
+    ...EMPTY_STATE,
+    workspaces: new Map([
+      [tree.id, tree],
+      [other.id, other],
+    ]),
+  };
+  const idle = worktreeInputs(state, "p");
+  const turn = { id: "active", workspaceId: other.id } as Turn;
+  const writing = { ...state, activeTurns: new Map([["t", turn]]) };
+  assert.notEqual(worktreeInputs(writing, "p"), idle);
+  assert.equal(worktreeInputs(writing, "unmounted"), "");
+  assert.equal(worktreeInputs({ ...writing, activeTurns: new Map() }, "p"), idle);
+});
+
+test("activity bursts share one trailing refresh and keep loaded rows until a result arrives", async () => {
+  const { list, states, reads } = setup();
+  const first = list.load("p", "read");
+  reads[0]!.resolve([row]);
+  await first;
+  const refresh = list.load("p", "read", true);
+  for (let i = 0; i < 5; i++) void list.load("p", "read", true);
+  assert.equal(reads.length, 2);
+  assert.equal(states.at(-1)?.status, "ready");
+  reads[1]!.resolve([{ ...row, activeTurnCount: 1 }]);
+  await Promise.resolve();
+  assert.equal(reads.length, 3);
+  assert.equal(states.at(-1)?.status, "ready");
+  reads[2]!.resolve([row]);
+  await refresh;
+  assert.deepEqual(states.at(-1), { status: "ready", rows: [row] });
+  const pending = list.load("p", "read", true);
+  await list.load("p", "read", true);
+  await list.load("p", "forbidden");
+  reads[3]!.resolve([row]);
+  await pending;
+  assert.equal(reads.length, 4);
+  assert.deepEqual(states.at(-1), { status: "forbidden" });
 });

@@ -7,7 +7,7 @@ import { codeFamily, uiText } from "../../platform/fonts.ts";
 import { lineHeight } from "../../stores/typography.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { Button, Chevron, Icon, ProviderIcon, Tag, type TagTone, ThinkingOrb } from "../../components/index.ts";
-import { childWasMade, taskElapsedMs } from "../../stores/delegations.ts";
+import { childWasMade, taskElapsedMs, taskSummaryFolder } from "../../stores/delegations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
@@ -21,7 +21,6 @@ import {
   MarkdownCustomNode,
   markdownStyles,
   pressLink,
-  threadFolder,
   WEB_LINK_CONTEXT_MENU,
 } from "./Message.tsx";
 import { isDelegationExpanded, setToggled } from "./expanded.ts";
@@ -54,6 +53,7 @@ export function taskModelLabel(task: Task): string {
 
 export function DelegationBlock(props: { task: Task }) {
   const task = () => props.task;
+  const summaryFolder = () => taskSummaryFolder(orchestration(), task());
   const active = () => task().status === "running" || task().status === "pending_approval";
   const childExists = () => orchestration().threads.has(task().childThreadId);
   // Open unless the user folds it so the result stays in view. Kept by task,
@@ -141,11 +141,8 @@ export function DelegationBlock(props: { task: Task }) {
                   selectable
                   links="report"
                   contextMenu={WEB_LINK_CONTEXT_MENU}
-                  renderCustom={(node) => (
-                    <MarkdownCustomNode node={node} folder={threadFolder(task().childThreadId)} />
-                  )}
-                  // Paths in the summary are the child's: they open from the task's project (kept after the child goes).
-                  onLinkPress={({ url }) => pressLink(url, threadFolder(task().childThreadId))}
+                  renderCustom={(node) => <MarkdownCustomNode node={node} folder={summaryFolder()} />}
+                  onLinkPress={({ url }) => pressLink(url, summaryFolder())}
                   class={`text-muted-foreground ${fontSmoothingClass()}`}
                   styles={markdownStyles()}
                   classes={{

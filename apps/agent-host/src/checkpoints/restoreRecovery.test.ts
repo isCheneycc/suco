@@ -13,7 +13,15 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { RpcMethods, type Command, type RpcMethod, type RpcParams, type RpcResult } from "@suco/protocol";
+import {
+  PAIR_PATH,
+  SessionResponse,
+  RpcMethods,
+  type Command,
+  type RpcMethod,
+  type RpcParams,
+  type RpcResult,
+} from "@suco/protocol";
 import { startHost, type RunningHost } from "../host.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { makeTempDir } from "../temp.ts";
@@ -125,6 +133,7 @@ async function setup(t: TestContext, hook?: RestoreHook) {
     preview,
     rollback,
     status,
+    settlement: () => rpc("thread.rollbackStatus", { threadId, operationId }),
     send,
     change,
     rpc,
@@ -192,6 +201,7 @@ for (const [point, expected] of [
       await h.rpc("restore.resolveFrozen", resolve);
       await h.rpc("restore.resolveFrozen", resolve);
       assert.ok(h.row().resolved_at);
+      assert.deepEqual(await h.settlement(), { status: expected, resolved: true });
       assert.equal((await h.preview()).frozenRestore, null);
       assert.equal(await h.status(), expected);
       assert.deepEqual(h.times(), snapshot);
@@ -267,6 +277,38 @@ test("a receipt takes priority over a writing marker without replaying the opera
   assert.equal(existsSync(h.backup), false);
   assert.equal((await h.rollback()).files?.total, 2);
   assert.deepEqual(h.times(), snapshot);
+});
+
+test("both frozen previews reflect device ownership, write access and admin override", async (t) => {
+  const h = await setup(t, async (phase) => {
+    if (phase === "verified") throw new RestoreCrash();
+  });
+  await assert.rejects(h.rollback());
+  await h.restart();
+  assert.equal((await h.preview()).frozenRestore?.canResolve, true);
+  for (const scopes of [["read"], ["read", "write"], ["read", "admin"], ["read", "write", "admin"]] as const) {
+    const { pairingCode } = await h.rpc("auth.createPairing", {
+      subjectId: "viewer",
+      scopes: [...scopes],
+      ttlMs: 60000,
+    });
+    const response = await fetch(`http://127.0.0.1:${h.host.port}${PAIR_PATH}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pairingCode, deviceId: "viewer", deviceName: "Viewer" }),
+    });
+    const grant = SessionResponse.parse(await response.json());
+    const peer = await TestSocket.resume(h.host.port, grant.sessionToken);
+    try {
+      for (const method of ["restore.frozen", "thread.rollbackPreview"] as const) {
+        const result = await peer.request(method, { threadId: "main", fromTurnId: h.fromTurnId });
+        assert.equal(result.type, "response");
+        assert.equal(RpcMethods[method].result.parse(result.result).frozenRestore?.canResolve, scopes.length === 3);
+      }
+    } finally {
+      peer.close();
+    }
+  }
 });
 
 test("a failed SQLite commit keeps the conversation and backups, stopping without reverse writes", async (t) => {

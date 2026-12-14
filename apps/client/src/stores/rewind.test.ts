@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Turn } from "@suco/protocol";
 import {
+  canReleaseFrozen,
+  rewindOpenings,
   forkUnderAllowed,
   nextTurn,
   PendingRollbackEdits,
@@ -167,4 +169,47 @@ test("only committed rollbacks restore the draft, partial and unknown require di
     assert.match(result.warning, /核对文件/);
   }
   assert.notEqual(rollbackSettlement("partial").warning, rollbackSettlement("unknown").warning);
+});
+
+test("only a positive Host decision with current write scope enables release", () => {
+  const frozen = { planId: "plan", status: "partial" as const, detail: "", affectedFiles: [] };
+  assert.equal(canReleaseFrozen(frozen, ["write", "admin"]), false);
+  assert.equal(canReleaseFrozen({ ...frozen, canResolve: false }, ["write"]), false);
+  const allowed = { ...frozen, canResolve: true };
+  assert.equal(canReleaseFrozen(allowed, undefined), false);
+  assert.equal(canReleaseFrozen(allowed, ["read", "admin"]), false);
+  assert.equal(canReleaseFrozen(allowed, ["read", "write"]), true);
+});
+
+test("a newer rollback preview supersedes late success and failure even across different threads", async () => {
+  const begin = rewindOpenings();
+  const applied: string[] = [];
+  async function preview(result: Promise<string>) {
+    const attempt = begin();
+    try {
+      const value = await result;
+      if (attempt.current()) applied.push(value);
+    } catch {
+      if (attempt.current()) applied.push("error");
+    }
+  }
+  let succeed!: (value: string) => void;
+  let fail!: (reason: Error) => void;
+  const pending = [
+    preview(
+      new Promise<string>((resolve) => {
+        succeed = resolve;
+      }),
+    ),
+    preview(
+      new Promise<string>((_, reject) => {
+        fail = reject;
+      }),
+    ),
+  ];
+  await preview(Promise.resolve("new"));
+  succeed("old");
+  fail(new Error("late"));
+  await Promise.all(pending);
+  assert.deepEqual(applied, ["new"]);
 });

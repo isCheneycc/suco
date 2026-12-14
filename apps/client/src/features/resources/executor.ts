@@ -1,27 +1,40 @@
-import { Clipboard, openUrl, platform } from "nsh";
+import { Clipboard, openUrl, platform, signal } from "nsh";
 import { Files } from "suco-native";
-import { LocalResourceFailure, type ResourceRef } from "@suco/protocol";
+import { LocalResourceFailure, type ResourceActionId, type ResourceRef } from "@suco/protocol";
 import { openInEditor } from "../../platform/editor.ts";
 import { RequestError } from "../../services/connection.ts";
-import { connection } from "../../services/host.ts";
+import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
-import { reasons, resolveResourceActions, type ResourceContext, type ResolvedResourceAction } from "./registry.ts";
+import {
+  type LocalFailures,
+  canRetryLocal,
+  localFailure,
+  updateLocalFailures,
+  reasons,
+  resolveResourceActions,
+  type ResourceContext,
+  type registry,
+} from "./registry.ts";
 
 export type ResourceTarget = Pick<ResourceContext, "ref" | "surface" | "deleted">;
 
+const failures = signal<LocalFailures | null>(null);
+deviceCache.onClear(() => failures.set(null));
+
 function context(target: ResourceTarget): ResourceContext {
   const session = connection.resourceSession();
-  const failure = connection.status().failure;
+  const { failure, phase } = connection.status();
   const current = session?.environmentId === target.ref.environmentId;
   return {
     ...target,
+    localFailure: localFailure(failures(), session?.identity, target.ref),
     connection:
       failure === "session_revoked"
         ? "revoked"
         : failure === "environment_mismatch" || (session && !current)
           ? "mismatch"
-          : !session
+          : !session || phase !== "ready"
             ? "offline"
             : "ready",
     sameMachine: current && session?.sameMachine === true,
@@ -34,11 +47,39 @@ function context(target: ResourceTarget): ResourceContext {
 
 export const actionsFor = (target: ResourceTarget) => resolveResourceActions(context(target));
 
+export const canRetryResource = (target: ResourceTarget) => canRetryLocal(context(target));
+
+/** Retry verifies availability only, without launching an application. */
+export async function retryResource(target: ResourceTarget) {
+  const identity = connection.resourceSession()?.identity;
+  if (!identity || !canRetryResource(target)) return;
+  const current = deviceCache.capture();
+  const valid = () => current() && identity === connection.resourceSession()?.identity;
+  try {
+    const result = await connection.request("resources.resolveLocal", { ref: target.ref, intent: "reveal" });
+    if (!valid()) return;
+    failures.set(updateLocalFailures(failures(), identity, target.ref, result.ok ? null : result.reason));
+    if (!result.ok) showToast(reasons[result.reason], { tone: "error" });
+  } catch (error) {
+    if (!valid()) return;
+    if (error instanceof RequestError && error.code === "forbidden")
+      failures.set(updateLocalFailures(failures(), identity, target.ref, "resource_revoked"));
+    showToast(describeFailure(error), { tone: "error" });
+  }
+}
+
 const local = {
   reveal: (path: string, proof: string) => Files.openResource(path, proof, "reveal"),
   open: (path: string, proof: string) => Files.openResource(path, proof, "system"),
   open_editor: (path: string, proof: string) => openInEditor(path, null, undefined, proof),
 };
+
+// Preview is reserved for the embedder. Every other protocol action must have a
+// menu entry and either a native handler or an explicit branch below.
+type Entry = (typeof registry)[number];
+type Handled = Extract<Entry, { intent: keyof typeof local }>["id"] | "copy_path" | "download";
+type Registered<Id extends Entry["id"] & Handled> = Id;
+type ExecutableAction = Registered<Exclude<ResourceActionId, "preview">>;
 
 async function download(ref: ResourceRef, valid: () => boolean) {
   const endpoint = connection.contentEndpoint();
@@ -50,7 +91,7 @@ async function download(ref: ResourceRef, valid: () => boolean) {
 }
 
 // Always resolve again on selection. An old menu cannot carry an enabled action across a disconnect or a new grant.
-export async function executeResourceAction(target: ResourceTarget, id: ResolvedResourceAction["id"]) {
+export async function executeResourceAction(target: ResourceTarget, id: ExecutableAction) {
   const action = actionsFor(target).find((item) => item.id === id);
   const fail = (why: string) =>
     showToast(id === "reveal_in_finder" ? `无法在访达中显示：${why}` : `打开失败：${why}`, { tone: "error" });
@@ -60,7 +101,12 @@ export async function executeResourceAction(target: ResourceTarget, id: Resolved
   }
   const captured = deviceCache.capture();
   const session = connection.resourceSession();
-  const valid = () => captured() && session?.identity === connection.resourceSession()?.identity;
+  if (!session) return;
+  const valid = () => captured() && session.identity === connection.resourceSession()?.identity;
+  const rejectLocal = (reason: LocalResourceFailure) => {
+    failures.set(updateLocalFailures(failures(), session.identity, target.ref, reason));
+    fail(reasons[reason]);
+  };
   const { ref } = target;
   try {
     if (id === "copy_path" && ref.kind === "workspace_file") {
@@ -74,27 +120,22 @@ export async function executeResourceAction(target: ResourceTarget, id: Resolved
       const result = await connection.request("resources.resolveLocal", { ref, intent: action.intent });
       if (!valid()) return;
       if (!result.ok) {
-        fail(reasons[result.reason]);
+        rejectLocal(result.reason);
         return;
       }
-      const current = context(target);
-      if (
-        current.connection !== "ready" ||
-        !current.sameMachine ||
-        current.platform !== "macos" ||
-        !current.scopes.includes("read")
-      )
-        return;
+      if (!actionsFor(target).some((item) => item.id === id && item.enabled)) return;
       const reason = await local[action.intent](result.path, JSON.stringify(result.files));
       if (reason !== null && valid()) {
         const code = LocalResourceFailure.safeParse(reason);
-        fail(code.success ? reasons[code.data] : reasons.resource_io_error);
+        rejectLocal(code.success ? code.data : "resource_io_error");
       }
     }
   } catch (error) {
     if (!valid()) return;
-    if (error instanceof RequestError && error.code === "forbidden") fail(reasons.resource_revoked);
-    else if (id === "copy_path") showToast("复制失败", { tone: "error" });
+    if (error instanceof RequestError && error.code === "forbidden") {
+      if (action.intent) rejectLocal("resource_revoked");
+      else fail(reasons.resource_revoked);
+    } else if (id === "copy_path") showToast("复制失败", { tone: "error" });
     else if (id === "download") showToast("下载失败", { tone: "error" });
     else if (error instanceof RequestError && error.code === "connection_lost") fail("未连接到后台服务");
     else fail("系统未能完成操作");

@@ -10,10 +10,11 @@ import {
   onGitChanged,
   onOrchestrationEvent,
   orchestration,
-  orchestrationSync,
+  onOrchestrationReset,
 } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
+  attemptDelivery,
   blockMessage,
   createWorktreeList,
   deliveryLabels,
@@ -22,6 +23,8 @@ import {
   removalReasons,
   worktreeActions,
   worktreeSummary,
+  worktreeInputs,
+  worktreeGitChanged,
   type WorktreeLoad,
 } from "../../stores/worktrees.ts";
 import { Section } from "../overview/parts.tsx";
@@ -76,49 +79,67 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
   };
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const refresh = () => {
+  const cancelRefresh = () => {
     clearTimeout(timer);
+    timer = undefined;
+  };
+  const refresh = () => {
+    cancelRefresh();
     if (!disposed) void list.load(projectId, access());
   };
   const schedule = () => {
-    clearTimeout(timer);
-    timer = setTimeout(refresh, 150);
+    // A fixed coalescing window also makes progress during sustained activity.
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      if (!disposed) void list.load(projectId, access(), true);
+    }, 350);
   };
   const permission = computed(access);
-  const generation = computed(() => orchestrationSync().generation);
   effect(() => {
-    generation();
     const grant = permission();
     untracked(() => {
       if (grant === "forbidden" || grant === "read") close();
       refresh();
     });
   });
+  let inputs = worktreeInputs(untracked(orchestration), projectId);
+  const refreshIfChanged = () => {
+    const next = worktreeInputs(untracked(orchestration), projectId);
+    if (next === inputs) return;
+    inputs = next;
+    schedule();
+  };
+  const offReset = onOrchestrationReset(refreshIfChanged);
   const offEvents = onOrchestrationEvent((event) => {
-    if (
-      event.type.startsWith("workspace.") ||
-      (known() &&
-        (event.type === "thread.deleted" ||
-          event.type === "thread.created" ||
-          event.type === "turn.requested" ||
-          event.type === "turn.completed" ||
-          event.type.startsWith("task.")))
-    )
-      schedule();
+    switch (event.type) {
+      case "workspace.created":
+      case "workspace.updated":
+      case "workspace.removed":
+      case "thread.deleted":
+      case "thread.created":
+      case "thread.sideOpened":
+      case "thread.forked":
+      case "turn.requested":
+      case "turn.completed":
+      case "task.created":
+      case "task.changed":
+        refreshIfChanged();
+    }
   });
-  const offGit = onGitChanged(() => {
-    if (known()) schedule();
+  const offGit = onGitChanged((top) => {
+    if (known() && worktreeGitChanged(untracked(orchestration), projectId, top)) schedule();
   });
   const offClear = deviceCache.onClear(() => {
-    clearTimeout(timer);
+    cancelRefresh();
     close();
   });
   cleanup(() => {
     disposed = true;
-    clearTimeout(timer);
+    cancelRefresh();
     list.dispose();
     offEvents();
     offGit();
+    offReset();
     offClear();
   });
 
@@ -140,15 +161,21 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
     pending.set(new Set(pending()).add(workspaceId));
     try {
       if (op.kind === "deliver") {
-        const result = await connection.request("worktree.deliver", {
-          ...params,
-          strategy: op.strategy,
-          removeAfter: op.removeAfter,
-        });
+        const dialog = confirmation();
+        const result = await attemptDelivery(
+          () =>
+            connection.request("worktree.deliver", {
+              ...params,
+              strategy: op.strategy,
+              removeAfter: op.removeAfter,
+            }),
+          (paths) => {
+            if (current() && !disposed && dialog === confirmation()) conflicts.set(paths);
+          },
+        );
         if (!current()) return;
         if (result.status === "conflict") {
-          if (!disposed) conflicts.set(result.conflicts ?? []);
-          else showToast(deliveryMessage(result) + (result.conflicts ?? []).join("、"), { tone: "error" });
+          if (disposed) showToast(deliveryMessage(result) + (result.conflicts ?? []).join("、"), { tone: "error" });
           return;
         }
         const blocked = result.cleanupBlockedReasons?.map(blockMessage).join(" · ");

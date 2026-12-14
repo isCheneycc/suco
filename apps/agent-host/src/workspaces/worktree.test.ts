@@ -13,14 +13,14 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { RpcMethods, type Command, type RpcParams, type Workspace } from "@suco/protocol";
+import { requestTarget, RpcMethods, type Command, type RpcParams, type Workspace } from "@suco/protocol";
 import { createRpcHandlers } from "../api/rpc.ts";
 import { Checkpoints } from "../checkpoints/checkpoints.ts";
 import { SucoTools } from "../delegation/tools.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { startHost } from "../host.ts";
 import { makeTempDir } from "../temp.ts";
-import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { confirm, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { newSecret, TestSocket } from "../testing/hostClient.ts";
 import { fileKeys, overlap, resolveCheckout } from "./checkoutIdentity.ts";
 import { Worktrees } from "./worktree.ts";
@@ -80,7 +80,7 @@ async function setup(t: TestContext) {
     checkpoints,
     dataDir,
   });
-  const rpc = createRpcHandlers(o, providers, sessions, { worktrees });
+  const rpc = createRpcHandlers(o, providers, sessions, { worktrees, checkpoints });
   const tools = new SucoTools({ orchestrator: o, providers, worktrees, log });
   const create = (overrides: Partial<RpcParams<"worktree.create">> = {}) =>
     rpc["worktree.create"]({ commandId: randomUUID(), projectId: "p", ...overrides });
@@ -109,6 +109,8 @@ async function setup(t: TestContext) {
   const send = (threadId: string) => run({ type: "thread.sendMessage", threadId, messageId: randomUUID(), text: "go" });
   return {
     host,
+    adapter: providers.adapter("claude") as FakeAdapter,
+    worktrees,
     db,
     read,
     local,
@@ -695,6 +697,25 @@ test("worktree.list isolates a missing directory and reports healthy peers", asy
   await assert.rejects(h.remove(missing), { code: "not_managed_worktree" });
 });
 
+test("worktree.list counts a writer in a separate project linked into the tree until its turn ends", async (t) => {
+  const h = await setup(t);
+  const { workspace: tree } = await h.create();
+  const writer = join(h.dataDir, "writer");
+  mkdirSync(writer);
+  symlinkSync(tree.path, join(writer, "link"));
+  h.run({ type: "project.create", projectId: "peer", name: "peer", path: writer });
+  h.thread("other", undefined, "peer");
+  assert.equal((await h.list())[0]?.activeTurnCount, 0);
+  h.send("other");
+  await h.host.sessions.idle();
+  const busy = (await h.list())[0]!;
+  assert.equal(busy.activeTurnCount, 1);
+  assert.equal(busy.removable, false);
+  h.adapter.sessions.at(-1)!.reply("done");
+  await h.host.sessions.idle();
+  assert.equal((await h.list())[0]?.activeTurnCount, 0);
+});
+
 test("worktree.list keeps verified Git counters when another active checkout disappears", async (t) => {
   const h = await setup(t);
   const { workspace: missing } = await h.create();
@@ -717,4 +738,166 @@ test("worktree.list keeps verified Git counters when another active checkout dis
   await assert.rejects(h.deliver(healthy), /ENOENT/);
   assert.equal(existsSync(healthy.path), true);
   assert.equal(await h.git(h.repo, "rev-parse", "HEAD"), h.base);
+});
+
+const isolated = {
+  task: "work",
+  target: { provider: "codex", model: "gpt" },
+  workspaceMode: "worktree",
+  permissionMode: "full",
+};
+
+test("4A R1-7: delayed approval refuses a different branch at the same commit", async (t) => {
+  const h = await setup(t);
+  await h.host.providers.refresh("codex");
+  h.thread("p");
+  h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+  h.run({ type: "settings.update", patch: { delegationPermission: "inherit" } });
+  await h.tools.call("p", "delegate_task", isolated);
+  const pending = h.read.pendingRequests("p")[0]!;
+  const w = (await h.list())[0]!.workspace;
+  await h.git(w.path, "switch", "-qc", "other");
+  const approve = () =>
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: pending.id,
+      ...requestTarget(pending),
+      answer: { kind: "approve", scope: "once" },
+    });
+  assert.throws(approve, { code: "invalid_workspace" });
+  assert.equal(h.read.tasks()[0]!.status, "pending_approval");
+  await h.git(w.path, "switch", "-q", w.branch!);
+  approve();
+  assert.equal(h.read.tasks()[0]!.status, "running");
+});
+
+test("4A R1-8: failed task dispatch rolls back the isolated checkout", async (t) => {
+  const h = await setup(t);
+  await h.host.providers.refresh("codex");
+  h.thread("p");
+  h.thread("thread-duplicate");
+  const tools = new SucoTools({
+    orchestrator: h.host.orchestrator,
+    providers: h.host.providers,
+    worktrees: h.worktrees,
+    newId: () => "duplicate",
+    log,
+  });
+  await assert.rejects(tools.call("p", "delegate_task", isolated), /thread_exists/);
+  assert.equal((await h.list()).length, 0);
+  assert.equal((await h.git(h.repo, "worktree", "list", "--porcelain")).match(/^worktree /gm)?.length, 1);
+});
+
+test("4A R1-10: project deletion keeps the management entry until removal", async (t) => {
+  const h = await setup(t);
+  const { workspace: w } = await h.create();
+  const scope = { type: "project.delete", projectId: "p" } as const;
+  const drop = () => h.run({ ...scope, confirmed: confirm([]) });
+  assert.throws(drop, { code: "workspace_in_use" });
+  assert.equal((await h.list())[0]?.workspace.id, w.id);
+  await h.remove(w);
+  drop();
+  assert.equal(h.read.project("p"), undefined);
+});
+
+test("4A R1-8: an external write during failed delegation keeps a managed checkout", async (t) => {
+  const h = await setup(t);
+  await h.host.providers.refresh("codex");
+  h.thread("p");
+  const supervisor = h.host.processes;
+  const run = supervisor.run.bind(supervisor);
+  supervisor.run = async (req) => {
+    const result = await run(req);
+    if (req.args?.includes("worktree") && req.args.includes("add")) {
+      const path = req.args.at(-2)!;
+      writeFileSync(join(path, "user.txt"), "preserve");
+      h.run({ type: "thread.archive", threadId: "p", includeChildren: false });
+    }
+    return result;
+  };
+  await assert.rejects(h.tools.call("p", "delegate_task", isolated), /no longer available/);
+  assert.equal(h.read.tasks().length, 0);
+  const [row] = await h.list();
+  assert.ok(row?.dirty);
+  assert.equal(readFileSync(join(row.workspace.path, "user.txt"), "utf8"), "preserve");
+  await assert.rejects(h.remove(row.workspace), { code: "dirty_worktree" });
+});
+
+test("4A R1-7: branch is checked again after adapter preparation without a device grant", async (t) => {
+  const h = await setup(t);
+  const { workspace: w } = await h.create();
+  h.thread("p", w.id);
+  h.adapter.options.startTurnGate = async () => {
+    await h.git(w.path, "switch", "-qc", "other");
+  };
+  h.send("p");
+  await h.host.sessions.idle();
+  assert.equal(h.adapter.sessions[0]!.turns.length, 0);
+  assert.equal(h.read.latestTurn("p")!.status, "failed");
+});
+
+test("4A R1-7: send now keeps a steer queued after a branch switch", async (t) => {
+  const h = await setup(t);
+  const { workspace: w } = await h.create();
+  h.thread("p", w.id);
+  h.send("p");
+  await h.host.sessions.idle();
+  h.run({ type: "thread.sendMessage", threadId: "p", messageId: "next", text: "more" });
+  await h.git(w.path, "switch", "-qc", "other");
+  h.run({ type: "queue.sendNow", threadId: "p", messageId: "next" });
+  await h.host.sessions.idle();
+  assert.equal(h.adapter.sessions[0]!.steers.length, 0);
+  assert.equal(h.read.queueEntry("next")?.steering, false);
+});
+
+test("4A R1-7: undo preview refuses a managed branch switched before preview", async (t) => {
+  const h = await setup(t);
+  const { workspace: w } = await h.create();
+  h.thread("p", w.id);
+  h.send("p");
+  await h.host.sessions.idle();
+  const session = h.adapter.sessions[0]!;
+  const turnId = h.read.activeTurn("p")!.id;
+  writeFileSync(join(w.path, "file"), "changed");
+  session.emit({
+    type: "tool.completed",
+    turnId: session.turnId!,
+    itemId: "edit",
+    tool: { kind: "file_change", changes: [{ path: "file", change: "modify" }] },
+    status: "completed",
+    output: "",
+  });
+  session.reply("done");
+  await h.host.sessions.idle();
+  await h.host.effects.idle();
+  const preview = () => h.rpc["turn.undoPreview"]({ threadId: "p", turnId });
+  assert.equal((await preview()).total, 1);
+  await h.git(w.path, "switch", "-qc", "other");
+  await assert.rejects(preview(), { reason: "restore_stale" });
+  assert.equal(readFileSync(join(w.path, "file"), "utf8"), "changed");
+});
+
+test("4A R1-7: denying a task commits even when the automatic wake cannot run", async (t) => {
+  const h = await setup(t);
+  const { workspace: w } = await h.create();
+  h.thread("p", w.id);
+  await h.host.providers.refresh("codex");
+  h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+  h.run({ type: "settings.update", patch: { delegationPermission: "inherit" } });
+  await h.tools.call("p", "delegate_task", { ...isolated, workspaceMode: "shared" });
+  const pending = h.read.pendingRequests("p")[0]!;
+  await h.git(w.path, "switch", "-qc", "other");
+  h.run({
+    type: "request.respond",
+    threadId: "p",
+    requestId: pending.id,
+    ...requestTarget(pending),
+    answer: { kind: "deny", message: null },
+  });
+  await h.host.sessions.idle();
+  assert.equal(h.read.tasks()[0]!.status, "denied");
+  assert.equal(h.read.pendingRequests("p").length, 0);
+  assert.equal(h.read.latestTurn("p")!.status, "failed");
+  assert.equal(h.adapter.sessions.length, 0);
 });

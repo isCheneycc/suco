@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ArtifactRef, UserInputRef, WorkspaceFileRef } from "@suco/protocol";
-import { rowTarget, workspaceTarget, registry, resolveResourceActions, type ResourceContext } from "./registry.ts";
+import {
+  canRetryLocal,
+  localFailure,
+  updateLocalFailures,
+  rowTarget,
+  workspaceTarget,
+  registry,
+  resolveResourceActions,
+  type ResourceContext,
+} from "./registry.ts";
 import { clearImageFailure } from "../session/imageRetry.ts";
 
 const common = { environmentId: crypto.randomUUID(), mime: "text/plain", size: 5 };
@@ -165,4 +174,40 @@ test("forked tool rows use the copied turn's workspace and version, never the cu
   assert.equal(rowTarget(workspaces, source, "same.txt"), null);
   workspaces.delete(original.id);
   assert.equal(rowTarget(workspaces, source, "same.txt"), null);
+});
+
+test("confirmed failures disable every local intent until the exact resource is rechecked on that connection", () => {
+  const identity = {};
+  for (const reason of [
+    "resource_missing",
+    "resource_tampered",
+    "workspace_unavailable",
+    "resource_io_error",
+    "remote_environment",
+    "resource_revoked",
+  ] as const) {
+    const failed = updateLocalFailures(null, identity, file, reason);
+    assert.equal(localFailure(failed, {}, file), undefined);
+    assert.equal(localFailure(failed, identity, { ...file, workspaceId: "other" }), undefined);
+    assert.equal(localFailure(failed, identity, { ...file, digest: "a".repeat(64) }), undefined);
+    const ctx = { ...context, localFailure: localFailure(failed, identity, { ...file }) };
+    assert.equal(ctx.localFailure, reason);
+    assert.deepEqual(
+      resolveResourceActions(ctx)
+        .filter((a) => a.enabled)
+        .map((a) => a.id),
+      ["copy_path"],
+    );
+    assert.equal(canRetryLocal(ctx), !["remote_environment", "resource_revoked"].includes(reason));
+    assert.equal(canRetryLocal({ ...ctx, deleted: true }), false);
+    assert.equal(canRetryLocal({ ...ctx, sameMachine: false }), false);
+    assert.equal(canRetryLocal({ ...ctx, scopes: [] }), false);
+    for (const connection of ["offline", "mismatch", "revoked"] as const) {
+      assert.equal(canRetryLocal({ ...ctx, connection }), false);
+      assert.ok(resolveResourceActions({ ...ctx, connection }).every((a) => !a.enabled));
+    }
+    const cleared = updateLocalFailures(failed, identity, file, null);
+    assert.equal(localFailure(cleared, identity, file), undefined);
+    assert.equal(localFailure(failed, identity, file), reason);
+  }
 });

@@ -14,6 +14,7 @@ import {
   type Workspace,
 } from "@suco/protocol";
 import {
+  assertManagedCheckout,
   contains,
   fileKeys,
   overlap,
@@ -50,6 +51,15 @@ export class RestoreRefused extends CheckpointUnavailable {
   constructor(reason: keyof typeof messages, cause?: unknown) {
     super(messages[reason], { cause });
     this.reason = reason;
+  }
+}
+
+function restoreCheckout(workspace: Workspace) {
+  if (workspace.kind !== "worktree") return resolveCheckout(workspace);
+  try {
+    return assertManagedCheckout(workspace);
+  } catch (error) {
+    throw new RestoreRefused("restore_stale", error);
   }
 }
 
@@ -242,7 +252,7 @@ export class RestoreSafety {
         files.some((f, i) => f.path !== chain.changes[i]?.path || f.action !== chain.changes[i]?.action)
       )
         throw new RestoreRefused("restore_stale");
-      for (const file of files) verifyExpected(chain.identity, file);
+      for (const file of files) await verifyExpected(chain.identity, file);
       return chain;
     };
     const chain = await verify();
@@ -259,20 +269,21 @@ export class RestoreSafety {
         stage,
       );
       for (const [i, file] of files.entries()) {
-        verifyTarget(stage, file);
-        verifyExpected(chain.identity, file, join(dir, String(i)));
+        await verifyTarget(stage, file);
+        await verifyExpected(chain.identity, file, join(dir, String(i)));
         plans.backedUp(id, i, file.expected);
       }
       await verify();
-      for (const file of files) verifyTarget(stage, file);
+      for (const file of files) await verifyTarget(stage, file);
       eligible();
       plans.writing(id, operationId, commandId);
       writing = true;
       if (this.#hook) await this.#hook("writing", binding.fromTurnId);
       const created = new Map<string, string>();
       const assertHeadFile = () => {
+        target.confirm();
         const identity = chain.identity;
-        if (identity.kind !== "git" || !isDeepStrictEqual(resolveCheckout(target.workspace), identity))
+        if (identity.kind !== "git" || !isDeepStrictEqual(restoreCheckout(target.workspace), identity))
           throw new CheckpointStale("checkout changed");
         this.#checkpoints.assertHeadFile(identity.gitDir.realpath, chain.head);
       };
@@ -280,27 +291,28 @@ export class RestoreSafety {
         const identity = chain.identity;
         if (
           identity.kind !== "git" ||
-          !isDeepStrictEqual(resolveCheckout(target.workspace), identity) ||
+          !isDeepStrictEqual(restoreCheckout(target.workspace), identity) ||
           (await this.#checkpoints.checkoutHead(chain.top, identity.gitDir.realpath)) !== chain.head ||
-          !isDeepStrictEqual(resolveCheckout(target.workspace), identity)
+          !isDeepStrictEqual(restoreCheckout(target.workspace), identity)
         )
           throw new CheckpointStale("checkout or HEAD changed");
         target.confirm();
       };
       for (const [i, file] of files.entries()) {
         ordinal = i;
-        await checkHead();
-        writeFileStep(chain.identity, file, stage, created, assertHeadFile);
+        await writeFileStep(chain.identity, file, stage, created, checkHead, assertHeadFile);
         plans.step(id, i, "written");
-        verifyWritten(chain.identity, file, created);
+        await verifyWritten(chain.identity, file, created);
         plans.step(id, i, "verified");
         ordinal = undefined;
         if (this.#hook) await this.#hook("verified", binding.fromTurnId, i);
       }
       if (this.#hook) await this.#hook("beforeCommit", binding.fromTurnId);
+      // Hashing later files yields. Recheck every inode and ancestor together at commit.
+      const rechecks = [];
+      for (const file of files) rechecks.push(await verifyWritten(chain.identity, file, created));
       await checkHead();
-      for (const file of files) verifyWritten(chain.identity, file, created);
-      target.confirm();
+      for (const recheck of rechecks) recheck();
       assertHeadFile();
       this.#orchestrator.dispatchAll([request.command(chain.changes)], () => plans.finish(id, "committed"));
     } catch (error) {
@@ -409,7 +421,7 @@ export class RestoreSafety {
     const read = this.#orchestrator.readModel;
     let plan: RestoreChain & { identity: CheckoutIdentity };
     try {
-      const identity = resolveCheckout(workspace);
+      const identity = restoreCheckout(workspace);
       if (
         identity.kind !== "git" ||
         workspace.kind === "scratch" ||
@@ -502,7 +514,7 @@ export class RestoreSafety {
       await this.#idle(identity);
       if ((await this.#checkpoints.checkoutHead(plan.top, identity.gitDir.realpath)) !== plan.head)
         throw new RestoreRefused("restore_stale");
-      if (JSON.stringify(resolveCheckout(read.requireWorkspace(workspace.id))) !== JSON.stringify(identity))
+      if (JSON.stringify(restoreCheckout(read.requireWorkspace(workspace.id))) !== JSON.stringify(identity))
         throw new RestoreRefused("restore_stale");
       if (plan.top !== identity.root.realpath || resolve(plan.top, plan.prefix) !== root) {
         throw new RestoreRefused("restore_snapshot");
