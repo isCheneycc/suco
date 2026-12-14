@@ -1,30 +1,62 @@
-# Suco
+<p align="center">
+  <img src="./assets/readme/hero.png" width="100%" alt="SUCO — 面向多模型协作的开源原生桌面 ADE，支持 Codex 与 Antigravity 同会话跨引擎接力、原地单轮插话与可写范围隔离委派">
+</p>
 
-Suco 是一个面向多模型协作的开源桌面 ADE（Agentic Development Environment），由原生桌面客户端（NSH / TSX）与本地 Node.js Agent Host 组成，直接驱动本机已登录的编码代理 CLI。
+<p align="center">
+  <a href="https://github.com/isCheneycc/suco/releases">下载 macOS 安装包</a>
+  &nbsp;·&nbsp;
+  <a href="#为什么选择-suco">SUCO 的特点</a>
+  &nbsp;·&nbsp;
+  <a href="#协作机制">协作机制</a>
+  &nbsp;·&nbsp;
+  <a href="#接下来属于你自己的-workflow">Workflow</a>
+  &nbsp;·&nbsp;
+  <a href="#安装与使用">安装与使用</a>
+  &nbsp;·&nbsp;
+  <a href="#本地开发与打包">本地开发</a>
+</p>
 
-## 核心能力
+**SUCO** 是一款面向多模型协作的开源原生桌面 ADE（Agentic Development Environment）。它直接驱动你本机已登录的 **Codex** 与 **Antigravity** CLI，把多模型分工放进同一套 macOS 原生工作台，而不是让你在多个终端窗口之间来回搬运上下文。
 
-- **多引擎统一接入**：支持本机已登录的 Claude Code、Codex 与 Antigravity，在同一工作区中按需切换模型、推理强度与权限模式。
-- **多模型协作工作流**：提供基于本地 MCP 的任务委派、子会话续接与追踪、邀请其他模型单轮回复，以及不打断主线的临时旁聊（`/side`）和会话分叉（`/fork`）。
-- **本地 Agent Host 与状态恢复**：事件驱动的 Orchestrator 与 SQLite 持久化投影，配合独立子进程托管，支持断线续传与崩溃恢复。
-- **项目上下文与代码变更管理**：内置 `@` 文件索引、工作区 Git 状态与单文件 diff 查看、并行会话改写冲突提示，以及基于隐藏 git ref 的回合检查点与撤销。
-- **原生能力发现**：自动识别项目与用户级的 Skills、MCP 服务、插件与规则文件（`AGENTS.md` / `CLAUDE.md`）。
+## 为什么选择 SUCO
 
-## 安装与前置要求
+也许你用过或听过 **T3 Code**、**Orca** 这类桌面编码代理工具——它们让多会话管理顺手了很多，但当我真正在日常里把不同模型分工协作（一个聊方案、一个后台改代码、另一个干净上下文做审查）时，还是在几个地方觉得不够顺手。**SUCO** 本来是我写给自己用的工具，后来为了把它打磨得更好选择了开源。
 
-- **操作系统**：macOS（Apple Silicon / Intel）
-- **下载安装**：前往 [GitHub Releases](https://github.com/isCheneycc/suco/releases) 下载对应架构的 `.dmg` 安装包。
-- **编码代理 CLI**：本机需已安装并登录至少一个受支持的 CLI（Claude Code、Codex 或 Antigravity）；Suco 直接复用现有登录态，无需单独配置 API Key。
+- **同会话跨引擎接力，上下文自动交接**
+  在一条对话里随时从 **Codex** 切到 **Antigravity**（或换任意模型）。SUCO 为每个引擎维护独立的原生线程，按预算自动打包增量交接包注入目标模型，切过去立刻接住前文，不用重头复述需求。
+- **「原地插话」与「后台委派」分轨协作，主对话永不阻塞**
+  - 想听另一个模型给意见，直接 `@模型` 触发**原地单轮回复**或「仅本轮」，不切换主控、不产生多余会话。
+  - 有重活要并行推进，通过本地 MCP 发起**后台委派**：子线程在隔离上下文与指定可写范围内运行（越界改动会自动标记），完成后结论自动交回主线；委派任务收进顶部活体条与独立「委派」Tab，跑 50 次委派也不会把左侧栏撑爆。
+- **原生桌面渲染 + 本地常驻 Host，而非套壳浏览器**
+  客户端基于 NSH（TSX → macOS AppKit）原生渲染，自带流式虚拟列表与菜单栏常驻；执行层是独立的本地 Node.js Agent Host（SQLite 事件溯源 + 隐藏 Git ref 回合检查点），窗口关闭、重载或 Host 意外崩溃都不会丢消息，重连按游标续传。
+- **沿用你自己的订阅授权，全本地、零遥测**
+  直接驱动本机已登录的 **Codex** 与 **Antigravity** CLI，沿用你原有的订阅额度、Skills、MCP 服务、插件以及项目 `AGENTS.md`。没有账号体系、没有云端上报、零遥测，所有对话与工作区数据都只保存在本地。
 
-## 本地开发与构建
+## 协作机制
+
+<p align="center">
+  <img src="./assets/readme/collaboration.svg" width="100%" alt="SUCO 三条协作轨道（同会话跨引擎接力、原地单轮插话、可写范围隔离委派）与本地 Node.js Host 架构">
+</p>
+
+## 接下来：属于你自己的 Workflow
+
+每个开发者对 Agent 的理解、信任边界和使用习惯都不一样——有人习惯单模型一路写到底，有人习惯「定方案 → 后台实现 → 干净上下文审查 → 复核」的闭环，也有人只在关键节点才介入确认。工具不该把所有人塞进同一套固定流程。
+
+**Workflow** 功能正在推进中：后续你可以按自己的开发习惯自由编排多模型步骤、触发时机与人工确认门禁，把顺手的协作方式沉淀成个人工作流，让 SUCO 去贴合你的节奏，而不是反过来适应工具。
+
+## 安装与使用
+
+1. **前置要求**：macOS（Apple Silicon / Intel），且本机已安装并登录至少一个受支持的 CLI（**Codex** 或 **Antigravity**）。
+2. **下载安装**：前往 [GitHub Releases](https://github.com/isCheneycc/suco/releases) 下载对应架构的 `.dmg`，将 `Suco.app` 拖入「应用程序」即可启动，直接沿用你本机 CLI 的订阅授权。
+
+## 本地开发与打包
 
 ### 环境要求
 
 - Node.js `^24.11.0 || >=26.0.0`（打包 `.app` 时需提供官方签名的 Node 24 二进制）
-- pnpm `12.26`
-- NSH `0.9.0`（与 `apps/client/nsh.json` 锁定版本一致）
-- Rust 工具链（`cargo`，用于编译 `apps/client/ext/suco-native`）
-- 打包 macOS 应用还需 NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+
+- pnpm `12.26` · NSH `0.9.0`（与 `apps/client/nsh.json` 锁定版本一致）
+- Rust 工具链（`cargo`，用于编译原生扩展 `apps/client/ext/suco-native`）
+- 打包 macOS 应用另需 NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+
 
 ### 常用命令
 
@@ -42,11 +74,12 @@ pnpm check
 SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos
 ```
 
+<details>
+<summary>打包环境变量与项目目录结构</summary>
+
 常用打包环境变量包括 `SUCO_NODE_BIN`、`SUCO_SIGN_ID`、`SUCO_NOTARY_PROFILE`、`SUCO_ZIP=1` 与 `SUCO_VERIFY=1`，详见 [`scripts/package-macos.ts`](scripts/package-macos.ts) 顶部注释。
 
-## 项目结构
-
-```
+```text
 apps/
   agent-host/    本地 Node.js Agent Host（Fastify + SQLite + Harness 适配层）
   client/        NSH 原生桌面客户端（TSX 界面 + Rust 原生扩展 ext/suco-native）
@@ -55,6 +88,8 @@ packages/
   shared/        两端共用的纯 TypeScript 工具函数
 scripts/         本地开发、macOS 打包与发布脚本
 ```
+
+</details>
 
 ## License
 
