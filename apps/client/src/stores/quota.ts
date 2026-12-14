@@ -1,0 +1,180 @@
+// How quota reads in the app: window names, reset times and how close to the limit the closest window
+// is. Pure (no NSH imports) so node:test can cover it.
+import type { ProviderSnapshot, QuotaWindow } from "@suco/protocol";
+
+/** A window at or past this share is shown in the warning color, at `QUOTA_DANGER` in the danger color. */
+export const QUOTA_WARNING = 80;
+export const QUOTA_DANGER = 95;
+
+const HOUR = 60;
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
+
+/** "5 小时窗口", "本周"…, from the window's length; the provider's id when it gave none. */
+export function windowLabel(w: QuotaWindow): string {
+  const mins = w.durationMins;
+  let label: string;
+  if (mins === null) label = w.id;
+  else if (mins === WEEK) label = "本周";
+  else if (mins === DAY) label = "今日";
+  else if (mins % DAY === 0) label = `${mins / DAY} 天窗口`;
+  else if (mins % HOUR === 0) label = `${mins / HOUR} 小时窗口`;
+  else label = `${mins} 分钟窗口`;
+  return w.scope ? `${label}（${w.scope}）` : label;
+}
+
+/** "2 小时 10 分后重置"; `null` when the provider gave no time. */
+export function resetText(resetsAt: number | null, now: number): string | null {
+  if (resetsAt === null) return null;
+  const mins = Math.ceil((resetsAt - now) / 60_000);
+  if (mins <= 0) return "即将重置";
+  if (mins < HOUR) return `${mins} 分钟后重置`;
+  if (mins < DAY) {
+    const m = mins % HOUR;
+    return m === 0 ? `${mins / HOUR} 小时后重置` : `${Math.floor(mins / HOUR)} 小时 ${m} 分后重置`;
+  }
+  const days = Math.floor(mins / DAY);
+  const hours = Math.floor((mins % DAY) / HOUR);
+  return hours === 0 ? `${days} 天后重置` : `${days} 天 ${hours} 小时后重置`;
+}
+
+export type QuotaLevel = "normal" | "warning" | "danger";
+
+export function levelOf(percent: number): QuotaLevel {
+  if (percent >= QUOTA_DANGER) return "danger";
+  if (percent >= QUOTA_WARNING) return "warning";
+  return "normal";
+}
+
+/** Remaining share `[0, 100]` derived from a window's `usedPercent` (clamped for overage or negative input). */
+export function remainingPercent(usedPercent: number): number {
+  return Math.min(100, Math.max(0, 100 - usedPercent));
+}
+
+/** The fullest window across the providers whose quota could be read; `null` when none could. */
+export function peakPercent(snapshots: readonly ProviderSnapshot[] | null): number | null {
+  let peak: number | null = null;
+  for (const s of snapshots ?? []) {
+    if (s.quota?.state !== "ok") continue;
+    for (const w of s.quota.windows) if (peak === null || w.usedPercent > peak) peak = w.usedPercent;
+  }
+  return peak;
+}
+
+/** The lowest remaining share across readable provider windows, or `null` when none exist. */
+export function minRemainingPercent(snapshots: readonly ProviderSnapshot[] | null): number | null {
+  const peak = peakPercent(snapshots);
+  return peak === null ? null : remainingPercent(peak);
+}
+
+/** "3 分钟前更新". */
+export function updatedText(updatedAt: number, now: number): string {
+  const mins = Math.floor((now - updatedAt) / 60_000);
+  if (mins < 1) return "刚刚更新";
+  if (mins < HOUR) return `${mins} 分钟前更新`;
+  if (mins < DAY) return `${Math.floor(mins / HOUR)} 小时前更新`;
+  return `${Math.floor(mins / DAY)} 天前更新`;
+}
+
+/** Most recent quota `updatedAt` across `snapshots`, or `null` when none have a quota reading yet. */
+export function latestUpdatedAt(snapshots: readonly ProviderSnapshot[] | null): number | null {
+  let latest: number | null = null;
+  for (const s of snapshots ?? []) {
+    const at = s.quota?.updatedAt;
+    if (at !== undefined && (latest === null || at > latest)) latest = at;
+  }
+  return latest;
+}
+
+export type QuotaBodyKind = "loading" | "disconnected" | "unavailable" | "ok" | "none";
+
+/**
+ * Which body state a provider quota card renders. Keeps existing `ok` / `unavailable` content visible even if
+ * `status.state` briefly enters `"checking"` during a background full refresh, preventing card height jumps.
+ */
+export function quotaBodyKind(snapshot: ProviderSnapshot): QuotaBodyKind {
+  const state = snapshot.status.state;
+  if (state !== "ready" && state !== "checking") return "disconnected";
+  if (snapshot.quota?.state === "ok") return "ok";
+  if (snapshot.quota?.state === "unavailable") return "unavailable";
+  if (state === "checking" || snapshot.quota === null) return "loading";
+  return "none";
+}
+
+/**
+ * Header status line for the quota popover: the latest aggregated `updatedAt` across active providers, or `null`
+ * before providers load or when no active provider has a quota reading yet. Pass `frozenUpdatedAt` while a full
+ * refresh is in flight to hold the pre-refresh timestamp until every provider settles.
+ */
+export function quotaHeaderMeta(
+  allProviders: readonly ProviderSnapshot[] | null,
+  active: readonly ProviderSnapshot[],
+  now: number,
+  frozenUpdatedAt?: number | null,
+): string | null {
+  if (allProviders === null || active.length === 0) return null;
+  const target = frozenUpdatedAt !== undefined ? frozenUpdatedAt : latestUpdatedAt(active);
+  return target !== null ? updatedText(target, now) : null;
+}
+
+const MAX_DECIMAL_EXPONENT = 100;
+
+/**
+ * Formats a decimal credit balance with thousands separators and up to 2 decimals using exact decimal string
+ * arithmetic (avoiding IEEE-754 integer precision loss and binary rounding drift); falls back to raw input on failure.
+ */
+export function formatCredits(balance: string | number): string {
+  const original = String(balance);
+  if (typeof balance === "number" && !Number.isFinite(balance)) return original;
+  const trimmed = original.trim();
+  if (trimmed === "") return original;
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(trimmed);
+  if (!match) return original;
+  const negative = match[1] === "-";
+  const rawInt = match[2] ?? "0";
+  const rawFrac = match[3] ?? match[4] ?? "";
+  const exp = match[5] ? Number(match[5]) : 0;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_DECIMAL_EXPONENT) return original;
+
+  const digits = rawInt + rawFrac;
+  const point = rawInt.length + exp;
+  let intPart: string;
+  let fracPart: string;
+  if (point <= 0) {
+    intPart = "0";
+    fracPart = "0".repeat(-point) + digits;
+  } else if (point >= digits.length) {
+    intPart = digits + "0".repeat(point - digits.length);
+    fracPart = "";
+  } else {
+    intPart = digits.slice(0, point);
+    fracPart = digits.slice(point);
+  }
+  intPart = intPart.replace(/^0+(?=\d)/, "") || "0";
+
+  let keptFrac = fracPart.slice(0, 2).padEnd(2, "0");
+  const roundDigit = fracPart.length > 2 ? fracPart.charCodeAt(2) - 48 : 0;
+  if (roundDigit >= 5) {
+    const combined = (intPart + keptFrac).split("");
+    let carry = 1;
+    for (let i = combined.length - 1; i >= 0 && carry > 0; i--) {
+      const sum = combined[i]!.charCodeAt(0) - 48 + carry;
+      if (sum === 10) {
+        combined[i] = "0";
+      } else {
+        combined[i] = String(sum);
+        carry = 0;
+      }
+    }
+    if (carry > 0) combined.unshift("1");
+    const next = combined.join("");
+    intPart = next.slice(0, next.length - 2) || "0";
+    keptFrac = next.slice(next.length - 2);
+  }
+
+  const cleanFrac = keptFrac.replace(/0+$/, "");
+  const isZero = intPart === "0" && cleanFrac === "";
+  const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const sign = negative && !isZero ? "-" : "";
+  return cleanFrac ? `${sign}${grouped}.${cleanFrac}` : `${sign}${grouped}`;
+}

@@ -1,0 +1,179 @@
+// What the right panel's "改动" Tab shows: the project folder's uncommitted files by scope,
+// the parallel edits of the open conversation, and how tall a file's diff is. Pure (no NSH imports) so node:test can
+// cover it.
+import {
+  type ChangedFile,
+  type ChangedFileStatus,
+  FILE_CONFLICT_SHOW_MS,
+  type FileToucher,
+  type FileConflict,
+} from "@suco/protocol";
+import type { OrchestrationState } from "./orchestrationState.ts";
+
+/** `all`: every uncommitted file of the folder; `thread`: those the open conversation changed. */
+export type ChangesScope = "all" | "thread";
+
+export function touchAffectsThread(
+  threadId: string,
+  projectId: string | null | undefined,
+  touch: { projectId: string; conflicts: FileConflict[] },
+): boolean {
+  return (
+    touch.projectId === projectId ||
+    touch.conflicts.some((c) => c.threadId === threadId || c.otherThreadId === threadId)
+  );
+}
+
+export type StatusTone = "neutral" | "success" | "danger" | "warning";
+
+export const CHANGE_STATUS: Record<ChangedFileStatus, { label: string; tone: StatusTone }> = {
+  modified: { label: "修改", tone: "neutral" },
+  added: { label: "新增", tone: "success" },
+  untracked: { label: "未跟踪", tone: "success" },
+  deleted: { label: "删除", tone: "danger" },
+  renamed: { label: "重命名", tone: "neutral" },
+  copied: { label: "复制", tone: "neutral" },
+  conflicted: { label: "未合并", tone: "warning" },
+};
+
+/** `thread`: the files the conversation the changes were read for changed (`mine`, kept by the Host). */
+export function scopeFiles(files: readonly ChangedFile[], scope: ChangesScope): ChangedFile[] {
+  return scope === "all" ? [...files] : files.filter((f) => f.mine);
+}
+
+/** The other conversations that changed a file and are still there, latest first. */
+export function otherTouchers(file: ChangedFile, threadId: string, state: OrchestrationState): FileToucher[] {
+  return file.touchedBy.filter((t) => t.threadId !== threadId && state.threads.has(t.threadId));
+}
+
+/** A file the open conversation and others changed close together: the others, latest first. */
+export interface ConflictGroup {
+  path: string;
+  others: { threadId: string; touchedAt: number }[];
+  /** The later change of any of them: the order groups show in. */
+  latest: number;
+}
+
+/**
+ * The open conversation's parallel edits still on show (`FILE_CONFLICT_SHOW_MS`) by file, latest first: only those
+ * whose other conversation is still there and not archived.
+ */
+export function threadConflicts(state: OrchestrationState, threadId: string, now: number): ConflictGroup[] {
+  const groups = new Map<string, ConflictGroup>();
+  for (const c of state.fileConflicts.values()) {
+    if (c.threadId !== threadId) continue;
+    const latest = Math.max(c.touchedAt, c.otherTouchedAt);
+    if (latest < now - FILE_CONFLICT_SHOW_MS) continue;
+    const other = state.threads.get(c.otherThreadId);
+    if (!other || other.archivedAt !== null) continue;
+    const group = groups.get(c.path) ?? { path: c.path, others: [], latest: 0 };
+    group.others.push({ threadId: c.otherThreadId, touchedAt: c.otherTouchedAt });
+    group.latest = Math.max(group.latest, latest);
+    groups.set(c.path, group);
+  }
+  for (const group of groups.values()) group.others.sort((a, b) => b.touchedAt - a.touchedAt);
+  return [...groups.values()].toSorted((a, b) => b.latest - a.latest || a.path.localeCompare(b.path));
+}
+
+/** The other conversations of a set of parallel edits, each once, the latest first. */
+export function conflictThreads(groups: readonly ConflictGroup[]): string[] {
+  const latest = new Map<string, number>();
+  for (const g of groups) {
+    for (const o of g.others) latest.set(o.threadId, Math.max(latest.get(o.threadId) ?? 0, o.touchedAt));
+  }
+  return [...latest].toSorted((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
+/**
+ * Numbers requests so that only the answer to the latest one per key is taken (a refresh while one is under way, a
+ * file folded and opened again): `next` before asking, `isLatest` with the answer.
+ */
+export class LatestRequests {
+  readonly #asked = new Map<string, number>();
+  #count = 0;
+
+  clear() {
+    this.#asked.clear();
+  }
+
+  next(key: string): number {
+    const n = ++this.#count;
+    this.#asked.set(key, n);
+    return n;
+  }
+
+  isLatest(key: string, n: number): boolean {
+    return this.#asked.get(key) === n;
+  }
+
+  /** Answers to anything asked for `key` so far are dropped (the view was closed). */
+  forget(key: string): void {
+    this.#asked.delete(key);
+  }
+}
+
+/** The rows a single file's patch shows in a `DiffView`: each hunk's separator and its lines. */
+export function diffRows(patch: string): number {
+  let rows = 0;
+  let inHunk = false;
+  for (const line of patch.split("\n")) {
+    if (line.startsWith("@@")) {
+      inHunk = true;
+      rows++;
+    } else if (inHunk && (line.startsWith(" ") || line.startsWith("+") || line.startsWith("-"))) {
+      rows++;
+    } else if (line.startsWith("diff --git ")) {
+      inHunk = false;
+    }
+  }
+  return rows;
+}
+
+/** The lines of each side of a single file's patch, by line number from 1 (what a note quotes). */
+export interface PatchLines {
+  old: ReadonlyMap<number, string>;
+  new: ReadonlyMap<number, string>;
+}
+
+export function patchLines(patch: string): PatchLines {
+  const old = new Map<number, string>();
+  const added = new Map<number, string>();
+  let o = 0;
+  let n = 0;
+  let inHunk = false;
+  for (const line of patch.split("\n")) {
+    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (header) {
+      o = Number(header[1]);
+      n = Number(header[2]);
+      // A side with no lines (`-0,0`) starts at 0: its first line would be 1.
+      if (o === 0) o = 1;
+      if (n === 0) n = 1;
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+    } else if (line.startsWith(" ")) {
+      old.set(o++, line.slice(1));
+      added.set(n++, line.slice(1));
+    } else if (line.startsWith("-")) {
+      old.set(o++, line.slice(1));
+    } else if (line.startsWith("+")) {
+      added.set(n++, line.slice(1));
+    }
+  }
+  return { old, new: added };
+}
+
+/** Lines `start` to `end` (from 1) of a side, as far as the patch shows them; `null` when it shows none. */
+export function quoteLines(lines: PatchLines, side: "old" | "new", start: number, end: number): string | null {
+  const map = side === "old" ? lines.old : lines.new;
+  const out: string[] = [];
+  for (let i = start; i <= end; i++) {
+    const line = map.get(i);
+    if (line !== undefined) out.push(line);
+  }
+  return out.length === 0 ? null : out.join("\n");
+}

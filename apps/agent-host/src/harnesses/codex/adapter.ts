@@ -1,0 +1,2085 @@
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import type {
+  Effort,
+  McpLoginStart,
+  McpServer,
+  ModelInfo,
+  ModelSelection,
+  NativeCommand,
+  PermissionMode,
+  Plugin,
+  ProviderStatus,
+  Quota,
+  RuleFile,
+  RuntimeAnswer,
+} from "@suco/protocol";
+import { makeTempDir } from "../../temp.ts";
+import type { Log } from "../../log.ts";
+import type { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { codexRuleFiles } from "../../rules/files.ts";
+import {
+  type AppliedPermissionMode,
+  type CliVersionProbe,
+  type CompleteOptions,
+  type HarnessAdapter,
+  type HarnessCapabilities,
+  type HarnessEvent,
+  type HarnessGoal,
+  lowestEffort,
+  type OpenSessionInput,
+  pickLightweightModel,
+  type ProviderDiscovery,
+  type ForceStopResult,
+  type ForkConversationInput,
+  HandoffDeliveryUnknown,
+  type HandoffPackage,
+  numberedImages,
+  ResumeUnavailable,
+  type RuleFileInput,
+  type SessionRuntime,
+  SteerRejected,
+  TurnDeliveryUnknown,
+  type TurnInput,
+  withFileAttachments,
+  type SideSessionInput,
+  withSidePreface,
+} from "../contract.ts";
+import { findExecutable } from "../environment.ts";
+import { codexPermissionOverrides } from "../permissions.ts";
+import { codexQuota } from "../quota.ts";
+import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
+import { CODEX_SERVER_REQUEST_HANDLED, CodexAppServer, RpcError } from "./appServer.ts";
+import { parseGoalCommand } from "@suco/protocol";
+import { agentMessagePhaseOf, CODEX_NON_BLOCKING_TIMEOUT_MS, codexGoal, CodexThreadMapper } from "./mapping.ts";
+import { INVALID_REQUEST, type Notification, type ServerRequest, type UserInput } from "./protocol.ts";
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
+
+/** The account feature flag behind each Codex service tier (`experimentalFeature/list`). */
+const TIER_FEATURES: Record<string, string> = { priority: "fast_mode", ultrafast: "ultrafast_mode" };
+/** Best-effort calls on close: never wait long, never throw (the app-server may be gone already). */
+const CLOSE_CALL_TIMEOUT_MS = 5000;
+/** Default bound for one-off lightweight completion turns (conversation titles). */
+const COMPLETE_TIMEOUT_MS = 30_000;
+const COMPLETE_INSTRUCTIONS = "Reply with plain text only. Do not run any tools.";
+async function bounded(call: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([
+    call.catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, CLOSE_CALL_TIMEOUT_MS);
+      timer.unref();
+    }),
+  ]);
+  clearTimeout(timer);
+}
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** How long the commands a clean ended get to leave Codex's list of running ones. */
+const COMMANDS_GONE_WAIT_MS = 3000;
+
+/** Turn statuses that mean Codex is done with it; anything else (or none) may still be running. */
+const TERMINAL_TURN_STATUSES = new Set(["completed", "interrupted", "failed"]);
+/**
+ * A goal turn that ended with the goal still active: how long Codex has to start the next round itself before the
+ * goal's run is taken for ended. The rounds are one turn to Suco, as a Claude goal's are.
+ */
+const GOAL_CONTINUE_WAIT_MS = 10_000;
+/** After `thread/goal/set`, how long Codex has to start working on the goal before probing status. */
+const GOAL_START_WAIT_MS = 30_000;
+/** Maximum native thread goal round entries remembered across idle session closes. */
+const GOAL_ROUNDS_MAX = 200;
+const SYNTHETIC_GOAL_TURN_PREFIX = "suco-goal-";
+
+/** `call`, rejected when it takes longer than CLOSE_CALL_TIMEOUT_MS. */
+async function within<T>(call: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("codex did not answer in time")), CLOSE_CALL_TIMEOUT_MS);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const EFFORTS = new Set<string>(["low", "medium", "high", "xhigh", "max", "ultra"]);
+const SANDBOX_MODES = {
+  readOnly: "read-only",
+  workspaceWrite: "workspace-write",
+  dangerFullAccess: "danger-full-access",
+} as const;
+
+export interface CodexAdapterOptions {
+  processes: ProcessSupervisor;
+  log: Log;
+  /** The login shell's PATH (`loginShellPath`), resolved once by the caller. */
+  path: () => Promise<string>;
+  clientVersion: string;
+  now?: () => number;
+  /** Optional timeout override for one-off `complete()` calls (defaults to 30_000 ms). */
+  completeTimeoutMs?: number;
+  /** Optional timeout override for non-blocking `user_input` auto-resolve (defaults to 120_000 ms). */
+  nonBlockingTimeoutMs?: number;
+}
+
+interface CompleteMessageBuffer {
+  phase: "commentary" | "final" | null;
+  deltas: string;
+  completed: string | null;
+}
+
+interface PendingCodexComplete {
+  server: CodexAppServer;
+  threadId: string;
+  turnId: string | null;
+  messages: Map<string, CompleteMessageBuffer>;
+  aborted: boolean;
+  settled: boolean;
+  resolve: (text: string) => void;
+  reject: (error: Error) => void;
+}
+
+/**
+ * Codex through one shared `codex app-server` process. Every thread and turn passes model, effort,
+ * service tier, approval and sandbox explicitly: otherwise the user's config.toml (approval "never", full
+ * access, Fast) would be inherited.
+ */
+export class CodexAdapter implements HarnessAdapter {
+  readonly provider = "codex" as const;
+  readonly displayName = "Codex";
+  readonly setup = {
+    install: "npm install -g @openai/codex",
+    login: "codex login",
+    upgrade: "npm install -g @openai/codex@latest",
+  } as const;
+  readonly capabilities: HarnessCapabilities = {
+    steer: true,
+    planMode: true,
+    contextBreakdown: false,
+    promptSuggestions: false,
+    ultracode: false,
+    skillPrefix: "$",
+    directGoalClear: true,
+    accent: "foreground",
+    mcpStatus: true,
+    nativeModes: {
+      plan: "read-only + on-request",
+      ask: "untrusted + read-only",
+      auto: "workspace-write + on-request",
+      review: "workspace-write + auto_review",
+      full: "danger-full-access + never",
+    },
+  };
+  readonly #options: CodexAdapterOptions;
+  readonly #now: () => number;
+  readonly #completeTimeoutMs: number;
+  readonly #sessions = new Map<string, CodexSession>();
+  readonly #completes = new Map<string, PendingCodexComplete>();
+  /** Last known goal per native thread, so idle close / reopen preserves the round count (`iterations`). */
+  readonly #goalRounds = new Map<string, HarnessGoal>();
+  /** Sessions still closing, by native thread: resuming that thread waits, so a late unsubscribe cannot hit it. */
+  readonly #closing = new Map<string, Promise<void>>();
+  readonly #quotaListeners = new Set<(quota: Quota) => void>();
+  #executable: string | null = null;
+  #completeCwd: string | null = null;
+  // Completions that are still opening have no thread id in #completes yet.
+  #openingCompletions = new AbortController();
+  #server: Promise<CodexAppServer> | null = null;
+  /** A restart in progress: new sessions wait for it, other callers share it. */
+  #restarting: Promise<void> | null = null;
+  /** App-servers a restart set out to end and has not confirmed gone yet. */
+  readonly #dying = new Set<CodexAppServer>();
+  #models: ModelInfo[] | null = null;
+  #catalogEpoch = 0;
+  #detecting: Promise<void> | null = null;
+  #discoverPromise: { epoch: number; promise: Promise<ProviderDiscovery> } | null = null;
+
+  #invalidateCatalog(): void {
+    this.#catalogEpoch++;
+    this.#models = null;
+    this.#discoverPromise = null;
+  }
+
+  constructor(options: CodexAdapterOptions) {
+    this.#options = options;
+    this.#now = options.now ?? Date.now;
+    this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
+  }
+
+  ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
+    return codexRuleFiles({ cwd: input.cwd, codexHome: process.env.CODEX_HOME || join(input.home, ".codex") });
+  }
+
+  executable(): string | null {
+    return this.#executable;
+  }
+
+  async probeVersion(): Promise<CliVersionProbe> {
+    try {
+      const path = await this.#options.path();
+      const executable = findExecutable("codex", path);
+      if (!executable) return { state: "not_installed" };
+      const result = await this.#options.processes.run({
+        command: executable,
+        args: ["--version"],
+        label: "codex --version",
+        env: { ...process.env, PATH: path },
+        timeoutMs: 15_000,
+      });
+      const parsed = readVersionOutput("codex --version", result);
+      if ("error" in parsed) return { state: "error", message: parsed.error };
+      return { state: "ok", version: parsed.version, executable };
+    } catch (error) {
+      return { state: "error", message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  async detect(): Promise<ProviderStatus> {
+    // Always invalidate the cached model catalog on re-detection: a workspace switch or server-side entitlement
+    // change can occur even when `account/read` reports the same type/email/planType.
+    this.#invalidateCatalog();
+    const work = (async (): Promise<ProviderStatus> => {
+      try {
+        const path = await this.#options.path();
+        const executable = findExecutable("codex", path);
+        if (!executable) {
+          this.#executable = null;
+          return { state: "not_installed", message: "codex was not found on the login shell's PATH" };
+        }
+        this.#executable = executable;
+        const result = await this.#options.processes.run({
+          command: executable,
+          args: ["--version"],
+          label: "codex --version",
+          env: { ...process.env, PATH: path },
+          timeoutMs: 15_000,
+        });
+        const parsed = readVersionOutput("codex --version", result);
+        if ("error" in parsed) {
+          return {
+            state: "error",
+            message: parsed.error,
+            at: this.#now(),
+          };
+        }
+        const { version } = parsed;
+        if (compareVersions(version, MINIMUM_VERSIONS.codex) < 0) {
+          return { state: "version_too_old", version, minimum: MINIMUM_VERSIONS.codex, executable };
+        }
+        const server = await this.#ensureServer();
+        const account = obj(obj(await server.request("account/read", { refreshToken: false })).account);
+        if (!account.type) {
+          return { state: "not_logged_in", version, message: "codex has no signed-in account (run `codex login`)" };
+        }
+        // Invalidate again after `account/read` so any discovery that raced during `detect()` cannot linger across workspaces.
+        this.#invalidateCatalog();
+        return {
+          state: "ready",
+          version,
+          executable,
+          account: {
+            label: str(account.email),
+            plan: str(account.planType),
+            billing: account.type === "chatgpt" ? "subscription" : account.type === "apiKey" ? "api_key" : "unknown",
+          },
+        };
+      } catch (error) {
+        return { state: "error", message: message(error), at: this.#now() };
+      }
+    })();
+    const tracked = work.then(
+      () => {},
+      () => {},
+    );
+    this.#detecting = tracked;
+    void tracked.finally(() => {
+      if (this.#detecting === tracked) this.#detecting = null;
+    });
+    return work;
+  }
+
+  discover(): Promise<ProviderDiscovery> {
+    const epoch = this.#catalogEpoch;
+    if (this.#discoverPromise && this.#discoverPromise.epoch === epoch) {
+      return this.#discoverPromise.promise;
+    }
+    const promise = (async (): Promise<ProviderDiscovery> => {
+      try {
+        const server = await this.#ensureServer();
+        const [modelList, skillList, pluginList, features] = await Promise.all([
+          server.request("model/list", { includeHidden: false }),
+          server.request("skills/list", { cwds: [] }),
+          server.request("plugin/list", { cwds: [] }),
+          // Whether the account may use each speed tier; without it a tier's availability stays unknown.
+          server.request("experimentalFeature/list", { limit: 500 }).catch((error: unknown) => {
+            this.#options.log("codex experimentalFeature/list failed", error);
+            return null;
+          }),
+        ]);
+        const featureEnabled = new Map(
+          arr(obj(features).data).map((f) => [str(f.name) ?? "", f.enabled === true] as const),
+        );
+        const models = parseCodexModels(modelList, featureEnabled);
+        if (this.#catalogEpoch === epoch) this.#models = models;
+        const commands: NativeCommand[] = arr(obj(skillList).data)
+          .flatMap((entry) => arr(entry.skills))
+          .filter((skill) => skill.enabled !== false)
+          .map((skill) => ({
+            name: str(skill.name) ?? "",
+            description: str(skill.description) ?? "",
+            argumentHint: null,
+            kind: "skill" as const,
+            source: str(skill.pluginId) ?? str(skill.scope),
+          }));
+        // plugin/list returns whole marketplaces (20k+ entries): keep only what is installed and enabled.
+        const plugins: Plugin[] = arr(obj(pluginList).marketplaces)
+          .flatMap((marketplace) => arr(marketplace.plugins))
+          .filter((plugin) => plugin.installed === true && plugin.enabled !== false)
+          .map((plugin) => ({
+            id: str(plugin.id) ?? "",
+            name: str(obj(plugin.interface).displayName) ?? str(plugin.name) ?? "",
+            version: str(plugin.version) ?? str(plugin.localVersion),
+          }));
+        return { models, commands, plugins };
+      } catch (error) {
+        if (this.#catalogEpoch === epoch) this.#models = null;
+        throw error;
+      }
+    })().finally(() => {
+      if (this.#discoverPromise?.promise === promise) this.#discoverPromise = null;
+    });
+    this.#discoverPromise = { epoch, promise };
+    return promise;
+  }
+
+  /**
+   * Resolves `selection` against an atomic, current-epoch model catalog snapshot whenever the turn depends on
+   * catalog metadata (explicit Cyber program, model `defaultEffort`, or speed-tier availability). Shares the
+   * same-epoch `discover()` promise with `ProviderRegistry` and returns the resolved parameters directly so a
+   * concurrent refresh cannot clear `#models` between waiting and resolving.
+   */
+  async resolveSelectionFresh(
+    selection: ModelSelection,
+    options: { requireCyber?: boolean } = {},
+  ): Promise<CodexResolvedSelection> {
+    const requireCyber = options.requireCyber !== false;
+    const needsCatalog =
+      (requireCyber && selection.cyber != null) || selection.effort === null || selection.speed !== null;
+    if (!needsCatalog) return resolveCodexSelection(selection, this.#models);
+    const cached = this.#models;
+    if (cached !== null) return resolveCodexSelection(selection, cached);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (this.#detecting) {
+        await this.#detecting;
+        const afterDetect = this.#models;
+        if (afterDetect !== null) return resolveCodexSelection(selection, afterDetect);
+      }
+      const startEpoch = this.#catalogEpoch;
+      const discovered = await this.discover();
+      if (this.#catalogEpoch === startEpoch) {
+        return resolveCodexSelection(selection, discovered.models);
+      }
+      const latest = this.#models;
+      if (latest !== null) return resolveCodexSelection(selection, latest);
+    }
+    throw new Error("codex model catalog is unavailable for the current account");
+  }
+
+  async readQuota(): Promise<Quota> {
+    try {
+      const server = await this.#ensureServer();
+      const result = obj(await server.request("account/rateLimits/read", null));
+      return codexQuota(result.rateLimits, this.#now());
+    } catch (error) {
+      return { state: "unavailable", message: message(error), updatedAt: this.#now() };
+    }
+  }
+
+  onQuotaChanged(listener: (quota: Quota) => void): () => void {
+    this.#quotaListeners.add(listener);
+    return () => this.#quotaListeners.delete(listener);
+  }
+
+  async openSession(input: OpenSessionInput): Promise<SessionRuntime> {
+    if (input.resume) await this.#closing.get(input.resume);
+    // Not on the app-server being ended (its exit would fail the new session), nor next to it.
+    await this.#restarting?.catch(() => {});
+    const server = await this.#ensureServer();
+    const settings = await this.resolveSelectionFresh(input.selection, { requireCyber: false });
+    const common = codexThreadParams(input, settings);
+    if (input.side) return this.#openSide(server, input, common);
+    let resumed: unknown;
+    if (input.resume) {
+      try {
+        resumed = await server.request("thread/resume", { threadId: input.resume, ...common, excludeTurns: true });
+      } catch (error) {
+        // Codex answered that it cannot: the Host starts a new conversation with the whole handoff instead.
+        if (error instanceof RpcError) throw new ResumeUnavailable(message(error), { cause: error });
+        throw error;
+      }
+    }
+    const result = obj(resumed ?? (await server.request("thread/start", common)));
+    const threadId = str(obj(result.thread).id) ?? input.resume;
+    if (!threadId) throw new Error("codex did not return a thread id");
+    const session = new CodexSession(
+      this,
+      server,
+      threadId,
+      input,
+      resumed ? (this.#goalRounds.get(threadId) ?? null) : null,
+      null,
+      {
+        nonBlockingTimeoutMs: this.#options.nonBlockingTimeoutMs,
+        now: this.#now,
+      },
+    );
+    this.#sessions.set(threadId, session);
+    // Codex keeps a goal with the conversation: one set before is still there.
+    if (resumed) void session.loadGoal();
+    return session;
+  }
+
+  /**
+   * A side chat's session: a temporary fork of the main thread on this same app-server (`ephemeral` needs
+   * `excludeTurns`, or Codex refuses with -32600), read-only in `plan` through the sandbox like any thread, or a new
+   * temporary thread. Nothing of it is written to disk; it is gone with the app-server.
+   */
+  async #openSide(server: CodexAppServer, input: OpenSessionInput, common: Record<string, unknown>) {
+    const side = input.side!;
+    if (side.mainNativeId) await this.#closing.get(side.mainNativeId);
+    const { method, params } = codexSideRequest(side, common);
+    let result: unknown;
+    try {
+      result = await server.request(method, params);
+    } catch (error) {
+      // Codex answered that it cannot fork (no such thread on disk, a refused setting): the Host starts a new one.
+      if (method === "thread/fork" && error instanceof RpcError) {
+        throw new ResumeUnavailable(message(error), { cause: error });
+      }
+      throw error;
+    }
+    const threadId = str(obj(obj(result).thread).id);
+    if (!threadId) throw new Error("codex did not return the side chat's thread id");
+    const session = new CodexSession(this, server, threadId, input, null, side.preface, {
+      nonBlockingTimeoutMs: this.#options.nonBlockingTimeoutMs,
+      now: this.#now,
+    });
+    this.#sessions.set(threadId, session);
+    return session;
+  }
+
+  /** Remembers the latest goal snapshot for `nativeThreadId` so reopen preserves round counts. */
+  rememberGoal(nativeThreadId: string, goal: HarnessGoal | null): void {
+    this.#goalRounds.delete(nativeThreadId);
+    if (!goal) return;
+    this.#goalRounds.set(nativeThreadId, goal);
+    if (this.#goalRounds.size > GOAL_ROUNDS_MAX) {
+      const oldest = this.#goalRounds.keys().next().value;
+      if (oldest !== undefined) this.#goalRounds.delete(oldest);
+    }
+  }
+
+  /** Reads a persisted Codex thread's goal directly by native id without resuming or re-binding a session. */
+  async readGoal(nativeThreadId: string): Promise<HarnessGoal | null> {
+    const open = this.#sessions.get(nativeThreadId);
+    if (open) return open.readGoal();
+    await this.#closing.get(nativeThreadId);
+    await this.#restarting?.catch(() => {});
+    const server = await this.#ensureServer();
+    const result = obj(await server.request("thread/goal/get", { threadId: nativeThreadId }));
+    const goal = codexGoal(result.goal, this.#goalRounds.get(nativeThreadId) ?? null);
+    this.rememberGoal(nativeThreadId, goal);
+    return goal;
+  }
+
+  /** Clears a persisted Codex thread's goal directly by native id without opening a new session. */
+  async clearGoal(nativeThreadId: string): Promise<void> {
+    const open = this.#sessions.get(nativeThreadId);
+    if (open) return open.clearGoal();
+    await this.#closing.get(nativeThreadId);
+    await this.#restarting?.catch(() => {});
+    const server = await this.#ensureServer();
+    await server.request("thread/goal/clear", { threadId: nativeThreadId, origin: "user" });
+    this.rememberGoal(nativeThreadId, null);
+  }
+
+  /**
+   * A persistent copy of a Codex thread through one of its turns (`thread/fork` with `lastTurnId`): read
+   * from disk, the original untouched, turn ids kept. Never through a turn still in progress (Codex refuses one): the
+   * Host cuts only after finished turns.
+   */
+  async forkConversation(
+    input: ForkConversationInput,
+  ): Promise<{ nativeThreadId: string; anchors: Map<string, string> | null }> {
+    // Merged multi-round goal turns record the final completed native turn id in `anchor`.
+    const lastTurnId = input.upTo.anchor ?? input.upTo.nativeTurnId;
+    if (lastTurnId === null || lastTurnId.startsWith(SYNTHETIC_GOAL_TURN_PREFIX)) {
+      throw new Error("the turn has no Codex turn id to cut the thread at");
+    }
+    await this.#restarting?.catch(() => {});
+    const server = await this.#ensureServer();
+    const result = obj(
+      await server.request("thread/fork", {
+        threadId: input.nativeThreadId,
+        ephemeral: false,
+        lastTurnId,
+      }),
+    );
+    const threadId = str(obj(result.thread).id);
+    if (!threadId) throw new Error("codex did not return the copy's thread id");
+    // Loaded by the fork, with no session on it yet: let go, and a session resuming it waits for that (`#closing`).
+    this.closing(threadId, bounded(server.request("thread/unsubscribe", { threadId })));
+    return { nativeThreadId: threadId, anchors: null };
+  }
+
+  /**
+   * One short plain-text answer on an ephemeral in-memory thread of the shared app-server (zero disk session files).
+   * Runs inside an isolated empty temp directory with tools, user MCP servers, apps, plugins, web search, and hooks
+   * disabled at the provider execution layer. Picks the lightest discovered model and lowest effort when omitted.
+   */
+  async complete(prompt: string, options?: CompleteOptions): Promise<string> {
+    const { signal } = this.#openingCompletions;
+    await this.#restarting?.catch(() => {});
+    signal.throwIfAborted();
+    const server = await this.#ensureServer();
+    signal.throwIfAborted();
+    const { model, effort, serviceTier } = await this.#resolveCompleteOptions(options);
+    signal.throwIfAborted();
+    const timeoutMs = this.#completeTimeoutMs;
+    const cwd = this.#ensureCompleteCwd();
+    const config = await this.#completeThreadConfig(server, cwd, effort, timeoutMs);
+    signal.throwIfAborted();
+    const started = obj(
+      await server.request(
+        "thread/start",
+        {
+          ephemeral: true,
+          cwd,
+          model,
+          serviceTier,
+          approvalPolicy: "untrusted",
+          approvalsReviewer: "user",
+          sandbox: "read-only",
+          environments: [],
+          config,
+          developerInstructions: COMPLETE_INSTRUCTIONS,
+        },
+        timeoutMs,
+      ),
+    );
+    signal.throwIfAborted();
+    const threadId = str(obj(started.thread).id);
+    if (!threadId) throw new Error("codex did not return a thread id for completion");
+
+    let entry!: PendingCodexComplete;
+    const done = new Promise<string>((resolve, reject) => {
+      entry = {
+        server,
+        threadId,
+        turnId: null,
+        messages: new Map(),
+        aborted: false,
+        settled: false,
+        resolve: (text) => {
+          if (entry.settled) return;
+          entry.settled = true;
+          resolve(text);
+        },
+        reject: (error) => {
+          if (entry.settled) return;
+          entry.settled = true;
+          reject(error);
+        },
+      };
+    });
+    // Prevent unhandled rejection if `done` settles before we await it (e.g. server exit during turn/start).
+    done.catch(() => {});
+    this.#completes.set(threadId, entry);
+
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      timer = setTimeout(() => {
+        timedOut = true;
+        entry.reject(new Error(`codex completion timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref();
+      const turnRes = obj(
+        await server.request(
+          "turn/start",
+          {
+            threadId,
+            input: [{ type: "text", text: prompt, text_elements: [] }],
+            model,
+            effort,
+            summary: "none",
+            serviceTier,
+            approvalPolicy: "untrusted",
+            approvalsReviewer: "user",
+            sandboxPolicy: { type: "readOnly", networkAccess: false },
+            environments: [],
+          },
+          timeoutMs,
+        ),
+      );
+      entry.turnId ??= str(obj(turnRes.turn).id);
+      return await done;
+    } finally {
+      clearTimeout(timer);
+      this.#completes.delete(threadId);
+      if ((timedOut || entry.aborted) && entry.turnId && server.alive) {
+        await bounded(server.request("turn/interrupt", { threadId, turnId: entry.turnId }));
+      }
+      if (server.alive) {
+        await bounded(server.request("thread/unsubscribe", { threadId }));
+      }
+    }
+  }
+
+  #ensureCompleteCwd(): string {
+    if (!this.#completeCwd) {
+      this.#completeCwd = makeTempDir("suco-codex-complete-");
+    }
+    return this.#completeCwd;
+  }
+
+  #removeCompleteCwd(): void {
+    if (!this.#completeCwd) return;
+    const dir = this.#completeCwd;
+    this.#completeCwd = null;
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (error) {
+      this.#options.log("codex: removing completion directory failed", error);
+    }
+  }
+
+  /**
+   * Builds per-thread Codex config overrides that disable shell/exec tools, web search, hooks, apps, plugins,
+   * multi-agent tools, project docs, and every user-configured MCP server from `config/read` (fail-closed if
+   * `config/read` fails so user MCP servers cannot silently stay enabled).
+   */
+  async #completeThreadConfig(
+    server: CodexAppServer,
+    cwd: string,
+    effort: Effort | null,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown>> {
+    const readRes = obj(await server.request("config/read", { cwd, includeLayers: false }, timeoutMs));
+    const mcpServers = obj(obj(readRes.config).mcp_servers);
+    const config: Record<string, unknown> = {
+      model_reasoning_effort: effort,
+      model_reasoning_summary: "none",
+      web_search: "disabled",
+      project_doc_max_bytes: 0,
+      include_environment_context: false,
+      include_apps_instructions: false,
+      "features.codex_hooks": false,
+      "features.shell_tool": false,
+      "features.unified_exec": false,
+      "features.apps": false,
+      "features.multi_agent": false,
+      "features.plugins": false,
+      "apps._default.enabled": false,
+    };
+    for (const name of Object.keys(mcpServers)) {
+      config[`mcp_servers.${name}.enabled`] = false;
+    }
+    return config;
+  }
+
+  async #resolveCompleteOptions(options?: CompleteOptions): Promise<{
+    model: string;
+    effort: Effort | null;
+    serviceTier: string;
+  }> {
+    let models = this.#models;
+    const needsCatalog = !options?.model || options.effort == null;
+    if (needsCatalog && models === null) {
+      if (this.#detecting) {
+        await this.#detecting;
+        models = this.#models;
+      }
+      if (models === null) {
+        try {
+          const discovered = await this.discover();
+          models = discovered.models;
+        } catch (error) {
+          if (!options?.model) throw error;
+          this.#options.log("codex: discover failed during complete with explicit model", error);
+        }
+      }
+    }
+    const modelInfo = options?.model
+      ? models?.find((m) => m.id === options.model)
+      : ((models ? pickLightweightModel(models) : null) ?? undefined);
+    const model = options?.model ?? modelInfo?.id;
+    if (!model) throw new Error("codex has no available model for completion");
+    const effort = options?.effort ?? lowestEffort(modelInfo) ?? modelInfo?.defaultEffort ?? null;
+    const serviceTier = options?.speed ?? "default";
+    return { model, effort, serviceTier };
+  }
+
+  /**
+   * Ends the shared app-server with every command it runs (the last resort of a forced stop). Its
+   * sessions are dropped without a word: the Host has already detached them. The next session starts a new one.
+   */
+  restart(): Promise<void> {
+    // One at a time: a second caller shares the first one's outcome instead of finding nothing left to end.
+    this.#restarting ??= this.#restart().finally(() => {
+      this.#restarting = null;
+    });
+    return this.#restarting;
+  }
+
+  async #restart(): Promise<void> {
+    this.#invalidateCatalog();
+    for (const session of this.#sessions.values()) session.abandon();
+    this.#sessions.clear();
+    for (const [threadId, complete] of this.#completes.entries()) {
+      this.#completes.delete(threadId);
+      complete.reject(new Error("codex app-server restarted"));
+    }
+    const server = await this.#server?.catch(() => null);
+    this.#server = null;
+    if (server) this.#dying.add(server);
+    // An app-server a failed attempt could not end is tried again, until it is gone.
+    for (const dying of this.#dying) {
+      if (!(await dying.kill())) throw new Error("the codex app-server or a command it ran is still running");
+      this.#dying.delete(dying);
+    }
+  }
+
+  async close(): Promise<void> {
+    const reason = new Error("codex adapter closed");
+    this.#openingCompletions.abort(reason);
+    this.#invalidateCatalog();
+    for (const [threadId, complete] of this.#completes.entries()) {
+      this.#completes.delete(threadId);
+      complete.reject(reason);
+    }
+    try {
+      for (const session of this.#sessions.values()) await session.close();
+      const server = await this.#server?.catch(() => null);
+      this.#server = null;
+      await server?.close();
+    } finally {
+      this.#removeCompleteCwd();
+      this.#openingCompletions = new AbortController();
+    }
+  }
+
+  /** Model, effort, tier and optional Cyber program to send. Validates speed tier and Cyber against the catalog. */
+  resolveSelection(selection: ModelSelection): CodexResolvedSelection {
+    return resolveCodexSelection(selection, this.#models);
+  }
+
+  log(...parts: unknown[]): void {
+    this.#options.log(...parts);
+  }
+
+  forget(threadId: string): void {
+    this.#sessions.delete(threadId);
+  }
+
+  /** Tracks a closing session until it is done (see `#closing`). */
+  closing(threadId: string, done: Promise<void>): void {
+    const tracked = done.finally(() => {
+      if (this.#closing.get(threadId) === tracked) this.#closing.delete(threadId);
+    });
+    this.#closing.set(threadId, tracked);
+  }
+
+  #ensureServer(): Promise<CodexAppServer> {
+    if (this.#server) return this.#server;
+    const executable = this.#executable;
+    if (!executable) return Promise.reject(new Error("codex is not available (run detect first)"));
+    const starting = (async () => {
+      const path = await this.#options.path();
+      const server = await CodexAppServer.start({
+        executable,
+        env: { ...process.env, PATH: path },
+        processes: this.#options.processes,
+        log: this.#options.log,
+        clientVersion: this.#options.clientVersion,
+      });
+      // Everything is tied to this app-server: an old one still exiting must not touch a newer one's sessions.
+      server.onNotification((n) => this.#route(n, server));
+      server.setServerRequestHandler((request) => this.#routeRequest(request, server));
+      server.onExit((reason) => {
+        this.#options.log(reason);
+        if (this.#server === starting) {
+          this.#server = null;
+          this.#invalidateCatalog();
+        }
+        for (const session of this.#sessions.values()) {
+          if (session.server === server) session.fail(reason); // fail() deletes; Map iteration allows that
+        }
+        for (const [threadId, complete] of this.#completes.entries()) {
+          if (complete.server !== server) continue;
+          this.#completes.delete(threadId);
+          complete.reject(new Error(reason));
+        }
+      });
+      return server;
+    })();
+    this.#server = starting;
+    starting.catch(() => {
+      if (this.#server === starting) this.#server = null;
+    });
+    return starting;
+  }
+
+  #route(n: Notification, server: CodexAppServer): void {
+    if (n.method === "account/rateLimits/updated") {
+      const quota = codexQuota(n.params.rateLimits, this.#now());
+      for (const listener of this.#quotaListeners) listener(quota);
+      return;
+    }
+    if (n.method === "mcpServer/oauthLogin/completed") {
+      // May come without a threadId: each session checks whether it started that sign-in.
+      for (const session of this.#sessions.values()) if (session.server === server) session.loginCompleted(n.params);
+      return;
+    }
+    const threadId = str(n.params.threadId);
+    const complete = threadId ? this.#completes.get(threadId) : undefined;
+    if (complete?.server === server) {
+      this.#routeCompleteNotification(complete, n);
+      return;
+    }
+    const session = threadId ? this.#sessions.get(threadId) : undefined;
+    if (session?.server === server) session.handle(n);
+  }
+
+  #routeCompleteNotification(complete: PendingCodexComplete, n: Notification): void {
+    switch (n.method) {
+      case "turn/started":
+        complete.turnId ??= str(obj(n.params.turn).id);
+        return;
+      case "item/started": {
+        const item = obj(n.params.item);
+        const type = str(item.type);
+        if (type === "agentMessage") {
+          const itemId = str(item.id);
+          if (itemId) {
+            const existing = complete.messages.get(itemId);
+            const phase = agentMessagePhaseOf(item.phase) ?? existing?.phase ?? null;
+            complete.messages.set(itemId, {
+              phase,
+              deltas: existing?.deltas ?? "",
+              completed: existing?.completed ?? null,
+            });
+          }
+          return;
+        }
+        if (type !== "userMessage" && type !== "reasoning") {
+          // Any tool item started despite execution-layer lockdown aborts immediately.
+          complete.aborted = true;
+          complete.reject(new Error(`codex completion attempted forbidden item "${type ?? "unknown"}"`));
+        }
+        return;
+      }
+      case "item/agentMessage/delta": {
+        const delta = str(n.params.delta);
+        if (!delta) return;
+        const itemId = str(n.params.itemId) ?? "__default__";
+        const existing = complete.messages.get(itemId);
+        if (existing) {
+          existing.deltas += delta;
+        } else {
+          complete.messages.set(itemId, { phase: null, deltas: delta, completed: null });
+        }
+        return;
+      }
+      case "item/completed": {
+        const item = obj(n.params.item);
+        if (item.type !== "agentMessage") return;
+        const itemId = str(item.id) ?? "__default__";
+        const text = str(item.text);
+        const existing = complete.messages.get(itemId);
+        const phase = agentMessagePhaseOf(item.phase) ?? existing?.phase ?? null;
+        complete.messages.set(itemId, {
+          phase,
+          deltas: existing?.deltas ?? "",
+          completed: text ?? existing?.completed ?? null,
+        });
+        return;
+      }
+      case "turn/completed": {
+        const turn = obj(n.params.turn);
+        const status = str(turn.status);
+        if (status !== "completed") {
+          const detail = turn.error ? (str(obj(turn.error).message) ?? JSON.stringify(turn.error)) : status;
+          complete.reject(new Error(`codex completion ${status ?? "failed"}${detail ? `: ${detail}` : ""}`));
+          return;
+        }
+        const text = pickCodexCompleteText(complete.messages);
+        if (!text) {
+          complete.reject(new Error("codex completion ended without an answer"));
+          return;
+        }
+        complete.resolve(text);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  #routeRequest(request: ServerRequest, server: CodexAppServer): Promise<unknown> {
+    const threadId = str(request.params.threadId) ?? "";
+    const complete = this.#completes.get(threadId);
+    if (complete?.server === server) {
+      return Promise.reject(new Error(`one-off completion thread ${threadId} does not allow ${request.method}`));
+    }
+    const session = this.#sessions.get(threadId);
+    if (session?.server !== server)
+      return Promise.reject(new Error(`no Suco session for thread ${String(request.params.threadId)}`));
+    return session.handleRequest(request);
+  }
+}
+
+interface PendingRequest {
+  request: ServerRequest;
+  resolve: (result: unknown) => void;
+  settled: boolean;
+  timer: NodeJS.Timeout | null;
+  deadline: number | null;
+  remainingMs: number | null;
+  paused: boolean;
+}
+
+/** Exported for tests (a fake app-server drives it); the adapter makes them. */
+export class CodexSession implements SessionRuntime {
+  readonly nativeThreadId: string;
+  readonly goalPersists = true;
+  readonly #adapter: CodexAdapter;
+  readonly #server: CodexAppServer;
+  /**
+   * A turn handed to Codex (turn/start sent) whose end has not been reported, with its id once known (from
+   * turn/start's answer or turn/started): a forced stop must not take it for none.
+   */
+  #handedOver: { turnId: string | null } | null = null;
+  readonly #mapper: CodexThreadMapper;
+  readonly #cwd: string;
+  readonly #emit: (event: HarnessEvent) => void;
+  readonly #pending = new Map<string, PendingRequest>();
+  /** Sign-ins this session started, by server name, with the login id when Codex returned one. */
+  readonly #logins = new Map<string, string | null>();
+  #selection: ModelSelection;
+  #mode: PermissionMode;
+  /** The mode of the turn handed over and not yet completed; `null` when none is. */
+  #turnMode: PermissionMode | null = null;
+  /** The native turn the Host asked to stop: its end is reported once its commands are gone too. */
+  #stopping: string | null = null;
+  #closed = false;
+  /**
+   * A goal turn's end held back while Codex may start the goal's next round (`GOAL_CONTINUE_WAIT_MS`), so the
+   * rounds are one turn to the Host; sent once the goal is no longer active, the wait is over, or a stop comes.
+   */
+  #goalEnd: { event: Extract<HarnessEvent, { type: "turn.completed" }>; timer: NodeJS.Timeout } | null = null;
+  /** A goal round Codex starts after a stop ended the run is interrupted at once (until the next turn Suco starts). */
+  #goalStopped = false;
+  /** True while a stop between goal rounds (or before round 1) is waiting on Codex pause + turn + command checks. */
+  #goalStopping = false;
+  /** True once `#stopGoalWait` has confirmed the goal is no longer active on Codex. */
+  #goalPauseDone = false;
+  /** Late `turn.completed` held while `thread/goal/set(paused)` is still in flight so stop confirmation converges once. */
+  #goalStoppedEvent: Extract<HarnessEvent, { type: "turn.completed" }> | null = null;
+  /** Monotonic epoch incremented on start, stop, forceStop, or close so a stale pre-dispatch await never dispatches. */
+  #turnEpoch = 0;
+  /** Waits for the turn a `/goal` message's `thread/goal/set` makes Codex start (stoppable while pending). */
+  #goalStart: { inputId: string; timer: NodeJS.Timeout } | null = null;
+  #goalPolling = false;
+  /** What goes before a side chat's first message (`SideSessionInput.preface`); `null` once it went. */
+  #preface: string | null;
+  readonly #nonBlockingTimeoutMs: number;
+  readonly #now: () => number;
+
+  constructor(
+    adapter: CodexAdapter,
+    server: CodexAppServer,
+    threadId: string,
+    input: OpenSessionInput,
+    initialGoal: HarnessGoal | null = null,
+    preface: string | null = null,
+    options: { nonBlockingTimeoutMs?: number; now?: () => number } = {},
+  ) {
+    this.#preface = preface || null;
+    this.#nonBlockingTimeoutMs = options.nonBlockingTimeoutMs ?? CODEX_NON_BLOCKING_TIMEOUT_MS;
+    this.#now = options.now ?? Date.now;
+    this.#adapter = adapter;
+    this.#server = server;
+    this.nativeThreadId = threadId;
+    this.#mapper = new CodexThreadMapper(threadId, initialGoal, (...parts) => this.#adapter.log(...parts));
+    this.#cwd = input.cwd;
+    this.#emit = input.onEvent;
+    this.#selection = input.selection;
+    this.#mode = input.permissionMode;
+  }
+
+  get server(): CodexAppServer {
+    return this.#server;
+  }
+
+  #emitAndTrack(event: HarnessEvent): void {
+    if (event.type === "goal.updated") this.#adapter.rememberGoal?.(this.nativeThreadId, event.goal);
+    this.#emit(event);
+  }
+
+  #scheduleGoalContinue(event: Extract<HarnessEvent, { type: "turn.completed" }>): void {
+    if (this.#goalEnd) clearTimeout(this.#goalEnd.timer);
+    const timer = setTimeout(() => {
+      void this.#pollGoalContinue();
+    }, GOAL_CONTINUE_WAIT_MS);
+    timer.unref();
+    this.#goalEnd = { event, timer };
+  }
+
+  #scheduleGoalStart(inputId: string): void {
+    if (this.#goalStart) clearTimeout(this.#goalStart.timer);
+    const timer = setTimeout(() => {
+      void this.#pollGoalStart(inputId);
+    }, GOAL_START_WAIT_MS);
+    timer.unref();
+    this.#goalStart = { inputId, timer };
+  }
+
+  async #findInProgressTurn(): Promise<{ found: true; id: string | null } | null> {
+    const page = obj(
+      await within(
+        this.#server.request("thread/turns/list", {
+          threadId: this.nativeThreadId,
+          limit: 5,
+          itemsView: "notLoaded",
+        }),
+      ),
+    );
+    const list = Array.isArray(page.data) ? page.data.map(obj) : [];
+    const active = list.find((t) => t.status !== undefined && !TERMINAL_TURN_STATUSES.has(String(t.status)));
+    return active ? { found: true, id: str(active.id) } : null;
+  }
+
+  async #hasInProgressTurn(): Promise<boolean> {
+    return (await this.#findInProgressTurn()) !== null;
+  }
+
+  /**
+   * Probes Codex after a pause between goal rounds: keeps the Suco turn open and stoppable while the goal is still
+   * active or another turn is already running, and ends the Suco turn only once Codex confirms a terminal state.
+   */
+  async #pollGoalContinue(): Promise<void> {
+    const held = this.#goalEnd;
+    if (this.#closed || !held || this.#goalPolling) return;
+    this.#goalPolling = true;
+    try {
+      const [goalRes, running] = await Promise.all([
+        within(this.#server.request("thread/goal/get", { threadId: this.nativeThreadId })).then(obj),
+        this.#hasInProgressTurn(),
+      ]);
+      if (this.#closed || this.#goalEnd !== held) return;
+      for (const e of this.#mapper.takeGoal(goalRes.goal)) this.#emitAndTrack(e);
+      if (this.#mapper.goal?.status !== "active" && !running) {
+        this.#endGoalRun();
+        return;
+      }
+      if (this.#goalEnd === held && !this.#goalStopped) this.#scheduleGoalContinue(held.event);
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: polling goal continuation failed: ${message(error)}`);
+      if (!this.#closed && this.#goalEnd === held && !this.#goalStopped) this.#scheduleGoalContinue(held.event);
+    } finally {
+      this.#goalPolling = false;
+    }
+  }
+
+  /** Probes Codex when a `/goal` set has not emitted `turn/started` yet; stays stoppable while active. */
+  async #pollGoalStart(inputId: string): Promise<void> {
+    if (this.#closed || this.#goalStart?.inputId !== inputId || this.#mapper.turnId !== null || this.#goalPolling) {
+      return;
+    }
+    this.#goalPolling = true;
+    try {
+      const [goalRes, running] = await Promise.all([
+        within(this.#server.request("thread/goal/get", { threadId: this.nativeThreadId })).then(obj),
+        this.#hasInProgressTurn(),
+      ]);
+      if (this.#closed || this.#goalStart?.inputId !== inputId || this.#mapper.turnId !== null) return;
+      for (const e of this.#mapper.takeGoal(goalRes.goal)) this.#emitAndTrack(e);
+      if (this.#mapper.goal?.status !== "active" && !running) {
+        this.#goalStart = null;
+        this.#emptyTurn(inputId);
+        return;
+      }
+      if (this.#goalStart?.inputId === inputId && !this.#goalStopped) this.#scheduleGoalStart(inputId);
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: polling goal start failed: ${message(error)}`);
+      if (!this.#closed && this.#goalStart?.inputId === inputId && !this.#goalStopped) {
+        this.#scheduleGoalStart(inputId);
+      }
+    } finally {
+      this.#goalPolling = false;
+    }
+  }
+
+  handle(n: Notification): void {
+    for (const event of this.#mapper.map(n)) {
+      if (event.type === "turn.started") {
+        if (this.#goalStart) clearTimeout(this.#goalStart.timer);
+        this.#goalStart = null;
+        if (this.#handedOver) this.#handedOver.turnId = event.turnId;
+        if (this.#goalEnd) {
+          // The goal's next round: part of the turn the Host still has running (keep `#turnMode` intact!).
+          clearTimeout(this.#goalEnd.timer);
+          this.#goalEnd = null;
+        } else if (this.#goalStopped) {
+          if (this.#goalStopping) {
+            this.#stopping = event.turnId;
+            if (event.inputIds.length > 0) this.#emitAndTrack(event);
+            void within(
+              this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId: event.turnId }),
+            ).catch((error: unknown) => {
+              this.#adapter.log(
+                `codex thread ${this.nativeThreadId}: interrupting late goal round ${event.turnId} failed: ${message(error)}`,
+              );
+            });
+            continue;
+          }
+          if (event.inputIds.length === 0) {
+            void within(
+              this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId: event.turnId }),
+            ).catch((error: unknown) => {
+              this.#adapter.log(
+                `codex thread ${this.nativeThreadId}: interrupting unexpected goal round ${event.turnId} failed: ${message(error)}`,
+              );
+            });
+            continue;
+          }
+        }
+      }
+      if (event.type === "turn.completed") {
+        // Persist the actual native turn id in `anchor` so fork/rollback after multi-round goals includes every round.
+        const withAnchor: Extract<HarnessEvent, { type: "turn.completed" }> = { ...event, anchor: event.turnId };
+        if (this.#handedOver?.turnId === event.turnId) this.#handedOver = null;
+        if (event.turnId === this.#stopping) {
+          this.#stopping = null;
+          this.#turnMode = null;
+          if (this.#goalStopping && !this.#goalPauseDone) {
+            // Pause has not been confirmed yet: hold this completion until `#stopGoalWait` finishes verifying pause.
+            this.#goalStoppedEvent = withAnchor;
+            continue;
+          }
+          void this.#reportStopped(withAnchor);
+          continue;
+        }
+        if (event.status === "completed" && this.#mapper.goal?.status === "active" && !this.#goalStopped) {
+          // Retain `#turnMode` across goal continuation rounds so tightening permissions interrupts accurately.
+          this.#scheduleGoalContinue(withAnchor);
+          continue;
+        }
+        this.#turnMode = null;
+        this.#emitAndTrack(withAnchor);
+        continue;
+      }
+      if (event.type === "request.resolved") {
+        // Server withdrew the request: disarm its timer and settle atomically without writing a stale reply.
+        this.#dropPending(event.requestId);
+        this.#emitAndTrack(event);
+        continue;
+      }
+      this.#emitAndTrack(event);
+      // A goal that is no longer active ends a run waiting for its next round.
+      if (event.type === "goal.updated" && event.goal?.status !== "active") this.#endGoalRun();
+    }
+  }
+
+  /** Sends the held end of a goal's run (`#goalEnd`), with `status` when a stop ended it. */
+  #endGoalRun(status?: "interrupted"): void {
+    const held = this.#goalEnd;
+    if (!held) return;
+    clearTimeout(held.timer);
+    this.#goalEnd = null;
+    this.#turnMode = null;
+    if (!this.#closed) this.#emitAndTrack(status ? { ...held.event, status, error: null } : held.event);
+  }
+
+  /** Explicitly reads the goal Codex keeps with the conversation; throws raw errors and always syncs state. */
+  async readGoal(): Promise<HarnessGoal | null> {
+    const result = obj(await this.#server.request("thread/goal/get", { threadId: this.nativeThreadId }));
+    const events = this.#mapper.takeGoal(result.goal, true);
+    if (!this.#closed) for (const event of events) this.#emitAndTrack(event);
+    return this.#mapper.goal;
+  }
+
+  /** Background read on session resume: logs failures instead of failing openSession. */
+  async loadGoal(): Promise<void> {
+    try {
+      await this.readGoal();
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: reading its goal failed: ${message(error)}`);
+    }
+  }
+
+  async clearGoal(): Promise<void> {
+    if (!this.#goalStopping) this.#goalStopped = false;
+    await this.#server.request("thread/goal/clear", { threadId: this.nativeThreadId, origin: "user" });
+    // Codex says so with thread/goal/cleared too; a goal it no longer had is none either.
+    for (const event of this.#mapper.takeGoal(null, true)) this.#emitAndTrack(event);
+    if (this.#goalStart) {
+      const { inputId, timer } = this.#goalStart;
+      clearTimeout(timer);
+      this.#goalStart = null;
+      this.#emptyTurn(inputId);
+    }
+    this.#endGoalRun();
+  }
+
+  /**
+   * A message's turn that Codex does not run (a goal cleared, asked about, or one Codex did not start working on):
+   * started and ended at once, so the Host's queue goes on.
+   */
+  #emptyTurn(inputId: string, status: "completed" | "interrupted" = "completed"): void {
+    this.#mapper.cancelTurn();
+    this.#turnMode = null;
+    this.#handedOver = null;
+    const turnId = `${SYNTHETIC_GOAL_TURN_PREFIX}${inputId}`;
+    this.#emitAndTrack({ type: "turn.started", turnId, inputIds: [inputId] });
+    this.#emitAndTrack({ type: "turn.completed", turnId, status, error: null, usage: null, anchor: null });
+  }
+
+  /**
+   * `/goal`, written as Claude Code takes it: `/goal <objective>` syncs thread settings then sets the goal
+   * and Codex starts working on it by itself; `/goal clear` ends it; `/goal` alone reads it (propagating errors).
+   */
+  async #goal(
+    input: TurnInput,
+    command: NonNullable<ReturnType<typeof parseGoalCommand>>,
+    settings: { model: string; effort: string | null; serviceTier: string | null },
+    epoch: number,
+    onDispatched: () => void,
+  ): Promise<void> {
+    const goalOrigin = input.origin === "agent" || input.origin === "system" ? "automatic" : "user";
+    if (command.kind === "set") {
+      // Apply the current model, effort, service tier and permission mode before Codex starts the goal turn(s).
+      // Kept before `onDispatched()` so a settings timeout fails cleanly without claiming a turn was handed over.
+      await this.#server.request("thread/settings/update", {
+        threadId: this.nativeThreadId,
+        model: settings.model,
+        effort: settings.effort,
+        summary: CODEX_REASONING_SUMMARY,
+        serviceTier: settings.serviceTier,
+        ...codexPermissionOverrides(this.#turnMode ?? this.#mode, this.#cwd, settings.model, settings.effort),
+      });
+      // A stop, forceStop, or close arrived while settings were in flight: never dispatch `thread/goal/set`.
+      if (this.#closed || this.#turnEpoch !== epoch) {
+        throw new Error("turn stopped before goal was dispatched");
+      }
+      onDispatched();
+      const result = obj(
+        await this.#server.request("thread/goal/set", {
+          threadId: this.nativeThreadId,
+          origin: goalOrigin,
+          objective: command.condition,
+          status: "active",
+        }),
+      );
+      if (this.#closed || this.#turnEpoch !== epoch) return;
+      for (const event of this.#mapper.takeGoal(result.goal)) this.#emitAndTrack(event);
+      // Codex started the turn already, or will; poll until active turns/goal reach a terminal state.
+      if (this.#mapper.turnId === null && !this.#goalStart) {
+        this.#scheduleGoalStart(input.inputId);
+      }
+      return;
+    }
+    if (command.kind === "clear") {
+      await this.#server.request("thread/goal/clear", { threadId: this.nativeThreadId, origin: goalOrigin });
+      for (const event of this.#mapper.takeGoal(null, true)) this.#emitAndTrack(event);
+    } else {
+      await this.readGoal();
+    }
+    this.#emptyTurn(input.inputId);
+  }
+
+  /**
+   * Pauses the goal and confirms no continuation turn or background terminal is still running before reporting
+   * `interrupted`. Leaving the turn open on any failure lets the Host's stop deadline escalate to `forceStop`.
+   */
+  async #stopGoalWait(
+    fallback: Extract<HarnessEvent, { type: "turn.completed" }>,
+    emptyInputId?: string,
+  ): Promise<void> {
+    this.#goalPauseDone = false;
+    this.#goalStoppedEvent = null;
+    try {
+      try {
+        const res = obj(
+          await within(
+            this.#server.request("thread/goal/set", {
+              threadId: this.nativeThreadId,
+              origin: "user",
+              status: "paused",
+            }),
+          ),
+        );
+        if (!this.#closed) {
+          for (const e of this.#mapper.takeGoal(res.goal)) this.#emitAndTrack(e);
+        }
+      } catch (pauseError) {
+        // The goal may already have ended/cleared right as the user pressed Stop: verify before giving up.
+        const current = obj(await within(this.#server.request("thread/goal/get", { threadId: this.nativeThreadId })));
+        if (!this.#closed) {
+          for (const e of this.#mapper.takeGoal(current.goal, true)) this.#emitAndTrack(e);
+        }
+        if (this.#mapper.goal?.status === "active") throw pauseError;
+      }
+      if (this.#closed || !this.#goalStopping) return;
+      if (this.#mapper.goal?.status === "active") {
+        this.#adapter.log(`codex thread ${this.nativeThreadId}: goal remained active after pause`);
+        return;
+      }
+      // Pause is confirmed: any subsequent or already-stashed turn completion may now finish through `#reportStopped`.
+      this.#goalPauseDone = true;
+      if (this.#mapper.turnId !== null) {
+        if (this.#stopping !== this.#mapper.turnId) {
+          const liveId = this.#mapper.turnId;
+          this.#stopping = liveId;
+          await within(this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId: liveId }));
+        }
+        return;
+      }
+      const stashed = this.#goalStoppedEvent;
+      if (stashed) {
+        this.#goalStoppedEvent = null;
+        await this.#reportStopped(stashed);
+        return;
+      }
+      const running = await this.#findInProgressTurn();
+      if (this.#closed || !this.#goalStopping) return;
+      if (running) {
+        if (running.id) {
+          this.#stopping = running.id;
+          await within(this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId: running.id }));
+        }
+        return;
+      }
+      if (!(await this.#endCommands())) {
+        this.#adapter.log(`codex thread ${this.nativeThreadId}: commands of the stopped goal are still running`);
+        return;
+      }
+      if (this.#closed || !this.#goalStopping || this.#mapper.turnId !== null) return;
+      this.#goalStopping = false;
+      this.#goalPauseDone = false;
+      this.#goalStoppedEvent = null;
+      this.#stopping = null;
+      this.#turnMode = null;
+      this.#handedOver = null;
+      if (emptyInputId !== undefined) this.#emptyTurn(emptyInputId, "interrupted");
+      else this.#emitAndTrack({ ...fallback, status: "interrupted", error: null });
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: confirming goal stop failed: ${message(error)}`);
+    }
+  }
+
+  /**
+   * Codex ends an interrupted turn but leaves the commands it started running (still so in 0.172): they are
+   * ended before the turn's end is reported, so a stopped turn is really stopped. When that fails the
+   * end is not reported, and the Host's stop deadline goes on to `forceStop`.
+   */
+  async #reportStopped(event: Extract<HarnessEvent, { type: "turn.completed" }>): Promise<void> {
+    if (await this.#endCommands()) {
+      this.#goalStopping = false;
+      this.#goalPauseDone = false;
+      this.#goalStoppedEvent = null;
+      this.#handedOver = null;
+      if (!this.#closed) this.#emit(event);
+    } else {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: commands of the stopped turn are still running`);
+    }
+  }
+
+  /** Ends the thread's commands that are still running; resolves with whether none is left. */
+  async #endCommands(): Promise<boolean> {
+    try {
+      await within(this.#server.request("thread/backgroundTerminals/clean", { threadId: this.nativeThreadId }));
+      // clean answers before the commands are gone: they leave the list a moment later.
+      const deadline = Date.now() + COMMANDS_GONE_WAIT_MS;
+      for (;;) {
+        const left = obj(
+          await within(this.#server.request("thread/backgroundTerminals/list", { threadId: this.nativeThreadId })),
+        );
+        if (Array.isArray(left.data) && left.data.length === 0) return true;
+        if (Date.now() >= deadline) return false;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: ending its commands failed: ${message(error)}`);
+      return false;
+    }
+  }
+
+  handleRequest(request: ServerRequest): Promise<unknown> {
+    const now = this.#now();
+    const runtime = this.#mapper.request(request, now, this.#nonBlockingTimeoutMs);
+    // Request kinds Suco does not show yet (or invalid/stale user_input) are refused rather than left hanging.
+    if (!runtime) return Promise.reject(new Error(`Suco does not support ${request.method} yet`));
+    const requestId = this.#mapper.requestId(request.id);
+    const nonBlocking = runtime.kind === "user_input" && !runtime.blocking;
+    const deadline = nonBlocking ? (runtime.autoResolveAt ?? now + this.#nonBlockingTimeoutMs) : null;
+    return new Promise((resolve) => {
+      const pending: PendingRequest = {
+        request,
+        resolve,
+        settled: false,
+        timer: null,
+        deadline,
+        remainingMs: deadline === null ? null : Math.max(1, deadline - now),
+        paused: false,
+      };
+      if (nonBlocking && pending.remainingMs !== null) {
+        pending.timer = setTimeout(() => {
+          void this.#onNonBlockingTimeout(requestId);
+        }, pending.remainingMs);
+        pending.timer.unref();
+      }
+      this.#pending.set(requestId, pending);
+      this.#emit({ type: "request.opened", turnId: this.#mapper.turnId, requestId, request: runtime });
+    });
+  }
+
+  /** Pauses a non-blocking `user_input` request's Host auto-resolve timer (idempotent). */
+  pauseRequestAutoResolve(requestId: string): boolean {
+    const pending = this.#pending.get(requestId);
+    if (!pending || pending.settled || pending.deadline === null) return false;
+    if (!pending.paused) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = null;
+      pending.remainingMs = Math.max(1, pending.deadline - this.#now());
+      pending.paused = true;
+    }
+    return true;
+  }
+
+  /** Resumes a paused non-blocking `user_input` request's auto-resolve timer after all pausing clients disconnect. */
+  resumeRequestAutoResolve(requestId: string): void {
+    const pending = this.#pending.get(requestId);
+    if (!pending || pending.settled || !pending.paused) return;
+    pending.paused = false;
+    const delay = pending.remainingMs ?? this.#nonBlockingTimeoutMs;
+    pending.deadline = this.#now() + delay;
+    pending.timer = setTimeout(() => {
+      void this.#onNonBlockingTimeout(requestId);
+    }, delay);
+    pending.timer.unref();
+  }
+
+  async #onNonBlockingTimeout(requestId: string): Promise<void> {
+    const pending = this.#claimPending(requestId);
+    if (!pending) return;
+    // Synchronously commit `expired` ownership in Host BEFORE awaiting stdio write so no concurrent manual
+    // `request.respond` can record `answered` while `{ answers: {} }` is in flight to Codex.
+    if (!this.#closed) {
+      this.#emit({ type: "request.resolved", requestId, status: "expired" });
+    }
+    await this.#deliverPending(pending, { answers: {} }).catch((error: unknown) => {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: auto-resolving ${requestId} failed: ${message(error)}`);
+    });
+  }
+
+  /** Atomically claims `requestId` so timeout, user answer, withdrawal, interrupt, and close never double-write. */
+  #claimPending(requestId: string): PendingRequest | null {
+    const pending = this.#pending.get(requestId);
+    if (!pending || pending.settled) return null;
+    pending.settled = true;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = null;
+    this.#pending.delete(requestId);
+    return pending;
+  }
+
+  /** Drops a server-resolved pending request without sending a reply over stdio. */
+  #dropPending(requestId: string): void {
+    const pending = this.#claimPending(requestId);
+    if (!pending) return;
+    pending.resolve(CODEX_SERVER_REQUEST_HANDLED);
+  }
+
+  /** Writes `payload` for a claimed request via `server.reply` when available (surfacing transport write errors). */
+  async #deliverPending(pending: PendingRequest, payload: unknown): Promise<void> {
+    const server = this.#server as CodexAppServer & {
+      reply?: (id: string | number, result: unknown) => Promise<void>;
+    };
+    if (typeof server.reply === "function") {
+      try {
+        await server.reply(pending.request.id, payload);
+      } finally {
+        pending.resolve(CODEX_SERVER_REQUEST_HANDLED);
+      }
+      return;
+    }
+    pending.resolve(payload);
+  }
+
+  #clearPendingTimers(): void {
+    for (const pending of this.#pending.values()) {
+      pending.settled = true;
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.timer = null;
+    }
+    this.#pending.clear();
+  }
+
+  /** History ahead of the turn (one message for the header, one per record, one for the footer). */
+  async prepareHandoff(handoff: HandoffPackage): Promise<void> {
+    try {
+      await this.#server.request("thread/inject_items", {
+        threadId: this.nativeThreadId,
+        items: codexHandoffItems(handoff),
+      });
+    } catch (error) {
+      // Refused: nothing was added. No answer: it may have been, so the Host must not hand it to this thread again.
+      if (error instanceof RpcError) throw error;
+      throw new HandoffDeliveryUnknown(message(error), { cause: error });
+    }
+  }
+
+  async startTurn(input: TurnInput, authorize?: () => void): Promise<void> {
+    const epoch = ++this.#turnEpoch;
+    const selection = this.#selection;
+    const goal = input.attachments.length === 0 ? parseGoalCommand(input.text) : null;
+    const isCompact = !goal && input.text.trim() === "/compact" && input.attachments.length === 0;
+    // `/compact` only needs `threadId`; regular turns and `/goal` resolve from an atomic catalog snapshot.
+    const settings = isCompact
+      ? null
+      : this.#adapter.resolveSelectionFresh
+        ? await this.#adapter.resolveSelectionFresh(selection, { requireCyber: !goal })
+        : this.#adapter.resolveSelection(selection);
+    if (this.#closed || this.#turnEpoch !== epoch) {
+      throw new Error("turn stopped before dispatch");
+    }
+    // Selection can refresh the model catalog asynchronously, including before /goal settings.
+    authorize?.();
+    this.#mapper.expectTurn(input.inputId);
+    this.#turnMode = this.#mode;
+    this.#goalStopped = false;
+    this.#goalStopping = false;
+    this.#goalPauseDone = false;
+    this.#goalStoppedEvent = null;
+    const handedOver = { turnId: null as string | null };
+    let dispatched = false;
+    const markDispatched = () => {
+      // /goal can wait for thread/settings/update. A revoked grant must fail before claiming delivery.
+      authorize?.();
+      dispatched = true;
+      this.#handedOver = handedOver;
+    };
+    try {
+      if (goal) {
+        await this.#goal(input, goal, settings!, epoch, markDispatched);
+        return;
+      }
+      // `/compact` is Codex's own operation, not text for the model; it runs as a turn of its own.
+      if (isCompact) {
+        markDispatched();
+        await this.#server.request("thread/compact/start", { threadId: this.nativeThreadId });
+        return;
+      }
+      markDispatched();
+      const preface = this.#preface;
+      const result = await this.#server.request("turn/start", {
+        threadId: this.nativeThreadId,
+        input: this.#input(preface === null ? input : { ...input, text: withSidePreface(input.text, [preface]) }),
+        model: settings!.model,
+        effort: settings!.effort,
+        summary: CODEX_REASONING_SUMMARY,
+        serviceTier: settings!.serviceTier,
+        ...(settings!.cyberAccessProgram ? { cyberAccessProgram: settings!.cyberAccessProgram } : {}),
+        ...codexPermissionOverrides(this.#turnMode, this.#cwd, settings!.model, settings!.effort),
+      });
+      handedOver.turnId ??= str(obj(obj(result).turn).id);
+      if (preface !== null) this.#preface = null;
+    } catch (error) {
+      // Only a timeout/lost answer AFTER a turn-starting request was sent may hide a running turn.
+      // Pre-dispatch failures (such as `thread/settings/update` timing out) and explicit RpcErrors never started one.
+      if (dispatched && !(error instanceof RpcError)) throw new TurnDeliveryUnknown(message(error), { cause: error });
+      this.#mapper.cancelTurn();
+      this.#turnMode = null;
+      if (this.#handedOver === handedOver) this.#handedOver = null;
+      throw error;
+    }
+  }
+
+  async steerTurn(input: TurnInput): Promise<void> {
+    const turnId = this.#mapper.turnId;
+    if (!turnId) throw new SteerRejected();
+    this.#mapper.expectSteer(input.inputId);
+    try {
+      await this.#server.request("turn/steer", {
+        threadId: this.nativeThreadId,
+        expectedTurnId: turnId,
+        input: this.#input(input),
+      });
+    } catch (error) {
+      this.#mapper.cancelSteer(input.inputId);
+      // The turn ended between our check and the request: the Host queues the input instead.
+      if (error instanceof RpcError && error.code === INVALID_REQUEST) throw new SteerRejected(error.message);
+      throw error;
+    }
+  }
+
+  async interruptTurn(): Promise<void> {
+    // Invalidate any pre-dispatch `startTurn` (e.g. awaiting `thread/settings/update`) so it cannot dispatch after stop.
+    this.#turnEpoch++;
+    for (const [requestId, pending] of this.#pending) {
+      if (pending.request.method !== "item/tool/requestUserInput") continue;
+      const claimed = this.#claimPending(requestId);
+      if (!claimed) continue;
+      void this.#deliverPending(claimed, { answers: {} }).catch(() => {});
+      if (!this.#closed) this.#emit({ type: "request.resolved", requestId });
+    }
+    if (this.#goalEnd) {
+      // Between two rounds of a goal: pause the goal, confirm no continuation started, and clean commands first.
+      const held = this.#goalEnd;
+      clearTimeout(held.timer);
+      this.#goalEnd = null;
+      this.#goalStopped = true;
+      this.#goalStopping = true;
+      this.#stopping = held.event.turnId;
+      await this.#stopGoalWait(held.event);
+      return;
+    }
+    if (this.#goalStart) {
+      // Waiting for Codex to start the goal's first turn: pause, verify no turn started, and clean commands first.
+      const { inputId, timer } = this.#goalStart;
+      clearTimeout(timer);
+      this.#goalStart = null;
+      this.#goalStopped = true;
+      this.#goalStopping = true;
+      await this.#stopGoalWait(
+        {
+          type: "turn.completed",
+          turnId: `${SYNTHETIC_GOAL_TURN_PREFIX}${inputId}`,
+          status: "interrupted",
+          error: null,
+          usage: null,
+          anchor: null,
+        },
+        inputId,
+      );
+      return;
+    }
+    if (this.#goalStopping) {
+      const liveId = this.#mapper.turnId;
+      if (!liveId) return;
+      this.#stopping = liveId;
+      await this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId: liveId });
+      return;
+    }
+    // Before turn/started, turn/start's answer may already have named the turn.
+    const turnId = this.#mapper.turnId ?? this.#handedOver?.turnId ?? null;
+    if (!turnId) return; // not known yet: the Host's stop deadline goes on to forceStop
+    this.#stopping = turnId;
+    await this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId });
+  }
+
+  /**
+   * The app-server is shared, so ending it is the last resort: first end the thread's commands and
+   * check with Codex that the turn is no longer in progress (and no active goal can spawn another). `restart` when
+   * any of those cannot be made sure of.
+   */
+  async forceStop(): Promise<ForceStopResult> {
+    this.#turnEpoch++;
+    const turnId = this.#mapper.turnId ?? this.#handedOver?.turnId ?? this.#stopping;
+    try {
+      if (!(await this.#endCommands())) return "restart";
+      if (this.#goalStopping || this.#mapper.goal?.status === "active") {
+        const goalRes = obj(await within(this.#server.request("thread/goal/get", { threadId: this.nativeThreadId })));
+        if (codexGoal(goalRes.goal, this.#mapper.goal)?.status === "active") return "restart";
+      }
+      // Handed over without an id to check by: Codex may be running it, unless a goal stop already confirmed
+      // the goal is no longer active and no turn is running.
+      if (turnId === null) {
+        if (this.#goalStopping) return (await this.#findInProgressTurn()) ? "restart" : "stopped";
+        return this.#handedOver ? "restart" : "stopped";
+      }
+      const page = obj(
+        await within(
+          this.#server.request("thread/turns/list", {
+            threadId: this.nativeThreadId,
+            limit: 10,
+            itemsView: "notLoaded",
+          }),
+        ),
+      );
+      const turns = (Array.isArray(page.data) ? page.data : []).map(obj);
+      if (turns.some((t) => t.status !== undefined && !TERMINAL_TURN_STATUSES.has(String(t.status)))) {
+        return "restart";
+      }
+      const turn = turns.find((t) => t.id === turnId);
+      return TERMINAL_TURN_STATUSES.has(String(turn?.status)) ? "stopped" : "restart";
+    } catch (error) {
+      this.#adapter.log(`codex thread ${this.nativeThreadId}: checking the forced stop failed: ${message(error)}`);
+      return "restart";
+    } finally {
+      await this.close();
+    }
+  }
+
+  async respondToRequest(requestId: string, answer: RuntimeAnswer): Promise<void> {
+    const pending = this.#claimPending(requestId);
+    if (!pending) throw new Error(`no open request ${requestId}`);
+    await this.#deliverPending(pending, codexAnswer(pending.request, answer));
+  }
+
+  /**
+   * Overrides go with the next turn/start, so a turn handed over keeps the mode it started with until it
+   * ends (from turn/start, before Codex even reports turn/started): the Host stops it when that is looser than
+   * the user now wants.
+   */
+  async setPermissionMode(mode: PermissionMode): Promise<AppliedPermissionMode> {
+    this.#mode = mode;
+    return { current: this.#turnMode ?? mode, next: mode };
+  }
+
+  async setModel(selection: ModelSelection): Promise<void> {
+    this.#adapter.resolveSelection(selection); // validates before anything changes
+    this.#selection = selection;
+  }
+
+  async mcpServers(): Promise<McpServer[]> {
+    // With a threadId this lists the thread's servers without starting new ones.
+    const result = obj(
+      await this.#server.request("mcpServerStatus/list", { threadId: this.nativeThreadId, detail: "toolsAndAuthOnly" }),
+    );
+    return arr(result.data).map((server) => ({
+      name: str(server.name) ?? "",
+      state:
+        server.authStatus === "notLoggedIn"
+          ? "needs_auth"
+          : server.toolsError
+            ? "failed"
+            : server.runtimeStatus === null || server.runtimeStatus === undefined
+              ? "unknown"
+              : "connected",
+      error: server.toolsError ? JSON.stringify(server.toolsError) : null,
+      source: str(server.pluginId),
+      toolCount: server.tools && typeof server.tools === "object" ? Object.keys(server.tools).length : null,
+    }));
+  }
+
+  async mcpLogin(server: string): Promise<McpLoginStart> {
+    const result = obj(
+      await this.#server.request("mcpServer/oauth/login", { name: server, threadId: this.nativeThreadId }),
+    );
+    const authorizationUrl = str(result.authorizationUrl);
+    if (!authorizationUrl) throw new Error(`codex returned no authorization URL for ${server}`);
+    this.#logins.set(server, str(result.loginId));
+    // Codex listens for the browser's redirect itself and reports the end (mcpServer/oauthLogin/completed).
+    return { authorizationUrl, callbackExpected: false };
+  }
+
+  async mcpSubmitCallback(): Promise<void> {
+    throw new Error("Codex completes MCP sign-in on its own; there is no callback to submit");
+  }
+
+  loginCompleted(params: Obj): void {
+    const server = str(params.name) ?? "";
+    if (!this.#logins.has(server)) return;
+    const loginId = this.#logins.get(server);
+    if (loginId && str(params.loginId) && str(params.loginId) !== loginId) return;
+    const threadId = str(params.threadId);
+    if (threadId && threadId !== this.nativeThreadId) return;
+    this.#logins.delete(server);
+    this.#emit({
+      type: "mcp.loginCompleted",
+      server,
+      success: params.success === true,
+      error: params.success === true ? null : (str(params.error) ?? "sign-in failed"),
+    });
+    void this.mcpServers().then(
+      (servers) => this.#emit({ type: "mcp.updated", servers }),
+      () => {},
+    );
+  }
+
+  /** The adapter is ending the app-server on the Host's behalf: nothing more is reported. */
+  abandon(): void {
+    this.#turnEpoch++;
+    this.#clearGoalTimers();
+    this.#closed = true;
+    this.#clearPendingTimers();
+  }
+
+  /** The app-server died: open requests are void, the running turn is lost. */
+  fail(reason: string): void {
+    if (this.#closed) return;
+    this.#turnEpoch++;
+    this.#clearGoalTimers();
+    this.#clearPendingTimers();
+    this.#emit({ type: "session.failed", message: reason });
+    this.#closed = true;
+    this.#adapter.forget(this.nativeThreadId);
+  }
+
+  /**
+   * The app-server is shared, so closing a session must stop its work explicitly: a running turn would go on
+   * (and keep editing files) after the Host forgot it. Interrupts it, then unsubscribes from the thread.
+   */
+  close(): Promise<void> {
+    if (this.#closed) return Promise.resolve();
+    this.#turnEpoch++;
+    this.#clearGoalTimers();
+    this.#closed = true;
+    this.#adapter.forget(this.nativeThreadId);
+    const done = this.#stop();
+    this.#adapter.closing(this.nativeThreadId, done);
+    return done;
+  }
+
+  #clearGoalTimers(): void {
+    if (this.#goalEnd) clearTimeout(this.#goalEnd.timer);
+    this.#goalEnd = null;
+    if (this.#goalStart) clearTimeout(this.#goalStart.timer);
+    this.#goalStart = null;
+    this.#goalStopping = false;
+    this.#goalPauseDone = false;
+    this.#goalStoppedEvent = null;
+  }
+
+  async #stop(): Promise<void> {
+    // Answer what is still open so Codex is not left waiting on a client that is gone.
+    for (const requestId of this.#pending.keys()) {
+      const pending = this.#claimPending(requestId);
+      if (!pending) continue;
+      const fallback =
+        pending.request.method === "item/tool/requestUserInput"
+          ? { answers: {} }
+          : codexAnswer(pending.request, { kind: "deny", message: null });
+      void this.#deliverPending(pending, fallback).catch(() => {});
+    }
+    const turnId = this.#mapper.turnId;
+    if (turnId) {
+      await bounded(this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId }));
+    }
+    await bounded(this.#server.request("thread/unsubscribe", { threadId: this.nativeThreadId }));
+  }
+
+  #text(text: string): UserInput {
+    return { type: "text", text, text_elements: [] };
+  }
+
+  /**
+   * The user's text (with the paths of file attachments), then the images as local files Codex reads itself, each
+   * after its number and name.
+   */
+  #input(input: TurnInput): UserInput[] {
+    const text = withFileAttachments(input.text, input.attachments);
+    const images = numberedImages(input.attachments).flatMap(({ label, image }): UserInput[] => [
+      this.#text(label),
+      { type: "localImage", path: image.path },
+    ]);
+    return [...(text ? [this.#text(text)] : []), ...images];
+  }
+}
+
+/** Extracts unique, valid cyber access program identifiers from `model/list`'s `availableAccessPrograms`. */
+export function extractCyberPrograms(raw: unknown): string[] | undefined {
+  const list = obj(raw).cyber;
+  if (!Array.isArray(list)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of list) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed || trimmed.length > 64 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** Converts Codex `model/list` and `experimentalFeature/list` results into Suco's `ModelInfo[]`. */
+export function parseCodexModels(modelList: unknown, featureEnabled: ReadonlyMap<string, boolean>): ModelInfo[] {
+  return arr(obj(modelList).data)
+    .filter((m) => m.hidden !== true)
+    .map((m) => {
+      const cyberPrograms = extractCyberPrograms(m.availableAccessPrograms);
+      return {
+        id: str(m.id) ?? str(m.model) ?? "",
+        label: str(m.displayName) ?? str(m.id) ?? "",
+        efforts: arr(m.supportedReasoningEfforts)
+          .map((e) => str(e.reasoningEffort))
+          .filter((e): e is Effort => e !== null && EFFORTS.has(e)),
+        defaultEffort: EFFORTS.has(str(m.defaultReasoningEffort) ?? "") ? (m.defaultReasoningEffort as Effort) : null,
+        speeds: arr(m.serviceTiers).map((t) => {
+          const id = str(t.id) ?? "";
+          const feature = TIER_FEATURES[id];
+          const enabled = feature === undefined ? undefined : featureEnabled.get(feature);
+          return {
+            id,
+            label: str(t.name) ?? id,
+            available: enabled ?? null,
+            disabledReason: enabled === false ? `${feature}_disabled` : null,
+            extraBilling: false,
+          };
+        }),
+        isDefault: m.isDefault === true,
+        ...(cyberPrograms ? { cyberPrograms } : {}),
+      };
+    });
+}
+
+export interface CodexResolvedSelection {
+  model: string;
+  effort: string | null;
+  serviceTier: string;
+  cyberAccessProgram: string | null;
+}
+
+/** Resolves model, effort, service tier and optional Cyber program against discovered Codex models. */
+export function resolveCodexSelection(
+  selection: ModelSelection,
+  models: readonly ModelInfo[] | null,
+): CodexResolvedSelection {
+  const model = models?.find((m) => m.id === selection.model);
+  const tier = selection.speed === null ? undefined : model?.speeds.find((s) => s.id === selection.speed);
+  if (selection.speed !== null && model && !tier) {
+    throw new Error(`${selection.model} has no speed tier "${selection.speed}"`);
+  }
+  // A tier the account cannot use would be dropped silently and run at standard speed.
+  if (tier?.available === false) {
+    throw new Error(`speed tier "${tier.id}" is not available on this account (${tier.disabledReason})`);
+  }
+  // An explicit effort keeps config.toml's model_reasoning_effort out of Suco's threads.
+  const effort = selection.effort ?? model?.defaultEffort ?? null;
+  // Forward Cyber when explicitly selected (including `"standard"`) and advertised for this model/account.
+  // Omitted (`undefined` / `null`) preserves Codex's automatic behavior.
+  const rawCyber = selection.cyber ?? null;
+  const cyberAccessProgram = rawCyber !== null && model?.cyberPrograms?.includes(rawCyber) ? rawCyber : null;
+  return { model: selection.model, effort, serviceTier: selection.speed ?? "default", cyberAccessProgram };
+}
+
+/**
+ * Reasoning summaries asked for on every thread and turn, whatever config.toml says (codex-cli 0.174.0: `"auto"` |
+ * `"concise"` | `"detailed"` | `"none"`). `auto` lets the API pick the level; checked on gpt-6-luna and gpt-6.2-sol
+ * (2026-12-09), where a turn with nothing to summarize just sends no summary.
+ */
+export const CODEX_REASONING_SUMMARY = "auto";
+
+/** The settings `thread/start`, `thread/resume` and `thread/fork` (a side chat's included) all start a thread with. */
+export function codexThreadParams(
+  input: Pick<OpenSessionInput, "cwd" | "permissionMode" | "suco">,
+  settings: { model: string; effort: string | null; serviceTier: string },
+): Record<string, unknown> {
+  const overrides = codexPermissionOverrides(input.permissionMode, input.cwd, settings.model, settings.effort);
+  return {
+    cwd: input.cwd,
+    model: settings.model,
+    serviceTier: settings.serviceTier,
+    approvalPolicy: overrides.approvalPolicy,
+    approvalsReviewer: overrides.approvalsReviewer,
+    sandbox: SANDBOX_MODES[overrides.sandboxPolicy.type],
+    config: {
+      model_reasoning_effort: settings.effort,
+      model_reasoning_summary: CODEX_REASONING_SUMMARY,
+      // Suco's server on top of the user's own; its tools are approved up front (no elicitation per call).
+      ...(input.suco
+        ? {
+            "mcp_servers.suco.url": input.suco.url,
+            "mcp_servers.suco.http_headers.Authorization": `Bearer ${input.suco.token}`,
+            "mcp_servers.suco.default_tools_approval_mode": "approve",
+          }
+        : {}),
+    },
+    ...(input.suco ? { developerInstructions: input.suco.instructions } : {}),
+  };
+}
+
+/**
+ * How a side chat's thread starts: a temporary fork of the main thread, which `ephemeral` allows only
+ * with `excludeTurns` (else -32600), or a new temporary thread; the thread's settings (model, tier, approval, sandbox,
+ * effort) passed as for any thread.
+ */
+export function codexSideRequest(
+  side: SideSessionInput,
+  common: Record<string, unknown>,
+): { method: "thread/fork" | "thread/start"; params: Record<string, unknown> } {
+  return side.mainNativeId
+    ? { method: "thread/fork", params: { threadId: side.mainNativeId, ...common, ephemeral: true, excludeTurns: true } }
+    : { method: "thread/start", params: { ...common, ephemeral: true } };
+}
+
+/** `thread/inject_items` items for a handoff package (Responses API messages). */
+export function codexHandoffItems(pkg: HandoffPackage): unknown[] {
+  return [
+    responseMessage("user", pkg.header),
+    ...pkg.records.map((r) => responseMessage(r.role, r.text)),
+    responseMessage("user", pkg.footer),
+  ];
+}
+
+function responseMessage(role: "user" | "assistant", text: string) {
+  return { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] };
+}
+
+/** The JSON-RPC result Codex expects for an approval, elicitation, or `requestUserInput` answer (0.177.1). */
+export function codexAnswer(request: ServerRequest, answer: RuntimeAnswer): unknown {
+  if (request.method === "item/tool/requestUserInput") {
+    if (answer.kind !== "user_input" || answer.action !== "submit") return { answers: {} };
+    const rawQuestions = Array.isArray(request.params.questions) ? request.params.questions.map(obj) : [];
+    const answers: Record<string, { answers: string[] }> = {};
+    for (const q of rawQuestions) {
+      const id = str(q.id);
+      if (!id || !Object.hasOwn(answer.answers, id)) continue;
+      const entry = answer.answers[id];
+      if (!entry) continue;
+      const rawOptions = Array.isArray(q.options) ? q.options.map(obj) : [];
+      const isTextOnly = rawOptions.length === 0;
+      const hasText = entry.text !== null && entry.text.trim() !== "";
+      if (isTextOnly) {
+        if (hasText) answers[id] = { answers: [`user_note: ${entry.text}`] };
+        continue;
+      }
+      if (entry.optionIds.length === 1) {
+        const optionId = entry.optionIds[0]!;
+        const matched = rawOptions.find((o) => str(o.label) === optionId);
+        answers[id] = { answers: [str(matched?.label) ?? optionId] };
+      } else if (Boolean(q.isOther) && entry.optionIds.length === 0 && hasText) {
+        answers[id] = { answers: ["None of the above", `user_note: ${entry.text}`] };
+      }
+    }
+    return { answers };
+  }
+  if (request.method === "mcpServer/elicitation/request") {
+    if (answer.kind === "elicitation") return { action: answer.action, content: answer.content, _meta: null };
+    return answer.kind === "approve"
+      ? { action: "accept", content: {}, _meta: null }
+      : { action: "decline", content: null, _meta: null };
+  }
+  if (answer.kind === "approve") return { decision: answer.scope === "session" ? "acceptForSession" : "accept" };
+  return { decision: "decline" };
+}
+
+/**
+ * Picks the final answer text from per-item `agentMessage` buffers collected during a one-off Codex completion:
+ * prefers the last non-empty `final_answer` item, then the last non-empty unphased item. `commentary`-only turns
+ * return `""` so process narration is never written as a conversation title.
+ */
+export function pickCodexCompleteText(messages: ReadonlyMap<string, CompleteMessageBuffer>): string {
+  let lastFinal = "";
+  let lastUnphased = "";
+  for (const msg of messages.values()) {
+    const text = (msg.completed ?? msg.deltas).trim();
+    if (!text) continue;
+    if (msg.phase === "final") lastFinal = text;
+    else if (msg.phase !== "commentary") lastUnphased = text;
+  }
+  return lastFinal || lastUnphased;
+}

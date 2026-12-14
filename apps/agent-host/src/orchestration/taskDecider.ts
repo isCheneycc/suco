@@ -1,0 +1,844 @@
+import { bindWorkspace } from "./workspaceDecider.ts";
+import { createHash } from "node:crypto";
+import {
+  ACTIVE_TASK_STATUSES,
+  type Command,
+  cutText,
+  MAX_DELEGATION_DEPTH,
+  MESSAGE_REFERENCES_MAX,
+  modelMentionsIn,
+  PARENT_REPORT_PREFIX,
+  SCOPE_PATHS_MAX,
+  type QueueEntry,
+  type RuntimeRequest,
+  type Task,
+  TASK_SUMMARY_MAX_LENGTH,
+  type Thread,
+  threadReferencesIn,
+  type Turn,
+} from "@suco/protocol";
+import { writeScopeNote } from "../delegation/writeScope.ts";
+import { atLeastAsStrict, delegatedMode } from "../harnesses/permissions.ts";
+import type { DecideContext } from "./decider.ts";
+import { requestTurn, requireLiveThread, startNext, type TurnMessage } from "./conversationDecider.ts";
+import {
+  queueAdded,
+  queueNow,
+  queueRemoved,
+  takeOrdinal,
+  takeTaskNumber,
+  taskEvent,
+  taskNow,
+  tasksRequestedNow,
+  turnStaged,
+} from "./staged.ts";
+import { CommandRejected, type EventDraft } from "./types.ts";
+import { waveFor, waveRequestOf } from "./waves.ts";
+
+// Delegated tasks: a child thread created for the task, a turn per generation (the task,
+// then each follow-up), and a wake-up queued on the requester when the child is done. Pure, like every decider: the
+// Suco MCP tools check who may do what and then dispatch these commands.
+//
+// Nesting: a child that delegates while working on its own task ties the new task to that task's generation
+// (`outerTaskId`, `outerGeneration`). Its task then settles only once every such task has reported back, by the
+// turn that takes in the last result.
+
+type Of<T extends Command["type"]> = Extract<Command, { type: T }>;
+type DelegationRequest = Extract<RuntimeRequest, { kind: "delegation_approval" }>;
+type WakeReason = "finished" | "denied" | "followup_denied" | "cancelled";
+
+const isActive = (task: Task) => ACTIVE_TASK_STATUSES.includes(task.status);
+
+/** Adds the running generation's elapsed time to `task.workMs`; unchanged when not running. */
+function accumulatedWorkMs(task: Task, now: number): number {
+  if (task.status !== "running" || task.startedAt === null) return task.workMs;
+  return task.workMs + Math.max(0, now - task.startedAt);
+}
+
+/**
+ * Whether the requester works on a request of the user's that names `target` with `@model` (`modelMention`): the
+ * delegation is then theirs ("你指定"), also from a later turn of the same request ("have @A do it, then
+ * @B review it": B is delegated once A's result woke the requester), and whatever the user locked it to (`;reply`
+ * asks for an in-place reply, yet the delegation still names their model). A follow-up from the requester's own
+ * requester is a new request, the agent's.
+ */
+function mentioned(ctx: DecideContext, requester: Thread, target: Task["target"]): boolean {
+  const latest = ctx.readModel.latestRequest(requester.id);
+  return (
+    latest?.kind === "user_message" &&
+    latest.origin === "user" &&
+    modelMentionsIn(latest.text).some((m) => m.provider === target.provider && m.model === target.model)
+  );
+}
+
+/**
+ * The conversations a task's text names that its requester may read (the user referenced them there with `@`): the
+ * child may read them too. A marker the requester could not read grants nothing.
+ */
+function inheritedReferences(ctx: DecideContext, requester: Thread, text: string, asOf?: number): string[] {
+  return threadReferencesIn(text).filter((id) => ctx.readModel.referencedThread(requester.id, id, asOf));
+}
+
+/**
+ * What a new child receives once it runs, as of when the task was asked for (`asOf`, its creation: then the count
+ * was checked; a conversation the requester came to read while the user decided is not passed on). At most
+ * `MESSAGE_REFERENCES_MAX`: a request from before that check could name more, and one message holds no more.
+ */
+function passedReferences(ctx: DecideContext, requester: Thread, text: string, asOf: number): string[] {
+  return inheritedReferences(ctx, requester, text, asOf).slice(0, MESSAGE_REFERENCES_MAX);
+}
+
+/**
+ * A task or follow-up passes on at most `MESSAGE_REFERENCES_MAX` conversations (one message holds no more): said to
+ * the agent before anything is created or asked of the user, not found when the event is written and the whole
+ * delegation is undone without a reason.
+ */
+function requireFewReferences(ctx: DecideContext, requester: Thread, text: string): void {
+  const count = inheritedReferences(ctx, requester, text).length;
+  if (count <= MESSAGE_REFERENCES_MAX) return;
+  throw new CommandRejected(
+    "too_many_references",
+    `the text names ${count} conversations to pass on; at most ${MESSAGE_REFERENCES_MAX} fit one task or follow-up: name fewer, or split the work`,
+  );
+}
+
+/** The agent of a thread delegated (Suco MCP `delegate_task`). */
+export function delegate(command: Of<"task.delegate">, ctx: DecideContext): EventDraft[] {
+  const requester = requireLiveThread(ctx.readModel, command.threadId);
+  // Delegated while working on a task: the new one belongs to that task's current generation.
+  const turn = ctx.readModel.activeTurn(requester.id);
+  // The settings bound every path that creates a task, not only the tool that usually computes this.
+  const permissionMode = delegatedMode(requester.permissionMode, ctx.readModel.settings(), command.permissionMode);
+  return createTask(ctx, requester, {
+    taskId: command.taskId,
+    childThreadId: command.childThreadId,
+    title: command.title,
+    task: command.task,
+    summary: command.summary,
+    contextMode: command.contextMode,
+    target: command.target,
+    permissionMode,
+    projectId: command.projectId,
+    writeScope: command.writeScope ?? null,
+    source: mentioned(ctx, requester, command.target) ? "user" : "agent",
+    needsApproval: command.needsApproval && !atLeastAsStrict(permissionMode, requester.permissionMode),
+    outerTaskId: turn?.taskId ?? null,
+    outerGeneration: turn?.taskId ? turn.generation : null,
+  });
+}
+
+interface NewTask {
+  taskId: string;
+  childThreadId: string;
+  title: string;
+  task: string;
+  summary: string | null;
+  contextMode: Task["contextMode"];
+  target: Task["target"];
+  permissionMode: Task["permissionMode"];
+  projectId: string | null;
+  writeScope: Task["writeScope"];
+  source: Task["source"];
+  needsApproval: boolean;
+  outerTaskId: string | null;
+  outerGeneration: number | null;
+}
+
+function createTask(ctx: DecideContext, requester: Thread, input: NewTask): EventDraft[] {
+  const { readModel, now } = ctx;
+  if (readModel.task(input.taskId)) throw new CommandRejected("task_exists", `task ${input.taskId} already exists`);
+  if (readModel.thread(input.childThreadId)) {
+    throw new CommandRejected("thread_exists", `thread ${input.childThreadId} already exists`);
+  }
+  // Checked here too, not only by the MCP tools, which list no delegating tools at the limit.
+  if (requester.depth >= MAX_DELEGATION_DEPTH) {
+    throw new CommandRejected("depth_exceeded", `a conversation at depth ${requester.depth} cannot delegate`);
+  }
+  if (input.projectId !== null && !readModel.project(input.projectId)) {
+    throw new CommandRejected("project_not_found", `project ${input.projectId} not found`);
+  }
+  requireFewReferences(ctx, requester, input.task);
+  const request = waveRequestOf(readModel.latestWaveMessage(requester.id));
+  const ownTask = readModel.taskOfChild(requester.id);
+  const wave = waveFor({
+    taskId: input.taskId,
+    title: input.title,
+    now,
+    outer: input.outerTaskId ? taskNow(ctx, input.outerTaskId) : undefined,
+    request,
+    requestTask: request?.taskId ? taskNow(ctx, request.taskId) : undefined,
+    ownTask: ownTask && taskNow(ctx, ownTask.id),
+  });
+  const task: Task = {
+    id: input.taskId,
+    requesterThreadId: requester.id,
+    childThreadId: input.childThreadId,
+    title: input.title,
+    task: input.task,
+    context: input.contextMode === "with_summary" ? input.summary : null,
+    projectId: input.projectId,
+    target: input.target,
+    contextMode: input.contextMode,
+    permissionMode: input.permissionMode,
+    writeScope: input.writeScope,
+    scopeCheck: null,
+    source: input.source,
+    generation: 1,
+    status: input.needsApproval ? "pending_approval" : "running",
+    summary: null,
+    error: null,
+    outerTaskId: input.outerTaskId,
+    outerGeneration: input.outerGeneration,
+    startedAt: input.needsApproval ? null : now,
+    workMs: 0,
+    resultTurnId: null,
+    ordinal: takeOrdinal(ctx, requester.id),
+    number: takeTaskNumber(ctx, requester.rootThreadId),
+    ...wave,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null,
+  };
+  const events: EventDraft[] = [taskEvent(ctx, task, true)];
+  if (input.needsApproval) {
+    events.push(approvalRequest(ctx, task, requester, null));
+    return events;
+  }
+  events.push(...spawnChild(ctx, task, requester));
+  return events;
+}
+
+/** Asks the user to allow a task (or a follow-up of one) to run looser than its requester. */
+function approvalRequest(
+  ctx: DecideContext,
+  task: Task,
+  requester: Thread,
+  pendingFollowup: DelegationRequest["followup"],
+  /** The model that will do the work: the child's current one for a follow-up. */
+  target: Task["target"] = task.target,
+): EventDraft {
+  const { now } = ctx;
+  return {
+    type: "request.opened",
+    payload: {
+      request: {
+        id: ctx.newId(),
+        runtimeInstanceId: null,
+        pendingVersion: 1,
+        threadId: requester.id,
+        turnId: null,
+        ordinal: takeOrdinal(ctx, requester.id),
+        request: {
+          kind: "delegation_approval",
+          taskId: task.id,
+          title: task.title,
+          task: pendingFollowup?.message ?? task.task,
+          target,
+          permissionMode: task.permissionMode,
+          requesterMode: requester.permissionMode,
+          projectId: task.projectId,
+          // A new task's are settled now, as counted: approving passes on just these.
+          ...(pendingFollowup ? {} : { references: inheritedReferences(ctx, requester, task.task) }),
+          followup: pendingFollowup,
+        },
+        status: "pending",
+        answer: null,
+        createdAt: now,
+        closedAt: null,
+      },
+    },
+  };
+}
+
+/** Creates the child thread and starts its first turn with the task (and the requester's summary, if any). */
+/** `references`: those its approval settled (absent: worked out now, or as of the task's creation for an old request). */
+function spawnChild(ctx: DecideContext, task: Task, requester: Thread, references?: readonly string[]): EventDraft[] {
+  const { now } = ctx;
+  const binding = bindWorkspace(ctx, task.projectId, task.childThreadId, requester);
+  const child: Thread = {
+    workspaceId: binding.workspace.id,
+    id: task.childThreadId,
+    projectId: task.projectId,
+    title: task.title,
+    parentThreadId: requester.id,
+    rootThreadId: requester.rootThreadId,
+    depth: requester.depth + 1,
+    origin: "delegation",
+    model: task.target,
+    permissionMode: task.permissionMode,
+    pinnedAt: null,
+    archivedAt: null,
+    archivedWith: null,
+    contextClearPending: false,
+    userMessagedAt: null,
+    promotedAt: null,
+    parentSummaryThrough: null,
+    parentSummaryAfter: null,
+    groupId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const body = task.writeScope ? `${task.task}\n\n${writeScopeNote(task.writeScope)}` : task.task;
+  const text = task.context
+    ? `Context from the conversation that delegated this task:\n${task.context}\n\nTask:\n${body}`
+    : body;
+  const message: TurnMessage = {
+    id: ctx.newId(),
+    text,
+    resources: [],
+    origin: "agent",
+    taskId: task.id,
+    generation: task.generation,
+    // From the task alone: the summary is the requester's own words, not what it asked the child to look at.
+    references: references
+      ? references.slice(0, MESSAGE_REFERENCES_MAX)
+      : passedReferences(ctx, requester, task.task, task.createdAt),
+  };
+  return [
+    ...binding.events,
+    { type: "thread.created", payload: { thread: child } },
+    ...requestTurn(ctx, child, message, "agent", ctx.newId(), child.model, binding.workspace.version),
+  ];
+}
+
+/**
+ * More work on a task, in the same child thread (Suco MCP `task_followup`). It is the task's next generation at
+ * once (an older wake-up still queued goes stale), tied to the task the requester works on now. The child runs in
+ * its own permission mode: looser than the requester's is now (either changed since), the user approves first.
+ */
+export function followup(command: Of<"task.followup">, ctx: DecideContext): EventDraft[] {
+  const { readModel, now } = ctx;
+  const task = requireTask(ctx, command.taskId);
+  const child = readModel.thread(task.childThreadId);
+  if (!child) throw new CommandRejected("task_not_started", `task ${task.id} has no child conversation`);
+  if (task.status === "pending_approval") {
+    throw new CommandRejected("task_not_started", `task ${task.id} waits for the user's approval`);
+  }
+  requireLiveThread(readModel, child.id);
+  const requester = requireLiveThread(readModel, task.requesterThreadId);
+  if (readModel.messageIdTaken(command.messageId)) {
+    throw new CommandRejected("message_exists", `message ${command.messageId} already exists`);
+  }
+  requireFewReferences(ctx, requester, command.message);
+  const turn = readModel.activeTurn(requester.id);
+  // Still the result its outer task waits for: a follow-up for other work would leave that task waiting forever.
+  const bound = task.outerTaskId ? taskNow(ctx, task.outerTaskId) : undefined;
+  if (
+    bound &&
+    bound.status === "running" &&
+    bound.generation === task.outerGeneration &&
+    (turn?.taskId !== bound.id || turn.generation !== bound.generation)
+  ) {
+    throw new CommandRejected(
+      "task_bound",
+      `task ${task.id} belongs to task ${bound.id}, still in progress: follow it up from that task's work`,
+    );
+  }
+  const next: Task = {
+    ...task,
+    generation: task.generation + 1,
+    outerTaskId: turn?.taskId ?? null,
+    outerGeneration: turn?.taskId ? turn.generation : null,
+    // The mode the follow-up may run in: the child's now (approved below when looser than the requester's).
+    permissionMode: child.permissionMode,
+    summary: null,
+    error: null,
+    workMs: accumulatedWorkMs(task, now),
+    resultTurnId: null,
+    updatedAt: now,
+    completedAt: null,
+  };
+  if (!atLeastAsStrict(child.permissionMode, requester.permissionMode)) {
+    const waiting: Task = { ...next, status: "pending_approval", startedAt: null };
+    // What it passes on is settled now, as counted: approving later passes on just these.
+    const references = inheritedReferences(ctx, requester, command.message);
+    const pending = { messageId: command.messageId, message: command.message, references };
+    return [taskEvent(ctx, waiting), approvalRequest(ctx, waiting, requester, pending, child.model)];
+  }
+  const references = inheritedReferences(ctx, requester, command.message);
+  return queueFollowup(ctx, next, child, command.messageId, command.message, references);
+}
+
+/**
+ * Runs generation `next` of the task with `message`, behind whatever the child is doing. `references`:
+ * the conversations it passes on, settled when it was asked for.
+ */
+function queueFollowup(
+  ctx: DecideContext,
+  next: Task,
+  child: Thread,
+  messageId: string,
+  message: string,
+  references: readonly string[],
+) {
+  const { now } = ctx;
+  // `startedAt` stays null while queued behind another turn in the child; `markTaskStarted` sets it when the turn starts.
+  const running: Task = { ...next, status: "running", startedAt: null, updatedAt: now };
+  const entry: QueueEntry = {
+    id: messageId,
+    threadId: child.id,
+    // Said again with each follow-up: the child's context may have been cleared since (`/clear`).
+    text: next.writeScope ? `${message}\n\n${writeScopeNote(next.writeScope)}` : message,
+    resources: [],
+    position: (queueNow(ctx, child.id).at(-1)?.position ?? 0) + 1,
+    steering: false,
+    pausedAt: null,
+    pauseReason: null,
+    origin: "agent",
+    taskId: running.id,
+    generation: running.generation,
+    references: references.slice(0, MESSAGE_REFERENCES_MAX),
+    guest: null,
+    createdAt: now,
+  };
+  return [taskEvent(ctx, running), queueAdded(ctx, entry), ...startNext(ctx, child, queueNow(ctx, child.id))];
+}
+
+/**
+ * A follow-up about to start in a child whose mode was loosened since it was allowed (beyond the requester's too):
+ * it does not start; the user approves the new mode first. `null` when it may start.
+ */
+export function followupNeedsApproval(ctx: DecideContext, entry: QueueEntry): EventDraft[] | null {
+  if (entry.origin !== "agent" || !entry.taskId) return null;
+  const { readModel, now } = ctx;
+  const task = taskNow(ctx, entry.taskId);
+  const child = readModel.thread(entry.threadId);
+  const requester = task && readModel.thread(task.requesterThreadId);
+  if (!task || !child || !requester || task.status !== "running" || task.generation !== entry.generation) return null;
+  const mode = child.permissionMode;
+  if (atLeastAsStrict(mode, task.permissionMode) || atLeastAsStrict(mode, requester.permissionMode)) return null;
+  const waiting: Task = {
+    ...task,
+    status: "pending_approval",
+    permissionMode: mode,
+    startedAt: null,
+    workMs: accumulatedWorkMs(task, now),
+    updatedAt: now,
+  };
+  return [
+    queueRemoved(ctx, entry),
+    taskEvent(ctx, waiting),
+    approvalRequest(
+      ctx,
+      waiting,
+      requester,
+      { messageId: entry.id, message: entry.text, references: entry.references },
+      child.model,
+    ),
+  ];
+}
+
+/** `task.cancel`: the client's, or Suco MCP `task_cancel` (which checked the caller is the requester). */
+export function cancel(command: Of<"task.cancel">, ctx: DecideContext): EventDraft[] {
+  const task = requireTask(ctx, command.taskId);
+  if (task.generation !== command.generation)
+    throw new CommandRejected("turn_stale", "the selected task generation changed");
+  return cancelTask(ctx, task, true);
+}
+
+/**
+ * Stops a task and the tasks below it, or withdraws the wake-up of one that finished but has not reported yet: a
+ * newer generation, so whatever the child still reports or a queued wake-up is stale. The child's task turn is
+ * stopped; a turn the user started there runs on. Nobody is woken, except (`notify`) a requester that is itself
+ * a child idly waiting on this task for its own task: it is told, so it can finish that task.
+ */
+export function cancelTask(
+  ctx: DecideContext,
+  task: Task,
+  notify: boolean,
+  seen = new Set<string>(),
+  /** A delete: only these threads are stopped and gone through; others (kept, archived on their own) run on. */
+  scope?: ReadonlySet<string>,
+): EventDraft[] {
+  const { readModel, now } = ctx;
+  const current = taskNow(ctx, task.id) ?? task;
+  if (seen.has(current.id)) return [];
+  seen.add(current.id);
+  const wakeUp = pendingWake(ctx, current);
+  if (!isActive(current) && !wakeUp) return [];
+  const cancelled: Task = {
+    ...current,
+    generation: current.generation + 1,
+    status: "cancelled",
+    workMs: accumulatedWorkMs(current, now),
+    updatedAt: now,
+    completedAt: now,
+  };
+  const events: EventDraft[] = [taskEvent(ctx, cancelled)];
+  if (wakeUp) events.push(queueRemoved(ctx, wakeUp));
+  for (const request of readModel.pendingRequests(current.requesterThreadId)) {
+    if (request.request.kind === "delegation_approval" && request.request.taskId === current.id) {
+      events.push({
+        type: "request.closed",
+        payload: { threadId: request.threadId, requestId: request.id, status: "cancelled", closedAt: now },
+      });
+    }
+  }
+  for (const entry of queueNow(ctx, current.childThreadId)) {
+    if (entry.taskId === current.id && entry.origin === "agent") events.push(queueRemoved(ctx, entry));
+  }
+  const inScope = !scope || scope.has(current.childThreadId);
+  const turn = inScope ? readModel.activeTurn(current.childThreadId) : undefined;
+  if (turn && turn.taskId === current.id && turn.interruptRequestedAt === null) {
+    events.push({
+      type: "turn.interruptRequested",
+      payload: { threadId: turn.threadId, turnId: turn.id, requestedAt: now },
+    });
+  }
+  if (inScope) {
+    for (const below of readModel.tasksRequestedBy(current.childThreadId)) {
+      if (!scope || scope.has(below.childThreadId)) events.push(...cancelTask(ctx, below, false, seen, scope));
+    }
+  }
+  if (notify && waitsIdly(ctx, cancelled)) events.push(...wake(ctx, cancelled, "cancelled"));
+  return events;
+}
+
+/**
+ * The thread is a child whose task waits only on tasks it delegated, with no turn of that task running: once
+ * nothing is left to wait for (they were stopped), its task ends as interrupted, as a stopped turn would have.
+ */
+export function settleIdleTask(ctx: DecideContext, threadId: string): EventDraft[] {
+  const own = ctx.readModel.taskOfChild(threadId);
+  const task = own && taskNow(ctx, own.id);
+  if (!task || task.status !== "running" || turnStaged(ctx, threadId)) return [];
+  // A turn of the task's current generation settles it when it ends; a turn of the user's own does not.
+  const turn = ctx.readModel.activeTurn(threadId);
+  if (turn && turn.taskId === task.id && turn.generation === task.generation) return [];
+  // A follow-up still queued is work to come, not waiting.
+  if (queueNow(ctx, threadId).some((e) => e.taskId === task.id && e.generation === task.generation)) return [];
+  if (waitsOnSubtasks(ctx, task)) return [];
+  return settle(ctx, task, "interrupted", null, null, false);
+}
+
+/**
+ * A turn's write-scope check, gathered into the task's: its files join those found before, its error
+ * replaces the last one. Turns are checked in order; one at or before the last checked is a repeat.
+ */
+export function recordScopeCheck(command: Of<"task.recordScopeCheck">, ctx: DecideContext): EventDraft[] {
+  const task = requireTask(ctx, command.taskId);
+  const turn = ctx.readModel.turn(command.turnId);
+  if (task.writeScope === null || turn?.taskId !== task.id) return [];
+  const before = task.scopeCheck;
+  const through = before?.throughTurnId ? ctx.readModel.turn(before.throughTurnId) : undefined;
+  if (through && turn.ordinal <= through.ordinal) return [];
+  const paths = [...new Set([...(before?.paths ?? []), ...command.paths])];
+  const scopeCheck: Task["scopeCheck"] = {
+    throughTurnId: turn.id,
+    paths: paths.slice(0, SCOPE_PATHS_MAX),
+    more: (before?.more ?? false) || command.more || paths.length > SCOPE_PATHS_MAX,
+    error: command.error ?? before?.error ?? null,
+  };
+  return [taskEvent(ctx, { ...task, scopeCheck, updatedAt: ctx.now })];
+}
+
+/** The id of the message a turn's `report_to_parent` queues on the parent: one per turn, known again on a retry. */
+export function reportMessageId(turnId: string): string {
+  return `report-${createHash("sha256").update(turnId).digest("hex").slice(0, 32)}`;
+}
+
+/**
+ * `report_to_parent`: the user asked the agent of a child conversation, in a turn of theirs there, to
+ * report to the conversation it came from. One message from Suco goes to the parent's queue, ahead of the rest like a
+ * wake-up and never steered in: it starts when the parent is idle, waits behind a running turn, and stays held while
+ * the user's stop (or a restart) holds that queue. A delegated child reports to its task's requester, and its task
+ * takes the report's summary, so the delegation block shows it; that one message is all the requester gets.
+ */
+export function reportToParent(command: Of<"thread.reportToParent">, ctx: DecideContext): EventDraft[] {
+  const { readModel, now } = ctx;
+  const child = requireLiveThread(readModel, command.threadId);
+  if (child.origin === "side") {
+    throw new CommandRejected(
+      "report_refused",
+      `side chat ${child.id} hands replies back from its panel, not by report`,
+    );
+  }
+  if (child.parentThreadId === null) {
+    throw new CommandRejected("parent_not_found", `thread ${child.id} has no parent conversation`);
+  }
+  const turn = readModel.activeTurn(child.id);
+  // Running: a turn its provider has not started yet (pending) has made no call, so this one is another's.
+  if (!turn || turn.id !== command.turnId || turn.status !== "running") {
+    throw new CommandRejected("report_refused", `turn ${command.turnId} is not the one running in ${child.id}`);
+  }
+  if (turn.interruptRequestedAt !== null) {
+    throw new CommandRejected("report_refused", "the user stopped this turn: do not report to the parent now");
+  }
+  // A task's turn reports back by itself when it ends; reporting from it too would tell the requester twice.
+  if (turn.taskId !== null) {
+    throw new CommandRejected(
+      "report_refused",
+      `this turn works on delegated task ${turn.taskId}: its result goes back to the requester by itself when the turn ends, so do not call report_to_parent`,
+    );
+  }
+  // Only the user asks for a report: not a wake-up, nor a model another one invited.
+  if (turn.requestedBy !== "user" || turn.guest?.invitedBy === "agent") {
+    throw new CommandRejected(
+      "report_refused",
+      "only a turn the user started in this conversation may report to the parent, when they ask for it",
+    );
+  }
+  const task = readModel.taskOfChild(child.id);
+  const parentId = task?.requesterThreadId ?? child.parentThreadId;
+  const parent = readModel.thread(parentId);
+  if (!parent) throw new CommandRejected("parent_not_found", `parent conversation ${parentId} not found`);
+  if (parent.archivedAt !== null) {
+    throw new CommandRejected("parent_archived", `parent conversation ${parent.id} is archived`);
+  }
+  const messageId = reportMessageId(turn.id);
+  if (readModel.messageIdTaken(messageId)) {
+    throw new CommandRejected(
+      "already_reported_in_turn",
+      "this turn has reported to the parent already: one report per turn; tell the user it was sent",
+    );
+  }
+  const events: EventDraft[] = [];
+  const current = task && taskNow(ctx, task.id);
+  if (current) {
+    events.push(taskEvent(ctx, { ...current, summary: command.summary ?? summarize(command.message), updatedAt: now }));
+  }
+  const queue = queueNow(ctx, parent.id);
+  // Held by the user's stop or a restart: it waits with the rest until the user resumes (a message stuck in an
+  // uncertain steer holds only itself).
+  const held = queue.find((e) => e.pausedAt !== null && e.pauseReason !== "steer_uncertain");
+  const entry: QueueEntry = {
+    id: messageId,
+    threadId: parent.id,
+    text: parentReportText(child, turn.model, current ?? null, command.message, command.summary ?? null),
+    resources: [],
+    position: (queue[0]?.position ?? 1) - 1,
+    steering: false,
+    pausedAt: held ? now : null,
+    pauseReason: held?.pauseReason ?? null,
+    origin: "system",
+    taskId: null,
+    generation: null,
+    // The child it is from: the parent's view names it, and its agent may read it (it is in the same tree anyway).
+    references: [child.id],
+    guest: null,
+    createdAt: now,
+  };
+  events.push(queueAdded(ctx, entry));
+  events.push(...startNext(ctx, parent, queueNow(ctx, parent.id)));
+  return events;
+}
+
+/** What the parent's agent reads when a child conversation reports to it (`report_to_parent`). */
+export function parentReportText(
+  child: Thread,
+  model: Pick<Task["target"], "provider" | "model">,
+  task: Task | null,
+  message: string,
+  summary: string | null,
+): string {
+  const title = child.title ? ` ("${child.title}")` : "";
+  const from = task
+    ? `the child working on task ${task.id} ("${task.title}") that you delegated, reporting after the user chatted there`
+    : "a conversation the user started from this one, not a task you delegated";
+  return (
+    `${PARENT_REPORT_PREFIX}${child.id}${title}, ${model.provider}/${model.model}, sent at the user's request: ${from}.\n` +
+    (summary ? `Summary: ${summary}\n` : "") +
+    `Report:\n${message}\n` +
+    `For more detail, call thread_read with threadId "${child.id}". Then continue: take the report into account, or ` +
+    `tell the user what you make of it.`
+  );
+}
+
+/** Marks a queued task generation as actively started once its child turn is created (`requestTurn`). */
+export function markTaskStarted(ctx: DecideContext, taskId: string, generation: number): EventDraft[] {
+  const task = taskNow(ctx, taskId);
+  if (!task || task.status !== "running" || task.generation !== generation || task.startedAt !== null) return [];
+  return [taskEvent(ctx, { ...task, startedAt: ctx.now, updatedAt: ctx.now })];
+}
+
+/**
+ * A turn working on a task ended. For the task's current generation, unless results of tasks it
+ * delegated meanwhile are still to come or to be read (the turn that reads the last one settles it), the task takes
+ * the turn's outcome and its requester is woken. Stale turns change nothing.
+ */
+export function taskTurnEnded(
+  ctx: DecideContext,
+  turn: Turn,
+  status: "completed" | "interrupted" | "failed",
+  error: string | null,
+  hold: boolean,
+  workEndAt = ctx.now,
+): EventDraft[] {
+  if (!turn.taskId) return [];
+  const task = taskNow(ctx, turn.taskId);
+  if (!task || task.status !== "running" || task.generation !== turn.generation) return [];
+  if (waitsOnSubtasks(ctx, task)) {
+    // Pause active timing while waiting on delegated subtasks so idle wait or Host downtime is not billed;
+    // the wake-up turn restarts `startedAt` via `markTaskStarted`.
+    if (task.startedAt === null) return [];
+    return [
+      taskEvent(ctx, {
+        ...task,
+        workMs: accumulatedWorkMs(task, workEndAt),
+        startedAt: null,
+        updatedAt: ctx.now,
+      }),
+    ];
+  }
+  return settle(ctx, task, status, error, turn.id, hold, workEndAt);
+}
+
+function settle(
+  ctx: DecideContext,
+  task: Task,
+  status: "completed" | "interrupted" | "failed",
+  error: string | null,
+  turnId: string | null,
+  hold: boolean,
+  workEndAt = ctx.now,
+): EventDraft[] {
+  const { readModel, now } = ctx;
+  const reply = turnId === null ? null : readModel.lastReply(task.childThreadId, turnId);
+  const done: Task = {
+    ...task,
+    status,
+    summary: reply === null ? null : summarize(reply),
+    error: status === "failed" ? error : null,
+    workMs: accumulatedWorkMs(task, workEndAt),
+    resultTurnId: turnId,
+    updatedAt: now,
+    completedAt: now,
+  };
+  return [taskEvent(ctx, done), ...wake(ctx, done, "finished", hold)];
+}
+
+/** Tasks the child delegated for this generation of `task` that are still running or whose result waits in its queue. */
+function waitsOnSubtasks(ctx: DecideContext, task: Task): boolean {
+  return tasksRequestedNow(ctx, task.childThreadId).some(
+    (sub) =>
+      sub.outerTaskId === task.id &&
+      sub.outerGeneration === task.generation &&
+      (isActive(sub) || pendingWake(ctx, sub) !== undefined),
+  );
+}
+
+/** The requester of `task` is a child working on the task `task` belongs to, with no turn of its own for it. */
+function waitsIdly(ctx: DecideContext, task: Task): boolean {
+  if (!task.outerTaskId) return false;
+  const outer = taskNow(ctx, task.outerTaskId);
+  if (!outer || outer.status !== "running" || outer.generation !== task.outerGeneration) return false;
+  if (turnStaged(ctx, task.requesterThreadId)) return false;
+  const turn = ctx.readModel.activeTurn(task.requesterThreadId);
+  return !turn || turn.taskId !== outer.id || turn.generation !== outer.generation;
+}
+
+/** The automatic wake-up for the task's current generation still queued on its requester. */
+function pendingWake(ctx: DecideContext, task: Task): QueueEntry | undefined {
+  return queueNow(ctx, task.requesterThreadId).find(
+    (e) => e.origin === "system" && e.taskId === task.id && e.generation === task.generation,
+  );
+}
+
+/** The user's answer to a delegation (or follow-up) that asked for a looser mode. */
+export function answerDelegation(ctx: DecideContext, request: DelegationRequest, approved: boolean): EventDraft[] {
+  const { readModel, now } = ctx;
+  const task = taskNow(ctx, request.taskId);
+  if (!task || task.status !== "pending_approval") return [];
+  const requester = readModel.thread(task.requesterThreadId);
+  if (!requester) return [];
+  if (request.followup) {
+    const child = readModel.thread(task.childThreadId);
+    if (approved && child && child.archivedAt === null && !readModel.messageIdTaken(request.followup.messageId)) {
+      // Loosened again while the user decided: what they approved no longer covers it, so they are asked again.
+      if (!atLeastAsStrict(child.permissionMode, request.permissionMode)) {
+        // Settled before the task's time moves on (a request from before they were kept has none yet).
+        const asked = {
+          ...request.followup,
+          references:
+            request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt),
+        };
+        const waiting: Task = { ...task, permissionMode: child.permissionMode, updatedAt: now };
+        return [taskEvent(ctx, waiting), approvalRequest(ctx, waiting, requester, asked, child.model)];
+      }
+      // A request from before references were kept: as of when it was asked (the task changed last then).
+      const references =
+        request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt);
+      return queueFollowup(ctx, task, child, request.followup.messageId, request.followup.message, references);
+    }
+    const denied: Task = { ...task, status: "denied", updatedAt: now, completedAt: now };
+    return [taskEvent(ctx, denied), ...wake(ctx, denied, "followup_denied")];
+  }
+  if (!approved) {
+    const denied: Task = { ...task, status: "denied", updatedAt: now, completedAt: now };
+    return [taskEvent(ctx, denied), ...wake(ctx, denied, "denied")];
+  }
+  // The project it was to run in was removed while the user decided: never run it somewhere else.
+  if (task.projectId !== null && !readModel.project(task.projectId)) {
+    const failed: Task = {
+      ...task,
+      status: "failed",
+      error: "The project this task was to run in was removed before the user approved it; it did not run.",
+      updatedAt: now,
+      completedAt: now,
+    };
+    return [taskEvent(ctx, failed), ...wake(ctx, failed, "finished")];
+  }
+  // The settings may have tightened while the user decided: the child gets what they allow now.
+  const permissionMode = delegatedMode(requester.permissionMode, readModel.settings(), task.permissionMode);
+  const running: Task = { ...task, permissionMode, status: "running", startedAt: now, updatedAt: now };
+  return [taskEvent(ctx, running), ...spawnChild(ctx, running, requester, request.references)];
+}
+
+/**
+ * Queues the wake-up on the requester, ahead of its other queued messages, and starts it when idle. `hold`
+ * (recovery): it waits, paused, like the rest of the queues after a restart.
+ */
+function wake(ctx: DecideContext, task: Task, why: WakeReason, hold = false): EventDraft[] {
+  const { readModel, now } = ctx;
+  const requester = readModel.thread(task.requesterThreadId);
+  if (!requester || requester.archivedAt !== null) return [];
+  const entry: QueueEntry = {
+    id: ctx.newId(),
+    threadId: requester.id,
+    text: wakeText(task, why),
+    resources: [],
+    position: (queueNow(ctx, requester.id)[0]?.position ?? 1) - 1,
+    steering: false,
+    pausedAt: hold ? now : null,
+    pauseReason: hold ? "host_restarted" : null,
+    origin: "system",
+    taskId: task.id,
+    generation: task.generation,
+    references: [],
+    guest: null,
+    createdAt: now,
+  };
+  const added = queueAdded(ctx, entry);
+  if (hold) return [added];
+  return [added, ...startNext(ctx, requester, queueNow(ctx, requester.id))];
+}
+
+/** What the requester's agent reads (ask it to report the result, not just the status). */
+export function wakeText(task: Task, why: WakeReason): string {
+  const who = `${task.target.provider}/${task.target.model}`;
+  const name = `delegated task ${task.id} ("${task.title}", ${who})`;
+  switch (why) {
+    case "denied":
+      return `[Suco] The user declined ${name}: it did not run. Continue without it, or ask the user.`;
+    case "followup_denied":
+      return `[Suco] The user declined your follow-up to ${name}: it did not run. Continue without it, or ask the user.`;
+    case "cancelled":
+      return `[Suco] ${name[0]!.toUpperCase()}${name.slice(1)} was cancelled; it will not report back. Continue without it.`;
+    default: {
+      const head = `[Suco] ${name[0]!.toUpperCase()}${name.slice(1)} ${task.status} (generation ${task.generation}).`;
+      const summary = task.summary ? `\nResult summary: ${cutText(task.summary, 500, "…")}` : "";
+      const error = task.error ? `\nError: ${cutText(task.error, 500, "…")}` : "";
+      return `${head}${summary}${error}\nCall task_status with taskId "${task.id}" to read the full result, then continue: report the result to the user, or act on it.`;
+    }
+  }
+}
+
+function summarize(text: string): string {
+  return cutText(text, TASK_SUMMARY_MAX_LENGTH, "…");
+}
+
+function requireTask(ctx: DecideContext, id: string): Task {
+  const task = taskNow(ctx, id);
+  if (!task) throw new CommandRejected("task_not_found", `task ${id} not found`);
+  return task;
+}

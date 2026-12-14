@@ -1,0 +1,300 @@
+// The delegations Tab: every task a conversation and everything below it
+// delegated, by wave (default) or by model, newest or oldest first, searched and filtered; and the steps "locate in
+// the conversation" goes through. Pure, for node:test: the panel passes the model labels in.
+import type { Task } from "@suco/protocol";
+import type { OrchestrationState } from "./orchestrationState.ts";
+import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
+
+export type DelegationSort = "newest" | "oldest";
+export type DelegationGrouping = "wave" | "model";
+export type DelegationFilter = "all" | "running" | "failed" | "chatted";
+
+export interface DelegationView {
+  query: string;
+  filter: DelegationFilter;
+  grouping: DelegationGrouping;
+  sort: DelegationSort;
+  /**
+   * Groups the user opened or closed against the default (closed, or open while a search or filter narrows the list).
+   * Cleared when the search, filter or grouping changes.
+   */
+  toggled: ReadonlySet<string>;
+}
+
+export interface DelegationEntry {
+  task: Task;
+  /** Indent in its group: how many of its outer tasks (the tasks that made its requester) the group shows above it. */
+  depth: number;
+  /** The child conversation exists (it is made once the task may run, and goes when deleted). */
+  childExists: boolean;
+  /** It had a child conversation, deleted since (one never made is not "deleted"). */
+  childDeleted: boolean;
+  /** The user wrote in the child conversation themselves ("我聊过"). */
+  chatted: boolean;
+  /** Waits on the user: the task's approval, or a request open in its child. */
+  waiting: boolean;
+}
+
+export interface DelegationTally {
+  total: number;
+  running: number;
+  waiting: number;
+  failed: number;
+}
+
+export type DelegationRow =
+  | {
+      kind: "group";
+      key: string;
+      groupKey: string;
+      /** The wave's words, or the model's name. */
+      title: string;
+      /** By model: whose model. */
+      provider: Task["target"]["provider"] | null;
+      /** By wave: when it began. */
+      startedAt: number | null;
+      tally: DelegationTally;
+      expanded: boolean;
+    }
+  | { kind: "task"; key: string; entry: DelegationEntry };
+
+/**
+ * Whether the task ever had its child conversation, made when it first runs. Not while its first generation never
+ * started (waiting for the first approval, that approval declined, or failed on it: its project was removed
+ * meanwhile), nor when it was stopped while it waited (a cancel bumps the generation: 2 with no start yet). From a
+ * follow-up on (generation 2 and up otherwise), it had one.
+ */
+export function childWasMade(task: Task): boolean {
+  if (task.startedAt !== null || task.workMs > 0 || task.scopeCheck !== null || task.resultTurnId !== null) return true;
+  if (task.generation === 1) return false;
+  return !(task.status === "cancelled" && task.generation === 2);
+}
+
+/** Total active or settled work duration for a task (ms), or `null` before it has worked. */
+export function taskElapsedMs(task: Task, now: number): number | null {
+  if (task.status === "running") {
+    if (task.startedAt !== null) return task.workMs + Math.max(0, now - task.startedAt);
+    return task.workMs > 0 ? task.workMs : null;
+  }
+  if (task.workMs > 0) return task.workMs;
+  if (task.startedAt !== null && task.completedAt !== null) return Math.max(0, task.completedAt - task.startedAt);
+  return null;
+}
+
+const EMPTY_TALLY: DelegationTally = { total: 0, running: 0, waiting: 0, failed: 0 };
+
+/** A task as the Tab and the live strip see it: whether its child is there, and whether it waits on the user. */
+export function delegationEntryOf(state: OrchestrationState, task: Task): DelegationEntry {
+  const child = state.threads.get(task.childThreadId);
+  const requests = state.pendingRequests.get(task.childThreadId) ?? [];
+  return {
+    task,
+    depth: 0,
+    childExists: child !== undefined,
+    childDeleted: child === undefined && childWasMade(task),
+    chatted: child?.userMessagedAt != null,
+    waiting:
+      task.status === "pending_approval" ||
+      requests.some((r) => isPendingBlockingRequest(r) && requestLinkedTaskId(r.request) === null),
+  };
+}
+
+function tallyOf(entries: readonly DelegationEntry[]): DelegationTally {
+  const tally = { ...EMPTY_TALLY };
+  for (const e of entries) {
+    tally.total++;
+    if (e.task.status === "running") tally.running++;
+    if (e.waiting) tally.waiting++;
+    if (e.task.status === "failed") tally.failed++;
+  }
+  return tally;
+}
+
+/** The Tab's badge and the filters' counts, over `tasks`. */
+export function delegationTally(
+  state: OrchestrationState,
+  tasks: readonly Task[],
+): DelegationTally & { chatted: number } {
+  const entries = tasks.map((t) => delegationEntryOf(state, t));
+  return { ...tallyOf(entries), chatted: entries.filter((e) => e.chatted).length };
+}
+
+/** "运行中" takes in what waits on the user too: an approval, or a request open in the child. */
+const isRunning = (e: DelegationEntry) => e.task.status === "running" || e.waiting;
+
+function passesFilter(e: DelegationEntry, filter: DelegationFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "running":
+      return isRunning(e);
+    case "failed":
+      return e.task.status === "failed";
+    case "chatted":
+      return e.chatted;
+  }
+}
+
+/**
+ * Whether the search matches: `#12` is that number alone; digits match that number or text with them; other words
+ * match the title, the task text or the model's name (with its provider's), ignoring case.
+ */
+export function matchesQuery(task: Task, query: string, modelLabel: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (q === "") return true;
+  const numbered = /^#\s*(\d+)$/.exec(q);
+  if (numbered) return task.number === Number(numbered[1]);
+  if (/^\d+$/.test(q) && task.number === Number(q)) return true;
+  return [task.title, task.task, modelLabel].some((text) => text.toLowerCase().includes(q));
+}
+
+/** Whether the search or a filter narrows the list (groups then open by default). */
+export const narrowed = (view: Pick<DelegationView, "query" | "filter">) =>
+  view.query.trim() !== "" || view.filter !== "all";
+
+const byNumber = (sort: DelegationSort) => (a: DelegationEntry, b: DelegationEntry) =>
+  sort === "oldest" ? a.task.number - b.task.number : b.task.number - a.task.number;
+
+/**
+ * A group's entries as a tree: a task under the task whose child conversation delegated it, when the group shows that
+ * one too; siblings in the chosen order.
+ */
+function asTree(entries: DelegationEntry[], sort: DelegationSort): DelegationEntry[] {
+  const byChild = new Map(entries.map((e) => [e.task.childThreadId, e]));
+  const children = new Map<string, DelegationEntry[]>();
+  const roots: DelegationEntry[] = [];
+  for (const e of entries) {
+    const parent = byChild.get(e.task.requesterThreadId);
+    if (parent && parent !== e) {
+      const list = children.get(parent.task.id);
+      if (list) list.push(e);
+      else children.set(parent.task.id, [e]);
+    } else roots.push(e);
+  }
+  const out: DelegationEntry[] = [];
+  const seen = new Set<string>();
+  const walk = (e: DelegationEntry, depth: number) => {
+    if (seen.has(e.task.id)) return;
+    seen.add(e.task.id);
+    out.push({ ...e, depth });
+    for (const kid of (children.get(e.task.id) ?? []).toSorted(byNumber(sort))) walk(kid, depth + 1);
+  };
+  for (const root of roots.toSorted(byNumber(sort))) walk(root, 0);
+  return out;
+}
+
+export interface DelegationList {
+  rows: DelegationRow[];
+  /** Tasks the search and filter let through. */
+  matched: number;
+}
+
+export function buildDelegationRows(
+  state: OrchestrationState,
+  tasks: readonly Task[],
+  view: DelegationView,
+  modelLabel: (task: Task) => string,
+  /** Every group open, whatever the view says (the order "上一条 / 下一条" go through). */
+  expandAll = false,
+): DelegationList {
+  const entries = tasks
+    .map((t) => delegationEntryOf(state, t))
+    .filter((e) => passesFilter(e, view.filter) && matchesQuery(e.task, view.query, modelLabel(e.task)));
+
+  const groups = new Map<
+    string,
+    { title: string; provider: Task["target"]["provider"] | null; startedAt: number | null; entries: DelegationEntry[] }
+  >();
+  for (const e of entries) {
+    const t = e.task;
+    const key = view.grouping === "wave" ? `wave:${t.waveId}` : `model:${t.target.provider}/${t.target.model}`;
+    let group = groups.get(key);
+    if (!group) {
+      group =
+        view.grouping === "wave"
+          ? { title: t.waveTitle, provider: null, startedAt: t.waveStartedAt, entries: [] }
+          : { title: modelLabel(t), provider: t.target.provider, startedAt: null, entries: [] };
+      groups.set(key, group);
+    }
+    group.entries.push(e);
+  }
+  // Groups in the order of their first task (the lowest number), as the entries go.
+  const first = (list: DelegationEntry[]) => Math.min(...list.map((e) => e.task.number));
+  const ordered = [...groups].toSorted(([, a], [, b]) =>
+    view.sort === "oldest" ? first(a.entries) - first(b.entries) : first(b.entries) - first(a.entries),
+  );
+  const openByDefault = narrowed(view);
+  const rows: DelegationRow[] = [];
+  for (const [groupKey, group] of ordered) {
+    const expanded = expandAll || openByDefault !== view.toggled.has(groupKey);
+    rows.push({
+      kind: "group",
+      key: `group:${groupKey}`,
+      groupKey,
+      title: group.title,
+      provider: group.provider,
+      startedAt: group.startedAt,
+      tally: tallyOf(group.entries),
+      expanded,
+    });
+    if (!expanded) continue;
+    const list =
+      view.grouping === "wave" ? asTree(group.entries, view.sort) : group.entries.toSorted(byNumber(view.sort));
+    for (const entry of list) rows.push({ kind: "task", key: `task:${entry.task.id}`, entry });
+  }
+  return { rows, matched: entries.length };
+}
+
+/**
+ * The child conversations "上一条 / 下一条" in the side panel go through: the tasks as the Tab lists them (its search,
+ * filter, grouping and order, every group open), those whose child is there. When `current` is not among them (opened
+ * from elsewhere while the Tab is narrowed), every task in the Tab's order.
+ */
+export function delegationOrder(
+  state: OrchestrationState,
+  tasks: readonly Task[],
+  view: DelegationView,
+  modelLabel: (task: Task) => string,
+  current: string,
+): string[] {
+  const children = (v: DelegationView) =>
+    buildDelegationRows(state, tasks, v, modelLabel, true).rows.flatMap((row) =>
+      row.kind === "task" && row.entry.childExists ? [row.entry.task.childThreadId] : [],
+    );
+  const shown = children(view);
+  return shown.includes(current) ? shown : children({ ...view, query: "", filter: "all" });
+}
+
+// ---------- "定位到主对话" ----------
+
+/** What the requester's conversation has loaded, as far as locating needs it (`ConversationLoad`). */
+export type LoadedConversation =
+  | undefined
+  | { status: "loading" }
+  | { status: "failed"; error: string; forbidden: boolean }
+  | {
+      status: "ready";
+      state: { hasMore: boolean; oldestOrdinal: number | null };
+      loadingOlder: boolean;
+      olderError: string | null;
+    };
+
+/**
+ * The next step to bring the delegation block at `ordinal` into the loaded conversation: wait (loading), load the page
+ * before the oldest one, show it (loaded far enough back), or stop on a failure with its error.
+ */
+export type LocateStep =
+  | { kind: "wait" }
+  | { kind: "loadOlder" }
+  | { kind: "show" }
+  | { kind: "failed"; error: string; retry: "history" | "older" | null };
+
+export function locateStep(load: LoadedConversation, ordinal: number): LocateStep {
+  if (load === undefined || load.status === "loading") return { kind: "wait" };
+  if (load.status === "failed") return { kind: "failed", error: load.error, retry: load.forbidden ? null : "history" };
+  const { state } = load;
+  if (!state.hasMore || (state.oldestOrdinal !== null && state.oldestOrdinal <= ordinal)) return { kind: "show" };
+  if (load.olderError !== null) return { kind: "failed", error: load.olderError, retry: "older" };
+  if (load.loadingOlder) return { kind: "wait" };
+  return { kind: "loadOlder" };
+}

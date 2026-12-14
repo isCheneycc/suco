@@ -1,0 +1,261 @@
+// Stale-while-revalidate (SWR) cache of ready provider model catalogs and last resolved default model.
+// Pure (no NSH imports) so node:test covers corruption recovery, live override, disabled filtering,
+// and immediate withdrawal when live detection reports any failure or sign-out.
+import { ModelInfo, ModelSelection, ProviderCapabilities, ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import { z } from "zod";
+import { isProviderDisabled } from "./providerMeta.ts";
+
+export const PROVIDER_CACHE_STORAGE_KEY = "suco.providerCache.v1";
+
+export const CachedProvider = z.object({
+  provider: ProviderId,
+  displayName: z.string(),
+  capabilities: ProviderCapabilities,
+  models: z.array(ModelInfo).min(1),
+});
+export type CachedProvider = z.infer<typeof CachedProvider>;
+
+export const ProviderCacheData = z.object({
+  version: z.literal(1),
+  providers: z.array(CachedProvider),
+  defaultModel: ModelSelection.nullable(),
+});
+export type ProviderCacheData = z.infer<typeof ProviderCacheData>;
+
+export const EMPTY_PROVIDER_CACHE: ProviderCacheData = {
+  version: 1,
+  providers: [],
+  defaultModel: null,
+};
+
+/** Parses persisted provider cache JSON; tolerates corruption and skips invalid individual providers. */
+export function parseProviderCache(raw: string | null): ProviderCacheData {
+  if (!raw) return EMPTY_PROVIDER_CACHE;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return EMPTY_PROVIDER_CACHE;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return EMPTY_PROVIDER_CACHE;
+  const obj = parsed as { version?: unknown; providers?: unknown; defaultModel?: unknown };
+  if (obj.version !== 1 || !Array.isArray(obj.providers)) return EMPTY_PROVIDER_CACHE;
+
+  const providers: CachedProvider[] = [];
+  const seen = new Set<string>();
+  for (const item of obj.providers) {
+    const res = CachedProvider.safeParse(item);
+    if (!res.success || seen.has(res.data.provider)) continue;
+    seen.add(res.data.provider);
+    providers.push(res.data);
+  }
+
+  let defaultModel: ModelSelection | null = null;
+  if (obj.defaultModel !== null && obj.defaultModel !== undefined) {
+    const res = ModelSelection.safeParse(obj.defaultModel);
+    if (res.success) defaultModel = res.data;
+  }
+
+  return { version: 1, providers, defaultModel };
+}
+
+export function serializeProviderCache(data: ProviderCacheData): string {
+  return JSON.stringify(data);
+}
+
+function defaultModelFromReady(
+  snapshots: readonly ProviderSnapshot[],
+  disabledProviders?: readonly ProviderId[] | null,
+): ModelSelection | null {
+  for (const snapshot of snapshots) {
+    if (isProviderDisabled(snapshot.provider, disabledProviders)) continue;
+    if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
+    const model = snapshot.models.find((m) => m.isDefault) ?? snapshot.models[0]!;
+    return { provider: snapshot.provider, model: model.id, effort: null, speed: null, ultracode: false };
+  }
+  return null;
+}
+
+/**
+ * Merges live Host snapshots into the persisted SWR cache:
+ * - Ready providers with models update/populate their cached catalog.
+ * - Providers that report uninstalled/signed-out/outdated/error/discoveryError are evicted immediately.
+ * - Providers absent from the live registry (e.g. removed providers) are dropped.
+ * - Providers still `checking` or discovering keep their previous cached entry until settled.
+ */
+export function mergeLiveIntoProviderCache(
+  prev: ProviderCacheData,
+  live: readonly ProviderSnapshot[],
+  disabledProviders?: readonly ProviderId[] | null,
+): ProviderCacheData {
+  const prevById = new Map(prev.providers.map((p) => [p.provider, p]));
+  const nextProviders: CachedProvider[] = [];
+
+  for (const s of live) {
+    if (isProviderDisabled(s.provider, disabledProviders)) {
+      const kept = prevById.get(s.provider);
+      if (kept) nextProviders.push(kept);
+      continue;
+    }
+    if (s.status.state === "ready" && s.models !== null && s.models.length > 0 && s.discoveryError === null) {
+      nextProviders.push({
+        provider: s.provider,
+        displayName: s.displayName,
+        capabilities: s.capabilities,
+        models: s.models,
+      });
+      continue;
+    }
+    const pending =
+      s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null);
+    if (pending) {
+      const kept = prevById.get(s.provider);
+      if (kept) nextProviders.push(kept);
+    }
+    // Any settled failure (`not_installed`, `not_logged_in`, `version_too_old`, `error`, `discoveryError`, empty models)
+    // omits the provider so stale catalogs are evicted immediately.
+  }
+
+  const liveDefault = defaultModelFromReady(live, disabledProviders);
+  let nextDefault: ModelSelection | null = liveDefault;
+  if (!nextDefault) {
+    // Keep previous default while its provider is still cached and not disabled; else pick first enabled cached default.
+    const cachedEnabled = nextProviders.filter((p) => !isProviderDisabled(p.provider, disabledProviders));
+    if (
+      prev.defaultModel &&
+      cachedEnabled.some(
+        (p) => p.provider === prev.defaultModel!.provider && p.models.some((m) => m.id === prev.defaultModel!.model),
+      )
+    ) {
+      nextDefault = prev.defaultModel;
+    } else if (cachedEnabled.length > 0) {
+      const first = cachedEnabled[0]!;
+      const model = first.models.find((m) => m.isDefault) ?? first.models[0]!;
+      nextDefault = { provider: first.provider, model: model.id, effort: null, speed: null, ultracode: false };
+    }
+  }
+
+  return { version: 1, providers: nextProviders, defaultModel: nextDefault };
+}
+
+function cachedToSnapshot(cached: CachedProvider): ProviderSnapshot {
+  return {
+    provider: cached.provider,
+    displayName: cached.displayName,
+    setup: null,
+    status: {
+      state: "ready",
+      version: "",
+      executable: "",
+      account: { label: null, plan: null, billing: "unknown" },
+    },
+    models: cached.models,
+    commands: null,
+    plugins: null,
+    discoveryError: null,
+    quota: null,
+    capabilities: cached.capabilities,
+    updatedAt: 0,
+  };
+}
+
+/**
+ * Returns enabled provider snapshots for model pickers and `@` mentions, using cached catalogs ONLY while
+ * live snapshots are not yet connected (`live === null`) or a provider is still `checking` / discovering.
+ * Any live failure, sign-out, discovery error, or disabled setting takes precedence immediately.
+ */
+export function effectiveModelProviders(
+  live: readonly ProviderSnapshot[] | null,
+  cache: ProviderCacheData,
+  disabledProviders?: readonly ProviderId[] | null,
+): ProviderSnapshot[] {
+  const cachedById = new Map(cache.providers.map((p) => [p.provider, p]));
+  if (live === null) {
+    return cache.providers.filter((p) => !isProviderDisabled(p.provider, disabledProviders)).map(cachedToSnapshot);
+  }
+  const result: ProviderSnapshot[] = [];
+  for (const s of live) {
+    if (isProviderDisabled(s.provider, disabledProviders)) continue;
+    const pending =
+      s.status.state === "checking" || (s.status.state === "ready" && s.models === null && s.discoveryError === null);
+    if (pending) {
+      const cached = cachedById.get(s.provider);
+      if (cached && cached.models.length > 0) {
+        result.push({
+          ...s,
+          displayName: s.displayName || cached.displayName,
+          status:
+            s.status.state === "ready"
+              ? s.status
+              : {
+                  state: "ready",
+                  version: "",
+                  executable: "",
+                  account: { label: null, plan: null, billing: "unknown" },
+                },
+          models: cached.models,
+        });
+        continue;
+      }
+    }
+    result.push(s);
+  }
+  return result;
+}
+
+export function isProviderRejectedByLive(
+  provider: ProviderId,
+  live: readonly ProviderSnapshot[] | null,
+  disabledProviders?: readonly ProviderId[] | null,
+): boolean {
+  if (isProviderDisabled(provider, disabledProviders)) return true;
+  if (live === null) return false;
+  const snapshot = live.find((p) => p.provider === provider);
+  if (!snapshot) return true;
+  if (snapshot.status.state === "checking") return false;
+  if (snapshot.status.state !== "ready") return true;
+  if (snapshot.discoveryError !== null) return true;
+  if (snapshot.models !== null && snapshot.models.length === 0) return true;
+  return false;
+}
+
+/**
+ * Resolves the Home composer's initial model immediately at launch (SWR) without waiting for Host detection,
+ * while immediately withdrawing any cached choice if live snapshots reject or disable that provider.
+ */
+export function resolveHomeDefaultModel(args: {
+  settingsDefault: ModelSelection | null;
+  live: readonly ProviderSnapshot[] | null;
+  cache: ProviderCacheData;
+  disabledProviders?: readonly ProviderId[] | null;
+}): ModelSelection | null {
+  const { settingsDefault, live, cache, disabledProviders } = args;
+  if (settingsDefault && !isProviderRejectedByLive(settingsDefault.provider, live, disabledProviders)) {
+    return settingsDefault;
+  }
+  const effective = effectiveModelProviders(live, cache, disabledProviders);
+  const fromEffective = defaultModelFromReady(effective, disabledProviders);
+  if (fromEffective) return fromEffective;
+  if (cache.defaultModel && !isProviderRejectedByLive(cache.defaultModel.provider, live, disabledProviders)) {
+    return cache.defaultModel;
+  }
+  return null;
+}
+
+/**
+ * Resolves the Home composer's active selection: honors a user's manual `homeChoice` only while its provider
+ * is not disabled or rejected by live snapshots; otherwise falls back to `resolveHomeDefaultModel` (R2-2).
+ */
+export function resolveHomeModel(args: {
+  homeChoice: ModelSelection | null;
+  settingsDefault: ModelSelection | null;
+  live: readonly ProviderSnapshot[] | null;
+  cache: ProviderCacheData;
+  disabledProviders?: readonly ProviderId[] | null;
+}): ModelSelection | null {
+  const { homeChoice, settingsDefault, live, cache, disabledProviders } = args;
+  if (homeChoice && !isProviderRejectedByLive(homeChoice.provider, live, disabledProviders)) {
+    return homeChoice;
+  }
+  return resolveHomeDefaultModel({ settingsDefault, live, cache, disabledProviders });
+}

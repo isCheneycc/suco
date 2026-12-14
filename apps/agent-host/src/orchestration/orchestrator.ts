@@ -1,0 +1,288 @@
+import { join } from "node:path";
+import { ResourceStore } from "../resources/store.ts";
+import { RestorePlans } from "../checkpoints/restorePlans.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { Command, type CommandAck, Id, type OrchestrationEvent, type RequestDeliveryStatus } from "@suco/protocol";
+import { type Database, environmentId, transaction } from "../storage/db.ts";
+import { defaultScratchRoot } from "../storage/workspaces.ts";
+import { decide } from "./decider.ts";
+import { EventStore } from "./eventStore.ts";
+import { project } from "./projector.ts";
+import { ReadModel } from "./readModel.ts";
+import { CommandRejected, type Reactor } from "./types.ts";
+
+export interface OrchestratorOptions {
+  scratchRoot?: string;
+  resourcesRoot?: string;
+  /** Maps committed events to outbox effects; none by default. */
+  reactor?: Reactor;
+  now?: () => number;
+  newId?: () => string;
+  /** A listener threw after a commit; the commit itself stands. */
+  onListenerError?: (error: unknown) => void;
+}
+
+/** A command with its id: a client's (validated as `CommandEnvelope` by the RPC layer) or an internal one. */
+export interface Envelope {
+  commandId: string;
+  command: Command;
+  /** Bound by the Host before path resolution or secret redaction. Never read from the wire. */
+  identity?: CommandIdentity;
+  rpcResult?: unknown;
+}
+
+export interface CommandIdentity {
+  actorId: string;
+  digest: string;
+}
+
+export function assertSameCommand(stored: CommandIdentity, incoming: CommandIdentity) {
+  if (stored.actorId !== incoming.actorId || stored.digest !== incoming.digest) {
+    throw new CommandRejected("command_conflict", "command id belongs to a different actor or intent");
+  }
+}
+
+// JSON object order is immaterial. Array order (messages, choices, etc.) is significant.
+function canonical(_key: string, value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(
+    Object.keys(value)
+      .toSorted()
+      .map((key) => [key, (value as Record<string, unknown>)[key]]),
+  );
+}
+
+/** In-memory only. Delayed execution must recheck the issuing device, even after the socket has closed. */
+export type CommittedListener = (events: readonly OrchestrationEvent[], authorize?: () => void) => void;
+
+/**
+ * Command → events → projections + command receipt + outbox, all in one SQLite transaction.
+ * Dispatch is synchronous end to end, so commands are serialized by construction and listeners see events in
+ * sequence order right after they commit.
+ */
+export class Orchestrator {
+  readonly environmentId: string;
+  readonly #scratchRoot: string;
+  readonly resources: ResourceStore;
+  readonly readModel: ReadModel;
+  readonly events: EventStore;
+  readonly restorePlans: RestorePlans;
+  readonly #db: Database;
+  readonly #reactor: Reactor;
+  readonly #now: () => number;
+  readonly #newId: () => string;
+  readonly #listeners = new Set<CommittedListener>();
+  readonly #onListenerError: (error: unknown) => void;
+
+  constructor(db: Database, options: OrchestratorOptions = {}) {
+    this.#db = db;
+    this.environmentId = environmentId(db);
+    this.#scratchRoot = options.scratchRoot ?? defaultScratchRoot(db);
+    this.readModel = new ReadModel(db);
+    this.resources = new ResourceStore(options.resourcesRoot ?? join(this.#scratchRoot, "resources"), this, db);
+    this.events = new EventStore(db);
+    this.#reactor = options.reactor ?? (() => []);
+    this.#now = options.now ?? Date.now;
+    this.#newId = options.newId ?? randomUUID;
+    this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
+    this.restorePlans = new RestorePlans(db, this.environmentId, this.#onListenerError);
+  }
+
+  /**
+   * Commits a command. Throws `CommandRejected` (nothing written) when the command is invalid in the current
+   * state. A commandId that was already committed returns its stored result without running it again.
+   */
+  dispatch(envelope: Envelope, authorize?: () => void): CommandAck {
+    return this.dispatchAll([envelope], undefined, authorize)[0]!;
+  }
+
+  /**
+   * Commits several commands in one transaction, all or nothing: if any is rejected, none is written.
+   * `alsoInTransaction` runs inside the same transaction after the commands (the Effect Worker marks its outbox
+   * row done there, so an effect's commands and its completion commit together).
+   */
+  dispatchAll(
+    envelopes: readonly Envelope[],
+    alsoInTransaction?: () => void,
+    authorize?: () => void,
+    afterCommit?: (acks: CommandAck[]) => void,
+  ): CommandAck[] {
+    const committed: OrchestrationEvent[] = [];
+    const acks = transaction(this.#db, () => {
+      const results = envelopes.map((envelope) => this.#apply(envelope, committed));
+      alsoInTransaction?.();
+      return results;
+    });
+    afterCommit?.(acks);
+    if (committed.length > 0) {
+      for (const listener of this.#listeners) {
+        try {
+          listener(committed, authorize);
+        } catch (error) {
+          this.#onListenerError(error);
+        }
+      }
+    }
+    return acks;
+  }
+
+  identity(actorId: string, intent: unknown): CommandIdentity {
+    const digest = createHash("sha256")
+      .update(JSON.stringify([this.environmentId, intent], canonical))
+      .digest("hex");
+    return { actorId, digest };
+  }
+
+  clearScope(): string {
+    return this.identity("host", [
+      "clear",
+      this.events.headSequence(),
+      this.events.meta("clear_epoch"),
+      this.resources.ids().toSorted(),
+    ]).digest;
+  }
+
+  rpcResult(commandId: string, identity: CommandIdentity): unknown {
+    if (!this.receipt(commandId, identity)) return undefined;
+    const result = this.#db
+      .prepare("SELECT result_json FROM command_receipts WHERE command_id=?")
+      .get(commandId)?.result_json;
+    if (typeof result !== "string") throw new CommandRejected("command_conflict", "no RPC result for this command");
+    return JSON.parse(result);
+  }
+
+  /** RPCs such as a stop of an already completed turn can succeed without a domain event. */
+  recordResult(commandId: string, identity: CommandIdentity, method: string, result: unknown): void {
+    if (this.receipt(commandId, identity)) return;
+    this.#db
+      .prepare(
+        "INSERT INTO command_receipts(command_id,actor_id,command_digest,command_type,committed_at,result_json) VALUES(?,?,?,?,?,?)",
+      )
+      .run(commandId, identity.actorId, identity.digest, method, this.#now(), JSON.stringify(result));
+  }
+
+  /** Unscoped lookups are only for internal bookkeeping such as recovery. */
+  receipt(commandId: string, identity?: CommandIdentity): CommandAck | undefined {
+    const row = this.#db
+      .prepare("SELECT last_sequence,actor_id,command_digest FROM command_receipts WHERE command_id = ?")
+      .get(commandId);
+    if (!row) return;
+    if (identity)
+      assertSameCommand({ actorId: row.actor_id as string, digest: row.command_digest as string }, identity);
+    return { sequence: row.last_sequence as number | null, duplicate: true };
+  }
+
+  hasReceiptFor(commandId: string, actorId: string) {
+    const row = this.#db.prepare("SELECT actor_id FROM command_receipts WHERE command_id=?").get(commandId);
+    if (!row) return false;
+    if (row.actor_id !== actorId) throw new CommandRejected("command_conflict", "another actor owns this receipt");
+    return true;
+  }
+
+  /** The stored provider delivery outcome for a committed `request.respond` command receipt, if any. */
+  receiptDeliveryStatus(commandId: string): RequestDeliveryStatus | null {
+    const row = this.#db.prepare("SELECT delivery_status FROM command_receipts WHERE command_id = ?").get(commandId) as
+      | { delivery_status: string | null }
+      | undefined;
+    return (row?.delivery_status as RequestDeliveryStatus | null) ?? null;
+  }
+
+  /** Records the provider delivery outcome on a committed `request.respond` command receipt (carries no plaintext). */
+  setReceiptDelivery(commandId: string, status: "delivered" | "failed" | "uncertain"): void {
+    this.#db.prepare("UPDATE command_receipts SET delivery_status = ? WHERE command_id = ?").run(status, commandId);
+  }
+
+  /** Runs inside the caller's transaction. */
+  #apply(envelope: Envelope, committed: OrchestrationEvent[]): CommandAck {
+    // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
+    // source can store what the protocol forbids (lone surrogates, untrimmed titles, …). Throws, writing nothing.
+    const commandId = Id.parse(envelope.commandId);
+    const command = Command.parse(envelope.command);
+    const identity = envelope.identity ?? this.identity("host", command);
+    const existing = this.receipt(commandId, identity);
+    if (existing) return existing;
+
+    if (command.type === "data.clear") {
+      if (command.environmentId !== this.environmentId)
+        throw new CommandRejected("environment_mismatch", "wrong target environment");
+      if (command.expectedScope !== this.clearScope()) {
+        throw new CommandRejected("deletion_scope_changed", "environment changed since confirmation");
+      }
+      this.resources.clear();
+      this.#db.exec("DELETE FROM outbox; UPDATE command_receipts SET result_json = NULL WHERE result_json IS NOT NULL");
+    }
+    const now = this.#now();
+    const initialReceiptDelivery: RequestDeliveryStatus | null =
+      command.type === "request.respond"
+        ? this.readModel.request(command.requestId)?.request.kind === "delegation_approval"
+          ? "delivered"
+          : "pending"
+        : null;
+    if (command.type === "thread.sendMessage" && command.resources?.length) {
+      const thread = this.readModel.thread(command.threadId);
+      if (thread)
+        command.resources = command.resources.map((ref) =>
+          this.resources.commit(ref, identity.actorId, thread.workspaceId, thread.id),
+        );
+    }
+    const drafts = decide(command, {
+      environmentId: this.environmentId,
+      scratchRoot: this.#scratchRoot,
+      readModel: this.readModel,
+      now,
+      newId: this.#newId,
+    });
+    let sequence: number | null = null;
+    for (const draft of drafts) {
+      // Restoring history can only reuse existing pins. Ignore duplicates exactly as the decider does.
+      if (command.type === "queue.restore" && draft.type === "queue.added") {
+        const thread = this.readModel.thread(command.threadId)!;
+        for (const ref of draft.payload.entry.resources) this.resources.readPinned(ref, thread.workspaceId, thread.id);
+      }
+      if (draft.type === "turn.requested")
+        this.restorePlans.assertWritable(this.readModel.requireWorkspace(draft.payload.turn.workspaceId));
+      if (draft.type === "thread.forked")
+        this.resources.validateFork(draft.payload.sourceThreadId, draft.payload.throughTurnOrdinal);
+      if (draft.type === "thread.sidePromoted")
+        this.resources.validatePromotion(draft.payload.sideThreadId, draft.payload.running);
+      const event = this.events.append(draft, now, commandId);
+      project(this.#db, event);
+      for (const effect of this.#reactor(event)) {
+        this.#db
+          .prepare(
+            `INSERT INTO outbox (kind, payload, source_sequence, status, available_at, created_at, updated_at)
+             VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
+          )
+          .run(effect.kind, JSON.stringify(effect.payload), event.sequence, now, now, now);
+      }
+      committed.push(event);
+      sequence = event.sequence;
+    }
+    if (command.type === "host.recover") {
+      this.#db
+        .prepare("UPDATE command_receipts SET delivery_status = 'uncertain' WHERE delivery_status = 'pending'")
+        .run();
+    }
+    this.#db
+      .prepare(
+        "INSERT INTO command_receipts (command_id, command_type, last_sequence, committed_at, delivery_status, actor_id, command_digest, result_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        commandId,
+        command.type,
+        sequence,
+        now,
+        initialReceiptDelivery,
+        identity.actorId,
+        identity.digest,
+        envelope.rpcResult === undefined ? null : JSON.stringify(envelope.rpcResult),
+      );
+    return { sequence, duplicate: false };
+  }
+
+  /** Called synchronously after each commit that produced events. Returns an unsubscribe function. */
+  onCommitted(listener: CommittedListener): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+}

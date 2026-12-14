@@ -1,0 +1,588 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
+import { get } from "node:http";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import {
+  ArtifactUpload,
+  PAIR_PATH,
+  SESSION_PATH,
+  WS_TICKET_PATH,
+  SessionResponse,
+  RpcMethods,
+  resourceContentPath,
+  previewEnvelope,
+  type PreviewGrant,
+  type RpcMethod,
+  type RpcResult,
+  type Scope,
+  type ArtifactRef,
+} from "@suco/protocol";
+import { startHost } from "../host.ts";
+import { digestOf } from "../resources/files.ts";
+import { makeTempDir } from "../temp.ts";
+import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { newSecret, openSession, TestSocket, wsTicket } from "../testing/hostClient.ts";
+
+const png = Buffer.from("89504e470d0a1a0a", "hex");
+const index = "index.html";
+const html = (body: string) => [index, "text/html", body] as const;
+type Part = readonly [string, string, string | Buffer];
+async function rpc<M extends RpcMethod>(socket: TestSocket, method: M, params: unknown): Promise<RpcResult<M>> {
+  const response = await socket.request(method, params);
+  assert.ok(
+    response.type === "response",
+    response.type === "responseError" ? JSON.stringify(response.error) : response.type,
+  );
+  return RpcMethods[method].result.parse(response.result) as RpcResult<M>;
+}
+async function setup(t: TestContext, databasePath = ":memory:") {
+  let now = Date.now();
+  const secret = newSecret();
+  const host = await startHost({ secret, mode: "daemon", portBase: 0, databasePath, log: () => {}, now: () => now });
+  t.after(() => host.close());
+  const control = "http://127.0.0.1:" + host.port;
+  const token = await openSession(host.port, secret, now);
+  const admin = await TestSocket.resume(host.port, token);
+  if (!host.orchestrator.readModel.thread("t"))
+    host.orchestrator.dispatch({
+      commandId: randomUUID(),
+      command: { type: "thread.create", threadId: "t", projectId: null, title: "test", ...THREAD_DEFAULTS },
+    });
+  const pair = async (scopes: Scope[]) => {
+    const { pairingCode } = await rpc(admin, "auth.createPairing", { subjectId: "viewer", scopes, ttlMs: 60000 });
+    const reply = await fetch(control + PAIR_PATH, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pairingCode, deviceId: "reader", deviceName: "Reader" }),
+    });
+    const session = SessionResponse.parse(await reply.json());
+    return { session, socket: await TestSocket.resume(host.port, session.sessionToken) };
+  };
+  const draft = async (parts: Part[], bearer = token) => ({
+    entryPath: parts[0]![0],
+    entries: await Promise.all(
+      parts.map(async ([path, mime, body]) => {
+        const res = await fetch(control + "/resources?target=artifact", {
+          method: "POST",
+          headers: { authorization: "Bearer " + bearer, "content-type": "application/octet-stream" },
+          body,
+        });
+        assert.equal(res.status, 200);
+        return { path, mime, upload: ArtifactUpload.parse(await res.json()) };
+      }),
+    ),
+  });
+  const create = async (...parts: Part[]) =>
+    rpc(admin, "artifacts.create", {
+      commandId: randomUUID(),
+      threadId: "t",
+      kind: "html",
+      title: "page",
+      draft: await draft(parts),
+    });
+  const preview = (ref: ArtifactRef, socket = admin, extra: object = {}) =>
+    rpc(socket, "preview.createSession", { artifactId: ref.artifactId, revisionId: ref.revisionId, ...extra });
+  const revise = async (ref: ArtifactRef, ...parts: Part[]) =>
+    rpc(admin, "artifacts.revise", {
+      commandId: randomUUID(),
+      artifactId: ref.artifactId,
+      expectedHeadRevisionId: ref.revisionId,
+      draft: await draft(parts),
+    });
+  const ticket = async (ref: unknown, purpose: string, filePath?: string, socket = admin) =>
+    control + resourceContentPath((await rpc(socket, "resources.grantRead", { ref, purpose, filePath })).ticket);
+  return {
+    host,
+    control,
+    admin,
+    token,
+    pair,
+    create,
+    preview,
+    revise,
+    ticket,
+    draft,
+    tick: (ms: number) => {
+      now += ms;
+    },
+  };
+}
+const envelope = (g: PreviewGrant, action: object = { action: "read_manifest" }) => ({
+  origin: g.session.origin,
+  channelId: g.channelId,
+  request: { previewSessionId: g.session.id, nonce: g.nonce, requestId: randomUUID(), ...action },
+});
+const note = { action: "annotate", filePath: index, anchor: { line: 1 }, body: "note" };
+const all = { allowedActions: ["annotate", "revise_draft", "read_manifest"] };
+const inactive = async (url: string) => {
+  try {
+    const res = await fetch(url);
+    assert.ok([403, 404].includes(res.status));
+  } catch (e) {
+    if (!(e instanceof TypeError)) throw e;
+  }
+};
+function rawStatus(origin: string, path?: string, headers?: Record<string, string>) {
+  return new Promise<number>((resolve, reject) => {
+    get(origin, { ...(path ? { path } : {}), headers }, (res) => {
+      res.resume();
+      resolve(res.statusCode!);
+    }).on("error", reject);
+  });
+}
+test("a loopback origin per preview, one manifest pipeline, exact paths and no control routes", async (t) => {
+  const { create, preview, control, revise, host, admin } = await setup(t);
+  const single = await create(html("<h1>single</h1>"));
+  const a = await preview(single);
+  const body = '<link rel="stylesheet" href="a.css"><script src="js/a.js"></script><img src="a.png">';
+  const parts: Part[] = [
+    html(body),
+    ["a.css", "text/css", "h1{}"],
+    ["js/a.js", "text/javascript", "void 0"],
+    ["a.png", "image/png", png],
+    ["data.json", "application/json", "{}"],
+  ];
+  const bundle = await create(...parts);
+  const b = await preview(bundle, admin, { frameOrigin: "https://embed.example" });
+  assert.equal(new Set([a.session.origin, b.session.origin, control]).size, 3);
+  const one = await fetch(a.entryUrl);
+  assert.match(one.headers.get("content-security-policy")!, /frame-ancestors 'none'/);
+  assert.equal(await one.text(), "<h1>single</h1>");
+  const next = await revise(bundle, html("latest"), ["outside", "text/plain", "hidden"]);
+  for (const [path, mime, bytes] of parts) {
+    const response = await fetch(new URL(path, b.entryUrl));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), mime);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(bytes));
+    const csp = response.headers.get("content-security-policy")!;
+    for (const rule of [
+      "default-src 'none'",
+      "frame-ancestors https://embed.example",
+      "script-src 'self'",
+      "form-action 'none'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "child-src 'none'",
+      "worker-src 'none'",
+      "connect-src 'none'",
+    ])
+      assert.ok(csp.includes(rule), rule);
+    for (const [key, value] of Object.entries({
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "cross-origin-resource-policy": "same-origin",
+      "cross-origin-opener-policy": "same-origin",
+    }))
+      assert.equal(response.headers.get(key), value);
+  }
+  const base = "/p/" + b.session.id + "/";
+  for (const path of [
+    SESSION_PATH,
+    PAIR_PATH,
+    WS_TICKET_PATH,
+    "/session",
+    "/pair",
+    "/ws-ticket",
+    "/resources",
+    "/ws",
+    "/resources/content",
+    base + "outside",
+    base + "../" + index,
+    base + "%2e%2e/" + index,
+    base + "js%2Fa.js",
+    base + "/etc",
+    new URL(a.entryUrl).pathname,
+    "/p/" + next.revisionId + "/" + index,
+  ])
+    assert.equal(await rawStatus(b.session.origin, path), 404, path);
+  await assert.rejects(TestSocket.connect(Number(new URL(b.entryUrl).port), "bogus"));
+  await assert.rejects(preview(bundle, admin, { frameOrigin: "https://example.org; script-src *" }), /invalid frame/);
+  const entry = host.resources.manifest(bundle.manifestId).entries.find((e) => e.path === "js/a.js")!;
+  const path = join(host.resources.root, "blobs", host.environmentId, entry.blobDigest);
+  chmodSync(path, 0o600);
+  writeFileSync(path, Buffer.alloc(entry.size));
+  assert.equal((await fetch(new URL(entry.path, b.entryUrl))).status, 500);
+  await assert.rejects(preview(bundle), /digest/);
+  rmSync(path);
+  assert.equal((await fetch(new URL(entry.path, b.entryUrl))).status, 500);
+});
+test("purpose-limited capabilities, forced downloads, exact entries, snapshots and real-time read checks", async (t) => {
+  const { host, control, admin, token, create, ticket, tick, pair } = await setup(t);
+  const ref = await create(
+    html("<script>1</script>"),
+    ["a.svg", "image/svg+xml", "<svg/>"],
+    ["a.png", "image/png", png],
+  );
+  const image = await ticket(ref, "image", "a.png");
+  assert.deepEqual(Buffer.from(await (await fetch(image)).arrayBuffer()), png);
+  assert.equal((await fetch(image + "&purpose=download")).status, 401);
+  assert.equal((await fetch(image, { headers: { origin: control } })).status, 403);
+  await assert.rejects(wsTicket(host.port, new URL(image).searchParams.get("ticket")!), /401/);
+  await assert.rejects(ticket(ref, "image"), /not an image/);
+  await assert.rejects(ticket(ref, "download", "other"), /unknown manifest/);
+  const input = await host.resources.save("index.html", "text/html", Buffer.from("active"));
+  await assert.rejects(ticket(input, "download"), /uncommitted/);
+  host.resources.commit(input, "host", "");
+  for (const [url, body] of [
+    [await ticket(ref, "download"), "<script>1</script>"],
+    [await ticket(ref, "download", "a.svg"), "<svg/>"],
+    [await ticket(input, "download"), "active"],
+  ] as const) {
+    const res = await fetch(url);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-disposition")!, /^attachment; filename="/);
+    assert.equal(res.headers.get("content-security-policy"), "sandbox; default-src 'none'; script-src 'none'");
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(await res.text(), body);
+  }
+  const workspaceId = host.orchestrator.readModel.thread("t")!.workspaceId;
+  const path = join(host.orchestrator.readModel.requireWorkspace(workspaceId).path, "data.txt");
+
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, "first");
+  const local = {
+    environmentId: host.environmentId,
+    kind: "workspace_file" as const,
+    workspaceId,
+    name: "data.txt",
+    repoPath: "data.txt",
+    size: 5,
+    mime: "text/plain",
+  };
+  await assert.rejects(ticket(local, "download"), /unknown workspace/);
+  const pinned = host.resources.commit(local, "host", workspaceId);
+  writeFileSync(path, "other");
+  assert.equal(await (await fetch(await ticket(pinned, "download"))).text(), "first");
+  await assert.rejects(ticket({ ...pinned, workspaceId: "x" }, "download"), /unknown workspace/);
+  const reader = await pair(["read"]);
+  const issued = await ticket(ref, "download", undefined, reader.socket);
+  await rpc(admin, "auth.updateSessionScopes", { sessionId: reader.session.sessionId, scopes: ["read"] });
+  assert.equal((await fetch(issued)).status, 401);
+  tick(60000);
+  assert.equal((await fetch(image)).status, 401);
+  assert.equal((await fetch(control + "/resources/content?token=" + token)).status, 401);
+});
+test("bridge authenticates source, channel, nonce, payload and scopes before acting", async (t) => {
+  const { create, preview, admin, host, pair, draft, tick } = await setup(t);
+  const ref = await create(html("first"));
+  const g = await preview(ref);
+  const msg = envelope(g);
+  const window = {};
+  assert.equal(previewEnvelope(g, window, { source: {}, origin: msg.origin, data: msg.request }), null);
+  assert.deepEqual(previewEnvelope(g, window, { source: window, origin: msg.origin, data: msg.request }), msg);
+  assert.equal(
+    host.db.prepare("SELECT nonce_hash FROM preview_sessions WHERE id=?").get(g.session.id)?.nonce_hash,
+    digestOf(g.nonce),
+  );
+  assert.equal((await rpc(admin, "preview.bridgeAction", msg)).action, "read_manifest");
+  for (const bad of [
+    { ...msg, origin: msg.origin + ".invalid" },
+    { ...msg, channelId: g.nonce },
+    { ...msg, request: { ...msg.request, nonce: g.channelId } },
+    envelope(g, note),
+    envelope(g, { action: "navigate" }),
+    envelope(g, { action: "read_manifest", path: "secret" }),
+  ])
+    await assert.rejects(rpc(admin, "preview.bridgeAction", bad), /forbidden|invalid_params/);
+  const reader = await pair(["read"]);
+  await assert.rejects(rpc(reader.socket, "preview.revokeSession", { previewSessionId: g.session.id }), /forbidden/);
+  const readOnly = await preview(ref, reader.socket, all);
+  const second = await TestSocket.resume(host.port, reader.session.sessionToken);
+  await assert.rejects(rpc(second, "preview.bridgeAction", envelope(readOnly)), /forbidden/);
+  for (const action of [
+    note,
+    { action: "revise_draft", draft: await draft([html("other")]), expectedHeadRevisionId: ref.revisionId },
+  ])
+    await assert.rejects(rpc(reader.socket, "preview.bridgeAction", envelope(readOnly, action)), /forbidden/);
+  const writer = await preview(ref, admin, all);
+  await assert.rejects(
+    rpc(admin, "preview.bridgeAction", envelope(writer, { ...note, body: "\u0001".repeat(18000) })),
+    /too large/,
+  );
+  const add = envelope(writer, note);
+  const response = await rpc(admin, "preview.bridgeAction", add);
+  assert.deepEqual(await rpc(admin, "preview.bridgeAction", add), response);
+  assert.ok(response.action === "annotate");
+  assert.equal(response.annotation.revisionId, ref.revisionId);
+  assert.equal(host.resources.annotations(ref.revisionId).length, 1);
+  const revoke = { previewSessionId: g.session.id };
+  await rpc(admin, "preview.revokeSession", revoke);
+  await rpc(admin, "preview.revokeSession", revoke);
+  await assert.rejects(rpc(admin, "preview.bridgeAction", msg), /forbidden/);
+  await inactive(g.entryUrl);
+  tick(600001);
+  await assert.rejects(rpc(admin, "preview.bridgeAction", add), /forbidden/);
+  await inactive(writer.entryUrl);
+});
+test("two devices revising the same preview retain the losing draft and advance head once", async (t) => {
+  const { pair, create, preview, draft, host } = await setup(t);
+  const ref = await create(html("v1"));
+  const devices = await Promise.all([pair(["read", "write"]), pair(["read", "write"])]);
+  const edits = await Promise.all(
+    devices.map(async ({ socket, session }, i) => {
+      const g = await preview(ref, socket, all);
+      const payload = await draft([html("v2-" + i)], session.sessionToken);
+      const msg = envelope(g, { action: "revise_draft", expectedHeadRevisionId: ref.revisionId, draft: payload });
+      return { socket, msg, payload };
+    }),
+  );
+  const replies = await Promise.all(edits.map((e) => e.socket.request("preview.bridgeAction", e.msg)));
+  const loser = replies.findIndex((r) => r.type === "responseError" && r.error.reason === "revision_conflict");
+  assert.notEqual(loser, -1);
+  const winner = 1 - loser;
+  const result = replies[winner]!;
+  assert.ok(result.type === "response");
+  const saved = host.resources.get(ref.artifactId);
+  assert.equal(saved.revisions.length, 2);
+  assert.equal(saved.headRevision.parentRevisionId, ref.revisionId);
+  assert.equal(host.resources.read(saved.ref).toString(), "v2-" + winner);
+  assert.equal(host.resources.read(ref).toString(), "v1");
+  const retry = edits[winner]!;
+  assert.deepEqual(await rpc(retry.socket, "preview.bridgeAction", retry.msg), result.result);
+  const pending = edits[loser]!;
+  const branch = await rpc(pending.socket, "artifacts.create", {
+    threadId: "t",
+    kind: "html",
+    commandId: randomUUID(),
+    title: "draft",
+    draft: pending.payload,
+  });
+  assert.equal(host.resources.read(branch).toString(), "v2-" + loser);
+});
+test("annotation identity and receipts survive changed lines, removed files and status changes", async (t) => {
+  const { create, revise, admin, host } = await setup(t);
+  const { artifactId, revisionId, ...rest } = await create(html("first\nsecond"), ["notes", "text/plain", "line"]);
+  const add = {
+    artifactId,
+    revisionId,
+    filePath: index,
+    anchor: { line: 2 },
+    body: "keep me",
+    commandId: randomUUID(),
+  };
+  const annotation = await rpc(admin, "annotations.create", add);
+  assert.deepEqual(await rpc(admin, "annotations.create", add), annotation);
+  await assert.rejects(rpc(admin, "annotations.create", { ...add, body: "other" }), /command_conflict/);
+  await assert.rejects(
+    rpc(admin, "annotations.create", { ...add, commandId: randomUUID(), filePath: "missing" }),
+    /resource_invalid/,
+  );
+  await assert.rejects(
+    rpc(admin, "annotations.create", { ...add, commandId: randomUUID(), anchor: { line: 3 } }),
+    /resource_invalid/,
+  );
+  const removed = await rpc(admin, "annotations.create", {
+    ...add,
+    commandId: randomUUID(),
+    filePath: "notes",
+    anchor: { line: 1 },
+  });
+  const next = await revise({ ...rest, artifactId, revisionId }, html("edited\nsecond"));
+  const changed = await revise(next, html("edited\nchanged"));
+  const list = (targetRevisionId: string) =>
+    rpc(admin, "annotations.list", { artifactId, revisionId, targetRevisionId }).then((page) => page.items);
+  const exact = await list(next.revisionId);
+  assert.deepEqual(
+    exact.find((e) => e.annotation.id === annotation.id),
+    { annotation, relocation: "exact" },
+  );
+  assert.deepEqual(
+    exact.find((e) => e.annotation.id === removed.id),
+    { annotation: removed, relocation: "mismatched", reason: "file_missing" },
+  );
+  assert.deepEqual(
+    (await list(changed.revisionId)).find((e) => e.annotation.id === annotation.id),
+    { annotation, relocation: "mismatched", reason: "line_changed" },
+  );
+  const status = { commandId: randomUUID(), annotationId: annotation.id, status: "resolved" };
+  await rpc(admin, "annotations.updateStatus", status);
+  assert.equal(host.resources.annotation(annotation.id).status, "resolved");
+  await rpc(admin, "annotations.updateStatus", { ...status, status: "open", commandId: randomUUID() });
+  await rpc(admin, "annotations.updateStatus", status);
+  assert.equal(host.resources.annotation(annotation.id).status, "open");
+  assert.equal((await rpc(admin, "annotations.list", { artifactId })).items.length, 2);
+});
+test("a new instance revokes crash leftovers and cannot reuse an old bridge, link or ticket", async (t) => {
+  const dir = makeTempDir("suco-preview-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = join(dir, "db");
+  const first = await setup(t, db);
+  const ref = await first.create(html("test"));
+  const grant = await first.preview(ref);
+  const ticket = await first.ticket(ref, "download");
+  // A second, still live DB row represents a Host killed without running close().
+  const stale = randomUUID();
+  first.host.db
+    .prepare(
+      `INSERT INTO preview_sessions SELECT ?,environment_id,host_instance_id,session_id,actor_id,artifact_id,revision_id,origin,nonce_hash,allowed_actions_json,expires_at,NULL,created_at FROM preview_sessions WHERE id=?`,
+    )
+    .run(stale, grant.session.id);
+  await first.host.close();
+  const next = await setup(t, db);
+  assert.notEqual(first.host.hostInstanceId, next.host.hostInstanceId);
+  assert.equal(
+    typeof next.host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(stale)?.revoked_at,
+    "number",
+  );
+  await inactive(grant.entryUrl);
+  assert.equal((await fetch(next.control + new URL(ticket).pathname + new URL(ticket).search)).status, 401);
+  await assert.rejects(rpc(next.admin, "preview.bridgeAction", envelope(grant)), /forbidden/);
+});
+for (const action of ["revoke preview", "revoke device", "downgrade", "clear", "shutdown"]) {
+  test(action + " cuts off a backpressured preview and all affected control downloads", async (t) => {
+    const { admin, pair, host, create, preview, ticket } = await setup(t);
+    const reader = await pair(["read"]);
+    const ref = await create([index, "text/html", Buffer.alloc(12 * 1024 * 1024, 65)]);
+    const g = await preview(ref, reader.socket);
+    const download = await ticket(ref, "download", undefined, reader.socket);
+    const urls = action === "revoke preview" ? [g.entryUrl] : [g.entryUrl, download];
+    const streams = await Promise.all(
+      urls.map(async (url) => {
+        const res = await fetch(url);
+        assert.equal(res.status, 200);
+        const stream = res.body!.getReader();
+        const chunk = await stream.read();
+        assert.equal(chunk.done, false);
+        return stream;
+      }),
+    );
+    const sessionId = reader.session.sessionId;
+    if (action === "shutdown") await host.close();
+    else if (action === "revoke preview") await rpc(admin, "preview.revokeSession", { previewSessionId: g.session.id });
+    else if (action === "revoke device") await rpc(admin, "auth.revokeSession", { sessionId });
+    else if (action === "downgrade") await rpc(admin, "auth.updateSessionScopes", { sessionId, scopes: [] });
+    else
+      await rpc(admin, "orchestration.dispatch", {
+        commandId: randomUUID(),
+        command: { type: "data.clear", ...(await rpc(admin, "data.clearPreview", {})) },
+      });
+    for (const stream of streams)
+      await assert.rejects(async () => {
+        while (!(await stream.read()).done) {
+          /* drain */
+        }
+      }, /terminated|reset|aborted/i);
+    await inactive(g.entryUrl);
+    if (action === "shutdown") return;
+    if (action !== "clear")
+      assert.equal(
+        typeof host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(g.session.id)?.revoked_at,
+        "number",
+      );
+    if (action !== "revoke preview") assert.equal((await fetch(download)).status, 401);
+  });
+}
+
+const hash = (value: string) => "'sha256-" + Buffer.from(digestOf(value), "hex").toString("base64") + "'";
+test("R1-1 the embedder opts in to exact inline hashes on the pinned HTML only", async (t) => {
+  const { admin, create, preview } = await setup(t);
+  const script = "document.title='interactive'",
+    style = "body{color:green}";
+  const source = "<style>" + style + "</style><script>" + script + "</script><script>undeclared()</script>";
+  const ref = await create(html(source));
+  const denied = await preview(ref);
+  assert.ok(!(await fetch(denied.entryUrl)).headers.get("content-security-policy")!.includes(hash(script)));
+  const allowed = await preview(ref, admin, {
+    frameOrigin: "https://embed.example",
+    inlineScriptHashes: [digestOf(script)],
+    inlineStyleHashes: [digestOf(style)],
+  });
+  const response = await fetch(allowed.entryUrl);
+  const csp = response.headers.get("content-security-policy")!;
+  assert.ok(csp.includes("script-src 'self' " + hash(script)));
+  assert.ok(csp.includes("style-src 'self' " + hash(style)));
+  assert.ok(!csp.includes(hash("undeclared()")));
+  const [inline, external] = csp.split(", ");
+  assert.ok(!inline!.includes("unsafe-inline"));
+  assert.match(external!, /^script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'$/);
+  assert.equal(await response.text(), source);
+  await assert.rejects(preview(ref, admin, { inlineScriptHashes: ["'unsafe-inline'"] }), /invalid_params/);
+});
+test("R1-2 direct document navigations never receive active preview HTML", async (t) => {
+  const { admin, create, preview } = await setup(t);
+  const ref = await create(html('<a href="https://example.org">go</a>'), ["nested.html", "text/html", "nested"]);
+  const grant = await preview(ref, admin, { frameOrigin: "https://embed.example" });
+  for (const url of [grant.entryUrl, new URL("nested.html", grant.entryUrl).href]) {
+    assert.equal(await rawStatus(url, undefined, { "sec-fetch-dest": "document", "sec-fetch-mode": "navigate" }), 403);
+    assert.equal(await rawStatus(url, undefined, {}), 403);
+  }
+  const framed = { "sec-fetch-dest": "iframe", "sec-fetch-mode": "navigate" };
+  assert.equal(await rawStatus(grant.entryUrl, undefined, framed), 200);
+  assert.equal(await rawStatus((await preview(ref)).entryUrl, undefined, framed), 403);
+});
+test("R1-3 a downgraded writer cannot probe lines or replay receipts or change status", async (t) => {
+  const { host, admin, pair, create } = await setup(t);
+  const { artifactId, revisionId } = await create(html("one"));
+  const { session, socket } = await pair(["read", "write"]);
+  const add = { artifactId, revisionId, anchor: { line: 1 }, body: "note", filePath: index, commandId: randomUUID() };
+  const annotation = await rpc(socket, "annotations.create", add);
+  await rpc(admin, "auth.updateSessionScopes", { sessionId: session.sessionId, scopes: ["write"] });
+  const downgraded = await TestSocket.resume(host.port, session.sessionToken);
+  for (const params of [add, { ...add, commandId: randomUUID(), anchor: { line: 2 } }])
+    await assert.rejects(rpc(downgraded, "annotations.create", params), /forbidden/);
+  await assert.rejects(
+    rpc(downgraded, "annotations.updateStatus", {
+      commandId: randomUUID(),
+      annotationId: annotation.id,
+      status: "resolved",
+    }),
+    /forbidden/,
+  );
+  assert.equal(host.resources.annotation(annotation.id).status, "open");
+});
+test("R1-4 byte-bounded keyset pages preserve every mismatch, even within the same millisecond", async (t) => {
+  const { admin, create, revise, host } = await setup(t);
+  const ref = await create(html("one"));
+  const target = await revise(ref, html("two"));
+  const body = "字".repeat(20000);
+  const expected = new Set<string>();
+  const { artifactId, revisionId } = ref;
+  for (let i = 0; i < 140; i++) {
+    const id = randomUUID();
+    expected.add(id);
+    host.orchestrator.dispatch({
+      commandId: randomUUID(),
+      command: {
+        type: "annotation.record",
+        annotation: {
+          id,
+          artifactId,
+          revisionId,
+          environmentId: host.environmentId,
+          anchor: { line: 1 },
+          filePath: index,
+          body,
+          status: "open",
+          authorId: "author",
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      },
+    });
+  }
+  let cursor: unknown = undefined;
+  let pages = 0;
+  do {
+    const page = await rpc(admin, "annotations.list", {
+      artifactId,
+      revisionId,
+      targetRevisionId: target.revisionId,
+      cursor,
+    });
+    pages++;
+    assert.ok(Buffer.byteLength(JSON.stringify(page)) < 8 * 1024 * 1024);
+    assert.ok(page.items.length);
+    for (const entry of page.items) {
+      assert.equal(entry.relocation, "mismatched");
+      assert.ok(expected.delete(entry.annotation.id));
+      assert.equal(entry.annotation.body, body);
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.ok(pages > 1);
+  assert.equal(expected.size, 0);
+});

@@ -1,0 +1,278 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import type { ModelInfo, ProviderSnapshot } from "@suco/protocol";
+import {
+  effectiveModelProviders,
+  EMPTY_PROVIDER_CACHE,
+  isProviderRejectedByLive,
+  mergeLiveIntoProviderCache,
+  parseProviderCache,
+  resolveHomeDefaultModel,
+  resolveHomeModel,
+  serializeProviderCache,
+} from "./providerCache.ts";
+
+const CAPS: ProviderSnapshot["capabilities"] = {
+  steer: true,
+  planMode: true,
+  contextBreakdown: false,
+  promptSuggestions: false,
+  ultracode: false,
+  skillPrefix: "$",
+  directGoalClear: true,
+  accent: "foreground",
+  mcpStatus: true,
+};
+
+const CODEX_MODELS: ModelInfo[] = [
+  {
+    id: "gpt-6.2-sol",
+    label: "GPT-6.2 Sol",
+    efforts: ["medium", "high"],
+    defaultEffort: "high",
+    speeds: [],
+    isDefault: true,
+  },
+  {
+    id: "gpt-6.2-astra",
+    label: "GPT-6.2 Astra",
+    efforts: ["high"],
+    defaultEffort: "high",
+    speeds: [],
+    isDefault: false,
+  },
+];
+
+const AG_MODELS: ModelInfo[] = [
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    efforts: ["high"],
+    defaultEffort: "high",
+    speeds: [],
+    isDefault: true,
+  },
+];
+
+function snapshot(
+  provider: string,
+  displayName: string,
+  status: ProviderSnapshot["status"],
+  models: ModelInfo[] | null,
+  discoveryError: string | null = null,
+): ProviderSnapshot {
+  return {
+    provider,
+    displayName,
+    setup: null,
+    status,
+    models,
+    commands: null,
+    plugins: null,
+    discoveryError,
+    quota: null,
+    capabilities: CAPS,
+    updatedAt: 1,
+  };
+}
+
+const READY_STATUS: ProviderSnapshot["status"] = {
+  state: "ready",
+  version: "0.175.0",
+  executable: "/usr/local/bin/codex",
+  account: { label: null, plan: null, billing: "subscription" },
+};
+
+describe("providerCache SWR store", () => {
+  test("round-trips valid cache and tolerates corrupted or partially invalid JSON", () => {
+    assert.deepEqual(parseProviderCache(null), EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCache("{bad"), EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCache(JSON.stringify({ version: 2, providers: [] })), EMPTY_PROVIDER_CACHE);
+
+    const live = [
+      snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+      snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+    ];
+    const merged = mergeLiveIntoProviderCache(EMPTY_PROVIDER_CACHE, live, []);
+    const raw = serializeProviderCache(merged);
+    const parsed = parseProviderCache(raw);
+    assert.deepEqual(parsed, merged);
+    assert.equal(parsed.defaultModel?.provider, "codex");
+    assert.equal(parsed.defaultModel?.model, "gpt-6.2-sol");
+
+    // Partial corruption: invalid entry skipped, valid entry preserved.
+    const corrupted = JSON.stringify({
+      version: 1,
+      providers: [
+        { provider: "codex", displayName: "Codex", capabilities: CAPS, models: CODEX_MODELS },
+        { provider: "broken", displayName: 123, models: [] },
+      ],
+      defaultModel: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+    });
+    const recovered = parseProviderCache(corrupted);
+    assert.deepEqual(
+      recovered.providers.map((p) => p.provider),
+      ["codex"],
+    );
+    assert.equal(recovered.defaultModel?.model, "gpt-6.2-sol");
+  });
+
+  test("serves cached models while connecting or checking, and immediately withdraws on live failure or disable", () => {
+    const cache = mergeLiveIntoProviderCache(
+      EMPTY_PROVIDER_CACHE,
+      [
+        snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+        snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+      ],
+      [],
+    );
+
+    // 1. Before WS connects (`live === null`): both providers and default model appear immediately.
+    const beforeConnect = effectiveModelProviders(null, cache, []);
+    assert.deepEqual(
+      beforeConnect.map((p) => p.provider),
+      ["codex", "antigravity"],
+    );
+    assert.equal(beforeConnect[0]!.models?.length, 2);
+    assert.equal(
+      resolveHomeDefaultModel({ settingsDefault: null, live: null, cache, disabledProviders: [] })?.model,
+      "gpt-6.2-sol",
+    );
+
+    // 2. While Host is checking both: cached catalogs remain usable, disabled provider is hidden.
+    const checking = [
+      snapshot("codex", "Codex", { state: "checking" }, null),
+      snapshot("antigravity", "Antigravity", { state: "checking" }, null),
+    ];
+    const whileChecking = effectiveModelProviders(checking, cache, ["codex"]);
+    assert.deepEqual(
+      whileChecking.map((p) => p.provider),
+      ["antigravity"],
+    );
+    assert.equal(
+      resolveHomeDefaultModel({ settingsDefault: null, live: checking, cache, disabledProviders: ["codex"] })?.provider,
+      "antigravity",
+    );
+
+    // 3. When live reports codex logged out: cache for codex is immediately withdrawn and default falls back to antigravity.
+    const liveFailed = [
+      snapshot("codex", "Codex", { state: "not_logged_in", version: "0.175.0", message: "未登录" }, null),
+      snapshot("antigravity", "Antigravity", { state: "checking" }, null),
+    ];
+    const afterFailure = effectiveModelProviders(liveFailed, cache, []);
+    assert.equal(afterFailure.find((p) => p.provider === "codex")?.status.state, "not_logged_in");
+    assert.equal(afterFailure.find((p) => p.provider === "codex")?.models, null);
+    assert.equal(
+      resolveHomeDefaultModel({ settingsDefault: null, live: liveFailed, cache, disabledProviders: [] })?.provider,
+      "antigravity",
+    );
+
+    // 4. Merging live failure evicts codex from persisted cache too.
+    const prunedCache = mergeLiveIntoProviderCache(cache, liveFailed, []);
+    assert.deepEqual(
+      prunedCache.providers.map((p) => p.provider),
+      ["antigravity"],
+    );
+    assert.equal(prunedCache.defaultModel?.provider, "antigravity");
+  });
+
+  test("honors settings.defaultModel immediately while checking, but falls back when rejected by live", () => {
+    const settingsDefault = {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      effort: null,
+      speed: null,
+      ultracode: false,
+    };
+    const checking = [
+      snapshot("codex", "Codex", { state: "checking" }, null),
+      snapshot("antigravity", "Antigravity", { state: "checking" }, null),
+    ];
+    // Even with an empty cache on cold start, settings.defaultModel appears immediately while checking.
+    assert.deepEqual(
+      resolveHomeDefaultModel({ settingsDefault, live: checking, cache: EMPTY_PROVIDER_CACHE, disabledProviders: [] }),
+      settingsDefault,
+    );
+    // Once live reports antigravity not installed, falls back to ready codex.
+    const live = [
+      snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+      snapshot("antigravity", "Antigravity", { state: "not_installed", message: "not installed" }, null),
+    ];
+    assert.equal(
+      resolveHomeDefaultModel({ settingsDefault, live, cache: EMPTY_PROVIDER_CACHE, disabledProviders: [] })?.provider,
+      "codex",
+    );
+  });
+
+  test("withdraws a manually selected homeModel immediately if its provider fails live detection or is disabled (R2-2)", () => {
+    const cache = mergeLiveIntoProviderCache(
+      EMPTY_PROVIDER_CACHE,
+      [
+        snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
+        snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+      ],
+      [],
+    );
+    const chosen = { provider: "codex", model: "gpt-6.2-astra", effort: null, speed: null, ultracode: false };
+    const checking = [
+      snapshot("codex", "Codex", { state: "checking" }, null),
+      snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+    ];
+    // While codex is checking, manual choice stands.
+    assert.deepEqual(
+      resolveHomeModel({ homeChoice: chosen, settingsDefault: null, live: checking, cache, disabledProviders: [] }),
+      chosen,
+    );
+
+    // Live reports codex not_logged_in: manual choice is rejected and falls back to ready antigravity.
+    const liveFailed = [
+      snapshot("codex", "Codex", { state: "not_logged_in", version: "0.175.0", message: "未登录" }, null),
+      snapshot("antigravity", "Antigravity", READY_STATUS, AG_MODELS),
+    ];
+    assert.equal(isProviderRejectedByLive("codex", liveFailed, []), true);
+    assert.equal(
+      resolveHomeModel({ homeChoice: chosen, settingsDefault: null, live: liveFailed, cache, disabledProviders: [] })
+        ?.provider,
+      "antigravity",
+    );
+
+    // User disables codex in Settings: manual choice is rejected and falls back to antigravity.
+    assert.equal(isProviderRejectedByLive("codex", checking, ["codex"]), true);
+    assert.equal(
+      resolveHomeModel({
+        homeChoice: chosen,
+        settingsDefault: null,
+        live: checking,
+        cache,
+        disabledProviders: ["codex"],
+      })?.provider,
+      "antigravity",
+    );
+  });
+
+  test("preserves model cyberPrograms and defaultModel.cyber across cache round-trips and SWR fallback", () => {
+    const modelsWithCyber: ModelInfo[] = [
+      {
+        ...CODEX_MODELS[0]!,
+        cyberPrograms: ["standard", "daybreakBlue", "daybreakRed"],
+      },
+      CODEX_MODELS[1]!,
+    ];
+    const merged = mergeLiveIntoProviderCache(
+      EMPTY_PROVIDER_CACHE,
+      [snapshot("codex", "Codex", READY_STATUS, modelsWithCyber)],
+      [],
+    );
+    const withDefaultCyber = {
+      ...merged,
+      defaultModel: { ...merged.defaultModel!, cyber: "daybreakBlue" },
+    };
+    const parsed = parseProviderCache(serializeProviderCache(withDefaultCyber));
+    assert.deepEqual(parsed.providers[0]?.models[0]?.cyberPrograms, ["standard", "daybreakBlue", "daybreakRed"]);
+    assert.equal(parsed.providers[0]?.models[1]?.cyberPrograms, undefined);
+    assert.equal(parsed.defaultModel?.cyber, "daybreakBlue");
+
+    const effective = effectiveModelProviders(null, parsed, []);
+    assert.deepEqual(effective[0]?.models?.[0]?.cyberPrograms, ["standard", "daybreakBlue", "daybreakRed"]);
+  });
+});

@@ -1,0 +1,687 @@
+import {
+  CHECKLIST_EXPLANATION_MAX_LENGTH,
+  CHECKLIST_STEP_TITLE_MAX_LENGTH,
+  CHECKLIST_STEPS_MAX,
+  isWellFormedText,
+  RuntimeRequest,
+  type AssistantMessagePhase,
+  type ChecklistStep,
+  type ChecklistStepStatus,
+  type CommandAction,
+  type GoalStatus,
+  type McpServer,
+  type TokenUsage,
+  type ToolCall,
+  type ToolStatus,
+  type UserInputQuestion,
+  USER_INPUT_QUESTIONS_MAX,
+} from "@suco/protocol";
+import { type HarnessEvent, type HarnessGoal, tail, type ToolImage, toolImages } from "../contract.ts";
+import type { Notification, ServerRequest } from "./protocol.ts";
+
+/** Official codex 0.177.1 TUI non-blocking request timeout: 60s grace + 60s countdown. */
+export const CODEX_NON_BLOCKING_TIMEOUT_MS = 120_000;
+
+// Codex app-server notifications → normalized events, per thread.
+// Pure apart from the state it keeps for one thread, so recorded frames can drive it in tests.
+
+type Obj = Record<string, unknown>;
+const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+const FILE_CHANGE_KINDS = new Set(["add", "modify", "delete", "rename"]);
+
+/**
+ * Codex agent calls are stored with their agents' states, which the overview reads, under the stored input's limit
+ * (`TOOL_INPUT_LIMIT` in the session manager, 8 KiB: past it the input becomes a text preview and the states are
+ * lost). Every agent's id and status are kept first; the prompt and the state messages share what is left, cut
+ * until the whole input, as JSON, fits.
+ */
+const INPUT_BUDGET = 7 * 1024;
+const MAX_AGENTS = 64;
+
+function clip(text: string | null, limit: number): string | null {
+  if (text === null || text.length <= limit) return text;
+  return limit <= 1 ? null : `${text.slice(0, limit - 1)}…`;
+}
+
+export function collabInput(item: Obj): Record<string, unknown> {
+  const states = Object.entries(obj(item.agentsStates))
+    .slice(0, MAX_AGENTS)
+    .map(([id, state]) => ({ id, status: str(obj(state).status), message: str(obj(state).message) }));
+  const receivers = (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [])
+    .filter((id): id is string => typeof id === "string")
+    .slice(0, MAX_AGENTS);
+  const build = (limit: number) => ({
+    prompt: clip(str(item.prompt), limit),
+    model: str(item.model),
+    receiverThreadIds: receivers,
+    agentsStates: Object.fromEntries(states.map((s) => [s.id, { status: s.status, message: clip(s.message, limit) }])),
+  });
+  for (let limit = 1000; limit > 1; limit = Math.floor(limit / 2)) {
+    const input = build(limit);
+    if (JSON.stringify(input).length <= INPUT_BUDGET) return input;
+  }
+  return build(0);
+}
+
+/** Normalizes Codex `commandActions` into provider-agnostic `CommandAction[]`; returns `undefined` when absent or empty. */
+export function commandActionsOf(raw: unknown): CommandAction[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: CommandAction[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const a = entry as Obj;
+    switch (str(a.type)) {
+      case "read": {
+        const path = str(a.path) ?? "";
+        const name =
+          str(a.name) ??
+          (path
+            .split(/[\\/]+/)
+            .filter(Boolean)
+            .at(-1) ||
+            path);
+        out.push({ type: "read", name, path });
+        break;
+      }
+      case "listFiles":
+        out.push({ type: "list", path: str(a.path) });
+        break;
+      case "search":
+        out.push({ type: "search", query: str(a.query), path: str(a.path) });
+        break;
+      case "unknown":
+        out.push({ type: "unknown", command: str(a.command) ?? "" });
+        break;
+      default:
+        out.push({ type: "unknown", command: str(a.command) ?? "" });
+        break;
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** Normalizes Codex `agentMessage.phase` into Suco's `AssistantMessagePhase`, omitting unrecognized values. */
+export function agentMessagePhaseOf(raw: unknown): AssistantMessagePhase | undefined {
+  const phase = str(raw);
+  if (phase === "commentary") return "commentary";
+  if (phase === "final_answer") return "final";
+  return undefined;
+}
+
+/** The tool call an item stands for, or `null` for items that are not tools (messages, reasoning…). */
+export function toolOf(item: Obj): ToolCall | null {
+  switch (item.type) {
+    case "commandExecution": {
+      const actions = commandActionsOf(item.commandActions);
+      return {
+        kind: "command",
+        command: str(item.command) ?? "",
+        cwd: str(item.cwd),
+        ...(actions ? { actions } : {}),
+      };
+    }
+    case "fileChange": {
+      const changes = Array.isArray(item.changes) ? item.changes.map(obj) : [];
+      return {
+        kind: "file_change",
+        changes: changes.map((c) => {
+          const kind = str(obj(c.kind).type) ?? str(c.kind) ?? "modify";
+          return { path: str(c.path) ?? "", change: (FILE_CHANGE_KINDS.has(kind) ? kind : "modify") as never };
+        }),
+      };
+    }
+    case "mcpToolCall":
+      return { kind: "mcp", server: str(item.server) ?? "", tool: str(item.tool) ?? "", input: item.arguments ?? null };
+    case "webSearch": {
+      const action = obj(item.action);
+      if (action.type === "openPage") {
+        const url = str(action.url) ?? str(item.query) ?? "";
+        return { kind: "other", name: "open_page", input: { url }, category: "web" };
+      }
+      if (action.type === "findInPage") {
+        const url = str(action.url) ?? "";
+        const pattern = str(action.pattern) ?? "";
+        return { kind: "other", name: "find_in_page", input: { url, pattern }, category: "web" };
+      }
+      return { kind: "web_search", query: str(item.query) ?? str(action.query) ?? "" };
+    }
+    // The agent looked at an image file (`view_image`): shown with the image.
+    case "imageView":
+      return { kind: "other", name: "view_image", input: { path: str(item.path) ?? "" }, category: "image" };
+    // Codex's own image generation: shown with what it made.
+    case "imageGeneration":
+      return { kind: "other", name: "image_generation", input: { prompt: str(item.revisedPrompt) }, category: "image" };
+    // Codex's own sub-agents: `spawnAgent` starts one; `wait`, `sendInput`… talk to it.
+    case "collabAgentToolCall": {
+      const tool = str(item.tool) ?? "unknown";
+      return {
+        kind: "other",
+        name: tool === "spawnAgent" ? "spawn_agent" : `collab_${tool}`,
+        // `agentsStates`: the last known state of each agent it talks to, by its thread id (the overview's status).
+        input: collabInput(item),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+function toolStatus(item: Obj): ToolStatus {
+  if (item.type === "imageView") return "completed"; // it has no status: done once it is there
+  if (item.type === "imageGeneration") return item.failure ? "failed" : "completed";
+  switch (item.status) {
+    case "completed":
+      return item.type === "commandExecution" && num(item.exitCode) !== null && item.exitCode !== 0
+        ? "failed"
+        : "completed";
+    case "declined":
+      return "declined";
+    case "inProgress":
+    case "interrupted":
+      return "interrupted";
+    default:
+      return "failed";
+  }
+}
+
+/** The images a finished tool item has: an MCP tool's result, the file `view_image` looked at, a generated image. */
+function itemImages(item: Obj): ToolImage[] {
+  if (item.type === "mcpToolCall") return toolImages(obj(item.result).content);
+  if (item.type === "imageGeneration") {
+    if (item.failure) return [];
+    // Where Codex saved it, the image itself (base64) should the file not be there; else the image alone.
+    const saved = str(item.savedPath);
+    const result = str(item.result) || undefined;
+    if (saved) return [{ kind: "file", path: saved, ...(result ? { base64: result } : {}) }];
+    return result ? [{ kind: "bytes", base64: result }] : [];
+  }
+  const path = item.type === "imageView" ? str(item.path) : null;
+  return path ? [{ kind: "file", path }] : [];
+}
+
+function toolOutput(item: Obj, streamed: string): string | null {
+  if (item.type === "commandExecution") {
+    const text = str(item.aggregatedOutput) ?? streamed;
+    return text ? tail(text) : null;
+  }
+  if (item.type === "mcpToolCall") {
+    const error = item.error ? JSON.stringify(item.error) : null;
+    const content = Array.isArray(obj(item.result).content) ? (obj(item.result).content as unknown[]).map(obj) : [];
+    const text = content.flatMap((c) => str(c.text) ?? []).join("\n");
+    return tail(error ?? text) || null;
+  }
+  return null;
+}
+
+const MCP_STATES: Record<string, McpServer["state"]> = {
+  starting: "starting",
+  ready: "connected",
+  connected: "connected",
+  failed: "failed",
+  error: "failed",
+  cancelled: "failed",
+};
+
+/** Codex's goal statuses (`ThreadGoalStatus`); `complete` is no goal any more. */
+const GOAL_STATUSES: Record<string, GoalStatus> = {
+  active: "active",
+  paused: "paused",
+  blocked: "blocked",
+  usageLimited: "usage_limited",
+  budgetLimited: "budget_limited",
+};
+
+/**
+ * A Codex `ThreadGoal` as Suco shows it, `null` for none or a goal that is complete. The rounds carry over from
+ * `previous` while it is the same goal (same objective, set at the same time), as Codex does not count them.
+ */
+export function codexGoal(raw: unknown, previous: HarnessGoal | null): HarnessGoal | null {
+  const goal = obj(raw);
+  const condition = str(goal.objective);
+  const status = GOAL_STATUSES[str(goal.status) ?? ""];
+  if (condition === null || !status) return null;
+  const setAt = (num(goal.createdAt) ?? 0) * 1000;
+  const same = previous !== null && previous.condition === condition && previous.setAt === setAt;
+  return { condition, status, iterations: same ? previous.iterations : 0, lastReason: null, setAt };
+}
+
+const CODEX_PLAN_STATUSES: Record<string, ChecklistStepStatus> = {
+  pending: "pending",
+  inProgress: "in_progress",
+  completed: "completed",
+};
+
+export class CodexThreadMapper {
+  readonly threadId: string;
+  readonly #log: ((...parts: unknown[]) => void) | undefined;
+  #turnId: string | null = null;
+  /** Inputs sent with the turn/start in flight, reported on `turn.started`. */
+  #pendingInputIds: string[] = [];
+  #userMessagesInTurn = 0;
+  #steeredInputIds: string[] = [];
+  readonly #openTools = new Map<string, { tool: ToolCall; output: string }>();
+  /** fileChange items by id: their approval request carries only the item id. */
+  readonly #fileChanges = new Map<string, ToolCall>();
+  readonly #mcp = new Map<string, McpServer>();
+  /** The summary part each reasoning item last streamed text for (`summaryIndex`): a new part is a new paragraph. */
+  readonly #summaryParts = new Map<string, number>();
+  /** Known `agentMessage` phase reported at `item/started`, attached to streaming deltas before completion. */
+  readonly #messagePhases = new Map<string, AssistantMessagePhase>();
+  #usage: TokenUsage | null = null;
+  #goal: HarnessGoal | null = null;
+
+  constructor(threadId: string, initialGoal: HarnessGoal | null = null, log?: (...parts: unknown[]) => void) {
+    this.threadId = threadId;
+    this.#goal = initialGoal;
+    this.#log = log;
+  }
+
+  get turnId(): string | null {
+    return this.#turnId;
+  }
+
+  /** The thread's goal as last reported. */
+  get goal(): HarnessGoal | null {
+    return this.#goal;
+  }
+
+  /**
+   * Takes a goal Codex answered with (`thread/goal/get`, `thread/goal/set`); events when it changed what is known,
+   * or always when `forceEmit` is set (so an explicit read returning `null` clears any stale Host cache).
+   */
+  takeGoal(raw: unknown, forceEmit = false): HarnessEvent[] {
+    const goal = codexGoal(raw, this.#goal);
+    const same = JSON.stringify(goal) === JSON.stringify(this.#goal);
+    this.#goal = goal;
+    return !same || forceEmit ? [{ type: "goal.updated", goal }] : [];
+  }
+
+  /** Call before sending turn/start. */
+  expectTurn(inputId: string): void {
+    this.#pendingInputIds = [inputId];
+  }
+
+  /** Undoes `expectTurn` for an input that started no turn (a goal cleared). */
+  cancelTurn(): void {
+    this.#pendingInputIds = [];
+  }
+
+  /** Call after a successful turn/steer; the matching userMessage item reports it. */
+  expectSteer(inputId: string): void {
+    this.#steeredInputIds.push(inputId);
+  }
+
+  /** Undoes `expectSteer` when the steer request failed. */
+  cancelSteer(inputId: string): void {
+    this.#steeredInputIds = this.#steeredInputIds.filter((id) => id !== inputId);
+  }
+
+  /** Normalizes one notification addressed to this thread. */
+  map(n: Notification): HarnessEvent[] {
+    const p = n.params;
+    // The goal is the thread's, whatever turn it names.
+    if (n.method === "thread/goal/updated") return this.takeGoal(p.goal);
+    if (n.method === "thread/goal/cleared") return this.takeGoal(null);
+    // A late notification for another turn (one the Host gave up on, then resumed the thread) must not touch the
+    // running turn's state: its tools, steers or the turn id itself.
+    // Also while a turn/start is in flight and Codex has not reported the new turn yet.
+    const about = str(p.turnId) ?? str(obj(p.turn).id);
+    const awaiting = this.#turnId !== null || this.#pendingInputIds.length > 0;
+    if (n.method !== "turn/started" && about && awaiting && about !== this.#turnId) return [];
+    switch (n.method) {
+      case "turn/started": {
+        const turnId = str(obj(p.turn).id);
+        if (!turnId) return [];
+        this.#turnId = turnId;
+        this.#userMessagesInTurn = 0;
+        this.#usage = null;
+        const inputIds = this.#pendingInputIds;
+        this.#pendingInputIds = [];
+        const events: HarnessEvent[] = [{ type: "turn.started", turnId, inputIds }];
+        // Each turn while a goal is active is a round of working towards it (Codex starts them itself).
+        if (this.#goal?.status === "active") {
+          this.#goal = { ...this.#goal, iterations: this.#goal.iterations + 1 };
+          events.push({ type: "goal.updated", goal: this.#goal });
+        }
+        return events;
+      }
+      case "item/started":
+        return this.#itemStarted(obj(p.item), str(p.turnId));
+      case "item/agentMessage/delta":
+        return this.#delta("message.delta", p);
+      case "item/reasoning/summaryTextDelta":
+        return this.#summaryDelta(p);
+      case "item/reasoning/textDelta":
+        return this.#delta("reasoning.delta", p);
+      case "item/commandExecution/outputDelta": {
+        const itemId = str(p.itemId);
+        const delta = str(p.delta);
+        if (!itemId || !delta) return [];
+        const open = this.#openTools.get(itemId);
+        if (open) open.output = tail(open.output + delta, 64 * 1024);
+        return [{ type: "tool.output.delta", turnId: str(p.turnId) ?? this.#turnId ?? "", itemId, text: delta }];
+      }
+      case "item/completed":
+        return this.#itemCompleted(obj(p.item), str(p.turnId));
+      case "thread/tokenUsage/updated": {
+        const usage = obj(p.tokenUsage);
+        const last = obj(usage.last);
+        this.#usage = {
+          inputTokens: num(last.inputTokens) ?? 0,
+          cachedInputTokens: num(last.cachedInputTokens) ?? 0,
+          outputTokens: num(last.outputTokens) ?? 0,
+          contextTokens: num(last.totalTokens),
+          contextWindow: num(usage.modelContextWindow),
+        };
+        return [];
+      }
+      case "turn/plan/updated":
+        return this.#planUpdated(p);
+      case "turn/completed":
+        return this.#turnCompleted(obj(p.turn));
+      case "serverRequest/resolved": {
+        const id = p.requestId;
+        return id === undefined ? [] : [{ type: "request.resolved", requestId: this.requestId(id as string | number) }];
+      }
+      case "mcpServer/startupStatus/updated": {
+        const name = str(p.name);
+        if (!name) return [];
+        const raw = str(p.status) ?? "unknown";
+        this.#mcp.set(name, {
+          name,
+          state: MCP_STATES[raw] ?? "unknown",
+          error: str(p.error) ?? str(p.failureReason),
+          source: null,
+          toolCount: this.#mcp.get(name)?.toolCount ?? null,
+        });
+        return [{ type: "mcp.updated", servers: [...this.#mcp.values()] }];
+      }
+      default:
+        return [];
+    }
+  }
+
+  /** Suco's id for a server request of this thread (server ids restart per app-server process). */
+  requestId(serverId: string | number): string {
+    return `${this.threadId}:${serverId}`;
+  }
+
+  /** Normalizes an approval, elicitation, or `requestUserInput` request; `null` for kinds Suco does not handle. */
+  request(
+    request: ServerRequest,
+    now = Date.now(),
+    nonBlockingTimeoutMs = CODEX_NON_BLOCKING_TIMEOUT_MS,
+  ): RuntimeRequest | null {
+    const p = request.params;
+    switch (request.method) {
+      case "item/commandExecution/requestApproval": {
+        const actions = commandActionsOf(p.commandActions);
+        return {
+          kind: "tool_approval",
+          tool: {
+            kind: "command",
+            command: str(p.command) ?? "",
+            cwd: str(p.cwd),
+            ...(actions ? { actions } : {}),
+          },
+          reason: str(p.reason),
+          allowForSession: true,
+        };
+      }
+      case "item/fileChange/requestApproval":
+        return {
+          kind: "tool_approval",
+          tool: this.#fileChanges.get(str(p.itemId) ?? "") ?? { kind: "file_change", changes: [] },
+          reason: str(p.reason),
+          allowForSession: true,
+        };
+      case "mcpServer/elicitation/request": {
+        const meta = obj(p._meta);
+        const server = str(p.serverName) ?? "";
+        if (meta.codex_approval_kind === "mcp_tool_call") {
+          // Remembering the approval for the session is not verified for MCP tools: offer "once" only.
+          return {
+            kind: "tool_approval",
+            tool: { kind: "mcp", server, tool: str(meta.tool_name) ?? "", input: meta.tool_params ?? null },
+            reason: str(p.message),
+            allowForSession: false,
+          };
+        }
+        return {
+          kind: "elicitation",
+          server,
+          message: str(p.message) ?? "",
+          schema: p.requestedSchema ?? null,
+          schemaTruncated: false,
+          url: p.mode === "url" ? str(p.url) : null,
+        };
+      }
+      case "item/tool/requestUserInput": {
+        const turnId = str(p.turnId);
+        if (this.#turnId === null || !turnId || turnId !== this.#turnId) {
+          this.#log?.(`codex thread ${this.threadId}: dropping item/tool/requestUserInput (turnId mismatch)`);
+          return null;
+        }
+        if (!Array.isArray(p.questions) || p.questions.length === 0 || p.questions.length > USER_INPUT_QUESTIONS_MAX) {
+          this.#log?.(`codex thread ${this.threadId}: dropping item/tool/requestUserInput (invalid questions count)`);
+          return null;
+        }
+        const questions: UserInputQuestion[] = [];
+        for (const rawQ of p.questions) {
+          if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) return null;
+          const q = rawQ as Obj;
+          const id = str(q.id);
+          const question = str(q.question);
+          if (!id || !question) return null;
+          const rawHeader = str(q.header);
+          const header = rawHeader && rawHeader.trim() !== "" ? rawHeader.trim() : null;
+          const rawOptions = Array.isArray(q.options) ? q.options : null;
+          if (!rawOptions || rawOptions.length === 0) {
+            questions.push({
+              id,
+              header,
+              question,
+              mode: "text",
+              options: [],
+              allowOther: false,
+              isSecret: Boolean(q.isSecret),
+              required: true,
+            });
+          } else {
+            const options: UserInputQuestion["options"] = [];
+            for (const rawOpt of rawOptions) {
+              if (!rawOpt || typeof rawOpt !== "object" || Array.isArray(rawOpt)) return null;
+              const o = rawOpt as Obj;
+              const label = str(o.label);
+              if (!label) return null;
+              const desc = str(o.description);
+              options.push({
+                id: label,
+                label,
+                description: desc && desc.trim() !== "" ? desc : null,
+              });
+            }
+            questions.push({
+              id,
+              header,
+              question,
+              mode: "single",
+              options,
+              allowOther: Boolean(q.isOther),
+              isSecret: Boolean(q.isSecret),
+              required: true,
+            });
+          }
+        }
+        const blocking = p.isBlocking !== false;
+        const candidate = {
+          kind: "user_input" as const,
+          questions,
+          blocking,
+          autoResolveAt: blocking ? null : now + nonBlockingTimeoutMs,
+        };
+        const parsed = RuntimeRequest.safeParse(candidate);
+        if (!parsed.success) {
+          this.#log?.(`codex thread ${this.threadId}: dropping item/tool/requestUserInput (${parsed.error.message})`);
+          return null;
+        }
+        return parsed.data;
+      }
+      default:
+        return null;
+    }
+  }
+
+  #itemStarted(item: Obj, turnId: string | null): HarnessEvent[] {
+    const itemId = str(item.id);
+    if (!itemId) return [];
+    if (item.type === "userMessage") {
+      this.#userMessagesInTurn++;
+      // The first userMessage is the turn's own input; later ones are steered inputs.
+      if (this.#userMessagesInTurn > 1) {
+        const inputId = this.#steeredInputIds.shift();
+        if (inputId) return [{ type: "input.steered", turnId: turnId ?? this.#turnId ?? "", inputId }];
+      }
+      return [];
+    }
+    if (item.type === "agentMessage") {
+      const phase = agentMessagePhaseOf(item.phase);
+      if (phase) this.#messagePhases.set(itemId, phase);
+      return [];
+    }
+    const tool = toolOf(item);
+    if (!tool) return [];
+    if (tool.kind === "file_change") this.#fileChanges.set(itemId, tool);
+    this.#openTools.set(itemId, { tool, output: "" });
+    return [{ type: "tool.started", turnId: turnId ?? this.#turnId ?? "", itemId, tool }];
+  }
+
+  #itemCompleted(item: Obj, turnId: string | null): HarnessEvent[] {
+    const itemId = str(item.id);
+    if (!itemId) return [];
+    const turn = turnId ?? this.#turnId ?? "";
+    switch (item.type) {
+      case "agentMessage": {
+        const phase = agentMessagePhaseOf(item.phase) ?? this.#messagePhases.get(itemId);
+        this.#messagePhases.delete(itemId);
+        return [
+          {
+            type: "message.completed",
+            turnId: turn,
+            itemId,
+            text: str(item.text) ?? "",
+            ...(phase ? { phase } : {}),
+          },
+        ];
+      }
+      case "reasoning": {
+        this.#summaryParts.delete(itemId);
+        // Parts as separate paragraphs, as they streamed (each is a bold title, then maybe a body).
+        const summary = (Array.isArray(item.summary) ? item.summary : [])
+          .filter((s): s is string => typeof s === "string" && s !== "")
+          .join("\n\n");
+        return summary ? [{ type: "reasoning.completed", turnId: turn, itemId, text: summary }] : [];
+      }
+      default: {
+        const open = this.#openTools.get(itemId);
+        const tool = toolOf(item) ?? open?.tool;
+        if (!tool) return [];
+        this.#openTools.delete(itemId);
+        this.#fileChanges.delete(itemId);
+        const images = itemImages(item);
+        return [
+          {
+            type: "tool.completed",
+            turnId: turn,
+            itemId,
+            tool,
+            status: toolStatus(item),
+            output: toolOutput(item, open?.output ?? ""),
+            ...(images.length > 0 ? { images } : {}),
+          },
+        ];
+      }
+    }
+  }
+
+  #planUpdated(p: Obj): HarnessEvent[] {
+    const turnId = str(p.turnId);
+    if (this.#turnId === null || !turnId || turnId !== this.#turnId) return [];
+    const drop = (reason: string): HarnessEvent[] => {
+      this.#log?.(`codex thread ${this.threadId}: dropping turn/plan/updated (${reason})`);
+      return [];
+    };
+    if (!Array.isArray(p.plan)) return drop("plan is not an array");
+    if (p.plan.length > CHECKLIST_STEPS_MAX) return drop(`plan exceeds ${CHECKLIST_STEPS_MAX} steps`);
+    const steps: ChecklistStep[] = [];
+    for (const raw of p.plan) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return drop("step entry is not an object");
+      const entry = raw as Obj;
+      const rawStep = str(entry.step);
+      if (rawStep === null) return drop("step title is missing");
+      const title = rawStep.trim();
+      if (title.length === 0 || title.length > CHECKLIST_STEP_TITLE_MAX_LENGTH || !isWellFormedText(title)) {
+        return drop("step title is empty, too long, or malformed");
+      }
+      const status = CODEX_PLAN_STATUSES[str(entry.status) ?? ""];
+      if (!status) return drop(`unknown step status "${String(entry.status)}"`);
+      steps.push({ title, status });
+    }
+    let explanation: string | null = null;
+    if (p.explanation !== undefined && p.explanation !== null) {
+      if (typeof p.explanation !== "string") return drop("explanation is not a string");
+      const trimmed = p.explanation.trim();
+      if (trimmed.length > CHECKLIST_EXPLANATION_MAX_LENGTH || !isWellFormedText(trimmed)) {
+        return drop("explanation is too long or malformed");
+      }
+      explanation = trimmed.length === 0 ? null : trimmed;
+    }
+    if (steps.length === 0) explanation = null;
+    return [{ type: "checklist.updated", turnId, steps, explanation }];
+  }
+
+  #turnCompleted(turn: Obj): HarnessEvent[] {
+    const turnId = str(turn.id) ?? this.#turnId ?? "";
+    // An interrupted command never gets item/completed: close what is still open.
+    const events: HarnessEvent[] = [...this.#openTools.entries()].map(([itemId, open]) => ({
+      type: "tool.completed",
+      turnId,
+      itemId,
+      tool: open.tool,
+      status: "interrupted",
+      output: open.output ? tail(open.output) : null,
+    }));
+    this.#openTools.clear();
+    this.#fileChanges.clear();
+    this.#summaryParts.clear();
+    this.#messagePhases.clear();
+    const status = turn.status === "completed" ? "completed" : turn.status === "interrupted" ? "interrupted" : "failed";
+    const error = turn.error ? (str(obj(turn.error).message) ?? JSON.stringify(turn.error)) : null;
+    events.push({ type: "turn.completed", turnId, status, error, usage: this.#usage });
+    this.#turnId = null;
+    this.#steeredInputIds = [];
+    return events;
+  }
+
+  /** A reasoning summary's text: the first text of a later part starts a new paragraph (no `summaryPartAdded` needed). */
+  #summaryDelta(p: Obj): HarnessEvent[] {
+    const events = this.#delta("reasoning.delta", p);
+    const event = events[0];
+    if (event?.type !== "reasoning.delta") return events;
+    const part = num(p.summaryIndex) ?? 0;
+    const last = this.#summaryParts.get(event.itemId);
+    this.#summaryParts.set(event.itemId, part);
+    return last === undefined || last === part ? events : [{ ...event, text: `\n\n${event.text}` }];
+  }
+
+  #delta(type: "message.delta" | "reasoning.delta", p: Obj): HarnessEvent[] {
+    const itemId = str(p.itemId);
+    const delta = str(p.delta);
+    if (!itemId || !delta) return [];
+    const phase = type === "message.delta" ? this.#messagePhases.get(itemId) : undefined;
+    return [{ type, turnId: str(p.turnId) ?? this.#turnId ?? "", itemId, text: delta, ...(phase ? { phase } : {}) }];
+  }
+}

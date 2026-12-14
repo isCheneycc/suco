@@ -1,0 +1,117 @@
+import type { PermissionMode, Settings } from "@suco/protocol";
+import type { PermissionOverrides } from "./codex/protocol.ts";
+
+// Suco's five permission modes per provider.
+
+/** Claude Agent SDK permission modes. `full` needs the session launched with allowDangerouslySkipPermissions. */
+export type ClaudePermissionMode = "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions";
+
+export const CLAUDE_PERMISSION_MODES: Record<PermissionMode, ClaudePermissionMode> = {
+  plan: "plan",
+  ask: "default",
+  auto: "acceptEdits",
+  review: "auto",
+  full: "bypassPermissions",
+};
+
+/** When a mode cannot be applied, the closest stricter one (never emulate, fall back stricter). */
+export const STRICTER: Record<PermissionMode, PermissionMode | null> = {
+  full: "review",
+  review: "auto",
+  auto: "ask",
+  ask: "plan",
+  plan: null,
+};
+
+/** Is `applied` the requested mode or one of its stricter fallbacks? */
+export function atLeastAsStrict(applied: PermissionMode | null, requested: PermissionMode): boolean {
+  for (let mode: PermissionMode | null = requested; mode; mode = STRICTER[mode]) if (mode === applied) return true;
+  return false;
+}
+
+/**
+ * The mode a delegated child gets: the one the agent asked for, else the requester's.
+ * With delegated models set to always ask, it is ask at the loosest, whatever was asked for: a stricter mode
+ * stays.
+ */
+export function delegatedMode(
+  requester: PermissionMode,
+  settings: Pick<Settings, "delegationPermission">,
+  requested: PermissionMode | null = null,
+): PermissionMode {
+  const mode = requested ?? requester;
+  if (settings.delegationPermission === "inherit") return mode;
+  return atLeastAsStrict(mode, "ask") ? mode : "ask";
+}
+
+/**
+ * Codex overrides for a mode. Sent on every turn, because the user's config.toml may say approval "never",
+ * full access or Fast, which a thread would otherwise inherit.
+ * - ask uses `untrusted`: with `on-request` commands may run without ever asking.
+ * - full uses granular approval with only MCP elicitations on: with plain `never`, Codex refuses browser and
+ *   app access requests before the client sees them.
+ */
+export function codexPermissionOverrides(
+  mode: PermissionMode,
+  cwd: string,
+  model: string,
+  effort: string | null,
+): PermissionOverrides {
+  const collaboration = (kind: "plan" | "default") => ({
+    mode: kind,
+    settings: { model, reasoning_effort: effort, developer_instructions: null },
+  });
+  const workspaceWrite = {
+    type: "workspaceWrite" as const,
+    writableRoots: [cwd],
+    networkAccess: false,
+    excludeTmpdirEnvVar: false,
+    excludeSlashTmp: false,
+  };
+  const readOnly = { type: "readOnly" as const, networkAccess: false };
+  switch (mode) {
+    case "plan":
+      return {
+        approvalPolicy: "on-request",
+        approvalsReviewer: "user",
+        sandboxPolicy: readOnly,
+        collaborationMode: collaboration("plan"),
+      };
+    case "ask":
+      return {
+        approvalPolicy: "untrusted",
+        approvalsReviewer: "user",
+        sandboxPolicy: readOnly,
+        collaborationMode: collaboration("default"),
+      };
+    case "auto":
+      return {
+        approvalPolicy: "on-request",
+        approvalsReviewer: "user",
+        sandboxPolicy: workspaceWrite,
+        collaborationMode: collaboration("default"),
+      };
+    case "review":
+      return {
+        approvalPolicy: "on-request",
+        approvalsReviewer: "auto_review",
+        sandboxPolicy: workspaceWrite,
+        collaborationMode: collaboration("default"),
+      };
+    case "full":
+      return {
+        approvalPolicy: {
+          granular: {
+            sandbox_approval: false,
+            rules: false,
+            skill_approval: false,
+            request_permissions: false,
+            mcp_elicitations: true,
+          },
+        },
+        approvalsReviewer: "user",
+        sandboxPolicy: { type: "dangerFullAccess" },
+        collaborationMode: collaboration("default"),
+      };
+  }
+}

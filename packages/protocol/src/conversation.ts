@@ -1,0 +1,332 @@
+import { ResourceRef, ArtifactRef } from "./resources.ts";
+import { z } from "zod";
+import { RequestTarget } from "./runtime.ts";
+import { Id, Timestamp } from "./ids.ts";
+import { ModelSelection } from "./providers.ts";
+import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus } from "./runtime.ts";
+import { isWellFormedText, text } from "./text.ts";
+
+// What a thread holds besides its metadata: turns, the items inside them (messages, reasoning, tool calls), the
+// Host-owned message queue, and requests waiting on the user. All persisted as projections;
+// streaming text is pushed separately on the `live` stream and only stored once complete.
+
+/** A message the user sends (larger pastes become resources). */
+export const MESSAGE_MAX_LENGTH = 200_000;
+/** Text kept on one assistant message or reasoning item; longer output is cut with a marker. */
+export const ITEM_TEXT_MAX_LENGTH = 1_000_000;
+
+export const MessageText = text().min(1).max(MESSAGE_MAX_LENGTH);
+/** A message's text when it may carry only resources: the decider requires one or the other. */
+export const MessageBody = text().max(MESSAGE_MAX_LENGTH);
+
+/** Larger files are refused; pasted text above 32 KiB becomes an attachment. */
+export const MESSAGE_MAX_ATTACHMENTS = 10;
+export const PASTE_ATTACHMENT_BYTES = 32 * 1024;
+/** `resources.import`'s refusal reason (`RpcError.reason`) for a folder: it is added as a project instead. */
+export const ATTACHMENT_FOLDER_REASON = "folder";
+
+export const MessageResources = z.array(ResourceRef).max(MESSAGE_MAX_ATTACHMENTS);
+
+/**
+ * The `error` of an `interrupted` turn the Host ended itself: stopped by force when the provider did not
+ * confirm the stop, or ended because its provider's shared process restarted to force another turn's stop.
+ * Clients match these to show their own wording.
+ */
+export const HOST_STOP_REASONS = {
+  forceStopped: "The provider did not confirm the stop in time; Suco stopped it by force",
+  providerRestarted: "The provider was restarted to force another session's stop",
+} as const;
+
+export const TurnStatus = z.enum(["pending", "running", "completed", "interrupted", "failed"]);
+export type TurnStatus = z.infer<typeof TurnStatus>;
+export const ACTIVE_TURN_STATUSES: readonly TurnStatus[] = ["pending", "running"];
+
+/**
+ * Who started a turn: the user; the agent of the thread that delegated to this one (a task or its follow-up); or
+ * the Host itself (a wake-up after a delegated task finished).
+ */
+export const TurnRequester = z.enum(["user", "agent", "system"]);
+export type TurnRequester = z.infer<typeof TurnRequester>;
+
+/**
+ * What the Host handed to the turn's provider from the thread's earlier turns that it had not seen: `full` for a provider conversation that starts here, `delta` for one that resumes after another provider
+ * worked on the thread. Counts are records of Suco's history; `tokens` is the Host's estimate of the package.
+ */
+export const TurnHandoff = z.object({
+  mode: z.enum(["full", "delta"]),
+  records: z.number().int().nonnegative(),
+  omitted: z.number().int().nonnegative(),
+  tokens: z.number().int().nonnegative(),
+  /** The thread positions it covered: (`after`, `through`], minus what the conversation already had. */
+  after: z.number().int().nonnegative(),
+  through: z.number().int().nonnegative(),
+  /**
+   * Being handed over, or the provider never confirmed it (no answer in time, the Host stopped): the conversation
+   * may or may not hold it, so it is never resumed again; the next turn starts a new one with the whole thread.
+   */
+  uncertain: z.boolean().default(false),
+  /**
+   * The package holds the parent conversation's records, not this thread's: the first turn of a child conversation
+   * started with its parent's summary (`Thread.parentSummaryThrough`). It covers none of this thread's positions.
+   */
+  fromParent: z.boolean().default(false),
+});
+export type TurnHandoff = z.infer<typeof TurnHandoff>;
+
+/**
+ * Agent invitations (`invite_reply`) a thread takes for one request of the user's (or one task), queued or run, side by
+ * side or one after another, before the next is refused.
+ */
+export const MAX_GUEST_CHAIN = 5;
+
+/**
+ * A turn another model speaks in, for this turn only: `model` instead of the thread's
+ * own (`thread.model` stays), in a provider conversation of that model's own, never the thread's main one.
+ * `invitedBy`: the user sent the message straight to it, or the thread's agent handed it the floor (Suco MCP
+ * `invite_reply`).
+ */
+export const GuestTurn = z.object({
+  model: ModelSelection,
+  invitedBy: z.enum(["user", "agent"]),
+  /** The model of the turn that invited it (`agent`); `null` for the user's own. */
+  inviter: ModelSelection.nullable(),
+  /** That turn (`agent`); `null` for the user's own. */
+  fromTurnId: Id.nullable(),
+  /** Agent invitations for the request it answers, up to this one (`MAX_GUEST_CHAIN`); 0 for the user's own. */
+  chain: z.number().int().nonnegative(),
+  /**
+   * `agent`: the request the invitation answers (the user's message, steered ones included, or a task's), carried
+   * along a relay of invitations; its invitations are counted together and its wave goes on. `null` for the user's own.
+   */
+  requestId: Id.nullable().default(null),
+  /** `agent`: the thread position as of that request (what the inviting turn had taken); 0 for the user's own. */
+  asOf: z.number().int().nonnegative().default(0),
+});
+export type GuestTurn = z.infer<typeof GuestTurn>;
+
+/** Maximum steps kept in one turn's checklist snapshot. */
+export const CHECKLIST_STEPS_MAX = 64;
+/** Maximum UTF-16 length of a single checklist step title. */
+export const CHECKLIST_STEP_TITLE_MAX_LENGTH = 512;
+/** Maximum UTF-16 length of an optional checklist explanation. */
+export const CHECKLIST_EXPLANATION_MAX_LENGTH = 2048;
+
+export const ChecklistStepStatus = z.enum(["pending", "in_progress", "completed", "skipped", "failed"]);
+export type ChecklistStepStatus = z.infer<typeof ChecklistStepStatus>;
+
+export const ChecklistStep = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .max(CHECKLIST_STEP_TITLE_MAX_LENGTH)
+    .refine(isWellFormedText, "must be well-formed Unicode (no lone surrogates)"),
+  status: ChecklistStepStatus,
+});
+export type ChecklistStep = z.infer<typeof ChecklistStep>;
+
+/**
+ * Provider-agnostic progress checklist snapshot for a turn (Codex `turn/plan/updated`, Antigravity `update_steps`).
+ * `null` on `Turn` means no non-empty checklist has been set for the turn; clearing a non-empty checklist with
+ * `steps: []` persists `{ steps: [], explanation: null, updatedAt }` so crash recovery still retains `updatedAt`.
+ */
+export const TurnChecklist = z.object({
+  steps: z.array(ChecklistStep).max(CHECKLIST_STEPS_MAX),
+  explanation: text().max(CHECKLIST_EXPLANATION_MAX_LENGTH).nullable().default(null),
+  updatedAt: Timestamp,
+});
+export type TurnChecklist = z.infer<typeof TurnChecklist>;
+
+export const Turn = z.object({
+  workspaceId: Id,
+  workspaceVersion: z.number().int().positive(),
+  id: Id,
+  threadId: Id,
+  /** 1-based position in the thread. */
+  ordinal: z.number().int().positive(),
+  /** `pending`: committed, the provider has not started it yet. */
+  status: TurnStatus,
+  requestedBy: TurnRequester,
+  /** The model the turn was requested with. */
+  model: ModelSelection,
+  /** The first turn after `/clear`: a new provider conversation, shown after a divider. */
+  freshContext: z.boolean().default(false),
+  /** Its file changes were undone from its checkpoint. */
+  undoneAt: Timestamp.nullable().default(null),
+  /** Set once the turn went to its provider with a handoff package (a provider switch). */
+  handoff: TurnHandoff.nullable().default(null),
+  /** Latest step checklist snapshot reported during this turn (`null`: never reported). */
+  checklist: TurnChecklist.nullable().default(null),
+  /**
+   * The delegated task this turn works on, and which follow-up of it: when it ends, the task's
+   * requester is woken. `null`: a turn of the thread's own (the user chatting in a child thread wakes no one).
+   */
+  taskId: Id.nullable().default(null),
+  generation: z.number().int().positive().nullable().default(null),
+  /** Set when another model speaks for this turn only; `model` is then that model. */
+  guest: GuestTurn.nullable().default(null),
+  /** The provider's id for the turn, once started. */
+  nativeTurnId: z.string().nullable(),
+  /** Set when the user pressed stop; the turn ends once the provider confirms. */
+  interruptRequestedAt: Timestamp.nullable(),
+  /** Raw error for `failed` (and the reason for an `interrupted` turn the Host ended itself). */
+  error: z.string().nullable(),
+  usage: TokenUsage.nullable(),
+  createdAt: Timestamp,
+  startedAt: Timestamp.nullable(),
+  completedAt: Timestamp.nullable(),
+});
+export type Turn = z.infer<typeof Turn>;
+
+export const ToolItemStatus = z.enum(["running", ...ToolStatus.options]);
+export type ToolItemStatus = z.infer<typeof ToolItemStatus>;
+
+/**
+ * Who wrote a message the thread received: the user; the agent of the thread that delegated to it; or
+ * Suco itself (a delegated task finished, the user declined a delegation).
+ */
+export const MessageOrigin = z.enum(["user", "agent", "system"]);
+export type MessageOrigin = z.infer<typeof MessageOrigin>;
+
+/** Conversations a message references with `@`: at most this many. */
+export const MESSAGE_REFERENCES_MAX = 20;
+export const MessageReferences = z.array(Id).max(MESSAGE_REFERENCES_MAX);
+
+const UserMessageContent = z.object({
+  kind: z.literal("user_message"),
+  text: text(),
+  resources: MessageResources,
+  origin: MessageOrigin.default("user"),
+  /** The delegated task the message is about: the task itself or a follow-up (`agent`), a finished one (`system`). */
+  taskId: Id.nullable().default(null),
+  /**
+   * Conversations the user picked with `@` for this message: the thread's agent may read them. Set only
+   * from what the user sent (`thread.sendMessage`), and on a delegated task's message from the ones its requester
+   * has that the task names, never from text alone.
+   */
+  references: MessageReferences.default([]),
+  /** Steered into a turn already running, rather than the message that started it. */
+  steered: z.boolean().optional(),
+  /** For another model to speak in one turn (its turn's `guest`); an `agent` one is the inviting agent's note. */
+  guest: GuestTurn.optional(),
+});
+
+/** Provider-reported phase of an assistant message (`commentary` for work narration, `final` for final answer). */
+export const AssistantMessagePhase = z.enum(["commentary", "final"]);
+export type AssistantMessagePhase = z.infer<typeof AssistantMessagePhase>;
+
+const AssistantMessageContent = z.object({
+  kind: z.literal("assistant_message"),
+  text: text(),
+  phase: AssistantMessagePhase.optional(),
+});
+const ReasoningContent = z.object({ kind: z.literal("reasoning"), text: text() });
+/** At most this many images of a tool's result are kept (the rest are left out). */
+export const TOOL_IMAGES_MAX = 8;
+
+const ToolCallContent = z.object({
+  kind: z.literal("tool_call"),
+  tool: ToolCall,
+  status: ToolItemStatus,
+  /** Tail of the output or the error (last 2000 characters). */
+  output: text().nullable(),
+  /** Images the tool gave the agent (a screenshot, an image file it looked at), kept as resources to show. */
+  resources: z.array(ArtifactRef).max(TOOL_IMAGES_MAX).optional(),
+});
+
+/** The part of an item that varies by kind; the Host adds ids, ordering and timestamps. */
+export const ItemContent = z.discriminatedUnion("kind", [
+  UserMessageContent,
+  AssistantMessageContent,
+  ReasoningContent,
+  ToolCallContent,
+]);
+export type ItemContent = z.infer<typeof ItemContent>;
+/** Content a provider reports for a turn (user messages come from the queue instead). */
+export const ProviderItemContent = z.discriminatedUnion("kind", [
+  AssistantMessageContent,
+  ReasoningContent,
+  ToolCallContent,
+]);
+export type ProviderItemContent = z.infer<typeof ProviderItemContent>;
+
+export const ItemMeta = z.object({
+  id: Id,
+  threadId: Id,
+  turnId: Id,
+  /** Position in the thread, across turns. */
+  ordinal: z.number().int().positive(),
+  createdAt: Timestamp,
+  updatedAt: Timestamp,
+});
+export const Item = z.intersection(ItemMeta, ItemContent);
+export type Item = z.infer<typeof Item>;
+
+/**
+ * Why a queued message waits for the user: they stopped the turn, the Host restarted, or a "send now" may or may
+ * not have reached the provider (its session failed before confirming), so sending it again could repeat it.
+ */
+export const PauseReason = z.enum(["stopped", "host_restarted", "steer_uncertain"]);
+export type PauseReason = z.infer<typeof PauseReason>;
+
+/** A message waiting for the running turn to end. */
+export const QueueEntry = z.object({
+  /** Becomes the user message's item id once it runs. */
+  id: Id,
+  threadId: Id,
+  text: MessageBody,
+  resources: MessageResources,
+  /** Lower runs first. */
+  position: z.number().int(),
+  /** "Send now" is being injected into the running turn; skipped when picking the next turn. */
+  steering: z.boolean(),
+  /** Set by stop or a Host restart: skipped until the user resumes the queue. */
+  pausedAt: Timestamp.nullable(),
+  pauseReason: PauseReason.nullable(),
+  origin: MessageOrigin.default("user"),
+  /**
+   * `agent`: the delegated task this message carries (the task or a follow-up), with its `generation`. `system`: the
+   * finished task it reports; dropped instead of delivered once that task moved on (a newer follow-up, cancelled).
+   */
+  taskId: Id.nullable().default(null),
+  generation: z.number().int().positive().nullable().default(null),
+  /** As the message's `references`. */
+  references: MessageReferences.default([]),
+  /** For another model to speak in the turn it starts (an `agent` one: queued by `invite_reply`, locked as tasks are). */
+  guest: GuestTurn.nullable().default(null),
+  createdAt: Timestamp,
+});
+export type QueueEntry = z.infer<typeof QueueEntry>;
+
+/**
+ * `answered`: the user replied. `cancelled`: the provider withdrew it (turn interrupted, tool timed out).
+ * `expired`: its turn or session ended before an answer (including a Host restart).
+ */
+export const RequestStatus = z.enum(["pending", "answered", "cancelled", "expired"]);
+export type RequestStatus = z.infer<typeof RequestStatus>;
+
+/**
+ * Provider delivery outcome for an answered request (carries no answer text):
+ * - `pending`: answer committed locally, provider write still in flight
+ * - `delivered`: provider write confirmed
+ * - `failed`: provider write failed before transmission (or secret vault unavailable)
+ * - `uncertain`: write failed mid-stream or Host restarted while delivery was in flight
+ */
+export const RequestDeliveryStatus = z.enum(["pending", "delivered", "failed", "uncertain"]);
+export type RequestDeliveryStatus = z.infer<typeof RequestDeliveryStatus>;
+
+export const RuntimeRequestRecord = RequestTarget.extend({
+  id: Id,
+  threadId: Id,
+  turnId: Id.nullable(),
+  /** Position in the thread, in the same sequence as items (history pages over both). */
+  ordinal: z.number().int().positive(),
+  request: RuntimeRequest,
+  status: RequestStatus,
+  answer: RuntimeAnswer.nullable(),
+  /** Delivery status of an answered request; `null`/omitted on pending/closed or pre-v21 rows. */
+  deliveryStatus: RequestDeliveryStatus.nullable().optional(),
+  createdAt: Timestamp,
+  closedAt: Timestamp.nullable(),
+});
+export type RuntimeRequestRecord = z.infer<typeof RuntimeRequestRecord>;

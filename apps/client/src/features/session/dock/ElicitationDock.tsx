@@ -1,0 +1,303 @@
+// Docked MCP elicitation form card (Scheme 1) rendered in ComposerDock Layer 4, plus compact settled history card
+// (`SettledElicitationCard`). Draft values persist in `stores/promptDock.ts` across thread/queue switches and are GC'd
+// automatically when the request closes or the thread is deleted/rolled back.
+import { uiText } from "../../../platform/fonts.ts";
+import { cleanup, effect, type InputRef, keymap, openUrl, signal, Text, untracked, View } from "nsh";
+import { Button as BaseButton, Input } from "nsh/base";
+import type { RuntimeRequest, RuntimeRequestRecord } from "@suco/protocol";
+import { Choice, Icon, Toggle } from "../../../components/index.ts";
+import { showToast } from "../../../stores/toast.ts";
+import { type Field, fieldsOf, type FieldValue, formContent, valueIn } from "../elicitation.ts";
+import { currentPane, type Pane } from "../panes.ts";
+import { bindDockKeys, dockResponder, DockActionButton, PromptDockShell, SettledStatus } from "./ApprovalDock.tsx";
+
+type ElicitationRequest = Extract<RuntimeRequest, { kind: "elicitation" }>;
+
+export interface ElicitationDockProps {
+  record: RuntimeRequestRecord;
+  request: ElicitationRequest;
+  pane: Pane;
+  hasOtherDockLayers: boolean;
+}
+
+export function ElicitationDock(props: ElicitationDockProps) {
+  const fields = () => fieldsOf(props.request.schema);
+  const { session, busy, pendingAction, send } = dockResponder(props.record);
+  const values = session.form;
+  const inputFocused = signal(false);
+  const composing = signal(false);
+  let activeInputRef: InputRef | undefined;
+
+  const unsupported = () => props.request.schemaTruncated || fields().some((f) => f.type === "unsupported");
+  const checked = () => formContent(fields(), values());
+  const problem = () => {
+    const result = checked();
+    return "error" in result ? result.error : null;
+  };
+
+  /** `undefined`: nothing chosen (a cleared choice), which is not the same as a choice of "". */
+  const setValue = (key: string, value: FieldValue | undefined) => {
+    const next = { ...untracked(values) };
+    if (value === undefined) delete next[key];
+    else next[key] = value;
+    session.setForm(next);
+  };
+
+  const decide = async (action: "accept" | "decline" | "cancel") => {
+    if (untracked(busy)) return;
+    const result = untracked(checked);
+    if (action === "accept" && (untracked(unsupported) || "error" in result)) return;
+    await send(action, {
+      kind: "elicitation",
+      action,
+      content: action === "accept" && "content" in result ? result.content : null,
+    });
+  };
+
+  // Focus-safe Escape while typing in an elicitation <Input>: 1st Escape blurs the field without cancelling.
+  effect(() => {
+    if (currentPane() !== props.pane || !inputFocused() || composing()) return;
+    cleanup(
+      keymap.bind(
+        "escape",
+        () => {
+          activeInputRef?.blur();
+        },
+        { when: "always", overFocused: true },
+      ),
+    );
+  });
+
+  bindDockKeys({
+    pane: () => props.pane,
+    busy,
+    onEnter: () => {
+      if (!untracked(unsupported) && untracked(problem) === null) void decide("accept");
+    },
+    onEscape: () => void decide("cancel"),
+  });
+
+  const handleFieldSubmit = () => {
+    if (currentPane() !== props.pane || untracked(composing) || untracked(busy)) return;
+    if (!untracked(unsupported) && untracked(problem) === null) void decide("accept");
+  };
+
+  return (
+    <PromptDockShell
+      icon="chat"
+      tone="link"
+      title={`${props.request.server} 请求信息`}
+      pane={props.pane}
+      hasOtherDockLayers={props.hasOtherDockLayers}
+      footerLeft={(layout) => (
+        <>
+          <DockActionButton
+            layout={layout}
+            label="取消"
+            variant="ghost-danger"
+            shortcut="Esc"
+            disabled={busy()}
+            busy={pendingAction() === "cancel"}
+            onPress={() => void decide("cancel")}
+          />
+          <DockActionButton
+            layout={layout}
+            label="拒绝"
+            variant="ghost-danger"
+            disabled={busy()}
+            busy={pendingAction() === "decline"}
+            onPress={() => void decide("decline")}
+          />
+        </>
+      )}
+      footerRight={(layout) => (
+        <If when={!unsupported()}>
+          <DockActionButton
+            layout={layout}
+            label="提交"
+            variant="primary"
+            shortcut="Enter"
+            disabled={problem() !== null || busy()}
+            busy={pendingAction() === "accept"}
+            onPress={() => void decide("accept")}
+          />
+        </If>
+      )}
+    >
+      <View selectable>
+        <Text class={`${uiText("xs", 400, 17)} text-muted-foreground`}>{props.request.message}</Text>
+      </View>
+
+      <If when={props.request.url}>
+        {(url) => (
+          <BaseButton
+            disabled={busy()}
+            accessibilityLabel="打开链接"
+            onPress={() => {
+              openUrl(url()).catch((error: unknown) =>
+                showToast(`打不开链接：${error instanceof Error ? error.message : String(error)}`, {
+                  tone: "error",
+                }),
+              );
+            }}
+            class="h-7 self-start flex-row items-center gap-1.5 hover:opacity-75"
+          >
+            <Icon name="externalLink" size={12} class="text-link" />
+            <Text class={`${uiText("xs", 500)} text-link`}>打开链接</Text>
+          </BaseButton>
+        )}
+      </If>
+
+      <If when={!unsupported() && fields().length > 0}>
+        <View class="gap-3">
+          <Each of={fields()} key={(f) => f.key}>
+            {(field) => (
+              <FieldInput
+                field={field()}
+                value={valueIn(values(), field().key)}
+                readonly={busy()}
+                onChange={setValue}
+                onSubmit={handleFieldSubmit}
+                onFocusInput={(ref) => {
+                  activeInputRef = ref;
+                  inputFocused.set(true);
+                }}
+                onBlurInput={(ref) => {
+                  if (activeInputRef === ref) {
+                    activeInputRef = undefined;
+                    inputFocused.set(false);
+                    composing.set(false);
+                  }
+                }}
+                onComposingChange={composing.set}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <If when={props.request.schemaTruncated}>
+        <Text class={`${uiText("xs")} text-warning`}>表单太大，未能完整保存，只能拒绝或取消。</Text>
+      </If>
+      <If when={!props.request.schemaTruncated && unsupported()}>
+        <Text class={`${uiText("xs")} text-warning`}>表单里有 Suco 还不支持的字段，只能拒绝或取消。</Text>
+      </If>
+      <If when={!unsupported() && problem()}>{(text) => <Text class={`${uiText("xs")} text-faint`}>{text()}</Text>}</If>
+    </PromptDockShell>
+  );
+}
+
+function FieldInput(props: {
+  field: Field;
+  value: FieldValue | undefined;
+  readonly: boolean;
+  onChange: (key: string, value: FieldValue | undefined) => void;
+  onSubmit: () => void;
+  onFocusInput: (ref: InputRef | undefined) => void;
+  onBlurInput: (ref: InputRef | undefined) => void;
+  onComposingChange: (composing: boolean) => void;
+}) {
+  let inputRef: InputRef | undefined;
+  const label = () => `${props.field.title}${props.field.required ? "（必填）" : ""}`;
+  const f = () => props.field;
+  const choices = () => {
+    const field = f();
+    return field.type === "choice" ? field.options : null;
+  };
+  const multi = () => {
+    const field = f();
+    return field.type === "multi" ? field.options : null;
+  };
+  return (
+    <View class="gap-1">
+      <If when={f().type !== "boolean"}>
+        <Text class={`${uiText("xs")} text-muted-foreground`}>{label()}</Text>
+      </If>
+      <If when={f().type === "boolean"}>
+        <View class="flex-row items-center gap-2">
+          <Toggle
+            disabled={props.readonly}
+            label={props.field.title}
+            checked={props.value === true}
+            onChange={(checked) => props.onChange(props.field.key, checked)}
+          />
+          <Text class={`${uiText(13)} text-foreground`}>{label()}</Text>
+        </View>
+      </If>
+      <If when={choices()}>
+        {(options) => (
+          <Choice
+            disabled={props.readonly}
+            flat
+            label={props.field.title}
+            items={options().map((o) => ({ value: o.value, title: o.label }))}
+            value={typeof props.value === "string" ? props.value : null}
+            onChange={(value) => props.onChange(props.field.key, value)}
+            // An optional choice can be left unanswered again; a required one cannot.
+            onClear={props.field.required ? undefined : () => props.onChange(props.field.key, undefined)}
+          />
+        )}
+      </If>
+      <If when={f().type === "string" || f().type === "number" || f().type === "integer"}>
+        <Input
+          ref={(node) => {
+            inputRef = node ?? undefined;
+          }}
+          accessibilityLabel={props.field.title}
+          value={typeof props.value === "string" ? props.value : ""}
+          readonly={props.readonly}
+          onChange={({ value }) => props.onChange(props.field.key, value)}
+          onSubmit={props.onSubmit}
+          onFocus={() => props.onFocusInput(inputRef)}
+          onBlur={() => props.onBlurInput(inputRef)}
+          onCompositionChange={({ composing }) => props.onComposingChange(composing)}
+          class={`h-8 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
+        />
+      </If>
+      <If when={multi()}>
+        {(options) => (
+          <Each of={options()} key={(o) => o.value}>
+            {(option) => (
+              <View class="flex-row items-center gap-2">
+                <Toggle
+                  disabled={props.readonly}
+                  label={option().label}
+                  checked={Array.isArray(props.value) && props.value.includes(option().value)}
+                  onChange={(checked) => {
+                    const list = Array.isArray(props.value) ? props.value : [];
+                    const value = option().value;
+                    props.onChange(props.field.key, checked ? [...list, value] : list.filter((o) => o !== value));
+                  }}
+                />
+                <Text class={`${uiText(13)} text-foreground`}>{option().label}</Text>
+              </View>
+            )}
+          </Each>
+        )}
+      </If>
+    </View>
+  );
+}
+
+/** Compact settled history card for a resolved MCP `elicitation` in the message timeline. */
+export function SettledElicitationCard(props: { record: RuntimeRequestRecord }) {
+  const req = () => (props.record.request.kind === "elicitation" ? props.record.request : null);
+  return (
+    <If when={req()}>
+      {(r) => (
+        <View class="gap-1 rounded-xl border border-border/80 bg-card/90 px-3.5 py-2.5">
+          <View class="flex-row items-center justify-between gap-2">
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Icon name="chat" size={12} class="shrink-0 text-muted-foreground" />
+              <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>{`${r().server} 请求信息`}</Text>
+            </View>
+            <SettledStatus record={props.record} />
+          </View>
+          <View selectable>
+            <Text class={`${uiText("xs", 400, 17)} text-muted-foreground`}>{r().message}</Text>
+          </View>
+        </View>
+      )}
+    </If>
+  );
+}

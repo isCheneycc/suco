@@ -1,0 +1,1020 @@
+// Request episodes (Batch 2, Scheme A + Batch 2b/2c): aggregates a user request and its follow-up delegation wake-up
+// turns into one logical work section. While working (`!settled`), the agent's process commentary stays directly
+// visible outside in normal body typography, while tool/reasoning/completed-delegation steps collapse into a single
+// in-place abstract activity line at the work frontier (keeping pending requests, active delegations, image-bearing
+// tools, and errors visible outside). Once the full answer settles (`settled`), everything before the final reply
+// folds chronologically into a `工作了 <时长>` header (falling back to a short summary when duration is unavailable).
+// Pure (no NSH imports) so node:test can cover every path.
+import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn } from "@suco/protocol";
+import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
+import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedTaskId } from "./requestSpecs.ts";
+import {
+  type ConversationRow,
+  type ConversationState,
+  type EpisodeStep,
+  liveReasoningLabel,
+  reasoningPreview,
+  type ToolOutcome,
+  toolRunning,
+} from "./conversation.ts";
+import { isNativeAgentTool, toolActivity } from "./toolDisplay.ts";
+import { callStatus, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
+
+export { liveReasoningLabel, reasoningPreview };
+
+type ItemRow = Extract<ConversationRow, { kind: "item" }>;
+type ToolRow = ItemRow & { item: Extract<Item, { kind: "tool_call" }> };
+
+const ACTIVE_TASK_SET = new Set<Task["status"]>(["running", "pending_approval"]);
+const SILENT_DELEGATION_TOOLS = new Set(["task_status", "capabilities"]);
+const FOLLOWUP_TOOLS = new Set(["task_followup", "task_continue"]);
+const SYNTHETIC_DELEGATE_TOOL: ToolCall = { kind: "mcp", server: "suco", tool: "delegate_task", input: {} };
+
+/** Formats a duration in ms cleanly without ever producing "60 秒" or "1 分 60 秒". */
+export function formatDuration(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 10_000) return `${(safe / 1000).toFixed(1)} 秒`;
+  return formatElapsed(safe);
+}
+
+/** Agent timers tick in whole seconds. Keep the seconds column stable across minute boundaries. */
+export function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec} 秒`;
+  const m = Math.floor(totalSec / 60);
+  const rem = totalSec % 60;
+  return `${m} 分 ${String(rem).padStart(2, "0")} 秒`;
+}
+
+/** Formats settled episode duration as `工作了 <时长>` without ever producing `60 秒` or `1 分 60 秒`. */
+export function formatWorkedLabel(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 1_000) return "工作了不到 1 秒";
+  const totalSec = Math.round(safe / 1_000);
+  if (totalSec < 60) return `工作了 ${totalSec} 秒`;
+  if (totalSec < 3_600) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return s === 0 ? `工作了 ${m} 分` : `工作了 ${m} 分 ${s} 秒`;
+  }
+  const h = Math.floor(totalSec / 3_600);
+  const m = Math.floor((totalSec % 3_600) / 60);
+  return m === 0 ? `工作了 ${h} 小时` : `工作了 ${h} 小时 ${m} 分`;
+}
+
+interface TurnTimeBound {
+  turnId: string;
+  at: number;
+}
+
+interface RawEpisode {
+  episodeId: string;
+  waveId: string | null;
+  partialStart: boolean;
+  startedByWake: boolean;
+  wakeTaskId: string | null;
+  /** For steered episodes sharing a turn: start wall-clock timing at the steered message's timestamp. */
+  startOverride: TurnTimeBound | null;
+  /** For episodes interrupted by a steer in the same turn: cap that turn's timing at the steer's timestamp. */
+  endOverride: TurnTimeBound | null;
+  turnIds: Set<string>;
+  taskIds: Set<string>;
+  followupTaskIds: Set<string>;
+  seenWaveIds: Set<string>;
+  body: ConversationRow[];
+}
+
+type Segment = { kind: "passthrough"; row: ConversationRow } | { kind: "episode"; ep: RawEpisode };
+
+interface EpisodeContext {
+  epIndex: number;
+  state: ConversationState;
+  tasks: readonly Task[];
+  tasksById: ReadonlyMap<string, Task>;
+  pending: readonly RuntimeRequestRecord[];
+  lastOwner: ReadonlyMap<string, number>;
+  taskTouchCount: ReadonlyMap<string, number>;
+  /** Latest episode index containing each turnId (prevents pre-steer segments of a running turn from spinning). */
+  lastTurnEpisode: ReadonlyMap<string, number>;
+}
+
+function rowTurnId(row: ConversationRow): string | null {
+  switch (row.kind) {
+    case "item":
+      return row.item.turnId;
+    case "live":
+      return row.live.turnId;
+    case "request":
+      return row.request.turnId;
+    case "turnEnd":
+      return row.turn.id;
+    case "tools":
+      return row.rows[0]?.item.turnId ?? null;
+    case "switch":
+    case "guest":
+      return row.turn.id;
+    default:
+      return null;
+  }
+}
+
+/** Extracts task ids targeted by non-failed `suco.task_followup` / `task_continue` calls in `row`. */
+function followupTaskIdsOf(row: ConversationRow): string[] {
+  const out: string[] = [];
+  const inspect = (item: Item) => {
+    if (item.kind !== "tool_call") return;
+    if (item.tool.kind !== "mcp" || item.tool.server !== "suco" || !FOLLOWUP_TOOLS.has(item.tool.tool)) return;
+    const ok = item.status === "running" || (item.status === "completed" && !item.output?.startsWith("error:"));
+    if (!ok) return;
+    const input = item.tool.input;
+    if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+      const taskId = (input as { taskId?: unknown }).taskId;
+      if (typeof taskId === "string" && taskId.trim() !== "") out.push(taskId.trim());
+    }
+  };
+  if (row.kind === "item") inspect(row.item);
+  else if (row.kind === "tools") {
+    for (const inner of row.rows) inspect(inner.item);
+  }
+  return out;
+}
+
+function wakeBelongsToEpisode(ep: RawEpisode | null, taskId: string, tasksById: ReadonlyMap<string, Task>): boolean {
+  if (!ep) return false;
+  if (ep.taskIds.has(taskId)) return true;
+  const task = tasksById.get(taskId);
+  if (!task) return false;
+  if (ep.waveId !== null) return task.waveId === ep.waveId;
+  return ep.seenWaveIds.has(task.waveId);
+}
+
+function isTurnActive(turn: Turn): boolean {
+  return turn.status === "pending" || turn.status === "running";
+}
+
+function isSubstantiveWorkRow(row: ConversationRow): boolean {
+  return row.kind !== "turnEnd";
+}
+
+function collectEpisodeTurns(ep: RawEpisode, state: ConversationState): Turn[] {
+  const map = new Map<string, Turn>();
+  const add = (turn: Turn | undefined) => {
+    if (turn) map.set(turn.id, turn);
+  };
+  for (const id of ep.turnIds) add(state.turns.get(id));
+  for (const row of ep.body) {
+    if (row.kind === "item") {
+      add(row.turn);
+      add(row.end);
+    } else if (row.kind === "turnEnd" || row.kind === "switch" || row.kind === "guest") {
+      add(row.turn);
+    } else if (row.kind === "tools") {
+      for (const inner of row.rows) add(inner.turn);
+    }
+  }
+  return [...map.values()].toSorted((a, b) => a.ordinal - b.ordinal);
+}
+
+function computeEpisodeDurationMs(
+  ep: RawEpisode,
+  turns: readonly Turn[],
+  epTasks: readonly Task[],
+  ctx: EpisodeContext,
+): number | undefined {
+  if (ep.partialStart) return undefined;
+  if (turns.length === 0 || turns.some((t) => t.completedAt === null)) return undefined;
+  let startAt = Number.POSITIVE_INFINITY;
+  let endAt = Number.NEGATIVE_INFINITY;
+  for (const t of turns) {
+    const rawStart = t.startedAt ?? t.createdAt;
+    const rawEnd = t.completedAt!;
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) return undefined;
+    const start =
+      ep.startOverride !== null && ep.startOverride.turnId === t.id
+        ? Math.max(rawStart, ep.startOverride.at)
+        : rawStart;
+    const end =
+      ep.endOverride !== null && ep.endOverride.turnId === t.id ? Math.min(rawEnd, ep.endOverride.at) : rawEnd;
+    if (start < startAt) startAt = start;
+    if (end > endAt) endAt = end;
+  }
+  if (!Number.isFinite(startAt) || !Number.isFinite(endAt)) return undefined;
+
+  // Include both tasks created in this episode and existing tasks followed up in this episode.
+  const timingTasks: Task[] = [];
+  const seenTaskIds = new Set<string>();
+  for (const task of epTasks) {
+    if (seenTaskIds.has(task.id)) continue;
+    seenTaskIds.add(task.id);
+    timingTasks.push(task);
+  }
+  for (const fid of ep.followupTaskIds) {
+    if (seenTaskIds.has(fid)) continue;
+    const task = ctx.tasksById.get(fid);
+    if (!task) continue;
+    seenTaskIds.add(task.id);
+    timingTasks.push(task);
+  }
+
+  for (const task of timingTasks) {
+    // Only let a task's latest owning episode extend `endAt` with `task.completedAt` so an old request's wall-clock
+    // boundary stays frozen when a later request follows up the same task.
+    const isLastOwner = ctx.lastOwner.get(task.id) === ctx.epIndex;
+    const outsideFollowup =
+      (ctx.taskTouchCount.get(task.id) ?? 0) > 1 ||
+      (task.generation > 1 && task.status !== "cancelled" && !ep.followupTaskIds.has(task.id));
+    const canExtendEnd = isLastOwner && (!outsideFollowup || ep.followupTaskIds.has(task.id));
+    if (canExtendEnd && task.completedAt !== null) {
+      const candidateEnd = ep.endOverride ? Math.min(task.completedAt, ep.endOverride.at) : task.completedAt;
+      if (candidateEnd >= startAt && candidateEnd > endAt) endAt = candidateEnd;
+    }
+  }
+
+  return Math.max(0, endAt - startAt);
+}
+
+function aggregateOutcomes(calls: readonly ToolRow[], tasks: readonly Task[]): ToolOutcome[] {
+  const counts: Record<ToolOutcome["status"], number> = { failed: 0, declined: 0, interrupted: 0 };
+  for (const o of toolsOutcome(calls)) counts[o.status] += o.n;
+  for (const t of tasks) {
+    if (t.status === "failed") counts.failed += 1;
+    else if (t.status === "denied") counts.declined += 1;
+    else if (t.status === "interrupted") counts.interrupted += 1;
+  }
+  const order: ToolOutcome["status"][] = ["failed", "declined", "interrupted"];
+  return order.filter((s) => counts[s] > 0).map((status) => ({ status, n: counts[status] }));
+}
+
+/**
+ * Whether a completed `suco.task_status` call reported an abnormal (or truncated/unverifiable) task outcome, which
+ * must stay visible in the expanded timeline instead of being silently merged.
+ */
+function taskStatusHasAbnormalResult(
+  item: Extract<Item, { kind: "tool_call" }>,
+  ep: RawEpisode,
+  ctx: EpisodeContext,
+): boolean {
+  const output = item.output?.trim() ?? "";
+  if (output !== "") {
+    try {
+      const parsed: unknown = JSON.parse(output);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as { status?: unknown; error?: unknown };
+        if (typeof rec.error === "string" && rec.error.trim() !== "") return true;
+        if (rec.error !== null && rec.error !== undefined && rec.error !== "") return true;
+        if (typeof rec.status === "string" && rec.status !== "completed" && rec.status !== "running") return true;
+        return false;
+      }
+    } catch {
+      // Truncated (>2000 char) output keeps only the tail/head with `…`: cannot confirm clean status, preserve it.
+      if (output.startsWith("…") || output.endsWith("…")) return true;
+    }
+  }
+  const input = item.tool.kind === "mcp" ? item.tool.input : null;
+  const taskId =
+    input !== null && typeof input === "object" && !Array.isArray(input)
+      ? (input as { taskId?: unknown }).taskId
+      : null;
+  if (typeof taskId === "string" && (ctx.lastOwner.get(taskId) === ctx.epIndex || ep.wakeTaskId === taskId)) {
+    const task = ctx.tasksById.get(taskId);
+    if (task && (task.error !== null || (task.status !== "completed" && task.status !== "running"))) return true;
+  }
+  return false;
+}
+
+/**
+ * Cleanly completed `suco.task_status` / `suco.capabilities` calls are internal orchestration housekeeping when the
+ * episode already has delegation context (`Task`, `task_followup`, or a wake-up header); hide them from both the flat
+ * timeline and summary, while preserving any failed, declined, interrupted, error-output, abnormal/truncated
+ * task_status output, or standalone calls.
+ */
+function isSilentDelegationNoise(
+  row: ToolRow,
+  hasDelegationContext: boolean,
+  ep: RawEpisode,
+  ctx: EpisodeContext,
+): boolean {
+  if (!hasDelegationContext) return false;
+  const { item } = row;
+  if (item.tool.kind !== "mcp" || item.tool.server !== "suco" || !SILENT_DELEGATION_TOOLS.has(item.tool.tool)) {
+    return false;
+  }
+  if (item.resources?.length) return false;
+  if (item.output?.startsWith("error:")) return false;
+  if (callStatus(row) !== "completed" || !toolCallCounts(row)) return false;
+  if (item.tool.tool === "task_status" && taskStatusHasAbnormalResult(item, ep, ctx)) return false;
+  return true;
+}
+
+function summarizeEpisode(steps: readonly EpisodeStep[]): string {
+  const tools: ToolCall[] = [];
+  let hasAnyTool = false;
+  for (const step of steps) {
+    if (step.kind === "tool") {
+      hasAnyTool = true;
+      const row: ToolRow = {
+        kind: "item",
+        key: step.key,
+        item: step.item,
+        turn: undefined,
+        liveOutput: step.liveOutput,
+        approval: step.approval,
+      };
+      if (toolCallCounts(row)) tools.push(step.item.tool);
+    } else if (step.kind === "task") {
+      tools.push(SYNTHETIC_DELEGATE_TOOL);
+    }
+  }
+  const summary = toolsSummary(tools);
+  if (summary !== "") return summary;
+  return hasAnyTool ? "调用工具" : "思考过程";
+}
+
+function waitingDelegationsLabel(count: number): string {
+  return count > 1 ? `等待 ${count} 个委派` : "等待委派";
+}
+
+function activeEpisodeHeader(
+  steps: readonly EpisodeStep[],
+  opts: {
+    hasActivelyRunningTurn: boolean;
+    runningTaskCount: number;
+    pendingTaskCount: number;
+    hasStreamingReply: boolean;
+    hasStreamingCommentary: boolean;
+    hasPendingRequest: boolean;
+  },
+): { summary: string; spinning: boolean } {
+  const runningTools: Extract<EpisodeStep, { kind: "tool" }>[] = [];
+  for (const step of steps) {
+    if (step.kind === "tool" && toolRunning(step.item, step.approval)) runningTools.push(step);
+  }
+  if (runningTools.length > 0) {
+    const last = runningTools.at(-1)!;
+    const act = toolActivity(last.item.tool);
+    let summary = act.liveLabel;
+    if (act.kind === "delegate") {
+      const runningDelegates =
+        runningTools.filter((t) => toolActivity(t.item.tool).kind === "delegate").length + opts.runningTaskCount;
+      summary = waitingDelegationsLabel(Math.max(1, runningDelegates));
+    }
+    const spinning = (opts.hasActivelyRunningTurn && !opts.hasPendingRequest) || opts.runningTaskCount > 0;
+    return { summary, spinning };
+  }
+
+  if (opts.hasStreamingReply) {
+    if (opts.runningTaskCount > 0) {
+      return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
+    }
+    return { summary: summarizeEpisode(steps), spinning: false };
+  }
+
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i]!;
+    if (step.kind === "live_reasoning") {
+      return {
+        summary: liveReasoningLabel(step.live.text),
+        spinning: opts.hasActivelyRunningTurn && !opts.hasPendingRequest,
+      };
+    }
+  }
+
+  if (opts.hasStreamingCommentary) {
+    if (opts.runningTaskCount > 0) {
+      return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
+    }
+    return { summary: summarizeEpisode(steps), spinning: false };
+  }
+
+  if (opts.hasActivelyRunningTurn) {
+    if (opts.hasPendingRequest) return { summary: summarizeEpisode(steps), spinning: false };
+    return { summary: "正在思考", spinning: true };
+  }
+
+  if (opts.runningTaskCount > 0) {
+    return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
+  }
+
+  if (opts.pendingTaskCount > 0) {
+    return { summary: waitingDelegationsLabel(opts.pendingTaskCount), spinning: false };
+  }
+
+  return { summary: summarizeEpisode(steps), spinning: false };
+}
+
+function makeChecklistSnapshotRow(turn: Turn): Extract<ConversationRow, { kind: "checklistSnapshot" }> {
+  const checklist = turn.checklist!;
+  const header = flatChecklistHeader(checklist, turn.status);
+  return {
+    kind: "checklistSnapshot",
+    key: `checklist:${turn.id}`,
+    turnId: turn.id,
+    summary: header.summary,
+    failedLabel: header.failedLabel,
+    checklist,
+  };
+}
+
+function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[]): void {
+  const { state, tasks, pending, epIndex, lastOwner, lastTurnEpisode } = ctx;
+  const epTurns = collectEpisodeTurns(ep, state);
+  const ownedTurns = epTurns.filter((t) => lastTurnEpisode.get(t.id) === epIndex);
+  const endedChecklistTurns = ownedTurns.filter(
+    (t) => !isTurnActive(t) && t.checklist !== null && t.checklist.steps.length > 0,
+  );
+  const epTasks: Task[] = [];
+  for (const row of ep.body) if (row.kind === "task") epTasks.push(row.task);
+
+  // Check full thread task state: handles active created/followed-up tasks AND paginated history where an active
+  // delegation row sits on an unloaded older page (`ep.partialStart`).
+  const activeEpisodeTasks = tasks.filter((t) => {
+    if (t.requesterThreadId !== state.threadId || !ACTIVE_TASK_SET.has(t.status)) return false;
+    const owner = lastOwner.get(t.id);
+    if (owner !== undefined && owner !== epIndex) return false;
+    if (ep.taskIds.has(t.id)) return true;
+    if (ep.waveId !== null && t.waveId === ep.waveId) return true;
+    if (ep.seenWaveIds.has(t.waveId)) return true;
+    if (ep.partialStart && state.hasMore && state.oldestOrdinal !== null && t.ordinal < state.oldestOrdinal) {
+      return true;
+    }
+    return false;
+  });
+  const hasActiveTask = activeEpisodeTasks.length > 0;
+  const runningTaskCount = activeEpisodeTasks.filter((t) => t.status === "running").length;
+  const pendingTaskCount = activeEpisodeTasks.filter((t) => t.status === "pending_approval").length;
+
+  const hasPendingInBody = ep.body.some((r) => r.kind === "request" && isPendingBlockingRequest(r.request));
+  const hasPendingInThread = pending.some((r) => {
+    if (!isPendingBlockingRequest(r)) return false;
+    if (r.turnId !== null && ep.turnIds.has(r.turnId) && lastTurnEpisode.get(r.turnId) === epIndex) return true;
+    const linkedTaskId = requestLinkedTaskId(r.request);
+    if (linkedTaskId !== null && ep.taskIds.has(linkedTaskId)) {
+      return lastOwner.get(linkedTaskId) === epIndex;
+    }
+    return false;
+  });
+  const hasPending = hasPendingInBody || hasPendingInThread;
+  const hasActiveTurn = epTurns.some(isTurnActive);
+  const hasOwnedActiveTurn = ownedTurns.some(isTurnActive);
+  const hasActivelyRunningTurn = ownedTurns.some((t) => isTurnActive(t) && t.interruptRequestedAt === null);
+  // Never fold away an episode if ANY turn inside it failed or was interrupted (preserves original turn errors).
+  const hasAbnormalTurn = epTurns.some((t) => t.status === "failed" || t.status === "interrupted");
+
+  if (ep.body.length === 0) {
+    if (!hasAbnormalTurn && !hasPending && (hasActivelyRunningTurn || runningTaskCount > 0)) {
+      out.push({
+        kind: "episode",
+        key: `episode:${ep.episodeId}`,
+        episodeId: ep.episodeId,
+        live: true,
+        spinning: true,
+        summary: hasActivelyRunningTurn ? "正在思考" : waitingDelegationsLabel(runningTaskCount),
+        outcomes: [],
+        steps: [],
+        images: [],
+        innerKeys: [],
+      });
+    } else {
+      for (const turn of endedChecklistTurns) out.push(makeChecklistSnapshotRow(turn));
+    }
+    return;
+  }
+
+  // Locate the final assistant reply at the tail (ignoring trailing turnEnd rows).
+  let tailIdx = ep.body.length - 1;
+  while (tailIdx >= 0 && ep.body[tailIdx]!.kind === "turnEnd") tailIdx--;
+  const tail = tailIdx >= 0 ? ep.body[tailIdx]! : null;
+  const finalReplyIdx =
+    tail &&
+    tail.kind === "item" &&
+    tail.item.kind === "assistant_message" &&
+    tail.item.phase !== "commentary" &&
+    tail.item.text.trim() !== ""
+      ? tailIdx
+      : -1;
+
+  const hasLive = ep.body.some((r) => r.kind === "live");
+  const hasRunningTool = ep.body.some(
+    (r) => r.kind === "item" && r.item.kind === "tool_call" && toolRunning(r.item, r.approval),
+  );
+
+  const settled =
+    finalReplyIdx >= 0 &&
+    !hasLive &&
+    !hasRunningTool &&
+    !hasActiveTask &&
+    !hasPending &&
+    !hasActiveTurn &&
+    !hasAbnormalTurn;
+
+  const active = (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool) && !hasAbnormalTurn;
+
+  if (!settled && !active) {
+    // Fallback-protected (no final reply / errored / interrupted / commentary-only / pending on ended turn): keep flat!
+    const snapshotByTurn = new Map(endedChecklistTurns.map((t) => [t.id, t]));
+    const emittedSnapshots = new Set<string>();
+    const lastNonEndIndexByTurn = new Map<string, number>();
+    for (let i = 0; i < ep.body.length; i++) {
+      const row = ep.body[i]!;
+      if (row.kind === "turnEnd") continue;
+      const tid = rowTurnId(row);
+      if (tid && snapshotByTurn.has(tid)) lastNonEndIndexByTurn.set(tid, i);
+    }
+    const hasTurnEndRow = new Set(
+      ep.body
+        .filter((r): r is Extract<ConversationRow, { kind: "turnEnd" }> => r.kind === "turnEnd")
+        .map((r) => r.turn.id),
+    );
+    const emitSnapshot = (turnId: string) => {
+      if (emittedSnapshots.has(turnId)) return;
+      const turn = snapshotByTurn.get(turnId);
+      if (!turn) return;
+      emittedSnapshots.add(turnId);
+      out.push(makeChecklistSnapshotRow(turn));
+    };
+
+    for (let i = 0; i < ep.body.length; i++) {
+      const row = ep.body[i]!;
+      const hasLaterWork = ep.body.slice(i + 1).some(isSubstantiveWorkRow);
+      if (row.kind === "item" && row.item.kind === "assistant_message") {
+        const isCommentary =
+          row.item.phase === "commentary" || (i !== finalReplyIdx && (finalReplyIdx >= 0 || hasLaterWork));
+        if (isCommentary) {
+          const keepEnd =
+            row.end && (row.end.status === "failed" || row.end.status === "interrupted" || row.end.undoneAt !== null);
+          out.push({
+            ...row,
+            commentary: true,
+            ...(keepEnd ? {} : { end: undefined }),
+          });
+          const tid = row.item.turnId;
+          if (!hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) emitSnapshot(tid);
+          continue;
+        }
+      }
+      if (row.kind === "turnEnd") {
+        emitSnapshot(row.turn.id);
+        const abnormal =
+          row.turn.status === "failed" || row.turn.status === "interrupted" || row.turn.undoneAt !== null;
+        // Suppress benign intermediate turnEnd rows while delegations or subsequent turns are still active.
+        if (!abnormal && (hasActiveTask || hasLaterWork || hasActiveTurn)) continue;
+      }
+      out.push(row);
+      const tid = rowTurnId(row);
+      if (tid && row.kind !== "turnEnd" && !hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) {
+        emitSnapshot(tid);
+      }
+    }
+    for (const turn of endedChecklistTurns) emitSnapshot(turn.id);
+    return;
+  }
+
+  // Determine the trailing visible reply (outside the episode fold):
+  // - Settled: the recorded final reply (finalReplyIdx) + trailing rows.
+  // - Active: a streaming non-commentary assistant_message at the tail, a recorded `phase: "final"` reply at the tail,
+  //   or a recorded non-commentary reply at the tail when no tools/tasks/live items are still running.
+  let splitIdx = -1;
+  if (settled) {
+    splitIdx = finalReplyIdx;
+  } else if (tail) {
+    if (tail.kind === "live" && tail.live.kind === "assistant_message" && tail.live.phase !== "commentary") {
+      splitIdx = tailIdx;
+    } else if (
+      tailIdx === finalReplyIdx &&
+      tail.kind === "item" &&
+      tail.item.kind === "assistant_message" &&
+      (tail.item.phase === "final" || (!hasActiveTask && !hasRunningTool && !hasLive))
+    ) {
+      splitIdx = tailIdx;
+    }
+  }
+
+  const workRows = splitIdx >= 0 ? ep.body.slice(0, splitIdx) : ep.body;
+  const trailingRows = splitIdx >= 0 ? ep.body.slice(splitIdx) : [];
+
+  const hasDelegationContext = epTasks.length > 0 || ep.startedByWake || ep.followupTaskIds.size > 0 || hasActiveTask;
+  const steps: EpisodeStep[] = [];
+  const allCalls: ToolRow[] = [];
+  const images: ResourceRef[] = [];
+  const innerKeys: string[] = [];
+  const visibleCommentary: ConversationRow[] = [];
+  let hasStreamingCommentary = false;
+  const outsideInteractive: ConversationRow[] = [];
+
+  const appendToolRow = (toolRow: ToolRow) => {
+    if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) return;
+    // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
+    if (!settled && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
+      outsideInteractive.push(toolRow);
+      return;
+    }
+    allCalls.push(toolRow);
+    if (settled && toolRow.item.resources?.length) images.push(...toolRow.item.resources);
+    steps.push({
+      kind: "tool",
+      key: toolRow.key,
+      item: toolRow.item,
+      liveOutput: toolRow.liveOutput,
+      approval: toolRow.approval,
+      ...(isNativeAgentTool(toolRow.item.tool) ? { nativeAgent: true } : {}),
+    });
+    innerKeys.push(toolRow.key);
+  };
+
+  for (const row of workRows) {
+    switch (row.kind) {
+      case "turnEnd":
+        // Benign intermediate turnEnds are superseded by the episode's live indicator or final reply TurnEnd.
+        continue;
+      case "live": {
+        if (row.live.kind === "reasoning") {
+          steps.push({ kind: "live_reasoning", key: row.key, live: row.live });
+          innerKeys.push(row.key);
+        } else if (row.live.kind === "assistant_message") {
+          // While working, process commentary streams visibly outside; only folds once the full reply settles.
+          visibleCommentary.push(row);
+          hasStreamingCommentary = true;
+        }
+        continue;
+      }
+      case "item": {
+        const item = row.item;
+        if (item.kind === "user_message" && item.origin === "system" && item.taskId !== null) {
+          // Wake-up for a task already displayed or followed up inside this episode is superseded by that step.
+          if (ep.taskIds.has(item.taskId)) continue;
+          steps.push({ kind: "wake", key: row.key, item });
+          innerKeys.push(row.key);
+          continue;
+        }
+        if (item.kind === "assistant_message") {
+          if (settled) {
+            steps.push({ kind: "commentary", key: row.key, item });
+            innerKeys.push(row.key);
+          } else {
+            // While working, keep recorded commentary visible outside (normal body Markdown, no TurnEnd/actions).
+            visibleCommentary.push({ ...row, commentary: true, end: undefined });
+          }
+          continue;
+        }
+        if (item.kind === "reasoning") {
+          steps.push({ kind: "reasoning", key: row.key, item });
+          innerKeys.push(row.key);
+          continue;
+        }
+        if (item.kind === "tool_call") {
+          appendToolRow(row as ToolRow);
+          continue;
+        }
+        continue;
+      }
+      case "tools": {
+        // Flatten any tool batch into direct single-level steps (zero nested ToolGroups in both live and settled).
+        for (const inner of row.rows) {
+          if (inner.item.kind === "reasoning") {
+            steps.push({ kind: "reasoning", key: inner.key, item: inner.item });
+            innerKeys.push(inner.key);
+          } else if (inner.item.kind === "tool_call") {
+            appendToolRow(inner as ToolRow);
+          }
+        }
+        continue;
+      }
+      case "task": {
+        // Active (running / pending_approval) delegations stay outside as live DelegationBlock cards.
+        if (!settled && ACTIVE_TASK_SET.has(row.task.status)) {
+          outsideInteractive.push(row);
+          continue;
+        }
+        // When a later episode followed up this task, live status/workMs belong to that later generation.
+        const superseded =
+          lastOwner.get(row.task.id) !== epIndex ||
+          (row.task.generation > 1 && row.task.status !== "cancelled" && !ep.followupTaskIds.has(row.task.id));
+        steps.push({ kind: "task", key: row.key, task: row.task, ...(superseded ? { superseded: true } : {}) });
+        innerKeys.push(row.key);
+        continue;
+      }
+      case "request": {
+        // Pending user requests (approvals, plan confirmation, elicitation) ALWAYS stay outside below EpisodeRow.
+        if (!settled && row.request.status === "pending") {
+          outsideInteractive.push(row);
+          continue;
+        }
+        // Settled `user_input` stays visible ABOVE the active EpisodeRow for immediate confirmation, then folds on settle.
+        if (!settled && requestActiveSettledPlacement(row.request) === "visible_outside") {
+          visibleCommentary.push(row);
+          continue;
+        }
+        steps.push({ kind: "request", key: row.key, request: row.request });
+        innerKeys.push(row.key);
+        continue;
+      }
+      case "switch": {
+        steps.push({
+          kind: "switch",
+          key: row.key,
+          turn: row.turn,
+          from: row.from,
+          otherConversation: row.otherConversation,
+        });
+        innerKeys.push(row.key);
+        continue;
+      }
+      default:
+        continue;
+    }
+  }
+
+  // Only attribute terminal task failures/denials/interruptions to the task's latest owning episode (created or followed up).
+  const ownedTaskMap = new Map<string, Task>();
+  for (const t of epTasks) if (lastOwner.get(t.id) === epIndex) ownedTaskMap.set(t.id, t);
+  for (const fid of ep.followupTaskIds) {
+    if (lastOwner.get(fid) !== epIndex || ownedTaskMap.has(fid)) continue;
+    const t = ctx.tasksById.get(fid);
+    if (t) ownedTaskMap.set(t.id, t);
+  }
+  const outcomes = aggregateOutcomes(allCalls, [...ownedTaskMap.values()]);
+
+  if (settled) {
+    const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
+    // Pure text reply with no work and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
+    if (steps.length === 0 && settledChecklists.length === 0) {
+      for (const row of trailingRows) out.push(row);
+      return;
+    }
+    const durationMs = computeEpisodeDurationMs(ep, epTurns, epTasks, ctx);
+    const baseSummary =
+      durationMs !== undefined ? formatWorkedLabel(durationMs) : steps.length > 0 ? summarizeEpisode(steps) : "";
+    const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
+    const summary = annotation
+      ? baseSummary
+        ? `${baseSummary}，${annotation.suffix}`
+        : annotation.suffix
+      : baseSummary;
+    out.push({
+      kind: "episode",
+      key: `episode:${ep.episodeId}`,
+      episodeId: ep.episodeId,
+      live: false,
+      spinning: false,
+      summary,
+      outcomes,
+      steps,
+      images,
+      innerKeys,
+      ...(settledChecklists.length > 0
+        ? {
+            checklists: settledChecklists,
+            ...(annotation && annotation.failedCount > 0 ? { checklistFailed: annotation.failedCount } : {}),
+          }
+        : {}),
+    });
+    for (const row of trailingRows) out.push(row);
+    return;
+  }
+
+  // Active (in-progress) episode: show process commentary directly outside first, followed by a single in-place
+  // activity line at the work frontier (when there are steps or active work), then any live interactive items and
+  // any streaming/final reply. Everything folds into `工作了 <时长>` only once the complete reply settles.
+  const header = activeEpisodeHeader(steps, {
+    hasActivelyRunningTurn,
+    runningTaskCount,
+    pendingTaskCount,
+    hasStreamingReply: trailingRows.length > 0,
+    hasStreamingCommentary,
+    hasPendingRequest: hasPending,
+  });
+
+  for (const row of visibleCommentary) out.push(row);
+
+  if (steps.length > 0 || header.spinning) {
+    out.push({
+      kind: "episode",
+      key: `episode:${ep.episodeId}`,
+      episodeId: ep.episodeId,
+      live: true,
+      spinning: header.spinning,
+      summary: header.summary,
+      outcomes,
+      steps,
+      images: [],
+      innerKeys,
+    });
+  }
+
+  for (const row of outsideInteractive) out.push(row);
+  for (const row of trailingRows) {
+    if (row.kind === "turnEnd") continue;
+    out.push(row);
+  }
+}
+
+function startEpisode(
+  episodeId: string,
+  waveId: string | null,
+  turnId: string | null,
+  opts: {
+    partialStart?: boolean;
+    startedByWake?: boolean;
+    wakeTaskId?: string | null;
+    startOverride?: TurnTimeBound | null;
+  } = {},
+): RawEpisode {
+  return {
+    episodeId,
+    waveId,
+    partialStart: opts.partialStart === true,
+    startedByWake: opts.startedByWake === true,
+    wakeTaskId: opts.wakeTaskId ?? null,
+    startOverride: opts.startOverride ?? null,
+    endOverride: null,
+    turnIds: turnId ? new Set([turnId]) : new Set(),
+    taskIds: new Set(),
+    followupTaskIds: new Set(),
+    seenWaveIds: waveId ? new Set([waveId]) : new Set(),
+    body: [],
+  };
+}
+
+/**
+ * Groups `rows` (already passed through `attachEnds` and `groupTools`) into request episodes:
+ * - Settled episodes with work collapse into one flat single-level `episode` row right above their final reply.
+ * - Pure text replies emit no fold bar.
+ * - In-progress or incomplete episodes (no final reply, errored/interrupted, pending requests, running delegations,
+ *   or partial pagination with an unloaded active delegation) stay flat and live.
+ * - Appends a subtle `waiting` tail row when the parent thread is idle while waiting on running delegations.
+ */
+export function foldEpisodes(
+  rows: readonly ConversationRow[],
+  state: ConversationState,
+  tasks: readonly Task[],
+  pending: readonly RuntimeRequestRecord[],
+): ConversationRow[] {
+  const tasksById = new Map(tasks.map((t) => [t.id, t]));
+  const segments: Segment[] = [];
+  let ep: RawEpisode | null = null;
+  /** Whether a clear request boundary (user/agent/guest/divider/report) has appeared in the loaded page so far. */
+  let seenRequestStart = false;
+
+  const commitEp = () => {
+    if (!ep) return;
+    segments.push({ kind: "episode", ep });
+    ep = null;
+  };
+  const pass = (row: ConversationRow) => {
+    segments.push({ kind: "passthrough", row });
+  };
+
+  // Pass 1: segment rows into request episodes and collect created / followed-up task ownership per episode.
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+
+    if (row.kind === "divider" || row.kind === "queued" || row.kind === "queueHeld" || row.kind === "thinking") {
+      if (row.kind === "divider") seenRequestStart = true;
+      commitEp();
+      pass(row);
+      continue;
+    }
+
+    if (row.kind === "guest") {
+      seenRequestStart = true;
+      commitEp();
+      pass(row);
+      ep = startEpisode(row.key, null, row.turn.id);
+      continue;
+    }
+
+    if (row.kind === "switch") {
+      const next = rows[i + 1];
+      const nextIsSameWaveWake =
+        next?.kind === "item" &&
+        next.item.kind === "user_message" &&
+        next.item.origin === "system" &&
+        next.item.taskId !== null &&
+        wakeBelongsToEpisode(ep, next.item.taskId, tasksById);
+      if (ep && nextIsSameWaveWake) {
+        ep.turnIds.add(row.turn.id);
+        ep.body.push(row);
+      } else {
+        commitEp();
+        pass(row);
+      }
+      continue;
+    }
+
+    if (row.kind === "item" && row.item.kind === "user_message") {
+      const msg = row.item;
+      if (row.steered === true) {
+        // Keep the steered message visible with its OWN request identity and partition the shared turn's duration
+        // at `msg.createdAt` so neither side double-counts the other's wall time.
+        if (ep && ep.turnIds.has(msg.turnId)) ep.endOverride = { turnId: msg.turnId, at: msg.createdAt };
+        seenRequestStart = true;
+        commitEp();
+        pass(row);
+        ep = startEpisode(msg.id, msg.id, msg.turnId, {
+          startOverride: { turnId: msg.turnId, at: msg.createdAt },
+        });
+        continue;
+      }
+      if (msg.origin === "user" || msg.origin === "agent") {
+        seenRequestStart = true;
+        commitEp();
+        pass(row);
+        ep = startEpisode(msg.id, msg.id, msg.turnId);
+        continue;
+      }
+      if (msg.origin === "system" && msg.taskId === null) {
+        // Independent child `report_to_parent` notice stays visible as the header of its episode.
+        seenRequestStart = true;
+        commitEp();
+        pass(row);
+        ep = startEpisode(msg.id, null, msg.turnId);
+        continue;
+      }
+      if (msg.origin === "system" && msg.taskId !== null) {
+        if (wakeBelongsToEpisode(ep, msg.taskId, tasksById)) {
+          ep!.turnIds.add(msg.turnId);
+          ep!.body.push(row);
+        } else {
+          // Late wake-up from a different wave (or partial history): independent episode with WakeNotice visible.
+          // When older pages remain unloaded and no request boundary has been seen yet, the owning request may sit
+          // on an unloaded page, so mark `partialStart` to avoid showing only the wake turn's partial duration.
+          commitEp();
+          pass(row);
+          const task = tasksById.get(msg.taskId);
+          ep = startEpisode(msg.id, task?.waveId ?? null, msg.turnId, {
+            partialStart: state.hasMore && !seenRequestStart,
+            startedByWake: true,
+            wakeTaskId: msg.taskId,
+          });
+        }
+        continue;
+      }
+    }
+
+    // Any body row: ensure we have an episode (handles partial history pages starting mid-episode).
+    if (!ep) {
+      const waveId = row.kind === "task" ? row.task.waveId : null;
+      ep = startEpisode(row.key, waveId, rowTurnId(row), { partialStart: state.hasMore });
+    }
+    const tid = rowTurnId(row);
+    if (tid) ep.turnIds.add(tid);
+    if (row.kind === "task") {
+      ep.taskIds.add(row.task.id);
+      ep.seenWaveIds.add(row.task.waveId);
+      if (ep.waveId === null) ep.waveId = row.task.waveId;
+    }
+    for (const fid of followupTaskIdsOf(row)) {
+      ep.followupTaskIds.add(fid);
+      ep.taskIds.add(fid);
+    }
+    ep.body.push(row);
+  }
+  commitEp();
+
+  // Pass 2: index each task's latest owning episode, touch count across episodes, and latest episode per turnId.
+  const lastOwner = new Map<string, number>();
+  const taskTouchCount = new Map<string, number>();
+  const lastTurnEpisode = new Map<string, number>();
+  let episodeCounter = 0;
+  for (const seg of segments) {
+    if (seg.kind !== "episode") continue;
+    const idx = episodeCounter++;
+    for (const taskId of seg.ep.taskIds) {
+      lastOwner.set(taskId, idx);
+      taskTouchCount.set(taskId, (taskTouchCount.get(taskId) ?? 0) + 1);
+    }
+    for (const turnId of seg.ep.turnIds) {
+      lastTurnEpisode.set(turnId, idx);
+    }
+  }
+
+  const out: ConversationRow[] = [];
+  episodeCounter = 0;
+  for (const seg of segments) {
+    if (seg.kind === "passthrough") {
+      out.push(seg.row);
+      continue;
+    }
+    const epIndex = episodeCounter++;
+    flushEpisode(
+      seg.ep,
+      { epIndex, state, tasks, tasksById, pending, lastOwner, taskTouchCount, lastTurnEpisode },
+      out,
+    );
+  }
+
+  // Fallback tail indicator when main session is idle while waiting for running delegated tasks AND no live episode
+  // row is already showing the waiting state (e.g. parent turn failed or page has no owning episode).
+  const parentActive = [...state.turns.values()].some(isTurnActive);
+  const hasPending = pending.some((r) => r.status === "pending");
+  const hasLiveEpisode = out.some((r) => r.kind === "episode" && r.live);
+  if (!parentActive && !hasPending && !hasLiveEpisode) {
+    const runningTasks = tasks.filter((t) => t.requesterThreadId === state.threadId && t.status === "running").length;
+    if (runningTasks > 0) out.push({ kind: "waiting", key: "waiting", count: runningTasks });
+  }
+
+  return out;
+}
+
+/** Tool status helper re-exported for UI components rendering episode steps. */
+export { callStatus };

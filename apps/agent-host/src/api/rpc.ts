@@ -1,0 +1,1282 @@
+import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
+import { bridgeAction } from "../resources/previewBridge.ts";
+import type { PreviewServer } from "./previewServer.ts";
+import type { ResourceStore } from "../resources/store.ts";
+import { taskChanges } from "../checkpoints/taskChanges.ts";
+import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+import {
+  ACTIVE_TURN_STATUSES,
+  ATTACHMENT_FOLDER_REASON,
+  type CommandAck,
+  INTERNAL_COMMAND_ID_PREFIX,
+  CommandEnvelope,
+  MAX_FRAME_BYTES,
+  RpcMethods,
+  type RpcMethod,
+  type Scope,
+  type RpcParams,
+  type RpcResult,
+  type SideAnchor,
+  type Thread,
+} from "@suco/protocol";
+import type { LocalAuth } from "./auth.ts";
+import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
+import { RequestDeliveryError } from "../harnesses/contract.ts";
+import type { ProviderRegistry } from "../harnesses/registry.ts";
+import {
+  assertSameCommand,
+  type CommandIdentity,
+  type Envelope,
+  type Orchestrator,
+} from "../orchestration/orchestrator.ts";
+import { buildRestoredQueue } from "../orchestration/conversationDecider.ts";
+import {
+  checkConfirmed,
+  type DeleteCommand,
+  type DeletionScope,
+  deletionDigest,
+  deletionTargets,
+} from "../orchestration/decider.ts";
+import { CommandRejected } from "../orchestration/types.ts";
+import {
+  hasClientRedactedFlag,
+  redactUserInputAnswer,
+  validateUserInputAnswer,
+} from "../orchestration/userInputValidation.ts";
+import { AttachmentIsFolder, AttachmentTooLarge } from "../resources/files.ts";
+import {
+  CheckpointStale,
+  CheckpointUnavailable,
+  type Checkpoints,
+  type FileChange,
+} from "../checkpoints/checkpoints.ts";
+import type { RestoreHook } from "../checkpoints/restorePlans.ts";
+import { RestoreRefused, RestoreSafety } from "../checkpoints/restoreSafety.ts";
+import { exportConversations } from "../export/markdown.ts";
+import type { GitStatusReader } from "../git/status.ts";
+import { type GitChangesReader, NotRepository, OutsideFolder } from "../git/changes.ts";
+import type { FileIndex } from "../files/fileIndex.ts";
+import type { Log } from "../log.ts";
+import { conversationPlans, forkThrough, rollbackScope, rollbackScopeKey } from "../orchestration/rewindDecider.ts";
+import type { ReadModel } from "../orchestration/readModel.ts";
+import {
+  clipSidePartial,
+  promoteThrough,
+  requireSide,
+  requireSideOwner,
+  SIDE_ANCHOR_TEXT_CHARS,
+  sideVersion,
+} from "../orchestration/sideDecider.ts";
+import type { SessionManager } from "../sessions/manager.ts";
+import { cutConversations } from "../sessions/nativeCuts.ts";
+
+/** A request that is invalid for a reason the schema cannot express (e.g. a provider this Host lacks). */
+export class InvalidRequest extends Error {
+  /** Why, for the client to act on (`RpcError.reason`). */
+  readonly reason: string | undefined;
+
+  constructor(message: string, reason?: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+
+const undoFiles = (changes: FileChange[]) => ({
+  files: changes,
+  total: changes.length,
+});
+
+/** No checkpoint to undo from, or files changed since the preview: the request is refused with the reason. */
+const unavailable = (error: unknown): never => {
+  if (error instanceof RestoreRefused) throw new InvalidRequest(error.message, error.reason);
+  if (error instanceof CheckpointUnavailable) throw new InvalidRequest(error.message);
+  if (error instanceof CheckpointStale) throw new InvalidRequest("工作区文件已变化，请重新打开确认", "restore_stale");
+  throw error;
+};
+
+/** The resources a committed "clear local data" still has to remove (`host_meta`). */
+const CLEAR_REMOVALS = "clear_resource_removals";
+
+async function dispatchClear(
+  orchestrator: Orchestrator,
+  envelope: Envelope,
+  sessions: SessionManager,
+  auth: LocalAuth | undefined,
+  ctx?: RpcCallContext,
+): Promise<CommandAck> {
+  ctx?.authorize?.(["admin"]);
+
+  // No awaits between this check, the transaction and grant invalidation. Restores queued
+  // behind this point recheck authorization inside the gate before touching the working tree.
+  if (sessions.restoreGate.restoring) throw new CommandRejected("threads_running", "a file restore is in progress");
+  let notify: (() => void) | undefined;
+  const [ack] = orchestrator.dispatchAll(
+    [envelope],
+    () => {
+      orchestrator.events.pruneBefore(orchestrator.events.headSequence());
+      orchestrator.events.setMeta(CLEAR_REMOVALS, randomUUID());
+      orchestrator.events.setMeta("clear_epoch", randomUUID());
+      notify = auth?.revokeEnvironment();
+    },
+    undefined,
+    ([committed]) => {
+      try {
+        ctx?.clearCommitted?.(committed!);
+      } finally {
+        notify?.();
+      }
+    },
+  );
+  return ack!;
+}
+
+/** Removes what the last clear listed, then forgets the list: after the clear, on its retry and at start. */
+export async function finishClear(orchestrator: Orchestrator, resources: ResourceStore | undefined): Promise<void> {
+  const listed = orchestrator.events.meta(CLEAR_REMOVALS);
+  if (listed === null || !resources) return;
+  await resources.remove();
+  if (orchestrator.events.meta(CLEAR_REMOVALS) === listed) orchestrator.events.setMeta(CLEAR_REMOVALS, null);
+}
+
+/** The command of one confirmed rollback (`operationId`): committed once, a retry finds its receipt. */
+const rollbackCommandId = (threadId: string, operationId: string) =>
+  `${INTERNAL_COMMAND_ID_PREFIX}rollback:${createHash("sha256").update(`${threadId}\0${operationId}`).digest("hex").slice(0, 32)}`;
+
+/** A history page above this many bytes is cut to fewer turns, well under the frame limit. */
+const HISTORY_PAGE_BYTES = MAX_FRAME_BYTES / 2;
+
+export interface RpcCallContext {
+  localDesktop?: boolean;
+  connectionId: string;
+  /** Bound by the gateway. Direct in-process unit tests do not have a device. */
+  authorize?: (extra?: readonly Scope[]) => void;
+  view?: ViewAuthorizer;
+  /** A successful clear also invalidates this socket. Send just its receipt before closing it. */
+  clearCommitted?: (ack: CommandAck) => void;
+}
+
+export type RpcHandlers = {
+  [M in RpcMethod]: (
+    params: RpcParams<M>,
+    ctx?: RpcCallContext,
+  ) => Promise<M extends "orchestration.dispatch" ? CommandAck : RpcResult<M>>;
+};
+
+/**
+ * Request handlers. Validation that needs I/O (does the project directory exist?) happens here, before the
+ * command reaches the Orchestrator, whose decider must stay free of I/O.
+ */
+export function createRpcHandlers(
+  orchestrator: Orchestrator,
+  providers: ProviderRegistry,
+  sessions: SessionManager,
+  /** Absent in tests that do not need them: the requests that do then fail. */
+  extras: {
+    auth?: LocalAuth;
+    previews?: PreviewServer;
+    files?: FileIndex;
+
+    checkpoints?: Checkpoints;
+    restoreHook?: RestoreHook;
+    git?: GitStatusReader;
+    changes?: GitChangesReader;
+    log?: Log;
+  } = {},
+): RpcHandlers {
+  const { resources } = orchestrator;
+  const { files, checkpoints, git, changes: gitChanges } = extras;
+  function actor(ctx?: RpcCallContext): string {
+    if (!ctx?.view) return "host";
+    if (!extras.auth) throw new Forbidden("missing device grant");
+    return extras.auth.commandActor(ctx.view);
+  }
+  const log = extras.log ?? (() => {});
+  const safety = checkpoints ? new RestoreSafety(orchestrator, sessions, checkpoints, extras.restoreHook) : null;
+  const planOwner = (ctx?: RpcCallContext) => ({
+    actorId: actor(ctx),
+    authVersion: ctx?.view?.session.authVersion ?? 1,
+  });
+  const journal = orchestrator.restorePlans;
+  const checkCommand = (commandId: string) => {
+    const plan = journal.byCommand(commandId);
+    if (plan)
+      return unavailable(
+        new RestoreRefused(plan.status === "aborted" || plan.resolved_at !== null ? "restore_stale" : "restore_frozen"),
+      );
+  };
+  /** Only the latest finished turn, at most once. Recheck after asynchronous preparation. */
+  const undoable = (threadId: string, turnId: string) => {
+    if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
+    const read = orchestrator.readModel;
+    const thread = read.thread(threadId);
+    if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+    if (thread.projectId === null) throw new InvalidRequest("a conversation without a project has no checkpoints");
+    const turn = read.turn(turnId);
+    if (!turn || turn.threadId !== threadId) throw new InvalidRequest(`turn ${turnId} not found`);
+    if (read.latestTurn(threadId)?.id !== turnId) throw new InvalidRequest("only the latest turn can be undone");
+    if (turn.status === "pending" || turn.status === "running") throw new InvalidRequest("the turn is still running");
+    if (turn.undoneAt !== null) throw new InvalidRequest("this turn was already undone");
+    const scope = rollbackScopeKey(read, threadId, [turn]);
+    return {
+      undo: safety,
+      target: {
+        workspace: read.requireWorkspace(thread.workspaceId),
+        kind: "turn_undo" as const,
+        scope,
+        turns: [turn],
+        confirm: () => {
+          if (undoable(threadId, turnId).target.scope !== scope) throw new RestoreRefused("restore_stale");
+        },
+      },
+    };
+  };
+
+  /**
+   * Commands being prepared or committed, by id: a resend of the same command while the first is still stopping
+   * turns joins it. Another command under that id is refused rather than handed the first one's result.
+   */
+  const inFlight = new Map<string, { identity: CommandIdentity; ack: Promise<CommandAck> }>();
+  type WriteMethod =
+    | "annotations.create"
+    | "annotations.updateStatus"
+    | "artifacts.create"
+    | "artifacts.revise"
+    | "thread.fork"
+    | "thread.side.open"
+    | "thread.side.promote"
+    | "turn.forceStop"
+    | "turn.undo"
+    | "restore.resolveFrozen";
+  const preparing = new Map<string, { identity: CommandIdentity; result: Promise<unknown> }>();
+  function write<M extends WriteMethod>(
+    method: M,
+    run: (params: RpcParams<M>, ctx: RpcCallContext | undefined, identity: CommandIdentity) => Promise<RpcResult<M>>,
+  ) {
+    return async (params: RpcParams<M>, ctx?: RpcCallContext): Promise<RpcResult<M>> => {
+      // These write commands inspect existing resources. Check read even before joining or replaying a receipt.
+      ctx?.authorize?.(method === "annotations.create" || method === "annotations.updateStatus" ? ["read"] : []);
+      const { commandId } = params;
+      const identity = orchestrator.identity(actor(ctx), { method, params });
+      if (inFlight.has(commandId)) throw new CommandRejected("command_conflict", "another command is using this id");
+      const running = preparing.get(commandId);
+      if (running) {
+        assertSameCommand(running.identity, identity);
+        return (await running.result) as RpcResult<M>;
+      }
+      const previous = orchestrator.rpcResult(commandId, identity);
+      if (previous !== undefined) return RpcMethods[method].result.parse(previous) as RpcResult<M>;
+      checkCommand(commandId);
+      const result = run(params, ctx, identity)
+        .then((value) => {
+          orchestrator.recordResult(commandId, identity, method, value);
+          return value;
+        })
+        .finally(() => preparing.delete(commandId));
+      preparing.set(commandId, { identity, result });
+      return result;
+    };
+  }
+  function preview(ctx?: RpcCallContext) {
+    if (!ctx?.view || !extras.auth || !extras.previews) throw new Forbidden("missing preview grant");
+    return { auth: extras.auth, previews: extras.previews, view: ctx.view, connectionId: ctx.connectionId };
+  }
+  const management = (ctx: RpcCallContext | undefined) => {
+    if (!extras.auth || !ctx?.authorize) throw new Forbidden("missing device grant");
+    ctx.authorize(["admin"]);
+    return extras.auth;
+  };
+  return {
+    "auth.createPairing": async (params, ctx) => management(ctx).createPairing(params),
+    "auth.listSessions": async (_, ctx) => management(ctx).listSessions(),
+    "auth.revokeSession": async ({ sessionId }, ctx) => {
+      if (!management(ctx).revokeSession(sessionId)) throw new InvalidRequest("unknown session");
+      return {};
+    },
+    "auth.updateSessionScopes": async ({ sessionId, scopes }, ctx) => {
+      const session = management(ctx).updateSessionScopes(sessionId, scopes);
+      if (!session) throw new InvalidRequest("unknown or inactive session");
+      return session;
+    },
+    "host.ping": async () => ({}),
+    "data.clearPreview": async (_, ctx) => {
+      ctx?.authorize?.(["admin"]);
+
+      return {
+        environmentId: orchestrator.environmentId,
+        expectedScope: orchestrator.clearScope(),
+        threads: orchestrator.readModel.threads().length,
+        projects: orchestrator.readModel.projects().length,
+      };
+    },
+    "restore.frozen": async ({ threadId }, ctx) => {
+      ctx?.authorize?.(["read"]);
+      const read = orchestrator.readModel;
+      const thread = read.thread(threadId);
+      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+      return { frozenRestore: journal.frozen(read.requireWorkspace(thread.workspaceId)) };
+    },
+    "restore.resolveFrozen": write("restore.resolveFrozen", async ({ planId, commandId }, ctx, identity) => {
+      ctx?.authorize?.(["write"]);
+      const plan = journal.find(planId);
+      if (!plan || plan.resolved_at !== null || (plan.status !== "partial" && plan.status !== "unknown"))
+        throw new InvalidRequest("restore is not frozen", "restore_stale");
+      if (plan.actor_id !== identity.actorId && !ctx?.view?.allows("admin"))
+        throw new Forbidden("another device owns the restore");
+      journal.resolve(planId, () => orchestrator.recordResult(commandId, identity, "restore.resolveFrozen", {}));
+      return {};
+    }),
+    "turn.undoPreview": async ({ threadId, turnId }, ctx) => {
+      const { undo, target } = undoable(threadId, turnId);
+      return undo
+        .preview(
+          {
+            ...target,
+            confirm: () => {
+              ctx?.authorize?.();
+              target.confirm();
+            },
+          },
+          planOwner(ctx),
+        )
+        .catch(unavailable);
+    },
+    "turn.undo": write("turn.undo", ({ commandId, threadId, turnId, planId }, ctx, identity) =>
+      sessions.exclusive(threadId, async () => {
+        const { undo, target } = undoable(threadId, turnId);
+        if (journal.conflict(target.workspace)) return unavailable(new RestoreRefused("restore_frozen"));
+        return sessions.restoreGate
+          .run(target.workspace, async () => {
+            const changes = await undo.restore(
+              {
+                ...target,
+                confirm: () => {
+                  ctx?.authorize?.();
+                  target.confirm();
+                },
+              },
+              {
+                planId,
+                commandId,
+                operationId: commandId,
+                owner: planOwner(ctx),
+                command: (items) => ({
+                  commandId,
+                  identity,
+                  rpcResult: undoFiles(items),
+                  command: { type: "turn.markUndone", threadId, turnId },
+                }),
+              },
+            );
+            return undoFiles(changes);
+          })
+          .catch(unavailable);
+      }),
+    ),
+    "thread.rollbackPreview": async ({ threadId, fromTurnId }, ctx) => {
+      const read = orchestrator.readModel;
+      const scope = rollbackScope(read, threadId, fromTurnId);
+      const messages = read.messagesFrom(threadId, scope.turns[0]!.ordinal);
+      const key = rollbackScopeKey(read, threadId, scope.turns);
+      let filePlan = null;
+      let filesUnavailable: string | null = null;
+      if (scope.thread.projectId !== null) {
+        try {
+          if (!safety) throw new RestoreRefused("restore_snapshot");
+          filePlan = await safety.preview(
+            {
+              kind: "thread_rollback",
+              workspace: read.requireWorkspace(scope.thread.workspaceId),
+              scope: key,
+              turns: scope.turns,
+              confirm: () => {
+                ctx?.authorize?.();
+                const now = rollbackScope(read, threadId, fromTurnId);
+                if (rollbackScopeKey(read, threadId, now.turns) !== key) {
+                  throw new CommandRejected("rollback_scope_changed", "the conversation changed during preview");
+                }
+              },
+            },
+            planOwner(ctx),
+          );
+        } catch (error) {
+          if (!(error instanceof RestoreRefused)) throw error;
+          if (error.cause) log("file restore preview unavailable", error);
+          filesUnavailable = error.message;
+        }
+      }
+      const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId));
+      return {
+        scope: key,
+        turns: scope.turns.length,
+        messages,
+        files: frozenRestore ? null : filePlan,
+        filesUnavailable: frozenRestore ? new RestoreRefused("restore_frozen").message : filesUnavailable,
+        frozenRestore,
+      };
+    },
+    // In the thread's chain: no turn of it starts while its conversations are cut and its files put back. The provider
+    // conversations are copied first (nothing changes there), then the files, then the rollback commits, checked again.
+    "thread.rollback": ({ threadId, fromTurnId, scope: confirmed, operationId, planId }, ctx) =>
+      sessions.exclusive(threadId, async () => {
+        const commandId = rollbackCommandId(threadId, operationId);
+        // Made by an earlier try whose answer was lost: done (what it put back was said then, or never reached).
+        ctx?.authorize?.();
+        const identity = orchestrator.identity(actor(ctx), {
+          type: "thread.rollback",
+          threadId,
+          fromTurnId,
+          scope: confirmed,
+          planId,
+        });
+        const previous = orchestrator.rpcResult(commandId, identity);
+        if (previous !== undefined) return RpcMethods["thread.rollback"].result.parse(previous);
+        checkCommand(commandId);
+        const read = orchestrator.readModel;
+        // What the user confirmed, still just that: checked now, before the files, and as the rollback commits.
+        const confirmedScope = () => {
+          ctx?.authorize?.();
+          const now = rollbackScope(read, threadId, fromTurnId);
+          if (rollbackScopeKey(read, threadId, now.turns) !== confirmed) {
+            throw new CommandRejected(
+              "rollback_scope_changed",
+              "the conversation recorded more since the rollback was previewed; preview it again",
+            );
+          }
+          return now;
+        };
+        const scope = confirmedScope();
+        const workspace = read.requireWorkspace(scope.thread.workspaceId);
+        if (planId !== null) {
+          if (journal.conflict(workspace)) return unavailable(new RestoreRefused("restore_frozen"));
+          if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
+          if (scope.thread.projectId === null) {
+            throw new InvalidRequest("a conversation without a project has no checkpoints");
+          }
+        }
+        const cwd = await sessions.workingDirectory(scope.thread);
+        const plans = conversationPlans(read, threadId, scope.turns[0]!.ordinal - 1);
+        const conversations = await cutConversations(providers, plans, cwd, "rollback", log, ctx?.authorize);
+        // A turn may have come and been stopped while the conversations were copied.
+        confirmedScope();
+        const command = (restored: RpcResult<"thread.rollback">["files"]): Envelope => ({
+          commandId,
+          identity,
+          rpcResult: { files: restored },
+          command: { type: "thread.rollBack", threadId, fromTurnId, scope: confirmed, conversations },
+        });
+        if (planId === null) {
+          orchestrator.dispatch(command(null));
+          return { files: null };
+        }
+        if (!safety) return unavailable(new RestoreRefused("restore_snapshot"));
+        return sessions.restoreGate
+          .run(workspace, async () => {
+            const restored = await safety.restore(
+              { kind: "thread_rollback", workspace, scope: confirmed, turns: scope.turns, confirm: confirmedScope },
+              {
+                planId,
+                operationId,
+                commandId,
+                owner: planOwner(ctx),
+                command: (changes) => command(undoFiles(changes)),
+              },
+            );
+            return { files: undoFiles(restored) };
+          })
+          .catch(unavailable);
+      }),
+    "thread.rollbackStatus": ({ threadId, operationId }, ctx) =>
+      sessions.exclusive(threadId, async (): Promise<RpcResult<"thread.rollbackStatus">> => {
+        ctx?.authorize?.();
+        const commandId = rollbackCommandId(threadId, operationId);
+        const actorId = actor(ctx);
+        if (orchestrator.hasReceiptFor(commandId, actorId)) return { status: "committed" };
+        const plan = journal.byCommand(commandId);
+        if (plan && plan.actor_id !== actorId) throw new Forbidden("another device owns the restore");
+        if (!plan || plan.status === "aborted") return { status: "not_started" };
+        return { status: plan.status === "partial" ? "partial" : "unknown" };
+      }),
+    "thread.fork": write(
+      "thread.fork",
+      async ({ commandId, threadId, sourceThreadId, throughTurnId, title, asChild }, ctx, identity) => {
+        const read = orchestrator.readModel;
+        const source = read.thread(sourceThreadId);
+        if (!source) throw new CommandRejected("thread_not_found", `thread ${sourceThreadId} not found`);
+        if (read.thread(threadId)) throw new CommandRejected("thread_exists", `thread ${threadId} already exists`);
+        const through = forkThrough(read, source.id, throughTurnId);
+        resources.validateFork(source.id, through.ordinal);
+        // Settle any in-flight answer deliveries inside the fork range so the forked copy never freezes a stale `pending` row.
+        for (const reqId of read.pendingDeliveryRequestIdsThrough(source.id, through.ordinal)) {
+          await sessions.awaitRequestDelivery(reqId).catch(() => {});
+        }
+        const cwd = sessions.workingPath(source);
+        // Only independent scratch forks start a new task tree and therefore use another folder.
+        const sameFolder = asChild || read.requireWorkspace(source.workspaceId).kind !== "scratch";
+        const plans = sameFolder ? conversationPlans(read, source.id, through.ordinal) : [];
+        const conversations = await cutConversations(providers, plans, cwd, "fork", log, ctx?.authorize);
+        ctx?.authorize?.();
+        orchestrator.dispatch({
+          commandId,
+          identity,
+          rpcResult: { throughTurnId: through.id },
+          command: {
+            type: "thread.fork",
+            threadId,
+            sourceThreadId: source.id,
+            throughTurnId: through.id,
+            title: title.trim(),
+            asChild,
+            conversations,
+          },
+        });
+        return { throughTurnId: through.id };
+      },
+    ),
+    "thread.side.preview": async ({ threadId }) => {
+      const read = orchestrator.readModel;
+      return { expectedVersion: sideVersion(read, requireSide(read, threadId)) };
+    },
+    "thread.side.open": write("thread.side.open", async ({ commandId, threadId }, ctx, identity) => {
+      const read = orchestrator.readModel;
+      const owner = requireSideOwner(read, threadId);
+      assertProviderAvailable(providers, owner.model.provider);
+      ctx?.authorize?.();
+      const existing = read.sideChatOf(owner.id);
+      const sideThreadId = existing?.id ?? randomUUID();
+      if (!existing) {
+        orchestrator.dispatch({
+          commandId,
+          identity,
+          rpcResult: { sideThreadId },
+          command: {
+            type: "side.open",
+            threadId: sideThreadId,
+            ownerThreadId: owner.id,
+            anchor: sideAnchorOf(read, sessions, owner),
+          },
+        });
+      }
+      sessions.prewarmSide(sideThreadId, ctx?.authorize);
+      return { sideThreadId };
+    }),
+    "thread.side.promote": write("thread.side.promote", async ({ commandId, sideThreadId }, ctx, identity) => {
+      const read = orchestrator.readModel;
+      const side = requireSide(read, sideThreadId);
+      const owner = side.parentThreadId === null ? undefined : read.thread(side.parentThreadId);
+      if (!owner) throw new CommandRejected("parent_not_found", `the side chat ${side.id} has no conversation`);
+      if (read.activeTurn(side.id)) {
+        throw new CommandRejected(
+          "thread_busy",
+          "the side chat is still running; turn it into a child once it is done",
+        );
+      }
+      // The owner's provider conversations, copied up to where the side chat branched (neither temporary
+      // fork can be kept), for the child that works where its owner does; what they lack (the side chat's own
+      // records, the owner's turn that ran when it opened) is handed over below (Codex) or with the first message.
+      const expectedVersion = sideVersion(read, side);
+      const through = promoteThrough(read, side);
+      // Settle any in-flight answer deliveries in the side chat or the owner's copied range before promoting
+      // so moved/copied request rows never freeze a stale `pending` delivery status.
+      for (const reqId of read.pendingDeliveryRequestIdsForThread(side.id)) {
+        await sessions.awaitRequestDelivery(reqId).catch(() => {});
+      }
+      if (through) {
+        for (const reqId of read.pendingDeliveryRequestIdsThrough(owner.id, through.ordinal)) {
+          await sessions.awaitRequestDelivery(reqId).catch(() => {});
+        }
+      }
+      const plans = through ? conversationPlans(read, owner.id, through.ordinal) : [];
+      const conversations = await cutConversations(
+        providers,
+        plans,
+        sessions.workingPath(owner),
+        "fork",
+        log,
+        ctx?.authorize,
+      );
+      ctx?.authorize?.();
+      const threadId = randomUUID();
+      orchestrator.dispatch({
+        commandId,
+        identity,
+        rpcResult: { threadId },
+        command: {
+          type: "side.promote",
+          expectedVersion,
+          sideThreadId: side.id,
+          threadId,
+          title: side.title,
+          conversations,
+        },
+      });
+      // Codex's copy takes the side chat's records now, before the child is shown.
+      await sessions.handOffPromoted(threadId, ctx?.authorize);
+      return { threadId };
+    }),
+    "export.markdown": async ({ directory }, ctx) => {
+      if (!isAbsolute(directory)) throw new InvalidRequest("the folder must be an absolute path");
+      try {
+        const providerNames = new Map(providers.snapshots().map((s) => [s.provider, s.displayName]));
+        return await exportConversations(
+          orchestrator.readModel,
+          directory,
+          undefined,
+          providerNames,
+          ctx?.authorize,
+          resources,
+        );
+      } catch (error) {
+        throw new InvalidRequest(`could not export to ${directory}: ${error instanceof Error ? error.message : error}`);
+      }
+    },
+    "task.changes": async ({ taskId }) => {
+      if (!checkpoints) throw new InvalidRequest("checkpoints are not available on this Host");
+      const read = orchestrator.readModel;
+      const task = read.task(taskId);
+      if (!task) throw new InvalidRequest(`task ${taskId} not found`);
+      const child = read.thread(task.childThreadId);
+      if (!child) throw new InvalidRequest("the task's conversation is gone");
+      if (child.projectId === null) throw new InvalidRequest("a conversation without a project has no checkpoints");
+      return taskChanges(read, checkpoints, task).catch(unavailable);
+    },
+    "git.status": async ({ threadId }) => {
+      if (!git) throw new InvalidRequest("git status is not available on this Host");
+      const thread = orchestrator.readModel.thread(threadId);
+      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+      if (thread.projectId === null) return null;
+      try {
+        return await git.status(await sessions.workingDirectory(thread));
+      } catch (error) {
+        throw new InvalidRequest(`cannot read git status: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    "git.changes": async ({ threadId }) => {
+      if (!gitChanges) throw new InvalidRequest("git changes are not available on this Host");
+      const read = orchestrator.readModel;
+      const thread = read.thread(threadId);
+      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+      const projectId = thread.projectId;
+      if (projectId === null) return { state: "noProject" };
+      try {
+        const workspace = read.requireWorkspace(thread.workspaceId);
+        return await gitChanges.changes(
+          await sessions.workingDirectory(thread),
+          (paths, keys) => read.changeOwners(threadId, paths, keys),
+          resolveCheckout(workspace),
+        );
+      } catch (error) {
+        throw new InvalidRequest(`cannot read git changes: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    "git.fileDiff": async ({ threadId, path, oldPath }) => {
+      if (!gitChanges) throw new InvalidRequest("git changes are not available on this Host");
+      const thread = orchestrator.readModel.thread(threadId);
+      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+      if (thread.projectId === null) throw new InvalidRequest("a conversation without a project has no git changes");
+      try {
+        return await gitChanges.fileDiff(await sessions.workingDirectory(thread), path, oldPath ?? null);
+      } catch (error) {
+        if (error instanceof NotRepository || error instanceof OutsideFolder) throw new InvalidRequest(error.message);
+        throw new InvalidRequest(`cannot read the diff: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    "threads.search": async ({ query, includeArchived, limit }) =>
+      orchestrator.readModel.searchMessages(query, { includeArchived, limit }),
+    "rules.files": async ({ threadId }) => {
+      const thread = orchestrator.readModel.thread(threadId);
+      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+      const cwd = thread.projectId === null ? null : await sessions.workingDirectory(thread);
+      return { files: await providers.ruleFiles(cwd) };
+    },
+    "resources.resolveLocal": async ({ ref }, ctx) => {
+      const auth = extras.auth;
+      if (!ctx?.view || !auth) throw new Forbidden("missing device grant");
+      auth.authorize(ctx.view, ["read"]);
+      if (!ctx.localDesktop || !auth.isBootstrap(ctx.view)) return { ok: false, reason: "remote_environment" };
+      const result = resources.resolveLocal(ref, (error) => log("resolveLocal", ref.kind, error));
+      auth.authorize(ctx.view, ["read"]);
+      return result;
+    },
+    "resources.grantRead": async (target, ctx) => {
+      if (!ctx?.view || !extras.auth) throw new Forbidden("missing device grant");
+      extras.auth.authorize(ctx.view, ["read"]);
+      resources.content(target);
+      return extras.auth.grantRead(ctx.view, target);
+    },
+    "annotations.list": async (params) => listAnnotations(resources, params),
+    "annotations.create": write("annotations.create", async (params, ctx, identity) =>
+      createAnnotation(orchestrator, params, identity, ctx?.authorize),
+    ),
+    "annotations.updateStatus": write(
+      "annotations.updateStatus",
+      async ({ commandId, annotationId, status }, ctx, identity) => {
+        const annotation = { ...resources.annotation(annotationId), status, updatedAt: Date.now() };
+        ctx?.authorize?.();
+        orchestrator.dispatch({
+          commandId,
+          identity,
+          command: { type: "annotation.record", annotation },
+          rpcResult: {},
+        });
+        return {};
+      },
+    ),
+    "preview.createSession": async (params, ctx) => {
+      const { previews, view, connectionId } = preview(ctx);
+      return previews.create(params, view, connectionId);
+    },
+    "preview.revokeSession": async ({ previewSessionId }, ctx) => {
+      const { previews, view } = preview(ctx);
+      previews.revoke(previewSessionId, view);
+      return {};
+    },
+    "preview.bridgeAction": async (params, ctx) => {
+      const { previews, auth, view, connectionId } = preview(ctx);
+      return bridgeAction(orchestrator, previews, auth, view, connectionId, params);
+    },
+    "artifacts.list": async ({ threadId }) => resources.list(requireThread(orchestrator, threadId)),
+    "artifacts.get": async ({ artifactId }) => resources.get(artifactId),
+    "artifacts.create": write("artifacts.create", async (params, ctx, identity) => {
+      ctx?.authorize?.();
+      return resources.publish(params, identity, "user", ctx?.authorize);
+    }),
+    "artifacts.revise": write("artifacts.revise", async (params, ctx, identity) => {
+      ctx?.authorize?.();
+      return resources.publish(params, identity, "user", ctx?.authorize);
+    }),
+    "resources.import": async ({ path }, ctx) => {
+      if (!isAbsolute(path)) throw new InvalidRequest("the path must be absolute");
+      try {
+        return await resources.importFile(path, ctx?.authorize, actor(ctx));
+      } catch (error) {
+        if (error instanceof AttachmentTooLarge) throw new InvalidRequest(error.message);
+        if (error instanceof AttachmentIsFolder) throw new InvalidRequest(error.message, ATTACHMENT_FOLDER_REASON);
+        throw new InvalidRequest(`cannot attach ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    "files.search": async ({ threadId, projectId, query, limit }) => {
+      if (!files) throw new InvalidRequest("file search is not available on this Host");
+      let dir: string;
+      let scratch = false;
+      if (threadId !== null) {
+        const thread = orchestrator.readModel.thread(threadId);
+        if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
+        scratch = orchestrator.readModel.requireWorkspace(thread.workspaceId).kind === "scratch";
+        dir = await sessions.workingDirectory(thread);
+      } else if (projectId !== null) {
+        const project = orchestrator.readModel.project(projectId);
+        if (!project) throw new InvalidRequest(`project ${projectId} not found`);
+        dir = orchestrator.readModel.requireWorkspace(project.defaultWorkspaceId).path;
+      } else {
+        // A new conversation without a project gets its scratch folder when it is created: nothing there yet.
+        return { paths: [], truncated: false };
+      }
+      return files.search(dir, query, limit, scratch);
+    },
+    "providers.list": async () => providers.snapshots(),
+    "providers.refresh": async ({ provider }) => {
+      if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+      assertProviderAvailable(providers, provider);
+      return providers.refresh(provider);
+    },
+    "providers.refreshQuota": async ({ provider }) => {
+      if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+      assertProviderAvailable(providers, provider);
+      const snapshot = await providers.refreshQuota(provider, { reconnectIfNotReady: true });
+      if (!snapshot) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+      return snapshot;
+    },
+    "providers.checkUpdates": async ({ provider }) => {
+      if (provider !== undefined && !providers.adapter(provider)) {
+        throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+      }
+      return providers.checkUpdates(provider);
+    },
+    "providers.update": async ({ provider }, ctx) => {
+      if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+      assertProviderAvailable(providers, provider);
+      try {
+        return await providers.updateProvider(provider, {
+          authorize: ctx?.authorize,
+          activeTurns: () => sessions.activeTurnsForProvider(provider),
+          closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
+        });
+      } catch (error) {
+        throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+      }
+    },
+    "orchestration.dispatch": async (input, ctx) => {
+      ctx?.authorize?.();
+      const envelope = CommandEnvelope.parse(input);
+      const identity = orchestrator.identity(actor(ctx), envelope.command);
+      // Check in-flight FIRST so concurrent retries with the same commandId join the live promise
+      // (including awaiting provider delivery for `request.respond`) instead of short-circuiting on the receipt.
+      if (preparing.has(envelope.commandId))
+        throw new CommandRejected("command_conflict", "another command is using this id");
+      const running = inFlight.get(envelope.commandId);
+      if (running) {
+        assertSameCommand(running.identity, identity);
+        return running.ack;
+      }
+      // An already committed command answers from its receipt before any I/O: a retry must not be refused
+      // because the directory it validated has since moved. The Orchestrator still deduplicates in-transaction.
+      const receipt = orchestrator.receipt(envelope.commandId, identity);
+      if (receipt) {
+        // A retried clear also finishes the attachment sweep the first attempt may not have.
+        if (envelope.command.type === "data.clear") await finishClear(orchestrator, resources);
+        // For a retried `request.respond`, never return a fake success receipt if provider delivery failed, is uncertain,
+        // or never confirmed (even if the `runtime_requests` row was deleted by rollback or projection write failed).
+        if (envelope.command.type === "request.respond") {
+          const requestId = envelope.command.requestId;
+          const readStatus = () => {
+            const receiptStatus = orchestrator.receiptDeliveryStatus(envelope.commandId);
+            const rowStatus = orchestrator.readModel.request(requestId)?.deliveryStatus ?? null;
+            if (receiptStatus === "failed" || rowStatus === "failed") return "failed" as const;
+            if (receiptStatus === "uncertain" || rowStatus === "uncertain") return "uncertain" as const;
+            if (receiptStatus === "pending" || rowStatus === "pending") return "pending" as const;
+            return receiptStatus ?? rowStatus;
+          };
+          let status = readStatus();
+          if (status === "pending") {
+            await sessions.awaitRequestDelivery(requestId);
+            status = readStatus();
+          }
+          if (status === "failed") {
+            throw new RequestDeliveryError("failed", `answer delivery for request ${requestId} failed`);
+          }
+          if (status !== "delivered") {
+            throw new RequestDeliveryError("uncertain", `answer delivery for request ${requestId} is uncertain`);
+          }
+        }
+        return receipt;
+      }
+      checkCommand(envelope.commandId);
+      const work = (async () => {
+        const budget = { stopRounds: MAX_STOP_ROUNDS, deadline: Date.now() + DELETE_DEADLINE_MS };
+        for (;;) {
+          let prepared = await prepare(
+            envelope,
+            orchestrator,
+            providers,
+            sessions,
+            budget,
+            resources,
+            identity.actorId,
+            ctx,
+          );
+          // Editing an auto-running entry would otherwise let a writer inject the next turn.
+          const editing =
+            prepared.command.type === "queue.edit" && orchestrator.readModel.queueEntry(prepared.command.messageId);
+          ctx?.authorize?.(editing && editing.pausedAt === null ? ["exec"] : []);
+          // Past the deadline the client has given up (or is about to): a delete must not commit after that.
+          const deleting = prepared.command.type === "thread.delete" || prepared.command.type === "project.delete";
+          if (deleting && Date.now() >= budget.deadline) throw tooLong();
+          let vaultStored: { requestId: string; commandId: string } | null = null;
+          try {
+            // Synchronous provider availability check right at the commit boundary (zero awaits before dispatch) (R1-2).
+            assertCommandProvidersAvailable(prepared.command, orchestrator, providers);
+            if (prepared.command.type === "request.respond") {
+              const cmd = prepared.command;
+              if (hasClientRedactedFlag(cmd.answer)) {
+                throw new CommandRejected("answer_invalid", "redacted answers cannot be supplied by clients");
+              }
+              const req = orchestrator.readModel.request(cmd.requestId);
+              if (
+                req?.status === "pending" &&
+                req.threadId === cmd.threadId &&
+                req.request.kind !== "delegation_approval" &&
+                !sessions.ownsRequest(cmd.threadId, cmd.requestId, cmd.runtimeInstanceId)
+              ) {
+                throw new CommandRejected("stale_runtime", "the original runtime is unavailable");
+              }
+              if (
+                req &&
+                req.threadId === cmd.threadId &&
+                req.status === "pending" &&
+                req.request.kind === "user_input"
+              ) {
+                const problem = validateUserInputAnswer(req.request, cmd.answer, { secretMode: "raw" });
+                if (problem) throw new CommandRejected("answer_invalid", problem);
+                if (cmd.answer.kind === "user_input" && cmd.answer.action === "submit") {
+                  const { safe, hasRedacted } = redactUserInputAnswer(req.request, cmd.answer);
+                  if (hasRedacted) {
+                    sessions.secretVault.store(cmd.threadId, cmd.requestId, prepared.commandId, cmd.answer);
+                    vaultStored = { requestId: cmd.requestId, commandId: prepared.commandId };
+                  }
+                  prepared = { ...prepared, command: { ...cmd, answer: safe } };
+                }
+              }
+            }
+            if (prepared.command.type !== "data.clear") {
+              const ack = orchestrator.dispatch({ ...prepared, identity }, ctx?.authorize);
+              if (ack.duplicate && vaultStored) {
+                sessions.secretVault.delete(vaultStored.requestId, vaultStored.commandId);
+              }
+              if (prepared.command.type === "request.respond" && !ack.duplicate) {
+                await sessions.awaitRequestDelivery(prepared.command.requestId);
+              }
+              return ack;
+            }
+            const ack = await dispatchClear(orchestrator, { ...prepared, identity }, sessions, extras.auth, ctx);
+            await finishClear(orchestrator, resources);
+            return ack;
+          } catch (error) {
+            if (vaultStored) sessions.secretVault.delete(vaultStored.requestId, vaultStored.commandId);
+            // A thread being deleted started a turn between its stop and the commit: stop it again. Anything else,
+            // a clear refused for running turns included, goes back to the client.
+            const again = deleting && error instanceof CommandRejected && error.code === "threads_running";
+            if (!again || budget.stopRounds === 0) throw error;
+          }
+        }
+      })().finally(() => inFlight.delete(envelope.commandId));
+      inFlight.set(envelope.commandId, { identity, ack: work });
+      return work;
+    },
+    "orchestration.snapshot": async (_, ctx) => {
+      const snapshot = orchestrator.readModel.snapshot();
+      if (ctx?.view) return ctx.view.snapshot(snapshot);
+      const { sequence: _sequence, settings: _settings, ...lists } = snapshot;
+      return lists;
+    },
+    "threads.deletionPreview": async (params) => {
+      const read = orchestrator.readModel;
+      let command: DeletionScope;
+      if (params.kind === "thread") {
+        command = { type: "thread.delete", threadId: requireThread(orchestrator, params.threadId) };
+      } else {
+        if (!read.project(params.projectId)) throw new InvalidRequest(`project ${params.projectId} not found`);
+        command = { type: "project.delete", projectId: params.projectId };
+      }
+      const threads = deletionTargets(read, command);
+      // Side chats go along unsaid: they are part of their conversation, not conversations of their own.
+      const shown = threads.filter((t) => t.origin !== "side");
+      return {
+        threads: shown.length,
+        running: shown.filter((t) => read.activeTurn(t.id)).length,
+        digest: deletionDigest(threads),
+        restart: sessions.restartNeeded(threads.map((t) => t.id)),
+      };
+    },
+    "thread.history": async ({ threadId, beforeOrdinal, limit }) => {
+      const read = orchestrator.readModel;
+      if (!read.thread(threadId)) throw new InvalidRequest(`thread ${threadId} not found`);
+      for (let items = limit; ; items = Math.ceil(items / 2)) {
+        const { sequence: _sequence, ...page } = read.history(threadId, beforeOrdinal, items);
+        page.turns = page.turns.map(viewTurn);
+        // One item always fits: its text is capped at ITEM_TEXT_MAX_LENGTH (≤ 3 MB of UTF-8), tool data far less.
+        if (items === 1 || Buffer.byteLength(JSON.stringify(page)) <= HISTORY_PAGE_BYTES) {
+          resources.validate(page.items);
+          return page;
+        }
+      }
+    },
+    "turn.forceStop": write("turn.forceStop", async ({ threadId, turnId, restartInterrupting }, ctx) =>
+      forceStop(requireThread(orchestrator, threadId), turnId, restartInterrupting, orchestrator, sessions, ctx),
+    ),
+    "mcp.status": async ({ threadId }) => sessions.mcpStatus(requireThread(orchestrator, threadId)),
+    "thread.goal.get": async ({ threadId }) => {
+      const id = requireThread(orchestrator, threadId);
+      assertProviderAvailable(providers, orchestrator.readModel.thread(id)!.model.provider);
+      return { goal: await sessions.getGoal(id) };
+    },
+    "thread.goal.clear": async ({ threadId }) => {
+      const id = requireThread(orchestrator, threadId);
+      assertProviderAvailable(providers, orchestrator.readModel.thread(id)!.model.provider);
+      await sessions.clearGoal(id);
+      return {};
+    },
+    "mcp.login": async ({ threadId, server }, ctx) =>
+      sessions.mcpLogin(requireThread(orchestrator, threadId), server, ctx?.authorize),
+    "mcp.submitCallback": async ({ threadId, server, callbackUrl }) => {
+      await sessions.mcpSubmitCallback(requireThread(orchestrator, threadId), server, callbackUrl);
+      return {};
+    },
+    "request.pauseAutoResolve": async ({ threadId, requestId }, ctx) => ({
+      paused: sessions.pauseAutoResolve(requireThread(orchestrator, threadId), requestId, ctx?.connectionId ?? "rpc"),
+    }),
+  };
+}
+
+/**
+ * Where a side chat of `owner` branches off now: its last finished turn and the id that turn left in the
+ * provider conversation (where "转为子会话" cuts its copy), its last position, and whether a turn runs and what it
+ * was asked.
+ */
+function sideAnchorOf(read: ReadModel, sessions: SessionManager, owner: Thread): SideAnchor {
+  const active = read.activeTurn(owner.id);
+  const finished = read.turnsFrom(owner.id).findLast((t) => !ACTIVE_TURN_STATUSES.includes(t.status));
+  const provider = owner.model.provider;
+  const mainNativeId = read.nativeThreadId(owner.id, provider) ?? null;
+  const kept = mainNativeId
+    ? read
+        .conversationTurns(owner.id, mainNativeId)
+        .filter((k) => !ACTIVE_TURN_STATUSES.includes(k.turn.status))
+        .at(-1)
+    : undefined;
+  const input = active ? read.turnInput(active.id) : undefined;
+  const prompt = input?.kind === "user_message" ? input.text : null;
+  const throughOrdinal = read.nextItemOrdinal(owner.id) - 1;
+  return {
+    mainProvider: provider,
+    mainNativeId,
+    throughTurnId: finished?.id ?? null,
+    claudeMessageUuid: provider === "claude" ? (kept?.anchor ?? null) : null,
+    codexLastTurnId: provider === "codex" ? (kept?.anchor ?? kept?.turn.nativeTurnId ?? null) : null,
+    nativeCut: kept ? { nativeTurnId: kept.turn.nativeTurnId, anchor: kept.anchor } : null,
+    throughOrdinal,
+    mainTurnRunning: active !== undefined,
+    mainRunningPrompt: prompt === null ? null : prompt.slice(0, SIDE_ANCHOR_TEXT_CHARS),
+    runningTurnId: active?.id ?? null,
+    mainRunningPartial: active ? clipSidePartial(sessions.runningReply(owner.id, active.id)) : null,
+    contextAfter: owner.contextClearPending ? throughOrdinal : read.contextStart(owner.id) - 1,
+  };
+}
+
+function requireThread(orchestrator: Orchestrator, threadId: string): string {
+  if (!orchestrator.readModel.thread(threadId)) throw new InvalidRequest(`thread ${threadId} not found`);
+  return threadId;
+}
+
+function assertProviderAvailable(providers: ProviderRegistry, provider: string): void {
+  if (providers.isDisabled(provider)) throw new InvalidRequest(providers.disabledError(provider));
+  if (providers.isUpdating(provider)) throw new InvalidRequest(providers.updatingError(provider));
+}
+
+/**
+ * Synchronous commit-boundary provider check executed immediately before `orchestrator.dispatch`
+ * with zero awaits in between, ensuring neither disabled nor updating providers can start a new turn (R1-2).
+ */
+function assertCommandProvidersAvailable(
+  command: CommandEnvelope["command"],
+  orchestrator: Orchestrator,
+  providers: ProviderRegistry,
+): void {
+  const read = orchestrator.readModel;
+  if (command.type === "thread.create" || command.type === "thread.setModel") {
+    assertProviderAvailable(providers, command.model.provider);
+    return;
+  }
+  if (command.type === "thread.sendMessage") {
+    const provider = command.modelOverride?.provider ?? read.thread(command.threadId)?.model.provider;
+    if (provider && !providers.adapter(provider)) {
+      throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
+    }
+    if (provider) assertProviderAvailable(providers, provider);
+    return;
+  }
+  if (command.type === "queue.sendNow") {
+    const entry = read.queueEntry(command.messageId);
+    const provider = entry?.guest?.model.provider ?? read.thread(command.threadId)?.model.provider;
+    if (provider) assertProviderAvailable(providers, provider);
+    return;
+  }
+  if (command.type === "queue.resume") {
+    const first = read.queue(command.threadId)[0];
+    const provider = first?.guest?.model.provider ?? read.thread(command.threadId)?.model.provider;
+    if (provider) assertProviderAvailable(providers, provider);
+    return;
+  }
+  if (command.type === "queue.restore" && !read.activeTurn(command.threadId)) {
+    const thread = read.thread(command.threadId);
+    if (!thread) return;
+    // Share the exact decider selection logic (`messageIdTaken`, duplicate filtering, position sort) (R1-2).
+    const { entries, ordered } = buildRestoredQueue(command, read, thread, Date.now());
+    if (entries.length === 0) return;
+    const next = ordered.find((e) => e.pausedAt === null);
+    if (next) assertProviderAvailable(providers, next.guest?.model.provider ?? thread.model.provider);
+  }
+}
+
+/** How many times one delete stops the turns in its set before giving up. */
+const MAX_STOP_ROUNDS = 3;
+/**
+ * How long one delete may spend stopping its threads, every attempt and restart included: inside the client's
+ * 120 s request timeout, so the client never gives up on a delete the Host then commits.
+ */
+const DELETE_DEADLINE_MS = 100_000;
+
+const tooLong = () =>
+  new CommandRejected("threads_running", "stopping the threads to delete took too long; nothing was deleted");
+
+/**
+ * Starts `start`'s work unless the delete's deadline has passed, and gives up on it (the delete refused) once it
+ * does; the work itself goes on. Started only after the check, so work never runs with nobody awaiting it.
+ */
+async function beforeDeadline<T>(start: () => Promise<T>, budget: DeleteBudget): Promise<T> {
+  const left = budget.deadline - Date.now();
+  if (left <= 0) throw tooLong();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      start(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(tooLong()), left);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface DeleteBudget {
+  stopRounds: number;
+  /** Date.now() past which the delete gives up instead of waiting further. */
+  deadline: number;
+}
+
+async function prepare(
+  envelope: CommandEnvelope,
+  orchestrator: Orchestrator,
+  providers: ProviderRegistry,
+  sessions: SessionManager,
+  budget: DeleteBudget,
+  resources: ResourceStore,
+  actorId: string,
+  ctx?: RpcCallContext,
+): Promise<CommandEnvelope> {
+  const { command } = envelope;
+  if (command.type === "thread.delete" || command.type === "project.delete") {
+    if (command.type === "thread.delete") requireThread(orchestrator, command.threadId);
+    await stopBeforeDelete(command, orchestrator, sessions, budget, ctx);
+  }
+  if (command.type === "project.create") {
+    return { ...envelope, command: { ...command, path: await resolveProjectDirectory(command.path) } };
+  }
+  // A message may only point at files the Host keeps, exactly as it keeps them: never at any other path.
+  const pointedAt =
+    command.type === "thread.sendMessage"
+      ? (command.resources ?? [])
+      : command.type === "queue.restore"
+        ? command.entries.flatMap((e) => e.resources)
+        : [];
+  for (const attachment of pointedAt) {
+    if (attachment.kind === "workspace_file" && !attachment.digest) ctx?.authorize?.(["read", "mount"]);
+    else if (attachment.kind !== "user_input" || !resources.staged(attachment)) ctx?.authorize?.(["read"]);
+    const workspaceId =
+      "threadId" in command && command.threadId
+        ? orchestrator.readModel.thread(command.threadId)?.workspaceId
+        : undefined;
+    if (!(await resources.verify(attachment, actorId, workspaceId))) {
+      throw new CommandRejected("resource_invalid", "resource is unavailable or does not match its snapshot");
+    }
+  }
+  return envelope;
+}
+
+/**
+ * Running threads are stopped before they are deleted, by force when the provider does not confirm,
+ * so a turn whose stop fails keeps its record and the delete is refused (`stop_failed`). The set is checked against the confirmation before
+ * each round, so a set that grew stops nothing outside what the user confirmed; a thread in it may start a new
+ * turn while others stop, hence the rounds, which every attempt of one delete shares (`budget`). A stop that
+ * only restarting the provider can make sure of restarts it, once the user confirmed whom that interrupts. The
+ * decider checks the set again and refuses a running thread inside the delete's transaction.
+ */
+async function stopBeforeDelete(
+  command: DeleteCommand,
+  orchestrator: Orchestrator,
+  sessions: SessionManager,
+  budget: DeleteBudget,
+  ctx?: RpcCallContext,
+): Promise<void> {
+  const read = orchestrator.readModel;
+  for (;;) {
+    const threads = deletionTargets(read, command);
+    checkConfirmed(command, threads);
+    const ids = threads.map((t) => t.id);
+    if (!ids.some((id) => read.activeTurn(id))) return;
+    ctx?.authorize?.(["exec"]);
+    if (Date.now() >= budget.deadline) throw tooLong();
+    if (sessions.stopFailed(ids)) {
+      if (!(await beforeDeadline(() => sessions.retryFailedStops(ids), budget))) {
+        throw new CommandRejected(
+          "stop_failed",
+          "a thread to delete could not be stopped, not even by force; nothing was deleted",
+        );
+      }
+      continue;
+    }
+    const restart = sessions.restartNeeded(ids);
+    if (restart) {
+      if (restart.othersRunning > (command.confirmed.restartInterrupting ?? 0)) {
+        throw new CommandRejected(
+          "restart_required",
+          `stopping a thread to delete needs ${restart.provider} restarted, which would interrupt ${restart.othersRunning} other running session(s); nothing was deleted`,
+        );
+      }
+      await beforeDeadline(() => sessions.restartProvider(restart.provider), budget);
+      continue;
+    }
+    if (budget.stopRounds === 0) {
+      throw new CommandRejected("threads_running", "threads to delete keep starting new turns; nothing was deleted");
+    }
+    budget.stopRounds--;
+    await sessions.stopTurns(ids, budget.deadline - Date.now());
+  }
+}
+
+/** How long one "force stop" may take, restarts included. */
+const FORCE_STOP_DEADLINE_MS = 60_000;
+
+/**
+ * "Force stop": the turn is stopped by force at once; when only a restart makes sure, it restarts once
+ * the user confirmed whom that interrupts (as a delete does, `stopBeforeDelete`).
+ */
+async function forceStop(
+  threadId: string,
+  turnId: string,
+  restartInterrupting: number | null,
+  orchestrator: Orchestrator,
+  sessions: SessionManager,
+  ctx?: RpcCallContext,
+): Promise<RpcResult<"turn.forceStop">> {
+  const read = orchestrator.readModel;
+  const budget: DeleteBudget = { stopRounds: MAX_STOP_ROUNDS, deadline: Date.now() + FORCE_STOP_DEADLINE_MS };
+  sessions.forceStopNow(threadId, turnId);
+  for (;;) {
+    ctx?.authorize?.();
+    // Only the turn the user chose: once it ended, a turn started after it is not this call's to stop.
+    if (read.activeTurn(threadId)?.id !== turnId) return { outcome: "stopped" };
+    if (Date.now() >= budget.deadline) return { outcome: "failed" };
+    if (sessions.stopFailed([threadId])) {
+      const retried = await beforeDeadline(() => sessions.retryFailedStops([threadId]), budget).catch(() => false);
+      if (!retried) return { outcome: "failed" };
+      continue;
+    }
+    const restart = sessions.restartNeeded([threadId]);
+    if (restart) {
+      if (restart.othersRunning > (restartInterrupting ?? 0)) return { outcome: "restart_required", ...restart };
+      // A restart that fails or runs out of time leaves the turn as it is: a later call tries again.
+      const restarted = await beforeDeadline(() => sessions.restartProvider(restart.provider), budget).then(
+        () => true,
+        () => false,
+      );
+      if (!restarted) return { outcome: "failed" };
+      continue;
+    }
+    if (budget.stopRounds === 0) return { outcome: "failed" };
+    budget.stopRounds--;
+    await sessions.stopTurns([threadId], budget.deadline - Date.now());
+  }
+}
+
+/** The real path of an existing directory; symlinks resolve so one directory cannot become two projects. */
+export async function resolveProjectDirectory(given: string): Promise<string> {
+  // A pasted path may start at the home folder (`~/code/app`).
+  const path = given === "~" || given.startsWith("~/") ? join(homedir(), given.slice(1)) : given;
+  if (!isAbsolute(path)) throw new CommandRejected("project_path_invalid", `${given} is not an absolute path`);
+  let resolved: string;
+  try {
+    resolved = await realpath(path);
+  } catch (error) {
+    throw new CommandRejected("project_path_invalid", `${path}: ${(error as NodeJS.ErrnoException).code ?? error}`);
+  }
+  if (!(await stat(resolved)).isDirectory()) {
+    throw new CommandRejected("project_path_invalid", `${path} is not a directory`);
+  }
+  return resolved;
+}

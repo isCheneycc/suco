@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.nsh/
+target/
+.suco-dev/
+.suco-dev-v3/
+*.sqlite
+*.sqlite-*
+.DS_Store
+
+docs.local/
+AGENTS.local.md
+AGENTS.override.md
+CLAUDE.local.md
+.agents/
+.claude/

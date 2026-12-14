@@ -1,0 +1,658 @@
+import { deviceCache } from "../../stores/host.ts";
+// Images in a conversation: thumbnails, and the preview a
+// thumbnail opens, the picture on a dark backdrop with its name under it, its size behind an info button, and the
+// other images of the same message a step away.
+import { uiFont, uiText } from "../../platform/fonts.ts";
+import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
+import { type Signal, batch, cleanup, effect, Image, keymap, signal, Text, untracked, View, windowSize } from "nsh";
+import { Button as BaseButton, Dialog, Popover } from "nsh/base";
+import { type ResourceRef, resourceKey, resourceName } from "@suco/protocol";
+import {
+  ToastHost,
+  Icon,
+  type IconName,
+  POPUP_ENDING,
+  POPUP_MOTION,
+  POPUP_STARTING,
+  popupOriginFor,
+  SHARED_IMAGE_TRANSITION,
+} from "../../components/index.ts";
+import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
+import { clearImageFailure } from "./imageRetry.ts";
+import { connection, describeFailure } from "../../services/host.ts";
+import {
+  estimatedPreviewRoom,
+  matchesPreviewRoom,
+  type PreviewDrawn,
+  previewDrawnSize,
+  type Size,
+} from "./imagePreviewLayout.ts";
+
+/** An image to preview: an attachment the Host keeps, or one a reply shows from a URL of its own. */
+export type PreviewImage =
+  | {
+      attachment: ResourceRef;
+      tool?: boolean;
+      localUrl?: string;
+      /** Takes it out of the composer (an image not sent yet). */
+      remove?: () => void;
+    }
+  | { src: string; name: string };
+
+/** Types the Host shows as images (`resourceContentPath`): a large image is a file of one of them. */
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+/** Whether an attachment shows as an image: one the models take as an image, or one too large for them. */
+export const showsAsImage = (attachment: ResourceRef) => IMAGE_TYPES.has(attachment.mime);
+
+const keyOf = (image: PreviewImage) => ("attachment" in image ? resourceKey(image.attachment) : image.src);
+const nameOf = (image: PreviewImage) => ("attachment" in image ? resourceName(image.attachment) : image.name);
+
+/** Loads asked again by attachment: each a URL of its own, so that no failure the image cache kept answers it. */
+const attempts = new Map<string, Signal<number>>();
+function attemptFor(id: string) {
+  let value = attempts.get(id);
+  if (!value) {
+    value = signal(0);
+    attempts.set(id, value);
+  }
+  return value;
+}
+
+/** Acquire on each mount, preview change, reconnect or retry. Never reuse a thumbnail ticket for a later preview. */
+function imageSource(current: () => PreviewImage) {
+  const url = signal<string | null>(null);
+  const error = signal<string | null>(null);
+  effect(() => {
+    const image = current();
+    error.set(null);
+    if ("src" in image) {
+      url.set(image.src);
+      return;
+    }
+    const ref = image.attachment;
+    const attempt = attemptFor(resourceKey(ref))();
+    if (image.localUrl) {
+      if (!attempt) {
+        url.set(image.localUrl);
+        return;
+      }
+      // The decoder may cache a failed URL. Mint a fresh handle for the same local Blob on each retry.
+      url.set(null);
+      let active = true;
+      let fresh: string | undefined;
+      cleanup(() => {
+        active = false;
+        if (fresh) URL.revokeObjectURL(fresh);
+      });
+      void fetch(image.localUrl)
+        .then((response) => response.blob())
+        .then((blob) => {
+          if (active) {
+            fresh = URL.createObjectURL(blob);
+            url.set(fresh);
+          }
+        })
+        .catch(() => {
+          if (active) error.set("");
+        });
+      return;
+    }
+    const endpoint = connection.contentEndpoint();
+    url.set(null);
+    if (!endpoint) {
+      if (connection.capabilities()?.actions.readImages === false) error.set("没有权限读取这个会话");
+      return;
+    }
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
+    const valid = deviceCache.capture();
+    void connection.contentUrl(ref, endpoint, "image").then(
+      (value) => {
+        if (active && valid()) url.set(value);
+      },
+      (reason) => {
+        if (active && valid()) error.set(describeFailure(reason));
+      },
+    );
+  });
+  return { url, failure: () => error() ?? failureOf(url()) };
+}
+
+/**
+ * Whether the preview can show the image at `url`: the app reads images from this machine only (`nsh.json`'s
+ * `network`), so a picture elsewhere opens where links open instead.
+ */
+export const previewable = (url: string) => /^http:\/\/127\.0\.0\.1(:\d+)?\//.test(url);
+/** Whether a link leads to an image (a reply's linked picture). */
+export const isImageUrl = (url: string) => /^[a-z]+:\/\/[^?#]+\.(png|jpe?g|gif|webp)([?#]|$)/i.test(url);
+
+/** One-shot callback handed by a pressed thumbnail: unlinks its marker and returns the leaving `sharedElement` key. */
+export type TakeFlight = () => string | null;
+
+const preview = signal<{
+  images: readonly PreviewImage[];
+  index: number;
+  takeFlight: TakeFlight | null;
+} | null>(null);
+
+/** Opens the preview on `images[index]`, the others a step away. `takeFlight`, when passed by a pressed thumbnail,
+ * launches a one-shot shared-element open once the preview Dialog has received the real window size. */
+export function openPreview(images: readonly PreviewImage[], index: number, takeFlight?: TakeFlight): void {
+  if (images.length === 0) return;
+  const clamped = Math.min(Math.max(index, 0), images.length - 1);
+  const target = images[clamped]!;
+
+  const canFly =
+    takeFlight !== undefined && sizeOf(keyOf(target)) !== null && estimatedPreviewRoom(windowSize()) !== null;
+  preview.set({ images, index: clamped, takeFlight: canFly ? takeFlight : null });
+}
+
+/** Each image's own size in pixels once loaded, by its key: the thumbnail's width follows it, the preview shows it. */
+const sizes = signal<ReadonlyMap<string, Size>>(new Map());
+/** Why an image did not load, by the URL it was read from (another URL is another try). */
+const failures = signal<ReadonlyMap<string, string>>(new Map());
+
+function rememberSize(key: string, size: Size) {
+  const known = sizes().get(key);
+  if (known?.width === size.width && known.height === size.height) return;
+  sizes.set(new Map(sizes()).set(key, size));
+}
+function rememberFailure(url: string, message: string) {
+  // The URL carries the token that reads resources: never shown. What is left of the message is the reason.
+  const reason = message
+    .replaceAll(url, "")
+    .replace(/ticket=[^&\s"']+/g, "ticket=…")
+    .replace(/^[\s:：,-]+/, "")
+    .trim();
+  if (failures().get(url) !== reason) failures.set(new Map(failures()).set(url, reason));
+}
+/** What a failure says: why, when the message told more than the URL. */
+const failureText = (reason: string) => (reason ? `图片加载失败：${reason}` : "图片加载失败");
+const sizeOf = (key: string) => sizes().get(key) ?? null;
+const failureOf = (url: string | null) => (url === null ? null : (failures().get(url) ?? null));
+
+/** Loads an image again: an attachment from a URL of its own; another image as it was. */
+function retry(image: PreviewImage, failedUrl: string | null) {
+  failures.set(clearImageFailure(failures(), failedUrl));
+  if ("attachment" in image) {
+    const id = resourceKey(image.attachment);
+    const attempt = attemptFor(id);
+    attempt.set(attempt() + 1);
+  }
+}
+
+export function sizeText(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+let nextThumbFlight = 0;
+const newFlightKey = () => `suco-image-thumb-${++nextThumbFlight}`;
+
+/**
+ * An image as a thumbnail that opens the preview: `height` tall and as wide as the image (at most 200), or a
+ * `square` of `height`, the image filling it, cropped and never stretched. `label` names what pressing it does. Until
+ * it loads, an empty tile; one that did not load says so (the preview says why, and loads it again).
+ */
+export function ImageThumb(props: {
+  attachment: ResourceRef;
+  localUrl?: string;
+  height: number;
+  square?: boolean;
+  dim?: boolean;
+  label: string;
+  onPress: (takeFlight?: TakeFlight) => void;
+}) {
+  const valid = deviceCache.capture();
+  const key = () => resourceKey(props.attachment);
+  const { url, failure } = imageSource(() => ({ attachment: props.attachment, localUrl: props.localUrl }));
+  // Unique one-shot marker key for this mounted thumbnail instance: when the preview Dialog finishes receiving the
+  // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
+  // `sharedElement` key, keeping the thumbnail Image mounted while preventing any reverse pairing on close or page.
+  const markerKey = signal(newFlightKey());
+  let mounted = true;
+  cleanup(() => {
+    mounted = false;
+  });
+  const width = () => {
+    if (props.square) return props.height;
+    const size = sizeOf(key());
+    return size ? Math.min(200, Math.max(24, Math.round((props.height * size.width) / size.height))) : props.height;
+  };
+  const press = () => {
+    const src = url();
+    const ready = src !== null && failureOf(src) === null && sizeOf(key()) !== null;
+    if (!ready) {
+      props.onPress();
+      return;
+    }
+    let taken = false;
+    const takeFlight: TakeFlight = () => {
+      if (taken || !mounted || url() !== src) return null;
+      taken = true;
+      const flightKey = markerKey();
+      markerKey.set(newFlightKey());
+      return flightKey;
+    };
+    props.onPress(takeFlight);
+  };
+  return (
+    <BaseButton
+      accessibilityLabel={props.label}
+      tooltip={failure() === null ? undefined : failureText(failure()!)}
+      onPress={press}
+      class={`items-center justify-center overflow-hidden border border-foreground/10 bg-secondary ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
+      style={{ width: width(), height: props.height }}
+    >
+      <If
+        when={failure() === null ? url() : null}
+        else={
+          <If when={failure() !== null}>
+            <FailedMark />
+          </If>
+        }
+      >
+        {(src) => (
+          <Image
+            src={src()}
+            fadeDuration={0}
+            onLoad={({ size }) => {
+              if (valid()) rememberSize(key(), size);
+            }}
+            onError={({ message }) => {
+              if (valid()) rememberFailure(src(), message);
+            }}
+            style={{ width: "100%", height: "100%", objectFit: "cover", opacity: props.dim ? 0.6 : 1 }}
+          />
+        )}
+      </If>
+      <Each of={[markerKey()]} key={(k) => k}>
+        {(k) => (
+          <View
+            sharedElement={k()}
+            importantForAccessibility="no"
+            class="absolute inset-0"
+            style={{ pointerEvents: "none" }}
+          />
+        )}
+      </Each>
+    </BaseButton>
+  );
+}
+
+function FailedMark() {
+  return <Icon name="warning" size={16} class="text-faint" />;
+}
+
+/**
+ * Images in the conversation, smaller when there are more than two: a message's above its bubble (`end`), a tool's
+ * under its row (`start`).
+ */
+export function MessageImages(props: {
+  images: readonly ResourceRef[];
+  tool?: boolean;
+  align?: "start" | "end";
+  dim?: boolean;
+  class?: string;
+}) {
+  const shown = () => props.images.map((attachment) => ({ attachment, tool: props.tool }));
+  return (
+    <If when={props.images.length > 0}>
+      <View
+        class={`max-w-[78%] flex-row flex-wrap gap-1.5 ${props.align === "start" ? "justify-start" : "justify-end"} ${props.class ?? ""}`}
+      >
+        <Each of={props.images} key={resourceKey}>
+          {(image, index) => (
+            <ImageThumb
+              attachment={image()}
+              height={props.images.length > 2 ? 60 : 84}
+              dim={props.dim}
+              label={`预览 ${resourceName(image())}`}
+              onPress={(takeFlight) => openPreview(shown(), index(), takeFlight)}
+            />
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
+function PreviewButton(props: {
+  icon: IconName;
+  label: string;
+  disabled?: boolean;
+  selected?: boolean;
+  /** Without one, what it is in does the pressing (a popover's trigger). */
+  onPress?: () => void;
+}) {
+  return (
+    <BaseButton
+      accessibilityLabel={props.label}
+      tooltip={props.label}
+      disabled={props.disabled}
+      selected={props.selected}
+      onPress={props.onPress}
+      class={`h-8 w-8 items-center justify-center rounded-lg ${props.disabled ? "opacity-25" : "opacity-80 hover:bg-white/15 hover:opacity-100 selected:bg-white/15 selected:opacity-100"}`}
+    >
+      <Icon name={props.icon} size={20} class="text-white" />
+    </BaseButton>
+  );
+}
+
+const closePreview = () => preview.set(null);
+
+/** The preview, over the whole window while an image is open (`openPreview`). */
+export function ImagePreview() {
+  return (
+    <If when={preview()}>
+      {(open) => {
+        const dialogOpened = signal(false);
+        return (
+          <>
+            <ModalMark onClose={closePreview} />
+            <Dialog
+              accessibilityLabel="图片预览"
+              animation="fade"
+              onOpen={() => dialogOpened.set(true)}
+              onCancel={closePreview}
+              onOpenChange={({ open: stays }) => {
+                if (!stays) closePreview();
+              }}
+              backdropStyle={{ backgroundColor: "rgba(12, 12, 12, 0.92)" }}
+              class={`h-full w-full ${uiFont()}`}
+            >
+              <PreviewBody
+                images={open().images}
+                index={open().index}
+                takeFlight={open().takeFlight}
+                dialogOpened={dialogOpened()}
+              />
+              <ToastHost />
+            </Dialog>
+          </>
+        );
+      }}
+    </If>
+  );
+}
+
+function PreviewBody(props: {
+  images: readonly PreviewImage[];
+  index: number;
+  takeFlight: TakeFlight | null;
+  dialogOpened: boolean;
+}) {
+  const current = () => props.images[props.index]!;
+  const { url, failure } = imageSource(current);
+  const key = () => keyOf(current());
+  const many = () => props.images.length > 1;
+  const flightKey = signal<string | null>(null);
+  const settled = signal(false);
+  let lastLayout: Size | null = null;
+  const measuredRoom = signal<Size | null>(null);
+  const reveal = (measured?: Size) => {
+    batch(() => {
+      if (measured) measuredRoom.set(measured);
+      if (!settled()) {
+        settled.set(true);
+        const nextKey = props.takeFlight?.() ?? null;
+        if (nextKey) flightKey.set(nextKey);
+      }
+    });
+  };
+  const go = (step: number) => {
+    const next = props.index + step;
+    if (next >= 0 && next < props.images.length) {
+      batch(() => {
+        flightKey.set(null);
+        preview.set({ images: props.images, index: next, takeFlight: null });
+      });
+    }
+  };
+  const managedImage = () => {
+    const image = current();
+    return "attachment" in image && !image.localUrl && !image.remove ? image : null;
+  };
+  const removable = () => {
+    const image = current();
+    return "attachment" in image ? (image.remove ?? null) : null;
+  };
+  const remove = () => {
+    removable()?.();
+    const rest = props.images.filter((_, i) => i !== props.index);
+    if (rest.length === 0) closePreview();
+    else {
+      batch(() => {
+        flightKey.set(null);
+        preview.set({ images: rest, index: Math.min(props.index, rest.length - 1), takeFlight: null });
+      });
+    }
+  };
+  const infoOpen = signal(false);
+  let infoClosedAt = 0;
+  const setInfoOpen = (open: boolean) => {
+    if (!open && untracked(infoOpen)) infoClosedAt = Date.now();
+    infoOpen.set(open);
+  };
+  dismissOnNewModal(infoOpen, () => setInfoOpen(false));
+  const infoOrigin = popupOriginFor("top", "start");
+  // The window's own Escape (the composer stops a turn with it) must not get past the preview: it closes the info
+  // first, then the preview.
+  const escape = () => (infoOpen() ? setInfoOpen(false) : closePreview());
+  cleanup(keymap.bind({ escape, left: () => go(-1), right: () => go(1) }, { when: "always" }));
+  /** The room the picture has: estimated synchronously from `windowSize()` on frame 1 so the image starts decoding at
+   * its real size bucket, then locked to the real `onLayout` bounds once macOS attaches the Dialog to its `<Window>`. */
+  const room = () => measuredRoom() ?? estimatedPreviewRoom(windowSize());
+  const drawn = () => previewDrawnSize(room(), sizeOf(key()));
+  // Fallback in case the window resized mid-open so `onLayout` never matched `estimatedPreviewRoom(windowSize())`:
+  // once Dialog reports `onOpen`, reveal using the latest measured layout so the preview never stays hidden.
+  effect(() => {
+    if (props.dialogOpened && !untracked(settled)) untracked(() => reveal(lastLayout ?? undefined));
+  });
+  /** What the info button shows: the image's size in pixels once loaded, and in bytes for an attachment. */
+  const info = () => {
+    const size = sizeOf(key());
+    const image = current();
+    return [
+      size ? `${size.width} × ${size.height}` : null,
+      "attachment" in image ? sizeText(image.attachment.size) : null,
+    ].filter((line) => line !== null);
+  };
+  return (
+    <View class="relative h-full w-full">
+      {/* Clicking any empty dark backdrop area around the picture and controls closes the preview (or closes the
+          info popover first if open). */}
+      <View
+        class="absolute inset-0"
+        focusable={false}
+        accessibilityElementsHidden
+        onPress={() => {
+          if (infoOpen()) {
+            setInfoOpen(false);
+            return;
+          }
+          // Clicking outside the open info popover closes it via `onOpenChange` before the same press lands on the
+          // backdrop: let that first click dismiss only the popover, not the whole preview.
+          if (Date.now() - infoClosedAt < 200) return;
+          closePreview();
+        }}
+      />
+      {/* The window's controls stay over the preview at its top left: only the actions, at the right. */}
+      <View
+        class="min-h-[52px] flex-row items-center justify-end gap-3 pr-3 pt-2.5"
+        style={{ pointerEvents: "box-none" }}
+      >
+        <If when={removable()}>
+          <PreviewButton icon="trash" label="移除这张图片" onPress={remove} />
+        </If>
+        <PreviewButton icon="close" label="关闭预览" onPress={closePreview} />
+      </View>
+      <View class="flex-1 flex-row items-center pt-3" style={{ pointerEvents: "box-none" }}>
+        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+          <If when={many()}>
+            <PreviewButton icon="chevronLeft" label="上一张" disabled={props.index === 0} onPress={() => go(-1)} />
+          </If>
+        </View>
+        <View
+          class="h-full flex-1 items-center justify-center"
+          style={{ pointerEvents: "box-none" }}
+          onLayout={({ bounds }) => {
+            const next = { width: bounds.size.width, height: bounds.size.height };
+            lastLayout = next;
+            if (settled()) {
+              const prev = measuredRoom();
+              if (prev?.width === next.width && prev?.height === next.height) return;
+              measuredRoom.set(next);
+              return;
+            }
+            // Wait until the Dialog has been sized to the real <Window> (filtering out NSH 0.9's initial 390×844
+            // root-viewport pass) so the shared-element open is not immediately cancelled by the modal-resize batch.
+            if (matchesPreviewRoom(next, windowSize())) reveal(next);
+          }}
+        >
+          <If
+            when={failure() === null ? null : failureText(failure()!)}
+            else={
+              <PreviewPicture
+                src={url()}
+                image={current()}
+                drawn={drawn()}
+                flightKey={flightKey()}
+                settled={settled()}
+              />
+            }
+          >
+            {(error) => (
+              <View class="items-center gap-3" onPress={() => {}}>
+                <Text class={`${uiText("sm")} text-white/80`}>{error()}</Text>
+                <BaseButton
+                  accessibilityLabel="重试"
+                  onPress={() => retry(current(), url())}
+                  class="rounded-lg border border-white/30 px-3 py-1.5 hover:bg-white/15"
+                >
+                  <Text class={`${uiText("sm")} text-white`}>重试</Text>
+                </BaseButton>
+              </View>
+            )}
+          </If>
+        </View>
+        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+          <If when={many()}>
+            <PreviewButton
+              icon="chevronRight"
+              label="下一张"
+              disabled={props.index === props.images.length - 1}
+              onPress={() => go(1)}
+            />
+          </If>
+        </View>
+      </View>
+      <View class="min-h-[60px] flex-row items-center pb-3" style={{ pointerEvents: "box-none" }}>
+        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+          <If when={info().length > 0}>
+            <Popover
+              open={infoOpen()}
+              onOpenChange={({ open }) => setInfoOpen(open)}
+              placement="top"
+              align="start"
+              offset={6}
+              onPosition={infoOrigin.onPosition}
+              popupClass={`gap-1 rounded-lg border border-white/10 bg-[#262626] px-3 py-2 shadow-lg ${POPUP_MOTION} ${uiFont()}`}
+              popupStyle={infoOrigin.style()}
+              popupStartingClass={POPUP_STARTING}
+              popupEndingClass={POPUP_ENDING}
+              trigger={<PreviewButton icon="info" label="图片信息" selected={infoOpen()} />}
+            >
+              <Each of={info()} key={(line) => line}>
+                {(line) => <Text class={`${uiText(12.5)} text-white/85`}>{line()}</Text>}
+              </Each>
+            </Popover>
+          </If>
+        </View>
+        <View class="flex-1 flex-row items-center justify-center" style={{ pointerEvents: "box-none" }}>
+          <View class="max-w-full flex-row items-center gap-2 px-2 py-1" onPress={() => {}}>
+            <Text class={`line-clamp-1 shrink ${uiText(13, 500)} text-white/90`}>{nameOf(current())}</Text>
+            <If when={many()}>
+              <Text class={`${uiText(13)} text-white/50`}>{`${props.index + 1} / ${props.images.length}`}</Text>
+            </If>
+          </View>
+        </View>
+        <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
+          <Each of={managedImage() ? [managedImage()!] : []} key={keyOf}>
+            {(image) => (
+              <ResourceActionMenu ref={image().attachment} surface={image().tool ? "tool_image" : "image_preview"} />
+            )}
+          </Each>
+        </View>
+      </View>
+    </View>
+  );
+}
+
+/** The picture, at its own shape; "loading" (and no white behind it yet) until its own pixels are in. */
+function PreviewPicture(props: {
+  src: string | null;
+  image: PreviewImage;
+  drawn: PreviewDrawn | null;
+  flightKey: string | null;
+  settled: boolean;
+}) {
+  const valid = deviceCache.capture();
+  const key = () => keyOf(props.image);
+  return (
+    <Each of={[props.src]} key={(src) => src}>
+      {(src) => {
+        const shown = signal(false);
+        const sharedKey = () => (props.drawn && props.flightKey ? props.flightKey : undefined);
+        return (
+          <View class="items-center justify-center" onPress={() => {}}>
+            <If when={src()}>
+              {(url) => (
+                <Image
+                  src={url()}
+                  fadeDuration={0}
+                  sharedElement={sharedKey()}
+                  sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
+                  accessibilityLabel={nameOf(props.image)}
+                  onLoad={({ size }) => {
+                    if (!valid()) return;
+                    rememberSize(key(), size);
+                    shown.set(true);
+                  }}
+                  onError={({ message }) => {
+                    if (valid()) rememberFailure(url(), message);
+                  }}
+                  class={shown() ? "rounded-lg bg-white" : ""}
+                  style={{
+                    width: props.drawn?.width ?? 1,
+                    height: props.drawn?.height ?? 1,
+                    opacity: props.settled ? 1 : 0,
+                    objectFit: props.drawn?.fit ?? "contain",
+                  }}
+                />
+              )}
+            </If>
+            <If when={props.settled && (!shown() || !props.drawn)}>
+              <View class="absolute inset-0 items-center justify-center">
+                <Text class={`${uiText("sm")} text-white/60`}>正在加载…</Text>
+              </View>
+            </If>
+          </View>
+        );
+      }}
+    </Each>
+  );
+}
+
+deviceCache.onClear(() => {
+  batch(() => {
+    preview.set(null);
+    attempts.clear();
+    sizes.set(new Map());
+    failures.set(new Map());
+  });
+});

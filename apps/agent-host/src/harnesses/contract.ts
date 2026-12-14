@@ -1,0 +1,513 @@
+import type {
+  AssistantMessagePhase,
+  ChecklistStep,
+  Effort,
+  McpLoginStart,
+  McpServer,
+  ModelInfo,
+  ModelSelection,
+  NativeCommand,
+  PermissionMode,
+  Plugin,
+  ProviderId,
+  ProviderSetup,
+  ProviderSnapshot,
+  ProviderStatus,
+  Quota,
+  RuleFile,
+  RuntimeAnswer,
+  RuntimeRequest,
+  ThreadGoal,
+  TokenUsage,
+  ToolCall,
+  ToolStatus,
+} from "@suco/protocol";
+import { TOOL_IMAGES_MAX } from "@suco/protocol";
+
+// The harness adapter contract. Orchestration reads capabilities, never provider names.
+
+export type HarnessCapabilities = ProviderSnapshot["capabilities"];
+
+export interface ProviderDiscovery {
+  models: ModelInfo[];
+  commands: NativeCommand[];
+  /** `null` when the provider could not list them. */
+  plugins: Plugin[] | null;
+}
+
+export interface RuleFileInput {
+  /** The thread's working folder; `null` for a conversation without a project (only user files apply). */
+  cwd: string | null;
+  home: string;
+}
+
+export type CliVersionProbe =
+  | { state: "ok"; version: string; executable: string }
+  | { state: "not_installed" }
+  | { state: "error"; message: string };
+
+export interface CompleteOptions {
+  /** Specific model to run with; omitted lets the adapter pick its lightest model. */
+  model?: string;
+  /** Reasoning effort to request; omitted lets the adapter pick its lowest effort. */
+  effort?: Effort | null;
+  /** Service tier (e.g. Fast Mode); omitted uses standard/default tier. */
+  speed?: string | null;
+}
+
+const LIGHTWEIGHT_MODEL_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite", "haiku"]);
+const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+export function isLightweightModel(model: ModelInfo): boolean {
+  const tokens = `${model.id} ${model.label}`.toLowerCase().split(/[^a-z0-9]+/);
+  return tokens.some((token) => LIGHTWEIGHT_MODEL_TOKENS.has(token));
+}
+
+/**
+ * Picks a provider's lightweight model for one-off tasks (such as conversation titles): prefers models whose id or
+ * label contains a lightweight token (`mini`, `luna`, `hydrogen`, `flash`, `lite`, `haiku`), falling back to the
+ * last model in the list (typically the smallest when catalogs list flagships first).
+ */
+export function pickLightweightModel(models: readonly ModelInfo[]): ModelInfo | null {
+  if (models.length === 0) return null;
+  return models.find(isLightweightModel) ?? models.at(-1) ?? models[0] ?? null;
+}
+
+/** Picks the lowest reasoning effort supported by `model`, or `null` when the model has no effort levels. */
+export function lowestEffort(model: ModelInfo | undefined): Effort | null {
+  if (!model || model.efforts.length === 0) return null;
+  for (const effort of EFFORT_LOWEST_ORDER) {
+    if (model.efforts.includes(effort as Effort)) return effort as Effort;
+  }
+  return model.efforts[0] ?? null;
+}
+
+export interface HarnessAdapter {
+  readonly provider: ProviderId;
+  /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Claude"`). */
+  readonly displayName: string;
+  /** Optional terminal commands shown during onboarding when the CLI is missing, outdated, or signed out. */
+  readonly setup?: ProviderSetup;
+  readonly capabilities: HarnessCapabilities;
+  /** Executable path discovered during `detect()`, when known (even if outdated or not logged in). */
+  executable?(): string | null;
+  /** Lightweight local CLI version probe (`--version` only; skips login check, server startup, discovery, and quota). */
+  probeVersion?(): Promise<CliVersionProbe>;
+  /** Instruction files this provider reads for the given working folder and user home. */
+  ruleFiles?(input: RuleFileInput): Promise<RuleFile[]>;
+  /** Installed? Version? Logged in? Passive: starts no MCP servers or hooks. Never throws. */
+  detect(): Promise<ProviderStatus>;
+  /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
+  discover(): Promise<ProviderDiscovery>;
+  /** Never throws: failures become `{ state: "unavailable" }`. */
+  readQuota(): Promise<Quota>;
+  /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */
+  onQuotaChanged(listener: (quota: Quota) => void): () => void;
+  /** Commands and skills pushed by the provider once a session opens (Antigravity `available_commands_update`). */
+  onCommandsChanged?(listener: (commands: NativeCommand[]) => void): () => void;
+  openSession(input: OpenSessionInput): Promise<SessionRuntime>;
+  /**
+   * Present when sessions share one provider process (Codex's app-server): ends it with everything it runs, so
+   * every open session is gone (they report nothing more), and the next session starts a new one. The last
+   * resort of a stop that `forceStop` could not make sure of.
+   */
+  restart?(): Promise<void>;
+  /**
+   * One short answer to `prompt` with no tools, project settings, MCP or hooks (e.g. a conversation's title).
+   * When `options` omits `model` or `effort`, the adapter picks its lightest model and lowest effort.
+   * Absent when the provider has no cheap way to do it.
+   */
+  complete?(prompt: string, options?: CompleteOptions): Promise<string>;
+  /**
+   * Whether a turn with this text can carry a handoff package; absent: always. Claude takes the package inline,
+   * which would stop a slash command from running as one.
+   */
+  acceptsHandoff?(text: string): boolean;
+  /**
+   * A copy of the provider conversation `nativeThreadId` as a new one, cut after a turn (`upTo`), leaving the original as it was (rollback and fork). The adapter cuts at what its provider
+   * keeps: the turn's own id (Codex) or the id of the last entry it left (`anchor`, Claude); it throws when the one it
+   * needs is missing. `anchors`: the copy's ids for the original's entries when the copy renumbers them, `null` when
+   * they stay the same. Absent: the provider cannot copy a conversation, which a cut then lets go.
+   */
+  forkConversation?(
+    input: ForkConversationInput,
+  ): Promise<{ nativeThreadId: string; anchors: Map<string, string> | null }>;
+  /**
+   * Reads a persisted provider conversation's goal by native id without resuming, opening, or re-binding a session.
+   * Throws raw errors on failure. Absent when the provider does not keep goals outside an open session.
+   */
+  readGoal?(nativeThreadId: string): Promise<HarnessGoal | null>;
+  /**
+   * Clears a persisted provider conversation's goal by native id without opening or creating a session.
+   * Absent when the provider ends a goal via a message instead.
+   */
+  clearGoal?(nativeThreadId: string): Promise<void>;
+  /** Releases shared resources (Codex's app-server process). */
+  close(): Promise<void>;
+}
+
+export interface ForkConversationInput {
+  nativeThreadId: string;
+  /** The folder the conversation works in. */
+  cwd: string;
+  /**
+   * Where the copy ends: after this turn (Codex: its turn id; Claude: the last message it left, `anchor`). Always
+   * given, as the conversation may have gone on meanwhile; one the provider cannot cut at fails the copy.
+   */
+  upTo: { nativeTurnId: string | null; anchor: string | null };
+}
+
+/**
+ * `stopped`: nothing of the session's turn runs any more. `restart`: only `HarnessAdapter.restart` can make sure
+ * (the provider's process is shared).
+ */
+export type ForceStopResult = "stopped" | "restart";
+
+export interface OpenSessionInput {
+  /** Suco thread id, for logs and Suco MCP routing. */
+  threadId: string;
+  cwd: string;
+  /** Native thread/session to resume; `null` starts a new one. */
+  resume: string | null;
+  selection: ModelSelection;
+  permissionMode: PermissionMode;
+  /**
+   * Suco's own MCP server for this thread: its URL, the bearer token naming the thread, and
+   * what the agent is told about it. Its tools are pre-approved: Suco checks every call itself.
+   */
+  suco: SucoServer | null;
+  /** Receives every normalized event of this session, in order. */
+  onEvent: (event: HarnessEvent) => void;
+  /**
+   * A side chat's session ("旁聊"): temporary, never kept by the provider nor resumed (`resume` is
+   * `null`; the Host never binds its id). Opened with `suco` null: a side chat delegates nothing.
+   */
+  side?: SideSessionInput;
+}
+
+export interface SideSessionInput {
+  /**
+   * The main conversation to fork as it is right now, a running turn included (the provider's own temporary fork);
+   * `null`: a new temporary conversation, which the Host hands what it needs to know. One that cannot be forked fails
+   * the open (`ResumeUnavailable` when the provider says it has no such conversation).
+   */
+  mainNativeId: string | null;
+  /** Goes before the first message (what the side chat is, the main turn still running), once. */
+  preface: string | null;
+  /**
+   * The main conversation's latest message while its turn runs. Claude keeps a message in the conversation it forks
+   * a moment after it is sent: when the fork does not hold it yet, it goes before the first message too.
+   */
+  pendingMessage: string | null;
+  /** That message's id, as the Host sent it (Claude records it as the transcript entry's uuid). */
+  pendingMessageId?: string | null;
+}
+
+/** What a read-only side chat's tool call is refused with (Claude's `canUseTool`). */
+export const SIDE_READ_ONLY_DENIAL = "只读旁聊不支持修改文件，请切到其他权限或转为子会话";
+
+/** The note for a main-conversation message a side chat's fork does not hold yet (`SideSessionInput.pendingMessage`). */
+export function sidePendingNote(message: string): string {
+  return `The main conversation's latest message is not in this snapshot yet. It reads:\n"""\n${message}\n"""`;
+}
+
+/** The side chat's first message, after its preface and, when the fork lacks it, the pending message's note. */
+export function withSidePreface(text: string, parts: readonly (string | null)[]): string {
+  const before = parts.filter((p): p is string => p !== null && p !== "");
+  return before.length === 0 ? text : `${before.join("\n\n")}\n\n=== The user's side question ===\n${text}`;
+}
+
+export interface SucoServer {
+  url: string;
+  token: string;
+  instructions: string;
+}
+
+/** `null`: the provider did not say which mode is in effect (treated as not strict enough). */
+export interface AppliedPermissionMode {
+  current: PermissionMode | null;
+  next: PermissionMode | null;
+}
+
+export interface TurnInput {
+  /** Suco's id for this input (message), echoed in events so the Host can match queue items. */
+  inputId: string;
+  /** May be empty when there are attachments. */
+  text: string;
+  /** Who authored the input: only explicit user actions carry user authorization for goal mutations. */
+  origin?: "user" | "agent" | "system";
+  attachments: TurnAttachment[];
+  /**
+   * What the conversation has not seen of the thread yet (another provider's turns), given to
+   * the model before `text` as history, not as part of the request. Only on `startTurn`, for a provider without
+   * `prepareHandoff`.
+   */
+  handoff?: HandoffPackage | null;
+}
+
+/**
+ * A handoff package: a header saying it is history and not a request, one entry per record (user messages as
+ * the user's, everything else as the assistant's), and a footer listing what was left out.
+ */
+export interface HandoffPackage {
+  header: string;
+  records: { role: "user" | "assistant"; text: string }[];
+  footer: string;
+}
+
+/** The package as one text. */
+export function renderHandoff(pkg: HandoffPackage): string {
+  return [pkg.header, ...pkg.records.map((r) => r.text), pkg.footer].join("\n\n");
+}
+
+/** For a provider that takes the package inline: it goes before the user's message. */
+export function withHandoff(text: string, handoff: HandoffPackage | null | undefined): string {
+  if (!handoff) return text;
+  return `${renderHandoff(handoff)}\n\n=== New user message ===\n${text}`;
+}
+
+/**
+ * A file sent with the input, where the Host keeps it. `image`: the provider shows it to the model as an image;
+ * `file`: the model is told the path and reads it with its tools.
+ */
+export interface TurnAttachment {
+  /** Pinned by the Host. Standalone provider probes can supply a local file without a stored resource. */
+  expected?: { size: number; digest: string };
+  kind: "image" | "file";
+  name: string;
+  mime: string;
+  path: string;
+}
+
+/** Types the client shows as images: one too large to go as an image goes as a file, still shown as one. */
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+/**
+ * Each image's number among the images the user sees, in the order the user attached them (the composer's, which
+ * "the first picture" or 图一 means; one removed, those after it move up), one too large to go as an image included.
+ */
+function imageNumbers(attachments: readonly TurnAttachment[]): Map<TurnAttachment, number> {
+  const numbers = new Map<TurnAttachment, number>();
+  for (const a of attachments) if (a.kind === "image" || IMAGE_TYPES.has(a.mime)) numbers.set(a, numbers.size + 1);
+  return numbers;
+}
+
+/**
+ * An input's images, each with the line that goes right before it: its number among the images (`imageNumbers`)
+ * and its name. The user does not see these lines: they are only in what the provider gets.
+ */
+export function numberedImages(attachments: readonly TurnAttachment[]): { label: string; image: TurnAttachment }[] {
+  const numbers = imageNumbers(attachments);
+  return attachments
+    .filter((a) => a.kind === "image")
+    .map((image) => ({ label: `Image ${numbers.get(image)} (${image.name}):`, image }));
+}
+
+/**
+ * The text a provider gets for an input's file attachments, after the user's text (images go as images). An image
+ * too large to go as one is a file here, under its number among the images.
+ */
+export function withFileAttachments(text: string, attachments: readonly TurnAttachment[]): string {
+  const numbers = imageNumbers(attachments);
+  const files = attachments.filter((a) => a.kind === "file");
+  if (files.length === 0) return text;
+  const list = files
+    .map((a) => {
+      const n = numbers.get(a);
+      return n ? `- Image ${n} (${a.name}, too large to attach as an image): ${a.path}` : `- ${a.name}: ${a.path}`;
+    })
+    .join("\n");
+  return `${text}${text ? "\n\n" : ""}Attached files (read them from these paths):\n${list}`;
+}
+
+/** Thrown by `steerTurn` when there is no turn to steer (it just ended): the Host queues the input instead. */
+export class SteerRejected extends Error {
+  constructor(message = "no active turn to steer") {
+    super(message);
+    this.name = "SteerRejected";
+  }
+}
+
+/**
+ * `openSession` could not resume the native conversation (gone, or the provider refused it): the Host opens a new
+ * one and hands it the whole thread instead.
+ */
+export class ResumeUnavailable extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ResumeUnavailable";
+  }
+}
+
+/** `prepareHandoff` got no answer (a timeout, a lost connection): the provider may hold the package or not. */
+export class HandoffDeliveryUnknown extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "HandoffDeliveryUnknown";
+  }
+}
+
+/**
+ * `startTurn` failed without the provider saying it refused the turn (no answer in time, the connection lost): the
+ * turn may be running, so a stop must still make sure it is not.
+ */
+export class TurnDeliveryUnknown extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "TurnDeliveryUnknown";
+  }
+}
+
+/**
+ * Delivering a `RuntimeAnswer` to a provider failed.
+ * - `failed`: definitely not written to the provider transport (e.g. session closed, stdin closed, secret vault missing).
+ * - `uncertain`: a write error occurred while flushing to the provider transport, so delivery is unconfirmed.
+ */
+export class RequestDeliveryError extends Error {
+  readonly state: "failed" | "uncertain";
+
+  constructor(state: "failed" | "uncertain", message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "RequestDeliveryError";
+    this.state = state;
+  }
+}
+
+export interface SessionRuntime {
+  /** The provider's id for this conversation (Claude session id, Codex thread id), stored for resume. */
+  readonly nativeThreadId: string;
+  /** Starts a turn; resolves once the provider accepted it. Only call when no turn is running.
+   * For both start and steer, recheck the device grant after any async preparation, before delivery.
+   * A failed check is a definite refusal, never an unknown delivery. */
+  startTurn(input: TurnInput, authorize?: () => void): Promise<void>;
+  /**
+   * Present when the provider takes a handoff package ahead of the turn (Codex injects it into the conversation):
+   * the Host calls it before `startTurn`, which then carries no package. Otherwise the package goes with
+   * `startTurn`.
+   */
+  prepareHandoff?(handoff: HandoffPackage): Promise<void>;
+
+  /** Present when `capabilities.steer`: injects the input into the running turn. */
+  steerTurn?(input: TurnInput, authorize?: () => void): Promise<void>;
+  /**
+   * Stops the running turn. The adapter closes any tool call the provider leaves open, and reports the turn's
+   * end only once nothing of it runs any more (Codex leaves its commands running after an interrupt).
+   */
+  interruptTurn(): Promise<void>;
+  /**
+   * For a stop the provider did not confirm in time: ends the turn for sure, by force. The session is
+   * not used afterwards, except to be closed.
+   */
+  forceStop(): Promise<ForceStopResult>;
+  respondToRequest(requestId: string, answer: RuntimeAnswer): Promise<void>;
+  /**
+   * Pauses the Host-side auto-resolve timer for a non-blocking request (idempotent). Returns `true` when the request
+   * is pending and has an active/pausable timer.
+   */
+  pauseRequestAutoResolve?(requestId: string): boolean;
+  /** Resumes the Host-side auto-resolve timer after the last pausing client disconnects. */
+  resumeRequestAutoResolve?(requestId: string): void;
+  /**
+   * Applies the mode as soon as the provider can. Resolves with what is in effect: `current` for the turn the
+   * provider is running (or would start right now), `next` for the next turn; either may be a stricter fallback.
+   * Throws when nothing could be applied.
+   */
+  setPermissionMode(mode: PermissionMode): Promise<AppliedPermissionMode>;
+  setModel(selection: ModelSelection): Promise<void>;
+  /**
+   * Present when the provider ends a goal outside a message (Codex, `thread/goal/clear`): it may stop
+   * a running goal at once. Resolves once the provider took it; its end comes as `goal.updated`.
+   */
+  /**
+   * Present when the provider supports reading a thread's goal explicitly (Codex, `thread/goal/get`).
+   * Throws the provider's raw error on failure and emits `goal.updated` on success (even when `null`).
+   */
+  readGoal?(): Promise<HarnessGoal | null>;
+  clearGoal?(): Promise<void>;
+  /**
+   * The provider keeps the goal with the conversation (Codex), so it outlives the session; otherwise it lives in the
+   * session (Claude's CLI process) and goes when it closes.
+   */
+  readonly goalPersists?: boolean;
+  /** Live status of the MCP servers this session sees. */
+  mcpServers(): Promise<McpServer[]>;
+  /** Starts an MCP server sign-in. Its end is reported as `mcp.loginCompleted`. */
+  mcpLogin(server: string): Promise<McpLoginStart>;
+  /** For a sign-in with `callbackExpected`: the redirect URL; resolves once the sign-in completed. */
+  mcpSubmitCallback(server: string, callbackUrl: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Normalized events. Item ids are the provider's, unique within a session. */
+/**
+ * An image a tool gave the agent: its bytes (base64, as the provider sent them), or the image file it looked at
+ * (`base64`: the same image, should the file not be there).
+ */
+export type ToolImage = { kind: "bytes"; base64: string } | { kind: "file"; path: string; base64?: string };
+
+/**
+ * The images among a tool result's content blocks, at most `TOOL_IMAGES_MAX`: MCP's (`{ type: "image", data }`) and
+ * the Anthropic API's (`{ type: "image", source: { type: "base64", data } }`).
+ */
+export function toolImages(content: unknown): ToolImage[] {
+  if (!Array.isArray(content)) return [];
+  const images: ToolImage[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object" || (block as { type?: unknown }).type !== "image") continue;
+    const { data, source } = block as { data?: unknown; source?: { type?: unknown; data?: unknown } };
+    const base64 = typeof data === "string" ? data : source?.type === "base64" ? source.data : undefined;
+    if (typeof base64 === "string" && base64 !== "") images.push({ kind: "bytes", base64 });
+  }
+  return images.slice(0, TOOL_IMAGES_MAX);
+}
+
+export type HarnessEvent =
+  | { type: "turn.started"; turnId: string; inputIds: string[] }
+  | {
+      type: "turn.completed";
+      turnId: string;
+      status: "completed" | "interrupted" | "failed";
+      error: string | null;
+      usage: TokenUsage | null;
+      /** The provider's id of the last entry the turn left in the conversation, where a copy keeps it (Claude). */
+      anchor?: string | null;
+    }
+  | { type: "message.delta"; turnId: string; itemId: string; text: string; phase?: AssistantMessagePhase }
+  | { type: "message.completed"; turnId: string; itemId: string; text: string; phase?: AssistantMessagePhase }
+  | { type: "reasoning.delta"; turnId: string; itemId: string; text: string }
+  | { type: "reasoning.completed"; turnId: string; itemId: string; text: string }
+  | { type: "tool.started"; turnId: string; itemId: string; tool: ToolCall }
+  | { type: "tool.output.delta"; turnId: string; itemId: string; text: string }
+  | {
+      type: "tool.completed";
+      turnId: string;
+      itemId: string;
+      tool: ToolCall;
+      status: ToolStatus;
+      /** Tail of the output or the error, already truncated by the adapter. */
+      output: string | null;
+      /** Images in the result, for the Host to keep and show. */
+      images?: ToolImage[];
+    }
+  | { type: "input.steered"; turnId: string; inputId: string }
+  | { type: "input.steerRejected"; turnId: string; inputId: string }
+  | { type: "request.opened"; turnId: string | null; requestId: string; request: RuntimeRequest }
+  | { type: "request.resolved"; requestId: string; status?: "cancelled" | "expired" }
+  | { type: "mcp.updated"; servers: McpServer[] }
+  | { type: "plugins.updated"; plugins: Plugin[] }
+  | { type: "mcp.loginCompleted"; server: string; success: boolean; error: string | null }
+  | { type: "prompt.suggested"; text: string }
+  /** The conversation's goal changed; `null`: none any more (met, cleared). */
+  | { type: "goal.updated"; goal: HarnessGoal | null }
+  /** Provider-agnostic progress checklist snapshot for the running turn (empty `steps` clears it). */
+  | { type: "checklist.updated"; turnId: string; steps: ChecklistStep[]; explanation: string | null }
+  /** The provider process died or the session became unusable. The Host marks the running turn failed. */
+  | { type: "session.failed"; message: string };
+
+/** A goal as an adapter reports it (`ThreadGoal` without the provider, which the Host adds). */
+export type HarnessGoal = Omit<ThreadGoal, "provider">;
+
+/** Output kept on a tool call (last 2000 characters). */
+export const TOOL_OUTPUT_LIMIT = 2000;
+export const tail = (text: string, limit = TOOL_OUTPUT_LIMIT) =>
+  text.length > limit ? `…${text.slice(text.length - limit)}` : text;

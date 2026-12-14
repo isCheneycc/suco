@@ -1,0 +1,7 @@
+{
+  "extends": "./.nsh/tsconfig.json",
+  // Workspace packages import each other with explicit .ts extensions (Node type stripping needs them).
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": ["**/*.ts", "**/*.tsx"],
+  "exclude": ["node_modules", ".nsh", "**/*.test.ts", "**/testFixtures.ts"]
+}

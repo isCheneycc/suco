@@ -1,0 +1,398 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, test } from "node:test";
+import { makeTempDir } from "../../temp.ts";
+import { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { openDatabase } from "../../storage/db.ts";
+import { CodexAdapter } from "./adapter.ts";
+
+interface RecordedRpc {
+  method: string;
+  params: Record<string, unknown>;
+}
+
+interface FakeCodexBehavior {
+  mode:
+    | "delta_and_completed"
+    | "delta_only"
+    | "commentary_completed_then_final_delta"
+    | "commentary_only"
+    | "forbidden_tool_started"
+    | "server_request_then_complete"
+    | "turn_failed"
+    | "empty_reply"
+    | "hang"
+    | "crash_mid_turn";
+}
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function setupFakeCodex(behavior: FakeCodexBehavior, options: { completeTimeoutMs?: number } = {}) {
+  const dir = makeTempDir("suco-codex-complete-");
+  tempDirs.push(dir);
+  const logFile = join(dir, "rpc-log.jsonl");
+  const serverRespFile = join(dir, "server-resp.jsonl");
+  const pidsFile = join(dir, "pids.jsonl");
+  const modeFile = join(dir, "mode.json");
+  writeFileSync(modeFile, JSON.stringify(behavior));
+
+  const binPath = join(dir, "codex");
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.175.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(pidsFile)}, String(process.pid) + "\\n");
+let threadSeq = 0;
+let turnSeq = 0;
+const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + "\\n");
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const readMode = () => JSON.parse(fs.readFileSync(${JSON.stringify(modeFile)}, "utf8")).mode;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    fs.appendFileSync(${JSON.stringify(serverRespFile)}, JSON.stringify(msg) + "\\n");
+    return;
+  }
+  if (msg.method) log({ method: msg.method, params: msg.params ?? {} });
+  if (msg.id === undefined) return;
+  const reply = (result) => send({ id: msg.id, result });
+  switch (msg.method) {
+    case "initialize":
+      return reply({ userAgent: "fake-codex" });
+    case "account/read":
+      return reply({ account: { type: "chatgpt", email: "me@example.com", planType: "pro" } });
+    case "config/read":
+      return reply({ config: { mcp_servers: { user_mcp_a: {}, user_mcp_b: {} } } });
+    case "model/list":
+      return reply({
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            displayName: "GPT-6.2 Sol",
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+            defaultReasoningEffort: "high",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            isDefault: true,
+          },
+          {
+            id: "gpt-6-luna",
+            displayName: "GPT-6 Luna",
+            supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "low" }],
+            defaultReasoningEffort: "medium",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            isDefault: false,
+          },
+        ],
+      });
+    case "skills/list":
+      return reply({ data: [] });
+    case "plugin/list":
+      return reply({ marketplaces: [] });
+    case "experimentalFeature/list":
+      return reply({ data: [{ name: "fast_mode", enabled: true }] });
+    case "thread/start": {
+      const id = "ephem-" + (++threadSeq);
+      return reply({ thread: { id } });
+    }
+    case "turn/start": {
+      const threadId = msg.params.threadId;
+      const turnId = "turn-" + (++turnSeq);
+      const mode = readMode();
+      reply({ turn: { id: turnId } });
+      send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+      if (mode === "delta_and_completed") {
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "对话" } });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "标题" } });
+        send({
+          method: "item/completed",
+          params: { threadId, turnId, item: { id: "m1", type: "agentMessage", text: "对话标题" } },
+        });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+      } else if (mode === "delta_only") {
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "  Quick " } });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m1", delta: "Title  " } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+      } else if (mode === "commentary_completed_then_final_delta") {
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "m1", type: "agentMessage", phase: "commentary" } },
+        });
+        send({
+          method: "item/completed",
+          params: { threadId, turnId, item: { id: "m1", type: "agentMessage", phase: "commentary", text: "我先总结一下" } },
+        });
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "m2", type: "agentMessage", phase: "final_answer" } },
+        });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m2", delta: "排查队列" } });
+        send({ method: "item/agentMessage/delta", params: { threadId, turnId, itemId: "m2", delta: "暂停" } });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+      } else if (mode === "commentary_only") {
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "m1", type: "agentMessage", phase: "commentary" } },
+        });
+        send({
+          method: "item/completed",
+          params: { threadId, turnId, item: { id: "m1", type: "agentMessage", phase: "commentary", text: "过程说明" } },
+        });
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+      } else if (mode === "forbidden_tool_started") {
+        send({
+          method: "item/started",
+          params: { threadId, turnId, item: { id: "cmd-1", type: "commandExecution", command: "cat ~/.ssh/id_rsa" } },
+        });
+      } else if (mode === "server_request_then_complete") {
+        send({
+          id: 9001,
+          method: "item/commandExecution/requestApproval",
+          params: { threadId, turnId, itemId: "cmd-1", command: "rm -rf /" },
+        });
+        setTimeout(() => {
+          send({
+            method: "item/completed",
+            params: { threadId, turnId, item: { id: "m1", type: "agentMessage", text: "拒绝工具后完成" } },
+          });
+          send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+        }, 30);
+      } else if (mode === "turn_failed") {
+        send({
+          method: "turn/completed",
+          params: { threadId, turn: { id: turnId, status: "failed", items: [], error: { message: "rate limited" } } },
+        });
+      } else if (mode === "empty_reply") {
+        send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [], error: null } } });
+      } else if (mode === "crash_mid_turn") {
+        setTimeout(() => process.exit(1), 20);
+      }
+      return;
+    }
+    case "turn/interrupt":
+      return reply({});
+    case "thread/unsubscribe":
+      return reply({});
+    default:
+      return reply({});
+  }
+});
+`;
+  writeFileSync(binPath, script);
+  chmodSync(binPath, 0o755);
+
+  const db = openDatabase(":memory:");
+  const processes = new ProcessSupervisor(db, () => {});
+  const adapter = new CodexAdapter({
+    processes,
+    log: () => {},
+    path: async () => `${dir}:${process.env.PATH ?? ""}`,
+    clientVersion: "0.1.0",
+    ...(options.completeTimeoutMs !== undefined ? { completeTimeoutMs: options.completeTimeoutMs } : {}),
+  });
+  cleanups.push(async () => {
+    await adapter.close();
+    await processes.stopAll();
+    db.close();
+  });
+
+  const readLog = (): RecordedRpc[] => {
+    try {
+      return readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as RecordedRpc);
+    } catch {
+      return [];
+    }
+  };
+  const readServerResponses = (): Array<{
+    id: number;
+    result?: unknown;
+    error?: { code: number; message: string };
+  }> => {
+    try {
+      return readFileSync(serverRespFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    } catch {
+      return [];
+    }
+  };
+  const readPids = (): string[] => {
+    try {
+      return readFileSync(pidsFile, "utf8").trim().split("\n").filter(Boolean);
+    } catch {
+      return [];
+    }
+  };
+  const setMode = (next: FakeCodexBehavior) => writeFileSync(modeFile, JSON.stringify(next));
+
+  return { adapter, readLog, readServerResponses, readPids, setMode };
+}
+
+describe("CodexAdapter.complete", () => {
+  test("closing cancels a completion before it can allocate a working directory; reopening still works", async () => {
+    const { adapter, readLog } = setupFakeCodex({ mode: "delta_and_completed" });
+    assert.equal((await adapter.detect()).state, "ready");
+    const pending = adapter.complete("before close");
+    await Promise.all([assert.rejects(pending, /adapter closed/), adapter.close()]);
+    assert.equal(
+      readLog().some((call) => call.method === "thread/start"),
+      false,
+    );
+    assert.equal(await adapter.complete("after reopening"), "对话标题");
+  });
+
+  test("auto mode isolates cwd/tools/MCP/hooks on ephemeral thread, picks lightweight model & lowest effort, and reuses app-server", async () => {
+    const h = setupFakeCodex({ mode: "delta_and_completed" });
+    const status = await h.adapter.detect();
+    assert.equal(status.state, "ready");
+
+    const answer = await h.adapter.complete("Write a short title");
+    assert.equal(answer, "对话标题");
+
+    const calls = h.readLog();
+    const startThread = calls.find((c) => c.method === "thread/start")!;
+    assert.equal(startThread.params.ephemeral, true);
+    assert.notEqual(startThread.params.cwd, homedir(), "never uses user homedir as cwd");
+    assert.ok(String(startThread.params.cwd).includes("suco-codex-complete-"));
+    assert.equal(startThread.params.model, "gpt-6-luna");
+    assert.equal(startThread.params.serviceTier, "default");
+    assert.equal(startThread.params.approvalPolicy, "untrusted");
+    assert.equal(startThread.params.approvalsReviewer, "user");
+    assert.equal(startThread.params.sandbox, "read-only");
+    assert.deepEqual(startThread.params.environments, []);
+    assert.deepEqual(startThread.params.config, {
+      model_reasoning_effort: "low",
+      model_reasoning_summary: "none",
+      web_search: "disabled",
+      project_doc_max_bytes: 0,
+      include_environment_context: false,
+      include_apps_instructions: false,
+      "features.codex_hooks": false,
+      "features.shell_tool": false,
+      "features.unified_exec": false,
+      "features.apps": false,
+      "features.multi_agent": false,
+      "features.plugins": false,
+      "apps._default.enabled": false,
+      "mcp_servers.user_mcp_a.enabled": false,
+      "mcp_servers.user_mcp_b.enabled": false,
+    });
+    assert.equal(startThread.params.developerInstructions, "Reply with plain text only. Do not run any tools.");
+
+    const startTurn = calls.find((c) => c.method === "turn/start")!;
+    assert.equal(startTurn.params.model, "gpt-6-luna");
+    assert.equal(startTurn.params.effort, "low");
+    assert.equal(startTurn.params.serviceTier, "default");
+    assert.equal(startTurn.params.approvalPolicy, "untrusted");
+    assert.equal(startTurn.params.approvalsReviewer, "user");
+    assert.deepEqual(startTurn.params.environments, []);
+    assert.deepEqual(startTurn.params.input, [{ type: "text", text: "Write a short title", text_elements: [] }]);
+
+    assert.ok(
+      calls.some((c) => c.method === "thread/unsubscribe" && c.params.threadId === "ephem-1"),
+      "unsubscribes temporary thread",
+    );
+
+    // Second call with explicit model, effort, and speed reuses the same app-server process and collects delta-only text.
+    h.setMode({ mode: "delta_only" });
+    const custom = await h.adapter.complete("Another prompt", {
+      model: "gpt-6.2-sol",
+      effort: "high",
+      speed: "priority",
+    });
+    assert.equal(custom, "Quick Title");
+    assert.equal(new Set(h.readPids()).size, 1, "reuses one shared codex app-server process");
+    const secondThread = h.readLog().filter((c) => c.method === "thread/start")[1]!;
+    assert.equal(secondThread.params.model, "gpt-6.2-sol");
+    assert.equal(secondThread.params.serviceTier, "priority");
+    assert.equal((secondThread.params.config as Record<string, unknown>).model_reasoning_effort, "high");
+    assert.ok(existsSync(String(startThread.params.cwd)));
+    await h.adapter.close();
+    assert.equal(existsSync(String(startThread.params.cwd)), false);
+  });
+
+  test("prefers final_answer deltas over an earlier completed commentary item and rejects commentary-only turns", async () => {
+    const h = setupFakeCodex({ mode: "commentary_completed_then_final_delta" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    const answer = await h.adapter.complete("Mixed frames", { model: "gpt-6-luna", effort: "low" });
+    assert.equal(answer, "排查队列暂停");
+
+    h.setMode({ mode: "commentary_only" });
+    await assert.rejects(
+      h.adapter.complete("Commentary only", { model: "gpt-6-luna", effort: "low" }),
+      /without an answer/,
+    );
+  });
+
+  test("immediately aborts and interrupts if a forbidden tool item starts", async () => {
+    const h = setupFakeCodex({ mode: "forbidden_tool_started" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await assert.rejects(
+      h.adapter.complete("No tools", { model: "gpt-6-luna", effort: "low" }),
+      /forbidden item "commandExecution"/,
+    );
+    const calls = h.readLog();
+    assert.ok(calls.some((c) => c.method === "turn/interrupt" && c.params.threadId === "ephem-1"));
+    assert.ok(calls.some((c) => c.method === "thread/unsubscribe" && c.params.threadId === "ephem-1"));
+  });
+
+  test("immediately rejects unexpected server approval requests on the completion thread", async () => {
+    const h = setupFakeCodex({ mode: "server_request_then_complete" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    const answer = await h.adapter.complete("Title please", { model: "gpt-6-luna", effort: "low" });
+    assert.equal(answer, "拒绝工具后完成");
+    const responses = h.readServerResponses();
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0]?.id, 9001);
+    assert.ok(responses[0]?.error, "server request was rejected with JSON-RPC error");
+  });
+
+  test("rejects on failed turn status or empty completion reply", async () => {
+    const h = setupFakeCodex({ mode: "turn_failed" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await assert.rejects(h.adapter.complete("hi", { model: "gpt-6-luna", effort: "low" }), /rate limited/);
+
+    h.setMode({ mode: "empty_reply" });
+    await assert.rejects(h.adapter.complete("hi", { model: "gpt-6-luna", effort: "low" }), /without an answer/);
+  });
+
+  test("times out cleanly, interrupts turn, and unsubscribes ephemeral thread", async () => {
+    const h = setupFakeCodex({ mode: "hang" }, { completeTimeoutMs: 120 });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await assert.rejects(h.adapter.complete("slow", { model: "gpt-6-luna", effort: "low" }), /timed out/);
+    const calls = h.readLog();
+    assert.ok(calls.some((c) => c.method === "turn/interrupt" && c.params.threadId === "ephem-1"));
+    assert.ok(calls.some((c) => c.method === "thread/unsubscribe" && c.params.threadId === "ephem-1"));
+  });
+
+  test("rejects and cleans up when app-server exits mid-completion", async () => {
+    const h = setupFakeCodex({ mode: "crash_mid_turn" });
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await assert.rejects(
+      h.adapter.complete("crash", { model: "gpt-6-luna", effort: "low" }),
+      /codex app-server exited/,
+    );
+  });
+});

@@ -1,0 +1,395 @@
+import { deviceCache } from "../../stores/host.ts";
+// Files going with the next message: picked, pasted (files, or text above 32 KiB) or dropped on
+// the composer. Each is sent to the Host as soon as it is added; the message carries what the Host kept. They
+// stay with the conversation's draft while the user looks elsewhere.
+import { uiText } from "../../platform/fonts.ts";
+import { Picker, signal, Text, View } from "nsh";
+import { Button as BaseButton } from "nsh/base";
+import {
+  ATTACHMENT_FOLDER_REASON,
+  ATTACHMENT_MAX_BYTES,
+  type ResourceRef,
+  resourceName,
+  resourceKey,
+  type UserInputRef,
+  MESSAGE_MAX_ATTACHMENTS,
+  PASTE_ATTACHMENT_BYTES,
+} from "@suco/protocol";
+import { HOVER_REVEAL, Icon } from "../../components/index.ts";
+import { PRESS_ICON } from "../../components/motion.ts";
+import { RequestError } from "../../services/connection.ts";
+import { connection, describeFailure } from "../../services/host.ts";
+import { showToast } from "../../stores/toast.ts";
+import { folderName, isFolderUrl } from "../projects/paths.ts";
+import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
+import { FILE_CATEGORY_META, fileCategory } from "./fileLinks.ts";
+import { ImageThumb, openPreview, showsAsImage, sizeText, type TakeFlight } from "./Images.tsx";
+
+export type PendingAttachment =
+  | { localId: number; name: string; status: "uploading" }
+  | { localId: number; name: string; status: "ready"; attachment: ResourceRef; localUrl?: string; staged?: boolean }
+  | { localId: number; name: string; status: "failed"; error: string };
+
+/** By composer (thread id, or the home page's key). */
+const pending = signal<ReadonlyMap<unknown, readonly PendingAttachment[]>>(new Map());
+let nextLocalId = 0;
+
+export const attachmentsOf = (key: unknown): readonly PendingAttachment[] => pending().get(key) ?? [];
+
+function update(key: unknown, change: (list: readonly PendingAttachment[]) => readonly PendingAttachment[]) {
+  const next = new Map(pending());
+  const previous = next.get(key) ?? [];
+  const list = change(previous);
+  for (const e of previous)
+    if (e.status === "ready" && e.localUrl && !list.includes(e)) URL.revokeObjectURL(e.localUrl);
+  if (list.length > 0) next.set(key, list);
+  else next.delete(key);
+  pending.set(next);
+}
+
+/** By composer: room kept for resources on their way to it (`reserveAttachments`). */
+const reserved = new Map<unknown, number>();
+const roomTaken = (key: unknown) => attachmentsOf(key).length + (reserved.get(key) ?? 0);
+
+/**
+ * Keeps room in the composer for `count` resources on their way to it (a queued message taken back to edit), so
+ * none added meanwhile takes it; `null`, with the reason shown, when there is none. Release it once they are in, or
+ * are not coming.
+ */
+export function reserveAttachments(key: unknown, count: number): (() => void) | null {
+  if (roomTaken(key) + count > MESSAGE_MAX_ATTACHMENTS) {
+    showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+    return null;
+  }
+  const current = deviceCache.capture();
+  reserved.set(key, (reserved.get(key) ?? 0) + count);
+  let released = false;
+  return () => {
+    if (!current() || released) return;
+    released = true;
+    const left = (reserved.get(key) ?? 0) - count;
+    if (left > 0) reserved.set(key, left);
+    else reserved.delete(key);
+  };
+}
+
+/** Adds an attachment that becomes ready once `keep` resolves with what the Host kept. */
+function add(key: unknown, name: string, keep: () => Promise<UserInputRef>, bytes?: Uint8Array): void {
+  if (roomTaken(key) >= MESSAGE_MAX_ATTACHMENTS) {
+    showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+    return;
+  }
+  const localId = ++nextLocalId;
+  update(key, (list) => [...list, { localId, name, status: "uploading" }]);
+  // By its own id, wherever it is now: the home page's resources move to the new conversation meanwhile. `null`
+  // takes it away.
+  const settle = (entry: PendingAttachment | null) => {
+    const next = new Map(pending());
+    for (const [owner, list] of next) {
+      if (!list.some((e) => e.localId === localId)) continue;
+      const kept = list.flatMap((e) => (e.localId !== localId ? [e] : entry ? [entry] : []));
+      if (kept.length > 0) next.set(owner, kept);
+      else next.delete(owner);
+    }
+    pending.set(next);
+  };
+  keep().then(
+    (attachment) => {
+      if (![...pending().values()].some((list) => list.some((e) => e.localId === localId))) return;
+      const localUrl =
+        bytes && showsAsImage(attachment)
+          ? URL.createObjectURL(new Blob([bytes], { type: attachment.mime }))
+          : undefined;
+      settle({ localId, name: attachment.name, status: "ready", attachment, localUrl, staged: true });
+    },
+    (error: unknown) => {
+      // A folder whose URL did not say so (no trailing `/`, a link to one, an app bundle): the Host told.
+      if (error instanceof RequestError && error.reason === ATTACHMENT_FOLDER_REASON) {
+        settle(null);
+        return folderRefused(name);
+      }
+      settle({ localId, name, status: "failed", error: describeFailure(error) });
+    },
+  );
+}
+
+function folderRefused(name: string): void {
+  showToast(`${name} 是文件夹，不能作为附件。添加项目请点击侧边栏的「添加项目」`, { tone: "error" });
+}
+
+export function addBytes(key: unknown, name: string, mime: string, bytes: Uint8Array): void {
+  if (bytes.byteLength > ATTACHMENT_MAX_BYTES) return tooLarge(name);
+  add(key, name, () => connection.upload(name, mime, bytes), bytes);
+}
+
+/** A local file (dropped, or pasted from the file manager): the Host keeps a copy. */
+export function addLocalFile(key: unknown, uri: string): void {
+  const path = pathOfFileUrl(uri);
+  if (!path) return;
+  // A folder goes with no message: it is added as a project instead. The file manager marks most.
+  if (isFolderUrl(uri)) return folderRefused(folderName(path));
+  add(key, path.slice(path.lastIndexOf("/") + 1), () => connection.request("resources.import", { path }));
+}
+
+/** Attachments the Host keeps already (a queued message taken back to edit), before the composer's own. */
+export function restoreAttachments(key: unknown, resources: readonly ResourceRef[]): void {
+  if (resources.length === 0) return;
+  const room = MESSAGE_MAX_ATTACHMENTS - attachmentsOf(key).length;
+  if (resources.length > room) showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+  const kept = resources.slice(0, Math.max(0, room)).map((attachment): PendingAttachment => ({
+    localId: ++nextLocalId,
+    name: resourceName(attachment),
+    status: "ready",
+    attachment,
+  }));
+  update(key, (list) => [...kept, ...list]);
+}
+
+export function removeAttachment(key: unknown, localId: number): void {
+  update(key, (list) => list.filter((e) => e.localId !== localId));
+}
+
+/** After a send was accepted: what it carried is gone from the composer. */
+export function clearSentAttachments(key: unknown, sent: readonly ResourceRef[]): void {
+  const ids = new Set(sent.map(resourceKey));
+  update(key, (list) => list.filter((e) => e.status !== "ready" || !ids.has(resourceKey(e.attachment))));
+}
+
+/** The draft's resources move with the home page's first message to the new conversation. */
+export function moveAttachments(from: unknown, to: unknown): void {
+  const list = attachmentsOf(from);
+  if (list.length === 0) return;
+  const next = new Map(pending());
+  next.delete(from);
+  pending.set(next);
+  update(to, (current) => [...current, ...list]);
+}
+
+/**
+ * What a send carries, or why it must wait: an upload still running, or one that failed (removed by the user
+ * first, rather than sent without it).
+ */
+export function readyAttachments(key: unknown): { resources: ResourceRef[] } | { problem: string } {
+  const list = attachmentsOf(key);
+  if (list.some((e) => e.status === "uploading")) return { problem: "附件还在上传，稍等一下再发送" };
+  if (list.some((e) => e.status === "failed")) return { problem: "有附件上传失败，移除后再发送" };
+  return { resources: list.flatMap((e) => (e.status === "ready" ? [e.attachment] : [])) };
+}
+
+/** Pasted text this long goes as a text file rather than into the message. */
+export function pasteBecomesAttachment(text: string): boolean {
+  return new TextEncoder().encode(text).byteLength > PASTE_ATTACHMENT_BYTES;
+}
+
+let pasteCount = 0;
+export function addPastedText(key: unknown, text: string): void {
+  addBytes(key, `pasted-${++pasteCount}.txt`, "text/plain", new TextEncoder().encode(text));
+}
+
+export async function pickAttachments(key: unknown): Promise<void> {
+  let picked;
+  try {
+    picked = await Picker.pickFiles({ multiple: true, maxSize: ATTACHMENT_MAX_BYTES });
+  } catch (error) {
+    showToast(`选择文件失败：${describeFailure(error)}`, { tone: "error" });
+    return;
+  }
+  for (const file of picked) {
+    if (file.status === "tooLarge" || !file.file) {
+      tooLarge(file.name);
+      continue;
+    }
+    const bytes = new Uint8Array(await file.file.arrayBuffer());
+    addBytes(key, file.name, file.type, bytes);
+  }
+}
+
+export function tooLarge(name: string): void {
+  showToast(`${name} 超过 ${ATTACHMENT_MAX_BYTES / 1024 / 1024} MB，不能作为附件`, { tone: "error" });
+}
+
+function pathOfFileUrl(uri: string): string | null {
+  if (!uri.startsWith("file://")) return null;
+  try {
+    return decodeURIComponent(new URL(uri).pathname);
+  } catch {
+    return null;
+  }
+}
+
+/** Names the providers take as images: shown as one while it uploads (the Host's bytes say for sure). */
+const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
+
+/** An image to show as a thumbnail: one the Host keeps as an image, or one on its way. */
+const isImage = (e: PendingAttachment) =>
+  e.status === "ready"
+    ? (!e.staged || !!e.localUrl) && showsAsImage(e.attachment)
+    : e.status === "uploading" && IMAGE_NAME.test(e.name);
+
+/** How many images the composer shows; the rest are one button that opens the preview at the next. */
+const IMAGES_SHOWN = 6;
+
+/** The composer's images, above its text: each opens the preview, or is removed. */
+export function ComposerImages(props: { composerKey: unknown }) {
+  const images = () => attachmentsOf(props.composerKey).filter(isImage);
+  const more = () => images().length - IMAGES_SHOWN;
+  /** The ones the preview pages through: those kept already, each removable from it. */
+  const kept = () => images().flatMap((e) => (e.status === "ready" ? [e] : []));
+  const open = (localId: number, takeFlight?: TakeFlight) =>
+    openPreview(
+      kept().map((e) => ({
+        attachment: e.attachment,
+        localUrl: e.localUrl,
+        remove: () => removeAttachment(props.composerKey, e.localId),
+      })),
+      kept().findIndex((e) => e.localId === localId),
+      takeFlight,
+    );
+  return (
+    <If when={images().length > 0}>
+      <View class="flex-row flex-wrap gap-2 px-1 pb-1.5 pt-1">
+        <Each of={images().slice(0, IMAGES_SHOWN)} key={(e) => e.localId}>
+          {(entry) => (
+            <View class="group relative">
+              <If
+                when={entry().status === "ready" ? entry() : null}
+                else={
+                  <View
+                    accessibilityLabel={`${entry().name} 上传中…`}
+                    tooltip={`${entry().name} 上传中…`}
+                    class="h-12 w-12 items-center justify-center rounded-lg bg-secondary"
+                  >
+                    <Icon name="attach" size={16} class="text-faint" />
+                  </View>
+                }
+              >
+                {(ready) => {
+                  const e = ready() as Extract<PendingAttachment, { status: "ready" }>;
+                  return (
+                    <ImageThumb
+                      attachment={e.attachment}
+                      localUrl={e.localUrl}
+                      height={48}
+                      square
+                      label={`预览 ${e.name}`}
+                      onPress={(takeFlight) => open(e.localId, takeFlight)}
+                    />
+                  );
+                }}
+              </If>
+              <BaseButton
+                accessibilityLabel={`移除 ${entry().name}`}
+                tooltip="移除"
+                onPress={() => removeAttachment(props.composerKey, entry().localId)}
+                class={`absolute -right-[5px] -top-[5px] h-4 w-4 items-center justify-center rounded-full bg-foreground opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
+                focusVisibleStyle={{ opacity: 1 }}
+              >
+                <Icon name="close" size={12} class="text-background" />
+              </BaseButton>
+            </View>
+          )}
+        </Each>
+        <If when={more() > 0}>
+          <BaseButton
+            accessibilityLabel={`还有 ${more()} 张图片，点击预览`}
+            onPress={() => {
+              // The first of those not shown that is in already (one still on its way cannot show yet).
+              const next = images()
+                .slice(IMAGES_SHOWN)
+                .find((e) => e.status === "ready");
+              if (next) open(next.localId);
+            }}
+            class="group h-12 w-12 items-center justify-center rounded-lg bg-secondary"
+          >
+            <Text class={`${uiText(13)} text-muted-foreground group-hover:text-foreground`}>{`+${more()}`}</Text>
+          </BaseButton>
+        </If>
+      </View>
+    </If>
+  );
+}
+
+/** The resources above the composer's text that are not images, each with its state and a remove button. */
+export function AttachmentBar(props: { composerKey: unknown }) {
+  const list = () => attachmentsOf(props.composerKey).filter((e) => !isImage(e));
+  return (
+    <If when={list().length > 0}>
+      <View class="flex-row flex-wrap gap-1.5 px-1 pb-1">
+        <Each of={list()} key={(e) => e.localId}>
+          {(entry) => (
+            <View
+              class={`min-h-7 flex-row items-center gap-1.5 rounded-md border pl-2 pr-1 ${
+                entry().status === "failed" ? "border-destructive" : "border-border"
+              }`}
+            >
+              <Icon
+                name={FILE_CATEGORY_META[fileCategory(entry().name)].icon}
+                size={12}
+                class={
+                  entry().status === "uploading"
+                    ? "text-faint"
+                    : entry().status === "failed"
+                      ? "text-destructive"
+                      : FILE_CATEGORY_META[fileCategory(entry().name)].color
+                }
+              />
+              <Text class={`line-clamp-1 max-w-[220px] ${uiText("xs")} text-foreground`}>{entry().name}</Text>
+              <Text class={`${uiText("xs")} ${entry().status === "failed" ? "text-destructive" : "text-faint"}`}>
+                {(() => {
+                  const e = entry();
+                  if (e.status === "uploading") return "上传中…";
+                  if (e.status === "failed") return `失败：${e.error}`;
+                  return sizeText(e.attachment.size);
+                })()}
+              </Text>
+              <BaseButton
+                accessibilityLabel={`移除 ${entry().name}`}
+                tooltip="移除"
+                onPress={() => removeAttachment(props.composerKey, entry().localId)}
+                class={`h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS_ICON}`}
+              >
+                <Icon name="close" size={12} />
+              </BaseButton>
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
+/** The files a sent message carries, under its text (its images show above it, `MessageImages`). */
+export function SentAttachments(props: { resources: readonly ResourceRef[]; flat?: boolean }) {
+  const files = () => props.resources.filter((a) => !showsAsImage(a));
+  return (
+    <If when={files().length > 0}>
+      <View class="flex-row flex-wrap justify-end gap-1.5">
+        <Each of={files()} key={resourceKey}>
+          {(a) => (
+            <View
+              class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md border border-border px-2"}`}
+            >
+              <Icon
+                name={FILE_CATEGORY_META[fileCategory(resourceName(a()))].icon}
+                size={12}
+                class={FILE_CATEGORY_META[fileCategory(resourceName(a()))].color}
+              />
+              <Text class={`line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`}>
+                {resourceName(a())}
+              </Text>
+              <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
+              <ResourceActionMenu ref={a()} surface="message_file" />
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+}
+
+deviceCache.onClear(() => {
+  for (const list of pending().values())
+    for (const e of list) if (e.status === "ready" && e.localUrl) URL.revokeObjectURL(e.localUrl);
+  pending.set(new Map());
+  reserved.clear();
+});

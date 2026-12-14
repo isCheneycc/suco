@@ -1,0 +1,6 @@
+{
+  // The stores' and services' pure modules, checked with their node:test tests (no NSH types).
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "types": ["node"] },
+  "include": ["src/**/*.test.ts"]
+}

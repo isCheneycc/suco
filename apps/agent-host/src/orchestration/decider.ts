@@ -1,0 +1,489 @@
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { ACTIVE_TASK_STATUSES, type Command, DEFAULT_SETTINGS, Settings, type Thread } from "@suco/protocol";
+import { assertNever } from "@suco/shared";
+import { initialWorkspace, localId } from "../workspaces/binding.ts";
+import { bindWorkspace, removedWorkspaces } from "./workspaceDecider.ts";
+import * as conversation from "./conversationDecider.ts";
+import * as files from "./fileDecider.ts";
+import * as rewind from "./rewindDecider.ts";
+import * as side from "./sideDecider.ts";
+import * as tasks from "./taskDecider.ts";
+import type { ReadModel } from "./readModel.ts";
+import { CommandRejected, type EventDraft } from "./types.ts";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export interface DecideContext {
+  environmentId: string;
+  scratchRoot: string;
+  readModel: ReadModel;
+  now: number;
+  /** Ids for entities the Host creates (turns). Recorded in the events, so replay never calls it. */
+  newId: () => string;
+}
+
+/**
+ * Turns one command into the events it causes, or refuses it. Pure apart from reading projections: no I/O, so
+ * the Orchestrator can run it inside the write transaction. An empty result means "already in that state".
+ */
+export function decide(command: Command, ctx: DecideContext): EventDraft[] {
+  const { readModel, now } = ctx;
+  switch (command.type) {
+    case "artifact.publish": {
+      const { artifact, revision } = command.publication;
+      const source = revision.sourceTurnId;
+      if (
+        artifact.environmentId !== ctx.environmentId ||
+        !readModel.thread(artifact.threadId) ||
+        (artifact.turnId !== null && readModel.turn(artifact.turnId)?.threadId !== artifact.threadId) ||
+        (source !== null && readModel.turn(source)?.threadId !== artifact.threadId)
+      )
+        throw new CommandRejected("resource_invalid", "invalid artifact owner");
+      return [{ type: "artifact.published", payload: command.publication }];
+    }
+    case "annotation.record":
+      if (command.annotation.environmentId !== ctx.environmentId)
+        throw new CommandRejected("resource_invalid", "wrong annotation environment");
+      return [{ type: "annotation.recorded", payload: { annotation: command.annotation } }];
+    case "project.create": {
+      if (readModel.project(command.projectId)) {
+        throw new CommandRejected("project_exists", `project ${command.projectId} already exists`);
+      }
+      const taken = readModel.projectByPath(command.path);
+      if (taken) throw new CommandRejected("project_path_taken", `${command.path} is already project ${taken.id}`);
+      const workspace = initialWorkspace(
+        ctx.environmentId,
+        localId(command.projectId),
+        command.projectId,
+        command.path,
+        now,
+      );
+      return [
+        { type: "workspace.created", payload: { workspace } },
+        {
+          type: "project.created",
+          payload: {
+            project: { id: command.projectId, name: command.name, defaultWorkspaceId: workspace.id, createdAt: now },
+          },
+        },
+      ];
+    }
+    case "project.rename": {
+      const project = requireProject(readModel, command.projectId);
+      if (project.name === command.name) return [];
+      return [{ type: "project.renamed", payload: { projectId: project.id, name: command.name, updatedAt: now } }];
+    }
+    case "project.delete": {
+      const project = requireProject(readModel, command.projectId);
+      const threads = checkDeletion(readModel, command);
+      return [
+        ...endOrphanedTasks(ctx, threads),
+        ...threads.map((t) => ({ type: "thread.deleted", payload: { threadId: t.id } }) as const),
+        { type: "project.deleted", payload: { projectId: project.id } },
+        ...removedWorkspaces(readModel, threads, project.id),
+      ];
+    }
+    case "thread.create": {
+      if (readModel.thread(command.threadId)) {
+        throw new CommandRejected("thread_exists", `thread ${command.threadId} already exists`);
+      }
+      if (command.projectId !== null) requireProject(readModel, command.projectId);
+      const parent = command.parentThreadId ? requireLiveParent(readModel, command.parentThreadId) : null;
+      if (parent?.origin === "side")
+        throw new CommandRejected("side_invalid", "a side chat has no child conversations");
+      // The parent's context as it is now, read with the first turn: its records so far, after its last `/clear` (one
+      // still pending leaves nothing). Nothing there: the child starts blank after all.
+      const summary = parent && command.contextMode === "with_summary";
+      const through = summary ? readModel.nextItemOrdinal(parent.id) - 1 : 0;
+      const after = !summary ? 0 : parent.contextClearPending ? through : readModel.contextStart(parent.id) - 1;
+      const binding = bindWorkspace(ctx, command.projectId, command.threadId, parent);
+      return [
+        ...binding.events,
+        {
+          type: "thread.created",
+          payload: {
+            thread: {
+              id: command.threadId,
+              workspaceId: binding.workspace.id,
+              projectId: command.projectId,
+              title: command.title,
+              parentThreadId: parent?.id ?? null,
+              rootThreadId: parent?.rootThreadId ?? command.threadId,
+              // Depth counts delegations only: a child conversation of the user's may delegate as far as
+              // its parent may, whatever the sidebar shows it under.
+              depth: parent?.depth ?? 0,
+              origin: "user",
+              model: command.model,
+              permissionMode: command.permissionMode,
+              pinnedAt: null,
+              archivedAt: null,
+              archivedWith: null,
+              contextClearPending: false,
+              userMessagedAt: null,
+              promotedAt: null,
+              parentSummaryThrough: through > after ? through : null,
+              parentSummaryAfter: through > after ? after : null,
+              groupId: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        },
+      ];
+    }
+    case "thread.rename": {
+      const thread = requireThread(readModel, command.threadId);
+      if (thread.title === command.title) return [];
+      return [{ type: "thread.renamed", payload: { threadId: thread.id, title: command.title, updatedAt: now } }];
+    }
+    case "group.create": {
+      if (readModel.group(command.groupId)) {
+        throw new CommandRejected("group_exists", `group ${command.groupId} already exists`);
+      }
+      return [
+        {
+          type: "group.created",
+          payload: { group: { id: command.groupId, name: command.name, createdAt: now, updatedAt: now } },
+        },
+      ];
+    }
+    case "group.rename": {
+      const group = requireGroup(readModel, command.groupId);
+      if (group.name === command.name) return [];
+      return [{ type: "group.renamed", payload: { groupId: group.id, name: command.name, updatedAt: now } }];
+    }
+    case "group.delete":
+      return [{ type: "group.deleted", payload: { groupId: requireGroup(readModel, command.groupId).id } }];
+    case "thread.setGroup": {
+      const thread = requireThread(readModel, command.threadId);
+      if (command.groupId !== null) requireGroup(readModel, command.groupId);
+      if (thread.groupId === command.groupId) return [];
+      return [{ type: "thread.groupChanged", payload: { threadId: thread.id, groupId: command.groupId } }];
+    }
+    case "thread.setPinned": {
+      const thread = requireThread(readModel, command.threadId);
+      if ((thread.pinnedAt !== null) === command.pinned) return [];
+      return [
+        {
+          type: "thread.pinSet",
+          payload: { threadId: thread.id, pinnedAt: command.pinned ? now : null, updatedAt: now },
+        },
+      ];
+    }
+    case "thread.setPromoted": {
+      const thread = requireThread(readModel, command.threadId);
+      if (thread.origin === "user" || thread.origin === "side") {
+        throw new CommandRejected(
+          "thread_not_delegated",
+          `thread ${thread.id} is the user's own: only delegated threads are brought into the sidebar`,
+        );
+      }
+      if ((thread.promotedAt !== null) === command.promoted) return [];
+      if (command.promoted && thread.archivedAt !== null) {
+        throw new CommandRejected("thread_archived", `thread ${thread.id} is archived`);
+      }
+      return [
+        {
+          type: "thread.promotedSet",
+          payload: { threadId: thread.id, promotedAt: command.promoted ? now : null },
+        },
+      ];
+    }
+    case "thread.archive": {
+      const thread = requireThread(readModel, command.threadId);
+      const targets = [thread, ...(command.includeChildren ? readModel.descendants(thread.id) : [])];
+      return targets
+        .filter((t) => t.archivedAt === null)
+        .map(
+          (t) =>
+            ({
+              type: "thread.archived",
+              payload: { threadId: t.id, archivedAt: now, archivedWith: t.id === thread.id ? null : thread.id },
+            }) as const,
+        );
+    }
+    case "thread.unarchive": {
+      const thread = requireThread(readModel, command.threadId);
+      const along = command.withArchivedWith
+        ? readModel.descendants(thread.id).filter((t) => t.archivedAt !== null && t.archivedWith === thread.id)
+        : [];
+      return [thread, ...along]
+        .filter((t) => t.archivedAt !== null)
+        .map((t) => ({ type: "thread.unarchived", payload: { threadId: t.id, updatedAt: now } }) as const);
+    }
+    case "thread.delete": {
+      requireThread(readModel, command.threadId);
+      const threads = checkDeletion(readModel, command);
+      return [
+        ...endOrphanedTasks(ctx, threads),
+        ...threads.map((t) => ({ type: "thread.deleted", payload: { threadId: t.id } }) as const),
+        ...removedWorkspaces(readModel, threads),
+      ];
+    }
+    case "thread.setModel": {
+      const thread = requireThread(readModel, command.threadId);
+      if (isDeepStrictEqual(thread.model, command.model)) return [];
+      return [{ type: "thread.modelSet", payload: { threadId: thread.id, model: command.model, updatedAt: now } }];
+    }
+    case "thread.setPermissionMode": {
+      const thread = requireThread(readModel, command.threadId);
+      if (thread.permissionMode === command.permissionMode) return [];
+      return [
+        {
+          type: "thread.permissionModeSet",
+          payload: { threadId: thread.id, permissionMode: command.permissionMode, updatedAt: now },
+        },
+      ];
+    }
+    case "thread.sendMessage":
+      return conversation.sendMessage(command, ctx);
+    case "thread.clearContext":
+      return conversation.clearContext(command, ctx);
+    case "thread.setGeneratedTitle":
+      return conversation.setGeneratedTitle(command, ctx);
+    case "turn.markUndone":
+      return conversation.markUndone(command, ctx);
+    case "queue.edit":
+      return conversation.editQueued(command, ctx);
+    case "queue.remove":
+      return conversation.removeQueued(command, ctx);
+    case "queue.sendNow":
+      return conversation.sendNow(command, ctx);
+    case "queue.resume":
+      return conversation.resumeQueue(command, ctx);
+    case "queue.restore":
+      return conversation.restoreQueued(command, ctx);
+    case "tasks.interrupt":
+    case "turn.interrupt":
+      return conversation.interrupt(command, ctx);
+    case "request.respond":
+      return conversation.respond(command, ctx);
+    case "host.recover":
+      return conversation.recover(ctx);
+    case "settings.update": {
+      const current = readModel.settings();
+      const parsed = Settings.parse({
+        ...current,
+        ...command.patch,
+        providerPermissionModes: { ...current.providerPermissionModes, ...command.patch.providerPermissionModes },
+      });
+      const next = {
+        ...parsed,
+        disabledProviders: [...new Set(parsed.disabledProviders)],
+      };
+      if (next.defaultProjectId !== null && next.defaultProjectId !== current.defaultProjectId) {
+        requireProject(readModel, next.defaultProjectId);
+      }
+      if (isDeepStrictEqual(next, current)) return [];
+      return [{ type: "settings.changed", payload: { settings: next } }];
+    }
+    case "data.clear": {
+      if (
+        readModel.activeTurns().length > 0 ||
+        readModel.tasks().some((t) => ACTIVE_TASK_STATUSES.includes(t.status)) ||
+        readModel.pendingDeliveryRequests().length > 0
+      ) {
+        throw new CommandRejected("threads_running", "stop active turns and tasks before clearing environment data");
+      }
+      // Children before parents, as deletes go; then the projects and the groups, then the settings.
+      const threads = readModel.threads().toSorted((a, b) => b.depth - a.depth);
+      const settings = readModel.settings();
+      return [
+        ...threads.map((t) => ({ type: "thread.deleted", payload: { threadId: t.id } }) as const),
+        ...readModel.projects().map((p) => ({ type: "project.deleted", payload: { projectId: p.id } }) as const),
+        ...readModel.workspaces().map((w) => ({ type: "workspace.removed", payload: { workspaceId: w.id } }) as const),
+        ...readModel.groups().map((g) => ({ type: "group.deleted", payload: { groupId: g.id } }) as const),
+        ...(isDeepStrictEqual(settings, DEFAULT_SETTINGS)
+          ? []
+          : [{ type: "settings.changed", payload: { settings: DEFAULT_SETTINGS } } as const]),
+      ];
+    }
+    case "threads.archiveIdle": {
+      const { retention } = readModel.settings();
+      if (retention === "forever") return [];
+      const before = now - Number(retention) * DAY_MS;
+      return readModel.idleRootThreads(before).flatMap((id) => [
+        { type: "thread.archived", payload: { threadId: id, archivedAt: now, archivedWith: null } } as const,
+        ...readModel
+          .descendants(id)
+          .filter((t) => t.archivedAt === null)
+          .map(
+            (t) =>
+              ({ type: "thread.archived", payload: { threadId: t.id, archivedAt: now, archivedWith: id } }) as const,
+          ),
+      ]);
+    }
+    case "thread.bindNative":
+      return conversation.bindNative(command, ctx);
+    case "thread.rollBack":
+      return rewind.rollBack(command, ctx);
+    case "thread.fork":
+      return rewind.fork(command, ctx);
+    case "side.destroy":
+      return side.destroySide(command, ctx);
+    case "side.open":
+      return side.openSide(command, ctx);
+    case "side.promote":
+      return side.promoteSide(command, ctx);
+    case "thread.invite":
+      return conversation.invite(command, ctx);
+    case "turn.markStarted":
+      return conversation.markStarted(command, ctx);
+    case "turn.markHandoff":
+      return conversation.markHandoff(command, ctx);
+    case "turn.setChecklist":
+      return conversation.setChecklist(command, ctx);
+    case "task.delegate":
+      return tasks.delegate(command, ctx);
+    case "task.followup":
+      return tasks.followup(command, ctx);
+    case "task.recordScopeCheck":
+      return tasks.recordScopeCheck(command, ctx);
+    case "task.cancel":
+      return tasks.cancel(command, ctx);
+    case "thread.reportToParent":
+      return tasks.reportToParent(command, ctx);
+    case "turn.adopt":
+      return conversation.adopt(command, ctx);
+    case "turn.markSteered":
+      return conversation.markSteered(command, ctx);
+    case "turn.markCompleted":
+      return conversation.markCompleted(command, ctx);
+    case "queue.markSteerFailed":
+      return conversation.markSteerFailed(command, ctx);
+    case "queue.markSteerUncertain":
+      return conversation.markSteerUncertain(command, ctx);
+    case "item.record":
+      return conversation.recordItem(command, ctx);
+    case "request.record":
+      return conversation.recordRequest(command, ctx);
+    case "request.markCancelled":
+      return conversation.markRequestCancelled(command, ctx);
+    case "request.markDelivery":
+      return conversation.markRequestDelivery(command, ctx);
+    case "files.captureTurn": {
+      const { set } = command.capture;
+      const turn = readModel.turn(set.turnId);
+      if (
+        !turn ||
+        turn.completedAt === null ||
+        turn.workspaceId !== set.workspaceId ||
+        turn.workspaceVersion !== set.workspaceVersion ||
+        set.environmentId !== ctx.environmentId ||
+        (readModel.turnCapture(turn.id)?.set.captureVersion ?? 0) >= set.captureVersion
+      )
+        return [];
+      return [{ type: "files.turnCaptured", payload: command.capture }];
+    }
+    case "files.recordTouches":
+      return files.recordTouches(command, ctx);
+    case "files.markConflictsNotified":
+      return files.markConflictsNotified(command, ctx);
+    default:
+      return assertNever(command, "unknown command");
+  }
+}
+
+function requireProject(readModel: ReadModel, id: string) {
+  const project = readModel.project(id);
+  if (!project) throw new CommandRejected("project_not_found", `project ${id} not found`);
+  return project;
+}
+
+function requireGroup(readModel: ReadModel, id: string) {
+  const group = readModel.group(id);
+  if (!group) throw new CommandRejected("group_not_found", `group ${id} not found`);
+  return group;
+}
+
+/** The conversation a new child conversation goes under: there and not archived. */
+function requireLiveParent(readModel: ReadModel, id: string): Thread {
+  const parent = readModel.thread(id);
+  if (!parent) throw new CommandRejected("parent_not_found", `parent conversation ${id} not found`);
+  if (parent.archivedAt !== null) {
+    throw new CommandRejected("parent_archived", `parent conversation ${id} is archived`);
+  }
+  return parent;
+}
+
+function requireThread(readModel: ReadModel, id: string) {
+  const thread = readModel.thread(id);
+  if (!thread) throw new CommandRejected("thread_not_found", `thread ${id} not found`);
+  return thread;
+}
+
+/**
+ * Tasks run by threads about to be deleted for a requester that stays: they end as cancelled (the requester's
+ * delegation block keeps the record, "child deleted"), so none stays running with no child to run it.
+ */
+function endOrphanedTasks(ctx: DecideContext, threads: readonly Thread[]): EventDraft[] {
+  const gone = new Set(threads.map((t) => t.id));
+  const events: EventDraft[] = [];
+  for (const thread of threads) {
+    const task = ctx.readModel.taskOfChild(thread.id);
+    if (task && !gone.has(task.requesterThreadId)) events.push(...tasks.cancelTask(ctx, task, true, new Set(), gone));
+  }
+  return events;
+}
+
+export type DeleteCommand = Extract<Command, { type: "thread.delete" | "project.delete" }>;
+/** What a delete removes is decided by its target alone. */
+export type DeletionScope = { type: "thread.delete"; threadId: string } | { type: "project.delete"; projectId: string };
+
+/**
+ * The threads a delete removes, children before parents. A thread takes its descendants, except one
+ * archived on its own ("archive a child to keep it": `archivedWith` null), which stays with everything under it.
+ * A project takes every thread in it, archived ones included, each with its descendants as above (also those in
+ * other projects). `threads.deletionPreview` and the RPC layer's stop before the delete use this too.
+ */
+export function deletionTargets(readModel: ReadModel, command: DeletionScope): Thread[] {
+  const roots =
+    command.type === "thread.delete"
+      ? [readModel.thread(command.threadId)].filter((t) => t !== undefined)
+      : readModel.threadsInProject(command.projectId);
+  if (command.type === "thread.delete" && roots[0]?.origin === "side") {
+    throw new CommandRejected("side_invalid", "use side.destroy for a shared side chat");
+  }
+  const doomed = new Map<string, Thread>();
+  for (const root of roots) {
+    doomed.set(root.id, root);
+    const kept = new Set<string>();
+    // Parents come before children, so whether a parent stays is known when its children are reached.
+    for (const d of readModel.descendants(root.id)) {
+      if (kept.has(d.parentThreadId ?? "") || (d.archivedAt !== null && d.archivedWith === null)) kept.add(d.id);
+      else doomed.set(d.id, d);
+    }
+  }
+  return [...doomed.values()].toSorted((a, b) => b.depth - a.depth);
+}
+
+/** Identifies a set of ids, so a confirmation of it stays a small fixed size however many there are. */
+export function digestIds(ids: readonly string[]): string {
+  return createHash("sha256")
+    .update(JSON.stringify([...new Set(ids)].toSorted()))
+    .digest("hex");
+}
+
+export const deletionDigest = (threads: readonly Thread[]): string => digestIds(threads.map((t) => t.id));
+
+/** Refuses a delete whose set changed since the user confirmed it. */
+export function checkConfirmed(command: DeleteCommand, threads: readonly Thread[]): void {
+  if (command.confirmed.digest === deletionDigest(threads)) return;
+  throw new CommandRejected(
+    "deletion_scope_changed",
+    `the ${threads.length} thread(s) the delete would remove are not the ones that were confirmed`,
+  );
+}
+
+/**
+ * The threads the delete removes, refused if they changed since the confirmation or one of them is running:
+ * the RPC layer stops them first, and one that started again meanwhile must not lose its turn's record.
+ */
+function checkDeletion(readModel: ReadModel, command: DeleteCommand): Thread[] {
+  const threads = deletionTargets(readModel, command);
+  checkConfirmed(command, threads);
+  const running = threads.filter((t) => readModel.activeTurn(t.id)).length;
+  if (running > 0) throw new CommandRejected("threads_running", `${running} thread(s) to delete are running`);
+  return threads;
+}

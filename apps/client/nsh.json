@@ -1,0 +1,146 @@
+{
+  "name": "Suco",
+  "id": "dev.suco.app",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": "=0.9.0",
+  "updater": {
+    "github": "isCheneycc/suco",
+    "publicKey": "D8AGbr1s6erxVDacjuaPL3/N1fkhSvPKvDYpSjUKUz0="
+  },
+  "dependencies": {
+    "suco-native": {
+      "path": "ext/suco-native"
+    }
+  },
+  "icon": "assets/icons/Suco.png",
+  "capabilities": {
+    "process": {
+      "execute": ["node", "/usr/bin/env"]
+    },
+    "network": {
+      "http": [
+        {
+          "host": "127.0.0.1",
+          "schemes": ["http", "ws"]
+        }
+      ]
+    },
+    "fs": {
+      "read": ["${dataDir}"],
+      "write": ["${dataDir}"]
+    },
+    "application": true,
+    "windows": true,
+    "picker": true,
+    "clipboard": true,
+    "notifications": true,
+    "openUrl": {
+      "schemes": ["https", "http", "vscode", "cursor", "zed"]
+    }
+  },
+  "tailwind": {
+    "ease": {
+      "out-strong": [0.23, 1, 0.32, 1],
+      "in-out-strong": [0.77, 0, 0.175, 1],
+      "drawer": [0.32, 0.72, 0, 1]
+    }
+  },
+  "theme": {
+    "cssVars": {
+      "theme": {
+        "radius": "0.5rem"
+      },
+      "light": {
+        "background": "#fdfdfc",
+        "foreground": "#1c1c1c",
+        "card": "#ffffff",
+        "card-foreground": "#1c1c1c",
+        "popover": "#ffffff",
+        "popover-foreground": "#1c1c1c",
+        "primary": "#e27341",
+        "primary-foreground": "#ffffff",
+        "secondary": "#f3f3f2",
+        "secondary-foreground": "#1c1c1c",
+        "muted": "#f3f3f2",
+        "muted-foreground": "#6a6a6a",
+        "accent": "#efefee",
+        "accent-foreground": "#1c1c1c",
+        "destructive": "#b8432f",
+        "border": "#ebebea",
+        "input": "#ebebea",
+        "ring": "#e27341",
+        "chart-1": "#e27341",
+        "chart-2": "#0271e3",
+        "chart-3": "#396569",
+        "chart-4": "#63429b",
+        "chart-5": "#789818",
+        "sidebar": "#f7f7f6",
+        "sidebar-foreground": "#1c1c1c",
+        "sidebar-primary": "#e27341",
+        "sidebar-primary-foreground": "#ffffff",
+        "sidebar-accent": "#efefee",
+        "sidebar-accent-foreground": "#1c1c1c",
+        "sidebar-border": "#ebebea",
+        "sidebar-ring": "#e27341",
+        "faint": "#9d9d9d",
+        "success": "#2f7d4f",
+        "warning": "#b2701a",
+        "link": "#0b63ce",
+        "file": "#216663"
+      },
+      "dark": {
+        "background": "#1e1e1e",
+        "foreground": "#dcdcdc",
+        "card": "#262626",
+        "card-foreground": "#dcdcdc",
+        "popover": "#262626",
+        "popover-foreground": "#dcdcdc",
+        "primary": "#eb8252",
+        "primary-foreground": "#1c1c1c",
+        "secondary": "#2a2a2a",
+        "secondary-foreground": "#dcdcdc",
+        "muted": "#2a2a2a",
+        "muted-foreground": "#a3a3a3",
+        "accent": "#2e2e2e",
+        "accent-foreground": "#dcdcdc",
+        "destructive": "#ec7f6a",
+        "border": "#353535",
+        "input": "#353535",
+        "ring": "#eb8252",
+        "chart-1": "#eb8252",
+        "chart-2": "#2997ff",
+        "chart-3": "#5fa3a8",
+        "chart-4": "#a783e6",
+        "chart-5": "#cae571",
+        "sidebar": "#181818",
+        "sidebar-foreground": "#dcdcdc",
+        "sidebar-primary": "#eb8252",
+        "sidebar-primary-foreground": "#1c1c1c",
+        "sidebar-accent": "#2e2e2e",
+        "sidebar-accent-foreground": "#dcdcdc",
+        "sidebar-border": "#353535",
+        "sidebar-ring": "#eb8252",
+        "faint": "#747474",
+        "success": "#6cc08e",
+        "warning": "#e3a54f",
+        "link": "#58a6ff",
+        "file": "#7cc4b7"
+      }
+    }
+  },
+  "macos": {
+    "infoPlist": {
+      "NSDocumentsFolderUsageDescription": "Suco 需要访问你放在“文稿”里的项目，以便 Claude Code 和 Codex 读写其中的文件。",
+      "NSDesktopFolderUsageDescription": "Suco 需要访问你放在“桌面”上的项目，以便 Claude Code 和 Codex 读写其中的文件。",
+      "NSDownloadsFolderUsageDescription": "Suco 需要访问你放在“下载”里的项目，以便 Claude Code 和 Codex 读写其中的文件。",
+      "NSRemovableVolumesUsageDescription": "Suco 需要访问外接磁盘上的项目，以便 Claude Code 和 Codex 读写其中的文件。",
+      "NSNetworkVolumesUsageDescription": "Suco 需要访问网络磁盘上的项目，以便 Claude Code 和 Codex 读写其中的文件。"
+    },
+    "infoPlistStrings": {
+      "zh-Hans": {
+        "CFBundleDisplayName": "Suco"
+      }
+    }
+  }
+}

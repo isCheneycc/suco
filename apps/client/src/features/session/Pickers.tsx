@@ -1,0 +1,1486 @@
+// The composer's model and permission controls. Any ready provider's models are listed; switching
+// a conversation to the other provider hands it the history.
+import { uiText } from "../../platform/fonts.ts";
+import {
+  Animated,
+  AnimatedValue,
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  keymap,
+  reduceMotion,
+  Scroll,
+  signal,
+  Storage,
+  Text,
+  untracked,
+  View,
+} from "nsh";
+import { AlertDialog, Button, Slider } from "nsh/base";
+import type { Effort, ModelInfo, ModelSelection, PermissionMode, ProviderId, ProviderSnapshot } from "@suco/protocol";
+import {
+  HOVER_REVEAL,
+  Icon,
+  type IconName,
+  MenuDivider,
+  MenuHeader,
+  MenuRow,
+  PanelDivider,
+  PanelRow,
+  PopupMenu,
+  PopupPanel,
+  ProviderIcon,
+  TooltipText,
+} from "../../components/index.ts";
+import { openSettings } from "../settings/actions.ts";
+import { providerCache } from "../../platform/providerCache.ts";
+import { availableFavorites, isFavorite } from "../../stores/favoriteModels.ts";
+import { orchestration, providers } from "../../stores/host.ts";
+import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
+import { effectiveModelProviders } from "../../stores/providerCache.ts";
+import {
+  enabledProviders,
+  isProviderDisabled,
+  providerCapabilities,
+  providerDisplayName,
+} from "../../stores/providerMeta.ts";
+import {
+  referenceModelForProvider,
+  resolveEffortForModel,
+  resolveModelSwitchEffort,
+} from "../../stores/providerEfforts.ts";
+import {
+  favoriteModels,
+  providerEfforts,
+  rememberProviderEffort,
+  rememberProviderEffortIfMissing,
+  toggleFavoriteModel,
+} from "../../stores/ui.ts";
+import { carrySelection } from "./composerText.ts";
+import {
+  activeCyberProgram,
+  cyberProgramLabel,
+  effortAt,
+  effortCapsuleShadow,
+  effortFlowSilkGradient,
+  effortIndex,
+  effortOrbPrimaryGradient,
+  effortOrbSecondaryGradient,
+  effortProgress,
+  effortSheenGradient,
+  effortSilkGradient,
+  effortThumbShadow,
+  effortTone,
+  resolvedEffortForDisplay,
+  visibleCyberPrograms,
+} from "./effortPalette.ts";
+
+/** Why a speed tier is not available, by the code the provider reports; unknown codes show as they are. */
+const SPEED_UNAVAILABLE: Record<string, string> = {
+  extra_usage_disabled: "未开启额外用量",
+  fast_mode_disabled: "当前账号未开通",
+  ultrafast_mode_disabled: "当前账号未开通",
+};
+
+export const EFFORT_LABELS: Record<Effort, string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最高",
+  ultra: "Ultra",
+};
+
+export const PERMISSION_LABELS: Record<PermissionMode, string> = {
+  plan: "规划",
+  ask: "审批",
+  auto: "自动",
+  review: "代审",
+  full: "完全访问",
+};
+export const PERMISSION_ORDER: readonly PermissionMode[] = ["plan", "ask", "auto", "review", "full"];
+
+function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | undefined {
+  if (!liveOnly) {
+    const fromEffective = activeProviders()
+      .find((p) => p.provider === selection.provider)
+      ?.models?.find((m) => m.id === selection.model);
+    if (fromEffective) return fromEffective;
+  }
+  return providers()
+    ?.find((p) => p.provider === selection.provider)
+    ?.models?.find((m) => m.id === selection.model);
+}
+
+/** Speed tiers drawn as an icon before the model's name: Claude's `fast` and Codex's `priority` one bolt, Codex's
+ * `ultrafast` two. Other tiers keep their label in the detail. */
+const SPEED_ICONS: Record<string, IconName> = { fast: "bolt", priority: "bolt", ultrafast: "bolts" };
+
+/** A model's name, and its effort and speed tier when set. */
+export function modelLabelParts(
+  selection: ModelSelection,
+  liveOnly = false,
+): {
+  name: string;
+  detail: string;
+  speedIcon: IconName | null;
+} {
+  const info = modelInfo(selection, liveOnly);
+  const effort = selection.effort ?? info?.defaultEffort ?? null;
+  const speedIcon = selection.speed ? (SPEED_ICONS[selection.speed] ?? null) : null;
+  const speed =
+    selection.speed && !speedIcon
+      ? (info?.speeds.find((s) => s.id === selection.speed)?.label ?? selection.speed)
+      : null;
+  // In `liveOnly` mode (Settings › 默认模型), never consult `suco.modelNames` cache: show live catalog label or raw id (R2-3).
+  if (liveOnly) {
+    return {
+      name: info?.label ?? selection.model,
+      detail: [effort ? EFFORT_LABELS[effort] : null, speed].filter(Boolean).join(" "),
+      speedIcon,
+    };
+  }
+  // Until the catalog comes on a first launch, keep text empty so the trigger shows skeleton bars instead of flashing the id.
+  if (modelNamePending(selection)) return { name: "", detail: "", speedIcon: null };
+  return {
+    name: modelDisplayName(selection),
+    detail: [effort ? EFFORT_LABELS[effort] : null, speed].filter(Boolean).join(" "),
+    speedIcon,
+  };
+}
+
+/** Speed tiers billed beyond subscription ask once before turning on. */
+const FAST_CONFIRMED_KEY = "suco.claudeFastConfirmed";
+async function confirmExtraBilling(label: string): Promise<boolean> {
+  try {
+    if ((await Storage.getItem(FAST_CONFIRMED_KEY)) === "1") return true;
+  } catch {
+    // unreadable: ask again
+  }
+  const { action } = await AlertDialog.show({
+    title: `开启 ${label}`,
+    description: `${label} 会按用量额外计费，不计入订阅额度。`,
+    actions: [
+      { id: "on", label: "开启" },
+      { id: "cancel", label: "取消", role: "cancel" },
+    ],
+    closeOnEscape: true,
+  });
+  if (action !== "on") return false;
+  Storage.setItem(FAST_CONFIRMED_KEY, "1").catch(() => {});
+  return true;
+}
+
+/** Another model of a provider: effort follows per-provider memory and cross-provider inheritance; speed/cyber fit target. */
+export function withModel(
+  s: ModelSelection,
+  provider: ProviderId,
+  model: string,
+  liveOnly = false,
+  preview?: { effort?: Effort; speed?: string | null; cyber?: string | null },
+): ModelSelection | null {
+  const snapshots = liveOnly ? liveActiveProviders() : activeProviders();
+  const next = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
+  if (!next) return null;
+  const currentInfo = modelInfo(s, liveOnly);
+  const currentEffort = s.effort ?? currentInfo?.defaultEffort ?? null;
+  const carried = carrySelection(s, provider, model, next, providerCapabilities(provider, snapshots).ultracode);
+  const switched = resolveModelSwitchEffort({
+    fromProvider: s.provider,
+    fromExplicitEffort: s.effort,
+    fromEffectiveEffort: currentEffort,
+    fromEffortInherited: Boolean(s.effortInherited),
+    targetProvider: provider,
+    targetModel: next,
+    remembered: untracked(providerEfforts),
+  });
+  const previewEffort =
+    preview?.effort !== undefined && next.efforts.includes(preview.effort) ? preview.effort : undefined;
+  const effort = previewEffort ?? switched.effort;
+  const effortInherited = previewEffort !== undefined ? false : switched.effortInherited;
+  let speed = carried.speed;
+  if (
+    preview?.speed !== undefined &&
+    (preview.speed === null || next.speeds.some((x) => x.id === preview.speed && x.available !== false))
+  ) {
+    speed = preview.speed;
+  }
+  let cyber = carried.cyber;
+  if (preview?.cyber !== undefined) {
+    const allowed = visibleCyberPrograms(next.cyberPrograms);
+    if (preview.cyber !== null && allowed.includes(preview.cyber)) cyber = preview.cyber;
+  }
+  return {
+    ...carried,
+    effort,
+    speed,
+    ...(cyber !== undefined ? { cyber } : {}),
+    ...(effortInherited ? { effortInherited: true } : {}),
+  };
+}
+
+/** Asks once before turning on an extra-billing speed tier; `false` when the user declined. */
+async function confirmSpeed(s: ModelSelection, speed: string | null, liveOnly = false): Promise<boolean> {
+  const tier = speed ? modelInfo(s, liveOnly)?.speeds.find((x) => x.id === speed) : null;
+  return !tier?.extraBilling || (await confirmExtraBilling(tier.label));
+}
+
+/** Another speed tier (`null`: standard); a tier billed extra asks first. `null` when declined or the model changed. */
+export async function withSpeed(
+  source: ModelSelection | (() => ModelSelection | null),
+  speed: string | null,
+): Promise<ModelSelection | null> {
+  const read = () => (typeof source === "function" ? source() : source);
+  const before = read();
+  if (!before || !(await confirmSpeed(before, speed))) return null;
+  const after = read();
+  if (!after || after.provider !== before.provider || after.model !== before.model) return null;
+  if (speed && !modelInfo(after)?.speeds.some((x) => x.id === speed && x.available !== false)) return null;
+  return { ...after, speed };
+}
+
+/** Why a provider's models cannot be chosen now, or `null` when they can (the onboarding's words for its states). */
+function unavailableReason(snapshot: ProviderSnapshot): { text: string; detail?: string } | null {
+  switch (snapshot.status.state) {
+    case "ready":
+      if (snapshot.discoveryError !== null) return { text: "读取模型失败", detail: snapshot.discoveryError };
+      if (snapshot.models === null) return { text: "正在读取模型…" };
+      return snapshot.models.length === 0 ? { text: "没有可用模型" } : null;
+    case "checking":
+      return { text: "检测中…" };
+    case "not_installed":
+      return { text: "未安装" };
+    case "not_logged_in":
+      return { text: "未登录" };
+    case "version_too_old":
+      return { text: "版本过旧" };
+    case "error":
+      return { text: "检测失败", detail: snapshot.status.message };
+  }
+}
+
+const SKELETON_PULSE_HALF_MS = 900;
+const SKELETON_MIN_OPACITY = 0.45;
+const SKELETON_MAX_OPACITY = 0.85;
+const SKELETON_STATIC_OPACITY = 0.65;
+
+/** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
+function useSkeletonPulse(): AnimatedValue {
+  const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
+  effect(() => {
+    if (reduceMotion()) {
+      opacity.set(SKELETON_STATIC_OPACITY);
+      return;
+    }
+    opacity.set(SKELETON_MIN_OPACITY);
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, {
+          toValue: SKELETON_MAX_OPACITY,
+          duration: SKELETON_PULSE_HALF_MS,
+          easing: "easeInOut",
+        }),
+        Animated.timing(opacity, {
+          toValue: SKELETON_MIN_OPACITY,
+          duration: SKELETON_PULSE_HALF_MS,
+          easing: "easeInOut",
+        }),
+      ]),
+    );
+    void pulse.start();
+    cleanup(() => pulse.stop());
+  });
+  return opacity;
+}
+
+/** Compact placeholder bars inside `PickerTrigger` while a known selection's catalog name is still loading. */
+function PickerTriggerSkeletonBars() {
+  const opacity = useSkeletonPulse();
+  return (
+    <View class="flex-row items-center gap-1.5" style={{ opacity }}>
+      <View class="h-3 w-[72px] rounded-full bg-foreground/10" />
+      <View class="h-3 w-[18px] rounded-full bg-foreground/10" />
+    </View>
+  );
+}
+
+/** Cold-start placeholder matching `PickerTrigger`'s height while providers and model catalogs are still loading. */
+export function ModelPickerSkeleton() {
+  const opacity = useSkeletonPulse();
+  return (
+    <View
+      accessibilityLabel="正在加载模型"
+      class="h-8 flex-row items-center gap-1.5 rounded-lg px-2"
+      style={{ opacity }}
+    >
+      <View class="h-[14px] w-[14px] rounded-full bg-foreground/10" />
+      <View class="h-3 w-[76px] rounded-full bg-foreground/10" />
+      <View class="h-3 w-[18px] rounded-full bg-foreground/10" />
+    </View>
+  );
+}
+
+function PickerTrigger(props: {
+  text: string;
+  /** After the text, dimmer: a model's effort and speed tier. */
+  detail?: string;
+  warning?: boolean;
+  open?: boolean;
+  provider?: ProviderId;
+  icon?: IconName;
+  /** Right before the text: a model's speed tier (`SPEED_ICONS`). */
+  badge?: IconName | null;
+  /** Model catalog still loading on first launch: show pulsing placeholder bars until the name arrives. */
+  loading?: boolean;
+}) {
+  return (
+    <View
+      class={`min-h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-lg px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
+    >
+      <If when={props.provider}>{(provider) => <ProviderIcon provider={provider()} size={14} />}</If>
+      <If when={props.badge}>{(badge) => <Icon name={badge()} size={12} class="text-muted-foreground" />}</If>
+      <If when={props.icon}>
+        {(icon) => <Icon name={icon()} size={16} class={props.warning ? "text-[#E58C82]" : "text-muted-foreground"} />}
+      </If>
+      <If
+        when={props.loading}
+        else={
+          <>
+            <If when={props.text}>
+              <Text
+                class={`min-w-0 shrink line-clamp-1 ${uiText(13.5)} ${props.warning ? "text-[#E58C82]" : "text-muted-foreground"}`}
+              >
+                {props.text}
+              </Text>
+            </If>
+            <If when={props.detail}>{(detail) => <Text class={`${uiText(13.5)} text-faint`}>{detail()}</Text>}</If>
+          </>
+        }
+      >
+        <PickerTriggerSkeletonBars />
+      </If>
+      <Icon name="chevronDown" size={12} class={props.warning ? "text-[#E58C82] opacity-70" : "text-faint"} />
+    </View>
+  );
+}
+
+const sliderNumericValue = (value: number | [number, number]): number => (Array.isArray(value) ? value[0] : value);
+
+/** Continuous Liquid Silk GPU animation cycles (ms): linear silk ribbon + non-commensurate counter-drifting orbs. */
+const EFFORT_SILK_DURATION_MS = 4800;
+const EFFORT_ORB1_HALF_MS = 2100;
+const EFFORT_ORB2_HALF_MS = 2800;
+
+type CommitStatus = "applied" | "noop" | "failed";
+
+/** 18pt thick capsule effort slider with Quiet Luxury mineral silk gradient and ambient glow. */
+function EffortSlider(props: {
+  model: ModelInfo;
+  modelKey: string;
+  effort: Effort | null;
+  onChoose: (effort: Effort) => Promise<CommitStatus>;
+}) {
+  const dragEffort = signal<Effort | null>(null);
+  const pendingEffort = signal<{ modelKey: string; effort: Effort; seq: number } | null>(null);
+  let commitSeq = 0;
+  let disposed = false;
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  cleanup(() => {
+    disposed = true;
+    clearTimeout(settleTimer);
+  });
+
+  effect(() => {
+    const key = props.modelKey;
+    const settled = props.effort;
+    untracked(() => {
+      const pending = pendingEffort();
+      if (pending && (pending.modelKey !== key || pending.effort === settled)) {
+        clearTimeout(settleTimer);
+        pendingEffort.set(null);
+      }
+      if (dragEffort() !== null && !props.model.efforts.includes(dragEffort()!)) {
+        dragEffort.set(null);
+      }
+    });
+  });
+
+  const shownEffort = (): Effort | null => {
+    const dragged = dragEffort();
+    if (dragged && props.model.efforts.includes(dragged)) return dragged;
+    const pending = pendingEffort();
+    if (pending && pending.modelKey === props.modelKey && props.model.efforts.includes(pending.effort)) {
+      return pending.effort;
+    }
+    return resolvedEffortForDisplay(props.model.efforts, props.effort, props.model.defaultEffort);
+  };
+
+  const activeIdx = () => {
+    const shown = shownEffort();
+    return shown === null ? 0 : effortIndex(props.model.efforts, shown, props.model.defaultEffort);
+  };
+  const progress = () => effortProgress(activeIdx(), props.model.efforts.length);
+  const tone = () => {
+    const shown = shownEffort();
+    return shown === null ? null : effortTone(shown, colorScheme());
+  };
+  const dragging = () => dragEffort() !== null;
+  const singleTier = () => props.model.efforts.length <= 1;
+  const fillWidth = signal(0);
+  const fillMeasured = signal(false);
+  const hasTone = computed(() => tone() !== null);
+
+  // Layer 1: continuous seamless mineral silk ribbon (2x cycle width so translateX(0) == translateX(-cycleW)).
+  const silkCycleW = () => Math.max(fillWidth(), 80);
+  const silkPhase = new AnimatedValue(0);
+  const silkX = () => silkPhase.mul(-silkCycleW());
+
+  // Layer 2: primary pearlescent soft-light orb drifting left ↔ right.
+  const orb1Phase = new AnimatedValue(0);
+  const orb1X = () => orb1Phase.mul(Math.max(fillWidth() - 20, 8) + 18).sub(18);
+  const orb1ScaleX = () => Math.max(1.2, (fillWidth() * 0.56) / 38);
+  const orb1Opacity = orb1Phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.55, 0.92, 0.55] });
+  const orb1ScaleY = orb1Phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.95, 1.12, 0.95] });
+
+  // Layer 3: counter-drifting pearlescent orb blended with plus-lighter on a non-commensurate cycle.
+  const orb2Phase = new AnimatedValue(0);
+  const orb2X = () => {
+    const startX = Math.max(fillWidth() - 16, 10);
+    return orb2Phase.mul(-16 - startX).add(startX);
+  };
+  const orb2ScaleX = () => Math.max(1.0, (fillWidth() * 0.42) / 34);
+  const orb2Opacity = orb2Phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0.38, 0.78, 0.38] });
+  const orb2ScaleY = orb2Phase.interpolate({ inputRange: [0, 0.5, 1], outputRange: [1.05, 0.92, 1.05] });
+
+  effect(() => {
+    if (reduceMotion() || !hasTone() || !fillMeasured()) return;
+    silkPhase.set(0);
+    orb1Phase.set(0);
+    orb2Phase.set(0);
+    const silkLoop = Animated.loop(
+      Animated.timing(silkPhase, { toValue: 1, duration: EFFORT_SILK_DURATION_MS, easing: "linear" }),
+      { resetBeforeIteration: true },
+    );
+    const orb1Loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(orb1Phase, { toValue: 1, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut" }),
+        Animated.timing(orb1Phase, { toValue: 0, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut" }),
+      ]),
+    );
+    const orb2Loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(orb2Phase, { toValue: 1, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut" }),
+        Animated.timing(orb2Phase, { toValue: 0, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut" }),
+      ]),
+    );
+    void silkLoop.start();
+    void orb1Loop.start();
+    void orb2Loop.start();
+    cleanup(() => {
+      silkLoop.stop();
+      orb1Loop.stop();
+      orb2Loop.stop();
+    });
+  });
+
+  const commit = (next: Effort) => {
+    const seq = ++commitSeq;
+    const key = props.modelKey;
+    clearTimeout(settleTimer);
+    dragEffort.set(null);
+    pendingEffort.set({ modelKey: key, effort: next, seq });
+    void props.onChoose(next).then((status) => {
+      if (disposed) return;
+      const cur = pendingEffort();
+      if (!cur || cur.seq !== seq) return;
+      if (status !== "applied" || props.effort === next) {
+        pendingEffort.set(null);
+        return;
+      }
+      // Applied commits normally arrive on the same or next WS tick; clear if a caller never echoes the change.
+      settleTimer = setTimeout(() => {
+        if (!disposed && pendingEffort()?.seq === seq) pendingEffort.set(null);
+      }, 1000);
+    });
+  };
+
+  return (
+    <View class="gap-1.5 py-2">
+      <View class="flex-row items-center justify-between px-2.5">
+        <Text class="text-[13px] font-medium text-popover-foreground">推理强度</Text>
+        <If when={shownEffort() === null}>
+          <Text class="text-xs text-faint">默认</Text>
+        </If>
+      </View>
+
+      {/* Thick 18pt capsule track with unclipped ambient glow and native Slider hit/drag/keyboard behavior. */}
+      <View class="relative mx-2.5 h-7 justify-center">
+        {/* Recessed track rail with subtle step tick dots aligned to thumb stops (x=18pt..width-9pt). */}
+        <View
+          class="absolute inset-x-0 top-[5px] h-[18px] rounded-full bg-foreground/[0.08] dark:bg-white/[0.09]"
+          style={{
+            boxShadow:
+              colorScheme() === "dark"
+                ? "inset 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 0 0 0.5px rgba(255, 255, 255, 0.06)"
+                : "inset 0 1px 2px rgba(0, 0, 0, 0.1), inset 0 0 0 0.5px rgba(0, 0, 0, 0.06)",
+          }}
+        >
+          <If when={!singleTier()}>
+            <View class="h-full flex-row items-center justify-between pl-[16px] pr-[7px]">
+              <Each of={props.model.efforts}>
+                {() => <View class="size-[4px] rounded-full bg-foreground/20 dark:bg-white/20" />}
+              </Each>
+            </View>
+          </If>
+        </View>
+
+        {/* Filled silk gradient capsule: shown when a concrete effort is active; omitted when provider default is unspecified. */}
+        <If when={tone()}>
+          {(activeTone) => (
+            <View class="absolute inset-x-0 top-[5px] h-[18px] flex-row items-center">
+              <View
+                class="relative h-[18px] rounded-full"
+                onLayout={({ bounds }) => {
+                  fillWidth.set(bounds.size.width);
+                  if (bounds.size.width > 0 && !untracked(fillMeasured)) fillMeasured.set(true);
+                }}
+                style={{
+                  flexBasis: 27,
+                  flexGrow: progress(),
+                  flexShrink: 0,
+                  backgroundImage: effortSilkGradient(activeTone()),
+                  boxShadow: effortCapsuleShadow(activeTone(), colorScheme(), dragging()),
+                  ...(!reduceMotion() ? { transitionProperty: "box-shadow", transitionDuration: 180 } : {}),
+                }}
+              >
+                <View class="absolute inset-0 overflow-hidden rounded-full" style={{ pointerEvents: "none" }}>
+                  <If when={!reduceMotion() && fillMeasured()}>
+                    <View
+                      class="absolute inset-y-0 left-0"
+                      style={{
+                        width: silkCycleW() * 2,
+                        backgroundImage: effortFlowSilkGradient(activeTone()),
+                        transform: [{ translateX: silkX() }],
+                      }}
+                    />
+                    <View
+                      class="absolute"
+                      style={{
+                        top: -10,
+                        left: 0,
+                        width: 38,
+                        height: 38,
+                        borderRadius: 19,
+                        mixBlendMode: "soft-light",
+                        backgroundImage: effortOrbPrimaryGradient(activeTone(), colorScheme()),
+                        opacity: orb1Opacity,
+                        transform: [{ translateX: orb1X() }, { scaleX: orb1ScaleX() }, { scaleY: orb1ScaleY }],
+                      }}
+                    />
+                    <View
+                      class="absolute"
+                      style={{
+                        top: -8,
+                        left: 0,
+                        width: 34,
+                        height: 34,
+                        borderRadius: 17,
+                        mixBlendMode: "plus-lighter",
+                        backgroundImage: effortOrbSecondaryGradient(activeTone(), colorScheme()),
+                        opacity: orb2Opacity,
+                        transform: [{ translateX: orb2X() }, { scaleX: orb2ScaleX() }, { scaleY: orb2ScaleY }],
+                      }}
+                    />
+                  </If>
+                  <View
+                    class="absolute inset-0 rounded-full"
+                    style={{ backgroundImage: effortSheenGradient(colorScheme()) }}
+                  />
+                </View>
+              </View>
+              <View style={{ flexBasis: 0, flexGrow: Math.max(0, 1 - progress()), flexShrink: 0 }} />
+            </View>
+          )}
+        </If>
+
+        {/* Native Slider aligned with the capsule geometry (thumb center from x=18pt to width-9pt). */}
+        <Slider
+          accessibilityLabel={`推理强度，当前为${shownEffort() === null ? "默认" : EFFORT_LABELS[shownEffort()!]}`}
+          min={0}
+          max={singleTier() ? 1 : props.model.efforts.length - 1}
+          step={1}
+          value={singleTier() ? 1 : activeIdx()}
+          disabled={singleTier()}
+          trackClass="h-7 w-full justify-center pl-[18px] pr-[9px]"
+          indicatorClass="h-[18px] w-full rounded-full"
+          rangeClass="h-[18px] rounded-full"
+          thumbClass={
+            shownEffort() === null
+              ? "size-[14px] rounded-full bg-transparent focus-visible:outline-2 focus-visible:outline-ring"
+              : "size-[14px] rounded-full bg-white focus-visible:outline-2 focus-visible:outline-ring"
+          }
+          thumbStyle={
+            tone()
+              ? {
+                  boxShadow: effortThumbShadow(tone()!, colorScheme(), dragging()),
+                  borderWidth: 0.5,
+                  borderColor: "rgba(255, 255, 255, 0.92)",
+                }
+              : undefined
+          }
+          onChange={({ value }) => {
+            const next = effortAt(props.model.efforts, sliderNumericValue(value));
+            if (next) dragEffort.set(next);
+          }}
+          onChangeEnd={({ value }) => {
+            const next = effortAt(props.model.efforts, sliderNumericValue(value));
+            dragEffort.set(null);
+            if (next) commit(next);
+          }}
+        />
+      </View>
+
+      {/* Clickable step labels: equal 36pt slots with pl=10/pr=1 center every label directly under its thumb stop. */}
+      <View
+        class={`flex-row items-center ${singleTier() ? "justify-end pr-[1px]" : "justify-between pl-[10px] pr-[1px]"}`}
+      >
+        <Each of={props.model.efforts}>
+          {(e) => {
+            const selected = () => shownEffort() === e();
+            return (
+              <Button
+                accessibilityLabel={`${EFFORT_LABELS[e()]}${e() === props.model.defaultEffort ? "（默认）" : ""}`}
+                role="radio"
+                selected={selected()}
+                onPress={() => commit(e())}
+                class="group w-[36px] items-center justify-center rounded-md py-0.5 hover:bg-accent"
+              >
+                <Text
+                  class={
+                    selected()
+                      ? "text-[11px] font-semibold leading-4"
+                      : "text-[11px] leading-4 text-faint group-hover:text-muted-foreground"
+                  }
+                  style={selected() && tone() ? { color: tone()!.label } : undefined}
+                >
+                  {EFFORT_LABELS[e()]}
+                </Text>
+              </Button>
+            );
+          }}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+/** Standard and the model's other speed tiers side by side (`Fast Mode`). */
+function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: (speed: string | null) => void }) {
+  const tiers = () => [
+    { id: null as string | null, label: "标准", available: true, reason: undefined as string | undefined },
+    ...props.model.speeds.map((s) => ({
+      id: s.id as string | null,
+      label: s.label,
+      available: s.available !== false,
+      reason:
+        s.available === false
+          ? s.disabledReason
+            ? (SPEED_UNAVAILABLE[s.disabledReason] ?? s.disabledReason)
+            : "当前账号不可用"
+          : undefined,
+    })),
+  ];
+  return (
+    <View class="flex-row items-center gap-2 px-2.5 py-1">
+      <View class="flex-1 flex-row items-center gap-1.5">
+        <Icon name="bolt" size={12} class={props.speed ? "text-primary" : "text-muted-foreground"} />
+        <Text class="text-[13px] text-popover-foreground">Fast Mode</Text>
+      </View>
+      <View class="flex-row rounded-lg bg-muted p-0.5">
+        <Each of={tiers()}>
+          {(t) => (
+            <Button
+              accessibilityLabel={t().reason ? `${t().label}：${t().reason}` : t().label}
+              role="radio"
+              selected={props.speed === t().id}
+              disabled={!t().available}
+              tooltip={t().reason}
+              onPress={() => props.onChoose(t().id)}
+              class={`rounded-md px-2 py-1 disabled:opacity-40 ${props.speed === t().id ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
+            >
+              <Text
+                class={`text-xs ${props.speed === t().id ? "font-medium text-foreground" : "text-muted-foreground"}`}
+              >
+                {t().label}
+              </Text>
+            </Button>
+          )}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+/** Cyber access program selector (shown only when the model offers more than one tier). */
+function CyberRow(props: {
+  programs: readonly string[];
+  cyber: string | null | undefined;
+  onChoose: (program: string) => void;
+}) {
+  const current = () => activeCyberProgram(props.cyber, props.programs);
+  return (
+    <View class="flex-row items-center gap-2 px-2.5 py-1">
+      <View class="flex-1 flex-row items-center gap-1.5">
+        <Icon name="shield" size={12} class={current() !== "standard" ? "text-primary" : "text-muted-foreground"} />
+        <Text class="text-[13px] text-popover-foreground">Cyber</Text>
+      </View>
+      <View class="flex-row rounded-lg bg-muted p-0.5">
+        <Each of={props.programs}>
+          {(p) => {
+            const selected = () => current() === p();
+            const label = () => cyberProgramLabel(p());
+            return (
+              <Button
+                accessibilityLabel={`Cyber ${label()}`}
+                role="radio"
+                selected={selected()}
+                onPress={() => props.onChoose(p())}
+                class={`rounded-md px-2 py-1 ${selected() ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
+              >
+                <Text class={`text-xs ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
+                  {label()}
+                </Text>
+              </Button>
+            );
+          }}
+        </Each>
+      </View>
+    </View>
+  );
+}
+
+const disabledProviders = () => orchestration().settings.disabledProviders;
+const liveActiveProviders = () => enabledProviders(providers(), disabledProviders());
+const activeProviders = () => effectiveModelProviders(providers(), providerCache(), disabledProviders());
+
+/** A provider's models when they can be chosen now (enabled and ready, or cached while connecting/checking unless `liveOnly`). */
+function catalog(provider: ProviderId, liveOnly = false) {
+  if (isProviderDisabled(provider, disabledProviders())) return null;
+  const snapshot = (liveOnly ? liveActiveProviders() : activeProviders()).find((p) => p.provider === provider);
+  return snapshot && unavailableReason(snapshot) === null ? snapshot.models : null;
+}
+
+/** Opens the model menu (⌘/); a new `seq` each time. */
+export interface ModelMenuRequest {
+  seq: number;
+}
+
+const FAVORITES_TAB = "__favorites__" as const;
+type PickerTab = typeof FAVORITES_TAB | ProviderId;
+
+/**
+ * The model picker panel: top standalone provider icon bar (`★` favorites first, then enabled providers; optional
+ * "仅本轮" toggle in conversations), active tab's model list, 18pt silk-gradient effort slider, and data-driven
+ * capability rows (Fast Mode, Cyber when >1 option, Ultracode). Choosing a model closes the panel; adjusting effort
+ * or capabilities keeps it open.
+ */
+export function ModelPicker(props: {
+  selection: ModelSelection;
+  onChange: (selection: ModelSelection) => void | Promise<unknown>;
+  /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
+  placement?: "top" | "bottom";
+  align?: "start" | "end";
+  /** In a conversation: the model set for the next message alone, and how to set it. */
+  once?: { model: ModelSelection | null; onChoose: (selection: ModelSelection) => void };
+  /** Opens the menu each time it changes. */
+  request?: ModelMenuRequest | null;
+  /** Read live Host snapshots only (never SWR cache); used by Settings › 默认模型 (R2-3). */
+  liveOnly?: boolean;
+  /** Hide session-only capabilities (`cyber`, `ultracode`) that do not apply to one-off completions (e.g. titles). */
+  hideExtendedCapabilities?: boolean;
+  /** Keep effort changes isolated from global per-provider conversation effort memory. */
+  independentEffort?: boolean;
+}) {
+  const liveOnly = () => Boolean(props.liveOnly);
+  const pickerProviders = () => (liveOnly() ? liveActiveProviders() : activeProviders());
+  const pickerCatalog = (provider: ProviderId) => catalog(provider, liveOnly());
+  const pickerFavorites = () => availableFavorites(favoriteModels(), pickerCatalog);
+  const open = signal(false);
+  /** Choosing a model sets it for the next message alone. */
+  const onceMode = signal(false);
+  /** Currently selected top-bar tab (`FAVORITES_TAB` or a `ProviderId`). */
+  const activeTab = signal<PickerTab | null>(null);
+  /** Transient effort / Fast Mode / Cyber preview overrides while inspecting another provider's tab before picking a model. */
+  const previewEfforts = signal<Readonly<Record<string, Effort>>>({});
+  const previewSpeeds = signal<Readonly<Record<string, string | null>>>({});
+  const previewCybers = signal<Readonly<Record<string, string>>>({});
+  let disposed = false;
+  let pending: Promise<unknown> | null = null;
+  let chainSelection: ModelSelection | null = null;
+  cleanup(() => {
+    disposed = true;
+  });
+  /**
+   * Serialises async commits so each queued edit sees the selection just applied by the previous edit in the chain
+   * even before the Host's WS broadcast echoes back, while failed commits leave `chainSelection` untouched.
+   */
+  const enqueue = (build: (current: ModelSelection) => ModelSelection | null): Promise<CommitStatus> => {
+    const run = async (): Promise<CommitStatus> => {
+      if (disposed) return "noop";
+      const base = chainSelection ?? props.selection;
+      const next = build(base);
+      if (!next) return "noop";
+      try {
+        const result = await props.onChange(next);
+        if (result === false) return "failed";
+        chainSelection = next;
+        return "applied";
+      } catch {
+        return "failed";
+      }
+    };
+    const work = pending ? pending.then(run, run) : run();
+    const tracked = work.finally(() => {
+      if (pending === tracked) {
+        pending = null;
+        chainSelection = null;
+      }
+    });
+    pending = tracked;
+    return work;
+  };
+  const info = () => modelInfo(props.selection, liveOnly());
+  const defaultActiveTab = (): PickerTab | null => {
+    const list = untracked(pickerProviders);
+    if (list.length === 0) return null;
+    const shown = untracked(() => (props.once && onceMode() && props.once.model ? props.once.model : props.selection));
+    const currentAvailable = list.find((s) => s.provider === shown.provider && unavailableReason(s) === null);
+    if (currentAvailable) return currentAvailable.provider;
+    return list.find((s) => unavailableReason(s) === null)?.provider ?? list[0]!.provider;
+  };
+  const resolvedTab = (): PickerTab | null => {
+    const list = pickerProviders();
+    if (list.length === 0) return null;
+    const chosen = activeTab();
+    if (chosen === FAVORITES_TAB) return FAVORITES_TAB;
+    if (chosen && list.some((s) => s.provider === chosen)) return chosen;
+    const currentAvailable = list.find((s) => s.provider === props.selection.provider && unavailableReason(s) === null);
+    if (currentAvailable) return currentAvailable.provider;
+    return list.find((s) => unavailableReason(s) === null)?.provider ?? list[0]!.provider;
+  };
+  const selectedSnapshot = (): ProviderSnapshot | null => {
+    const tab = resolvedTab();
+    if (!tab || tab === FAVORITES_TAB) return null;
+    return pickerProviders().find((s) => s.provider === tab) ?? null;
+  };
+  const chooseModel = (provider: ProviderId, model: string) => {
+    const efforts = untracked(previewEfforts);
+    const speeds = untracked(previewSpeeds);
+    const cybers = untracked(previewCybers);
+    const allowCyber = !props.hideExtendedCapabilities;
+    const preview =
+      provider !== props.selection.provider &&
+      (Object.hasOwn(efforts, provider) ||
+        Object.hasOwn(speeds, provider) ||
+        (allowCyber && Object.hasOwn(cybers, provider)))
+        ? {
+            ...(Object.hasOwn(efforts, provider) ? { effort: efforts[provider] } : {}),
+            ...(Object.hasOwn(speeds, provider) ? { speed: speeds[provider] } : {}),
+            ...(allowCyber && Object.hasOwn(cybers, provider) ? { cyber: cybers[provider] } : {}),
+          }
+        : undefined;
+    if (props.once && untracked(onceMode)) {
+      const entry = pickerCatalog(provider)?.find((m) => m.id === model);
+      const carried = carrySelection(
+        props.selection,
+        provider,
+        model,
+        entry,
+        providerCapabilities(provider, pickerProviders()).ultracode,
+      );
+      const resolvedEffort = resolveEffortForModel({
+        fromProvider: props.selection.provider,
+        fromEffort: effort(),
+        targetProvider: provider,
+        targetModel: entry,
+        remembered: untracked(providerEfforts),
+      });
+      props.once.onChoose({
+        ...carried,
+        effort: resolvedEffort,
+        ...(preview?.speed !== undefined &&
+        entry &&
+        (preview.speed === null || entry.speeds.some((x) => x.id === preview.speed && x.available !== false))
+          ? { speed: preview.speed }
+          : {}),
+        ...(preview?.cyber !== undefined &&
+        entry &&
+        preview.cyber !== null &&
+        visibleCyberPrograms(entry.cyberPrograms).includes(preview.cyber)
+          ? { cyber: preview.cyber }
+          : {}),
+      });
+      return;
+    }
+    let backfill: { provider: ProviderId; effort: Effort } | null = null;
+    void enqueue((current) => {
+      const next = withModel(current, provider, model, liveOnly(), preview);
+      if (next) {
+        const snapshots = liveOnly() ? liveActiveProviders() : activeProviders();
+        const entry = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
+        backfill = resolveModelSwitchEffort({
+          fromProvider: current.provider,
+          fromExplicitEffort: current.effort,
+          fromEffectiveEffort: current.effort ?? modelInfo(current, liveOnly())?.defaultEffort ?? null,
+          fromEffortInherited: Boolean(current.effortInherited),
+          targetProvider: provider,
+          targetModel: entry,
+          remembered: untracked(providerEfforts),
+        }).backfill;
+        if (props.hideExtendedCapabilities) {
+          const { cyber: _cyber, ...rest } = next;
+          return { ...rest, ultracode: false };
+        }
+      }
+      return next;
+    }).then((status) => {
+      if (status === "applied" && backfill && !props.independentEffort) {
+        rememberProviderEffortIfMissing(backfill.provider, backfill.effort);
+      }
+    });
+  };
+  const effort = () => props.selection.effort ?? info()?.defaultEffort ?? null;
+  const chooseEffort = (e: Effort): Promise<CommitStatus> => {
+    const started = props.selection;
+    let matched = false;
+    return enqueue((current) => {
+      if (current.provider !== started.provider || current.model !== started.model) return null;
+      const currentInfo = modelInfo(current, liveOnly());
+      if (currentInfo && !currentInfo.efforts.includes(e)) return null;
+      matched = true;
+      const currentEffort = current.effort ?? currentInfo?.defaultEffort ?? null;
+      if (e === currentEffort && !current.effortInherited) return null;
+      const { effortInherited: _, ...rest } = current;
+      return { ...rest, effort: e };
+    }).then((status) => {
+      if (!disposed && matched && status !== "failed" && !props.independentEffort) {
+        rememberProviderEffort(started.provider, e);
+      }
+      return status;
+    });
+  };
+  const chooseSpeed = async (speed: string | null) => {
+    const started = props.selection;
+    if (speed === started.speed && !pending) return;
+    if (!(await confirmSpeed(started, speed, liveOnly())) || disposed) return;
+    void enqueue((current) => {
+      if (current.provider !== started.provider || current.model !== started.model) return null;
+      if (speed && !modelInfo(current, liveOnly())?.speeds.some((x) => x.id === speed && x.available !== false)) {
+        return null;
+      }
+      return speed === current.speed ? null : { ...current, speed };
+    });
+  };
+  const choosePreviewSpeed = async (provider: ProviderId, model: ModelInfo, speed: string | null) => {
+    const tier = speed ? model.speeds.find((x) => x.id === speed) : null;
+    if (tier?.available === false) return;
+    if (tier?.extraBilling && !(await confirmExtraBilling(tier.label))) return;
+    if (disposed) return;
+    previewSpeeds.set({ ...untracked(previewSpeeds), [provider]: speed });
+  };
+  const chooseCyber = (program: string) => {
+    const started = props.selection;
+    void enqueue((current) => {
+      if (current.provider !== started.provider || current.model !== started.model) return null;
+      const currentInfo = modelInfo(current, liveOnly());
+      const allowed = visibleCyberPrograms(currentInfo?.cyberPrograms);
+      if (!allowed.includes(program)) return null;
+      // Preserve explicit `"standard"` distinctly from omitted/`null` (automatic behavior in Codex).
+      return program === (current.cyber ?? null) ? null : { ...current, cyber: program };
+    });
+  };
+  const choosePreviewCyber = (provider: ProviderId, model: ModelInfo, program: string) => {
+    if (!visibleCyberPrograms(model.cyberPrograms).includes(program)) return;
+    previewCybers.set({ ...untracked(previewCybers), [provider]: program });
+  };
+  const ultracodeOf = (provider: ProviderId) =>
+    Boolean(
+      (pickerProviders().find((p) => p.provider === provider) ?? providers()?.find((p) => p.provider === provider))
+        ?.capabilities.ultracode,
+    );
+  /**
+   * Which model the bottom effort slider and capability rows reflect:
+   * - Current provider tab or Favorites tab: the active selection's model (`kind: "current"`).
+   * - Another available provider tab: that provider's representative model (`kind: "preview"`), so switching tabs
+   *   keeps the effort slider visible with remembered/inherited effort without mutating the current conversation.
+   */
+  const panelTarget = ():
+    | { kind: "current"; provider: ProviderId; model: ModelInfo }
+    | { kind: "preview"; provider: ProviderId; model: ModelInfo }
+    | null => {
+    if (onceMode()) return null;
+    const tab = resolvedTab();
+    if (!tab) return null;
+    if (tab === FAVORITES_TAB || tab === props.selection.provider) {
+      const current = info();
+      return current ? { kind: "current", provider: props.selection.provider, model: current } : null;
+    }
+    const snap = selectedSnapshot();
+    if (!snap || unavailableReason(snap) !== null) return null;
+    const ref = referenceModelForProvider(snap.models);
+    return ref ? { kind: "preview", provider: snap.provider, model: ref } : null;
+  };
+  const targetEffort = (): Effort | null => {
+    const target = panelTarget();
+    if (!target) return null;
+    if (target.kind === "current") return effort();
+    const previewed = previewEfforts()[target.provider];
+    if (previewed && target.model.efforts.includes(previewed)) return previewed;
+    return (
+      resolveEffortForModel({
+        fromProvider: props.selection.provider,
+        fromEffort: effort(),
+        targetProvider: target.provider,
+        targetModel: target.model,
+        remembered: providerEfforts(),
+      }) ?? target.model.defaultEffort
+    );
+  };
+  const targetCyberPrograms = () => visibleCyberPrograms(panelTarget()?.model.cyberPrograms);
+  const hasEffort = () => (panelTarget()?.model.efforts.length ?? 0) > 0;
+  const hasSpeeds = () => (panelTarget()?.model.speeds.length ?? 0) > 0;
+  const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
+  const hasUltracode = () => {
+    if (props.hideExtendedCapabilities) return false;
+    const target = panelTarget();
+    return target?.kind === "current" && ultracodeOf(target.provider);
+  };
+  const hasCapabilities = () => hasSpeeds() || hasCyber() || hasUltracode();
+  /** The check: the model set for the next message while choosing one, else the conversation's. */
+  const isCurrent = (provider: ProviderId, model: string) => {
+    const shown = props.once && onceMode() ? props.once.model : props.selection;
+    return shown?.provider === provider && shown.model === model;
+  };
+  const setOpen = (value: boolean) => {
+    open.set(value);
+    if (value) {
+      activeTab.set(defaultActiveTab());
+    } else {
+      onceMode.set(false);
+      previewEfforts.set({});
+      previewSpeeds.set({});
+      previewCybers.set({});
+    }
+  };
+
+  effect(() => {
+    const request = props.request;
+    if (!request) return;
+    untracked(() => {
+      onceMode.set(false);
+      activeTab.set(defaultActiveTab());
+      open.set(true);
+    });
+  });
+
+  // 1–9 pick a favorite while the menu is open.
+  effect(() => {
+    if (!open()) return;
+    const unbind = keymap.bind(
+      Object.fromEntries(
+        Array.from({ length: 9 }, (_, i) => [
+          String(i + 1),
+          () => {
+            const f = untracked(pickerFavorites).find((x) => x.key === i + 1);
+            if (!f) return;
+            // Chosen as the menu says ("仅本轮发言" or not) before closing it, which turns that off.
+            chooseModel(f.favorite.provider, f.model.id);
+            setOpen(false);
+          },
+        ]),
+      ),
+      { when: "always", overFocused: true },
+    );
+    cleanup(unbind);
+  });
+
+  return (
+    <PopupPanel
+      fixedTypography
+      label="选择模型"
+      placement={props.placement ?? "top"}
+      align={props.align}
+      wide
+      open={open()}
+      onOpenChange={setOpen}
+      trigger={
+        <PickerTrigger
+          open={open()}
+          text={modelLabelParts(props.selection, liveOnly()).name}
+          detail={modelLabelParts(props.selection, liveOnly()).detail}
+          badge={modelLabelParts(props.selection, liveOnly()).speedIcon}
+          provider={props.selection.provider}
+          loading={!liveOnly() && modelNamePending(props.selection)}
+        />
+      }
+    >
+      <If
+        when={pickerProviders().length > 0}
+        else={
+          <View class="gap-2 px-3 py-3">
+            <Text class="text-xs leading-5 text-muted-foreground">没有可用的提供方，请到设置 › 提供方开启</Text>
+            <Button
+              accessibilityLabel="打开提供方设置"
+              onPress={() => {
+                setOpen(false);
+                openSettings("providers");
+              }}
+              class="h-7 self-start justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent"
+            >
+              <Text class="text-xs text-foreground">前往提供方设置</Text>
+            </Button>
+          </View>
+        }
+      >
+        {/* Zone 1: Standalone provider icon buttons (no segmented pill wrapper), ★ favorites first + optional 仅本轮. */}
+        <View class="flex-row items-center justify-between gap-1 px-1 py-0.5">
+          <View class="flex-row items-center gap-1">
+            <Button
+              accessibilityLabel="收藏"
+              tooltip="收藏"
+              role="tab"
+              selected={resolvedTab() === FAVORITES_TAB}
+              onPress={() => activeTab.set(FAVORITES_TAB)}
+              class={`h-7 w-7 items-center justify-center rounded-lg ${
+                resolvedTab() === FAVORITES_TAB ? "bg-foreground/10" : "hover:bg-accent"
+              }`}
+            >
+              <Icon
+                name={resolvedTab() === FAVORITES_TAB ? "starFilled" : "star"}
+                size={16}
+                class={resolvedTab() === FAVORITES_TAB ? "text-primary" : "text-muted-foreground"}
+              />
+            </Button>
+            <Each of={pickerProviders()}>
+              {(snapshot) => {
+                const selected = () => resolvedTab() === snapshot().provider;
+                const name = () => providerDisplayName(snapshot().provider, pickerProviders());
+                const dim = () => unavailableReason(snapshot()) !== null;
+                return (
+                  <Button
+                    accessibilityLabel={name()}
+                    tooltip={name()}
+                    role="tab"
+                    selected={selected()}
+                    onPress={() => activeTab.set(snapshot().provider)}
+                    class={`h-7 w-7 items-center justify-center rounded-lg ${
+                      selected() ? "bg-foreground/10" : "hover:bg-accent"
+                    }`}
+                  >
+                    <ProviderIcon provider={snapshot().provider} size={16} dim={dim()} />
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+          <If when={props.once}>
+            <Button
+              accessibilityLabel="仅本轮发言"
+              tooltip={<TooltipText fixedTypography text="仅本轮发言" />}
+              role="checkbox"
+              selected={onceMode()}
+              onPress={() => onceMode.set(!onceMode())}
+              class={`h-7 flex-row items-center gap-1 rounded-lg px-2 ${
+                onceMode() ? "bg-primary/15" : "hover:bg-accent"
+              }`}
+            >
+              <Icon name="reply" size={12} class={onceMode() ? "text-primary" : "text-muted-foreground"} />
+              <Text class={`text-xs ${onceMode() ? "font-medium text-primary" : "text-muted-foreground"}`}>仅本轮</Text>
+            </Button>
+          </If>
+        </View>
+
+        <PanelDivider />
+
+        {/* Zone 2: Model list for the selected tab only (no folding accordion). */}
+        <If when={resolvedTab() === FAVORITES_TAB}>
+          <If
+            when={pickerFavorites().length > 0}
+            else={
+              <View class="items-center justify-center gap-1.5 px-3 py-6">
+                <Icon name="star" size={16} class="text-faint opacity-60" />
+                <Text class="text-xs text-muted-foreground">点击模型右侧星标即可收藏</Text>
+              </View>
+            }
+          >
+            <Scroll class="max-h-48 shrink">
+              <View class="gap-0.5 pr-2">
+                <Each of={pickerFavorites()}>
+                  {(f) => (
+                    <PanelRow
+                      fixedTypography
+                      label={f().model.label}
+                      leading={<ProviderIcon provider={f().favorite.provider} size={15} />}
+                      value={f().key === null ? undefined : String(f().key)}
+                      radio
+                      checked={isCurrent(f().favorite.provider, f().model.id)}
+                      onSelect={() => {
+                        chooseModel(f().favorite.provider, f().model.id);
+                        setOpen(false);
+                      }}
+                    />
+                  )}
+                </Each>
+              </View>
+            </Scroll>
+          </If>
+        </If>
+
+        <If when={selectedSnapshot()}>
+          {(snapshot) => (
+            <>
+              <View class="flex-row items-center justify-between px-2.5 pb-1 pt-0.5">
+                <Text class="text-xs font-medium text-muted-foreground">
+                  {providerDisplayName(snapshot().provider, pickerProviders())}
+                </Text>
+                <If when={unavailableReason(snapshot()) === null}>
+                  <Text class="text-xs text-faint">{String(snapshot().models?.length ?? 0)}</Text>
+                </If>
+              </View>
+              <If
+                when={unavailableReason(snapshot())}
+                else={
+                  <Scroll class="max-h-48 shrink">
+                    <View class="gap-0.5 pr-2">
+                      {/* A conversation's model the catalog no longer lists still shows, checked. */}
+                      <If
+                        when={
+                          !onceMode() &&
+                          props.selection.provider === snapshot().provider &&
+                          !snapshot().models?.some((m) => m.id === props.selection.model)
+                        }
+                      >
+                        <PanelRow
+                          fixedTypography
+                          label={props.selection.model}
+                          radio
+                          checked
+                          onSelect={() => setOpen(false)}
+                        />
+                      </If>
+                      <Each of={snapshot().models ?? []}>
+                        {(m) => {
+                          const selected = () => isCurrent(snapshot().provider, m().id);
+                          const starred = () => isFavorite(favoriteModels(), snapshot().provider, m().id);
+                          return (
+                            <View
+                              class={`group min-h-9 flex-row items-center rounded-lg pr-1 ${
+                                selected() ? "bg-foreground/10" : "hover:bg-accent"
+                              }`}
+                            >
+                              <Button
+                                accessibilityLabel={m().label}
+                                role="menuitemradio"
+                                selected={selected()}
+                                onPress={() => {
+                                  chooseModel(snapshot().provider, m().id);
+                                  setOpen(false);
+                                }}
+                                class="min-h-9 min-w-0 flex-1 flex-row items-center px-2.5 py-1.5"
+                              >
+                                <Text
+                                  class={`line-clamp-1 text-sm leading-5 text-popover-foreground ${
+                                    selected() ? "font-medium" : ""
+                                  }`}
+                                >
+                                  {m().label}
+                                </Text>
+                              </Button>
+                              <Button
+                                accessibilityLabel={starred() ? `取消收藏 ${m().label}` : `收藏 ${m().label}`}
+                                role="menuitemcheckbox"
+                                selected={starred()}
+                                onPress={() => toggleFavoriteModel(snapshot().provider, m().id)}
+                                class={`h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-foreground/10 focus-visible:opacity-100 ${HOVER_REVEAL} ${
+                                  starred() ? "" : "opacity-0 group-hover:opacity-100"
+                                }`}
+                              >
+                                <Icon
+                                  name={starred() ? "starFilled" : "star"}
+                                  size={16}
+                                  class={starred() ? "text-primary" : "text-faint"}
+                                />
+                              </Button>
+                            </View>
+                          );
+                        }}
+                      </Each>
+                    </View>
+                  </Scroll>
+                }
+              >
+                {(reason) => (
+                  <PanelRow
+                    fixedTypography
+                    label={providerDisplayName(snapshot().provider, providers())}
+                    leading={<ProviderIcon provider={snapshot().provider} size={15} dim />}
+                    value={reason().text}
+                    description={reason().detail}
+                    disabled
+                    onSelect={() => {}}
+                  />
+                )}
+              </If>
+            </>
+          )}
+        </If>
+
+        {/* Zone 3: Reasoning effort thick silk-gradient slider (kept visible across provider & favorites tabs). */}
+        <If when={hasEffort() ? panelTarget() : null}>
+          {(target) => (
+            <>
+              <PanelDivider />
+              <EffortSlider
+                model={target().model}
+                modelKey={
+                  target().kind === "current"
+                    ? `${props.selection.provider}:${props.selection.model}`
+                    : `preview:${target().provider}:${target().model.id}`
+                }
+                effort={targetEffort()}
+                onChoose={(e) => {
+                  const currentTarget = panelTarget();
+                  if (!currentTarget) return Promise.resolve("noop");
+                  if (currentTarget.kind === "preview") {
+                    if (props.independentEffort) {
+                      previewEfforts.set({ ...untracked(previewEfforts), [currentTarget.provider]: e });
+                    } else {
+                      rememberProviderEffort(currentTarget.provider, e);
+                    }
+                    return Promise.resolve("applied");
+                  }
+                  return chooseEffort(e);
+                }}
+              />
+            </>
+          )}
+        </If>
+
+        {/* Zone 4: Data-driven bottom capabilities (reflects the viewed tab's model; omitted when none apply). */}
+        <If when={hasCapabilities() ? panelTarget() : null}>
+          {(target) => (
+            <>
+              <PanelDivider />
+              <View class="gap-0.5 py-0.5">
+                <If when={hasSpeeds()}>
+                  <FastModeRow
+                    model={target().model}
+                    speed={
+                      target().kind === "current" ? props.selection.speed : (previewSpeeds()[target().provider] ?? null)
+                    }
+                    onChoose={(speed) => {
+                      const currentTarget = panelTarget();
+                      if (!currentTarget) return;
+                      if (currentTarget.kind === "preview") {
+                        void choosePreviewSpeed(currentTarget.provider, currentTarget.model, speed);
+                      } else {
+                        void chooseSpeed(speed);
+                      }
+                    }}
+                  />
+                </If>
+                <If when={hasCyber()}>
+                  <CyberRow
+                    programs={targetCyberPrograms()}
+                    cyber={
+                      target().kind === "current" ? props.selection.cyber : (previewCybers()[target().provider] ?? null)
+                    }
+                    onChoose={(program) => {
+                      const currentTarget = panelTarget();
+                      if (!currentTarget) return;
+                      if (currentTarget.kind === "preview") {
+                        choosePreviewCyber(currentTarget.provider, currentTarget.model, program);
+                      } else {
+                        chooseCyber(program);
+                      }
+                    }}
+                  />
+                </If>
+                <If when={hasUltracode()}>
+                  <PanelRow
+                    fixedTypography
+                    label="Ultracode"
+                    checked={props.selection.ultracode}
+                    onSelect={() => {
+                      const started = props.selection;
+                      void enqueue((current) =>
+                        current.provider === started.provider && current.model === started.model
+                          ? { ...current, ultracode: !current.ultracode }
+                          : null,
+                      );
+                    }}
+                  />
+                </If>
+              </View>
+            </>
+          )}
+        </If>
+      </If>
+    </PopupPanel>
+  );
+}
+
+/** What each mode lets the model do: the permission menu's and the settings' line under each mode. */
+export const PERMISSION_HINTS: Record<PermissionMode, string> = {
+  plan: "只读取和分析，先给出计划，你确认后才开始改动",
+  ask: "修改文件、运行命令前都先问你",
+  auto: "项目文件夹内的修改自动通过，越出范围或有风险的操作仍会询问",
+  review: "原本要问你的操作先交给审查模型判断，有风险的会被拦下并转给你",
+  full: "不再询问，可以读写整台电脑并联网",
+};
+
+export function PermissionPicker(props: {
+  mode: PermissionMode;
+  /** What the provider actually applies, when stricter; `null`: as chosen or not known. */
+  applied: PermissionMode | null;
+  /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
+  placement?: "top" | "bottom";
+  onChange: (mode: PermissionMode) => void;
+}) {
+  const shown = () =>
+    props.applied && props.applied !== props.mode
+      ? `${PERMISSION_LABELS[props.mode]}（实际：${PERMISSION_LABELS[props.applied]}）`
+      : PERMISSION_LABELS[props.mode];
+  return (
+    <PopupMenu
+      label="权限模式"
+      placement={props.placement ?? "top"}
+      wide
+      trigger={<PickerTrigger text={shown()} icon="lock" warning={props.mode === "full"} />}
+    >
+      <MenuHeader text="本对话的权限" />
+      <Each of={PERMISSION_ORDER}>
+        {(m) => (
+          <MenuRow
+            label={PERMISSION_LABELS[m()]}
+            description={PERMISSION_HINTS[m()]}
+            warning={m() === "full"}
+            radio
+            checked={props.mode === m()}
+            onSelect={() => {
+              if (m() !== props.mode) props.onChange(m());
+            }}
+          />
+        )}
+      </Each>
+      <MenuDivider />
+      <MenuRow icon="gear" label="默认模式与各 Provider 的设置" onSelect={() => openSettings("permissions")} />
+    </PopupMenu>
+  );
+}
+
+/** ⇧Tab cycles the mode. */
+export function nextPermissionMode(mode: PermissionMode): PermissionMode {
+  return PERMISSION_ORDER[(PERMISSION_ORDER.indexOf(mode) + 1) % PERMISSION_ORDER.length]!;
+}

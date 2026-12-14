@@ -1,0 +1,1640 @@
+import { legacyWorkspaceId } from "../workspaces/binding.ts";
+import type {
+  ResourceRef,
+  FileConflict,
+  FileIdentity,
+  FileToucher,
+  FileTouchSource,
+  GuestTurn,
+  Item,
+  ItemContent,
+  MessageOrigin,
+  ModelSelection,
+  OrchestrationSnapshot,
+  OrchestrationEvent,
+  PauseReason,
+  PermissionMode,
+  ProviderId,
+  Project,
+  Workspace,
+  QueueEntry,
+  RuntimeAnswer,
+  RuntimeRequest,
+  RuntimeRequestRecord,
+  RequestStatus,
+  ScopeCheck,
+  Task,
+  TaskContextMode,
+  TaskSource,
+  TaskStatus,
+  Thread,
+  ThreadGroup,
+  ThreadHistory,
+  ThreadOrigin,
+  TokenUsage,
+  Turn,
+  TurnChecklist,
+  TurnHandoff,
+  TurnRequester,
+  TurnStatus,
+} from "@suco/protocol";
+import {
+  TurnCapture,
+  cutText,
+  DEFAULT_SETTINGS,
+  FILE_CONFLICT_SHOW_MS,
+  FILE_TOUCHED_BY_MAX,
+  Settings,
+  SideAnchor,
+  TASK_WAVE_TITLE_MAX_LENGTH,
+  TurnChecklist as TurnChecklistSchema,
+} from "@suco/protocol";
+import { type MessageSearchOptions, searchMessages } from "../search/messages.ts";
+import type { Database } from "../storage/db.ts";
+
+/** The latest change a conversation recorded of a file (`file_touches`). */
+export interface FileTouch {
+  threadId: string;
+  path: string;
+  projectId: string;
+  turnId: string | null;
+  source: FileTouchSource;
+  touchedAt: number;
+  /** The latest `tool` record's own time, independent of a later checkpoint merge. */
+  toolAt: number | null;
+}
+
+interface FileTouchRow {
+  thread_id: string;
+  path: string;
+  project_id: string;
+  turn_id: string | null;
+  source: FileTouchSource;
+  touched_at: number;
+  tool_at: number | null;
+}
+
+const toFileTouch = (r: FileTouchRow): FileTouch => ({
+  threadId: r.thread_id,
+  path: r.path,
+  projectId: r.project_id,
+  turnId: r.turn_id,
+  source: r.source,
+  touchedAt: r.touched_at,
+  toolAt: r.tool_at,
+});
+
+interface FileConflictRow {
+  thread_id: string;
+  other_thread_id: string;
+  path: string;
+  project_id: string;
+  touched_at: number;
+  other_touched_at: number;
+  notified_at: number | null;
+}
+
+const toFileConflict = (r: FileConflictRow): FileConflict => ({
+  threadId: r.thread_id,
+  otherThreadId: r.other_thread_id,
+  projectId: r.project_id,
+  path: r.path,
+  touchedAt: r.touched_at,
+  otherTouchedAt: r.other_touched_at,
+  notifiedAt: r.notified_at,
+});
+
+interface ProjectRow {
+  id: string;
+  name: string;
+  default_workspace_id: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface GroupRow {
+  id: string;
+  name: string;
+  created_at: number;
+  updated_at: number;
+}
+
+const toGroup = (r: GroupRow): ThreadGroup => ({
+  id: r.id,
+  name: r.name,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+interface ThreadRow {
+  workspace_id: string;
+  id: string;
+  project_id: string | null;
+  title: string;
+  parent_thread_id: string | null;
+  root_thread_id: string;
+  depth: number;
+  origin: string;
+  model: string;
+  permission_mode: string;
+  pinned_at: number | null;
+  archived_at: number | null;
+  archived_with: string | null;
+  context_clear_pending: number;
+  user_messaged_at: number | null;
+  promoted_at: number | null;
+  parent_summary_through: number | null;
+  parent_summary_after: number | null;
+  group_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface TurnRow {
+  workspace_id: string;
+  workspace_version: number;
+  id: string;
+  thread_id: string;
+  ordinal: number;
+  status: string;
+  requested_by: string;
+  fresh_context: number;
+  undone_at: number | null;
+  handoff: string | null;
+  checklist: string | null;
+  task_id: string | null;
+  generation: number | null;
+  guest: string | null;
+  model: string;
+  native_turn_id: string | null;
+  interrupt_requested_at: number | null;
+  error: string | null;
+  usage: string | null;
+  created_at: number;
+  started_at: number | null;
+  completed_at: number | null;
+}
+
+interface ItemRow {
+  id: string;
+  thread_id: string;
+  turn_id: string;
+  ordinal: number;
+  content: string;
+  created_at: number;
+  updated_at: number;
+}
+
+interface QueueRow {
+  id: string;
+  thread_id: string;
+  text: string;
+  resources: string;
+  position: number;
+  steering: number;
+  paused_at: number | null;
+  pause_reason: string | null;
+  origin: string;
+  task_id: string | null;
+  generation: number | null;
+  message_references: string;
+  guest: string | null;
+  created_at: number;
+}
+
+interface RequestRow {
+  runtime_instance_id: string | null;
+  pending_version: number;
+  id: string;
+  thread_id: string;
+  turn_id: string | null;
+  ordinal: number;
+  request: string;
+  status: string;
+  answer: string | null;
+  delivery_status: string | null;
+  created_at: number;
+  closed_at: number | null;
+}
+
+const toProject = (r: ProjectRow): Project => ({
+  id: r.id,
+  name: r.name,
+  defaultWorkspaceId: r.default_workspace_id,
+  createdAt: r.created_at,
+});
+
+/** A turn's package as recorded; those from before `fromParent` was kept were all the thread's own. */
+function toHandoff(json: string): TurnHandoff {
+  const handoff = JSON.parse(json) as Omit<TurnHandoff, "fromParent"> & { fromParent?: boolean };
+  return { ...handoff, fromParent: handoff.fromParent ?? false };
+}
+
+/** A turn's progress checklist snapshot as recorded; logs context and falls back to `null` if malformed. */
+function toChecklist(json: string | null, turnId: string): TurnChecklist | null {
+  if (json === null) return null;
+  try {
+    const parsed = TurnChecklistSchema.safeParse(JSON.parse(json));
+    if (parsed.success) return parsed.data;
+    console.error(`[readModel] invalid checklist on turn ${turnId}: ${parsed.error.message}`);
+    return null;
+  } catch (error) {
+    console.error(
+      `[readModel] malformed checklist JSON on turn ${turnId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
+}
+
+const toThread = (r: ThreadRow): Thread => ({
+  id: r.id,
+  workspaceId: r.workspace_id,
+  projectId: r.project_id,
+  title: r.title,
+  parentThreadId: r.parent_thread_id,
+  rootThreadId: r.root_thread_id,
+  depth: r.depth,
+  origin: r.origin as ThreadOrigin,
+  model: JSON.parse(r.model) as ModelSelection,
+  permissionMode: r.permission_mode as PermissionMode,
+  pinnedAt: r.pinned_at,
+  archivedAt: r.archived_at,
+  archivedWith: r.archived_with,
+  contextClearPending: r.context_clear_pending === 1,
+  userMessagedAt: r.user_messaged_at,
+  promotedAt: r.promoted_at,
+  parentSummaryThrough: r.parent_summary_through,
+  parentSummaryAfter: r.parent_summary_after,
+  groupId: r.group_id,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+/**
+ * Rows (alias `alias`) in (`:after`, `:before`) of `:thread` that the provider conversation `:conversation` has not
+ * seen: it did not run their turn and was not handed their range.
+ */
+const unseen = (alias: string) => `
+    ${alias}.thread_id = :thread AND ${alias}.ordinal > :after AND ${alias}.ordinal < :before
+    AND NOT EXISTS (SELECT 1 FROM turns c WHERE c.id = ${alias}.turn_id AND c.conversation = :conversation
+      AND c.started_at IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM turns h WHERE h.thread_id = :thread AND h.conversation = :conversation
+      AND h.handoff IS NOT NULL AND ${alias}.ordinal > json_extract(h.handoff, '$.after')
+      AND ${alias}.ordinal <= json_extract(h.handoff, '$.through'))`;
+
+/** Records a handoff read left out (only the newest are read): ranges of item ordinals and of failed turns. */
+export interface OlderRecords {
+  count: number;
+  items: { from: number; to: number } | null;
+  errors: { from: number; to: number } | null;
+}
+
+/** What a handoff package is picked from (`handoffSource`). */
+export interface HandoffSource {
+  items: Item[];
+  requests: RuntimeRequestRecord[];
+  turns: Turn[];
+  /** Failed turns' errors, each placed at the turn's last item. */
+  errors: { turn: Turn; at: number }[];
+  /** Records left out before selection: how many, the ordinals of the items and the turns of the errors. */
+  older: OlderRecords | null;
+}
+
+const toTurn = (r: TurnRow): Turn => ({
+  workspaceId: r.workspace_id,
+  workspaceVersion: r.workspace_version,
+  id: r.id,
+  threadId: r.thread_id,
+  ordinal: r.ordinal,
+  status: r.status as TurnStatus,
+  requestedBy: r.requested_by as TurnRequester,
+  model: JSON.parse(r.model) as ModelSelection,
+  freshContext: r.fresh_context === 1,
+  undoneAt: r.undone_at,
+  handoff: r.handoff === null ? null : toHandoff(r.handoff),
+  checklist: toChecklist(r.checklist, r.id),
+  taskId: r.task_id,
+  generation: r.generation,
+  guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
+  nativeTurnId: r.native_turn_id,
+  interruptRequestedAt: r.interrupt_requested_at,
+  error: r.error,
+  usage: r.usage === null ? null : (JSON.parse(r.usage) as TokenUsage),
+  createdAt: r.created_at,
+  startedAt: r.started_at,
+  completedAt: r.completed_at,
+});
+
+const toItem = (r: ItemRow): Item => ({
+  id: r.id,
+  threadId: r.thread_id,
+  turnId: r.turn_id,
+  ordinal: r.ordinal,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+  ...(JSON.parse(r.content) as ItemContent),
+});
+
+const toQueueEntry = (r: QueueRow): QueueEntry => ({
+  id: r.id,
+  threadId: r.thread_id,
+  text: r.text,
+  resources: JSON.parse(r.resources) as ResourceRef[],
+  position: r.position,
+  steering: r.steering === 1,
+  pausedAt: r.paused_at,
+  pauseReason: r.pause_reason as PauseReason | null,
+  origin: r.origin as MessageOrigin,
+  taskId: r.task_id,
+  generation: r.generation,
+  references: JSON.parse(r.message_references) as string[],
+  guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
+  createdAt: r.created_at,
+});
+
+interface TaskRow {
+  id: string;
+  requester_thread_id: string;
+  child_thread_id: string;
+  title: string;
+  task: string;
+  context: string | null;
+  project_id: string | null;
+  target: string;
+  context_mode: string;
+  permission_mode: string;
+  source: string;
+  generation: number;
+  status: string;
+  summary: string | null;
+  error: string | null;
+  outer_task_id: string | null;
+  outer_generation: number | null;
+  started_at: number | null;
+  work_ms: number;
+  result_turn_id: string | null;
+  ordinal: number;
+  created_at: number;
+  updated_at: number;
+  completed_at: number | null;
+  write_scope: string | null;
+  scope_check: string | null;
+  number: number;
+  wave_id: string | null;
+  wave_title: string | null;
+  wave_started_at: number | null;
+}
+
+const toTask = (r: TaskRow): Task => ({
+  id: r.id,
+  requesterThreadId: r.requester_thread_id,
+  childThreadId: r.child_thread_id,
+  title: r.title,
+  task: r.task,
+  context: r.context,
+  projectId: r.project_id,
+  target: JSON.parse(r.target) as ModelSelection,
+  contextMode: r.context_mode as TaskContextMode,
+  permissionMode: r.permission_mode as PermissionMode,
+  writeScope: r.write_scope === null ? null : (JSON.parse(r.write_scope) as string[]),
+  scopeCheck: r.scope_check === null ? null : (JSON.parse(r.scope_check) as ScopeCheck),
+  source: r.source as TaskSource,
+  generation: r.generation,
+  status: r.status as TaskStatus,
+  summary: r.summary,
+  error: r.error,
+  outerTaskId: r.outer_task_id,
+  outerGeneration: r.outer_generation,
+  startedAt: r.started_at,
+  workMs: r.work_ms,
+  resultTurnId: r.result_turn_id,
+  ordinal: r.ordinal,
+  number: r.number,
+  // Written with every task since migration 15, which filled them in for the ones before.
+  waveId: r.wave_id ?? r.id,
+  waveTitle: r.wave_title ?? cutText(r.title, TASK_WAVE_TITLE_MAX_LENGTH, "…"),
+  waveStartedAt: r.wave_started_at ?? r.created_at,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+  completedAt: r.completed_at,
+});
+
+const toRequest = (r: RequestRow): RuntimeRequestRecord => ({
+  runtimeInstanceId: r.runtime_instance_id,
+  pendingVersion: r.pending_version,
+  id: r.id,
+  threadId: r.thread_id,
+  turnId: r.turn_id,
+  ordinal: r.ordinal,
+  request: JSON.parse(r.request) as RuntimeRequest,
+  status: r.status as RequestStatus,
+  answer: r.answer === null ? null : (JSON.parse(r.answer) as RuntimeAnswer),
+  ...(r.delivery_status !== null
+    ? { deliveryStatus: r.delivery_status as RuntimeRequestRecord["deliveryStatus"] }
+    : {}),
+  createdAt: r.created_at,
+  closedAt: r.closed_at,
+});
+
+const workspaceColumns = `SELECT id, environment_id AS environmentId, project_id AS projectId, kind, path, version,
+  source_workspace_id AS sourceWorkspaceId, base_ref AS baseRef, branch, created_at AS createdAt, updated_at AS updatedAt FROM workspaces`;
+
+/** Reads the projections. Synchronous: inside a dispatch it sees the transaction's own writes. */
+export class ReadModel {
+  readonly #db: Database;
+
+  constructor(db: Database) {
+    this.#db = db;
+  }
+
+  workspace(id: string): Workspace | undefined {
+    const row = this.#db.prepare(workspaceColumns + " WHERE id=?").get(id);
+    return row && ({ ...row } as Workspace);
+  }
+
+  requireWorkspace(id: string): Workspace {
+    const workspace = this.workspace(id);
+    if (!workspace) throw new Error(`missing workspace ${id}`);
+    return workspace;
+  }
+
+  workspaces(): Workspace[] {
+    return this.#db
+      .prepare(workspaceColumns + " ORDER BY created_at,id")
+      .all()
+      .map((row) => ({ ...row }) as Workspace);
+  }
+
+  project(id: string): Project | undefined {
+    const row = this.#db.prepare("SELECT * FROM projects WHERE id = ?").get(id) as ProjectRow | undefined;
+    return row && toProject(row);
+  }
+
+  projectByPath(path: string): Project | undefined {
+    const row = this.#db
+      .prepare("SELECT p.* FROM projects p JOIN workspaces w ON p.default_workspace_id=w.id WHERE w.path = ?")
+      .get(path) as ProjectRow | undefined;
+    return row && toProject(row);
+  }
+
+  projects(): Project[] {
+    return (this.#db.prepare("SELECT * FROM projects ORDER BY created_at, id").all() as unknown as ProjectRow[]).map(
+      toProject,
+    );
+  }
+
+  group(id: string): ThreadGroup | undefined {
+    const row = this.#db.prepare("SELECT * FROM groups WHERE id = ?").get(id) as GroupRow | undefined;
+    return row && toGroup(row);
+  }
+
+  /** Sidebar groups, oldest first (as projects are). */
+  groups(): ThreadGroup[] {
+    return (this.#db.prepare("SELECT * FROM groups ORDER BY created_at, id").all() as unknown as GroupRow[]).map(
+      toGroup,
+    );
+  }
+
+  thread(id: string): Thread | undefined {
+    const row = this.#db.prepare("SELECT * FROM threads WHERE id = ?").get(id) as ThreadRow | undefined;
+    return row && toThread(row);
+  }
+
+  threads(): Thread[] {
+    return (this.#db.prepare("SELECT * FROM threads ORDER BY created_at, id").all() as unknown as ThreadRow[]).map(
+      toThread,
+    );
+  }
+
+  artifactHeads(threadId: string) {
+    return this.#db.prepare("SELECT id,head_revision_id FROM artifacts WHERE thread_id=? ORDER BY id").all(threadId);
+  }
+
+  /** Where the side chat `threadId` branched off its main conversation; `null` for any other thread. */
+  sideAnchor(threadId: string): SideAnchor | null {
+    const row = this.#db.prepare("SELECT side_anchor FROM threads WHERE id = ? AND origin = 'side'").get(threadId) as
+      | { side_anchor: string | null }
+      | undefined;
+    return row?.side_anchor ? SideAnchor.parse(JSON.parse(row.side_anchor)) : null;
+  }
+
+  /** The side chat of `ownerThreadId` (one at a time), the newest should there be more. */
+  sideChatOf(ownerThreadId: string): Thread | undefined {
+    const row = this.#db
+      .prepare(
+        "SELECT * FROM threads WHERE parent_thread_id = ? AND origin = 'side' ORDER BY created_at DESC, id DESC LIMIT 1",
+      )
+      .get(ownerThreadId) as ThreadRow | undefined;
+    return row && toThread(row);
+  }
+
+  threadsInProject(projectId: string): Thread[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM threads WHERE project_id = ? ORDER BY created_at, id")
+        .all(projectId) as unknown as ThreadRow[]
+    ).map(toThread);
+  }
+
+  /** Every descendant of `threadId`, parents before children. */
+  descendants(threadId: string): Thread[] {
+    const rows = this.#db
+      .prepare(
+        `WITH RECURSIVE tree(id, level) AS (
+           SELECT id, 1 FROM threads WHERE parent_thread_id = ?
+           UNION ALL
+           SELECT t.id, tree.level + 1 FROM threads t JOIN tree ON t.parent_thread_id = tree.id
+         )
+         SELECT threads.* FROM tree JOIN threads ON threads.id = tree.id ORDER BY tree.level, threads.created_at, threads.id`,
+      )
+      .all(threadId) as unknown as ThreadRow[];
+    return rows.map(toThread);
+  }
+
+  turn(id: string): Turn | undefined {
+    const row = this.#db.prepare("SELECT * FROM turns WHERE id = ?").get(id) as TurnRow | undefined;
+    return row && toTurn(row);
+  }
+
+  /** The thread's pending or running turn; there is at most one. */
+  activeTurn(threadId: string): Turn | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? AND status IN ('pending', 'running')")
+      .get(threadId) as TurnRow | undefined;
+    return row && toTurn(row);
+  }
+
+  activeTurns(): Turn[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM turns WHERE status IN ('pending', 'running') ORDER BY thread_id, ordinal")
+        .all() as unknown as TurnRow[]
+    ).map(toTurn);
+  }
+
+  /** The thread's most recent turn, finished or not. */
+  latestTurn(threadId: string): Turn | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1")
+      .get(threadId) as TurnRow | undefined;
+    return row && toTurn(row);
+  }
+
+  /** The thread's turns from `fromOrdinal` on (all of them for 1), in order. */
+  turnsFrom(threadId: string, fromOrdinal = 1): Turn[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM turns WHERE thread_id = ? AND ordinal >= ? ORDER BY ordinal")
+        .all(threadId, fromOrdinal) as unknown as TurnRow[]
+    ).map(toTurn);
+  }
+
+  /**
+   * The turns that went to the provider conversation `conversation`: it ran them, or was handed their package,
+   * in order, with the provider's id of the last entry each left there (`native_anchor`).
+   */
+  conversationTurns(threadId: string, conversation: string): { turn: Turn; anchor: string | null }[] {
+    return (
+      this.#db
+        .prepare(
+          `SELECT * FROM turns WHERE thread_id = ? AND conversation = ?
+             AND (started_at IS NOT NULL OR handoff IS NOT NULL) ORDER BY ordinal`,
+        )
+        .all(threadId, conversation) as unknown as (TurnRow & { native_anchor: string | null })[]
+    ).map((r) => ({ turn: toTurn(r), anchor: r.native_anchor }));
+  }
+
+  /** The thread's provider conversations as bound now: its main one per provider and its guests'. */
+  conversations(threadId: string): { provider: ProviderId; guestModel: string | null; nativeThreadId: string }[] {
+    const main = this.#db
+      .prepare("SELECT provider, native_thread_id FROM provider_threads WHERE thread_id = ? ORDER BY provider")
+      .all(threadId) as unknown as { provider: ProviderId; native_thread_id: string }[];
+    return [
+      ...main.map((r) => ({ provider: r.provider, guestModel: null, nativeThreadId: r.native_thread_id })),
+      ...this.guestThreads(threadId).map((g) => ({
+        provider: g.provider,
+        guestModel: g.model,
+        nativeThreadId: g.nativeThreadId,
+      })),
+    ];
+  }
+
+  /** The first thread position a turn holds: its earliest item or request. */
+  turnStart(turnId: string): number | null {
+    const row = this.#db
+      .prepare(
+        `SELECT min(o) AS o FROM (SELECT min(ordinal) AS o FROM items WHERE turn_id = ?1
+           UNION ALL SELECT min(ordinal) FROM runtime_requests WHERE turn_id = ?1)`,
+      )
+      .get(turnId) as { o: number | null };
+    return row.o;
+  }
+
+  /** How many messages (the user's and replies with text) the turns from `fromOrdinal` on hold. */
+  messagesFrom(threadId: string, fromOrdinal: number): number {
+    const row = this.#db
+      .prepare(
+        `SELECT count(*) AS n FROM items i JOIN turns t ON t.id = i.turn_id
+         WHERE t.thread_id = ? AND t.ordinal >= ?
+           AND (i.kind = 'user_message' OR (i.kind = 'assistant_message' AND json_extract(i.content, '$.text') != ''))`,
+      )
+      .get(threadId, fromOrdinal) as { n: number };
+    return row.n;
+  }
+
+  nextTurnOrdinal(threadId: string): number {
+    return (
+      this.#db
+        .prepare(
+          `SELECT max(coalesce((SELECT max(ordinal) FROM turns WHERE thread_id = ?1), 0),
+                      coalesce((SELECT turn_ordinal_floor FROM threads WHERE id = ?1), 0)) + 1 AS n`,
+        )
+        .get(threadId) as { n: number }
+    ).n;
+  }
+
+  item(id: string): Item | undefined {
+    const row = this.#db.prepare("SELECT * FROM items WHERE id = ?").get(id) as ItemRow | undefined;
+    return row && toItem(row);
+  }
+
+  /**
+   * Next position in the thread; items, requests and delegation blocks share the sequence. Positions a rollback
+   * discarded stay used (`ordinal_floor`), like turn ordinals (`nextTurnOrdinal`).
+   */
+  nextItemOrdinal(threadId: string): number {
+    return (
+      this.#db
+        .prepare(
+          `SELECT max(coalesce((SELECT max(ordinal) FROM items WHERE thread_id = ?1), 0),
+                      coalesce((SELECT max(ordinal) FROM runtime_requests WHERE thread_id = ?1), 0),
+                      coalesce((SELECT max(ordinal) FROM tasks WHERE requester_thread_id = ?1), 0),
+                      coalesce((SELECT ordinal_floor FROM threads WHERE id = ?1), 0)) + 1 AS n`,
+        )
+        .get(threadId) as { n: number }
+    ).n;
+  }
+
+  /** The user message that started the turn. */
+  turnInput(turnId: string): Item | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM items WHERE turn_id = ? AND kind = 'user_message' ORDER BY ordinal LIMIT 1")
+      .get(turnId) as ItemRow | undefined;
+    return row && toItem(row);
+  }
+
+  /**
+   * The latest request the thread took: a message from the user or a task (or follow-up) from its requester's agent.
+   * Wake-ups are not requests: they carry on the one before; nor is the thread's own agent handing another model the
+   * floor (`invite_reply`): the invited turn carries on the request of the turn that invited it, even when another
+   * message ran in between.
+   */
+  latestRequest(threadId: string): Item | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM items WHERE thread_id = ? AND kind = 'user_message'
+           AND coalesce(json_extract(content, '$.origin'), 'user') <> 'system' AND ${NOT_INVITATION}
+           AND ordinal <= ?
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(threadId, this.#requestBound(threadId)) as ItemRow | undefined;
+    return row && toItem(row);
+  }
+
+  /**
+   * What set the thread's latest work going, for its wave (`waves.ts`): the latest message it took, a wake-up included
+   * when it names the task it reports on (that task's request goes on); otherwise `latestRequest`.
+   */
+  latestWaveMessage(threadId: string): Item | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM items WHERE thread_id = ? AND kind = 'user_message' AND ${NOT_INVITATION} AND ordinal <= ?
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(threadId, this.#requestBound(threadId)) as ItemRow | undefined;
+    const latest = row && toItem(row);
+    if (latest?.kind === "user_message" && (latest.origin !== "system" || latest.taskId !== null)) return latest;
+    return this.latestRequest(threadId);
+  }
+
+  /** Tool calls of the turn still marked running. */
+  runningToolItems(turnId: string): Item[] {
+    return (
+      this.#db
+        .prepare(
+          "SELECT * FROM items WHERE turn_id = ? AND kind = 'tool_call' AND json_extract(content, '$.status') = 'running' ORDER BY ordinal",
+        )
+        .all(turnId) as unknown as ItemRow[]
+    ).map(toItem);
+  }
+
+  /**
+   * Latest provable activity timestamp recorded for `turn` before a Host crash (`host.recover`):
+   * if the turn never left `pending` (`startedAt === null`), returns `turn.createdAt`; otherwise the max of
+   * `turn.startedAt`, `turn.interruptRequestedAt`, `turn.checklist?.updatedAt` (including explicit clears),
+   * its items' `updated_at`, and its requests' timestamps.
+   */
+  turnLastActivityAt(turn: Turn): number {
+    if (turn.startedAt === null) return turn.createdAt;
+    const itemMax = (
+      this.#db.prepare("SELECT max(updated_at) AS at FROM items WHERE turn_id = ?").get(turn.id) as {
+        at: number | null;
+      }
+    ).at;
+    const reqMax = (
+      this.#db
+        .prepare("SELECT max(coalesce(closed_at, created_at)) AS at FROM runtime_requests WHERE turn_id = ?")
+        .get(turn.id) as { at: number | null }
+    ).at;
+    return Math.max(
+      turn.startedAt,
+      turn.interruptRequestedAt ?? 0,
+      turn.checklist?.updatedAt ?? 0,
+      itemMax ?? 0,
+      reqMax ?? 0,
+    );
+  }
+
+  queueEntry(id: string): QueueEntry | undefined {
+    const row = this.#db.prepare("SELECT * FROM queue_entries WHERE id = ?").get(id) as QueueRow | undefined;
+    return row && toQueueEntry(row);
+  }
+
+  /** The thread's queue in run order. */
+  queue(threadId: string): QueueEntry[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM queue_entries WHERE thread_id = ? ORDER BY position, created_at, id")
+        .all(threadId) as unknown as QueueRow[]
+    ).map(toQueueEntry);
+  }
+
+  /** Threads with at least one queued entry. */
+  threadsWithQueue(): string[] {
+    return (
+      this.#db.prepare("SELECT DISTINCT thread_id FROM queue_entries ORDER BY thread_id").all() as unknown as {
+        thread_id: string;
+      }[]
+    ).map((r) => r.thread_id);
+  }
+
+  request(id: string): RuntimeRequestRecord | undefined {
+    const row = this.#db.prepare("SELECT * FROM runtime_requests WHERE id = ?").get(id) as RequestRow | undefined;
+    return row && toRequest(row);
+  }
+
+  /** Pending requests, of one thread or of all. */
+  pendingRequests(threadId?: string): RuntimeRequestRecord[] {
+    const rows = (threadId === undefined
+      ? this.#db.prepare("SELECT * FROM runtime_requests WHERE status = 'pending' ORDER BY created_at, id").all()
+      : this.#db
+          .prepare("SELECT * FROM runtime_requests WHERE thread_id = ? AND status = 'pending' ORDER BY created_at, id")
+          .all(threadId)) as unknown as RequestRow[];
+    return rows.map(toRequest);
+  }
+
+  /** Answered requests whose provider delivery was still in flight (used by `host.recover` -> `uncertain`). */
+  pendingDeliveryRequests(): RuntimeRequestRecord[] {
+    const rows = this.#db
+      .prepare(
+        "SELECT * FROM runtime_requests WHERE status = 'answered' AND delivery_status = 'pending' ORDER BY created_at, id",
+      )
+      .all() as unknown as RequestRow[];
+    return rows.map(toRequest);
+  }
+
+  /** Answered non-delegation request ids in turns `<= throughTurnOrdinal` whose delivery is still `pending`. */
+  pendingDeliveryRequestIdsThrough(threadId: string, throughTurnOrdinal: number): string[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT r.id FROM runtime_requests r
+         JOIN turns t ON t.id = r.turn_id
+         WHERE r.thread_id = ? AND t.ordinal <= ?
+           AND r.status = 'answered' AND r.delivery_status = 'pending'
+           AND json_extract(r.request, '$.kind') <> 'delegation_approval'`,
+      )
+      .all(threadId, throughTurnOrdinal) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  }
+
+  /** Whether any answered non-delegation request in turns `<= throughTurnOrdinal` still has `delivery_status = 'pending'`. */
+  hasPendingDeliveryThrough(threadId: string, throughTurnOrdinal: number): boolean {
+    return this.pendingDeliveryRequestIdsThrough(threadId, throughTurnOrdinal).length > 0;
+  }
+
+  /** Answered non-delegation request ids in `threadId` whose provider delivery is still `pending`. */
+  pendingDeliveryRequestIdsForThread(threadId: string): string[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id FROM runtime_requests
+         WHERE thread_id = ?
+           AND status = 'answered' AND delivery_status = 'pending'
+           AND json_extract(request, '$.kind') <> 'delegation_approval'`,
+      )
+      .all(threadId) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  }
+
+  /** Whether any answered non-delegation request in `threadId` still has `delivery_status = 'pending'`. */
+  hasPendingDeliveryForThread(threadId: string): boolean {
+    return this.pendingDeliveryRequestIdsForThread(threadId).length > 0;
+  }
+
+  /** Is this id already used by a queued message or an item? Message ids are global. */
+  messageIdTaken(id: string): boolean {
+    return (
+      this.#db
+        .prepare("SELECT 1 FROM queue_entries WHERE id = ? UNION ALL SELECT 1 FROM items WHERE id = ?")
+        .get(id, id) !== undefined
+    );
+  }
+
+  /** Where the thread's current provider context starts: the first ordinal of the last `/clear`ed turn, or 1. */
+  contextStart(threadId: string, throughOrdinal?: number): number {
+    const row =
+      throughOrdinal === undefined
+        ? (this.#db
+            .prepare(
+              `SELECT min(i.ordinal) AS o FROM items i WHERE i.turn_id = (
+                 SELECT id FROM turns WHERE thread_id = ? AND fresh_context = 1 ORDER BY ordinal DESC LIMIT 1)`,
+            )
+            .get(threadId) as { o: number | null })
+        : (this.#db
+            .prepare(
+              `SELECT min(i.ordinal) AS o FROM items i WHERE i.turn_id = (
+                 SELECT t.id FROM turns t
+                 WHERE t.thread_id = ? AND t.fresh_context = 1
+                   AND EXISTS (SELECT 1 FROM items it WHERE it.turn_id = t.id AND it.ordinal <= ?)
+                 ORDER BY t.ordinal DESC LIMIT 1)`,
+            )
+            .get(threadId, throughOrdinal) as { o: number | null });
+    return row.o ?? 1;
+  }
+
+  /** Recorded assistant replies of `turnId`, in order (for capturing a mid-turn side-chat snapshot). */
+  turnAssistantReplies(turnId: string): { id: string; text: string }[] {
+    const rows = this.#db
+      .prepare("SELECT id, content FROM items WHERE turn_id = ? AND kind = 'assistant_message' ORDER BY ordinal ASC")
+      .all(turnId) as { id: string; content: string }[];
+    return rows.map((row) => {
+      const parsed = JSON.parse(row.content) as { text?: unknown };
+      return { id: row.id, text: typeof parsed.text === "string" ? parsed.text : "" };
+    });
+  }
+
+  /**
+   * The context use the provider reported at the end of the last turn that ran in the provider conversation
+   * `conversation` (its native thread), when it did: a guest's conversation and the thread's main one each have their
+   * own.
+   */
+  lastContextUse(threadId: string, conversation: string): { tokens: number; window: number } | null {
+    const rows = this.#db
+      .prepare(
+        `SELECT usage FROM turns WHERE thread_id = ? AND conversation = ? AND started_at IS NOT NULL
+           AND usage IS NOT NULL ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .all(threadId, conversation) as { usage: string }[];
+    const usage = rows[0] ? (JSON.parse(rows[0].usage) as TokenUsage) : null;
+    if (!usage || usage.contextTokens === null || usage.contextWindow === null) return null;
+    return { tokens: usage.contextTokens, window: usage.contextWindow };
+  }
+
+  /** The provider conversation the turn ran in or was handed a package for. */
+  turnConversation(turnId: string): string | null {
+    const row = this.#db.prepare("SELECT conversation FROM turns WHERE id = ?").get(turnId) as
+      | { conversation: string | null }
+      | undefined;
+    return row?.conversation ?? null;
+  }
+
+  /** Whether the provider conversation was handed a package it never confirmed. */
+  handoffUncertain(threadId: string, conversation: string): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 FROM turns WHERE thread_id = ? AND conversation = ? AND handoff IS NOT NULL
+             AND json_extract(handoff, '$.uncertain') = 1 LIMIT 1`,
+        )
+        .get(threadId, conversation) !== undefined
+    );
+  }
+
+  /** Whether the provider conversation has seen anything of the thread from ordinal `from` on. */
+  conversationSeen(threadId: string, conversation: string, from: number): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 FROM turns t WHERE t.thread_id = ?1 AND t.conversation = ?2
+             AND ((t.started_at IS NOT NULL AND EXISTS (SELECT 1 FROM items i WHERE i.turn_id = t.id AND i.ordinal >= ?3))
+               OR (t.handoff IS NOT NULL AND json_extract(t.handoff, '$.through') >= ?3))
+           LIMIT 1`,
+        )
+        .get(threadId, conversation, from) !== undefined
+    );
+  }
+
+  /**
+   * What a handoff package is picked from: the thread's records with an ordinal in (`after`,
+   * `before`) that the provider conversation `conversation` has not seen (it ran their turn, or was handed their
+   * range), without reasoning and bookkeeping tool calls. The newest `limit` items, plus the first user message;
+   * `older` counts what is left out beyond that and its range. The turns they belong to come along.
+   */
+  handoffSource(
+    threadId: string,
+    conversation: string | null,
+    after: number,
+    before: number,
+    limit: number,
+  ): HandoffSource {
+    const itemFilter = `${unseen("i")} AND i.kind != 'reasoning'
+      AND NOT (i.kind = 'tool_call' AND json_extract(i.content, '$.tool.kind') = 'other'
+        AND (json_extract(i.content, '$.tool.name') IN ('ToolSearch', 'TodoWrite')
+          OR (json_extract(i.content, '$.tool.name') = 'update_steps'
+            AND EXISTS (SELECT 1 FROM turns t WHERE t.id = i.turn_id
+              AND json_extract(t.model, '$.provider') = 'antigravity'))))`;
+    const requestFilter = `${unseen("r")} AND (
+      json_extract(r.request, '$.kind') = 'plan_approval'
+      OR (json_extract(r.request, '$.kind') = 'user_input'
+        AND r.status = 'answered'
+        AND json_extract(r.answer, '$.action') = 'submit'
+        AND (r.delivery_status IS NULL OR r.delivery_status = 'delivered'))
+    )`;
+    const candidates = `SELECT i.ordinal AS o FROM items i WHERE ${itemFilter}
+      UNION ALL SELECT r.ordinal AS o FROM runtime_requests r WHERE ${requestFilter}`;
+    const params = { thread: threadId, conversation, after, before };
+    // One cut for every kind of record: the newest `limit` candidates are read, everything older is only counted.
+    const cut = this.#db
+      .prepare(`SELECT o FROM (${candidates}) ORDER BY o DESC LIMIT 1 OFFSET :skip`)
+      .get({ ...params, skip: limit - 1 }) as { o: number } | undefined;
+    const from = cut?.o ?? after + 1;
+    const itemRows = this.#db
+      .prepare(`SELECT i.* FROM items i WHERE ${itemFilter} AND i.ordinal >= :from ORDER BY i.ordinal`)
+      .all({ ...params, from }) as unknown as ItemRow[];
+    const requestRows = this.#db
+      .prepare(`SELECT r.* FROM runtime_requests r WHERE ${requestFilter} AND r.ordinal >= :from ORDER BY r.ordinal`)
+      .all({ ...params, from }) as unknown as RequestRow[];
+    // Failed turns the conversation has not seen, their error placed after the turn's last item.
+    const failed = this.#db
+      .prepare(
+        `SELECT t.*, (SELECT max(i.ordinal) FROM items i WHERE i.turn_id = t.id) AS at FROM turns t
+         WHERE t.thread_id = :thread AND t.status = 'failed' AND t.error IS NOT NULL
+           AND NOT coalesce(t.conversation = :conversation AND t.started_at IS NOT NULL, 0)
+           AND at > :after AND at < :before
+           AND NOT EXISTS (SELECT 1 FROM turns h WHERE h.thread_id = :thread AND h.conversation = :conversation
+             AND h.handoff IS NOT NULL AND at > json_extract(h.handoff, '$.after')
+             AND at <= json_extract(h.handoff, '$.through'))`,
+      )
+      .all(params) as unknown as (TurnRow & { at: number })[];
+    const errors = failed.filter((t) => t.at >= from).map((t) => ({ turn: toTurn(t), at: t.at }));
+    let older: HandoffSource["older"] = null;
+    if (cut) {
+      const below = this.#db
+        .prepare(`SELECT count(*) AS n, min(o) AS first FROM (${candidates}) WHERE o < :from`)
+        .get({ ...params, from }) as { n: number; first: number | null };
+      // A loop, not Math.min(...): a long thread may have more lost errors than a call can take as arguments.
+      let lost = 0;
+      let errorRange: { from: number; to: number } | null = null;
+      for (const t of failed) {
+        if (t.at >= from) continue;
+        lost++;
+        errorRange = errorRange
+          ? { from: Math.min(errorRange.from, t.ordinal), to: Math.max(errorRange.to, t.ordinal) }
+          : { from: t.ordinal, to: t.ordinal };
+      }
+      if (below.n + lost > 0) {
+        older = {
+          count: below.n + lost,
+          items: below.n > 0 ? { from: below.first ?? from, to: from - 1 } : null,
+          errors: errorRange,
+        };
+        // The original request always comes along.
+        const firstUser = this.#db
+          .prepare(`SELECT i.* FROM items i WHERE ${itemFilter} AND i.kind = 'user_message' ORDER BY i.ordinal LIMIT 1`)
+          .get(params) as ItemRow | undefined;
+        if (firstUser && firstUser.ordinal < from) {
+          itemRows.unshift(firstUser);
+          older.count--;
+        }
+        if (older.count === 0) older = null;
+      }
+    }
+    const turnIds = [
+      ...new Set([...itemRows.map((r) => r.turn_id), ...requestRows.flatMap((r) => (r.turn_id ? [r.turn_id] : []))]),
+    ];
+    const turns =
+      turnIds.length === 0
+        ? []
+        : (
+            this.#db
+              .prepare(`SELECT * FROM turns WHERE id IN (${turnIds.map(() => "?").join(", ")}) ORDER BY ordinal`)
+              .all(...turnIds) as unknown as TurnRow[]
+          ).map(toTurn);
+    return { items: itemRows.map(toItem), requests: requestRows.map(toRequest), turns, errors, older };
+  }
+
+  /**
+   * Records by the ids a handoff package uses (thread_read): `r<ordinal>` an item or plan, `e<turn ordinal>` a failed
+   * turn's error.
+   */
+  recordsByRef(threadId: string, ids: readonly string[]): HandoffSource {
+    const ordinals = ids.filter((id) => id.startsWith("r")).map((id) => Number(id.slice(1)));
+    const turnOrdinals = ids.filter((id) => id.startsWith("e")).map((id) => Number(id.slice(1)));
+    const items = (
+      this.#db
+        .prepare(`SELECT * FROM items WHERE thread_id = ? AND ordinal IN (${placeholders(ordinals)}) ORDER BY ordinal`)
+        .all(threadId, ...ordinals) as unknown as ItemRow[]
+    ).map(toItem);
+    const requests = (
+      this.#db
+        .prepare(
+          `SELECT * FROM runtime_requests WHERE thread_id = ? AND ordinal IN (${placeholders(ordinals)})
+             AND (
+               json_extract(request, '$.kind') = 'plan_approval'
+               OR (json_extract(request, '$.kind') = 'user_input'
+                 AND status = 'answered'
+                 AND json_extract(answer, '$.action') = 'submit'
+                 AND (delivery_status IS NULL OR delivery_status = 'delivered'))
+             ) ORDER BY ordinal`,
+        )
+        .all(threadId, ...ordinals) as unknown as RequestRow[]
+    ).map(toRequest);
+    const failed = (
+      this.#db
+        .prepare(
+          `SELECT t.*, (SELECT max(i.ordinal) FROM items i WHERE i.turn_id = t.id) AS at FROM turns t
+           WHERE t.thread_id = ? AND t.status = 'failed' AND t.ordinal IN (${placeholders(turnOrdinals)})`,
+        )
+        .all(threadId, ...turnOrdinals) as unknown as (TurnRow & { at: number | null })[]
+    ).map((t) => ({ turn: toTurn(t), at: t.at ?? 0 }));
+    const turnIds = [
+      ...new Set([...items.map((i) => i.turnId), ...requests.flatMap((r) => (r.turnId ? [r.turnId] : []))]),
+    ];
+    const turns =
+      turnIds.length === 0
+        ? []
+        : (
+            this.#db
+              .prepare(`SELECT * FROM turns WHERE id IN (${turnIds.map(() => "?").join(", ")})`)
+              .all(...turnIds) as unknown as TurnRow[]
+          ).map(toTurn);
+    return { items, requests, turns, errors: failed, older: null };
+  }
+
+  /** The thread's main provider conversation for `provider` (`guestModel` null), or the one that model speaks in as a guest. */
+  nativeThreadId(threadId: string, provider: ProviderId, guestModel: string | null = null): string | undefined {
+    const row = (
+      guestModel === null
+        ? this.#db
+            .prepare("SELECT native_thread_id FROM provider_threads WHERE thread_id = ? AND provider = ?")
+            .get(threadId, provider)
+        : this.#db
+            .prepare("SELECT native_thread_id FROM guest_threads WHERE thread_id = ? AND provider = ? AND model = ?")
+            .get(threadId, provider, guestModel)
+    ) as { native_thread_id: string } | undefined;
+    return row?.native_thread_id;
+  }
+
+  /** The thread's guest conversations: by provider and model (tests, `/clear`). */
+  guestThreads(threadId: string): { provider: ProviderId; model: string; nativeThreadId: string }[] {
+    return (
+      this.#db
+        .prepare(
+          "SELECT provider, model, native_thread_id FROM guest_threads WHERE thread_id = ? ORDER BY provider, model",
+        )
+        .all(threadId) as unknown as { provider: ProviderId; model: string; native_thread_id: string }[]
+    ).map((r) => ({ provider: r.provider, model: r.model, nativeThreadId: r.native_thread_id }));
+  }
+
+  /**
+   * Agent invitations (`invite_reply`) answering the request `requestId` (`GuestTurn.requestId`): queued or run,
+   * side by side or one after another, they all count (`MAX_GUEST_CHAIN`); another request's do not.
+   */
+  invitationsFor(threadId: string, requestId: string | null): number {
+    const row = this.#db
+      .prepare(
+        `SELECT (SELECT count(*) FROM queue_entries WHERE thread_id = ?1 AND json_extract(guest, '$.invitedBy') = 'agent'
+                   AND json_extract(guest, '$.requestId') IS ?2)
+              + (SELECT count(*) FROM turns WHERE thread_id = ?1 AND json_extract(guest, '$.invitedBy') = 'agent'
+                   AND json_extract(guest, '$.requestId') IS ?2) AS n`,
+      )
+      .get(threadId, requestId) as { n: number };
+    return row.n;
+  }
+
+  /**
+   * The latest confirmed user message steered into `turnId` (not an agent invitation). When the user steers a new
+   * request into a running invited guest turn, work that turn starts afterwards belongs to that message rather than
+   * the earlier request the invitation carried.
+   */
+  latestTurnUserMessage(turnId: string): Item | undefined {
+    const row = this.#db
+      .prepare(
+        `SELECT * FROM items WHERE turn_id = ? AND kind = 'user_message'
+           AND coalesce(json_extract(content, '$.origin'), 'user') = 'user' AND ${NOT_INVITATION}
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(turnId) as ItemRow | undefined;
+    return row && toItem(row);
+  }
+
+  /**
+   * The last thread position a request may come from for work the thread does now (`latestRequest`): an invited
+   * guest's turn answers its own latest confirmed user steer once one has joined it, else the request the invitation
+   * recorded (as of when it was made: a message that ran since is not it); otherwise anything.
+   */
+  #requestBound(threadId: string): number {
+    const active = this.activeTurn(threadId);
+    if (!active || active.guest?.invitedBy !== "agent" || active.guest.asOf <= 0) return Number.MAX_SAFE_INTEGER;
+    return this.latestTurnUserMessage(active.id)?.ordinal ?? active.guest.asOf;
+  }
+
+  /**
+   * Up to `limit` items and requests together before ordinal `beforeOrdinal` (`null`: from the latest), oldest
+   * first, with the turns they belong to.
+   */
+  history(threadId: string, beforeOrdinal: number | null, limit: number): ThreadHistory {
+    const before = beforeOrdinal ?? Number.MAX_SAFE_INTEGER;
+    const itemRows = this.#db
+      .prepare("SELECT * FROM items WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?")
+      .all(threadId, before, limit + 1) as unknown as ItemRow[];
+    const requestRows = this.#db
+      .prepare("SELECT * FROM runtime_requests WHERE thread_id = ? AND ordinal < ? ORDER BY ordinal DESC LIMIT ?")
+      .all(threadId, before, limit + 1) as unknown as RequestRow[];
+    const entries = [
+      ...itemRows.map((row) => ({ ordinal: row.ordinal, item: row })),
+      ...requestRows.map((row) => ({ ordinal: row.ordinal, request: row })),
+    ].toSorted((a, b) => b.ordinal - a.ordinal);
+    const page = entries.slice(0, limit).toReversed();
+    const items = page.flatMap((e) => ("item" in e ? [toItem(e.item)] : []));
+    const requests = page.flatMap((e) => ("request" in e ? [toRequest(e.request)] : []));
+    const turnIds = [
+      ...new Set([...items.map((i) => i.turnId), ...requests.flatMap((r) => (r.turnId ? [r.turnId] : []))]),
+    ];
+    const turns =
+      turnIds.length === 0
+        ? []
+        : (
+            this.#db
+              .prepare(`SELECT * FROM turns WHERE id IN (${turnIds.map(() => "?").join(", ")}) ORDER BY ordinal`)
+              .all(...turnIds) as unknown as TurnRow[]
+          ).map(toTurn);
+    return { sequence: this.headSequence(), threadId, turns, items, requests, hasMore: entries.length > limit };
+  }
+
+  /** Every conversation's messages matching `query`, as the conversations show them (`search/messages.ts`). */
+  searchMessages(query: string, options: MessageSearchOptions = {}) {
+    return searchMessages(this.#db, query, options);
+  }
+
+  headSequence(): number {
+    return (this.#db.prepare("SELECT coalesce(max(sequence), 0) AS s FROM events").get() as { s: number }).s;
+  }
+
+  /** The newest immutable capture. Missing history must remain distinguishable from an empty diff. */
+  turnCapture(turnId: string): TurnCapture | undefined {
+    const set = this.#db
+      .prepare(`SELECT id, environment_id AS environmentId,workspace_id AS workspaceId,
+      workspace_version AS workspaceVersion,checkout_id AS checkoutId,turn_id AS turnId,capture_version AS captureVersion,
+      before_ref AS beforeRef,after_ref AS afterRef,before_tree AS beforeTree,after_tree AS afterTree,scope_prefix AS scopePrefix,
+      status,complete,failure_reason AS failureReason,created_at AS createdAt,updated_at AS updatedAt
+      FROM turn_change_sets WHERE turn_id=? ORDER BY capture_version DESC LIMIT 1`)
+      .get(turnId);
+    if (!set) return;
+    const files = this.#db
+      .prepare(`SELECT repo_path AS repoPath,old_repo_path AS oldRepoPath,change_type AS changeType,
+      before_present AS beforePresent,before_digest AS beforeDigest,before_mode AS beforeMode,
+      after_present AS afterPresent,after_digest AS afterDigest,after_mode AS afterMode,
+      tool_evidence AS toolEvidence,runtime_evidence AS runtimeEvidence,peer_touched AS peerTouched,
+      attribution,attribution_reason AS attributionReason FROM turn_file_changes WHERE change_set_id=? ORDER BY rowid`)
+      .all(set.id!)
+      .map((f) => ({
+        ...f,
+        beforePresent: !!f.beforePresent,
+        afterPresent: !!f.afterPresent,
+        peerTouched: !!f.peerTouched,
+        toolEvidence: JSON.parse(String(f.toolEvidence)),
+        runtimeEvidence: JSON.parse(String(f.runtimeEvidence)),
+      }));
+    return TurnCapture.parse({ set: { ...set, complete: !!set.complete }, files });
+  }
+
+  /** A deleted peer's evidence still matters for restoration. It no longer keeps any refs alive. */
+  peerCapture(turnId: string): TurnCapture | undefined {
+    if (this.turn(turnId)) return this.turnCapture(turnId);
+    const row = this.#db
+      .prepare(`SELECT payload FROM events WHERE type='files.turnCaptured'
+      AND json_extract(payload,'$.set.turnId')=? ORDER BY sequence DESC LIMIT 1`)
+      .get(turnId);
+    return row ? TurnCapture.parse(JSON.parse(String(row.payload))) : undefined;
+  }
+
+  capturePending(turnId: string): boolean {
+    return !!this.#db
+      .prepare(`SELECT 1 FROM outbox WHERE kind='files.turnTouches' AND status='pending'
+        AND json_extract(payload,'$.turnId')=? AND json_extract(payload,'$.capture')=1`)
+      .get(turnId);
+  }
+
+  checkpointRoots() {
+    const refs = new Set<string>();
+    for (const row of this.#db.prepare("SELECT before_ref,after_ref FROM turn_change_sets").all()) {
+      if (typeof row.before_ref === "string") refs.add(row.before_ref);
+      if (typeof row.after_ref === "string") refs.add(row.after_ref);
+    }
+    return {
+      refs,
+      turnIds: this.#db
+        .prepare("SELECT id FROM turns")
+        .all()
+        .map((row) => String(row.id)),
+    };
+  }
+
+  /** The task's turns in `threadId` after `afterTurnId` (all of them for `null`), in order. */
+  taskTurnsAfter(threadId: string, taskId: string, afterTurnId: string | null): Turn[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT * FROM turns WHERE thread_id = ? AND task_id = ?
+           AND ordinal > coalesce((SELECT ordinal FROM turns WHERE id = ?), 0)
+         ORDER BY ordinal`,
+      )
+      .all(threadId, taskId, afterTurnId) as unknown as TurnRow[];
+    return rows.map(toTurn);
+  }
+
+  /**
+   * Whether a message in `threadId` references `targetId` (`@` a conversation): the user picked it in a
+   * message there, or a task message there names one its requester could read. That lets the thread's agent read it.
+   */
+  referencedThread(threadId: string, targetId: string, asOf?: number): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 FROM items, json_each(coalesce(json_extract(items.content, '$.references'), '[]')) AS r
+         WHERE items.thread_id = ? AND items.kind = 'user_message' AND r.value = ? AND items.created_at <= ? LIMIT 1`,
+      )
+      .get(threadId, targetId, asOf ?? Number.MAX_SAFE_INTEGER);
+    return row !== undefined;
+  }
+
+  /** The thread's latest non-empty reply and the turn it belongs to. */
+  latestReply(threadId: string): { text: string; turnId: string; itemId: string; ordinal: number } | null {
+    const row = this.#db
+      .prepare(
+        `SELECT json_extract(content, '$.text') AS text, turn_id, id, ordinal FROM items
+         WHERE thread_id = ? AND kind = 'assistant_message' AND json_extract(content, '$.text') != ''
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(threadId) as { text: string; turn_id: string; id: string; ordinal: number } | undefined;
+    return row ? { text: row.text, turnId: row.turn_id, itemId: row.id, ordinal: row.ordinal } : null;
+  }
+
+  /**
+   * Whether a turn of the thread took its parent's summary (`Thread.parentSummaryThrough`): handed over, or being
+   * handed over or never confirmed (that conversation is not resumed, and the summary is not sent twice). One the
+   * provider refused (the package cleared) does not count: the next turn that can take a package takes it.
+   */
+  parentSummaryTaken(threadId: string): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 FROM turns WHERE thread_id = ? AND coalesce(json_extract(handoff, '$.fromParent'), 0) = 1 LIMIT 1`,
+        )
+        .get(threadId) !== undefined
+    );
+  }
+
+  lastReply(threadId: string, turnId?: string): string | null {
+    const row = this.#db
+      .prepare(
+        `SELECT json_extract(content, '$.text') AS text FROM items
+         WHERE thread_id = ? AND kind = 'assistant_message' AND json_extract(content, '$.text') != ''
+           AND (? IS NULL OR turn_id = ?)
+         ORDER BY ordinal DESC LIMIT 1`,
+      )
+      .get(threadId, turnId ?? null, turnId ?? null) as { text: string } | undefined;
+    return row?.text ?? null;
+  }
+
+  task(id: string): Task | undefined {
+    const row = this.#db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+    return row && toTask(row);
+  }
+
+  tasks(): Task[] {
+    return (this.#db.prepare("SELECT * FROM tasks ORDER BY created_at, id").all() as unknown as TaskRow[]).map(toTask);
+  }
+
+  /** Tasks the thread delegated. */
+  tasksRequestedBy(threadId: string): Task[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM tasks WHERE requester_thread_id = ? ORDER BY created_at, id")
+        .all(threadId) as unknown as TaskRow[]
+    ).map(toTask);
+  }
+
+  /** The last `#N` the task tree under `rootThreadId` gave (0: none yet); kept when tasks are deleted. */
+  lastTaskNumber(rootThreadId: string): number {
+    const row = this.#db.prepare("SELECT last_number FROM task_numbers WHERE root_thread_id = ?").get(rootThreadId) as
+      | { last_number: number }
+      | undefined;
+    return row?.last_number ?? 0;
+  }
+
+  /** The task the thread runs as a child (one per child thread). */
+  taskOfChild(threadId: string): Task | undefined {
+    const row = this.#db.prepare("SELECT * FROM tasks WHERE child_thread_id = ? LIMIT 1").get(threadId) as
+      | TaskRow
+      | undefined;
+    return row && toTask(row);
+  }
+
+  /**
+   * Unbounded by the conflict UI's time window and row limits. Keep the source events: the latest-touch
+   * projection loses repeated edits and drops closed side chats. Missing effects are not evidence of success.
+   */
+  restoreRecords(firstTurnId: string, { includeCommands = false } = {}) {
+    // Wall time can move backwards between two turns. The log position cannot.
+    const start = this.#db
+      .prepare(`
+      SELECT sequence FROM events WHERE type = 'turn.requested' AND json_extract(payload, '$.turn.id') = ?
+      ORDER BY sequence DESC LIMIT 1`)
+      .get(firstTurnId);
+    if (typeof start?.sequence !== "number") throw new Error(`missing turn.requested for ${firstTurnId}`);
+    type Source = Extract<OrchestrationEvent, { type: "turn.completed" | "item.recorded" | "files.touched" }>;
+    const rows = this.#db
+      .prepare(`
+      SELECT e.sequence, e.type, e.payload, o.status, o.id AS effectId
+      FROM events e LEFT JOIN outbox o ON o.source_sequence = e.sequence AND
+        o.kind = CASE e.type WHEN 'turn.completed' THEN 'files.turnTouches' WHEN 'item.recorded' THEN 'files.toolTouches' END
+      WHERE e.sequence >= ? AND (e.type IN ('turn.completed', 'files.touched') OR
+        (e.type = 'item.recorded' AND (
+          (json_extract(e.payload, '$.item.tool.kind') = 'file_change' AND json_extract(e.payload, '$.item.status') = 'completed')
+          OR (? AND json_extract(e.payload, '$.item.tool.kind') = 'command'))))
+      ORDER BY e.sequence`)
+      .all(start.sequence, Number(includeCommands)) as unknown as {
+      sequence: number;
+      type: Source["type"];
+      payload: string;
+      status: string | null;
+      effectId: number | null;
+    }[];
+    return rows.map((row) => ({
+      sequence: row.sequence,
+      settled: row.type === "files.touched" || row.status === "done",
+      pendingId: row.status === "pending" ? row.effectId : null,
+      source: { type: row.type, payload: JSON.parse(row.payload) } as Source,
+    }));
+  }
+
+  /** Only poll the outstanding rows. A missing row, like a failed one, cannot prove ownership. */
+  restoreTouchState(ids: readonly number[]): "pending" | "failed" | "done" {
+    const outstanding = this.#db
+      .prepare(`
+        SELECT o.status FROM json_each(?) AS ids LEFT JOIN outbox o ON o.id = ids.value
+        WHERE o.status IS NOT 'done'`)
+      .all(JSON.stringify(ids));
+    if (outstanding.some((row) => row.status !== "pending")) return "failed";
+    return outstanding.length ? "pending" : "done";
+  }
+
+  /** A deleted conversation (including a dismissed side chat) may still have changed files. */
+  formerWorkspace(threadId: string, sequence: number): Workspace | undefined {
+    const row = this.#db
+      .prepare(`
+      SELECT json_extract(payload, '$.thread.workspaceId') AS id,
+        json_extract(payload,'$.thread.projectId') AS projectId,
+        json_extract(payload,'$.thread.rootThreadId') AS root FROM events
+      WHERE type IN ('thread.created', 'thread.sideOpened', 'thread.forked') AND sequence <= ?
+        AND json_extract(payload, '$.thread.id') = ? ORDER BY sequence DESC LIMIT 1`)
+      .get(sequence, threadId);
+    if (!row) return undefined;
+    const id = typeof row.id === "string" ? row.id : legacyWorkspaceId(row.projectId, row.root ?? threadId);
+    const event = this.#db
+      .prepare(`
+      SELECT payload FROM events WHERE type IN ('workspace.created','workspace.updated') AND sequence <= ?
+        AND json_extract(payload, '$.workspace.id') = ? ORDER BY sequence DESC LIMIT 1`)
+      .get(sequence, id);
+    return typeof event?.payload === "string"
+      ? (JSON.parse(event.payload) as { workspace: Workspace }).workspace
+      : undefined;
+  }
+
+  /** The latest change `threadId` recorded of `path`. */
+  fileTouch(threadId: string, path: string): FileTouch | undefined {
+    const row = this.#db.prepare("SELECT * FROM file_touches WHERE thread_id = ? AND path = ?").get(threadId, path) as
+      | FileTouchRow
+      | undefined;
+    return row && toFileTouch(row);
+  }
+
+  /** Other conversations' latest changes of `path` in the project at `since` or later, latest first. */
+  fileTouchesSince(
+    projectId: string,
+    path: string,
+    since: number,
+    exceptThreadId: string,
+    identity?: FileIdentity,
+  ): FileTouch[] {
+    return this.fileTouchesWithin(projectId, path, since, Number.MAX_SAFE_INTEGER, exceptThreadId, identity);
+  }
+
+  /** Other conversations' latest changes of `path` in the project from `since` to `until`, latest first. */
+  fileTouchesWithin(
+    projectId: string,
+    path: string,
+    since: number,
+    until: number,
+    exceptThreadId: string,
+    identity?: FileIdentity,
+  ): FileTouch[] {
+    // Use completed captures and immediate tool observations (including same-byte writes).
+    // A reverted/deleted turn cannot keep attributing its old working-tree delta.
+    const rows = this.#db
+      .prepare(`
+      WITH candidates AS (
+        SELECT thread_id, project_id, path, turn_id, source, touched_at, tool_at FROM file_touches x
+        WHERE (file_key=?1 OR physical_key=?2 OR (file_key IS NULL AND project_id=?3 AND path=?4))
+          AND (turn_id IS NULL OR EXISTS(SELECT 1 FROM turns WHERE id=x.turn_id))
+          AND (source='tool' OR physical_key IS NULL)
+        UNION ALL
+        SELECT thread_id, project_id, path, turn_id, 'tool',
+          touched_at,touched_at FROM captured_touches WHERE physical_key=?2
+      )
+      SELECT * FROM candidates WHERE touched_at BETWEEN ?5 AND ?6 AND thread_id<>?7
+      ORDER BY touched_at DESC,thread_id`)
+      .all(
+        identity?.fileKey ?? null,
+        identity?.physicalKey ?? null,
+        projectId,
+        path,
+        since,
+        until,
+        exceptThreadId,
+      ) as unknown as FileTouchRow[];
+    const latest = new Map<string, FileTouch>();
+    for (const row of rows) if (!latest.has(row.thread_id)) latest.set(row.thread_id, toFileTouch(row));
+    return [...latest.values()];
+  }
+
+  /** Git still determines working-tree status. For completed turns, only a recorded tool
+   * contribution to the captured delta confers ownership. Keep live tools visible until settlement. */
+  changeOwners(threadId: string, paths: string[], keys: FileIdentity[]) {
+    const mine = new Set<string>();
+    const touchedBy = new Map<string, FileToucher[]>();
+    const rows = this.#db
+      .prepare(`
+      WITH input AS (SELECT json_extract(value,'$.path') AS path,json_extract(value,'$.physicalKey') AS k FROM json_each(?)),
+      owners AS (
+        SELECT input.path,t.thread_id AS id,t.touched_at AS at FROM input JOIN captured_touches t
+          ON t.physical_key=input.k
+        UNION ALL
+        SELECT input.path,x.thread_id,x.touched_at FROM input JOIN file_touches x ON x.physical_key=input.k
+        JOIN turns t ON t.id=x.turn_id
+        WHERE x.source='tool' AND (t.completed_at IS NULL OR EXISTS(
+          SELECT 1 FROM outbox o WHERE o.kind='files.turnTouches' AND o.status='pending'
+          AND json_extract(o.payload,'$.turnId')=t.id AND json_extract(o.payload,'$.capture')=1))
+      )
+      SELECT path,id,max(at) AS at FROM owners GROUP BY path,id ORDER BY at DESC,id`)
+      .all(JSON.stringify(paths.map((path, i) => ({ path, physicalKey: keys[i]!.physicalKey }))));
+    for (const row of rows) {
+      const path = String(row.path);
+      if (row.id === threadId) mine.add(path);
+      const list = touchedBy.get(path) ?? [];
+      if (list.length < FILE_TOUCHED_BY_MAX) list.push({ threadId: String(row.id), touchedAt: Number(row.at) });
+      touchedBy.set(path, list);
+    }
+    return { mine, touchedBy };
+  }
+
+  /** Which of `paths` in the project `threadId` changed. */
+  fileTouchedBy(threadId: string, paths: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    for (let i = 0; i < paths.length; i += 500) {
+      const slice = paths.slice(i, i + 500);
+      const rows = this.#db
+        .prepare(`SELECT path FROM file_touches WHERE thread_id = ? AND path IN (${placeholders(slice)})`)
+        .all(threadId, ...slice) as unknown as { path: string }[];
+      for (const row of rows) out.add(row.path);
+    }
+    return out;
+  }
+
+  /** The conversations that changed each of `paths` in the project, latest first (`FILE_TOUCHED_BY_MAX` each). */
+  fileTouchers(projectId: string, paths: readonly string[], identities?: FileIdentity[]): Map<string, FileToucher[]> {
+    const out = new Map<string, FileToucher[]>();
+    const rows = this.#db
+      .prepare(`SELECT t.thread_id, t.touched_at, json_extract(input.value,'$.path') AS path
+      FROM json_each(?) input JOIN file_touches t ON t.file_key=json_extract(input.value,'$.fileKey')
+      OR t.physical_key=json_extract(input.value,'$.physicalKey')
+      OR (t.file_key IS NULL AND t.project_id=? AND t.path=json_extract(input.value,'$.path'))
+      ORDER BY t.touched_at DESC,t.thread_id`)
+      .all(JSON.stringify(paths.map((path, i) => ({ path, ...identities?.[i] }))), projectId);
+    for (const row of rows) {
+      const path = String(row.path);
+      const list = out.get(path) ?? [];
+      if (list.length < FILE_TOUCHED_BY_MAX && !list.some((t) => t.threadId === row.thread_id))
+        list.push({ threadId: String(row.thread_id), touchedAt: Number(row.touched_at) });
+      out.set(path, list);
+    }
+    return out;
+  }
+
+  fileConflict(threadId: string, otherThreadId: string, path: string): FileConflict | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM file_conflicts WHERE thread_id = ? AND other_thread_id = ? AND path = ?")
+      .get(threadId, otherThreadId, path) as FileConflictRow | undefined;
+    return row && toFileConflict(row);
+  }
+
+  /**
+   * Parallel edits the thread's agent has not been told of, whose other conversation is still there and not archived,
+   * the latest first.
+   */
+  dueFileConflicts(threadId: string): FileConflict[] {
+    return (
+      this.#db
+        .prepare(
+          `SELECT c.* FROM file_conflicts c JOIN threads o ON o.id = c.other_thread_id
+           WHERE c.thread_id = ? AND c.notified_at IS NULL AND o.archived_at IS NULL
+           ORDER BY c.other_touched_at DESC, c.path`,
+        )
+        .all(threadId) as unknown as FileConflictRow[]
+    ).map(toFileConflict);
+  }
+
+  /** Parallel edits whose later change is at `since` or after. */
+  fileConflictsSince(since: number): FileConflict[] {
+    return (
+      this.#db
+        .prepare(
+          `SELECT * FROM file_conflicts WHERE max(touched_at, other_touched_at) >= ?
+           ORDER BY thread_id, other_touched_at DESC, path`,
+        )
+        .all(since) as unknown as FileConflictRow[]
+    ).map(toFileConflict);
+  }
+
+  /** `now`: what parallel edits are still on show (`FILE_CONFLICT_SHOW_MS`). */
+  snapshot(now: number = Date.now()): OrchestrationSnapshot {
+    return {
+      sequence: this.headSequence(),
+      projects: this.projects(),
+      workspaces: this.workspaces(),
+      groups: this.groups(),
+      threads: this.threads(),
+      activeTurns: this.activeTurns(),
+      queue: (
+        this.#db
+          .prepare("SELECT * FROM queue_entries ORDER BY thread_id, position, created_at, id")
+          .all() as unknown as QueueRow[]
+      ).map(toQueueEntry),
+      pendingRequests: this.pendingRequests(),
+      tasks: this.tasks(),
+      fileConflicts: this.fileConflictsSince(now - FILE_CONFLICT_SHOW_MS),
+      settings: this.settings(),
+    };
+  }
+
+  /** The settings as saved, with defaults for what is missing; defaults alone when none were saved or they do not read. */
+  settings(): Settings {
+    const row = this.#db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string } | undefined;
+    if (!row) return DEFAULT_SETTINGS;
+    const parsed = Settings.safeParse(JSON.parse(row.value));
+    return parsed.success ? parsed.data : DEFAULT_SETTINGS;
+  }
+
+  /**
+   * Top-level conversations whose whole tree (the root and every child conversation not archived yet) had no
+   * activity (a turn started or ended, or any change to a conversation: created, restored, renamed…) since `before`, none of it pinned, no turn running and no delegated task under
+   * way: what retention archives, tree and all.
+   */
+  idleRootThreads(before: number): string[] {
+    return (
+      this.#db
+        .prepare(
+          `SELECT t.id FROM threads t
+           WHERE t.parent_thread_id IS NULL AND t.archived_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM threads d
+                             WHERE d.root_thread_id = t.id AND d.archived_at IS NULL
+                               AND (d.pinned_at IS NOT NULL OR d.updated_at >= ?1
+                                    OR EXISTS (SELECT 1 FROM turns u WHERE u.thread_id = d.id
+                                               AND (u.created_at >= ?1 OR u.completed_at >= ?1))))
+             AND NOT EXISTS (SELECT 1 FROM turns u JOIN threads d ON d.id = u.thread_id
+                             WHERE d.root_thread_id = t.id AND u.status IN ('pending', 'running'))
+             AND NOT EXISTS (SELECT 1 FROM tasks k JOIN threads d ON d.id = k.requester_thread_id
+                             WHERE d.root_thread_id = t.id AND k.status IN ('pending_approval', 'running'))
+           ORDER BY t.id`,
+        )
+        .all(before) as unknown as { id: string }[]
+    ).map((r) => r.id);
+  }
+}
+
+/** An item that is not the thread's agent handing another model the floor (`invite_reply`). */
+const NOT_INVITATION = "coalesce(json_extract(content, '$.guest.invitedBy'), '') <> 'agent'";
+
+/** SQL placeholders for an `IN (…)` list; `NULL` matches nothing when the list is empty. */
+function placeholders(values: readonly unknown[]): string {
+  return values.length === 0 ? "NULL" : values.map(() => "?").join(", ");
+}

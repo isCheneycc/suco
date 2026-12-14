@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- V8 reserves its JIT code range with MAP_JIT; without this, hardened-runtime node aborts at start
+       ("Fatal process out of memory: Failed to reserve virtual memory for CodeRange"). Enough for JIT,
+       WebAssembly, node:sqlite, http and ws. No get-task-allow (notarization refuses it), no library
+       validation exception (the Host loads no native addon). -->
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+</dict>
+</plist>

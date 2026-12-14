@@ -1,0 +1,16 @@
+{
+  "name": "@suco/client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nsh run App.tsx",
+    "typecheck": "nsh check App.tsx && tsc -p tsconfig.test.json",
+    "test": "node --test \"src/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@suco/protocol": "workspace:*",
+    "@suco/shared": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

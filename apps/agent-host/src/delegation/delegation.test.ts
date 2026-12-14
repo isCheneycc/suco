@@ -1,0 +1,2613 @@
+import { requestTarget } from "@suco/protocol";
+import assert from "node:assert/strict";
+import { rmSync } from "node:fs";
+import { afterEach, describe, test } from "node:test";
+import {
+  type Command,
+  isWellFormedText,
+  modelMention,
+  type OrchestrationEvent,
+  type PermissionMode,
+  MESSAGE_REFERENCES_MAX,
+  PARENT_REPORT_PREFIX,
+  threadReference,
+} from "@suco/protocol";
+import { makeTempDir } from "../temp.ts";
+import { LocalAuth } from "../api/auth.ts";
+import { createHostServer } from "../api/http.ts";
+import { registerSucoMcp, SUCO_MCP_PATH } from "../api/sucoMcp.ts";
+import { FakeAdapter, type FakeSession } from "../harnesses/fake/adapter.ts";
+import { ProviderRegistry } from "../harnesses/registry.ts";
+import { deletionDigest, deletionTargets } from "../orchestration/decider.ts";
+import { reportMessageId } from "../orchestration/taskDecider.ts";
+import { Orchestrator } from "../orchestration/orchestrator.ts";
+import { threadCwd } from "../sessions/cwd.ts";
+import { SessionManager } from "../sessions/manager.ts";
+import { openDatabase } from "../storage/db.ts";
+import { TEST_MODEL } from "../testing/fixtures.ts";
+import { SucoTools, ToolError } from "./tools.ts";
+import { renderHandoff } from "../harnesses/contract.ts";
+import { estimateTokens } from "../sessions/handoff.ts";
+import { endCheckpoint } from "../checkpoints/checkpoints.ts";
+import { scopeCheckHandler, scopeCheckReactor, type TurnChanges } from "./writeScope.ts";
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+const CODEX = { provider: "codex", model: "gpt" } as const;
+
+async function setup(
+  mode: PermissionMode = "auto",
+  turnChanges?: TurnChanges,
+  checkpoints?: { save(cwd: string, turnId: string): Promise<boolean> },
+) {
+  const db = openDatabase(":memory:");
+  const scratchRoot = makeTempDir("suco-delegation-");
+  const orchestrator = new Orchestrator(db, { scratchRoot });
+  const claude = new FakeAdapter();
+  const codex = new FakeAdapter({ provider: "codex" });
+  const providers = new ProviderRegistry([claude, codex], { log: () => {}, quotaIntervalMs: 0 });
+  await providers.refresh("claude");
+  await providers.refresh("codex");
+  let n = 0;
+  const tools = new SucoTools({
+    orchestrator,
+    providers,
+    log: () => {},
+    newId: () => `id${++n}`,
+    turnChanges,
+    cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
+  });
+  const sessions = new SessionManager({
+    orchestrator,
+    providers,
+    log: () => {},
+    checkpoints,
+    sucoServer: (thread, guest) => ({
+      url: "http://suco",
+      token: tools.tokenFor(thread.id),
+      instructions: tools.instructions(thread, guest),
+    }),
+  });
+  sessions.start();
+  cleanups.push(async () => {
+    await sessions.stop();
+    db.close();
+    rmSync(scratchRoot, { recursive: true, force: true });
+  });
+  let c = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++c}`, command });
+  run({ type: "thread.create", threadId: "p", projectId: null, title: "", model: TEST_MODEL, permissionMode: mode });
+  const read = orchestrator.readModel;
+  const send = async (text: string, threadId = "p") => {
+    run({ type: "thread.sendMessage", threadId, messageId: `m${++c}`, text });
+    await sessions.idle();
+  };
+  /** The session that runs `threadId`, found by its Suco token. */
+  const sessionOf = (threadId: string): FakeSession => {
+    const all = [...claude.sessions, ...codex.sessions].filter((s) => s.input.threadId === threadId && !s.closed);
+    const s = all.at(-1);
+    assert.ok(s, `a session for ${threadId}`);
+    return s;
+  };
+  const delegate = async (threadId: string, args: object) => {
+    const result = (await tools.call(threadId, "delegate_task", args)) as { taskId: string; childThreadId: string };
+    await sessions.idle();
+    return result;
+  };
+  return { db, orchestrator, read, run, send, sessions, tools, claude, codex, sessionOf, delegate, scratchRoot };
+}
+
+describe("delegation", () => {
+  test("a delegated task runs in a child thread, and its end wakes the requester with the result", async () => {
+    const h = await setup();
+    await h.send("please get codex to do it");
+    const parent = h.sessionOf("p");
+    assert.ok(parent.input.suco?.instructions.includes("delegate_task"));
+    assert.ok(
+      parent.input.suco?.instructions.includes("suco-model-reply: invite_reply only"),
+      "a locked @ is explained",
+    );
+    const { taskId, childThreadId } = await h.delegate("p", { task: "Do the thing", target: CODEX });
+    parent.reply("Delegated.");
+    await h.sessions.idle();
+
+    const child = h.read.thread(childThreadId)!;
+    assert.deepEqual(
+      { parent: child.parentThreadId, depth: child.depth, origin: child.origin, provider: child.model.provider },
+      { parent: "p", depth: 1, origin: "delegation", provider: "codex" },
+    );
+    const childSession = h.sessionOf(childThreadId);
+    assert.equal(childSession.turns[0]?.text, "Do the thing");
+    const childTurn = h.read.activeTurn(childThreadId)!;
+    assert.equal(child.workspaceId, h.read.thread("p")!.workspaceId);
+    assert.equal(childTurn.workspaceId, child.workspaceId);
+    assert.equal(childTurn.workspaceVersion, h.read.requireWorkspace(child.workspaceId).version);
+    assert.deepEqual([childTurn.requestedBy, childTurn.taskId, childTurn.generation], ["agent", taskId, 1]);
+
+    childSession.reply("All done: 3 files changed");
+    await h.sessions.idle();
+    const task = h.read.task(taskId)!;
+    assert.deepEqual([task.status, task.summary], ["completed", "All done: 3 files changed"]);
+    const wake = h.read.activeTurn("p")!;
+    assert.equal(wake.requestedBy, "system");
+    const wakeText = h.sessionOf("p").turns.at(-1)!.text;
+    assert.match(wakeText, new RegExp(`task_status with taskId "${taskId}"`));
+    assert.match(wakeText, /All done: 3 files changed/);
+
+    const status = (await h.tools.call("p", "task_status", { taskId })) as { result: string; status: string };
+    assert.deepEqual([status.status, status.result], ["completed", "All done: 3 files changed"]);
+  });
+
+  test("a wake-up waits behind the requester's running turn, ahead of its queued messages", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    await h.send("queued by the user");
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    const queue = h.read.queue("p");
+    assert.deepEqual(
+      queue.map((e) => [e.origin, e.taskId]),
+      [
+        ["system", taskId],
+        ["user", null],
+      ],
+    );
+  });
+
+  test("a follow-up makes the earlier wake-up stale: only the newest result wakes the requester", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "v1", target: CODEX });
+    h.sessionOf(childThreadId).reply("first result");
+    await h.sessions.idle();
+    assert.equal(h.read.queue("p")[0]?.generation, 1, "wake-up for generation 1 queued");
+    await h.tools.call("p", "task_followup", { taskId, message: "and more" });
+    await h.sessions.idle();
+    h.sessionOf("p").reply("parent done");
+    await h.sessions.idle();
+    assert.equal(h.read.queue("p").length, 0, "the stale wake-up was dropped, not delivered");
+    assert.throws(() => h.run({ type: "task.cancel", taskId, generation: 1 }), { code: "turn_stale" });
+    assert.equal(h.read.activeTurn(childThreadId)?.generation, 2);
+    assert.equal(h.read.activeTurn("p"), undefined);
+    h.sessionOf(childThreadId).reply("second result");
+    await h.sessions.idle();
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /second result/);
+    assert.equal(h.read.task(taskId)?.generation, 2);
+  });
+
+  test("cancel stops the child's task turn and everything it delegated; nobody is woken", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("waiting");
+    await h.sessions.idle();
+    const grand = await h.delegate(childThreadId, {
+      task: "deeper",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    await h.tools.call("p", "task_cancel", { taskId });
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.status, "cancelled");
+    assert.equal(h.read.task(grand.taskId)?.status, "cancelled");
+    assert.equal(h.read.activeTurn(childThreadId), undefined);
+    assert.equal(h.read.activeTurn(grand.childThreadId), undefined);
+    assert.equal(h.read.activeTurn("p"), undefined, "no wake-up");
+    assert.equal(h.read.queue("p").length, 0);
+  });
+
+  test("stopping a conversation stops its task tree", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.run({ type: "turn.interrupt", threadId: "p", turnId: h.read.activeTurn("p")!.id });
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.status, "cancelled");
+    assert.equal(h.read.activeTurn(childThreadId), undefined);
+  });
+
+  test("a child that waits for its own delegation wakes its requester only once that one is done", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("delegated inner, waiting");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "running", "still waiting for inner");
+    assert.equal(h.read.activeTurn("p"), undefined, "p not woken yet");
+
+    h.sessionOf(inner.childThreadId).reply("inner result");
+    await h.sessions.idle();
+    const wakeOnChild = h.read.activeTurn(outer.childThreadId)!;
+    assert.deepEqual([wakeOnChild.requestedBy, wakeOnChild.taskId], ["system", outer.taskId]);
+    h.sessionOf(outer.childThreadId).reply("outer result, built on inner");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "completed");
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /outer result, built on inner/);
+  });
+
+  test("the user chatting in a child thread wakes no one", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("result");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    await h.send("a question of my own", childThreadId);
+    const turn = h.read.activeTurn(childThreadId)!;
+    assert.deepEqual([turn.requestedBy, turn.taskId], ["user", null]);
+    h.sessionOf(childThreadId).reply("answer");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p"), undefined);
+  });
+
+  test("a looser permission mode than an ask-mode requester's waits for the user", async () => {
+    const h = await setup("ask");
+    await h.send("start");
+    const created = (await h.tools.call("p", "delegate_task", {
+      task: "work",
+      target: CODEX,
+      permissionMode: "full",
+    })) as { taskId: string; status: string; childThreadId: string };
+    await h.sessions.idle();
+    assert.equal(created.status, "pending_approval");
+    assert.equal(h.read.thread(created.childThreadId), undefined, "no child yet");
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    assert.equal(request.turnId, null);
+    h.sessionOf("p").reply("waiting for approval");
+    await h.sessions.idle();
+    assert.equal(h.read.pendingRequests("p").length, 1, "outlives the turn");
+
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(created.taskId)?.status, "running");
+    assert.equal(h.read.thread(created.childThreadId)?.permissionMode, "full");
+  });
+
+  test("a declined delegation wakes the requester saying so", async () => {
+    const h = await setup("plan");
+    await h.send("start");
+    const created = (await h.tools.call("p", "delegate_task", { task: "work", target: CODEX })) as { taskId: string };
+    // plan → the default is plan itself: no approval needed.
+    assert.equal(h.read.task(created.taskId)?.status, "running");
+    const looser = (await h.tools.call("p", "delegate_task", {
+      task: "write it",
+      target: CODEX,
+      permissionMode: "auto",
+    })) as { taskId: string };
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "deny", message: null },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(looser.taskId)?.status, "denied");
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /declined/);
+  });
+
+  test("with delegated models set to always ask, a mode the agent names is capped at ask; plan stays", async () => {
+    const h = await setup("full");
+    await h.send("start");
+    h.run({ type: "settings.update", patch: { delegationPermission: "ask" } });
+    const full = await h.delegate("p", { task: "work", target: CODEX, permissionMode: "full" });
+    assert.equal(h.read.task(full.taskId)?.permissionMode, "ask");
+    assert.equal(h.read.thread(full.childThreadId)?.permissionMode, "ask");
+    const plan = await h.delegate("p", { task: "look", target: CODEX, permissionMode: "plan" });
+    assert.equal(h.read.task(plan.taskId)?.permissionMode, "plan");
+  });
+
+  test("settings tightened while a delegation waits: the approved child gets what they allow now", async () => {
+    const h = await setup("ask");
+    await h.send("start");
+    const created = await h.delegate("p", { task: "work", target: CODEX, permissionMode: "full" });
+    assert.equal(h.read.task(created.taskId)?.status, "pending_approval");
+    h.run({ type: "settings.update", patch: { delegationPermission: "ask" } });
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(created.taskId)?.permissionMode, "ask");
+    assert.equal(h.read.thread(created.childThreadId)?.permissionMode, "ask");
+  });
+
+  test("a delegation waiting for approval survives a Host restart", async () => {
+    const h = await setup("ask");
+    await h.send("start");
+    await h.tools.call("p", "delegate_task", { task: "work", target: CODEX, permissionMode: "auto" });
+    const original = h.read.pendingRequests("p")[0]!;
+    h.run({ type: "host.recover" });
+    const recovered = h.read.pendingRequests("p").filter((r) => r.request.kind === "delegation_approval");
+    assert.equal(recovered.length, 1);
+    assert.equal(recovered[0]!.id, original.id);
+    assert.equal(recovered[0]!.pendingVersion, original.pendingVersion + 1);
+    assert.throws(
+      () =>
+        h.run({
+          type: "request.respond",
+          threadId: "p",
+          requestId: original.id,
+          ...requestTarget(original),
+          answer: { kind: "approve", scope: "once" },
+        }),
+      { code: "request_stale" },
+    );
+    assert.equal(h.read.activeTurns().length, 0);
+    assert.throws(
+      () =>
+        h.run({
+          type: "data.clear",
+          environmentId: h.orchestrator.environmentId,
+          expectedScope: h.orchestrator.clearScope(),
+        }),
+      { code: "threads_running" },
+    );
+  });
+
+  test("below the depth limit no delegating tools are offered, and they refuse if called anyway", async () => {
+    const h = await setup();
+    await h.send("start");
+    const first = await h.delegate("p", { task: "a", target: CODEX });
+    const second = await h.delegate(first.childThreadId, { task: "b", target: CODEX });
+    assert.equal(h.read.thread(second.childThreadId)?.depth, 2);
+    const names = h.tools.list(second.childThreadId).map((t) => t.name);
+    assert.deepEqual(names.toSorted(), ["capabilities", "invite_reply", "report_to_parent", "thread_read"]);
+    await assert.rejects(
+      h.tools.call(second.childThreadId, "delegate_task", { task: "c", target: CODEX }),
+      (error: unknown) => error instanceof ToolError && /cannot delegate/.test(error.message),
+    );
+    assert.match(h.sessionOf(second.childThreadId).input.suco!.instructions, /cannot delegate further/);
+  });
+
+  test("guessed arguments are refused with an example; tasks belong to their requester", async () => {
+    const h = await setup();
+    await h.send("start");
+    await assert.rejects(
+      h.tools.call("p", "delegate_task", { prompt: "x", provider: "codex" }),
+      (error: unknown) => error instanceof ToolError && /Expected arguments like \{"task"/.test(error.message),
+    );
+    assert.equal(h.read.tasks().length, 0, "nothing was created");
+    const { taskId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.run({
+      type: "thread.create",
+      threadId: "other",
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    await assert.rejects(h.tools.call("other", "task_status", { taskId }), /no task/);
+  });
+
+  test("the same clientRequestId creates the task once", async () => {
+    const h = await setup();
+    await h.send("start");
+    const a = await h.delegate("p", { task: "work", target: CODEX, clientRequestId: "x" });
+    const b = await h.delegate("p", { task: "work", target: CODEX, clientRequestId: "x" });
+    assert.equal(a.taskId, b.taskId);
+    assert.equal(h.read.tasks().length, 1);
+  });
+
+  test("a delegation to the model the user mentioned with @ is the user's; another one is the agent's", async () => {
+    const h = await setup();
+    await h.send(`ask @Codex GPT${modelMention("codex", "gpt")} which model it is`);
+    const asked = await h.delegate("p", { task: "Which model are you?", target: CODEX });
+    const other = await h.delegate("p", {
+      task: "Something else",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    assert.equal(h.read.task(asked.taskId)?.source, "user");
+    assert.equal(h.read.task(other.taskId)?.source, "agent");
+    assert.equal(h.read.thread("p")!.title, "ask @Codex GPT which", "the default title is the text the user sees");
+    // A later turn of the same request (woken by a result) still delegates to the mentioned model as the user's.
+    h.sessionOf("p").reply(`delegating to @Codex GPT${modelMention("codex", "gpt")}`);
+    h.sessionOf(asked.childThreadId).reply("GPT");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.requestedBy, "system", "woken by the result");
+    const next = await h.delegate("p", { task: "Review it", target: CODEX });
+    assert.equal(h.read.task(next.taskId)?.source, "user");
+    // The agent's own wording does not count: only the user's latest message does.
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    await h.send("go on");
+    const later = await h.delegate("p", { task: "more", target: CODEX });
+    assert.equal(h.read.task(later.taskId)?.source, "agent");
+  });
+
+  test("a model the user locked to a mode with @ is still theirs to delegate to", async () => {
+    const h = await setup();
+    await h.send(`@Codex GPT${modelMention("codex", "gpt", "delegate")} 去实现`);
+    const asked = await h.delegate("p", { task: "Implement", target: CODEX });
+    assert.equal(h.read.task(asked.taskId)?.source, "user");
+    assert.equal(h.read.thread("p")!.title, "@Codex GPT 去实现");
+  });
+
+  test("thread_read returns records by id within the task tree only", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    const result = (await h.tools.call("p", "thread_read", { ids: ["r1", "r2"] })) as { records: string[] };
+    assert.deepEqual(result.records, ["[r1] user: remember PELICAN", "[r2] reply (claude/fake-model): noted"]);
+    h.run({
+      type: "thread.create",
+      threadId: "other",
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    await assert.rejects(h.tools.call("other", "thread_read", { threadId: "p" }), /task tree/);
+    // A marker in plain text grants nothing; the user picking it with `@` (references) does.
+    await h.send(`look at ${threadReference("p")}`, "other");
+    await assert.rejects(h.tools.call("other", "thread_read", { threadId: "p" }), /task tree/);
+    h.sessionOf("other").reply("ok");
+    await h.sessions.idle();
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "other",
+      messageId: "m-ref",
+      text: `look at @「p」${threadReference("p")}`,
+      references: ["p"],
+    });
+    await h.sessions.idle();
+    const referenced = (await h.tools.call("other", "thread_read", { threadId: "p" })) as { records: string[] };
+    assert.match(referenced.records.join("\n"), /PELICAN/);
+  });
+
+  test("a Host restart with two tasks of an idle requester running: both end, their wake-ups wait paused", async () => {
+    const h = await setup();
+    await h.send("start");
+    const a = await h.delegate("p", { task: "a", target: CODEX });
+    const b = await h.delegate("p", { task: "b", target: CODEX });
+    h.sessionOf("p").reply("waiting for both");
+    await h.sessions.idle();
+    h.run({ type: "host.recover" });
+    assert.deepEqual([h.read.task(a.taskId)?.status, h.read.task(b.taskId)?.status], ["interrupted", "interrupted"]);
+    assert.equal(h.read.activeTurn("p"), undefined, "nothing starts before the user resumes");
+    const queue = h.read.queue("p");
+    assert.deepEqual(
+      queue.map((e) => [e.origin, e.pauseReason]),
+      [
+        ["system", "host_restarted"],
+        ["system", "host_restarted"],
+      ],
+    );
+    assert.equal(new Set(queue.map((e) => e.position)).size, 2, "distinct positions");
+    h.run({ type: "queue.resume", threadId: "p" });
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.requestedBy, "system");
+  });
+
+  test("a nested result that arrives before the child's turn ends is read before the child hands back", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(inner.childThreadId).reply("inner result");
+    await h.sessions.idle();
+    assert.equal(h.read.task(inner.taskId)?.status, "completed");
+    h.sessionOf(outer.childThreadId).reply("delegated, waiting");
+    await h.sessions.idle();
+    // The wake-up with the inner result was still queued: it runs as the outer task's turn, and only it settles it.
+    const wakeOnChild = h.read.activeTurn(outer.childThreadId)!;
+    assert.deepEqual([wakeOnChild.requestedBy, wakeOnChild.taskId], ["system", outer.taskId]);
+    assert.equal(h.read.task(outer.taskId)?.status, "running");
+    assert.equal(h.read.activeTurn("p"), undefined, "p not woken yet");
+    h.sessionOf(outer.childThreadId).reply("outer result");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "completed");
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /outer result/);
+  });
+
+  test("cancelling the last task an idle child waits on tells the child, whose answer settles its own task", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting for inner");
+    await h.sessions.idle();
+    h.run({ type: "task.cancel", taskId: inner.taskId, generation: h.read.task(inner.taskId)!.generation });
+    await h.sessions.idle();
+    const turn = h.read.activeTurn(outer.childThreadId)!;
+    assert.deepEqual([turn.requestedBy, turn.taskId], ["system", outer.taskId]);
+    assert.match(h.sessionOf(outer.childThreadId).turns.at(-1)!.text, /was cancelled/);
+    h.sessionOf(outer.childThreadId).reply("done without inner");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "completed");
+  });
+
+  test("stopping an idle child that waits on its own tasks ends its task too", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting for inner");
+    await h.sessions.idle();
+    h.run({
+      type: "tasks.interrupt",
+      threadId: outer.childThreadId,
+      tasks: [{ taskId: inner.taskId, generation: h.read.task(inner.taskId)!.generation }],
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(inner.taskId)?.status, "cancelled");
+    assert.equal(h.read.task(outer.taskId)?.status, "interrupted");
+    assert.equal(h.read.activeTurn(outer.childThreadId), undefined, "the stopped child is not woken");
+  });
+
+  test("deleting a child that waits on its own tasks ends its task in the requester", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    // Waiting for approval: nothing runs below the child.
+    const inner = await h.delegate(outer.childThreadId, { task: "inner", target: CODEX, permissionMode: "full" });
+    assert.equal(h.read.task(inner.taskId)?.status, "pending_approval");
+    h.sessionOf(outer.childThreadId).reply("waiting");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "running");
+    const scope = { type: "thread.delete", threadId: outer.childThreadId } as const;
+    const digest = deletionDigest(deletionTargets(h.read, scope));
+    h.run({ ...scope, confirmed: { digest, restartInterrupting: null } });
+    await h.sessions.idle();
+    assert.equal(h.read.thread(outer.childThreadId), undefined);
+    assert.equal(h.read.task(outer.taskId)?.status, "cancelled");
+  });
+
+  test("a follow-up to a child that now runs looser than its requester waits for the user", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "v1", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("first result");
+    await h.sessions.idle();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    await h.sessions.idle();
+    const asked = (await h.tools.call("p", "task_followup", { taskId, message: "and more" })) as { status: string };
+    await h.sessions.idle();
+    assert.equal(asked.status, "pending_approval");
+    assert.equal(h.read.queue(childThreadId).length, 0, "nothing queued for the child yet");
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    assert.equal(request.request.kind === "delegation_approval" && request.request.followup?.message, "and more");
+    h.sessionOf("p").reply("waiting");
+    await h.sessions.idle();
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    const task = h.read.task(taskId)!;
+    assert.deepEqual([task.status, task.generation], ["running", 2]);
+    assert.equal(h.sessionOf(childThreadId).turns.at(-1)?.text, "and more");
+  });
+
+  test("a follow-up waiting for the user passes on the conversations counted when it was asked, not later ones", async () => {
+    const h = await setup();
+    for (const id of ["r1", "r2"]) {
+      h.run({
+        type: "thread.create",
+        threadId: id,
+        projectId: null,
+        title: "",
+        model: TEST_MODEL,
+        permissionMode: "auto",
+      });
+    }
+    const refer = (messageId: string, id: string) =>
+      h.run({
+        type: "thread.sendMessage",
+        threadId: "p",
+        messageId,
+        text: `see @「${id}」${threadReference(id)}`,
+        references: [id],
+      });
+    refer("m-1", "r1");
+    await h.sessions.idle();
+    const { taskId, childThreadId } = await h.delegate("p", { task: "v1", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("first result");
+    await h.sessions.idle();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    await h.sessions.idle();
+    const message = `again ${threadReference("r1")} ${threadReference("r2")}`;
+    const asked = (await h.tools.call("p", "task_followup", { taskId, message })) as { status: string };
+    assert.equal(asked.status, "pending_approval");
+    h.sessionOf("p").reply("waiting");
+    await h.sessions.idle();
+    // While the user decides, the requester comes to read r2 too.
+    refer("m-2", "r2");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    const last = h.read
+      .history(childThreadId, null, 100)
+      .items.filter((i) => i.kind === "user_message")
+      .at(-1);
+    assert.deepEqual(last?.kind === "user_message" ? last.references : null, ["r1"]);
+  });
+
+  test("a delegation approved after its project was removed does not run anywhere else", async () => {
+    const h = await setup("ask");
+    const dir = makeTempDir("suco-project-");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    h.run({ type: "project.create", projectId: "proj", name: "Proj", path: dir });
+    await h.send("start");
+    const created = (await h.tools.call("p", "delegate_task", {
+      task: "work there",
+      target: CODEX,
+      projectId: "proj",
+      permissionMode: "full",
+    })) as { taskId: string; childThreadId: string };
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    assert.equal(request.request.kind === "delegation_approval" && request.request.projectId, "proj");
+    const scope = { type: "project.delete", projectId: "proj" } as const;
+    h.run({
+      ...scope,
+      confirmed: { digest: deletionDigest(deletionTargets(h.read, scope)), restartInterrupting: null },
+    });
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.thread(created.childThreadId), undefined, "no child");
+    assert.equal(h.read.task(created.taskId)?.status, "failed");
+  });
+
+  test("a follow-up from the requester is a new request: an older @ in the child does not make its delegations the user's", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "first", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    // The user chats in the child and names a model there.
+    await h.send(`ask @Claude Fake${modelMention("claude", "fake-model")}`, childThreadId);
+    h.sessionOf(childThreadId).reply("answered myself");
+    await h.sessions.idle();
+    // Then p follows the task up; working on it, the child delegates to that model on its own.
+    await h.tools.call("p", "task_followup", { taskId, message: "now the next part" });
+    await h.sessions.idle();
+    const inner = await h.delegate(childThreadId, {
+      task: "part",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    assert.equal(h.read.task(inner.taskId)?.source, "agent");
+  });
+
+  test("a write scope is asked of the child and each of its turns is checked once it ended", async () => {
+    const dir = makeTempDir("suco-scope-");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    // What each turn changed, by its position among the task's turns.
+    const byTurn: (string[] | Error)[] = [];
+    const h = await setup("auto", async (task, turn) => {
+      const index = h.read.taskTurnsAfter(task.childThreadId, task.id, null).findIndex((t) => t.id === turn.id);
+      const changed = byTurn[index] ?? [];
+      if (changed instanceof Error) throw changed;
+      return changed;
+    });
+    h.run({ type: "project.create", projectId: "proj", name: "Proj", path: dir });
+    await h.send("start");
+    await assert.rejects(
+      h.tools.call("p", "delegate_task", { task: "x", target: CODEX, writeScope: ["src"] }),
+      /needs a project/,
+    );
+    await assert.rejects(
+      h.tools.call("p", "delegate_task", { task: "x", target: CODEX, projectId: "proj", writeScope: ["../up"] }),
+      /inside the project/,
+    );
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "export as CSV",
+      target: CODEX,
+      projectId: "proj",
+      writeScope: ["./src/export/", "src/export"],
+    });
+    assert.deepEqual(h.read.task(taskId)?.writeScope, ["src/export"], "normalized and stored");
+    assert.match(h.sessionOf(childThreadId).turns[0]!.text, /export as CSV\n\nWrite scope:.*\n- src\/export\n/s);
+    byTurn[0] = ["src/export/csv.ts", "src/exporter.ts", "README.md"];
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    type Status = { writeScope?: unknown; outsideWriteScope?: unknown };
+    // Before the turn's check is in, task_status checks it itself.
+    const early = (await h.tools.call("p", "task_status", { taskId })) as Status;
+    assert.deepEqual(early.outsideWriteScope, { paths: ["src/exporter.ts", "README.md"], count: 2 });
+    assert.deepEqual(early.writeScope, ["src/export"]);
+    const check = async () => {
+      for (const turn of h.read.taskTurnsAfter(childThreadId, taskId, null)) {
+        const event = { type: "files.turnCaptured", payload: { set: { turnId: turn.id } } } as OrchestrationEvent;
+        for (const effect of scopeCheckReactor(event)) {
+          const commands = await scopeCheckHandler(h.orchestrator, async (task, t) => {
+            const index = h.read.taskTurnsAfter(task.childThreadId, task.id, null).findIndex((x) => x.id === t.id);
+            const changed = byTurn[index] ?? [];
+            if (changed instanceof Error) throw changed;
+            return changed;
+          })(effect.payload, { attempt: 1 } as never);
+          for (const command of commands ?? []) h.run(command);
+        }
+      }
+    };
+    await check();
+    assert.deepEqual(h.read.task(taskId)?.scopeCheck?.paths, ["src/exporter.ts", "README.md"]);
+    // Recorded: a turn checked once is not checked again, so what changes after it does not count.
+    byTurn[0] = ["LATER.md"];
+    await check();
+    assert.deepEqual(h.read.task(taskId)?.scopeCheck?.paths, ["src/exporter.ts", "README.md"]);
+    // A follow-up says the scope again; followed up again while that turn runs, each turn is checked on its own
+    // (one that could not be checked does not keep the next from it), and what they find is gathered.
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    await h.tools.call("p", "task_followup", { taskId, message: "also TSV" });
+    await h.sessions.idle();
+    assert.match(h.sessionOf(childThreadId).turns.at(-1)!.text, /^also TSV\n\nWrite scope:/);
+    await h.tools.call("p", "task_followup", { taskId, message: "and JSON" });
+    byTurn[1] = new Error("the files at the end of the turn were not saved");
+    byTurn[2] = ["src/export/json.ts", "package.json"];
+    h.sessionOf(childThreadId).reply("done 2");
+    await h.sessions.idle();
+    h.sessionOf(childThreadId).reply("done 3");
+    await h.sessions.idle();
+    await check();
+    const gathered = h.read.task(taskId)?.scopeCheck;
+    assert.deepEqual(gathered?.paths, ["src/exporter.ts", "README.md", "package.json"]);
+    assert.equal(gathered?.error, "the files at the end of the turn were not saved");
+    const status = (await h.tools.call("p", "task_status", { taskId })) as Status;
+    assert.deepEqual(status.outsideWriteScope, {
+      paths: ["src/exporter.ts", "README.md", "package.json"],
+      count: 3,
+      someTurnsUnchecked: "the files at the end of the turn were not saved",
+    });
+  });
+
+  test("a scoped task's turn ends once its files are saved; what the provider says meanwhile waits", async () => {
+    const dir = makeTempDir("suco-scope-");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const saves: string[] = [];
+    const gate: { open?: () => void } = {};
+    const opened = new Promise<void>((resolve) => (gate.open = resolve));
+    const h = await setup("auto", undefined, {
+      save: async (_cwd, id) => {
+        saves.push(id);
+        if (id.endsWith(":end")) await opened;
+        return true;
+      },
+    });
+    h.run({ type: "project.create", projectId: "proj", name: "Proj", path: dir });
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "x",
+      target: CODEX,
+      projectId: "proj",
+      writeScope: ["docs"],
+    });
+    const [first] = h.read.taskTurnsAfter(childThreadId, taskId, null);
+    assert.ok(first);
+    const child = h.sessionOf(childThreadId);
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    // A follow-up queued behind the running turn: its turn is the task's too, and also saves its files at its end.
+    await h.tools.call("p", "task_followup", { taskId, message: "more" });
+    const queued = h.read.queue(childThreadId)[0];
+    assert.ok(queued);
+    child.reply("done");
+    // The provider starts the next turn right after, and ends it, before the first turn's files are saved: neither
+    // may be taken for the first, and the second must end too once its own files are saved.
+    child.emit({ type: "turn.started", turnId: "native-next", inputIds: [queued.id] });
+    child.emit({ type: "message.completed", turnId: "native-next", itemId: "native-next:reply", text: "more done" });
+    child.emit({ type: "turn.completed", turnId: "native-next", status: "completed", error: null, usage: null });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(saves.includes(endCheckpoint(first.id)));
+    assert.equal(h.read.turn(first.id)?.status, "running", "not completed before its files are saved");
+    gate.open?.();
+    await h.sessions.idle();
+    assert.equal(h.read.turn(first.id)?.status, "completed");
+    const turns = h.read.taskTurnsAfter(childThreadId, taskId, null);
+    assert.equal(turns.length, 2, "the provider's next turn is a turn of its own");
+    assert.ok(saves.includes(endCheckpoint(turns[1]!.id)));
+    assert.equal(turns[1]!.status, "completed", "the second turn ended too");
+  });
+
+  test("a stopped scoped task whose turn has not ended yet is reported as pending, not as clean", async () => {
+    const dir = makeTempDir("suco-scope-");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const h = await setup("auto", async () => ["README.md"]);
+    h.run({ type: "project.create", projectId: "proj", name: "Proj", path: dir });
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "x",
+      target: CODEX,
+      projectId: "proj",
+      writeScope: ["docs"],
+    });
+    h.sessionOf(childThreadId).interruptEndsTurn = false;
+    await h.tools.call("p", "task_cancel", { taskId });
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.status, "cancelled");
+    const status = (await h.tools.call("p", "task_status", { taskId })) as { outsideWriteScope?: unknown };
+    assert.match(String(status.outsideWriteScope), /^pending:/);
+    h.sessionOf(childThreadId).end("interrupted");
+    await h.sessions.idle();
+    const later = (await h.tools.call("p", "task_status", { taskId })) as { outsideWriteScope?: unknown };
+    assert.deepEqual(later.outsideWriteScope, { paths: ["README.md"], count: 1 });
+  });
+
+  test("a write scope that cannot be checked says so, with the scope", async () => {
+    const dir = makeTempDir("suco-scope-");
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const h = await setup("auto", () => Promise.reject(new Error("not a git repository")));
+    h.run({ type: "project.create", projectId: "proj", name: "Proj", path: dir });
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "x",
+      target: CODEX,
+      projectId: "proj",
+      writeScope: ["docs"],
+    });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    const status = (await h.tools.call("p", "task_status", { taskId })) as {
+      writeScope?: unknown;
+      outsideWriteScope?: unknown;
+    };
+    assert.deepEqual(status.writeScope, ["docs"]);
+    assert.equal(status.outsideWriteScope, "unknown: not a git repository");
+  });
+
+  test("a delegation from a conversation at the depth limit is refused by the decider too", async () => {
+    const h = await setup();
+    await h.send("start");
+    const first = await h.delegate("p", { task: "a", target: CODEX });
+    const second = await h.delegate(first.childThreadId, { task: "b", target: CODEX });
+    assert.throws(
+      () =>
+        h.run({
+          type: "task.delegate",
+          taskId: "t-deep",
+          threadId: second.childThreadId,
+          childThreadId: "kid-deep",
+          title: "Deeper",
+          task: "go deeper",
+          summary: null,
+          contextMode: "task_only",
+          target: { ...TEST_MODEL, provider: "codex", model: "gpt" },
+          permissionMode: "auto",
+          projectId: null,
+          needsApproval: false,
+        }),
+      /depth/,
+    );
+  });
+
+  test("task_status returns the reply that settled the task, not a later one the user got in the child", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("THE RESULT");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    await h.send("unrelated question", childThreadId);
+    h.sessionOf(childThreadId).reply("UNRELATED ANSWER");
+    await h.sessions.idle();
+    const status = (await h.tools.call("p", "task_status", { taskId })) as { result: string };
+    assert.equal(status.result, "THE RESULT");
+  });
+
+  test("queued task messages and wake-ups cannot be edited, removed or sent early", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf(childThreadId).reply("result");
+    await h.sessions.idle();
+    const wake = h.read.queue("p")[0]!;
+    assert.equal(wake.origin, "system");
+    for (const command of [
+      { type: "queue.remove", threadId: "p", messageId: wake.id },
+      { type: "queue.edit", threadId: "p", messageId: wake.id, text: "x" },
+      { type: "queue.sendNow", threadId: "p", messageId: wake.id },
+    ] as const) {
+      assert.throws(() => h.run(command), /queued by system/);
+    }
+    // A follow-up queued behind the user's own chat in the child is locked the same way.
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    await h.send("chatting", childThreadId);
+    await h.tools.call("p", "task_followup", { taskId, message: "more" });
+    const followup = h.read.queue(childThreadId)[0]!;
+    assert.equal(followup.origin, "agent");
+    assert.throws(
+      () => h.run({ type: "queue.remove", threadId: childThreadId, messageId: followup.id }),
+      /queued by agent/,
+    );
+  });
+
+  test("cancelling a finished task withdraws its wake-up; a report after the cancel still goes", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf(childThreadId).reply("result");
+    await h.sessions.idle();
+    assert.equal(h.read.queue("p").length, 1, "wake-up queued behind p's turn");
+    await h.tools.call("p", "task_cancel", { taskId });
+    assert.deepEqual([h.read.task(taskId)?.status, h.read.queue("p").length], ["cancelled", 0]);
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p"), undefined, "no wake-up delivered");
+
+    await h.send("try again here, then tell the parent", childThreadId);
+    await h.tools.call(childThreadId, "report_to_parent", { message: "NEW ANSWER" });
+    await h.sessions.idle();
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /NEW ANSWER/);
+  });
+
+  test("a result cut for the wake-up never splits a character", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply(`${"a".repeat(498)}😀 and more`);
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.status, "completed");
+    assert.equal(h.read.activeTurn("p")?.requestedBy, "system");
+  });
+
+  test("delegation blocks take their own positions in the requester; a generation records when it started", async () => {
+    const h = await setup();
+    await h.send("start");
+    const a = await h.delegate("p", { task: "a", target: CODEX });
+    const b = await h.delegate("p", { task: "b", target: CODEX });
+    const [ta, tb] = [h.read.task(a.taskId)!, h.read.task(b.taskId)!];
+    assert.ok(ta.ordinal < tb.ordinal);
+    assert.equal(h.read.nextItemOrdinal("p"), tb.ordinal + 1);
+    assert.equal(ta.startedAt, ta.createdAt);
+  });
+
+  test("a follow-up ties the tasks the child delegates for it to that generation", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting");
+    h.sessionOf(inner.childThreadId).reply("inner v1");
+    await h.sessions.idle();
+    h.sessionOf(outer.childThreadId).reply("outer v1");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "completed");
+    h.sessionOf("p").reply("reported v1");
+    await h.sessions.idle();
+    // Generation 2: the child follows up its old inner task for it.
+    await h.tools.call("p", "task_followup", { taskId: outer.taskId, message: "again" });
+    await h.sessions.idle();
+    await h.tools.call(outer.childThreadId, "task_followup", { taskId: inner.taskId, message: "inner again" });
+    assert.deepEqual(
+      [h.read.task(inner.taskId)?.outerTaskId, h.read.task(inner.taskId)?.outerGeneration],
+      [outer.taskId, 2],
+    );
+    h.sessionOf(outer.childThreadId).reply("waiting again");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "running", "waits for the inner follow-up");
+    h.sessionOf(inner.childThreadId).reply("inner v2");
+    await h.sessions.idle();
+    h.sessionOf(outer.childThreadId).reply("outer v2");
+    await h.sessions.idle();
+    assert.equal(h.read.task(outer.taskId)?.status, "completed");
+  });
+
+  test("stopping a child while the user chats there ends the task it waits on its own tasks for", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting");
+    await h.sessions.idle();
+    await h.send("a question of mine", outer.childThreadId);
+    h.run({
+      type: "turn.interrupt",
+      threadId: outer.childThreadId,
+      turnId: h.read.activeTurn(outer.childThreadId)!.id,
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(inner.taskId)?.status, "cancelled");
+    assert.equal(h.read.task(outer.taskId)?.status, "interrupted");
+  });
+
+  test("a follow-up approved once asks again if the child was loosened while the user decided", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "v1", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("first");
+    await h.sessions.idle();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    await h.tools.call("p", "task_followup", { taskId, message: "more" });
+    const first = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({ type: "thread.setPermissionMode", threadId: childThreadId, permissionMode: "full" });
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: first.id,
+      ...requestTarget(first),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    const again = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval");
+    assert.ok(again && again.id !== first.id, "asked again");
+    assert.equal(again.request.kind === "delegation_approval" && again.request.permissionMode, "full");
+    assert.equal(h.read.queue(childThreadId).length, 0);
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: again.id,
+      ...requestTarget(again),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.sessionOf(childThreadId).turns.at(-1)?.text, "more");
+  });
+
+  test("deleting a child stops only what is deleted: a grandchild archived on its own runs on", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting");
+    await h.sessions.idle();
+    h.run({ type: "thread.archive", threadId: inner.childThreadId, includeChildren: false });
+    const scope = { type: "thread.delete", threadId: outer.childThreadId } as const;
+    const targets = deletionTargets(h.read, scope);
+    assert.deepEqual(
+      targets.map((t) => t.id),
+      [outer.childThreadId],
+    );
+    h.run({ ...scope, confirmed: { digest: deletionDigest(targets), restartInterrupting: null } });
+    assert.equal(h.read.activeTurn(inner.childThreadId)?.interruptRequestedAt, null, "not stopped");
+    assert.equal(h.read.task(outer.taskId)?.status, "cancelled");
+  });
+
+  test("a declined follow-up makes the earlier result's wake-up stale: one wake-up, saying it was declined", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "v1", target: CODEX });
+    h.sessionOf(childThreadId).reply("first");
+    await h.sessions.idle();
+    assert.equal(h.read.queue("p").length, 1, "result's wake-up queued behind p's turn");
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    await h.tools.call("p", "task_followup", { taskId, message: "more" });
+    const request = h.read.pendingRequests("p").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "deny", message: null },
+    });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const wakes = h.sessionOf("p").turns.filter((t) => t.text.startsWith("[Suco]"));
+    assert.equal(wakes.length, 1);
+    assert.match(wakes[0]!.text, /declined your follow-up/);
+  });
+
+  test("a task naming a conversation its requester may read lets the child read it; other markers grant nothing", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    for (const id of ["q", "secret"]) {
+      h.run({
+        type: "thread.create",
+        threadId: id,
+        projectId: null,
+        title: "",
+        model: TEST_MODEL,
+        permissionMode: "auto",
+      });
+    }
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "q",
+      messageId: "m-ref",
+      text: `have Codex summarize @「p」${threadReference("p")}; @「s」${threadReference("secret")} is mine`,
+      references: ["p", "secret"],
+    });
+    await h.sessions.idle();
+    await h.tools.call("q", "thread_read", { threadId: "secret" });
+    const task = `summarize ${threadReference("p")}`;
+    // `secret` is readable here too, but the child is pointed at it only in the summary: that grants nothing.
+    const summary = `the user also mentioned ${threadReference("secret")}`;
+    const { taskId, childThreadId } = await h.delegate("q", { task, summary, target: CODEX });
+    const result = (await h.tools.call(childThreadId, "thread_read", { threadId: "p" })) as { records: string[] };
+    assert.match(result.records.join("\n"), /PELICAN/);
+    await assert.rejects(h.tools.call(childThreadId, "thread_read", { threadId: "secret" }), /task tree/);
+    // A follow-up passes them on the same way.
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    h.sessionOf("q").reply("ok");
+    await h.sessions.idle();
+    await h.tools.call("q", "task_followup", { taskId, message: `again ${threadReference("p")}` });
+    await h.sessions.idle();
+    const last = h.read
+      .history(childThreadId, null, 100)
+      .items.filter((i) => i.kind === "user_message")
+      .at(-1);
+    assert.deepEqual(last?.kind === "user_message" ? last.references : null, ["p"]);
+  });
+
+  test("a task or follow-up passing on more conversations than one message holds is refused with the limit", async () => {
+    const h = await setup();
+    const ids = Array.from({ length: MESSAGE_REFERENCES_MAX + 1 }, (_, i) => `r${i}`);
+    for (const id of ["q", ...ids]) {
+      h.run({
+        type: "thread.create",
+        threadId: id,
+        projectId: null,
+        title: "",
+        model: TEST_MODEL,
+        permissionMode: "auto",
+      });
+    }
+    // Two messages, each within the limit, let the requester read one more than a task can pass on.
+    const refer = (messageId: string, picked: string[]) =>
+      h.run({
+        type: "thread.sendMessage",
+        threadId: "q",
+        messageId,
+        text: picked.map((id) => `@「${id}」${threadReference(id)}`).join(" "),
+        references: picked,
+      });
+    refer("m-a", ids.slice(0, MESSAGE_REFERENCES_MAX));
+    await h.sessions.idle();
+    h.sessionOf("q").reply("ok");
+    await h.sessions.idle();
+    refer("m-b", ids.slice(MESSAGE_REFERENCES_MAX));
+    await h.sessions.idle();
+    const all = ids.map((id) => threadReference(id)).join(" ");
+    await assert.rejects(
+      h.tools.call("q", "delegate_task", { task: `read ${all}`, target: CODEX }),
+      new RegExp(`too_many_references: .*names ${ids.length} .*at most ${MESSAGE_REFERENCES_MAX}`),
+    );
+    assert.equal(h.read.tasks().length, 0, "nothing created");
+    const { taskId } = await h.delegate("q", { task: `read ${threadReference("r0")}`, target: CODEX });
+    await assert.rejects(h.tools.call("q", "task_followup", { taskId, message: `now ${all}` }), /too_many_references/);
+  });
+
+  test("a conversation the requester came to read while the user decided is not passed on when approved", async () => {
+    const h = await setup();
+    const ids = Array.from({ length: MESSAGE_REFERENCES_MAX + 1 }, (_, i) => `r${i}`);
+    for (const id of ["q", ...ids]) {
+      h.run({
+        type: "thread.create",
+        threadId: id,
+        projectId: null,
+        title: "",
+        model: TEST_MODEL,
+        permissionMode: "auto",
+      });
+    }
+    const refer = (messageId: string, picked: string[]) =>
+      h.run({
+        type: "thread.sendMessage",
+        threadId: "q",
+        messageId,
+        text: picked.map((id) => `@「${id}」${threadReference(id)}`).join(" "),
+        references: picked,
+      });
+    refer("m-a", ids.slice(0, MESSAGE_REFERENCES_MAX));
+    await h.sessions.idle();
+    // Names all 21; the requester may read 20 of them now: within the limit, so the user is asked.
+    const all = ids.map((id) => threadReference(id)).join(" ");
+    const created = (await h.tools.call("q", "delegate_task", {
+      task: `read ${all}`,
+      target: CODEX,
+      permissionMode: "full",
+    })) as { taskId: string; status: string; childThreadId: string };
+    assert.equal(created.status, "pending_approval");
+    h.sessionOf("q").reply("waiting");
+    await h.sessions.idle();
+    // No wait: settled in the request, not by time (a later message may share the request's millisecond).
+    refer("m-b", ids.slice(MESSAGE_REFERENCES_MAX));
+    await h.sessions.idle();
+    const request = h.read.pendingRequests("q").find((r) => r.request.kind === "delegation_approval")!;
+    h.run({
+      type: "request.respond",
+      threadId: "q",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(created.taskId)?.status, "running");
+    const first = h.read.history(created.childThreadId, null, 100).items.find((i) => i.kind === "user_message");
+    assert.deepEqual(first?.kind === "user_message" ? first.references : null, ids.slice(0, MESSAGE_REFERENCES_MAX));
+  });
+
+  test("a task its outer task still waits on cannot be followed up from other work", async () => {
+    const h = await setup();
+    await h.send("start");
+    const outer = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(outer.childThreadId, {
+      task: "inner",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    h.sessionOf(outer.childThreadId).reply("waiting");
+    await h.sessions.idle();
+    await h.send("my own question", outer.childThreadId);
+    await assert.rejects(
+      h.tools.call(outer.childThreadId, "task_followup", { taskId: inner.taskId, message: "more" }),
+      /task_bound/,
+    );
+  });
+
+  test("editing a queued message out of its conversation reference drops the reference", async () => {
+    const h = await setup();
+    await h.send("start");
+    h.run({
+      type: "thread.create",
+      threadId: "q",
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "p",
+      messageId: "m-q",
+      text: `see @「q」${threadReference("q")}`,
+      references: ["q"],
+    });
+    assert.deepEqual(h.read.queueEntry("m-q")?.references, ["q"]);
+    h.run({ type: "queue.edit", threadId: "p", messageId: "m-q", text: "never mind" });
+    assert.deepEqual(h.read.queueEntry("m-q")?.references, []);
+  });
+
+  test("tokens name their thread and cannot be forged", async () => {
+    const h = await setup();
+    const token = h.tools.tokenFor("p");
+    assert.equal(h.tools.threadOf(token), "p");
+    assert.equal(h.tools.threadOf(`${Buffer.from("p").toString("base64url")}.forged`), null);
+    assert.equal(h.tools.threadOf("garbage"), null);
+  });
+});
+
+describe("Suco MCP endpoint", () => {
+  test("a bad token is refused; initialize, tools/list and a failing call answer as MCP does", async () => {
+    const h = await setup();
+    const app = createHostServer(new LocalAuth("secret"), () => 80);
+    registerSucoMcp(app, h.tools);
+    cleanups.push(() => app.close());
+    const post = (token: string, body: object) =>
+      app.inject({
+        method: "POST",
+        url: SUCO_MCP_PATH,
+        headers: { host: "127.0.0.1:80", authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: body,
+      });
+    assert.equal((await post("forged.token", { jsonrpc: "2.0", id: 1, method: "ping" })).statusCode, 401);
+    const token = h.tools.tokenFor("p");
+    const init = await post(token, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18" },
+    });
+    assert.equal(init.json().result.serverInfo.name, "suco");
+    assert.equal((await post(token, { jsonrpc: "2.0", method: "notifications/initialized" })).statusCode, 202);
+    const list = await post(token, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.ok(list.json().result.tools.some((t: { name: string }) => t.name === "delegate_task"));
+    const bad = await post(token, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "delegate_task", arguments: { prompt: "x" } },
+    });
+    assert.equal(bad.json().result.isError, true);
+    assert.match(bad.json().result.content[0].text, /Expected arguments like/);
+  });
+});
+
+/** Replies to whatever turn runs in `threads` until none does (wake-ups included). */
+const settle = async (h: Awaited<ReturnType<typeof setup>>, threads: string[]) => {
+  for (let i = 0; i < 20; i++) {
+    const busy = threads.filter((id) => h.read.activeTurn(id)?.status === "running");
+    if (busy.length === 0) return;
+    for (const id of busy) h.sessionOf(id).reply(`reply ${i}`);
+    await h.sessions.idle();
+  }
+  assert.fail("turns kept running");
+};
+
+describe("numbers and waves (the delegations Tab)", () => {
+  test("tasks are numbered in their tree and grouped by the user's request, nested ones with their outer task", async () => {
+    const h = await setup();
+    await h.send("first request");
+    const firstMessage = h.read.latestRequest("p")!;
+    const a = await h.delegate("p", { task: "implement", target: CODEX });
+    const b = await h.delegate("p", { task: "research", target: CODEX });
+    h.sessionOf("p").reply("delegated two");
+    await h.sessions.idle();
+    // A child delegates while on its task: the chain stays in the wave the user's request began.
+    const c = await h.delegate(a.childThreadId, {
+      task: "review",
+      target: { provider: "claude", model: "fake-model" },
+    });
+    const task = (id: string) => h.read.task(id)!;
+    assert.deepEqual(
+      [a, b, c].map(({ taskId }) => [task(taskId).number, task(taskId).waveId]),
+      [
+        [1, firstMessage.id],
+        [2, firstMessage.id],
+        [3, firstMessage.id],
+      ],
+    );
+    assert.equal(task(a.taskId).waveTitle, "first request");
+    assert.equal(task(a.taskId).waveStartedAt, firstMessage.createdAt);
+
+    // A wake-up carries on the same request: what it delegates joins the wave.
+    await settle(h, [c.childThreadId, a.childThreadId]);
+    assert.equal(h.read.activeTurn("p")?.requestedBy, "system");
+    const d = await h.delegate("p", { task: "verify", target: CODEX });
+    assert.deepEqual([task(d.taskId).number, task(d.taskId).waveId], [4, firstMessage.id]);
+    await settle(h, ["p", b.childThreadId, d.childThreadId]);
+
+    // The next request of the user's is a new wave, titled by its words (markers left out).
+    await h.send(`second  request\nfor ${modelMention("codex", "gpt")}@Codex`);
+    const second = h.read.latestRequest("p")!;
+    const e = await h.delegate("p", { task: "again", target: CODEX });
+    assert.deepEqual(
+      [task(e.taskId).number, task(e.taskId).waveId, task(e.taskId).waveTitle],
+      [5, second.id, "second request for @Codex"],
+    );
+  });
+
+  test("the user's own message in a child starts a wave there, and marks the child as chatted in", async () => {
+    const h = await setup();
+    await h.send("start");
+    const a = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(a.childThreadId).reply("done");
+    await h.sessions.idle();
+    assert.ok(h.read.thread("p")!.userMessagedAt !== null);
+    assert.equal(h.read.thread(a.childThreadId)!.userMessagedAt, null, "a task's message is not the user's");
+
+    await h.send("look into this too", a.childThreadId);
+    const chatted = h.read.thread(a.childThreadId)!.userMessagedAt;
+    assert.ok(chatted !== null);
+    const mine = h.read.latestRequest(a.childThreadId)!;
+    const inner = await h.delegate(a.childThreadId, { task: "inner", target: CODEX });
+    const task = h.read.task(inner.taskId)!;
+    assert.deepEqual([task.number, task.waveId, task.waveTitle], [2, mine.id, "look into this too"]);
+    // Only the first time counts.
+    h.sessionOf(a.childThreadId).reply("ok");
+    await h.sessions.idle();
+    await h.send("and more", a.childThreadId);
+    assert.equal(h.read.thread(a.childThreadId)!.userMessagedAt, chatted);
+  });
+
+  test("deleting tasks keeps the others' numbers, and a new task never gets a number used before", async () => {
+    const h = await setup();
+    await h.send("start");
+    const a = await h.delegate("p", { task: "outer", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const inner = await h.delegate(a.childThreadId, { task: "inner", target: CODEX });
+    assert.equal(h.read.task(inner.taskId)?.number, 2);
+    await settle(h, [inner.childThreadId, a.childThreadId, "p"]);
+
+    // The child goes, and #2 (which it delegated) with it.
+    const scope = { type: "thread.delete", threadId: a.childThreadId } as const;
+    const targets = deletionTargets(h.read, scope);
+    h.run({ ...scope, confirmed: { digest: deletionDigest(targets), restartInterrupting: null } });
+    await h.sessions.idle();
+    assert.equal(h.read.task(inner.taskId), undefined);
+    assert.equal(h.read.task(a.taskId)?.number, 1);
+
+    await h.send("next");
+    const next = await h.delegate("p", { task: "next", target: CODEX });
+    assert.equal(h.read.task(next.taskId)?.number, 3);
+    assert.equal(h.read.lastTaskNumber("p"), 3);
+  });
+
+  test("a wake-up with a task's result goes on in that task's wave, though the user asked for more since", async () => {
+    const h = await setup();
+    await h.send("request A");
+    const a = await h.delegate("p", { task: "slow", target: CODEX });
+    const waveA = h.read.task(a.taskId)!.waveId;
+    h.sessionOf("p").reply("waiting on it");
+    await h.sessions.idle();
+    // Request B comes before A's result, and runs.
+    await h.send("request B");
+    const b = await h.delegate("p", { task: "other", target: CODEX });
+    assert.notEqual(h.read.task(b.taskId)!.waveId, waveA);
+    h.sessionOf("p").reply("B under way");
+    await h.sessions.idle();
+    // A's result wakes p: what it delegates now carries on request A.
+    h.sessionOf(a.childThreadId).reply("A done");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.requestedBy, "system");
+    const next = await h.delegate("p", { task: "after A", target: CODEX });
+    assert.equal(h.read.task(next.taskId)!.waveId, waveA);
+  });
+
+  test("each tree counts on its own, and a tree's count goes once nothing of it is left", async () => {
+    const h = await setup();
+    h.run({
+      type: "thread.create",
+      threadId: "q",
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    await h.send("in p");
+    await h.delegate("p", { task: "one", target: CODEX });
+    await h.send("in q", "q");
+    const q1 = await h.delegate("q", { task: "first of q", target: CODEX });
+    assert.equal(h.read.task(q1.taskId)?.number, 1);
+    assert.equal(h.read.lastTaskNumber("p"), 1);
+
+    await settle(h, ["q", q1.childThreadId]);
+    const scope = { type: "thread.delete", threadId: "q" } as const;
+    const targets = deletionTargets(h.read, scope);
+    h.run({ ...scope, confirmed: { digest: deletionDigest(targets), restartInterrupting: null } });
+    await h.sessions.idle();
+    assert.equal(h.read.lastTaskNumber("q"), 0);
+    assert.equal(h.read.lastTaskNumber("p"), 1);
+  });
+});
+
+const ASTRA = { provider: "codex", model: "gpt-6.2-astra" } as const;
+const FABLE = { provider: "claude", model: "claude-fable-5-2" } as const;
+type Invited = { messageId: string; model: string; status: string; inARow: number };
+const invite = (h: Awaited<ReturnType<typeof setup>>, threadId: string, args: object) =>
+  h.tools.call(threadId, "invite_reply", args) as Promise<Invited>;
+
+describe("invite_reply (DESIGN §5.1)", () => {
+  test("queues a turn for the invited model in this conversation, locked; the thread's model stays", async () => {
+    const h = await setup();
+    await h.send("what does everyone think?");
+    const result = await invite(h, "p", { target: ASTRA, message: "Your view on the plan?" });
+    assert.deepEqual([result.model, result.status, result.inARow], ["codex/gpt-6.2-astra", "queued", 1]);
+    assert.match(String((result as unknown as { next: string }).next), /End your turn/);
+    const entry = h.read.queueEntry(result.messageId)!;
+    assert.deepEqual(
+      [entry.origin, entry.guest?.invitedBy, entry.guest?.inviter?.model],
+      ["agent", "agent", "fake-model"],
+    );
+    for (const command of [
+      { type: "queue.edit", threadId: "p", messageId: result.messageId, text: "x" },
+      { type: "queue.remove", threadId: "p", messageId: result.messageId },
+      { type: "queue.sendNow", threadId: "p", messageId: result.messageId },
+    ] as const) {
+      assert.throws(() => h.run(command), /message_locked|queued by agent/);
+    }
+    h.sessionOf("p").reply("Let me ask Astra.");
+    await h.sessions.idle();
+    const guestTurn = h.read.activeTurn("p")!;
+    assert.deepEqual(
+      [guestTurn.model.provider, guestTurn.model.model, guestTurn.requestedBy],
+      ["codex", "gpt-6.2-astra", "agent"],
+    );
+    assert.deepEqual(h.read.thread("p")?.model, TEST_MODEL);
+    const guest = h.sessionOf("p");
+    assert.equal(guest.input.selection.provider, "codex");
+    assert.match(
+      guest.turns[0]!.text,
+      /^\[Suco: claude\/fake-model handed you the floor .* You are codex\/gpt-6.2-astra/,
+    );
+    assert.ok(guest.turns[0]!.text.endsWith("Your view on the plan?"));
+    assert.ok(guest.input.suco?.instructions.includes("You are codex/gpt-6.2-astra, a guest in this conversation"));
+    assert.ok(
+      guest.input.suco?.instructions.includes(
+        "{suco-model:codex/gpt-6.2-astra}, or suco-model-reply in place of suco-model",
+      ),
+    );
+    const handoff = guest.turns[0]!.handoff;
+    assert.ok(handoff, "the guest gets what was said so far");
+    assert.ok(
+      handoff.records.some((r) => r.text === "[r1] user: what does everyone think?"),
+      "the user's words are the user's",
+    );
+    // The guest's own turn may hand the floor on: one more in a row.
+    const next = await invite(h, "p", { target: FABLE, message: "and you?" });
+    assert.deepEqual([next.status, next.inARow], ["queued", 2]);
+    assert.equal(h.read.queueEntry(next.messageId)?.guest?.inviter?.model, "gpt-6.2-astra");
+  });
+
+  test("same turn: delegate_task and invite_reply both go, the reply after the turn while the task runs", async () => {
+    const h = await setup();
+    await h.send("@Opus build it, and Astra, what do you think?");
+    const task = await h.delegate("p", { task: "Build it", target: CODEX });
+    const invited = await invite(h, "p", { target: ASTRA, message: "What do you think?" });
+    h.sessionOf("p").reply("On it.");
+    await h.sessions.idle();
+    assert.equal(h.read.task(task.taskId)?.status, "running", "the task runs in the background");
+    assert.equal(h.read.activeTurn("p")?.model.model, "gpt-6.2-astra", "the invited model speaks right after");
+    assert.equal(h.read.turnInput(h.read.activeTurn("p")!.id)?.id, invited.messageId);
+    h.sessionOf(task.childThreadId).reply("built");
+    await h.sessions.idle();
+    // The task's wake-up waits behind the guest's turn, then the thread's own model takes it.
+    assert.equal(h.read.queue("p")[0]?.origin, "system");
+    h.sessionOf("p").reply("Looks reasonable.");
+    await h.sessions.idle();
+    const wake = h.read.activeTurn("p")!;
+    assert.deepEqual([wake.requestedBy, wake.model.model, wake.guest], ["system", "fake-model", null]);
+  });
+
+  test("several invitations reply in the order they were made; a retried call queues once", async () => {
+    const h = await setup();
+    await h.send("round table");
+    const first = await invite(h, "p", { target: ASTRA, message: "first", clientRequestId: "a" });
+    const again = await invite(h, "p", { target: ASTRA, message: "first", clientRequestId: "a" });
+    assert.equal(again.messageId, first.messageId);
+    await invite(h, "p", { target: FABLE, message: "second" });
+    assert.equal(h.read.queue("p").length, 2);
+    h.sessionOf("p").reply("asking both");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.model.model, "gpt-6.2-astra");
+    h.sessionOf("p").reply("astra here");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.model.model, "claude-fable-5-2");
+    const fable = h.sessionOf("p");
+    assert.ok(
+      fable.turns[0]!.handoff?.records.some((r) => r.text === "[r4] reply (codex/gpt-6.2-astra): astra here"),
+      "the next guest sees who said what",
+    );
+    const retried = await invite(h, "p", { target: ASTRA, message: "first", clientRequestId: "a" });
+    assert.equal(retried.status, "started");
+  });
+
+  test("never the inviting model itself; at most MAX_GUEST_CHAIN from one turn", async () => {
+    const h = await setup();
+    await h.send("go");
+    await assert.rejects(
+      invite(h, "p", { target: { provider: "claude", model: "fake-model" }, message: "me?" }),
+      (e: unknown) => e instanceof ToolError && /invite_refused: .*answer yourself/.test(e.message),
+    );
+    for (let i = 0; i < 5; i++) await invite(h, "p", { target: ASTRA, message: `q${i}` });
+    await assert.rejects(invite(h, "p", { target: ASTRA, message: "q5" }), /5 invited replies for this request/);
+  });
+
+  test("invited replies in a row stop at MAX_GUEST_CHAIN; the user's next message starts a new count", async () => {
+    const h = await setup();
+    await h.send("discuss");
+    const models = [ASTRA, FABLE];
+    let chain = 0;
+    for (let i = 0; i < 5; i++) {
+      const result = await invite(h, "p", { target: models[i % 2]!, message: `round ${i}` });
+      chain = result.inARow;
+      h.sessionOf("p").reply(`turn ${i}`);
+      await h.sessions.idle();
+    }
+    assert.equal(chain, 5);
+    // The fifth invited model (Astra) is speaking; inviting itself is refused, and so is a sixth in a row.
+    assert.equal(h.read.activeTurn("p")?.guest?.chain, 5);
+    await assert.rejects(invite(h, "p", { target: ASTRA, message: "me again" }), /answer yourself/);
+    await assert.rejects(invite(h, "p", { target: FABLE, message: "round 5" }), /5 invited replies for this request/);
+    h.sessionOf("p").reply("done");
+    await h.sessions.idle();
+    await h.send("next question");
+    const fresh = await invite(h, "p", { target: ASTRA, message: "again" });
+    assert.equal(fresh.inARow, 1);
+  });
+
+  test("stopping withdraws the invitations; the user's own queued messages wait, paused", async () => {
+    const h = await setup();
+    await h.send("go");
+    const invited = await invite(h, "p", { target: ASTRA, message: "view?" });
+    await h.send("mine");
+    h.run({ type: "turn.interrupt", threadId: "p", turnId: h.read.activeTurn("p")!.id });
+    await h.sessions.idle();
+    assert.equal(h.read.queueEntry(invited.messageId), undefined);
+    assert.deepEqual(
+      h.read.queue("p").map((e) => [e.origin, e.pauseReason]),
+      [["user", "stopped"]],
+    );
+  });
+
+  test("not from a delegated task's turn: the task settles as usual; nor outside a turn", async () => {
+    const h = await setup();
+    await h.send("start");
+    const task = await h.delegate("p", { task: "work", target: CODEX });
+    await assert.rejects(
+      invite(h, task.childThreadId, { target: ASTRA, message: "help?" }),
+      /delegated task: report back/,
+    );
+    h.sessionOf(task.childThreadId).reply("done");
+    await h.sessions.idle();
+    assert.equal(h.read.task(task.taskId)?.status, "completed", "settled, not held by an invitation");
+    await assert.rejects(
+      invite(h, task.childThreadId, { target: ASTRA, message: "now?" }),
+      /only while your turn runs/,
+    );
+    // The user chatting in the child: their own turn there may invite.
+    await h.send("my own question", task.childThreadId);
+    const own = await invite(h, task.childThreadId, { target: ASTRA, message: "view?" });
+    assert.equal(own.status, "queued");
+  });
+
+  test("an invited reply is no request of its own: a task delegated from it joins the user's wave", async () => {
+    const h = await setup();
+    await h.send("plan the release");
+    const userMessage = h.read.latestRequest("p")!;
+    await invite(h, "p", { target: ASTRA, message: "take the checklist" });
+    h.sessionOf("p").reply("asking Astra");
+    await h.sessions.idle();
+    assert.equal(h.read.latestRequest("p")?.id, userMessage.id);
+    const task = await h.delegate("p", { task: "Write the checklist", target: CODEX });
+    assert.equal(h.read.task(task.taskId)?.waveId, userMessage.id);
+  });
+
+  test("bad arguments come back with an example", async () => {
+    const h = await setup();
+    await h.send("go");
+    await assert.rejects(invite(h, "p", { target: ASTRA }), /Expected arguments like .*"message"/);
+    await assert.rejects(invite(h, "p", { target: ASTRA, message: "x", extra: 1 }), /invalid arguments/);
+  });
+});
+
+describe("thread_read chunks (S10)", () => {
+  const LONG = `${"a".repeat(6_920)}The staging port is 8473.${"b".repeat(16_036 - 6_920 - 25)}`;
+
+  test("a long reply is cut in a listing with the call to use; its chunks read the middle back", async () => {
+    const h = await setup();
+    await h.send("write the long report");
+    h.sessionOf("p").reply(LONG);
+    await h.sessions.idle();
+    const listed = (await h.tools.call("p", "thread_read", { ids: ["r2"] })) as { records: string[] };
+    assert.ok(
+      listed.records[0]!.includes(
+        '…[r2: UTF-16 [6000,14036) omitted. First missing block: thread_read {"ids":["r2"],"chunk":3}.]…',
+      ),
+    );
+    const chunk = (await h.tools.call("p", "thread_read", { ids: ["r2"], chunk: 3 })) as Record<string, unknown>;
+    assert.deepEqual(
+      { ...chunk, text: undefined },
+      {
+        threadId: "p",
+        id: "r2",
+        kind: "reply",
+        authorRole: "assistant",
+        provider: "claude",
+        model: "fake-model",
+        content: "message",
+        unit: "utf16",
+        start: 6_000,
+        endExclusive: 8_000,
+        totalLength: 16_036,
+        nextChunk: 4,
+        text: undefined,
+      },
+    );
+    assert.ok(String(chunk.text).includes("The staging port is 8473."));
+    const last = (await h.tools.call("p", "thread_read", { ids: ["r2"], chunk: 8 })) as { nextChunk: number | null };
+    assert.equal(last.nextChunk, null);
+  });
+
+  test("the user's message carries no model; emoji across chunk edges join back whole", async () => {
+    const h = await setup();
+    const text = `${"x".repeat(1_999)}😀${"y".repeat(1_999)}🎉tail`;
+    await h.send(text);
+    const read = async (chunk: number) =>
+      (await h.tools.call("p", "thread_read", { ids: ["r1"], chunk })) as Record<string, unknown> & {
+        text: string;
+        nextChunk: number | null;
+      };
+    const first = await read(0);
+    assert.deepEqual([first.authorRole, "model" in first, "provider" in first], ["user", false, false]);
+    let joined = "";
+    for (let i = 0, next: number | null = 0; next !== null; i++) {
+      const c = await read(i);
+      assert.ok(isWellFormedText(c.text));
+      joined += c.text;
+      next = c.nextChunk;
+    }
+    assert.equal(joined, text);
+  });
+
+  test("refusals say the limit and give an example", async () => {
+    const h = await setup();
+    await h.send("short");
+    const call = (args: object, threadId = "p") => h.tools.call(threadId, "thread_read", args);
+    await assert.rejects(
+      call({ ids: ["r1"], chunk: 1 }),
+      /1 chunk\(s\) .* chunk 1 is past its end. Example: \{"ids": \["r1"\], "chunk": 0\}/,
+    );
+    await assert.rejects(call({ ids: ["r1", "r2"], chunk: 0 }), /exactly one id .*Example/);
+    await assert.rejects(call({ chunk: 0 }), /exactly one id/);
+    await assert.rejects(call({ ids: ["r1"], chunk: 0, limit: 5 }), /leave out limit/);
+    await assert.rejects(call({ ids: ["r99"], chunk: 0 }), /no record r99/);
+    await assert.rejects(call({ ids: ["r1"], chunk: -1 }), /invalid arguments/);
+    const many = Array.from({ length: 101 }, (_, i) => `r${i + 1}`);
+    await assert.rejects(call({ ids: many }), /invalid arguments/);
+    h.run({
+      type: "thread.create",
+      threadId: "other",
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+    });
+    await assert.rejects(call({ threadId: "p", ids: ["r1"], chunk: 0 }, "other"), /task tree/);
+    const listed = (await call({ ids: ["r1", "r50"] })) as { missing: { id: string }[] };
+    assert.deepEqual(
+      listed.missing.map((m) => m.id),
+      ["r50"],
+    );
+  });
+});
+
+describe("invite_reply limits and windows (R1)", () => {
+  test("invitations side by side count with the ones passed on: no sixth for one request", async () => {
+    const h = await setup();
+    await h.send("everyone, please");
+    for (let i = 0; i < 5; i++) await invite(h, "p", { target: i % 2 ? FABLE : ASTRA, message: `q${i}` });
+    h.sessionOf("p").reply("asked five");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.guest?.chain, 1, "the first guest speaks");
+    await assert.rejects(invite(h, "p", { target: FABLE, message: "one more" }), /5 invited replies for this request/);
+  });
+
+  test("a turn being stopped invites no one: the stop has withdrawn the others", async () => {
+    const h = await setup();
+    h.claude.options.interruptEndsTurn = false;
+    await h.send("go");
+    // The stop is asked for; the provider has not confirmed it yet when the agent's call comes in.
+    h.run({ type: "turn.interrupt", threadId: "p", turnId: h.read.activeTurn("p")!.id });
+    await assert.rejects(invite(h, "p", { target: ASTRA, message: "late" }), /stopped this turn/);
+    assert.deepEqual(h.read.queue("p"), []);
+  });
+
+  test("a retry of a withdrawn invitation is not queued again", async () => {
+    const h = await setup();
+    await h.send("go");
+    const first = await invite(h, "p", { target: ASTRA, message: "view?", clientRequestId: "once" });
+    h.run({ type: "turn.interrupt", threadId: "p", turnId: h.read.activeTurn("p")!.id });
+    await h.sessions.idle();
+    assert.equal(h.read.queueEntry(first.messageId), undefined);
+    await h.send("next");
+    await assert.rejects(
+      invite(h, "p", { target: ASTRA, message: "view?", clientRequestId: "once" }),
+      /was withdrawn; not queued again/,
+    );
+    assert.deepEqual(h.read.queue("p"), []);
+  });
+
+  test("an invited guest's task joins the wave of the request it answers, though another message ran in between", async () => {
+    const h = await setup();
+    await h.send("request A");
+    const a = h.read.latestRequest("p")!;
+    await h.send("request B");
+    await invite(h, "p", { target: ASTRA, message: "your part of A" });
+    h.sessionOf("p").reply("A done, asking Astra");
+    await h.sessions.idle();
+    const input = h.read.turnInput(h.read.activeTurn("p")!.id);
+    assert.equal(input?.kind === "user_message" ? input.text : null, "request B");
+    h.sessionOf("p").reply("B done");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.guest?.invitedBy, "agent");
+    assert.equal(h.read.latestRequest("p")?.id, a.id);
+    const task = await h.delegate("p", { task: "the checklist for A", target: CODEX });
+    assert.equal(h.read.task(task.taskId)?.waveId, a.id);
+  });
+
+  test("a long command's cut and its chunks name the same text, paths shortened alike", async () => {
+    const h = await setup();
+    await h.send("run it");
+    const s = h.sessionOf("p");
+    const cwd = threadCwd(h.read, h.read.thread("p")!);
+    const command = `cat ${cwd}/a.txt ${cwd}/b.txt ${"z".repeat(9_000)} ${cwd}/c.txt`;
+    const tool = { kind: "command", command, cwd } as const;
+    s.emit({ type: "tool.started", turnId: s.turnId!, itemId: "cmd", tool });
+    s.emit({ type: "tool.completed", turnId: s.turnId!, itemId: "cmd", tool, status: "completed", output: "OUT" });
+    s.reply("done");
+    await h.sessions.idle();
+    h.run({ type: "thread.setModel", threadId: "p", model: { ...TEST_MODEL, provider: "codex", model: "gpt" } });
+    await h.send("go on");
+    const handed = h
+      .sessionOf("p")
+      .turns.at(-1)!
+      .handoff!.records.find((r) => r.text.startsWith("[r2]"))!.text;
+    const cut =
+      /^\[r2\] command \(claude\/fake-model\): ([\s\S]*)…\[r2: UTF-16 \[(\d+),(\d+)\) omitted\. First missing block: thread_read [^\n]*?\.\]…([\s\S]*)$/.exec(
+        handed,
+      );
+    assert.ok(cut, handed.slice(0, 200));
+    let whole = "";
+    for (let i = 0, next: number | null = 0; next !== null; i++) {
+      const c = (await h.tools.call("p", "thread_read", { ids: ["r2"], chunk: i })) as {
+        text: string;
+        nextChunk: number | null;
+      };
+      whole += c.text;
+      next = c.nextChunk;
+    }
+    assert.ok(whole.startsWith("$ cat a.txt b.txt"), "relative, as in the package");
+    assert.equal(cut[1], whole.slice(0, Number(cut[2])));
+    assert.equal(cut[4], whole.slice(Number(cut[3])));
+  });
+});
+
+describe("invite_reply per request (R2)", () => {
+  test("each request has its own count: invitations left from one do not use up the next one's", async () => {
+    const h = await setup();
+    await h.send("request A");
+    await h.send("request B");
+    for (let i = 0; i < 5; i++) await invite(h, "p", { target: ASTRA, message: `for A ${i}` });
+    h.sessionOf("p").reply("A asked five");
+    await h.sessions.idle();
+    const b = h.read.activeTurn("p")!;
+    assert.equal(b.guest, null, "B runs first: it was queued before the invitations");
+    const first = await invite(h, "p", { target: FABLE, message: "for B" });
+    assert.equal(first.inARow, 1);
+    assert.equal(h.read.queueEntry(first.messageId)?.guest?.requestId, h.read.turnInput(b.id)?.id);
+  });
+
+  test("a message the user steered into the turn is the request its invitation answers: wave and source follow it", async () => {
+    const h = await setup();
+    await h.send("request A");
+    const mention = modelMention("codex", "gpt");
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "p",
+      messageId: "steer-b",
+      text: `also ${mention} build it`,
+      steer: true,
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.item("steer-b")?.kind, "user_message", "joined the running turn");
+    await invite(h, "p", { target: ASTRA, message: "hand the build to codex" });
+    h.sessionOf("p").reply("asking Astra");
+    await h.sessions.idle();
+    assert.equal(h.read.latestRequest("p")?.id, "steer-b");
+    const task = await h.delegate("p", { task: "build it", target: CODEX });
+    const created = h.read.task(task.taskId)!;
+    assert.deepEqual([created.waveId, created.source], ["steer-b", "user"]);
+  });
+
+  test("a turn its provider has not started made no call: an invitation then is refused", async () => {
+    const h = await setup();
+    let release = () => {};
+    await h.send("first");
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    h.claude.options.startTurnGate = () => new Promise<void>((resolve) => (release = resolve));
+    h.run({ type: "thread.sendMessage", threadId: "p", messageId: "next", text: "next" });
+    assert.equal(h.read.activeTurn("p")?.status, "pending");
+    await assert.rejects(invite(h, "p", { target: ASTRA, message: "late call" }), /only from a turn that is running/);
+    release();
+    await h.sessions.idle();
+  });
+});
+
+describe("invite_reply steered into a guest turn (R3-1)", () => {
+  test("a user message steered into an invited guest starts a new invitation count, wave, and source", async () => {
+    const h = await setup();
+    await h.send("request A");
+    const reqA = h.read.latestRequest("p")!.id;
+    // Queue request C before A's invitations so C runs in between A and Astra's guest turn.
+    await h.send("request C");
+    for (let i = 0; i < 5; i++) await invite(h, "p", { target: ASTRA, message: `for A ${i}` });
+    h.sessionOf("p").reply("A invited five");
+    await h.sessions.idle();
+    // Request C runs first.
+    h.sessionOf("p").reply("C done");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p")?.guest?.invitedBy, "agent");
+    // Before any steer into G, G still belongs to A (not C) and hits A's 5-invitation limit.
+    assert.equal(h.read.latestRequest("p")?.id, reqA);
+    await assert.rejects(invite(h, "p", { target: FABLE, message: "still A" }), /5 invited replies for this request/);
+
+    const guestModel = h.read.activeTurn("p")!.model;
+    // User steers request B directly into the running Astra guest turn.
+    const mention = modelMention("codex", "gpt");
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "p",
+      messageId: "steer-guest-b",
+      text: `pivot: ${mention} ship it`,
+      modelOverride: guestModel,
+      steer: true,
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.item("steer-guest-b")?.kind, "user_message", "steer joined the running guest turn");
+    assert.equal(h.read.latestRequest("p")?.id, "steer-guest-b");
+
+    // Subsequent invitation counts against B (not A), and relayed guest inherits B.
+    const next = await invite(h, "p", { target: FABLE, message: "review B" });
+    assert.equal(next.inARow, 1);
+    assert.equal(h.read.queueEntry(next.messageId)?.guest?.requestId, "steer-guest-b");
+
+    // Subsequent delegation joins B's wave and picks up B's @model source.
+    const task = await h.delegate("p", { task: "ship it", target: CODEX });
+    const created = h.read.task(task.taskId)!;
+    assert.deepEqual([created.waveId, created.source], ["steer-guest-b", "user"]);
+
+    // Steering a second message B2 into the same guest turn supersedes B1.
+    h.run({
+      type: "thread.sendMessage",
+      threadId: "p",
+      messageId: "steer-guest-b2",
+      text: "follow-up B2 without mention",
+      modelOverride: guestModel,
+      steer: true,
+    });
+    await h.sessions.idle();
+    const next2 = await invite(h, "p", { target: FABLE, message: "review B2" });
+    assert.equal(next2.inARow, 1);
+    assert.equal(h.read.queueEntry(next2.messageId)?.guest?.requestId, "steer-guest-b2");
+    const task2 = await h.delegate("p", { task: "second task", target: CODEX });
+    const created2 = h.read.task(task2.taskId)!;
+    assert.deepEqual([created2.waveId, created2.source], ["steer-guest-b2", "agent"]);
+  });
+});
+
+const refused = (code: string) => (error: unknown) =>
+  error instanceof Error && "code" in error && (error as { code: string }).code === code;
+
+describe("child conversations of the user's (v0.2 M3)", () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const createChild = (h: Harness, threadId: string, parentThreadId: string, contextMode?: "empty" | "with_summary") =>
+    h.run({
+      type: "thread.create",
+      threadId,
+      projectId: null,
+      title: "",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+      parentThreadId,
+      ...(contextMode ? { contextMode } : {}),
+    });
+
+  test("a child conversation keeps its parent's depth: it still delegates two levels, and no third", async () => {
+    const h = await setup();
+    await h.send("start");
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    createChild(h, "s", "p");
+    const s = h.read.thread("s")!;
+    assert.deepEqual(
+      [s.parentThreadId, s.rootThreadId, s.depth, s.origin, s.parentSummaryThrough],
+      ["p", "p", 0, "user", null],
+    );
+    await h.send("go", "s");
+    assert.ok(h.tools.list("s").some((t) => t.name === "delegate_task"));
+    const first = await h.delegate("s", { task: "a", target: CODEX });
+    const second = await h.delegate(first.childThreadId, { task: "b", target: CODEX });
+    assert.deepEqual([h.read.thread(first.childThreadId)?.depth, h.read.thread(second.childThreadId)?.depth], [1, 2]);
+    await assert.rejects(
+      h.tools.call(second.childThreadId, "delegate_task", { task: "c", target: CODEX }),
+      (error: unknown) => error instanceof ToolError && /cannot delegate/.test(error.message),
+    );
+    assert.throws(
+      () =>
+        h.run({
+          type: "task.delegate",
+          taskId: "t3",
+          threadId: second.childThreadId,
+          childThreadId: "c3",
+          title: "c",
+          task: "c",
+          summary: null,
+          contextMode: "task_only",
+          target: { ...TEST_MODEL, ...CODEX },
+          permissionMode: "auto",
+          projectId: null,
+          needsApproval: false,
+        }),
+      refused("depth_exceeded"),
+    );
+  });
+
+  test("under a parent that is gone or archived, no child conversation is made", async () => {
+    const h = await setup();
+    assert.throws(() => createChild(h, "s", "missing"), refused("parent_not_found"));
+    h.run({ type: "thread.archive", threadId: "p", includeChildren: false });
+    assert.throws(() => createChild(h, "s", "p"), refused("parent_archived"));
+    assert.equal(h.read.thread("s"), undefined);
+  });
+
+  test("with its parent's summary, the first turn takes the parent's records so far, once", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    assert.deepEqual([h.read.thread("s")?.parentSummaryAfter, h.read.thread("s")?.parentSummaryThrough], [0, 2]);
+    // Said in the parent after the child was made: not in its summary.
+    await h.send("and LATER");
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+
+    await h.send("what did they say?", "s");
+    const session = h.sessionOf("s");
+    const first = session.turns[0]!;
+    assert.equal(first.text, "what did they say?");
+    const records = first.handoff?.records.map((r) => r.text) ?? [];
+    assert.deepEqual(records, ["[r1] user: remember PELICAN", "[r2] reply (claude/fake-model): noted"]);
+    assert.match(first.handoff!.header, /parent conversation/);
+    assert.match(first.handoff!.header, /threadId "p"/);
+    const turn = h.read.activeTurn("s")!;
+    assert.deepEqual(
+      { fromParent: turn.handoff?.fromParent, after: turn.handoff?.after, through: turn.handoff?.through },
+      { fromParent: true, after: 0, through: 0 },
+    );
+    session.reply("they said PELICAN");
+    await h.sessions.idle();
+    await h.send("thanks", "s");
+    assert.equal(session.turns[1]?.handoff, undefined, "never packed again");
+  });
+
+  test("the summary is the parent's context as it was: nothing from before its /clear", async () => {
+    const h = await setup();
+    await h.send("OLD secret");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    h.run({ type: "thread.clearContext", threadId: "p" });
+    createChild(h, "cleared-pending", "p", "with_summary");
+    assert.equal(h.read.thread("cleared-pending")?.parentSummaryThrough, null, "a /clear still pending leaves none");
+    await h.send("NEW secret");
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    await h.send("go", "s");
+    const records = h.sessionOf("s").turns[0]!.handoff!.records.map((r) => r.text);
+    assert.deepEqual(records, ["[r3] user: NEW secret", "[r4] reply (claude/fake-model): ok"]);
+  });
+
+  test("a child that clears its context before the summary went never gets it", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    h.run({ type: "thread.clearContext", threadId: "s" });
+    assert.deepEqual([h.read.thread("s")?.parentSummaryAfter, h.read.thread("s")?.parentSummaryThrough], [null, null]);
+    await h.send("hi", "s");
+    h.sessionOf("s").reply("hello");
+    await h.sessions.idle();
+    await h.send("again", "s");
+    assert.ok(h.sessionOf("s").turns.every((t) => t.handoff === undefined));
+  });
+
+  test("a first turn that cannot carry a package (a slash command) leaves the summary for the next one", async () => {
+    const h = await setup();
+    h.claude.options.inlineHandoff = true;
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    await h.send("/compact", "s");
+    const session = h.sessionOf("s");
+    assert.equal(session.turns[0]?.handoff, undefined);
+    session.reply("compacted");
+    await h.sessions.idle();
+    await h.send("what did they say?", "s");
+    assert.match(session.turns[1]!.handoff!.records.map((r) => r.text).join("\n"), /PELICAN/);
+  });
+
+  test("after a first turn that failed to start, the summary goes with what the conversation missed of its own", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    h.claude.options.openError = new Error("provider down");
+    await h.send("first try", "s");
+    assert.equal(h.read.activeTurn("s"), undefined, "the turn failed");
+    delete h.claude.options.openError;
+    await h.send("again", "s");
+    const handoff = h.sessionOf("s").turns[0]!.handoff!;
+    const text = handoff.records.map((r) => r.text).join("\n");
+    assert.match(handoff.header, /parent conversation/);
+    assert.match(text, /PELICAN/);
+    assert.match(text, /earlier in this conversation/);
+    assert.match(text, /first try/);
+    assert.ok(text.indexOf("PELICAN") < text.indexOf("first try"), "the parent's records come first");
+    const turn = h.read.activeTurn("s")!;
+    assert.equal(turn.handoff?.fromParent, true);
+    assert.ok((turn.handoff?.through ?? 0) > 0, "it covers the thread's own records too");
+    h.sessionOf("s").reply("PELICAN");
+    await h.sessions.idle();
+    await h.send("thanks", "s");
+    assert.equal(h.sessionOf("s").turns[1]?.handoff, undefined, "taken once");
+  });
+
+  test("put together with what the conversation missed of its own, the package stays within the turn's budget", async () => {
+    const h = await setup();
+    await h.send("记".repeat(1100));
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    h.claude.options.openError = new Error("provider down");
+    await h.send("子".repeat(1100), "s");
+    delete h.claude.options.openError;
+    // A long message leaves the package its smallest budget, 2000 tokens.
+    await h.send("长".repeat(14_500), "s");
+    const handoff = h.sessionOf("s").turns[0]!.handoff!;
+    const tokens = estimateTokens(renderHandoff(handoff));
+    assert.ok(tokens <= 2_000, `${tokens} tokens`);
+    assert.equal(h.read.activeTurn("s")?.handoff?.tokens, tokens, "the turn records what went");
+    assert.equal(h.read.activeTurn("s")?.handoff?.fromParent, true, "with the summary");
+    assert.match(handoff.records.map((r) => r.text).join("\n"), /earlier in this conversation/);
+  });
+
+  test("a summary whose start is not known (a child from before migration 18) is never sent", async () => {
+    const h = await setup();
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "s", "p", "with_summary");
+    h.db.prepare("UPDATE threads SET parent_summary_after = NULL WHERE id = 's'").run();
+    await h.send("hi", "s");
+    assert.equal(h.sessionOf("s").turns[0]?.handoff, undefined);
+  });
+
+  test("blank, or from a parent with nothing said yet, a child starts with no package", async () => {
+    const h = await setup();
+    createChild(h, "empty-parent", "p", "with_summary");
+    assert.equal(h.read.thread("empty-parent")?.parentSummaryThrough, null);
+    await h.send("remember PELICAN");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    createChild(h, "blank", "p");
+    await h.send("hi", "blank");
+    assert.equal(h.sessionOf("blank").turns[0]?.handoff, undefined);
+  });
+
+  test("bringing a running delegation into the sidebar changes only promotedAt: it reports back as before", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    const before = h.read.task(taskId)!;
+    const threadBefore = h.read.thread(childThreadId)!;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const ack = h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: true });
+    assert.notEqual(ack.sequence, null);
+    const promoted = h.read.thread(childThreadId)!;
+    assert.ok(promoted.promotedAt !== null);
+    // Nothing else of it changes: not `updatedAt` either, which idle archiving goes by.
+    assert.deepEqual({ ...promoted, promotedAt: null }, threadBefore);
+    assert.deepEqual(h.read.task(taskId), before);
+    assert.equal(h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: true }).sequence, null);
+
+    h.sessionOf(childThreadId).reply("RESULT");
+    await h.sessions.idle();
+    const task = h.read.task(taskId)!;
+    assert.deepEqual(
+      [task.status, task.requesterThreadId, task.generation, task.outerTaskId],
+      ["completed", "p", 1, null],
+    );
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /RESULT/);
+
+    h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: false });
+    assert.equal(h.read.thread(childThreadId)?.promotedAt, null);
+    assert.equal(h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: false }).sequence, null);
+  });
+
+  test("only delegated threads are brought in, and not while archived; taking one out always goes", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    createChild(h, "s", "p");
+    for (const threadId of ["p", "s"]) {
+      assert.throws(
+        () => h.run({ type: "thread.setPromoted", threadId, promoted: true }),
+        refused("thread_not_delegated"),
+      );
+    }
+    h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: true });
+    h.run({ type: "thread.archive", threadId: childThreadId, includeChildren: false });
+    h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: false });
+    assert.throws(
+      () => h.run({ type: "thread.setPromoted", threadId: childThreadId, promoted: true }),
+      refused("thread_archived"),
+    );
+    assert.throws(
+      () => h.run({ type: "thread.setPromoted", threadId: "missing", promoted: true }),
+      refused("thread_not_found"),
+    );
+  });
+});
+
+/** A tool error starting with `code` (a refused command's code and message). */
+const toolRefused = (code: string) => (error: unknown) => error instanceof ToolError && error.message.startsWith(code);
+
+describe("report_to_parent (DESIGN §3)", () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const createChild = (h: Harness, threadId: string, parentThreadId = "p") =>
+    h.run({
+      type: "thread.create",
+      threadId,
+      projectId: null,
+      title: "Child",
+      model: TEST_MODEL,
+      permissionMode: "auto",
+      parentThreadId,
+    });
+  const report = (h: Harness, threadId: string, args: object) =>
+    h.tools.call(threadId, "report_to_parent", args) as Promise<{ status: string; parentThreadId: string | null }>;
+  /** `p` idle after a first exchange, with the user's child conversation `s`. */
+  const withChild = async () => {
+    const h = await setup();
+    await h.send("start");
+    h.sessionOf("p").reply("ok");
+    await h.sessions.idle();
+    createChild(h, "s");
+    return h;
+  };
+
+  test("offered to child conversations only, never to a top-level one or a side chat, and when to call it", async () => {
+    const h = await withChild();
+    const names = (id: string) => h.tools.list(id).map((t) => t.name);
+    assert.ok(!names("p").includes("report_to_parent"));
+    assert.ok(names("s").includes("report_to_parent"));
+    assert.ok(!h.tools.instructions(h.read.thread("p")!).includes("report_to_parent"));
+    assert.match(h.tools.instructions(h.read.thread("s")!), /report_to_parent.*Never call it unless the user asks/);
+    const anchor = {
+      mainProvider: "claude",
+      mainNativeId: null,
+      throughTurnId: null,
+      claudeMessageUuid: null,
+      codexLastTurnId: null,
+      throughOrdinal: 0,
+      mainTurnRunning: false,
+      mainRunningPrompt: null,
+      runningTurnId: null,
+      mainRunningPartial: null,
+      contextAfter: null,
+    } as const;
+    h.run({ type: "side.open", threadId: "side", ownerThreadId: "p", anchor });
+    assert.ok(!names("side").includes("report_to_parent"));
+    assert.throws(
+      () => h.run({ type: "thread.reportToParent", threadId: "side", turnId: "t", message: "m" }),
+      refused("report_refused"),
+    );
+    await assert.rejects(report(h, "p", { message: "m" }), /unknown tool report_to_parent/);
+    const { childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    assert.ok(names(childThreadId).includes("report_to_parent"));
+  });
+
+  test("without a report, the user's turns in their child conversation wake no one (only a task's turns report back)", async () => {
+    const h = await withChild();
+    await h.send("a side question", "s");
+    assert.deepEqual([h.read.activeTurn("s")?.requestedBy, h.read.activeTurn("s")?.taskId], ["user", null]);
+    h.sessionOf("s").reply("an answer");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p"), undefined);
+    assert.equal(h.read.queue("p").length, 0);
+  });
+
+  test("a report from the user's child starts the idle parent, naming the child for thread_read", async () => {
+    const h = await withChild();
+    await h.send("look into it, then send the parent what you found", "s");
+    const result = await report(h, "s", { message: "FOUND: the cache key misses the locale", summary: "Cache bug" });
+    await h.sessions.idle();
+    assert.deepEqual([result.status, result.parentThreadId], ["started", "p"]);
+    const turn = h.read.activeTurn("p")!;
+    assert.deepEqual([turn.requestedBy, turn.taskId], ["system", null]);
+    const text = h.sessionOf("p").turns.at(-1)!.text;
+    assert.ok(text.startsWith(`${PARENT_REPORT_PREFIX}s ("`), text);
+    assert.match(text, /claude\/fake-model/);
+    assert.match(text, /Summary: Cache bug\nReport:\nFOUND: the cache key misses the locale\n/);
+    assert.match(text, /thread_read with threadId "s"/);
+    const message = h.read.item(reportMessageId(h.read.activeTurn("s")!.id));
+    assert.deepEqual(message?.kind === "user_message" ? [message.threadId, message.origin, message.references] : null, [
+      "p",
+      "system",
+      ["s"],
+    ]);
+    // The child's own turn goes on: the user sees its answer there.
+    assert.equal(h.read.activeTurn("s")?.requestedBy, "user");
+  });
+
+  test("a report waits behind the parent's running turn, never steered in, ahead of the user's queued messages", async () => {
+    const h = await withChild();
+    await h.send("busy");
+    h.run({ type: "thread.sendMessage", threadId: "p", messageId: "later", text: "after that" });
+    const running = h.read.activeTurn("p")!.id;
+    await h.send("report it", "s");
+    assert.equal((await report(h, "s", { message: "REPORT" })).status, "queued");
+    assert.equal(h.read.activeTurn("p")?.id, running, "not interrupted");
+    assert.deepEqual(
+      h.read.queue("p").map((e) => [e.origin, e.steering, e.pausedAt]),
+      [
+        ["system", false, null],
+        ["user", false, null],
+      ],
+    );
+    h.sessionOf("p").reply("done");
+    await h.sessions.idle();
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /REPORT/);
+  });
+
+  test("a parent queue the user's stop holds keeps the report held with it until they resume", async () => {
+    const h = await withChild();
+    await h.send("busy");
+    h.run({ type: "thread.sendMessage", threadId: "p", messageId: "later", text: "after that" });
+    h.run({ type: "turn.interrupt", threadId: "p", turnId: h.read.activeTurn("p")!.id });
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p"), undefined);
+    await h.send("report it", "s");
+    const result = await report(h, "s", { message: "REPORT" });
+    await h.sessions.idle();
+    assert.equal(result.status, "held");
+    assert.equal(h.read.activeTurn("p"), undefined, "the stopped parent is not started");
+    assert.deepEqual(
+      h.read.queue("p").map((e) => [e.origin, e.pauseReason]),
+      [
+        ["system", "stopped"],
+        ["user", "stopped"],
+      ],
+    );
+    h.run({ type: "queue.resume", threadId: "p" });
+    await h.sessions.idle();
+    assert.match(h.sessionOf("p").turns.at(-1)!.text, /REPORT/);
+  });
+
+  test("a delegated child reports to its requester: the task takes the summary, and that is the one message", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("first result");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    const before = h.sessionOf("p").turns.length;
+    await h.send("change it, then tell the parent", childThreadId);
+    await report(h, childThreadId, { message: "CHANGED: now uses the new API", summary: "Switched to the new API" });
+    await h.sessions.idle();
+    const task = h.read.task(taskId)!;
+    assert.deepEqual([task.status, task.summary], ["completed", "Switched to the new API"]);
+    const turns = h.sessionOf("p").turns.slice(before);
+    assert.equal(turns.length, 1, "one message, no wake-up besides");
+    assert.match(turns[0]!.text, new RegExp(`task ${taskId} \\("work"\\) that you delegated`));
+    assert.match(turns[0]!.text, /CHANGED: now uses the new API/);
+    h.sessionOf(childThreadId).reply("sent");
+    h.sessionOf("p").reply("noted");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("p"), undefined, "the child's own turn ending wakes no one");
+    assert.equal(h.read.queue("p").length, 0);
+
+    // No summary: the report, cut, is the task's.
+    await h.send("again", childThreadId);
+    await report(h, childThreadId, { message: "x".repeat(3000) });
+    assert.equal(h.read.task(taskId)!.summary, `${"x".repeat(1999)}…`);
+  });
+
+  test("refused from a delegated task's turn, which reports back by itself, and from a wake-up", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    await assert.rejects(report(h, childThreadId, { message: "m" }), toolRefused("report_refused: this turn works on"));
+    assert.equal(h.read.queue("p").length, 0);
+
+    // The user's child woken by its own delegation: Suco started that turn, not the user.
+    createChild(h, "s");
+    await h.send("delegate it", "s");
+    const inner = await h.delegate("s", { task: "inner", target: CODEX });
+    h.sessionOf("s").reply("delegated");
+    h.sessionOf(inner.childThreadId).reply("inner result");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn("s")?.requestedBy, "system");
+    await assert.rejects(report(h, "s", { message: "m" }), toolRefused("report_refused: only a turn the user started"));
+  });
+
+  test("one report per turn: a retry with the same clientRequestId is that report, any other call is refused", async () => {
+    const h = await withChild();
+    await h.send("busy");
+    await h.send("report it", "s");
+    await report(h, "s", { message: "ONE", clientRequestId: "r1" });
+    assert.equal((await report(h, "s", { message: "ONE", clientRequestId: "r1" })).status, "queued");
+    await assert.rejects(
+      report(h, "s", { message: "TWO", clientRequestId: "r2" }),
+      toolRefused("already_reported_in_turn"),
+    );
+    await assert.rejects(report(h, "s", { message: "TWO" }), toolRefused("already_reported_in_turn"));
+    assert.equal(h.read.queue("p").filter((e) => e.origin === "system").length, 1);
+
+    // The next turn of the user's may report again.
+    h.sessionOf("s").reply("sent");
+    await h.sessions.idle();
+    await h.send("and this too", "s");
+    await report(h, "s", { message: "THREE", clientRequestId: "r1" });
+    assert.equal(h.read.queue("p").filter((e) => e.origin === "system").length, 2);
+  });
+
+  test("refused before the turn's provider started it: a call then is another turn's, come in late", async () => {
+    const h = await withChild();
+    h.run({ type: "thread.sendMessage", threadId: "s", messageId: "q", text: "go" });
+    const pending = h.read.activeTurn("s")!;
+    assert.equal(pending.status, "pending");
+    assert.throws(
+      () => h.run({ type: "thread.reportToParent", threadId: "s", turnId: pending.id, message: "late" }),
+      refused("report_refused"),
+    );
+    await h.sessions.idle();
+    assert.equal(h.read.queue("p").length, 0);
+  });
+
+  test("a retry once the idle parent took the report names that parent and says it started", async () => {
+    const h = await withChild();
+    await h.send("report it", "s");
+    const first = await report(h, "s", { message: "ONE", clientRequestId: "r1" });
+    await h.sessions.idle();
+    const again = await report(h, "s", { message: "ONE", clientRequestId: "r1" });
+    assert.deepEqual(
+      [first, again].map((r) => [r.status, r.parentThreadId]),
+      [
+        ["started", "p"],
+        ["started", "p"],
+      ],
+    );
+  });
+
+  test("task_status still reads the reply a sync from before reports named (queued when Suco was updated)", async () => {
+    const h = await setup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf("p").reply("ok");
+    h.sessionOf(childThreadId).reply("first");
+    await h.sessions.idle();
+    h.sessionOf("p").reply("reported");
+    await h.sessions.idle();
+    await h.send("change it", childThreadId);
+    h.sessionOf(childThreadId).reply("SYNCED REPLY");
+    await h.sessions.idle();
+    const replyId = h.read.latestReply(childThreadId)!.itemId;
+    const status = (await h.tools.call("p", "task_status", { taskId, replyId })) as { result: string };
+    assert.equal(status.result, "SYNCED REPLY");
+    const own = h.read.latestReply("p")!.itemId;
+    await assert.rejects(h.tools.call("p", "task_status", { taskId, replyId: own }), /is not one of task/);
+  });
+
+  test("refused when the parent was archived or deleted since, saying which", async () => {
+    const h = await withChild();
+    h.run({ type: "thread.archive", threadId: "p", includeChildren: false });
+    await h.send("report it", "s");
+    await assert.rejects(report(h, "s", { message: "m" }), toolRefused("parent_archived"));
+    h.sessionOf("s").reply("cannot");
+    await h.sessions.idle();
+    // Archived on its own, the child stays when its parent goes.
+    h.run({ type: "thread.archive", threadId: "s", includeChildren: false });
+    const scope = { type: "thread.delete", threadId: "p" } as const;
+    h.run({
+      ...scope,
+      confirmed: { digest: deletionDigest(deletionTargets(h.read, scope)), restartInterrupting: null },
+    });
+    h.run({ type: "thread.unarchive", threadId: "s" });
+    await h.send("report it", "s");
+    await assert.rejects(report(h, "s", { message: "m" }), toolRefused("parent_not_found"));
+  });
+
+  test("tool examples reflect registered providers without hardcoding codex models", async () => {
+    const db = openDatabase(":memory:");
+    const orchestrator = new Orchestrator(db);
+    const gemini = new FakeAdapter({
+      provider: "gemini",
+      displayName: "Gemini",
+      discovery: {
+        models: [
+          {
+            id: "gemini-4-flash",
+            label: "Gemini 4 Flash",
+            efforts: ["low", "high"],
+            defaultEffort: "low",
+            speeds: [],
+            isDefault: true,
+          },
+        ],
+        commands: [],
+        plugins: [],
+      },
+    });
+    const providers = new ProviderRegistry([gemini], { log: () => {}, quotaIntervalMs: 0 });
+    await providers.refresh("gemini");
+    const tools = new SucoTools({ orchestrator, providers, log: () => {} });
+    orchestrator.dispatch({
+      commandId: "c1",
+      command: {
+        type: "thread.create",
+        threadId: "t-gem",
+        projectId: null,
+        title: "",
+        model: { provider: "gemini", model: "gemini-4-flash", effort: null, speed: null, ultracode: false },
+        permissionMode: "auto",
+      },
+    });
+    const listed = tools.list("t-gem");
+    const delegateTool = listed.find((t) => t.name === "delegate_task")!;
+    const inviteTool = listed.find((t) => t.name === "invite_reply")!;
+    assert.ok(delegateTool.description.includes('"provider":"gemini"'));
+    assert.ok(delegateTool.description.includes('"model":"gemini-4-flash"'));
+    assert.ok(!delegateTool.description.includes("codex") && !delegateTool.description.includes("gpt-"));
+    assert.ok(inviteTool.description.includes('"provider":"gemini"'));
+    assert.ok(!inviteTool.description.includes("codex") && !inviteTool.description.includes("gpt-"));
+    await assert.rejects(
+      tools.call("t-gem", "delegate_task", { bad: true }),
+      (error: unknown) =>
+        error instanceof ToolError && error.message.includes('"provider":"gemini"') && !error.message.includes("codex"),
+    );
+    db.close();
+  });
+});

@@ -1,0 +1,30 @@
+{
+  "name": "suco",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/dev.ts",
+    "build": "pnpm --filter @suco/agent-host build",
+    "package:macos": "node scripts/package-macos.ts",
+    "release:macos": "node scripts/release-macos.ts",
+    "lint": "oxlint",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "typecheck": "tsc -p tsconfig.json && pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "check": "pnpm lint && pnpm fmt:check && pnpm typecheck && pnpm test && pnpm build"
+  },
+  "dependencies": {
+    "@suco/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "typescript": "7.0.2"
+  },
+  "engines": {
+    "node": "^24.11.0 || >=26.0.0"
+  },
+  "packageManager": "pnpm@12.26.0"
+}
