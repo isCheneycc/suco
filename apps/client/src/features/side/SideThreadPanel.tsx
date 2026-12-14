@@ -10,7 +10,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { computed, signal, Text, View } from "nsh";
 import type { JSX } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { Icon, IconButton, MenuRow, PopupMenu, TooltipText } from "../../components/index.ts";
+import { IconButton, IconMenuButton, MenuRow } from "../../components/index.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
 import { isDelegated } from "../../stores/sidebarModel.ts";
@@ -74,7 +74,6 @@ function Panel(props: { threadId: string; docked: boolean; leading?: JSX.Element
     const t = thread();
     return t && isDelegated(t) && (t.promotedAt !== null || t.archivedAt === null) ? t : undefined;
   };
-  const moreOpen = signal(false);
   return (
     <View
       class={`flex-1 bg-background ${props.docked ? "" : "border-l border-border"}`}
@@ -136,27 +135,22 @@ function Panel(props: { threadId: string; docked: boolean; leading?: JSX.Element
         </If>
         <If when={promotable()}>
           {(t) => (
-            <PopupMenu
+            <IconMenuButton
               label="更多操作"
+              icon="more"
+              size="sm"
               placement="bottom"
               align="end"
-              open={moreOpen()}
-              onOpenChange={moreOpen.set}
-              trigger={
-                <View
-                  tooltip={moreOpen() ? undefined : <TooltipText text="更多操作" placement="bottom" align="end" />}
-                  class="h-7 w-7 items-center justify-center rounded-md hover:bg-accent aria-expanded:bg-accent"
-                >
-                  <Icon name="more" size={16} class="text-muted-foreground" />
-                </View>
-              }
+              tooltip
+              tooltipPlacement="bottom"
+              tooltipAlign="end"
             >
               <MenuRow
                 label={t().promotedAt !== null ? "移出侧边栏" : "提到侧边栏"}
                 icon={t().promotedAt !== null ? "sidebarOut" : "sidebarIn"}
                 onSelect={() => void setPromoted(t(), t().promotedAt === null)}
               />
-            </PopupMenu>
+            </IconMenuButton>
           )}
         </If>
         <IconButton

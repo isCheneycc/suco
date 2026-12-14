@@ -41,6 +41,8 @@ import delegate12 from "../../assets/icons/ui/12/delegate.svg";
 import delegate16 from "../../assets/icons/ui/16/delegate.svg";
 import diff12 from "../../assets/icons/ui/12/diff.svg";
 import diff16 from "../../assets/icons/ui/16/diff.svg";
+import download12 from "../../assets/icons/ui/12/download.svg";
+import download16 from "../../assets/icons/ui/16/download.svg";
 import edit12 from "../../assets/icons/ui/12/edit.svg";
 import edit16 from "../../assets/icons/ui/16/edit.svg";
 import externalLink12 from "../../assets/icons/ui/12/external-link.svg";
@@ -91,6 +93,8 @@ import moon12 from "../../assets/icons/ui/12/moon.svg";
 import moon16 from "../../assets/icons/ui/16/moon.svg";
 import more12 from "../../assets/icons/ui/12/more.svg";
 import more16 from "../../assets/icons/ui/16/more.svg";
+import openExternal12 from "../../assets/icons/ui/12/open-external.svg";
+import openExternal16 from "../../assets/icons/ui/16/open-external.svg";
 import palette12 from "../../assets/icons/ui/12/palette.svg";
 import palette16 from "../../assets/icons/ui/16/palette.svg";
 import pencil12 from "../../assets/icons/ui/12/pencil.svg";
@@ -169,6 +173,7 @@ const ICONS_12 = {
   copy: copy12,
   delegate: delegate12,
   diff: diff12,
+  download: download12,
   edit: edit12,
   externalLink: externalLink12,
   file: file12,
@@ -194,6 +199,7 @@ const ICONS_12 = {
   maximize: maximize12,
   moon: moon12,
   more: more12,
+  openExternal: openExternal12,
   palette: palette12,
   pencil: pencil12,
   pin: pin12,
@@ -245,6 +251,7 @@ const ICONS_16 = {
   copy: copy16,
   delegate: delegate16,
   diff: diff16,
+  download: download16,
   edit: edit16,
   externalLink: externalLink16,
   file: file16,
@@ -270,6 +277,7 @@ const ICONS_16 = {
   maximize: maximize16,
   moon: moon16,
   more: more16,
+  openExternal: openExternal16,
   palette: palette16,
   pencil: pencil16,
   pin: pin16,

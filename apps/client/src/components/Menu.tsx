@@ -2,7 +2,20 @@
 // ContextMenu, MenuItem, Submenu, MenuSeparator and Popover, which have no look of their own. Rows: an optional icon,
 // a label with an optional line under it, a trailing value, and a subtle background fill for the chosen one.
 import { uiFont, uiText } from "../platform/fonts.ts";
-import { signal, Text, untracked, View, windowSize, type JSX } from "nsh";
+import {
+  batch,
+  cleanup,
+  effect,
+  keymap,
+  safeAreaInsets,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+  type ViewRef,
+  type JSX,
+} from "nsh";
 import { Button as BaseButton, ContextMenu, Menu, MenuItem, MenuSeparator, Popover, Submenu } from "nsh/base";
 import { noOrphan } from "@suco/shared";
 import { fontSmoothingClass } from "../stores/ui.ts";
@@ -14,8 +27,23 @@ import {
   POPUP_FADE_STARTING,
   POPUP_MOTION,
   POPUP_STARTING,
-  popupOriginFor,
+  popupOrigin,
 } from "./motion.ts";
+import { type IconButtonProps, iconButtonClass, iconButtonSize, iconButtonTooltip } from "./IconButton.tsx";
+import {
+  CLOSED_POPUP,
+  closePopup,
+  measuredPopup,
+  openPopup,
+  POPUP_MARGIN,
+  POPUP_OFFSET,
+  popupExited,
+  popupRoom,
+  positionPopup,
+  type PopupLayout,
+  type PopupPlacement,
+  type PopupPosition,
+} from "./popupLayout.ts";
 
 const POPUP = `min-w-56 max-w-80 rounded-[14px] border border-border bg-popover p-1.5 shadow-lg ${POPUP_MOTION}`;
 const ROW_BASE = "group min-h-9 flex-row items-center gap-2.5 rounded-lg py-1.5 disabled:opacity-40";
@@ -24,75 +52,156 @@ const ROW_CHECKED = `${ROW_BASE} px-2.5 bg-foreground/10`;
 const PANEL_ROW = `${ROW_BASE} hover:bg-accent focus-visible:bg-accent`;
 const PANEL_ROW_CHECKED = `${ROW_BASE} bg-foreground/10`;
 
-const POPUP_MARGIN = 8;
-const POPUP_MIN_MAX_HEIGHT = 48;
-
-function computePopupMaxHeight(event: {
-  placement: "top" | "bottom" | "left" | "right";
-  bounds: { origin: { y: number }; size: { height: number } };
-  available: { height: number };
-}): number {
-  const winH = untracked(windowSize).height;
-  const avail = event.available.height > 0 ? Math.floor(event.available.height) : winH - POPUP_MARGIN * 2;
-  let winRoom = winH - POPUP_MARGIN * 2;
-  if (event.placement === "bottom") {
-    winRoom = Math.floor(winH - Math.max(POPUP_MARGIN, event.bounds.origin.y) - POPUP_MARGIN);
-  } else if (event.placement === "top") {
-    const bottom = Math.min(winH - POPUP_MARGIN, event.bounds.origin.y + event.bounds.size.height);
-    winRoom = Math.floor(bottom - POPUP_MARGIN);
-  }
-  return Math.max(POPUP_MIN_MAX_HEIGHT, Math.min(avail, winRoom));
-}
-
-/** A menu its trigger opens, below it (above where there is no room), growing out of the trigger's side. */
-export function PopupMenu(props: {
-  /** What the trigger is, for screen readers. */
+interface PopupProps {
   label: string;
-  trigger: JSX.Element;
+  trigger: JSX.Element | ((bind: (node: ViewRef) => void) => JSX.Element);
   children: JSX.Element;
-  /** The side of the trigger it opens on (the other side where it does not fit). */
-  placement?: "top" | "bottom" | "right";
+  placement?: PopupPlacement;
   align?: "start" | "end";
-  /** A wider menu (rows with a line under the label). */
   wide?: boolean;
-  /** It holds submenus: it only fades, so they do not take its scale. */
-  submenus?: boolean;
-  /** Open (the app's), changed in `onOpenChange`; without it the menu keeps its own. */
+  /** Measure a bound trigger before opening, keeping the preferred side if this much fits. */
+  preferredHeight?: number;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-}) {
-  // NSH places a menu at its trigger's start edge unless told otherwise: the corner it grows from follows that.
-  const align = () => props.align ?? "start";
-  const origin = popupOriginFor(props.placement ?? "bottom", align());
-  // Cap the popup to the room actually available on its chosen side inside the window so tall menus (such as
-  // PermissionPicker in a short window) scroll cleanly instead of overflowing or clamping back over the trigger.
-  const maxHeight = signal<number | undefined>(undefined);
-  const localOpen = signal(false);
-  const controlled = () => props.open !== undefined;
-  const isOpen = () => (controlled() ? Boolean(props.open) : localOpen());
-  const setOpen = (next: boolean) => {
-    if (!next) maxHeight.set(undefined);
-    if (!controlled()) localOpen.set(next);
-    props.onOpenChange?.(next);
+  onHeightLimit?: (height: number | undefined) => void;
+  /** Switch to the new content only when its placement is ready, including interrupted exits. */
+  onBeforeOpen?: () => void;
+  /** After the native exit, including programmatic closes. */
+  onClose?: () => void;
+}
+
+function popupControl(props: Pick<PopupProps, "open" | "onOpenChange">) {
+  const local = signal(false);
+  const requested = () => props.open ?? local();
+  const setOpen = (open: boolean) => {
+    if (props.open === undefined) local.set(open);
+    props.onOpenChange?.(open);
   };
-  dismissOnNewModal(isOpen, () => setOpen(false));
+  return { requested, setOpen };
+}
+
+function usePopup(props: PopupProps) {
+  const { requested, setOpen } = popupControl(props);
+  const layout = signal(CLOSED_POPUP);
+  const insets = safeAreaInsets();
+  let anchor: ViewRef | undefined;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
+  const bind = (node: ViewRef) => {
+    anchor = node;
+  };
+  const trigger = () => {
+    const element = props.trigger;
+    return typeof element === "function" ? element(bind) : element;
+  };
+  const preferred = () => props.placement ?? "bottom";
+  const align = () => props.align ?? "start";
+
+  const applyOpening = (next: PopupLayout) => {
+    batch(() => {
+      if (next.phase === "open") props.onBeforeOpen?.();
+      layout.set(next);
+    });
+  };
+  async function measure(node: ViewRef, epoch: number, side: PopupPlacement, height: number) {
+    let frame = null;
+    try {
+      frame = await node.measure();
+    } catch (error) {
+      console.warn("Popup trigger measurement failed", props.label, error);
+    }
+    if (disposed || !untracked(requested) || untracked(layout).epoch !== epoch) return;
+    const room = frame && popupRoom(frame, untracked(windowSize).height, untracked(insets));
+    applyOpening(measuredPopup(untracked(layout), epoch, side, height, room));
+  }
+
+  // Only changes of intent start or cancel measurement. After opening, NSH reports
+  // the actual available space on resize without reselecting the preferred side.
+  effect(() => {
+    const wantOpen = requested();
+    untracked(() => {
+      const current = layout();
+      if (!wantOpen) {
+        layout.set(closePopup(current));
+        return;
+      }
+      const side = preferred();
+      const height = props.preferredHeight;
+      const next = openPopup(current, side, !!anchor && height !== undefined);
+      if (next === current) return;
+      applyOpening(next);
+      if (next.phase === "measuring" && anchor && height !== undefined) {
+        void measure(anchor, next.epoch, side, height);
+      }
+    });
+  });
+  // Until native open there is no NSH Escape handler to cancel the pending request.
+  effect(() => {
+    if (layout().phase === "measuring") {
+      cleanup(keymap.bind("escape", () => setOpen(false), { when: "always", overFocused: true }));
+    }
+  });
+  dismissOnNewModal(requested, () => setOpen(false));
+
+  const onPosition = (event: PopupPosition) => {
+    const current = untracked(layout);
+    if (current.phase !== "open" || !untracked(requested)) return;
+    const next = positionPopup(current, event, untracked(windowSize).height);
+    if (current === next) return;
+    batch(() => {
+      layout.set(next);
+      if (current.maxHeight !== next.maxHeight) props.onHeightLimit?.(next.maxHeight);
+    });
+  };
+
+  const closeHandler = () => {
+    const { epoch } = layout();
+    return () => {
+      const current = untracked(layout);
+      const next = popupExited(current, epoch);
+      if (next === current || untracked(requested)) return;
+      batch(() => {
+        layout.set(next);
+        props.onHeightLimit?.(undefined);
+        props.onClose?.();
+      });
+    };
+  };
+  return {
+    trigger,
+    align,
+    onPosition,
+    closeHandler,
+    open: () => layout().phase === "open",
+    placement: () => layout().lockedPlacement ?? preferred(),
+    style: () => ({
+      transformOrigin: popupOrigin(layout().originSide ?? preferred(), align()),
+      maxHeight: layout().maxHeight,
+    }),
+    // NSH still sees a closed popup while measuring, so a second press asks to open again.
+    onOpenChange: ({ open }: { open: boolean }) => setOpen(open && untracked(layout).phase !== "measuring"),
+  };
+}
+
+/** A menu its trigger opens, growing out of the trigger's side. */
+export function PopupMenu(props: PopupProps & { submenus?: boolean }) {
+  const popup = usePopup(props);
   return (
     <Menu
       accessibilityLabel={props.label}
-      open={isOpen()}
-      onOpenChange={({ open }) => setOpen(open)}
-      trigger={props.trigger}
-      placement={props.placement}
-      align={align()}
-      offset={6}
+      open={popup.open()}
+      onOpenChange={popup.onOpenChange}
+      trigger={popup.trigger()}
+      placement={popup.placement()}
+      align={popup.align()}
+      offset={POPUP_OFFSET}
       margin={POPUP_MARGIN}
-      onPosition={(event) => {
-        origin.onPosition(event);
-        const next = computePopupMaxHeight(event);
-        if (untracked(maxHeight) !== next) maxHeight.set(next);
-      }}
+      onPosition={popup.onPosition}
+      onClose={popup.closeHandler()}
       popupClass={`${POPUP} ${props.wide ? "w-80" : ""} ${uiFont()}`}
-      popupStyle={maxHeight() !== undefined ? { ...origin.style(), maxHeight: maxHeight() } : origin.style()}
+      popupStyle={popup.style()}
       popupStartingClass={props.submenus ? POPUP_FADE_STARTING : POPUP_STARTING}
       popupEndingClass={props.submenus ? POPUP_FADE_ENDING : POPUP_ENDING}
     >
@@ -101,58 +210,67 @@ export function PopupMenu(props: {
   );
 }
 
-/**
- * A menu-styled popup backed by `Popover` instead of `Menu`: looks the same as `PopupMenu`, without `Menu`'s
- * pointer-hover-to-focus auto-scrolling inside `<Scroll>`. Use with `PanelRow` / `PanelDivider` / `<Button>` rather
- * than `MenuItem` or `MenuSeparator`.
- */
-export function PopupPanel(props: {
-  /** The model picker keeps its native system face. Its trigger is outside the detached panel. */
-  fixedTypography?: boolean;
-  /** What the trigger is, for screen readers. */
-  label: string;
-  trigger: JSX.Element;
-  children: JSX.Element;
-  /** The side of the trigger it opens on (the other side where it does not fit). */
-  placement?: "top" | "bottom" | "right";
-  align?: "start" | "end";
-  /** A wider panel (rows with a line under the label or segmented controls). */
-  wide?: boolean;
-  /** Open (the app's), changed in `onOpenChange`; without it the popover keeps its own. */
-  open?: boolean;
-  onOpenChange?: (open: boolean) => void;
-}) {
-  const align = () => props.align ?? "start";
-  const origin = popupOriginFor(props.placement ?? "bottom", align());
-  const maxHeight = signal<number | undefined>(undefined);
-  const localOpen = signal(false);
-  const controlled = () => props.open !== undefined;
-  const isOpen = () => (controlled() ? Boolean(props.open) : localOpen());
-  const setOpen = (next: boolean) => {
-    if (!next) maxHeight.set(undefined);
-    if (!controlled()) localOpen.set(next);
-    props.onOpenChange?.(next);
-  };
-  dismissOnNewModal(isOpen, () => setOpen(false));
+/** NSH owns the trigger's presses and expanded state. Keep the icon on the trigger itself. */
+export function IconMenuButton(
+  props: IconButtonProps &
+    Omit<PopupProps, "trigger"> & {
+      busy?: boolean;
+      openClass?: string;
+    },
+) {
+  const { requested, setOpen } = popupControl(props);
+  const disabled = () => !!(props.disabled || props.busy);
+  return (
+    <PopupMenu
+      label={props.label}
+      placement={props.placement}
+      align={props.align}
+      wide={props.wide}
+      preferredHeight={props.preferredHeight}
+      open={requested()}
+      onOpenChange={(open) => {
+        if (!open || !disabled()) setOpen(open);
+      }}
+      onBeforeOpen={props.onBeforeOpen}
+      onHeightLimit={props.onHeightLimit}
+      onClose={props.onClose}
+      trigger={(bind) => (
+        <View
+          ref={(node) => bind(node)}
+          disabled={disabled()}
+          accessibilityState={{ busy: props.busy }}
+          tooltip={requested() ? undefined : iconButtonTooltip(props)}
+          class={`${iconButtonClass(props)} ${requested() ? (props.openClass ?? "bg-accent text-foreground") : ""}`}
+        >
+          <Icon name={props.busy ? "inProgress" : props.icon} size={iconButtonSize(props)} />
+        </View>
+      )}
+    >
+      {props.children}
+    </PopupMenu>
+  );
+}
+
+/** Menu-styled popup without Menu's pointer-hover-to-focus auto-scrolling inside Scroll.
+ * Use PanelRow / PanelDivider / Button instead of MenuItem or MenuSeparator. */
+export function PopupPanel(props: PopupProps & { fixedTypography?: boolean }) {
+  const popup = usePopup(props);
   return (
     <Popover
       accessibilityLabel={props.label}
-      open={isOpen()}
-      onOpenChange={({ open }) => setOpen(open)}
-      trigger={props.trigger}
-      placement={props.placement}
-      align={align()}
-      offset={6}
+      open={popup.open()}
+      onOpenChange={popup.onOpenChange}
+      trigger={popup.trigger()}
+      placement={popup.placement()}
+      align={popup.align()}
+      offset={POPUP_OFFSET}
       margin={POPUP_MARGIN}
       closeOnEscape
       closeOnPressOutside
-      onPosition={(event) => {
-        origin.onPosition(event);
-        const next = computePopupMaxHeight(event);
-        if (untracked(maxHeight) !== next) maxHeight.set(next);
-      }}
+      onPosition={popup.onPosition}
+      onClose={popup.closeHandler()}
       popupClass={`${POPUP} ${props.wide ? "w-80" : ""} ${props.fixedTypography ? fontSmoothingClass() : uiFont()}`}
-      popupStyle={maxHeight() !== undefined ? { ...origin.style(), maxHeight: maxHeight() } : origin.style()}
+      popupStyle={popup.style()}
       popupStartingClass={POPUP_STARTING}
       popupEndingClass={POPUP_ENDING}
     >

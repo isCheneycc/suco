@@ -4,7 +4,7 @@ export { Chevron } from "./Chevron.tsx";
 export { Choice } from "./Choice.tsx";
 export { Drawer } from "./Drawer.tsx";
 export { Icon, type IconName, type IconSize } from "./Icon.tsx";
-export { IconButton } from "./IconButton.tsx";
+export { IconButton, type IconButtonSize } from "./IconButton.tsx";
 export { DotMatrix, ShimmerText, ThinkingOrb } from "./Running.tsx";
 export { TooltipText } from "./Tooltip.tsx";
 export { SucoLogo, SucoMark } from "./SucoMark.tsx";
@@ -20,6 +20,7 @@ export {
   SHARED_IMAGE_TRANSITION,
 } from "./motion.ts";
 export {
+  IconMenuButton,
   MenuDivider,
   MenuHeader,
   MenuRow,

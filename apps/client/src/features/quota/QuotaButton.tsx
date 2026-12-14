@@ -114,7 +114,7 @@ function QuotaRefreshButton(props: {
 }
 
 export function QuotaButton(props: { tooltipAlign?: "start" | "center" | "end"; compact?: boolean }) {
-  const origin = popupOriginFor("bottom", "start");
+  const origin = popupOriginFor("bottom", "start", quotaOpen);
   dismissOnNewModal(quotaOpen, () => quotaOpen.set(false));
   return (
     <Popover
@@ -124,6 +124,7 @@ export function QuotaButton(props: { tooltipAlign?: "start" | "center" | "end"; 
       align="start"
       offset={6}
       onPosition={origin.onPosition}
+      onClose={origin.onClose}
       popupClass={`w-[332px] rounded-[18px] border border-border bg-popover shadow-lg ${POPUP_MOTION} ${uiFont()}`}
       popupStyle={origin.style()}
       popupStartingClass={POPUP_STARTING}

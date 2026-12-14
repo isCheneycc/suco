@@ -439,7 +439,7 @@ function PreviewBody(props: {
     infoOpen.set(open);
   };
   dismissOnNewModal(infoOpen, () => setInfoOpen(false));
-  const infoOrigin = popupOriginFor("top", "start");
+  const infoOrigin = popupOriginFor("top", "start", infoOpen);
   // The window's own Escape (the composer stops a turn with it) must not get past the preview: it closes the info
   // first, then the preview.
   const escape = () => (infoOpen() ? setInfoOpen(false) : closePreview());
@@ -561,6 +561,7 @@ function PreviewBody(props: {
               align="start"
               offset={6}
               onPosition={infoOrigin.onPosition}
+              onClose={infoOrigin.onClose}
               popupClass={`gap-1 rounded-lg border border-white/10 bg-[#262626] px-3 py-2 shadow-lg ${POPUP_MOTION} ${uiFont()}`}
               popupStyle={infoOrigin.style()}
               popupStartingClass={POPUP_STARTING}
@@ -584,7 +585,10 @@ function PreviewBody(props: {
         <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
           <Each of={managedImage() ? [managedImage()!] : []} key={keyOf}>
             {(image) => (
-              <ResourceActionMenu ref={image().attachment} surface={image().tool ? "tool_image" : "image_preview"} />
+              <ResourceActionMenu
+                resource={image().attachment}
+                surface={image().tool ? "tool_image" : "image_preview"}
+              />
             )}
           </Each>
         </View>

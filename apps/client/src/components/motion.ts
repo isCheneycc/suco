@@ -1,4 +1,5 @@
-import { type LayoutAnimationAnimation, signal } from "nsh";
+import { type LayoutAnimationAnimation, signal, untracked } from "nsh";
+import type { PopupSide } from "./popupLayout.ts";
 
 // How Suco's controls move. Restrained and functional: motion says where something came from (a popup grows out of
 // its trigger), that a press landed, or what changed; it never decorates. Keyboard actions repeated all day (⌘K,
@@ -52,7 +53,7 @@ export const SHARED_IMAGE_TRANSITION: LayoutAnimationAnimation = {
   duration: 240,
 };
 
-export type PopupSide = "top" | "bottom" | "left" | "right";
+export type { PopupSide } from "./popupLayout.ts";
 export type PopupAlign = "start" | "center" | "end";
 
 /** The point a popup on `side` of its trigger, aligned to its `align` edge, grows from: the trigger's corner of it. */
@@ -67,10 +68,15 @@ export function popupOrigin(side: PopupSide, align: PopupAlign = "center"): stri
 
 /** For a Menu or Popover placed on `placement` of its trigger: its `onPosition` keeps the side it really went on (the
  * other one where there was no room), and `style()` is its `popupStyle`, growing from that side. */
-export function popupOriginFor(placement: PopupSide, align?: PopupAlign) {
+export function popupOriginFor(placement: PopupSide, align?: PopupAlign, open?: () => boolean) {
   const side = signal(placement);
   return {
-    onPosition: (event: { placement: PopupSide }) => side.set(event.placement),
+    onPosition: (event: { placement: PopupSide }) => {
+      if (!open || untracked(open)) side.set(event.placement);
+    },
+    onClose: () => {
+      if (!open || !untracked(open)) side.set(placement);
+    },
     style: () => ({ transformOrigin: popupOrigin(side(), align) }),
   };
 }

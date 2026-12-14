@@ -12,7 +12,8 @@ import {
   Icon,
   MenuDivider,
   MenuRow,
-  PopupMenu,
+  IconButton,
+  IconMenuButton,
   ProviderIcon,
   RowContextMenu,
   SubmenuRow,
@@ -185,9 +186,6 @@ function ProjectMenuItems(props: { project: Project }) {
   );
 }
 
-/** An icon button on a row: 24pt inside a 32pt row (4pt symmetric margin top/bottom/right). */
-const ROW_ICON = "h-6 w-6 items-center justify-center rounded-md";
-
 /** The "…" of a row, shown while the row is hovered or its menu is open: opens the same menu as a secondary click. */
 function MoreButton(props: {
   label: string;
@@ -196,19 +194,19 @@ function MoreButton(props: {
   children: JSX.Element;
 }) {
   return (
-    <PopupMenu
+    <IconMenuButton
       label={props.label}
+      icon="more"
+      size="xs"
+      iconSize={16}
       placement="right"
       open={props.open}
       onOpenChange={props.onOpenChange}
-      trigger={
-        <View class={`${ROW_ICON} ${props.open ? "bg-foreground/10" : "hover:bg-foreground/10"}`}>
-          <Icon name="more" size={16} class="text-muted-foreground" />
-        </View>
-      }
+      class="hover:bg-foreground/10 hover:text-muted-foreground"
+      openClass="bg-foreground/10"
     >
       {props.children}
-    </PopupMenu>
+    </IconMenuButton>
   );
 }
 
@@ -255,9 +253,14 @@ function GroupHeaderRow(props: {
         class={`absolute right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
       >
         {props.moreButton}
-        <Button accessibilityLabel={props.newLabel} onPress={props.onNew} class={`${ROW_ICON} hover:bg-foreground/10`}>
-          <Icon name="plus" size={16} class="text-muted-foreground" />
-        </Button>
+        <IconButton
+          label={props.newLabel}
+          icon="plus"
+          size="xs"
+          iconSize={16}
+          onPress={props.onNew}
+          class="hover:bg-foreground/10 hover:text-muted-foreground"
+        />
       </View>
     </View>
   );
@@ -554,14 +557,16 @@ function RowHoverActions(props: {
         class={`absolute -right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
       >
         <If when={props.thread.pinnedAt !== null}>
-          <Button
-            accessibilityLabel={`取消置顶「${props.title}」`}
-            tooltip={props.moreOpen ? undefined : <TooltipText text="取消置顶" placement="bottom" />}
+          <IconButton
+            label={`取消置顶「${props.title}」`}
+            icon="pinOff"
+            size="xs"
+            iconSize={16}
+            tooltip={props.moreOpen ? undefined : "取消置顶"}
+            tooltipPlacement="bottom"
             onPress={() => setPinned(props.thread, false)}
-            class={`${ROW_ICON} hover:bg-foreground/10`}
-          >
-            <Icon name="pinOff" size={16} class="text-muted-foreground" />
-          </Button>
+            class="hover:bg-foreground/10 hover:text-muted-foreground"
+          />
         </If>
         <MoreButton label={`「${props.title}」的更多操作`} open={props.moreOpen} onOpenChange={props.onMoreOpenChange}>
           <ThreadMenuItems thread={props.thread} topRow={props.topRow} />

@@ -276,6 +276,11 @@ ICONS_16: dict[str, list[str]] = {
         "M8 2.5V9.75",
         "M4.75 6.5L8 9.75L11.25 6.5",
     ],
+    "open-external": [
+        "M6.75 3H4.25A2 2 0 0 0 2.25 5V11.75A2 2 0 0 0 4.25 13.75H11A2 2 0 0 0 13 11.75V9.25",
+        "M7 9L13.75 2.25",
+        "M9.25 2.25H13.75V6.75",
+    ],
     "provider-update": [
         "M7 3.5H4.25A2 2 0 0 0 2.25 5.5V11.25A2 2 0 0 0 4.25 13.25H11.75A2 2 0 0 0 13.75 11.25V8.25",
         "M4.65 6.65L6.55 8.55L4.65 10.45",
@@ -541,6 +546,11 @@ ICONS_12: dict[str, list[str]] = {
         "M6 1.85V7.25",
         "M3.6 4.85L6 7.25L8.4 4.85",
     ],
+    "open-external": [
+        "M4.75 2.25H3.25A1.5 1.5 0 0 0 1.75 3.75V8.75A1.5 1.5 0 0 0 3.25 10.25H8.25A1.5 1.5 0 0 0 9.75 8.75V7.25",
+        "M5.25 6.75L10.25 1.75",
+        "M7 1.75H10.25V5",
+    ],
     "provider-update": [
         "M5.25 2.75H3.25A1.5 1.5 0 0 0 1.75 4.25V8.5A1.5 1.5 0 0 0 3.25 10H8.75A1.5 1.5 0 0 0 10.25 8.5V6.25",
         "M3.5 5L4.95 6.45L3.5 7.9",
@@ -627,6 +637,11 @@ ICONS_12: dict[str, list[str]] = {
     "sun": ["CIRCLE 6 6 1.85", *sun_rays(6, 6, 3.85, 4.75, 8)],
     "moon": ["M10.2 7.15A4.25 4.25 0 1 1 4.85 1.8A3.5 3.5 0 0 0 10.2 7.15Z"],
 }
+
+
+# Downloads and application updates share the tray-and-arrow masters.
+ICONS_16["download"] = ICONS_16["update"]
+ICONS_12["download"] = ICONS_12["update"]
 
 
 def render_svg(size: int, parts: list[str], stroke_width: float) -> str:

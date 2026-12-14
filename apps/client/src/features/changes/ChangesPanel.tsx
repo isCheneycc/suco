@@ -285,6 +285,7 @@ const folderOf = (path: string) => (path.includes("/") ? path.slice(0, path.last
 
 function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean }) {
   const file = () => props.file;
+  const menuOpen = signal(false);
   const threadId = () => props.thread.id;
   const open = () => isOpen(threadId(), file().path);
   const status = () => CHANGE_STATUS[file().status];
@@ -352,11 +353,12 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
           </View>
         </BaseButton>
         <View
-          class={`absolute right-1.5 top-1.5 flex-row opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
+          class={`absolute right-1 top-1 flex-row ${menuOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
           focusWithinStyle={{ opacity: 1 }}
         >
           <WorkspaceActionMenu
             source={{ surface: "changes_list", workspaceId: props.thread.workspaceId }}
+            onOpenChange={menuOpen.set}
             path={file().path}
             deleted={file().status === "deleted"}
           />
@@ -586,8 +588,7 @@ function NoteCard(props: { threadId: string; note: DiffNote; inline?: boolean })
       <IconButton
         icon="edit"
         label="编辑批注"
-        size="sm"
-        iconSize={12}
+        size="xs"
         tooltip
         onPress={() =>
           draft.set({
@@ -605,8 +606,7 @@ function NoteCard(props: { threadId: string; note: DiffNote; inline?: boolean })
       <IconButton
         icon="trash"
         label="删除批注"
-        size="sm"
-        iconSize={12}
+        size="xs"
         tooltip
         onPress={() => noteDrafts.set(removeNote(noteDrafts(), props.threadId, props.note.id))}
       />

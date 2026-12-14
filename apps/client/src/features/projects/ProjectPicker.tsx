@@ -19,8 +19,10 @@ export function ProjectPicker(props: { placement?: "top" | "bottom" }) {
       placement={props.placement ?? "bottom"}
       open={open()}
       onOpenChange={(next) => open.set(next)}
-      trigger={
+      preferredHeight={300}
+      trigger={(bind) => (
         <View
+          ref={(node) => bind(node)}
           class={`min-h-7 max-w-48 min-w-0 shrink flex-row items-center gap-1 rounded-md px-2 hover:bg-accent ${open() ? "bg-accent" : ""}`}
         >
           <Icon name="folder" size={12} class="text-muted-foreground" />
@@ -29,9 +31,9 @@ export function ProjectPicker(props: { placement?: "top" | "bottom" }) {
           </Text>
           <Icon name="chevronDown" size={12} class="text-faint" />
         </View>
-      }
+      )}
     >
-      <Scroll class="max-h-60">
+      <Scroll class="max-h-60 shrink">
         <Each of={projects()}>
           {(p) => (
             <PanelRow

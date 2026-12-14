@@ -632,7 +632,7 @@ function MessageLocateStatus(props: { threadId: string }) {
             >
               <Button label="重试" variant="ghost" onPress={retryLocate} />
             </If>
-            <IconButton icon="close" label="关闭提示" size="sm" iconSize={12} onPress={dismissLocate} />
+            <IconButton icon="close" label="关闭提示" size="xs" onPress={dismissLocate} />
           </View>
         </View>
       )}

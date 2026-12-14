@@ -720,7 +720,7 @@ function MessageActions(props: {
     >
       <If when={props.at}>{(at) => <Ago at={at()} />}</If>
       <If when={props.text !== ""}>
-        <IconButton icon="copy" label="复制" size="sm" iconSize={ACTION_ICON} tooltip onPress={copy} />
+        <IconButton icon="copy" label="复制" size="xs" iconSize={ACTION_ICON} tooltip onPress={copy} />
       </If>
       {props.children}
     </View>
@@ -827,7 +827,7 @@ export function ItemRow(props: {
                     <IconButton
                       icon="pencil"
                       label="编辑并重发"
-                      size="sm"
+                      size="xs"
                       iconSize={ACTION_ICON}
                       tooltip
                       onPress={() =>
@@ -984,7 +984,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
               <IconButton
                 icon="copy"
                 label="复制"
-                size="sm"
+                size="xs"
                 iconSize={ACTION_ICON}
                 tooltip
                 onPress={() => copyText(text())}
@@ -997,7 +997,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
               <IconButton
                 icon="branch"
                 label="从此处分叉"
-                size="sm"
+                size="xs"
                 iconSize={ACTION_ICON}
                 tooltip
                 onPress={() => openFork(props.turn.threadId, props.turn.id)}
@@ -1009,7 +1009,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
                 <IconButton
                   icon="steer"
                   label="带回主对话"
-                  size="sm"
+                  size="xs"
                   iconSize={ACTION_ICON}
                   tooltip
                   onPress={() => void bringBackToMain(props.turn.threadId, text())}
@@ -1022,7 +1022,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
               <IconButton
                 icon="back"
                 label="回滚到此处"
-                size="sm"
+                size="xs"
                 iconSize={ACTION_ICON}
                 tooltip
                 onPress={() => void openRollback(props.turn.threadId, next().id)}

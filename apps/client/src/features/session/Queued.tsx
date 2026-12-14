@@ -113,7 +113,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
             <IconButton
               icon="pencil"
               label="编辑"
-              size="sm"
+              size="xs"
               iconSize={ACTION_ICON}
               tooltip
               onPress={() => void editQueuedInComposer(entry())}
@@ -121,7 +121,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
             <IconButton
               icon="back"
               label="撤回"
-              size="sm"
+              size="xs"
               iconSize={ACTION_ICON}
               tooltip
               onPress={() => withdraw(entry())}

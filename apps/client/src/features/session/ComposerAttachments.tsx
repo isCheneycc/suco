@@ -15,8 +15,7 @@ import {
   MESSAGE_MAX_ATTACHMENTS,
   PASTE_ATTACHMENT_BYTES,
 } from "@suco/protocol";
-import { HOVER_REVEAL, Icon } from "../../components/index.ts";
-import { PRESS_ICON } from "../../components/motion.ts";
+import { HOVER_REVEAL, Icon, IconButton } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -342,14 +341,13 @@ export function AttachmentBar(props: { composerKey: unknown }) {
                   return sizeText(e.attachment.size);
                 })()}
               </Text>
-              <BaseButton
-                accessibilityLabel={`移除 ${entry().name}`}
+              <IconButton
+                icon="close"
+                size="2xs"
+                label={`移除 ${entry().name}`}
                 tooltip="移除"
                 onPress={() => removeAttachment(props.composerKey, entry().localId)}
-                class={`h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS_ICON}`}
-              >
-                <Icon name="close" size={12} />
-              </BaseButton>
+              />
             </View>
           )}
         </Each>
@@ -367,7 +365,7 @@ export function SentAttachments(props: { resources: readonly ResourceRef[]; flat
         <Each of={files()} key={resourceKey}>
           {(a) => (
             <View
-              class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md border border-border px-2"}`}
+              class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md border border-border pl-2 pr-1"}`}
             >
               <Icon
                 name={FILE_CATEGORY_META[fileCategory(resourceName(a()))].icon}
@@ -378,7 +376,7 @@ export function SentAttachments(props: { resources: readonly ResourceRef[]; flat
                 {resourceName(a())}
               </Text>
               <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
-              <ResourceActionMenu ref={a()} surface="message_file" />
+              <ResourceActionMenu resource={a()} surface="message_file" />
             </View>
           )}
         </Each>

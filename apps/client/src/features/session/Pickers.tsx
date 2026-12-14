@@ -4,10 +4,12 @@ import { uiText } from "../../platform/fonts.ts";
 import {
   Animated,
   AnimatedValue,
+  batch,
   cleanup,
   colorScheme,
   computed,
   effect,
+  type JSX,
   keymap,
   reduceMotion,
   Scroll,
@@ -16,6 +18,7 @@ import {
   Text,
   untracked,
   View,
+  type ViewRef,
 } from "nsh";
 import { AlertDialog, Button, Slider } from "nsh/base";
 import type { Effort, ModelInfo, ModelSelection, PermissionMode, ProviderId, ProviderSnapshot } from "@suco/protocol";
@@ -59,6 +62,7 @@ import {
   toggleFavoriteModel,
 } from "../../stores/ui.ts";
 import { carrySelection } from "./composerText.ts";
+import { MODEL_PICKER_PREFERRED_HEIGHT, scrollWholePicker } from "../../components/popupLayout.ts";
 import {
   activeCyberProgram,
   cyberProgramLabel,
@@ -323,6 +327,7 @@ export function ModelPickerSkeleton() {
 }
 
 function PickerTrigger(props: {
+  triggerRef?: (node: ViewRef) => void;
   text: string;
   /** After the text, dimmer: a model's effort and speed tier. */
   detail?: string;
@@ -337,6 +342,7 @@ function PickerTrigger(props: {
 }) {
   return (
     <View
+      ref={(node) => props.triggerRef?.(node)}
       class={`min-h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-lg px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
     >
       <If when={props.provider}>{(provider) => <ProviderIcon provider={provider()} size={14} />}</If>
@@ -777,8 +783,23 @@ export interface ModelMenuRequest {
   seq: number;
 }
 
+function ModelList(props: { scrollPanel: boolean; children: JSX.Element }) {
+  return (
+    <If when={props.scrollPanel} else={<Scroll class="min-h-9 max-h-48 shrink">{props.children}</Scroll>}>
+      {props.children}
+    </If>
+  );
+}
+
 const FAVORITES_TAB = "__favorites__" as const;
 type PickerTab = typeof FAVORITES_TAB | ProviderId;
+
+const newPickerSession = () => ({
+  onceMode: signal(false),
+  previewEfforts: signal<Readonly<Record<string, Effort>>>({}),
+  previewSpeeds: signal<Readonly<Record<string, string | null>>>({}),
+  previewCybers: signal<Readonly<Record<string, string>>>({}),
+});
 
 /**
  * The model picker panel: top standalone provider icon bar (`★` favorites first, then enabled providers; optional
@@ -808,14 +829,13 @@ export function ModelPicker(props: {
   const pickerCatalog = (provider: ProviderId) => catalog(provider, liveOnly());
   const pickerFavorites = () => availableFavorites(favoriteModels(), pickerCatalog);
   const open = signal(false);
-  /** Choosing a model sets it for the next message alone. */
-  const onceMode = signal(false);
-  /** Currently selected top-bar tab (`FAVORITES_TAB` or a `ProviderId`). */
+  const scrollPanel = signal(false);
   const activeTab = signal<PickerTab | null>(null);
-  /** Transient effort / Fast Mode / Cyber preview overrides while inspecting another provider's tab before picking a model. */
-  const previewEfforts = signal<Readonly<Record<string, Effort>>>({});
-  const previewSpeeds = signal<Readonly<Record<string, string | null>>>({});
-  const previewCybers = signal<Readonly<Record<string, string>>>({});
+  // Shortcuts already target the new request while NSH may still be drawing the old
+  // panel. Swap the rendered session only after the new trigger has been measured.
+  let requestedSession = newPickerSession();
+  const displayed = signal(requestedSession);
+  const onceMode = () => displayed().onceMode();
   let disposed = false;
   let pending: Promise<unknown> | null = null;
   let chainSelection: ModelSelection | null = null;
@@ -855,7 +875,7 @@ export function ModelPicker(props: {
   const defaultActiveTab = (): PickerTab | null => {
     const list = untracked(pickerProviders);
     if (list.length === 0) return null;
-    const shown = untracked(() => (props.once && onceMode() && props.once.model ? props.once.model : props.selection));
+    const shown = props.selection;
     const currentAvailable = list.find((s) => s.provider === shown.provider && unavailableReason(s) === null);
     if (currentAvailable) return currentAvailable.provider;
     return list.find((s) => unavailableReason(s) === null)?.provider ?? list[0]!.provider;
@@ -876,9 +896,9 @@ export function ModelPicker(props: {
     return pickerProviders().find((s) => s.provider === tab) ?? null;
   };
   const chooseModel = (provider: ProviderId, model: string) => {
-    const efforts = untracked(previewEfforts);
-    const speeds = untracked(previewSpeeds);
-    const cybers = untracked(previewCybers);
+    const efforts = untracked(requestedSession.previewEfforts);
+    const speeds = untracked(requestedSession.previewSpeeds);
+    const cybers = untracked(requestedSession.previewCybers);
     const allowCyber = !props.hideExtendedCapabilities;
     const preview =
       provider !== props.selection.provider &&
@@ -891,7 +911,7 @@ export function ModelPicker(props: {
             ...(allowCyber && Object.hasOwn(cybers, provider) ? { cyber: cybers[provider] } : {}),
           }
         : undefined;
-    if (props.once && untracked(onceMode)) {
+    if (props.once && untracked(requestedSession.onceMode)) {
       const entry = pickerCatalog(provider)?.find((m) => m.id === model);
       const carried = carrySelection(
         props.selection,
@@ -984,11 +1004,12 @@ export function ModelPicker(props: {
     });
   };
   const choosePreviewSpeed = async (provider: ProviderId, model: ModelInfo, speed: string | null) => {
+    const session = untracked(displayed);
     const tier = speed ? model.speeds.find((x) => x.id === speed) : null;
     if (tier?.available === false) return;
     if (tier?.extraBilling && !(await confirmExtraBilling(tier.label))) return;
-    if (disposed) return;
-    previewSpeeds.set({ ...untracked(previewSpeeds), [provider]: speed });
+    if (disposed || !untracked(open) || session !== requestedSession) return;
+    session.previewSpeeds.set({ ...untracked(session.previewSpeeds), [provider]: speed });
   };
   const chooseCyber = (program: string) => {
     const started = props.selection;
@@ -1003,6 +1024,7 @@ export function ModelPicker(props: {
   };
   const choosePreviewCyber = (provider: ProviderId, model: ModelInfo, program: string) => {
     if (!visibleCyberPrograms(model.cyberPrograms).includes(program)) return;
+    const { previewCybers } = untracked(displayed);
     previewCybers.set({ ...untracked(previewCybers), [provider]: program });
   };
   const ultracodeOf = (provider: ProviderId) =>
@@ -1036,7 +1058,7 @@ export function ModelPicker(props: {
     const target = panelTarget();
     if (!target) return null;
     if (target.kind === "current") return effort();
-    const previewed = previewEfforts()[target.provider];
+    const previewed = displayed().previewEfforts()[target.provider];
     if (previewed && target.model.efforts.includes(previewed)) return previewed;
     return (
       resolveEffortForModel({
@@ -1064,24 +1086,34 @@ export function ModelPicker(props: {
     return shown?.provider === provider && shown.model === model;
   };
   const setOpen = (value: boolean) => {
+    if (value && !untracked(open)) requestedSession = newPickerSession();
     open.set(value);
-    if (value) {
-      activeTab.set(defaultActiveTab());
-    } else {
-      onceMode.set(false);
-      previewEfforts.set({});
-      previewSpeeds.set({});
-      previewCybers.set({});
-    }
+  };
+  const showSession = () => {
+    displayed.set(requestedSession);
+    activeTab.set(defaultActiveTab());
+    scrollPanel.set(false);
+  };
+  const resetTransientState = () => {
+    requestedSession = newPickerSession();
+    displayed.set(requestedSession);
+    scrollPanel.set(false);
   };
 
   effect(() => {
     const request = props.request;
     if (!request) return;
     untracked(() => {
-      onceMode.set(false);
-      activeTab.set(defaultActiveTab());
-      open.set(true);
+      if (!open()) {
+        setOpen(true);
+        return;
+      }
+      if (requestedSession !== displayed()) return;
+      // Invoking the shortcut in an already open picker targets the conversation again.
+      batch(() => {
+        requestedSession.onceMode.set(false);
+        activeTab.set(defaultActiveTab());
+      });
     });
   });
 
@@ -1093,6 +1125,7 @@ export function ModelPicker(props: {
         Array.from({ length: 9 }, (_, i) => [
           String(i + 1),
           () => {
+            if (!untracked(open)) return;
             const f = untracked(pickerFavorites).find((x) => x.key === i + 1);
             if (!f) return;
             // Chosen as the menu says ("仅本轮发言" or not) before closing it, which turns that off.
@@ -1106,26 +1139,8 @@ export function ModelPicker(props: {
     cleanup(unbind);
   });
 
-  return (
-    <PopupPanel
-      fixedTypography
-      label="选择模型"
-      placement={props.placement ?? "top"}
-      align={props.align}
-      wide
-      open={open()}
-      onOpenChange={setOpen}
-      trigger={
-        <PickerTrigger
-          open={open()}
-          text={modelLabelParts(props.selection, liveOnly()).name}
-          detail={modelLabelParts(props.selection, liveOnly()).detail}
-          badge={modelLabelParts(props.selection, liveOnly()).speedIcon}
-          provider={props.selection.provider}
-          loading={!liveOnly() && modelNamePending(props.selection)}
-        />
-      }
-    >
+  function content() {
+    return (
       <If
         when={pickerProviders().length > 0}
         else={
@@ -1191,7 +1206,7 @@ export function ModelPicker(props: {
               tooltip={<TooltipText fixedTypography text="仅本轮发言" />}
               role="checkbox"
               selected={onceMode()}
-              onPress={() => onceMode.set(!onceMode())}
+              onPress={() => displayed().onceMode.set(!onceMode())}
               class={`h-7 flex-row items-center gap-1 rounded-lg px-2 ${
                 onceMode() ? "bg-primary/15" : "hover:bg-accent"
               }`}
@@ -1215,7 +1230,7 @@ export function ModelPicker(props: {
               </View>
             }
           >
-            <Scroll class="max-h-48 shrink">
+            <ModelList scrollPanel={scrollPanel()}>
               <View class="gap-0.5 pr-2">
                 <Each of={pickerFavorites()}>
                   {(f) => (
@@ -1234,7 +1249,7 @@ export function ModelPicker(props: {
                   )}
                 </Each>
               </View>
-            </Scroll>
+            </ModelList>
           </If>
         </If>
 
@@ -1252,7 +1267,7 @@ export function ModelPicker(props: {
               <If
                 when={unavailableReason(snapshot())}
                 else={
-                  <Scroll class="max-h-48 shrink">
+                  <ModelList scrollPanel={scrollPanel()}>
                     <View class="gap-0.5 pr-2">
                       {/* A conversation's model the catalog no longer lists still shows, checked. */}
                       <If
@@ -1318,7 +1333,7 @@ export function ModelPicker(props: {
                         }}
                       </Each>
                     </View>
-                  </Scroll>
+                  </ModelList>
                 }
               >
                 {(reason) => (
@@ -1355,6 +1370,7 @@ export function ModelPicker(props: {
                   if (!currentTarget) return Promise.resolve("noop");
                   if (currentTarget.kind === "preview") {
                     if (props.independentEffort) {
+                      const { previewEfforts } = untracked(displayed);
                       previewEfforts.set({ ...untracked(previewEfforts), [currentTarget.provider]: e });
                     } else {
                       rememberProviderEffort(currentTarget.provider, e);
@@ -1378,7 +1394,9 @@ export function ModelPicker(props: {
                   <FastModeRow
                     model={target().model}
                     speed={
-                      target().kind === "current" ? props.selection.speed : (previewSpeeds()[target().provider] ?? null)
+                      target().kind === "current"
+                        ? props.selection.speed
+                        : (displayed().previewSpeeds()[target().provider] ?? null)
                     }
                     onChoose={(speed) => {
                       const currentTarget = panelTarget();
@@ -1395,7 +1413,9 @@ export function ModelPicker(props: {
                   <CyberRow
                     programs={targetCyberPrograms()}
                     cyber={
-                      target().kind === "current" ? props.selection.cyber : (previewCybers()[target().provider] ?? null)
+                      target().kind === "current"
+                        ? props.selection.cyber
+                        : (displayed().previewCybers()[target().provider] ?? null)
                     }
                     onChoose={(program) => {
                       const currentTarget = panelTarget();
@@ -1427,6 +1447,37 @@ export function ModelPicker(props: {
             </>
           )}
         </If>
+      </If>
+    );
+  }
+
+  return (
+    <PopupPanel
+      fixedTypography
+      label="选择模型"
+      placement={props.placement ?? "top"}
+      preferredHeight={MODEL_PICKER_PREFERRED_HEIGHT}
+      onBeforeOpen={showSession}
+      onClose={resetTransientState}
+      onHeightLimit={(limit) => scrollPanel.set(scrollWholePicker(limit))}
+      align={props.align}
+      wide
+      open={open()}
+      onOpenChange={setOpen}
+      trigger={(bind) => (
+        <PickerTrigger
+          triggerRef={bind}
+          open={open()}
+          text={modelLabelParts(props.selection, liveOnly()).name}
+          detail={modelLabelParts(props.selection, liveOnly()).detail}
+          badge={modelLabelParts(props.selection, liveOnly()).speedIcon}
+          provider={props.selection.provider}
+          loading={!liveOnly() && modelNamePending(props.selection)}
+        />
+      )}
+    >
+      <If when={scrollPanel()} else={content()}>
+        <Scroll class="shrink">{content()}</Scroll>
       </If>
     </PopupPanel>
   );
@@ -1483,7 +1534,8 @@ export function PermissionPicker(props: {
       label="权限模式"
       placement={props.placement ?? "top"}
       wide
-      trigger={<PickerTrigger text={shown()} icon="lock" warning={props.mode === "full"} />}
+      preferredHeight={360}
+      trigger={(bind) => <PickerTrigger triggerRef={bind} text={shown()} icon="lock" warning={props.mode === "full"} />}
     >
       <MenuHeader text="本对话的权限" />
       <Each of={PERMISSION_ORDER}>

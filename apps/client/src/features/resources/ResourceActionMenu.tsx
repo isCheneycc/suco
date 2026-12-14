@@ -1,6 +1,6 @@
 import { signal } from "nsh";
-import type { ResourceActionIcon } from "@suco/protocol";
-import { IconButton, type IconName, MenuRow, PopupMenu } from "../../components/index.ts";
+import type { ResourceActionIcon, ResourceRef } from "@suco/protocol";
+import { type IconButtonSize, IconMenuButton, type IconName, MenuRow } from "../../components/index.ts";
 import { actionsFor, executeResourceAction, type ResourceTarget } from "./executor.ts";
 import { orchestration } from "../../stores/host.ts";
 import { rowTarget, type WorkspaceSource } from "./registry.ts";
@@ -8,37 +8,48 @@ import type { ResolvedResourceAction } from "./registry.ts";
 
 const icons = {
   folder: "folder",
-  external: "externalLink",
+  external: "openExternal",
   editor: "edit",
   copy: "copy",
-  download: "arrowDown",
+  download: "download",
   preview: "search",
 } satisfies Record<ResourceActionIcon, IconName>;
 
-export function ResourceActionMenu(props: ResourceTarget) {
+const actionSize = {
+  message_file: "2xs",
+  tool_file: "2xs",
+  changes_list: "xs",
+  image_preview: "md",
+  tool_image: "md",
+} satisfies Record<ResourceTarget["surface"], IconButtonSize>;
+
+// Keep the JSX prop named `resource` (never `ref`): NSH compiles `ref={obj.prop}` as an element ref setter.
+export function ResourceActionMenu(props: {
+  resource: ResourceRef;
+  surface: ResourceTarget["surface"];
+  deleted?: boolean;
+  onOpenChange?: (open: boolean) => void;
+}) {
   const busy = signal(false);
-  const preview = props.surface === "image_preview" || props.surface === "tool_image";
-  const target = (): ResourceTarget => ({ ref: props.ref, surface: props.surface, deleted: props.deleted });
+  const preview = () => props.surface === "image_preview" || props.surface === "tool_image";
+  const target = (): ResourceTarget => ({ ref: props.resource, surface: props.surface, deleted: props.deleted });
   const select = (id: ResolvedResourceAction["id"]) => {
     if (busy()) return;
     busy.set(true);
     void executeResourceAction(target(), id).finally(() => busy.set(false));
   };
   return (
-    <PopupMenu
+    <IconMenuButton
       label="更多操作"
+      icon="more"
+      tooltip
+      busy={busy()}
+      size={actionSize[props.surface]}
       align="end"
-      placement={preview ? "top" : "bottom"}
-      trigger={
-        <IconButton
-          label="更多操作"
-          tooltip
-          icon={busy() ? "inProgress" : "more"}
-          disabled={busy()}
-          size={preview ? "md" : "sm"}
-          class={preview ? "text-white hover:bg-white/15" : undefined}
-        />
-      }
+      placement={preview() ? "top" : "bottom"}
+      onOpenChange={props.onOpenChange}
+      class={preview() ? "text-white hover:bg-white/15 hover:text-white" : undefined}
+      openClass={preview() ? "bg-white/15 text-white" : undefined}
     >
       <Each of={actionsFor(target())} key={(action) => action.id}>
         {(action) => (
@@ -51,15 +62,27 @@ export function ResourceActionMenu(props: ResourceTarget) {
           />
         )}
       </Each>
-    </PopupMenu>
+    </IconMenuButton>
   );
 }
 
-export function WorkspaceActionMenu(props: { source: WorkspaceSource; path: string; deleted: boolean }) {
+export function WorkspaceActionMenu(props: {
+  source: WorkspaceSource;
+  path: string;
+  deleted: boolean;
+  onOpenChange?: (open: boolean) => void;
+}) {
   const resource = () => rowTarget(orchestration().workspaces, props.source, props.path);
   return (
     <If when={resource()}>
-      {(ref) => <ResourceActionMenu ref={ref()} surface={props.source.surface} deleted={props.deleted} />}
+      {(ref) => (
+        <ResourceActionMenu
+          resource={ref()}
+          surface={props.source.surface}
+          deleted={props.deleted}
+          onOpenChange={props.onOpenChange}
+        />
+      )}
     </If>
   );
 }
