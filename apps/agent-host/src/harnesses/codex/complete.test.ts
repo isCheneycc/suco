@@ -22,6 +22,8 @@ interface FakeCodexBehavior {
     | "forbidden_tool_started"
     | "server_request_then_complete"
     | "turn_failed"
+    | "hold_plugins"
+    | "late_skills"
     | "empty_reply"
     | "hang"
     | "crash_mid_turn";
@@ -57,6 +59,7 @@ if (process.argv.includes("--version")) {
   process.exit(0);
 }
 fs.appendFileSync(${JSON.stringify(pidsFile)}, String(process.pid) + "\\n");
+let finishPending;
 let threadSeq = 0;
 let turnSeq = 0;
 const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + "\\n");
@@ -103,6 +106,10 @@ rl.on("line", (line) => {
       });
     case "skills/list": {
       const cwd = msg.params.cwds[0] ?? "/launch";
+      if (readMode() === "late_skills") {
+        finishPending = () => reply({ data: [{ cwd, skills: [{ name: "stale", scope: "user" }] }] });
+        return;
+      }
       const skills = [
         { name: "shared", scope: "user" },
         { name: "disabled", scope: "repo", enabled: false },
@@ -112,7 +119,15 @@ rl.on("line", (line) => {
       return reply({ data: [{ cwd, skills, errors: cwd === "/b" ? [{ path: "bad/SKILL.md", message: "missing name" }] : [] }] });
     }
     case "plugin/list":
+      if (readMode() === "late_skills") return send({ id: msg.id, error: { code: -1, message: "plugins unavailable" } });
+      if (readMode() === "hold_plugins") {
+        finishPending = () => reply({ marketplaces: [] });
+        return;
+      }
       return reply({ marketplaces: [] });
+    case "account/rateLimits/read":
+      finishPending?.();
+      return reply({});
     case "experimentalFeature/list":
       return reply({ data: [{ name: "fast_mode", enabled: true }] });
     case "thread/start": {
@@ -257,6 +272,39 @@ rl.on("line", (line) => {
 
   return { adapter, readLog, readServerResponses, readPids, setMode };
 }
+
+test("Codex publishes only global skills while plugin discovery is still pending", { timeout: 5000 }, async () => {
+  const { adapter } = setupFakeCodex({ mode: "hold_plugins" });
+  assert.equal((await adapter.detect()).state, "ready");
+  let unsubscribe!: () => void;
+  const early = new Promise<string[]>((resolve) => {
+    unsubscribe = adapter.onCommandsChanged((commands) => resolve(commands.map((c) => c.source ?? "")));
+  });
+  const discovery = adapter.discover();
+  try {
+    assert.deepEqual(await early, ["user", "user"]);
+    await adapter.readQuota(); // Release the pending plugin response.
+    assert.deepEqual((await discovery).plugins, []);
+  } finally {
+    unsubscribe();
+  }
+});
+
+test("late skills from failed discovery cannot overwrite a successful retry", async () => {
+  const { adapter, setMode } = setupFakeCodex({ mode: "late_skills" });
+  assert.equal((await adapter.detect()).state, "ready");
+  const updates: string[][] = [];
+  const unsubscribe = adapter.onCommandsChanged((commands) => updates.push(commands.map((c) => c.name)));
+  try {
+    await assert.rejects(adapter.discover(), /plugins unavailable/);
+    setMode({ mode: "delta_and_completed" });
+    await adapter.discover();
+    await adapter.readQuota(); // Release the original skills response before the quota response.
+    assert.deepEqual(updates, [["shared", "local"]]);
+  } finally {
+    unsubscribe();
+  }
+});
 
 test("Codex scopes repository skills to a directory without changing global discovery", async () => {
   const { adapter } = setupFakeCodex({ mode: "delta_and_completed" });

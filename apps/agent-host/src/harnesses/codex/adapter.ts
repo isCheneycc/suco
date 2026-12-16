@@ -218,6 +218,7 @@ export class CodexAdapter implements HarnessAdapter {
   /** Sessions still closing, by native thread: resuming that thread waits, so a late unsubscribe cannot hit it. */
   readonly #closing = new Map<string, Promise<void>>();
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
+  readonly #commandListeners = new Set<(commands: NativeCommand[]) => void>();
   #executable: string | null = null;
   #completeCwd: string | null = null;
   // Queued native work and completions still opening must not outlive close().
@@ -336,6 +337,11 @@ export class CodexAdapter implements HarnessAdapter {
     return work;
   }
 
+  onCommandsChanged(listener: (commands: NativeCommand[]) => void): () => void {
+    this.#commandListeners.add(listener);
+    return () => this.#commandListeners.delete(listener);
+  }
+
   async commandsForDirectory(cwd: string | null) {
     if (cwd === null) throw new Error("Codex workspace required");
     const server = await this.#ensureServer();
@@ -355,9 +361,20 @@ export class CodexAdapter implements HarnessAdapter {
     const promise = (async (): Promise<ProviderDiscovery> => {
       try {
         const server = await this.#ensureServer();
-        const [modelList, skillList, pluginList, features] = await Promise.all([
+        const [commands, modelList, pluginList, features] = await Promise.all([
+          server.request("skills/list", { cwds: [] }).then((skillList) => {
+            // Even with cwds: [] the server may include its launch repository. Only publish
+            // global entries, without waiting for model and marketplace discovery.
+            const globalSkills = codexSkills(
+              arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
+            );
+            // Another request may have failed first, allowing a retry in the same epoch.
+            if (this.#discoverPromise?.promise === promise) {
+              for (const listener of this.#commandListeners) listener(globalSkills);
+            }
+            return globalSkills;
+          }),
           server.request("model/list", { includeHidden: false }),
-          server.request("skills/list", { cwds: [] }),
           server.request("plugin/list", { cwds: [] }),
           // Whether the account may use each speed tier; without it a tier's availability stays unknown.
           server.request("experimentalFeature/list", { limit: 500 }).catch((error: unknown) => {
@@ -370,10 +387,6 @@ export class CodexAdapter implements HarnessAdapter {
         );
         const models = parseCodexModels(modelList, featureEnabled);
         if (this.#catalogEpoch === epoch) this.#models = models;
-        // An app-server launched from a repository may report its local skills even for cwds: [].
-        const commands = codexSkills(
-          arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
-        );
         const plugins: Plugin[] = arr(obj(pluginList).marketplaces)
           .flatMap((marketplace) => arr(marketplace.plugins))
           .filter((plugin) => plugin.installed === true && plugin.enabled !== false)

@@ -1348,16 +1348,20 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     },
     suco: () => {
       const current = selection();
-      const models = providers()?.find((p) => p.provider === current?.provider)?.models;
+      // Local actions work while discovery is pending. Use the same model catalog as the picker.
+      if (
+        !current ||
+        isProviderRejectedByLive(current.provider, providers(), orchestration().settings.disabledProviders)
+      )
+        return [];
+      const models = mentionableProviders().find((p) => p.provider === current.provider)?.models ?? [];
       const goal = props.thread ? (liveSessions().get(props.thread.id)?.goal ?? null) : null;
-      return current && models
-        ? sucoEntries(models, current, {
-            inConversation: props.thread !== null,
-            goal: goal !== null,
-            side: props.thread?.origin === "side",
-            worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
-          })
-        : [];
+      return sucoEntries(models, current, {
+        inConversation: props.thread !== null,
+        goal: goal !== null,
+        side: props.thread?.origin === "side",
+        worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
+      });
     },
     searchFiles: (query) => searchFiles(props.thread?.id ?? null, untracked(homeProjectId), query, MENU_LIMIT),
     // Naming a model is for delegating: not in a conversation at the nesting limit.
