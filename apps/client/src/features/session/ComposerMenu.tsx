@@ -435,6 +435,13 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     }
     const first = Math.max(0, Math.min(state.index - VISIBLE + 1, state.entries.length - VISIBLE));
     const shown = state.entries.slice(first, first + VISIBLE);
+    // Models precede files. Keep both headings' space as the visible slice crosses their boundary.
+    const reserveHeading =
+      state.trigger === "at" &&
+      isModelEntry(state.entries[0]) &&
+      !isModelEntry(state.entries.at(-1)) &&
+      isModelEntry(shown[0]) === isModelEntry(shown.at(-1));
+    const headingClass = `px-2 pb-0.5 pt-1.5 ${uiText("xs")} text-faint`;
     return (
       <View class={`w-[320px] gap-0.5 rounded-xl border border-border bg-popover p-1.5 shadow-lg ${uiFont()}`}>
         <Each of={shown} key={(e) => e.key}>
@@ -444,7 +451,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             return (
               <View>
                 <If when={i() === 0 || entryGroup(shown[i() - 1]!) !== entryGroup(entry())}>
-                  <Text class={`px-2 pb-0.5 pt-1.5 ${uiText("xs")} text-faint`}>{entryGroup(entry())}</Text>
+                  <Text class={headingClass}>{entryGroup(entry())}</Text>
                 </If>
                 <If
                   when={isModelEntry(entry())}
@@ -507,6 +514,9 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                     </If>
                   </View>
                 </If>
+                <If when={reserveHeading && i() === shown.length - 1}>
+                  <Text class={headingClass}>{"\u00a0"}</Text>
+                </If>
               </View>
             );
           }}
@@ -545,10 +555,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         <If when={state.truncated || state.entries.length >= MENU_LIMIT}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.truncatedHint")}</Text>
         </If>
-        <If when={state.trigger === "at" && isModelEntry(state.entries[state.index])}>
-          <View class="mt-1 flex-row items-center justify-between border-t border-border px-2 pb-0.5 pt-1.5">
-            <Text class={`${uiText(11)} text-faint`}>{t("composerMenu.tabSwitchMode")}</Text>
-            <Text class={`${uiText(11)} text-faint`}>{t("composerMenu.enterSelect")}</Text>
+        <If when={state.trigger === "at"}>
+          <View
+            class={`mt-1 flex-row items-center justify-between border-t border-border px-2 pb-0.5 pt-1.5 ${state.entries.length ? "" : "opacity-50"}`}
+          >
+            <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(11)} text-faint`}>
+              {isModelEntry(state.entries[state.index])
+                ? t("composerMenu.tabSwitchMode")
+                : t("composerMenu.tabInsertFile")}
+            </Text>
+            <Text class={`shrink-0 ${uiText(11)} text-faint`}>{t("composerMenu.enterSelect")}</Text>
           </View>
         </If>
       </View>

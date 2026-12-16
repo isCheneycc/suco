@@ -190,10 +190,16 @@ function usePopup(props: PopupProps) {
     closeHandler,
     open: () => layout().phase === "open",
     placement: () => layout().lockedPlacement ?? preferred(),
-    style: () => ({
-      transformOrigin: popupOrigin(layout().originSide ?? preferred(), align()),
-      maxHeight: layout().maxHeight,
-    }),
+    style: () => {
+      const { maxHeight, originSide } = layout();
+      // NSH 0.9 remeasures at the unconstrained height when maxHeight matches
+      // native available space (±0.5 pt). Keep the scrollable picker just inside
+      // that boundary so placement cannot alternate between top and bottom.
+      return {
+        transformOrigin: popupOrigin(originSide ?? preferred(), align()),
+        maxHeight: props.onHeightLimit && maxHeight !== undefined ? Math.max(1, maxHeight - 1) : maxHeight,
+      };
+    },
     // NSH still sees a closed popup while measuring, so a second press asks to open again.
     onOpenChange: ({ open }: { open: boolean }) => setOpen(open && untracked(layout).phase !== "measuring"),
   };

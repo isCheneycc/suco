@@ -1625,6 +1625,7 @@
     "fileSearchFailed": "File search failed: %{error}",
     "truncatedHint": "Showing partial results; keep typing to narrow down",
     "tabSwitchMode": "Tab to switch mode",
+    "tabInsertFile": "Tab to insert file",
     "enterSelect": "Enter to select"
   },
   "elicitation": {

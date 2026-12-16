@@ -1625,6 +1625,7 @@
     "fileSearchFailed": "文件搜索失败：%{error}",
     "truncatedHint": "只显示部分结果，继续输入可以缩小范围",
     "tabSwitchMode": "Tab 切换模式",
+    "tabInsertFile": "Tab 插入文件",
     "enterSelect": "Enter 选中"
   },
   "elicitation": {

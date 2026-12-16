@@ -820,7 +820,7 @@ export interface ModelMenuRequest {
 
 function ModelList(props: { scrollPanel: boolean; children: JSX.Element }) {
   return (
-    <If when={props.scrollPanel} else={<Scroll class="min-h-9 max-h-48 shrink">{props.children}</Scroll>}>
+    <If when={props.scrollPanel} else={<Scroll class="min-h-9 flex-1">{props.children}</Scroll>}>
       {props.children}
     </If>
   );
@@ -1196,7 +1196,7 @@ export function ModelPicker(props: {
           <If
             when={pickerFavorites().length > 0}
             else={
-              <View class="items-center justify-center gap-1.5 px-3 py-6">
+              <View class="grow items-center justify-center gap-1.5 px-3 py-6">
                 <Icon name="star" size={16} class="text-faint opacity-60" />
                 <Text class="text-xs text-muted-foreground">{t("picker.favoritesEmpty")}</Text>
               </View>
@@ -1427,9 +1427,13 @@ export function ModelPicker(props: {
         />
       )}
     >
-      <If when={scrollPanel()} else={content()}>
-        <Scroll class="shrink">{content()}</Scroll>
-      </If>
+      {/* Switching tabs only redistributes space inside the panel. In a short window,
+          let the popup's height limit shrink this frame and scroll all controls together. */}
+      <View class="h-[400px] min-h-0 shrink">
+        <If when={scrollPanel()} else={content()}>
+          <Scroll class="flex-1">{content()}</Scroll>
+        </If>
+      </View>
     </PopupPanel>
   );
 }
