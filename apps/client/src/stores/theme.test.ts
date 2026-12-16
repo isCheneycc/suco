@@ -83,6 +83,32 @@ test("filled buttons use readable white labels in light mode and retain dark-mod
   }
 });
 
+test("destructive buttons use dedicated high-contrast destructive-foreground unaffected by accent switches", () => {
+  assert.equal(BUILT_THEME.cssVars.light["destructive-foreground"], "#ffffff");
+  assert.equal(BUILT_THEME.cssVars.dark["destructive-foreground"], "#1c1c1c");
+  assert.ok(
+    contrast(BUILT_THEME.cssVars.light.destructive, BUILT_THEME.cssVars.light["destructive-foreground"]) >= 4.5,
+    "light destructive contrast",
+  );
+  assert.ok(
+    contrast(BUILT_THEME.cssVars.dark.destructive, BUILT_THEME.cssVars.dark["destructive-foreground"]) >= 4.5,
+    "dark destructive contrast",
+  );
+  for (const accent of ACCENTS) {
+    const vars = (composeTheme(accent.id, {}) ?? BUILT_THEME).cssVars;
+    assert.equal(vars.light?.["destructive-foreground"], "#ffffff", accent.id);
+    assert.equal(vars.dark?.["destructive-foreground"], "#1c1c1c", accent.id);
+  }
+  const custom = composeTheme("orange", {
+    light: { "destructive-foreground": "#fafafa" },
+    dark: { "destructive-foreground": "#111111" },
+  })?.cssVars;
+  assert.equal(custom?.light?.["destructive-foreground"], "#fafafa");
+  assert.equal(custom?.dark?.["destructive-foreground"], "#111111");
+  assert.equal(BUILT_THEME.cssVars.light["skill-chip"], "#e7e7e6");
+  assert.equal(BUILT_THEME.cssVars.dark["skill-chip"], "#3b3b3b");
+});
+
 test("custom primary colors reach buttons unless overridden by button-specific colors", () => {
   const primary = { primary: "#fafafa", "primary-foreground": "#111111" };
   const theme = composeTheme("orange", {

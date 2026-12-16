@@ -25,7 +25,7 @@ const VARIANTS: Record<ButtonVariant, { box: string; text: string }> = {
   ghost: { box: "hover:bg-accent", text: "text-foreground" },
   destructive: {
     box: "bg-destructive hover:opacity-90",
-    text: "text-primary-foreground",
+    text: "text-destructive-foreground",
   },
   /** A destructive action that is not the main one. */
   "destructive-outline": {
