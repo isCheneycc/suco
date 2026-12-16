@@ -13,7 +13,7 @@ export type ButtonVariant =
   | "ghost-destructive";
 
 const VARIANTS: Record<ButtonVariant, { box: string; text: string }> = {
-  primary: { box: "bg-primary hover:opacity-90", text: "text-primary-foreground" },
+  primary: { box: "bg-action hover:bg-action-hover", text: "text-action-foreground" },
   /**
    * A soft fill and no outline. In dark themes the secondary token is a hair off the card, so a wash of the text color
    * keeps it visible on a card as on the page.

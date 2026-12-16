@@ -1659,16 +1659,12 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
               else if (!running()) stop();
               else if (props.thread) void interruptTurn(props.thread.id);
             }}
-            class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-primary hover:bg-primary/85"}`}
+            class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-action hover:bg-action-hover"}`}
           >
             <View
               class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? ACTION_MARK_HIDDEN : ""}`}
             >
-              <Icon
-                name="send"
-                size={16}
-                class={sendDisabled() ? "text-muted-foreground" : "text-primary-foreground"}
-              />
+              <Icon name="send" size={16} class={sendDisabled() ? "text-muted-foreground" : "text-action-foreground"} />
             </View>
             <View
               class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}

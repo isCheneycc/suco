@@ -23,7 +23,7 @@ export type AccentId = "orange" | "blue" | "teal" | "purple" | "lime" | "red";
 export interface Accent {
   id: AccentId;
   label: string;
-  light: { color: string; on: string };
+  light: { color: string; on: string; action?: string };
   dark: { color: string; on: string };
 }
 
@@ -34,7 +34,7 @@ export const ACCENTS: readonly Accent[] = [
     get label() {
       return tr("appearance.accent.orange");
     },
-    light: { color: "#e76b35", on: "#1c1c1c" },
+    light: { color: "#e76b35", on: "#1c1c1c", action: "#c64e17" },
     dark: { color: "#ff9361", on: "#1c1c1c" },
   },
   {
@@ -66,7 +66,7 @@ export const ACCENTS: readonly Accent[] = [
     get label() {
       return tr("appearance.accent.lime");
     },
-    light: { color: "#637e69", on: "#000000" },
+    light: { color: "#637e69", on: "#000000", action: "#607b66" },
     dark: { color: "#a4c1a7", on: "#1c1c1c" },
   },
   {
@@ -74,7 +74,7 @@ export const ACCENTS: readonly Accent[] = [
     get label() {
       return tr("appearance.accent.red");
     },
-    light: { color: "#b96355", on: "#000000" },
+    light: { color: "#b96355", on: "#000000", action: "#b35b4e" },
     dark: { color: "#e19484", on: "#1c1c1c" },
   },
 ];
@@ -96,20 +96,32 @@ export const parseAccentOverride = (value: unknown): AccentId | undefined => {
 
 export const parseAccent = (value: unknown): AccentId => parseAccentOverride(value) ?? DEFAULT_ACCENT;
 
-/** One appearance's variables for an accent's color and the text on it. */
-const schemeVars = (s: { color: string; on: string }) => ({
-  primary: s.color,
-  "primary-foreground": s.on,
-  ring: s.color,
-  "sidebar-primary": s.color,
-  "sidebar-primary-foreground": s.on,
-  "sidebar-ring": s.color,
-});
+// Only filled actions need the deeper light-mode shades. Keep swatches, rings and indicators intact.
+function schemeVars(s: Accent["light"], scheme: Scheme) {
+  const action = s.action ?? s.color;
+  // Built-in colors are six-digit hex. Shade toward black in light mode and white in dark mode.
+  const hover = action.replace(/[a-f0-9]{2}/gi, (channel) =>
+    Math.round(parseInt(channel, 16) * 0.9 + (scheme === "dark" ? 25.5 : 0))
+      .toString(16)
+      .padStart(2, "0"),
+  );
+  return {
+    action,
+    "action-hover": hover,
+    "action-foreground": scheme === "light" ? "#ffffff" : s.on,
+    primary: s.color,
+    "primary-foreground": s.on,
+    ring: s.color,
+    "sidebar-primary": s.color,
+    "sidebar-primary-foreground": s.on,
+    "sidebar-ring": s.color,
+  };
+}
 
 /** The variables an accent sets in each appearance: the primary color, focus rings, the sidebar's. */
 export function accentVars(id: AccentId = DEFAULT_ACCENT) {
   const accent = ACCENTS.find((a) => a.id === id) ?? ACCENTS.find((a) => a.id === DEFAULT_ACCENT)!;
-  return { light: schemeVars(accent.light), dark: schemeVars(accent.dark) };
+  return { light: schemeVars(accent.light, "light"), dark: schemeVars(accent.dark, "dark") };
 }
 
 /** The theme the app is built with: nsh.json's `"theme"`, which `theme.test.ts` checks this against. */
@@ -459,11 +471,32 @@ export function composeTheme(
   if (selected === defaultAccent && selected === DEFAULT_ACCENT && !hasTheme && !hasLight && !hasDark) return null;
   const vars = accentVars(selected);
   const built = BUILT_THEME.cssVars;
+  const colors = (scheme: Scheme) => {
+    const overrides = custom[scheme];
+    const palette = vars[scheme];
+    // A theme overriding only one primary variable relies on the palette's other half.
+    const legacy =
+      overrides?.action === undefined &&
+      (overrides?.primary !== undefined || overrides?.["primary-foreground"] !== undefined);
+    const fill = overrides?.action ?? (legacy ? (overrides?.primary ?? palette.primary) : palette.action);
+    return {
+      ...built[scheme],
+      ...palette,
+      action: fill,
+      "action-hover":
+        legacy || overrides?.action !== undefined
+          ? `color-mix(in srgb, ${fill} 90%, transparent)`
+          : palette["action-hover"],
+      "action-foreground":
+        overrides?.["primary-foreground"] ?? (legacy ? palette["primary-foreground"] : palette["action-foreground"]),
+      ...overrides,
+    };
+  };
   return {
     cssVars: {
       theme: { ...built.theme, ...nshTheme },
-      light: { ...built.light, ...vars.light, ...custom.light },
-      dark: { ...built.dark, ...vars.dark, ...custom.dark },
+      light: colors("light"),
+      dark: colors("dark"),
     },
   };
 }

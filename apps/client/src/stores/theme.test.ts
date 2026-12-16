@@ -68,6 +68,45 @@ test("all six palettes keep their accent colors and readable foregrounds", () =>
   }
 });
 
+test("filled buttons use readable white labels in light mode and retain dark-mode colors", () => {
+  for (const accent of ACCENTS) {
+    const { light, dark } = (composeTheme(accent.id, {}) ?? BUILT_THEME).cssVars;
+    assert.equal(light?.["action-foreground"], "#ffffff");
+    assert.equal(dark?.["action-foreground"], accent.dark.on);
+    assert.equal(dark?.action, accent.dark.color);
+    for (const scheme of [light, dark]) {
+      for (const key of ["action", "action-hover"] as const) {
+        assert.ok(contrast(String(scheme?.[key]), String(scheme?.["action-foreground"])) >= 4.5, accent.id);
+      }
+    }
+    if (accent.id === "blue") assert.equal(light?.action, accent.light.color);
+  }
+});
+
+test("custom primary colors reach buttons unless overridden by button-specific colors", () => {
+  const primary = { primary: "#fafafa", "primary-foreground": "#111111" };
+  const theme = composeTheme("orange", {
+    light: primary,
+    dark: { ...primary, action: "#abcabc", "action-hover": "#888888", "action-foreground": "#222222" },
+  })?.cssVars;
+  assert.equal(theme?.light?.action, primary.primary);
+  assert.notEqual(theme?.light?.["action-hover"], primary.primary);
+  assert.equal(theme?.light?.["action-foreground"], primary["primary-foreground"]);
+  assert.equal(theme?.dark?.action, "#abcabc");
+  assert.equal(theme?.dark?.["action-hover"], "#888888");
+  assert.equal(theme?.dark?.["action-foreground"], "#222222");
+});
+
+test("partial primary overrides keep the original companion color and hover feedback", () => {
+  const bg = composeTheme("orange", { light: { primary: "#ffffff" } })?.cssVars.light;
+  assert.equal(bg?.action, "#ffffff");
+  assert.equal(bg?.["action-foreground"], "#1c1c1c");
+  assert.notEqual(bg?.["action-hover"], bg?.action);
+  const fg = composeTheme("orange", { light: { "primary-foreground": "#000000" } })?.cssVars.light;
+  assert.equal(fg?.action, "#e76b35");
+  assert.equal(fg?.["action-foreground"], "#000000");
+});
+
 test("palette ids and historic names are independent of the current default", () => {
   assert.equal(parseAccent("orange"), "orange");
   assert.equal(parseAccent("blue"), "blue");

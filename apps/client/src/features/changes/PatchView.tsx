@@ -223,9 +223,9 @@ function PatchLinesView(props: {
           accessibilityLabel={t("changes.addNote")}
           tooltip={<TooltipText text={t("changes.addNote")} />}
           onPress={() => start(range)}
-          class="h-4 w-4 items-center justify-center rounded bg-primary"
+          class="h-4 w-4 items-center justify-center rounded bg-action hover:bg-action-hover"
         >
-          <Icon name="plus" size={12} class="text-primary-foreground" />
+          <Icon name="plus" size={12} class="text-action-foreground" />
         </BaseButton>
       )}
       onScroll={({ contentSize }) => measured.set(contentSize.height + 2)}
