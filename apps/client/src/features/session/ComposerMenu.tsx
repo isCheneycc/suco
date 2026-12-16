@@ -34,7 +34,8 @@ import {
   tagNode,
   withMentionMode,
 } from "./composerText.ts";
-import type { MentionMode, NativeCommand, ProviderId } from "@suco/protocol";
+import type { MentionMode, NativeCommand, ProviderId, RpcParams } from "@suco/protocol";
+import { connection, describeFailure } from "../../services/host.ts";
 import { t } from "../../platform/i18n.ts";
 
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };
@@ -170,6 +171,7 @@ export interface MenuContext {
   provider: () => ProviderId | null;
   skillPrefix: () => ProviderSkillPrefix;
   commands: () => readonly NativeCommand[] | null;
+  codexSkillTarget: () => RpcParams<"providers.codexSkills"> | null;
   /** Suco's own commands for the current model (`sucoEntries`). */
   suco: () => readonly MenuEntry[];
   searchFiles: (query: string) => Promise<{ paths: string[]; truncated: boolean }>;
@@ -187,6 +189,8 @@ interface MenuState {
   query: string;
   entries: MenuEntry[];
   index: number;
+  /** Preserve an explicit keyboard selection when late skills reorder the results. */
+  navigated?: boolean;
   /** Mode applied when picking a model from the `@` list; resets to `"auto"` when the list closes. */
   modelMode: TagMode;
   /** Files only: the Host's answer is pending, failed, or left files out. */
@@ -310,23 +314,61 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     });
   };
 
+  // Resolve the full Codex catalog once per open menu and directory. Query edits only filter it locally.
+  const scoped = signal<{ commands: NativeCommand[] | null; error: string | null } | null>(null);
+  let activeTarget: string | null = null;
+  let request = 0;
+  const loadSkills = (retry = false) => {
+    const trigger = menu()?.trigger;
+    const target = trigger === "slash" || trigger === "skill" ? context.codexSkillTarget() : null;
+    const key = target && ("threadId" in target ? `thread:${target.threadId}` : `project:${target.projectId}`);
+    if (!retry && activeTarget === key) return;
+    activeTarget = key;
+    const id = ++request;
+    if (!target) {
+      scoped.set(null);
+      return;
+    }
+    scoped.set({ commands: null, error: null });
+    void connection.request("providers.codexSkills", target).then(
+      (result) => {
+        if (id === request) scoped.set(result);
+      },
+      (error: unknown) => {
+        if (id === request) scoped.set({ commands: null, error: describeFailure(error) });
+      },
+    );
+  };
+  effect(() => loadSkills());
+  cleanup(() => {
+    request++;
+  });
+  const commands = () => {
+    const catalog = scoped();
+    return catalog ? catalog.commands : context.commands();
+  };
+  const commandsError = () => {
+    const catalog = scoped();
+    return catalog ? catalog.error : context.commandsError();
+  };
+
   const entriesFor = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuEntry[] => {
     const provider = context.provider();
     if (!provider) return [];
     const prefix = context.skillPrefix();
     if (trigger === "skill") {
       if (prefix !== "$") return [];
-      return filterEntries(skillEntries("$", context.commands()), query);
+      return filterEntries(skillEntries("$", commands()), query);
     }
     // `/model <name>` for every model would fill the list: they show once something is typed.
     const suco = query ? context.suco() : context.suco().filter((e) => e.kind !== "suco" || e.action.type !== "model");
-    return filterEntries(slashEntries(prefix, context.commands(), { atStart, suco }), query);
+    return filterEntries(slashEntries(prefix, commands(), { atStart, suco }), query);
   };
 
   /** The `/` or `$` list for `query`, with whether the provider's commands are known. */
   const commandState = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuState => {
-    const known = context.commands() !== null;
-    const commands = known ? "known" : context.commandsError() !== null ? "error" : "loading";
+    const known = commands() !== null;
+    const status = scoped()?.error ? "error" : known ? "known" : commandsError() !== null ? "error" : "loading";
     const entries = entriesFor(trigger, query, atStart);
     return {
       trigger,
@@ -337,14 +379,14 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       loading: false,
       error: null,
       truncated: false,
-      commands,
+      commands: status,
     };
   };
 
   // Commands that arrive (or fail) while a `/` or `$` list shows update it.
   effect(() => {
-    context.commands();
-    context.commandsError();
+    commands();
+    commandsError();
     context.skillPrefix();
     const current = untracked(menu);
     if (!current || current.trigger === "at") return;
@@ -357,7 +399,19 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       return;
     }
     const s = editor.suggestion(trigger);
-    if (s?.active) untracked(() => open(commandState(trigger, current.query, s.range.from <= 1)));
+    if (!s?.active) return;
+    untracked(() => {
+      const next = commandState(trigger, current.query, s.range.from <= 1);
+      if (current.navigated) {
+        const key = current.entries[current.index]?.key;
+        const index = next.entries.findIndex((entry) => entry.key === key);
+        if (index >= 0) {
+          next.index = index;
+          next.navigated = true;
+        }
+      }
+      open(next);
+    });
   });
 
   editor.on("revision", () => {
@@ -416,9 +470,10 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     seen[trigger] = s.keyCount;
     const n = current.entries.length;
     if (n === 0) return;
-    if (s.lastKey === "ArrowDown") menu.set({ ...current, index: (current.index + 1) % n });
-    else if (s.lastKey === "ArrowUp") menu.set({ ...current, index: (current.index + n - 1) % n });
-    else if (s.lastKey === "Tab") {
+    if (s.lastKey === "ArrowDown" || s.lastKey === "ArrowUp") {
+      const step = s.lastKey === "ArrowDown" ? 1 : -1;
+      menu.set({ ...current, index: (current.index + n + step) % n, navigated: true });
+    } else if (s.lastKey === "Tab") {
       if (current.trigger === "at" && isModelEntry(current.entries[current.index])) cycleModelMode();
       else pick(current, current.entries[current.index]!);
     } else if (s.lastKey === "Enter") pick(current, current.entries[current.index]!);
@@ -527,7 +582,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         <If when={state.commands === "loading"}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.loadingCommands")}</Text>
         </If>
-        <If when={state.commands === "error" ? context.commandsError() : null}>
+        <If when={state.commands === "error" ? commandsError() : null}>
           {(error) => (
             <View class="flex-row items-center gap-2 px-2 py-0.5">
               <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
@@ -538,7 +593,8 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                 variant="ghost"
                 class="min-h-6"
                 onPress={() => {
-                  context.retryCommands();
+                  if (scoped()) loadSkills(true);
+                  else context.retryCommands();
                   editor.focus();
                 }}
               />
