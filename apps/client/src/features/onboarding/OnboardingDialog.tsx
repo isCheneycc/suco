@@ -497,7 +497,8 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
     <>
       <ModalMark onClose={handleNativeEscape} />
       <Dialog
-        animation="fade"
+        // First launch replaces the startup splash. A translucent first frame exposes the workspace underneath.
+        animation={props.mode === "first_launch" ? "none" : "fade"}
         accessibilityLabel={t("onboarding.title")}
         closeOnBackdropPress={false}
         closeOnEscape={false}
