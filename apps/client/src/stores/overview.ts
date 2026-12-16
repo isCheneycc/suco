@@ -3,6 +3,7 @@
 // Pure (no NSH imports) so node:test can cover it.
 import type { ContextCategory, Item, ModelSelection, PermissionMode, Thread, ToolItemStatus } from "@suco/protocol";
 import type { ConversationState } from "./conversation.ts";
+import { tr } from "./i18n.ts";
 
 export interface ParticipatingModel {
   /** The selection of its latest turn (or the thread's current selection when matched). */
@@ -263,7 +264,7 @@ function agentOf(item: ToolItem, input: unknown, reported: ReadonlyMap<string, R
   const prompt = field(input, "prompt");
   const base = {
     itemId: item.id,
-    name: description ?? (prompt ? firstLine(prompt) : "子 Agent"),
+    name: description ?? (prompt ? firstLine(prompt) : tr("overview.subAgentFallback")),
     type: field(input, "subagent_type") ?? field(input, "model"),
     startedAt: item.createdAt,
   };

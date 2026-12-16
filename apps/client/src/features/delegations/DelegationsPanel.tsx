@@ -7,6 +7,7 @@ import { computed, List, Text, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { Task, Thread } from "@suco/protocol";
 import {
+  PressSurface,
   Button,
   Chevron,
   Hint,
@@ -29,10 +30,11 @@ import {
   delegationTally,
 } from "../../stores/delegations.ts";
 import { orchestration } from "../../stores/host.ts";
+import { rowDensity } from "../../stores/ui.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { relativeTime } from "../home/time.ts";
 import { TASK_STATUS, taskModelLabel } from "../session/DelegationBlock.tsx";
-import { dismissLocate, locatingHere, locateTask, retryLocate } from "./locate.ts";
+import { dismissLocate, locatingHere, locateLabel, locateTask, retryLocate } from "./locate.ts";
 import {
   clearNarrowing,
   delegationView,
@@ -43,24 +45,18 @@ import {
   setGrouping,
   setQuery,
   sort,
+  setSort,
   toggleGroup,
 } from "./view.ts";
 import { PromoteToggle } from "../threads/PromoteToggle.tsx";
 import { openDelegation } from "../side/side.ts";
+import { t, tp } from "../../platform/i18n.ts";
 
-const FILTERS: readonly { id: DelegationFilter; label: string }[] = [
-  { id: "all", label: "全部" },
-  { id: "running", label: "运行中" },
-  { id: "failed", label: "失败" },
-  { id: "chatted", label: "我聊过" },
-];
-const GROUPINGS: readonly { id: DelegationGrouping; label: string }[] = [
-  { id: "wave", label: "按波次" },
-  { id: "model", label: "按模型" },
-];
-const SORT_LABEL: Record<DelegationSort, string> = { newest: "最新在前", oldest: "最早在前" };
-/** A wave whose message had no words (only attachments) and whose task had no title. */
-const UNTITLED_WAVE = "未命名的请求";
+const FILTERS: readonly DelegationFilter[] = ["all", "running", "failed", "chatted"];
+const GROUPINGS: readonly DelegationGrouping[] = ["wave", "model"];
+const filterLabel = (id: DelegationFilter) => t(`delegations.filter.${id}`);
+const groupingLabel = (id: DelegationGrouping) => t(`delegations.grouping.${id}`);
+const sortLabel = (id: DelegationSort) => t(`delegations.sort.${id}`);
 const INDENT = 16;
 
 /** The tasks the thread's Tab lists. */
@@ -74,9 +70,13 @@ export function delegationBadge(threadId: string): DelegationTally {
 /** A tally as words, apart by commas (screen readers) or as separate hints (shown). */
 function tallyParts(tally: Pick<DelegationTally, "running" | "waiting" | "failed">) {
   return [
-    { count: tally.running, text: `${tally.running} 运行中`, tone: "text-muted-foreground" },
-    { count: tally.waiting, text: `${tally.waiting} 待确认`, tone: "text-warning" },
-    { count: tally.failed, text: `${tally.failed} 失败`, tone: "text-destructive" },
+    {
+      count: tally.running,
+      text: t("delegations.tallyRunning", { count: tally.running }),
+      tone: "text-muted-foreground",
+    },
+    { count: tally.waiting, text: t("delegations.tallyWaiting", { count: tally.waiting }), tone: "text-warning" },
+    { count: tally.failed, text: t("delegations.tallyFailed", { count: tally.failed }), tone: "text-destructive" },
   ].filter((p) => p.count > 0);
 }
 
@@ -89,18 +89,18 @@ export function DelegationsTool(props: { threadId: string; selected: boolean; on
   const alert = () => (badge().failed > 0 ? "bg-destructive" : badge().waiting > 0 ? "bg-warning" : null);
   const label = () => {
     const b = badge();
-    if (b.total === 0) return "委派";
+    if (b.total === 0) return t("delegations.title");
     return [
-      "委派",
-      `${b.total} 条`,
-      ...(b.failed > 0 ? [`${b.failed} 条失败`] : []),
-      ...(b.waiting > 0 ? [`${b.waiting} 条待确认`] : []),
-    ].join("，");
+      t("delegations.title"),
+      tp("delegations.countItems.one", "delegations.countItems.other", b.total),
+      ...(b.failed > 0 ? [tp("delegations.countFailed.one", "delegations.countFailed.other", b.failed)] : []),
+      ...(b.waiting > 0 ? [tp("delegations.countWaiting.one", "delegations.countWaiting.other", b.waiting)] : []),
+    ].join(t("checklist.listJoiner"));
   };
   return (
     <BaseButton
       accessibilityLabel={label()}
-      tooltip={<TooltipText text="委派" placement="bottom" align="end" />}
+      tooltip={<TooltipText text={t("delegations.title")} placement="bottom" align="end" />}
       selected={props.selected}
       onPress={props.onPress}
       class="group h-8 w-8 items-center justify-center rounded-lg hover:bg-accent selected:bg-accent"
@@ -121,13 +121,13 @@ export function DelegationsPanel(props: { thread: Thread }) {
   const empty = () =>
     tasks().length === 0 ? (
       <Hint
-        text={props.thread.parentThreadId === null ? "这个会话还没有委派" : "这个子会话还没有派出委派"}
+        text={props.thread.parentThreadId === null ? t("delegations.emptyMain") : t("delegations.emptyChild")}
         class="px-4 py-6 text-center"
       />
     ) : (
       <View class="items-center gap-2 px-4 py-6">
-        <Hint text="没有符合条件的委派" />
-        <Button label="清除筛选" variant="ghost" onPress={clearNarrowing} />
+        <Hint text={t("delegations.emptyFiltered")} />
+        <Button label={t("delegations.clearFilter")} variant="ghost" onPress={clearNarrowing} />
       </View>
     );
   return (
@@ -140,9 +140,9 @@ export function DelegationsPanel(props: { thread: Thread }) {
       <List
         each={list().rows}
         keyExtractor={(row) => row.key}
-        estimatedItemSize={52}
+        estimatedItemSize={rowDensity("list").detailHeight + 2 * rowDensity("list").inset}
         class="flex-1"
-        contentClass="py-1.5"
+        contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
         empty={empty()}
       >
         {(row) => <Row row={row()} />}
@@ -157,60 +157,68 @@ function Toolbar() {
       <View class="min-h-8 flex-row items-center gap-1.5 rounded-md bg-muted/70 pl-2.5 pr-1">
         <Icon name="search" size={16} class="text-faint" />
         <Input
-          accessibilityLabel="搜索委派"
-          placeholder="搜索委派"
+          accessibilityLabel={t("delegations.searchPlaceholder")}
+          placeholder={t("delegations.searchPlaceholder")}
           value={query()}
           onChange={({ value }) => setQuery(value)}
           class={`min-h-7 flex-1 ${uiText("sm")} text-foreground`}
         />
         <If when={query() !== ""}>
-          <IconButton icon="close" label="清空搜索" size="xs" onPress={() => setQuery("")} />
+          <IconButton icon="close" label={t("delegations.clearSearch")} size="xs" onPress={() => setQuery("")} />
         </If>
       </View>
-      <View class="flex-row flex-wrap items-center gap-1" role="radiogroup" accessibilityLabel="筛选">
+      <View
+        class="flex-row flex-wrap items-center gap-1"
+        role="radiogroup"
+        accessibilityLabel={t("delegations.filterGroupA11y")}
+      >
         <Each of={FILTERS}>
           {(f) => (
             <BaseButton
-              accessibilityLabel={f().label}
-              selected={filter() === f().id}
-              onPress={() => setFilter(f().id)}
+              accessibilityLabel={filterLabel(f())}
+              selected={filter() === f()}
+              onPress={() => setFilter(f())}
               class="group min-h-7 justify-center rounded-md px-2.5 hover:bg-accent selected:bg-accent"
             >
               <Text
                 class={`${uiText(13)} text-muted-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
               >
-                {f().label}
+                {filterLabel(f())}
               </Text>
             </BaseButton>
           )}
         </Each>
       </View>
       <View class="flex-row items-center justify-between">
-        <View class="flex-row rounded-md bg-muted p-0.5" role="radiogroup" accessibilityLabel="分组">
+        <View
+          class="flex-row rounded-md bg-muted p-0.5"
+          role="radiogroup"
+          accessibilityLabel={t("delegations.groupingGroupA11y")}
+        >
           <Each of={GROUPINGS}>
             {(g) => (
               <BaseButton
-                accessibilityLabel={g().label}
-                selected={grouping() === g().id}
-                onPress={() => setGrouping(g().id)}
+                accessibilityLabel={groupingLabel(g())}
+                selected={grouping() === g()}
+                onPress={() => setGrouping(g())}
                 class="group min-h-6 justify-center rounded px-2.5 selected:bg-card selected:shadow-sm"
               >
                 <Text
                   class={`${uiText("xs")} text-muted-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
                 >
-                  {g().label}
+                  {groupingLabel(g())}
                 </Text>
               </BaseButton>
             )}
           </Each>
         </View>
         <BaseButton
-          accessibilityLabel={`排序：${SORT_LABEL[sort()]}`}
-          onPress={() => sort.set(sort() === "newest" ? "oldest" : "newest")}
+          accessibilityLabel={t("delegations.sortA11y", { sort: sortLabel(sort()) })}
+          onPress={() => setSort(sort() === "newest" ? "oldest" : "newest")}
           class="group min-h-7 flex-row items-center gap-1 rounded-md px-2 hover:bg-accent"
         >
           <Icon name={sort() === "newest" ? "arrowDown" : "arrowUp"} size={12} class="text-muted-foreground" />
-          <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{SORT_LABEL[sort()]}</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{sortLabel(sort())}</Text>
         </BaseButton>
       </View>
     </View>
@@ -226,17 +234,7 @@ function LocateStatus() {
           <Text
             class={`min-w-0 flex-1 ${uiText("xs")} ${l().phase === "failed" ? "text-destructive" : "text-muted-foreground"}`}
           >
-            {(() => {
-              const current = l();
-              switch (current.phase) {
-                case "loading":
-                  return `正在定位 #${current.target.number}…`;
-                case "failed":
-                  return `定位 #${current.target.number} 失败：${current.error}`;
-                case "notFound":
-                  return `对话里找不到 #${current.target.number}`;
-              }
-            })()}
+            {locateLabel(l())}
           </Text>
           <If
             when={(() => {
@@ -244,9 +242,9 @@ function LocateStatus() {
               return c.phase === "failed" && c.retry !== null;
             })()}
           >
-            <Button label="重试" variant="ghost" onPress={retryLocate} />
+            <Button label={t("common.retry")} variant="ghost" onPress={retryLocate} />
           </If>
-          <IconButton icon="close" label="关闭提示" size="xs" onPress={dismissLocate} />
+          <IconButton icon="close" label={t("delegations.dismissNotice")} size="xs" onPress={dismissLocate} />
         </View>
       )}
     </If>
@@ -259,13 +257,15 @@ function LocateStatus() {
  */
 function Row(props: { row: DelegationRow }) {
   return (
-    <Each of={[props.row.key]} key={(key) => key}>
-      {() => (
-        <If when={props.row.kind === "group"} else={<TaskRow entry={(props.row as TaskItem).entry} />}>
-          <GroupRow row={props.row as GroupItem} />
-        </If>
-      )}
-    </Each>
+    <View style={{ paddingVertical: rowDensity("list").inset }}>
+      <Each of={[props.row.key]} key={(key) => key}>
+        {() => (
+          <If when={props.row.kind === "group"} else={<TaskRow entry={(props.row as TaskItem).entry} />}>
+            <GroupRow row={props.row as GroupItem} />
+          </If>
+        )}
+      </Each>
+    </View>
   );
 }
 
@@ -274,18 +274,19 @@ type TaskItem = Extract<DelegationRow, { kind: "task" }>;
 
 function GroupRow(props: { row: GroupItem }) {
   const row = () => props.row;
-  const title = () => row().title || UNTITLED_WAVE;
+  const title = () => row().title || t("delegations.untitledWave");
   const hints = () => tallyParts(row().tally);
   const meta = () => [
     ...(row().startedAt !== null ? [relativeTime(row().startedAt!, Date.now())] : []),
-    `${row().tally.total} 条`,
+    tp("delegations.countItems.one", "delegations.countItems.other", row().tally.total),
   ];
   return (
     <BaseButton
-      accessibilityLabel={[title(), ...meta(), ...hints().map((h) => h.text)].join("，")}
+      accessibilityLabel={[title(), ...meta(), ...hints().map((h) => h.text)].join(t("checklist.listJoiner"))}
       expanded={row().expanded}
       onPress={() => toggleGroup(row().groupKey)}
-      class="mx-2 mt-1 flex-row items-start gap-2 rounded-lg px-2 py-1.5 hover:bg-accent"
+      style={{ minHeight: rowDensity("list").detailHeight, paddingVertical: rowDensity("list").padding }}
+      class="mx-2 flex-row items-start gap-2 rounded-lg px-2 hover:bg-accent"
     >
       <View class="h-5 justify-center">
         <Chevron open={row().expanded} size={12} />
@@ -319,7 +320,7 @@ function StatusMark(props: { entry: DelegationEntry }) {
           else={
             <Tag
               tone={props.entry.waiting ? "warning" : TASK_STATUS[task().status].tone}
-              label={props.entry.waiting ? "待确认" : TASK_STATUS[task().status].label}
+              label={props.entry.waiting ? t("delegations.waitingConfirmation") : TASK_STATUS[task().status].label}
             />
           }
         >
@@ -334,29 +335,29 @@ function StatusMark(props: { entry: DelegationEntry }) {
 
 function TaskRow(props: { entry: DelegationEntry }) {
   const task = (): Task => props.entry.task;
-  const status = () => (props.entry.waiting ? "待确认" : TASK_STATUS[task().status].label);
-  const detail = () => (task().source === "user" ? "你指定" : "Agent 委派");
-  const state = () => (props.entry.childDeleted ? "子会话已删除" : null);
+  const status = () => (props.entry.waiting ? t("delegations.waitingConfirmation") : TASK_STATUS[task().status].label);
+  const detail = () => (task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent"));
+  const state = () => (props.entry.childDeleted ? t("delegations.childDeleted") : null);
   return (
     <View class="group mx-2 rounded-lg hover:bg-accent" style={{ marginLeft: 8 + props.entry.depth * INDENT }}>
-      <BaseButton
+      <PressSurface
         accessibilityLabel={[
           `#${task().number}`,
           task().title,
           taskModelLabel(task()),
           detail(),
           status(),
-          ...(props.entry.chatted ? ["我聊过"] : []),
+          ...(props.entry.chatted ? [t("delegations.chattedTag")] : []),
           ...(state() ? [state()!] : []),
-        ].join("，")}
+        ].join(t("checklist.listJoiner"))}
         disabled={!props.entry.childExists}
-        onPress={() => openDelegation(task())}
+        onPress={(event) => openDelegation(task(), event.modifiers.shift)}
         tooltip={
           !props.entry.childExists && task().status === "pending_approval" ? (
-            <TooltipText text="确认后才会创建子会话" />
+            <TooltipText text={t("delegations.pendingChildTooltip")} />
           ) : undefined
         }
-        class="gap-0.5 rounded-lg py-1.5 pl-2 pr-16"
+        class={`min-h-[${rowDensity("list").detailHeight}px] gap-0.5 rounded-lg py-[${rowDensity("list").padding}px] pl-2 pr-16`}
       >
         <View class="flex-row items-center gap-1.5">
           <Text class={`w-9 ${uiText("xs")} tabular-nums text-faint`}>{`#${task().number}`}</Text>
@@ -372,13 +373,19 @@ function TaskRow(props: { entry: DelegationEntry }) {
           </If>
           <If when={state()}>{(s) => <Text class={`${uiText("xs")} text-faint`}>{s()}</Text>}</If>
         </View>
-      </BaseButton>
+      </PressSurface>
       <View
         class={`absolute right-1.5 top-1.5 flex-row opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
         focusWithinStyle={{ opacity: 1 }}
       >
         <PromoteToggle threadId={task().childThreadId} size="sm" />
-        <IconButton icon="back" label="定位到主对话" size="sm" tooltip onPress={() => locateTask(task())} />
+        <IconButton
+          icon="back"
+          label={t("delegations.locateInMain")}
+          size="sm"
+          tooltip
+          onPress={() => locateTask(task())}
+        />
       </View>
     </View>
   );

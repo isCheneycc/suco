@@ -11,6 +11,7 @@ import {
   locateStep,
   matchesQuery,
   taskElapsedMs,
+  taskErrorProvider,
   taskSummaryFolder,
 } from "./delegations.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
@@ -348,4 +349,11 @@ test("deleted child summaries keep the actual inherited, isolated or cross-proje
   assert.equal(taskSummaryFolder(current, explicit), null);
   const cross = { ...current, threads: new Map([[parent.id, { ...parent, projectId: "elsewhere" }]]) };
   assert.equal(taskSummaryFolder(cross, shared), "/p");
+});
+
+test("taskErrorProvider prefers failed result turn provider, then live child thread provider, then initial target", () => {
+  const t = task(1, "parent", "wave", { target: CODEX, resultTurnId: "turn-2" });
+  assert.equal(taskErrorProvider(t, "codex", "antigravity"), "antigravity");
+  assert.equal(taskErrorProvider(t, "antigravity", undefined), "antigravity");
+  assert.equal(taskErrorProvider(t, undefined, undefined), "codex");
 });

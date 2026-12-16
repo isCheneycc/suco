@@ -24,6 +24,7 @@ export {
   MenuDivider,
   MenuHeader,
   MenuRow,
+  type MenuRowAction,
   PanelDivider,
   PanelRow,
   PopupMenu,
@@ -35,3 +36,4 @@ export { ErrorState, Hint } from "./StateView.tsx";
 export { Tag, type TagTone } from "./Tag.tsx";
 export { Toggle } from "./Toggle.tsx";
 export { ToastHost } from "./ToastHost.tsx";
+export { PressSurface } from "./PressSurface.tsx";

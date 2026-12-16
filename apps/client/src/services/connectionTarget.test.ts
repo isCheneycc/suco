@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HostReady, SUPPORTED_PROTOCOLS, Welcome } from "@suco/protocol";
-import { EnvironmentBinding } from "./connectionTarget.ts";
+import { EnvironmentBinding, HOSTED_ENVIRONMENT_KEY } from "./connectionTarget.ts";
 
 const ready = HostReady.parse({
   type: "ready",
@@ -18,7 +18,7 @@ const other = "51a87d63-8a5b-4353-8532-5e6aebfdf6e3";
 const welcome = Welcome.parse({
   ...ready,
   type: "welcome",
-  protocolVersion: 31,
+  protocolVersion: 34,
   hostPid: ready.pid,
   capabilities: {
     mode: "hosted",
@@ -99,7 +99,7 @@ test("reading or persisting a binding fails closed when local storage is unavail
       },
     },
   );
-  await assert.rejects(binding.checkLaunch(ready, ready.pid), /Invalid UUID/);
+  await assert.rejects(binding.checkLaunch(ready, ready.pid), /invalid hosted environment binding/);
   saved = null;
   assert.equal(await binding.checkLaunch(ready, ready.pid), null);
   await assert.rejects(binding.accept(ready, welcome), /storage full/);
@@ -107,14 +107,104 @@ test("reading or persisting a binding fails closed when local storage is unavail
   await assert.rejects(binding.accept(ready, welcome), /storage full/);
 });
 
-test("a v30 Host is rejected before the v31 credential exchange", async () => {
+test("S-01: suco.hostedEnvironment persists schemaVersion:1 envelope and fails closed on legacy, newer, invalid, or unread state", async () => {
+  assert.equal(HOSTED_ENVIRONMENT_KEY, "suco.hostedEnvironment");
+
+  // 1. Persisted format is `{ schemaVersion: 1, environmentId }` under `suco.hostedEnvironment`.
+  const map = new Map<string, string>();
+  let writes = 0;
+  const local = {
+    getItem: async (key: string) => map.get(key) ?? null,
+    setItem: async (key: string, value: string) => {
+      writes++;
+      map.set(key, value);
+    },
+  };
+  const first = new EnvironmentBinding({ mode: "hosted" }, local);
+  assert.equal(await first.checkLaunch(ready, ready.pid), null);
+  assert.equal(await first.accept(ready, welcome), null);
+  assert.equal(writes, 1);
+  assert.deepEqual(JSON.parse(map.get(HOSTED_ENVIRONMENT_KEY)!), {
+    schemaVersion: 1,
+    environmentId: ready.environmentId,
+  });
+
+  // 2. Rejects legacy bare UUID, missing/invalid schemaVersion, unsupported higher schemaVersion, bad UUID, and read_error
+  // without falling back to first-launch or allowing accept() to overwrite storage.
+  const badValues: { label: string; raw?: string; failGet?: Error; pattern: RegExp }[] = [
+    { label: "legacy bare UUID", raw: ready.environmentId, pattern: /json_parse/ },
+    { label: "legacy quoted UUID", raw: JSON.stringify(ready.environmentId), pattern: /not_object/ },
+    {
+      label: "missing schemaVersion",
+      raw: JSON.stringify({ environmentId: ready.environmentId }),
+      pattern: /invalid_version/,
+    },
+    {
+      label: "unsupported schemaVersion",
+      raw: JSON.stringify({ schemaVersion: 2, environmentId: ready.environmentId }),
+      pattern: /unsupported hosted environment binding schemaVersion 2/,
+    },
+    {
+      label: "invalid UUID inside v1",
+      raw: JSON.stringify({ schemaVersion: 1, environmentId: "not-a-uuid" }),
+      pattern: /invalid hosted environment binding environmentId/,
+    },
+    {
+      label: "storage read_error",
+      failGet: new Error("EIO"),
+      pattern: /EIO/,
+    },
+  ];
+
+  for (const c of badValues) {
+    let setCalls = 0;
+    const binding = new EnvironmentBinding(
+      { mode: "hosted" },
+      {
+        getItem: async () => {
+          if (c.failGet) throw c.failGet;
+          return c.raw ?? null;
+        },
+        setItem: async () => {
+          setCalls++;
+        },
+      },
+    );
+    await assert.rejects(binding.checkLaunch(ready, ready.pid), c.pattern, c.label);
+    await assert.rejects(
+      binding.accept(ready, welcome),
+      /cannot persist hosted environment binding from state "error"/,
+      c.label,
+    );
+    assert.equal(setCalls, 0, `${c.label}: must never overwrite storage`);
+  }
+
+  // 3. Calling accept() without ever checking storage (`#storageState === "unchecked"`) also fails closed.
+  let uncheckedWrites = 0;
+  const unchecked = new EnvironmentBinding(
+    { mode: "hosted" },
+    {
+      getItem: async () => null,
+      setItem: async () => {
+        uncheckedWrites++;
+      },
+    },
+  );
+  await assert.rejects(
+    unchecked.accept(ready, welcome),
+    /cannot persist hosted environment binding from state "unchecked"/,
+  );
+  assert.equal(uncheckedWrites, 0);
+});
+
+test("a v33 Host is rejected before the v34 credential exchange", async () => {
   const binding = new EnvironmentBinding({ mode: "hosted" });
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 30, maxProtocolVersion: 30 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 33, maxProtocolVersion: 33 }, ready.pid),
     "host_too_old",
   );
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 32, maxProtocolVersion: 32 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 35, maxProtocolVersion: 35 }, ready.pid),
     "client_too_old",
   );
 });

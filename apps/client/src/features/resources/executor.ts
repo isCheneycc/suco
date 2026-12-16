@@ -1,7 +1,8 @@
 import { Clipboard, openUrl, platform, signal } from "nsh";
 import { Files } from "suco-native";
-import { LocalResourceFailure, type ResourceActionId, type ResourceRef } from "@suco/protocol";
+import { LocalResourceFailure, type ResourceActionId } from "@suco/protocol";
 import { openInEditor } from "../../platform/editor.ts";
+import { t } from "../../platform/i18n.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache } from "../../stores/host.ts";
@@ -17,7 +18,7 @@ import {
   type registry,
 } from "./registry.ts";
 
-export type ResourceTarget = Pick<ResourceContext, "ref" | "surface" | "deleted">;
+export type ResourceTarget = Pick<ResourceContext, "ref" | "surface" | "deleted" | "live">;
 
 const failures = signal<LocalFailures | null>(null);
 deviceCache.onClear(() => failures.set(null));
@@ -81,20 +82,25 @@ type Handled = Extract<Entry, { intent: keyof typeof local }>["id"] | "copy_path
 type Registered<Id extends Entry["id"] & Handled> = Id;
 type ExecutableAction = Registered<Exclude<ResourceActionId, "preview">>;
 
-async function download(ref: ResourceRef, valid: () => boolean) {
+async function download({ ref, live }: ResourceTarget, valid: () => boolean) {
   const endpoint = connection.contentEndpoint();
   if (!endpoint) throw new Error("no content endpoint");
-  const url = await connection.contentUrl(ref, endpoint, "download");
+  const url = await connection.contentUrl(ref, endpoint, "download", live);
   if (!valid() || endpoint !== connection.contentEndpoint()) return;
   const { opened } = await openUrl(url);
-  if (!opened) showToast("下载失败", { tone: "error" });
+  if (!opened) showToast(t("resources.downloadFailed"), { tone: "error" });
 }
 
 // Always resolve again on selection. An old menu cannot carry an enabled action across a disconnect or a new grant.
 export async function executeResourceAction(target: ResourceTarget, id: ExecutableAction) {
   const action = actionsFor(target).find((item) => item.id === id);
   const fail = (why: string) =>
-    showToast(id === "reveal_in_finder" ? `无法在访达中显示：${why}` : `打开失败：${why}`, { tone: "error" });
+    showToast(
+      id === "reveal_in_finder"
+        ? t("resources.revealFailed", { reason: why })
+        : t("resources.openFailed", { reason: why }),
+      { tone: "error" },
+    );
   if (!action?.enabled) {
     fail(action?.disabledReason ?? reasons.resource_revoked);
     return;
@@ -112,10 +118,10 @@ export async function executeResourceAction(target: ResourceTarget, id: Executab
     if (id === "copy_path" && ref.kind === "workspace_file") {
       const result = await Clipboard.writeText(ref.repoPath);
       if (valid()) {
-        if (result === "failed") showToast("复制失败", { tone: "error" });
-        else showToast("已复制路径");
+        if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
+        else showToast(t("resources.copiedPath"));
       }
-    } else if (id === "download") await download(ref, valid);
+    } else if (id === "download") await download(target, valid);
     else if (action.intent) {
       const result = await connection.request("resources.resolveLocal", { ref, intent: action.intent });
       if (!valid()) return;
@@ -135,9 +141,9 @@ export async function executeResourceAction(target: ResourceTarget, id: Executab
     if (error instanceof RequestError && error.code === "forbidden") {
       if (action.intent) rejectLocal("resource_revoked");
       else fail(reasons.resource_revoked);
-    } else if (id === "copy_path") showToast("复制失败", { tone: "error" });
-    else if (id === "download") showToast("下载失败", { tone: "error" });
-    else if (error instanceof RequestError && error.code === "connection_lost") fail("未连接到后台服务");
-    else fail("系统未能完成操作");
+    } else if (id === "copy_path") showToast(t("resources.copyFailed"), { tone: "error" });
+    else if (id === "download") showToast(t("resources.downloadFailed"), { tone: "error" });
+    else if (error instanceof RequestError && error.code === "connection_lost") fail(t("resources.disabledOffline"));
+    else fail(t("resources.reasons.resource_io_error"));
   }
 }

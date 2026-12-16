@@ -8,6 +8,7 @@ import {
   SUPPORTED_PROTOCOLS,
   type Welcome,
 } from "@suco/protocol";
+import { CLIENT_STORAGE, readStorageEnvelope, serializeVersionedPayload } from "../stores/clientStorage.ts";
 
 export type ConnectionTarget =
   | { mode: "hosted"; environmentId?: string }
@@ -28,7 +29,7 @@ export type HandshakeFailure =
   | "protocol";
 
 // Same device storage and lifetime as the desktop's drafts. Never reset it on Host restart or data-dir change.
-const HOSTED_ENVIRONMENT_KEY = "suco.hostedEnvironment.v2";
+export const HOSTED_ENVIRONMENT_KEY = CLIENT_STORAGE.hostedEnvironment.key;
 interface BindingStorage {
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
@@ -37,6 +38,7 @@ interface BindingStorage {
 export class EnvironmentBinding {
   readonly #storage?: BindingStorage;
   #persisted = false;
+  #storageState: "unchecked" | "missing" | "loaded" | "error" = "unchecked";
   readonly #mode: ConnectionTarget["mode"];
   #environmentId: string | undefined;
 
@@ -55,13 +57,35 @@ export class EnvironmentBinding {
     const protocol = negotiateProtocol(SUPPORTED_PROTOCOLS, ready);
     if (typeof protocol !== "number") return protocol;
     if (this.#storage) {
-      const saved = await this.#storage.getItem(HOSTED_ENVIRONMENT_KEY);
-      if (saved !== null) {
-        const id = EnvironmentId.parse(saved);
-        if (this.#environmentId !== undefined && id !== this.#environmentId) return "environment_mismatch";
-        this.#environmentId = id;
+      const read = await readStorageEnvelope(this.#storage, CLIENT_STORAGE.hostedEnvironment);
+      if (read.status === "read_error") {
+        this.#storageState = "error";
+        throw read.error instanceof Error ? read.error : new Error(read.message);
       }
-      this.#persisted = saved !== null;
+      if (read.status === "unsupported_version") {
+        this.#storageState = "error";
+        throw new Error(
+          `unsupported hosted environment binding schemaVersion ${read.found} (expected ${read.supported})`,
+        );
+      }
+      if (read.status === "invalid_format") {
+        this.#storageState = "error";
+        throw new Error(`invalid hosted environment binding (${read.reason})`);
+      }
+      if (read.status === "missing") {
+        this.#storageState = "missing";
+        this.#persisted = false;
+      } else {
+        const parsedId = EnvironmentId.safeParse(read.payload.environmentId);
+        if (!parsedId.success) {
+          this.#storageState = "error";
+          throw new Error("invalid hosted environment binding environmentId");
+        }
+        this.#storageState = "loaded";
+        this.#persisted = true;
+        if (this.#environmentId !== undefined && parsedId.data !== this.#environmentId) return "environment_mismatch";
+        this.#environmentId = parsedId.data;
+      }
     }
     if (this.#environmentId !== undefined && ready.environmentId !== this.#environmentId) return "environment_mismatch";
     return null;
@@ -93,11 +117,20 @@ export class EnvironmentBinding {
     const selected = negotiateProtocol(SUPPORTED_PROTOCOLS, ready);
     if (typeof selected !== "number") return selected;
     if (welcome.protocolVersion !== selected || !welcome.capabilities.streams.orchestration) return "protocol";
+    if (this.#storage && !this.#persisted && this.#storageState !== "missing") {
+      throw new Error(`cannot persist hosted environment binding from state "${this.#storageState}"`);
+    }
     // Pin in memory before yielding so another launch during a slow write cannot claim another environment.
     this.#environmentId = welcome.environmentId;
     if (this.#storage && !this.#persisted) {
-      await this.#storage.setItem(HOSTED_ENVIRONMENT_KEY, welcome.environmentId);
+      await this.#storage.setItem(
+        HOSTED_ENVIRONMENT_KEY,
+        serializeVersionedPayload(CLIENT_STORAGE.hostedEnvironment.version, {
+          environmentId: welcome.environmentId,
+        }),
+      );
       this.#persisted = true;
+      this.#storageState = "loaded";
     }
     return null;
   }

@@ -11,6 +11,8 @@ import {
   visibleThreadIds,
 } from "./sidebarActivity.ts";
 import { thread } from "./testFixtures.ts";
+import { collapse, createWorkbench, openTab, toggleMaximized, type Workbench } from "./workbench.ts";
+import { workbenchLayout } from "./workbenchLayout.ts";
 
 const makeTurn = (id: string, threadId: string, patch: Partial<Turn> = {}): Turn =>
   ({
@@ -145,7 +147,7 @@ describe("sidebarActivity", () => {
     assert.equal(act.unreadCompleted.has("t1"), false);
   });
 
-  test("viewing a thread in mainView or sideView prevents and clears unread completed & failed marks", () => {
+  test("viewing a thread in mainView or visibleConversation prevents and clears unread completed & failed marks", () => {
     const t1 = thread("t1");
     const t2 = thread("t2");
     let s = baseState([t1, t2]);
@@ -255,22 +257,75 @@ describe("sidebarActivity", () => {
     assert.equal(act.unreadCompleted.has("t1"), false);
   });
 
+  test("restoring into a narrow drawer keeps main unread until collapse", () => {
+    const main = { kind: "thread" as const, threadId: "main" };
+    const visible = (s: Workbench) =>
+      visibleThreadIds({
+        windowOpen: true,
+        mainView: main,
+        visibleConversation: null,
+        mainCovered: workbenchLayout(s, 900, 260, true).coversMain,
+      });
+    const full = toggleMaximized(openTab(createWorkbench("main"), { kind: "changes", sourceThreadId: "main" }));
+    const initial = baseState([thread("main")]);
+    const started = step(
+      initial,
+      syncSidebarActivityBaseline(EMPTY_SIDEBAR_ACTIVITY, initial, true),
+      turnRequested(1, makeTurn("t", "main")),
+      true,
+      visible(full),
+    );
+    const done = step(started.state, started.activity, turnCompleted(2, "main", "t"), true, visible(full));
+    assert.ok(done.activity.unreadCompleted.has("main"));
+    const drawer = toggleMaximized(full);
+    const unread = markThreadsViewed(done.activity, visible(drawer), done.state.sequence);
+    assert.ok(unread.unreadCompleted.has("main"));
+    assert.equal(
+      markThreadsViewed(unread, visible(collapse(drawer)), done.state.sequence).unreadCompleted.has("main"),
+      false,
+    );
+  });
+
   test("R1-4: visibleThreadIds excludes main thread when side panel is maximized and excludes all threads when window is closed", () => {
     const main = { kind: "thread" as const, threadId: "main-1" };
     const side = { threadId: "del-1" };
 
     // Normal open window with docked side panel -> both visible.
     assert.deepEqual(
-      [...visibleThreadIds({ windowOpen: true, mainView: main, sideView: side, sideMaximized: false })].toSorted(),
+      [
+        ...visibleThreadIds({ windowOpen: true, mainView: main, visibleConversation: side, mainCovered: false }),
+      ].toSorted(),
       ["del-1", "main-1"],
     );
 
     // Maximized side panel hides main view -> only side thread is visible, so main completion marks unread!
-    const maxVisible = visibleThreadIds({ windowOpen: true, mainView: main, sideView: side, sideMaximized: true });
+    // A maximized changes tab has no conversation to mark, and still covers main.
+    const hidden = visibleThreadIds({
+      windowOpen: true,
+      mainView: main,
+      visibleConversation: null,
+      mainCovered: true,
+    });
+    assert.equal(hidden.size, 0);
+    assert.deepEqual(
+      [...visibleThreadIds({ windowOpen: true, mainView: main, visibleConversation: null, mainCovered: false })],
+      [main.threadId],
+    );
+    const maxVisible = visibleThreadIds({
+      windowOpen: true,
+      mainView: main,
+      visibleConversation: side,
+      mainCovered: true,
+    });
     assert.deepEqual([...maxVisible], ["del-1"]);
 
     // Window closed (stayInMenuBar) -> nothing is visible, so both main and side completions mark unread!
-    const closedVisible = visibleThreadIds({ windowOpen: false, mainView: main, sideView: side, sideMaximized: false });
+    const closedVisible = visibleThreadIds({
+      windowOpen: false,
+      mainView: main,
+      visibleConversation: side,
+      mainCovered: false,
+    });
     assert.deepEqual([...closedVisible], []);
 
     // End-to-end check: main finishes while side is maximized -> unreadCompleted set; un-maximizing clears it.
@@ -280,7 +335,12 @@ describe("sidebarActivity", () => {
     ({ state: s, activity: act } = step(s, act, turnCompleted(2, "main-1", "m-1", "completed"), true, maxVisible));
     assert.equal(act.unreadCompleted.has("main-1"), true);
 
-    const restored = visibleThreadIds({ windowOpen: true, mainView: main, sideView: side, sideMaximized: false });
+    const restored = visibleThreadIds({
+      windowOpen: true,
+      mainView: main,
+      visibleConversation: side,
+      mainCovered: false,
+    });
     act = markThreadsViewed(act, restored, s.sequence);
     assert.equal(act.unreadCompleted.has("main-1"), false);
   });

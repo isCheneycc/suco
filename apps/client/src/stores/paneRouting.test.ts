@@ -21,15 +21,20 @@ describe("routePaneKey", () => {
 });
 
 describe("resolvePane", () => {
-  test("keys go to the side pane while it shows and is active, or whenever it maximizes over main", () => {
-    assert.equal(resolvePane("side", true), "side");
-    assert.equal(resolvePane("side", false), "main");
-    assert.equal(resolvePane("main", true), "main");
-    assert.equal(resolvePane("main", false), "main");
-    // R1-1: maximized side panel hides main, so keyboard ownership must route to side even if active was main.
-    assert.equal(resolvePane("main", true, true), "side");
-    assert.equal(resolvePane("side", true, true), "side");
-    assert.equal(resolvePane("main", false, true), "main");
+  test("conversation and non-conversation tabs own separate keys even during remount", () => {
+    assert.equal(resolvePane("side", "side"), "side");
+    assert.equal(resolvePane("main", "side"), "main");
+    assert.equal(resolvePane("side", null), "main");
+    assert.equal(resolvePane("workbench", null), "main");
+    assert.equal(resolvePane("main", "side", true), "side");
+    assert.equal(resolvePane("main", "workbench", true), "workbench");
+    assert.equal(resolvePane("workbench", "side"), "side");
+    assert.equal(resolvePane("side", "workbench"), "workbench");
+    assert.equal(resolvePane("main", "workbench"), "main");
+    for (const key of ["escape", "permission", "find"] as const) {
+      assert.equal(routePaneKey(key, { pane: "workbench", modal: false, findOpen: false }), "blocked");
+    }
+    assert.equal(routePaneKey("escape", { pane: "workbench", modal: true, findOpen: false }), "closeModal");
   });
 });
 

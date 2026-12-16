@@ -1,8 +1,22 @@
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
 // end. Code blocks use Suco's own renderer (the built-in highlighting costs a native node per token).
+import { openFile } from "../workbench/openFile.ts";
+import { connection } from "../../services/host.ts";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
-import { cleanup, Clipboard, computed, effect, keymap, openUrl, reduceMotion, signal, Text, View } from "nsh";
+import {
+  type PressEvent,
+  cleanup,
+  Clipboard,
+  computed,
+  effect,
+  keymap,
+  openUrl,
+  reduceMotion,
+  signal,
+  Text,
+  View,
+} from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import {
   Button as BaseButton,
@@ -35,6 +49,7 @@ import {
   ThinkingOrb,
   TooltipText,
 } from "../../components/index.ts";
+import { formatTurnError } from "../../stores/errors.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { childNoticeText } from "../../stores/childNotice.ts";
 import { displayCommand, toolIconKind, toolIsMono, toolLabel } from "../../stores/toolDisplay.ts";
@@ -56,7 +71,8 @@ import {
 } from "./mentions.ts";
 import { displayMarkdown } from "./composerText.ts";
 import { showToast } from "../../stores/toast.ts";
-import { fontSmoothingClass } from "../../stores/ui.ts";
+import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
+import { resolveSideTarget } from "../../stores/sideChat.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import { codeFont, codeText, messageText, readingFont, replyParts, replyText, uiText } from "../../platform/fonts.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
@@ -73,13 +89,19 @@ import {
   type MarkdownDocument,
   transformDocument,
 } from "./fileLinks.ts";
-import { UNTITLED } from "../../stores/sidebarModel.ts";
+import { untitledSession } from "../../stores/sidebarModel.ts";
 import { modelName, taskModelLabel } from "./DelegationBlock.tsx";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
 import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
 import { providerAccent, providerDisplayName, providerSkillPrefix } from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
+import { t } from "../../platform/i18n.ts";
+
+const sideTargetFor = (threadId: string) => {
+  const view = mainView();
+  return resolveSideTarget(orchestration(), threadId, view.kind === "thread" ? view.threadId : null);
+};
 
 function chunks(lines: readonly string[]): string[] {
   const out: string[] = [];
@@ -110,12 +132,14 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
       </Each>
       <If when={lines().length > CODE_FOLD_LINES}>
         <BaseButton
-          accessibilityLabel={folded() ? `展开全部 ${lines().length} 行` : "收起"}
+          accessibilityLabel={
+            folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
+          }
           onPress={() => setToggled(key(), !expanded())}
           class="self-start rounded-md px-1 py-0.5 hover:bg-accent"
         >
           <Text class={`${uiText("xs")} text-muted-foreground`}>
-            {folded() ? `展开全部 ${lines().length} 行` : "收起"}
+            {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
           </Text>
         </BaseButton>
       </If>
@@ -126,11 +150,13 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
 const CODE_ACTIONS = [{ id: "copy" }];
 
 /** Localized context menu for web links and selections inside `TextView`. */
-export const WEB_LINK_CONTEXT_MENU: TextViewMenuItem[] = [
-  { id: "openLink", label: "打开链接" },
-  { id: "copyLink", label: "复制链接" },
-  { id: "copy", label: "复制" },
-];
+export function webLinkContextMenu(): TextViewMenuItem[] {
+  return [
+    { id: "openLink", label: t("dock.openLink") },
+    { id: "copyLink", label: t("message.copyLink") },
+    { id: "copy", label: t("message.copy") },
+  ];
+}
 
 /** Explicit `TextView` inline styles overriding NSH's built-in link underline. */
 const MARKDOWN_STYLES: TextViewStyles = {
@@ -165,7 +191,7 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
 }
 
 /** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */
-export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: string | null }) {
+export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: string | null; threadId?: string }) {
   if (props.node.name === EXT_ICON_NODE) {
     return (
       <View class="pl-[2px] align-middle" style={{ verticalAlign: "middle" }}>
@@ -187,26 +213,35 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
     const rawUrl = attrs.rawUrl;
     const displayLabel = `${base}${lineSuffix}`;
     const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
-    const open = () => {
+    const open = (event?: PressEvent) => {
       if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
         openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
         return;
       }
-      openInEditor(path, props.folder, line);
+      if (props.threadId && openFile(props.threadId, path, event, line)) return;
+      if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
+      else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     };
     return (
-      <Text
+      <View
+        focusable
         role="link"
         copyText={displayLabel}
         accessibilityLabel={copyPath}
         tooltip={copyPath}
-        class={`rounded-[4px] px-[2px] text-file hover:bg-file/10 ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`}
+        class="flex-row items-center rounded-[4px] px-[2px] hover:bg-file/10"
         onPress={open}
         onContextMenu={(e) => {
           void DesktopMenu.popup(
             [
-              { label: "在编辑器中打开", onSelect: open },
-              { label: "复制路径", onSelect: () => copyText(copyPath, null, false) },
+              {
+                label: t("message.openInEditor"),
+                onSelect: () => {
+                  if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
+                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
+                },
+              },
+              { label: t("message.copyPath"), onSelect: () => copyText(copyPath, null, false) },
             ],
             e.pagePosition,
           );
@@ -215,11 +250,16 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
         <View class="pr-[3px] align-middle" style={{ verticalAlign: "middle" }}>
           <Icon name={meta.icon} size={12} class={meta.color} />
         </View>
-        {base}
-        <If when={lineSuffix !== ""}>
-          <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
-        </If>
-      </Text>
+        <Text
+          style={{ userSelect: "none" }}
+          class={`text-file ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`}
+        >
+          {base}
+          <If when={lineSuffix !== ""}>
+            <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
+          </If>
+        </Text>
+      </View>
     );
   }
   return <Text>{props.node.text ?? ""}</Text>;
@@ -230,18 +270,22 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
  * A press on a reply's link: a file (a path in code, or a link to one) opens in the user's editor, relative paths
  * from `folder` (the project the text was written in); anything else opens as a URL.
  */
-export function pressLink(url: string, folder: string | null): void {
+export function pressLink(url: string, folder: string | null, threadId?: string): void {
   const file = linkTarget(url);
   if (file) {
-    openInEditor(file.path, folder, file.line);
+    if (threadId && openFile(threadId, file.path, undefined, file.line)) return;
+    if (connection.resourceSession()?.sameMachine) void openInEditor(file.path, folder, file.line);
+    else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     return;
   }
   openUrl(url).then(
     ({ opened }) => {
-      if (!opened) showToast(`打不开链接：没有可以打开它的应用`, { tone: "error" });
+      if (!opened) showToast(t("message.openLinkNoApp"), { tone: "error" });
     },
     (error: unknown) =>
-      showToast(`打不开链接：${error instanceof Error ? error.message : String(error)}`, { tone: "error" }),
+      showToast(t("dock.openLinkFailed", { error: error instanceof Error ? error.message : String(error) }), {
+        tone: "error",
+      }),
   );
 }
 
@@ -264,19 +308,19 @@ export function Markdown(props: {
       options={{ streaming: props.streaming ?? false }}
       selectable
       links="report"
-      contextMenu={WEB_LINK_CONTEXT_MENU}
+      contextMenu={webLinkContextMenu()}
       onLinkPress={({ url }) =>
         // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
         isImageUrl(url) && previewable(url)
           ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-          : pressLink(url, folder())
+          : pressLink(url, folder(), props.threadId)
       }
       onImagePress={({ image }) =>
         previewable(image.src)
           ? openPreview([{ src: image.src, name: image.alt || image.title || fileNameOf(image.src) }], 0)
           : pressLink(image.src, folder())
       }
-      renderCustom={(node) => <MarkdownCustomNode node={node} folder={folder()} />}
+      renderCustom={(node) => <MarkdownCustomNode node={node} folder={folder()} threadId={props.threadId} />}
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard={props.inCard} />}
       class={`text-foreground ${readingFont()}`}
@@ -382,8 +426,8 @@ function MessageText(props: {
       options={{ html: false, math: false, images: false }}
       renderCustom={(node) => <MessagePiece node={node} commands={props.commands} />}
       links="report"
-      contextMenu={WEB_LINK_CONTEXT_MENU}
-      onLinkPress={({ url }) => pressLink(url, threadFolder(props.threadId))}
+      contextMenu={webLinkContextMenu()}
+      onLinkPress={({ url }) => pressLink(url, threadFolder(props.threadId), props.threadId)}
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard />}
       class={`text-foreground ${readingFont()}`}
@@ -441,7 +485,7 @@ export function UserMessage(props: {
   return (
     <View class="w-full min-w-0 items-end gap-1.5">
       <If when={!signedAttachments()}>
-        <MessageImages images={props.resources.filter(showsAsImage)} dim={props.waiting} />
+        <MessageImages threadId={props.threadId} images={props.resources.filter(showsAsImage)} dim={props.waiting} />
       </If>
       <If when={hasText() || props.fromParent}>
         <View
@@ -456,15 +500,20 @@ export function UserMessage(props: {
               tooltip={<TooltipText text={fromParentLabel(props.threadId)} />}
             >
               <Icon name="subThread" size={12} class="text-muted-foreground" />
-              <Text class={`${uiText("xs", 500)} text-muted-foreground`}>父会话 Agent</Text>
+              <Text class={`${uiText("xs", 500)} text-muted-foreground`}>{t("message.parentAgent")}</Text>
             </View>
           </If>
           <If
             when={hasText()}
             else={
               <>
-                <MessageImages images={props.resources.filter(showsAsImage)} dim={props.waiting} align="start" />
-                <SentAttachments resources={props.resources} flat />
+                <MessageImages
+                  threadId={props.threadId}
+                  images={props.resources.filter(showsAsImage)}
+                  dim={props.waiting}
+                  align="start"
+                />
+                <SentAttachments threadId={props.threadId} resources={props.resources} flat />
               </>
             }
           >
@@ -479,7 +528,7 @@ export function UserMessage(props: {
         </View>
       </If>
       <If when={!signedAttachments()}>
-        <SentAttachments resources={props.resources} />
+        <SentAttachments threadId={props.threadId} resources={props.resources} />
       </If>
     </View>
   );
@@ -494,7 +543,11 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
   return (
     <View class="gap-1">
       <BaseButton
-        accessibilityLabel={open() ? `收起思考过程：${preview()}` : `展开思考过程：${preview()}`}
+        accessibilityLabel={
+          open()
+            ? t("message.collapseReasoning", { preview: preview() })
+            : t("message.expandReasoning", { preview: preview() })
+        }
         expanded={open()}
         onPress={() => setToggled(`reasoning:${props.id}`, !open())}
         class="group -mx-1.5 max-w-full flex-row items-center gap-2 self-start rounded-md px-1.5 py-[3px] hover:bg-accent"
@@ -550,7 +603,7 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
 const toolSummary = (tool: ToolCall): string => toolLabel(tool, { modelName: modelDisplayName });
 const toolIcon = (tool: ToolCall): IconName => toolIconKind(tool);
 
-const CHANGE_LABELS = { add: "新建", modify: "修改", delete: "删除", rename: "重命名" } as const;
+const changeLabel = (change: "add" | "modify" | "delete" | "rename") => t(`tools.change.${change}`);
 
 export function threadFolder(threadId: string): string | null {
   return threadWorkspacePath(orchestration(), threadId);
@@ -591,12 +644,12 @@ export function ToolCallRow(props: {
     <View class="gap-1">
       <BaseButton
         accessibilityLabel={[
-          `工具调用：${toolSummary(props.item.tool)}`,
+          t("message.toolCallA11y", { summary: toolSummary(props.item.tool) }),
           status().primary?.label,
           status().delivery?.label,
         ]
           .filter(Boolean)
-          .join("，")}
+          .join(t("checklist.listJoiner"))}
         expanded={open()}
         onPress={() => setToggled(`tool:${props.item.id}`, !open())}
         class="group -mx-1.5 flex-row items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent"
@@ -628,7 +681,13 @@ export function ToolCallRow(props: {
         </If>
       </BaseButton>
       {/* What the tool showed the agent (a screenshot, an image it looked at): the user sees it too. */}
-      <MessageImages tool images={props.item.resources ?? []} align="start" class="ml-6" />
+      <MessageImages
+        threadId={props.item.threadId}
+        tool
+        images={props.item.resources ?? []}
+        align="start"
+        class="ml-6"
+      />
       {/* Opened, what there is to show: command line (when a command), changed files, and output. */}
       <If when={open() && (files().length > 0 || rawCommand() !== null || output() || !props.item.resources?.length)}>
         <View class="ml-6 gap-1.5 rounded-[7px] bg-muted px-2.5 py-2" selectable>
@@ -643,7 +702,9 @@ export function ToolCallRow(props: {
           <Each of={files()}>
             {(change) => (
               <View class="flex-row items-center gap-2">
-                <Text class="flex-1 font-mono text-xs text-muted-foreground">{`${CHANGE_LABELS[change().change]} ${change().path}`}</Text>
+                <Text class="flex-1 font-mono text-xs text-muted-foreground">
+                  {t("tools.changePath", { action: changeLabel(change().change), path: change().path })}
+                </Text>
                 <WorkspaceActionMenu
                   source={{ surface: "tool_file", turn: ownerTurn() }}
                   path={change().path}
@@ -655,7 +716,11 @@ export function ToolCallRow(props: {
           <View class={rawCommand() !== null || files().length > 0 ? "border-t border-border pt-1.5" : ""}>
             <If
               when={output()}
-              else={props.item.resources?.length ? null : <Text class={`${uiText("xs")} text-faint`}>没有输出</Text>}
+              else={
+                props.item.resources?.length ? null : (
+                  <Text class={`${uiText("xs")} text-faint`}>{t("overview.agentNoOutput")}</Text>
+                )
+              }
             >
               {(text) => (
                 <Text
@@ -682,10 +747,10 @@ function copyText(text: string, content?: { text: string; html: string } | null,
   const write = content ? Clipboard.write(content) : Clipboard.writeText(text);
   write.then(
     (result) => {
-      if (result === "failed") showToast("复制失败", { tone: "error" });
-      else if (!quiet) showToast("已复制");
+      if (result === "failed") showToast(t("message.copyFailed"), { tone: "error" });
+      else if (!quiet) showToast(t("message.copied"));
     },
-    () => showToast("复制失败", { tone: "error" }),
+    () => showToast(t("message.copyFailed"), { tone: "error" }),
   );
 }
 
@@ -720,7 +785,7 @@ function MessageActions(props: {
     >
       <If when={props.at}>{(at) => <Ago at={at()} />}</If>
       <If when={props.text !== ""}>
-        <IconButton icon="copy" label="复制" size="xs" iconSize={ACTION_ICON} tooltip onPress={copy} />
+        <IconButton icon="copy" label={t("message.copy")} size="xs" iconSize={ACTION_ICON} tooltip onPress={copy} />
       </If>
       {props.children}
     </View>
@@ -804,7 +869,9 @@ export function ItemRow(props: {
                 {(turn) => (
                   <View class="min-h-[26px] flex-row items-center justify-end gap-1.5 pr-1">
                     <Icon name="check" size={12} class="text-faint" />
-                    <Text class={`${uiText(12.5)} text-faint`}>{`${modelDisplayName(turn().model)} 已看到`}</Text>
+                    <Text class={`${uiText(12.5)} text-faint`}>
+                      {t("message.modelSawSteer", { model: modelDisplayName(turn().model) })}
+                    </Text>
                   </View>
                 )}
               </If>
@@ -826,7 +893,7 @@ export function ItemRow(props: {
                   {(turn) => (
                     <IconButton
                       icon="pencil"
-                      label="编辑并重发"
+                      label={t("message.editAndResend")}
                       size="xs"
                       iconSize={ACTION_ICON}
                       tooltip
@@ -868,7 +935,9 @@ function fromParentLabel(threadId: string): string {
   const state = orchestration();
   const parentId = state.threads.get(threadId)?.parentThreadId;
   const parent = parentId ? state.threads.get(parentId) : undefined;
-  return parent ? `来自「${parent.title || UNTITLED}」的 Agent` : "来自父会话的 Agent";
+  return parent
+    ? t("message.fromNamedParent", { title: parent.title || untitledSession() })
+    : t("message.fromParentGeneric");
 }
 
 /**
@@ -877,7 +946,7 @@ function fromParentLabel(threadId: string): string {
  */
 export function childNotice(text: string, references: readonly string[]): string {
   const child = references[0] ? orchestration().threads.get(references[0]) : undefined;
-  return childNoticeText(text, child ? child.title || UNTITLED : undefined);
+  return childNoticeText(text, child ? child.title || untitledSession() : undefined);
 }
 
 /**
@@ -895,13 +964,18 @@ export function WakeNotice(props: {
     // No task: a child conversation reported here, or the user synced one before reports, the one it references.
     if (props.taskId === null) return childNotice(props.text, props.references);
     const task = orchestration().tasks.get(props.taskId);
-    if (!task) return "委派任务已交回";
-    if (task.status === "denied") return `已拒绝委派「${task.title}」`;
+    if (!task) return t("childNotice.taskReturnedGeneric");
+    if (task.status === "denied") return t("childNotice.taskDeniedNamed", { title: task.title });
     // The model of the turn this wake-up started, not the conversation's model now (it may have switched since).
     const load = conversations().get(props.threadId);
     const turn = load?.status === "ready" ? load.state.turns.get(props.turnId) : undefined;
-    const next = turn ? `，${modelName(turn.model)} 继续` : "";
-    return `${taskModelLabel(task)} 已交回「${task.title}」${next}`;
+    return turn
+      ? t("message.taskReturnedContinue", {
+          model: taskModelLabel(task),
+          title: task.title,
+          next: modelName(turn.model),
+        })
+      : t("message.taskReturned", { model: taskModelLabel(task), title: task.title });
   };
   return (
     <View class="flex-row items-start gap-2 py-1">
@@ -929,9 +1003,9 @@ export function LiveRow(props: { live: LiveItem }) {
 /** An interrupted turn's line: the Host's own reasons in the app's words, anything else as it came. */
 function stoppedText(turn: Turn): string {
   const name = providerDisplayName(turn.model.provider, providers());
-  if (turn.error === HOST_STOP_REASONS.forceStopped) return `已停止：${name} 超时未确认，已强制停止`;
-  if (turn.error === HOST_STOP_REASONS.providerRestarted) return `已停止：因另一个会话强制停止，${name} 已重启`;
-  return turn.error ? `已停止：${turn.error}` : "已停止";
+  if (turn.error === HOST_STOP_REASONS.forceStopped) return t("message.stoppedForce", { name });
+  if (turn.error === HOST_STOP_REASONS.providerRestarted) return t("message.stoppedRestart", { name });
+  return turn.error ? t("message.stoppedWithReason", { reason: turn.error }) : t("message.stopped");
 }
 
 /**
@@ -950,7 +1024,10 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
       <If when={props.turn.status === "failed"}>
         <View class="rounded-lg border border-border px-3 py-2" selectable>
           <Text class={`${uiText("sm")} text-destructive`}>
-            {props.turn.error ? `出错了：${props.turn.error}` : "出错了"}
+            {(() => {
+              const formatted = formatTurnError(props.turn.error, props.turn.model.provider);
+              return formatted ? t("message.failedWithError", { error: formatted }) : t("message.failed");
+            })()}
           </Text>
         </View>
       </If>
@@ -958,7 +1035,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
         <Text class={`${uiText("xs")} text-faint`}>{stoppedText(props.turn)}</Text>
       </If>
       <If when={props.turn.undoneAt !== null}>
-        <Text class={`${uiText("xs")} text-faint`}>已撤销本回合改动</Text>
+        <Text class={`${uiText("xs")} text-faint`}>{t("message.turnUndone")}</Text>
       </If>
       <View class="-ml-1.5 h-7 flex-row items-center gap-1.5">
         {/* A guest's reply: the next message goes to it too, straight, not through the conversation's
@@ -966,12 +1043,12 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
         <If when={props.turn.guest}>
           {(guest) => (
             <BaseButton
-              accessibilityLabel="追问它"
+              accessibilityLabel={t("message.followUpGuest")}
               onPress={() => followUpWith(props.turn.threadId, guest().model)}
               class="h-7 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
             >
               <Icon name="reply" size={12} class="text-muted-foreground" />
-              <Text class={`${uiText("xs")} text-muted-foreground`}>追问它</Text>
+              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("message.followUpGuest")}</Text>
             </BaseButton>
           )}
         </If>
@@ -983,7 +1060,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
             {(text) => (
               <IconButton
                 icon="copy"
-                label="复制"
+                label={t("message.copy")}
                 size="xs"
                 iconSize={ACTION_ICON}
                 tooltip
@@ -996,7 +1073,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
             else={
               <IconButton
                 icon="branch"
-                label="从此处分叉"
+                label={t("message.forkFromHere")}
                 size="xs"
                 iconSize={ACTION_ICON}
                 tooltip
@@ -1007,12 +1084,26 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
             <If when={props.reply?.trim() ? props.reply : null}>
               {(text) => (
                 <IconButton
-                  icon="steer"
-                  label="带回主对话"
+                  icon="bringBack"
+                  label={(() => {
+                    const info = sideTargetFor(props.turn.threadId);
+                    return info.isMain ? t("side.bringBack") : t("side.bringBackToTarget", { target: info.label });
+                  })()}
                   size="xs"
                   iconSize={ACTION_ICON}
-                  tooltip
-                  onPress={() => void bringBackToMain(props.turn.threadId, text())}
+                  tooltip={(() => {
+                    const info = sideTargetFor(props.turn.threadId);
+                    return info.unavailableReason === "archived"
+                      ? t("side.bringBackTargetArchived", { target: info.label })
+                      : true;
+                  })()}
+                  disabled={!sideTargetFor(props.turn.threadId).canSend}
+                  onPress={() => {
+                    const info = sideTargetFor(props.turn.threadId);
+                    if (info.canSend && info.ownerId !== null) {
+                      void bringBackToMain(props.turn.threadId, text(), info.ownerId);
+                    }
+                  }}
                 />
               )}
             </If>
@@ -1021,7 +1112,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
             {(next) => (
               <IconButton
                 icon="back"
-                label="回滚到此处"
+                label={t("message.rollbackToHere")}
                 size="xs"
                 iconSize={ACTION_ICON}
                 tooltip

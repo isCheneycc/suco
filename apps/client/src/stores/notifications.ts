@@ -10,6 +10,14 @@ import {
   type Thread,
   type Turn,
 } from "@suco/protocol";
+import {
+  CLIENT_STORAGE,
+  parseStorageEnvelope,
+  serializeVersionedPayload,
+  type StorageInvalidReason,
+  type WritableStorage,
+} from "./clientStorage.ts";
+import { currentLocale, tr } from "./i18n.ts";
 import { providerDisplayName } from "./providerMeta.ts";
 import { QUOTA_DANGER, QUOTA_WARNING, type QuotaLevel, levelOf, windowLabel } from "./quota.ts";
 import { isPendingBlockingRequest, requestNotificationWord } from "./requestSpecs.ts";
@@ -48,12 +56,131 @@ export function parseNotificationPrefs(value: unknown): NotificationPrefs {
   return prefs;
 }
 
+export type NotificationPrefsStorageResult =
+  | { status: "missing"; prefs: NotificationPrefs }
+  | { status: "ok"; prefs: NotificationPrefs }
+  | { status: "invalid_format"; reason: StorageInvalidReason; prefs: NotificationPrefs }
+  | { status: "unsupported_version"; found: number; supported: number; prefs: NotificationPrefs };
+
+export function parseNotificationPrefsStorage(raw: string | null): NotificationPrefsStorageResult {
+  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.notifications.version);
+  if (envelope.status === "missing") return { status: "missing", prefs: DEFAULT_NOTIFICATION_PREFS };
+  if (envelope.status === "unsupported_version") return { ...envelope, prefs: DEFAULT_NOTIFICATION_PREFS };
+  if (envelope.status === "invalid_format") {
+    return { status: "invalid_format", reason: envelope.reason, prefs: DEFAULT_NOTIFICATION_PREFS };
+  }
+  return { status: "ok", prefs: parseNotificationPrefs(envelope.payload) };
+}
+
+export function serializeNotificationPrefsStorage(prefs: NotificationPrefs): string {
+  return serializeVersionedPayload(CLIENT_STORAGE.notifications.version, {
+    done: prefs.done,
+    decision: prefs.decision,
+    quota: prefs.quota,
+    onlyInBackground: prefs.onlyInBackground,
+    sound: prefs.sound,
+  });
+}
+
+export type NotificationPrefsLoadOutcome =
+  | { status: "missing" | "ok"; prefs: NotificationPrefs }
+  | { status: "invalid_format"; reason: StorageInvalidReason; prefs: NotificationPrefs }
+  | { status: "unsupported_version"; found: number; supported: number; message: string; prefs: NotificationPrefs }
+  | { status: "read_error"; message: string; prefs: NotificationPrefs };
+
+/**
+ * Pure storage controller for `suco.notifications` protecting both `unsupported_version` and `read_error`
+ * from blind overwrites (R1-8, R2-3). On transient `read_error`, re-probes before writing, merges patches onto
+ * the real recovered disk baseline, and only clears the `read_error` guard after `storage.setItem` succeeds.
+ */
+export function createNotificationPrefsStorageController(storage: WritableStorage) {
+  let guard:
+    | { kind: "none" }
+    | { kind: "unsupported_version"; message: string }
+    | { kind: "read_error"; message: string } = { kind: "none" };
+
+  async function probe(): Promise<NotificationPrefsLoadOutcome> {
+    let raw: string | null;
+    try {
+      raw = await storage.getItem(CLIENT_STORAGE.notifications.key);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { status: "read_error", message, prefs: DEFAULT_NOTIFICATION_PREFS };
+    }
+    const parsed = parseNotificationPrefsStorage(raw);
+    if (parsed.status === "unsupported_version") {
+      const message = `unsupported notifications schemaVersion ${parsed.found} (expected ${parsed.supported})`;
+      return { ...parsed, message };
+    }
+    return parsed;
+  }
+
+  async function load(): Promise<NotificationPrefsLoadOutcome> {
+    const result = await probe();
+    if (result.status === "read_error") {
+      guard = { kind: "read_error", message: result.message };
+    } else if (result.status === "unsupported_version") {
+      guard = { kind: "unsupported_version", message: result.message };
+    } else {
+      guard = { kind: "none" };
+    }
+    return result;
+  }
+
+  async function savePatch(patch: Partial<NotificationPrefs>, current: NotificationPrefs): Promise<NotificationPrefs> {
+    if (guard.kind === "unsupported_version") throw new Error(guard.message);
+    let base = current;
+    const wasReadError = guard.kind === "read_error";
+    if (wasReadError) {
+      const reprobed = await probe();
+      if (reprobed.status === "read_error") {
+        guard = { kind: "read_error", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+      if (reprobed.status === "unsupported_version") {
+        guard = { kind: "unsupported_version", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+      base = reprobed.prefs;
+    }
+    const next = { ...base, ...patch };
+    await storage.setItem(CLIENT_STORAGE.notifications.key, serializeNotificationPrefsStorage(next));
+    // Clear read_error guard ONLY after setItem succeeds (R2-3).
+    if (wasReadError) guard = { kind: "none" };
+    return next;
+  }
+
+  async function reset(): Promise<NotificationPrefs> {
+    if (guard.kind === "unsupported_version") throw new Error(guard.message);
+    const wasReadError = guard.kind === "read_error";
+    if (wasReadError) {
+      const reprobed = await probe();
+      if (reprobed.status === "read_error") {
+        guard = { kind: "read_error", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+      if (reprobed.status === "unsupported_version") {
+        guard = { kind: "unsupported_version", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+    }
+    await storage.setItem(
+      CLIENT_STORAGE.notifications.key,
+      serializeNotificationPrefsStorage(DEFAULT_NOTIFICATION_PREFS),
+    );
+    if (wasReadError) guard = { kind: "none" };
+    return DEFAULT_NOTIFICATION_PREFS;
+  }
+
+  return { load, savePatch, reset };
+}
+
 /** Whether a notification of `kind` shows now. */
 export const shouldShow = (kind: NotificationKind, prefs: NotificationPrefs, inFront: boolean) =>
   prefs[kind] && !(prefs.onlyInBackground && inFront);
 
 /** What pressing a notification opens. */
-export type NotificationTarget = { kind: "thread"; threadId: string } | { kind: "quota" };
+export type NotificationTarget = { kind: "thread"; threadId: string; requestId?: string } | { kind: "quota" };
 
 export interface Note {
   /** The system's id for it: a newer one with the same id replaces it (a conversation's runs, one request). */
@@ -62,8 +189,6 @@ export interface Note {
   title: string;
   body: string;
 }
-
-const UNTITLED = "新对话";
 
 /** A notification's id: its kind and what pressing it opens, which a press must read back (the app may start anew). */
 export function noteId(kind: NotificationKind, target: NotificationTarget, extra = ""): string {
@@ -78,6 +203,8 @@ export function noteTarget(id: string): NotificationTarget | null {
   let kind: string, threadId: string;
   try {
     [kind, threadId] = [decodeURIComponent(parts[1]!), decodeURIComponent(parts[2]!)];
+    if (kind === "decision" && threadId && parts[3])
+      return { kind: "thread", threadId, requestId: decodeURIComponent(parts[3]) };
   } catch {
     return null;
   }
@@ -115,7 +242,8 @@ export interface ActivityChange {
   withdrawn: string[];
 }
 
-const titleOf = (input: ActivityInput, threadId: string) => input.threads.get(threadId)?.title || UNTITLED;
+const titleOf = (input: ActivityInput, threadId: string) =>
+  input.threads.get(threadId)?.title || tr("session.untitled");
 
 /** A side chat ("旁聊"): the user is looking at it in its conversation's side panel. */
 const sideOwner = (input: ActivityInput, threadId: string): string | null => {
@@ -154,11 +282,13 @@ export function watchActivity(
       // A side chat's answer is read where it was asked.
       if (sideOwner(input, seen.threadId) !== null) continue;
       const failed = end.status === "failed";
+      const sep = currentLocale() === "en" ? ": " : "：";
       notes.push({
         id: noteId("done", { kind: "thread", threadId: seen.threadId }),
         kind: "done",
-        title: failed ? "运行失败" : "运行结束",
-        body: failed && end.error ? `${titleOf(input, seen.threadId)}：${end.error}` : titleOf(input, seen.threadId),
+        title: failed ? tr("notifications.runFailed") : tr("notifications.runCompleted"),
+        body:
+          failed && end.error ? `${titleOf(input, seen.threadId)}${sep}${end.error}` : titleOf(input, seen.threadId),
       });
     }
   }
@@ -172,11 +302,12 @@ export function watchActivity(
       const id = noteId("decision", { kind: "thread", threadId: target }, r.id);
       requests.set(r.id, id);
       if (baseline || !memory || memory.requests.has(r.id)) continue;
+      const sep = currentLocale() === "en" ? ": " : "：";
       notes.push({
         id,
         kind: "decision",
-        title: "需要你决定",
-        body: `${titleOf(input, target)}：${requestNotificationWord(r)}`,
+        title: tr("notifications.decisionNeeded"),
+        body: `${titleOf(input, target)}${sep}${requestNotificationWord(r)}`,
       });
     }
   }
@@ -194,7 +325,8 @@ export function watchActivity(
     notes.push({
       id: noteId("done", { kind: "thread", threadId: task.requesterThreadId }),
       kind: "done",
-      title: task.status === "completed" ? "委派完成" : "委派失败",
+      title:
+        task.status === "completed" ? tr("notifications.delegationCompleted") : tr("notifications.delegationFailed"),
       body: name,
     });
   }
@@ -253,8 +385,12 @@ export function watchQuota(
         notes.push({
           id: noteId("quota", { kind: "quota" }, key),
           kind: "quota",
-          title: "额度提醒",
-          body: `${providerDisplayName(s.provider, [s])} ${windowLabel(w)}已用 ${Math.round(w.usedPercent)}%`,
+          title: tr("notifications.quotaAlert"),
+          body: tr("notifications.quotaUsedBody", {
+            provider: providerDisplayName(s.provider, [s]),
+            window: windowLabel(w),
+            percent: Math.round(w.usedPercent),
+          }),
         });
         continue;
       }

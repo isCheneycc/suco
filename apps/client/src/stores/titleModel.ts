@@ -1,5 +1,6 @@
 // Pure helpers for Settings › 对话 › 标题 (no NSH imports so node:test covers them).
 import type { Effort, ModelInfo, ModelSelection, ProviderId, ProviderSnapshot, TitleModel } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import { enabledProviders, isProviderDisabled } from "./providerMeta.ts";
 
 export const TITLE_MODEL_DISABLED_HINT = "所选提供方已停用，自动生成标题暂不生效";
@@ -83,10 +84,11 @@ export function resolveTitleModelAvailability(
   );
   if (loading) return { kind: "loading" };
   const discoveryFailed = enabled.find((s) => s.status.state === "ready" && s.discoveryError !== null);
-  if (discoveryFailed) return { kind: "error", message: `读取模型失败：${discoveryFailed.discoveryError}` };
+  if (discoveryFailed)
+    return { kind: "error", message: tr("provider.titleDiscoveryFailed", { error: discoveryFailed.discoveryError! }) };
   const detectFailed = enabled.find((s) => s.status.state === "error");
   if (detectFailed && detectFailed.status.state === "error") {
-    return { kind: "error", message: `检测失败：${detectFailed.status.message}` };
+    return { kind: "error", message: tr("provider.titleDetectFailed", { error: detectFailed.status.message }) };
   }
   return { kind: "empty" };
 }
@@ -140,5 +142,5 @@ export function titleModelDisabledHint(
   disabledProviders?: readonly ProviderId[] | null,
 ): string | undefined {
   if (!isExplicitTitleModel(titleModel)) return undefined;
-  return isProviderDisabled(titleModel.provider, disabledProviders) ? TITLE_MODEL_DISABLED_HINT : undefined;
+  return isProviderDisabled(titleModel.provider, disabledProviders) ? tr("provider.titleModelDisabledHint") : undefined;
 }

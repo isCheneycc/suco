@@ -1,7 +1,8 @@
-// The theme the user picks (settings › appearance): an accent color of five, and theme variables
+// The theme the user picks (settings › appearance): an accent color, and theme variables
 // of their own written as JSON in place of custom CSS. NSH's `setTheme` takes a whole theme and replaces the one the
 // app was built with (nsh.json `"theme"`), so the app's theme is made here in full: the built one, the accent's colors
 // over it, the user's variables over both. Pure (no NSH imports) so node:test covers it; `ui.ts` keeps and applies it.
+import { tr } from "./i18n.ts";
 
 /** A theme as NSH takes it (nsh.json `"theme"`, `setTheme`). */
 export interface ThemeVars {
@@ -16,92 +17,9 @@ type Scheme = "light" | "dark";
 type Scope = "theme" | Scheme;
 const SCOPES: readonly Scope[] = ["theme", "light", "dark"];
 
-/** The theme the app is built with: nsh.json's `"theme"`, which `theme.test.ts` checks this against. */
-export const BUILT_THEME = {
-  cssVars: {
-    theme: { radius: "0.5rem" },
-    light: {
-      background: "#fdfdfc",
-      foreground: "#1c1c1c",
-      card: "#ffffff",
-      "card-foreground": "#1c1c1c",
-      popover: "#ffffff",
-      "popover-foreground": "#1c1c1c",
-      primary: "#e27341",
-      "primary-foreground": "#ffffff",
-      secondary: "#f3f3f2",
-      "secondary-foreground": "#1c1c1c",
-      muted: "#f3f3f2",
-      "muted-foreground": "#6a6a6a",
-      accent: "#efefee",
-      "accent-foreground": "#1c1c1c",
-      destructive: "#b8432f",
-      border: "#ebebea",
-      input: "#ebebea",
-      ring: "#e27341",
-      "chart-1": "#e27341",
-      "chart-2": "#0271e3",
-      "chart-3": "#396569",
-      "chart-4": "#63429b",
-      "chart-5": "#789818",
-      sidebar: "#f7f7f6",
-      "sidebar-foreground": "#1c1c1c",
-      "sidebar-primary": "#e27341",
-      "sidebar-primary-foreground": "#ffffff",
-      "sidebar-accent": "#efefee",
-      "sidebar-accent-foreground": "#1c1c1c",
-      "sidebar-border": "#ebebea",
-      "sidebar-ring": "#e27341",
-      faint: "#9d9d9d",
-      success: "#2f7d4f",
-      warning: "#b2701a",
-      link: "#0b63ce",
-      file: "#216663",
-    },
-    dark: {
-      background: "#1e1e1e",
-      foreground: "#dcdcdc",
-      card: "#262626",
-      "card-foreground": "#dcdcdc",
-      popover: "#262626",
-      "popover-foreground": "#dcdcdc",
-      primary: "#eb8252",
-      "primary-foreground": "#1c1c1c",
-      secondary: "#2a2a2a",
-      "secondary-foreground": "#dcdcdc",
-      muted: "#2a2a2a",
-      "muted-foreground": "#a3a3a3",
-      accent: "#2e2e2e",
-      "accent-foreground": "#dcdcdc",
-      destructive: "#ec7f6a",
-      border: "#353535",
-      input: "#353535",
-      ring: "#eb8252",
-      "chart-1": "#eb8252",
-      "chart-2": "#2997ff",
-      "chart-3": "#5fa3a8",
-      "chart-4": "#a783e6",
-      "chart-5": "#cae571",
-      sidebar: "#181818",
-      "sidebar-foreground": "#dcdcdc",
-      "sidebar-primary": "#eb8252",
-      "sidebar-primary-foreground": "#1c1c1c",
-      "sidebar-accent": "#2e2e2e",
-      "sidebar-accent-foreground": "#dcdcdc",
-      "sidebar-border": "#353535",
-      "sidebar-ring": "#eb8252",
-      faint: "#747474",
-      success: "#6cc08e",
-      warning: "#e3a54f",
-      link: "#58a6ff",
-      file: "#7cc4b7",
-    },
-  },
-} satisfies ThemeVars;
+export type AccentId = "orange" | "blue" | "teal" | "purple" | "lime" | "red";
 
-export type AccentId = "orange" | "blue" | "teal" | "purple" | "lime";
-
-/** An accent: its color in each appearance and the text on it (at least 4.5:1 against it, except the default orange in light mode). */
+/** An accent: its color in each appearance and the text on it (at least 4.5:1 against it). */
 export interface Accent {
   id: AccentId;
   label: string;
@@ -109,37 +27,55 @@ export interface Accent {
   dark: { color: string; on: string };
 }
 
-/** The five accents, the built one first; matched by the theme's chart colors. */
+/** Accents in settings order. Chart indices stay stable when swatches move. */
 export const ACCENTS: readonly Accent[] = [
   {
     id: "orange",
-    label: "橙色",
-    light: { color: "#e27341", on: "#ffffff" },
-    dark: { color: "#eb8252", on: "#1c1c1c" },
+    get label() {
+      return tr("appearance.accent.orange");
+    },
+    light: { color: "#e76b35", on: "#1c1c1c" },
+    dark: { color: "#ff9361", on: "#1c1c1c" },
+  },
+  {
+    id: "teal",
+    get label() {
+      return tr("appearance.accent.teal");
+    },
+    light: { color: "#297a78", on: "#ffffff" },
+    dark: { color: "#59b5ac", on: "#1c1c1c" },
   },
   {
     id: "blue",
-    label: "蓝色",
+    get label() {
+      return tr("appearance.accent.blue");
+    },
     light: { color: "#0271e3", on: "#ffffff" },
     dark: { color: "#2997ff", on: "#1c1c1c" },
   },
   {
-    id: "teal",
-    label: "青色",
-    light: { color: "#396569", on: "#ffffff" },
-    dark: { color: "#5fa3a8", on: "#1c1c1c" },
-  },
-  {
     id: "purple",
-    label: "紫色",
-    light: { color: "#63429b", on: "#ffffff" },
-    dark: { color: "#a783e6", on: "#1c1c1c" },
+    get label() {
+      return tr("appearance.accent.purple");
+    },
+    light: { color: "#7864b5", on: "#ffffff" },
+    dark: { color: "#ab97e8", on: "#1c1c1c" },
   },
   {
     id: "lime",
-    label: "绿色",
-    light: { color: "#789818", on: "#1c1c1c" },
-    dark: { color: "#cae571", on: "#1c1c1c" },
+    get label() {
+      return tr("appearance.accent.lime");
+    },
+    light: { color: "#637e69", on: "#000000" },
+    dark: { color: "#a4c1a7", on: "#1c1c1c" },
+  },
+  {
+    id: "red",
+    get label() {
+      return tr("appearance.accent.red");
+    },
+    light: { color: "#b96355", on: "#000000" },
+    dark: { color: "#e19484", on: "#1c1c1c" },
   },
 ];
 
@@ -151,12 +87,14 @@ const LEGACY_ACCENTS: Record<string, AccentId> = {
   amber: "lime",
 };
 
-/** A saved accent (including legacy ids from earlier builds), or the default for one this version does not know. */
-export const parseAccent = (value: unknown): AccentId => {
-  if (typeof value !== "string") return DEFAULT_ACCENT;
+/** A saved accent (including legacy ids from earlier builds), ignoring unknown values. */
+export const parseAccentOverride = (value: unknown): AccentId | undefined => {
+  if (typeof value !== "string") return undefined;
   const id = Object.hasOwn(LEGACY_ACCENTS, value) ? LEGACY_ACCENTS[value]! : value;
-  return ACCENTS.find((a) => a.id === id)?.id ?? DEFAULT_ACCENT;
+  return ACCENTS.find((a) => a.id === id)?.id;
 };
+
+export const parseAccent = (value: unknown): AccentId => parseAccentOverride(value) ?? DEFAULT_ACCENT;
 
 /** One appearance's variables for an accent's color and the text on it. */
 const schemeVars = (s: { color: string; on: string }) => ({
@@ -169,10 +107,86 @@ const schemeVars = (s: { color: string; on: string }) => ({
 });
 
 /** The variables an accent sets in each appearance: the primary color, focus rings, the sidebar's. */
-export function accentVars(id: AccentId): Record<Scheme, Record<string, string>> {
-  const accent = ACCENTS.find((a) => a.id === id) ?? ACCENTS[0]!;
+export function accentVars(id: AccentId = DEFAULT_ACCENT) {
+  const accent = ACCENTS.find((a) => a.id === id) ?? ACCENTS.find((a) => a.id === DEFAULT_ACCENT)!;
   return { light: schemeVars(accent.light), dark: schemeVars(accent.dark) };
 }
+
+/** The theme the app is built with: nsh.json's `"theme"`, which `theme.test.ts` checks this against. */
+const builtAccent = accentVars();
+export const BUILT_THEME = {
+  cssVars: {
+    theme: { radius: "0.5rem" },
+    light: {
+      ...builtAccent.light,
+      background: "#fdfdfc",
+      foreground: "#1c1c1c",
+      card: "#ffffff",
+      "card-foreground": "#1c1c1c",
+      popover: "#ffffff",
+      "popover-foreground": "#1c1c1c",
+      secondary: "#f3f3f2",
+      "secondary-foreground": "#1c1c1c",
+      muted: "#f3f3f2",
+      "muted-foreground": "#6a6a6a",
+      accent: "#efefee",
+      "accent-foreground": "#1c1c1c",
+      destructive: "#b8432f",
+      border: "#ebebea",
+      input: "#ebebea",
+      "chart-1": "#e76b35",
+      "chart-2": "#0271e3",
+      "chart-3": "#297a78",
+      "chart-4": "#7864b5",
+      "chart-5": "#637e69",
+      "chart-6": "#b96355",
+      sidebar: "#f7f7f6",
+      "sidebar-foreground": "#1c1c1c",
+      "sidebar-accent": "#efefee",
+      "sidebar-accent-foreground": "#1c1c1c",
+      "sidebar-border": "#ebebea",
+      faint: "#9d9d9d",
+      success: "#2f7d4f",
+      warning: "#b2701a",
+      link: "#0b63ce",
+      file: "#216663",
+    },
+    dark: {
+      ...builtAccent.dark,
+      background: "#1e1e1e",
+      foreground: "#dcdcdc",
+      card: "#262626",
+      "card-foreground": "#dcdcdc",
+      popover: "#262626",
+      "popover-foreground": "#dcdcdc",
+      secondary: "#2a2a2a",
+      "secondary-foreground": "#dcdcdc",
+      muted: "#2a2a2a",
+      "muted-foreground": "#a3a3a3",
+      accent: "#2e2e2e",
+      "accent-foreground": "#dcdcdc",
+      destructive: "#ec7f6a",
+      border: "#353535",
+      input: "#353535",
+      "chart-1": "#ff9361",
+      "chart-2": "#2997ff",
+      "chart-3": "#59b5ac",
+      "chart-4": "#ab97e8",
+      "chart-5": "#a4c1a7",
+      "chart-6": "#e19484",
+      sidebar: "#181818",
+      "sidebar-foreground": "#dcdcdc",
+      "sidebar-accent": "#2e2e2e",
+      "sidebar-accent-foreground": "#dcdcdc",
+      "sidebar-border": "#353535",
+      faint: "#747474",
+      success: "#6cc08e",
+      warning: "#e3a54f",
+      link: "#58a6ff",
+      file: "#7cc4b7",
+    },
+  },
+} satisfies ThemeVars;
 
 /** The user's theme variables: per scope, as nsh.json's `cssVars` writes them. */
 export type CustomTheme = Partial<Record<Scope, Record<string, string | number>>>;
@@ -264,40 +278,99 @@ function parseFontSize(name: string, value: string | number): number | null {
   return Number.isFinite(size) && size >= min && size <= max ? Math.round(size) : null;
 }
 
-function validateVar(scope: Scope, name: string, value: unknown): string | null {
+export type ThemeError =
+  | { kind: "tooLong"; max: number }
+  | { kind: "invalidJson"; error: string }
+  | { kind: "expectedObject" }
+  | { kind: "unknownScope"; scope: string }
+  | { kind: "scopeNotObject"; scope: string }
+  | { kind: "unknownVar"; scope: string; name: string }
+  | { kind: "radiusRange"; max: number }
+  | { kind: "radiusInvalid" }
+  | { kind: "fontInvalid"; name: string }
+  | { kind: "fontSizeRange"; name: string; min: number; max: number }
+  | { kind: "colorEmpty"; scope: string; name: string }
+  | { kind: "colorInvalid"; scope: string; name: string; value: string }
+  | { kind: "noDataDir" }
+  | { kind: "readFile"; error: string }
+  | { kind: "raw"; message: string };
+
+/** Translates a structured theme error into the active UI language at display time. */
+export function formatThemeError(detail: ThemeError): string {
+  switch (detail.kind) {
+    case "tooLong":
+      return tr("appearance.themeError.tooLong", { max: detail.max });
+    case "invalidJson":
+      return tr("appearance.themeError.invalidJson", { error: detail.error });
+    case "expectedObject":
+      return tr("appearance.themeError.expectedObject");
+    case "unknownScope":
+      return tr("appearance.themeError.unknownScope", { scope: detail.scope });
+    case "scopeNotObject":
+      return tr("appearance.themeError.scopeNotObject", { scope: detail.scope });
+    case "unknownVar":
+      return tr("appearance.themeError.unknownVar", { scope: detail.scope, name: detail.name });
+    case "radiusRange":
+      return tr("appearance.themeError.radiusRange", { max: detail.max });
+    case "radiusInvalid":
+      return tr("appearance.themeError.radiusInvalid");
+    case "fontInvalid":
+      return tr("appearance.themeError.fontInvalid", { name: detail.name });
+    case "fontSizeRange":
+      return tr("appearance.themeError.fontSizeRange", { name: detail.name, min: detail.min, max: detail.max });
+    case "colorEmpty":
+      return tr("appearance.themeError.colorEmpty", { scope: detail.scope, name: detail.name });
+    case "colorInvalid":
+      return tr("appearance.themeError.colorInvalid", { scope: detail.scope, name: detail.name, value: detail.value });
+    case "noDataDir":
+      return tr("errors.noDataDir");
+    case "readFile":
+      return tr("errors.readThemeFileFailed", { error: detail.error });
+    case "raw":
+      return detail.message;
+  }
+}
+
+function validateVar(scope: Scope, name: string, value: unknown): ThemeError | null {
   if (scope === "theme") {
     if (name === "radius") {
       if (typeof value === "number") {
         return Number.isFinite(value) && value >= 0 && value <= RADIUS_MAX
           ? null
-          : `"theme.radius" 应为 0 到 ${RADIUS_MAX} 的数字或有效长度（如 "0.75rem"、"8px"）`;
+          : { kind: "radiusRange", max: RADIUS_MAX };
       }
       if (typeof value === "string" && LENGTH_RE.test(value.trim())) return null;
-      return '"theme.radius" 应为有效长度（如 "0.75rem"、"8px"）或非负数字';
+      return { kind: "radiusInvalid" };
     }
     if (FONT_FAMILY_VARS.has(name)) {
       if (typeof value === "string" && value.trim() !== "" && value.length <= 200 && !BAD_FONT_CHARS_RE.test(value)) {
         return null;
       }
-      return `"theme.${name}" 应为有效的字体名称`;
+      return { kind: "fontInvalid", name };
     }
     if (FONT_SIZE_VARS.has(name)) {
       if ((typeof value === "string" || typeof value === "number") && parseFontSize(name, value) !== null) return null;
       const [min, max] = fontSizeBounds(name);
-      return `"theme.${name}" 应为 ${min} 到 ${max} 的数字或 px/pt 字号`;
+      return { kind: "fontSizeRange", name, min, max };
     }
   }
   if (typeof value !== "string" || value.trim() === "") {
-    return `"${scope}.${name}" 应为非空颜色字符串（如 "#3f6fcf"）`;
+    return { kind: "colorEmpty", scope, name };
   }
   if (isValidCssColor(value.trim())) return null;
-  return `"${scope}.${name}" 不是有效的颜色值 "${value}"`;
+  return { kind: "colorInvalid", scope, name, value };
 }
 
 /** Total characters a custom theme's JSON may have: room for every variable many times over. */
 export const CUSTOM_THEME_MAX_LENGTH = 20_000;
 
-export type CustomThemeResult = { ok: true; theme: CustomTheme } | { ok: false; error: string };
+export type CustomThemeResult = { ok: true; theme: CustomTheme } | { ok: false; error: string; detail: ThemeError };
+
+const failTheme = (detail: ThemeError): CustomThemeResult => ({
+  ok: false,
+  error: formatThemeError(detail),
+  detail,
+});
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -308,27 +381,29 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  */
 export function parseCustomTheme(text: string): CustomThemeResult {
   if (text.length > CUSTOM_THEME_MAX_LENGTH) {
-    return { ok: false, error: `超过 ${CUSTOM_THEME_MAX_LENGTH} 个字符` };
+    return failTheme({ kind: "tooLong", max: CUSTOM_THEME_MAX_LENGTH });
   }
   if (text.trim() === "") return { ok: true, theme: {} };
   let raw: unknown;
   try {
     raw = JSON.parse(text);
   } catch (error) {
-    return { ok: false, error: `不是有效的 JSON：${error instanceof Error ? error.message : String(error)}` };
+    return failTheme({
+      kind: "invalidJson",
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
   if (isRecord(raw) && Object.keys(raw).length === 1 && "cssVars" in raw) raw = raw.cssVars;
-  if (!isRecord(raw)) return { ok: false, error: "应为对象，键为 theme、light 或 dark" };
+  if (!isRecord(raw)) return failTheme({ kind: "expectedObject" });
   const theme: CustomTheme = {};
   for (const [scope, vars] of Object.entries(raw)) {
-    if (!SCOPES.includes(scope as Scope))
-      return { ok: false, error: `不认识的键 "${scope}"，只能是 theme、light 或 dark` };
-    if (!isRecord(vars)) return { ok: false, error: `"${scope}" 应为对象` };
+    if (!SCOPES.includes(scope as Scope)) return failTheme({ kind: "unknownScope", scope });
+    if (!isRecord(vars)) return failTheme({ kind: "scopeNotObject", scope });
     const out: Record<string, string | number> = {};
     for (const [name, value] of Object.entries(vars)) {
-      if (!KNOWN[scope as Scope].has(name)) return { ok: false, error: `"${scope}" 里没有变量 "${name}"` };
+      if (!KNOWN[scope as Scope].has(name)) return failTheme({ kind: "unknownVar", scope, name });
       const problem = validateVar(scope as Scope, name, value);
-      if (problem !== null) return { ok: false, error: problem };
+      if (problem !== null) return failTheme(problem);
       out[name] = typeof value === "string" ? value.trim() : (value as number);
     }
     theme[scope as Scope] = out;
@@ -367,7 +442,12 @@ export function extractThemeTypography(custom: CustomTheme): ThemeTypographyOver
  * merged on its own, so the variables nobody set keep the built values). Font / font-size tokens live in
  * `extractThemeTypography`. `null`: the built theme as it is.
  */
-export function composeTheme(accent: AccentId, custom: CustomTheme): ThemeVars | null {
+export function composeTheme(
+  accent: AccentId | undefined,
+  custom: CustomTheme,
+  defaultAccent: AccentId = DEFAULT_ACCENT,
+): ThemeVars | null {
+  const selected = accent ?? defaultAccent;
   const nshTheme: Record<string, string | number> = {};
   for (const [k, v] of Object.entries(custom.theme ?? {})) {
     if (NSH_THEME_VARS.has(k)) nshTheme[k] = v;
@@ -375,8 +455,9 @@ export function composeTheme(accent: AccentId, custom: CustomTheme): ThemeVars |
   const hasLight = Object.keys(custom.light ?? {}).length > 0;
   const hasDark = Object.keys(custom.dark ?? {}).length > 0;
   const hasTheme = Object.keys(nshTheme).length > 0;
-  if (accent === DEFAULT_ACCENT && !hasTheme && !hasLight && !hasDark) return null;
-  const vars = accentVars(accent);
+  // null restores the palette compiled into NSH, which can differ from an injected default.
+  if (selected === defaultAccent && selected === DEFAULT_ACCENT && !hasTheme && !hasLight && !hasDark) return null;
+  const vars = accentVars(selected);
   const built = BUILT_THEME.cssVars;
   return {
     cssVars: {
@@ -387,6 +468,11 @@ export function composeTheme(accent: AccentId, custom: CustomTheme): ThemeVars |
   };
 }
 
-/** An example for the editor's placeholder and starter `theme.json`. */
+/** Opening the file for the first time must not introduce any overrides. */
+export function themeFileSeed(current: string): string {
+  return current.trim() ? current : "{}\n";
+}
+
+/** Example for the editor placeholder only. */
 export const CUSTOM_THEME_EXAMPLE =
   '{\n  "theme": {\n    "radius": "0.75rem",\n    "font-size-reply": 16\n  },\n  "light": { "background": "#fbfaf7" },\n  "dark": { "background": "#191919" }\n}';

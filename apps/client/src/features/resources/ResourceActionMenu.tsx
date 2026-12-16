@@ -1,6 +1,7 @@
 import { signal } from "nsh";
 import type { ResourceActionIcon, ResourceRef } from "@suco/protocol";
 import { type IconButtonSize, IconMenuButton, type IconName, MenuRow } from "../../components/index.ts";
+import { t } from "../../platform/i18n.ts";
 import { canRetryResource, retryResource, actionsFor, executeResourceAction, type ResourceTarget } from "./executor.ts";
 import { orchestration } from "../../stores/host.ts";
 import { rowTarget, type WorkspaceSource } from "./registry.ts";
@@ -28,11 +29,17 @@ export function ResourceActionMenu(props: {
   resource: ResourceRef;
   surface: ResourceTarget["surface"];
   deleted?: boolean;
+  live?: ResourceTarget["live"];
   onOpenChange?: (open: boolean) => void;
 }) {
   const busy = signal(false);
   const preview = () => props.surface === "image_preview" || props.surface === "tool_image";
-  const target = (): ResourceTarget => ({ ref: props.resource, surface: props.surface, deleted: props.deleted });
+  const target = (): ResourceTarget => ({
+    ref: props.resource,
+    surface: props.surface,
+    deleted: props.deleted,
+    live: props.live,
+  });
   const select = (action: ResolvedResourceAction) => {
     if (busy() || !action.enabled) return;
     busy.set(true);
@@ -40,7 +47,7 @@ export function ResourceActionMenu(props: {
   };
   return (
     <IconMenuButton
-      label="更多操作"
+      label={t("resources.moreActions")}
       icon="more"
       tooltip
       busy={busy()}
@@ -64,7 +71,7 @@ export function ResourceActionMenu(props: {
       </Each>
       <If when={canRetryResource(target())}>
         <MenuRow
-          label="重试"
+          label={t("common.retry")}
           icon="refresh"
           keepOpen
           disabled={busy()}

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, LiveItem, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
+import { withFallbackLocale } from "./i18n.ts";
 import { buildRows, createRowMemo, endMark, newMessageSince, type RowInputs } from "./messageRows.ts";
 
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
@@ -260,5 +261,70 @@ describe("a new message at the end", () => {
     const after = rowsOf([user("u1", "b", 1)], [interruptedTurn]);
     assert.ok(after.some((r) => r.kind === "checklistSnapshot"));
     assert.equal(newMessageSince(after, endMark(before)), true);
+  });
+});
+
+describe("message rows memo locale awareness", () => {
+  test("rebuilds cached episode summaries when locale switches while keeping streaming patch hits within one locale", () => {
+    const settledTurn: Turn = {
+      ...turn("a", 1, "completed"),
+      startedAt: 10_000,
+      completedAt: 25_000,
+    };
+    const runningTurn = turn("b", 2, "running");
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [settledTurn, runningTurn],
+      items: [
+        user("u1", "a", 1),
+        command("c1", "a", 2, "completed"),
+        reply("r1", "a", 3, "done"),
+        user("u2", "b", 4),
+        reply("r2", "b", 5, ""),
+      ],
+      requests: [],
+      hasMore: false,
+    });
+    const inputs = inputsOf(state);
+    const deps = [state, inputs.entries];
+    const memo = createRowMemo();
+    let built = 0;
+    const streaming = live("r2", "b", "hel");
+
+    const zhRows = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    assert.equal(built, 1);
+    const zhEpisode = zhRows.find((r) => r.kind === "episode");
+    assert.ok(zhEpisode && zhEpisode.kind === "episode");
+    assert.equal(zhEpisode.summary, "工作了 15 秒");
+
+    // Same locale streaming update still hits the patch fast path (no full rebuild).
+    streaming.text += "lo";
+    const zhStreamed = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    assert.equal(built, 1);
+    assert.equal(
+      zhStreamed.find((r) => r.kind === "episode"),
+      zhEpisode,
+    );
+
+    // Switching to English invalidates memo and rebuilds localized episode summary with stable keys.
+    const enRows = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    assert.equal(built, 2);
+    assert.deepEqual(
+      enRows.map((r) => r.key),
+      zhRows.map((r) => r.key),
+    );
+    const enEpisode = enRows.find((r) => r.kind === "episode");
+    assert.ok(enEpisode && enEpisode.kind === "episode");
+    assert.equal(enEpisode.summary, "Worked for 15s");
+
+    // Subsequent English streaming update reuses the English cache without rebuilding.
+    streaming.text += "!";
+    const enStreamed = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    assert.equal(built, 2);
+    assert.equal(
+      enStreamed.find((r) => r.kind === "episode"),
+      enEpisode,
+    );
   });
 });

@@ -23,6 +23,8 @@ import {
   prependHistory,
   queueRestoreBatches,
   queueRows,
+  resumeExpectedPermissionMode,
+  resumeQueuePlan,
   rowText,
   scanMarkdownFences,
   thinkingTurn,
@@ -1004,6 +1006,16 @@ describe("queue restore batches", () => {
       position: 1,
       pauseReason: "stopped",
     });
+    const guarded = queueRestoreBatches([queued("g", 2, { expectedPermissionMode: "plan" })])[0]![0]!;
+    assert.deepEqual(guarded, {
+      messageId: "g",
+      text: "g",
+      resources: [],
+      references: [],
+      position: 2,
+      pauseReason: null,
+      expectedPermissionMode: "plan",
+    });
   });
 });
 
@@ -1352,5 +1364,120 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     assert.equal(rowText(snapRow, { isChecklistSnapshotOpen: () => false }).includes("独特步骤标题"), false);
     assert.equal(rowText(snapRow, { isChecklistSnapshotOpen: () => true }).includes("独特步骤标题"), true);
     assert.equal(rowText(snapRow, { isChecklistSnapshotOpen: () => true }).includes("独特步骤说明"), true);
+  });
+
+  test("F-01: resumeExpectedPermissionMode returns thread permissionMode only when a paused entry is protected", () => {
+    const baseEntry: QueueEntry = {
+      id: "q1",
+      threadId: "t1",
+      text: "hello",
+      resources: [],
+      references: [],
+      position: 1,
+      steering: false,
+      pausedAt: null,
+      pauseReason: null,
+      origin: "user",
+      taskId: null,
+      generation: null,
+      guest: null,
+      createdAt: 1,
+    };
+    const threads = new Map([["t1", { permissionMode: "ask" as const }]]) as unknown as Parameters<
+      typeof resumeExpectedPermissionMode
+    >[0]["threads"];
+
+    assert.equal(resumeExpectedPermissionMode({ threads, queues: new Map() }, "t1"), undefined);
+    assert.equal(
+      resumeExpectedPermissionMode({ threads, queues: new Map([["t1", [{ ...baseEntry, pausedAt: 10 }]]]) }, "t1"),
+      undefined,
+    );
+    assert.equal(
+      resumeExpectedPermissionMode(
+        { threads, queues: new Map([["t1", [{ ...baseEntry, expectedPermissionMode: "plan" }]]]) },
+        "t1",
+      ),
+      undefined,
+    );
+    assert.equal(
+      resumeExpectedPermissionMode(
+        { threads, queues: new Map([["t1", [{ ...baseEntry, pausedAt: 10, expectedPermissionMode: "plan" }]]]) },
+        "t1",
+      ),
+      "ask",
+    );
+
+    // In-flight steering protected entry B + ordinary paused C: held banner shows only C, and confirmation must NOT derive from B
+    const steeringProtectedB: QueueEntry = {
+      ...baseEntry,
+      id: "B",
+      position: 1,
+      steering: true,
+      pausedAt: 10,
+      pauseReason: "stopped",
+      expectedPermissionMode: "plan",
+    };
+    const ordinaryPausedC: QueueEntry = {
+      ...baseEntry,
+      id: "C",
+      position: 2,
+      steering: false,
+      pausedAt: 10,
+      pauseReason: "stopped",
+    };
+    const heldMixed = queueRows([steeringProtectedB, ordinaryPausedC]).find((r) => r.kind === "queueHeld");
+    assert.deepEqual(
+      heldMixed?.kind === "queueHeld" ? heldMixed.held.map((e) => e.id) : [],
+      ["C"],
+      "held banner excludes in-flight steering entry B",
+    );
+    assert.equal(
+      resumeExpectedPermissionMode({ threads, queues: new Map([["t1", [steeringProtectedB, ordinaryPausedC]]]) }, "t1"),
+      undefined,
+      "resumeExpectedPermissionMode must ignore in-flight steering protected entry B",
+    );
+
+    // Only in-flight steering protected B: no held banner, no permission confirmation
+    assert.equal(
+      queueRows([steeringProtectedB]).find((r) => r.kind === "queueHeld"),
+      undefined,
+    );
+    assert.equal(
+      resumeExpectedPermissionMode({ threads, queues: new Map([["t1", [steeringProtectedB]]]) }, "t1"),
+      undefined,
+    );
+
+    // In-flight steering protected B + held protected D: held shows only D, confirmation comes from D
+    const heldProtectedD: QueueEntry = {
+      ...baseEntry,
+      id: "D",
+      position: 3,
+      steering: false,
+      pausedAt: 10,
+      pauseReason: "stopped",
+      expectedPermissionMode: "plan",
+    };
+    const heldWithProtectedD = queueRows([steeringProtectedB, heldProtectedD]).find((r) => r.kind === "queueHeld");
+    assert.deepEqual(heldWithProtectedD?.kind === "queueHeld" ? heldWithProtectedD.held.map((e) => e.id) : [], ["D"]);
+    assert.equal(
+      resumeExpectedPermissionMode({ threads, queues: new Map([["t1", [steeringProtectedB, heldProtectedD]]]) }, "t1"),
+      "ask",
+    );
+
+    // R1-1: resumeQueuePlan returns exact held entryIds (in position order) + expectedPermissionMode
+    assert.deepEqual(
+      resumeQueuePlan({ threads, queues: new Map([["t1", [steeringProtectedB, ordinaryPausedC]]]) }, "t1"),
+      { entryIds: ["C"] },
+    );
+    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [steeringProtectedB]]]) }, "t1"), {
+      entryIds: [],
+    });
+    assert.deepEqual(
+      resumeQueuePlan(
+        { threads, queues: new Map([["t1", [heldProtectedD, steeringProtectedB, ordinaryPausedC]]]) },
+        "t1",
+      ),
+      { entryIds: ["C", "D"], expectedPermissionMode: "ask" },
+    );
   });
 });

@@ -6,13 +6,20 @@ import type { Editor } from "@suco/protocol";
 import { Files } from "suco-native";
 import { orchestration } from "../stores/host.ts";
 import { showToast } from "../stores/toast.ts";
+import { t } from "./i18n.ts";
 
-export const EDITOR_NAMES: Record<Editor, string> = {
-  system: "系统默认应用",
-  vscode: "VS Code",
-  cursor: "Cursor",
-  zed: "Zed",
-};
+export function editorName(editor: Editor): string {
+  switch (editor) {
+    case "system":
+      return t("editor.systemDefault");
+    case "vscode":
+      return "VS Code";
+    case "cursor":
+      return "Cursor";
+    case "zed":
+      return "Zed";
+  }
+}
 
 /** Path segments escaped, slashes kept. */
 const encodePath = (path: string) => path.split("/").map(encodeURIComponent).join("/");
@@ -26,7 +33,9 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 
 /** Opens a file or folder with the app macOS gives it (Finder for a folder); says so when it cannot. */
 export function openWithSystem(path: string): void {
-  Files.open(path).catch((error: unknown) => showToast(`打开失败：${reason(error)}`, { tone: "error" }));
+  Files.open(path).catch((error: unknown) =>
+    showToast(t("editor.openFailed", { error: reason(error) }), { tone: "error" }),
+  );
 }
 
 /** `path` absolute, or relative to `base` (the thread's folder); a relative path without a base cannot open. */
@@ -42,7 +51,7 @@ export async function openInEditor(
       ? null
       : `${base.replace(/\/+$/, "")}/${path.replace(/^\.\//, "")}`;
   if (absolute === null) {
-    showToast(`打不开 ${path}：无法确定所在文件夹`, { tone: "error" });
+    showToast(t("editor.unknownFolder", { path }), { tone: "error" });
     return;
   }
   const editor = orchestration().settings.editor;
@@ -53,8 +62,8 @@ export async function openInEditor(
       return;
     }
     const { opened } = await openUrl(editorUrl(editor, absolute, line));
-    if (!opened) showToast(`打开失败（${EDITOR_NAMES[editor]}）：没有找到这个应用`, { tone: "error" });
+    if (!opened) showToast(t("editor.appNotFound", { editor: editorName(editor) }), { tone: "error" });
   } catch {
-    showToast("打开失败：系统未能完成操作", { tone: "error" });
+    showToast(t("editor.systemFailed"), { tone: "error" });
   }
 }

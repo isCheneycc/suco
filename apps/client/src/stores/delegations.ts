@@ -1,7 +1,7 @@
 // The delegations Tab: every task a conversation and everything below it
 // delegated, by wave (default) or by model, newest or oldest first, searched and filtered; and the steps "locate in
 // the conversation" goes through. Pure, for node:test: the panel passes the model labels in.
-import type { Task } from "@suco/protocol";
+import type { ProviderId, Task } from "@suco/protocol";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
@@ -89,6 +89,18 @@ export function childWasMade(task: Task): boolean {
   if (task.startedAt !== null || task.workMs > 0 || task.scopeCheck !== null || task.resultTurnId !== null) return true;
   if (task.generation === 1) return false;
   return !(task.status === "cancelled" && task.generation === 2);
+}
+
+/**
+ * Actual provider that produced `task.error`: the failed result turn when known, else the child thread's current model,
+ * else the task's initial target provider (conservative fallback when the child thread is gone).
+ */
+export function taskErrorProvider(
+  task: Pick<Task, "target" | "resultTurnId">,
+  childModelProvider?: ProviderId,
+  resultTurnProvider?: ProviderId,
+): ProviderId {
+  return resultTurnProvider ?? childModelProvider ?? task.target.provider;
 }
 
 /** Total active or settled work duration for a task (ms), or `null` before it has worked. */
@@ -292,12 +304,12 @@ export function delegationOrder(
 export type LoadedConversation =
   | undefined
   | { status: "loading" }
-  | { status: "failed"; error: string; forbidden: boolean }
+  | { status: "failed"; error: unknown; forbidden: boolean }
   | {
       status: "ready";
       state: { hasMore: boolean; oldestOrdinal: number | null };
       loadingOlder: boolean;
-      olderError: string | null;
+      olderError: unknown | null;
     };
 
 /**
@@ -308,7 +320,7 @@ export type LocateStep =
   | { kind: "wait" }
   | { kind: "loadOlder" }
   | { kind: "show" }
-  | { kind: "failed"; error: string; retry: "history" | "older" | null };
+  | { kind: "failed"; error: unknown; retry: "history" | "older" | null };
 
 export function locateStep(load: LoadedConversation, ordinal: number): LocateStep {
   if (load === undefined || load.status === "loading") return { kind: "wait" };

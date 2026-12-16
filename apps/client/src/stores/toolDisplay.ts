@@ -4,6 +4,7 @@
 // The line a fold of calls shows (`toolGroups.ts`) takes its wording for Suco's tools from here too. Pure (no NSH
 // imports) so node:test can cover it; the model names come from the caller.
 import { type CommandAction, type ModelSelection, ProviderId, type ToolCall, type ToolCategory } from "@suco/protocol";
+import { tr, trPlural } from "./i18n.ts";
 
 /** The icons a tool call shows (names of `components/Icon.tsx`). */
 export type ToolIconKind =
@@ -27,7 +28,8 @@ export interface ToolLabelOptions {
 /** Longest a pattern, a title or a page shows before it is cut. */
 const MAX_PART = 48;
 
-const CHANGE_LABELS = { add: "新建", modify: "修改", delete: "删除", rename: "重命名" } as const;
+const changeLabel = (change: "add" | "modify" | "delete" | "rename") => tr(`tools.change.${change}`);
+const changeFileLabel = (change: "add" | "modify" | "delete" | "rename") => tr(`tools.changeFile.${change}`);
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -65,7 +67,7 @@ function shortUrl(url: string): string {
 /** A tool's name in words: `get_issue` → `get issue`, `list-items` → `list items`. */
 export function humanizeName(name: string): string {
   const words = name.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
-  return words === "" ? "未命名工具" : words;
+  return words === "" ? tr("tools.unnamed") : words;
 }
 
 /** Suco's MCP tools (`delegation/tools.ts`): each one's line and icon when expanded. */
@@ -87,42 +89,44 @@ const SUCO_TOOLS: Record<string, SucoTool> = {
   delegate_task: {
     label: (input) => {
       const title = field(input, "title");
-      return title === null ? "委派任务" : `委派「${clip(title)}」`;
+      return title === null ? tr("tools.suco.delegate") : tr("tools.suco.delegateNamed", { title: clip(title) });
     },
     icon: "delegate",
   },
   task_status: {
-    label: () => "查看委派状态",
+    label: () => tr("tools.suco.taskStatus"),
     icon: "delegate",
   },
   task_followup: {
-    label: () => "继续委派任务",
+    label: () => tr("tools.suco.taskFollowup"),
     icon: "delegate",
   },
   task_cancel: {
-    label: () => "停止委派任务",
+    label: () => tr("tools.suco.taskCancel"),
     icon: "delegate",
   },
   thread_read: {
-    label: () => "读取对话记录",
+    label: () => tr("tools.suco.threadRead"),
     icon: "rules",
   },
   invite_reply: {
     label: (input, options) => {
       const model = invitedModel(input, options);
-      return model === null ? "邀请其他模型回复" : `邀请 ${model} 回复`;
+      return model === null ? tr("tools.suco.inviteReply") : tr("tools.suco.inviteReplyModel", { model });
     },
     icon: "chat",
   },
   report_to_parent: {
     label: (input) => {
       const summary = field(input, "summary");
-      return summary === null ? "向父会话汇报" : `向父会话汇报：${clip(summary)}`;
+      return summary === null
+        ? tr("tools.suco.reportToParent")
+        : tr("tools.suco.reportToParentSummary", { summary: clip(summary) });
     },
     icon: "back",
   },
   capabilities: {
-    label: () => "查看可委派的模型",
+    label: () => tr("tools.suco.capabilities"),
     icon: "delegate",
   },
 };
@@ -177,17 +181,105 @@ const ACTIVITIES: Record<
   | "tool",
   ToolActivity
 > = {
-  web: { kind: "web", liveLabel: "搜索网页", settledLabel: "搜索网页" },
-  webFetch: { kind: "web", liveLabel: "访问网页", settledLabel: "访问网页" },
-  read: { kind: "read", liveLabel: "读取文件", settledLabel: "读取文件" },
-  search: { kind: "search", liveLabel: "查找代码", settledLabel: "查找代码" },
-  edit: { kind: "edit", liveLabel: "修改文件", settledLabel: "修改文件" },
-  command: { kind: "command", liveLabel: "运行命令", settledLabel: "运行命令" },
-  imageView: { kind: "image", liveLabel: "查看图片", settledLabel: "查看图片" },
-  imageGen: { kind: "image", liveLabel: "生成图片", settledLabel: "生成图片" },
-  skill: { kind: "skill", liveLabel: "加载技能", settledLabel: "加载技能" },
-  delegate: { kind: "delegate", liveLabel: "等待委派", settledLabel: "1 个委派" },
-  tool: { kind: "tool", liveLabel: "调用工具", settledLabel: "调用工具" },
+  web: {
+    kind: "web",
+    get liveLabel() {
+      return tr("tools.activity.web");
+    },
+    get settledLabel() {
+      return tr("tools.activity.web");
+    },
+  },
+  webFetch: {
+    kind: "web",
+    get liveLabel() {
+      return tr("tools.activity.webFetch");
+    },
+    get settledLabel() {
+      return tr("tools.activity.webFetch");
+    },
+  },
+  read: {
+    kind: "read",
+    get liveLabel() {
+      return tr("tools.activity.read");
+    },
+    get settledLabel() {
+      return tr("tools.activity.read");
+    },
+  },
+  search: {
+    kind: "search",
+    get liveLabel() {
+      return tr("tools.activity.search");
+    },
+    get settledLabel() {
+      return tr("tools.activity.search");
+    },
+  },
+  edit: {
+    kind: "edit",
+    get liveLabel() {
+      return tr("tools.activity.edit");
+    },
+    get settledLabel() {
+      return tr("tools.activity.edit");
+    },
+  },
+  command: {
+    kind: "command",
+    get liveLabel() {
+      return tr("tools.activity.command");
+    },
+    get settledLabel() {
+      return tr("tools.activity.command");
+    },
+  },
+  imageView: {
+    kind: "image",
+    get liveLabel() {
+      return tr("tools.activity.imageView");
+    },
+    get settledLabel() {
+      return tr("tools.activity.imageView");
+    },
+  },
+  imageGen: {
+    kind: "image",
+    get liveLabel() {
+      return tr("tools.activity.imageGen");
+    },
+    get settledLabel() {
+      return tr("tools.activity.imageGen");
+    },
+  },
+  skill: {
+    kind: "skill",
+    get liveLabel() {
+      return tr("tools.activity.skill");
+    },
+    get settledLabel() {
+      return tr("tools.activity.skill");
+    },
+  },
+  delegate: {
+    kind: "delegate",
+    get liveLabel() {
+      return tr("tools.activity.delegateLive");
+    },
+    get settledLabel() {
+      return tr("tools.activity.delegateSettled");
+    },
+  },
+  tool: {
+    kind: "tool",
+    get liveLabel() {
+      return tr("tools.activity.tool");
+    },
+    get settledLabel() {
+      return tr("tools.activity.tool");
+    },
+  },
 };
 
 /**
@@ -248,9 +340,9 @@ export function isNativeAgentTool(tool: ToolCall): boolean {
 
 function todoProgress(input: unknown): string {
   const todos = record(input).todos;
-  if (!Array.isArray(todos) || todos.length === 0) return "更新待办";
+  if (!Array.isArray(todos) || todos.length === 0) return tr("tools.other.todoUpdate");
   const done = todos.filter((t) => record(t).status === "completed").length;
-  return `更新待办（${done}/${todos.length}）`;
+  return tr("tools.other.todoUpdateProgress", { done, total: todos.length });
 }
 
 /** `some(part)` with the part a call was given, `none` without one. */
@@ -260,45 +352,81 @@ const withPart = (part: string | null, some: (part: string) => string, none: str
 /** Claude's and Codex's built-in tools that have no kind of their own, by what they did. */
 function otherLabel(name: string, input: unknown): string {
   if (READS.has(name))
-    return withPart(field(input, "file_path", "notebook_path", "path"), (p) => `读取 ${shortPath(p)}`, "读取文件");
+    return withPart(
+      field(input, "file_path", "notebook_path", "path"),
+      (p) => tr("tools.other.readPath", { path: shortPath(p) }),
+      tr("tools.other.readFile"),
+    );
   if (AGENTS.has(name))
-    return withPart(field(input, "description", "prompt"), (d) => `子 Agent：${clip(d)}`, "启动子 Agent");
+    return withPart(
+      field(input, "description", "prompt"),
+      (d) => tr("tools.other.subAgentDesc", { desc: clip(d) }),
+      tr("tools.other.startSubAgent"),
+    );
   switch (name) {
     case "view_image":
-      return withPart(field(input, "path", "file_path"), (p) => `查看图片 ${shortPath(p)}`, "查看图片");
+      return withPart(
+        field(input, "path", "file_path"),
+        (p) => tr("tools.other.viewImagePath", { path: shortPath(p) }),
+        tr("tools.other.viewImage"),
+      );
     case "Grep":
-      return withPart(field(input, "pattern"), (p) => `搜索「${clip(p)}」`, "搜索内容");
+      return withPart(
+        field(input, "pattern"),
+        (p) => tr("tools.other.searchPattern", { pattern: clip(p) }),
+        tr("tools.other.searchContent"),
+      );
     case "Glob":
-      return withPart(field(input, "pattern"), (p) => `查找文件 ${clip(p)}`, "查找文件");
+      return withPart(
+        field(input, "pattern"),
+        (p) => tr("tools.other.findFilesPattern", { pattern: clip(p) }),
+        tr("tools.other.findFiles"),
+      );
     case "LS":
-      return withPart(field(input, "path"), (p) => `列出目录 ${shortPath(p)}`, "列出目录");
+      return withPart(
+        field(input, "path"),
+        (p) => tr("tools.other.listDirPath", { path: shortPath(p) }),
+        tr("tools.other.listDir"),
+      );
     case "WebFetch":
     case "open_page":
-      return withPart(field(input, "url"), (u) => `访问 ${shortUrl(u)}`, "访问网页");
+      return withPart(
+        field(input, "url"),
+        (u) => tr("tools.other.visitUrl", { url: shortUrl(u) }),
+        tr("tools.other.visitWeb"),
+      );
     case "find_in_page": {
       const url = field(input, "url");
       const pattern = field(input, "pattern");
-      if (url && pattern) return `在 ${shortUrl(url)} 搜索「${clip(pattern)}」`;
-      if (url) return `访问 ${shortUrl(url)}`;
-      if (pattern) return `搜索「${clip(pattern)}」`;
-      return "访问网页";
+      if (url && pattern) return tr("tools.other.searchOnUrl", { url: shortUrl(url), pattern: clip(pattern) });
+      if (url) return tr("tools.other.visitUrl", { url: shortUrl(url) });
+      if (pattern) return tr("tools.other.searchPattern", { pattern: clip(pattern) });
+      return tr("tools.other.visitWeb");
     }
     case "ToolSearch":
-      return "加载工具";
+      return tr("tools.other.loadTools");
     case "TodoWrite":
       return todoProgress(input);
     case "Skill":
-      return withPart(field(input, "skill", "command", "name"), (s) => `使用技能 ${clip(s)}`, "使用技能");
+      return withPart(
+        field(input, "skill", "command", "name"),
+        (s) => tr("tools.other.useSkillNamed", { skill: clip(s) }),
+        tr("tools.other.useSkill"),
+      );
     case "NotebookEdit":
-      return withPart(field(input, "notebook_path"), (p) => `编辑笔记本 ${shortPath(p)}`, "编辑笔记本");
+      return withPart(
+        field(input, "notebook_path"),
+        (p) => tr("tools.other.editNotebookPath", { path: shortPath(p) }),
+        tr("tools.other.editNotebook"),
+      );
     case "AskUserQuestion":
-      return "向你确认";
+      return tr("tools.other.askUser");
     case "EnterPlanMode":
-      return "进入规划模式";
+      return tr("tools.other.enterPlanMode");
     case "ExitPlanMode":
-      return "退出规划模式";
+      return tr("tools.other.exitPlanMode");
     case "image_generation":
-      return "生成图片";
+      return tr("tools.other.generateImage");
     default:
       return humanizeName(name);
   }
@@ -313,23 +441,31 @@ function commandActionsLabel(actions: readonly CommandAction[] | undefined): str
     switch (only.type) {
       case "read": {
         const target = only.path.trim() || only.name.trim();
-        return target ? `读取 ${shortPath(target)}` : "读取文件";
+        return target ? tr("tools.other.readPath", { path: shortPath(target) }) : tr("tools.other.readFile");
       }
       case "list":
-        return only.path?.trim() ? `列出目录 ${shortPath(only.path)}` : "列出目录";
+        return only.path?.trim()
+          ? tr("tools.other.listDirPath", { path: shortPath(only.path) })
+          : tr("tools.other.listDir");
       case "search":
-        if (only.query?.trim()) return `搜索「${clip(only.query.trim())}」`;
-        if (only.path?.trim()) return `查找文件 ${shortPath(only.path)}`;
-        return "搜索内容";
+        if (only.query?.trim()) return tr("tools.other.searchPattern", { pattern: clip(only.query.trim()) });
+        if (only.path?.trim()) return tr("tools.other.findFilesPattern", { pattern: shortPath(only.path) });
+        return tr("tools.other.searchContent");
     }
   }
   if (actions.every((a) => a.type === "read")) {
     const first = actions[0]!;
     const target = first.path.trim() || first.name.trim();
-    return target ? `读取 ${shortPath(target)} 等 ${actions.length} 个文件` : `读取 ${actions.length} 个文件`;
+    return target
+      ? tr("tools.other.readFilesWithFirst", { path: shortPath(target), count: actions.length })
+      : trPlural("tools.other.readFilesCount.one", "tools.other.readFilesCount.other", actions.length);
   }
-  if (actions.every((a) => a.type === "list")) return `列出 ${actions.length} 个目录`;
-  if (actions.every((a) => a.type === "search" || a.type === "list")) return `查找了 ${actions.length} 处`;
+  if (actions.every((a) => a.type === "list")) {
+    return trPlural("tools.other.listDirsCount.one", "tools.other.listDirsCount.other", actions.length);
+  }
+  if (actions.every((a) => a.type === "search" || a.type === "list")) {
+    return trPlural("tools.other.searchedPlacesCount.one", "tools.other.searchedPlacesCount.other", actions.length);
+  }
   return null;
 }
 
@@ -380,25 +516,31 @@ export function toolLabel(tool: ToolCall, options: ToolLabelOptions = {}): strin
     case "command": {
       const title = tool.title?.replace(/\s+/g, " ").trim();
       if (title) return title;
-      return commandActionsLabel(tool.actions) ?? (displayCommand(tool) || "运行命令");
+      return commandActionsLabel(tool.actions) ?? (displayCommand(tool) || tr("tools.activity.command"));
     }
     case "file_change": {
       const [only] = tool.changes;
       if (tool.changes.length === 1 && only) {
         return only.path.trim() === ""
-          ? `${CHANGE_LABELS[only.change]}文件`
-          : `${CHANGE_LABELS[only.change]} ${shortPath(only.path)}`;
+          ? changeFileLabel(only.change)
+          : tr("tools.changePath", { action: changeLabel(only.change), path: shortPath(only.path) });
       }
-      return `改动 ${tool.changes.length} 个文件`;
+      return trPlural("tools.changedFilesCount.one", "tools.changedFilesCount.other", tool.changes.length);
     }
     case "web_search": {
       const query = tool.query.replace(/\s+/g, " ").trim();
-      return query === "" ? "搜索网页" : `搜索 ${clip(query)}`;
+      return query === "" ? tr("tools.activity.web") : tr("tools.other.searchWebQuery", { query: clip(query) });
     }
     case "mcp": {
-      if (isSuco(tool)) return sucoTool(tool)?.label(tool.input, options) ?? `Suco：${humanizeName(tool.tool)}`;
+      if (isSuco(tool)) {
+        return (
+          sucoTool(tool)?.label(tool.input, options) ?? tr("tools.suco.fallback", { name: humanizeName(tool.tool) })
+        );
+      }
       const server = tool.server.trim();
-      return server === "" ? humanizeName(tool.tool) : `${server}：${humanizeName(tool.tool)}`;
+      return server === ""
+        ? humanizeName(tool.tool)
+        : tr("tools.mcpFallback", { server, name: humanizeName(tool.tool) });
     }
     case "other": {
       const title = tool.title?.replace(/\s+/g, " ").trim();

@@ -1,6 +1,18 @@
 // Layer 1 of the extensible interactive-request architecture: compile-time exhaustive semantic descriptors
 // (`REQUEST_SPECS`) for every `RuntimeRequest["kind"]`. Pure (no NSH imports) so node:test covers every rule.
-import type { RuntimeRequest, RuntimeRequestRecord } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, UserInputQuestion } from "@suco/protocol";
+import { tr } from "./i18n.ts";
+
+/** Localized display text for a `user_input` question: translates only Host-synthesized fallbacks, preserving model text verbatim. */
+export function userInputQuestionText(question: Pick<UserInputQuestion, "question" | "questionFallback">): string {
+  if (question.questionFallback?.kind === "question_number") {
+    return tr("dock.questionNumber", { number: question.questionFallback.number });
+  }
+  if (question.questionFallback?.kind === "reply_prompt") {
+    return tr("dock.questionReplyPrompt");
+  }
+  return question.question;
+}
 
 export type BlockingCategory = "approval" | "input";
 export type PendingSurface = "dock" | "inline";
@@ -40,42 +52,48 @@ export interface RequestSpec<K extends RuntimeRequest["kind"] = RuntimeRequest["
 
 function deliveryOverrideLabel(record: Pick<RuntimeRequestRecord, "status" | "deliveryStatus">): string | null {
   if (record.status !== "answered") return null;
-  if (record.deliveryStatus === "failed") return "发送失败";
-  if (record.deliveryStatus === "uncertain") return "投递未确认";
-  if (record.deliveryStatus === "pending") return "发送中…";
+  if (record.deliveryStatus === "failed") return tr("requests.deliveryFailed");
+  if (record.deliveryStatus === "uncertain") return tr("requests.deliveryUncertain");
+  if (record.deliveryStatus === "pending") return tr("requests.deliveryPending");
   return null;
 }
 
 function approvalClosedLabel(record: Pick<RuntimeRequestRecord, "status" | "answer" | "deliveryStatus">): string {
-  if (record.status === "cancelled") return "已撤回";
-  if (record.status === "expired") return "已失效";
+  if (record.status === "cancelled") return tr("requests.cancelled");
+  if (record.status === "expired") return tr("requests.expired");
   const delivery = deliveryOverrideLabel(record);
   if (delivery) return delivery;
   const answer = record.answer;
-  if (!answer) return "已回复";
-  if (answer.kind === "approve") return answer.scope === "session" ? "已允许（本会话）" : "已允许";
-  if (answer.kind === "deny") return "已拒绝";
-  return "已回复";
+  if (!answer) return tr("requests.replied");
+  if (answer.kind === "approve") {
+    return answer.scope === "session" ? tr("requests.approvedSession") : tr("requests.approved");
+  }
+  if (answer.kind === "deny") return tr("requests.denied");
+  return tr("requests.replied");
 }
 
 function elicitationClosedLabel(record: Pick<RuntimeRequestRecord, "status" | "answer" | "deliveryStatus">): string {
-  if (record.status === "cancelled") return "已撤回";
-  if (record.status === "expired") return "已失效";
+  if (record.status === "cancelled") return tr("requests.cancelled");
+  if (record.status === "expired") return tr("requests.expired");
   const delivery = deliveryOverrideLabel(record);
   if (delivery) return delivery;
   const answer = record.answer;
-  if (!answer || answer.kind !== "elicitation") return "已回复";
-  return answer.action === "accept" ? "已提交" : answer.action === "decline" ? "已拒绝" : "已取消";
+  if (!answer || answer.kind !== "elicitation") return tr("requests.replied");
+  return answer.action === "accept"
+    ? tr("requests.submitted")
+    : answer.action === "decline"
+      ? tr("requests.denied")
+      : tr("requests.canceledAction");
 }
 
 function userInputClosedLabel(record: Pick<RuntimeRequestRecord, "status" | "answer" | "deliveryStatus">): string {
-  if (record.status === "cancelled") return "已撤回";
-  if (record.status === "expired") return "已失效";
+  if (record.status === "cancelled") return tr("requests.cancelled");
+  if (record.status === "expired") return tr("requests.expired");
   const delivery = deliveryOverrideLabel(record);
   if (delivery) return delivery;
   const answer = record.answer;
-  if (!answer || answer.kind !== "user_input") return "已回复";
-  return answer.action === "submit" ? "已提交" : "已跳过";
+  if (!answer || answer.kind !== "user_input") return tr("requests.replied");
+  return answer.action === "submit" ? tr("requests.submitted") : tr("requests.skipped");
 }
 
 function userInputSearchableText(
@@ -89,21 +107,21 @@ function userInputSearchableText(
 
   for (const q of record.request.questions) {
     if (q.header) parts.push(q.header);
-    parts.push(q.question);
+    parts.push(userInputQuestionText(q));
     if (!answers) continue;
     const entry = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined;
     if (q.isSecret) {
       const provided =
         entry !== undefined &&
         (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
-      parts.push(provided ? "已提交（已隐藏）" : "未填写");
+      parts.push(provided ? tr("requests.secretSubmitted") : tr("requests.notFilled"));
       continue;
     }
     const labels = (entry?.optionIds ?? []).map((id) => q.options.find((o) => o.id === id)?.label ?? id);
     const textVal = entry?.text?.trim() ?? "";
     const answerParts = [...labels];
-    if (textVal) answerParts.push(q.mode === "text" ? textVal : `其他：${textVal}`);
-    parts.push(answerParts.length > 0 ? answerParts.join("，") : "未填写");
+    if (textVal) answerParts.push(q.mode === "text" ? textVal : tr("requests.otherPrefix", { text: textVal }));
+    parts.push(answerParts.length > 0 ? answerParts.join(tr("requests.listJoiner")) : tr("requests.notFilled"));
   }
 
   if (record.status !== "pending" && !submitted) {
@@ -113,11 +131,11 @@ function userInputSearchableText(
 }
 
 function approvalComposerHint(pane: PromptPane): string {
-  return pane === "side" ? "先确认上方审批；此处输入将排队" : "先在上方处理审批；在此输入会排到下一回合";
+  return pane === "side" ? tr("requests.composerHintApprovalSide") : tr("requests.composerHintApprovalMain");
 }
 
 function elicitationComposerHint(pane: PromptPane): string {
-  return pane === "side" ? "先填写上方表单；此处输入将排队" : "先在上方填写或拒绝表单；在此输入会排到下一回合";
+  return pane === "side" ? tr("requests.composerHintElicitationSide") : tr("requests.composerHintElicitationMain");
 }
 
 export const REQUEST_SPECS = {
@@ -128,7 +146,9 @@ export const REQUEST_SPECS = {
     pendingSurface: "dock",
     dockPriority: 130,
     activeSettledPlacement: "timeline_step",
-    notificationWord: "待审批",
+    get notificationWord() {
+      return tr("requests.notify.approval");
+    },
     composerHint: approvalComposerHint,
     linkedTaskId: () => null,
     closedLabel: approvalClosedLabel,
@@ -141,7 +161,9 @@ export const REQUEST_SPECS = {
     pendingSurface: "dock",
     dockPriority: 110,
     activeSettledPlacement: "timeline_step",
-    notificationWord: "计划待审批",
+    get notificationWord() {
+      return tr("requests.notify.planApproval");
+    },
     composerHint: approvalComposerHint,
     linkedTaskId: () => null,
     closedLabel: approvalClosedLabel,
@@ -154,7 +176,9 @@ export const REQUEST_SPECS = {
     pendingSurface: "dock",
     dockPriority: 120,
     activeSettledPlacement: "timeline_step",
-    notificationWord: "委派待审批",
+    get notificationWord() {
+      return tr("requests.notify.delegationApproval");
+    },
     composerHint: approvalComposerHint,
     linkedTaskId: (request) => request.taskId,
     closedLabel: approvalClosedLabel,
@@ -167,7 +191,9 @@ export const REQUEST_SPECS = {
     pendingSurface: "dock",
     dockPriority: 90,
     activeSettledPlacement: "timeline_step",
-    notificationWord: "等你回答",
+    get notificationWord() {
+      return tr("requests.notify.question");
+    },
     composerHint: elicitationComposerHint,
     linkedTaskId: () => null,
     closedLabel: elicitationClosedLabel,
@@ -180,9 +206,11 @@ export const REQUEST_SPECS = {
     pendingSurface: "dock",
     dockPriority: 100,
     activeSettledPlacement: "visible_outside",
-    notificationWord: "等你回答",
+    get notificationWord() {
+      return tr("requests.notify.question");
+    },
     composerHint: (pane) =>
-      pane === "side" ? "先处理上方提问；此处输入将排队" : "先在上方回答或跳过提问；在此输入会排到下一回合",
+      pane === "side" ? tr("requests.composerHintQuestionSide") : tr("requests.composerHintQuestionMain"),
     linkedTaskId: () => null,
     closedLabel: userInputClosedLabel,
     searchableText: userInputSearchableText,

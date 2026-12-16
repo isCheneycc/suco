@@ -1,7 +1,6 @@
-// The session list, virtualized: pinned, the user's groups, project groups, "no project";
-// on-demand 2-line parent headers (46pt) as a single unified card with whole-row open/expand + continuous left tree line; Scheme B 2-line
-// child rows (44pt) showing provider icon + model name; 7-state status machine on the right with informational status labels.
+// Virtualized sidebar. Each cell owns the spacing around its card, with the tree line spanning the whole cell.
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import { cleanup, computed, effect, keymap, List, type ListRef, signal, Text, untracked, View, type JSX } from "nsh";
 import { Button, Input, Tooltip } from "nsh/base";
 import type { Project, Thread, ThreadGroup } from "@suco/protocol";
@@ -31,6 +30,7 @@ import {
   type SidebarRow,
   type SidebarThreadStatus,
   UNTITLED,
+  untitledSession,
 } from "../../stores/sidebarModel.ts";
 import {
   expandThreadChildren,
@@ -38,6 +38,7 @@ import {
   mainView,
   openHome,
   openThread,
+  rowDensity,
   sidebarMode,
   toggleGroup,
   toggleThreadChildren,
@@ -62,6 +63,12 @@ export { UNTITLED };
 
 /** Lines a row's title up with its group's header text. */
 const ROW_START = 10;
+const sidebar = () => rowDensity("sidebar");
+const headerStyle = (first?: boolean) => ({
+  minHeight: sidebar().minHeight,
+  marginTop: first ? sidebar().inset : sidebar().headerSpace,
+  marginBottom: sidebar().inset,
+});
 
 /** The thread whose title is being edited in place. */
 const renaming = signal<string | null>(null);
@@ -78,8 +85,14 @@ function GroupMenuItems(props: { thread: Thread }) {
     props.thread.groupId === null ? undefined : orchestration().groups.get(props.thread.groupId);
   return (
     <>
-      <SubmenuRow label="移入分组" leading={<Icon name="list" size={16} class="text-muted-foreground" />}>
-        <If when={sortedGroups().length > 0} else={<MenuRow label="还没有分组" disabled onSelect={() => {}} />}>
+      <SubmenuRow
+        label={t("sidebar.moveToGroup")}
+        leading={<Icon name="list" size={16} class="text-muted-foreground" />}
+      >
+        <If
+          when={sortedGroups().length > 0}
+          else={<MenuRow label={t("sidebar.noGroups")} disabled onSelect={() => {}} />}
+        >
           <Each of={sortedGroups()}>
             {(group) => (
               <MenuRow
@@ -94,10 +107,14 @@ function GroupMenuItems(props: { thread: Thread }) {
           </Each>
         </If>
         <MenuDivider />
-        <MenuRow label="新建分组…" icon="plus" onSelect={() => openNewGroup(props.thread.id)} />
+        <MenuRow label={t("menu.newGroup")} icon="plus" onSelect={() => openNewGroup(props.thread.id)} />
       </SubmenuRow>
       <If when={current()}>
-        <MenuRow label="移出分组" icon="close" onSelect={() => void moveToGroup(props.thread, null)} />
+        <MenuRow
+          label={t("sidebar.removeFromGroup")}
+          icon="close"
+          onSelect={() => void moveToGroup(props.thread, null)}
+        />
       </If>
     </>
   );
@@ -107,19 +124,28 @@ function GroupMenuItems(props: { thread: Thread }) {
 function ThreadMenuItems(props: { thread: Thread; topRow: boolean }) {
   return (
     <>
-      <MenuRow label="重命名" icon="edit" onSelect={() => renaming.set(props.thread.id)} />
+      <MenuRow label={t("sidebar.rename")} icon="edit" onSelect={() => renaming.set(props.thread.id)} />
       <If when={props.thread.pinnedAt === null}>
-        <MenuRow label="置顶" icon="pin" onSelect={() => setPinned(props.thread, true)} />
+        <MenuRow label={t("sidebar.pin")} icon="pin" onSelect={() => setPinned(props.thread, true)} />
       </If>
       <If when={props.topRow}>
         <GroupMenuItems thread={props.thread} />
       </If>
       <If when={isDelegated(props.thread) && props.thread.promotedAt !== null}>
-        <MenuRow label="移出侧边栏" icon="sidebarOut" onSelect={() => void setPromoted(props.thread, false)} />
+        <MenuRow
+          label={t("sidebar.removeFromSidebar")}
+          icon="sidebarOut"
+          onSelect={() => void setPromoted(props.thread, false)}
+        />
       </If>
-      <MenuRow label="归档" icon="archive" onSelect={() => void archiveThread(props.thread)} />
+      <MenuRow label={t("sidebar.archive")} icon="archive" onSelect={() => void archiveThread(props.thread)} />
       <MenuDivider />
-      <MenuRow label="删除会话" icon="trash" destructive onSelect={() => void deleteThread(props.thread)} />
+      <MenuRow
+        label={t("sidebar.deleteSession")}
+        icon="trash"
+        destructive
+        onSelect={() => void deleteThread(props.thread)}
+      />
     </>
   );
 }
@@ -127,9 +153,14 @@ function ThreadMenuItems(props: { thread: Thread; topRow: boolean }) {
 function GroupMenu(props: { group: ThreadGroup }) {
   return (
     <>
-      <MenuRow label="重命名" icon="edit" onSelect={() => openRenameGroup(props.group.id)} />
+      <MenuRow label={t("sidebar.rename")} icon="edit" onSelect={() => openRenameGroup(props.group.id)} />
       <MenuDivider />
-      <MenuRow label="删除分组" icon="trash" destructive onSelect={() => void deleteGroup(props.group)} />
+      <MenuRow
+        label={t("sidebar.deleteGroup")}
+        icon="trash"
+        destructive
+        onSelect={() => void deleteGroup(props.group)}
+      />
     </>
   );
 }
@@ -142,15 +173,16 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
     <RowContextMenu
       trigger={
         <View
-          class={`group ${props.first ? "mt-1" : "mt-3"} min-h-8 flex-row items-center rounded-lg hover:bg-sidebar-accent ${moreOpen() ? "bg-sidebar-accent" : ""}`}
+          style={headerStyle(props.first)}
+          class={`group flex-row items-center rounded-lg hover:bg-sidebar-accent ${moreOpen() ? "bg-sidebar-accent" : ""}`}
         >
           <Button
             accessibilityLabel={props.group.name}
             expanded={!props.collapsed}
             onPress={() => toggleGroup(key())}
-            class="min-h-8 flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
+            class="flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
             // Room for the "…" at its right, so a long name ends before it.
-            style={{ paddingRight: 36 }}
+            style={{ minHeight: sidebar().minHeight, paddingRight: 36 }}
           >
             <Text
               class={`line-clamp-1 shrink ${uiText("xs")} ${moreOpen() ? "text-muted-foreground" : "text-faint group-hover:text-muted-foreground"}`}
@@ -164,7 +196,11 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
           <View
             class={`absolute right-1 flex-row items-center gap-0.5 ${moreOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
           >
-            <MoreButton label={`分组「${props.group.name}」的更多操作`} open={moreOpen()} onOpenChange={moreOpen.set}>
+            <MoreButton
+              label={t("sidebar.groupMoreActions", { name: props.group.name })}
+              open={moreOpen()}
+              onOpenChange={moreOpen.set}
+            >
               <GroupMenu group={props.group} />
             </MoreButton>
           </View>
@@ -179,9 +215,14 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
 function ProjectMenuItems(props: { project: Project }) {
   return (
     <>
-      <MenuRow label="重命名项目" icon="edit" onSelect={() => void renameProject(props.project)} />
+      <MenuRow label={t("sidebar.renameProject")} icon="edit" onSelect={() => void renameProject(props.project)} />
       <MenuDivider />
-      <MenuRow label="移除项目" icon="trash" destructive onSelect={() => void removeProject(props.project)} />
+      <MenuRow
+        label={t("sidebar.removeProject")}
+        icon="trash"
+        destructive
+        onSelect={() => void removeProject(props.project)}
+      />
     </>
   );
 }
@@ -230,15 +271,16 @@ function GroupHeaderRow(props: {
   return (
     // The row is the hover target: its highlight stays while the pointer is on its buttons.
     <View
-      class={`group ${props.first ? "mt-1" : "mt-3"} min-h-8 flex-row items-center rounded-lg hover:bg-sidebar-accent ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
+      style={headerStyle(props.first)}
+      class={`group flex-row items-center rounded-lg hover:bg-sidebar-accent ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
     >
       <Button
         accessibilityLabel={props.label}
         expanded={!props.collapsed}
         onPress={() => toggleGroup(props.groupKey)}
-        class="min-h-8 flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
+        class="flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
         // Room for the actions at its right ("…" for a project, "+"), so a long name ends before them.
-        style={{ paddingRight: props.paddingRight }}
+        style={{ minHeight: sidebar().minHeight, paddingRight: props.paddingRight }}
       >
         <Text
           class={`line-clamp-1 shrink ${uiText("xs")} ${props.moreOpen ? "text-muted-foreground" : "text-faint group-hover:text-muted-foreground"}`}
@@ -277,11 +319,15 @@ function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first
           collapsed={props.collapsed}
           first={props.first}
           moreOpen={moreOpen()}
-          newLabel="在此项目中新建对话"
+          newLabel={t("sidebar.newSessionInProject")}
           onNew={() => newConversationIn(props.project)}
           paddingRight={62}
           moreButton={
-            <MoreButton label={`项目「${props.project.name}」的更多操作`} open={moreOpen()} onOpenChange={moreOpen.set}>
+            <MoreButton
+              label={t("sidebar.projectMoreActions", { name: props.project.name })}
+              open={moreOpen()}
+              onOpenChange={moreOpen.set}
+            >
               <ProjectMenuItems project={props.project} />
             </MoreButton>
           }
@@ -296,12 +342,12 @@ function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first
 function NoProjectGroupHeader(props: { collapsed: boolean; first?: boolean }) {
   return (
     <GroupHeaderRow
-      label="无项目"
+      label={t("common.noProject")}
       groupKey={NO_PROJECT_GROUP}
       collapsed={props.collapsed}
       first={props.first}
       moreOpen={false}
-      newLabel="新对话"
+      newLabel={t("session.new")}
       onNew={() => newConversationIn(null)}
       paddingRight={36}
     />
@@ -315,20 +361,29 @@ function statusTooltip(status: SidebarThreadStatus): string | undefined {
     case "input":
       return status.badge ?? undefined;
     case "running":
-      if (status.stopping) return "正在停止";
-      if (status.runningFailedCount > 0) return `运行中，另有 ${status.runningFailedCount} 条委派失败`;
-      if (status.guestModel) return `运行中，本轮由 ${modelDisplayName(status.guestModel)} 发言`;
-      return "运行中";
+      if (status.stopping) return t("sidebar.statusStopping");
+      if (status.runningFailedCount > 0)
+        return tp(
+          "sidebar.statusRunningWithFailed.one",
+          "sidebar.statusRunningWithFailed.other",
+          status.runningFailedCount,
+        );
+      if (status.guestModel) return t("sidebar.statusRunningGuest", { model: modelDisplayName(status.guestModel) });
+      return t("sidebar.statusRunning");
     case "waiting":
-      return status.waitingCount >= 2 ? `等待 ${status.waitingCount} 条委派回复` : "等待委派回复";
+      return status.waitingCount >= 2
+        ? t("sidebar.statusWaitingMany", { count: status.waitingCount })
+        : t("sidebar.statusWaiting");
     case "failed":
       if (status.failedSource?.kind === "delegation") {
-        return status.failedSource.taskNumber > 0 ? `委派 #${status.failedSource.taskNumber} 失败` : "委派失败";
+        return status.failedSource.taskNumber > 0
+          ? t("sidebar.statusDelegationFailedNum", { number: status.failedSource.taskNumber })
+          : t("sidebar.statusDelegationFailed");
       }
-      if (status.failedSource?.kind === "child") return "子会话运行失败";
-      return "运行失败";
+      if (status.failedSource?.kind === "child") return t("sidebar.statusChildFailed");
+      return t("sidebar.statusFailed");
     case "completed":
-      return "已完成";
+      return t("sidebar.statusCompleted");
     case "idle":
       return undefined;
   }
@@ -336,16 +391,29 @@ function statusTooltip(status: SidebarThreadStatus): string | undefined {
 
 /** Accessibility label & tooltip for a parent row's line-2 fold button, including collapsed child activity and archived parent state. */
 function foldButtonLabel(row: Extract<SidebarRow, { kind: "thread" }>): string {
-  const archivedSuffix = row.parentArchived ? "，父会话已归档" : "";
-  if (row.expanded) return `收起 ${row.childCount} 个子会话${archivedSuffix}`;
+  if (row.expanded) {
+    return row.parentArchived
+      ? tp("sidebar.collapseChildrenArchived.one", "sidebar.collapseChildrenArchived.other", row.childCount)
+      : tp("sidebar.collapseChildren.one", "sidebar.collapseChildren.other", row.childCount);
+  }
   const { running, failed, unread } = row.childSummary;
   const details: string[] = [];
-  if (running > 0) details.push(`${running} 运行中`);
-  if (failed > 0 && row.status.kind !== "failed") details.push(`${failed} 失败`);
-  if (running === 0 && failed === 0 && unread > 0) details.push(`${unread} 未读`);
-  return details.length > 0
-    ? `展开 ${row.childCount} 个子会话，${details.join("，")}${archivedSuffix}`
-    : `展开 ${row.childCount} 个子会话${archivedSuffix}`;
+  if (running > 0) details.push(t("sidebar.childRunning", { count: running }));
+  if (failed > 0 && row.status.kind !== "failed") details.push(t("sidebar.childFailed", { count: failed }));
+  if (running === 0 && failed === 0 && unread > 0) details.push(t("sidebar.childUnread", { count: unread }));
+  if (details.length > 0) {
+    const joined = details.join(activeLocale() === "en" ? ", " : "，");
+    return row.parentArchived
+      ? tp("sidebar.expandChildrenDetailsArchived.one", "sidebar.expandChildrenDetailsArchived.other", row.childCount, {
+          details: joined,
+        })
+      : tp("sidebar.expandChildrenDetails.one", "sidebar.expandChildrenDetails.other", row.childCount, {
+          details: joined,
+        });
+  }
+  return row.parentArchived
+    ? tp("sidebar.expandChildrenArchived.one", "sidebar.expandChildrenArchived.other", row.childCount)
+    : tp("sidebar.expandChildren.one", "sidebar.expandChildren.other", row.childCount);
 }
 
 /** Tooltip placed 4pt outside the sidebar's right border (16pt row+card right inset + 4pt gap = 20pt offset). */
@@ -396,9 +464,9 @@ function RenameLineInput(props: {
   return (
     <View class="flex-1 flex-row items-center pr-1">
       <Input
-        accessibilityLabel="会话标题"
+        accessibilityLabel={t("sidebar.sessionTitleInput")}
         defaultValue={draft}
-        placeholder={UNTITLED}
+        placeholder={untitledSession()}
         autoFocus
         selectTextOnFocus
         maxLength={200}
@@ -487,7 +555,11 @@ function TitleLabel(props: {
   return (
     <View class="min-w-0 flex-1 flex-row items-center gap-1">
       <If when={props.projectName}>
-        {(name) => <Text class={`max-w-[76px] shrink-0 line-clamp-1 ${sizeClass()} text-faint`}>{`${name()}：`}</Text>}
+        {(name) => (
+          <Text class={`max-w-[76px] shrink-0 line-clamp-1 ${sizeClass()} text-faint`}>
+            {activeLocale() === "en" ? `${name()}:` : `${name()}：`}
+          </Text>
+        )}
       </If>
       <Text class={`min-w-0 flex-1 line-clamp-1 ${sizeClass(props.parentHeader ? 500 : 400)} ${colorClass()}`}>
         {props.title}
@@ -516,8 +588,8 @@ function ModelLine(props: { thread: Thread; parentArchived: boolean; onPress: ()
       <If when={props.parentArchived}>
         <View
           class="ml-1.5 h-4 w-3 shrink-0 items-center justify-center"
-          accessibilityLabel="父会话已归档"
-          tooltip={<TooltipText text="父会话已归档" placement="right" />}
+          accessibilityLabel={t("sidebar.parentArchived")}
+          tooltip={<TooltipText text={t("sidebar.parentArchived")} placement="right" />}
           onPress={props.onPress}
         >
           <Icon name="archive" size={12} class="text-faint" />
@@ -558,17 +630,21 @@ function RowHoverActions(props: {
       >
         <If when={props.thread.pinnedAt !== null}>
           <IconButton
-            label={`取消置顶「${props.title}」`}
+            label={t("sidebar.unpinSession", { title: props.title })}
             icon="pinOff"
             size="xs"
             iconSize={16}
-            tooltip={props.moreOpen ? undefined : "取消置顶"}
+            tooltip={props.moreOpen ? undefined : t("sidebar.unpin")}
             tooltipPlacement="bottom"
             onPress={() => setPinned(props.thread, false)}
             class="hover:bg-foreground/10 hover:text-muted-foreground"
           />
         </If>
-        <MoreButton label={`「${props.title}」的更多操作`} open={props.moreOpen} onOpenChange={props.onMoreOpenChange}>
+        <MoreButton
+          label={t("sidebar.sessionMoreActions", { title: props.title })}
+          open={props.moreOpen}
+          onOpenChange={props.onMoreOpenChange}
+        >
           <ThreadMenuItems thread={props.thread} topRow={props.topRow} />
         </MoreButton>
       </View>
@@ -591,13 +667,16 @@ function ThreadLine1(props: {
   onRenameBlurExit?: () => void;
 }) {
   const thread = () => props.row.thread;
-  const title = () => thread().title || UNTITLED;
+  const title = () => thread().title || untitledSession();
   const primaryLabel = () =>
-    [title(), props.row.status.badge, props.parent ? foldButtonLabel(props.row) : null].filter(Boolean).join("，");
+    [title(), props.row.status.badge, props.parent ? foldButtonLabel(props.row) : null]
+      .filter(Boolean)
+      .join(activeLocale() === "en" ? ", " : "，");
 
   return (
     <View
-      class={`relative ${props.compact ? "min-h-5" : props.parent ? (props.isEditing ? "min-h-6" : "min-h-[22px]") : "min-h-8"} flex-row items-center gap-1.5`}
+      class="relative flex-row items-center gap-1.5"
+      style={{ minHeight: props.compact ? 20 : props.parent ? (props.isEditing ? 24 : 22) : sidebar().minHeight }}
     >
       <If
         when={props.isEditing}
@@ -654,7 +733,7 @@ interface ThreadVariantProps {
   onMoreOpenChange: (open: boolean) => void;
 }
 
-/** 1. Expanded child row (44pt minimum + optional 6pt cluster tail breathing): continuous left 1px tree line, capsule to its right. */
+/** Expanded child: indent the card only, leaving the track in the cell gutter. */
 function ChildThreadRow(props: ThreadVariantProps) {
   const thread = () => props.row.thread;
   const selected = () => isRowSelected(thread().id);
@@ -662,57 +741,43 @@ function ChildThreadRow(props: ThreadVariantProps) {
   const bright = () => isTitleBright(props.row, selected(), props.moreOpen);
 
   return (
-    <View class={`relative ${props.row.isLastChild ? "min-h-[50px] pb-[6px]" : "min-h-11"}`}>
-      {/* Left 1px tree track: continuous vertical bar for middle children, 5pt rounded `└` for the last child. */}
-      <If
-        when={props.row.isLastChild}
-        else={
-          <View class="absolute bottom-0 left-[16px] top-0 w-px bg-sidebar-border" style={{ pointerEvents: "none" }} />
-        }
-      >
-        <View
-          class="absolute left-[16px] top-0 h-[14px] w-[8px] rounded-bl-[5px] border-b border-l border-sidebar-border"
-          style={{ pointerEvents: "none" }}
-        />
-      </If>
+    <View
+      style={{ minHeight: sidebar().childHeight }}
+      class={`group ml-[24px] justify-center rounded-lg px-2 hover:bg-sidebar-accent ${
+        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
+      }`}
+      onMouseEnter={() => props.onHoveredChange(true)}
+      onMouseLeave={() => props.onHoveredChange(false)}
+    >
       <View
-        class={`group ml-[24px] my-[1px] min-h-[42px] justify-center rounded-lg px-2 hover:bg-sidebar-accent ${
-          selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-        }`}
-        onMouseEnter={() => props.onHoveredChange(true)}
-        onMouseLeave={() => props.onHoveredChange(false)}
-      >
-        <View
-          class="absolute inset-0"
-          accessibilityElementsHidden
-          onPress={() => !isEditing() && openThread(thread().id)}
+        class="absolute inset-0"
+        accessibilityElementsHidden
+        onPress={() => !isEditing() && openThread(thread().id)}
+      />
+      <ThreadLine1
+        row={props.row}
+        compact
+        parent={false}
+        child
+        selected={selected()}
+        bright={bright()}
+        isEditing={isEditing()}
+        hovered={props.hovered}
+        moreOpen={props.moreOpen}
+        onMoreOpenChange={props.onMoreOpenChange}
+        onPrimaryPress={() => openThread(thread().id)}
+      />
+      <View class="mt-0.5">
+        <ModelLine
+          thread={thread()}
+          parentArchived={props.row.parentArchived}
+          onPress={() => openThread(thread().id)}
         />
-        <ThreadLine1
-          row={props.row}
-          compact
-          parent={false}
-          child
-          selected={selected()}
-          bright={bright()}
-          isEditing={isEditing()}
-          hovered={props.hovered}
-          moreOpen={props.moreOpen}
-          onMoreOpenChange={props.onMoreOpenChange}
-          onPrimaryPress={() => openThread(thread().id)}
-        />
-        <View class="mt-0.5">
-          <ModelLine
-            thread={thread()}
-            parentArchived={props.row.parentArchived}
-            onPress={() => openThread(thread().id)}
-          />
-        </View>
       </View>
     </View>
   );
 }
 
-/** 2. Parent top-level row with visible children (52pt minimum outer height, allowing taller text; 2pt bottom tree stem connects seamlessly to the first child). */
 function ParentThreadRow(props: ThreadVariantProps) {
   const thread = () => props.row.thread;
   const selected = () => isRowSelected(thread().id);
@@ -752,115 +817,107 @@ function ParentThreadRow(props: ThreadVariantProps) {
   const foldLabel = () => foldButtonLabel(props.row);
 
   return (
-    <View class="relative pt-1 pb-0.5">
-      <View
-        class={`group relative min-h-[46px] justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
-          selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-        }`}
-        style={{ paddingLeft: ROW_START }}
-        onMouseEnter={() => props.onHoveredChange(true)}
-        onMouseLeave={() => {
-          props.onHoveredChange(false);
-          suppressParentPress = false;
+    <View
+      class={`group relative justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
+        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
+      }`}
+      style={{ paddingLeft: ROW_START, minHeight: sidebar().parentHeight }}
+      onMouseEnter={() => props.onHoveredChange(true)}
+      onMouseLeave={() => {
+        props.onHoveredChange(false);
+        suppressParentPress = false;
+      }}
+    >
+      {/* Full-card hit layer underneath line1/line2 so card padding and inter-line gap trigger onParentPress without swallowing sibling controls or AX nodes. */}
+      <View class="absolute inset-0 rounded-lg" accessibilityElementsHidden onPress={onParentPress} />
+      <ThreadLine1
+        row={props.row}
+        compact={false}
+        parent
+        child={false}
+        selected={selected()}
+        bright={bright()}
+        isEditing={isEditing()}
+        hovered={props.hovered}
+        moreOpen={props.moreOpen}
+        onMoreOpenChange={props.onMoreOpenChange}
+        onPrimaryPress={onParentPress}
+        onRenameBlurExit={() => {
+          if (props.hovered) suppressParentPress = true;
         }}
+      />
+      {/* Second wrapped line inside the unified parent card: chevron center aligns with 16px tree line, right badges align with line-1 StatusSlot, whole line triggers onParentPress with tooltip outside sidebar right edge. */}
+      <View
+        class="relative mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2"
+        accessibilityLabel={foldLabel()}
+        tooltip={isEditing() ? undefined : <SidebarEdgeTooltip text={foldLabel()} />}
+        onPress={onParentPress}
       >
-        {/* Full-card hit layer underneath line1/line2 so card padding and inter-line gap trigger onParentPress without swallowing sibling controls or AX nodes. */}
-        <View class="absolute inset-0 rounded-lg" accessibilityElementsHidden onPress={onParentPress} />
-        <ThreadLine1
-          row={props.row}
-          compact={false}
-          parent
-          child={false}
-          selected={selected()}
-          bright={bright()}
-          isEditing={isEditing()}
-          hovered={props.hovered}
-          moreOpen={props.moreOpen}
-          onMoreOpenChange={props.onMoreOpenChange}
-          onPrimaryPress={onParentPress}
-          onRenameBlurExit={() => {
-            if (props.hovered) suppressParentPress = true;
-          }}
-        />
-        {/* Second wrapped line inside the unified parent card: chevron center aligns with 16px tree line, right badges align with line-1 StatusSlot, whole line triggers onParentPress with tooltip outside sidebar right edge. */}
-        <View
-          class="relative mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2"
-          accessibilityLabel={foldLabel()}
-          tooltip={isEditing() ? undefined : <SidebarEdgeTooltip text={foldLabel()} />}
-          onPress={onParentPress}
-        >
-          <View class="min-w-0 flex-1 flex-row items-center gap-1">
-            <Chevron
-              open={props.row.expanded}
-              size={12}
-              tint="text-faint group-hover:text-muted-foreground"
-              class="shrink-0"
-            />
-            <View class="shrink-0 flex-row items-center gap-0.5">
-              <Icon name="subThread" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
-              <Text
-                class={`shrink-0 ${uiText(11.5, 400, 16)} tabular-nums text-faint group-hover:text-muted-foreground`}
-              >
-                {String(props.row.childCount)}
-              </Text>
-            </View>
-            <If when={props.row.showModelLine}>
-              <View class="ml-1.5 min-w-0 flex-1 flex-row items-center gap-1">
-                <View class="h-3 w-3 shrink-0 items-center justify-center">
-                  <ProviderIcon provider={thread().model.provider} size={12} />
-                </View>
-                <If when={!modelNamePending(thread().model)}>
-                  <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
-                    {modelDisplayName(thread().model)}
-                  </Text>
-                </If>
-                <If when={props.row.parentArchived}>
-                  <Icon name="archive" size={12} class="shrink-0 text-faint" />
-                </If>
-              </View>
-            </If>
+        <View class="min-w-0 flex-1 flex-row items-center gap-1">
+          <Chevron
+            open={props.row.expanded}
+            size={12}
+            tint="text-faint group-hover:text-muted-foreground"
+            class="shrink-0"
+          />
+          <View class="shrink-0 flex-row items-center gap-0.5">
+            <Icon name="subThread" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
+            <Text class={`shrink-0 ${uiText(11.5, 400, 16)} tabular-nums text-faint group-hover:text-muted-foreground`}>
+              {String(props.row.childCount)}
+            </Text>
           </View>
-          <If when={hasCollapsedBadges()}>
-            <View class="min-w-[14px] shrink-0 flex-row items-center justify-center gap-1.5">
-              <If when={collapsedRunning() > 0}>
-                <View class="flex-row items-center gap-0.5">
-                  <Icon name="inProgress" size={12} class="text-primary" />
-                  <If when={collapsedRunning() >= 2}>
-                    <Text class={`${uiText(11, 500, 16)} tabular-nums text-primary`}>{String(collapsedRunning())}</Text>
-                  </If>
-                </View>
+          <If when={props.row.showModelLine}>
+            <View class="ml-1.5 min-w-0 flex-1 flex-row items-center gap-1">
+              <View class="h-3 w-3 shrink-0 items-center justify-center">
+                <ProviderIcon provider={thread().model.provider} size={12} />
+              </View>
+              <If when={!modelNamePending(thread().model)}>
+                <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
+                  {modelDisplayName(thread().model)}
+                </Text>
               </If>
-              <If when={collapsedFailed() > 0}>
-                <View class="flex-row items-center gap-0.5">
-                  <Icon name="warning" size={12} class="text-destructive" />
-                  <If when={collapsedFailed() >= 2}>
-                    <Text class={`${uiText(11, 500, 16)} tabular-nums text-destructive`}>
-                      {String(collapsedFailed())}
-                    </Text>
-                  </If>
-                </View>
-              </If>
-              <If when={collapsedUnread() > 0}>
-                <View class="flex-row items-center gap-0.5">
-                  <Icon name="check" size={12} class="text-success" />
-                  <If when={collapsedUnread() >= 2}>
-                    <Text class={`${uiText(11, 500, 16)} tabular-nums text-success`}>{String(collapsedUnread())}</Text>
-                  </If>
-                </View>
+              <If when={props.row.parentArchived}>
+                <Icon name="archive" size={12} class="shrink-0 text-faint" />
               </If>
             </View>
           </If>
         </View>
+        <If when={hasCollapsedBadges()}>
+          <View class="min-w-[14px] shrink-0 flex-row items-center justify-center gap-1.5">
+            <If when={collapsedRunning() > 0}>
+              <View class="flex-row items-center gap-0.5">
+                <Icon name="inProgress" size={12} class="text-primary" />
+                <If when={collapsedRunning() >= 2}>
+                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-primary`}>{String(collapsedRunning())}</Text>
+                </If>
+              </View>
+            </If>
+            <If when={collapsedFailed() > 0}>
+              <View class="flex-row items-center gap-0.5">
+                <Icon name="warning" size={12} class="text-destructive" />
+                <If when={collapsedFailed() >= 2}>
+                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-destructive`}>
+                    {String(collapsedFailed())}
+                  </Text>
+                </If>
+              </View>
+            </If>
+            <If when={collapsedUnread() > 0}>
+              <View class="flex-row items-center gap-0.5">
+                <Icon name="check" size={12} class="text-success" />
+                <If when={collapsedUnread() >= 2}>
+                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-success`}>{String(collapsedUnread())}</Text>
+                </If>
+              </View>
+            </If>
+          </View>
+        </If>
       </View>
-      {/* Bridges the 2pt bottom breathing gap straight into the first expanded child's left 16px tree line. */}
-      <If when={props.row.expanded}>
-        <View class="absolute bottom-0 left-[16px] h-0.5 w-px bg-sidebar-border" style={{ pointerEvents: "none" }} />
-      </If>
     </View>
   );
 }
 
-/** 3. Pinned or parent-archived child thread without visible descendants (44pt 2-line model display). */
+/** Pinned or parent-archived child thread without visible descendants. */
 function StandaloneModelRow(props: ThreadVariantProps) {
   const thread = () => props.row.thread;
   const selected = () => isRowSelected(thread().id);
@@ -869,10 +926,10 @@ function StandaloneModelRow(props: ThreadVariantProps) {
 
   return (
     <View
-      class={`group my-0.5 min-h-11 justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
+      class={`group justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
         selected() || props.moreOpen ? "bg-sidebar-accent" : ""
       }`}
-      style={{ paddingLeft: ROW_START }}
+      style={{ paddingLeft: ROW_START, minHeight: sidebar().modelHeight }}
       onMouseEnter={() => props.onHoveredChange(true)}
       onMouseLeave={() => props.onHoveredChange(false)}
     >
@@ -905,7 +962,7 @@ function StandaloneModelRow(props: ThreadVariantProps) {
   );
 }
 
-/** 4. Ordinary leaf top-level thread (32pt single-line). */
+/** Ordinary single-line top-level thread. */
 function LeafThreadRow(props: ThreadVariantProps) {
   const thread = () => props.row.thread;
   const selected = () => isRowSelected(thread().id);
@@ -914,10 +971,10 @@ function LeafThreadRow(props: ThreadVariantProps) {
 
   return (
     <View
-      class={`group my-0.5 min-h-8 justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
+      class={`group justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
         selected() || props.moreOpen ? "bg-sidebar-accent" : ""
       }`}
-      style={{ paddingLeft: ROW_START }}
+      style={{ paddingLeft: ROW_START, minHeight: sidebar().minHeight }}
       onMouseEnter={() => props.onHoveredChange(true)}
       onMouseLeave={() => props.onHoveredChange(false)}
     >
@@ -1011,7 +1068,43 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   };
 
   return (
-    <RowContextMenu disabled={isEditing()} trigger={<View>{renderVariant()}</View>}>
+    <RowContextMenu
+      disabled={isEditing()}
+      trigger={
+        <View
+          class="relative"
+          style={{
+            paddingTop: sidebar().inset,
+            paddingBottom: sidebar().inset + (variant() === "child" && props.row.isLastChild ? 6 : 0),
+          }}
+        >
+          {renderVariant()}
+          <If when={variant() === "parent" && props.row.expanded}>
+            <View
+              class="absolute bottom-0 left-[16px] w-px bg-sidebar-border"
+              style={{ height: sidebar().inset, pointerEvents: "none" }}
+            />
+          </If>
+          <If when={variant() === "child"}>
+            {/* Left 1px tree track: continuous vertical bar for middle children, 5pt rounded `└` for the last child. */}
+            <If
+              when={props.row.isLastChild}
+              else={
+                <View
+                  class="absolute bottom-0 left-[16px] top-0 w-px bg-sidebar-border"
+                  style={{ pointerEvents: "none" }}
+                />
+              }
+            >
+              <View
+                class="absolute left-[16px] top-0 h-[14px] w-[8px] rounded-bl-[5px] border-b border-l border-sidebar-border"
+                style={{ pointerEvents: "none" }}
+              />
+            </If>
+          </If>
+        </View>
+      }
+    >
       <ThreadMenuItems thread={thread()} topRow={props.row.level === 0} />
     </RowContextMenu>
   );
@@ -1046,8 +1139,8 @@ function Row(props: { row: SidebarRow; first: boolean }) {
         switch (initial.kind) {
           case "pinnedHeader":
             return (
-              <View class={`${props.first ? "mt-1" : "mt-3"} min-h-7 flex-row items-center gap-1 px-2.5`}>
-                <Text class={`${uiText("xs")} text-faint`}>置顶</Text>
+              <View style={headerStyle(props.first)} class="flex-row items-center gap-1 px-2.5">
+                <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.pinned")}</Text>
                 <Icon name="pin" size={12} class="text-faint" />
               </View>
             );
@@ -1057,8 +1150,8 @@ function Row(props: { row: SidebarRow; first: boolean }) {
           }
           case "groupEmpty":
             return (
-              <View class="min-h-7 justify-center px-2.5">
-                <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>这个分组里还没有对话</Text>
+              <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
+                <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{t("sidebar.groupEmpty")}</Text>
               </View>
             );
           case "projectHeader": {
@@ -1071,8 +1164,8 @@ function Row(props: { row: SidebarRow; first: boolean }) {
           }
           case "empty":
             return (
-              <View class="min-h-7 justify-center px-2.5">
-                <Text class={`${uiText("xs")} text-faint`}>没有会话</Text>
+              <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
+                <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.noSessions")}</Text>
               </View>
             );
           case "thread": {
@@ -1114,7 +1207,7 @@ export function ThreadList() {
       ref={(r) => (list = r)}
       each={rows()}
       keyExtractor={(row) => row.key}
-      estimatedItemSize={40}
+      estimatedItemSize={sidebar().itemSize}
       style={{ flex: 1 }}
     >
       {(row, index) => <Row row={row()} first={index() === 0} />}

@@ -3,6 +3,7 @@
 // download (progress, a failure with its error and Try again) and the install (restart now, or as Suco quits).
 // What it shows is platform/updates.ts's state; services/updateFlow.ts decides it.
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { t, tp } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { cleanup, keymap, reduceMotion, Scroll, Text, View, type JSX } from "nsh";
 import { Checkbox, Dialog, Progress, TextView } from "nsh/base";
@@ -26,7 +27,7 @@ import {
   MarkdownCustomNode,
   markdownStyles,
   pressLink,
-  WEB_LINK_CONTEXT_MENU,
+  webLinkContextMenu,
 } from "../session/Message.tsx";
 
 const MB = 1024 * 1024;
@@ -65,7 +66,7 @@ export function UpdateDialog() {
       <CloseOnEscape />
       <Dialog
         animation="fade"
-        accessibilityLabel="软件更新"
+        accessibilityLabel={t("updates.dialogLabel")}
         onOpenChange={({ open }) => {
           if (!open) closeUpdateDialog();
         }}
@@ -73,27 +74,32 @@ export function UpdateDialog() {
         class={`max-h-[88%] w-[460px] max-w-[94%] my-auto self-center gap-4 rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
       >
         <If when={dialogKind() === "checking"}>
-          <Frame title="检查更新">
+          <Frame title={t("updates.checkTitle")}>
             <View class="flex-row items-center gap-2.5 py-2">
               <DotMatrix size={14} />
-              <Text class={`${uiText("sm")} text-muted-foreground`}>正在检查更新…</Text>
+              <Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.checking")}</Text>
             </View>
           </Frame>
         </If>
         <If when={dialogKind() === "upToDate"}>
-          <Frame title="已是最新版本" footer={<Button label="好" variant="primary" onPress={closeUpdateDialog} />}>
-            <Text class={`${uiText("sm")} text-muted-foreground`}>{`Suco ${APP_VERSION} 是当前最新版本。`}</Text>
+          <Frame
+            title={t("updates.upToDateTitle")}
+            footer={<Button label={t("common.ok")} variant="primary" onPress={closeUpdateDialog} />}
+          >
+            <Text class={`${uiText("sm")} text-muted-foreground`}>
+              {t("updates.upToDateDesc", { version: APP_VERSION })}
+            </Text>
           </Frame>
         </If>
         <If when={checkError()}>
           {(error) => (
             <Frame
-              title="检查更新失败"
+              title={t("updates.checkFailedTitle")}
               footer={
                 <>
-                  <Button label="关闭" onPress={closeUpdateDialog} />
+                  <Button label={t("common.close")} onPress={closeUpdateDialog} />
                   <Button
-                    label="重试"
+                    label={t("common.retry")}
                     variant="primary"
                     onPress={() => {
                       closeUpdateDialog();
@@ -119,7 +125,7 @@ function Frame(props: { title: string; children: JSX.Element; footer?: JSX.Eleme
     <>
       <View class="flex-row items-center justify-between gap-3">
         <Text class={`flex-1 ${uiText("base", 600)} text-foreground`}>{props.title}</Text>
-        <IconButton icon="close" size="sm" label="关闭" onPress={closeUpdateDialog} />
+        <IconButton icon="close" size="sm" label={t("common.close")} onPress={closeUpdateDialog} />
       </View>
       {props.children}
       <If when={props.footer}>
@@ -151,12 +157,12 @@ function RestartNotice() {
   return (
     <If
       when={activeRestartTurns() > 0}
-      else={<Text class={`${uiText("sm")} text-muted-foreground`}>重启 Suco 即可完成安装，也可以在退出时安装。</Text>}
+      else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.restartHint")}</Text>}
     >
       <View class="flex-row items-start gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2.5">
         <Icon name="warning" size={16} class="mt-0.5 shrink-0 text-warning" />
         <Text class={`flex-1 ${uiText("sm", 400, 20)} text-foreground`}>
-          {`当前有 ${activeRestartTurns()} 个会话正在运行，立即重启会中断这些任务。`}
+          {tp("updates.runningTurnsWarning.one", "updates.runningTurnsWarning.other", activeRestartTurns())}
         </Text>
       </View>
     </If>
@@ -170,13 +176,13 @@ function StageView(props: { update: AppUpdate }) {
     <>
       <If when={stageOf("available")}>
         <Frame
-          title="发现新版本"
-          footerStart={<Button label="跳过这个版本" variant="ghost" onPress={updateActions.skip} />}
+          title={t("updates.availableTitle")}
+          footerStart={<Button label={t("updates.skipVersion")} variant="ghost" onPress={updateActions.skip} />}
           footer={
             <>
-              <Button label="以后再说" onPress={closeUpdateDialog} />
+              <Button label={t("updates.remindLater")} onPress={closeUpdateDialog} />
               <Button
-                label={props.update.canInstall ? "安装更新" : "前往下载"}
+                label={props.update.canInstall ? t("updates.installUpdate") : t("updates.goDownload")}
                 variant="primary"
                 onPress={() => void updateActions.install()}
               />
@@ -184,7 +190,7 @@ function StageView(props: { update: AppUpdate }) {
           }
         >
           <Text class={`${uiText("sm")} text-muted-foreground`}>
-            {`Suco ${props.update.version} 已发布，当前版本是 ${APP_VERSION}。`}
+            {t("updates.availableDesc", { latest: props.update.version, current: APP_VERSION })}
           </Text>
           <Notes notes={props.update.notes ?? null} />
           <If when={props.update.canInstall}>
@@ -200,12 +206,12 @@ function StageView(props: { update: AppUpdate }) {
           };
           return (
             <Frame
-              title={`正在下载 Suco ${props.update.version}`}
-              footer={<Button label="在后台下载" onPress={closeUpdateDialog} />}
+              title={t("updates.downloadingTitle", { version: props.update.version })}
+              footer={<Button label={t("updates.downloadInBackground")} onPress={closeUpdateDialog} />}
             >
               <View class="gap-2">
                 <Progress
-                  accessibilityLabel="下载进度"
+                  accessibilityLabel={t("updates.downloadProgressLabel")}
                   value={percent() ?? 0}
                   indeterminate={percent() === null}
                   trackClass="h-1.5 overflow-hidden rounded-full bg-muted"
@@ -215,7 +221,9 @@ function StageView(props: { update: AppUpdate }) {
                   indicatorClass={`h-1.5 rounded-full bg-primary ${percent() !== null ? "" : reduceMotion() ? "w-0" : "w-full animate-pulse"}`}
                 />
                 <Text class={`${uiText("xs")} tabular-nums text-muted-foreground`}>
-                  {d().total ? `${mb(d().received)} MB / ${mb(d().total ?? 0)} MB` : `已下载 ${mb(d().received)} MB`}
+                  {d().total
+                    ? `${mb(d().received)} MB / ${mb(d().total ?? 0)} MB`
+                    : t("updates.downloadedBytes", { received: mb(d().received) })}
                 </Text>
               </View>
             </Frame>
@@ -225,32 +233,34 @@ function StageView(props: { update: AppUpdate }) {
       <If when={stageOf("downloadFailed")}>
         {(failed) => (
           <Frame
-            title="下载失败"
+            title={t("updates.downloadFailedTitle")}
             footer={
               <>
-                <Button label="以后再说" onPress={closeUpdateDialog} />
-                <Button label="重试" variant="primary" onPress={() => void updateActions.install()} />
+                <Button label={t("updates.remindLater")} onPress={closeUpdateDialog} />
+                <Button label={t("common.retry")} variant="primary" onPress={() => void updateActions.install()} />
               </>
             }
           >
-            <Text class={`${uiText("sm")} text-muted-foreground`}>{`Suco ${props.update.version} 没有下载完成。`}</Text>
+            <Text class={`${uiText("sm")} text-muted-foreground`}>
+              {t("updates.downloadFailedDesc", { version: props.update.version })}
+            </Text>
             <ErrorText text={failed().error} />
           </Frame>
         )}
       </If>
       <If when={stageOf("downloaded") ?? installing()}>
         <Frame
-          title={`Suco ${props.update.version} 已下载`}
+          title={t("updates.downloadedTitle", { version: props.update.version })}
           footer={
             <>
               <Button
-                label="退出时安装"
+                label={t("updates.installOnQuit")}
                 busy={installing()?.restart === false}
                 disabled={installing() !== null}
                 onPress={() => void updateActions.installOnQuit()}
               />
               <Button
-                label="立即重启安装"
+                label={t("updates.installAndRestart")}
                 variant="primary"
                 busy={installing()?.restart === true}
                 disabled={installing() !== null}
@@ -263,7 +273,7 @@ function StageView(props: { update: AppUpdate }) {
           <If when={stageOf("downloaded")?.error}>
             {(error) => (
               <View class="gap-1.5">
-                <Text class={`${uiText("sm")} text-destructive`}>安装失败</Text>
+                <Text class={`${uiText("sm")} text-destructive`}>{t("updates.installFailed")}</Text>
                 <ErrorText text={error()} />
               </View>
             )}
@@ -272,15 +282,19 @@ function StageView(props: { update: AppUpdate }) {
       </If>
       <If when={stageOf("queued")}>
         <Frame
-          title={`Suco ${props.update.version} 将在退出时安装`}
+          title={t("updates.queuedTitle", { version: props.update.version })}
           footer={
             <>
-              <Button label="好" onPress={closeUpdateDialog} />
-              <Button label="立即重启安装" variant="primary" onPress={() => void updateActions.restart()} />
+              <Button label={t("common.ok")} onPress={closeUpdateDialog} />
+              <Button
+                label={t("updates.installAndRestart")}
+                variant="primary"
+                onPress={() => void updateActions.restart()}
+              />
             </>
           }
         >
-          <Text class={`${uiText("sm")} text-muted-foreground`}>下次打开 Suco 就是新版本。</Text>
+          <Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.queuedDesc")}</Text>
           <If
             when={orchestration().activeTurns.size + (isDevUpdatePreviewAllowed() ? devPreviewRunningTurns() : 0) > 0}
           >
@@ -302,7 +316,7 @@ function Notes(props: { notes: string | null }) {
             document={cachedMarkdownDocument(notes(), false)}
             selectable
             links="report"
-            contextMenu={WEB_LINK_CONTEXT_MENU}
+            contextMenu={webLinkContextMenu()}
             renderCustom={(node) => <MarkdownCustomNode node={node} folder={null} />}
             onLinkPress={({ url }) => pressLink(url, null)}
             class={`text-foreground ${fontSmoothingClass()}`}
@@ -330,7 +344,7 @@ function AutoChoice() {
         </If>
       }
     >
-      <Text class={`${uiText("sm")} text-foreground`}>以后自动下载并安装更新</Text>
+      <Text class={`${uiText("sm")} text-foreground`}>{t("updates.autoInstallChoice")}</Text>
     </Checkbox>
   );
 }

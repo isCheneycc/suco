@@ -18,7 +18,15 @@ import figtreeSemiBold from "../../assets/fonts/figtree/Figtree-SemiBold.ttf";
 import katagamiMonoItalic from "../../assets/fonts/katagami-mono/KatagamiMono-Italic-wght.ttf";
 import katagamiMono from "../../assets/fonts/katagami-mono/KatagamiMono-wght.ttf";
 import { extractThemeTypography } from "../stores/theme.ts";
-import { lineHeight, type TextRole, type UiSize, uiTextClass, uiWeight } from "../stores/typography.ts";
+import {
+  bodyTextClass,
+  codeMetrics,
+  themedTextStyle,
+  type TextRole,
+  type UiSize,
+  uiTextClass,
+  uiWeight,
+} from "../stores/typography.ts";
 import { customTheme, fontSmoothingClass, typography } from "../stores/ui.ts";
 
 /** The faces registered: one family, its weights and italics (the text picks the face by weight and style). */
@@ -44,8 +52,9 @@ const DEFAULT_CODE_FAMILY = `${katagamiMono}, monospace`;
 const DEFAULT_CODE_FONT = `font-[family-name:${katagamiMono.replaceAll(" ", "_")},monospace]`;
 
 const themeFonts = computed(() => extractThemeTypography(customTheme().theme));
-const effectiveSize = (role: TextRole): number => themeFonts()[`${role}Size`] ?? typography()[role].size;
-const uiStyle = computed(() => ({ size: effectiveSize("ui"), weight: typography().ui.weight }));
+const textStyle = (role: TextRole) => themedTextStyle(role, typography(), themeFonts());
+const uiStyle = computed(() => textStyle("ui"));
+export const codeStyle = computed(() => codeMetrics(typography(), themeFonts()));
 
 /** Apply at the window and each detached popup. Leave the family unset for the native system font. */
 export const uiFont = computed(() => {
@@ -86,16 +95,12 @@ export function codeFont(): string {
 
 /** The replies' body text. Its lines are 1.7 times the size, as the TextView's own (15pt in 25.5pt lines). */
 export function replyText(): string {
-  const size = effectiveSize("reply");
-  const { weight } = typography().reply;
-  return `text-[${size}px] leading-[${lineHeight(size, 1.7)}px] font-[${weight}]`;
+  return bodyTextClass(textStyle("reply"), 1.7);
 }
 
 /** A sent message's text: the replies' size and weight, in tighter lines (a bubble's). */
 export function messageText(): string {
-  const size = effectiveSize("reply");
-  const { weight } = typography().reply;
-  return `text-[${size}px] leading-[${lineHeight(size, 1.6)}px] font-[${weight}]`;
+  return bodyTextClass(textStyle("reply"), 1.6);
 }
 
 /**
@@ -103,7 +108,7 @@ export function messageText(): string {
  * 17pt (then the text's), tables of 14pt in 1.55 lines with 13pt headers.
  */
 export function replyParts() {
-  const size = effectiveSize("reply");
+  const { size } = textStyle("reply");
   const pt = (base: number) => `text-[${Math.round((size * base) / 15)}px]`;
   return {
     heading1: `${pt(27)} leading-[1.25]`,
@@ -119,14 +124,10 @@ export function replyParts() {
 
 /** The composer's text. */
 export function composerText(): string {
-  const size = effectiveSize("composer");
-  const { weight } = typography().composer;
-  return `text-[${size}px] leading-[${lineHeight(size, 1.5)}px] font-[${weight}]`;
+  return bodyTextClass(textStyle("composer"), 1.5);
 }
 
 /** Code's size and weight: inline code and code blocks in the conversation and the composer. */
 export function codeText(): string {
-  const size = effectiveSize("code");
-  const { weight } = typography().code;
-  return `text-[${size}px] font-[${weight}]`;
+  return bodyTextClass(codeStyle());
 }

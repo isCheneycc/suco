@@ -13,6 +13,7 @@ import { removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actio
 import { editQueuedInComposer } from "./Composer.tsx";
 import { isSlashCommand } from "./composerText.ts";
 import { ACTION_ICON, childNotice, UserMessage } from "./Message.tsx";
+import { t, tp } from "../../platform/i18n.ts";
 
 /** The model working in the thread now, by name (the one a steer goes to). */
 function workingModel(threadId: string): string | null {
@@ -39,16 +40,14 @@ function QueuedNotice(props: { entry: QueueEntry; status: QueuedStatus }) {
 function withdraw(entry: QueueEntry) {
   void removeQueued(entry.threadId, entry.id).then((removed) => {
     if (removed) {
-      showToast("已撤回", { action: { label: "撤销", run: () => void restoreQueued(entry.threadId, [entry]) } });
+      showToast(t("queued.withdrawn"), {
+        action: { label: t("queued.undo"), run: () => void restoreQueued(entry.threadId, [entry]) },
+      });
     }
   });
 }
 
-const STATUS_TEXT: Record<Exclude<QueuedStatus, "steering">, string> = {
-  next: "这一轮结束后发送",
-  waiting: "排队中",
-  paused: "已暂停",
-};
+const statusText = (status: Exclude<QueuedStatus, "steering">) => t(`queued.status.${status}`);
 
 /** A model the agent handed the floor (`invite_reply`), waiting its turn: a line, not a message of the user's. */
 function QueuedInvite(props: {
@@ -60,9 +59,11 @@ function QueuedInvite(props: {
     <View class="min-h-[26px] flex-row items-center justify-end gap-1.5 pr-1">
       <Icon name="clock" size={12} class="text-faint" />
       <ProviderIcon provider={props.model.provider} size={13} />
-      <Text class={`${uiText(12.5)} text-faint`}>{`等待 ${modelDisplayName(props.model)} 直接回复`}</Text>
+      <Text class={`${uiText(12.5)} text-faint`}>
+        {t("queued.waitingDirectReply", { model: modelDisplayName(props.model) })}
+      </Text>
       <If when={props.status === "paused"}>
-        <Text class={`${uiText(12.5)} text-faint`}>{STATUS_TEXT.paused}</Text>
+        <Text class={`${uiText(12.5)} text-faint`}>{statusText("paused")}</Text>
       </If>
     </View>
   );
@@ -88,10 +89,13 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   /** Sent to another model for one turn ("本轮 → X"). */
   const guestModel = () => (entry().guest?.invitedBy === "user" ? entry().guest!.model : null);
   const mine = () => entry().origin === "user";
+  const archived = () => (orchestration().threads.get(entry().threadId)?.archivedAt ?? null) !== null;
   const model = () => workingModel(entry().threadId);
   const steering = () => props.status === "steering";
   const status = () =>
-    props.status === "steering" ? `${model() ?? "模型"} 下一步操作前会看到` : STATUS_TEXT[props.status];
+    props.status === "steering"
+      ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
+      : statusText(props.status);
   return (
     <View class="group w-full min-w-0 gap-2">
       <UserMessage
@@ -105,14 +109,14 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
         waiting
       />
       <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
-        <If when={mine() && !steering()}>
+        <If when={mine() && !steering() && !archived()}>
           <View
             class={`shrink-0 flex-row gap-1.5 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
             focusWithinStyle={{ opacity: 1 }}
           >
             <IconButton
               icon="pencil"
-              label="编辑"
+              label={t("queued.edit")}
               size="xs"
               iconSize={ACTION_ICON}
               tooltip
@@ -120,7 +124,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
             />
             <IconButton
               icon="back"
-              label="撤回"
+              label={t("queued.withdraw")}
               size="xs"
               iconSize={ACTION_ICON}
               tooltip
@@ -132,7 +136,9 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
           {(m) => (
             <View class="max-w-full flex-row items-center gap-1">
               <ProviderIcon provider={m().provider} size={13} />
-              <Text class={`${uiText(12.5)} text-muted-foreground`}>{`本轮 → ${modelDisplayName(m())}`}</Text>
+              <Text class={`${uiText(12.5)} text-muted-foreground`}>
+                {t("queued.thisTurnModel", { model: modelDisplayName(m()) })}
+              </Text>
             </View>
           )}
         </If>
@@ -140,15 +146,15 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
           <Icon name={steering() ? "steer" : "clock"} size={12} class="text-faint" />
           <Text class={`min-w-0 shrink ${uiText(12.5)} text-faint`}>{status()}</Text>
         </View>
-        <If when={mine() && !steering() && !isSlashCommand(entry().text) && model()}>
+        <If when={mine() && !steering() && !archived() && !isSlashCommand(entry().text) ? model() : null}>
           {(name) => (
             <BaseButton
-              accessibilityLabel={`引导 ${name()}`}
-              tooltip={`引导 ${name()}`}
+              accessibilityLabel={t("queued.steerModel", { model: name() })}
+              tooltip={t("queued.steerModel", { model: name() })}
               onPress={() => void sendQueuedNow(entry().threadId, entry().id)}
               class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
             >
-              <Text class={`${uiText(12.5)} text-muted-foreground`}>引导</Text>
+              <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("queued.steer")}</Text>
             </BaseButton>
           )}
         </If>
@@ -162,33 +168,46 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
  * they come back held). A held task message stays; stopping its task withdraws it.
  */
 export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[] }) {
+  const archived = () => (orchestration().threads.get(props.threadId)?.archivedAt ?? null) !== null;
   const clearable = () => props.held.filter((e) => e.origin === "user");
   const clear = async () => {
     const removed: QueueEntry[] = [];
     for (const e of clearable()) if (await removeQueued(props.threadId, e.id)) removed.push(e);
     if (removed.length === 0) return;
-    showToast(`已清空 ${removed.length} 条排队消息`, {
-      action: { label: "撤销", run: () => void restoreQueued(props.threadId, removed) },
+    showToast(tp("queued.clearedCount.one", "queued.clearedCount.other", removed.length), {
+      action: { label: t("queued.undo"), run: () => void restoreQueued(props.threadId, removed) },
     });
+  };
+  const heldText = () => {
+    const threadMode = orchestration().threads.get(props.threadId)?.permissionMode;
+    return props.held.some(
+      (e) =>
+        e.pauseReason === "permission_changed" ||
+        (e.expectedPermissionMode != null && threadMode != null && e.expectedPermissionMode !== threadMode),
+    )
+      ? tp("queued.heldPermissionChanged.one", "queued.heldPermissionChanged.other", props.held.length)
+      : tp("queued.heldCount.one", "queued.heldCount.other", props.held.length);
   };
   return (
     <View class="flex-row flex-wrap items-center justify-center gap-1 py-1">
-      <Text class={`${uiText("xs")} text-faint`}>{`排队已暂停，${props.held.length} 条没有发送`}</Text>
-      <BaseButton
-        accessibilityLabel="继续发送"
-        onPress={() => void resumeQueue(props.threadId)}
-        class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
-      >
-        <Text class={`${uiText("xs")} text-muted-foreground`}>继续发送</Text>
-      </BaseButton>
-      <If when={clearable().length > 0}>
+      <Text class={`${uiText("xs")} text-faint`}>{heldText()}</Text>
+      <If when={!archived()}>
         <BaseButton
-          accessibilityLabel="清空"
-          onPress={() => void clear()}
+          accessibilityLabel={t("queued.resumeSending")}
+          onPress={() => void resumeQueue(props.threadId)}
           class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
         >
-          <Text class={`${uiText("xs")} text-muted-foreground`}>清空</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.resumeSending")}</Text>
         </BaseButton>
+        <If when={clearable().length > 0}>
+          <BaseButton
+            accessibilityLabel={t("queued.clear")}
+            onPress={() => void clear()}
+            class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+          >
+            <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.clear")}</Text>
+          </BaseButton>
+        </If>
       </If>
     </View>
   );

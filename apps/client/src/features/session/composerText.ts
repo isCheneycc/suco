@@ -15,6 +15,7 @@ import {
 } from "@suco/protocol";
 import { fuzzyFilter } from "@suco/shared";
 import type { ProviderSkillPrefix } from "../../stores/providerMeta.ts";
+import { tr } from "../../stores/i18n.ts";
 import { withoutProvider } from "./mentions.ts";
 
 /**
@@ -49,6 +50,7 @@ export type SucoAction =
   | { type: "clear" }
   /** `/fork`: a new conversation with this one's record so far; the dialog asks where it goes. */
   | { type: "fork" }
+  | { type: "worktree" }
   /** `/side` (`/btw`): this conversation's read-only side chat, in the side panel. */
   | { type: "side" }
   /** `/goal`: puts `/goal ` in the composer for the condition; the message sets the goal. */
@@ -81,19 +83,19 @@ export type MenuEntry =
 
 /** The group title a menu entry shows under. */
 export function entryGroup(entry: MenuEntry): string {
-  if (entry.kind === "suco") return "Suco 命令";
+  if (entry.kind === "suco") return tr("composerMenu.group.suco");
   if (entry.group) return entry.group;
   switch (entry.tag.kind) {
     case "command":
-      return "原生命令";
+      return tr("composerMenu.group.native");
     case "skill":
-      return "Skills";
+      return tr("composerMenu.group.skills");
     case "model":
-      return "交给模型";
+      return tr("composerMenu.group.model");
     case "file":
-      return "文件";
+      return tr("composerMenu.group.file");
     case "thread":
-      return "会话";
+      return tr("composerMenu.group.thread");
   }
 }
 
@@ -126,13 +128,15 @@ export function shouldTriggerAt(prevChar: string, query: string): boolean {
 export function sucoEntries(
   models: readonly ModelInfo[],
   selection: ModelSelection,
-  options: { inConversation: boolean; goal?: boolean; side?: boolean } = { inConversation: false },
+  options: { inConversation: boolean; goal?: boolean; side?: boolean; worktree?: "enable" | "cancel" } = {
+    inConversation: false,
+  },
 ): MenuEntry[] {
   const entries: MenuEntry[] = models.map((m) => ({
     kind: "suco",
     key: `suco:model:${m.id}`,
     label: `/model ${m.label}`,
-    detail: m.id === selection.model ? "当前模型" : "切换模型",
+    detail: m.id === selection.model ? tr("composerMenu.currentModel") : tr("composerMenu.switchModel"),
     action: { type: "model", model: m.id },
   }));
   const info = models.find((m) => m.id === selection.model);
@@ -143,7 +147,7 @@ export function sucoEntries(
       kind: "suco",
       key: "suco:fast",
       label: "/fast",
-      detail: `关闭 ${current?.label ?? selection.speed}`,
+      detail: tr("composerMenu.turnOffSpeed", { label: current?.label ?? selection.speed }),
       action: { type: "speed", speed: null },
     });
   } else if (tier) {
@@ -151,16 +155,24 @@ export function sucoEntries(
       kind: "suco",
       key: "suco:fast",
       label: "/fast",
-      detail: `开启 ${tier.label}`,
+      detail: tr("composerMenu.turnOnSpeed", { label: tier.label }),
       action: { type: "speed", speed: tier.id },
     });
   }
+  if (!options.inConversation && options.worktree)
+    entries.unshift({
+      key: "suco:worktree",
+      kind: "suco",
+      label: "/worktree",
+      detail: options.worktree === "enable" ? tr("branchPicker.new") : tr("branchPicker.cancel"),
+      action: { type: "worktree" },
+    });
   if (options.side) return entries;
   entries.push({
     kind: "suco",
     key: "suco:goal",
     label: "/goal",
-    detail: "设定目标，持续工作直到达成",
+    detail: tr("composerMenu.goalDetail"),
     action: { type: "goal" },
     atStart: true,
   });
@@ -169,25 +181,52 @@ export function sucoEntries(
       kind: "suco",
       key: "suco:goal-clear",
       label: "/goal clear",
-      detail: "结束目标",
+      detail: tr("composerMenu.endGoalDetail"),
       action: { type: "endGoal" },
       atStart: true,
     });
   }
   if (options.inConversation) {
     entries.push(
-      { kind: "suco", key: "suco:compact", label: "/compact", detail: "压缩上下文", action: { type: "compact" } },
-      { kind: "suco", key: "suco:clear", label: "/clear", detail: "清空上下文，重新开始", action: { type: "clear" } },
-      { kind: "suco", key: "suco:fork", label: "/fork", detail: "复制前文，分叉出新会话", action: { type: "fork" } },
-      { kind: "suco", key: "suco:side", label: "/side", detail: SIDE_DETAIL, action: { type: "side" } },
-      { kind: "suco", key: "suco:btw", label: "/btw", detail: SIDE_DETAIL, action: { type: "side" } },
+      {
+        kind: "suco",
+        key: "suco:compact",
+        label: "/compact",
+        detail: tr("composerMenu.compactDetail"),
+        action: { type: "compact" },
+      },
+      {
+        kind: "suco",
+        key: "suco:clear",
+        label: "/clear",
+        detail: tr("composerMenu.clearDetail"),
+        action: { type: "clear" },
+      },
+      {
+        kind: "suco",
+        key: "suco:fork",
+        label: "/fork",
+        detail: tr("composerMenu.forkDetail"),
+        action: { type: "fork" },
+      },
+      {
+        kind: "suco",
+        key: "suco:side",
+        label: "/side",
+        detail: tr("composerMenu.sideDetail"),
+        action: { type: "side" },
+      },
+      {
+        kind: "suco",
+        key: "suco:btw",
+        label: "/btw",
+        detail: tr("composerMenu.sideDetail"),
+        action: { type: "side" },
+      },
     );
   }
   return entries;
 }
-
-/** What `/side` and `/btw` do, in the `/` list. */
-const SIDE_DETAIL = "打开只读旁聊，不污染主对话";
 
 /** How the provider calls a skill from the text (`/` or `$` from `capabilities.skillPrefix`). */
 export function skillText(skillPrefix: ProviderSkillPrefix, name: string): string {
@@ -196,12 +235,14 @@ export function skillText(skillPrefix: ProviderSkillPrefix, name: string): strin
 
 function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): MenuEntry {
   const text = skillText(skillPrefix, command.name);
-  const source = command.source ? `（${command.source}）` : "";
+  const baseDetail = command.description || tr("composerMenu.skillFallback");
   return {
     kind: "tag",
     key: `skill:${command.name}`,
     label: command.argumentHint ? `${text} ${command.argumentHint}` : text,
-    detail: `${command.description || "Skill"}${source}`,
+    detail: command.source
+      ? tr("composerMenu.skillSource", { detail: baseDetail, source: command.source })
+      : baseDetail,
     tag: { kind: "skill", text, label: text, detail: command.description },
   };
 }
@@ -226,7 +267,7 @@ function nativeCommandEntries(commands: readonly NativeCommand[] | null): MenuEn
         kind: "tag",
         key: `command:${command.name}`,
         label: command.argumentHint ? `${text} ${command.argumentHint}` : text,
-        detail: command.description || "命令",
+        detail: command.description || tr("composerMenu.commandFallback"),
         tag: { kind: "command", text, label: text, detail: command.description },
       };
     });
@@ -446,6 +487,38 @@ export interface DocNode {
   content?: DocNode[];
   text?: string;
   marks?: { type: string; attrs?: Record<string, unknown> }[];
+}
+
+export const TRIGGER_PREFIXES = [" ", "，", "。", "、", "：", "；", "！", "？", "（", "(", "["];
+
+/** Pasted local commands keep the user's inline tags and punctuation. Ignore blank trailing paragraphs. */
+export function consumeWorktreeCommand(doc: DocNode): DocNode | null {
+  const blocks = doc.content ?? [];
+  const meaningful = (n: DocNode) => n.type !== "hardBreak" && (n.type !== "text" || !!n.text?.trim());
+  let i = blocks.length - 1;
+  while (i >= 0 && blocks[i]?.type === "paragraph" && !(blocks[i]?.content ?? []).some(meaningful)) i--;
+  const last = blocks[i];
+  if (last?.type !== "paragraph" || !last.content) return null;
+  const line = last.content;
+  const end = line.findLastIndex(meaningful);
+  const tail = line[end];
+  if (tail?.type !== "text" || !tail.text || tail.marks?.length) return null;
+  const match = /\/worktree\s*$/i.exec(tail.text);
+  if (!match) return null;
+  const prev =
+    match.index > 0
+      ? tail.text[match.index - 1]
+      : line[end - 1]?.type === "hardBreak"
+        ? "\n"
+        : line[end - 1]?.text?.at(-1);
+  if (prev === undefined ? end > 0 : !TRIGGER_PREFIXES.includes(prev) && !/\s/.test(prev)) return null;
+  const text = tail.text.slice(0, match.index).trimEnd();
+  const content = line.slice(0, end);
+  if (text) content.push({ ...tail, text });
+  else if (content.at(-1)?.type === "hardBreak") content.pop();
+  const before = blocks.slice(0, i);
+  if (content.length || !before.length) before.push({ ...last, content });
+  return { ...doc, content: before };
 }
 
 export const TAG_NODE = "tag";

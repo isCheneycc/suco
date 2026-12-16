@@ -1,20 +1,22 @@
+import { visibleConversation } from "../../stores/workbenchState.ts";
 // Rollback, "编辑并重发" and fork: the requests behind the message actions, `/fork` and ⌘K, and the
 // dialogs' state. What they offer and say is `stores/rewind.ts`.
 import { randomUUID } from "crypto";
 import { signal } from "nsh";
-import type { FrozenRestore, Item, ModelSelection, RpcResult } from "@suco/protocol";
+import type { FrozenRestore, Item, ModelSelection, RpcResult, UiLocale } from "@suco/protocol";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import { rewindOpenings, PendingRollbackEdits, REWIND_REFUSALS, rollbackSettlement } from "../../stores/rewind.ts";
 import { showToast } from "../../stores/toast.ts";
-import { mainView, sideView, openThread } from "../../stores/ui.ts";
+import { mainView, openThread } from "../../stores/ui.ts";
 import { revealChildConversation } from "../threads/actions.ts";
+import { activeLocale, t } from "../../platform/i18n.ts";
 
 /** A refusal in the app's words, else `prefix` with the Host's message. */
 export function rewindFailure(error: unknown, prefix: string): string {
   const known = error instanceof RequestError && error.reason ? REWIND_REFUSALS[error.reason] : undefined;
-  return known ?? `${prefix}：${describeFailure(error)}`;
+  return known ?? t("session.actionFailed", { action: prefix, error: describeFailure(error) });
 }
 
 /** The message "编辑并重发" puts back in the composer once the conversation is rolled back to before it. */
@@ -48,7 +50,9 @@ export async function openRollback(threadId: string, fromTurnId: string, edit: E
     preview = await connection.request("thread.rollbackPreview", { threadId, fromTurnId });
   } catch (error) {
     if (!current() || !attempt.current()) return;
-    showToast(rewindFailure(error, edit ? "无法编辑并重发" : "无法回滚"), { tone: "error" });
+    showToast(rewindFailure(error, edit ? t("session.cannotEditResend") : t("session.cannotRollback")), {
+      tone: "error",
+    });
     return;
   }
   if (!current() || !attempt.current()) return;
@@ -61,7 +65,10 @@ export async function openFrozenRestore(threadId: string) {
   const current = deviceCache.capture();
   const active = () => {
     const view = mainView();
-    return current() && ((view.kind === "thread" && view.threadId === threadId) || sideView()?.threadId === threadId);
+    return (
+      current() &&
+      ((view.kind === "thread" && view.threadId === threadId) || visibleConversation()?.threadId === threadId)
+    );
   };
   if (!active() || rollbackDialog() || forkDialog()) return;
   const attempt = beginOpening();
@@ -70,13 +77,13 @@ export async function openFrozenRestore(threadId: string) {
     if (active() && attempt.current() && frozenRestore)
       frozenDialog.set({ frozen: frozenRestore, commandId: randomUUID() });
   } catch (error) {
-    if (active() && attempt.current()) showToast(rewindFailure(error, "解除冻结"), { tone: "error" });
+    if (active() && attempt.current()) showToast(rewindFailure(error, t("session.unfreezeFailed")), { tone: "error" });
   }
 }
 export async function releaseFrozen(planId: string, commandId: string) {
   const current = deviceCache.capture();
   await connection.request("restore.resolveFrozen", { commandId, planId });
-  if (current()) showToast("已解除目录冻结");
+  if (current()) showToast(t("session.unfreezeSuccess"));
 }
 
 export async function resolveFrozen(dialog: NonNullable<ReturnType<typeof rollbackDialog>>) {
@@ -125,7 +132,7 @@ export async function rollBack(
       }
     }
     const unknown = error instanceof RequestError && (error.code === "connection_lost" || error.code === "timeout");
-    return { ok: false, error: rewindFailure(error, "回滚失败"), unknown };
+    return { ok: false, error: rewindFailure(error, t("session.rollbackFailed")), unknown };
   }
 }
 
@@ -158,7 +165,7 @@ export function applyCommittedEditOnce(
   if (!claimed) return false;
   if (orchestration().threads.has(claimed.threadId)) {
     apply(claimed.edit);
-    if (notify) showToast("已回滚，原消息已放回输入框");
+    if (notify) showToast(t("session.rolledBackToComposer"));
   }
   return true;
 }
@@ -252,6 +259,7 @@ export interface ForkAttempt {
   threadId: string;
   asChild: boolean;
   title: string;
+  locale: UiLocale;
 }
 
 export const newForkAttempt = (asChild: boolean, title: string): ForkAttempt => ({
@@ -259,6 +267,7 @@ export const newForkAttempt = (asChild: boolean, title: string): ForkAttempt => 
   threadId: randomUUID(),
   asChild,
   title: title.trim(),
+  locale: activeLocale(),
 });
 
 /**
@@ -278,10 +287,11 @@ export async function forkConversation(
       throughTurnId,
       title: attempt.title,
       asChild: attempt.asChild,
+      locale: attempt.locale,
     });
   } catch (error) {
     const unknown = error instanceof RequestError && (error.code === "connection_lost" || error.code === "timeout");
-    return { ok: false, error: rewindFailure(error, "分叉失败"), unknown };
+    return { ok: false, error: rewindFailure(error, t("session.forkFailed")), unknown };
   }
   if (attempt.asChild) revealChildConversation(sourceThreadId, attempt.threadId);
   else openThread(attempt.threadId);

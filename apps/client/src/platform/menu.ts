@@ -1,12 +1,14 @@
 // The native macOS application menu: Settings under the app menu, conversation/project/group actions
 // under File, and the standard Edit and Window roles so custom menus do not drop platform editing or window keys.
-import { effect } from "nsh";
+import { effect, untracked } from "nsh";
 import { Menu, Window } from "nsh/desktop";
+import { onboardingOpen } from "../features/onboarding/actions.ts";
 import { openPalette } from "../features/palette/actions.ts";
 import { openAddProject } from "../features/projects/actions.ts";
 import { openSettings } from "../features/settings/actions.ts";
 import { openNewGroup } from "../features/threads/actions.ts";
 import { openHome, windowOpen } from "../stores/ui.ts";
+import { t } from "./i18n.ts";
 import { recordingShortcut, shortcuts } from "./shortcuts.ts";
 
 /** Brings the main window forward (reopening it when closed to the menu bar) and runs `action` once it is open. */
@@ -24,15 +26,21 @@ export function revealWindow(action?: () => void): void {
   action?.();
 }
 
-/** Keeps the application menu in sync with the user's shortcuts; drops custom shortcuts while recording one. */
+const runWhenReady = (action: () => void) => () => {
+  if (untracked(onboardingOpen)) return;
+  revealWindow(action);
+};
+
+/** Keeps the application menu in sync with the user's shortcuts; drops custom shortcuts while recording or onboarding. */
 export function startApplicationMenu(): void {
   effect(() => {
     const recording = recordingShortcut() !== null;
+    const onboarding = onboardingOpen();
     const keys = shortcuts();
     // Idempotent actions keep their shortcuts on the native menu; ⌘K toggles the palette in keymap (AppShell and
     // Composer), so "搜索与命令…" leaves its menu shortcut unset to avoid double-triggering or breaking close.
-    const settingsShortcut = recording ? null : keys.settings;
-    const newChatShortcut = recording ? null : keys.newChat;
+    const settingsShortcut = recording || onboarding ? null : keys.settings;
+    const newChatShortcut = recording || onboarding ? null : keys.newChat;
     Menu.setApplicationMenu([
       {
         label: "Suco",
@@ -40,9 +48,10 @@ export function startApplicationMenu(): void {
           { role: "about" },
           { type: "separator" },
           {
-            label: "设置…",
+            label: t("menu.settings"),
+            disabled: onboarding,
             ...(settingsShortcut ? { shortcut: settingsShortcut } : {}),
-            onSelect: () => revealWindow(() => openSettings()),
+            onSelect: runWhenReady(() => openSettings()),
           },
           { type: "separator" },
           { role: "hide" },
@@ -53,23 +62,24 @@ export function startApplicationMenu(): void {
         ],
       },
       {
-        label: "文件",
+        label: t("menu.file"),
         submenu: [
           {
-            label: "新对话",
+            label: t("menu.newSession"),
+            disabled: onboarding,
             ...(newChatShortcut ? { shortcut: newChatShortcut } : {}),
-            onSelect: () => revealWindow(openHome),
+            onSelect: runWhenReady(openHome),
           },
-          { label: "搜索与命令…", onSelect: () => revealWindow(openPalette) },
+          { label: t("menu.commandPalette"), disabled: onboarding, onSelect: runWhenReady(openPalette) },
           { type: "separator" },
-          { label: "添加项目…", onSelect: () => revealWindow(() => openAddProject()) },
-          { label: "新建分组…", onSelect: () => revealWindow(() => openNewGroup()) },
+          { label: t("menu.addProject"), disabled: onboarding, onSelect: runWhenReady(() => openAddProject()) },
+          { label: t("menu.newGroup"), disabled: onboarding, onSelect: runWhenReady(() => openNewGroup()) },
           { type: "separator" },
           { role: "close" },
         ],
       },
       {
-        label: "编辑",
+        label: t("menu.edit"),
         submenu: [
           { role: "undo" },
           { role: "redo" },
@@ -81,7 +91,7 @@ export function startApplicationMenu(): void {
         ],
       },
       {
-        label: "窗口",
+        label: t("menu.window"),
         submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "toggleFullScreen" }],
       },
     ]);

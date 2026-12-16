@@ -1,3 +1,5 @@
+import { Menu as DesktopMenu } from "nsh/desktop";
+import { openAttachment } from "../workbench/openFile.ts";
 import { deviceCache } from "../../stores/host.ts";
 // Images in a conversation: thumbnails, and the preview a
 // thumbnail opens, the picture on a dark backdrop with its name under it, its size behind an info button, and the
@@ -8,6 +10,7 @@ import { type Signal, batch, cleanup, effect, Image, keymap, signal, Text, untra
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
 import { type ResourceRef, resourceKey, resourceName } from "@suco/protocol";
 import {
+  PressSurface,
   ToastHost,
   Icon,
   type IconName,
@@ -20,6 +23,7 @@ import {
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { clearImageFailure } from "./imageRetry.ts";
 import { connection, describeFailure } from "../../services/host.ts";
+import { deferredError } from "../../stores/errors.ts";
 import {
   estimatedPreviewRoom,
   matchesPreviewRoom,
@@ -27,12 +31,14 @@ import {
   previewDrawnSize,
   type Size,
 } from "./imagePreviewLayout.ts";
+import { t } from "../../platform/i18n.ts";
 
 /** An image to preview: an attachment the Host keeps, or one a reply shows from a URL of its own. */
 export type PreviewImage =
   | {
       attachment: ResourceRef;
       tool?: boolean;
+      threadId?: string;
       localUrl?: string;
       /** Takes it out of the composer (an image not sent yet). */
       remove?: () => void;
@@ -62,7 +68,7 @@ function attemptFor(id: string) {
 /** Acquire on each mount, preview change, reconnect or retry. Never reuse a thumbnail ticket for a later preview. */
 function imageSource(current: () => PreviewImage) {
   const url = signal<string | null>(null);
-  const error = signal<string | null>(null);
+  const error = signal<unknown | null>(null);
   effect(() => {
     const image = current();
     error.set(null);
@@ -101,7 +107,7 @@ function imageSource(current: () => PreviewImage) {
     const endpoint = connection.contentEndpoint();
     url.set(null);
     if (!endpoint) {
-      if (connection.capabilities()?.actions.readImages === false) error.set("没有权限读取这个会话");
+      if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
     let active = true;
@@ -114,11 +120,18 @@ function imageSource(current: () => PreviewImage) {
         if (active && valid()) url.set(value);
       },
       (reason) => {
-        if (active && valid()) error.set(describeFailure(reason));
+        if (active && valid()) error.set(reason);
       },
     );
   });
-  return { url, failure: () => error() ?? failureOf(url()) };
+  return {
+    url,
+    failure: () => {
+      const e = error();
+      if (e !== null) return e === "" ? "" : describeFailure(e);
+      return failureOf(url());
+    },
+  };
 }
 
 /**
@@ -170,7 +183,8 @@ function rememberFailure(url: string, message: string) {
   if (failures().get(url) !== reason) failures.set(new Map(failures()).set(url, reason));
 }
 /** What a failure says: why, when the message told more than the URL. */
-const failureText = (reason: string) => (reason ? `图片加载失败：${reason}` : "图片加载失败");
+const failureText = (reason: string) =>
+  reason ? t("images.loadFailedWithReason", { reason }) : t("images.loadFailed");
 const sizeOf = (key: string) => sizes().get(key) ?? null;
 const failureOf = (url: string | null) => (url === null ? null : (failures().get(url) ?? null));
 
@@ -206,6 +220,7 @@ export function ImageThumb(props: {
   dim?: boolean;
   label: string;
   onPress: (takeFlight?: TakeFlight) => void;
+  onPin?: () => void;
 }) {
   const valid = deviceCache.capture();
   const key = () => resourceKey(props.attachment);
@@ -241,46 +256,59 @@ export function ImageThumb(props: {
     props.onPress(takeFlight);
   };
   return (
-    <BaseButton
-      accessibilityLabel={props.label}
-      tooltip={failure() === null ? undefined : failureText(failure()!)}
-      onPress={press}
-      class={`items-center justify-center overflow-hidden border border-foreground/10 bg-secondary ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
+    <View
       style={{ width: width(), height: props.height }}
+      tooltip={failure() === null ? undefined : failureText(failure()!)}
+      onContextMenu={
+        props.onPin
+          ? (e) => {
+              void DesktopMenu.popup(
+                [{ label: t("images.pinToRight"), onSelect: () => props.onPin?.() }],
+                e.pagePosition,
+              );
+            }
+          : undefined
+      }
     >
-      <If
-        when={failure() === null ? url() : null}
-        else={
-          <If when={failure() !== null}>
-            <FailedMark />
-          </If>
-        }
+      <PressSurface
+        accessibilityLabel={props.label}
+        onPress={(e) => (e.modifiers.shift && props.onPin ? props.onPin() : press())}
+        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 bg-secondary ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
       >
-        {(src) => (
-          <Image
-            src={src()}
-            fadeDuration={0}
-            onLoad={({ size }) => {
-              if (valid()) rememberSize(key(), size);
-            }}
-            onError={({ message }) => {
-              if (valid()) rememberFailure(src(), message);
-            }}
-            style={{ width: "100%", height: "100%", objectFit: "cover", opacity: props.dim ? 0.6 : 1 }}
-          />
-        )}
-      </If>
-      <Each of={[markerKey()]} key={(k) => k}>
-        {(k) => (
-          <View
-            sharedElement={k()}
-            importantForAccessibility="no"
-            class="absolute inset-0"
-            style={{ pointerEvents: "none" }}
-          />
-        )}
-      </Each>
-    </BaseButton>
+        <If
+          when={failure() === null ? url() : null}
+          else={
+            <If when={failure() !== null}>
+              <FailedMark />
+            </If>
+          }
+        >
+          {(src) => (
+            <Image
+              src={src()}
+              fadeDuration={0}
+              onLoad={({ size }) => {
+                if (valid()) rememberSize(key(), size);
+              }}
+              onError={({ message }) => {
+                if (valid()) rememberFailure(src(), message);
+              }}
+              style={{ width: "100%", height: "100%", objectFit: "cover", opacity: props.dim ? 0.6 : 1 }}
+            />
+          )}
+        </If>
+        <Each of={[markerKey()]} key={(k) => k}>
+          {(k) => (
+            <View
+              sharedElement={k()}
+              importantForAccessibility="no"
+              class="absolute inset-0"
+              style={{ pointerEvents: "none" }}
+            />
+          )}
+        </Each>
+      </PressSurface>
+    </View>
   );
 }
 
@@ -293,13 +321,14 @@ function FailedMark() {
  * under its row (`start`).
  */
 export function MessageImages(props: {
+  threadId: string;
   images: readonly ResourceRef[];
   tool?: boolean;
   align?: "start" | "end";
   dim?: boolean;
   class?: string;
 }) {
-  const shown = () => props.images.map((attachment) => ({ attachment, tool: props.tool }));
+  const shown = () => props.images.map((attachment) => ({ attachment, tool: props.tool, threadId: props.threadId }));
   return (
     <If when={props.images.length > 0}>
       <View
@@ -311,7 +340,8 @@ export function MessageImages(props: {
               attachment={image()}
               height={props.images.length > 2 ? 60 : 84}
               dim={props.dim}
-              label={`预览 ${resourceName(image())}`}
+              label={t("attachments.previewNamed", { name: resourceName(image()) })}
+              onPin={() => openAttachment(props.threadId, image(), true, props.tool)}
               onPress={(takeFlight) => openPreview(shown(), index(), takeFlight)}
             />
           )}
@@ -355,7 +385,7 @@ export function ImagePreview() {
           <>
             <ModalMark onClose={closePreview} />
             <Dialog
-              accessibilityLabel="图片预览"
+              accessibilityLabel={t("images.previewTitle")}
               animation="fade"
               onOpen={() => dialogOpened.set(true)}
               onCancel={closePreview}
@@ -486,15 +516,33 @@ function PreviewBody(props: {
         class="min-h-[52px] flex-row items-center justify-end gap-3 pr-3 pt-2.5"
         style={{ pointerEvents: "box-none" }}
       >
-        <If when={removable()}>
-          <PreviewButton icon="trash" label="移除这张图片" onPress={remove} />
+        <If when={managedImage()?.threadId}>
+          <BaseButton
+            accessibilityLabel={t("images.pinToRight")}
+            class="h-8 flex-row items-center gap-1 rounded-lg px-2 hover:bg-white/15"
+            onPress={() => {
+              const image = managedImage();
+              if (image?.threadId && openAttachment(image.threadId, image.attachment, true, image.tool)) closePreview();
+            }}
+          >
+            <Icon name="pin" size={16} class="text-white" />
+            <Text class="text-sm text-white">{t("images.pinToRight")}</Text>
+          </BaseButton>
         </If>
-        <PreviewButton icon="close" label="关闭预览" onPress={closePreview} />
+        <If when={removable()}>
+          <PreviewButton icon="trash" label={t("images.removeThisImage")} onPress={remove} />
+        </If>
+        <PreviewButton icon="close" label={t("images.closePreview")} onPress={closePreview} />
       </View>
       <View class="flex-1 flex-row items-center pt-3" style={{ pointerEvents: "box-none" }}>
         <View class="w-[60px] items-center" style={{ pointerEvents: "box-none" }}>
           <If when={many()}>
-            <PreviewButton icon="chevronLeft" label="上一张" disabled={props.index === 0} onPress={() => go(-1)} />
+            <PreviewButton
+              icon="chevronLeft"
+              label={t("images.previousImage")}
+              disabled={props.index === 0}
+              onPress={() => go(-1)}
+            />
           </If>
         </View>
         <View
@@ -530,11 +578,11 @@ function PreviewBody(props: {
               <View class="items-center gap-3" onPress={() => {}}>
                 <Text class={`${uiText("sm")} text-white/80`}>{error()}</Text>
                 <BaseButton
-                  accessibilityLabel="重试"
+                  accessibilityLabel={t("common.retry")}
                   onPress={() => retry(current(), url())}
                   class="rounded-lg border border-white/30 px-3 py-1.5 hover:bg-white/15"
                 >
-                  <Text class={`${uiText("sm")} text-white`}>重试</Text>
+                  <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
                 </BaseButton>
               </View>
             )}
@@ -544,7 +592,7 @@ function PreviewBody(props: {
           <If when={many()}>
             <PreviewButton
               icon="chevronRight"
-              label="下一张"
+              label={t("images.nextImage")}
               disabled={props.index === props.images.length - 1}
               onPress={() => go(1)}
             />
@@ -566,7 +614,7 @@ function PreviewBody(props: {
               popupStyle={infoOrigin.style()}
               popupStartingClass={POPUP_STARTING}
               popupEndingClass={POPUP_ENDING}
-              trigger={<PreviewButton icon="info" label="图片信息" selected={infoOpen()} />}
+              trigger={<PreviewButton icon="info" label={t("images.imageInfo")} selected={infoOpen()} />}
             >
               <Each of={info()} key={(line) => line}>
                 {(line) => <Text class={`${uiText(12.5)} text-white/85`}>{line()}</Text>}
@@ -642,7 +690,7 @@ function PreviewPicture(props: {
             </If>
             <If when={props.settled && (!shown() || !props.drawn)}>
               <View class="absolute inset-0 items-center justify-center">
-                <Text class={`${uiText("sm")} text-white/60`}>正在加载…</Text>
+                <Text class={`${uiText("sm")} text-white/60`}>{t("images.loading")}</Text>
               </View>
             </If>
           </View>

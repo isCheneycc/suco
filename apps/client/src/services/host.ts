@@ -1,7 +1,8 @@
 // The app's single Host connection (one WebSocket for every subscription).
 import { appInfo } from "nsh";
+import { describeError } from "../stores/errors.ts";
 import { streamHandlers } from "../stores/host.ts";
-import { HostConnection, RequestError } from "./connection.ts";
+import { HostConnection } from "./connection.ts";
 import { resolveHostCommand } from "./hostCommand.ts";
 
 export const connection = new HostConnection(resolveHostCommand(), streamHandlers, {
@@ -9,8 +10,7 @@ export const connection = new HostConnection(resolveHostCommand(), streamHandler
   echoHostLogs: appInfo().development,
 });
 
-/** A user-facing line for a failed request: the Host's own message, kept raw. */
+/** A user-facing line for a failed request: translates known stable error codes while keeping raw diagnostic context. */
 export function describeFailure(error: unknown): string {
-  if (error instanceof RequestError) return error.reason ? `${error.reason}: ${error.message}` : error.message;
-  return error instanceof Error ? error.message : String(error);
+  return describeError(error);
 }

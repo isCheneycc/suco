@@ -1,6 +1,6 @@
 // Reactive bridge for sidebar unread activity (`stores/sidebarActivity.ts`): listens to orchestration events and resets
 // from startup so cold-start replay stays silent, while post-bootstrap background completions and failures light up
-// sidebar rows until viewed in `mainView` or `sideView`.
+// sidebar rows until viewed in `mainView` or `visibleConversation`.
 import { effect, signal, untracked } from "nsh";
 import { onOrchestrationEvent, onOrchestrationReset, orchestration, orchestrationSync } from "../../stores/host.ts";
 import {
@@ -11,19 +11,20 @@ import {
   syncSidebarActivityBaseline,
   visibleThreadIds,
 } from "../../stores/sidebarActivity.ts";
-import { mainView, sideMaximized, sideView, windowOpen } from "../../stores/ui.ts";
+import { panel, visibleConversation } from "../../stores/workbenchState.ts";
+import { mainView, windowOpen } from "../../stores/ui.ts";
 
 export const sidebarActivity = signal<SidebarActivityState>(EMPTY_SIDEBAR_ACTIVITY);
 
 let started = false;
 
 /** Reactive read of the threads actually visible to the user (used by both event handling and view-restore clearing). */
-function readVisibleThreads(): ReadonlySet<string> {
+export function readVisibleThreads(): ReadonlySet<string> {
   return visibleThreadIds({
     windowOpen: windowOpen(),
     mainView: mainView(),
-    sideView: sideView(),
-    sideMaximized: sideMaximized(),
+    visibleConversation: visibleConversation(),
+    mainCovered: panel().coversMain,
   });
 }
 

@@ -6,6 +6,7 @@ import { AlertDialog } from "nsh/base";
 import type { ClientCommand, Project, Thread, ThreadGroup } from "@suco/protocol";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
+import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import { shortName, threadsInGroup } from "../../stores/groups.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
@@ -23,25 +24,30 @@ async function run(command: ClientCommand, failure: string, quiet: readonly stri
     return { ok: true };
   } catch (error) {
     const reason = error instanceof RequestError ? error.reason : null;
-    if (reason === null || !quiet.includes(reason))
-      showToast(`${failure}：${describeFailure(error)}`, { tone: "error" });
+    if (reason === null || !quiet.includes(reason)) {
+      const sep = activeLocale() === "en" ? ": " : "：";
+      showToast(`${failure}${sep}${describeFailure(error)}`, { tone: "error" });
+    }
     return { ok: false, reason };
   }
 }
 
 /** Running turns are stopped before a delete commits, which can take the provider a moment. */
 function stoppingNotice(running: number): number | null {
-  return running > 0 ? showToast(`正在停止 ${running} 个运行中的会话…`) : null;
+  return running > 0 ? showToast(tp("threads.stoppingRunning.one", "threads.stoppingRunning.other", running)) : null;
 }
 
 export function renameThread(thread: Thread, title: string) {
   const trimmed = title.trim();
   if (trimmed === thread.title) return;
-  void run({ type: "thread.rename", threadId: thread.id, title: trimmed }, "重命名失败");
+  void run({ type: "thread.rename", threadId: thread.id, title: trimmed }, t("threads.renameFailed"));
 }
 
 export function setPinned(thread: Thread, pinned: boolean) {
-  void run({ type: "thread.setPinned", threadId: thread.id, pinned }, pinned ? "置顶失败" : "取消置顶失败");
+  void run(
+    { type: "thread.setPinned", threadId: thread.id, pinned },
+    pinned ? t("threads.pinFailed") : t("threads.unpinFailed"),
+  );
 }
 
 /**
@@ -51,7 +57,7 @@ export function setPinned(thread: Thread, pinned: boolean) {
 export async function setPromoted(thread: Thread, promoted: boolean): Promise<void> {
   const outcome = await run(
     { type: "thread.setPromoted", threadId: thread.id, promoted },
-    promoted ? "提到侧边栏失败" : "移出侧边栏失败",
+    promoted ? t("threads.promoteFailed") : t("threads.demoteFailed"),
   );
   if (!outcome.ok || !promoted || thread.parentThreadId === null) return;
   const top = topRowOf(orchestration(), thread.parentThreadId);
@@ -67,36 +73,54 @@ export function revealChildConversation(parentId: string, childThreadId: string)
 
 /** Archives with an undo toast; asks first whether children go too. */
 export async function archiveThread(thread: Thread) {
-  const children = descendantsOf(orchestration(), thread.id).filter((t) => t.archivedAt === null);
+  const children = descendantsOf(orchestration(), thread.id).filter((item) => item.archivedAt === null);
   let includeChildren = false;
   if (children.length > 0) {
     const { action } = await AlertDialog.show({
-      title: "归档会话",
-      description: `这个会话有 ${children.length} 个子会话，要一起归档吗？保留的子会话会标为「父会话已归档」。`,
+      title: t("threads.archiveTitle"),
+      description: tp("threads.archiveWithChildrenDesc.one", "threads.archiveWithChildrenDesc.other", children.length),
       actions: [
-        { id: "all", label: "一起归档" },
-        { id: "one", label: "只归档这个会话" },
-        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "all", label: t("threads.archiveAll") },
+        { id: "one", label: t("threads.archiveOnlyThis") },
+        { id: "cancel", label: t("common.cancel"), role: "cancel" },
       ],
       closeOnEscape: true,
     });
     if (action !== "all" && action !== "one") return;
     includeChildren = action === "all";
   }
-  if (!(await run({ type: "thread.archive", threadId: thread.id, includeChildren }, "归档失败")).ok) return;
-  showToast(includeChildren ? `已归档会话和 ${children.length} 个子会话` : "已归档", {
-    action: {
-      label: "撤销",
-      run: () => void run({ type: "thread.unarchive", threadId: thread.id, withArchivedWith: true }, "撤销归档失败"),
+  if (!(await run({ type: "thread.archive", threadId: thread.id, includeChildren }, t("threads.archiveFailed"))).ok)
+    return;
+  showToast(
+    includeChildren
+      ? tp("threads.archivedWithChildrenDone.one", "threads.archivedWithChildrenDone.other", children.length)
+      : t("threads.archivedDone"),
+    {
+      action: {
+        label: t("threads.undo"),
+        run: () =>
+          void run(
+            { type: "thread.unarchive", threadId: thread.id, withArchivedWith: true },
+            t("threads.undoArchiveFailed"),
+          ),
+      },
     },
-  });
+  );
 }
 
 /** Restores an archived conversation with the threads archived along with it, in one command. */
 export async function unarchiveThread(thread: Thread): Promise<void> {
-  const along = descendantsOf(orchestration(), thread.id).filter((t) => t.archivedWith === thread.id);
-  if (!(await run({ type: "thread.unarchive", threadId: thread.id, withArchivedWith: true }, "恢复失败")).ok) return;
-  showToast(along.length > 0 ? `已恢复会话和 ${along.length} 个子会话` : "已恢复");
+  const along = descendantsOf(orchestration(), thread.id).filter((item) => item.archivedWith === thread.id);
+  if (
+    !(await run({ type: "thread.unarchive", threadId: thread.id, withArchivedWith: true }, t("threads.restoreFailed")))
+      .ok
+  )
+    return;
+  showToast(
+    along.length > 0
+      ? tp("threads.restoredWithChildrenDone.one", "threads.restoredWithChildrenDone.other", along.length)
+      : t("threads.restoredDone"),
+  );
 }
 
 type DeletionTarget = { kind: "thread"; thread: Thread } | { kind: "project"; project: Project };
@@ -112,7 +136,7 @@ const ASK_AGAIN = ["deletion_scope_changed", "restart_required"];
  * run on it, the delete is refused and confirmed again with how many the restart interrupts.
  */
 async function confirmDeletion(target: DeletionTarget): Promise<void> {
-  const failure = target.kind === "thread" ? "删除失败" : "移除项目失败";
+  const failure = target.kind === "thread" ? t("threads.deleteFailed") : t("projects.removeFailed");
   let preview;
   try {
     preview = await connection.request(
@@ -122,27 +146,49 @@ async function confirmDeletion(target: DeletionTarget): Promise<void> {
         : { kind: "project", projectId: target.project.id },
     );
   } catch (error) {
-    showToast(`${failure}：${describeFailure(error)}`, { tone: "error" });
+    const sep = activeLocale() === "en" ? ": " : "：";
+    showToast(`${failure}${sep}${describeFailure(error)}`, { tone: "error" });
     return;
   }
   const lines =
     target.kind === "thread"
       ? [
-          "对话和委派记录会一起删除，无法恢复。",
-          ...(preview.threads > 1 ? [`将同时删除 ${preview.threads - 1} 个子会话。`] : []),
+          t("threads.deleteDesc"),
+          ...(preview.threads > 1
+            ? [tp("threads.deleteChildrenDesc.one", "threads.deleteChildrenDesc.other", preview.threads - 1)]
+            : []),
         ]
-      : [preview.threads > 0 ? `将删除 ${preview.threads} 个会话，磁盘上的文件不受影响。` : "磁盘上的文件不受影响。"];
-  if (preview.running > 0) lines.push(`${preview.running} 个运行中的会话会先停止。`);
+      : [
+          preview.threads > 0
+            ? tp("projects.removeWithThreads.one", "projects.removeWithThreads.other", preview.threads)
+            : t("projects.removeKeepFiles"),
+        ];
+  if (preview.running > 0)
+    lines.push(tp("threads.deleteStopRunningDesc.one", "threads.deleteStopRunningDesc.other", preview.running));
   if (preview.restart && preview.restart.othersRunning > 0) {
     const name = providerDisplayName(preview.restart.provider, providers());
-    lines.push(`强制停止需要重启 ${name} 进程，会中断另外 ${preview.restart.othersRunning} 个运行中的 ${name} 会话。`);
+    lines.push(
+      tp(
+        "threads.deleteRestartProviderDesc.one",
+        "threads.deleteRestartProviderDesc.other",
+        preview.restart.othersRunning,
+        {
+          name,
+        },
+      ),
+    );
   }
   const { action } = await AlertDialog.show({
-    title: target.kind === "thread" ? "删除会话" : `移除项目「${target.project.name}」`,
-    description: lines.join(""),
+    title:
+      target.kind === "thread" ? t("threads.deleteTitle") : t("projects.removeTitle", { name: target.project.name }),
+    description: lines.join(activeLocale() === "en" ? " " : ""),
     actions: [
-      { id: "delete", label: target.kind === "thread" ? "删除" : "移除", role: "destructive" },
-      { id: "cancel", label: "取消", role: "cancel" },
+      {
+        id: "delete",
+        label: target.kind === "thread" ? t("threads.delete") : t("projects.removeAction"),
+        role: "destructive",
+      },
+      { id: "cancel", label: t("common.cancel"), role: "cancel" },
     ],
     closeOnEscape: true,
   });
@@ -174,17 +220,17 @@ export function deleteThread(thread: Thread): Promise<void> {
 
 export async function renameProject(project: Project) {
   const { action, value } = await AlertDialog.show({
-    title: "重命名项目",
+    title: t("projects.renameTitle"),
     actions: [
-      { id: "cancel", label: "取消", role: "cancel" },
-      { id: "save", label: "保存" },
+      { id: "cancel", label: t("common.cancel"), role: "cancel" },
+      { id: "save", label: t("threads.save") },
     ],
     input: { defaultValue: project.name, selectTextOnFocus: true, required: true },
     closeOnEscape: true,
   });
   const name = value?.trim() ?? "";
   if (action !== "save" || name === "" || name === project.name) return;
-  void run({ type: "project.rename", projectId: project.id, name }, "重命名项目失败");
+  void run({ type: "project.rename", projectId: project.id, name }, t("projects.renameFailed"));
 }
 
 export function removeProject(project: Project): Promise<void> {
@@ -255,9 +301,9 @@ export function renameGroup(group: ThreadGroup, name: string): Promise<DialogOut
 export async function moveToGroup(thread: Thread, group: Pick<ThreadGroup, "id" | "name"> | null): Promise<void> {
   const outcome = await run(
     { type: "thread.setGroup", threadId: thread.id, groupId: group?.id ?? null },
-    "更新分组失败",
+    t("threads.groupMoveFailed"),
   );
-  if (outcome.ok) showToast(group ? `已移入「${group.name}」` : "已移出分组");
+  if (outcome.ok) showToast(group ? t("threads.groupMovedIn", { name: group.name }) : t("threads.groupMovedOut"));
 }
 
 /**
@@ -268,15 +314,15 @@ export async function deleteGroup(group: ThreadGroup): Promise<void> {
   if (threadsInGroup(orchestration(), group.id) > 0) {
     const { action } = await AlertDialog.show({
       // A native alert wraps its title: a long name is cut so it stays one line.
-      title: `删除分组「${shortName(group.name)}」？`,
-      description: "分组内的对话不会被删除，会回到各自的项目下。",
+      title: t("threads.groupDeleteTitle", { name: shortName(group.name) }),
+      description: t("threads.groupDeleteDesc"),
       actions: [
-        { id: "delete", label: "删除分组", role: "destructive" },
-        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "delete", label: t("sidebar.deleteGroup"), role: "destructive" },
+        { id: "cancel", label: t("common.cancel"), role: "cancel" },
       ],
       closeOnEscape: true,
     });
     if (action !== "delete") return;
   }
-  void run({ type: "group.delete", groupId: group.id }, "删除分组失败");
+  void run({ type: "group.delete", groupId: group.id }, t("threads.groupDeleteFailed"));
 }

@@ -27,6 +27,7 @@ import {
   ThinkingOrb,
 } from "../../components/index.ts";
 import { type ModelSelection, type Turn } from "@suco/protocol";
+import { describeFailure } from "../../services/host.ts";
 import {
   type ConversationRow,
   findRows,
@@ -39,11 +40,14 @@ import { createRowMemo, endMark, newMessageSince } from "../../stores/messageRow
 import { conversations, loadOlder, openConversation, retryConversation } from "../../stores/conversations.ts";
 import { liveItems, liveVersionOf, orchestration } from "../../stores/host.ts";
 import { locateStep } from "../../stores/delegations.ts";
-import { conversationWidthClass, drawers } from "../../stores/ui.ts";
+import { savePosition } from "../../stores/workbench.ts";
+import { shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
+import { conversationWidthClass } from "../../stores/ui.ts";
 import {
   dismissLocate,
   locating,
   locatingHere,
+  locateLabel,
   retryableLocateIn,
   retryLocate,
   rowKeyOf,
@@ -65,9 +69,8 @@ import { ToolGroup } from "./ToolGroup.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { bindFocusedFindKeys, type Pane, registerPaneList } from "./panes.ts";
+import { activeLocale, t } from "../../platform/i18n.ts";
 
-/** A side chat: it sees the conversation so far and changes nothing unless the user lets it. */
-const SIDE_EMPTY_HINT = "基于当前对话前文，默认不修改文件";
 /** Within this of the end (pt) the list follows the conversation as it grows; further up it stays where it is. */
 const FOLLOW_WITHIN = 24;
 /** With nothing at work, the way back to the end shows only this far up (pt): a little scroll is not reading back. */
@@ -117,15 +120,15 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
  * One row. A recycled cell shows another row by key: its content is made again then, so what a row keeps of its
  * own (a form's values, an expanded block) never carries over to the next.
  */
-function Row(props: { row: ConversationRow; found: boolean }) {
+function Row(props: { threadId: string; row: ConversationRow; found: boolean }) {
   return (
     <Each of={[props.row.key]} key={(key) => key}>
-      {() => <RowContent row={props.row} found={props.found} />}
+      {() => <RowContent threadId={props.threadId} row={props.row} found={props.found} />}
     </Each>
   );
 }
 
-function RowContent(props: { row: ConversationRow; found: boolean }) {
+function RowContent(props: { threadId: string; row: ConversationRow; found: boolean }) {
   const row = () => props.row;
   // The row for the model at work when nothing is, or a same-model normal handoff with nothing to announce: of no height.
   const empty = () => {
@@ -195,6 +198,7 @@ function RowContent(props: { row: ConversationRow; found: boolean }) {
       <If when={rowOf(row(), "episode")}>
         {(r) => (
           <EpisodeRow
+            threadId={props.threadId}
             episodeId={r().episodeId}
             live={r().live}
             spinning={r().spinning}
@@ -235,9 +239,12 @@ function Thinking() {
       <View class="w-4 shrink-0 items-center justify-center">
         <ThinkingOrb size={16} />
       </View>
-      <If when={!reduceMotion()} else={<Text class={`${uiText("sm", 400, 20)} text-faint`}>正在思考</Text>}>
+      <If
+        when={!reduceMotion()}
+        else={<Text class={`${uiText("sm", 400, 20)} text-faint`}>{t("conversation.thinking")}</Text>}
+      >
         <ShimmerText
-          text="正在思考"
+          text={t("conversation.thinking")}
           class={`${uiText("sm", 400, 20)} text-faint`}
           lightClass={`${uiText("sm", 400, 20)} text-foreground`}
         />
@@ -251,7 +258,7 @@ function Divider() {
   return (
     <View class="flex-row items-center gap-3 py-2">
       <View class="h-px flex-1 bg-border" />
-      <Text class={`${uiText("xs")} text-faint`}>上下文已清空，下面是新的对话</Text>
+      <Text class={`${uiText("xs")} text-faint`}>{t("messageList.contextClearedDivider")}</Text>
       <View class="h-px flex-1 bg-border" />
     </View>
   );
@@ -267,16 +274,22 @@ function switchNoticeSegments(turn: Turn, from: ModelSelection | null, otherConv
   let rest = "";
   if (handoff?.uncertain) {
     // Being handed over, or never confirmed: the next message starts over with the whole conversation.
-    rest = "交接未确认";
+    rest = t("messageList.handoffUncertain");
   } else if (handoff?.fromParent) {
     // The first turn of a child conversation started with its parent's summary.
-    rest = "已带上父会话摘要";
+    rest = t("messageList.handoffFromParent");
   } else if (!moved && handoff?.mode === "full" && !otherConversation) {
     // The same model starting over: its conversation could not go on (gone, or too full for what it missed). Not
     // a model speaking as a guest (or back from one) in a conversation of its own: that one is just new.
-    rest = `${modelLabel(turn.model)} 已重建上下文`;
+    rest = t("messageList.contextRebuilt", { model: modelLabel(turn.model) });
   }
-  if (moved) return ["已切换至 ", LOGO, ` ${modelLabel(turn.model)}${rest ? `，${rest}` : ""}`];
+  if (moved) {
+    return [
+      t("messageList.switchedToPrefix"),
+      LOGO,
+      ` ${modelLabel(turn.model)}${rest ? `${t("checklist.listJoiner")}${rest}` : ""}`,
+    ];
+  }
   if (rest !== "") return [rest];
   return [];
 }
@@ -304,7 +317,7 @@ const modelLabel = (selection: ModelSelection) => modelDisplayName(selection);
 
 /** Abnormal handoff note for a guest turn; normal handoffs stay quiet so the header stays light. */
 function guestHandoffText(turn: Turn): string | null {
-  return turn.handoff?.uncertain ? "交接未确认" : null;
+  return turn.handoff?.uncertain ? t("messageList.handoffUncertain") : null;
 }
 
 /**
@@ -315,8 +328,10 @@ function GuestHeader(props: { turn: Turn }) {
   const guest = () => props.turn.guest!;
   const how = () => {
     const g = guest();
-    if (g.invitedBy === "user") return "仅本轮发言";
-    return g.inviter ? `${modelLabel(g.inviter)} 邀请发言` : "受邀发言";
+    if (g.invitedBy === "user") return t("messageList.guestOnceOnly");
+    return g.inviter
+      ? t("messageList.guestInvitedBy", { inviter: modelLabel(g.inviter) })
+      : t("messageList.guestInvited");
   };
   return (
     <View class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5 pt-1">
@@ -361,13 +376,14 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     liveVersionOf(props.threadId);
     const o = orchestration();
     const ordered = entries();
+    const locale = activeLocale();
     return memo(
-      [current, ordered, o],
+      [current, ordered, o, locale],
       current,
       () => ({
         state: current,
         entries: ordered,
-        tasks: [...o.tasks.values()].filter((t) => t.requesterThreadId === props.threadId),
+        tasks: [...o.tasks.values()].filter((task) => task.requesterThreadId === props.threadId),
         pending: o.pendingRequests.get(props.threadId) ?? [],
         clearPending: o.threads.get(props.threadId)?.contextClearPending === true,
         queue: o.queues.get(props.threadId) ?? [],
@@ -440,9 +456,31 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // `maintainVisibleContentPosition`), and the way back shows; `far` is past `FAR` (where it shows with nothing at work).
   const away = signal(false);
   const far = signal(false);
+  // Store only the last reading offset, never answer fields or a list instance. The owner and tab id
+  // are captured before teardown so a late unmount cannot write into another owner's stack.
+  const stack = props.pane === "side" ? untracked(workbench) : null;
+  const id = stack?.activeTabId;
+  const readingThread = props.threadId;
+  const previous = id != null ? stack?.positions.get(id) : undefined;
+  let reading = previous?.targetThreadId === readingThread ? previous.y : null;
+  if (stack && id != null) {
+    const owner = stack.ownerThreadId;
+    cleanup(() => updateWorkbench((s) => savePosition(s, id, readingThread, reading), owner));
+  }
+  const restoreY = reading;
+  let restored = restoreY === null;
+  effect(() => {
+    if (restored || restoreY === null || !state() || !rows().length) return;
+    const timer = setTimeout(() => {
+      restored = true;
+      list?.scrollToOffset({ offset: restoreY, animated: false });
+    }, 0);
+    cleanup(() => clearTimeout(timer));
+  });
   const onScroll = (e: { offset: { y: number }; contentSize: { height: number }; size: { height: number } }) => {
     const distance = e.contentSize.height - e.size.height - e.offset.y;
     const isAway = distance > FOLLOW_WITHIN;
+    if (restored) reading = isAway ? e.offset.y : null;
     if (isAway !== untracked(away)) away.set(isAway);
     const isFar = distance > FAR;
     if (isFar !== untracked(far)) far.set(isFar);
@@ -504,8 +542,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           matched.rows.map((r) => r.key),
           true,
         );
-      // As a drawer the panel covers the conversation: out of the way, now that there is something to see.
-      if (drawers().right) drawers.set({ ...drawers(), right: false });
       highlighted.set(matched.key);
       if (unhighlight) clearTimeout(unhighlight);
       unhighlight = setTimeout(() => highlighted.set(null), 2000);
@@ -521,13 +557,15 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const older = (): OlderPages => {
     const current = load();
     if (finding() === null || current?.status !== "ready" || !current.state.hasMore) return { state: "done" };
-    return current.olderError ? { state: "failed", error: current.olderError } : { state: "loading" };
+    return current.olderError !== null
+      ? { state: "failed", error: describeFailure(current.olderError) }
+      : { state: "loading" };
   };
   effect(() => {
     const f = finding();
     const current = load();
     if (!f || f.query.trim() === "" || current?.status !== "ready") return;
-    if (current.state.hasMore && !current.loadingOlder && !current.olderError) {
+    if (current.state.hasMore && !current.loadingOlder && current.olderError === null) {
       untracked(() => void loadOlder(props.threadId));
     }
   });
@@ -536,8 +574,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       <If when={failure()}>
         {(failed) => (
           <ErrorState
-            title={failed().forbidden ? "没有权限读取这个会话" : "会话记录加载失败"}
-            error={failed().error}
+            title={failed().forbidden ? t("messageList.noReadPermission") : t("messageList.loadHistoryFailed")}
+            error={describeFailure(failed().error)}
             onRetry={
               failed().forbidden
                 ? undefined
@@ -547,7 +585,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         )}
       </If>
       <If when={load()?.status === "loading"}>
-        <Hint text="正在加载…" class="px-6 py-8 text-center" />
+        <Hint text={t("images.loading")} class="px-6 py-8 text-center" />
       </If>
       <MessageLocateStatus threadId={props.threadId} />
       <If when={load()?.status === "ready"}>
@@ -584,12 +622,18 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           onLoadMoreAtStart={() => void loadOlder(props.threadId)}
           empty={
             <If when={orchestration().threads.get(props.threadId)?.origin === "side"}>
-              <Hint text={SIDE_EMPTY_HINT} class="px-6 py-8 text-center" />
+              <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
             </If>
           }
           header={<OlderStatus threadId={props.threadId} />}
         >
-          {(row) => <Row row={row()} found={row().key === foundKey() || row().key === highlighted()} />}
+          {(row) => (
+            <Row
+              threadId={props.threadId}
+              row={row()}
+              found={row().key === foundKey() || row().key === highlighted()}
+            />
+          )}
         </List>
         <BackToEnd shown={showBack()} fresh={fresh()} onPress={() => list?.scrollToEnd({ animated: false })} />
       </If>
@@ -601,7 +645,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
 function MessageLocateStatus(props: { threadId: string }) {
   // Only over the conversation it is in: not over the side panel's while the main one locates.
   const here = () => {
-    const l = locatingHere("item");
+    // Keep loading, errors and retry visible after uncovering main closes the delegations drawer.
+    const tab = shownTab();
+    const listShown = tab?.kind === "delegations" && tab.inspectedChildId === null;
+    const l = locatingHere("item") ?? (listShown ? null : locatingHere("task"));
     return l?.threadId === props.threadId ? l : null;
   };
   return (
@@ -612,17 +659,7 @@ function MessageLocateStatus(props: { threadId: string }) {
             <Text
               class={`min-w-0 flex-1 ${uiText("xs")} ${l().phase === "failed" ? "text-destructive" : "text-muted-foreground"}`}
             >
-              {(() => {
-                const current = l();
-                switch (current.phase) {
-                  case "loading":
-                    return "正在定位消息…";
-                  case "failed":
-                    return `定位消息失败：${current.error}`;
-                  case "notFound":
-                    return "对话里找不到这条消息";
-                }
-              })()}
+              {locateLabel(l())}
             </Text>
             <If
               when={(() => {
@@ -630,9 +667,9 @@ function MessageLocateStatus(props: { threadId: string }) {
                 return c.phase === "failed" && c.retry !== null;
               })()}
             >
-              <Button label="重试" variant="ghost" onPress={retryLocate} />
+              <Button label={t("common.retry")} variant="ghost" onPress={retryLocate} />
             </If>
-            <IconButton icon="close" label="关闭提示" size="xs" onPress={dismissLocate} />
+            <IconButton icon="close" label={t("delegations.dismissNotice")} size="xs" onPress={dismissLocate} />
           </View>
         </View>
       )}
@@ -677,8 +714,8 @@ function FindBar(props: {
     <View class="absolute right-6 top-2 z-10 flex-row items-center gap-1 rounded-lg border border-border bg-popover px-2 py-1 shadow-md">
       <Input
         ref={props.fieldRef}
-        accessibilityLabel="在会话中查找"
-        placeholder="查找"
+        accessibilityLabel={t("messageList.findInSessionA11y")}
+        placeholder={t("messageList.findPlaceholder")}
         autoFocus
         value={props.query}
         onChange={({ value }) => props.onQuery(value)}
@@ -695,7 +732,9 @@ function FindBar(props: {
         class={`w-14 text-center ${uiText("xs")} ${props.older.state === "failed" ? "text-destructive" : "text-faint"}`}
         tooltip={
           props.older.state === "failed" ? (
-            <Text class={`${uiFont()} ${uiText("xs")}`}>{`更早的消息加载失败：${props.older.error}`}</Text>
+            <Text class={`${uiFont()} ${uiText("xs")}`}>
+              {t("messageList.olderLoadFailed", { error: props.older.error })}
+            </Text>
           ) : undefined
         }
       >
@@ -704,16 +743,16 @@ function FindBar(props: {
           : props.position !== null
             ? `${props.position}/${props.total}${props.older.state === "done" ? "" : "+"}`
             : props.older.state === "loading"
-              ? "查找中…"
+              ? t("messageList.searching")
               : props.older.state === "failed"
-                ? "加载失败"
-                : "无结果"}
+                ? t("messageList.loadFailed")
+                : t("messageList.noResults")}
       </Text>
       <If when={props.older.state === "failed" && props.query.trim() !== ""}>
-        <Button label="重试" variant="ghost" onPress={props.onRetry} />
+        <Button label={t("common.retry")} variant="ghost" onPress={props.onRetry} />
       </If>
-      <Button label="下一个" variant="ghost" onPress={() => props.onStep(1)} />
-      <IconButton icon="close" label="关闭查找" size="sm" onPress={props.onClose} />
+      <Button label={t("messageList.nextMatch")} variant="ghost" onPress={() => props.onStep(1)} />
+      <IconButton icon="close" label={t("messageList.closeFind")} size="sm" onPress={props.onClose} />
     </View>
   );
 }
@@ -730,7 +769,7 @@ function BackToEnd(props: { shown: boolean; fresh: boolean; onPress: () => void 
       >
         <IconButton
           icon="arrowDown"
-          label={props.fresh ? "回到底部，有新消息" : "回到底部"}
+          label={props.fresh ? t("messageList.backToBottomFresh") : t("messageList.backToBottom")}
           tooltip
           onPress={props.onPress}
           class="rounded-full border border-border bg-popover shadow-md"
@@ -752,10 +791,12 @@ function OlderStatus(props: { threadId: string }) {
   return (
     <View class="items-center py-2">
       <If when={load()?.loadingOlder}>
-        <Text class={`${uiText("xs")} text-faint`}>正在加载更早的消息…</Text>
+        <Text class={`${uiText("xs")} text-faint`}>{t("messageList.loadingOlder")}</Text>
       </If>
-      <If when={load()?.olderError}>
-        {(error) => <Text class={`${uiText("xs")} text-destructive`}>{`更早的消息加载失败：${error()}`}</Text>}
+      <If when={load()?.olderError !== null && load()?.olderError !== undefined}>
+        <Text class={`${uiText("xs")} text-destructive`}>
+          {t("messageList.olderLoadFailed", { error: describeFailure(load()?.olderError) })}
+        </Text>
       </If>
     </View>
   );

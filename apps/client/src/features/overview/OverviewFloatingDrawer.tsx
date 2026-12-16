@@ -1,13 +1,15 @@
+import { visibleConversation } from "../../stores/workbenchState.ts";
 // The overview over the conversation: when the right column holds something else, or the window is narrow,
 // the top bar's overview tool opens it as a small drawer at the conversation's right edge, the right column left as
 // it is. No dimming: a press anywhere else in the conversation closes it, as do Esc, the tool again, another Tab.
 import { cleanup, createMotion, effect, type MotionSpec, signal, untracked, View, windowSize } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { orchestration } from "../../stores/host.ts";
-import { floatingOverviewThreadId } from "../../stores/panelMode.ts";
-import { RIGHT_PANEL, sideView } from "../../stores/ui.ts";
+import { floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
+import { RIGHT_PANEL } from "../../stores/ui.ts";
 import { overviewFloatingShown, overviewPinnedThreadId, overviewPopoverOpen } from "../../layouts/panels.ts";
 import { OverviewPanel } from "./OverviewPanel.tsx";
+import { t } from "../../platform/i18n.ts";
 
 /** Its gap to the conversation's right edge and top (the top bar's border). */
 const INSET = 10;
@@ -79,7 +81,7 @@ function FloatingCard(props: { thread: Thread; leaving: boolean; onGone: () => v
   // ⌘K pinned it to), else this one (a side chat is this conversation's aside). What it shows and does go to that one.
   const looked = () => {
     const threads = orchestration().threads;
-    const id = floatingOverviewThreadId(props.thread.id, sideView(), overviewPinnedThreadId(), (threadId) =>
+    const id = floatingOverviewThreadId(props.thread.id, visibleConversation(), overviewPinnedThreadId(), (threadId) =>
       threads.has(threadId),
     );
     return threads.get(id) ?? props.thread;
@@ -101,7 +103,7 @@ function FloatingCard(props: { thread: Thread; leaving: boolean; onGone: () => v
         pointerEvents: props.leaving ? "none" : "auto",
       }}
       role="dialog"
-      accessibilityLabel="概览"
+      accessibilityLabel={t("overview.title")}
     >
       <OverviewPanel thread={shown()} maxHeight={maxHeight()} onNavigate={close} />
     </View>

@@ -18,7 +18,8 @@ import {
   rollbackSettlement,
 } from "../../stores/rewind.ts";
 import { showToast } from "../../stores/toast.ts";
-import { UNTITLED } from "../threads/ThreadList.tsx";
+import { untitledSession } from "../../stores/sidebarModel.ts";
+import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import { editSentInComposer, putBackSentInComposer } from "./Composer.tsx";
 import {
   applyCommittedEditOnce,
@@ -52,7 +53,7 @@ function DialogHeader(props: { title: string; subtitle?: string | null; onClose:
           {(s) => <Text class={`line-clamp-1 ${uiText("xs")} text-muted-foreground`}>{s()}</Text>}
         </If>
       </View>
-      <IconButton icon="close" size="sm" label="关闭" onPress={props.onClose} />
+      <IconButton icon="close" size="sm" label={t("common.close")} onPress={props.onClose} />
     </View>
   );
 }
@@ -81,7 +82,7 @@ function FrozenFiles(props: { frozen: FrozenRestore }) {
   return (
     <>
       <If when={!canRelease(props.frozen)}>
-        <Text class={`${uiText("sm")} text-muted-foreground`}>仅发起恢复的设备或有写入权限的管理员可解除冻结</Text>
+        <Text class={`${uiText("sm")} text-muted-foreground`}>{t("rewindDialog.unfreezePermissionHint")}</Text>
       </If>
       <Scroll class="max-h-[160px] shrink rounded-lg border border-border" contentClass="gap-1 px-3 py-2">
         <Each of={props.frozen.affectedFiles}>
@@ -115,7 +116,7 @@ function FrozenRestoreDialog() {
       await releaseFrozen(dialog.frozen.planId, dialog.commandId);
       if (dialog === frozenDialog()) closeFrozen();
     } catch (e) {
-      if (dialog === frozenDialog()) error.set(rewindFailure(e, "解除冻结"));
+      if (dialog === frozenDialog()) error.set(rewindFailure(e, t("rewindDialog.unfreezeTitle")));
     } finally {
       if (dialog === frozenDialog()) resolving.set(false);
     }
@@ -127,26 +128,26 @@ function FrozenRestoreDialog() {
           <ModalMark onClose={closeFrozen} />
           <Dialog
             animation="fade"
-            accessibilityLabel="解除冻结"
+            accessibilityLabel={t("rewindDialog.unfreezeTitle")}
             onOpenChange={({ open }) => {
               if (!open) closeFrozen();
             }}
             backdropClass="bg-black/30"
             class={`${DIALOG_CLASS} max-h-[92%] ${uiFont()}`}
           >
-            <DialogHeader title="解除冻结" onClose={closeFrozen} />
+            <DialogHeader title={t("rewindDialog.unfreezeTitle")} onClose={closeFrozen} />
             <View class="min-h-0 shrink gap-2">
               <Text class={`${uiText("sm")} text-foreground`}>{rollbackSettlement(d().frozen.status).warning}</Text>
               <FrozenFiles frozen={d().frozen} />
               <If when={error()}>{(e) => <Text class={`${uiText("sm")} text-destructive`}>{e()}</Text>}</If>
             </View>
             <View class="shrink-0 flex-row justify-end gap-2">
-              <Button size="sm" label="取消" variant="secondary" onPress={closeFrozen} />
+              <Button size="sm" label={t("common.cancel")} variant="secondary" onPress={closeFrozen} />
               <If when={canRelease(d().frozen)}>
                 <Button
                   variant="primary"
                   size="sm"
-                  label="解除冻结"
+                  label={t("rewindDialog.unfreezeTitle")}
                   busy={resolving()}
                   onPress={() => void confirm()}
                 />
@@ -201,7 +202,7 @@ function RollbackConfirmation() {
     try {
       await resolveFrozen(dialog);
     } catch (e) {
-      if (rollbackDialog()?.opening === dialog.opening) error.set(rewindFailure(e, "解除冻结"));
+      if (rollbackDialog()?.opening === dialog.opening) error.set(rewindFailure(e, t("rewindDialog.unfreezeTitle")));
     } finally {
       if (rollbackDialog()?.opening === dialog.opening) resolving.set(false);
     }
@@ -253,8 +254,9 @@ function RollbackConfirmation() {
     // Answered: nothing left to settle.
     unanswered.set(false);
     close();
-    if (result.files !== null) showToast(`已回滚，并恢复了 ${result.files} 个文件`);
-    else if (!dialog.edit) showToast("已回滚");
+    if (result.files !== null) {
+      showToast(tp("rewindDialog.rolledBackWithFiles.one", "rewindDialog.rolledBackWithFiles.other", result.files));
+    } else if (!dialog.edit) showToast(t("rewindDialog.rolledBack"));
   };
   return (
     <If when={rollbackDialog()}>
@@ -267,10 +269,11 @@ function RollbackConfirmation() {
             edit: edit !== null,
             hasAttachments: (edit?.message.resources.length ?? 0) > 0,
             filesUnavailable: preview.frozenRestore ? null : preview.filesUnavailable,
+            filesUnavailableReason: preview.frozenRestore ? null : (preview.filesUnavailableReason ?? null),
             restoringFiles: restore() ? (preview.files?.files ?? []) : [],
           });
         };
-        const title = () => (d().edit ? "编辑并重发" : "回滚对话");
+        const title = () => (d().edit ? t("rewindDialog.editResendTitle") : t("rewindDialog.rollbackTitle"));
         return (
           <>
             <ModalMark onClose={close} />
@@ -297,7 +300,7 @@ function RollbackConfirmation() {
                           <Button
                             size="sm"
                             variant="secondary"
-                            label="解除冻结"
+                            label={t("rewindDialog.unfreezeTitle")}
                             busy={resolving()}
                             disabled={busy()}
                             onPress={() => void resolve()}
@@ -324,9 +327,13 @@ function RollbackConfirmation() {
                           </If>
                         }
                       >
-                        <Text
-                          class={`min-w-0 shrink ${uiText("sm")} text-foreground`}
-                        >{`同时把 ${f().total} 个文件恢复到该回合开始前`}</Text>
+                        <Text class={`min-w-0 shrink ${uiText("sm")} text-foreground`}>
+                          {tp(
+                            "rewindDialog.restoreFilesOption.one",
+                            "rewindDialog.restoreFilesOption.other",
+                            f().total,
+                          )}
+                        </Text>
                       </Checkbox>
                       <If when={restore()}>
                         <Scroll
@@ -338,7 +345,7 @@ function RollbackConfirmation() {
                           </Each>
                         </Scroll>
                         <Text class={`${uiText("xs")} text-muted-foreground`}>
-                          这些文件会还原到该回合开始前；若其间被其他会话或外部改动，将取消文件恢复。
+                          {t("rewindDialog.restoreFilesHint")}
                         </Text>
                       </If>
                     </View>
@@ -347,14 +354,16 @@ function RollbackConfirmation() {
                 <If when={error()}>{(e) => <Text class={`${uiText("sm")} text-destructive`}>{e()}</Text>}</If>
                 <If when={unanswered()}>
                   <Text class={`${uiText("xs")} text-muted-foreground`}>
-                    {`未收到结果，再点「${d().edit ? "回滚并编辑" : "回滚"}」会按原设置重试`}
+                    {t("rewindDialog.unansweredRetryHint", {
+                      action: d().edit ? t("rewindDialog.rollbackAndEdit") : t("rewindDialog.rollbackAction"),
+                    })}
                   </Text>
                 </If>
               </View>
               <View class="shrink-0 flex-row justify-end gap-2">
-                <Button label="取消" variant="secondary" onPress={close} />
+                <Button label={t("common.cancel")} variant="secondary" onPress={close} />
                 <Button
-                  label={d().edit ? "回滚并编辑" : "回滚"}
+                  label={d().edit ? t("rewindDialog.rollbackAndEdit") : t("rewindDialog.rollbackAction")}
                   variant="destructive"
                   busy={busy()}
                   disabled={resolving()}
@@ -369,10 +378,7 @@ function RollbackConfirmation() {
   );
 }
 
-const PLACES: readonly { asChild: boolean; label: string }[] = [
-  { asChild: true, label: "作为子会话" },
-  { asChild: false, label: "作为独立会话" },
-];
+const PLACES: readonly boolean[] = [true, false];
 
 export function ForkDialog() {
   const asChild = signal(true);
@@ -419,7 +425,7 @@ export function ForkDialog() {
       <ModalMark onClose={close} />
       <Dialog
         animation="fade"
-        accessibilityLabel="分叉会话"
+        accessibilityLabel={t("rewindDialog.forkTitle")}
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
@@ -427,36 +433,40 @@ export function ForkDialog() {
         class={`${DIALOG_CLASS} ${uiFont()}`}
       >
         <DialogHeader
-          title="分叉会话"
-          subtitle={source() ? `从「${source()!.title || UNTITLED}」复制前文` : null}
+          title={t("rewindDialog.forkTitle")}
+          subtitle={source() ? t("rewindDialog.forkSubtitle", { title: source()!.title || untitledSession() }) : null}
           onClose={close}
         />
-        <RadioGroup accessibilityLabel="放在哪里" axis="vertical" class="gap-1">
+        <RadioGroup accessibilityLabel={t("rewindDialog.forkDestinationA11y")} axis="vertical" class="gap-1">
           <Each of={PLACES}>
             {(place) => {
-              const disabled = () => pending() !== null || (place().asChild && !underAllowed());
+              const disabled = () => pending() !== null || (place() && !underAllowed());
               return (
                 <Radio
-                  checked={chosen() === place().asChild}
+                  checked={chosen() === place()}
                   disabled={disabled()}
-                  onChange={() => asChild.set(place().asChild)}
+                  onChange={() => asChild.set(place())}
                   class="group h-9 flex-row items-center gap-2.5 rounded-lg border border-border px-3 hover:bg-accent checked:border-primary disabled:opacity-50"
                 >
                   <View class="size-4 items-center justify-center rounded-full border border-input group-checked:border-primary">
                     <View class="size-2 rounded-full bg-transparent group-checked:bg-primary" />
                   </View>
-                  <Text class={`${uiText("sm")} text-foreground`}>{place().label}</Text>
+                  <Text class={`${uiText("sm")} text-foreground`}>
+                    {place() ? t("rewindDialog.forkAsChild") : t("rewindDialog.forkAsIndependent")}
+                  </Text>
                 </Radio>
               );
             }}
           </Each>
         </RadioGroup>
         <If when={!underAllowed()}>
-          <Text class={`${uiText("xs")} text-muted-foreground`}>当前会话已归档，只能作为独立会话</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>{t("rewindDialog.forkArchivedOnlyIndependent")}</Text>
         </If>
         <Input
-          accessibilityLabel="分叉标题"
-          placeholder={forkTitle(source()?.title ?? "") || "标题（可选）"}
+          accessibilityLabel={t("rewindDialog.forkTitleInputA11y")}
+          placeholder={
+            forkTitle(source()?.title ?? "", undefined, activeLocale()) || t("rewindDialog.forkTitleOptional")
+          }
           maxLength={200}
           value={pending()?.title ?? title()}
           readonly={pending() !== null}
@@ -469,17 +479,23 @@ export function ForkDialog() {
           <View class="flex-row items-center gap-2">
             <View class="size-1.5 rounded-full bg-muted-foreground" />
             <Text class={`min-w-0 flex-1 ${uiText("xs")} text-muted-foreground`}>
-              当前回合还在运行，只复制到上一个完成的回合
+              {t("rewindDialog.forkRunningWarning")}
             </Text>
           </View>
         </If>
         <If when={error()}>{(e) => <Text class={`${uiText("sm")} text-destructive`}>{e()}</Text>}</If>
         <If when={pending()}>
-          <Text class={`${uiText("xs")} text-muted-foreground`}>未收到结果，再点「分叉」会按原设置重试</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>{t("rewindDialog.forkUnansweredHint")}</Text>
         </If>
         <View class="flex-row justify-end gap-2">
-          <Button label="取消" variant="secondary" onPress={close} />
-          <Button label="分叉" variant="primary" busy={busy()} disabled={!source()} onPress={() => void confirm()} />
+          <Button label={t("common.cancel")} variant="secondary" onPress={close} />
+          <Button
+            label={t("rewindDialog.forkAction")}
+            variant="primary"
+            busy={busy()}
+            disabled={!source()}
+            onPress={() => void confirm()}
+          />
         </View>
       </Dialog>
     </If>

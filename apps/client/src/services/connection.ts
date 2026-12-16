@@ -7,6 +7,7 @@ import { signal, Storage } from "nsh";
 import { spawn, type ChildProcess } from "process";
 import {
   type ResourceRef,
+  type ContentTarget,
   UserInputRef,
   resourceContentPath,
   RESOURCES_PATH,
@@ -42,6 +43,7 @@ import {
   WS_PATH,
   WS_TICKET_PATH,
 } from "@suco/protocol";
+import { type ConnectionErrorDescriptor, formatConnectionError } from "./connectionErrors.ts";
 import { EnvironmentBinding, type HandshakeFailure } from "./connectionTarget.ts";
 import type { HostCommand } from "./hostCommand.ts";
 import {
@@ -67,8 +69,10 @@ export type ConnectionPhase = "starting" | "ready" | "reconnecting" | "incompati
 export interface ConnectionStatus {
   phase: ConnectionPhase;
   failure?: HandshakeFailure;
-  /** The last failure, as raw as it came. */
+  /** The last failure, formatted for logs/fallback callers. */
   error: string | null;
+  /** Structured failure descriptor translated lazily at display time so locale changes re-render cleanly. */
+  errorDetail?: ConnectionErrorDescriptor | null;
   /** When the next attempt starts (epoch ms), while waiting out the backoff. */
   retryAt: number | null;
 }
@@ -95,14 +99,29 @@ export class RequestError extends Error {
   readonly code: RequestErrorCode;
   /** For `command_rejected`: the rejection code. */
   readonly reason: string | null;
+  /** Structured connection/request failure descriptor translated lazily at display time. */
+  readonly detail: ConnectionErrorDescriptor | null;
+  /** Optional interpolation parameters paired with `reason` for client-side localization. */
+  readonly reasonParams: Readonly<Record<string, string | number>> | null;
 
-  constructor(code: RequestErrorCode, message: string, reason: string | null = null) {
+  constructor(
+    code: RequestErrorCode,
+    message: string,
+    reason: string | null = null,
+    detail: ConnectionErrorDescriptor | null = null,
+    reasonParams: Readonly<Record<string, string | number>> | null = null,
+  ) {
     super(message);
     this.name = "RequestError";
     this.code = code;
     this.reason = reason;
+    this.detail = detail;
+    this.reasonParams = reasonParams;
   }
 }
+
+const connectionRequestError = (code: RequestErrorCode, detail: ConnectionErrorDescriptor): RequestError =>
+  new RequestError(code, formatConnectionError(detail), null, detail);
 
 const READY_LINE_TIMEOUT_MS = 10_000;
 /** From asking for a ticket to the Host's `welcome`; a Host that stalls in between is restarted. */
@@ -146,17 +165,20 @@ interface HostRun {
   session: SessionResponse | null;
   exited: boolean;
   /** Why this app ended the run, kept for the error shown once it exits. */
-  failure: string | null;
+  failure: ConnectionErrorDescriptor | null;
 }
 
 export class HostConnection {
-  readonly status = signal<ConnectionStatus>({ phase: "starting", error: null, retryAt: null });
+  readonly status = signal<ConnectionStatus>({ phase: "starting", error: null, errorDetail: null, retryAt: null });
   readonly contentEndpoint = signal<{ port: number } | null>(null);
 
   readonly #binding: EnvironmentBinding;
   readonly #welcome = signal<Welcome | null>(null);
   get environmentId() {
     return this.#binding.environmentId;
+  }
+  get hostNodeVersion(): string | null {
+    return this.#run?.ready?.node ?? null;
   }
   capabilities() {
     return this.#welcome()?.capabilities ?? null;
@@ -223,8 +245,8 @@ export class HostConnection {
     this.#closeSocket(1000, "client stopping");
     this.#run?.child.kill();
     this.#run = null;
-    this.#failPending("connection_lost", "连接已关闭");
-    this.#settleWaiters(new RequestError("connection_lost", "连接已关闭"));
+    this.#failPending("connection_lost", { kind: "closed" });
+    this.#settleWaiters(connectionRequestError("connection_lost", { kind: "closed" }));
   }
 
   /** Drop this device's view only, keeping the Host and grant. Rebuild from a fresh authorized snapshot. */
@@ -233,8 +255,8 @@ export class HostConnection {
     const ready = this.status().phase === "ready";
     if (ready) {
       this.#closeSocket(1000, "device cache cleared");
-      this.#failPending("connection_lost", "旧连接已被替换");
-      this.status.set({ phase: "reconnecting", error: null, retryAt: null });
+      this.#failPending("connection_lost", { kind: "replaced" });
+      this.status.set({ phase: "reconnecting", error: null, errorDetail: null, retryAt: null });
     }
     clearUnavailable(this.#handlers);
     if (ready) this.retryNow();
@@ -265,7 +287,7 @@ export class HostConnection {
   ): Promise<ClientResult<M>> {
     await this.#whenReady();
     const socket = this.#socket;
-    if (!socket || !this.#welcome()) throw new RequestError("connection_lost", "未连接到后台服务");
+    if (!socket || !this.#welcome()) throw connectionRequestError("connection_lost", { kind: "not_connected" });
     if (method === "orchestration.dispatch" && !this.capabilities()?.actions.dispatch)
       throw new RequestError("forbidden", method);
     const id = `r${++this.#nextRequestId}`;
@@ -274,7 +296,11 @@ export class HostConnection {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
         reject(
-          new RequestError("timeout", `${method} 超过 ${(options.timeoutMs ?? REQUEST_TIMEOUT_MS) / 1000} 秒无响应`),
+          connectionRequestError("timeout", {
+            kind: "request_timeout",
+            method,
+            seconds: (options.timeoutMs ?? REQUEST_TIMEOUT_MS) / 1000,
+          }),
         );
       }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
       this.#pending.set(id, { method, resolve: (value, position) => resolve({ value, position }), reject, timer });
@@ -294,7 +320,7 @@ export class HostConnection {
   async upload(name: string, mime: string, bytes: Uint8Array): Promise<UserInputRef> {
     await this.#whenReady();
     const run = this.#run;
-    if (!run?.session || !run.ready) throw new RequestError("connection_lost", "未连接到后台服务");
+    if (!run?.session || !run.ready) throw connectionRequestError("connection_lost", { kind: "not_connected" });
     if (!this.capabilities()?.actions.uploadAttachment) throw new RequestError("forbidden", RESOURCES_PATH);
     const session = run.session;
     const socket = this.#socket;
@@ -316,7 +342,7 @@ export class HostConnection {
     return currentUpload(
       async () => UserInputRef.parse(await response.json()),
       current,
-      () => new RequestError("connection_lost", "旧连接已被替换"),
+      () => connectionRequestError("connection_lost", { kind: "replaced" }),
     );
   }
 
@@ -340,7 +366,7 @@ export class HostConnection {
       child = spawn(executable, args, { stdin: "pipe", lines: true });
     } catch (error) {
       const e = error as { code?: string };
-      this.#scheduleRestart(`无法启动后台服务（${e.code ?? "error"}）：${describe(error)}`);
+      this.#scheduleRestart({ kind: "spawn_failed", code: e.code ?? "error", error: describe(error) });
       return;
     }
     const run: HostRun = { generation, child, secret, ready: null, session: null, exited: false, failure: null };
@@ -348,7 +374,7 @@ export class HostConnection {
     log(`started Host gen=${generation} pid=${child.pid} (${mode})`);
 
     const readyTimer = setTimeout(() => {
-      if (run.ready === null) this.#failRun(run, `后台服务 ${READY_LINE_TIMEOUT_MS / 1000} 秒内未就绪`);
+      if (run.ready === null) this.#failRun(run, { kind: "ready_timeout", seconds: READY_LINE_TIMEOUT_MS / 1000 });
     }, READY_LINE_TIMEOUT_MS);
 
     child.on("stdout", (line) => {
@@ -372,7 +398,7 @@ export class HostConnection {
       this.#endAttempt();
       this.#closeSocket(1000, "host exited");
       if (!run.ready && result.code === LAUNCH_MISMATCH_EXIT_CODE) return this.#incompatible("launch");
-      this.#scheduleRestart(run.failure ?? `后台服务已退出（${how}）`);
+      this.#scheduleRestart(run.failure ?? { kind: "host_exited", how });
     });
 
     // The secret only travels over stdin, which stays open: its EOF tells the Host this app is gone.
@@ -380,26 +406,28 @@ export class HostConnection {
     try {
       child.write(`${JSON.stringify(bootstrap)}\n`);
     } catch (error) {
-      this.#failRun(run, `无法向后台服务传递启动参数：${describe(error)}`);
+      this.#failRun(run, { kind: "bootstrap_write_failed", error: describe(error) });
     }
   }
 
   /** Ends this Host; its exit schedules the next one. */
-  #failRun(run: HostRun, reason: string): void {
+  #failRun(run: HostRun, detail: ConnectionErrorDescriptor): void {
     if (this.#run !== run) return;
+    const reason = formatConnectionError(detail);
     log(`Host gen=${run.generation} failed: ${reason}`);
-    run.failure = reason;
-    this.status.set({ ...this.status(), error: reason });
+    run.failure = detail;
+    this.status.set({ ...this.status(), error: reason, errorDetail: detail });
     run.child.kill();
   }
 
-  #scheduleRestart(reason: string): void {
-    this.#failPending("connection_lost", reason);
+  #scheduleRestart(detail: ConnectionErrorDescriptor): void {
+    const reason = formatConnectionError(detail);
+    this.#failPending("connection_lost", detail);
     if (this.#stopped || this.status().phase === "incompatible") return;
     if (this.#readySince && Date.now() - this.#readySince > STABLE_AFTER_MS) this.#restarts = 0;
     this.#readySince = 0;
     const delay = backoffDelay(this.#restarts++);
-    this.status.set({ phase: this.#phaseWhileDown(), error: reason, retryAt: Date.now() + delay });
+    this.status.set({ phase: this.#phaseWhileDown(), error: reason, errorDetail: detail, retryAt: Date.now() + delay });
     this.#clearTimer();
     this.#timer = setTimeout(() => {
       this.#timer = null;
@@ -413,26 +441,20 @@ export class HostConnection {
   }
 
   #incompatible(failure: HandshakeFailure): void {
-    const reason = {
-      session_revoked: "此设备的权限已更改或被撤销，已停止重连",
-      launch: "无法验证本次启动的后台服务",
-      environment_mismatch: "执行环境已更换，已停止重连",
-      client_too_old: "请升级应用后再连接",
-      host_too_old: "请升级后台服务后再连接",
-      protocol: "未能协商可用的连接协议",
-    }[failure];
+    const detail: ConnectionErrorDescriptor = { kind: "incompatible", failure };
+    const reason = formatConnectionError(detail);
     log(reason);
     this.#grant = null;
     this.#clearTimer();
     this.#endAttempt();
-    this.status.set({ phase: "incompatible", failure, error: reason, retryAt: null });
+    this.status.set({ phase: "incompatible", failure, error: reason, errorDetail: detail, retryAt: null });
     this.#closeSocket(1000, "incompatible");
     if (failure === "environment_mismatch") clearUnavailable(this.#handlers);
     if (failure === "session_revoked") invalidateSession(CloseCode.sessionRevoked, this.#handlers);
     this.#run?.child.kill();
     this.#run = null;
-    this.#failPending("connection_lost", reason);
-    this.#settleWaiters(new RequestError("connection_lost", reason));
+    this.#failPending("connection_lost", detail);
+    this.#settleWaiters(connectionRequestError("connection_lost", detail));
   }
 
   // ---------- authentication ----------
@@ -457,12 +479,12 @@ export class HostConnection {
       else await this.#openSession(run);
       if (this.#run === run) await this.#connect(run);
     } catch (error) {
-      this.#failRun(run, `后台服务鉴权失败：${describe(error)}`);
+      this.#failRun(run, { kind: "auth_failed", error: describe(error) });
     }
   }
 
   async #openSession(run: HostRun): Promise<void> {
-    if (this.#run !== run || !run.ready) throw new RequestError("connection_lost", "旧连接已被替换");
+    if (this.#run !== run || !run.ready) throw connectionRequestError("connection_lost", { kind: "replaced" });
     const window = Math.floor(Date.now() / BOOTSTRAP_WINDOW_MS);
     const response = await fetch(`http://127.0.0.1:${run.ready.port}${SESSION_PATH}`, {
       method: "POST",
@@ -471,27 +493,33 @@ export class HostConnection {
     });
     if (!response.ok) throw new Error(`${SESSION_PATH} answered HTTP ${response.status}`);
     const session = SessionResponse.parse(await response.json());
-    if (this.#run !== run) throw new RequestError("connection_lost", "旧连接已被替换");
+    if (this.#run !== run) throw connectionRequestError("connection_lost", { kind: "replaced" });
     if (session.environmentId !== run.ready.environmentId) return this.#incompatible("environment_mismatch");
     this.#grant = session;
     run.session = session;
   }
 
-  async contentUrl(ref: ResourceRef, endpoint: { port: number }, purpose: "image" | "download"): Promise<string> {
-    const { ticket } = await this.request("resources.grantRead", { ref, purpose });
+  async contentUrl(
+    ref: ResourceRef,
+    endpoint: { port: number },
+    purpose: "image" | "download",
+    live?: ContentTarget["live"],
+  ): Promise<string> {
+    const { ticket } = await this.request("resources.grantRead", { ref, purpose, ...(live ? { live } : {}) });
     return `http://127.0.0.1:${endpoint.port}${resourceContentPath(ticket)}`;
   }
 
   async #ticket(run: HostRun): Promise<string> {
     const request = () => {
-      if (run !== this.#run || !run.ready || !run.session) throw new RequestError("connection_lost", "旧连接已被替换");
+      if (run !== this.#run || !run.ready || !run.session)
+        throw connectionRequestError("connection_lost", { kind: "replaced" });
       return fetch(`http://127.0.0.1:${run.ready.port}${WS_TICKET_PATH}`, {
         method: "POST",
         headers: { authorization: `Bearer ${run.session.sessionToken}` },
       });
     };
     let response = await request();
-    if (run !== this.#run) throw new RequestError("connection_lost", "旧连接已被替换");
+    if (run !== this.#run) throw connectionRequestError("connection_lost", { kind: "replaced" });
     if (response.status === 401) {
       const reason = HttpError.safeParse(await response.json().catch(() => null));
       if (!reason.success || reason.data.code !== "session_expired")
@@ -520,7 +548,7 @@ export class HostConnection {
       timer: setTimeout(() => {
         if (this.#connecting !== attempt) return;
         this.#connecting = null;
-        this.#failRun(run, `后台服务 ${HANDSHAKE_TIMEOUT_MS / 1000} 秒内未完成连接`);
+        this.#failRun(run, { kind: "handshake_timeout", seconds: HANDSHAKE_TIMEOUT_MS / 1000 });
       }, HANDSHAKE_TIMEOUT_MS),
     };
     this.#connecting = attempt;
@@ -531,7 +559,7 @@ export class HostConnection {
       if (this.#connecting !== attempt) return;
       this.#endAttempt(attempt);
       if (error instanceof RequestError && error.code === "forbidden") return this.#incompatible("session_revoked");
-      return this.#failRun(run, `获取连接凭据失败：${describe(error)}`);
+      return this.#failRun(run, { kind: "ticket_failed", error: describe(error) });
     }
     if (this.#connecting !== attempt || this.#run !== run || this.#stopped) return this.#endAttempt(attempt);
     let socket: WebSocket;
@@ -539,12 +567,12 @@ export class HostConnection {
       socket = new WebSocket(`ws://127.0.0.1:${ready.port}${WS_PATH}?ticket=${ticket}`);
     } catch (error) {
       this.#endAttempt(attempt);
-      return this.#failRun(run, `建立连接失败：${describe(error)}`);
+      return this.#failRun(run, { kind: "connect_failed", error: describe(error) });
     }
     attempt.socket = socket;
     if (this.#socket) {
       // Requests sent on the socket being replaced will not be answered on the new one.
-      this.#failPending("connection_lost", "旧连接已被替换");
+      this.#failPending("connection_lost", { kind: "replaced" });
       this.#closeSocket(1000, "replaced");
     }
     this.#socket = socket;
@@ -573,16 +601,19 @@ export class HostConnection {
   }
 
   #onSocketClosed(run: HostRun, code: number, reason: string): void {
-    const why = `后台服务连接已断开（${code}${reason ? `：${reason}` : ""}）`;
+    const detail: ConnectionErrorDescriptor = reason
+      ? { kind: "socket_closed", code, reason }
+      : { kind: "socket_closed", code };
+    const why = formatConnectionError(detail);
     log(why);
-    this.#failPending("connection_lost", why);
+    this.#failPending("connection_lost", detail);
     if (this.#stopped || this.#run !== run || run.exited) return;
     if (code === CloseCode.sessionRevoked) return this.#incompatible("session_revoked");
     if (code === CloseCode.protocolMismatch) return this.#incompatible("protocol");
     if (code === CloseCode.environmentMismatch) return this.#incompatible("environment_mismatch");
     // The Host is exiting: its exit event restarts it.
     if (code === CloseCode.shuttingDown) return;
-    this.status.set({ phase: this.#phaseWhileDown(), error: why, retryAt: null });
+    this.status.set({ phase: this.#phaseWhileDown(), error: why, errorDetail: detail, retryAt: null });
     this.#clearTimer();
     this.#timer = setTimeout(() => {
       this.#timer = null;
@@ -615,8 +646,8 @@ export class HostConnection {
         this.#pending.delete(parsed.id);
         clearTimeout(pending.timer);
         if (parsed.type === "response") return pending.resolve(parsed.result, this.#handlers.orchestration.position());
-        const { code, message, reason } = parsed.error;
-        return pending.reject(new RequestError(code, message, reason ?? null));
+        const { code, message, reason, reasonParams } = parsed.error;
+        return pending.reject(new RequestError(code, message, reason ?? null, null, reasonParams ?? null));
       }
       case "subscribed":
         if (parsed.stream === "orchestration") this.#handlers.orchestration.subscribed(parsed.headCursor);
@@ -682,7 +713,7 @@ export class HostConnection {
     } catch (error) {
       if (this.#connecting !== attempt) return;
       this.#endAttempt(attempt);
-      return this.#failRun(run, `后台服务鉴权失败：${describe(error)}`);
+      return this.#failRun(run, { kind: "auth_failed", error: describe(error) });
     }
     this.#endAttempt();
     clearUnavailable(this.#handlers, welcome.capabilities.streams);
@@ -696,7 +727,7 @@ export class HostConnection {
     if (welcome.capabilities.streams.live) this.#send({ type: "subscribe", stream: "live" });
     this.#readySince = Date.now();
     this.#startHeartbeat();
-    this.status.set({ phase: "ready", error: null, retryAt: null });
+    this.status.set({ phase: "ready", error: null, errorDetail: null, retryAt: null });
     this.#settleWaiters();
   }
 
@@ -724,7 +755,10 @@ export class HostConnection {
         .catch((error: unknown) => {
           // A hung Host keeps its socket open; restarting it loses nothing (its state is transactional).
           if (error instanceof RequestError && error.code === "timeout") {
-            this.#failRun(run, `后台服务 ${(QUIET_BEFORE_PING_MS + PING_TIMEOUT_MS) / 1000} 秒无响应`);
+            this.#failRun(run, {
+              kind: "heartbeat_timeout",
+              seconds: (QUIET_BEFORE_PING_MS + PING_TIMEOUT_MS) / 1000,
+            });
           }
         })
         .finally(() => {
@@ -759,12 +793,17 @@ export class HostConnection {
     const status = this.status();
     if (status.phase === "ready" && this.#socket && this.#welcome()) return Promise.resolve();
     if (status.phase === "incompatible") {
-      return Promise.reject(new RequestError("connection_lost", status.error ?? "后台服务版本与应用不匹配"));
+      const detail: ConnectionErrorDescriptor =
+        status.errorDetail ?? (status.error ? { kind: "raw", message: status.error } : { kind: "version_mismatch" });
+      return Promise.reject(connectionRequestError("connection_lost", detail));
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#readyWaiters = this.#readyWaiters.filter((w) => w !== wake);
-        reject(new RequestError("connection_lost", this.status().error ?? "未连接到后台服务"));
+        const current = this.status();
+        const detail: ConnectionErrorDescriptor =
+          current.errorDetail ?? (current.error ? { kind: "raw", message: current.error } : { kind: "not_connected" });
+        reject(connectionRequestError("connection_lost", detail));
       }, WAIT_FOR_READY_MS);
       const wake = (error?: RequestError) => {
         clearTimeout(timer);
@@ -775,11 +814,11 @@ export class HostConnection {
     });
   }
 
-  #failPending(code: RequestErrorCode, message: string): void {
+  #failPending(code: RequestErrorCode, cause: ConnectionErrorDescriptor): void {
     for (const [id, pending] of this.#pending) {
       clearTimeout(pending.timer);
       this.#pending.delete(id);
-      pending.reject(new RequestError(code, `${pending.method}: ${message}`));
+      pending.reject(connectionRequestError(code, { kind: "pending_failed", method: pending.method, cause }));
     }
   }
 

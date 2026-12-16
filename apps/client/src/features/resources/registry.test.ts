@@ -211,3 +211,10 @@ test("confirmed failures disable every local intent until the exact resource is 
     assert.equal(localFailure(failed, identity, file), reason);
   }
 });
+
+test("live downloads require an explicit workspace preview revision and download capability", () => {
+  const live = { threadId: "t", revision: "a".repeat(64) };
+  assert.ok(ids({ ...context, live }).includes("download"));
+  assert.ok(!ids({ ...context, live, capabilities: { clipboard: true, download: false } }).includes("download"));
+  assert.ok(!ids(context).includes("download"));
+});

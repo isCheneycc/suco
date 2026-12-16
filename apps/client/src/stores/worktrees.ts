@@ -1,50 +1,104 @@
 // No NSH dependency. The Host's blockedReasons describe removal, not delivery.
-import type { RpcParams, RpcResult, Scope, Workspace, WorktreeBlock, WorktreeStatus } from "@suco/protocol";
+import type {
+  Thread,
+  ClientCommand,
+  RpcParams,
+  RpcResult,
+  Scope,
+  Workspace,
+  WorktreeBlock,
+  WorktreeStatus,
+} from "@suco/protocol";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import type { DeviceCache } from "../services/streams.ts";
+import { suggestedSlug, validSlug } from "./worktreeNaming.ts";
+import { tr, trPlural } from "./i18n.ts";
 
 export const deliveryLabels: Record<Workspace["deliveryState"], string> = {
-  active: "使用中",
-  delivered: "已交付",
-  retained: "已保留",
-  removed: "已移除",
+  get active() {
+    return tr("worktrees.delivery.active");
+  },
+  get delivered() {
+    return tr("worktrees.delivery.delivered");
+  },
+  get retained() {
+    return tr("worktrees.delivery.retained");
+  },
+  get removed() {
+    return tr("worktrees.delivery.removed");
+  },
 };
 
 export const blockLabels = {
-  dirty_worktree: "存在未提交或未跟踪的改动",
-  target_dirty: "目标工作区存在未提交改动",
-  active_turns: "有会话正在运行",
-  workspace_in_use: "仍有会话绑定此工作区",
-  restore_frozen: "存在未解除的恢复冻结",
-  delivery_conflict: "存在未解决的交付冲突",
-  unmerged_commits: "存在未交付的提交",
-  not_managed_worktree: "仅可移除 Suco 受管的 Worktree",
-  invalid_workspace: "当前目录不支持独立 Worktree",
-  worktree_retained: "已标记保留，不会自动清理",
-  ignored_files: "存在被 Git 忽略的文件",
-  worktree_failed: "Worktree 操作失败",
+  get dirty_worktree() {
+    return tr("worktrees.block.dirty_worktree");
+  },
+  get target_dirty() {
+    return tr("worktrees.block.target_dirty");
+  },
+  get active_turns() {
+    return tr("worktrees.block.active_turns");
+  },
+  get workspace_in_use() {
+    return tr("worktrees.block.workspace_in_use");
+  },
+  get restore_frozen() {
+    return tr("worktrees.block.restore_frozen");
+  },
+  get delivery_conflict() {
+    return tr("worktrees.block.delivery_conflict");
+  },
+  get unmerged_commits() {
+    return tr("worktrees.block.unmerged_commits");
+  },
+  get not_managed_worktree() {
+    return tr("worktrees.block.not_managed_worktree");
+  },
+  get invalid_workspace() {
+    return tr("worktrees.block.invalid_workspace");
+  },
+  get worktree_retained() {
+    return tr("worktrees.block.worktree_retained");
+  },
+  get ignored_files() {
+    return tr("worktrees.block.ignored_files");
+  },
+  get worktree_failed() {
+    return tr("worktrees.block.worktree_failed");
+  },
 } satisfies Record<WorktreeBlock | "target_dirty" | "active_turns" | "invalid_workspace", string>;
 
 // The same code also covers pending tasks, dependent worktrees and overlapping writers.
 export function blockMessage(reason: WorktreeBlock) {
-  return reason === "workspace_in_use" ? "工作区正在使用中" : blockLabels[reason];
+  return reason === "workspace_in_use" ? tr("worktrees.block.workspace_in_use_short") : blockLabels[reason];
 }
 
 export function worktreeFailure(reason: string | null, detail: string) {
-  if (reason === "workspace_in_use") return `${blockMessage(reason)}（${detail}）`;
+  if (reason === "workspace_in_use") {
+    return tr("worktrees.failureWithDetail", { label: blockMessage(reason), detail });
+  }
   return reason && Object.hasOwn(blockLabels, reason)
-    ? `${blockLabels[reason as keyof typeof blockLabels]}（${detail}）`
+    ? tr("worktrees.failureWithDetail", { label: blockLabels[reason as keyof typeof blockLabels], detail })
     : detail;
 }
 
 export type Strategy = RpcParams<"worktree.deliver">["strategy"];
 export const strategies: Record<Strategy, string> = {
-  fast_forward: "快进合并",
-  merge: "合并提交",
-  cherry_pick: "拣选提交",
+  get fast_forward() {
+    return tr("worktrees.strategy.fast_forward");
+  },
+  get merge() {
+    return tr("worktrees.strategy.merge");
+  },
+  get cherry_pick() {
+    return tr("worktrees.strategy.cherry_pick");
+  },
 };
 
 export const conflictMessage = "合并存在冲突，目标目录已恢复原状，未清理 Worktree：";
+export function conflictNoticeMessage(): string {
+  return tr("worktrees.conflictMessage");
+}
 
 /** Paths belong to a single delivery attempt, including when its successor rejects. */
 export async function attemptDelivery(
@@ -60,19 +114,26 @@ export async function attemptDelivery(
 export function deliveryMessage(result: RpcResult<"worktree.deliver">) {
   switch (result.status) {
     case "conflict":
-      return conflictMessage;
+      return conflictNoticeMessage();
     case "nothing_to_deliver":
-      return "当前没有待交付的新提交" + (result.removed ? "，已移除 Worktree（分支已保留）" : "");
+      return result.removed ? tr("worktrees.nothingToDeliverRemoved") : tr("worktrees.nothingToDeliver");
     case "delivered":
-      return `已交付到 ${result.targetBranch}` + (result.removed ? " 并移除 Worktree" : "");
+      return result.removed
+        ? tr("worktrees.deliveredToRemoved", { branch: result.targetBranch })
+        : tr("worktrees.deliveredTo", { branch: result.targetBranch });
   }
 }
 
 export function worktreeSummary(row: WorktreeStatus) {
   if (row.error !== undefined && row.changedCount === undefined) return null;
   const changes =
-    row.changedCount === undefined ? `${row.untrackedCount} 个未跟踪文件` : `${row.changedCount} 项未提交改动`;
-  return `领先 ${row.aheadCount} 个提交 · ${changes}`;
+    row.changedCount === undefined
+      ? trPlural("worktrees.untrackedFiles.one", "worktrees.untrackedFiles.other", row.untrackedCount)
+      : trPlural("worktrees.uncommittedChanges.one", "worktrees.uncommittedChanges.other", row.changedCount);
+  return trPlural("worktrees.summaryAhead.one", "worktrees.summaryAhead.other", row.aheadCount, {
+    ahead: row.aheadCount,
+    changes,
+  });
 }
 
 export function removalReasons(row: WorktreeStatus) {
@@ -80,7 +141,7 @@ export function removalReasons(row: WorktreeStatus) {
     if (reason === "workspace_in_use" && !row.boundThreadIds.length)
       return row.activeTurnCount ? [] : [blockMessage(reason)];
     if (reason === "worktree_failed" && row.error !== undefined && row.changedCount !== undefined)
-      return ["无法确认活跃回合是否影响此工作区"];
+      return [tr("worktrees.block.active_turns_uncertain")];
     return [blockLabels[reason]];
   });
   if (row.activeTurnCount > 0) reasons.unshift(blockLabels.active_turns);
@@ -101,16 +162,62 @@ export function canStartIsolated(scopes: readonly Scope[] | undefined) {
 }
 
 /** One explicit selection owns its receipt. A timeout or disconnect may follow a committed create. */
-export function createWorktreeIntent(projectId: string) {
-  let commandId: string | undefined;
+export type BranchChoice = { seed: string; custom: string | null; head: string; source: string | null };
+type CreateSession = Extract<ClientCommand, { type: "thread.create" }>;
+export function acceptsFirstDraft(thread: Thread | undefined, command: CreateSession) {
+  return (
+    !!thread &&
+    thread.id === command.threadId &&
+    thread.projectId === command.projectId &&
+    thread.workspaceId === command.workspaceId &&
+    thread.archivedAt === null &&
+    thread.userMessagedAt === null
+  );
+}
+
+export type WorktreeIntent = ReturnType<typeof createWorktreeIntent>;
+export function createWorktreeIntent(projectId: string, choice?: BranchChoice) {
+  if (choice && (!validSlug(choice.seed) || (choice.custom !== null && !validSlug(choice.custom))))
+    throw new Error(tr("branchPicker.invalid"));
+  let request: RpcParams<"worktree.create"> | undefined;
+  let collided = false;
+  let session: { command: CreateSession; commandId: string } | undefined;
+  const preview = (draft: string) =>
+    request?.branch ?? (choice ? "suco/" + (choice.custom ?? suggestedSlug(draft, choice.seed)) : undefined);
   return {
     projectId,
-    begin(newId: () => string) {
-      commandId ??= newId();
-      return { commandId, projectId };
+    choice,
+    preview,
+    locked: () => !!request,
+    begin(newId: () => string, draft = "") {
+      if (!request) {
+        const branch = preview(draft);
+        request = { commandId: newId(), projectId, ...(choice && branch ? { branch, baseRef: choice.head } : {}) };
+      }
+      return request;
+    },
+    retryCollision(newId: () => string) {
+      if (!choice || choice.custom !== null || !request?.branch || collided) return false;
+      collided = true;
+      const commandId = newId();
+      request = { ...request, commandId, branch: request.branch + "-" + commandId.slice(0, 6) };
+      return true;
+    },
+    // Keep both the workspace receipt and thread identity until the session has actually opened.
+    thread(newId: () => string, params: Pick<CreateSession, "model" | "permissionMode" | "workspaceId">) {
+      return (session ??= {
+        commandId: newId(),
+        command: { type: "thread.create", threadId: newId(), projectId, title: "", ...params },
+      });
+    },
+    onThreadRefused(reason: string | null) {
+      if (reason === "provider_disabled" || reason === "provider_updating") session = undefined;
     },
     finish(outcome: string) {
-      if (outcome !== "connection_lost" && outcome !== "timeout") commandId = undefined;
+      if (outcome === "connection_lost" || outcome === "timeout") return;
+      request = undefined;
+      collided = false;
+      session = undefined;
     },
   };
 }
@@ -211,8 +318,8 @@ export function worktreeInputs(state: OrchestrationState, projectId: string) {
 
 export type WorktreeLoad =
   | { status: "loading" }
-  | { status: "forbidden"; error?: string }
-  | { status: "failed"; error: string }
+  | { status: "forbidden"; error?: unknown }
+  | { status: "failed"; error: unknown }
   | { status: "ready"; rows: WorktreeStatus[] };
 
 export function createWorktreeList(

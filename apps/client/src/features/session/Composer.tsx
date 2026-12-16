@@ -4,6 +4,7 @@
 // notice with "force stop". Also includes the `/` `@` menus, history and resources.
 import { cleanup, Clipboard, effect, type Signal, signal, Text, untracked, View } from "nsh";
 import {
+  AlertDialog,
   Button as BaseButton,
   command,
   createRichEditor,
@@ -26,6 +27,7 @@ import {
   ATTACHMENT_MAX_BYTES,
   type Item,
   MAX_DELEGATION_DEPTH,
+  MESSAGE_MAX_ATTACHMENTS,
   MESSAGE_MAX_LENGTH,
   modelMention,
   type ModelSelection,
@@ -63,11 +65,14 @@ import {
   ComposerImages,
   AttachmentBar,
   attachmentsOf,
+  clearAttachments,
   clearSentAttachments,
+  mergeAttachmentsExact,
   moveAttachments,
   pasteBecomesAttachment,
   pickAttachments,
   readyAttachments,
+  replaceAttachments,
   reserveAttachments,
   restoreAttachments,
   tooLarge,
@@ -80,6 +85,7 @@ import {
   hasTags,
   hasVisibleContent,
   holes,
+  consumeWorktreeCommand,
   isSlashCommand,
   type MarkdownCodec,
   MENU_LIMIT,
@@ -112,18 +118,25 @@ import {
 import { composerSource, conversationWidthClass, openHome } from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
-import { createWorktreeIntent } from "../../stores/worktrees.ts";
+import { homeIsolation, useComposerBranch, WorkspaceContext } from "./WorkspaceContext.tsx";
 import { homeProjectId } from "../projects/actions.ts";
 import { openFork } from "./rewindActions.ts";
 import { openSettings } from "../settings/actions.ts";
 import { toggleRightPanel } from "../../layouts/panels.ts";
 import { codeFont, codeText, composerText, readingFont, uiText } from "../../platform/fonts.ts";
+import type { StoredDraft } from "../../stores/drafts.ts";
 import { draftStore, flushDrafts, HOME_DRAFT_KEY, onDraftsCleared, threadDraftKey } from "../../platform/drafts.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { modalOpen } from "../../platform/modals.ts";
-import { ProjectPicker } from "../projects/ProjectPicker.tsx";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
-import { parseSideCommand } from "../../stores/sideChat.ts";
+import { ComposerSend } from "../../stores/composerSend.ts";
+import {
+  createPromoteTransferDeduper,
+  mergeDraftDocs,
+  parseSideCommand,
+  planComposerDraftTransfer,
+  resolvePromoteDraftConflictAction,
+} from "../../stores/sideChat.ts";
 import { openSideChat } from "../side/sideChat.ts";
 import {
   currentPane,
@@ -142,10 +155,10 @@ import {
   ModelPickerSkeleton,
   nextPermissionMode,
   PermissionPicker,
-  WorkspacePicker,
   withModel,
   withSpeed,
 } from "./Pickers.tsx";
+import { t } from "../../platform/i18n.ts";
 
 /** The permission key the editor's own plugin takes (with its input method guard), as the binding writes it. */
 const PERMISSION_EDITOR_KEY = "shift+tab";
@@ -418,19 +431,129 @@ const draftKey = (key: ComposerKey): string => (key === HOME ? HOME_DRAFT_KEY : 
 
 /**
  * The message ↑ brought back while the draft is still unchanged (`Recalled`); session-local only.
- * The draft document itself lives in `draftStore` (persisted across quits in `suco.drafts.v2`).
+ * The draft document itself lives in `draftStore` (persisted across quits in `suco.drafts`, `schemaVersion: 1`).
  */
 const recalledDrafts = new Map<ComposerKey, Recalled>();
 /** The editor showing each conversation's draft, while one does, and the message it says now. */
 const editors = new Map<
   ComposerKey,
-  { editor: RichEditorSession; text: () => string; sync: () => void; rev: () => number }
+  {
+    editor: RichEditorSession;
+    sync: () => void;
+    saveDraft: () => void;
+    applyDraft: (entry: StoredDraft, force?: boolean) => void;
+    clearDraft: () => void;
+  }
 >();
+
+const dedupePromoteTransfer = createPromoteTransferDeduper();
+
+/** Side-chat IDs whose promote draft conflict was dismissed without choosing (protected from `pruneDrafts`, R2-1). */
+export function pendingPromoteConflictIds(): ReadonlySet<string> {
+  return dedupePromoteTransfer.pendingSourceIds();
+}
+
+/**
+ * Safely and atomically migrates unsent text draft and pending attachments from `fromThreadId` to `toThreadId`
+ * when a side chat is promoted to a child session (R1-5, R1-6, R2-1). Idempotent across real-time `thread.sidePromoted`
+ * events, RPC completion, and snapshot recovery; never mixes, truncates, or drops source drafts on dismiss.
+ */
+export function transferComposerDraft(fromThreadId: string, toThreadId: string): Promise<void> {
+  if (fromThreadId === toThreadId) return Promise.resolve();
+  return dedupePromoteTransfer(fromThreadId, toThreadId, async () => {
+    const fromKey = threadDraftKey(fromThreadId);
+    const toKey = threadDraftKey(toThreadId);
+    editors.get(fromThreadId)?.saveDraft();
+    editors.get(toThreadId)?.saveDraft();
+
+    const fromDraft = draftStore.get(fromKey);
+    const toDraft = draftStore.get(toKey);
+    const fromAttachments = attachmentsOf(fromThreadId);
+    const toAttachments = attachmentsOf(toThreadId);
+    const plan = planComposerDraftTransfer({
+      fromHasText: fromDraft !== undefined,
+      fromAttachmentCount: fromAttachments.length,
+      toHasText: toDraft !== undefined,
+      toAttachmentCount: toAttachments.length,
+      maxAttachments: MESSAGE_MAX_ATTACHMENTS,
+    });
+
+    if (plan.kind === "noop") {
+      recalledDrafts.delete(fromThreadId);
+      return "settled";
+    }
+
+    if (plan.kind === "move") {
+      if (fromDraft) await draftStore.move(fromKey, toKey, { overwrite: false });
+      if (fromAttachments.length > 0) replaceAttachments(fromThreadId, toThreadId);
+      recalledDrafts.delete(fromThreadId);
+      const migrated = draftStore.get(toKey);
+      if (migrated) editors.get(toThreadId)?.applyDraft(migrated, false);
+      return "settled";
+    }
+
+    // Conflict: target already has text or attachments. Never overwrite, mix, or truncate without user choice.
+    const actions: { id: string; label: string; role?: "cancel" }[] = [
+      { id: "keep_new", label: t("side.promoteDraftConflictKeepNew"), role: "cancel" },
+      { id: "use_side", label: t("side.promoteDraftConflictUseSide") },
+    ];
+    if (plan.canMerge) {
+      actions.push({ id: "merge", label: t("side.promoteDraftConflictMerge") });
+    }
+    const { action } = await AlertDialog.show({
+      title: t("side.promoteDraftConflictTitle"),
+      description: t("side.promoteDraftConflictDesc"),
+      actions,
+      closeOnEscape: true,
+    });
+    const resolution = resolvePromoteDraftConflictAction(action, plan.canMerge);
+
+    if (resolution === "defer") {
+      // Dismissed without choosing (e.g. Escape): keep both drafts & attachments intact and defer for retry (R2-1).
+      return "deferred";
+    }
+
+    if (resolution === "use_side") {
+      if (fromDraft) {
+        await draftStore.move(fromKey, toKey, { overwrite: true });
+      } else {
+        await draftStore.delete(toKey, { immediate: true });
+      }
+      replaceAttachments(fromThreadId, toThreadId);
+      recalledDrafts.delete(fromThreadId);
+      const migrated = draftStore.get(toKey);
+      if (migrated) editors.get(toThreadId)?.applyDraft(migrated, true);
+      else editors.get(toThreadId)?.clearDraft();
+      return "settled";
+    }
+
+    if (resolution === "merge") {
+      if (fromDraft && toDraft) {
+        const merged = mergeDraftDocs(toDraft, fromDraft);
+        await draftStore.set(toKey, merged.doc, merged.text, { immediate: true });
+        await draftStore.delete(fromKey, { immediate: true });
+      } else if (fromDraft) {
+        await draftStore.move(fromKey, toKey, { overwrite: true });
+      }
+      mergeAttachmentsExact(fromThreadId, toThreadId);
+      recalledDrafts.delete(fromThreadId);
+      const mergedDraft = draftStore.get(toKey);
+      if (mergedDraft) editors.get(toThreadId)?.applyDraft(mergedDraft, true);
+      return "settled";
+    }
+
+    // Explicit "keep_new": preserve target text & attachments untouched, discard promoted side draft cleanly.
+    await draftStore.delete(fromKey, { immediate: true });
+    clearAttachments(fromThreadId);
+    recalledDrafts.delete(fromThreadId);
+    return "settled";
+  });
+}
 /**
  * Conversations with a send under way. Kept here rather than in a composer: the home page's first send moves on
  * to the new conversation's composer, which must not send the same draft again meanwhile.
  */
-const sendingKeys = signal<ReadonlySet<ComposerKey>>(new Set());
+const pendingSends = signal<ReadonlyMap<ComposerKey, ComposerSend>>(new Map());
 
 /**
  * The model each conversation's next message goes to instead of its own ("本轮 → X"), until it is sent
@@ -505,33 +628,26 @@ export function followUpWith(threadId: string, model: ModelSelection): void {
   editors.get(threadId)?.editor.focus();
 }
 
-function markSending(key: ComposerKey, on: boolean) {
-  const next = new Set(sendingKeys());
-  if (on) next.add(key);
-  else next.delete(key);
-  sendingKeys.set(next);
+function startSend(key: ComposerKey, rev: number | null) {
+  const token = new ComposerSend(rev);
+  pendingSends.set(new Map(untracked(pendingSends)).set(key, token));
+  return token;
 }
 
-/**
- * After a send was accepted: the draft and the editor are cleared, unless the user typed on meanwhile (then what
- * they typed stays).
- */
-function clearSent(key: ComposerKey, text: string, submittedRev: number | null, submittedEditorRev: number | null) {
+function finishSend(key: ComposerKey, token: ComposerSend) {
+  const pending = untracked(pendingSends);
+  if (pending.get(key) !== token) return;
+  const next = new Map(pending);
+  next.delete(key);
+  pendingSends.set(next);
+}
+
+function clearSent(key: ComposerKey, token: ComposerSend) {
   const storageKey = draftKey(key);
   const current = draftStore.get(storageKey);
+  if (untracked(pendingSends).get(key) !== token || !token.canClear(current?.rev ?? null)) return;
   const shown = editors.get(key);
-  // Protect both the store and the visible editor with revision checks so even a trailing-newline edit
-  // made while a text or attachment-only send was in flight is never wiped out (R1-5).
-  const draftUnchanged = submittedRev !== null ? current?.rev === submittedRev : current === undefined;
-  const editorUnchanged =
-    !shown || (submittedEditorRev !== null ? shown.rev() === submittedEditorRev : sendableText(shown.text()) === text);
-  if (!draftUnchanged || !editorUnchanged) return;
-  if (current) {
-    void draftStore.delete(storageKey, {
-      immediate: true,
-      ...(submittedRev !== null ? { expectedRev: submittedRev } : {}),
-    });
-  }
+  if (current) void draftStore.delete(storageKey, { immediate: true, expectedRev: current.rev });
   recalledDrafts.delete(key);
   if (shown) {
     shown.editor.setContent("");
@@ -589,7 +705,6 @@ interface Recalled {
 interface HomeChoices {
   model: Signal<ModelSelection | null>;
   mode: Signal<PermissionMode | null>;
-  isolation: Signal<ReturnType<typeof createWorktreeIntent> | null>;
 }
 
 /**
@@ -733,11 +848,13 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
     <View class="flex-row">
       <View class="min-h-6 flex-row items-center gap-1.5 rounded-full bg-primary/10 pl-2 pr-0.5">
         <ProviderIcon provider={props.model.provider} size={13} />
-        <Text class={`${uiText(13)} text-primary`}>{`本轮 → ${parts().name || props.model.model}`}</Text>
+        <Text class={`${uiText(13)} text-primary`}>
+          {t("queued.thisTurnModel", { model: parts().name || props.model.model })}
+        </Text>
         <If when={parts().detail}>{(detail) => <Text class={`${uiText(13)} text-primary/60`}>{detail()}</Text>}</If>
         <BaseButton
-          accessibilityLabel="取消仅本轮发言"
-          tooltip="取消仅本轮发言"
+          accessibilityLabel={t("composer.cancelTurnOverride")}
+          tooltip={t("composer.cancelTurnOverride")}
           onPress={props.onCancel}
           class="group h-5 w-5 items-center justify-center rounded-full hover:bg-primary/15"
         >
@@ -750,14 +867,7 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
 
 /** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
-  const home: HomeChoices = { model: signal(null), mode: signal(null), isolation: signal(null) };
-  if (!props.thread) {
-    effect(() => {
-      const isolated = home.isolation();
-      if (isolated !== null && isolated.projectId !== homeProjectId()) home.isolation.set(null);
-    });
-    cleanup(deviceCache.onClear(() => home.isolation.set(null)));
-  }
+  const home: HomeChoices = { model: signal(null), mode: signal(null) };
   // A change of view (settings › general) makes the box anew, the draft converted (`inView`); the notice above stays.
   // What waits to run shows at the end of the conversation (`Queued.tsx`).
   return (
@@ -804,13 +914,11 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     return homeMode() ?? providerPermissionOverride(providerPermissionModes, provider) ?? defaultPermissionMode;
   };
   const applied = () => (props.thread ? (liveSessions().get(props.thread.id)?.appliedPermissionMode ?? null) : null);
-  const sending = () => sendingKeys().has(key);
+  const sending = () => pendingSends().has(key);
+  const branch = useComposerBranch(props.thread, sending);
 
   /** The message ↑ brought back while the editor still shows it unchanged; carried over in the draft. */
   let browsing: Recalled | null = recalledDrafts.get(key) ?? null;
-
-  /** Monotonic local revision incremented on every editor change (including whitespace-only edits on empty drafts). */
-  let editorRev = 0;
 
   /** `steer`: into the running turn; ignored when no turn runs here. */
   const submit = async (steer = false) => {
@@ -818,7 +926,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     /** What the editor says: the draft and the editor are cleared once a send of it was accepted. */
     const shown = hasVisibleContent(doc) ? sendableText(textOf(doc)) : "";
     const submittedRev = draftStore.get(draftKey(key))?.rev ?? null;
-    const submittedEditorRev = editorRev;
     // A message brought back with ↑ and sent unchanged goes as it went the first time: its text and references,
     // also where the editor could only show it without its tags (`stores/sentDocs.ts`).
     const recalled = browsing;
@@ -828,6 +935,16 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
     const text = again ? again.text : shown;
     if ((!text && attachmentsOf(key).length === 0) || sending()) return;
+    if (!props.thread) {
+      const rest = consumeWorktreeCommand(doc);
+      if (rest) {
+        editor.setContent(rest as RichNodeJSON);
+        saveDraft();
+        branch.toggle();
+        editor.focus();
+        return;
+      }
+    }
     // `/side 问题` or `/btw 问题`: the side chat opens and takes the question with its resources; nothing
     // goes to this one. The draft stays until the question went.
     const sideQuestion = props.thread && props.thread.origin !== "side" ? parseSideCommand(text) : null;
@@ -838,16 +955,16 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
         return;
       }
       const { resources } = ready;
-      markSending(key, true);
+      const token = startSend(key, submittedRev);
       try {
         const { opened, sent } = await openSideChat(props.thread.id, { question: sideQuestion, resources });
         if (opened && sent && browsing === recalled) {
           browsing = null;
-          clearSent(key, shown, submittedRev, submittedEditorRev);
+          clearSent(key, token);
           clearSentAttachments(key, resources);
         }
       } finally {
-        markSending(key, false);
+        finishSend(key, token);
       }
       return;
     }
@@ -856,23 +973,21 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     const goalCommand = attachmentsOf(key).length === 0 ? parseGoalCommand(text) : null;
     if (goalCommand?.kind === "status") {
       if (!props.thread) {
-        showToast("在 /goal 后写上要达成的条件，/goal clear 结束目标");
+        showToast(t("composer.goalUsageHint"));
         return;
       }
-      markSending(key, true);
+      const token = startSend(key, submittedRev);
       try {
         const res = await readGoal(props.thread.id);
         if (res.ok) {
           browsing = null;
-          clearSent(key, shown, submittedRev, submittedEditorRev);
+          clearSent(key, token);
           showToast(
-            res.goal
-              ? `当前目标：${res.goal.condition}`
-              : "当前没有目标，在 /goal 后写上要达成的条件，/goal clear 结束目标",
+            res.goal ? t("composer.currentGoalToast", { condition: res.goal.condition }) : t("composer.noGoalToast"),
           );
         }
       } finally {
-        markSending(key, false);
+        finishSend(key, token);
       }
       return;
     }
@@ -883,19 +998,19 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
       (providerDirectGoalClear(props.thread.model.provider, providers()) ||
         (goal && goal.provider === props.thread.model.provider))
     ) {
-      markSending(key, true);
+      const token = startSend(key, submittedRev);
       try {
         if (await endGoal(props.thread.id, props.thread.model.provider, running())) {
           browsing = null;
-          clearSent(key, shown, submittedRev, submittedEditorRev);
+          clearSent(key, token);
         }
       } finally {
-        markSending(key, false);
+        finishSend(key, token);
       }
       return;
     }
     if (text.length > MESSAGE_MAX_LENGTH) {
-      showToast(`消息太长（上限 ${MESSAGE_MAX_LENGTH} 字），请精简或分段发送`, { tone: "error" });
+      showToast(t("composer.messageTooLong", { max: MESSAGE_MAX_LENGTH }), { tone: "error" });
       return;
     }
     const ready = readyAttachments(key);
@@ -921,7 +1036,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
             catalogEntry,
             (p) => providerCapabilities(p, providers()).ultracode,
           ).model;
-      markSending(key, true);
+      const token = startSend(key, submittedRev);
       try {
         if (await sendMessage(thread.id, text, resources, references, tagged, steer && running(), override)) {
           // Read further up, the user sees where the message went (and the conversation follows again).
@@ -929,7 +1044,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
           // Only what this send was: a recall made while it was on its way stays, draft and all.
           if (browsing === recalled) {
             browsing = null;
-            clearSent(key, shown, submittedRev, submittedEditorRev);
+            clearSent(key, token);
           }
           clearSentAttachments(key, resources);
           // Sent: back to the conversation's model, unless another was set meanwhile. Also one that was the
@@ -937,21 +1052,21 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
           consumeTurnOverride(thread.id, record);
         }
       } finally {
-        markSending(key, false);
+        finishSend(key, token);
       }
     } else {
       const model = selection();
       if (!model) {
         const active = enabledProviders(providers(), orchestration().settings.disabledProviders);
         if ((providers()?.length ?? 0) > 0 && active.length === 0) {
-          showToast("没有可用的提供方，请到设置 › 提供方开启", { tone: "error" });
+          showToast(t("picker.noAvailableProviders"), { tone: "error" });
           return;
         }
         const names = active.map((p) => providerDisplayName(p.provider, providers()));
         showToast(
           names.length > 0
-            ? `没有可用模型，请先安装并登录 ${names.join(" 或 ")}`
-            : "没有可用模型，请先安装并登录编程 Agent",
+            ? t("composer.noModelInstallNames", { names: names.join(t("composer.orJoiner")) })
+            : t("composer.noModelInstallGeneric"),
           { tone: "error" },
         );
         return;
@@ -966,8 +1081,10 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
         catalogEntry,
         (p) => providerCapabilities(p, providers()).ultracode,
       );
-      markSending(HOME, true);
+      const isolation = homeIsolation();
+      const token = startSend(HOME, submittedRev);
       let created: string | null = null;
+      let threadSend: ComposerSend | null = null;
       let draftMoved = false;
       try {
         // The draft and the pending send go with the new conversation: if sending fails there, the draft is
@@ -979,40 +1096,56 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
           model,
           mode(),
           (id) => {
-            created = id;
-            markSending(id, true);
-            moveAttachments(HOME, id);
-            if (editorRev === submittedEditorRev) {
+            if (
+              isolation &&
+              (homeIsolation() !== isolation ||
+                homeProjectId() !== isolation.projectId ||
+                pendingSends().has(id) ||
+                draftStore.get(threadDraftKey(id)) ||
+                attachmentsOf(id).length > 0 ||
+                editors.has(id))
+            )
+              return false;
+            if (token.canClear(draftStore.get(HOME_DRAFT_KEY)?.rev ?? null)) {
+              // move() updates the cache synchronously, before its asynchronous persistence flush.
+              void draftStore.move(HOME_DRAFT_KEY, threadDraftKey(id), { overwrite: false });
+              if (draftStore.get(HOME_DRAFT_KEY)) return false;
               draftMoved = true;
-              void draftStore.move(HOME_DRAFT_KEY, threadDraftKey(id));
               recalledDrafts.delete(HOME);
-              editor.setContent("");
-              syncEditorState();
+              const home = editors.get(HOME);
+              home?.editor.setContent("");
+              home?.sync();
             }
+            if (homeIsolation() === isolation) homeIsolation.set(null);
+            created = id;
+            threadSend = startSend(id, submittedRev);
+            moveAttachments(HOME, id);
+            return true;
           },
           references,
           homeProjectId(),
           tagged,
           override,
-          props.home.isolation(),
+          isolation,
         );
         if (threadId) {
-          // No ↑ on the home page: nothing was recalled here. A newly mounted thread composer starts at editorRev 0.
-          if (draftMoved) clearSent(threadId, shown, submittedRev, 0);
+          if (draftMoved && threadSend) clearSent(threadId, threadSend);
           clearSentAttachments(threadId, resources);
         }
       } finally {
-        markSending(HOME, false);
-        if (created !== null) markSending(created, false);
+        finishSend(HOME, token);
+        if (created !== null && threadSend) finishSend(created, threadSend);
       }
     }
-    editor.focus();
+    if (editors.get(key)?.editor === editor && currentPane() === pane) editor.focus();
   };
   /** Tasks this conversation delegated that still run: stopping it stops them too. */
   const tasksRunning = () =>
     props.thread !== null &&
     [...orchestration().tasks.values()].some(
-      (t) => t.requesterThreadId === props.thread?.id && (t.status === "running" || t.status === "pending_approval"),
+      (task) =>
+        task.requesterThreadId === props.thread?.id &&
+        (task.status === "running" || task.status === "pending_approval"),
     );
   const stop = () => {
     if (!props.thread) return;
@@ -1168,12 +1301,13 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   });
 
   const act = async (action: SucoAction) => {
+    if (action.type === "worktree") return branch.toggle();
     if (action.type === "fork") {
       if (props.thread) openFork(props.thread.id);
       return;
     }
     if (action.type === "side") {
-      if (props.thread) void openSideChat(props.thread.id);
+      if (props.thread && props.thread.origin !== "side") void openSideChat(props.thread.id);
       return;
     }
     if (action.type === "goal") return; // the menu leaves `/goal ` in the composer
@@ -1211,6 +1345,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
             inConversation: props.thread !== null,
             goal: goal !== null,
             side: props.thread?.origin === "side",
+            worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
           })
         : [];
     },
@@ -1237,12 +1372,14 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     empty.set(isEmpty);
     if (isEmpty) {
       hasText.set(false);
+      branch.draft.set("");
       slash.set(false);
       return;
     }
     const json = doc ?? (editor.getJSON() as DocNode);
     const text = textOf(json);
     hasText.set(hasVisibleContent(json) && sendableText(text) !== "");
+    if (!props.thread) branch.draft.set(text);
     slash.set(isSlashCommand(text));
   };
 
@@ -1293,7 +1430,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   syncEditorState();
   history.capturing = editor.isEmpty || browsing !== null;
   editor.on("revision", () => {
-    editorRev++;
+    untracked(pendingSends).get(key)?.onEdit();
     if (browsing && JSON.stringify(editor.getJSON()) !== browsing.doc) browsing = null;
     history.capturing = editor.isEmpty || browsing !== null;
     if (!editor.isEmpty) {
@@ -1304,9 +1441,21 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   });
   editors.set(key, {
     editor,
-    text: () => textOf(editor.getJSON() as DocNode),
     sync: () => syncEditorState(),
-    rev: () => editorRev,
+    saveDraft: () => saveDraft(),
+    applyDraft: (entry, force = false) => {
+      if (!force && !editor.isEmpty) return;
+      editor.setContent(inView(entry.doc, source, codec) as RichNodeJSON);
+      browsing = null;
+      syncEditorState(entry.doc.json);
+    },
+    clearDraft: () => {
+      browsing = null;
+      if (!editor.isEmpty) {
+        editor.setContent("");
+        syncEditorState();
+      }
+    },
   });
   const unsubClear = onDraftsCleared(() => {
     recalledDrafts.delete(key);
@@ -1338,7 +1487,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   };
   /** From the menu and ⇧Tab alike: full access always comes with its warning. */
   const changeMode = (next: PermissionMode) => {
-    if (next === "full") showToast("完全访问：模型不再询问，可以读写整台电脑并联网");
+    if (next === "full") showToast(t("composer.fullAccessToast"));
     if (props.thread) void setPermissionMode(props.thread.id, next);
     else homeMode.set(next);
   };
@@ -1346,7 +1495,14 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   const hasDraft = () => hasText() || attachmentsOf(key).length > 0;
   const showStop = () => !hasDraft() && (running() || tasksRunning());
   const sendDisabled = () => !hasDraft() || sending();
-  const actionLabel = () => (showStop() ? (running() ? "停止" : "停止全部任务") : running() ? "加入排队" : "发送");
+  const actionLabel = () =>
+    showStop()
+      ? running()
+        ? t("composer.stop")
+        : t("composer.stopAllTasks")
+      : running()
+        ? t("composer.enqueue")
+        : t("composer.send");
   /** The `@` button: types `@` where the caret is (it opens after any character), so its menu opens as if typed. */
   const typeAt = () => {
     editor.focus();
@@ -1398,7 +1554,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
       ...menuKeys,
     },
     { when: "always", overFocused: true },
-    () => editorFocused() && !modalOpen(),
+    () => editorFocused() && currentPane() === pane && !modalOpen(),
   );
   // Another permission key than ⇧Tab (it needs ⌘, ⌃ or ⌥, so no input method composes with it) reaches this
   // conversation from the editor too.
@@ -1413,139 +1569,143 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   const softYield = () => blockingHint() !== null && shownSuggestion() === null && !editorFocused();
 
   return (
-    <View
-      class={`relative gap-1 rounded-[18px] border bg-card px-3 pb-2 pt-2.5 ${
-        softYield() ? "border-border/60" : "border-border"
-      }`}
-      style={{ boxShadow: softYield() ? "0 1px 4px rgba(0, 0, 0, 0.02)" : "0 2px 10px rgba(0, 0, 0, 0.04)" }}
-      onFileDrop={(e) => {
-        for (const uri of e.uris) addLocalFile(key, uri);
-      }}
-    >
-      <If when={props.thread ? turnOverrideOf(props.thread) : null}>
-        {(model) => (
-          <TurnModelTag model={model()} onCancel={() => props.thread && setTurnOverride(props.thread.id, null)} />
-        )}
-      </If>
-      <ComposerImages composerKey={key} />
-      <AttachmentBar composerKey={key} />
-      <RichEditor
-        editor={editor}
-        accessibilityLabel="输入框"
-        placeholder={
-          shownSuggestion() ??
-          (softYield() ? blockingHint()! : running() ? "继续输入，消息会排在当前回合后面" : "直接说想做什么")
-        }
-        pasteMaxSize={ATTACHMENT_MAX_BYTES}
-        onPasteFiles={({ paste }) => {
-          for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
-          for (const file of paste.tooLarge) tooLarge(file.name);
-          for (const uri of paste.uris) addLocalFile(key, uri);
+    <View class="gap-1.5">
+      <View
+        class={`relative gap-1 rounded-[18px] border bg-card px-3 pb-2 pt-2.5 ${
+          softYield() ? "border-border/60" : "border-border"
+        }`}
+        style={{ boxShadow: softYield() ? "0 1px 4px rgba(0, 0, 0, 0.02)" : "0 2px 10px rgba(0, 0, 0, 0.04)" }}
+        onFileDrop={(e) => {
+          for (const uri of e.uris) addLocalFile(key, uri);
         }}
-        // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
-        class={`max-h-48 min-h-[56px] ${composerText()} text-foreground tabular-nums ${readingFont()}`}
-        classes={editorClasses()}
-        bubbleMenu={menus.bubble()}
-        bubbleMenuPlacement="top"
-        bubbleMenuOffset={8}
-        onFocus={takeAppKeys}
-        onBlur={releaseAppKeys}
-      />
-      <View class="flex-row items-center gap-1">
-        <IconButton icon="attach" label="添加附件" size="sm" onPress={() => void pickAttachments(key)} />
-        <IconButton
-          icon="at"
-          label={props.thread?.origin === "side" ? "提及文件" : "提及模型或文件"}
-          size="sm"
-          onPress={typeAt}
-        />
-        <If when={!props.thread}>
-          <ProjectPicker placement="bottom" />
-          <If when={homeProjectId()}>
-            {(id) => (
-              <WorkspacePicker
-                isolated={props.home.isolation()?.projectId === id()}
-                busy={sending()}
-                onChange={(isolated) => {
-                  if (!isolated) props.home.isolation.set(null);
-                  else if (!props.home.isolation()) props.home.isolation.set(createWorktreeIntent(id()));
-                }}
-              />
-            )}
-          </If>
+      >
+        <If when={props.thread ? turnOverrideOf(props.thread) : null}>
+          {(model) => (
+            <TurnModelTag model={model()} onCancel={() => props.thread && setTurnOverride(props.thread.id, null)} />
+          )}
         </If>
+        <ComposerImages composerKey={key} />
+        <AttachmentBar composerKey={key} />
+        <RichEditor
+          editor={editor}
+          accessibilityLabel={t("composer.inputA11y")}
+          placeholder={
+            shownSuggestion() ??
+            (softYield()
+              ? blockingHint()!
+              : running()
+                ? t("composer.placeholderRunning")
+                : t("composer.placeholderIdle"))
+          }
+          pasteMaxSize={ATTACHMENT_MAX_BYTES}
+          onPasteFiles={({ paste }) => {
+            for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
+            for (const file of paste.tooLarge) tooLarge(file.name);
+            for (const uri of paste.uris) addLocalFile(key, uri);
+          }}
+          // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
+          class={`max-h-48 min-h-[56px] ${composerText()} text-foreground tabular-nums ${readingFont()}`}
+          classes={editorClasses()}
+          bubbleMenu={menus.bubble()}
+          bubbleMenuPlacement="top"
+          bubbleMenuOffset={8}
+          onFocus={takeAppKeys}
+          onBlur={releaseAppKeys}
+        />
+        <View class="flex-row items-center gap-1">
+          <IconButton
+            icon="attach"
+            label={t("composer.addAttachment")}
+            size="sm"
+            onPress={() => void pickAttachments(key)}
+          />
+          <IconButton
+            icon="at"
+            label={props.thread?.origin === "side" ? t("composer.mentionFile") : t("composer.mentionModelOrFile")}
+            size="sm"
+            onPress={typeAt}
+          />
+          <View class="flex-1" />
+          {/* The model next to send: what the message goes to. */}
+          <View class="mr-1 min-w-0 shrink">
+            <If
+              when={selection()}
+              else={
+                <If when={modelCatalogLoading()}>
+                  <ModelPickerSkeleton />
+                </If>
+              }
+            >
+              {(s) => (
+                <ModelPicker
+                  selection={s()}
+                  placement={props.thread ? "top" : "bottom"}
+                  align="end"
+                  onChange={changeModel}
+                  request={menuRequest()}
+                  once={
+                    // A side chat answers in its own session: no other model for one message.
+                    props.thread && props.thread.origin !== "side"
+                      ? {
+                          model: turnOverrideOf(props.thread),
+                          onChoose: (model) => {
+                            if (!props.thread) return;
+                            setTurnOverride(props.thread.id, turnOverrideFor(props.thread.model, model));
+                            editor.focus();
+                          },
+                        }
+                      : undefined
+                  }
+                />
+              )}
+            </If>
+          </View>
+          {/* Single adaptive action button: Stop while running (or delegated tasks running) with an empty draft; Send /
+            Queue as soon as there is text or resources. Esc still stops at any time. One button, so switching
+            crossfades its fill and mark in place instead of swapping buttons. */}
+          <BaseButton
+            accessibilityLabel={actionLabel()}
+            tooltip={showStop() || running() ? actionLabel() : undefined}
+            disabled={!showStop() && sendDisabled()}
+            onPress={() => {
+              if (!showStop()) void submit();
+              else if (!running()) stop();
+              else if (props.thread) void interruptTurn(props.thread.id);
+            }}
+            class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-primary hover:bg-primary/85"}`}
+          >
+            <View
+              class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? ACTION_MARK_HIDDEN : ""}`}
+            >
+              <Icon
+                name="send"
+                size={16}
+                class={sendDisabled() ? "text-muted-foreground" : "text-primary-foreground"}
+              />
+            </View>
+            <View
+              class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}
+            >
+              <View class="h-[9px] w-[9px] rounded-[2px] bg-background" />
+            </View>
+          </BaseButton>
+        </View>
+      </View>
+      <View class="min-w-0 flex-row items-center gap-1 px-1">
+        <WorkspaceContext control={branch} />
         <PermissionPicker
           mode={mode()}
           applied={applied()}
           placement={props.thread ? "top" : "bottom"}
           onChange={changeMode}
         />
-        <View class="flex-1" />
-        {/* The model next to send: what the message goes to. */}
-        <View class="mr-1 min-w-0 shrink">
-          <If
-            when={selection()}
-            else={
-              <If when={modelCatalogLoading()}>
-                <ModelPickerSkeleton />
-              </If>
-            }
-          >
-            {(s) => (
-              <ModelPicker
-                selection={s()}
-                placement={props.thread ? "top" : "bottom"}
-                align="end"
-                onChange={changeModel}
-                request={menuRequest()}
-                once={
-                  // A side chat answers in its own session: no other model for one message.
-                  props.thread && props.thread.origin !== "side"
-                    ? {
-                        model: turnOverrideOf(props.thread),
-                        onChoose: (model) => {
-                          if (!props.thread) return;
-                          setTurnOverride(props.thread.id, turnOverrideFor(props.thread.model, model));
-                          editor.focus();
-                        },
-                      }
-                    : undefined
-                }
-              />
-            )}
-          </If>
-        </View>
-        {/* Single adaptive action button: Stop while running (or delegated tasks running) with an empty draft; Send /
-            Queue as soon as there is text or resources. Esc still stops at any time. One button, so switching
-            crossfades its fill and mark in place instead of swapping buttons. */}
-        <BaseButton
-          accessibilityLabel={actionLabel()}
-          tooltip={showStop() || running() ? actionLabel() : undefined}
-          disabled={!showStop() && sendDisabled()}
-          onPress={() => {
-            if (!showStop()) void submit();
-            else if (!running()) stop();
-            else if (props.thread) void interruptTurn(props.thread.id);
-          }}
-          class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-primary hover:bg-primary/85"}`}
-        >
-          <View
-            class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? ACTION_MARK_HIDDEN : ""}`}
-          >
-            <Icon name="send" size={16} class={sendDisabled() ? "text-muted-foreground" : "text-primary-foreground"} />
-          </View>
-          <View
-            class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}
-          >
-            <View class="h-[9px] w-[9px] rounded-[2px] bg-background" />
-          </View>
-        </BaseButton>
       </View>
     </View>
   );
 }
 
 deviceCache.onClear(() => {
+  pendingSends.set(new Map());
   recalledDrafts.clear();
   turnOverrides.set(new Map());
 });

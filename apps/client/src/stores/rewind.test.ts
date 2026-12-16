@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Turn } from "@suco/protocol";
+import { withFallbackLocale } from "./i18n.ts";
 import {
   canReleaseFrozen,
   rewindOpenings,
@@ -83,6 +84,16 @@ test("edit and resend explains composer refill, file removal, and file availabil
       "将丢弃 1 轮对话，无法恢复。原消息会放回输入框，改好后可直接发送。本次无法恢复文件：存在无法确认归属的文件改动。",
     );
   }
+  withFallbackLocale("en", () => {
+    assert.equal(
+      rollbackDescription({
+        ...edit,
+        filesUnavailable: "回合结束后文件已有外部修改",
+        filesUnavailableReason: "restore_external",
+      }),
+      "This will discard 1 turn permanently. The original message will be placed back in the composer so you can edit and resend. Files cannot be restored: Files were modified externally after this turn.",
+    );
+  });
 });
 
 test("only a finished turn is rolled back to or forked from; 回滚到此处 cuts at the next loaded turn", () => {

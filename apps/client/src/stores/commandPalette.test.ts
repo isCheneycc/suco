@@ -435,3 +435,24 @@ test("settings › 对话 is searchable in ⌘K by 标题 and title", () => {
     assert.deepEqual(entry.action, { kind: "settings", section: "conversation" });
   }
 });
+
+const labels = (patch: Partial<PaletteInput>) =>
+  paletteEntries(input(patch))
+    .filter((e) => e.group === "actions")
+    .map((e) => e.label);
+test("workbench commands follow the active stack, visibility and thread eligibility", () => {
+  const openEntries = paletteEntries(input({ tabCount: 3, side: true, rightShown: true })).filter(
+    (e) => e.group === "actions",
+  );
+  const open = openEntries.map((e) => e.label);
+  for (const name of ["打开旁聊", "浏览项目文件", "打开改动", "收起侧栏", "关闭其他标签", "关闭全部标签"])
+    assert.ok(open.includes(name), name);
+  assert.equal(openEntries.find((e) => e.id === "actions:toggleRight")?.row.icon, "rightPanel");
+  assert.equal(openEntries.find((e) => e.id === "actions:closeOthers")?.row.icon, "closeOthers");
+  assert.equal(openEntries.find((e) => e.id === "actions:closeAll")?.row.icon, "close");
+  assert.ok(!labels({ tabCount: 1 }).includes("关闭其他标签"));
+  assert.ok(labels({ tabCount: 1 }).includes("展开侧栏"));
+  assert.ok(!labels({ tabCount: 0 }).includes("关闭全部标签"));
+  assert.ok(!labels({ rightPanel: false, tabCount: 2 }).includes("浏览项目文件"));
+  assert.ok(labels({ query: "folder" }).includes("浏览项目文件"));
+});

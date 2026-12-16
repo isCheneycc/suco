@@ -21,6 +21,8 @@ import bolts12 from "../../assets/icons/ui/12/bolts.svg";
 import bolts16 from "../../assets/icons/ui/16/bolts.svg";
 import branch12 from "../../assets/icons/ui/12/branch.svg";
 import branch16 from "../../assets/icons/ui/16/branch.svg";
+import bringBack12 from "../../assets/icons/ui/12/bring-back.svg";
+import bringBack16 from "../../assets/icons/ui/16/bring-back.svg";
 import chat12 from "../../assets/icons/ui/12/chat.svg";
 import chat16 from "../../assets/icons/ui/16/chat.svg";
 import check12 from "../../assets/icons/ui/12/check.svg";
@@ -35,6 +37,8 @@ import clock12 from "../../assets/icons/ui/12/clock.svg";
 import clock16 from "../../assets/icons/ui/16/clock.svg";
 import close12 from "../../assets/icons/ui/12/close.svg";
 import close16 from "../../assets/icons/ui/16/close.svg";
+import closeOthers12 from "../../assets/icons/ui/12/close-others.svg";
+import closeOthers16 from "../../assets/icons/ui/16/close-others.svg";
 import copy12 from "../../assets/icons/ui/12/copy.svg";
 import copy16 from "../../assets/icons/ui/16/copy.svg";
 import delegate12 from "../../assets/icons/ui/12/delegate.svg";
@@ -61,6 +65,8 @@ import fileText12 from "../../assets/icons/ui/12/file-text.svg";
 import fileText16 from "../../assets/icons/ui/16/file-text.svg";
 import folder12 from "../../assets/icons/ui/12/folder.svg";
 import folder16 from "../../assets/icons/ui/16/folder.svg";
+import folderWrite12 from "../../assets/icons/ui/12/folder-write.svg";
+import folderWrite16 from "../../assets/icons/ui/16/folder-write.svg";
 import gauge12 from "../../assets/icons/ui/12/gauge.svg";
 import gauge16 from "../../assets/icons/ui/16/gauge.svg";
 import gear12 from "../../assets/icons/ui/12/gear.svg";
@@ -113,6 +119,8 @@ import reply12 from "../../assets/icons/ui/12/reply.svg";
 import reply16 from "../../assets/icons/ui/16/reply.svg";
 import restore12 from "../../assets/icons/ui/12/restore.svg";
 import restore16 from "../../assets/icons/ui/16/restore.svg";
+import rightPanel12 from "../../assets/icons/ui/12/right-panel.svg";
+import rightPanel16 from "../../assets/icons/ui/16/right-panel.svg";
 import rules12 from "../../assets/icons/ui/12/rules.svg";
 import rules16 from "../../assets/icons/ui/16/rules.svg";
 import search12 from "../../assets/icons/ui/12/search.svg";
@@ -163,6 +171,7 @@ const ICONS_12 = {
   bolt: bolt12,
   bolts: bolts12,
   branch: branch12,
+  bringBack: bringBack12,
   chat: chat12,
   check: check12,
   chevronDown: chevronDown12,
@@ -170,6 +179,7 @@ const ICONS_12 = {
   chevronRight: chevronRight12,
   clock: clock12,
   close: close12,
+  closeOthers: closeOthers12,
   copy: copy12,
   delegate: delegate12,
   diff: diff12,
@@ -183,6 +193,7 @@ const ICONS_12 = {
   fileMedia: fileMedia12,
   fileText: fileText12,
   folder: folder12,
+  folderWrite: folderWrite12,
   gauge: gauge12,
   gear: gear12,
   globe: globe12,
@@ -209,6 +220,7 @@ const ICONS_12 = {
   refresh: refresh12,
   reply: reply12,
   restore: restore12,
+  rightPanel: rightPanel12,
   rules: rules12,
   search: search12,
   send: send12,
@@ -241,6 +253,7 @@ const ICONS_16 = {
   bolt: bolt16,
   bolts: bolts16,
   branch: branch16,
+  bringBack: bringBack16,
   chat: chat16,
   check: check16,
   chevronDown: chevronDown16,
@@ -248,6 +261,7 @@ const ICONS_16 = {
   chevronRight: chevronRight16,
   clock: clock16,
   close: close16,
+  closeOthers: closeOthers16,
   copy: copy16,
   delegate: delegate16,
   diff: diff16,
@@ -261,6 +275,7 @@ const ICONS_16 = {
   fileMedia: fileMedia16,
   fileText: fileText16,
   folder: folder16,
+  folderWrite: folderWrite16,
   gauge: gauge16,
   gear: gear16,
   globe: globe16,
@@ -287,6 +302,7 @@ const ICONS_16 = {
   refresh: refresh16,
   reply: reply16,
   restore: restore16,
+  rightPanel: rightPanel16,
   rules: rules16,
   search: search16,
   send: send16,

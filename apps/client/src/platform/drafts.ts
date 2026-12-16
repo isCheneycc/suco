@@ -1,7 +1,8 @@
-// Device-local persistence of unsent composer drafts over NSH `Storage` (key `"suco.drafts.v2"`).
+// Device-local persistence of unsent composer drafts over NSH `Storage` (key `"suco.drafts"`, `schemaVersion: 1`).
 import { Storage } from "nsh";
 import { showToast } from "../stores/toast.ts";
 import { createDraftPersistence, HOME_DRAFT_KEY, threadDraftKey } from "../stores/drafts.ts";
+import { t } from "./i18n.ts";
 
 export { HOME_DRAFT_KEY, threadDraftKey };
 
@@ -12,7 +13,7 @@ let lastSaveToastAt = 0;
 function errorDetail(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   if (typeof error === "string" && error.trim()) return error.trim();
-  return "本地存储空间不足或不可写";
+  return t("drafts.storageFallbackError");
 }
 
 export const draftStore = createDraftPersistence({
@@ -23,7 +24,7 @@ export const draftStore = createDraftPersistence({
       const now = Date.now();
       if (now - lastSaveToastAt >= ERROR_TOAST_COOLDOWN_MS) {
         lastSaveToastAt = now;
-        showToast(`草稿保存失败：${errorDetail(error)}`, { tone: "error" });
+        showToast(t("drafts.saveFailed", { error: errorDetail(error) }), { tone: "error" });
       }
     }
   },

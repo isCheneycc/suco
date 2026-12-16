@@ -4,6 +4,16 @@
 // binds what this gives (`platform/shortcuts.ts`). Keystrokes are written as `nsh` `keymap` takes them
 // (`"mod+shift+b"`), always in one order so two spellings of a key are one.
 
+import {
+  CLIENT_STORAGE,
+  isPlainObject,
+  parseStorageEnvelope,
+  serializeVersionedPayload,
+  type StorageInvalidReason,
+  type WritableStorage,
+} from "./clientStorage.ts";
+import { tr } from "./i18n.ts";
+
 export type ShortcutId =
   | "newChat"
   | "palette"
@@ -28,21 +38,95 @@ export interface ShortcutDef {
 
 /** The shortcuts the user can change, in the order settings lists them. */
 export const SHORTCUTS: readonly ShortcutDef[] = [
-  { id: "newChat", label: "新对话", defaultKeys: "mod+n" },
-  { id: "palette", label: "搜索与命令", defaultKeys: "mod+k" },
-  { id: "settings", label: "设置", defaultKeys: "mod+," },
-  { id: "quota", label: "额度", defaultKeys: "mod+u" },
-  { id: "modelMenu", label: "切换模型", defaultKeys: "mod+/" },
-  { id: "permission", label: "切换权限", defaultKeys: "shift+tab" },
-  { id: "focusComposer", label: "聚焦输入框", defaultKeys: "mod+l" },
-  { id: "sidebar", label: "侧边栏", defaultKeys: "mod+b" },
-  { id: "rightPanel", label: "右侧栏", defaultKeys: "mod+shift+b" },
-  { id: "find", label: "会话内查找", defaultKeys: "mod+f" },
-  { id: "summon", label: "全局唤起", defaultKeys: "alt+space", global: true },
+  {
+    id: "newChat",
+    get label() {
+      return tr("shortcuts.newChat");
+    },
+    defaultKeys: "mod+n",
+  },
+  {
+    id: "palette",
+    get label() {
+      return tr("shortcuts.palette");
+    },
+    defaultKeys: "mod+k",
+  },
+  {
+    id: "settings",
+    get label() {
+      return tr("shortcuts.settings");
+    },
+    defaultKeys: "mod+,",
+  },
+  {
+    id: "quota",
+    get label() {
+      return tr("shortcuts.quota");
+    },
+    defaultKeys: "mod+u",
+  },
+  {
+    id: "modelMenu",
+    get label() {
+      return tr("shortcuts.modelMenu");
+    },
+    defaultKeys: "mod+/",
+  },
+  {
+    id: "permission",
+    get label() {
+      return tr("shortcuts.permission");
+    },
+    defaultKeys: "shift+tab",
+  },
+  {
+    id: "focusComposer",
+    get label() {
+      return tr("shortcuts.focusComposer");
+    },
+    defaultKeys: "mod+l",
+  },
+  {
+    id: "sidebar",
+    get label() {
+      return tr("shortcuts.sidebar");
+    },
+    defaultKeys: "mod+b",
+  },
+  {
+    id: "rightPanel",
+    get label() {
+      return tr("shortcuts.rightPanel");
+    },
+    defaultKeys: "mod+shift+b",
+  },
+  {
+    id: "find",
+    get label() {
+      return tr("shortcuts.find");
+    },
+    defaultKeys: "mod+f",
+  },
+  {
+    id: "summon",
+    get label() {
+      return tr("shortcuts.summon");
+    },
+    defaultKeys: "alt+space",
+    global: true,
+  },
 ];
 
 /** Stop (Esc) keeps its key: Escape also closes every menu and dialog, so it is listed but cannot be changed. */
-export const FIXED_SHORTCUTS: readonly { label: string; keys: string }[] = [{ label: "停止", keys: "escape" }];
+export const FIXED_SHORTCUTS: readonly { label: string; keys: string }[] = [
+  {
+    get label() {
+      return tr("shortcuts.stop");
+    },
+    keys: "escape",
+  },
+];
 
 /** Each shortcut's key; `null`: none (the user cleared it). */
 export type Bindings = Readonly<Record<ShortcutId, string | null>>;
@@ -217,22 +301,22 @@ export function recordKey(e: PressedKey): Recorded {
  * Keys no shortcut takes: the system's (macOS keeps them, `keymap` refuses them), the editor's (copy, paste, undo,
  * select all, pasting as it is) and the composer's own (sending, steering, a new line), with what they are for.
  */
-const RESERVED: Readonly<Record<string, string>> = {
-  "mod+q": "退出应用",
-  "mod+h": "隐藏应用",
-  "mod+m": "最小化窗口",
-  "mod+w": "关闭窗口",
-  "mod+ctrl+f": "全屏",
-  "mod+c": "复制",
-  "mod+v": "粘贴",
-  "mod+x": "剪切",
-  "mod+a": "全选",
-  "mod+z": "撤销",
-  "mod+shift+z": "重做",
-  "mod+shift+v": "按原样粘贴",
-  "mod+enter": "发送或插话",
-  "mod+shift+enter": "插话",
-  "shift+enter": "换行",
+const RESERVED_KEYS: Readonly<Record<string, string>> = {
+  "mod+q": "shortcuts.reserved.quit",
+  "mod+h": "shortcuts.reserved.hide",
+  "mod+m": "shortcuts.reserved.minimize",
+  "mod+w": "shortcuts.reserved.close",
+  "mod+ctrl+f": "shortcuts.reserved.fullscreen",
+  "mod+c": "shortcuts.reserved.copy",
+  "mod+v": "shortcuts.reserved.paste",
+  "mod+x": "shortcuts.reserved.cut",
+  "mod+a": "shortcuts.reserved.selectAll",
+  "mod+z": "shortcuts.reserved.undo",
+  "mod+shift+z": "shortcuts.reserved.redo",
+  "mod+shift+v": "shortcuts.reserved.pastePlain",
+  "mod+enter": "shortcuts.reserved.sendOrSteer",
+  "mod+shift+enter": "shortcuts.reserved.steer",
+  "shift+enter": "shortcuts.reserved.newline",
 };
 
 /** Keys that type, move the caret or delete: without ⌘, ⌃ or ⌥ they belong to whatever has the focus. */
@@ -248,6 +332,14 @@ export type KeyProblem =
   | { kind: "conflict"; with: ShortcutId }
   | { kind: "invalid" };
 
+/** Returns the localized use description for a reserved keystroke in the currently active locale. */
+export function reservedKeyUse(keys: string): string | null {
+  const normal = normalizeKeystroke(keys);
+  if (normal === null) return null;
+  const reservedKey = RESERVED_KEYS[normal];
+  return reservedKey ? tr(reservedKey) : null;
+}
+
 /** Why `keys` cannot be `id`'s shortcut now, `null` when it can. */
 export function checkBinding(bindings: Bindings, id: ShortcutId, keys: string): KeyProblem | null {
   const normal = normalizeKeystroke(keys);
@@ -256,8 +348,8 @@ export function checkBinding(bindings: Bindings, id: ShortcutId, keys: string): 
   const key = parts.at(-1)!;
   const mods = parts.slice(0, -1);
   if (key === "escape") return { kind: "fixed" };
-  const reserved = RESERVED[normal];
-  if (reserved) return { kind: "reserved", use: reserved };
+  const reservedKey = RESERVED_KEYS[normal];
+  if (reservedKey) return { kind: "reserved", use: tr(reservedKey) };
   // ⇧Tab (switching the permission mode's default) moves the focus back only in forms, not in the composer.
   const allowedBare = normal === "shift+tab";
   if (isTypingKey(key) && !allowedBare && !mods.some((m) => m === "mod" || m === "ctrl" || m === "alt")) {
@@ -340,4 +432,135 @@ export function parseBindings(value: unknown): Bindings {
   }
   for (const s of unsettled) if (fits(s.id, s.defaultKeys)) result[s.id] = s.defaultKeys;
   return result;
+}
+
+export type ShortcutsStorageResult =
+  | { status: "missing"; bindings: Bindings }
+  | { status: "ok"; bindings: Bindings }
+  | { status: "invalid_format"; reason: StorageInvalidReason | "invalid_bindings"; bindings: Bindings }
+  | { status: "unsupported_version"; found: number; supported: number; bindings: Bindings };
+
+/** Parses versioned `suco.shortcuts` storage (`{ schemaVersion: 1, bindings: ... }`). */
+export function parseShortcutsStorage(raw: string | null): ShortcutsStorageResult {
+  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.shortcuts.version);
+  if (envelope.status === "missing") return { status: "missing", bindings: DEFAULT_BINDINGS };
+  if (envelope.status === "unsupported_version") return { ...envelope, bindings: DEFAULT_BINDINGS };
+  if (envelope.status === "invalid_format") {
+    return { status: "invalid_format", reason: envelope.reason, bindings: DEFAULT_BINDINGS };
+  }
+  if (!isPlainObject(envelope.payload.bindings)) {
+    return { status: "invalid_format", reason: "invalid_bindings", bindings: DEFAULT_BINDINGS };
+  }
+  return { status: "ok", bindings: parseBindings(envelope.payload.bindings) };
+}
+
+export function serializeShortcutsStorage(bindings: Bindings): string {
+  return serializeVersionedPayload(CLIENT_STORAGE.shortcuts.version, {
+    bindings: savedBindings(bindings),
+  });
+}
+
+function mergeRecoveredBindings(
+  base: Bindings,
+  prev: Bindings,
+  next: Bindings,
+): { ok: true; bindings: Bindings } | { ok: false; error: string } {
+  const changed = SHORTCUTS.filter((s) => next[s.id] !== prev[s.id]);
+  const working: Record<ShortcutId, string | null> = { ...base };
+  // Apply explicit clears first so intentional replacements (clearing the old owner + assigning the new one) succeed.
+  for (const s of changed) {
+    if (next[s.id] === null) working[s.id] = null;
+  }
+  for (const s of changed) {
+    const keys = next[s.id];
+    if (keys === null) continue;
+    const problem = checkBinding(working, s.id, keys);
+    if (problem !== null) {
+      const detail = problem.kind === "conflict" ? `conflicts with ${problem.with}` : problem.kind;
+      return { ok: false, error: `cannot save shortcut ${s.id} (${keys}): ${detail}` };
+    }
+    working[s.id] = keys;
+  }
+  return { ok: true, bindings: parseBindings(savedBindings(working)) };
+}
+
+export type ShortcutsLoadOutcome =
+  | { status: "missing" | "ok"; bindings: Bindings }
+  | { status: "invalid_format"; reason: StorageInvalidReason | "invalid_bindings"; bindings: Bindings }
+  | { status: "unsupported_version"; found: number; supported: number; message: string; bindings: Bindings }
+  | { status: "read_error"; message: string; bindings: Bindings };
+
+/**
+ * Pure storage controller for `suco.shortcuts` protecting both `unsupported_version` and `read_error`
+ * from blind overwrites (R1-8, R2-2, R2-3). On transient `read_error`, re-probes before writing,
+ * refuses conflicting merges without overwriting disk, and only clears the `read_error` guard after
+ * `storage.setItem` actually succeeds.
+ */
+export function createShortcutsStorageController(
+  storage: WritableStorage,
+  options?: { onRecovered?: (bindings: Bindings) => void },
+) {
+  let guard:
+    | { kind: "none" }
+    | { kind: "unsupported_version"; message: string }
+    | { kind: "read_error"; message: string } = { kind: "none" };
+
+  async function probe(): Promise<ShortcutsLoadOutcome> {
+    let raw: string | null;
+    try {
+      raw = await storage.getItem(CLIENT_STORAGE.shortcuts.key);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { status: "read_error", message, bindings: DEFAULT_BINDINGS };
+    }
+    const parsed = parseShortcutsStorage(raw);
+    if (parsed.status === "unsupported_version") {
+      const message = `unsupported shortcuts schemaVersion ${parsed.found} (expected ${parsed.supported})`;
+      return { ...parsed, message };
+    }
+    return parsed;
+  }
+
+  async function load(): Promise<ShortcutsLoadOutcome> {
+    const result = await probe();
+    if (result.status === "read_error") {
+      guard = { kind: "read_error", message: result.message };
+    } else if (result.status === "unsupported_version") {
+      guard = { kind: "unsupported_version", message: result.message };
+    } else {
+      guard = { kind: "none" };
+    }
+    return result;
+  }
+
+  async function save(next: Bindings, prev: Bindings): Promise<Bindings> {
+    if (guard.kind === "unsupported_version") throw new Error(guard.message);
+    let toPersist = next;
+    const wasReadError = guard.kind === "read_error";
+    if (wasReadError) {
+      const reprobed = await probe();
+      if (reprobed.status === "read_error") {
+        guard = { kind: "read_error", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+      if (reprobed.status === "unsupported_version") {
+        guard = { kind: "unsupported_version", message: reprobed.message };
+        throw new Error(reprobed.message);
+      }
+      if (reprobed.status === "ok") {
+        const merged = mergeRecoveredBindings(reprobed.bindings, prev, next);
+        if (!merged.ok) {
+          options?.onRecovered?.(reprobed.bindings);
+          throw new Error(merged.error);
+        }
+        toPersist = merged.bindings;
+      }
+    }
+    await storage.setItem(CLIENT_STORAGE.shortcuts.key, serializeShortcutsStorage(toPersist));
+    // Clear read_error guard ONLY after setItem succeeds (R2-3).
+    if (wasReadError) guard = { kind: "none" };
+    return toPersist;
+  }
+
+  return { load, save };
 }

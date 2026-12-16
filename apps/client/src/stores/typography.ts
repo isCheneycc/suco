@@ -2,6 +2,9 @@
 // replies (and the messages sent, the conversation's other text), the composer, and code (inline code, code blocks,
 // a delegation's diff). Pure (no NSH imports) so node:test can cover it; `ui.ts` keeps and saves it.
 
+import { tr } from "./i18n.ts";
+import type { ThemeTypographyOverrides } from "./theme.ts";
+
 /** A text's size in points and its weight. */
 export interface TextStyle {
   size: number;
@@ -30,27 +33,59 @@ export const TEXT_SIZES: Record<TextRole, readonly number[]> = {
 /** The weights the bundled faces have (Figtree's and Katagami Mono's, Regular to Bold), in each role. */
 export const TEXT_WEIGHTS: readonly number[] = [400, 500, 600, 700];
 
-/** `value` when it is one of `choices`, else `fallback`. */
-const oneOf = (value: unknown, choices: readonly number[], fallback: number) =>
-  typeof value === "number" && choices.includes(value) ? value : fallback;
+const WEIGHT_KEYS: Record<number, string> = {
+  400: "appearance.weight.regular",
+  500: "appearance.weight.medium",
+  600: "appearance.weight.semibold",
+  700: "appearance.weight.bold",
+};
 
-/** What was saved, read: anything missing or no longer offered is the default. */
+/** Inheritance has its own identity even when a fixed option equals the product default. */
+export function textChoices(role: TextRole, field: keyof TextStyle, defaults = DEFAULT_TYPOGRAPHY) {
+  const values = field === "size" ? TEXT_SIZES[role] : TEXT_WEIGHTS;
+  const label = (value: number) =>
+    field === "size" ? `${value} pt` : WEIGHT_KEYS[value] ? tr(WEIGHT_KEYS[value]!) : String(value);
+  return [
+    { value: "default", title: tr("appearance.followDefault", { value: label(defaults[role][field]) }) },
+    ...values.map((value) => ({ value: String(value), title: label(value) })),
+  ];
+}
+
+export type TypographyOverrides = Partial<Record<TextRole, Partial<TextStyle>>>;
+const ROLES = ["ui", "reply", "composer", "code"] as const;
+
+/** Keep valid explicit fields, even if a newer release happens to use the same value. */
+export function parseTypographyOverrides(saved: unknown): TypographyOverrides {
+  const result: TypographyOverrides = {};
+  if (!saved || typeof saved !== "object") return result;
+  for (const role of ROLES) {
+    const style = (saved as Record<string, unknown>)[role];
+    if (!style || typeof style !== "object") continue;
+    const { size, weight } = style as Record<string, unknown>;
+    const picked: Partial<TextStyle> = {};
+    if (typeof size === "number" && TEXT_SIZES[role].includes(size)) picked.size = size;
+    if (typeof weight === "number" && TEXT_WEIGHTS.includes(weight)) picked.weight = weight;
+    if (picked.size !== undefined || picked.weight !== undefined) result[role] = picked;
+  }
+  return result;
+}
+
+export function resolveTypography(overrides: TypographyOverrides = {}, defaults = DEFAULT_TYPOGRAPHY): Typography {
+  if (Object.keys(overrides).length === 0) return defaults;
+  const result = { ...defaults };
+  for (const role of ROLES) {
+    if (overrides[role]) result[role] = { ...defaults[role], ...overrides[role] };
+  }
+  return result;
+}
+
 export function parseTypography(saved: unknown): Typography {
-  const roles = (saved ?? {}) as Partial<Record<TextRole, Partial<Record<keyof TextStyle, unknown>>>>;
-  const read = (role: TextRole): TextStyle => {
-    const s = roles[role] ?? {};
-    const fallback = DEFAULT_TYPOGRAPHY[role];
-    return {
-      size: oneOf(s.size, TEXT_SIZES[role], fallback.size),
-      weight: oneOf(s.weight, TEXT_WEIGHTS, fallback.weight),
-    };
-  };
-  return { ui: read("ui"), reply: read("reply"), composer: read("composer"), code: read("code") };
+  return resolveTypography(parseTypographyOverrides(saved));
 }
 
 /** Whether `typography` is the default throughout. */
 export function isDefaultTypography(typography: Typography): boolean {
-  return (["ui", "reply", "composer", "code"] as const).every(
+  return ROLES.every(
     (role) =>
       typography[role].size === DEFAULT_TYPOGRAPHY[role].size &&
       typography[role].weight === DEFAULT_TYPOGRAPHY[role].weight,
@@ -59,6 +94,26 @@ export function isDefaultTypography(typography: Typography): boolean {
 
 /** A line's height for text of `size`, `ratio` times it on whole points. */
 export const lineHeight = (size: number, ratio: number) => Math.round(size * ratio);
+
+/** Theme files can replace an individual size without replacing the chosen weight. */
+export function themedTextStyle(role: TextRole, typography: Typography, theme: ThemeTypographyOverrides): TextStyle {
+  const style = typography[role];
+  const size = theme[`${role}Size`];
+  return size === null ? style : { size, weight: style.weight };
+}
+
+export function codeMetrics(typography: Typography, theme: ThemeTypographyOverrides) {
+  const style = themedTextStyle("code", typography, theme);
+  return { ...style, rowHeight: lineHeight(style.size, 20 / 13) };
+}
+
+export function bodyTextClass({ size, weight }: TextStyle, ratio?: number): string {
+  const spacing = ratio === undefined ? "" : ` leading-[${lineHeight(size, ratio)}px]`;
+  return `text-[${size}px]${spacing} font-[${weight}]`;
+}
+
+/** The component scales and emphasis steps were authored at this size and weight. */
+export const UI_DESIGN_BASE = { size: 14, weight: 400 } as const;
 
 /** NSH's named text sizes include leading. Arbitrary sizes without explicit leading use the font's own metrics. */
 const UI_SCALES = {
@@ -70,12 +125,12 @@ const UI_SCALES = {
 export type UiSize = keyof typeof UI_SCALES | number;
 
 export function uiWeight(base: number, weight: number): number {
-  return Math.min(700, base + weight - DEFAULT_TYPOGRAPHY.ui.weight);
+  return Math.min(700, base + weight - UI_DESIGN_BASE.weight);
 }
 
 /** Keep the original class at the design size, including its native line-height behavior. */
 export function uiTextClass(style: TextStyle, scale: UiSize, weight = 400, leading?: number): string {
-  const delta = style.size - DEFAULT_TYPOGRAPHY.ui.size;
+  const delta = style.size - UI_DESIGN_BASE.size;
   const [size, height] = typeof scale === "number" ? [scale, undefined] : UI_SCALES[scale];
   const adjusted = Math.max(10, size + delta);
   const text = delta === 0 && typeof scale === "string" ? `text-${scale}` : `text-[${adjusted}px]`;

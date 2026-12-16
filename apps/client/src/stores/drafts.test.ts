@@ -4,11 +4,15 @@ import { isWellFormedText } from "@suco/protocol";
 import type { DocNode } from "../features/session/composerText.ts";
 import {
   createDraftPersistence,
+  DRAFT_MAX_BYTES,
+  DRAFTS_MAX_ENTRIES,
+  DRAFTS_MAX_TOTAL_BYTES,
   DRAFTS_STORAGE_KEY,
   type DraftStorage,
   fitDraftToLimit,
   HOME_DRAFT_KEY,
   parseDrafts,
+  parseDraftsStorage,
   pruneDraftEntries,
   serializeDrafts,
   type StoredDraft,
@@ -86,12 +90,15 @@ describe("draft serialization and validation", () => {
   });
 
   test("skips empty docs and tolerates corrupted JSON or individual malformed entries", () => {
+    assert.equal(DRAFTS_STORAGE_KEY, "suco.drafts");
     assert.equal(parseDrafts(null).size, 0);
     assert.equal(parseDrafts("{bad json").size, 0);
-    assert.equal(parseDrafts(JSON.stringify({ version: 2, entries: {} })).size, 0);
+    assert.equal(parseDrafts(JSON.stringify({ schemaVersion: 2, entries: {} })).size, 0);
+    // Legacy `version: 1` envelope without `schemaVersion` is rejected cleanly.
+    assert.deepEqual(parseDraftsStorage(JSON.stringify({ version: 1, entries: {} })).status, "invalid_format");
 
     const mixed = JSON.stringify({
-      version: 1,
+      schemaVersion: 1,
       entries: {
         [threadDraftKey("good")]: {
           doc: { source: false, json: paragraph("keep me") },
@@ -319,5 +326,255 @@ describe("draft persistence controller", () => {
     await p.flush();
     assert.equal(p.isDirty(), false);
     assert.ok(parseDrafts(savedValues.at(-1) ?? null).has(threadDraftKey("q7")));
+  });
+
+  test("P2-01: move supports overwrite:false, persists immediately, and survives reload and prune", async () => {
+    const map = new Map<string, string>();
+    const storage: DraftStorage = {
+      async getItem(k) {
+        return map.get(k) ?? null;
+      },
+      async setItem(k, v) {
+        map.set(k, v);
+      },
+      async removeItem(k) {
+        map.delete(k);
+      },
+    };
+    let clock = 100;
+    const p = createDraftPersistence({ storage, now: () => ++clock });
+    await p.load();
+
+    // Moving from side chat to new child session succeeds and persists immediately.
+    await p.set(threadDraftKey("side-1"), { source: true, json: paragraph("side draft") }, "side draft");
+    const moved = await p.move(threadDraftKey("side-1"), threadDraftKey("child-1"), { overwrite: false });
+    assert.equal(moved, true);
+    assert.equal(p.has(threadDraftKey("side-1")), false);
+    assert.equal(p.get(threadDraftKey("child-1"))?.text, "side draft");
+
+    // Reloading after restart and pruning deleted side-1 preserves child-1's migrated draft.
+    const reloaded = createDraftPersistence({ storage, now: () => ++clock });
+    await reloaded.load();
+    await reloaded.prune(new Set(["child-1"]));
+    assert.equal(reloaded.get(threadDraftKey("child-1"))?.text, "side draft");
+
+    // overwrite:false refuses to clobber an existing non-empty target draft and preserves both entries.
+    await p.set(threadDraftKey("side-2"), { source: true, json: paragraph("from side") }, "from side");
+    const refused = await p.move(threadDraftKey("side-2"), threadDraftKey("child-1"), { overwrite: false });
+    assert.equal(refused, false);
+    assert.equal(p.get(threadDraftKey("child-1"))?.text, "side draft", "existing target draft stays intact");
+    assert.equal(p.get(threadDraftKey("side-2"))?.text, "from side", "source draft is not lost");
+
+    // Default overwrite:true preserves home-to-thread migration compatibility.
+    const overwritten = await p.move(threadDraftKey("side-2"), threadDraftKey("child-1"));
+    assert.equal(overwritten, true);
+    assert.equal(p.get(threadDraftKey("child-1"))?.text, "from side");
+    assert.equal(p.has(threadDraftKey("side-2")), false);
+
+    // Persisted format uses fixed key `suco.drafts` with `schemaVersion: 1` (never `version`).
+    const raw = map.get("suco.drafts");
+    assert.ok(raw);
+    const decoded = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(decoded.schemaVersion, 1);
+    assert.equal("version" in decoded, false);
+  });
+
+  test("S-01: blocks storage mutation on unsupported_version, invalid_format, and read_error while keeping memory editable", async () => {
+    const cases: { name: string; initial?: string; failGet?: Error }[] = [
+      { name: "unsupported_version", initial: JSON.stringify({ schemaVersion: 2, entries: {} }) },
+      { name: "legacy_version_key", initial: JSON.stringify({ version: 1, entries: {} }) },
+      { name: "corrupt_json", initial: "{not-json" },
+      { name: "read_error", failGet: new Error("storage offline") },
+    ];
+
+    for (const c of cases) {
+      const store = new Map<string, string>();
+      if (c.initial !== undefined) store.set(DRAFTS_STORAGE_KEY, c.initial);
+      let sets = 0;
+      let removes = 0;
+      const errors: string[] = [];
+      const storage: DraftStorage = {
+        async getItem(key) {
+          if (c.failGet) throw c.failGet;
+          return store.get(key) ?? null;
+        },
+        async setItem(key, value) {
+          sets++;
+          store.set(key, value);
+        },
+        async removeItem(key) {
+          removes++;
+          store.delete(key);
+        },
+      };
+      const p = createDraftPersistence({
+        storage,
+        onError: (what) => errors.push(what),
+      });
+      await p.load();
+      assert.equal(p.isStorageBlocked(), true, c.name);
+      assert.deepEqual(errors, ["load"], c.name);
+
+      // In-memory edits, move, prune, flush, and clearAll must never clobber or delete disk data.
+      await p.set(threadDraftKey("t1"), { source: true, json: paragraph("in-memory") }, "in-memory", {
+        immediate: true,
+      });
+      assert.equal(p.get(threadDraftKey("t1"))?.text, "in-memory");
+      await p.move(threadDraftKey("t1"), threadDraftKey("t2"), { overwrite: false });
+      assert.equal(p.get(threadDraftKey("t2"))?.text, "in-memory");
+      await p.prune(new Set());
+      await p.flush();
+      await p.clearAll();
+
+      assert.equal(sets, 0, `${c.name}: must not write to Storage`);
+      assert.equal(removes, 0, `${c.name}: must not remove Storage entry`);
+      if (c.initial !== undefined) {
+        assert.equal(store.get(DRAFTS_STORAGE_KEY), c.initial, `${c.name}: existing disk payload stays intact`);
+      }
+    }
+  });
+
+  test("S-01: enforces default 64 KiB single draft, 1 MiB total budget, and 100-entry cap with CJK and emoji", () => {
+    const encoder = new TextEncoder();
+    // 1. Default 64 KiB single draft limit with mixed Chinese + emoji surrogate pairs.
+    const mixedUnit = "你好🚀世界🎉";
+    const bigText = mixedUnit.repeat(6_000);
+    const single: StoredDraft = {
+      doc: { source: false, json: paragraph(bigText) },
+      text: bigText,
+      updatedAt: 1,
+    };
+    const fitted = fitDraftToLimit(single, DRAFT_MAX_BYTES);
+    assert.ok(fitted !== null);
+    assert.ok(encoder.encode(JSON.stringify(fitted)).length <= DRAFT_MAX_BYTES);
+    assert.equal(isWellFormedText(fitted.text), true);
+
+    // 2. Default 100-entry LRU limit.
+    const over100 = new Map<string, StoredDraft>();
+    for (let i = 1; i <= 105; i++) {
+      over100.set(threadDraftKey(`c${i}`), {
+        doc: { source: true, json: paragraph(`草稿${i}🚀`) },
+        text: `草稿${i}🚀`,
+        updatedAt: i,
+      });
+    }
+    const raw100 = serializeDrafts(over100);
+    const parsed100 = parseDrafts(raw100);
+    assert.equal(parsed100.size, DRAFTS_MAX_ENTRIES);
+    assert.equal(parsed100.has(threadDraftKey("c1")), false);
+    assert.equal(parsed100.has(threadDraftKey("c105")), true);
+
+    // 3. Default 1 MiB total budget with CJK + emoji entries (~40 KiB each x 40 entries > 1 MiB).
+    const heavy = new Map<string, StoredDraft>();
+    const chunk = "中文字段😀".repeat(1_800);
+    for (let i = 1; i <= 40; i++) {
+      heavy.set(threadDraftKey(`h${i}`), {
+        doc: { source: true, json: paragraph(chunk) },
+        text: chunk,
+        updatedAt: i * 10,
+      });
+    }
+    const rawHeavy = serializeDrafts(heavy);
+    assert.ok(encoder.encode(rawHeavy).length <= DRAFTS_MAX_TOTAL_BYTES);
+    const parsedHeavy = parseDrafts(rawHeavy);
+    assert.equal(parsedHeavy.has(threadDraftKey("h40")), true);
+    assert.equal(parsedHeavy.has(threadDraftKey("h1")), false);
+    assert.equal(isWellFormedText(parsedHeavy.get(threadDraftKey("h40"))!.text), true);
+  });
+
+  test("R1-10: write-protected drafts stay silent on load/prune/flush, notify once on first user edit, preserve disk & memory, and never false-alarm on normal saves", async () => {
+    // 1. Unsupported version: read-only startup is silent on save, prune/flush/clearAll stay silent,
+    // first user edit notifies once with localized reason, subsequent edits do not spam, disk is untouched.
+    {
+      const futureRaw = JSON.stringify({ schemaVersion: 2, entries: { home: { text: "future" } } });
+      const mem = memoryStorage();
+      mem.store.set(DRAFTS_STORAGE_KEY, futureRaw);
+      const events: Array<{ what: string; message: string }> = [];
+      const p = createDraftPersistence({
+        storage: mem.storage,
+        onError: (what, err) => events.push({ what, message: err instanceof Error ? err.message : String(err) }),
+      });
+
+      await p.load();
+      assert.equal(p.isStorageBlocked(), true);
+      assert.equal(events.filter((e) => e.what === "save").length, 0, "read-only startup emits no save notice");
+
+      // Lifecycle paths must not trigger save notice
+      await p.prune(new Set(["t1"]));
+      await p.flush();
+      await p.clearAll();
+      assert.equal(events.filter((e) => e.what === "save").length, 0, "lifecycle prune/flush/clearAll stay silent");
+      assert.equal(mem.store.get(DRAFTS_STORAGE_KEY), futureRaw, "disk data untouched");
+
+      // First actual user edit triggers exactly one save notice, while keeping draft in memory
+      await p.set(HOME_DRAFT_KEY, { source: false, json: paragraph("a") }, "a");
+      assert.equal(p.get(HOME_DRAFT_KEY)?.text, "a");
+      assert.equal(events.filter((e) => e.what === "save").length, 1);
+      assert.match(events.find((e) => e.what === "save")!.message, /v2.*v1/);
+
+      // Repeated keystrokes, move, and delete do not spam notices
+      await p.set(HOME_DRAFT_KEY, { source: false, json: paragraph("ab") }, "ab");
+      await p.move(HOME_DRAFT_KEY, threadDraftKey("t1"));
+      await p.delete(threadDraftKey("t1"));
+      assert.equal(events.filter((e) => e.what === "save").length, 1, "notifies at most once per blocked session");
+      assert.equal(mem.store.get(DRAFTS_STORAGE_KEY), futureRaw, "disk data still completely untouched");
+    }
+
+    // 2. Read error & invalid format also notify once with their exact localized reasons
+    for (const [label, setupStorage, expectedPattern] of [
+      [
+        "read_error",
+        {
+          getItem: async () => {
+            throw new Error("EIO");
+          },
+          setItem: async () => {
+            throw new Error("must not write");
+          },
+          removeItem: async () => {
+            throw new Error("must not remove");
+          },
+        } satisfies DraftStorage,
+        /EIO/,
+      ],
+      [
+        "invalid_format",
+        (() => {
+          const m = memoryStorage();
+          m.store.set(DRAFTS_STORAGE_KEY, "{not-valid-json");
+          return m.storage;
+        })(),
+        /格式无效|format is invalid/,
+      ],
+    ] as const) {
+      const saveNotices: string[] = [];
+      const p = createDraftPersistence({
+        storage: setupStorage,
+        onError: (what, err) => {
+          if (what === "save") saveNotices.push(err instanceof Error ? err.message : String(err));
+        },
+      });
+      await p.load();
+      assert.equal(saveNotices.length, 0, `${label}: silent on load`);
+      await p.set(HOME_DRAFT_KEY, { source: false, json: paragraph("hi") }, "hi");
+      assert.equal(saveNotices.length, 1, `${label}: notifies once on user edit`);
+      assert.match(saveNotices[0]!, expectedPattern, `${label}: message explains cause`);
+    }
+
+    // 3. Normal save never false-alarms
+    {
+      const mem = memoryStorage();
+      const saveNotices: string[] = [];
+      const p = createDraftPersistence({
+        storage: mem.storage,
+        onError: (what, err) => {
+          if (what === "save") saveNotices.push(err instanceof Error ? err.message : String(err));
+        },
+      });
+      await p.load();
+      await p.set(HOME_DRAFT_KEY, { source: false, json: paragraph("ok") }, "ok", { immediate: true });
+      assert.equal(saveNotices.length, 0);
+      assert.ok(mem.store.has(DRAFTS_STORAGE_KEY));
+    }
   });
 });

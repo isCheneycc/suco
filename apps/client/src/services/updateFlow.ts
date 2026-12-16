@@ -5,6 +5,19 @@
 // none once a download has started (a newer find would replace the version being installed), and a download only
 // after the look under way has settled. Pure (no NSH imports) so node:test can cover it.
 
+import {
+  CLIENT_STORAGE,
+  formatStorageBlockedReason,
+  parseStorageEnvelope,
+  readStorageEnvelope,
+  serializeVersionedPayload,
+  type ReadableStorage,
+  type StorageBlockedReason,
+  type StorageInvalidReason,
+  type WritableStorage,
+} from "../stores/clientStorage.ts";
+import { tr } from "../stores/i18n.ts";
+
 /** What a check finds: `AppUpdate`'s fields the flow reads. */
 export interface UpdateInfo {
   version: string;
@@ -23,33 +36,134 @@ export interface UpdatePrefs {
 
 export const DEFAULT_UPDATE_PREFS: UpdatePrefs = { skipped: null, auto: false };
 
-/** Reads saved prefs; anything missing or unreadable is the default. */
-export function parseUpdatePrefs(raw: string | null): UpdatePrefs {
-  let saved: unknown;
-  try {
-    saved = JSON.parse(raw ?? "null");
-  } catch {
-    return DEFAULT_UPDATE_PREFS;
+export type UpdatePrefsStorageResult =
+  | { status: "missing"; prefs: UpdatePrefs }
+  | { status: "ok"; prefs: UpdatePrefs }
+  | { status: "invalid_format"; reason: StorageInvalidReason; prefs: UpdatePrefs }
+  | { status: "unsupported_version"; found: number; supported: number; prefs: UpdatePrefs };
+
+/** Parses versioned `suco.updates` storage (`{ schemaVersion: 1, skipped, auto }`). */
+export function parseUpdatePrefsStorage(raw: string | null): UpdatePrefsStorageResult {
+  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.updates.version);
+  if (envelope.status === "missing") return { status: "missing", prefs: DEFAULT_UPDATE_PREFS };
+  if (envelope.status === "unsupported_version") return { ...envelope, prefs: DEFAULT_UPDATE_PREFS };
+  if (envelope.status === "invalid_format") {
+    return { status: "invalid_format", reason: envelope.reason, prefs: DEFAULT_UPDATE_PREFS };
   }
-  if (typeof saved !== "object" || saved === null) return DEFAULT_UPDATE_PREFS;
-  const { skipped, auto } = saved as Record<string, unknown>;
-  return { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: auto === true };
+  const { skipped, auto } = envelope.payload;
+  return {
+    status: "ok",
+    prefs: { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: auto === true },
+  };
+}
+
+/** Reads saved prefs; anything missing, legacy, unsupported, or unreadable falls back to defaults. */
+export function parseUpdatePrefs(raw: string | null): UpdatePrefs {
+  return parseUpdatePrefsStorage(raw).prefs;
+}
+
+export function serializeUpdatePrefs(prefs: UpdatePrefs): string {
+  return serializeVersionedPayload(CLIENT_STORAGE.updates.version, {
+    skipped: prefs.skipped,
+    auto: prefs.auto,
+  });
 }
 
 /**
- * NSH's built-in prompt's choices (`${dataDir}/updates/prompt.json`, which Suco 0.1.0 used): carried over once, so an
- * update from it keeps "Automatically download and install updates" and a skipped version. Unreadable: the defaults.
+ * Loads update prefs solely from `suco.updates` (never imports legacy `updates/prompt.json` or old keys).
+ * Marks `blocked: true` on read error or unsupported newer `schemaVersion` so callers avoid clobbering storage.
  */
-export function parseLegacyUpdatePrefs(raw: string): UpdatePrefs {
-  let saved: unknown;
-  try {
-    saved = JSON.parse(raw);
-  } catch {
-    return DEFAULT_UPDATE_PREFS;
+export async function loadUpdatePrefs(
+  storage: ReadableStorage,
+): Promise<{ prefs: UpdatePrefs; blocked: boolean; blockedReason?: StorageBlockedReason; error?: string }> {
+  const read = await readStorageEnvelope(storage, CLIENT_STORAGE.updates);
+  if (read.status === "read_error") {
+    return {
+      prefs: DEFAULT_UPDATE_PREFS,
+      blocked: true,
+      blockedReason: { kind: "read_error", error: read.message },
+      error: read.message,
+    };
   }
-  if (typeof saved !== "object" || saved === null) return DEFAULT_UPDATE_PREFS;
-  const { skipped, automatic } = saved as Record<string, unknown>;
-  return { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: automatic === true };
+  if (read.status === "unsupported_version") {
+    return {
+      prefs: DEFAULT_UPDATE_PREFS,
+      blocked: true,
+      blockedReason: { kind: "unsupported_version", found: read.found, supported: read.supported },
+      error: `unsupported updates schemaVersion ${read.found} (expected ${read.supported})`,
+    };
+  }
+  if (read.status === "invalid_format") {
+    return { prefs: DEFAULT_UPDATE_PREFS, blocked: false, error: read.message ?? read.reason };
+  }
+  if (read.status === "missing") {
+    return { prefs: DEFAULT_UPDATE_PREFS, blocked: false };
+  }
+  const { skipped, auto } = read.payload;
+  return {
+    prefs: { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: auto === true },
+    blocked: false,
+  };
+}
+
+/**
+ * Serializes `suco.updates` writes behind the initial storage probe so saving before `load()` finishes can never
+ * overwrite unsupported or unreadable storage or clobber untouched persisted fields, and notifies `onSaveError` with
+ * a localized reason when write-protected.
+ */
+export function createUpdatePrefsPersistence(
+  storage: WritableStorage,
+  options: { onLoadError?: (error: string) => void; onSaveError?: (error: string) => void } = {},
+) {
+  let probe: Promise<{
+    prefs: UpdatePrefs;
+    blocked: boolean;
+    blockedReason?: StorageBlockedReason;
+    error?: string;
+  }> | null = null;
+  let currentPrefs: UpdatePrefs = DEFAULT_UPDATE_PREFS;
+  let pendingPatch: Partial<UpdatePrefs> | null = null;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const init = () => {
+    if (!probe) {
+      probe = loadUpdatePrefs(storage).then((result) => {
+        currentPrefs = result.prefs;
+        if (result.error) options.onLoadError?.(result.error);
+        return result;
+      });
+    }
+    return probe;
+  };
+
+  return {
+    async load(): Promise<UpdatePrefs> {
+      const state = await init();
+      return pendingPatch ? { ...state.prefs, ...pendingPatch } : state.prefs;
+    },
+    save(prefs: UpdatePrefs, patch?: Partial<UpdatePrefs>): Promise<void> {
+      pendingPatch = { ...pendingPatch, ...(patch ?? prefs) };
+      const next = writeChain.then(async () => {
+        const state = await init();
+        if (state.blocked) {
+          const reason = state.blockedReason
+            ? formatStorageBlockedReason(state.blockedReason)
+            : (state.error ?? "storage write blocked");
+          options.onSaveError?.(reason);
+          return;
+        }
+        const merged = patch ? { ...currentPrefs, ...patch } : prefs;
+        currentPrefs = merged;
+        try {
+          await storage.setItem(CLIENT_STORAGE.updates.key, serializeUpdatePrefs(merged));
+        } catch (error) {
+          options.onSaveError?.(error instanceof Error ? error.message : String(error));
+        }
+      });
+      writeChain = next;
+      return next;
+    },
+  };
 }
 
 /** Where the newer version is: nothing known, found, downloading, downloaded, being installed, or waiting for the quit. */
@@ -87,8 +201,8 @@ export interface UpdateFlowDeps<U extends UpdateInfo> {
   installOnQuit: () => Promise<void>;
   /** Opens the update's page, where the app cannot install it itself. */
   openUrl: (url: string) => void;
-  /** Keeps the prefs (per device). */
-  savePrefs: (prefs: UpdatePrefs) => void;
+  /** Keeps the prefs (per device), receiving the changed field patch so pre-load edits can merge safely. */
+  savePrefs: (prefs: UpdatePrefs, patch?: Partial<UpdatePrefs>) => void;
   /** The state changed. */
   changed: (state: UpdateState<U>) => void;
   /** A quiet look, download or install that failed: logged (the user's own see it in the dialog). */
@@ -126,7 +240,7 @@ export function updateButtonMeta<U extends UpdateInfo>(stage: UpdateStage<U>): U
     case "available":
       return {
         visual: "available",
-        tooltip: `发现 Suco ${stage.update.version}，点击下载更新`,
+        tooltip: tr("updates.tooltipAvailable", { version: stage.update.version }),
         percent: null,
       };
     case "downloading": {
@@ -138,33 +252,36 @@ export function updateButtonMeta<U extends UpdateInfo>(stage: UpdateStage<U>): U
         visual: "downloading",
         tooltip:
           percent !== null
-            ? `正在下载 Suco ${stage.update.version}（${percent}%）`
-            : `正在下载 Suco ${stage.update.version}（已下载 ${(stage.received / MB).toFixed(1)} MB）`,
+            ? tr("updates.tooltipDownloadingPercent", { version: stage.update.version, percent })
+            : tr("updates.tooltipDownloadingMb", {
+                version: stage.update.version,
+                mb: (stage.received / MB).toFixed(1),
+              }),
         percent,
       };
     }
     case "downloadFailed":
       return {
         visual: "downloadFailed",
-        tooltip: `Suco ${stage.update.version} 下载失败，点击重试`,
+        tooltip: tr("updates.tooltipDownloadFailed", { version: stage.update.version }),
         percent: null,
       };
     case "downloaded":
       return {
         visual: "ready",
-        tooltip: `Suco ${stage.update.version} 已就绪，点击重启更新`,
+        tooltip: tr("updates.tooltipReady", { version: stage.update.version }),
         percent: null,
       };
     case "queued":
       return {
         visual: "ready",
-        tooltip: `Suco ${stage.update.version} 将在退出时安装，点击立即重启`,
+        tooltip: tr("updates.tooltipQueued", { version: stage.update.version }),
         percent: null,
       };
     case "installing":
       return {
         visual: "ready",
-        tooltip: `正在准备安装 Suco ${stage.update.version}…`,
+        tooltip: tr("updates.tooltipInstalling", { version: stage.update.version }),
         percent: null,
       };
   }
@@ -239,7 +356,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
       set({ dialog: null });
       return;
     }
-    if (state.prefs.skipped === update.version) savePrefs({ ...state.prefs, skipped: null });
+    if (state.prefs.skipped === update.version) applyPrefsPatch({ skipped: null });
     set({ stage: { kind: "downloading", update, received: 0, total: null } });
     // NSH downloads what the last check found and fails while a check holds its lock.
     await looking;
@@ -271,9 +388,14 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     set({ stage: { kind: "queued", update: s.update }, dialog: quietly ? state.dialog : null });
   };
 
-  const savePrefs = (prefs: UpdatePrefs) => {
+  let started = false;
+  let pendingPatch: Partial<UpdatePrefs> = {};
+
+  const applyPrefsPatch = (patch: Partial<UpdatePrefs>) => {
+    if (!started) pendingPatch = { ...pendingPatch, ...patch };
+    const prefs = { ...state.prefs, ...patch };
     set({ prefs });
-    deps.savePrefs(prefs);
+    deps.savePrefs(prefs, patch);
   };
 
   return {
@@ -281,7 +403,10 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     /** At launch, with the saved prefs: a quiet look that reveals the sidebar button without opening the dialog, or
      * downloads and installs as the app quits once the user chose that. */
     start: (prefs: UpdatePrefs): Promise<void> => {
-      set({ prefs });
+      started = true;
+      const merged: UpdatePrefs = { ...prefs, ...pendingPatch };
+      pendingPatch = {};
+      set({ prefs: merged });
       return look(false);
     },
     /** Now and then: a quiet look (the button follows it), unless the dialog is open or a download has started. */
@@ -314,7 +439,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     skip: (): void => {
       const s = state.stage;
       if (s.kind !== "available" && s.kind !== "downloadFailed") return;
-      savePrefs({ ...state.prefs, skipped: s.update.version });
+      applyPrefsPatch({ skipped: s.update.version });
       set({ stage: { kind: "available", update: s.update }, dialog: null });
     },
     /** "Install update" and, after a failed download, "Try again". */
@@ -333,7 +458,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     /** Installs the download as the app quits. */
     installOnQuit: (): Promise<void> => installLater(),
     /** "Automatically download and install updates". */
-    setAuto: (auto: boolean): void => savePrefs({ ...state.prefs, auto }),
+    setAuto: (auto: boolean): void => applyPrefsPatch({ auto }),
   };
 }
 

@@ -94,8 +94,8 @@ test("/side and /btw open the same side chat; inside a side chat only the model'
   assert.deepEqual(
     side.map((e) => [e.label, e.detail, e.kind === "suco" ? e.action : null]),
     [
-      ["/side", "打开只读旁聊，不污染主对话", { type: "side" }],
-      ["/btw", "打开只读旁聊，不污染主对话", { type: "side" }],
+      ["/side", "打开默认只读的旁聊，不污染主对话", { type: "side" }],
+      ["/btw", "打开默认只读的旁聊，不污染主对话", { type: "side" }],
     ],
   );
   assert.deepEqual(

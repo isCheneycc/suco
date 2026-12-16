@@ -4,6 +4,8 @@
 // multiple choices (an array whose `items` are an `enum` or an `anyOf` of `const`/`title`). Pure, so node:test
 // covers it.
 
+import { tr, trPlural } from "../../stores/i18n.ts";
+
 export interface FieldOption {
   value: string;
   label: string;
@@ -117,22 +119,27 @@ function optionsOf(schema: Schema | undefined, list: "oneOf" | "anyOf"): FieldOp
   return enumOptions ?? listOptions;
 }
 
-const UNSUPPORTED_SCHEMA_FIELD: Field = { key: "__schema__", title: "表单", required: true, type: "unsupported" };
+const unsupportedSchemaField = (): Field => ({
+  key: "__schema__",
+  title: tr("elicitation.form"),
+  required: true,
+  type: "unsupported",
+});
 
 export function fieldsOf(schema: unknown): Field[] {
   if (schema === null || schema === undefined) return [];
-  if (!isPlainObject(schema)) return [UNSUPPORTED_SCHEMA_FIELD];
-  if (schema.type !== undefined && schema.type !== "object") return [UNSUPPORTED_SCHEMA_FIELD];
-  if (!hasOnlyAllowedKeys(schema, ALLOWED_TOP_KEYS)) return [UNSUPPORTED_SCHEMA_FIELD];
+  if (!isPlainObject(schema)) return [unsupportedSchemaField()];
+  if (schema.type !== undefined && schema.type !== "object") return [unsupportedSchemaField()];
+  if (!hasOnlyAllowedKeys(schema, ALLOWED_TOP_KEYS)) return [unsupportedSchemaField()];
   if (schema.additionalProperties !== undefined && typeof schema.additionalProperties !== "boolean") {
-    return [UNSUPPORTED_SCHEMA_FIELD];
+    return [unsupportedSchemaField()];
   }
-  if (schema.properties !== undefined && !isPlainObject(schema.properties)) return [UNSUPPORTED_SCHEMA_FIELD];
-  if (schema.required !== undefined && !Array.isArray(schema.required)) return [UNSUPPORTED_SCHEMA_FIELD];
+  if (schema.properties !== undefined && !isPlainObject(schema.properties)) return [unsupportedSchemaField()];
+  if (schema.required !== undefined && !Array.isArray(schema.required)) return [unsupportedSchemaField()];
 
   const required = Array.isArray(schema.required) ? schema.required : [];
   if (schema.properties === undefined) {
-    return required.length > 0 ? [UNSUPPORTED_SCHEMA_FIELD] : [];
+    return required.length > 0 ? [unsupportedSchemaField()] : [];
   }
 
   const properties = schema.properties;
@@ -199,7 +206,7 @@ export function valueOf(
   const { title } = field;
   switch (field.type) {
     case "unsupported":
-      return { error: `${title}：Suco 还不支持这种字段` };
+      return { error: tr("elicitation.unsupported", { title }) };
     case "boolean":
       // Left alone: a required one is the "off" it shows; an optional one is not answered.
       if (raw === undefined) return { value: field.required ? false : undefined };
@@ -209,23 +216,30 @@ export function valueOf(
       // `required` asks for the field, not for a choice: an empty list is an answer unless `minItems` says more.
       if (list.length === 0 && !field.required) return { value: undefined };
       const min = field.minItems ?? 0;
-      if (list.length < min) return { error: `${title}：至少选 ${min} 项` };
+      if (list.length < min) {
+        return { error: trPlural("elicitation.minItems.one", "elicitation.minItems.other", min, { title }) };
+      }
       if (field.maxItems !== null && list.length > field.maxItems) {
-        return { error: `${title}：最多选 ${field.maxItems} 项` };
+        return { error: trPlural("elicitation.maxItems.one", "elicitation.maxItems.other", field.maxItems, { title }) };
       }
       return { value: list };
     }
     case "choice": {
       // Nothing chosen is apart from a choice whose value is "".
-      if (typeof raw !== "string") return field.required ? { error: `${title}：必选` } : { value: undefined };
+      if (typeof raw !== "string")
+        return field.required ? { error: tr("elicitation.choiceRequired", { title }) } : { value: undefined };
       const value = raw;
-      if (!field.options.some((o) => o.value === value)) return { error: `${title}：请从选项里选` };
+      if (!field.options.some((o) => o.value === value)) return { error: tr("elicitation.invalidChoice", { title }) };
       const length = [...value].length;
       if (field.minLength !== null && length < field.minLength) {
-        return { error: `${title}：至少 ${field.minLength} 个字` };
+        return {
+          error: trPlural("elicitation.minLength.one", "elicitation.minLength.other", field.minLength, { title }),
+        };
       }
       if (field.maxLength !== null && length > field.maxLength) {
-        return { error: `${title}：最多 ${field.maxLength} 个字` };
+        return {
+          error: trPlural("elicitation.maxLength.one", "elicitation.maxLength.other", field.maxLength, { title }),
+        };
       }
       return { value };
     }
@@ -233,23 +247,36 @@ export function valueOf(
     case "number":
     case "integer": {
       const text = typeof raw === "string" ? raw.trim() : "";
-      if (text === "") return field.required ? { error: `${title}：必填` } : { value: undefined };
+      if (text === "") return field.required ? { error: tr("elicitation.required", { title }) } : { value: undefined };
       if (field.type === "string") {
         const length = [...text].length;
         if (field.minLength !== null && length < field.minLength) {
-          return { error: `${title}：至少 ${field.minLength} 个字` };
+          return {
+            error: trPlural("elicitation.minLength.one", "elicitation.minLength.other", field.minLength, { title }),
+          };
         }
         if (field.maxLength !== null && length > field.maxLength) {
-          return { error: `${title}：最多 ${field.maxLength} 个字` };
+          return {
+            error: trPlural("elicitation.maxLength.one", "elicitation.maxLength.other", field.maxLength, { title }),
+          };
         }
         return { value: text };
       }
       const n = Number(text);
       if (!Number.isFinite(n) || (field.type === "integer" && !Number.isInteger(n))) {
-        return { error: `${title}：请填${field.type === "integer" ? "整数" : "数字"}` };
+        return {
+          error:
+            field.type === "integer"
+              ? tr("elicitation.expectInteger", { title })
+              : tr("elicitation.expectNumber", { title }),
+        };
       }
-      if (field.minimum !== null && n < field.minimum) return { error: `${title}：不能小于 ${field.minimum}` };
-      if (field.maximum !== null && n > field.maximum) return { error: `${title}：不能大于 ${field.maximum}` };
+      if (field.minimum !== null && n < field.minimum) {
+        return { error: tr("elicitation.minNumber", { title, min: field.minimum }) };
+      }
+      if (field.maximum !== null && n > field.maximum) {
+        return { error: tr("elicitation.maxNumber", { title, max: field.maximum }) };
+      }
       return { value: n };
     }
   }

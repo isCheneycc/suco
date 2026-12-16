@@ -1,140 +1,138 @@
+import { OVERVIEW as RIGHT_PANEL, WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
 import { deviceCache } from "./host.ts";
 // Interface state: what the main view shows, panel layout, the session list's folds and the favorite models.
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { setColorScheme, setTheme, signal, Storage } from "nsh";
+import { computed, setColorScheme, setTheme, signal, Storage } from "nsh";
 import type { Effort, ProviderId } from "@suco/protocol";
 import { resolveHostCommand } from "../services/hostCommand.ts";
-import { type FavoriteModel, parseFavorites, toggleFavorite } from "./favoriteModels.ts";
-import { parseProviderEfforts, type ProviderEfforts, setProviderEffort } from "./providerEfforts.ts";
+import { createLastThreadStorageController } from "./clientStorage.ts";
+import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
+import { type FavoriteModel, toggleFavorite } from "./favoriteModels.ts";
+import { tr } from "./i18n.ts";
+import type { AppLocale, LanguagePreference } from "./locale.ts";
+import { type ProviderEfforts, setProviderEffort } from "./providerEfforts.ts";
 import type { SidebarMode } from "./sidebarModel.ts";
 import {
   type AccentId,
   composeTheme,
-  CUSTOM_THEME_EXAMPLE,
   type CustomTheme,
   DEFAULT_ACCENT,
-  parseAccent,
+  formatThemeError,
   parseCustomTheme,
+  type ThemeError,
+  themeFileSeed,
 } from "./theme.ts";
-import { DEFAULT_TYPOGRAPHY, parseTypography, type TextRole, type TextStyle, type Typography } from "./typography.ts";
+import type { TextRole, TextStyle } from "./typography.ts";
+import {
+  type Appearance,
+  changeLayout,
+  changePreference,
+  CONVERSATION_WIDTH_CLASSES,
+  type ConversationWidth,
+  formatUiStorageError,
+  type Layout,
+  parseUiState,
+  parseUiStorage,
+  resolveLayout,
+  resolveUiPreferences,
+  serializeUiState,
+  type SidebarAction,
+  sidebarTransition,
+  UI_STORAGE_KEY,
+  type UiOverrides,
+  type UiStorageError,
+} from "./uiPreferences.ts";
+
+export { type Appearance, type ConversationWidth, type Layout, SIDEBAR } from "./uiPreferences.ts";
 
 export type MainView = { kind: "home" } | { kind: "thread"; threadId: string } | { kind: "archived" };
 export type RightTab = "overview" | "delegations" | "changes";
-const RIGHT_TAB_IDS: readonly RightTab[] = ["overview", "delegations", "changes"];
-/** A saved tab, or the overview for one this version does not know (an older or newer value). */
-export const parseRightTab = (value: unknown): RightTab => RIGHT_TAB_IDS.find((id) => id === value) ?? "overview";
-
-export interface Layout {
-  sidebarOpen: boolean;
-  rightOpen: boolean;
-  sidebarWidth: number;
-  rightWidth: number;
-  /** The side panel's width, docked where the right panel is (it is wider, for a conversation). */
-  sideWidth: number;
-  rightTab: RightTab;
-}
-
-/**
- * What the side panel shows over the right panel, opened from the conversation
- * `ownerThreadId` in the main view (it closes when another shows there): a delegation's child conversation, or the
- * conversation's side chat ("旁聊").
- */
-export type SideView =
-  | { kind: "delegation"; threadId: string; ownerThreadId: string }
-  | { kind: "side"; threadId: string; ownerThreadId: string };
-
 export interface ListFolds {
   collapsedGroups: ReadonlySet<string>;
   expandedThreads: ReadonlySet<string>;
 }
 
-export const SIDEBAR = { size: 260, min: 240, max: 400 } as const;
-export const RIGHT_PANEL = { size: 360, min: 260, max: 560 } as const;
-export const SIDE_PANEL = { size: 480, min: 360, max: 640 } as const;
-/** Below these window widths the right panel, then the sidebar, become drawers. */
-export const RIGHT_DRAWER_BELOW = 1100;
+export { RIGHT_PANEL, SIDE_PANEL };
 export const SIDEBAR_DRAWER_BELOW = 720;
 
 export const mainView = signal<MainView>({ kind: "home" });
-export const layout = signal<Layout>({
-  sidebarOpen: true,
-  rightOpen: true,
-  sidebarWidth: SIDEBAR.size,
-  rightWidth: RIGHT_PANEL.size,
-  sideWidth: SIDE_PANEL.size,
-  rightTab: "overview",
-});
-/** The side panel's view while it is open; not remembered. */
-export const sideView = signal<SideView | null>(null);
-/** The side panel fills the main view (the conversation under it stays as it was). */
-export const sideMaximized = signal(false);
+const layoutChanges = signal<Partial<Layout>>({});
+export const layout = computed(() => resolveLayout(layoutChanges()));
 export const folds = signal<ListFolds>({ collapsedGroups: new Set(), expandedThreads: new Set() });
-/** The sidebar in the user's groups first, or by project alone; per device like the folds. */
-export const sidebarMode = signal<SidebarMode>("grouped");
-/** A saved mode, or the default for one this version does not know. */
-export const parseSidebarMode = (value: unknown): SidebarMode => (value === "byProject" ? "byProject" : "grouped");
+const overrides = signal<UiOverrides>({});
+const preferences = computed(() => resolveUiPreferences(overrides()));
+// Project and group navigation temporarily reveals a mode without replacing the user's choice.
+const temporarySidebarMode = signal<SidebarMode | null>(null);
+export const sidebarMode = computed(() => temporarySidebarMode() ?? preferences().sidebarMode);
 /** Drawers are transient: closed whenever the window is wide enough to dock the panel. */
-export const drawers = signal({ sidebar: false, right: false });
+export const drawers = signal({ sidebar: false });
 export const favoriteModels = signal<readonly FavoriteModel[]>([]);
 export const providerEfforts = signal<ProviderEfforts>({});
-export type Appearance = "system" | "light" | "dark";
-/** Light, dark, or as the system is (settings › general); per device like the layout. */
-export const appearance = signal<Appearance>("system");
-/** The composer shows Markdown as its source, not formatted; per device like the layout. */
-export const composerSource = signal(false);
-/** The text sizes and weights of the interface, replies, the composer and code (settings › appearance); per device. */
-export const typography = signal<Typography>(DEFAULT_TYPOGRAPHY);
-/** Grayscale font antialiasing (`antialiased`) vs platform default (`subpixel-antialiased`); per device, default on. */
-export const fontAntialiased = signal(true);
-/** Tailwind font-smoothing class applied to the root window, reading/code views, and portal overlays. */
-export const fontSmoothingClass = () => (fontAntialiased() ? "antialiased" : "subpixel-antialiased");
-/** Conversation content column width (settings › appearance); per device. */
-export type ConversationWidth = "default" | "medium" | "wide" | "full";
-export const conversationWidth = signal<ConversationWidth>("default");
-export const parseConversationWidth = (value: unknown): ConversationWidth =>
-  value === "medium" || value === "wide" || value === "full" ? value : "default";
-export const CONVERSATION_WIDTH_CLASSES: Record<ConversationWidth, string> = {
-  default: "max-w-[760px]",
-  medium: "max-w-[880px]",
-  wide: "max-w-[1080px]",
-  full: "max-w-full",
-};
-export const conversationWidthClass = () => CONVERSATION_WIDTH_CLASSES[conversationWidth()];
-export function setConversationWidth(value: ConversationWidth): Promise<void> {
-  conversationWidth.set(value);
+export const appearance = computed(() => preferences().appearance);
+export const appearanceCustomized = computed(() => overrides().appearance !== undefined);
+/** Explicit language override (`"zh-CN"` | `"en"`), or `undefined` when following the system language. */
+export const languageOverride = computed<AppLocale | undefined>(() => overrides().language);
+export const languageChoice = computed<LanguagePreference>(() => overrides().language ?? "system");
+/** Structured reason why `suco.ui` could not be read or parsed at launch; formatted lazily at display time. */
+const uiStorageErrorState = signal<UiStorageError | null>(null);
+/** Non-null when `suco.ui` could not be read or parsed at launch; preserves error and blocks silent overwrite. */
+export const uiStorageError = computed<string | null>(() => {
+  const err = uiStorageErrorState();
+  return err ? formatUiStorageError(err) : null;
+});
+
+let onLocaleSync: (() => void) | null = null;
+export function registerLocaleSync(fn: (() => void) | null): void {
+  onLocaleSync = fn;
+}
+
+export function setLanguage(value: LanguagePreference): Promise<void> {
+  overrides.set(changePreference(overrides(), { type: "language", value }));
+  onLocaleSync?.();
   return saveNow();
 }
-/** The accent color (settings › appearance); per device. */
-export const accent = signal<AccentId>(DEFAULT_ACCENT);
-/** The user's theme variables as they wrote them (JSON) and as read; applied, per device. */
-export const customTheme = signal<{ text: string; theme: CustomTheme }>({ text: "", theme: {} });
-/** Why the saved theme could not be applied at launch (it is kept, unapplied, for the user to fix); `null`: it was. */
-export const savedThemeError = signal<string | null>(null);
-/** True only when a legacy theme failed to migrate to `theme.json` and can be retried with the current draft. */
-export const savedThemeRetryable = signal(false);
+export const composerSource = computed(() => preferences().composerSource);
+export const typography = computed(() => preferences().typography);
+export const typographyOverrides = computed(() => overrides().typography);
+export const typographyCustomized = computed(
+  () => typographyOverrides() !== undefined || overrides().fontAntialiased !== undefined,
+);
+export const fontAntialiased = computed(() => preferences().fontAntialiased);
+/** Tailwind font-smoothing class applied to the root window, reading/code views, and portal overlays. */
+export const fontSmoothingClass = () => (fontAntialiased() ? "antialiased" : "subpixel-antialiased");
+export const conversationWidth = computed(() => preferences().conversationWidth);
+export const conversationWidthClass = () => CONVERSATION_WIDTH_CLASSES[conversationWidth()];
+export const conversationWidthChoice = computed(() => overrides().conversationWidth ?? "default");
+export const sidebarDensityChoice = computed(() => overrides().density?.sidebar ?? "default");
 
-const KEY = "suco.ui.v1";
-
-interface Saved {
-  layout?: Partial<Layout>;
-  collapsedGroups?: string[];
-  expandedThreads?: string[];
-  sidebarMode?: unknown;
-  favoriteModels?: unknown;
-  providerEfforts?: unknown;
-  appearance?: unknown;
-  composerSource?: unknown;
-  typography?: unknown;
-  fontAntialiased?: unknown;
-  conversationWidth?: unknown;
-  accent?: unknown;
-  customTheme?: unknown;
+export function setConversationWidth(value: ConversationWidth): Promise<void> {
+  overrides.set(changePreference(overrides(), { type: "conversationWidth", value }));
+  return saveNow();
+}
+export const density = computed(() => preferences().density);
+export const surfaceDensity = (surface: DensitySurface) => resolveSurfaceDensity(density(), surface);
+export function rowDensity<S extends DensitySurface>(surface: S): (typeof ROW_DENSITY)[S][Density] {
+  return ROW_DENSITY[surface][surfaceDensity(surface)];
 }
 
-const clamp = (value: unknown, bounds: { size: number; min: number; max: number }) =>
-  typeof value === "number" && Number.isFinite(value) ? Math.min(bounds.max, Math.max(bounds.min, value)) : bounds.size;
+export function setSidebarDensity(value: Density): Promise<void> {
+  overrides.set(changePreference(overrides(), { type: "density", surface: "sidebar", value }));
+  return saveNow();
+}
 
+/** The accent color (settings › appearance); per device. */
+export const accent = computed(() => preferences().accent);
+export const accentCustomized = computed(() => overrides().accent !== undefined);
+/** The user's theme variables as they wrote them (JSON) and as read; applied, per device. */
+export const customTheme = signal<{ text: string; theme: CustomTheme }>({ text: "", theme: {} });
+/** Structured reason why the saved theme could not be applied at launch; formatted reactively at display time. */
+const savedThemeErrorState = signal<ThemeError | null>(null);
+/** Why the saved theme could not be applied at launch (it is kept, unapplied, for the user to fix); `null`: it was. */
+export const savedThemeError = computed<string | null>(() => {
+  const err = savedThemeErrorState();
+  return err ? formatThemeError(err) : null;
+});
 /**
  * Where `theme.json` lives: `${dataDir}/theme.json` in packaged apps, `${dataDir}/dev/theme.json` in `pnpm dev`
  * (inside NSH's granted `${dataDir}` sandbox, isolated from an installed Suco.app). `null` when `dataDir` is absent.
@@ -150,12 +148,6 @@ export function themeFilePath(): string | null {
   }
   return dev ? `${dir}/dev/theme.json` : `${dir}/theme.json`;
 }
-
-/**
- * Holds the original legacy `Storage.customTheme` string until `theme.json` is durably written, loaded from disk,
- * or explicitly reset by the user — so unrelated preference saves or reloading a missing file never wipe it.
- */
-let pendingLegacyTheme: string | null = null;
 
 const parentDir = (path: string): string => {
   const slash = path.lastIndexOf("/");
@@ -184,127 +176,107 @@ async function writeThemeFile(text: string): Promise<void> {
 /** Creates a starter `theme.json` when absent and returns its path so the user can open it externally. */
 export async function ensureThemeFile(): Promise<string> {
   const path = themeFilePath();
-  if (!path) throw new Error("当前环境没有可用的数据目录");
+  if (!path) throw new Error(tr("errors.noDataDir"));
   try {
     await readFile(path, "utf8");
   } catch (error) {
     if (!isMissing(error)) throw error;
     const dir = parentDir(path);
     if (dir) await mkdir(dir, { recursive: true });
-    const seed = customTheme().text.trim() !== "" ? customTheme().text : `${CUSTOM_THEME_EXAMPLE}\n`;
-    await writeFile(path, seed);
+    await writeFile(path, themeFileSeed(customTheme().text));
   }
   return path;
 }
 
-/** Re-reads `${dataDir}/theme.json` after an external edit and applies it if valid. */
-export async function reloadThemeFile(): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
+/** Reads `${dataDir}/theme.json` without applying side effects so callers can guard against stale async completions. */
+export async function readThemeFile(): Promise<
+  { ok: true; text: string } | { ok: false; error: string; detail: ThemeError }
+> {
   const path = themeFilePath();
-  if (!path) return { ok: false, error: "当前环境没有可用的数据目录" };
+  if (!path) {
+    const detail: ThemeError = { kind: "noDataDir" };
+    return { ok: false, error: formatThemeError(detail), detail };
+  }
   let text = "";
-  let existed = true;
   try {
     text = await readFile(path, "utf8");
   } catch (error) {
     if (!isMissing(error)) {
-      return { ok: false, error: `读取 theme.json 失败：${error instanceof Error ? error.message : String(error)}` };
+      const detail: ThemeError = {
+        kind: "readFile",
+        error: error instanceof Error ? error.message : String(error),
+      };
+      return { ok: false, error: formatThemeError(detail), detail };
     }
-    existed = false;
-  }
-  const applied = applyCustomTheme(text, false);
-  if (!applied.ok) return applied;
-  if (existed && pendingLegacyTheme !== null) {
-    pendingLegacyTheme = null;
-    await saveNow().catch(() => {});
   }
   return { ok: true, text };
 }
 
-/** Restores the saved layout; a missing or unreadable entry keeps the defaults. */
-export async function loadUiState(): Promise<void> {
-  let saved: Saved = {};
+/** Re-reads `${dataDir}/theme.json` after an external edit and applies it if valid. */
+export async function reloadThemeFile(): Promise<
+  { ok: true; text: string } | { ok: false; error: string; detail: ThemeError }
+> {
+  const read = await readThemeFile();
+  if (!read.ok) return read;
+  const applied = applyCustomTheme(read.text, false);
+  if (!applied.ok) return applied;
+  return { ok: true, text: read.text };
+}
+
+/** Load choices before applying the theme. A missing file leaves the selected palette intact. */
+export async function loadUiState(onPreferencesLoaded?: () => void): Promise<void> {
+  // Eagerly probe `suco.lastThread` regardless of `launchView` so higher-version or unreadable data is never overwritten (R1-7).
+  const lastThreadProbe = lastThreadStore.init();
+  let raw: string | null = null;
+  let readError: string | null = null;
   try {
-    saved = JSON.parse((await Storage.getItem(KEY)) ?? "{}") as Saved;
+    raw = await Storage.getItem(UI_STORAGE_KEY);
   } catch (error) {
-    console.log("[client] ignoring unreadable saved layout:", error instanceof Error ? error.message : error);
+    readError = error instanceof Error ? error.message : String(error);
+    console.log("[client] could not read saved UI preferences:", readError);
   }
-  const l = saved.layout ?? {};
-  layout.set({
-    sidebarOpen: l.sidebarOpen ?? true,
-    rightOpen: l.rightOpen ?? true,
-    sidebarWidth: clamp(l.sidebarWidth, SIDEBAR),
-    rightWidth: clamp(l.rightWidth, RIGHT_PANEL),
-    sideWidth: clamp(l.sideWidth, SIDE_PANEL),
-    rightTab: parseRightTab(l.rightTab),
-  });
+  const result = readError !== null ? null : parseUiStorage(raw);
+  if (readError !== null) {
+    uiStorageErrorState.set({ kind: "readError", message: readError });
+  } else if (result?.status === "error") {
+    uiStorageErrorState.set(result.detail);
+    console.log("[client] ignoring unreadable saved UI preferences:", result.error);
+  } else {
+    uiStorageErrorState.set(null);
+  }
+  const state = result ?? parseUiState(undefined);
+  const { runtime } = state;
+  layoutChanges.set(runtime.layout);
   folds.set({
-    collapsedGroups: new Set(Array.isArray(saved.collapsedGroups) ? saved.collapsedGroups : []),
-    expandedThreads: new Set(Array.isArray(saved.expandedThreads) ? saved.expandedThreads : []),
+    collapsedGroups: new Set(runtime.collapsedGroups),
+    expandedThreads: new Set(runtime.expandedThreads),
   });
-  sidebarMode.set(parseSidebarMode(saved.sidebarMode));
-  favoriteModels.set(parseFavorites(saved.favoriteModels));
-  providerEfforts.set(parseProviderEfforts(saved.providerEfforts));
-  composerSource.set(saved.composerSource === true);
-  typography.set(parseTypography(saved.typography));
-  fontAntialiased.set(saved.fontAntialiased !== false);
-  conversationWidth.set(parseConversationWidth(saved.conversationWidth));
-  if (saved.appearance === "light" || saved.appearance === "dark") void setAppearance(saved.appearance, false);
-  const accentId = parseAccent(saved.accent);
-  const legacyText = typeof saved.customTheme === "string" ? saved.customTheme : "";
+  favoriteModels.set(runtime.favoriteModels);
+  providerEfforts.set(runtime.providerEfforts);
+  overrides.set(state.overrides);
+  onPreferencesLoaded?.();
+  setColorScheme(state.preferences.appearance);
   const path = themeFilePath();
+  let text = "";
+  let fileReadError: ThemeError | null = null;
   if (path) {
     try {
-      const fromFile = await readFile(path, "utf8");
-      pendingLegacyTheme = null;
-      savedThemeRetryable.set(false);
-      loadTheme(accentId, fromFile);
-      return;
+      text = await readFile(path, "utf8");
     } catch (error) {
       if (!isMissing(error)) {
-        const msg = `读取 theme.json 失败：${error instanceof Error ? error.message : String(error)}`;
-        console.log("[client]", msg);
-        // Preserve any legacy Storage backup intact while the disk file is unreadable, and do not mark Apply retryable
-        // (draft is empty because the file's contents are unknown).
-        pendingLegacyTheme = legacyText.trim() !== "" ? legacyText : null;
-        accent.set(accentId);
-        customTheme.set({ text: "", theme: {} });
-        savedThemeError.set(msg);
-        savedThemeRetryable.set(false);
-        applyTheme(accentId, {});
-        return;
+        fileReadError = {
+          kind: "readFile",
+          error: error instanceof Error ? error.message : String(error),
+        };
+        console.log("[client]", formatThemeError(fileReadError));
+        savedThemeErrorState.set(fileReadError);
       }
-      if (legacyText.trim() !== "") {
-        pendingLegacyTheme = legacyText;
-        loadTheme(accentId, legacyText);
-        // Migrate legacy Storage-stored theme once into `theme.json`; keep the original legacy copy until the file
-        // write succeeds so a failed migration or later unrelated save never loses the user's only copy.
-        try {
-          await writeThemeFile(legacyText);
-          pendingLegacyTheme = null;
-          savedThemeRetryable.set(false);
-          await saveNow().catch((saveError: unknown) => {
-            console.log(
-              "[client] clearing legacy theme copy failed:",
-              saveError instanceof Error ? saveError.message : saveError,
-            );
-          });
-        } catch (migrateError) {
-          const msg = `迁移主题到 theme.json 失败：${migrateError instanceof Error ? migrateError.message : String(migrateError)}`;
-          console.log("[client]", msg);
-          savedThemeError.set(msg);
-          savedThemeRetryable.set(true);
-        }
-        return;
-      }
-      pendingLegacyTheme = null;
-      savedThemeRetryable.set(false);
-      loadTheme(accentId, "");
-      return;
     }
+  } else {
+    text = runtime.customTheme ?? "";
   }
-  pendingLegacyTheme = null;
-  savedThemeRetryable.set(false);
-  loadTheme(accentId, legacyText);
+  if (!fileReadError) loadTheme(accent(), text);
+  await lastThreadProbe;
 }
 
 /**
@@ -323,14 +295,19 @@ function applyTheme(accentId: AccentId, custom: CustomTheme): string | null {
 /** The saved accent and theme variables at launch; variables that no longer read or apply are kept, unapplied. */
 function loadTheme(accentId: AccentId, text: string) {
   const parsed = parseCustomTheme(text);
-  const error = parsed.ok ? applyTheme(accentId, parsed.theme) : parsed.error;
-  accent.set(accentId);
-  if (error === null) {
+  const detail: ThemeError | null = parsed.ok
+    ? (() => {
+        const appliedErr = applyTheme(accentId, parsed.theme);
+        return appliedErr !== null ? { kind: "raw", message: appliedErr } : null;
+      })()
+    : parsed.detail;
+  if (detail === null) {
+    savedThemeErrorState.set(null);
     customTheme.set({ text, theme: parsed.ok ? parsed.theme : {} });
     return;
   }
-  console.log("[client] the saved theme does not apply:", error);
-  savedThemeError.set(error);
+  console.log("[client] the saved theme does not apply:", formatThemeError(detail));
+  savedThemeErrorState.set(detail);
   customTheme.set({ text, theme: {} });
   applyTheme(accentId, {});
 }
@@ -341,11 +318,20 @@ export type AccentApplyResult = { ok: true; saved: Promise<void> } | { ok: false
 export function setAccent(id: AccentId): AccentApplyResult {
   const error = applyTheme(id, customTheme().theme);
   if (error !== null) return { ok: false, error };
-  accent.set(id);
+  overrides.set(changePreference(overrides(), { type: "accent", value: id }));
   return { ok: true, saved: saveNow() };
 }
 
-export type ThemeApplyResult = { ok: true; saved: Promise<void> } | { ok: false; error: string };
+export class AccentApplyError extends Error {}
+
+export async function resetAccent(): Promise<void> {
+  const error = applyTheme(DEFAULT_ACCENT, customTheme().theme);
+  if (error !== null) throw new AccentApplyError(error);
+  overrides.set(changePreference(overrides(), { type: "resetAccent" }));
+  await saveNow();
+}
+
+export type ThemeApplyResult = { ok: true; saved: Promise<void> } | { ok: false; error: string; detail: ThemeError };
 
 /**
  * Applies the theme variables the user wrote: refused with the reason when they do not read or NSH cannot apply
@@ -353,52 +339,37 @@ export type ThemeApplyResult = { ok: true; saved: Promise<void> } | { ok: false;
  */
 export function applyCustomTheme(text: string, syncFile = true): ThemeApplyResult {
   const parsed = parseCustomTheme(text);
-  if (!parsed.ok) return { ok: false, error: parsed.error };
+  if (!parsed.ok) return { ok: false, error: parsed.error, detail: parsed.detail };
   const error = applyTheme(accent(), parsed.theme);
-  if (error !== null) return { ok: false, error };
+  if (error !== null) return { ok: false, error, detail: { kind: "raw", message: error } };
   customTheme.set({ text, theme: parsed.theme });
-  savedThemeError.set(null);
-  savedThemeRetryable.set(false);
-  const saved = themeFilePath()
-    ? syncFile
-      ? writeThemeFile(text)
-          .then(async () => {
-            if (pendingLegacyTheme !== null) {
-              pendingLegacyTheme = null;
-              await saveNow().catch(() => {});
-            }
-          })
-          .catch((writeError: unknown) => {
-            if (pendingLegacyTheme !== null) {
-              savedThemeError.set(
-                `写入 theme.json 失败：${writeError instanceof Error ? writeError.message : String(writeError)}`,
-              );
-              savedThemeRetryable.set(true);
-            }
-            throw writeError;
-          })
-      : Promise.resolve()
-    : saveNow();
+  savedThemeErrorState.set(null);
+  const saved = !syncFile ? Promise.resolve() : themeFilePath() ? writeThemeFile(text) : saveNow();
   return { ok: true, saved };
 }
 
-/** Back to the built theme with the accent chosen: clears `${dataDir}/theme.json` and any legacy `Storage` copy. */
-export function resetCustomTheme(): Promise<void> {
-  applyTheme(accent(), {});
+/** Clear the theme variables independently of the selected accent. */
+export async function resetCustomTheme(): Promise<void> {
+  const error = applyTheme(accent(), {});
+  if (error !== null) throw new Error(error);
   customTheme.set({ text: "", theme: {} });
-  savedThemeError.set(null);
-  savedThemeRetryable.set(false);
-  return writeThemeFile("").then(() => {
-    pendingLegacyTheme = null;
-    return saveNow();
-  });
+  savedThemeErrorState.set(null);
+  if (themeFilePath()) await writeThemeFile("");
+  else await saveNow();
 }
 
-/** Shows the app in `value`; `remember` saves it at once (the promise settles once it is written). */
-export function setAppearance(value: Appearance, remember = true): Promise<void> {
-  appearance.set(value);
+export function setAppearance(value: Appearance): Promise<void> {
   setColorScheme(value);
-  return remember ? saveNow() : Promise.resolve();
+  overrides.set(changePreference(overrides(), { type: "appearance", value }));
+  return saveNow();
+}
+
+/** Return only the color scheme to the product default, leaving palette and theme.json alone. */
+export function resetAppearancePreference(): Promise<void> {
+  const next = changePreference(overrides(), { type: "resetAppearancePreference" });
+  setColorScheme(resolveUiPreferences(next).appearance);
+  overrides.set(next);
+  return saveNow();
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -407,27 +378,20 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null;
 function saveNow(): Promise<void> {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = null;
+  const readError = uiStorageError();
+  if (readError !== null) {
+    return Promise.reject(new Error(readError));
+  }
   const f = folds();
-  const value: Saved = {
-    layout: layout(),
+  const value = serializeUiState(overrides(), {
+    layout: layoutChanges(),
     collapsedGroups: [...f.collapsedGroups],
     expandedThreads: [...f.expandedThreads],
-    sidebarMode: sidebarMode(),
     favoriteModels: favoriteModels(),
     providerEfforts: providerEfforts(),
-    appearance: appearance(),
-    composerSource: composerSource(),
-    typography: typography(),
-    fontAntialiased: fontAntialiased(),
-    conversationWidth: conversationWidth(),
-    accent: accent(),
-    ...(!themeFilePath()
-      ? { customTheme: customTheme().text }
-      : pendingLegacyTheme !== null
-        ? { customTheme: pendingLegacyTheme }
-        : {}),
-  };
-  return Storage.setItem(KEY, JSON.stringify(value));
+    customTheme: themeFilePath() ? undefined : customTheme().text,
+  });
+  return Storage.setItem(UI_STORAGE_KEY, value);
 }
 
 function save() {
@@ -439,47 +403,38 @@ function save() {
   }, 300);
 }
 
-/** Changes one role's text size or weight (settings › appearance); saved at once. */
-export function setTextStyle(role: TextRole, patch: Partial<TextStyle>): Promise<void> {
-  typography.set({ ...typography(), [role]: { ...typography()[role], ...patch } });
+/** A null value means the option explicitly labelled as the default. */
+export function setTextStyle(role: TextRole, field: keyof TextStyle, value: number | null): Promise<void> {
+  overrides.set(changePreference(overrides(), { type: "text", role, field, value }));
   return saveNow();
 }
 
-/** Toggles grayscale font antialiasing (settings › appearance › 字体); saved at once. */
 export function setFontAntialiased(value: boolean): Promise<void> {
-  fontAntialiased.set(value);
+  overrides.set(changePreference(overrides(), { type: "fontAntialiased", value }));
   return saveNow();
 }
 
-/** Every text size, weight and font smoothing back to the default; saved at once. */
 export function resetTypography(): Promise<void> {
-  typography.set(DEFAULT_TYPOGRAPHY);
-  fontAntialiased.set(true);
+  overrides.set(changePreference(overrides(), { type: "resetTypography" }));
   return saveNow();
 }
 
-/**
- * The appearance, the accent, the theme variables and the text sizes back to the defaults (local data cleared),
- * saved before the promise settles.
- */
-export function resetAppearance(): Promise<void> {
-  typography.set(DEFAULT_TYPOGRAPHY);
-  fontAntialiased.set(true);
-  conversationWidth.set("default");
-  accent.set(DEFAULT_ACCENT);
+/** Full reset, including theme.json. The individual accent and font resets leave it untouched. */
+export async function resetAppearance(): Promise<void> {
+  const next = changePreference(overrides(), { type: "resetAppearance" });
+  const defaults = resolveUiPreferences(next);
+  const error = applyTheme(defaults.accent, {});
+  if (error !== null) throw new Error(error);
+  setColorScheme(defaults.appearance);
+  overrides.set(next);
   customTheme.set({ text: "", theme: {} });
-  savedThemeError.set(null);
-  savedThemeRetryable.set(false);
-  applyTheme(DEFAULT_ACCENT, {});
-  return writeThemeFile("").then(() => {
-    pendingLegacyTheme = null;
-    return setAppearance("system");
-  });
+  savedThemeErrorState.set(null);
+  await writeThemeFile("");
+  await saveNow();
 }
 
-/** Shows the composer's Markdown formatted or as its source (settings › general); saved at once. */
 export function setComposerSource(value: boolean): Promise<void> {
-  composerSource.set(value);
+  overrides.set(changePreference(overrides(), { type: "composerSource", value }));
   return saveNow();
 }
 
@@ -510,7 +465,9 @@ export function resetProviderEfforts(): Promise<void> {
 }
 
 export function updateLayout(patch: Partial<Layout>) {
-  layout.set({ ...layout(), ...patch });
+  const next = changeLayout(layoutChanges(), patch);
+  if (next === layoutChanges()) return;
+  layoutChanges.set(next);
   save();
 }
 
@@ -525,9 +482,11 @@ export function toggleGroup(key: string) {
   save();
 }
 
-export function setSidebarMode(mode: SidebarMode) {
-  if (sidebarMode() === mode) return;
-  sidebarMode.set(mode);
+export function setSidebarMode(action: SidebarAction) {
+  const next = sidebarTransition(overrides(), action);
+  temporarySidebarMode.set(next.temporaryMode);
+  if (next.overrides === overrides()) return;
+  overrides.set(next.overrides);
   save();
 }
 
@@ -550,21 +509,17 @@ export function expandThreadChildren(threadId: string) {
   save();
 }
 
+const lastThreadStore = createLastThreadStorageController(Storage);
+
 export function openThread(threadId: string) {
   mainView.set({ kind: "thread", threadId });
   drawers.set({ ...drawers(), sidebar: false });
-  Storage.setItem(LAST_THREAD_KEY, threadId).catch(() => {});
+  void lastThreadStore.write(threadId);
 }
 
-const LAST_THREAD_KEY = "suco.lastThread.v2";
-
 /** The conversation open when the app was last used ("open the last conversation at launch"). */
-export async function lastThread(): Promise<string | null> {
-  try {
-    return await Storage.getItem(LAST_THREAD_KEY);
-  } catch {
-    return null;
-  }
+export function lastThread(): Promise<string | null> {
+  return lastThreadStore.read();
 }
 
 /** The main window is open; closed, the app may stay in the menu bar. */
@@ -581,8 +536,6 @@ export function openHome() {
 }
 
 deviceCache.onClear(() => {
-  sideView.set(null);
-  sideMaximized.set(false);
   mainView.set({ kind: "home" });
-  drawers.set({ sidebar: false, right: false });
+  drawers.set({ sidebar: false });
 });

@@ -7,12 +7,14 @@
 // Pure, for node:test.
 import type { ModelSelection, Project, RuntimeRequestRecord, Task, Thread, ThreadGroup } from "@suco/protocol";
 import { childWasMade } from "./delegations.ts";
+import { tr } from "./i18n.ts";
 import { failureKey } from "./liveStrip.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isApprovalRequest, isInputRequest, isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
 /** Shown for a thread without a title yet (the first message names it). */
 export const UNTITLED = "新对话";
+export const untitledSession = () => tr("session.untitled");
 
 /** Group keys: a project id, a user group's `groupKey`, or these two. */
 export const PINNED_GROUP = "pinned";
@@ -469,7 +471,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
       return {
         status: {
           kind: "approval",
-          badge: ownApproval ? "待授权" : "委派待授权",
+          badge: ownApproval ? tr("sidebar.badgeApproval") : tr("sidebar.badgeDelegationApproval"),
           waitingCount: 0,
           runningFailedCount: unreadDelegationFailures,
           stopping: false,
@@ -486,7 +488,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
       return {
         status: {
           kind: "input",
-          badge: ownInput ? "待输入" : "委派待输入",
+          badge: ownInput ? tr("sidebar.badgeInput") : tr("sidebar.badgeDelegationInput"),
           waitingCount: 0,
           runningFailedCount: unreadDelegationFailures,
           stopping: false,
@@ -637,7 +639,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
       return {
         status: {
           kind: "approval",
-          badge: "子会话待授权",
+          badge: tr("sidebar.badgeChildApproval"),
           waitingCount: 0,
           runningFailedCount: s.runningFailedCount,
           stopping: false,
@@ -654,7 +656,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
       return {
         status: {
           kind: "input",
-          badge: "子会话待输入",
+          badge: tr("sidebar.badgeChildInput"),
           waitingCount: 0,
           runningFailedCount: s.runningFailedCount,
           stopping: false,

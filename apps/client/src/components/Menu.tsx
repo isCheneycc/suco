@@ -6,6 +6,7 @@ import {
   batch,
   cleanup,
   effect,
+  inputModality,
   keymap,
   safeAreaInsets,
   signal,
@@ -18,10 +19,11 @@ import {
 } from "nsh";
 import { Button as BaseButton, ContextMenu, Menu, MenuItem, MenuSeparator, Popover, Submenu } from "nsh/base";
 import { noOrphan } from "@suco/shared";
-import { fontSmoothingClass } from "../stores/ui.ts";
+import { fontSmoothingClass, rowDensity } from "../stores/ui.ts";
 import { dismissOnNewModal } from "../platform/modals.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import {
+  HOVER_REVEAL,
   POPUP_ENDING,
   POPUP_FADE_ENDING,
   POPUP_FADE_STARTING,
@@ -45,12 +47,24 @@ import {
   type PopupPosition,
 } from "./popupLayout.ts";
 
-const POPUP = `min-w-56 max-w-80 rounded-[14px] border border-border bg-popover p-1.5 shadow-lg ${POPUP_MOTION}`;
-const ROW_BASE = "group min-h-9 flex-row items-center gap-2.5 rounded-lg py-1.5 disabled:opacity-40";
-const ROW = `${ROW_BASE} px-2.5 hover:bg-accent focus:bg-accent`;
-const ROW_CHECKED = `${ROW_BASE} px-2.5 bg-foreground/10`;
-const PANEL_ROW = `${ROW_BASE} hover:bg-accent focus-visible:bg-accent`;
-const PANEL_ROW_CHECKED = `${ROW_BASE} bg-foreground/10`;
+const menu = () => rowDensity("menu");
+const popupClass = () =>
+  `min-w-56 max-w-80 rounded-[14px] border border-border bg-popover px-1.5 py-[${6 - menu().inset}px] shadow-lg ${POPUP_MOTION}`;
+
+function rowClass(
+  { checked, action, indent }: { checked?: boolean; action?: MenuRowAction; indent?: boolean } = {},
+  panel = false,
+) {
+  const fill = action
+    ? ""
+    : checked
+      ? "bg-foreground/10"
+      : panel
+        ? "hover:bg-accent focus-visible:bg-accent"
+        : "hover:bg-accent focus:bg-accent";
+  const spacing = action ? "pr-9" : `pr-2.5 my-[${menu().inset}px]`;
+  return `group flex-row items-center gap-2.5 rounded-lg disabled:opacity-40 min-h-[${menu().minHeight}px] py-[${menu().padding}px] ${indent ? "pl-9" : "pl-2.5"} ${spacing} ${fill}`;
+}
 
 interface PopupProps {
   label: string;
@@ -200,7 +214,7 @@ export function PopupMenu(props: PopupProps & { submenus?: boolean }) {
       margin={POPUP_MARGIN}
       onPosition={popup.onPosition}
       onClose={popup.closeHandler()}
-      popupClass={`${POPUP} ${props.wide ? "w-80" : ""} ${uiFont()}`}
+      popupClass={`${popupClass()} ${props.wide ? "w-80" : ""} ${uiFont()}`}
       popupStyle={popup.style()}
       popupStartingClass={props.submenus ? POPUP_FADE_STARTING : POPUP_STARTING}
       popupEndingClass={props.submenus ? POPUP_FADE_ENDING : POPUP_ENDING}
@@ -269,7 +283,7 @@ export function PopupPanel(props: PopupProps & { fixedTypography?: boolean }) {
       closeOnPressOutside
       onPosition={popup.onPosition}
       onClose={popup.closeHandler()}
-      popupClass={`${POPUP} ${props.wide ? "w-80" : ""} ${props.fixedTypography ? fontSmoothingClass() : uiFont()}`}
+      popupClass={`${popupClass()} ${props.wide ? "w-80" : ""} ${props.fixedTypography ? fontSmoothingClass() : uiFont()}`}
       popupStyle={popup.style()}
       popupStartingClass={POPUP_STARTING}
       popupEndingClass={POPUP_ENDING}
@@ -292,7 +306,7 @@ export function RowContextMenu(props: { trigger: JSX.Element; children: JSX.Elem
       disabled={props.disabled}
       offset={2}
       margin={8}
-      popupClass={`${POPUP} ${uiFont()}`}
+      popupClass={`${popupClass()} ${uiFont()}`}
       popupStartingClass={POPUP_FADE_STARTING}
       popupEndingClass={POPUP_FADE_ENDING}
     >
@@ -311,12 +325,12 @@ export function MenuHeader(props: { text: string }) {
 }
 
 export function MenuDivider() {
-  return <MenuSeparator class="mx-1.5 my-1.5 h-px bg-border" />;
+  return <MenuSeparator class={`mx-1.5 my-[${6 - menu().inset}px] h-px bg-border`} />;
 }
 
 /** Divider for `PopupPanel` (plain `View`, never `MenuSeparator`). */
 export function PanelDivider() {
-  return <View class="mx-1.5 my-1.5 h-px bg-border" />;
+  return <View class={`mx-1.5 my-[${6 - menu().inset}px] h-px bg-border`} />;
 }
 
 function RowContent(props: {
@@ -376,7 +390,57 @@ function RowContent(props: {
   );
 }
 
+export interface MenuRowAction {
+  icon: IconName;
+  label: string;
+  onPress: () => void;
+  reveal?: "hover" | "always";
+  /** A toggle action (e.g. star a model), with its own accessible state. */
+  checked?: boolean;
+}
+
+// The primary target stretches underneath the action. Separate hit targets keep an action
+// from choosing the item, while their common hover surface covers both.
+function RowFrame(props: { action?: MenuRowAction; checked?: boolean; disabled?: boolean; children: JSX.Element }) {
+  // A pointer-opened menu can give its first child focus before the pointer enters it.
+  // Only keyboard navigation should reveal a non-hovered action or highlight its row.
+  const fill = () => {
+    if (props.checked) return "bg-foreground/10";
+    if (props.disabled) return "";
+    return inputModality() === "keyboard" ? "hover:bg-accent focus-within:bg-accent" : "hover:bg-accent";
+  };
+  const reveal = () => {
+    if (props.action?.reveal === "always") return "";
+    return `opacity-0 group-hover:opacity-100 ${inputModality() === "keyboard" ? "group-focus-within:opacity-100" : ""}`;
+  };
+  return (
+    <If when={props.action} else={props.children}>
+      {(action) => (
+        <View class={`group justify-center rounded-lg my-[${menu().inset}px] ${fill()}`}>
+          {props.children}
+          <View
+            class={`absolute right-1 ${HOVER_REVEAL} ${reveal()}`}
+            focusWithinStyle={inputModality() === "keyboard" ? { opacity: 1 } : undefined}
+          >
+            <BaseButton
+              accessibilityLabel={action().label}
+              disabled={props.disabled}
+              role={action().checked === undefined ? "button" : "menuitemcheckbox"}
+              selected={action().checked}
+              onPress={() => action().onPress()}
+              class="size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/10 hover:text-foreground selected:text-primary"
+            >
+              <Icon name={action().icon} size={action().checked === undefined ? 12 : 16} />
+            </BaseButton>
+          </View>
+        </View>
+      )}
+    </If>
+  );
+}
+
 export function MenuRow(props: {
+  action?: MenuRowAction;
   label: string;
   /** A line under the label: what the choice does. */
   description?: string;
@@ -400,34 +464,37 @@ export function MenuRow(props: {
   onSelect: () => void;
 }) {
   return (
-    <MenuItem
-      accessibilityLabel={props.label}
-      accessibilityDescription={props.description}
-      checked={props.checked === undefined ? null : props.checked}
-      role={props.checked === undefined ? null : props.radio ? "menuitemradio" : "menuitemcheckbox"}
-      indicatorClass="hidden"
-      destructive={props.destructive}
-      disabled={props.disabled}
-      closeOnSelect={!props.keepOpen}
-      onSelect={props.onSelect}
-      class={`${props.checked ? ROW_CHECKED : ROW} ${props.description ? "items-start" : ""} ${props.class ?? ""}`}
-    >
-      <RowContent
-        label={props.label}
-        description={props.description}
-        icon={props.icon}
-        leading={props.leading}
-        value={props.value}
-        checked={props.checked}
+    <RowFrame action={props.action} checked={props.checked} disabled={props.disabled}>
+      <MenuItem
+        accessibilityLabel={props.label}
+        accessibilityDescription={props.description}
+        checked={props.checked === undefined ? null : props.checked}
+        role={props.checked === undefined ? null : props.radio ? "menuitemradio" : "menuitemcheckbox"}
+        indicatorClass="hidden"
         destructive={props.destructive}
-        warning={props.warning}
-      />
-    </MenuItem>
+        disabled={props.disabled}
+        closeOnSelect={!props.keepOpen}
+        onSelect={props.onSelect}
+        class={`${rowClass(props)} ${props.description ? "items-start" : ""} ${props.class ?? ""}`}
+      >
+        <RowContent
+          label={props.label}
+          description={props.description}
+          icon={props.icon}
+          leading={props.leading}
+          value={props.value}
+          checked={props.checked}
+          destructive={props.destructive}
+          warning={props.warning}
+        />
+      </MenuItem>
+    </RowFrame>
   );
 }
 
 /** A menu-styled button row for `PopupPanel` (plain `Button`, never `MenuItem`). */
 export function PanelRow(props: {
+  action?: MenuRowAction;
   fixedTypography?: boolean;
   label: string;
   description?: string;
@@ -445,26 +512,28 @@ export function PanelRow(props: {
   onSelect: () => void;
 }) {
   return (
-    <BaseButton
-      accessibilityLabel={props.label}
-      selected={props.checked}
-      role={props.checked === undefined ? "menuitem" : props.radio ? "menuitemradio" : "menuitemcheckbox"}
-      disabled={props.disabled}
-      onPress={props.onSelect}
-      class={`${props.checked ? PANEL_ROW_CHECKED : PANEL_ROW} ${props.indent ? "pl-9 pr-2.5" : "px-2.5"} ${props.description ? "items-start" : ""} ${props.class ?? ""}`}
-    >
-      <RowContent
-        fixedTypography={props.fixedTypography}
-        label={props.label}
-        description={props.description}
-        icon={props.icon}
-        leading={props.leading}
-        value={props.value}
-        checked={props.checked}
-        destructive={props.destructive}
-        warning={props.warning}
-      />
-    </BaseButton>
+    <RowFrame action={props.action} checked={props.checked} disabled={props.disabled}>
+      <BaseButton
+        accessibilityLabel={props.label}
+        selected={props.checked}
+        role={props.checked === undefined ? "menuitem" : props.radio ? "menuitemradio" : "menuitemcheckbox"}
+        disabled={props.disabled}
+        onPress={props.onSelect}
+        class={`${rowClass(props, true)} ${props.description ? "items-start" : ""} ${props.class ?? ""}`}
+      >
+        <RowContent
+          fixedTypography={props.fixedTypography}
+          label={props.label}
+          description={props.description}
+          icon={props.icon}
+          leading={props.leading}
+          value={props.value}
+          checked={props.checked}
+          destructive={props.destructive}
+          warning={props.warning}
+        />
+      </BaseButton>
+    </RowFrame>
   );
 }
 
@@ -485,7 +554,7 @@ export function SubmenuRow(props: {
       disabled={props.disabled}
       offset={8}
       trigger={
-        <View class={ROW}>
+        <View class={rowClass()}>
           <If when={props.leading}>
             <View class="h-5 w-4 shrink-0 items-center justify-center">{props.leading}</View>
           </If>

@@ -7,6 +7,7 @@ import type { ChecklistStep, ChecklistStepStatus, TurnChecklist } from "@suco/pr
 import { Chevron, Icon } from "../../../components/index.ts";
 import { stepAccessibilityLabel } from "../../../stores/composerDock.ts";
 import { isToggled, setToggled } from "../expanded.ts";
+import { t } from "../../../platform/i18n.ts";
 
 /**
  * 5-state optical status mark inside a fixed 16pt (`size-4`) slot:
@@ -68,10 +69,10 @@ export function ChecklistStepsList(props: { steps: readonly ChecklistStep[]; act
                 {step().title}
               </Text>
               <If when={isSkipped()}>
-                <Text class={`shrink-0 ${uiText(11.5, 400, 18)} text-faint`}>已跳过</Text>
+                <Text class={`shrink-0 ${uiText(11.5, 400, 18)} text-faint`}>{t("checklist.status.skipped")}</Text>
               </If>
               <If when={isFailed()}>
-                <Text class={`shrink-0 ${uiText(11.5, 400, 18)} text-destructive`}>失败</Text>
+                <Text class={`shrink-0 ${uiText(11.5, 400, 18)} text-destructive`}>{t("checklist.status.failed")}</Text>
               </If>
             </View>
           );
@@ -107,7 +108,9 @@ export function ChecklistSnapshotRow(props: {
   return (
     <View class="gap-1.5">
       <BaseButton
-        accessibilityLabel={props.failedLabel ? `${props.summary}，${props.failedLabel}` : props.summary}
+        accessibilityLabel={
+          props.failedLabel ? `${props.summary}${t("checklist.listJoiner")}${props.failedLabel}` : props.summary
+        }
         expanded={open()}
         onPress={() => setToggled(key(), !open())}
         class="group h-7 max-w-full flex-row items-center gap-1.5 self-start"

@@ -1,5 +1,7 @@
 import { resourceKey, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
+import { tr } from "../../stores/i18n.ts";
 import type {
+  ContentTarget,
   LocalResourceFailure,
   ResourceActionIcon,
   ResourceActionId,
@@ -9,12 +11,24 @@ import type {
 } from "@suco/protocol";
 
 export const reasons = {
-  remote_environment: "远程环境无法在本地访达中打开",
-  resource_missing: "文件已不存在或已被移除",
-  resource_tampered: "文件内容已损坏或与历史记录不一致",
-  resource_io_error: "系统未能完成操作",
-  resource_revoked: "没有权限访问该文件",
-  workspace_unavailable: "无法定位该文件所在工作区",
+  get remote_environment() {
+    return tr("resources.reasons.remote_environment");
+  },
+  get resource_missing() {
+    return tr("resources.reasons.resource_missing");
+  },
+  get resource_tampered() {
+    return tr("resources.reasons.resource_tampered");
+  },
+  get resource_io_error() {
+    return tr("resources.reasons.resource_io_error");
+  },
+  get resource_revoked() {
+    return tr("resources.reasons.resource_revoked");
+  },
+  get workspace_unavailable() {
+    return tr("resources.reasons.workspace_unavailable");
+  },
 } satisfies Record<LocalResourceFailure, string>;
 
 // Only structured change rows have workspace provenance. Never infer it from Markdown.
@@ -56,6 +70,7 @@ export interface ResourceContext {
   ref: ResourceRef;
   surface: ResourceSurface;
   deleted?: boolean;
+  live?: ContentTarget["live"];
   localFailure?: LocalResourceFailure | undefined;
   connection: "ready" | "offline" | "mismatch" | "revoked";
   sameMachine: boolean;
@@ -106,11 +121,29 @@ interface Definition<Id extends string> {
 }
 
 export const registry = [
-  { id: "reveal_in_finder", label: "在访达中显示", icon: "folder", priority: 10, intent: "reveal" },
-  { id: "open_local", label: "用系统应用打开", icon: "external", priority: 20, intent: "open" },
+  {
+    id: "reveal_in_finder",
+    get label() {
+      return tr("resources.action.reveal_in_finder");
+    },
+    icon: "folder",
+    priority: 10,
+    intent: "reveal",
+  },
+  {
+    id: "open_local",
+    get label() {
+      return tr("resources.action.open_local");
+    },
+    icon: "external",
+    priority: 20,
+    intent: "open",
+  },
   {
     id: "open_editor",
-    label: "在编辑器中打开",
+    get label() {
+      return tr("resources.action.open_editor");
+    },
     icon: "editor",
     priority: 30,
     intent: "open_editor",
@@ -119,17 +152,22 @@ export const registry = [
   },
   {
     id: "copy_path",
-    label: "复制路径",
+    get label() {
+      return tr("resources.action.copy_path");
+    },
     icon: "copy",
     priority: 40,
     applies: ({ ref, capabilities }) => ref.kind === "workspace_file" && capabilities.clipboard,
   },
   {
     id: "download",
-    label: "下载副本",
+    get label() {
+      return tr("resources.action.download");
+    },
     icon: "download",
     priority: 50,
-    applies: ({ ref, capabilities }) => capabilities.download && (ref.kind !== "workspace_file" || !!ref.digest),
+    applies: ({ ref, capabilities, live }) =>
+      capabilities.download && (ref.kind !== "workspace_file" || !!ref.digest || !!live),
   },
 ] as const satisfies readonly Definition<ResourceActionId>[];
 
@@ -156,9 +194,9 @@ export function resolveResourceActions(
     .map(({ id, label, icon, intent }) => {
       const disabledReason =
         context.connection === "offline"
-          ? "未连接到后台服务"
+          ? tr("resources.disabledOffline")
           : context.connection === "mismatch"
-            ? "执行环境不匹配"
+            ? tr("resources.disabledMismatch")
             : context.connection !== "ready" || !context.scopes.includes("read")
               ? reasons.resource_revoked
               : intent && (!context.sameMachine || context.platform !== "macos")

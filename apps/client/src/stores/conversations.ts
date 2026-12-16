@@ -5,7 +5,7 @@
 import { signal } from "nsh";
 import type { OrchestrationEvent, UnknownEvent } from "@suco/protocol";
 import { RequestError } from "../services/connection.ts";
-import { connection, describeFailure } from "../services/host.ts";
+import { connection } from "../services/host.ts";
 import { applyConversationEvent, type ConversationState, fromHistory, prependHistory } from "./conversation.ts";
 import { onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
 
@@ -14,8 +14,8 @@ const PAGE = 100;
 export type ConversationLoad =
   | { status: "loading" }
   /** `forbidden`: this connection may not read it (kept apart from other failures, which can be retried). */
-  | { status: "failed"; error: string; forbidden: boolean }
-  | { status: "ready"; state: ConversationState; loadingOlder: boolean; olderError: string | null };
+  | { status: "failed"; error: unknown; forbidden: boolean }
+  | { status: "ready"; state: ConversationState; loadingOlder: boolean; olderError: unknown | null };
 
 /** By thread id. */
 export const conversations = signal<ReadonlyMap<string, ConversationLoad>>(new Map());
@@ -54,7 +54,7 @@ async function loadLatest(threadId: string): Promise<void> {
     if (pending.get(threadId) !== mine) return;
     pending.delete(threadId);
     const forbidden = error instanceof RequestError && error.code === "forbidden";
-    set(threadId, { status: "failed", error: describeFailure(error), forbidden });
+    set(threadId, { status: "failed", error, forbidden });
   }
 }
 
@@ -71,7 +71,7 @@ export async function loadOlder(threadId: string): Promise<void> {
     set(threadId, { ...now, state: prependHistory(now.state, page), loadingOlder: false });
   } catch (error) {
     const now = conversations().get(threadId);
-    if (now?.status === "ready") set(threadId, { ...now, loadingOlder: false, olderError: describeFailure(error) });
+    if (now?.status === "ready") set(threadId, { ...now, loadingOlder: false, olderError: error });
   }
 }
 

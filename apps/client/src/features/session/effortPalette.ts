@@ -1,6 +1,7 @@
 // Quiet Luxury mineral palette ("冷峻矿物系") and pure slider/Cyber helpers for the model picker.
 // Kept pure (no NSH imports) so node:test covers every tier, mode, clamping edge case, and Cyber visibility rule.
 import type { Effort } from "@suco/protocol";
+import { tr } from "../../stores/i18n.ts";
 
 export type PaletteMode = "light" | "dark";
 
@@ -140,13 +141,13 @@ export function effortProgress(index: number, count: number): number {
 }
 
 const CYBER_LABELS: Record<string, string> = {
-  standard: "标准",
   daybreakBlue: "Blue",
   daybreakRed: "Red",
 };
 
 /** Display name for a Cyber access program tier. */
 export function cyberProgramLabel(id: string): string {
+  if (id === "standard") return tr("picker.standard");
   return CYBER_LABELS[id] ?? id;
 }
 

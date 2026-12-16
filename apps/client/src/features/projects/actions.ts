@@ -6,6 +6,7 @@ import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
+import { t } from "../../platform/i18n.ts";
 import { folderName } from "./paths.ts";
 
 /**
@@ -35,11 +36,11 @@ export async function addProject(path: string): Promise<{ projectId: string } | 
     await connection.dispatch({ type: "project.create", projectId, name: folderName(path), path });
   } catch (error) {
     if (error instanceof RequestError && error.reason === "project_path_taken") {
-      return { error: "这个文件夹已添加为项目" };
+      return { error: t("projects.alreadyAdded") };
     }
     return { error: describeFailure(error) };
   }
   const name = orchestration().projects.get(projectId)?.name ?? folderName(path);
-  showToast(`已添加项目「${name}」`);
+  showToast(t("projects.added", { name }));
   return { projectId };
 }

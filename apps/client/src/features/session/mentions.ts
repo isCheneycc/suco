@@ -11,6 +11,7 @@ import {
   THREAD_REFERENCE_PATTERN,
 } from "@suco/protocol";
 import { type DocBlock, type DocInline, EXT_ICON_NODE, type MarkdownDocument } from "./fileLinks.ts";
+import { tr } from "../../stores/i18n.ts";
 
 export type MessageSegment =
   | { kind: "text"; text: string }
@@ -404,7 +405,7 @@ function codeBlockEntries(
     });
   }
   if (foldable) {
-    const label = folded ? `展开全部 ${lines.length} 行` : "收起";
+    const label = folded ? tr("session.expandAllLines", { count: lines.length }) : tr("overview.collapse");
     entries.push({
       pieces: [{ text: label, segment: { kind: "text", text: label } }],
       topPad: CODE_BUTTON_PAD,
@@ -560,6 +561,26 @@ function entryText(entry: SelectionEntry): string {
   let out = "";
   for (const p of entry.pieces) out += p.text;
   return out;
+}
+
+/** The actual UTF-16 string that selectable Markdown offsets address, including
+ * block gaps and table tabs. Keep it linear even for long file previews. */
+export function markdownCopyText(doc: MarkdownDocument) {
+  const entries: SelectionEntry[] = [];
+  collectBlocks(doc.blocks, BLOCK_GAP, 0, (model) => model.label, {}, entries);
+  const rows: { gap: boolean; cells: string[] }[] = [];
+  for (const [i, entry] of entries.entries()) {
+    const previous = entries[i - 1];
+    if (!previous || !entry.sameRow)
+      rows.push({ gap: !!previous && previous.bottomPad + entry.gapAbove + entry.topPad >= BLOCK_BREAK, cells: [] });
+    rows.at(-1)!.cells.push(entryText(entry));
+  }
+  return rows
+    .map(({ gap, cells }, i) => {
+      const separator = i === 0 ? "" : gap && cells.length === 1 && rows[i - 1]!.cells.length === 1 ? "\n\n" : "\n";
+      return separator + cells.join("\t");
+    })
+    .join("");
 }
 
 /**

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { withFallbackLocale } from "./i18n.ts";
 import type { LiveSession, Thread, Turn, TurnChecklist } from "@suco/protocol";
 import {
   applyBlockingOverlayTransition,
@@ -340,5 +341,86 @@ describe("resolveComposerDock & blocking overlay auto-collapse", () => {
     const reopened = toggleChecklistDockExpanded(collapsed, "main", "t1");
     const stillOpen = applyBlockingOverlayTransition(reopened, checklistDockKey("main", "t1"), true, true);
     assert.equal(stillOpen.has(checklistDockKey("main", "t1")), true);
+  });
+
+  test("checklist summaries use singular/plural forms properly in English for 1 vs multiple steps", () => {
+    withFallbackLocale("en", () => {
+      const oneDone = summarizeChecklist({
+        steps: [{ title: "Only step", status: "completed" }],
+        explanation: null,
+        updatedAt: 1,
+      });
+      assert.equal(oneDone.label, "Completed 1 step");
+      assert.equal(oneDone.collapsedAccessibilityLabel, "Checklist, Completed 1/1 step");
+
+      const twoDone = summarizeChecklist({
+        steps: [
+          { title: "Step 1", status: "completed" },
+          { title: "Step 2", status: "completed" },
+        ],
+        explanation: null,
+        updatedAt: 1,
+      });
+      assert.equal(twoDone.label, "Completed all 2 steps");
+      assert.equal(twoDone.collapsedAccessibilityLabel, "Checklist, Completed 2/2 steps");
+
+      const oneSkipped = summarizeChecklist({
+        steps: [{ title: "Skip", status: "skipped" }],
+        explanation: null,
+        updatedAt: 1,
+      });
+      assert.equal(oneSkipped.label, "Completed 0/1 step");
+
+      const twoActive = summarizeChecklist({
+        steps: [
+          { title: "A", status: "in_progress" },
+          { title: "B", status: "in_progress" },
+        ],
+        explanation: null,
+        updatedAt: 1,
+      });
+      assert.equal(twoActive.parallelSuffix, "2 active");
+
+      assert.equal(
+        episodeChecklistAnnotation([
+          { steps: [{ title: "Only", status: "completed" }], explanation: null, updatedAt: 1 },
+        ]).suffix,
+        "Done 1 step",
+      );
+      assert.equal(
+        episodeChecklistAnnotation([
+          {
+            steps: [
+              { title: "A", status: "completed" },
+              { title: "B", status: "completed" },
+            ],
+            explanation: null,
+            updatedAt: 1,
+          },
+        ]).suffix,
+        "Done 2 steps",
+      );
+      assert.equal(
+        flatChecklistHeader(
+          { steps: [{ title: "Only", status: "completed" }], explanation: null, updatedAt: 1 },
+          "completed",
+        ).summary,
+        "Done 1 step",
+      );
+      assert.equal(
+        flatChecklistHeader(
+          {
+            steps: [
+              { title: "A", status: "completed" },
+              { title: "B", status: "completed" },
+            ],
+            explanation: null,
+            updatedAt: 1,
+          },
+          "completed",
+        ).summary,
+        "Done 2 steps",
+      );
+    });
   });
 });

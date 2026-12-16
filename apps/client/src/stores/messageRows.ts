@@ -15,6 +15,8 @@ import {
   toolRunning,
 } from "./conversation.ts";
 import { foldEpisodes, liveReasoningLabel } from "./episodes.ts";
+import { currentLocale } from "./i18n.ts";
+import type { AppLocale } from "./locale.ts";
 import { groupTools } from "./toolGroups.ts";
 
 /** What the rows are built from, besides the streamed text. */
@@ -148,6 +150,7 @@ export function createRowMemo() {
   let last: {
     deps: readonly unknown[];
     shape: string;
+    locale: AppLocale;
     rows: ConversationRow[];
     where: Map<string, Slot>;
   } | null = null;
@@ -158,13 +161,14 @@ export function createRowMemo() {
     live: readonly LiveItem[],
   ): ConversationRow[] => {
     const shape = liveShape(state, live);
-    if (last && last.shape === shape && sameDeps(last.deps, deps)) {
+    const locale = currentLocale();
+    if (last && last.shape === shape && last.locale === locale && sameDeps(last.deps, deps)) {
       const rows = patch(last.rows, last.where, live, state.threadId);
       last = { ...last, rows };
       return rows;
     }
     const rows = buildRows(inputs(), live);
-    last = { deps, shape, rows, where: slots(rows) };
+    last = { deps, shape, locale, rows, where: slots(rows) };
     return rows;
   };
 }

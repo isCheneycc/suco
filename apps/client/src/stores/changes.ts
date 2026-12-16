@@ -9,6 +9,7 @@ import {
   type FileConflict,
 } from "@suco/protocol";
 import type { OrchestrationState } from "./orchestrationState.ts";
+import { tr } from "./i18n.ts";
 
 /** `all`: every uncommitted file of the folder; `thread`: those the open conversation changed. */
 export type ChangesScope = "all" | "thread";
@@ -26,14 +27,49 @@ export function touchAffectsThread(
 
 export type StatusTone = "neutral" | "success" | "danger" | "warning";
 
-export const CHANGE_STATUS: Record<ChangedFileStatus, { label: string; tone: StatusTone }> = {
-  modified: { label: "修改", tone: "neutral" },
-  added: { label: "新增", tone: "success" },
-  untracked: { label: "未跟踪", tone: "success" },
-  deleted: { label: "删除", tone: "danger" },
-  renamed: { label: "重命名", tone: "neutral" },
-  copied: { label: "复制", tone: "neutral" },
-  conflicted: { label: "未合并", tone: "warning" },
+export const CHANGE_STATUS: Record<ChangedFileStatus, { readonly label: string; tone: StatusTone }> = {
+  modified: {
+    get label() {
+      return tr("changes.status.modified");
+    },
+    tone: "neutral",
+  },
+  added: {
+    get label() {
+      return tr("changes.status.added");
+    },
+    tone: "success",
+  },
+  untracked: {
+    get label() {
+      return tr("changes.status.untracked");
+    },
+    tone: "success",
+  },
+  deleted: {
+    get label() {
+      return tr("changes.status.deleted");
+    },
+    tone: "danger",
+  },
+  renamed: {
+    get label() {
+      return tr("changes.status.renamed");
+    },
+    tone: "neutral",
+  },
+  copied: {
+    get label() {
+      return tr("changes.status.copied");
+    },
+    tone: "neutral",
+  },
+  conflicted: {
+    get label() {
+      return tr("changes.status.conflicted");
+    },
+    tone: "warning",
+  },
 };
 
 /** `thread`: the files the conversation the changes were read for changed (`mine`, kept by the Host). */

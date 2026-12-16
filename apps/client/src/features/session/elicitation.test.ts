@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withFallbackLocale } from "../../stores/i18n.ts";
 import { fieldsOf, formContent } from "./elicitation.ts";
 
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
@@ -185,4 +186,51 @@ test("R3-1/R3-2/R3-3: enum+minLength enforced, oneOf empty-string option allowed
   }
   assert.ok("error" in formContent(dupOneOf, { code: "" }));
   assert.deepEqual(formContent(dupOneOf, { code: "B" }), { content: { code: "B" } });
+});
+
+test("elicitation validation uses singular/plural English copy for 1 vs 2 items and characters", () => {
+  const fields = fieldsOf(
+    schema(
+      {
+        tagsOne: { type: "array", minItems: 1, maxItems: 1, items: { type: "string", enum: ["a", "b"] } },
+        tagsTwo: { type: "array", minItems: 2, maxItems: 2, items: { type: "string", enum: ["a", "b", "c"] } },
+        charOne: { type: "string", minLength: 1, maxLength: 1 },
+        charTwo: { type: "string", minLength: 2, maxLength: 2 },
+      },
+      ["tagsOne", "tagsTwo", "charOne", "charTwo"],
+    ),
+  );
+  const byKey = new Map(fields.map((f) => [f.key, f]));
+
+  withFallbackLocale("en", () => {
+    assert.deepEqual(formContent([byKey.get("tagsOne")!], { tagsOne: [] }), {
+      error: "tagsOne: select at least 1 item",
+    });
+    assert.deepEqual(formContent([byKey.get("tagsOne")!], { tagsOne: ["a", "b"] }), {
+      error: "tagsOne: select at most 1 item",
+    });
+    assert.deepEqual(formContent([byKey.get("tagsTwo")!], { tagsTwo: ["a"] }), {
+      error: "tagsTwo: select at least 2 items",
+    });
+    assert.deepEqual(formContent([byKey.get("tagsTwo")!], { tagsTwo: ["a", "b", "c"] }), {
+      error: "tagsTwo: select at most 2 items",
+    });
+    assert.deepEqual(formContent([byKey.get("charOne")!], { charOne: "ab" }), {
+      error: "charOne: at most 1 character",
+    });
+    assert.deepEqual(formContent([byKey.get("charTwo")!], { charTwo: "a" }), {
+      error: "charTwo: at least 2 characters",
+    });
+    assert.deepEqual(formContent([byKey.get("charTwo")!], { charTwo: "abc" }), {
+      error: "charTwo: at most 2 characters",
+    });
+  });
+
+  // Also test minLength=1 on choice field with empty string option
+  const choiceMinOne = fieldsOf(schema({ choice: { type: "string", enum: ["", "a"], minLength: 1 } }, ["choice"]));
+  withFallbackLocale("en", () => {
+    assert.deepEqual(formContent(choiceMinOne, { choice: "" }), {
+      error: "choice: at least 1 character",
+    });
+  });
 });

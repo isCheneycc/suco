@@ -2,8 +2,18 @@
 // Pure (no NSH imports) so node:test covers serialization, corruption recovery, LRU eviction, byte caps,
 // quota fallback, orphan pruning, and debounced/immediate persistence.
 import { type DocNode, hasVisibleContent } from "../features/session/composerText.ts";
+import {
+  CLIENT_STORAGE,
+  formatStorageBlockedReason,
+  isPlainObject,
+  parseStorageEnvelope,
+  readStorageEnvelope,
+  serializeVersionedPayload,
+  type StorageBlockedReason,
+  type StorageInvalidReason,
+} from "./clientStorage.ts";
 
-export const DRAFTS_STORAGE_KEY = "suco.drafts.v2";
+export const DRAFTS_STORAGE_KEY = CLIENT_STORAGE.drafts.key;
 /** Storage key for the home (new conversation) composer draft. */
 export const HOME_DRAFT_KEY = "home";
 /** Prefix for thread draft keys so no thread ID (even `"home"`) can collide with `HOME_DRAFT_KEY`. */
@@ -35,14 +45,9 @@ export interface DraftEntry extends StoredDraft {
   rev: number;
 }
 
-interface SerializedPayload {
-  version: 1;
-  entries: Record<string, StoredDraft>;
-}
-
-const PAYLOAD_WRAPPER_BYTES = 32;
 const encoder = new TextEncoder();
 const byteLength = (text: string): number => encoder.encode(text).length;
+const EMPTY_PAYLOAD_BYTES = byteLength(serializeVersionedPayload(CLIENT_STORAGE.drafts.version, { entries: {} }));
 
 function isValidNode(value: unknown, depth = 0): value is DocNode {
   if (depth > 64 || typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -157,48 +162,57 @@ export function enforceDraftLimit<T extends StoredDraft>(
   }
 }
 
-/** Parses persisted drafts JSON; skips any malformed, empty, or oversized entries without throwing. */
-export function parseDrafts(
+export type DraftsStorageParseResult =
+  | { status: "missing"; entries: Map<string, StoredDraft> }
+  | { status: "ok"; entries: Map<string, StoredDraft> }
+  | {
+      status: "invalid_format";
+      reason: StorageInvalidReason | "invalid_entries";
+      message?: string;
+      entries: Map<string, StoredDraft>;
+    }
+  | { status: "unsupported_version"; found: number; supported: number; entries: Map<string, StoredDraft> };
+
+/** Parses persisted drafts JSON while preserving envelope status so callers can guard unsupported/corrupt payloads. */
+export function parseDraftsStorage(
   raw: string | null,
   options: { maxEntries?: number; maxBytes?: number } = {},
-): Map<string, StoredDraft> {
+): DraftsStorageParseResult {
   const result = new Map<string, StoredDraft>();
-  if (!raw) return result;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return result;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return result;
-  const payload = parsed as { version?: unknown; entries?: unknown };
-  if (
-    payload.version !== 1 ||
-    typeof payload.entries !== "object" ||
-    payload.entries === null ||
-    Array.isArray(payload.entries)
-  ) {
-    return result;
+  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.drafts.version);
+  if (envelope.status === "missing") return { status: "missing", entries: result };
+  if (envelope.status === "unsupported_version") return { ...envelope, entries: result };
+  if (envelope.status === "invalid_format") return { ...envelope, entries: result };
+  const rawEntries = envelope.payload.entries;
+  if (!isPlainObject(rawEntries)) {
+    return { status: "invalid_format", reason: "invalid_entries", entries: result };
   }
   const maxEntries = options.maxEntries ?? DRAFTS_MAX_ENTRIES;
   const maxBytes = options.maxBytes ?? DRAFT_MAX_BYTES;
-  for (const [key, value] of Object.entries(payload.entries as Record<string, unknown>)) {
-    if (!key || typeof value !== "object" || value === null || Array.isArray(value)) continue;
-    const item = value as Record<string, unknown>;
-    if (!isValidDraftDoc(item.doc)) continue;
-    if (typeof item.text !== "string") continue;
-    if (typeof item.updatedAt !== "number" || !Number.isFinite(item.updatedAt)) continue;
-    if (isEmptyDraft(item.doc.json)) continue;
+  for (const [key, value] of Object.entries(rawEntries)) {
+    if (!key || !isPlainObject(value)) continue;
+    if (!isValidDraftDoc(value.doc)) continue;
+    if (typeof value.text !== "string") continue;
+    if (typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt)) continue;
+    if (isEmptyDraft(value.doc.json)) continue;
     const entry: StoredDraft = {
-      doc: item.doc,
-      text: item.text,
-      updatedAt: item.updatedAt,
+      doc: value.doc,
+      text: value.text,
+      updatedAt: value.updatedAt,
     };
     if (byteLength(JSON.stringify(entry)) > maxBytes) continue;
     result.set(key, entry);
   }
   enforceDraftLimit(result, maxEntries);
-  return result;
+  return { status: "ok", entries: result };
+}
+
+/** Parses persisted drafts JSON; skips any malformed, empty, or oversized entries without throwing. */
+export function parseDrafts(
+  raw: string | null,
+  options: { maxEntries?: number; maxBytes?: number } = {},
+): Map<string, StoredDraft> {
+  return parseDraftsStorage(raw, options).entries;
 }
 
 export function serializeDrafts(
@@ -215,7 +229,7 @@ export function serializeDrafts(
     .slice(0, maxEntries);
 
   const kept: Record<string, StoredDraft> = {};
-  let usedBytes = byteLength('{"version":1,"entries":{}}');
+  let usedBytes = EMPTY_PAYLOAD_BYTES;
   let count = 0;
 
   for (const [key, entry] of ordered) {
@@ -229,7 +243,7 @@ export function serializeDrafts(
     const entryBytes = byteLength(JSON.stringify(fitted));
     if (usedBytes + keyBytes + entryBytes > maxTotalBytes) {
       if (count > 0) continue;
-      const tighter = fitDraftToLimit(entry, Math.max(0, maxTotalBytes - PAYLOAD_WRAPPER_BYTES - keyBytes));
+      const tighter = fitDraftToLimit(entry, Math.max(0, maxTotalBytes - EMPTY_PAYLOAD_BYTES - keyBytes));
       if (!tighter) break;
       const tighterBytes = byteLength(JSON.stringify(tighter));
       if (usedBytes + keyBytes + tighterBytes > maxTotalBytes) break;
@@ -243,11 +257,7 @@ export function serializeDrafts(
     count++;
   }
 
-  const payload: SerializedPayload = {
-    version: 1,
-    entries: kept,
-  };
-  return JSON.stringify(payload);
+  return serializeVersionedPayload(CLIENT_STORAGE.drafts.version, { entries: kept });
 }
 
 /** Removes drafts whose conversation no longer exists; always preserves `HOME_DRAFT_KEY`. */
@@ -314,6 +324,9 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
   let stateVersion = 0;
   let loaded = false;
   let clearedBeforeLoad = false;
+  let storageBlocked = false;
+  let blockedReason: StorageBlockedReason | null = null;
+  let blockedNotified = false;
   let dirty = false;
   let timer: unknown = null;
   let writing: Promise<void> | null = null;
@@ -361,6 +374,7 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
 
   const persistNow = (): Promise<void> => {
     cancelTimer();
+    if (storageBlocked) return writing ?? Promise.resolve();
     if (!dirty) return writing ?? Promise.resolve();
     if (writing) {
       writeAgain = true;
@@ -390,8 +404,15 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
     return run;
   };
 
-  const scheduleWrite = (immediate = false): Promise<void> => {
+  const scheduleWrite = (immediate = false, userEdit = false): Promise<void> => {
     stateVersion++;
+    if (storageBlocked) {
+      if (userEdit && !blockedNotified && blockedReason !== null) {
+        blockedNotified = true;
+        onError("save", new Error(formatStorageBlockedReason(blockedReason)));
+      }
+      return Promise.resolve();
+    }
     dirty = true;
     if (immediate) return persistNow();
     cancelTimer();
@@ -404,19 +425,54 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
 
   return {
     async load(): Promise<void> {
-      let raw: string | null = null;
-      try {
-        raw = await options.storage.getItem(storageKey);
-      } catch (error) {
-        onError("load", error);
-      }
+      const read = await readStorageEnvelope(options.storage, {
+        key: storageKey,
+        version: CLIENT_STORAGE.drafts.version,
+      });
       loaded = true;
       if (clearedBeforeLoad) return;
-      const disk = parseDrafts(raw, { maxEntries, maxBytes });
+      if (read.status === "read_error") {
+        storageBlocked = true;
+        blockedReason = { kind: "read_error", error: read.message };
+        cancelTimer();
+        dirty = false;
+        onError("load", read.error);
+        return;
+      }
+      if (read.status === "unsupported_version") {
+        storageBlocked = true;
+        blockedReason = { kind: "unsupported_version", found: read.found, supported: read.supported };
+        cancelTimer();
+        dirty = false;
+        onError("load", new Error(`unsupported drafts schemaVersion ${read.found} (expected ${read.supported})`));
+        return;
+      }
+      if (read.status === "invalid_format") {
+        storageBlocked = true;
+        blockedReason = { kind: "invalid_format" };
+        cancelTimer();
+        dirty = false;
+        onError("load", new Error(read.message ?? `invalid drafts format (${read.reason})`));
+        return;
+      }
+      if (read.status === "missing") return;
+      if (!isPlainObject(read.payload.entries)) {
+        storageBlocked = true;
+        blockedReason = { kind: "invalid_format" };
+        cancelTimer();
+        dirty = false;
+        onError("load", new Error("invalid drafts entries"));
+        return;
+      }
+      const disk = parseDraftsStorage(JSON.stringify(read.payload), { maxEntries, maxBytes }).entries;
       for (const [key, entry] of disk) {
         if (!touchedBeforeLoad.has(key)) entries.set(key, { ...entry, rev: ++nextRev });
       }
       enforceDraftLimit(entries, maxEntries);
+    },
+
+    isStorageBlocked(): boolean {
+      return storageBlocked;
     },
 
     get(key: string): DraftEntry | undefined {
@@ -440,12 +496,12 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       if (isEmptyDraft(doc.json)) {
         if (!entries.has(key)) return Promise.resolve();
         entries.delete(key);
-        return scheduleWrite(opts.immediate);
+        return scheduleWrite(opts.immediate, true);
       }
       // Keep the full untruncated document in memory; `serializeDrafts` applies disk byte limits on persist.
       entries.set(key, { doc, text, updatedAt: now(), rev: ++nextRev });
       enforceDraftLimit(entries, maxEntries);
-      return scheduleWrite(opts.immediate);
+      return scheduleWrite(opts.immediate, true);
     },
 
     delete(key: string, opts: { immediate?: boolean; expectedRev?: number } = {}): Promise<void> {
@@ -454,26 +510,32 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       if (!current) return Promise.resolve();
       if (opts.expectedRev !== undefined && current.rev !== opts.expectedRev) return Promise.resolve();
       entries.delete(key);
-      return scheduleWrite(opts.immediate);
+      return scheduleWrite(opts.immediate, true);
     },
 
-    move(fromKey: string, toKey: string): Promise<void> {
+    move(fromKey: string, toKey: string, opts: { overwrite?: boolean } = {}): Promise<boolean> {
+      const overwrite = opts.overwrite ?? true;
       if (!loaded) {
         touchedBeforeLoad.add(fromKey);
         touchedBeforeLoad.add(toKey);
       }
       const existing = entries.get(fromKey);
-      if (!existing) return Promise.resolve();
+      if (!existing || isEmptyDraft(existing.doc.json)) return Promise.resolve(false);
+      if (fromKey === toKey) return Promise.resolve(true);
+      const target = entries.get(toKey);
+      if (!overwrite && target && !isEmptyDraft(target.doc.json)) {
+        return Promise.resolve(false);
+      }
       // Preserve `rev` so an in-flight send started from `fromKey` still clears the moved draft on `toKey`.
       entries.set(toKey, { ...existing, updatedAt: now() });
       entries.delete(fromKey);
       enforceDraftLimit(entries, maxEntries);
-      return scheduleWrite(true);
+      return scheduleWrite(true, true).then(() => true);
     },
 
     prune(validThreadIds: ReadonlySet<string>): Promise<void> {
       if (!pruneDraftEntries(entries, validThreadIds)) return Promise.resolve();
-      return scheduleWrite(true);
+      return scheduleWrite(true, false);
     },
 
     flush(): Promise<void> {
@@ -488,7 +550,9 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       dirty = false;
       writeAgain = false;
       if (writing) await writing.catch(() => {});
-      await options.storage.removeItem(storageKey);
+      if (!storageBlocked) {
+        await options.storage.removeItem(storageKey);
+      }
     },
   };
 }

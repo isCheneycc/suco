@@ -9,6 +9,7 @@ import {
   MAX_CLIENT_FRAME_BYTES,
   type ModelSelection,
   type OrchestrationEvent,
+  type PermissionMode,
   type QueueEntry,
   QUEUE_RESTORE_MAX,
   type QueueRestoreEntry,
@@ -23,6 +24,8 @@ import {
 } from "@suco/protocol";
 import { displayCommand, toolLabel } from "./toolDisplay.ts";
 import { isPendingBlockingRequest, requestPendingSurface, requestSearchableText } from "./requestSpecs.ts";
+import type { OrchestrationState } from "./orchestrationState.ts";
+import { tr, trPlural } from "./i18n.ts";
 
 export interface ConversationState {
   readonly threadId: string;
@@ -339,6 +342,11 @@ export type ToolOutcome = { status: "failed" | "declined" | "interrupted"; n: nu
  */
 export type QueuedStatus = "steering" | "paused" | "next" | "waiting";
 
+/** Whether a queued entry is held back (not in-flight steering) and shown in the held banner / resume scope. */
+function isHeldQueueEntry(entry: QueueEntry): boolean {
+  return !entry.steering && entry.pausedAt !== null;
+}
+
 /** Queued message rows: each message where it will run, then the held line. */
 export function queueRows(entries: readonly QueueEntry[]): ConversationRow[] {
   const sorted = entries.toSorted((a, b) => a.position - b.position);
@@ -355,9 +363,43 @@ export function queueRows(entries: readonly QueueEntry[]): ConversationRow[] {
     // The agent handing another model the floor shows too (as a line, `Queued.tsx`): it runs before what follows.
     rows.push({ kind: "queued", key: `queued:${entry.id}`, entry, status });
   }
-  const held = sorted.filter((e) => !e.steering && e.pausedAt !== null);
+  const held = sorted.filter(isHeldQueueEntry);
   if (held.length > 0) rows.push({ kind: "queueHeld", key: "queue:held", threadId: held[0]!.threadId, held });
   return rows;
+}
+
+export interface ResumeQueuePlan {
+  entryIds: string[];
+  expectedPermissionMode?: PermissionMode;
+}
+
+/**
+ * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact held entries
+ * shown in the banner (`!steering && pausedAt !== null`). Sending `entryIds` ensures entries that pause while the
+ * command is in flight cannot piggyback on another entry's permission confirmation.
+ */
+export function resumeQueuePlan(
+  state: Pick<OrchestrationState, "threads" | "queues">,
+  threadId: string,
+): ResumeQueuePlan {
+  const held = (state.queues.get(threadId) ?? []).filter(isHeldQueueEntry).toSorted((a, b) => a.position - b.position);
+  const entryIds = held.map((e) => e.id);
+  const expectedPermissionMode = held.some((e) => e.expectedPermissionMode != null)
+    ? state.threads.get(threadId)?.permissionMode
+    : undefined;
+  return expectedPermissionMode !== undefined ? { entryIds, expectedPermissionMode } : { entryIds };
+}
+
+/**
+ * Permission mode to confirm when resuming a thread's queue: when any held (paused, non-steering) entry carries a
+ * permission guard (`expectedPermissionMode`), returns the thread's current permission mode so the Host verifies it
+ * atomically and keeps protecting those entries under the confirmed mode.
+ */
+export function resumeExpectedPermissionMode(
+  state: Pick<OrchestrationState, "threads" | "queues">,
+  threadId: string,
+): PermissionMode | undefined {
+  return resumeQueuePlan(state, threadId).expectedPermissionMode;
 }
 
 /**
@@ -378,6 +420,7 @@ export function queueRestoreBatches(entries: readonly QueueEntry[]): QueueRestor
       pauseReason: e.pauseReason,
       // Sent to another model for one turn: back to that model, never to the conversation's own.
       ...(e.guest?.invitedBy === "user" ? { modelOverride: e.guest.model } : {}),
+      ...(e.expectedPermissionMode ? { expectedPermissionMode: e.expectedPermissionMode } : {}),
     };
     const bytes = JSON.stringify(restore).length * 3;
     const last = batches.at(-1);
@@ -720,19 +763,19 @@ function latestReasoningLine(text: string): string | null {
  * - settled: first meaningful non-empty line (or `"思考过程"` when empty)
  */
 export function reasoningPreview(text: string, streaming = false): string {
-  if (streaming) return latestReasoningLine(text) ?? "正在思考…";
+  if (streaming) return latestReasoningLine(text) ?? tr("conversation.thinkingEllipsis");
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const cleaned = cleanReasoningLine(lines[i]!);
     if (cleaned !== "") return cleaned;
   }
-  return "思考过程";
+  return tr("conversation.reasoningProcess");
 }
 
 /** Single-line live activity label while reasoning streams: `思考：<latest non-empty line>` or `正在思考`. */
 export function liveReasoningLabel(text: string): string {
   const line = latestReasoningLine(text);
-  return line === null ? "正在思考" : `思考：${line}`;
+  return line === null ? tr("conversation.thinking") : tr("conversation.thinkingWithLine", { line });
 }
 
 /** Longer code blocks show their first lines until expanded (`CodeBlock`, `Message.tsx`). */
@@ -1094,7 +1137,9 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
     case "episode": {
       const checklists = row.checklists ?? [];
       const hasBody = row.steps.length > 0 || checklists.length > 0;
-      const head = row.checklistFailed ? `${row.summary}\n${row.checklistFailed} 步失败` : row.summary;
+      const head = row.checklistFailed
+        ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
+        : row.summary;
       return hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)
         ? [
             head,

@@ -7,6 +7,8 @@ import {
   isProviderRejectedByLive,
   mergeLiveIntoProviderCache,
   parseProviderCache,
+  parseProviderCacheStorage,
+  PROVIDER_CACHE_STORAGE_KEY,
   resolveHomeDefaultModel,
   resolveHomeModel,
   serializeProviderCache,
@@ -85,9 +87,10 @@ const READY_STATUS: ProviderSnapshot["status"] = {
 
 describe("providerCache SWR store", () => {
   test("round-trips valid cache and tolerates corrupted or partially invalid JSON", () => {
+    assert.equal(PROVIDER_CACHE_STORAGE_KEY, "suco.providerCache");
     assert.deepEqual(parseProviderCache(null), EMPTY_PROVIDER_CACHE);
     assert.deepEqual(parseProviderCache("{bad"), EMPTY_PROVIDER_CACHE);
-    assert.deepEqual(parseProviderCache(JSON.stringify({ version: 2, providers: [] })), EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCache(JSON.stringify({ schemaVersion: 2, providers: [] })), EMPTY_PROVIDER_CACHE);
 
     const live = [
       snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
@@ -95,6 +98,9 @@ describe("providerCache SWR store", () => {
     ];
     const merged = mergeLiveIntoProviderCache(EMPTY_PROVIDER_CACHE, live, []);
     const raw = serializeProviderCache(merged);
+    const decoded = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(decoded.schemaVersion, 1);
+    assert.equal("version" in decoded, false);
     const parsed = parseProviderCache(raw);
     assert.deepEqual(parsed, merged);
     assert.equal(parsed.defaultModel?.provider, "codex");
@@ -102,7 +108,7 @@ describe("providerCache SWR store", () => {
 
     // Partial corruption: invalid entry skipped, valid entry preserved.
     const corrupted = JSON.stringify({
-      version: 1,
+      schemaVersion: 1,
       providers: [
         { provider: "codex", displayName: "Codex", capabilities: CAPS, models: CODEX_MODELS },
         { provider: "broken", displayName: 123, models: [] },
@@ -115,6 +121,28 @@ describe("providerCache SWR store", () => {
       ["codex"],
     );
     assert.equal(recovered.defaultModel?.model, "gpt-6.2-sol");
+  });
+
+  test("S-01: parseProviderCacheStorage reports missing, ok, invalid_format (incl. legacy version:1), and unsupported_version", () => {
+    assert.equal(parseProviderCacheStorage(null).status, "missing");
+
+    const legacy = parseProviderCacheStorage(JSON.stringify({ version: 1, providers: [], defaultModel: null }));
+    assert.equal(legacy.status, "invalid_format");
+    assert.deepEqual(legacy.data, EMPTY_PROVIDER_CACHE);
+
+    const badJson = parseProviderCacheStorage("{bad");
+    assert.equal(badJson.status, "invalid_format");
+
+    const badProviders = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 1, providers: "none" }));
+    assert.equal(badProviders.status, "invalid_format");
+
+    const newer = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 2, providers: [], defaultModel: null }));
+    assert.deepEqual(newer, {
+      status: "unsupported_version",
+      found: 2,
+      supported: 1,
+      data: EMPTY_PROVIDER_CACHE,
+    });
   });
 
   test("serves cached models while connecting or checking, and immediately withdraws on live failure or disable", () => {

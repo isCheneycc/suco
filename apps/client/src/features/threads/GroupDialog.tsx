@@ -2,6 +2,7 @@
 // the Host answers, "创建" / "保存" waits and does not send twice. A new group made from a conversation's menu takes
 // that conversation in.
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { effect, keymap, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
@@ -70,7 +71,7 @@ export function GroupDialog() {
       close();
       if (state.kind !== "create" || !attempt) return;
       // The new group shows first; a conversation it was made from goes into it.
-      setSidebarMode("grouped");
+      setSidebarMode("newGroup");
       const thread = state.moveThreadId === null ? undefined : orchestration().threads.get(state.moveThreadId);
       if (thread) void moveToGroup(thread, { id: attempt.groupId, name: attempt.name });
       return;
@@ -79,7 +80,11 @@ export function GroupDialog() {
     unknown.set(result.unknown);
     // Not known to have failed: the reason as it came, and how to make sure, instead of "failed".
     error.set(
-      result.unknown ? result.error : `${state.kind === "create" ? "创建分组失败" : "重命名分组失败"}：${result.error}`,
+      result.unknown
+        ? result.error
+        : state.kind === "create"
+          ? t("threads.groupCreateFailed", { error: result.error })
+          : t("threads.groupRenameFailed", { error: result.error }),
     );
   };
   return (
@@ -87,7 +92,7 @@ export function GroupDialog() {
       <ModalMark onClose={close} />
       <Dialog
         animation="fade"
-        accessibilityLabel={creating() ? "新建分组" : "重命名分组"}
+        accessibilityLabel={creating() ? t("threads.groupNewTitle") : t("threads.groupRenameTitle")}
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
@@ -96,15 +101,15 @@ export function GroupDialog() {
       >
         <View class="flex-row items-center justify-between gap-3">
           <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("base", 600)} text-foreground`}>
-            {creating() ? "新建分组" : "重命名分组"}
+            {creating() ? t("threads.groupNewTitle") : t("threads.groupRenameTitle")}
           </Text>
-          <IconButton icon="close" size="sm" label="关闭" onPress={close} />
+          <IconButton icon="close" size="sm" label={t("common.close")} onPress={close} />
         </View>
         <View class="gap-1.5">
-          <Text class={`${uiText("sm")} text-muted-foreground`}>分组名称</Text>
+          <Text class={`${uiText("sm")} text-muted-foreground`}>{t("threads.groupNameLabel")}</Text>
           <Input
-            accessibilityLabel="分组名称"
-            placeholder="输入分组名称"
+            accessibilityLabel={t("threads.groupNameLabel")}
+            placeholder={t("threads.groupNamePlaceholder")}
             value={pending()?.name ?? name()}
             readonly={pending() !== null}
             autoFocus
@@ -122,12 +127,17 @@ export function GroupDialog() {
         <If when={error()}>{(e) => <Text class={`${uiText("sm")} text-destructive`}>{e()}</Text>}</If>
         <If when={unknown()}>
           <Text class={`${uiText("xs")} text-muted-foreground`}>
-            {creating() ? "未收到结果，再点「创建」会按原设置重试" : "未收到结果，再点「保存」重试"}
+            {creating() ? t("threads.groupCreateUnknown") : t("threads.groupRenameUnknown")}
           </Text>
         </If>
         <View class="flex-row justify-end gap-2">
-          <Button label="取消" variant="secondary" onPress={close} />
-          <Button label={creating() ? "创建" : "保存"} variant="primary" busy={busy()} onPress={() => void submit()} />
+          <Button label={t("common.cancel")} variant="secondary" onPress={close} />
+          <Button
+            label={creating() ? t("threads.create") : t("threads.save")}
+            variant="primary"
+            busy={busy()}
+            onPress={() => void submit()}
+          />
         </View>
       </Dialog>
     </If>

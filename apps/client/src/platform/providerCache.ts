@@ -1,4 +1,4 @@
-// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache.v1"`).
+// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache"`, `schemaVersion: 1`).
 // Speeds up initial Home model picker rendering; live snapshots always take precedence and Settings/Quota/Onboarding
 // read live `providers()` directly so real status is never obscured.
 import { effect, signal, Storage, untracked } from "nsh";
@@ -6,7 +6,7 @@ import { deviceCache, orchestration, providers } from "../stores/host.ts";
 import {
   EMPTY_PROVIDER_CACHE,
   mergeLiveIntoProviderCache,
-  parseProviderCache,
+  parseProviderCacheStorage,
   PROVIDER_CACHE_STORAGE_KEY,
   type ProviderCacheData,
   serializeProviderCache,
@@ -15,19 +15,33 @@ import {
 export const providerCache = signal<ProviderCacheData>(EMPTY_PROVIDER_CACHE);
 
 let lastSerialized = "";
+let storageBlocked = false;
+let awaitingRebuild = false;
 
 /** Loads cached provider catalogs before mount and keeps them synced with settled live snapshots. */
 export async function loadProviderCache(): Promise<void> {
+  storageBlocked = false;
+  awaitingRebuild = false;
   try {
     const valid = deviceCache.capture();
     const raw = await Storage.getItem(PROVIDER_CACHE_STORAGE_KEY);
-    if (raw && valid()) {
-      const parsed = parseProviderCache(raw);
-      providerCache.set(parsed);
-      lastSerialized = serializeProviderCache(parsed);
+    if (!valid()) return;
+    const parsed = parseProviderCacheStorage(raw);
+    if (parsed.status === "unsupported_version") {
+      storageBlocked = true;
+      console.warn(
+        `[client] ignoring provider cache with unsupported schemaVersion ${parsed.found} (expected ${parsed.supported})`,
+      );
+    } else if (parsed.status === "invalid_format") {
+      awaitingRebuild = true;
+      console.warn(`[client] ignoring invalid provider cache (${parsed.reason})`);
+    } else if (parsed.status === "ok") {
+      providerCache.set(parsed.data);
+      lastSerialized = serializeProviderCache(parsed.data);
     }
-  } catch {
-    // Unreadable cache: fall back to live discovery.
+  } catch (error) {
+    storageBlocked = true;
+    console.warn("[client] provider cache unreadable:", error);
   }
 
   effect(() => {
@@ -39,9 +53,13 @@ export async function loadProviderCache(): Promise<void> {
     if (serialized === lastSerialized) return;
     lastSerialized = serialized;
     providerCache.set(next);
-    if (next.providers.length === 0 && next.defaultModel === null) {
+    if (storageBlocked) return;
+    const isEmpty = next.providers.length === 0 && next.defaultModel === null;
+    if (isEmpty) {
+      if (awaitingRebuild) return;
       Storage.removeItem(PROVIDER_CACHE_STORAGE_KEY).catch(() => {});
     } else {
+      awaitingRebuild = false;
       Storage.setItem(PROVIDER_CACHE_STORAGE_KEY, serialized).catch(() => {});
     }
   });
@@ -50,6 +68,8 @@ export async function loadProviderCache(): Promise<void> {
 export async function clearProviderCache(): Promise<void> {
   lastSerialized = "";
   providerCache.set(EMPTY_PROVIDER_CACHE);
+  if (storageBlocked) return;
+  awaitingRebuild = false;
   await Storage.removeItem(PROVIDER_CACHE_STORAGE_KEY);
 }
 

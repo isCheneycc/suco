@@ -1,4 +1,5 @@
 import { uiText } from "../platform/fonts.ts";
+import { t } from "../platform/i18n.ts";
 import { Text, View } from "nsh";
 import { Button } from "./Button.tsx";
 
@@ -11,7 +12,7 @@ export function ErrorState(props: { title: string; error: string; retryLabel?: s
         <Text class={`text-center ${uiText("xs")} text-muted-foreground`}>{props.error}</Text>
       </View>
       <If when={props.onRetry}>
-        <Button label={props.retryLabel ?? "重试"} icon="refresh" onPress={props.onRetry} class="mt-2" />
+        <Button label={props.retryLabel ?? t("common.retry")} icon="refresh" onPress={props.onRetry} class="mt-2" />
       </If>
     </View>
   );

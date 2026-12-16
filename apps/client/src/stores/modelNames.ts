@@ -2,20 +2,19 @@
 // catalog comes seconds after a start, and until then labels show the name a model had, not its id ("opus").
 import { effect, signal, Storage, untracked } from "nsh";
 import type { ModelSelection } from "@suco/protocol";
+import { CLIENT_STORAGE, readModelNamesStorage, serializeModelNames } from "./clientStorage.ts";
 import { providers } from "./host.ts";
 
-const KEY = "suco.modelNames";
+const KEY = CLIENT_STORAGE.modelNames.key;
 const remembered = signal<Record<string, string>>({});
+let storageBlocked = false;
 const keyOf = (s: Pick<ModelSelection, "provider" | "model">) => `${s.provider}/${s.model}`;
 
 /** Reads the names remembered last time, then keeps them up to date with each catalog. Call once at start. */
 export async function loadModelNames(): Promise<void> {
-  try {
-    const saved: unknown = JSON.parse((await Storage.getItem(KEY)) ?? "{}");
-    if (saved && typeof saved === "object") remembered.set(saved as Record<string, string>);
-  } catch {
-    // Nothing remembered (or unreadable): ids show until the catalogs come.
-  }
+  const { names, blocked } = await readModelNamesStorage(Storage);
+  storageBlocked = blocked;
+  remembered.set(names);
   effect(() => {
     const list = providers();
     if (!list) return;
@@ -32,7 +31,9 @@ export async function loadModelNames(): Promise<void> {
     }
     if (!changed) return;
     remembered.set(next);
-    Storage.setItem(KEY, JSON.stringify(next)).catch(() => {});
+    if (!storageBlocked) {
+      Storage.setItem(KEY, serializeModelNames(next)).catch(() => {});
+    }
   });
 }
 

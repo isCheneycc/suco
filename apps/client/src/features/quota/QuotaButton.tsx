@@ -2,6 +2,7 @@
 // update header, remaining-quota bars with 20% low-quota warning tick, formatted credits, and breathing loading skeletons.
 // ⌘U (or the key set for it) opens it (AppShell).
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import { Animated, AnimatedValue, cleanup, computed, effect, reduceMotion, signal, Text, View } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import type { ProviderId, ProviderSnapshot } from "@suco/protocol";
@@ -48,7 +49,10 @@ const activeProviders = () => enabledProviders(providers(), orchestration().sett
 
 const label = () => {
   const minRemaining = minRemainingPercent(activeProviders());
-  return withShortcut(minRemaining === null ? "额度" : `额度：最低剩余 ${Math.round(minRemaining)}%`, "quota");
+  return withShortcut(
+    minRemaining === null ? t("quota.label") : t("quota.labelWithMin", { percent: Math.round(minRemaining) }),
+    "quota",
+  );
 };
 
 /** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
@@ -152,7 +156,7 @@ export function QuotaButton(props: { tooltipAlign?: "start" | "center" | "end"; 
 function QuotaInitialSkeleton() {
   const opacity = useSkeletonPulse();
   return (
-    <View accessibilityLabel="正在读取额度" class="gap-2" style={{ opacity }}>
+    <View accessibilityLabel={t("quota.loadingLabel")} class="gap-2" style={{ opacity }}>
       <Each of={[0, 1]} key={(i) => i}>
         {() => (
           <View class="gap-2.5 rounded-[10px] border border-border/70 bg-muted/45 px-3 py-2.5 dark:bg-background/55">
@@ -177,7 +181,7 @@ function QuotaInitialSkeleton() {
 function QuotaWindowSkeleton() {
   const opacity = useSkeletonPulse();
   return (
-    <View accessibilityLabel="正在读取额度" class="gap-1.5" style={{ opacity }}>
+    <View accessibilityLabel={t("quota.loadingLabel")} class="gap-1.5" style={{ opacity }}>
       <View class="flex-row items-center justify-between">
         <View class="h-[13px] w-[58px] rounded-[5px] bg-foreground/10" />
         <View class="h-[13px] w-[32px] rounded-[5px] bg-foreground/10" />
@@ -204,9 +208,10 @@ function QuotaContent() {
       try {
         await connection.request("providers.refreshQuota", { provider });
       } catch (error) {
-        showToast(`刷新 ${providerDisplayName(provider, providers())} 额度失败：${describeFailure(error)}`, {
-          tone: "error",
-        });
+        showToast(
+          t("quota.refreshFailed", { name: providerDisplayName(provider, providers()), error: describeFailure(error) }),
+          { tone: "error" },
+        );
       } finally {
         inflight.delete(provider);
         now.set(Date.now());
@@ -243,10 +248,10 @@ function QuotaContent() {
   return (
     <View class="gap-2 p-2">
       <View class="flex-row items-center gap-2 pb-0.5 pl-1.5 pr-0.5 pt-1">
-        <Text class={`flex-1 ${uiText(13, 600)} text-foreground`}>剩余额度</Text>
+        <Text class={`flex-1 ${uiText(13, 600)} text-foreground`}>{t("quota.remainingTitle")}</Text>
         <If when={headerMeta()}>{(meta) => <Text class={`${uiText(11.5)} tabular-nums text-faint`}>{meta()}</Text>}</If>
         <QuotaRefreshButton
-          label="刷新全部额度"
+          label={t("quota.refreshAll")}
           spinning={busyAll()}
           disabled={busyAll() || activeProviders().length === 0}
           onPress={() => void refreshAll()}
@@ -257,7 +262,7 @@ function QuotaContent() {
           when={activeProviders().length > 0}
           else={
             <Text class={`px-2 py-3 ${uiText("sm")} text-muted-foreground`}>
-              没有可用的提供方，请到设置 › 提供方开启
+              {t("settings.conversation.noEnabledProviders")}
             </Text>
           }
         >
@@ -308,7 +313,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
         </If>
         <View class="flex-1" />
         <QuotaRefreshButton
-          label={`刷新 ${providerName()} 额度`}
+          label={t("quota.refreshProvider", { name: providerName() })}
           spinning={props.refreshing}
           disabled={props.refreshing}
           onPress={props.onRefresh}
@@ -321,11 +326,11 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
           case "loading":
             return <QuotaWindowSkeleton />;
           case "disconnected":
-            return <Text class={`${uiText(12.5)} text-muted-foreground`}>未连接</Text>;
+            return <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("quota.disconnected")}</Text>;
           case "unavailable":
             return (
               <View class="gap-0.5 rounded-[7px] bg-destructive/10 px-2.5 py-2">
-                <Text class={`${uiText(12.5, 500)} text-destructive`}>连接失败，读不到额度</Text>
+                <Text class={`${uiText(12.5, 500)} text-destructive`}>{t("quota.unavailableTitle")}</Text>
                 <If when={Boolean(unavailable()?.message)}>
                   <Text class={`line-clamp-2 ${uiText(11.5)} text-muted-foreground`}>
                     {unavailable()?.message ?? ""}
@@ -337,7 +342,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
             return (
               <View class="gap-2.5">
                 <If when={windows().length === 0}>
-                  <Text class={`${uiText(12.5)} text-muted-foreground`}>没有额度窗口</Text>
+                  <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("quota.emptyWindows")}</Text>
                 </If>
                 <Each of={windows()} key={(w) => w.id}>
                   {(w) => {
@@ -371,12 +376,12 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
                 </Each>
                 <If when={hasCredits()}>
                   <View class="flex-row items-center border-t border-border/70 pt-2">
-                    <Text class={`flex-1 ${uiText(12.5)} text-muted-foreground`}>Credits</Text>
+                    <Text class={`flex-1 ${uiText(12.5)} text-muted-foreground`}>{t("quota.credits")}</Text>
                     <Text class={`${uiText(12.5, 600)} tabular-nums text-foreground`}>
                       {(() => {
                         const c = credits();
                         if (!c) return "";
-                        return c.unlimited ? "不限" : formatCredits(c.balance);
+                        return c.unlimited ? t("quota.unlimited") : formatCredits(c.balance);
                       })()}
                     </Text>
                   </View>
@@ -393,5 +398,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
 
 /** "max" → "Max 订阅": providers report the plan's id in lower case. */
 function planLabel(plan: string): string {
-  return /^[a-z]+$/.test(plan) ? `${plan[0]!.toUpperCase()}${plan.slice(1)} 订阅` : plan;
+  return /^[a-z]+$/.test(plan)
+    ? t("quota.planSubscription", { plan: `${plan[0]!.toUpperCase()}${plan.slice(1)}` })
+    : plan;
 }

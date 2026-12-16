@@ -6,6 +6,7 @@ import { effect, lifecycle, type NotificationPermission, Notifications, signal, 
 import {
   type ActivityInput,
   type ActivityMemory,
+  createNotificationPrefsStorageController,
   DEFAULT_NOTIFICATION_PREFS,
   type EndedTurns,
   isReplayBaseline,
@@ -13,7 +14,6 @@ import {
   type NotificationTarget,
   noteTarget,
   type Note,
-  parseNotificationPrefs,
   type QuotaMemory,
   shouldShow,
   watchActivity,
@@ -32,20 +32,20 @@ export type PermissionState =
   | { kind: "failed"; error: string };
 export const notificationPermission = signal<PermissionState>({ kind: "loading" });
 
-const KEY = "suco.notifications.v1";
+const controller = createNotificationPrefsStorageController(Storage);
 
 const describe = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** Changes the settings; the promise settles once they are saved (rejects when they cannot be). */
-export function setNotificationPrefs(patch: Partial<NotificationPrefs>): Promise<void> {
-  notificationPrefs.set({ ...notificationPrefs(), ...patch });
-  return Storage.setItem(KEY, JSON.stringify(notificationPrefs()));
+export async function setNotificationPrefs(patch: Partial<NotificationPrefs>): Promise<void> {
+  const persisted = await controller.savePatch(patch, untracked(notificationPrefs));
+  notificationPrefs.set(persisted);
 }
 
 /** Every setting back to its default (local data cleared). */
-export function resetNotificationPrefs(): Promise<void> {
-  notificationPrefs.set(DEFAULT_NOTIFICATION_PREFS);
-  return Storage.setItem(KEY, JSON.stringify(DEFAULT_NOTIFICATION_PREFS));
+export async function resetNotificationPrefs(): Promise<void> {
+  const persisted = await controller.reset();
+  notificationPrefs.set(persisted);
 }
 
 /** Reads the permission again, without asking (settings opens). */
@@ -82,10 +82,15 @@ function show(note: Note) {
  * notification is about (one that started the app included).
  */
 export async function startNotifications(onPress: (target: NotificationTarget) => void): Promise<void> {
-  try {
-    notificationPrefs.set(parseNotificationPrefs(JSON.parse((await Storage.getItem(KEY)) ?? "{}")));
-  } catch (error) {
-    console.log("[client] ignoring unreadable notification settings:", describe(error));
+  const loaded = await controller.load();
+  if (loaded.status === "read_error") {
+    console.log("[client] ignoring unreadable notification settings:", loaded.message);
+  } else if (loaded.status === "unsupported_version") {
+    console.log("[client] ignoring notification settings:", loaded.message);
+  } else if (loaded.status === "invalid_format") {
+    console.log(`[client] ignoring invalid notification settings (${loaded.reason})`);
+  } else if (loaded.status === "ok") {
+    notificationPrefs.set(loaded.prefs);
   }
   void refreshNotificationPermission();
   try {

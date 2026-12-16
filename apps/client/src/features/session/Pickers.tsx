@@ -23,7 +23,6 @@ import {
 import { AlertDialog, Button, Slider } from "nsh/base";
 import type { Effort, ModelInfo, ModelSelection, PermissionMode, ProviderId, ProviderSnapshot } from "@suco/protocol";
 import {
-  HOVER_REVEAL,
   Icon,
   type IconName,
   MenuDivider,
@@ -36,10 +35,10 @@ import {
   ProviderIcon,
   TooltipText,
 } from "../../components/index.ts";
-import { canCreate } from "../worktrees/access.ts";
 import { openSettings } from "../settings/actions.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { availableFavorites, isFavorite } from "../../stores/favoriteModels.ts";
+import { confirmExtraBillingWithStorage } from "../../stores/clientStorage.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import { effectiveModelProviders } from "../../stores/providerCache.ts";
@@ -80,29 +79,60 @@ import {
   resolvedEffortForDisplay,
   visibleCyberPrograms,
 } from "./effortPalette.ts";
+import { t } from "../../platform/i18n.ts";
 
 /** Why a speed tier is not available, by the code the provider reports; unknown codes show as they are. */
-const SPEED_UNAVAILABLE: Record<string, string> = {
-  extra_usage_disabled: "未开启额外用量",
-  fast_mode_disabled: "当前账号未开通",
-  ultrafast_mode_disabled: "当前账号未开通",
-};
+function speedUnavailableReason(code: string | null | undefined): string {
+  if (!code) return t("picker.speedUnavailable.fallback");
+  switch (code) {
+    case "extra_usage_disabled":
+      return t("picker.speedUnavailable.extra_usage_disabled");
+    case "fast_mode_disabled":
+      return t("picker.speedUnavailable.fast_mode_disabled");
+    case "ultrafast_mode_disabled":
+      return t("picker.speedUnavailable.ultrafast_mode_disabled");
+    default:
+      return code;
+  }
+}
 
 export const EFFORT_LABELS: Record<Effort, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最高",
-  ultra: "Ultra",
+  get low() {
+    return t("picker.effort.low");
+  },
+  get medium() {
+    return t("picker.effort.medium");
+  },
+  get high() {
+    return t("picker.effort.high");
+  },
+  get xhigh() {
+    return t("picker.effort.xhigh");
+  },
+  get max() {
+    return t("picker.effort.max");
+  },
+  get ultra() {
+    return t("picker.effort.ultra");
+  },
 };
 
 export const PERMISSION_LABELS: Record<PermissionMode, string> = {
-  plan: "规划",
-  ask: "审批",
-  auto: "自动",
-  review: "代审",
-  full: "完全访问",
+  get plan() {
+    return t("picker.permission.plan");
+  },
+  get ask() {
+    return t("picker.permission.ask");
+  },
+  get auto() {
+    return t("picker.permission.auto");
+  },
+  get review() {
+    return t("picker.permission.review");
+  },
+  get full() {
+    return t("picker.permission.full");
+  },
 };
 export const PERMISSION_ORDER: readonly PermissionMode[] = ["plan", "ask", "auto", "review", "full"];
 
@@ -156,25 +186,19 @@ export function modelLabelParts(
 }
 
 /** Speed tiers billed beyond subscription ask once before turning on. */
-const FAST_CONFIRMED_KEY = "suco.claudeFastConfirmed";
 async function confirmExtraBilling(label: string): Promise<boolean> {
-  try {
-    if ((await Storage.getItem(FAST_CONFIRMED_KEY)) === "1") return true;
-  } catch {
-    // unreadable: ask again
-  }
-  const { action } = await AlertDialog.show({
-    title: `开启 ${label}`,
-    description: `${label} 会按用量额外计费，不计入订阅额度。`,
-    actions: [
-      { id: "on", label: "开启" },
-      { id: "cancel", label: "取消", role: "cancel" },
-    ],
-    closeOnEscape: true,
+  return confirmExtraBillingWithStorage(Storage, async () => {
+    const { action } = await AlertDialog.show({
+      title: t("picker.enableExtraBillingTitle", { label }),
+      description: t("picker.enableExtraBillingDesc", { label }),
+      actions: [
+        { id: "on", label: t("picker.enable") },
+        { id: "cancel", label: t("common.cancel"), role: "cancel" },
+      ],
+      closeOnEscape: true,
+    });
+    return action === "on";
   });
-  if (action !== "on") return false;
-  Storage.setItem(FAST_CONFIRMED_KEY, "1").catch(() => {});
-  return true;
 }
 
 /** Another model of a provider: effort follows per-provider memory and cross-provider inheritance; speed/cyber fit target. */
@@ -249,19 +273,20 @@ export async function withSpeed(
 function unavailableReason(snapshot: ProviderSnapshot): { text: string; detail?: string } | null {
   switch (snapshot.status.state) {
     case "ready":
-      if (snapshot.discoveryError !== null) return { text: "读取模型失败", detail: snapshot.discoveryError };
-      if (snapshot.models === null) return { text: "正在读取模型…" };
-      return snapshot.models.length === 0 ? { text: "没有可用模型" } : null;
+      if (snapshot.discoveryError !== null)
+        return { text: t("picker.readModelsFailed"), detail: snapshot.discoveryError };
+      if (snapshot.models === null) return { text: t("picker.loadingModels") };
+      return snapshot.models.length === 0 ? { text: t("picker.noModels") } : null;
     case "checking":
-      return { text: "检测中…" };
+      return { text: t("picker.checking") };
     case "not_installed":
-      return { text: "未安装" };
+      return { text: t("picker.notInstalled") };
     case "not_logged_in":
-      return { text: "未登录" };
+      return { text: t("picker.notLoggedIn") };
     case "version_too_old":
-      return { text: "版本过旧" };
+      return { text: t("picker.versionTooOld") };
     case "error":
-      return { text: "检测失败", detail: snapshot.status.message };
+      return { text: t("picker.checkFailed"), detail: snapshot.status.message };
   }
 }
 
@@ -315,7 +340,7 @@ export function ModelPickerSkeleton() {
   const opacity = useSkeletonPulse();
   return (
     <View
-      accessibilityLabel="正在加载模型"
+      accessibilityLabel={t("picker.loadingModelsA11y")}
       class="h-8 flex-row items-center gap-1.5 rounded-lg px-2"
       style={{ opacity }}
     >
@@ -339,11 +364,13 @@ function PickerTrigger(props: {
   badge?: IconName | null;
   /** Model catalog still loading on first launch: show pulsing placeholder bars until the name arrives. */
   loading?: boolean;
+  /** Keep short safety/mode triggers readable in narrow composers while longer pickers shrink first. */
+  noShrink?: boolean;
 }) {
   return (
     <View
       ref={(node) => props.triggerRef?.(node)}
-      class={`min-h-8 min-w-0 shrink flex-row items-center gap-1.5 rounded-lg px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
+      class={`min-h-8 ${props.noShrink ? "shrink-0" : "min-w-0 shrink"} flex-row items-center gap-1.5 rounded-lg px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
     >
       <If when={props.provider}>{(provider) => <ProviderIcon provider={provider()} size={14} />}</If>
       <If when={props.badge}>{(badge) => <Icon name={badge()} size={12} class="text-muted-foreground" />}</If>
@@ -356,7 +383,7 @@ function PickerTrigger(props: {
           <>
             <If when={props.text}>
               <Text
-                class={`min-w-0 shrink line-clamp-1 ${uiText(13.5)} ${props.warning ? "text-[#E58C82]" : "text-muted-foreground"}`}
+                class={`${props.noShrink ? "shrink-0" : "min-w-0 shrink"} line-clamp-1 ${uiText(13.5)} ${props.warning ? "text-[#E58C82]" : "text-muted-foreground"}`}
               >
                 {props.text}
               </Text>
@@ -515,9 +542,9 @@ function EffortSlider(props: {
   return (
     <View class="gap-1.5 py-2">
       <View class="flex-row items-center justify-between px-2.5">
-        <Text class="text-[13px] font-medium text-popover-foreground">推理强度</Text>
+        <Text class="text-[13px] font-medium text-popover-foreground">{t("picker.reasoningEffort")}</Text>
         <If when={shownEffort() === null}>
-          <Text class="text-xs text-faint">默认</Text>
+          <Text class="text-xs text-faint">{t("picker.default")}</Text>
         </If>
       </View>
 
@@ -613,7 +640,9 @@ function EffortSlider(props: {
 
         {/* Native Slider aligned with the capsule geometry (thumb center from x=18pt to width-9pt). */}
         <Slider
-          accessibilityLabel={`推理强度，当前为${shownEffort() === null ? "默认" : EFFORT_LABELS[shownEffort()!]}`}
+          accessibilityLabel={t("picker.effortSliderA11y", {
+            current: shownEffort() === null ? t("picker.default") : EFFORT_LABELS[shownEffort()!],
+          })}
           min={0}
           max={singleTier() ? 1 : props.model.efforts.length - 1}
           step={1}
@@ -657,7 +686,11 @@ function EffortSlider(props: {
             const selected = () => shownEffort() === e();
             return (
               <Button
-                accessibilityLabel={`${EFFORT_LABELS[e()]}${e() === props.model.defaultEffort ? "（默认）" : ""}`}
+                accessibilityLabel={
+                  e() === props.model.defaultEffort
+                    ? t("picker.effortDefaultOption", { label: EFFORT_LABELS[e()] })
+                    : EFFORT_LABELS[e()]
+                }
                 role="radio"
                 selected={selected()}
                 onPress={() => commit(e())}
@@ -685,17 +718,17 @@ function EffortSlider(props: {
 /** Standard and the model's other speed tiers side by side (`Fast Mode`). */
 function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: (speed: string | null) => void }) {
   const tiers = () => [
-    { id: null as string | null, label: "标准", available: true, reason: undefined as string | undefined },
+    {
+      id: null as string | null,
+      label: t("picker.standard"),
+      available: true,
+      reason: undefined as string | undefined,
+    },
     ...props.model.speeds.map((s) => ({
       id: s.id as string | null,
       label: s.label,
       available: s.available !== false,
-      reason:
-        s.available === false
-          ? s.disabledReason
-            ? (SPEED_UNAVAILABLE[s.disabledReason] ?? s.disabledReason)
-            : "当前账号不可用"
-          : undefined,
+      reason: s.available === false ? speedUnavailableReason(s.disabledReason) : undefined,
     })),
   ];
   return (
@@ -706,20 +739,24 @@ function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: 
       </View>
       <View class="flex-row rounded-lg bg-muted p-0.5">
         <Each of={tiers()}>
-          {(t) => (
+          {(tier) => (
             <Button
-              accessibilityLabel={t().reason ? `${t().label}：${t().reason}` : t().label}
+              accessibilityLabel={
+                tier().reason
+                  ? t("picker.speedOptionWithReason", { label: tier().label, reason: tier().reason! })
+                  : tier().label
+              }
               role="radio"
-              selected={props.speed === t().id}
-              disabled={!t().available}
-              tooltip={t().reason}
-              onPress={() => props.onChoose(t().id)}
-              class={`rounded-md px-2 py-1 disabled:opacity-40 ${props.speed === t().id ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
+              selected={props.speed === tier().id}
+              disabled={!tier().available}
+              tooltip={tier().reason}
+              onPress={() => props.onChoose(tier().id)}
+              class={`rounded-md px-2 py-1 disabled:opacity-40 ${props.speed === tier().id ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
             >
               <Text
-                class={`text-xs ${props.speed === t().id ? "font-medium text-foreground" : "text-muted-foreground"}`}
+                class={`text-xs ${props.speed === tier().id ? "font-medium text-foreground" : "text-muted-foreground"}`}
               >
-                {t().label}
+                {tier().label}
               </Text>
             </Button>
           )}
@@ -1145,16 +1182,16 @@ export function ModelPicker(props: {
         when={pickerProviders().length > 0}
         else={
           <View class="gap-2 px-3 py-3">
-            <Text class="text-xs leading-5 text-muted-foreground">没有可用的提供方，请到设置 › 提供方开启</Text>
+            <Text class="text-xs leading-5 text-muted-foreground">{t("picker.noAvailableProviders")}</Text>
             <Button
-              accessibilityLabel="打开提供方设置"
+              accessibilityLabel={t("picker.openProviderSettingsA11y")}
               onPress={() => {
                 setOpen(false);
                 openSettings("providers");
               }}
               class="h-7 self-start justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent"
             >
-              <Text class="text-xs text-foreground">前往提供方设置</Text>
+              <Text class="text-xs text-foreground">{t("picker.goToProviderSettings")}</Text>
             </Button>
           </View>
         }
@@ -1163,8 +1200,8 @@ export function ModelPicker(props: {
         <View class="flex-row items-center justify-between gap-1 px-1 py-0.5">
           <View class="flex-row items-center gap-1">
             <Button
-              accessibilityLabel="收藏"
-              tooltip="收藏"
+              accessibilityLabel={t("picker.favorites")}
+              tooltip={t("picker.favorites")}
               role="tab"
               selected={resolvedTab() === FAVORITES_TAB}
               onPress={() => activeTab.set(FAVORITES_TAB)}
@@ -1202,8 +1239,8 @@ export function ModelPicker(props: {
           </View>
           <If when={props.once}>
             <Button
-              accessibilityLabel="仅本轮发言"
-              tooltip={<TooltipText fixedTypography text="仅本轮发言" />}
+              accessibilityLabel={t("picker.onceOnlyA11y")}
+              tooltip={<TooltipText fixedTypography text={t("picker.onceOnlyA11y")} />}
               role="checkbox"
               selected={onceMode()}
               onPress={() => displayed().onceMode.set(!onceMode())}
@@ -1212,7 +1249,9 @@ export function ModelPicker(props: {
               }`}
             >
               <Icon name="reply" size={12} class={onceMode() ? "text-primary" : "text-muted-foreground"} />
-              <Text class={`text-xs ${onceMode() ? "font-medium text-primary" : "text-muted-foreground"}`}>仅本轮</Text>
+              <Text class={`text-xs ${onceMode() ? "font-medium text-primary" : "text-muted-foreground"}`}>
+                {t("picker.onceOnly")}
+              </Text>
             </Button>
           </If>
         </View>
@@ -1226,12 +1265,12 @@ export function ModelPicker(props: {
             else={
               <View class="items-center justify-center gap-1.5 px-3 py-6">
                 <Icon name="star" size={16} class="text-faint opacity-60" />
-                <Text class="text-xs text-muted-foreground">点击模型右侧星标即可收藏</Text>
+                <Text class="text-xs text-muted-foreground">{t("picker.favoritesEmpty")}</Text>
               </View>
             }
           >
             <ModelList scrollPanel={scrollPanel()}>
-              <View class="gap-0.5 pr-2">
+              <View class="pr-2">
                 <Each of={pickerFavorites()}>
                   {(f) => (
                     <PanelRow
@@ -1268,7 +1307,7 @@ export function ModelPicker(props: {
                 when={unavailableReason(snapshot())}
                 else={
                   <ModelList scrollPanel={scrollPanel()}>
-                    <View class="gap-0.5 pr-2">
+                    <View class="pr-2">
                       {/* A conversation's model the catalog no longer lists still shows, checked. */}
                       <If
                         when={
@@ -1290,45 +1329,25 @@ export function ModelPicker(props: {
                           const selected = () => isCurrent(snapshot().provider, m().id);
                           const starred = () => isFavorite(favoriteModels(), snapshot().provider, m().id);
                           return (
-                            <View
-                              class={`group min-h-9 flex-row items-center rounded-lg pr-1 ${
-                                selected() ? "bg-foreground/10" : "hover:bg-accent"
-                              }`}
-                            >
-                              <Button
-                                accessibilityLabel={m().label}
-                                role="menuitemradio"
-                                selected={selected()}
-                                onPress={() => {
-                                  chooseModel(snapshot().provider, m().id);
-                                  setOpen(false);
-                                }}
-                                class="min-h-9 min-w-0 flex-1 flex-row items-center px-2.5 py-1.5"
-                              >
-                                <Text
-                                  class={`line-clamp-1 text-sm leading-5 text-popover-foreground ${
-                                    selected() ? "font-medium" : ""
-                                  }`}
-                                >
-                                  {m().label}
-                                </Text>
-                              </Button>
-                              <Button
-                                accessibilityLabel={starred() ? `取消收藏 ${m().label}` : `收藏 ${m().label}`}
-                                role="menuitemcheckbox"
-                                selected={starred()}
-                                onPress={() => toggleFavoriteModel(snapshot().provider, m().id)}
-                                class={`h-6 w-6 shrink-0 items-center justify-center rounded-md hover:bg-foreground/10 focus-visible:opacity-100 ${HOVER_REVEAL} ${
-                                  starred() ? "" : "opacity-0 group-hover:opacity-100"
-                                }`}
-                              >
-                                <Icon
-                                  name={starred() ? "starFilled" : "star"}
-                                  size={16}
-                                  class={starred() ? "text-primary" : "text-faint"}
-                                />
-                              </Button>
-                            </View>
+                            <PanelRow
+                              fixedTypography
+                              label={m().label}
+                              radio
+                              checked={selected()}
+                              onSelect={() => {
+                                chooseModel(snapshot().provider, m().id);
+                                setOpen(false);
+                              }}
+                              action={{
+                                icon: starred() ? "starFilled" : "star",
+                                label: starred()
+                                  ? t("picker.unfavoriteModel", { label: m().label })
+                                  : t("picker.favoriteModel", { label: m().label }),
+                                checked: starred(),
+                                reveal: starred() ? "always" : "hover",
+                                onPress: () => toggleFavoriteModel(snapshot().provider, m().id),
+                              }}
+                            />
                           );
                         }}
                       </Each>
@@ -1454,7 +1473,7 @@ export function ModelPicker(props: {
   return (
     <PopupPanel
       fixedTypography
-      label="选择模型"
+      label={t("picker.selectModel")}
       placement={props.placement ?? "top"}
       preferredHeight={MODEL_PICKER_PREFERRED_HEIGHT}
       onBeforeOpen={showSession}
@@ -1485,37 +1504,22 @@ export function ModelPicker(props: {
 
 /** What each mode lets the model do: the permission menu's and the settings' line under each mode. */
 export const PERMISSION_HINTS: Record<PermissionMode, string> = {
-  plan: "只读取和分析，先给出计划，你确认后才开始改动",
-  ask: "修改文件、运行命令前都先问你",
-  auto: "项目文件夹内的修改自动通过，越出范围或有风险的操作仍会询问",
-  review: "原本要问你的操作先交给审查模型判断，有风险的会被拦下并转给你",
-  full: "不再询问，可以读写整台电脑并联网",
+  get plan() {
+    return t("picker.permissionHint.plan");
+  },
+  get ask() {
+    return t("picker.permissionHint.ask");
+  },
+  get auto() {
+    return t("picker.permissionHint.auto");
+  },
+  get review() {
+    return t("picker.permissionHint.review");
+  },
+  get full() {
+    return t("picker.permissionHint.full");
+  },
 };
-
-export function WorkspacePicker(props: { isolated: boolean; busy: boolean; onChange: (isolated: boolean) => void }) {
-  return (
-    <PopupMenu
-      label="工作区模式"
-      placement="bottom"
-      trigger={<PickerTrigger text={props.isolated ? "独立 Worktree" : "共享目录"} icon="branch" />}
-    >
-      <MenuRow
-        label="共享目录"
-        radio
-        checked={!props.isolated}
-        disabled={props.busy}
-        onSelect={() => props.onChange(false)}
-      />
-      <MenuRow
-        label="独立 Worktree"
-        radio
-        checked={props.isolated}
-        disabled={props.busy || !canCreate()}
-        onSelect={() => props.onChange(true)}
-      />
-    </PopupMenu>
-  );
-}
 
 export function PermissionPicker(props: {
   mode: PermissionMode;
@@ -1527,17 +1531,28 @@ export function PermissionPicker(props: {
 }) {
   const shown = () =>
     props.applied && props.applied !== props.mode
-      ? `${PERMISSION_LABELS[props.mode]}（实际：${PERMISSION_LABELS[props.applied]}）`
+      ? t("picker.permissionApplied", {
+          mode: PERMISSION_LABELS[props.mode],
+          applied: PERMISSION_LABELS[props.applied],
+        })
       : PERMISSION_LABELS[props.mode];
   return (
     <PopupMenu
-      label="权限模式"
+      label={t("picker.permissionMode")}
       placement={props.placement ?? "top"}
       wide
       preferredHeight={360}
-      trigger={(bind) => <PickerTrigger triggerRef={bind} text={shown()} icon="lock" warning={props.mode === "full"} />}
+      trigger={(bind) => (
+        <PickerTrigger
+          triggerRef={bind}
+          text={shown()}
+          icon="lock"
+          warning={props.mode === "full"}
+          noShrink={!props.applied || props.applied === props.mode}
+        />
+      )}
     >
-      <MenuHeader text="本对话的权限" />
+      <MenuHeader text={t("picker.sessionPermissionsHeader")} />
       <Each of={PERMISSION_ORDER}>
         {(m) => (
           <MenuRow
@@ -1553,7 +1568,11 @@ export function PermissionPicker(props: {
         )}
       </Each>
       <MenuDivider />
-      <MenuRow icon="gear" label="默认模式与各 Provider 的设置" onSelect={() => openSettings("permissions")} />
+      <MenuRow
+        icon="gear"
+        label={t("picker.defaultAndProviderPermissions")}
+        onSelect={() => openSettings("permissions")}
+      />
     </PopupMenu>
   );
 }

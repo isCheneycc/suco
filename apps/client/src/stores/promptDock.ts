@@ -9,6 +9,7 @@ import type {
   UserInputQuestion,
   UserInputQuestionAnswer,
 } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { activeReturnRootOf, delegatedRequestTask } from "./sidebarModel.ts";
 import {
@@ -335,16 +336,16 @@ export function formatSettledQuestionAnswer(
       entry !== undefined &&
       (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
     return provided
-      ? { secret: true, empty: false, text: "已提交（已隐藏）" }
-      : { secret: false, empty: true, text: "未填写" };
+      ? { secret: true, empty: false, text: tr("requests.secretSubmitted") }
+      : { secret: false, empty: true, text: tr("requests.notFilled") };
   }
-  if (!entry) return { secret: false, empty: true, text: "未填写" };
+  if (!entry) return { secret: false, empty: true, text: tr("requests.notFilled") };
   const labels = entry.optionIds.map((id) => question.options.find((o) => o.id === id)?.label ?? id);
   const parts = [...labels];
   const freeText = entry.text?.trim() ?? "";
-  if (freeText) parts.push(question.mode === "text" ? freeText : `其他：${freeText}`);
-  if (parts.length === 0) return { secret: false, empty: true, text: "未填写" };
-  return { secret: false, empty: false, text: parts.join("，") };
+  if (freeText) parts.push(question.mode === "text" ? freeText : tr("requests.otherPrefix", { text: freeText }));
+  if (parts.length === 0) return { secret: false, empty: true, text: tr("requests.notFilled") };
+  return { secret: false, empty: false, text: parts.join(tr("requests.listJoiner")) };
 }
 
 export type ElicitationFieldValue = string | boolean | string[];

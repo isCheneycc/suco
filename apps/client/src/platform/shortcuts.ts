@@ -2,30 +2,47 @@
 // apply (`bindShortcuts`), what menus and tooltips show for them, and the one heard outside the window (global
 // summon, the system's global shortcut). While a shortcut is being recorded none is bound, so its keys reach the
 // recorder. The rules are in `stores/shortcuts.ts`.
-import { cleanup, effect, type KeyBindingOptions, keymap, signal, Storage } from "nsh";
+import { cleanup, effect, type KeyBindingOptions, keymap, signal, Storage, untracked } from "nsh";
 import { GlobalShortcut, Window } from "nsh/desktop";
-import { type Bindings, DEFAULT_BINDINGS, parseBindings, savedBindings, type ShortcutId } from "../stores/shortcuts.ts";
+import {
+  type Bindings,
+  createShortcutsStorageController,
+  DEFAULT_BINDINGS,
+  type ShortcutId,
+} from "../stores/shortcuts.ts";
 import { windowOpen } from "../stores/ui.ts";
 
 export const shortcuts = signal<Bindings>(DEFAULT_BINDINGS);
 /** The shortcut whose new key is being recorded (settings); `null` while none is. */
 export const recordingShortcut = signal<ShortcutId | null>(null);
 
-const KEY = "suco.shortcuts.v1";
+const controller = createShortcutsStorageController(Storage, {
+  onRecovered: (recovered) => shortcuts.set(recovered),
+});
 
 /** Restores the saved keys; a missing or unreadable entry keeps the defaults. */
 export async function loadShortcuts(): Promise<void> {
-  try {
-    shortcuts.set(parseBindings(JSON.parse((await Storage.getItem(KEY)) ?? "{}")));
-  } catch (error) {
-    console.log("[client] ignoring unreadable saved shortcuts:", error instanceof Error ? error.message : error);
+  const loaded = await controller.load();
+  if (loaded.status === "read_error") {
+    console.log("[client] ignoring unreadable saved shortcuts:", loaded.message);
+    return;
   }
+  if (loaded.status === "unsupported_version") {
+    console.log("[client] ignoring saved shortcuts:", loaded.message);
+    return;
+  }
+  if (loaded.status === "invalid_format") {
+    console.log(`[client] ignoring invalid saved shortcuts (${loaded.reason})`);
+    return;
+  }
+  if (loaded.status === "ok") shortcuts.set(loaded.bindings);
 }
 
 /** Uses `bindings` from now on; the promise settles once they are saved (rejects when they cannot be). */
-export function setShortcuts(bindings: Bindings): Promise<void> {
-  shortcuts.set(bindings);
-  return Storage.setItem(KEY, JSON.stringify(savedBindings(bindings)));
+export async function setShortcuts(bindings: Bindings): Promise<void> {
+  const prev = untracked(shortcuts);
+  const persisted = await controller.save(bindings, prev);
+  shortcuts.set(persisted);
 }
 
 /** The shortcut's key as menus and hints show it (`⌘N`), `null` when it has none. */

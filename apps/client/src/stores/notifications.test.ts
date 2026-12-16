@@ -4,13 +4,16 @@ import type { ProviderSnapshot, RuntimeRequest, TaskStatus } from "@suco/protoco
 import {
   type ActivityInput,
   type ActivityMemory,
+  createNotificationPrefsStorageController,
   DEFAULT_NOTIFICATION_PREFS,
   type EndedTurns,
   isReplayBaseline,
   noteId,
   noteTarget,
   parseNotificationPrefs,
+  parseNotificationPrefsStorage,
   type QuotaMemory,
+  serializeNotificationPrefsStorage,
   shouldShow,
   watchActivity,
   watchQuota,
@@ -207,7 +210,7 @@ test("a delegation is told when a generation seen running completes or fails, on
 
 test("a notification's id says what pressing it opens", () => {
   const id = noteId("decision", { kind: "thread", threadId: "a/b c" }, "r/1");
-  assert.deepEqual(noteTarget(id), { kind: "thread", threadId: "a/b c" });
+  assert.deepEqual(noteTarget(id), { kind: "thread", threadId: "a/b c", requestId: "r/1" });
   assert.deepEqual(noteTarget(noteId("quota", { kind: "quota" }, "claude/five_hour/")), { kind: "quota" });
   assert.equal(noteTarget("other"), null);
   assert.equal(noteTarget("suco/done//"), null, "a conversation's notification names it");
@@ -345,5 +348,143 @@ test("a side chat's run is not told; its request opens the conversation it was o
   const [, asked] = run({ in: withSide({}) }, { in: withSide({ requests: [{ id: "r1", threadId: "s1" }] }) });
   assert.equal(asked!.notes.length, 1);
   assert.equal(asked!.notes[0]!.body, "修登录页：待审批");
-  assert.deepEqual(noteTarget(asked!.notes[0]!.id), { kind: "thread", threadId: "t1" });
+  assert.deepEqual(noteTarget(asked!.notes[0]!.id), { kind: "thread", threadId: "t1", requestId: "r1" });
+});
+
+test("S-01: suco.notifications envelope round-trips prefs and defaults, rejects legacy unversioned JSON, and detects newer versions", () => {
+  assert.deepEqual(parseNotificationPrefsStorage(null), { status: "missing", prefs: DEFAULT_NOTIFICATION_PREFS });
+
+  const custom = { ...DEFAULT_NOTIFICATION_PREFS, quota: false, sound: false, onlyInBackground: false };
+  const raw = serializeNotificationPrefsStorage(custom);
+  assert.deepEqual(JSON.parse(raw), { schemaVersion: 1, ...custom });
+  assert.deepEqual(parseNotificationPrefsStorage(raw), { status: "ok", prefs: custom });
+
+  // Resetting defaults still writes schemaVersion 1 envelope.
+  const resetRaw = serializeNotificationPrefsStorage(DEFAULT_NOTIFICATION_PREFS);
+  assert.deepEqual(JSON.parse(resetRaw), { schemaVersion: 1, ...DEFAULT_NOTIFICATION_PREFS });
+  assert.deepEqual(parseNotificationPrefsStorage(resetRaw), { status: "ok", prefs: DEFAULT_NOTIFICATION_PREFS });
+
+  // Legacy unversioned JSON and malformed inputs are rejected and fall back to defaults.
+  assert.equal(parseNotificationPrefsStorage(JSON.stringify(custom)).status, "invalid_format");
+  assert.equal(parseNotificationPrefsStorage("{bad").status, "invalid_format");
+  assert.equal(parseNotificationPrefsStorage("[]").status, "invalid_format");
+
+  // Unsupported higher version returns defaults + unsupported_version status.
+  assert.deepEqual(parseNotificationPrefsStorage(JSON.stringify({ schemaVersion: 2, ...custom })), {
+    status: "unsupported_version",
+    found: 2,
+    supported: 1,
+    prefs: DEFAULT_NOTIFICATION_PREFS,
+  });
+});
+
+test("R1-8: notification prefs controller blocks overwrites on read_error, re-probes safely, and preserves recovered v1 prefs", async () => {
+  // 1. Persistent read_error blocks both savePatch and reset without touching storage.
+  {
+    let sets = 0;
+    const ctrl = createNotificationPrefsStorageController({
+      getItem: async () => {
+        throw new Error("EIO");
+      },
+      setItem: async () => {
+        sets++;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    await assert.rejects(ctrl.savePatch({ sound: false }, DEFAULT_NOTIFICATION_PREFS), /EIO/);
+    await assert.rejects(ctrl.reset(), /EIO/);
+    assert.equal(sets, 0);
+  }
+
+  // 2. Transient read_error recovering to schemaVersion:2 refuses both savePatch and reset.
+  {
+    const v2Raw = JSON.stringify({ schemaVersion: 2, ...DEFAULT_NOTIFICATION_PREFS, sound: false });
+    let failRead = true;
+    let stored = v2Raw;
+    let sets = 0;
+    const ctrl = createNotificationPrefsStorageController({
+      getItem: async () => {
+        if (failRead) throw new Error("temporary failure");
+        return stored;
+      },
+      setItem: async (_k, v) => {
+        sets++;
+        stored = v;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+    await assert.rejects(
+      ctrl.savePatch({ quota: false }, DEFAULT_NOTIFICATION_PREFS),
+      /unsupported notifications schemaVersion 2/,
+    );
+    await assert.rejects(ctrl.reset(), /unsupported notifications schemaVersion 2/);
+    assert.equal(sets, 0);
+    assert.equal(stored, v2Raw);
+  }
+
+  // 3. Transient read_error recovering to valid v1 merges patch onto disk baseline without clobbering other fields.
+  {
+    let stored = serializeNotificationPrefsStorage({
+      ...DEFAULT_NOTIFICATION_PREFS,
+      quota: false,
+      onlyInBackground: false,
+    });
+    let failRead = true;
+    const ctrl = createNotificationPrefsStorageController({
+      getItem: async () => {
+        if (failRead) throw new Error("temporary failure");
+        return stored;
+      },
+      setItem: async (_k, v) => {
+        stored = v;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+    const persisted = await ctrl.savePatch({ sound: false }, DEFAULT_NOTIFICATION_PREFS);
+    assert.deepEqual(persisted, {
+      ...DEFAULT_NOTIFICATION_PREFS,
+      quota: false,
+      onlyInBackground: false,
+      sound: false,
+    });
+    assert.deepEqual(parseNotificationPrefsStorage(stored), { status: "ok", prefs: persisted });
+  }
+});
+
+test("R2-3: notification prefs controller retains read_error guard if setItem fails after re-probe", async () => {
+  let stored = serializeNotificationPrefsStorage({
+    ...DEFAULT_NOTIFICATION_PREFS,
+    sound: false,
+    onlyInBackground: false,
+  });
+  let failRead = true;
+  let failWrite = true;
+  const ctrl = createNotificationPrefsStorageController({
+    getItem: async () => {
+      if (failRead) throw new Error("EIO");
+      return stored;
+    },
+    setItem: async (_k, v) => {
+      if (failWrite) throw new Error("QuotaExceeded");
+      stored = v;
+    },
+  });
+  assert.equal((await ctrl.load()).status, "read_error");
+  failRead = false;
+
+  // First savePatch re-probes disk ok, but setItem throws -> guard MUST stay read_error.
+  await assert.rejects(ctrl.savePatch({ done: false }, DEFAULT_NOTIFICATION_PREFS), /QuotaExceeded/);
+
+  // UI still holds DEFAULT_NOTIFICATION_PREFS; second savePatch on `quota` succeeds and MUST preserve disk sound:false.
+  failWrite = false;
+  const persisted = await ctrl.savePatch({ quota: false }, DEFAULT_NOTIFICATION_PREFS);
+  assert.deepEqual(persisted, {
+    ...DEFAULT_NOTIFICATION_PREFS,
+    sound: false,
+    onlyInBackground: false,
+    quota: false,
+  });
+  assert.deepEqual(parseNotificationPrefsStorage(stored), { status: "ok", prefs: persisted });
 });

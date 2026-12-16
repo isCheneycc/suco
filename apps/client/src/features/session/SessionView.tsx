@@ -4,123 +4,102 @@ import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { Button as BaseButton } from "nsh/base";
-import { deliveryLabels } from "../../stores/worktrees.ts";
 import { Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
-import { layout, openThread, type RightTab } from "../../stores/ui.ts";
+import { openThread } from "../../stores/ui.ts";
 import { canPromoteThread, PromoteToggle } from "../threads/PromoteToggle.tsx";
-import { UNTITLED } from "../threads/ThreadList.tsx";
+import { untitledSession } from "../../stores/sidebarModel.ts";
 import { DelegationsTool } from "../delegations/DelegationsPanel.tsx";
-import { ChangesTool } from "../changes/ChangesPanel.tsx";
-import { dockedOverviewOnly, overviewFloatingShown, pressOverview } from "../../layouts/panels.ts";
+import { t } from "../../platform/i18n.ts";
+import { ConflictDot } from "../changes/ConflictNotice.tsx";
+import { floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
+import { PendingRequests, QuickOpen } from "../workbench/WorkbenchTools.tsx";
+import { shownTab, visibleConversation, workbench } from "../../stores/workbenchState.ts";
+import { withShortcut } from "../../platform/shortcuts.ts";
+import {
+  dockedOverviewOnly,
+  overviewFloatingShown,
+  overviewPinnedThreadId,
+  pressOverview,
+  showTab,
+  panel,
+  toggleRightPanel,
+} from "../../layouts/panels.ts";
 import { Composer } from "./Composer.tsx";
 import { MessageList } from "./MessageList.tsx";
 import type { Pane } from "./panes.ts";
 
-export const RIGHT_TABS: readonly { id: RightTab; label: string; icon: "list" | "delegate" | "diff" }[] = [
-  { id: "overview", label: "概览", icon: "list" },
-  { id: "delegations", label: "委派", icon: "delegate" },
-  { id: "changes", label: "改动", icon: "diff" },
-];
-
-/**
- * The right panel's tabs: pressing the shown one hides the panel. Icons only, their
- * names in the tooltip; the delegations Tab's dot says some failed or wait on the user, the changes Tab's
- * that another conversation changed some of the files in parallel. The overview's tool docks the overview, or floats
- * it at the conversation's right edge once the right column holds something else or the window is narrow
- * (`OverviewFloatingDrawer`); lit either way while it shows.
- */
-export function RightTools(props: { thread: Thread; panelShown: boolean; onTool: (tab: RightTab) => void }) {
-  const selected = (tab: RightTab) => props.panelShown && layout().rightTab === tab;
+export function SessionTools(props: { thread: Thread }) {
   return (
-    <View class="flex-row items-center gap-0.5" role="toolbar" accessibilityLabel="侧栏视图">
-      <Each of={RIGHT_TABS}>
-        {(tab) => (
-          <If
-            when={tab().id === "delegations"}
-            else={
-              <If
-                when={tab().id === "changes"}
-                else={
-                  /* No tooltip while it floats: Esc would put that away first, not the overview. */
-                  <IconButton
-                    icon="list"
-                    label="概览"
-                    tooltip={!overviewFloatingShown()}
-                    tooltipPlacement="bottom"
-                    tooltipAlign="end"
-                    selected={dockedOverviewOnly() || overviewFloatingShown()}
-                    onPress={pressOverview}
-                  />
-                }
-              >
-                <ChangesTool
-                  threadId={props.thread.id}
-                  selected={selected("changes")}
-                  onPress={() => props.onTool("changes")}
-                />
-              </If>
-            }
-          >
-            <DelegationsTool
-              threadId={props.thread.id}
-              selected={selected("delegations")}
-              onPress={() => props.onTool("delegations")}
+    <View
+      desktop={{ windowDrag: false }}
+      class="flex-row items-center gap-0.5"
+      role="toolbar"
+      accessibilityLabel={t("sessionView.sidebarToolbarA11y")}
+    >
+      <PendingRequests thread={props.thread} />
+      <If when={!panel().hasTabs}>
+        <QuickOpen thread={props.thread} />
+      </If>
+      <DelegationsTool
+        threadId={props.thread.id}
+        selected={shownTab()?.kind === "delegations"}
+        onPress={() => showTab("delegations")}
+      />
+      <View>
+        <IconButton
+          icon="list"
+          label={t("overview.title")}
+          tooltip={!overviewFloatingShown()}
+          tooltipPlacement="bottom"
+          tooltipAlign="end"
+          selected={dockedOverviewOnly() || overviewFloatingShown()}
+          onPress={pressOverview}
+        />
+        <ConflictDot
+          threadId={floatingOverviewThreadId(props.thread.id, visibleConversation(), overviewPinnedThreadId(), (id) =>
+            orchestration().threads.has(id),
+          )}
+        />
+      </View>
+      <If when={panel().restore}>
+        <BaseButton
+          accessibilityLabel={t("sessionView.expandRightPanel")}
+          tooltip={
+            <TooltipText
+              text={withShortcut(t("sessionView.expandRightPanel"), "rightPanel")}
+              placement="bottom"
+              align="end"
             />
-          </If>
-        )}
-      </Each>
+          }
+          onPress={toggleRightPanel}
+          class="h-7 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
+        >
+          <Icon name="rightPanel" size={16} class="text-muted-foreground" />
+          <Text class={uiText(12)}>{workbench()?.tabs.length}</Text>
+        </BaseButton>
+      </If>
     </View>
   );
 }
 
-/** The right panel's tools: the conversation's top bar has them, or the docked overview's bar. */
-export function SessionTools(props: { thread: Thread; panelShown: boolean; onTool: (tab: RightTab) => void }) {
-  return <RightTools thread={props.thread} panelShown={props.panelShown} onTool={props.onTool} />;
-}
-
 export function SessionTopBar(props: {
   thread: Thread;
-  /** The right panel shows (docked or as a drawer). */
-  panelShown: boolean;
-  onTool: (tab: RightTab) => void;
   /** The right panel's tools show here (not while the docked overview's bar has them). */
   tools: boolean;
   leading?: import("nsh").JSX.Element;
 }) {
-  const worktree = () => {
-    const workspace = orchestration().workspaces.get(props.thread.workspaceId);
-    return workspace?.kind === "worktree" ? workspace : null;
-  };
   return (
     <View desktop={{ windowDrag: true }} class="h-12 flex-row items-center gap-2 border-b border-border px-3">
       {props.leading}
       <SessionTitle thread={props.thread} />
-      <If when={worktree()}>
-        {(w) => (
-          <View
-            class="max-w-[30%] min-w-0 shrink flex-row items-center gap-1 rounded-md bg-muted px-2 py-1"
-            tooltip={
-              <TooltipText
-                placement="bottom"
-                text={`${w().branch ?? "独立 Worktree"} · ${deliveryLabels[w().deliveryState]}`}
-              />
-            }
-          >
-            <Icon name="branch" size={12} class="text-muted-foreground" />
-            <Text class={`line-clamp-1 min-w-0 shrink font-mono ${uiText("xs")} text-muted-foreground`}>
-              {w().branch ?? "独立 Worktree"}
-            </Text>
-          </View>
-        )}
-      </If>
       {/* A delegation opened on its own: a small icon, so the top bar stays compact. */}
       <PromoteToggle threadId={props.thread.id} tooltipPlacement="bottom" tooltipAlign="end" />
       <If when={props.tools && canPromoteThread(props.thread)}>
         <View class="h-3.5 w-px bg-border" />
       </If>
       <If when={props.tools}>
-        <SessionTools thread={props.thread} panelShown={props.panelShown} onTool={props.onTool} />
+        <SessionTools thread={props.thread} />
       </If>
     </View>
   );
@@ -135,7 +114,7 @@ function SessionTitle(props: { thread: Thread }) {
     const id = props.thread.parentThreadId;
     return id ? orchestration().threads.get(id) : undefined;
   };
-  const title = () => props.thread.title || UNTITLED;
+  const title = () => props.thread.title || untitledSession();
   return (
     <If
       when={parent()}
@@ -144,12 +123,12 @@ function SessionTitle(props: { thread: Thread }) {
       {(p) => (
         <View class="min-w-0 flex-1 flex-row items-center gap-1">
           <BaseButton
-            accessibilityLabel={`回到父会话：${p().title || UNTITLED}`}
+            accessibilityLabel={t("sessionView.backToParent", { title: p().title || untitledSession() })}
             onPress={() => openThread(p().id)}
             class="group -ml-1.5 min-w-0 max-w-[38%] shrink rounded-md px-1.5 py-1 hover:bg-accent"
           >
             <Text class={`line-clamp-1 ${uiText(14)} text-muted-foreground group-hover:text-foreground`}>
-              {p().title || UNTITLED}
+              {p().title || untitledSession()}
             </Text>
           </BaseButton>
           <Icon name="chevronRight" size={12} class="shrink-0 text-faint" />

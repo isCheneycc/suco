@@ -44,9 +44,11 @@ import {
   type UserInputDockDraft,
   type UserInputRequest,
 } from "../../../stores/promptDock.ts";
+import { userInputQuestionText } from "../../../stores/requestSpecs.ts";
 import { DockActionButton, dockResponder, SettledStatus } from "./ApprovalDock.tsx";
 import { pauseAutoResolve } from "../actions.ts";
-import { activePane, currentPane, type Pane, paneEditorFocused, paneFindOpen } from "../panes.ts";
+import { activePane, ownsKeys, type Pane, paneEditorFocused, paneFindOpen } from "../panes.ts";
+import { t } from "../../../platform/i18n.ts";
 
 export interface QuestionDockProps {
   record: RuntimeRequestRecord;
@@ -289,7 +291,7 @@ export function QuestionDock(props: QuestionDockProps) {
   };
 
   const handleInputSubmit = () => {
-    if (currentPane() !== props.pane || untracked(composing) || untracked(busy)) return;
+    if (!ownsKeys(props.pane) || untracked(composing) || untracked(busy)) return;
     const idx = untracked(stepIndex);
     if (total() > 1 && idx < total() - 1) {
       if (isQuestionAnswered(currentQuestion(), getDraft(currentQuestion().id))) {
@@ -303,7 +305,7 @@ export function QuestionDock(props: QuestionDockProps) {
   // Focus-safe Escape etiquette: while an <Input> in QuestionDock has focus (and no IME composition),
   // 1st Escape blurs the input without losing drafts or sending RPC; 2nd Escape falls through to pane stop.
   effect(() => {
-    if (currentPane() !== props.pane || !inputFocused() || composing()) return;
+    if (!ownsKeys(props.pane) || !inputFocused() || composing()) return;
     cleanup(
       keymap.bind(
         "escape",
@@ -317,7 +319,7 @@ export function QuestionDock(props: QuestionDockProps) {
 
   // Non-editing keyboard navigation gated strictly on active pane, no open modal, and no open ⌘F find bar.
   effect(() => {
-    const active = !busy() && currentPane() === props.pane && !modalOpen() && !paneFindOpen(props.pane);
+    const active = !busy() && ownsKeys(props.pane) && !modalOpen() && !paneFindOpen(props.pane);
     if (!active) return;
 
     const bindings: Record<string, () => void> = {
@@ -380,7 +382,8 @@ export function QuestionDock(props: QuestionDockProps) {
   });
 
   const titleFor = (question: UserInputQuestion, index: number) =>
-    question.header?.trim() || (total() === 1 ? "需要你确认" : `问题 ${index + 1}`);
+    question.header?.trim() ||
+    (total() === 1 ? t("dock.questionDefaultSingle") : t("dock.questionNumber", { number: index + 1 }));
   const isRevealed = (questionId: string) => revealedByQuestion().has(questionId);
   const toggleReveal = (questionId: string) => {
     const next = new Set(untracked(revealedByQuestion));
@@ -389,13 +392,13 @@ export function QuestionDock(props: QuestionDockProps) {
   };
   const showPromptFraming = () => {
     const msg = props.request.promptMessage?.trim();
-    return Boolean(msg && msg !== currentQuestion().question.trim());
+    return Boolean(msg && msg !== userInputQuestionText(currentQuestion()).trim());
   };
   const footerKeyHint = () => {
     const cur = currentQuestion();
-    if (cur.isSecret) return "Enter 确认";
-    if (inputFocused() || cur.mode === "text") return "Enter 提交，Shift+Enter 换行";
-    return "1–9 选择，Enter 确认";
+    if (cur.isSecret) return t("dock.hintSecret");
+    if (inputFocused() || cur.mode === "text") return t("dock.hintText");
+    return t("dock.hintChoice");
   };
 
   return (
@@ -410,10 +413,10 @@ export function QuestionDock(props: QuestionDockProps) {
                 {titleFor(currentQuestion(), 0)}
               </Text>
               <If when={currentQuestion().mode === "multiple"}>
-                <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>可多选</Text>
+                <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.multipleAllowed")}</Text>
               </If>
               <If when={!currentQuestion().required}>
-                <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>可选</Text>
+                <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.optional")}</Text>
               </If>
             </View>
           }
@@ -426,9 +429,10 @@ export function QuestionDock(props: QuestionDockProps) {
                   {(item, idx) => {
                     const active = () => idx() === stepIndex();
                     const done = () => isQuestionAnswered(item(), getDraft(item().id));
+                    const stepLabel = () => `${idx() + 1}. ${titleFor(item(), idx())}`;
                     return (
                       <BaseButton
-                        accessibilityLabel={`${idx() + 1}. ${titleFor(item(), idx())}${done() ? "，已填写" : ""}`}
+                        accessibilityLabel={done() ? t("dock.stepAnsweredSuffix", { step: stepLabel() }) : stepLabel()}
                         disabled={busy()}
                         onPress={() => setStepIndex(idx())}
                         class={`min-h-7 flex-row items-center gap-1 border-b-2 px-2 ${
@@ -440,7 +444,7 @@ export function QuestionDock(props: QuestionDockProps) {
                             active() ? "text-primary" : "text-muted-foreground"
                           }`}
                         >
-                          {`${idx() + 1}. ${titleFor(item(), idx())}`}
+                          {stepLabel()}
                         </Text>
                         <If when={done()}>
                           <Icon name="check" size={12} class={active() ? "text-primary" : "text-success"} />
@@ -458,7 +462,7 @@ export function QuestionDock(props: QuestionDockProps) {
               </Text>
               <IconButton
                 icon="chevronLeft"
-                label="上一题"
+                label={t("dock.previousQuestion")}
                 size="sm"
                 iconSize={12}
                 disabled={busy() || stepIndex() === 0}
@@ -466,7 +470,7 @@ export function QuestionDock(props: QuestionDockProps) {
               />
               <IconButton
                 icon="chevronRight"
-                label="下一题"
+                label={t("dock.nextQuestion")}
                 size="sm"
                 iconSize={12}
                 disabled={busy() || stepIndex() >= total() - 1}
@@ -477,17 +481,21 @@ export function QuestionDock(props: QuestionDockProps) {
         </If>
 
         <If when={countdown()}>
-          {(secs) => <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`${secs()}s 后跳过`}</Text>}
+          {(secs) => (
+            <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>
+              {t("dock.skipCountdown", { seconds: secs() })}
+            </Text>
+          )}
         </If>
         <BaseButton
-          accessibilityLabel="跳过"
-          tooltip={<TooltipText text="不回答此问题，让模型自行处理" />}
+          accessibilityLabel={t("dock.skip")}
+          tooltip={<TooltipText text={t("dock.skipTooltip")} />}
           disabled={busy()}
           busy={pendingAction() === "skip"}
           onPress={() => void skipRequest()}
           class="shrink-0 rounded-md px-2 py-1 hover:bg-accent"
         >
-          <Text class={`${uiText(12)} text-muted-foreground`}>跳过</Text>
+          <Text class={`${uiText(12)} text-muted-foreground`}>{t("dock.skip")}</Text>
         </BaseButton>
       </View>
 
@@ -498,12 +506,14 @@ export function QuestionDock(props: QuestionDockProps) {
         </If>
 
         <View class="flex-row items-center gap-1.5">
-          <Text class={`min-w-0 flex-1 ${uiText(13.5, 500, 19)} text-foreground`}>{currentQuestion().question}</Text>
+          <Text class={`min-w-0 flex-1 ${uiText(13.5, 500, 19)} text-foreground`}>
+            {userInputQuestionText(currentQuestion())}
+          </Text>
           <If when={total() > 1 && currentQuestion().mode === "multiple"}>
-            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>可多选</Text>
+            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.multipleAllowed")}</Text>
           </If>
           <If when={total() > 1 && !currentQuestion().required}>
-            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>可选</Text>
+            <Text class={`shrink-0 ${uiText(11.5)} text-muted-foreground`}>{t("dock.optional")}</Text>
           </If>
         </View>
 
@@ -523,9 +533,9 @@ export function QuestionDock(props: QuestionDockProps) {
                 when={!q().isSecret || !heldElsewhere(q().id)}
                 else={
                   <View class="flex-row flex-wrap items-center justify-between gap-1">
-                    <Text class={`${uiText(12)} text-muted-foreground`}>正在另一侧填写</Text>
+                    <Text class={`${uiText(12)} text-muted-foreground`}>{t("dock.editingElsewhere")}</Text>
                     <DockActionButton
-                      label="切换在此填写"
+                      label={t("dock.takeOverHere")}
                       variant="secondary"
                       disabled={busy()}
                       onPress={() => {
@@ -583,7 +593,7 @@ export function QuestionDock(props: QuestionDockProps) {
                     <If when={q().allowOther}>
                       <View>
                         <BaseButton
-                          accessibilityLabel="其他"
+                          accessibilityLabel={t("dock.otherOption")}
                           role={q().mode === "multiple" ? "checkbox" : "radio"}
                           accessibilityState={{ checked: qDraft().otherSelected }}
                           disabled={busy()}
@@ -595,10 +605,10 @@ export function QuestionDock(props: QuestionDockProps) {
                             multiple={q().mode === "multiple"}
                             selected={qDraft().otherSelected}
                           />
-                          <Text class={`${uiText(13, 500)} text-foreground`}>其他</Text>
+                          <Text class={`${uiText(13, 500)} text-foreground`}>{t("dock.otherOption")}</Text>
                           <If when={!qDraft().otherSelected}>
                             <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-faint`}>
-                              输入自定义回复…
+                              {t("dock.customReplyPlaceholder")}
                             </Text>
                           </If>
                         </BaseButton>
@@ -613,8 +623,8 @@ export function QuestionDock(props: QuestionDockProps) {
                                     activeInputRef = r ?? undefined;
                                   }}
                                   autoFocus={pendingFocusQuestionId() === q().id}
-                                  accessibilityLabel="自定义回复"
-                                  placeholder="输入你的想法…"
+                                  accessibilityLabel={t("dock.customReplyA11y")}
+                                  placeholder={t("dock.customReplyInputPlaceholder")}
                                   multiline
                                   submitBehavior="submit"
                                   value={qDraft().otherText}
@@ -641,8 +651,8 @@ export function QuestionDock(props: QuestionDockProps) {
                                     activeInputRef = r ?? undefined;
                                   }}
                                   autoFocus={pendingFocusQuestionId() === q().id}
-                                  accessibilityLabel="自定义敏感回复"
-                                  placeholder="输入敏感内容…"
+                                  accessibilityLabel={t("dock.secretReplyA11y")}
+                                  placeholder={t("dock.secretPlaceholder")}
                                   masked={!isRevealed(q().id)}
                                   autoComplete="off"
                                   autoCorrect={false}
@@ -665,13 +675,15 @@ export function QuestionDock(props: QuestionDockProps) {
                                   class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
                                 />
                                 <BaseButton
-                                  accessibilityLabel={isRevealed(q().id) ? "隐藏敏感内容" : "显示敏感内容"}
+                                  accessibilityLabel={
+                                    isRevealed(q().id) ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")
+                                  }
                                   disabled={busy()}
                                   onPress={() => toggleReveal(q().id)}
                                   class="h-8 shrink-0 items-center justify-center rounded-md px-2 hover:bg-accent"
                                 >
                                   <Text class={`${uiText("xs")} text-muted-foreground`}>
-                                    {isRevealed(q().id) ? "隐藏" : "显示"}
+                                    {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
                                   </Text>
                                 </BaseButton>
                               </View>
@@ -689,8 +701,8 @@ export function QuestionDock(props: QuestionDockProps) {
                     ref={(r) => {
                       activeInputRef = r ?? undefined;
                     }}
-                    accessibilityLabel={q().question}
-                    placeholder="输入回复…"
+                    accessibilityLabel={userInputQuestionText(q())}
+                    placeholder={t("dock.replyPlaceholder")}
                     multiline
                     submitBehavior="submit"
                     value={qDraft().text}
@@ -717,8 +729,8 @@ export function QuestionDock(props: QuestionDockProps) {
                             activeInputRef = r ?? undefined;
                           }}
                           autoFocus={pendingFocusQuestionId() === q().id}
-                          accessibilityLabel={q().question}
-                          placeholder="输入敏感内容…"
+                          accessibilityLabel={userInputQuestionText(q())}
+                          placeholder={t("dock.secretPlaceholder")}
                           masked={!isRevealed(q().id)}
                           autoComplete="off"
                           autoCorrect={false}
@@ -737,22 +749,20 @@ export function QuestionDock(props: QuestionDockProps) {
                           class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
                         />
                         <BaseButton
-                          accessibilityLabel={isRevealed(q().id) ? "隐藏敏感内容" : "显示敏感内容"}
+                          accessibilityLabel={isRevealed(q().id) ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")}
                           disabled={busy()}
                           onPress={() => toggleReveal(q().id)}
                           class="h-8 shrink-0 items-center justify-center rounded-md px-2 hover:bg-accent"
                         >
                           <Text class={`${uiText("xs")} text-muted-foreground`}>
-                            {isRevealed(q().id) ? "隐藏" : "显示"}
+                            {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
                           </Text>
                         </BaseButton>
                       </View>
                     </If>
                     <View class="flex-row items-center gap-1.5">
                       <Icon name="lock" size={12} class="shrink-0 text-faint" />
-                      <Text class={`min-w-0 flex-1 ${uiText(11.5, 400, 16)} text-faint`}>
-                        回答将发送给当前模型服务；Suco 对这道敏感题只保存提交状态，不保存明文。
-                      </Text>
+                      <Text class={`min-w-0 flex-1 ${uiText(11.5, 400, 16)} text-faint`}>{t("dock.secretNotice")}</Text>
                     </View>
                   </View>
                 </If>
@@ -767,7 +777,7 @@ export function QuestionDock(props: QuestionDockProps) {
         <If
           when={
             props.pane === "main" &&
-            currentPane() === props.pane &&
+            ownsKeys(props.pane) &&
             !modalOpen() &&
             !paneFindOpen(props.pane) &&
             !paneEditorFocused(props.pane) &&
@@ -780,7 +790,7 @@ export function QuestionDock(props: QuestionDockProps) {
         <View class="shrink-0 flex-row items-center gap-1.5">
           <If when={total() > 1 && stepIndex() > 0}>
             <DockActionButton
-              label="上一题"
+              label={t("dock.previousQuestion")}
               variant="secondary"
               disabled={busy()}
               onPress={() => setStepIndex(stepIndex() - 1)}
@@ -788,14 +798,14 @@ export function QuestionDock(props: QuestionDockProps) {
           </If>
           <If when={total() > 1 && stepIndex() < total() - 1}>
             <DockActionButton
-              label="下一题"
+              label={t("dock.nextQuestion")}
               variant="secondary"
               disabled={busy()}
               onPress={() => setStepIndex(stepIndex() + 1)}
             />
           </If>
           <DockActionButton
-            label={total() === 1 ? "确定" : "提交"}
+            label={total() === 1 ? t("dock.confirm") : t("dock.submit")}
             variant="primary"
             busy={pendingAction() === "submit"}
             disabled={!canSubmit() || busy()}
@@ -831,8 +841,11 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(13, 500)} text-foreground`}>
                     {r().questions.length === 1
-                      ? r().questions[0]!.question
-                      : `${r().questions[0]!.header || r().questions[0]!.question} 等 ${r().questions.length} 题`}
+                      ? userInputQuestionText(r().questions[0]!)
+                      : t("dock.settledMultipleQuestions", {
+                          first: r().questions[0]!.header || userInputQuestionText(r().questions[0]!),
+                          count: r().questions.length,
+                        })}
                   </Text>
                   <SettledStatus record={props.record} />
                 </View>
@@ -855,7 +868,12 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
                   return (
                     <View class="gap-0.5">
                       <Text class={`${uiText("xs")} text-muted-foreground`}>
-                        {q().header ? `${q().header}：${q().question}` : q().question}
+                        {q().header
+                          ? t("dock.questionHeaderPrefix", {
+                              header: q().header!,
+                              question: userInputQuestionText(q()),
+                            })
+                          : userInputQuestionText(q())}
                       </Text>
                       <View class="flex-row items-center gap-1">
                         <If when={summary().secret}>

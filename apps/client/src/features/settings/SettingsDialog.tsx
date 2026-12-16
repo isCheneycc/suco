@@ -10,6 +10,7 @@ import {
   keymap,
   Scroll,
   signal,
+  type Signal,
   Text,
   untracked,
   View,
@@ -19,7 +20,14 @@ import {
 } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import { Application } from "nsh/desktop";
-import type { Editor, ModelSelection, PermissionMode, ProviderId, ProviderSnapshot } from "@suco/protocol";
+import {
+  PROTOCOL_VERSION,
+  type Editor,
+  type ModelSelection,
+  type PermissionMode,
+  type ProviderId,
+  type ProviderSnapshot,
+} from "@suco/protocol";
 import { Folders } from "suco-native";
 import {
   Button,
@@ -32,8 +40,10 @@ import {
   Toggle,
   TooltipText,
 } from "../../components/index.ts";
-import { EDITOR_NAMES, openWithSystem } from "../../platform/editor.ts";
+import { PRESS } from "../../components/motion.ts";
+import { editorName, openWithSystem } from "../../platform/editor.ts";
 import { codeFamily, uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import {
   notificationPermission,
   notificationPrefs,
@@ -42,7 +52,7 @@ import {
   setNotificationPrefs,
 } from "../../platform/notifications.ts";
 import { recordingShortcut, setShortcuts, shortcuts, summonState } from "../../platform/shortcuts.ts";
-import { SETTINGS_SECTION_LABELS } from "../../stores/commandPalette.ts";
+import { LANGUAGE_FIXED_LABELS, type LanguagePreference } from "../../stores/locale.ts";
 import {
   checkForUpdatesNow,
   devPreviewRunningTurns,
@@ -57,7 +67,8 @@ import {
   updates,
   updatesConfigured,
 } from "../../platform/updates.ts";
-import { APP_VERSION } from "../../platform/version.ts";
+import { APP_BUILD, APP_ENVIRONMENT, APP_VERSION, NSH_RUNTIME_VERSION } from "../../platform/version.ts";
+import { aboutProductTitle, formatDiagnosticVersionInfo } from "../../stores/version.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { resolveHostCommand } from "../../services/hostCommand.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -69,53 +80,70 @@ import {
   FIXED_SHORTCUTS,
   isDefaultBinding,
   isDefaultBindings,
-  type KeyProblem,
   rebind,
   recordKey,
   resetBinding,
   type ShortcutDef,
-  shortcutDef,
   SHORTCUTS,
-  type ShortcutId,
 } from "../../stores/shortcuts.ts";
+import {
+  commitCustomThemeDraft,
+  createCustomThemeDraft,
+  createLaunchAtLoginController,
+  type CustomThemeDraftState,
+  editCustomThemeDraft,
+  failCustomThemeDraft,
+  formatShortcutNotice,
+  type LaunchAtLoginState,
+  resetCustomThemeDraft,
+  resolveCustomThemeProblem,
+  type ShortcutNotice,
+  shortcutNoticeReplaceKey,
+  syncCustomThemeDraft,
+} from "../../stores/settingsDraft.ts";
 import { ACCENTS, CUSTOM_THEME_EXAMPLE, extractThemeTypography } from "../../stores/theme.ts";
 import { showToast } from "../../stores/toast.ts";
-import {
-  DEFAULT_TYPOGRAPHY,
-  isDefaultTypography,
-  TEXT_SIZES,
-  TEXT_WEIGHTS,
-  type TextRole,
-  type TextStyle,
-} from "../../stores/typography.ts";
+import { textChoices, type TextRole, type TextStyle } from "../../stores/typography.ts";
 import {
   accent,
+  AccentApplyError,
+  accentCustomized,
   appearance,
+  appearanceCustomized,
   applyCustomTheme,
   composerSource,
-  conversationWidth,
+  conversationWidthChoice,
   customTheme,
   ensureThemeFile,
   fontAntialiased,
-  reloadThemeFile,
+  languageChoice,
+  readThemeFile,
+  resetAccent,
+  resetAppearancePreference,
   resetCustomTheme,
   resetTypography,
+  rowDensity,
   savedThemeError,
-  savedThemeRetryable,
   setAccent,
   setAppearance,
   setComposerSource,
   setConversationWidth,
   setFontAntialiased,
+  setLanguage,
+  setSidebarDensity,
   setTextStyle,
+  sidebarDensityChoice,
   themeFilePath,
-  typography,
+  typographyCustomized,
+  typographyOverrides,
+  uiStorageError,
 } from "../../stores/ui.ts";
 import { defaultModel } from "../session/actions.ts";
 import { ModelPicker, PERMISSION_HINTS, PERMISSION_LABELS, PERMISSION_ORDER } from "../session/Pickers.tsx";
 import {
   applyDisabledProviderOverrides,
   enabledProviders,
+  formatProviderUpdateError,
   isProviderDisabled,
   isProviderUpToDate,
   providerCurrentVersion,
@@ -133,22 +161,44 @@ import {
   sanitizeTitleModelSelection,
   titleModelDisabledHint,
 } from "../../stores/titleModel.ts";
-import { clearEnvironment, exportAll, type SettingsSection, settingsSection, updateSettings } from "./actions.ts";
+import {
+  clearEnvironment,
+  exportAll,
+  replayOnboarding,
+  type SettingsSection,
+  settingsSection,
+  updateSettings,
+} from "./actions.ts";
 
-/** The sections' names are ⌘K's too (`SETTINGS_SECTION_LABELS`). */
-const SECTIONS: readonly { id: SettingsSection; label: string; icon: IconName }[] = [
-  { id: "general", label: SETTINGS_SECTION_LABELS.general, icon: "gear" },
-  { id: "appearance", label: SETTINGS_SECTION_LABELS.appearance, icon: "palette" },
-  { id: "conversation", label: SETTINGS_SECTION_LABELS.conversation, icon: "chat" },
-  { id: "providers", label: SETTINGS_SECTION_LABELS.providers, icon: "terminal" },
-  { id: "shortcuts", label: SETTINGS_SECTION_LABELS.shortcuts, icon: "keyboard" },
-  { id: "permissions", label: SETTINGS_SECTION_LABELS.permissions, icon: "lock" },
-  { id: "notifications", label: SETTINGS_SECTION_LABELS.notifications, icon: "bell" },
-  { id: "data", label: SETTINGS_SECTION_LABELS.data, icon: "shield" },
-  { id: "about", label: SETTINGS_SECTION_LABELS.about, icon: "info" },
+const SECTIONS: readonly { id: SettingsSection; label: () => string; icon: IconName }[] = [
+  { id: "general", label: () => t("settings.sections.general"), icon: "gear" },
+  { id: "appearance", label: () => t("settings.sections.appearance"), icon: "palette" },
+  { id: "conversation", label: () => t("settings.sections.conversation"), icon: "chat" },
+  { id: "providers", label: () => t("settings.sections.providers"), icon: "terminal" },
+  { id: "shortcuts", label: () => t("settings.sections.shortcuts"), icon: "keyboard" },
+  { id: "permissions", label: () => t("settings.sections.permissions"), icon: "lock" },
+  { id: "notifications", label: () => t("settings.sections.notifications"), icon: "bell" },
+  { id: "data", label: () => t("settings.sections.data"), icon: "shield" },
+  { id: "about", label: () => t("settings.sections.about"), icon: "info" },
 ];
 
 const settings = () => orchestration().settings;
+
+const launchAtLoginState = signal<LaunchAtLoginState>({ kind: "loading" });
+const launchAtLoginError = (s: LaunchAtLoginState): string | null =>
+  s.kind === "failed" ? s.error : s.kind === "known" ? s.refreshError : null;
+const launchAtLogin = createLaunchAtLoginController({
+  get: () => Application.launchAtLogin(),
+  set: (checked) => Application.setLaunchAtLogin(checked),
+  onChange: (state) => launchAtLoginState.set(state),
+  onError: (error) =>
+    showToast(
+      t("settings.general.launchAtLoginFailed", {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      { tone: "error" },
+    ),
+});
 
 const EDITORS: readonly Editor[] = ["system", "vscode", "cursor", "zed"];
 
@@ -160,12 +210,37 @@ export function SettingsDialog() {
     <If when={settingsSection()}>
       {(section) => {
         const rememberedTitleModel: { current: ModelSelection | null } = { current: null };
+        const themeDraft = signal<CustomThemeDraftState>(createCustomThemeDraft(untracked(customTheme).text));
+        const themeReloadSeq = { current: 0 };
+        const shortcutNotice = signal<ShortcutNotice | null>(null);
+        const providerCheckError = signal<unknown>(null);
+        const providerUpdateErrors = signal<ReadonlyMap<ProviderId, unknown>>(new Map());
+        const providersChecking = signal(false);
+        const providersUpdating = signal<ReadonlySet<ProviderId>>(new Set());
+        const dialogAlive = { current: true };
+        cleanup(() => {
+          dialogAlive.current = false;
+          themeReloadSeq.current++;
+        });
+        let seenGeneral = untracked(section) === "general";
+        void launchAtLogin.refresh();
+        effect(() => {
+          const isGeneral = section() === "general";
+          if (isGeneral && !seenGeneral) void launchAtLogin.refresh();
+          seenGeneral = isGeneral;
+        });
+        effect(() => {
+          const savedText = customTheme().text;
+          const current = untracked(themeDraft);
+          const next = syncCustomThemeDraft(current, savedText);
+          if (next !== current) themeDraft.set(next);
+        });
         return (
           <>
             <ModalMark onClose={() => settingsSection.set(null)} />
             <Dialog
               animation="fade"
-              accessibilityLabel="设置"
+              accessibilityLabel={t("settings.title")}
               onOpenChange={({ open }) => {
                 if (!open) settingsSection.set(null);
               }}
@@ -173,32 +248,41 @@ export function SettingsDialog() {
               class={`h-[640px] max-h-[92%] w-[860px] max-w-[94%] my-auto self-center overflow-hidden rounded-2xl border border-border bg-background shadow-lg ${uiFont()}`}
             >
               <View class="h-12 flex-row items-center justify-between border-b border-border pl-5 pr-3">
-                <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(15, 600)} text-foreground`}>设置</Text>
-                <IconButton icon="close" size="sm" label="关闭设置" onPress={() => settingsSection.set(null)} />
+                <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(15, 600)} text-foreground`}>
+                  {t("settings.title")}
+                </Text>
+                <IconButton
+                  icon="close"
+                  size="sm"
+                  label={t("settings.closeLabel")}
+                  onPress={() => settingsSection.set(null)}
+                />
               </View>
               <View class="flex-1 flex-row">
                 <Scroll
-                  class={`${narrowSettings() ? "w-40" : "w-52"} shrink-0 border-r border-border`}
-                  contentClass="gap-0.5 px-2.5 py-3"
+                  class={`${narrowSettings() ? "w-48" : "w-52"} shrink-0 border-r border-border`}
+                  contentClass={narrowSettings() ? "px-2" : "px-2.5"}
+                  contentStyle={{ paddingVertical: 12 - rowDensity("list").inset }}
                   role="tablist"
                 >
                   <Each of={SECTIONS}>
                     {(s) => (
                       <BaseButton
-                        accessibilityLabel={s().label}
+                        accessibilityLabel={s().label()}
                         role="tab"
                         selected={section() === s().id}
                         onPress={() => settingsSection.set(s().id)}
-                        class="group min-h-9 flex-row items-center gap-2.5 rounded-lg px-2.5 hover:bg-accent selected:bg-accent"
+                        style={rowDensity("list").style}
+                        class={`group flex-row items-center rounded-lg hover:bg-accent selected:bg-accent ${narrowSettings() ? "gap-2 px-2" : "gap-2.5 px-2.5"}`}
                       >
                         <Icon
                           name={s().icon}
                           class="text-muted-foreground group-hover:text-foreground group-selected:text-foreground"
                         />
                         <Text
-                          class={`${uiText("sm")} text-muted-foreground group-hover:text-foreground group-selected:text-foreground group-selected:${uiEmphasis()}`}
+                          class={`line-clamp-1 min-w-0 flex-1 ${uiText("sm")} text-muted-foreground group-hover:text-foreground group-selected:text-foreground group-selected:${uiEmphasis()}`}
                         >
-                          {s().label}
+                          {s().label()}
                         </Text>
                       </BaseButton>
                     )}
@@ -209,16 +293,22 @@ export function SettingsDialog() {
                     <General />
                   </If>
                   <If when={section() === "appearance"}>
-                    <Appearance />
+                    <Appearance dialogAlive={dialogAlive} themeDraft={themeDraft} themeReloadSeq={themeReloadSeq} />
                   </If>
                   <If when={section() === "conversation"}>
                     <Conversation rememberedTitleModel={rememberedTitleModel} />
                   </If>
                   <If when={section() === "providers"}>
-                    <Providers />
+                    <Providers
+                      dialogAlive={dialogAlive}
+                      checking={providersChecking}
+                      checkError={providerCheckError}
+                      updating={providersUpdating}
+                      updateErrors={providerUpdateErrors}
+                    />
                   </If>
                   <If when={section() === "shortcuts"}>
-                    <Shortcuts />
+                    <Shortcuts notice={shortcutNotice} />
                   </If>
                   <If when={section() === "permissions"}>
                     <Permissions />
@@ -246,7 +336,9 @@ export function SettingsDialog() {
 function Group(props: { title?: string; children: JSX.Element }) {
   return (
     <View>
-      <If when={props.title}>{(t) => <Text class={`pb-1 ${uiText("sm", 600)} text-foreground`}>{t()}</Text>}</If>
+      <If when={props.title}>
+        {(title) => <Text class={`pb-1 ${uiText("sm", 600)} text-foreground`}>{title()}</Text>}
+      </If>
       {/* Each row has a line above it; the first one's is cut off. */}
       <View class="overflow-hidden">
         <View class="-mt-px">{props.children}</View>
@@ -280,7 +372,9 @@ function Row(props: { label: string; hint?: string; mono?: boolean; error?: bool
 
 /** A failed save, said as such: the change is made, it will not be there next time. */
 const unsaved = (error: unknown): void => {
-  showToast(`已修改，但没有保存：${error instanceof Error ? error.message : String(error)}`, { tone: "error" });
+  showToast(t("settings.unsaved", { error: error instanceof Error ? error.message : String(error) }), {
+    tone: "error",
+  });
 };
 
 /** A few choices as icons side by side, one chosen (the theme): each named for screen readers and in its tooltip. */
@@ -298,7 +392,7 @@ function IconSegmented<T extends string>(props: {
             accessibilityLabel={o().label}
             role="radio"
             selected={props.value === o().value}
-            onPress={() => props.value !== o().value && props.onChange(o().value)}
+            onPress={() => props.onChange(o().value)}
             tooltip={<TooltipText text={o().label} />}
             class="group h-7 w-8 items-center justify-center rounded-md selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a]"
           >
@@ -319,6 +413,7 @@ function Segmented<T extends string>(props: {
   label: string;
   value: T;
   options: readonly { value: T; label: string }[];
+  allowReselect?: boolean;
   onChange: (value: T) => void;
 }) {
   return (
@@ -329,7 +424,7 @@ function Segmented<T extends string>(props: {
             accessibilityLabel={o().label}
             role="radio"
             selected={props.value === o().value}
-            onPress={() => props.value !== o().value && props.onChange(o().value)}
+            onPress={() => (props.allowReselect || props.value !== o().value) && props.onChange(o().value)}
             class="min-h-7 justify-center rounded-md px-3 selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a]"
           >
             <Text class={`${uiText(12)} ${props.value === o().value ? "text-foreground" : "text-muted-foreground"}`}>
@@ -344,55 +439,85 @@ function Segmented<T extends string>(props: {
 
 const projects = () => [...orchestration().projects.values()].toSorted((a, b) => a.name.localeCompare(b.name));
 
+const languageItems = () => [
+  { value: "system", title: t("common.systemDefault") },
+  { value: "zh-CN", title: LANGUAGE_FIXED_LABELS["zh-CN"] },
+  { value: "en", title: LANGUAGE_FIXED_LABELS.en },
+];
+
 function General() {
-  const login = signal<boolean | null>(null);
-  void Application.launchAtLogin().then(
-    (on) => login.set(on),
-    () => login.set(false),
-  );
   return (
     <>
+      <If when={uiStorageError()}>
+        {(error) => (
+          <View selectable class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
+            <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
+              {t("settings.storageReadError", { error: error() })}
+            </Text>
+          </View>
+        )}
+      </If>
       <Group>
-        <Row label="启动时打开">
+        <Row label={t("settings.general.language")} hint={t("settings.general.languageHint")}>
+          <Choice
+            label={t("settings.general.language")}
+            items={languageItems()}
+            value={languageChoice()}
+            onChange={(value) => void setLanguage(value as LanguagePreference).catch(unsaved)}
+          />
+        </Row>
+        <Row label={t("settings.general.launchView")}>
           <Segmented
-            label="启动时打开"
+            label={t("settings.general.launchView")}
             value={settings().launchView}
             options={[
-              { value: "home", label: "新对话" },
-              { value: "last", label: "上次的对话" },
+              { value: "home", label: t("settings.general.launchNewSession") },
+              { value: "last", label: t("settings.general.launchLastSession") },
             ]}
             onChange={(launchView) => void updateSettings({ launchView })}
           />
         </Row>
-        <Row label="文件打开方式">
+        <Row label={t("settings.general.editor")}>
           <Choice
-            label="文件打开方式"
-            items={EDITORS.map((e) => ({ value: e, title: EDITOR_NAMES[e] }))}
+            label={t("settings.general.editor")}
+            items={EDITORS.map((e) => ({ value: e, title: editorName(e) }))}
             value={settings().editor}
             onChange={(value) => void updateSettings({ editor: value as Editor })}
           />
         </Row>
       </Group>
-      <Group title="系统">
-        <Row label="登录时启动">
-          <Toggle
-            label="登录时启动"
-            checked={login() === true}
-            disabled={login() === null}
-            onChange={(checked) => {
-              Application.setLaunchAtLogin(checked).then(
-                () => login.set(checked),
-                (error: unknown) =>
-                  showToast(`设置登录时启动失败：${error instanceof Error ? error.message : String(error)}`, {
-                    tone: "error",
-                  }),
-              );
-            }}
-          />
+      <Group title={t("settings.general.systemGroup")}>
+        <Row
+          label={t("settings.general.launchAtLogin")}
+          hint={(() => {
+            const err = launchAtLoginError(launchAtLoginState());
+            return err !== null ? t("settings.notifications.readFailed", { error: err }) : undefined;
+          })()}
+          error={launchAtLoginError(launchAtLoginState()) !== null}
+        >
+          <If
+            when={launchAtLoginState().kind !== "failed"}
+            else={<Button label={t("common.retry")} onPress={() => void launchAtLogin.refresh()} />}
+          >
+            <View class="flex-row items-center gap-2">
+              <If when={launchAtLoginError(launchAtLoginState()) !== null}>
+                <Button size="sm" label={t("common.retry")} onPress={() => void launchAtLogin.refresh()} />
+              </If>
+              <Toggle
+                label={t("settings.general.launchAtLogin")}
+                checked={(() => {
+                  const s = launchAtLoginState();
+                  return s.kind === "known" && s.enabled;
+                })()}
+                disabled={launchAtLoginState().kind !== "known"}
+                onChange={(checked) => void launchAtLogin.set(checked)}
+              />
+            </View>
+          </If>
         </Row>
-        <Row label="关闭窗口后留在菜单栏" hint="运行中的任务不会中断">
+        <Row label={t("settings.general.stayInMenuBar")} hint={t("settings.general.stayInMenuBarHint")}>
           <Toggle
-            label="关闭窗口后留在菜单栏"
+            label={t("settings.general.stayInMenuBar")}
             checked={settings().stayInMenuBar}
             onChange={(checked) => void updateSettings({ stayInMenuBar: checked })}
           />
@@ -403,61 +528,55 @@ function General() {
 }
 
 /** The text roles offered (settings › appearance › 字体): each one's label and what it covers. */
-const TEXT_ROLES: readonly { role: TextRole; label: string; hint?: string }[] = [
-  { role: "ui", label: "界面字体", hint: "侧栏、顶栏、菜单和面板文字" },
-  { role: "reply", label: "对话正文", hint: "Agent 的回复和你发出的消息" },
-  { role: "composer", label: "输入框" },
-  { role: "code", label: "代码", hint: "行内代码、代码块和 Diff" },
+const TEXT_ROLES: readonly { role: TextRole; label: () => string; hint?: () => string }[] = [
+  { role: "ui", label: () => t("settings.appearance.roleUi"), hint: () => t("settings.appearance.roleUiHint") },
+  {
+    role: "reply",
+    label: () => t("settings.appearance.roleReply"),
+    hint: () => t("settings.appearance.roleReplyHint"),
+  },
+  { role: "composer", label: () => t("settings.appearance.roleComposer") },
+  { role: "code", label: () => t("settings.appearance.roleCode"), hint: () => t("settings.appearance.roleCodeHint") },
 ];
-
-const WEIGHT_NAMES: Record<number, string> = { 400: "常规", 500: "中等", 600: "半粗", 700: "粗体" };
-
-/** A choice's title, saying when it is the default. */
-const marked = (title: string, isDefault: boolean) => (isDefault ? `${title}（默认）` : title);
 
 /** A role's size and weight, side by side; notes when `theme.json` overrides the size. */
 function TextStyleControls(props: { role: TextRole; label: string }) {
-  const style = () => typography()[props.role];
+  const selected = () => typographyOverrides()?.[props.role];
   const fileSize = () => {
     const o = extractThemeTypography(customTheme().theme);
     return o[`${props.role}Size`];
   };
-  const change = (patch: Partial<TextStyle>) =>
-    setTextStyle(props.role, patch).catch((error: unknown) =>
-      showToast(`已修改，但没有保存：${error instanceof Error ? error.message : String(error)}`, { tone: "error" }),
-    );
+  const change = (field: keyof TextStyle, value: string) =>
+    setTextStyle(props.role, field, value === "default" ? null : Number(value)).catch(unsaved);
   return (
     <View class="max-w-full flex-row flex-wrap items-center gap-2">
       <If when={fileSize() !== null}>
-        <Text class={`${uiText("xs")} text-muted-foreground`}>{`主题文件 ${fileSize()} pt`}</Text>
+        <Text class={`${uiText("xs")} text-muted-foreground`}>
+          {t("settings.appearance.themeFileSize", { size: fileSize()! })}
+        </Text>
       </If>
       <Choice
-        label={`${props.label}字号`}
-        items={TEXT_SIZES[props.role].map((size) => ({
-          value: String(size),
-          title: marked(`${size} pt`, size === DEFAULT_TYPOGRAPHY[props.role].size),
-        }))}
-        value={String(style().size)}
-        onChange={(value) => void change({ size: Number(value) })}
+        label={t("settings.appearance.fontSizeLabel", { role: props.label })}
+        class="min-w-36"
+        items={textChoices(props.role, "size")}
+        value={String(selected()?.size ?? "default")}
+        onChange={(value) => void change("size", value)}
       />
       <Choice
-        label={`${props.label}字重`}
-        items={TEXT_WEIGHTS.map((weight) => ({
-          value: String(weight),
-          title: marked(WEIGHT_NAMES[weight] ?? String(weight), weight === DEFAULT_TYPOGRAPHY[props.role].weight),
-        }))}
-        value={String(style().weight)}
-        onChange={(value) => void change({ weight: Number(value) })}
+        label={t("settings.appearance.fontWeightLabel", { role: props.label })}
+        class="min-w-44"
+        items={textChoices(props.role, "weight")}
+        value={String(selected()?.weight ?? "default")}
+        onChange={(value) => void change("weight", value)}
       />
     </View>
   );
 }
 
-/** The five accents as swatches, one chosen; distinguishes apply failure from save failure so retries work. */
+/** Accent swatches, one chosen; distinguishes apply failure from save failure so retries work. */
 function AccentSwatches() {
-  const saveFailed = signal(false);
   return (
-    <View class="flex-row gap-1.5" role="radiogroup" accessibilityLabel="强调色">
+    <View class="flex-row gap-1.5" role="radiogroup" accessibilityLabel={t("settings.appearance.accent")}>
       <Each of={ACCENTS}>
         {(a) => (
           <BaseButton
@@ -465,19 +584,13 @@ function AccentSwatches() {
             role="radio"
             selected={accent() === a().id}
             onPress={() => {
-              if (accent() === a().id && !saveFailed()) return;
               const result = setAccent(a().id);
               if (!result.ok) {
-                showToast(`强调色没有切换：${result.error}`, { tone: "error" });
+                showToast(t("settings.appearance.accentApplyFailed", { error: result.error }), { tone: "error" });
                 return;
               }
-              saveFailed.set(false);
-              result.saved.catch((error: unknown) => {
-                saveFailed.set(true);
-                unsaved(error);
-              });
+              result.saved.catch(unsaved);
             }}
-            tooltip={<TooltipText text={a().label} />}
             class="size-7 items-center justify-center rounded-full border-2 border-transparent selected:border-foreground/50"
           >
             <View
@@ -495,7 +608,10 @@ function openThemeFile(): void {
   void ensureThemeFile()
     .then((path) => openWithSystem(path))
     .catch((err: unknown) =>
-      showToast(`无法打开主题文件：${err instanceof Error ? err.message : String(err)}`, { tone: "error" }),
+      showToast(
+        t("settings.appearance.themeFileOpenFailed", { error: err instanceof Error ? err.message : String(err) }),
+        { tone: "error" },
+      ),
     );
 }
 
@@ -503,159 +619,217 @@ function openThemeFile(): void {
  * The theme variables JSON file (`${dataDir}/theme.json`, in place of custom CSS): supports colors,
  * `radius`, `font-ui`, `font-sans`, `font-mono`, and `font-size-{ui,reply,composer,code}`. Invalid entries keep the current theme.
  */
-function CustomThemeEditor() {
-  const draft = signal(untracked(customTheme).text);
-  const error = signal<string | null>(null);
+function CustomThemeEditor(props: {
+  dialogAlive: { current: boolean };
+  state: Signal<CustomThemeDraftState>;
+  reloadSeq: { current: number };
+}) {
   const filePath = themeFilePath();
+  const draft = () => props.state().draft;
   const draftChanged = () => draft() !== customTheme().text;
-  const canApply = () => draftChanged() || savedThemeRetryable();
   const apply = () => {
-    const result = applyCustomTheme(draft());
+    props.reloadSeq.current++;
+    const text = untracked(props.state).draft;
+    const result = applyCustomTheme(text);
     if (!result.ok) {
-      error.set(result.error);
+      props.state.set(failCustomThemeDraft(untracked(props.state), result.detail));
       return;
     }
-    error.set(null);
+    props.state.set(commitCustomThemeDraft(text));
     result.saved.catch(unsaved);
   };
   const reset = () => {
-    error.set(null);
-    draft.set("");
+    props.reloadSeq.current++;
+    props.state.set(resetCustomThemeDraft());
     resetCustomTheme().catch(unsaved);
   };
   const reload = () => {
-    void reloadThemeFile().then((result) => {
-      if (!result.ok) {
-        error.set(result.error);
+    const seq = ++props.reloadSeq.current;
+    const beforeState = untracked(props.state);
+    void readThemeFile().then((readResult) => {
+      if (!props.dialogAlive.current || seq !== props.reloadSeq.current || untracked(props.state) !== beforeState) {
         return;
       }
-      error.set(null);
-      draft.set(result.text);
-      showToast("已重新读取主题文件");
+      if (!readResult.ok) {
+        props.state.set(failCustomThemeDraft(beforeState, readResult.detail));
+        return;
+      }
+      const applied = applyCustomTheme(readResult.text, false);
+      if (!applied.ok) {
+        props.state.set(failCustomThemeDraft(beforeState, applied.detail));
+        return;
+      }
+      props.state.set(commitCustomThemeDraft(readResult.text));
+      showToast(t("settings.appearance.themeFileReloaded"));
     });
   };
-  const problem = () =>
-    error() ?? (savedThemeError() && !draftChanged() ? `已保存的主题没有生效：${savedThemeError()}` : null);
+  const problem = () => resolveCustomThemeProblem(props.state(), customTheme().text, savedThemeError());
   return (
     <View class="gap-2 border-t border-border py-3">
       <View class="gap-1">
-        <Text class={`${uiText("sm")} text-foreground`}>主题变量文件</Text>
-        <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
-          支持 theme（radius、font-ui、font-sans、font-mono、font-size-ui/reply/composer/code）与 light、dark 颜色变量
-        </Text>
+        <Text class={`${uiText("sm")} text-foreground`}>{t("settings.appearance.themeFile")}</Text>
+        <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.appearance.themeFileHint")}</Text>
         <If when={filePath}>{(p) => <Text class={`line-clamp-1 font-mono ${uiText(11)} text-faint`}>{p()}</Text>}</If>
       </View>
       <Input
-        accessibilityLabel="主题变量 JSON"
+        accessibilityLabel={t("settings.appearance.themeJsonLabel")}
         placeholder={CUSTOM_THEME_EXAMPLE}
         value={draft()}
         multiline
         onChange={({ value }) => {
-          draft.set(value);
-          error.set(null);
+          const current = untracked(props.state);
+          const next = editCustomThemeDraft(current, value, untracked(customTheme).text);
+          if (next !== current) {
+            props.reloadSeq.current++;
+            props.state.set(next);
+          }
         }}
         class="h-36 rounded-lg border border-input bg-card px-3 py-2 text-xs leading-[18px] text-foreground"
         style={{ fontFamily: codeFamily() }}
       />
       <If when={problem()}>{(p) => <Text class={`${uiText("xs", 400, 18)} text-destructive`}>{p()}</Text>}</If>
       <View class="flex-row flex-wrap gap-2">
-        <Button label="应用" variant="primary" disabled={!canApply()} onPress={apply} />
+        <Button label={t("common.apply")} variant="primary" disabled={!draftChanged()} onPress={apply} />
         <If when={filePath !== null}>
-          <Button label="打开文件" onPress={openThemeFile} />
-          <Button label="重新读取" onPress={reload} />
+          <Button label={t("common.openFile")} onPress={openThemeFile} />
+          <Button label={t("common.reload")} onPress={reload} />
         </If>
         <If when={customTheme().text !== "" || draft() !== ""}>
-          <Button label="恢复默认" onPress={reset} />
+          <Button label={t("common.restoreDefault")} onPress={reset} />
         </If>
       </View>
     </View>
   );
 }
 
-/** How Suco looks: the theme, the accent color, the theme variables and the text sizes. */
-function Appearance() {
+function densityOrWidthSaveFailed(error: unknown) {
+  showToast(t("settings.switchedUnsaved", { error: error instanceof Error ? error.message : String(error) }), {
+    tone: "error",
+  });
+}
+
+/** Theme, accent, conversation width, sidebar density and typography. */
+function Appearance(props: {
+  dialogAlive: { current: boolean };
+  themeDraft: Signal<CustomThemeDraftState>;
+  themeReloadSeq: { current: number };
+}) {
   return (
     <>
       <Group>
-        <Row label="主题">
-          <IconSegmented
-            label="主题"
-            value={appearance()}
+        <Row label={t("settings.appearance.theme")}>
+          <View class="max-w-full flex-row flex-wrap items-center gap-2">
+            <IconSegmented
+              label={t("settings.appearance.theme")}
+              value={appearance()}
+              options={[
+                { value: "system", label: t("common.systemDefault"), icon: "laptop" },
+                { value: "light", label: t("settings.appearance.themeLight"), icon: "sun" },
+                { value: "dark", label: t("settings.appearance.themeDark"), icon: "moon" },
+              ]}
+              onChange={(value) =>
+                setAppearance(value).catch((error: unknown) =>
+                  showToast(
+                    t("settings.appearance.appearanceSwitchedUnsaved", {
+                      error: error instanceof Error ? error.message : String(error),
+                    }),
+                    { tone: "error" },
+                  ),
+                )
+              }
+            />
+            <If when={appearanceCustomized()}>
+              <Button
+                label={t("common.restoreDefault")}
+                onPress={() => void resetAppearancePreference().catch(unsaved)}
+              />
+            </If>
+          </View>
+        </Row>
+        <Row label={t("settings.appearance.accent")}>
+          <View class="max-w-full flex-row flex-wrap items-center gap-2">
+            <AccentSwatches />
+            <If when={accentCustomized()}>
+              <Button
+                label={t("common.restoreDefault")}
+                onPress={() =>
+                  void resetAccent().catch((error: unknown) => {
+                    if (error instanceof AccentApplyError)
+                      showToast(t("settings.appearance.accentApplyFailed", { error: error.message }), {
+                        tone: "error",
+                      });
+                    else unsaved(error);
+                  })
+                }
+              />
+            </If>
+          </View>
+        </Row>
+        <Row label={t("settings.appearance.conversationWidth")}>
+          <Segmented
+            label={t("settings.appearance.conversationWidth")}
+            value={conversationWidthChoice()}
             options={[
-              { value: "system", label: "跟随系统", icon: "laptop" },
-              { value: "light", label: "浅色", icon: "sun" },
-              { value: "dark", label: "深色", icon: "moon" },
+              { value: "default", label: t("common.default") },
+              { value: "medium", label: t("settings.appearance.widthMedium") },
+              { value: "wide", label: t("settings.appearance.widthWide") },
+              { value: "full", label: t("settings.appearance.widthFull") },
             ]}
-            onChange={(value) =>
-              setAppearance(value).catch((error: unknown) =>
-                showToast(`外观已切换，但没有保存：${error instanceof Error ? error.message : String(error)}`, {
-                  tone: "error",
-                }),
-              )
-            }
+            onChange={(value) => void setConversationWidth(value).catch(densityOrWidthSaveFailed)}
           />
         </Row>
-        <Row label="强调色">
-          <AccentSwatches />
-        </Row>
-        <Row label="对话宽度">
+        <Row label={t("settings.appearance.sidebarDensity")}>
           <Segmented
-            label="对话宽度"
-            value={conversationWidth()}
+            label={t("settings.appearance.sidebarDensity")}
+            value={sidebarDensityChoice()}
             options={[
-              { value: "default", label: "默认" },
-              { value: "medium", label: "适中" },
-              { value: "wide", label: "较宽" },
-              { value: "full", label: "全宽" },
+              { value: "default", label: t("common.default") },
+              { value: "compact", label: t("settings.appearance.densityCompact") },
             ]}
-            onChange={(value) =>
-              void setConversationWidth(value).catch((error: unknown) =>
-                showToast(`已切换，但没有保存：${error instanceof Error ? error.message : String(error)}`, {
-                  tone: "error",
-                }),
-              )
-            }
+            onChange={(value) => void setSidebarDensity(value).catch(densityOrWidthSaveFailed)}
           />
         </Row>
       </Group>
-      <Group title="字体">
+      <Group title={t("settings.appearance.fontsGroup")}>
         <Each of={TEXT_ROLES}>
           {(r) => (
-            <Row label={r().label} hint={r().hint}>
-              <TextStyleControls role={r().role} label={r().label} />
+            <Row label={r().label()} hint={r().hint?.()}>
+              <TextStyleControls role={r().role} label={r().label()} />
             </Row>
           )}
         </Each>
-        <Row label="字体抗锯齿" hint="关闭系统笔画加粗，深色模式下更轻盈">
+        <Row label={t("settings.appearance.fontAntialiased")} hint={t("settings.appearance.fontAntialiasedHint")}>
           <Toggle
-            label="字体抗锯齿"
+            label={t("settings.appearance.fontAntialiased")}
             checked={fontAntialiased()}
             onChange={(value) =>
               void setFontAntialiased(value).catch((error: unknown) =>
-                showToast(`已切换，但没有保存：${error instanceof Error ? error.message : String(error)}`, {
-                  tone: "error",
-                }),
+                showToast(
+                  t("settings.switchedUnsaved", { error: error instanceof Error ? error.message : String(error) }),
+                  { tone: "error" },
+                ),
               )
             }
           />
         </Row>
-        <If when={!isDefaultTypography(typography()) || !fontAntialiased()}>
+        <If when={typographyCustomized()}>
           <View class="flex-row border-t border-border py-3">
             <Button
-              label="恢复默认"
+              label={t("common.restoreDefault")}
               onPress={() =>
                 void resetTypography().catch((error: unknown) =>
-                  showToast(`已恢复默认，但没有保存：${error instanceof Error ? error.message : String(error)}`, {
-                    tone: "error",
-                  }),
+                  showToast(
+                    t("settings.restoredUnsaved", { error: error instanceof Error ? error.message : String(error) }),
+                    { tone: "error" },
+                  ),
                 )
               }
             />
           </View>
         </If>
       </Group>
-      <Group title="自定义主题">
-        <CustomThemeEditor />
+      <Group title={t("settings.appearance.customThemeGroup")}>
+        <CustomThemeEditor dialogAlive={props.dialogAlive} state={props.themeDraft} reloadSeq={props.themeReloadSeq} />
       </Group>
     </>
   );
@@ -671,9 +845,10 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
   const titleEmptyState = () => {
     const avail = titleAvailability();
     if (avail.kind === "error") return { text: avail.message, error: true };
-    if (avail.kind === "loading" || avail.kind === "ready") return { text: "正在读取模型…", error: false };
-    if (avail.kind === "all_disabled") return { text: "没有可用的提供方，请到设置 › 提供方开启", error: false };
-    return { text: "没有可用模型", error: false };
+    if (avail.kind === "loading" || avail.kind === "ready")
+      return { text: t("settings.conversation.loadingModels"), error: false };
+    if (avail.kind === "all_disabled") return { text: t("settings.conversation.noEnabledProviders"), error: false };
+    return { text: t("settings.conversation.noAvailableModels"), error: false };
   };
   const model = () => {
     const chosen = settings().defaultModel;
@@ -694,13 +869,15 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
   };
   return (
     <>
-      <Group title="新对话">
-        <Row label="默认模型">
+      <Group title={t("settings.conversation.newSessionGroup")}>
+        <Row label={t("settings.conversation.defaultModel")}>
           <If
             when={model()}
             else={
               <Text class={`${uiText("xs")} text-faint`}>
-                {allDisabled() ? "没有可用的提供方，请到设置 › 提供方开启" : "没有可用模型"}
+                {allDisabled()
+                  ? t("settings.conversation.noEnabledProviders")
+                  : t("settings.conversation.noAvailableModels")}
               </Text>
             }
           >
@@ -715,10 +892,13 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
             )}
           </If>
         </Row>
-        <Row label="默认项目" hint="新对话默认在这里运行">
+        <Row label={t("settings.conversation.defaultProject")} hint={t("settings.conversation.defaultProjectHint")}>
           <Choice
-            label="默认项目"
-            items={[{ value: "", title: "无项目" }, ...projects().map((p) => ({ value: p.id, title: p.name }))]}
+            label={t("settings.conversation.defaultProject")}
+            items={[
+              { value: "", title: t("common.noProject") },
+              ...projects().map((p) => ({ value: p.id, title: p.name })),
+            ]}
             value={
               settings().defaultProjectId && orchestration().projects.has(settings().defaultProjectId!)
                 ? settings().defaultProjectId
@@ -728,10 +908,10 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
           />
         </Row>
       </Group>
-      <Group title="标题">
-        <Row label="自动生成标题" hint="首轮回复后用指定模型总结，关闭则截取首条消息">
+      <Group title={t("settings.conversation.titleGroup")}>
+        <Row label={t("settings.conversation.autoTitle")} hint={t("settings.conversation.autoTitleHint")}>
           <Toggle
-            label="自动生成标题"
+            label={t("settings.conversation.autoTitle")}
             checked={titleEnabled()}
             onChange={(checked) => {
               if (!checked) {
@@ -746,7 +926,7 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
           />
         </Row>
         <If when={titleEnabled()}>
-          <Row label="标题模型" hint={titleDisabledHint()}>
+          <Row label={t("settings.conversation.titleModel")} hint={titleDisabledHint()}>
             <If
               when={displayedTitleModel()}
               else={
@@ -774,10 +954,10 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
           </Row>
         </If>
       </Group>
-      <Group title="输入框">
-        <Row label="发送键" hint="Enter 发送时按 ⇧ Enter 换行">
+      <Group title={t("settings.conversation.composerGroup")}>
+        <Row label={t("settings.conversation.sendKey")} hint={t("settings.conversation.sendKeyHint")}>
           <Segmented
-            label="发送键"
+            label={t("settings.conversation.sendKey")}
             value={settings().sendKey}
             options={[
               { value: "enter", label: "Enter" },
@@ -786,19 +966,21 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
             onChange={(sendKey) => void updateSettings({ sendKey })}
           />
         </Row>
-        <Row label="Markdown 显示">
+        <Row label={t("settings.conversation.markdownDisplay")}>
           <Segmented
-            label="输入框 Markdown"
+            label={t("settings.conversation.markdownLabel")}
+            allowReselect
             value={composerSource() ? "source" : "formatted"}
             options={[
-              { value: "formatted", label: "实时排版" },
-              { value: "source", label: "源码" },
+              { value: "formatted", label: t("settings.conversation.markdownFormatted") },
+              { value: "source", label: t("settings.conversation.markdownSource") },
             ]}
             onChange={(value) =>
               setComposerSource(value === "source").catch((error: unknown) =>
-                showToast(`已切换，但没有保存：${error instanceof Error ? error.message : String(error)}`, {
-                  tone: "error",
-                }),
+                showToast(
+                  t("settings.switchedUnsaved", { error: error instanceof Error ? error.message : String(error) }),
+                  { tone: "error" },
+                ),
               )
             }
           />
@@ -809,35 +991,38 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
 }
 
 function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean): { text: string; tone: string } {
-  if (disabled) return { text: "已停用", tone: "text-faint" };
+  if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint" };
   switch (snapshot.status.state) {
     case "ready":
-      return { text: "已就绪", tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusReady"), tone: "text-muted-foreground" };
     case "not_logged_in":
-      return { text: "未登录", tone: "text-warning" };
+      return { text: t("settings.providers.statusNotLoggedIn"), tone: "text-warning" };
     case "not_installed":
-      return { text: "未安装", tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusNotInstalled"), tone: "text-muted-foreground" };
     case "version_too_old":
-      return { text: "版本过旧", tone: "text-warning" };
+      return { text: t("settings.providers.statusVersionTooOld"), tone: "text-warning" };
     case "checking":
-      return { text: "检测中…", tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusChecking"), tone: "text-muted-foreground" };
     case "error":
-      return { text: "检测失败", tone: "text-destructive" };
+      return { text: t("settings.providers.statusError"), tone: "text-destructive" };
   }
 }
 
 const copyUpdateCommand = (command: string) => {
   Clipboard.writeText(command).then(
-    () => showToast("已复制更新命令"),
-    (error: unknown) => showToast(`复制失败：${describeFailure(error)}`, { tone: "error" }),
+    () => showToast(t("settings.providers.copiedUpdateCommand")),
+    (error: unknown) => showToast(t("common.copyFailed", { error: describeFailure(error) }), { tone: "error" }),
   );
 };
 
-function Providers() {
-  const checking = signal(false);
-  const checkError = signal<string | null>(null);
-  const updating = signal<ReadonlySet<ProviderId>>(new Set());
-  const updateErrors = signal<ReadonlyMap<ProviderId, string>>(new Map());
+function Providers(props: {
+  dialogAlive: { current: boolean };
+  checking: Signal<boolean>;
+  checkError: Signal<unknown>;
+  updating: Signal<ReadonlySet<ProviderId>>;
+  updateErrors: Signal<ReadonlyMap<ProviderId, unknown>>;
+}) {
+  const { checking, checkError, updating, updateErrors, dialogAlive } = props;
   /** Pending toggle intents (`true` = enabled, `false` = disabled) serialized so rapid clicks never clobber each other. */
   const desiredToggles = signal<ReadonlyMap<ProviderId, boolean>>(new Map());
   const toggleQueue = new Map<ProviderId, boolean>();
@@ -868,14 +1053,14 @@ function Providers() {
     applyDisabledProviderOverrides(committedDisabled ?? settings().disabledProviders, desiredToggles());
 
   const setUpdating = (provider: ProviderId, on: boolean) => {
-    const next = new Set(updating());
+    const next = new Set(untracked(updating));
     if (on) next.add(provider);
     else next.delete(provider);
     updating.set(next);
   };
 
-  const setUpdateError = (provider: ProviderId, error: string | null) => {
-    const next = new Map(updateErrors());
+  const setUpdateError = (provider: ProviderId, error: unknown | null) => {
+    const next = new Map(untracked(updateErrors));
     if (error === null) next.delete(provider);
     else next.set(provider, error);
     updateErrors.set(next);
@@ -888,9 +1073,9 @@ function Providers() {
     try {
       await connection.request("providers.checkUpdates", {});
     } catch (error) {
-      if (alive) checkError.set(describeFailure(error));
+      if (dialogAlive.current) checkError.set(error);
     } finally {
-      if (alive) checking.set(false);
+      if (dialogAlive.current) checking.set(false);
     }
   };
 
@@ -950,13 +1135,24 @@ function Providers() {
     try {
       const result = await connection.request("providers.update", { provider });
       const name = providerDisplayName(provider, providers());
-      showToast(result.currentVersion ? `${name} 已更新至 ${result.currentVersion}` : `${name} 更新完成`);
+      showToast(
+        result.currentVersion
+          ? t("settings.providers.updatedTo", { name, version: result.currentVersion })
+          : t("settings.providers.updateDone", { name }),
+      );
     } catch (error) {
-      const msg = describeFailure(error);
-      if (alive) setUpdateError(provider, msg);
-      showToast(`更新 ${providerDisplayName(provider, providers())} 失败：${msg}`, { tone: "error" });
+      if (dialogAlive.current) setUpdateError(provider, error);
+      showToast(
+        t("settings.providers.updateFailed", {
+          name: providerDisplayName(provider, providers()),
+          error: describeFailure(error),
+        }),
+        {
+          tone: "error",
+        },
+      );
     } finally {
-      if (alive) setUpdating(provider, false);
+      if (dialogAlive.current) setUpdating(provider, false);
     }
   };
 
@@ -965,13 +1161,11 @@ function Providers() {
       <View class="gap-3">
         <View class="flex-row items-center justify-between gap-4">
           <View class="flex-1 gap-0.5">
-            <Text class={`${uiText("sm", 600)} text-foreground`}>提供方</Text>
-            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
-              开启或停用已接入的 Agent，并检查 CLI 更新
-            </Text>
+            <Text class={`${uiText("sm", 600)} text-foreground`}>{t("settings.providers.title")}</Text>
+            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.providers.subtitle")}</Text>
           </View>
           <Button
-            label={checking() ? "正在检查…" : "检查更新"}
+            label={checking() ? t("settings.providers.checkingUpdates") : t("settings.providers.checkUpdates")}
             busy={checking()}
             disabled={checking() || enabledProviders(providers(), effectiveDisabled()).length === 0}
             onPress={() => void checkAll()}
@@ -981,16 +1175,21 @@ function Providers() {
         <If when={checkError()}>
           {(error) => (
             <View selectable class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
-              <Text class={`${uiText("xs", 400, 18)} text-destructive`}>{`检查更新失败：${error()}`}</Text>
+              <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
+                {t("settings.providers.checkUpdatesFailed", { error: describeFailure(error()) })}
+              </Text>
             </View>
           )}
         </If>
 
-        <If when={providers()} else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>读取中…</Text>}>
+        <If
+          when={providers()}
+          else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
+        >
           {(list) => (
             <If
               when={list().length > 0}
-              else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>暂无已配置的提供方</Text>}
+              else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.empty")}</Text>}
             >
               <View class="overflow-hidden">
                 <View class="-mt-px">
@@ -1014,7 +1213,8 @@ function Providers() {
                         if (disabled()) return null;
                         const s = snapshot().status;
                         if (s.state === "error") return { text: s.message, error: true };
-                        if (s.state === "version_too_old") return { text: `最低要求版本 ${s.minimum}`, error: false };
+                        if (s.state === "version_too_old")
+                          return { text: t("settings.providers.minimumVersion", { minimum: s.minimum }), error: false };
                         if (s.state === "not_logged_in" || s.state === "not_installed")
                           return { text: s.message, error: false };
                         return null;
@@ -1034,7 +1234,10 @@ function Providers() {
                                   {(v) => <Text class={`font-mono ${uiText("xs")} text-faint`}>{`v${v()}`}</Text>}
                                 </If>
                                 <If when={!disabled() && isUpdating()}>
-                                  <View tooltip={`正在更新 ${name()}…`} class="h-5 w-5 items-center justify-center">
+                                  <View
+                                    tooltip={t("settings.providers.updatingTooltip", { name: name() })}
+                                    class="h-5 w-5 items-center justify-center"
+                                  >
                                     <DotMatrix size={12} />
                                   </View>
                                 </If>
@@ -1058,8 +1261,11 @@ function Providers() {
                                 <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
                                 <If when={upToDateVersion()}>
                                   {(latest) => (
-                                    <Text tooltip={`已是最新版本（${latest()}）`} class={`${uiText("xs")} text-faint`}>
-                                      已是最新
+                                    <Text
+                                      tooltip={t("settings.providers.upToDateTooltip", { version: latest() })}
+                                      class={`${uiText("xs")} text-faint`}
+                                    >
+                                      {t("settings.providers.upToDate")}
                                     </Text>
                                   )}
                                 </If>
@@ -1077,19 +1283,19 @@ function Providers() {
                               </If>
                             </View>
                             <Toggle
-                              label={`启用 ${name()}`}
+                              label={t("settings.providers.enableLabel", { name: name() })}
                               checked={!disabled()}
                               disabled={isUpdating()}
                               onChange={(checked) => toggleProvider(p(), checked)}
                             />
                           </View>
 
-                          <If when={update()?.error}>
+                          <If when={formatProviderUpdateError(update(), name())}>
                             {(err) => (
                               <View selectable class="pl-[30px]">
-                                <Text
-                                  class={`${uiText("xs", 400, 18)} text-destructive`}
-                                >{`检查更新失败：${err()}`}</Text>
+                                <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
+                                  {t("settings.providers.checkUpdatesFailed", { error: err() })}
+                                </Text>
                               </View>
                             )}
                           </If>
@@ -1097,7 +1303,9 @@ function Providers() {
                           <If when={updateErr()}>
                             {(err) => (
                               <View selectable class="pl-[30px]">
-                                <Text class={`${uiText("xs", 400, 18)} text-destructive`}>{`更新失败：${err()}`}</Text>
+                                <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
+                                  {t("settings.providers.updateErrorRow", { error: describeFailure(err()) })}
+                                </Text>
                               </View>
                             )}
                           </If>
@@ -1115,28 +1323,35 @@ function Providers() {
   );
 }
 
+const providerItems = () => [
+  { value: "", title: t("settings.permissions.followDefault") },
+  ...PERMISSION_ORDER.map((m) => ({ value: m, title: PERMISSION_LABELS[m] })),
+];
+
 function Permissions() {
-  const providerItems = [
-    { value: "", title: "跟随默认" },
-    ...PERMISSION_ORDER.map((m) => ({ value: m, title: PERMISSION_LABELS[m] })),
-  ];
   const providerMode = (p: ProviderId) =>
     providerPermissionOverride(settings().providerPermissionModes, p) ?? settings().defaultPermissionMode;
   return (
     <>
       <Group>
         {/* What the chosen mode allows, under it; the conversation's own mode is switched in its composer. */}
-        <Row label="默认权限" hint={PERMISSION_HINTS[settings().defaultPermissionMode]}>
+        <Row
+          label={t("settings.permissions.defaultPermission")}
+          hint={PERMISSION_HINTS[settings().defaultPermissionMode]}
+        >
           <Choice
-            label="默认权限"
+            label={t("settings.permissions.defaultPermission")}
             items={PERMISSION_ORDER.map((m) => ({ value: m, title: PERMISSION_LABELS[m] }))}
             value={settings().defaultPermissionMode}
             onChange={(value) => void updateSettings({ defaultPermissionMode: value as PermissionMode })}
           />
         </Row>
       </Group>
-      <Group title="各 Provider">
-        <If when={providers()} else={<Text class={`px-4 py-3 ${uiText("sm")} text-muted-foreground`}>读取中…</Text>}>
+      <Group title={t("settings.permissions.perProviderGroup")}>
+        <If
+          when={providers()}
+          else={<Text class={`px-4 py-3 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
+        >
           {(list) => {
             const active = () => enabledProviders(list(), settings().disabledProviders);
             return (
@@ -1144,7 +1359,7 @@ function Permissions() {
                 when={active().length > 0}
                 else={
                   <Text class={`px-4 py-3 ${uiText("sm")} text-muted-foreground`}>
-                    没有可用的提供方，请到设置 › 提供方开启
+                    {t("settings.conversation.noEnabledProviders")}
                   </Text>
                 }
               >
@@ -1154,10 +1369,14 @@ function Permissions() {
                     const name = () => providerDisplayName(p(), [snapshot()]);
                     const native = () => providerNativeModeLabel(p(), providerMode(p()), [snapshot()]);
                     return (
-                      <Row label={name()} hint={native() ? `原生设置：${native()}` : undefined} mono>
+                      <Row
+                        label={name()}
+                        hint={native() ? t("settings.permissions.nativeSetting", { label: native()! }) : undefined}
+                        mono
+                      >
                         <Choice
-                          label={`${name()} 的默认模式`}
-                          items={providerItems}
+                          label={t("settings.permissions.providerDefaultLabel", { name: name() })}
+                          items={providerItems()}
                           value={providerPermissionOverride(settings().providerPermissionModes, p()) ?? ""}
                           onChange={(value) =>
                             void updateSettings({
@@ -1175,14 +1394,17 @@ function Permissions() {
           }}
         </If>
       </Group>
-      <Group title="委派">
-        <Row label="被委派模型的权限" hint="新建子会话的默认权限">
+      <Group title={t("settings.permissions.delegationGroup")}>
+        <Row
+          label={t("settings.permissions.delegationPermission")}
+          hint={t("settings.permissions.delegationPermissionHint")}
+        >
           <Segmented
-            label="被委派模型的权限"
+            label={t("settings.permissions.delegationPermission")}
             value={settings().delegationPermission}
             options={[
-              { value: "inherit", label: "与当前对话相同" },
-              { value: "ask", label: "始终审批" },
+              { value: "inherit", label: t("settings.permissions.delegationInherit") },
+              { value: "ask", label: t("settings.permissions.delegationAsk") },
             ]}
             onChange={(delegationPermission) => void updateSettings({ delegationPermission })}
           />
@@ -1206,9 +1428,11 @@ function Data() {
   const exportTo = async () => {
     let folder: string | null;
     try {
-      folder = await Folders.pick("导出到", "导出");
+      folder = await Folders.pick(t("settings.data.exportDialogTitle"), t("common.export"));
     } catch (error) {
-      showToast(`打不开文件夹选择窗口：${error instanceof Error ? error.message : String(error)}`, { tone: "error" });
+      showToast(t("settings.data.pickerFailed", { error: error instanceof Error ? error.message : String(error) }), {
+        tone: "error",
+      });
       return;
     }
     if (!folder) return;
@@ -1219,86 +1443,140 @@ function Data() {
   return (
     <>
       <Group>
-        <Row label="对话保存位置" hint={dataDir ?? "未知"}>
-          <Button label="打开" disabled={dataDir === null} onPress={() => dataDir && openWithSystem(dataDir)} />
+        <Row label={t("settings.data.storageLocation")} hint={dataDir ?? t("common.unknown")}>
+          <Button
+            label={t("common.open")}
+            disabled={dataDir === null}
+            onPress={() => dataDir && openWithSystem(dataDir)}
+          />
         </Row>
-        <Row label="保留对话" hint="超过期限没有活动的对话自动归档，置顶的除外">
+        <Row label={t("settings.data.retention")} hint={t("settings.data.retentionHint")}>
           <Segmented
-            label="保留对话"
+            label={t("settings.data.retention")}
             value={settings().retention}
             options={[
-              { value: "30", label: "30 天" },
-              { value: "90", label: "90 天" },
-              { value: "forever", label: "一直保留" },
+              { value: "30", label: t("settings.data.retention30") },
+              { value: "90", label: t("settings.data.retention90") },
+              { value: "forever", label: t("settings.data.retentionForever") },
             ]}
             onChange={(retention) => void updateSettings({ retention })}
           />
         </Row>
-        <Row label="导出全部对话" hint="包含委派记录，每个对话一个 Markdown 文件">
-          <Button label="导出…" busy={exporting()} onPress={() => void exportTo()} />
+        <Row label={t("settings.data.exportAll")} hint={t("settings.data.exportAllHint")}>
+          <Button label={t("common.exportEllipsis")} busy={exporting()} onPress={() => void exportTo()} />
         </Row>
-        <Row label="清除执行环境数据" hint="删除所有设备共享的对话并恢复默认设置，无法恢复">
-          <Button label="清除…" variant="destructive-outline" onPress={() => void clearEnvironment()} />
+        <Row label={t("settings.data.clearEnv")} hint={t("settings.data.clearEnvHint")}>
+          <Button
+            label={t("common.clearEllipsis")}
+            variant="destructive-outline"
+            onPress={() => void clearEnvironment()}
+          />
         </Row>
       </Group>
-      <Text class={`-mt-5 ${uiText("xs")} text-faint`}>Suco 不收集使用数据。</Text>
+      <Text class={`-mt-5 ${uiText("xs")} text-faint`}>{t("settings.data.noTelemetry")}</Text>
     </>
+  );
+}
+
+const previewOptions = (): readonly { value: DevUpdatePreviewMode; label: string }[] => [
+  { value: "off", label: t("settings.about.previewOff") },
+  { value: "available", label: t("settings.about.previewAvailable") },
+  { value: "downloading35", label: "35%" },
+  { value: "downloading75", label: "75%" },
+  { value: "failed", label: t("settings.about.previewFailed") },
+  { value: "downloaded", label: t("settings.about.previewReady") },
+];
+
+const providerPreviewOptions = (): readonly { value: DevProviderUpdatePreviewMode; label: string }[] => [
+  { value: "off", label: t("settings.about.previewOff") },
+  { value: "single", label: t("settings.about.previewSingle") },
+  { value: "multiple", label: t("settings.about.previewMultiple") },
+];
+
+function copyVersionInfo(): void {
+  const text = formatDiagnosticVersionInfo({
+    environment: APP_ENVIRONMENT,
+    version: APP_VERSION,
+    build: APP_BUILD,
+    protocolVersion: PROTOCOL_VERSION,
+    nshVersion: NSH_RUNTIME_VERSION,
+    hostNodeVersion: connection.hostNodeVersion,
+  });
+  Clipboard.writeText(text).then(
+    (result) => {
+      if (result === "failed") {
+        showToast(t("settings.about.versionCopyFailed", { error: t("common.unknownReason") }), { tone: "error" });
+        return;
+      }
+      showToast(t("settings.about.versionCopied"));
+    },
+    (error: unknown) => {
+      showToast(t("settings.about.versionCopyFailed", { error: describeFailure(error) }), { tone: "error" });
+    },
   );
 }
 
 function About() {
   const devPreview = isDevUpdatePreviewAllowed();
-  const previewOptions: readonly { value: DevUpdatePreviewMode; label: string }[] = [
-    { value: "off", label: "关闭" },
-    { value: "available", label: "可下载" },
-    { value: "downloading35", label: "35%" },
-    { value: "downloading75", label: "75%" },
-    { value: "failed", label: "失败" },
-    { value: "downloaded", label: "已就绪" },
-  ];
-  const providerPreviewOptions: readonly { value: DevProviderUpdatePreviewMode; label: string }[] = [
-    { value: "off", label: "关闭" },
-    { value: "single", label: "单个" },
-    { value: "multiple", label: "多个" },
-  ];
   return (
     <>
       <Group>
-        <Row label="Suco" hint={`版本 ${APP_VERSION}`}>
-          <If when={updatesConfigured()}>
-            <Button label="检查更新…" onPress={checkForUpdatesNow} />
-          </If>
+        <Row
+          label={aboutProductTitle(APP_ENVIRONMENT)}
+          hint={t("settings.about.version", { version: APP_VERSION, build: APP_BUILD })}
+        >
+          <View class="flex-row flex-wrap items-center gap-2">
+            <BaseButton
+              accessibilityLabel={t("settings.about.copyVersion")}
+              tooltip={<TooltipText text={t("settings.about.copyVersion")} />}
+              onPress={copyVersionInfo}
+              class={`min-h-7 shrink-0 flex-row items-center justify-center gap-1.5 rounded-[6px] px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS}`}
+            >
+              <Icon name="copy" size={12} />
+              <Text class={uiText(12, 500)}>{t("settings.about.copyShort")}</Text>
+            </BaseButton>
+            <If when={updatesConfigured()}>
+              <Button label={t("settings.about.checkUpdates")} onPress={checkForUpdatesNow} />
+            </If>
+          </View>
         </Row>
         <If when={updatesConfigured()}>
-          <Row label="自动更新" hint="发现新版本时在后台下载，退出 Suco 时安装">
-            <Toggle label="自动更新" checked={updates().prefs.auto} onChange={(on) => updateActions.setAuto(on)} />
+          <Row label={t("settings.about.autoUpdate")} hint={t("settings.about.autoUpdateHint")}>
+            <Toggle
+              label={t("settings.about.autoUpdate")}
+              checked={updates().prefs.auto}
+              onChange={(on) => updateActions.setAuto(on)}
+            />
           </Row>
         </If>
+        <Row label={t("settings.about.onboarding")} hint={t("settings.about.onboardingHint")}>
+          <Button label={t("settings.about.replayOnboarding")} onPress={replayOnboarding} />
+        </Row>
       </Group>
       <If when={devPreview}>
-        <Group title="开发预览">
-          <Row label="更新图标状态" hint="仅开发模式显示，用于验证侧栏果汁杯与重启弹窗">
+        <Group title={t("settings.about.devPreviewGroup")}>
+          <Row label={t("settings.about.updateIconState")} hint={t("settings.about.updateIconStateHint")}>
             <Segmented
-              label="更新图标状态"
+              label={t("settings.about.updateIconState")}
               value={devUpdatePreviewMode()}
-              options={previewOptions}
+              options={previewOptions()}
               onChange={(mode) => setDevUpdatePreview(mode)}
             />
           </Row>
           <If when={devUpdatePreviewMode() === "downloaded"}>
-            <Row label="模拟运行中会话" hint="开启后重启确认弹窗会显示中断提醒">
+            <Row label={t("settings.about.simulateRunning")} hint={t("settings.about.simulateRunningHint")}>
               <Toggle
-                label="模拟运行中会话"
+                label={t("settings.about.simulateRunning")}
                 checked={devPreviewRunningTurns() > 0}
                 onChange={(on) => devPreviewRunningTurns.set(on ? 1 : 0)}
               />
             </Row>
           </If>
-          <Row label="预览提供方更新图标" hint="仅开发模式显示，用于验证侧栏提供方更新图标">
+          <Row label={t("settings.about.previewProviderUpdate")} hint={t("settings.about.previewProviderUpdateHint")}>
             <Segmented
-              label="预览提供方更新图标"
+              label={t("settings.about.previewProviderUpdate")}
               value={devProviderUpdatePreviewMode()}
-              options={providerPreviewOptions}
+              options={providerPreviewOptions()}
               onChange={(mode) => setDevProviderUpdatePreview(mode)}
             />
           </Row>
@@ -1308,30 +1586,11 @@ function About() {
   );
 }
 
-/** What stands in the way of a key, said in a line under the shortcut. */
-function problemText(problem: KeyProblem, keys: string): string {
-  switch (problem.kind) {
-    case "needsModifier":
-      return "需要搭配 ⌘、⌃ 或 ⌥";
-    case "fixed":
-      return "Esc 固定用于停止和关闭";
-    case "reserved":
-      return `${keymap.label(keys)} 用于${problem.use}`;
-    case "conflict":
-      return `${keymap.label(keys)} 已用于「${shortcutDef(problem.with).label}」`;
-    case "invalid":
-      return "无法识别这个按键";
-  }
-}
-
-/** Under a shortcut: why its new key was not taken, and for a key another one has, that key to take it over with. */
-type ShortcutNotice = { id: ShortcutId; text: string; replace?: string };
-
 const saveShortcuts = (bindings: Bindings) => setShortcuts(bindings).catch(unsaved);
 
 /** The shortcuts: each one's key, pressed to record a new one; Esc's is fixed. */
-function Shortcuts() {
-  const notice = signal<ShortcutNotice | null>(null);
+function Shortcuts(props: { notice: Signal<ShortcutNotice | null> }) {
+  const { notice } = props;
   cleanup(() => recordingShortcut.set(null));
   const resetAll = () => {
     notice.set(null);
@@ -1343,7 +1602,7 @@ function Shortcuts() {
         <Each of={SHORTCUTS}>{(s) => <ShortcutRow def={s()} notice={notice} save={saveShortcuts} />}</Each>
         <Each of={FIXED_SHORTCUTS}>
           {(f) => (
-            <Row label={f().label} hint="固定，也用于关闭菜单和弹窗">
+            <Row label={f().label} hint={t("settings.shortcuts.fixedHint")}>
               <KeyChip text={keymap.label(f().keys)} />
             </Row>
           )}
@@ -1351,7 +1610,7 @@ function Shortcuts() {
       </Group>
       <If when={!isDefaultBindings(shortcuts())}>
         <View class="-mt-5 flex-row border-t border-border py-3">
-          <Button label="全部恢复默认" onPress={resetAll} />
+          <Button label={t("common.restoreAllDefaults")} onPress={resetAll} />
         </View>
       </If>
     </>
@@ -1370,15 +1629,16 @@ function KeyChip(props: { text: string; faint?: boolean }) {
 /** What global summon's key does now, under it. */
 function summonHint(): { text: string; error: boolean } | undefined {
   const state = summonState();
-  if (state.kind === "taken") return { text: "已被其他应用占用，未生效", error: true };
-  if (state.kind === "failed") return { text: `未生效：${state.error}`, error: true };
-  if (state.kind === "active") return { text: "在任何应用里按下都会打开 Suco", error: false };
+  if (state.kind === "taken") return { text: t("settings.shortcuts.summonTaken"), error: true };
+  if (state.kind === "failed")
+    return { text: t("settings.shortcuts.summonFailed", { error: state.error }), error: true };
+  if (state.kind === "active") return { text: t("settings.shortcuts.summonActive"), error: false };
   return undefined;
 }
 
 function ShortcutRow(props: {
   def: ShortcutDef;
-  notice: ReturnType<typeof signal<ShortcutNotice | null>>;
+  notice: Signal<ShortcutNotice | null>;
   save: (bindings: Bindings) => Promise<void>;
 }) {
   const id = props.def.id;
@@ -1410,11 +1670,7 @@ function ShortcutRow(props: {
     if (pressed === "backspace" || pressed === "delete") return void props.save(clearBinding(shortcuts(), id));
     const result = rebind(shortcuts(), id, pressed);
     if (result.ok) return void props.save(result.bindings);
-    props.notice.set({
-      id,
-      text: problemText(result.problem, pressed),
-      ...(result.problem.kind === "conflict" ? { replace: pressed } : {}),
-    });
+    props.notice.set({ id, kind: "problem", problem: result.problem, keys: pressed });
   };
   const replace = (pressed: string) => {
     props.notice.set(null);
@@ -1425,33 +1681,29 @@ function ShortcutRow(props: {
     props.notice.set(null);
     const result = resetBinding(shortcuts(), id);
     if (result.ok) return void props.save(result.bindings);
-    const def = props.def.defaultKeys;
-    props.notice.set({
-      id,
-      text: problemText(result.problem, def),
-      ...(result.problem.kind === "conflict" ? { replace: def } : {}),
-    });
+    props.notice.set({ id, kind: "problem", problem: result.problem, keys: props.def.defaultKeys });
   };
   const hint = () => {
     const n = mine();
-    if (n) return { text: n.text, error: true };
-    if (recording()) return { text: "按下新的组合键，Esc 取消，Delete 清除", error: false };
+    if (n) return { text: formatShortcutNotice(n, (k) => keymap.label(k)), error: true };
+    if (recording()) return { text: t("settings.shortcuts.recordingHint"), error: false };
     if (props.def.global && keys() !== null) return summonHint();
     return undefined;
   };
+  const replaceKey = () => shortcutNoticeReplaceKey(mine());
   return (
     <Row label={props.def.label} hint={hint()?.text} error={hint()?.error}>
       <View class="flex-row items-center gap-1.5">
-        <If when={mine()?.replace}>
+        <If when={replaceKey()}>
           {(pressed) => (
             <>
-              <Button label="替换" variant="primary" onPress={() => replace(pressed())} />
-              <Button label="取消" variant="secondary" onPress={() => props.notice.set(null)} />
+              <Button label={t("common.replace")} variant="primary" onPress={() => replace(pressed())} />
+              <Button label={t("common.cancel")} variant="secondary" onPress={() => props.notice.set(null)} />
             </>
           )}
         </If>
-        <If when={!mine()?.replace && !isDefaultBinding(shortcuts(), id) && !recording()}>
-          <Button label="恢复默认" variant="ghost" onPress={reset} />
+        <If when={!replaceKey() && !isDefaultBinding(shortcuts(), id) && !recording()}>
+          <Button label={t("common.restoreDefault")} variant="ghost" onPress={reset} />
         </If>
         <View
           captureKeys={recording() ? "all" : "none"}
@@ -1463,7 +1715,7 @@ function ShortcutRow(props: {
             if (r.kind === "modifier" || (r.kind === "keys" && r.keys === "escape")) return;
             if (r.kind === "unsupported") {
               stop();
-              props.notice.set({ id, text: `不支持这个键：${r.key}` });
+              props.notice.set({ id, kind: "unsupported", key: r.key });
               return;
             }
             take(r.keys);
@@ -1471,8 +1723,8 @@ function ShortcutRow(props: {
         >
           <BaseButton
             ref={(node) => (chip = node)}
-            accessibilityLabel={`${props.def.label}的快捷键`}
-            accessibilityValue={{ text: keys() === null ? "未设置" : keymap.label(keys()!) }}
+            accessibilityLabel={t("settings.shortcuts.keyLabel", { label: props.def.label })}
+            accessibilityValue={{ text: keys() === null ? t("settings.shortcuts.unset") : keymap.label(keys()!) }}
             selected={recording()}
             onPress={start}
             class="h-7 min-w-[64px] items-center justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent selected:border-primary"
@@ -1480,7 +1732,11 @@ function ShortcutRow(props: {
             <Text
               class={`${uiText("xs")} tabular-nums ${recording() ? "text-primary" : keys() === null ? "text-faint" : "text-foreground"}`}
             >
-              {recording() ? "请按键" : keys() === null ? "未设置" : keymap.label(keys()!)}
+              {recording()
+                ? t("settings.shortcuts.pressKey")
+                : keys() === null
+                  ? t("settings.shortcuts.unset")
+                  : keymap.label(keys()!)}
             </Text>
           </BaseButton>
         </View>
@@ -1502,30 +1758,30 @@ function PermissionRow() {
   };
   const hint = (): { text: string; error?: boolean } => {
     const s = permissionState();
-    if (s.kind === "loading") return { text: "正在读取" };
-    if (s.kind === "failed") return { text: `读取失败：${s.error}`, error: true };
+    if (s.kind === "loading") return { text: t("settings.notifications.reading") };
+    if (s.kind === "failed") return { text: t("settings.notifications.readFailed", { error: s.error }), error: true };
     switch (s.permission) {
       case "granted":
-        return { text: "已允许" };
+        return { text: t("settings.notifications.granted") };
       case "default":
-        return { text: "尚未允许，Suco 还不能发送系统通知" };
+        return { text: t("settings.notifications.notGranted") };
       case "denied":
-        return { text: "已拒绝，可在系统设置的通知里为 Suco 打开", error: true };
+        return { text: t("settings.notifications.denied"), error: true };
       case "unavailable":
-        return { text: "当前版本无法发送系统通知（未签名的开发版只能显示应用内提示）", error: true };
+        return { text: t("settings.notifications.unavailable"), error: true };
     }
   };
   return (
-    <Row label="系统通知" hint={hint().text} error={hint().error}>
+    <Row label={t("settings.notifications.system")} hint={hint().text} error={hint().error}>
       <If
         when={
           permissionState().kind === "known" && (permissionState() as { permission: string }).permission === "default"
         }
       >
-        <Button label="允许通知" busy={asking()} onPress={() => void ask()} />
+        <Button label={t("settings.notifications.allow")} busy={asking()} onPress={() => void ask()} />
       </If>
       <If when={permissionState().kind === "failed"}>
-        <Button label="重试" onPress={() => void refreshNotificationPermission()} />
+        <Button label={t("common.retry")} onPress={() => void refreshNotificationPermission()} />
       </If>
     </Row>
   );
@@ -1549,14 +1805,14 @@ function Notifications() {
       <Group>
         <PermissionRow />
       </Group>
-      <Group title="通知内容">
-        {prefToggle("done", "任务完成", "运行结束，委派完成或失败")}
-        {prefToggle("decision", "需要你决定", "待审批和等你回答的问题")}
-        {prefToggle("quota", "额度提醒", "额度用到 80% 和 95% 时")}
+      <Group title={t("settings.notifications.contentGroup")}>
+        {prefToggle("done", t("settings.notifications.done"), t("settings.notifications.doneHint"))}
+        {prefToggle("decision", t("settings.notifications.decision"), t("settings.notifications.decisionHint"))}
+        {prefToggle("quota", t("settings.notifications.quota"), t("settings.notifications.quotaHint"))}
       </Group>
-      <Group title="方式">
-        {prefToggle("onlyInBackground", "只在 Suco 不在前台时通知")}
-        {prefToggle("sound", "提示音")}
+      <Group title={t("settings.notifications.deliveryGroup")}>
+        {prefToggle("onlyInBackground", t("settings.notifications.onlyInBackground"))}
+        {prefToggle("sound", t("settings.notifications.sound"))}
       </Group>
     </>
   );

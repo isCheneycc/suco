@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ProviderSnapshot } from "@suco/protocol";
+import type { ProviderSnapshot, ProviderUpdateReasonCode } from "@suco/protocol";
+import { withFallbackLocale } from "./i18n.ts";
 import {
   applyDisabledProviderOverrides,
   enabledProviders,
   fallbackProviderName,
+  formatProviderUpdateError,
+  formatProviderUpdateReason,
   isProviderDisabled,
   isProviderUpToDate,
   providerAccent,
@@ -328,4 +331,131 @@ test("updatableProviders and providerUpdateButtonLabel filter disabled/errored/c
 
   assert.deepEqual(updatableProviders(snapshots, ["codex", "antigravity"]), []);
   assert.equal(providerUpdateButtonLabel(updatableProviders(snapshots, ["codex", "antigravity"])), null);
+});
+
+test("structured mcpStatusHintCode and nativeModeDescriptors localize reactively on locale switch", () => {
+  const agy: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    provider: "antigravity",
+    displayName: "Antigravity",
+    capabilities: {
+      ...SNAPSHOTS[2]!.capabilities,
+      mcpStatus: false,
+      mcpStatusHint: "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看",
+      mcpStatusHintCode: "antigravity_acp_unsupported",
+      nativeModes: { full: "default (会话内自动批准)", ask: "default" },
+      nativeModeDescriptors: { full: { mode: "default", noteCode: "session_auto_approve" } },
+    },
+  };
+
+  withFallbackLocale("en", () => {
+    assert.deepEqual(providerMcpStatusCapability("antigravity", [agy]), {
+      state: "unsupported",
+      hint: "Live status unavailable. Run agy in your terminal and use /mcp to check.",
+    });
+    assert.equal(providerNativeModeLabel("antigravity", "full", [agy]), "default (auto-approved in session)");
+    assert.equal(providerNativeModeLabel("antigravity", "ask", [agy]), "default");
+  });
+
+  withFallbackLocale("zh-CN", () => {
+    assert.deepEqual(providerMcpStatusCapability("antigravity", [agy]), {
+      state: "unsupported",
+      hint: "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看",
+    });
+    assert.equal(providerNativeModeLabel("antigravity", "full", [agy]), "default (会话内自动批准)");
+  });
+});
+
+test("formatProviderUpdateReason and formatProviderUpdateError translate all structured codes in zh-CN and en while preserving diagnostics", () => {
+  const allReasonCodes: ProviderUpdateReasonCode[] = [
+    "homebrew",
+    "external_or_readonly",
+    "not_standalone_binary",
+    "not_writable_manual",
+    "managed_global",
+    "managed_project",
+    "managed_env",
+    "managed_by",
+    "npm_not_found",
+    "dir_not_writable_manual",
+    "npm_unconfirmed",
+    "npm_global_not_writable",
+    "external_tool",
+    "project_launcher_script",
+    "not_writable_tool",
+    "unsupported_path",
+  ];
+  for (const code of allReasonCodes) {
+    const params = { path: "/opt/cli/bin/codex", manager: "pnpm" };
+    const en = withFallbackLocale("en", () => formatProviderUpdateReason(code, params, "Codex", "fallback"));
+    const zh = withFallbackLocale("zh-CN", () => formatProviderUpdateReason(code, params, "Codex", "fallback"));
+    assert.ok(en && !en.includes("%{") && en.includes("/opt/cli/bin/codex"), `en ${code}: ${en}`);
+    assert.ok(zh && !zh.includes("%{") && zh.includes("/opt/cli/bin/codex"), `zh ${code}: ${zh}`);
+    assert.notEqual(en, "fallback");
+    assert.notEqual(zh, "fallback");
+    assert.equal(/[\u4e00-\u9fff]/.test(en), false, `en ${code} leaked Chinese: ${en}`);
+  }
+
+  // Missing required params safely falls back instead of rendering raw placeholders.
+  assert.equal(
+    withFallbackLocale("en", () =>
+      formatProviderUpdateReason("managed_by", { path: "/p" }, "Codex", "legacy fallback"),
+    ),
+    "legacy fallback",
+  );
+
+  // providerInlineUpdateAction uses localized reason in both tooltip and action.reason.
+  const action = withFallbackLocale("en", () =>
+    providerInlineUpdateAction(
+      {
+        latestVersion: "0.200.0",
+        hasUpdate: true,
+        canUpdate: false,
+        updateCommand: "brew upgrade codex",
+        reason: "当前运行的 Codex 位于 Homebrew 目录（/opt/homebrew/bin/codex），请使用 Homebrew 更新。",
+        reasonCode: "homebrew",
+        reasonParams: { path: "/opt/homebrew/bin/codex" },
+        checkedAt: 1,
+        error: null,
+      },
+      "Codex",
+    ),
+  );
+  assert.equal(action?.kind, "copy");
+  assert.ok(action?.kind === "copy" && action.reason?.includes("Homebrew directory (/opt/homebrew/bin/codex)"));
+  assert.equal(/[\u4e00-\u9fff]/.test(action?.tooltip ?? ""), false);
+
+  // Upstream update errors: structured codes localize, raw HTTP/network errors pass through verbatim.
+  assert.equal(
+    withFallbackLocale("en", () =>
+      formatProviderUpdateError(
+        {
+          error: "暂不支持当前平台（win32/x64）的 Antigravity 版本检查",
+          errorCode: "unsupported_platform",
+          errorParams: { target: "win32/x64" },
+        },
+        "Antigravity",
+      ),
+    ),
+    "Antigravity version checks are not supported on this platform (win32/x64)",
+  );
+  assert.equal(
+    withFallbackLocale("en", () =>
+      formatProviderUpdateError(
+        {
+          error: "上游返回的版本格式无法解析（https://example.invalid/m.json）",
+          errorCode: "invalid_version_format",
+          errorParams: { url: "https://example.invalid/m.json" },
+        },
+        "Codex",
+      ),
+    ),
+    "Could not parse upstream version response (https://example.invalid/m.json)",
+  );
+  assert.equal(
+    withFallbackLocale("en", () =>
+      formatProviderUpdateError({ error: "HTTP 503 (https://registry.npmjs.org)" }, "Codex"),
+    ),
+    "HTTP 503 (https://registry.npmjs.org)",
+  );
 });

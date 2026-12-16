@@ -4,8 +4,11 @@
 // owns the list); this holds where it stands, for the delegations Tab or the conversation to show.
 import { signal } from "nsh";
 import type { Task } from "@suco/protocol";
+import { describeFailure } from "../../services/host.ts";
 import { loadOlder, retryConversation } from "../../stores/conversations.ts";
+import { panel, revealMain } from "../../layouts/panels.ts";
 import { drawers, mainView, openThread } from "../../stores/ui.ts";
+import { t } from "../../platform/i18n.ts";
 
 /** What is located: a delegation's block (by its task), or a recorded message. */
 export type LocateTarget = { kind: "task"; taskId: string; number: number } | { kind: "item"; itemId: string };
@@ -18,7 +21,7 @@ export type Locating = {
 } & (
   | { phase: "loading" }
   /** `retry`: what trying again does (load the history again, or the older page that failed); `null`: it cannot help. */
-  | { phase: "failed"; error: string; retry: "history" | "older" | null }
+  | { phase: "failed"; error: unknown; retry: "history" | "older" | null }
   /** Loaded back to the first page, and it is not there. */
   | { phase: "notFound" }
 );
@@ -34,6 +37,8 @@ function locate(target: LocateTarget, threadId: string, ordinal: number): void {
   if (view.kind !== "thread" || view.threadId !== threadId) openThread(threadId);
   // As a drawer the sidebar (where ⌘K may have been opened from) covers the conversation: out of the way.
   else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
+  // Only explicit navigation may uncover main. Late history pages must never take the keys from a newer tab.
+  if (panel().coversMain) revealMain();
   locating.set({ target, threadId, ordinal, phase: "loading" });
 }
 
@@ -54,7 +59,7 @@ export function retryLocate(): void {
   // message list would see the old failure still there and stop again at once.
   if (retry === "history") retryConversation(threadId);
   else void loadOlder(threadId);
-  locating.set({ target, threadId, ordinal, phase: "loading" });
+  locate(target, threadId, ordinal);
 }
 
 /**
@@ -83,4 +88,20 @@ export function locatingHere<K extends LocateTarget["kind"]>(
     return null;
   }
   return current as Locating & { target: Extract<LocateTarget, { kind: K }> };
+}
+
+export function locateLabel(current: Locating): string {
+  const number = current.target.kind === "task" ? current.target.number : null;
+  switch (current.phase) {
+    case "loading":
+      return number === null ? t("delegations.locateMessageLoading") : t("delegations.locateTaskLoading", { number });
+    case "failed": {
+      const error = describeFailure(current.error);
+      return number === null
+        ? t("delegations.locateMessageFailed", { error })
+        : t("delegations.locateTaskFailed", { number, error });
+    }
+    case "notFound":
+      return number === null ? t("delegations.locateMessageNotFound") : t("delegations.locateTaskNotFound", { number });
+  }
 }

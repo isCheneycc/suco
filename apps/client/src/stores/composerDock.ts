@@ -9,6 +9,7 @@ import type {
   Turn,
   TurnChecklist,
 } from "@suco/protocol";
+import { tr, trPlural } from "./i18n.ts";
 
 /** How long after "stop" the dock offers "force stop" without waiting out the Host's own deadline. */
 export const OFFER_FORCE_AFTER_MS = 5000;
@@ -42,22 +43,14 @@ export interface ChecklistSummary extends ChecklistCounts {
   progressComplete: boolean;
 }
 
-const STEP_STATUS_LABELS: Record<ChecklistStepStatus, string> = {
-  pending: "待处理",
-  in_progress: "进行中",
-  completed: "已完成",
-  skipped: "已跳过",
-  failed: "失败",
-};
-
 /** Localized status label for screen readers and step metadata. */
 export function stepStatusLabel(status: ChecklistStepStatus): string {
-  return STEP_STATUS_LABELS[status];
+  return tr(`checklist.status.${status}`);
 }
 
 /** Screen-reader label for one step row (`<title>，<status>`). */
 export function stepAccessibilityLabel(step: ChecklistStep): string {
-  return `${step.title}，${STEP_STATUS_LABELS[step.status]}`;
+  return tr("checklist.stepA11y", { title: step.title, status: stepStatusLabel(step.status) });
 }
 
 /** Counts checklist steps strictly by status (`done` counts `completed` only). */
@@ -106,7 +99,7 @@ export function summarizeChecklist(checklist: TurnChecklist): ChecklistSummary {
   if (firstInProgress) {
     leadStatus = "in_progress";
     label = firstInProgress.title;
-    if (inProgress > 1) parallelSuffix = `等 ${inProgress} 步`;
+    if (inProgress > 1) parallelSuffix = tr("checklist.parallelSuffix", { count: inProgress });
   } else if (firstFailed) {
     leadStatus = "failed";
     label = firstFailed.title;
@@ -115,21 +108,25 @@ export function summarizeChecklist(checklist: TurnChecklist): ChecklistSummary {
     label = firstPending.title;
   } else if (allCompleted) {
     leadStatus = "completed";
-    label = `已完成全部 ${total} 步`;
+    label = trPlural("checklist.allCompleted.one", "checklist.allCompleted.other", total);
   } else {
     leadStatus = done > 0 ? "completed" : "skipped";
-    label = `已完成 ${done}/${total} 步`;
+    label = trPlural("checklist.completedRatio.one", "checklist.completedRatio.other", total, { done });
   }
 
+  const joiner = tr("checklist.listJoiner");
   const ratioText = `${done}/${total}`;
   const countParts = [ratioText];
-  if (skipped > 0) countParts.push(`${skipped} 跳过`);
-  if (failed > 0) countParts.push(`${failed} 失败`);
-  const countText = countParts.join("，");
+  if (skipped > 0) countParts.push(tr("checklist.skippedShort", { count: skipped }));
+  if (failed > 0) countParts.push(tr("checklist.failedShort", { count: failed }));
+  const countText = countParts.join(joiner);
 
-  const a11yParts = ["步骤清单", `已完成 ${done}/${total} 步`];
-  if (skipped > 0) a11yParts.push(`${skipped} 步已跳过`);
-  if (failed > 0) a11yParts.push(`${failed} 步失败`);
+  const a11yParts = [
+    tr("checklist.a11yTitle"),
+    trPlural("checklist.completedRatio.one", "checklist.completedRatio.other", total, { done }),
+  ];
+  if (skipped > 0) a11yParts.push(tr("checklist.a11ySkipped", { count: skipped }));
+  if (failed > 0) a11yParts.push(tr("checklist.a11yFailed", { count: failed }));
 
   return {
     ...counts,
@@ -138,7 +135,7 @@ export function summarizeChecklist(checklist: TurnChecklist): ChecklistSummary {
     parallelSuffix,
     ratioText,
     countText,
-    collapsedAccessibilityLabel: a11yParts.join("，"),
+    collapsedAccessibilityLabel: a11yParts.join(joiner),
     progressRatio: total > 0 ? done / total : 0,
     progressComplete: allCompleted && failed === 0,
   };
@@ -153,14 +150,14 @@ export function episodeChecklistAnnotation(checklists: readonly TurnChecklist[])
   const allSteps = checklists.flatMap((c) => c.steps);
   const { total, done, skipped, failed, allCompleted } = countChecklistSteps(allSteps);
   const suffix = allCompleted
-    ? `完成 ${total} 步`
+    ? trPlural("checklist.summaryDone.one", "checklist.summaryDone.other", total)
     : skipped > 0
-      ? `步骤 ${done}/${total}，跳过 ${skipped}`
-      : `步骤 ${done}/${total}`;
+      ? tr("checklist.summaryRatioSkipped", { done, total, skipped })
+      : tr("checklist.summaryRatio", { done, total });
   return {
     suffix,
     failedCount: failed,
-    failedLabel: failed > 0 ? `${failed} 步失败` : null,
+    failedLabel: failed > 0 ? trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", failed) : null,
   };
 }
 
@@ -170,18 +167,18 @@ export function flatChecklistHeader(
   turnStatus: Turn["status"],
 ): { summary: string; failedLabel: string | null } {
   const { total, done, skipped, failed, allCompleted } = countChecklistSteps(checklist.steps);
-  const failedLabel = failed > 0 ? `${failed} 步失败` : null;
+  const failedLabel = failed > 0 ? trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", failed) : null;
   if (turnStatus === "completed") {
     const summary = allCompleted
-      ? `完成 ${total} 步`
+      ? trPlural("checklist.summaryDone.one", "checklist.summaryDone.other", total)
       : skipped > 0
-        ? `步骤 ${done}/${total}，跳过 ${skipped}`
-        : `步骤 ${done}/${total}`;
+        ? tr("checklist.summaryRatioSkipped", { done, total, skipped })
+        : tr("checklist.summaryRatio", { done, total });
     return { summary, failedLabel };
   }
-  const stateLabel = turnStatus === "interrupted" ? "已中断" : "未完成";
+  const stateLabel = turnStatus === "interrupted" ? tr("checklist.stateInterrupted") : tr("checklist.stateIncomplete");
   return {
-    summary: `步骤 ${done}/${total}，${stateLabel}`,
+    summary: tr("checklist.summaryRatioState", { done, total, state: stateLabel }),
     failedLabel,
   };
 }

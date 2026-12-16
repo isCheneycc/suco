@@ -3,6 +3,7 @@ import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import type { WorktreeStatus } from "@suco/protocol";
 import { Button, Icon, IconButton, Tag, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import {
@@ -53,13 +54,15 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
     const load = state();
     switch (load.status) {
       case "loading":
-        return "读取中…";
+        return t("common.loading");
       case "forbidden":
-        return load.error ? `无权查看 Worktree：${load.error}` : "无权查看 Worktree";
+        return load.error !== undefined && load.error !== null && load.error !== ""
+          ? t("worktrees.forbiddenWithError", { error: describeFailure(load.error) })
+          : t("worktrees.forbidden");
       case "failed":
-        return load.error;
+        return describeFailure(load.error);
       case "ready":
-        return load.rows.length ? null : "暂无";
+        return load.rows.length ? null : t("worktrees.empty");
     }
   };
   const list = createWorktreeList(
@@ -68,7 +71,7 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
     (id) => connection.request("worktree.list", { projectId: id }),
     (error) => ({
       status: error instanceof RequestError && error.code === "forbidden" ? "forbidden" : "failed",
-      error: describeFailure(error),
+      error,
     }),
   );
   const confirmation = signal<Confirmation | null>(null);
@@ -175,7 +178,10 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
         );
         if (!current()) return;
         if (result.status === "conflict") {
-          if (disposed) showToast(deliveryMessage(result) + (result.conflicts ?? []).join("、"), { tone: "error" });
+          if (disposed)
+            showToast(deliveryMessage(result) + (result.conflicts ?? []).join(t("changes.listSeparator")), {
+              tone: "error",
+            });
           return;
         }
         const blocked = result.cleanupBlockedReasons?.map(blockMessage).join(" · ");
@@ -183,14 +189,14 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
       } else if (op.kind === "retain") {
         await connection.request("worktree.retain", params);
         if (!current()) return;
-        showToast("已标记保留，不会自动清理");
+        showToast(t("worktrees.retainedToast"));
       } else {
         await connection.request("worktree.remove", {
           ...params,
           ...(op.allowUnmerged ? { allowUnmerged: true } : {}),
         });
         if (!current()) return;
-        showToast("已移除 Worktree（分支已保留）");
+        showToast(t("worktrees.removedToast"));
       }
       if (!disposed && op.kind !== "retain") close();
     } catch (error) {
@@ -211,13 +217,13 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
     <>
       <If when={known() || rows().length > 0}>
         <Section
-          title="独立 Worktree"
+          title={t("worktrees.sectionTitle")}
           action={
             <If when={state().status !== "forbidden"}>
               <IconButton
                 size="sm"
                 icon="refresh"
-                label={state().status === "failed" ? "重试" : "刷新"}
+                label={state().status === "failed" ? t("common.retry") : t("worktrees.refresh")}
                 tooltip
                 disabled={state().status === "loading"}
                 onPress={refresh}
@@ -257,7 +263,7 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
                   <Button
                     size="sm"
                     compact
-                    label="交付改动"
+                    label={t("worktrees.deliverAction")}
                     disabled={!actions(row()).deliver}
                     onPress={() => confirmation.set({ kind: "deliver", row: row() })}
                   />
@@ -265,7 +271,7 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
                     size="sm"
                     compact
                     variant="ghost"
-                    label="保留"
+                    label={t("worktrees.retainAction")}
                     disabled={!actions(row()).retain}
                     onPress={() => void execute(row().workspace.id, { kind: "retain" })}
                   />
@@ -273,7 +279,7 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
                     size="sm"
                     compact
                     variant="ghost-destructive"
-                    label="移除"
+                    label={t("worktrees.removeAction")}
                     disabled={!actions(row()).remove}
                     onPress={() => confirmation.set({ kind: "remove", row: row() })}
                   />

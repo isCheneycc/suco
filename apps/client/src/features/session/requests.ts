@@ -1,6 +1,7 @@
 // What became of a request the agent waited on the user for, in the app's words. Pure, for node:test.
 import type { RuntimeRequestRecord, ToolItemStatus } from "@suco/protocol";
 import { requestClosedLabel } from "../../stores/requestSpecs.ts";
+import { tr } from "../../stores/i18n.ts";
 
 /** How a request ended: answered (and how), withdrawn or expired. */
 export function closedLabel(record: RuntimeRequestRecord): string {
@@ -29,13 +30,33 @@ function deliveryIssueTone(record: Pick<RuntimeRequestRecord, "status" | "delive
   return null;
 }
 
-const TOOL_STATUS: Record<ToolItemStatus, { label: string; tone: string } | null> = {
+const TOOL_STATUS: Record<ToolItemStatus, { readonly label: string; tone: string } | null> = {
   completed: null,
-  running: { label: "运行中", tone: "text-faint" },
-  failed: { label: "失败", tone: "text-destructive" },
+  running: {
+    get label() {
+      return tr("session.toolStatus.running");
+    },
+    tone: "text-faint",
+  },
+  failed: {
+    get label() {
+      return tr("session.toolStatus.failed");
+    },
+    tone: "text-destructive",
+  },
   // Turned down by the user: an outcome as any, not a warning.
-  declined: { label: "已拒绝", tone: "text-faint" },
-  interrupted: { label: "已中断", tone: "text-faint" },
+  declined: {
+    get label() {
+      return tr("session.toolStatus.declined");
+    },
+    tone: "text-faint",
+  },
+  interrupted: {
+    get label() {
+      return tr("session.toolStatus.interrupted");
+    },
+    tone: "text-faint",
+  },
 };
 
 /** Keep the tool result primary. An approval delivery problem remains visible even after the tool ends. */

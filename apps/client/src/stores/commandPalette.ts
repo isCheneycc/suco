@@ -3,18 +3,33 @@
 // Pure (no NSH imports) so node:test covers it; the palette passes the state in and runs the actions.
 import type { MessageSearchHit, Project, Workspace, ProviderId, Task, Thread } from "@suco/protocol";
 import { fuzzyScore } from "@suco/shared";
+import { currentLocale, tr } from "./i18n.ts";
 import { type Bindings, DEFAULT_BINDINGS } from "./shortcuts.ts";
 import { isDelegated, isSide, type SidebarMode } from "./sidebarModel.ts";
 
 export const PALETTE_GROUPS = {
-  delegations: "本会话委派",
-  threads: "会话",
-  projects: "项目",
-  messages: "消息",
-  models: "交给模型",
-  actions: "跳转与操作",
-  settings: "设置",
-} as const;
+  get delegations() {
+    return tr("search.groupDelegations");
+  },
+  get threads() {
+    return tr("search.groupThreads");
+  },
+  get projects() {
+    return tr("search.groupProjects");
+  },
+  get messages() {
+    return tr("search.groupMessages");
+  },
+  get models() {
+    return tr("search.groupModels");
+  },
+  get actions() {
+    return tr("search.groupActions");
+  },
+  get settings() {
+    return tr("search.groupSettings");
+  },
+};
 export type PaletteGroup = keyof typeof PALETTE_GROUPS;
 
 export type SettingsSectionId =
@@ -28,21 +43,39 @@ export type SettingsSectionId =
   | "data"
   | "about";
 export const SETTINGS_SECTION_LABELS: Record<SettingsSectionId, string> = {
-  general: "通用",
-  appearance: "外观",
-  conversation: "对话",
-  providers: "提供方",
-  shortcuts: "快捷键",
-  permissions: "权限",
-  notifications: "通知",
-  data: "数据与隐私",
-  about: "关于",
+  get general() {
+    return tr("settings.sections.general");
+  },
+  get appearance() {
+    return tr("settings.sections.appearance");
+  },
+  get conversation() {
+    return tr("settings.sections.conversation");
+  },
+  get providers() {
+    return tr("settings.sections.providers");
+  },
+  get shortcuts() {
+    return tr("settings.sections.shortcuts");
+  },
+  get permissions() {
+    return tr("settings.sections.permissions");
+  },
+  get notifications() {
+    return tr("settings.sections.notifications");
+  },
+  get data() {
+    return tr("search.settingsDataLabel");
+  },
+  get about() {
+    return tr("settings.sections.about");
+  },
 };
 /** English and other words the settings entries also match. */
 const SETTINGS_KEYWORDS: Record<SettingsSectionId, string[]> = {
-  general: ["settings", "general", "设置"],
-  appearance: ["settings", "appearance", "theme", "font", "accent", "color", "主题", "字号", "强调色", "设置"],
-  conversation: ["settings", "conversation", "send", "title", "标题", "设置"],
+  general: ["settings", "general", "language", "语言", "通用", "设置"],
+  appearance: ["settings", "appearance", "theme", "font", "accent", "color", "外观", "主题", "字号", "强调色", "设置"],
+  conversation: ["settings", "conversation", "send", "title", "对话", "标题", "设置"],
   providers: [
     "settings",
     "provider",
@@ -57,11 +90,11 @@ const SETTINGS_KEYWORDS: Record<SettingsSectionId, string[]> = {
     "更新",
     "设置",
   ],
-  shortcuts: ["settings", "shortcuts", "keyboard", "keys", "hotkey", "按键", "设置"],
-  permissions: ["settings", "permissions", "approval", "审批", "设置"],
-  notifications: ["settings", "notifications", "notify", "sound", "提醒", "提示音", "设置"],
-  data: ["settings", "data", "privacy", "export", "导出", "清除", "设置"],
-  about: ["settings", "about", "version", "update", "版本", "更新", "设置"],
+  shortcuts: ["settings", "shortcuts", "keyboard", "keys", "hotkey", "快捷键", "按键", "设置"],
+  permissions: ["settings", "permissions", "approval", "权限", "审批", "设置"],
+  notifications: ["settings", "notifications", "notify", "sound", "通知", "提醒", "提示音", "设置"],
+  data: ["settings", "data", "privacy", "export", "数据", "导出", "清除", "设置"],
+  about: ["settings", "about", "version", "update", "关于", "版本", "更新", "设置"],
 };
 
 export type PaletteCommand =
@@ -74,6 +107,9 @@ export type PaletteCommand =
   | "tabOverview"
   | "tabDelegations"
   | "tabChanges"
+  | "browseFiles"
+  | "closeOthers"
+  | "closeAll"
   | "fork"
   | "openSide"
   | "newGroup"
@@ -163,6 +199,8 @@ export interface PaletteInput {
   appearance: "system" | "light" | "dark";
   /** The right panel exists here (a conversation is open). */
   rightPanel: boolean;
+  rightShown?: boolean;
+  tabCount?: number;
   /** "分叉会话" (`/fork`) is offered for the open conversation. */
   fork?: boolean;
   /** "打开旁聊" (`/side`) is offered for the open conversation. */
@@ -179,7 +217,8 @@ const THREAD_LIMIT = 8;
 const DELEGATION_LIMIT = 100;
 const MODEL_LIMIT = 12;
 const PROJECT_LIMIT = 6;
-const UNTITLED = "新对话";
+const untitled = () => tr("session.untitled");
+const commaSep = () => (currentLocale() === "en" ? ", " : "，");
 
 /** `#12`, `12` or a lone `#`: a delegation's number (`null` for `#`), else `undefined`. */
 export function delegationNumber(query: string): number | null | undefined {
@@ -241,16 +280,17 @@ function delegationEntries(input: PaletteInput, query: string): PaletteEntry[] {
         title: task.title,
         detail: model,
         // Without its child conversation (not made yet, or deleted) it opens where it was delegated.
-        ...(childExists ? {} : { tag: "定位到主对话" }),
+        ...(childExists ? {} : { tag: tr("search.locateInMain") }),
       },
       action: childExists ? { kind: "openTask", taskId: task.id } : { kind: "locateTask", taskId: task.id },
     });
     if (exact && childExists) {
+      const locateTitle = tr("search.locateTaskInMain", { number: task.number });
       out.push({
         id: `locate:${task.id}`,
         group: "delegations",
-        label: `#${task.number} 定位到主对话`,
-        row: { icon: "back", title: `#${task.number} 定位到主对话` },
+        label: locateTitle,
+        row: { icon: "back", title: locateTitle },
         action: { kind: "locateTask", taskId: task.id },
       });
     }
@@ -272,7 +312,7 @@ function threadEntries(input: PaletteInput, query: string): PaletteEntry[] {
       .slice(0, RECENT_THREADS);
   } else {
     picked = candidates
-      .map((t) => ({ t, score: fuzzyScore(`${t.title || UNTITLED} ${projectName(t)}`, query) }))
+      .map((t) => ({ t, score: fuzzyScore(`${t.title || untitled()} ${projectName(t)}`, query) }))
       .filter((s) => s.score !== null)
       // Active ones first, then by how well they match, then the latest.
       .toSorted(
@@ -284,18 +324,21 @@ function threadEntries(input: PaletteInput, query: string): PaletteEntry[] {
       .slice(0, THREAD_LIMIT)
       .map((s) => s.t);
   }
+  const archivedLabel = tr("sidebar.archived");
+  const sep = commaSep();
   return picked.map((t) => {
     const project = projectName(t);
     const archived = t.archivedAt !== null;
+    const title = t.title || untitled();
     return {
       id: `thread:${t.id}`,
       group: "threads",
-      label: [t.title || UNTITLED, project, archived ? "已归档" : ""].filter(Boolean).join("，"),
+      label: [title, project, archived ? archivedLabel : ""].filter(Boolean).join(sep),
       row: {
         icon: "chat",
-        title: t.title || UNTITLED,
+        title,
         ...(project ? { detail: project } : {}),
-        ...(archived ? { tag: "已归档" } : {}),
+        ...(archived ? { tag: archivedLabel } : {}),
       },
       action: { kind: "openThread", threadId: t.id },
     };
@@ -305,6 +348,7 @@ function threadEntries(input: PaletteInput, query: string): PaletteEntry[] {
 /** Projects whose name or folder matches a query: choosing one lists the sidebar by project and shows it there. */
 function projectEntries(input: PaletteInput, query: string): PaletteEntry[] {
   if (query === "") return [];
+  const sep = commaSep();
   return [...input.projects.values()]
     .map((p) => {
       const path = input.workspaces.get(p.defaultWorkspaceId)?.path ?? "";
@@ -316,7 +360,7 @@ function projectEntries(input: PaletteInput, query: string): PaletteEntry[] {
     .map(({ p, path }) => ({
       id: `project:${p.id}`,
       group: "projects" as const,
-      label: `${p.name}，${path}`,
+      label: `${p.name}${sep}${path}`,
       row: { icon: "folder", title: p.name, detail: path },
       action: { kind: "revealProject" as const, projectId: p.id },
     }));
@@ -336,40 +380,47 @@ function messageEntries(input: PaletteInput, query: string): PaletteEntry[] {
   });
   switch (search.phase) {
     case "loading":
-      return [status({ icon: "search", title: "正在搜索消息…", status: "loading" })];
+      return [status({ icon: "search", title: tr("search.searchingMessages"), status: "loading" })];
     case "failed":
       return [
         status(
-          { icon: "warning", title: `搜索消息失败：${search.error}`, tag: "重试", status: "failed" },
+          {
+            icon: "warning",
+            title: tr("search.searchMessagesFailed", { error: search.error }),
+            tag: tr("common.retry"),
+            status: "failed",
+          },
           { kind: "retrySearch" },
         ),
       ];
     case "forbidden":
-      return [status({ icon: "lock", title: "没有权限搜索消息", status: "forbidden" })];
+      return [status({ icon: "lock", title: tr("search.searchMessagesForbidden"), status: "forbidden" })];
     case "ready": {
       const threads = new Map(input.threads.map((t) => [t.id, t]));
       const hits = search.hits.filter((h) => threads.has(h.threadId));
-      if (hits.length === 0) return [status({ icon: "search", title: "没有匹配的消息", status: "empty" })];
+      if (hits.length === 0)
+        return [status({ icon: "search", title: tr("search.noMatchingMessages"), status: "empty" })];
+      const archivedLabel = tr("sidebar.archived");
+      const sep = commaSep();
       const rows = hits.map((h): PaletteEntry => {
         const thread = threads.get(h.threadId)!;
-        const title = thread.title || UNTITLED;
+        const title = thread.title || untitled();
         const archived = thread.archivedAt !== null;
         return {
           id: `message:${h.itemId}`,
           group: "messages",
-          label: `${h.snippet}，${title}`,
+          label: `${h.snippet}${sep}${title}`,
           row: {
             icon: "chat",
             title: h.snippet,
             match: h.match,
             detail: title,
-            ...(archived ? { tag: "已归档" } : {}),
+            ...(archived ? { tag: archivedLabel } : {}),
           },
           action: { kind: "openMessage", threadId: h.threadId, itemId: h.itemId, ordinal: h.ordinal },
         };
       });
-      if (search.hasMore)
-        rows.push(status({ icon: "info", title: "仅显示最近的匹配，换个更具体的词试试", status: "more" }));
+      if (search.hasMore) rows.push(status({ icon: "info", title: tr("search.moreMessagesHint"), status: "more" }));
       return rows;
     }
   }
@@ -410,8 +461,8 @@ function actionList(input: PaletteInput): Fixed[] {
   const list: Fixed[] = [
     {
       id: "newChat",
-      label: "新对话",
-      keywords: ["new", "chat"],
+      label: tr("search.actionNewSession"),
+      keywords: ["new", "session", "chat", "新对话", "新建会话"],
       icon: "plus",
       ...shortcut("newChat"),
       action: command("newChat"),
@@ -420,8 +471,8 @@ function actionList(input: PaletteInput): Fixed[] {
   if (input.side) {
     list.push({
       id: "openSide",
-      label: "打开旁聊",
-      keywords: ["/side", "/btw", "side", "btw", "旁聊"],
+      label: tr("search.actionOpenSide"),
+      keywords: ["/side", "/btw", "side", "side chat", "btw", "旁聊"],
       icon: "chat",
       action: command("openSide"),
     });
@@ -429,8 +480,8 @@ function actionList(input: PaletteInput): Fixed[] {
   if (input.fork) {
     list.push({
       id: "fork",
-      label: "分叉会话",
-      keywords: ["/fork", "fork", "branch", "分叉"],
+      label: tr("search.actionFork"),
+      keywords: ["/fork", "fork", "fork session", "branch", "分叉"],
       icon: "branch",
       action: command("fork"),
     });
@@ -440,21 +491,21 @@ function actionList(input: PaletteInput): Fixed[] {
   list.push(
     {
       id: "addProject",
-      label: "添加项目",
+      label: tr("search.actionAddProject"),
       keywords: ["project", "folder", "add", "添加项目", "新建项目", "项目"],
       icon: "folder",
       action: command("addProject"),
     },
     {
       id: "newGroup",
-      label: "新建分组",
+      label: tr("search.actionNewGroup"),
       keywords: ["group", "folder", "分组", "文件夹"],
       icon: "list",
       action: command("newGroup"),
     },
     {
       id: "sidebarGrouped",
-      label: "按分组显示侧栏",
+      label: tr("search.actionSidebarGrouped"),
       keywords: [...sidebarView, "group", "folder", "分组"],
       icon: "list",
       checked: mode === "grouped",
@@ -462,7 +513,7 @@ function actionList(input: PaletteInput): Fixed[] {
     },
     {
       id: "sidebarByProject",
-      label: "按项目显示侧栏",
+      label: tr("search.actionSidebarByProject"),
       keywords: [...sidebarView, "project", "repo", "项目", "仓库"],
       icon: "folder",
       checked: mode === "byProject",
@@ -470,23 +521,23 @@ function actionList(input: PaletteInput): Fixed[] {
     },
     {
       id: "archived",
-      label: "已归档",
-      keywords: ["archive", "archived", "归档"],
+      label: tr("search.actionArchived"),
+      keywords: ["archive", "archived", "archived sessions", "归档", "已归档"],
       icon: "archive",
       action: command("archived"),
     },
     {
       id: "quota",
-      label: "额度",
-      keywords: ["quota", "usage", "用量"],
+      label: tr("search.actionQuota"),
+      keywords: ["quota", "usage", "额度", "用量"],
       icon: "gauge",
       ...shortcut("quota"),
       action: command("quota"),
     },
     {
       id: "toggleSidebar",
-      label: "切换侧边栏",
-      keywords: ["sidebar", "侧栏"],
+      label: tr("search.actionToggleSidebar"),
+      keywords: ["sidebar", "侧栏", "侧边栏"],
       icon: "sidebar",
       ...shortcut("sidebar"),
       action: command("toggleSidebar"),
@@ -496,40 +547,63 @@ function actionList(input: PaletteInput): Fixed[] {
     list.push(
       {
         id: "toggleRight",
-        label: "切换右侧栏",
-        keywords: ["panel", "right", "侧栏"],
-        icon: "sidebar",
+        label: input.rightShown ? tr("search.actionCollapseRight") : tr("search.actionExpandRight"),
+        keywords: ["panel", "right", "workbench", "侧栏", "右侧栏", "工作台"],
+        icon: "rightPanel",
         ...shortcut("rightPanel"),
         action: command("toggleRight"),
       },
       {
         id: "tabOverview",
-        label: "查看概览",
+        label: tr("search.actionTabOverview"),
         keywords: ["overview", "概览"],
         icon: "info",
         action: command("tabOverview"),
       },
       {
         id: "tabDelegations",
-        label: "查看委派",
+        label: tr("search.actionTabDelegations"),
         keywords: ["delegations", "委派"],
         icon: "delegate",
         action: command("tabDelegations"),
       },
       {
+        id: "browseFiles",
+        label: tr("search.actionBrowseFiles"),
+        keywords: ["files", "folder", "文件", "文件夹", "目录"],
+        icon: "folder",
+        action: command("browseFiles"),
+      },
+      {
         id: "tabChanges",
-        label: "查看改动",
+        label: tr("search.actionTabChanges"),
         keywords: ["changes", "diff", "git", "改动", "变更"],
         icon: "diff",
         action: command("tabChanges"),
       },
     );
+    if ((input.tabCount ?? 0) > 1)
+      list.push({
+        id: "closeOthers",
+        label: tr("search.actionCloseOthers"),
+        keywords: ["close others", "tabs", "关闭其他标签"],
+        icon: "closeOthers",
+        action: command("closeOthers"),
+      });
+    if ((input.tabCount ?? 0) > 0)
+      list.push({
+        id: "closeAll",
+        label: tr("search.actionCloseAll"),
+        keywords: ["close all", "tabs", "关闭全部标签"],
+        icon: "close",
+        action: command("closeAll"),
+      });
   }
   const theme = ["appearance", "theme", "外观", "主题"];
   list.push(
     {
       id: "appearanceSystem",
-      label: "外观跟随系统",
+      label: tr("search.actionAppearanceSystem"),
       keywords: [...theme, "system", "auto"],
       icon: "laptop",
       checked: input.appearance === "system",
@@ -537,16 +611,16 @@ function actionList(input: PaletteInput): Fixed[] {
     },
     {
       id: "appearanceLight",
-      label: "浅色外观",
-      keywords: [...theme, "light"],
+      label: tr("search.actionAppearanceLight"),
+      keywords: [...theme, "light", "浅色"],
       icon: "sun",
       checked: input.appearance === "light",
       action: command("appearanceLight"),
     },
     {
       id: "appearanceDark",
-      label: "深色外观",
-      keywords: [...theme, "dark"],
+      label: tr("search.actionAppearanceDark"),
+      keywords: [...theme, "dark", "深色"],
       icon: "moon",
       checked: input.appearance === "dark",
       action: command("appearanceDark"),

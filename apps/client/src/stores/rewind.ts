@@ -2,6 +2,8 @@
 // Pure (no NSH imports) so node:test can cover it.
 import type { Scope, FrozenRestore, FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol";
 import { ACTIVE_TURN_STATUSES } from "@suco/protocol";
+import { describeError } from "./errors.ts";
+import { tr, trPlural } from "./i18n.ts";
 
 export function canReleaseFrozen(frozen: FrozenRestore | null, scopes: readonly Scope[] | undefined) {
   return frozen?.canResolve === true && scopes?.includes("write") === true;
@@ -18,36 +20,70 @@ export function rewindOpenings() {
 
 /** What a refused rollback or fork says, by the Host's rejection code; others keep the Host's message. */
 export const REWIND_REFUSALS: Record<string, string> = {
-  thread_busy: "会话还有进行中的回合或待处理的请求，处理完再回滚",
-  tasks_running: "要丢弃的回合里有委派还在运行或待审批，请先停止或处理",
-  turn_locked: "要丢弃的回合属于委派任务，不能回滚",
-  turn_not_finished: "还没有已完成的回合可以分叉",
-  turn_not_found: "这条消息已经不在对话里了",
-  thread_archived: "会话已归档，恢复后再操作",
-  parent_archived: "当前会话已归档，只能分叉为独立会话",
-  restore_frozen: "上次文件恢复未完成，请先核对文件后再操作",
-  restore_expired: "恢复确认已过期，请重新打开确认",
-  restore_busy: "同一目录有其他会话正在运行",
-  restore_conflict: "部分文件被其他会话修改过",
-  restore_snapshot: "回合快照不完整或与并行改动重叠",
-  restore_external: "回合结束后文件已有外部修改",
-  restore_unknown: "存在无法确认归属的文件改动",
-  restore_limit: "受影响文件过多，无法完整核对",
-  restore_stale: "工作区文件已变化，请重新打开确认",
-  rollback_scope_changed: "对话有了新内容，已更新回滚范围，请再确认一次",
+  get thread_busy() {
+    return tr("rewind.refusal.thread_busy");
+  },
+  get tasks_running() {
+    return tr("rewind.refusal.tasks_running");
+  },
+  get turn_locked() {
+    return tr("rewind.refusal.turn_locked");
+  },
+  get turn_not_finished() {
+    return tr("rewind.refusal.turn_not_finished");
+  },
+  get turn_not_found() {
+    return tr("rewind.refusal.turn_not_found");
+  },
+  get thread_archived() {
+    return tr("rewind.refusal.thread_archived");
+  },
+  get parent_archived() {
+    return tr("rewind.refusal.parent_archived");
+  },
+  get restore_frozen() {
+    return tr("rewind.refusal.restore_frozen");
+  },
+  get restore_expired() {
+    return tr("rewind.refusal.restore_expired");
+  },
+  get restore_busy() {
+    return tr("rewind.refusal.restore_busy");
+  },
+  get restore_conflict() {
+    return tr("rewind.refusal.restore_conflict");
+  },
+  get restore_snapshot() {
+    return tr("rewind.refusal.restore_snapshot");
+  },
+  get restore_external() {
+    return tr("rewind.refusal.restore_external");
+  },
+  get restore_unknown() {
+    return tr("rewind.refusal.restore_unknown");
+  },
+  get restore_limit() {
+    return tr("rewind.refusal.restore_limit");
+  },
+  get restore_stale() {
+    return tr("rewind.refusal.restore_stale");
+  },
+  get rollback_scope_changed() {
+    return tr("rewind.refusal.rollback_scope_changed");
+  },
 };
 
 /** Every confirmed action has its own line, even when a file name itself contains a line break. */
 export function rollbackFileLines(files: readonly FileUndo[]): string[] {
   return files.map(({ action, path }) => {
     const name = /[\\\r\n\t]/.test(path) ? JSON.stringify(path) : path;
-    return `${action === "remove" ? "删除" : "恢复"} ${name}`;
+    return action === "remove" ? tr("rewind.fileRemove", { name }) : tr("rewind.fileRestore", { name });
   });
 }
 
 /** The line a rollback's confirmation leads with: how many turns go, for good. */
 export function rollbackSummary(turns: number): string {
-  return `将丢弃 ${turns} 轮对话，无法恢复。`;
+  return trPlural("rewind.discardTurns.one", "rewind.discardTurns.other", turns);
 }
 
 export function rollbackDescription(options: {
@@ -55,24 +91,29 @@ export function rollbackDescription(options: {
   edit: boolean;
   hasAttachments: boolean;
   filesUnavailable: string | null;
+  filesUnavailableReason?: string | null;
   restoringFiles?: readonly FileUndo[];
 }): string {
-  const { turns, edit, hasAttachments, filesUnavailable, restoringFiles = [] } = options;
-  let description = rollbackSummary(turns);
+  const { turns, edit, hasAttachments, filesUnavailable, filesUnavailableReason, restoringFiles = [] } = options;
+  const parts = [rollbackSummary(turns)];
   const removed = restoringFiles.filter((file) => file.action === "remove").length;
   if (removed > 0) {
-    description +=
+    parts.push(
       removed === restoringFiles.length
-        ? `这 ${removed} 个新建文件也将被删除。`
-        : `其中 ${removed} 个新建文件也将被删除。`;
+        ? trPlural("rewind.deleteAllNewFiles.one", "rewind.deleteAllNewFiles.other", removed)
+        : trPlural("rewind.deleteSomeNewFiles.one", "rewind.deleteSomeNewFiles.other", removed),
+    );
   }
   if (edit) {
-    description += hasAttachments
-      ? "原消息及附件会放回输入框，改好后可直接发送。"
-      : "原消息会放回输入框，改好后可直接发送。";
+    parts.push(hasAttachments ? tr("rewind.editWithAttachments") : tr("rewind.editTextOnly"));
   }
-  if (filesUnavailable) description += `本次无法恢复文件：${filesUnavailable.replace(/。$/, "")}。`;
-  return description;
+  const unavailableReason = filesUnavailableReason
+    ? describeError({ reason: filesUnavailableReason, message: filesUnavailable ?? undefined })
+    : filesUnavailable;
+  if (unavailableReason) {
+    parts.push(tr("rewind.filesUnavailable", { reason: unavailableReason.replace(/[。.]$/, "") }));
+  }
+  return parts.join(parts[0]!.endsWith("。") ? "" : " ");
 }
 
 /** Whether a turn has ended, so what it holds can be rolled back to or forked from. */
@@ -109,12 +150,12 @@ export function rollbackSettlement(status: RpcResult<"thread.rollbackStatus">["s
     case "partial":
       return {
         apply: false,
-        warning: "上次文件恢复未完成，目录已暂停写入。请先核对文件，确认无误后再解除冻结。",
+        warning: tr("rewind.settlementPartial"),
       } as const;
     case "unknown":
       return {
         apply: false,
-        warning: "无法确认上次文件恢复结果，目录已暂停写入。请先核对文件，确认无误后再解除冻结。",
+        warning: tr("rewind.settlementUnknown"),
       } as const;
   }
 }

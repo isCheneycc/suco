@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { CLIENT_STORAGE, type WritableStorage } from "../stores/clientStorage.ts";
+import { withFallbackLocale } from "../stores/i18n.ts";
 import {
+  createUpdatePrefsPersistence,
   DEFAULT_UPDATE_PREFS,
-  parseLegacyUpdatePrefs,
+  loadUpdatePrefs,
   parseUpdatePrefs,
+  parseUpdatePrefsStorage,
+  serializeUpdatePrefs,
   showsUpdateButton,
   updateButtonMeta,
   type UpdateInfo,
@@ -58,19 +66,77 @@ function harness() {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-test("prefs: missing, unreadable or wrong-typed fields are the defaults", () => {
+test("prefs: versioned suco.updates round-trips and rejects missing, legacy, malformed, or unsupported envelopes", () => {
+  assert.equal(CLIENT_STORAGE.updates.key, "suco.updates");
+  assert.deepEqual(parseUpdatePrefsStorage(null), { status: "missing", prefs: DEFAULT_UPDATE_PREFS });
   assert.deepEqual(parseUpdatePrefs(null), DEFAULT_UPDATE_PREFS);
   assert.deepEqual(parseUpdatePrefs("{"), DEFAULT_UPDATE_PREFS);
   assert.deepEqual(parseUpdatePrefs("[1]"), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseUpdatePrefs('{"skipped":3,"auto":"yes"}'), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseUpdatePrefs('{"skipped":"0.2.0","auto":true}'), { skipped: "0.2.0", auto: true });
+  // Legacy unversioned payload is rejected instead of migrated.
+  assert.equal(parseUpdatePrefsStorage('{"skipped":"0.2.0","auto":true}').status, "invalid_format");
+  assert.deepEqual(parseUpdatePrefs('{"skipped":"0.2.0","auto":true}'), DEFAULT_UPDATE_PREFS);
+  assert.deepEqual(
+    parseUpdatePrefs(JSON.stringify({ schemaVersion: 1, skipped: 3, auto: "yes" })),
+    DEFAULT_UPDATE_PREFS,
+  );
+
+  const saved = serializeUpdatePrefs({ skipped: "0.2.0", auto: true });
+  assert.deepEqual(JSON.parse(saved), { schemaVersion: 1, skipped: "0.2.0", auto: true });
+  assert.deepEqual(parseUpdatePrefsStorage(saved), { status: "ok", prefs: { skipped: "0.2.0", auto: true } });
+
+  const newer = parseUpdatePrefsStorage(JSON.stringify({ schemaVersion: 2, skipped: "0.2.0", auto: true }));
+  assert.deepEqual(newer, {
+    status: "unsupported_version",
+    found: 2,
+    supported: 1,
+    prefs: DEFAULT_UPDATE_PREFS,
+  });
 });
 
-test("NSH's prompt's choices carry over: automatic updates and the skipped version", () => {
-  assert.deepEqual(parseLegacyUpdatePrefs('{"skipped":"0.2.0","automatic":true}'), { skipped: "0.2.0", auto: true });
-  assert.deepEqual(parseLegacyUpdatePrefs('{"automatic":false}'), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseLegacyUpdatePrefs("not json"), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseLegacyUpdatePrefs('{"automatic":"yes","skipped":""}'), DEFAULT_UPDATE_PREFS);
+test("S-01: loadUpdatePrefs ignores legacy updates/prompt.json and suco.updates.v1, and blocks writes on newer/read_error", async () => {
+  // Isolated temp directory simulating a legacy NSH `updates/prompt.json` left on disk.
+  const dir = await mkdtemp(join(tmpdir(), "suco-updates-s01-"));
+  const promptPath = join(dir, "updates", "prompt.json");
+  const legacyPromptContent = '{"automatic":true,"skipped":"0.2.0"}';
+  try {
+    await mkdir(join(dir, "updates"), { recursive: true });
+    await writeFile(promptPath, legacyPromptContent, "utf8");
+
+    const store = new Map<string, string>([["suco.updates.v1", '{"skipped":"0.2.0","auto":true}']]);
+    let writes = 0;
+    const storage = {
+      getItem: async (key: string) => store.get(key) ?? null,
+      setItem: async (key: string, value: string) => {
+        writes++;
+        store.set(key, value);
+      },
+    };
+
+    const loaded = await loadUpdatePrefs(storage);
+    assert.deepEqual(loaded, { prefs: DEFAULT_UPDATE_PREFS, blocked: false });
+    assert.equal(writes, 0, "must not write on missing suco.updates");
+    assert.equal(store.get("suco.updates.v1"), '{"skipped":"0.2.0","auto":true}', "must not delete legacy key");
+    assert.equal(await readFile(promptPath, "utf8"), legacyPromptContent, "must not read or delete prompt.json");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // Unsupported higher version -> defaults + blocked=true.
+  const newer = await loadUpdatePrefs({
+    getItem: async () => JSON.stringify({ schemaVersion: 2, skipped: "0.9.0", auto: true }),
+  });
+  assert.deepEqual(newer.prefs, DEFAULT_UPDATE_PREFS);
+  assert.equal(newer.blocked, true);
+
+  // Storage read_error -> defaults + blocked=true.
+  const failed = await loadUpdatePrefs({
+    getItem: async () => {
+      throw new Error("storage unavailable");
+    },
+  });
+  assert.deepEqual(failed.prefs, DEFAULT_UPDATE_PREFS);
+  assert.equal(failed.blocked, true);
+  assert.equal(failed.error, "storage unavailable");
 });
 
 test("at launch a newer version updates stage silently without opening the dialog; up to date or a failed check shows nothing", async () => {
@@ -379,4 +445,229 @@ test("updateButtonMeta formats indeterminate downloads, queued, and installing t
     updateButtonMeta({ kind: "installing", update: info, restart: true })?.tooltip,
     "正在准备安装 Suco 0.2.0…",
   );
+});
+
+test("R1-10: createUpdatePrefsPersistence stays silent on read-only start, notifies & protects disk on blocked setAuto/skip, serializes before load, and succeeds normally", async () => {
+  // 1. Unsupported version (v2): read-only load + start is silent; user setAuto/skip notifies without overwriting disk
+  {
+    const futureRaw = JSON.stringify({ schemaVersion: 2, skipped: "9.9.9", auto: true });
+    const data = new Map<string, string>([[CLIENT_STORAGE.updates.key, futureRaw]]);
+    let writes = 0;
+    const storage: WritableStorage = {
+      getItem: async (k) => data.get(k) ?? null,
+      setItem: async (k, val) => {
+        writes++;
+        data.set(k, val);
+      },
+    };
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(storage, {
+      onSaveError: (msg) => saveErrors.push(msg),
+    });
+
+    const prefs = await persistence.load();
+    assert.deepEqual(prefs, DEFAULT_UPDATE_PREFS);
+    const flow = updateFlow<UpdateInfo>({
+      check: async () => v("0.2.0"),
+      download: async () => {},
+      installAndRestart: async () => {},
+      installOnQuit: async () => {},
+      openUrl: () => {},
+      savePrefs: (p) => void persistence.save(p),
+      changed: () => {},
+      failed: () => {},
+    });
+    await flow.start(prefs);
+    assert.equal(saveErrors.length, 0, "read-only startup does not notify");
+    assert.equal(writes, 0);
+
+    // User toggles auto-update -> localized error notice, disk untouched, in-memory state updates
+    withFallbackLocale("zh-CN", () => {
+      flow.setAuto(true);
+    });
+    await settle();
+    assert.equal(flow.state().prefs.auto, true);
+    assert.equal(writes, 0, "must not overwrite v2 storage");
+    assert.equal(data.get(CLIENT_STORAGE.updates.key), futureRaw);
+    assert.equal(saveErrors.length, 1);
+    assert.match(saveErrors[0]!, /v2.*v1/);
+
+    // User skips version in English -> localized English notice, disk still untouched
+    withFallbackLocale("en", () => {
+      flow.skip();
+    });
+    await settle();
+    assert.equal(flow.state().prefs.skipped, "0.2.0");
+    assert.equal(writes, 0);
+    assert.equal(saveErrors.length, 2);
+    assert.match(saveErrors[1]!, /v2.*v1/);
+  }
+
+  // 2. Read error + save called BEFORE initial load resolves: save waits for probe, never overwrites, notifies error
+  {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    let writes = 0;
+    const storage: WritableStorage = {
+      getItem: async () => {
+        await readGate;
+        throw new Error("EPERM");
+      },
+      setItem: async () => {
+        writes++;
+      },
+    };
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(storage, {
+      onSaveError: (msg) => saveErrors.push(msg),
+    });
+
+    const saving = persistence.save({ skipped: "0.2.0", auto: true });
+    releaseRead();
+    await saving;
+    assert.equal(writes, 0);
+    assert.equal(saveErrors.length, 1);
+    assert.match(saveErrors[0]!, /EPERM/);
+  }
+
+  // 3. Normal persistence writes v1 payload with zero error notifications
+  {
+    const data = new Map<string, string>();
+    const storage: WritableStorage = {
+      getItem: async (k) => data.get(k) ?? null,
+      setItem: async (k, val) => {
+        data.set(k, val);
+      },
+    };
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(storage, {
+      onSaveError: (msg) => saveErrors.push(msg),
+    });
+    await persistence.load();
+    await persistence.save({ skipped: "0.2.0", auto: true });
+    assert.equal(saveErrors.length, 0);
+    assert.deepEqual(JSON.parse(data.get(CLIENT_STORAGE.updates.key)!), {
+      schemaVersion: 1,
+      skipped: "0.2.0",
+      auto: true,
+    });
+  }
+});
+
+test("R1-5 (R1-10): user edit before delayed initial load merges with disk prefs without losing untouched fields or clobbering blocked v2 storage", async () => {
+  // 1. Valid v1 on disk with skipped: "0.2.0", auto: false; user calls setAuto(true) while getItem is still pending.
+  {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const data = new Map<string, string>([
+      [CLIENT_STORAGE.updates.key, JSON.stringify({ schemaVersion: 1, skipped: "0.2.0", auto: false })],
+    ]);
+    const storage: WritableStorage = {
+      getItem: async (k) => {
+        await readGate;
+        return data.get(k) ?? null;
+      },
+      setItem: async (k, val) => {
+        data.set(k, val);
+      },
+    };
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(storage, {
+      onSaveError: (msg) => saveErrors.push(msg),
+    });
+    let pendingSave: Promise<void> = Promise.resolve();
+    const flow = updateFlow<UpdateInfo>({
+      check: async () => v("0.2.0"),
+      download: async () => {},
+      installAndRestart: async () => {},
+      installOnQuit: async () => {},
+      openUrl: () => {},
+      savePrefs: (p, patch) => {
+        pendingSave = persistence.save(p, patch);
+      },
+      changed: () => {},
+      failed: () => {},
+    });
+
+    // Launch starts async load; before it returns, user toggles auto-update on.
+    const loading = persistence.load().then((loaded) => flow.start(loaded));
+    flow.setAuto(true);
+    assert.equal(flow.state().prefs.auto, true, "in-memory state reflects user edit immediately");
+
+    // Initial disk read finishes and start() + queued save complete.
+    releaseRead();
+    await loading;
+    await pendingSave;
+
+    assert.equal(saveErrors.length, 0);
+    assert.deepEqual(
+      flow.state().prefs,
+      { skipped: "0.2.0", auto: true },
+      "start() preserves both disk skipped version and pre-load user auto edit",
+    );
+    assert.deepEqual(
+      JSON.parse(data.get(CLIENT_STORAGE.updates.key)!),
+      { schemaVersion: 1, skipped: "0.2.0", auto: true },
+      "persisted JSON preserves untouched disk skipped field alongside pre-load auto edit",
+    );
+    assert.equal(showsUpdateButton(flow.state()), null, "skipped 0.2.0 remains honored after merge");
+  }
+
+  // 2. Unsupported v2 on disk; delayed getItem resolves after user calls setAuto(true) -> memory keeps auto: true,
+  // disk v2 stays untouched, and onSaveError fires with localized reason.
+  {
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const futureRaw = JSON.stringify({ schemaVersion: 2, skipped: "9.9.9", auto: false });
+    const data = new Map<string, string>([[CLIENT_STORAGE.updates.key, futureRaw]]);
+    let writes = 0;
+    const storage: WritableStorage = {
+      getItem: async (k) => {
+        await readGate;
+        return data.get(k) ?? null;
+      },
+      setItem: async (k, val) => {
+        writes++;
+        data.set(k, val);
+      },
+    };
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(storage, {
+      onSaveError: (msg) => saveErrors.push(msg),
+    });
+    let pendingSave: Promise<void> = Promise.resolve();
+    const flow = updateFlow<UpdateInfo>({
+      check: async () => null,
+      download: async () => {},
+      installAndRestart: async () => {},
+      installOnQuit: async () => {},
+      openUrl: () => {},
+      savePrefs: (p, patch) => {
+        pendingSave = persistence.save(p, patch);
+      },
+      changed: () => {},
+      failed: () => {},
+    });
+
+    const loading = persistence.load().then((loaded) => flow.start(loaded));
+    flow.setAuto(true);
+
+    withFallbackLocale("zh-CN", () => {
+      releaseRead();
+    });
+    await loading;
+    await pendingSave;
+
+    assert.deepEqual(flow.state().prefs, { skipped: null, auto: true }, "memory keeps pre-load user edit");
+    assert.equal(writes, 0, "blocked v2 storage must not be overwritten");
+    assert.equal(data.get(CLIENT_STORAGE.updates.key), futureRaw);
+    assert.equal(saveErrors.length, 1);
+    assert.match(saveErrors[0]!, /v2.*v1/);
+  }
 });

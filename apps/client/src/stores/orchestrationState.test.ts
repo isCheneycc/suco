@@ -496,3 +496,101 @@ test("a thread uses its bound workspace even when the project has another defaul
   assert.equal(threadWorkspacePath(removed, "t"), null);
   assert.equal(removed.workspaces.get("w")?.path, "/p");
 });
+
+test("F-01: queue.resumed rebinds expectedPermissionMode only on protected entries in entryIds and preserves it on legacy events", () => {
+  const protectedEntry: QueueEntry = { ...entry("q-p", "t1", 1), expectedPermissionMode: "plan" };
+  const ordinaryEntry: QueueEntry = entry("q-o", "t1", 2);
+  const untouchedEntry: QueueEntry = {
+    ...entry("q-u", "t1", 3),
+    pausedAt: 5,
+    pauseReason: "permission_changed",
+    expectedPermissionMode: "plan",
+  };
+  let state = apply(
+    EMPTY_STATE,
+    { type: "thread.created", payload: { thread: thread("t1", { permissionMode: "plan" }) } },
+    { type: "queue.added", payload: { entry: protectedEntry } },
+    { type: "queue.added", payload: { entry: ordinaryEntry } },
+    { type: "queue.added", payload: { entry: untouchedEntry } },
+    {
+      type: "queue.paused",
+      payload: { threadId: "t1", entryIds: ["q-p", "q-o"], pausedAt: 10, reason: "permission_changed" },
+    },
+  );
+
+  // Resume with confirmedPermissionMode="ask" for ["q-p", "q-o"] only
+  state = apply(state, {
+    type: "queue.resumed",
+    payload: { threadId: "t1", entryIds: ["q-p", "q-o"], confirmedPermissionMode: "ask" },
+  });
+  const q1 = state.queues.get("t1")!;
+  assert.equal(q1.find((e) => e.id === "q-p")?.pausedAt, null);
+  assert.equal(q1.find((e) => e.id === "q-p")?.expectedPermissionMode, "ask");
+  assert.equal(q1.find((e) => e.id === "q-o")?.pausedAt, null);
+  assert.equal(q1.find((e) => e.id === "q-o")?.expectedPermissionMode, undefined);
+  assert.equal(q1.find((e) => e.id === "q-u")?.pausedAt, 5);
+  assert.equal(q1.find((e) => e.id === "q-u")?.expectedPermissionMode, "plan");
+
+  // Legacy queue.resumed without confirmedPermissionMode does not erase expectedPermissionMode on q-u
+  state = apply(state, {
+    type: "queue.resumed",
+    payload: { threadId: "t1", entryIds: ["q-u"] },
+  });
+  const q2 = state.queues.get("t1")!;
+  assert.equal(q2.find((e) => e.id === "q-u")?.pausedAt, null);
+  assert.equal(q2.find((e) => e.id === "q-u")?.pauseReason, null);
+  assert.equal(q2.find((e) => e.id === "q-u")?.expectedPermissionMode, "plan");
+});
+
+test("F-01: in-flight steering entry stays untouched on queue.resumed and updates pauseReason to permission_changed on late steer failure", () => {
+  const b: QueueEntry = {
+    ...entry("B", "t1", 1),
+    steering: true,
+    pausedAt: 10,
+    pauseReason: "stopped",
+    expectedPermissionMode: "plan",
+  };
+  const c: QueueEntry = {
+    ...entry("C", "t1", 2),
+    steering: false,
+    pausedAt: 10,
+    pauseReason: "stopped",
+  };
+  let state = apply(
+    EMPTY_STATE,
+    { type: "thread.created", payload: { thread: thread("t1", { permissionMode: "full" }) } },
+    { type: "queue.added", payload: { entry: b } },
+    { type: "queue.added", payload: { entry: c } },
+    { type: "queue.resumed", payload: { threadId: "t1", entryIds: ["C"] } },
+  );
+  let q = state.queues.get("t1")!;
+  assert.equal(q.find((e) => e.id === "C")?.pausedAt, null);
+  assert.equal(q.find((e) => e.id === "B")?.steering, true);
+  assert.equal(q.find((e) => e.id === "B")?.pausedAt, 10);
+  assert.equal(q.find((e) => e.id === "B")?.pauseReason, "stopped");
+  assert.equal(q.find((e) => e.id === "B")?.expectedPermissionMode, "plan");
+
+  // Late steer failure without permission change keeps original stopped pause
+  const sameModeState = apply(state, {
+    type: "queue.steerFailed",
+    payload: { threadId: "t1", entryId: "B", position: 0 },
+  });
+  const bSameMode = sameModeState.queues.get("t1")!.find((e) => e.id === "B")!;
+  assert.equal(bSameMode.steering, false);
+  assert.equal(bSameMode.pausedAt, 10);
+  assert.equal(bSameMode.pauseReason, "stopped");
+  assert.equal(bSameMode.expectedPermissionMode, "plan");
+
+  // Late steer failure with permission mismatch upgrades pauseReason from stopped to permission_changed
+  state = apply(
+    state,
+    { type: "queue.steerFailed", payload: { threadId: "t1", entryId: "B", position: 0 } },
+    { type: "queue.paused", payload: { threadId: "t1", entryIds: ["B"], pausedAt: 20, reason: "permission_changed" } },
+  );
+  q = state.queues.get("t1")!;
+  const bFailed = q.find((e) => e.id === "B")!;
+  assert.equal(bFailed.steering, false);
+  assert.equal(bFailed.pausedAt, 20);
+  assert.equal(bFailed.pauseReason, "permission_changed");
+  assert.equal(bFailed.expectedPermissionMode, "plan");
+});

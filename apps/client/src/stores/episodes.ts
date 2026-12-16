@@ -19,6 +19,7 @@ import {
 } from "./conversation.ts";
 import { isNativeAgentTool, toolActivity } from "./toolDisplay.ts";
 import { callStatus, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
+import { tr, trPlural } from "./i18n.ts";
 
 export { liveReasoningLabel, reasoningPreview };
 
@@ -33,33 +34,37 @@ const SYNTHETIC_DELEGATE_TOOL: ToolCall = { kind: "mcp", server: "suco", tool: "
 /** Formats a duration in ms cleanly without ever producing "60 秒" or "1 分 60 秒". */
 export function formatDuration(ms: number): string {
   const safe = Math.max(0, ms);
-  if (safe < 10_000) return `${(safe / 1000).toFixed(1)} 秒`;
+  if (safe < 10_000) return tr("conversation.durationSeconds", { seconds: (safe / 1000).toFixed(1) });
   return formatElapsed(safe);
 }
 
 /** Agent timers tick in whole seconds. Keep the seconds column stable across minute boundaries. */
 export function formatElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.round(ms / 1000));
-  if (totalSec < 60) return `${totalSec} 秒`;
+  if (totalSec < 60) return tr("conversation.durationSeconds", { seconds: totalSec });
   const m = Math.floor(totalSec / 60);
   const rem = totalSec % 60;
-  return `${m} 分 ${String(rem).padStart(2, "0")} 秒`;
+  return tr("conversation.durationMinutesSeconds", { minutes: m, seconds: String(rem).padStart(2, "0") });
 }
 
 /** Formats settled episode duration as `工作了 <时长>` without ever producing `60 秒` or `1 分 60 秒`. */
 export function formatWorkedLabel(ms: number): string {
   const safe = Math.max(0, ms);
-  if (safe < 1_000) return "工作了不到 1 秒";
+  if (safe < 1_000) return tr("conversation.workedUnderSecond");
   const totalSec = Math.round(safe / 1_000);
-  if (totalSec < 60) return `工作了 ${totalSec} 秒`;
+  if (totalSec < 60) return trPlural("conversation.workedSeconds.one", "conversation.workedSeconds.other", totalSec);
   if (totalSec < 3_600) {
     const m = Math.floor(totalSec / 60);
     const s = totalSec % 60;
-    return s === 0 ? `工作了 ${m} 分` : `工作了 ${m} 分 ${s} 秒`;
+    return s === 0
+      ? trPlural("conversation.workedMinutes.one", "conversation.workedMinutes.other", m)
+      : tr("conversation.workedMinutesSeconds", { minutes: m, seconds: s });
   }
   const h = Math.floor(totalSec / 3_600);
   const m = Math.floor((totalSec % 3_600) / 60);
-  return m === 0 ? `工作了 ${h} 小时` : `工作了 ${h} 小时 ${m} 分`;
+  return m === 0
+    ? trPlural("conversation.workedHours.one", "conversation.workedHours.other", h)
+    : tr("conversation.workedHoursMinutes", { hours: h, minutes: m });
 }
 
 interface TurnTimeBound {
@@ -327,11 +332,13 @@ function summarizeEpisode(steps: readonly EpisodeStep[]): string {
   }
   const summary = toolsSummary(tools);
   if (summary !== "") return summary;
-  return hasAnyTool ? "调用工具" : "思考过程";
+  return hasAnyTool ? tr("tools.activity.tool") : tr("conversation.reasoningProcess");
 }
 
 function waitingDelegationsLabel(count: number): string {
-  return count > 1 ? `等待 ${count} 个委派` : "等待委派";
+  return count > 1
+    ? trPlural("conversation.waitingDelegations.one", "conversation.waitingDelegations.other", count)
+    : tr("conversation.waitingDelegation");
 }
 
 function activeEpisodeHeader(
@@ -388,7 +395,7 @@ function activeEpisodeHeader(
 
   if (opts.hasActivelyRunningTurn) {
     if (opts.hasPendingRequest) return { summary: summarizeEpisode(steps), spinning: false };
-    return { summary: "正在思考", spinning: true };
+    return { summary: tr("conversation.thinking"), spinning: true };
   }
 
   if (opts.runningTaskCount > 0) {
@@ -468,7 +475,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         episodeId: ep.episodeId,
         live: true,
         spinning: true,
-        summary: hasActivelyRunningTurn ? "正在思考" : waitingDelegationsLabel(runningTaskCount),
+        summary: hasActivelyRunningTurn ? tr("conversation.thinking") : waitingDelegationsLabel(runningTaskCount),
         outcomes: [],
         steps: [],
         images: [],

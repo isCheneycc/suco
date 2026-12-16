@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { withFallbackLocale } from "./i18n.ts";
 import {
   ACCENTS,
   accentVars,
@@ -10,9 +11,12 @@ import {
   CUSTOM_THEME_MAX_LENGTH,
   DEFAULT_ACCENT,
   extractThemeTypography,
+  formatThemeError,
   parseAccent,
   parseCustomTheme,
+  themeFileSeed,
 } from "./theme.ts";
+import { DEFAULT_TYPOGRAPHY, themedTextStyle } from "./typography.ts";
 
 test("the built theme here is nsh.json's, which setTheme replaces whole", () => {
   const nsh = JSON.parse(readFileSync(new URL("../../nsh.json", import.meta.url), "utf8")) as { theme: unknown };
@@ -37,39 +41,50 @@ const error = (text: string) => {
   return result.error;
 };
 
-test("five accents, the built one first and its colors the built ones; text on each reads at 4.5:1", () => {
-  assert.equal(ACCENTS.length, 5);
-  assert.deepEqual(
-    ACCENTS.map((a) => a.id),
-    ["orange", "blue", "teal", "purple", "lime"],
-  );
-  assert.equal(DEFAULT_ACCENT, "orange");
-  const built = accentVars("orange");
+test("the built theme uses the default palette for all accent variables", () => {
+  const built = accentVars(DEFAULT_ACCENT);
   for (const scheme of ["light", "dark"] as const) {
     for (const [name, value] of Object.entries(built[scheme])) {
       assert.equal(value, BUILT_THEME.cssVars[scheme][name as keyof (typeof BUILT_THEME.cssVars)["light"]], name);
     }
   }
-  assert.ok(contrast(ACCENTS[0]!.dark.color, ACCENTS[0]!.dark.on) >= 4.5, "orange dark");
-  for (const accent of ACCENTS.slice(1)) {
+});
+
+test("all six palettes keep their accent colors and readable foregrounds", () => {
+  assert.deepEqual(
+    ACCENTS.map(({ id, light, dark }) => [id, light.color, light.on, dark.color, dark.on]),
+    [
+      ["orange", "#e76b35", "#1c1c1c", "#ff9361", "#1c1c1c"],
+      ["teal", "#297a78", "#ffffff", "#59b5ac", "#1c1c1c"],
+      ["blue", "#0271e3", "#ffffff", "#2997ff", "#1c1c1c"],
+      ["purple", "#7864b5", "#ffffff", "#ab97e8", "#1c1c1c"],
+      ["lime", "#637e69", "#000000", "#a4c1a7", "#1c1c1c"],
+      ["red", "#b96355", "#000000", "#e19484", "#1c1c1c"],
+    ],
+  );
+  for (const accent of ACCENTS) {
     assert.ok(contrast(accent.light.color, accent.light.on) >= 4.5, `${accent.id} light`);
     assert.ok(contrast(accent.dark.color, accent.dark.on) >= 4.5, `${accent.id} dark`);
   }
+});
+
+test("palette ids and historic names are independent of the current default", () => {
   assert.equal(parseAccent("orange"), "orange");
   assert.equal(parseAccent("blue"), "blue");
   assert.equal(parseAccent("teal"), "teal");
   assert.equal(parseAccent("purple"), "purple");
   assert.equal(parseAccent("lime"), "lime");
+  assert.equal(parseAccent("red"), "red");
   assert.equal(parseAccent("terracotta"), "orange");
   assert.equal(parseAccent("plum"), "purple");
   assert.equal(parseAccent("amber"), "lime");
-  assert.equal(parseAccent("neon"), "orange");
-  assert.equal(parseAccent("toString"), "orange");
-  assert.equal(parseAccent(undefined), "orange");
+  assert.equal(parseAccent("neon"), DEFAULT_ACCENT);
+  assert.equal(parseAccent("toString"), DEFAULT_ACCENT);
+  assert.equal(parseAccent(undefined), DEFAULT_ACCENT);
 });
 
 test("the theme is built in order: the built one, the accent over it, the user's variables over both", () => {
-  assert.equal(composeTheme("orange", {}), null, "nothing changed: the built theme");
+  assert.equal(composeTheme(DEFAULT_ACCENT, {}), null, "nothing changed: the built theme");
   const custom = parseCustomTheme('{"light":{"primary":"#111111","background":"#fafafa"},"theme":{"radius":"1rem"}}');
   assert.ok(custom.ok);
   const theme = composeTheme("blue", custom.theme);
@@ -90,7 +105,10 @@ test("the theme is built in order: the built one, the accent over it, the user's
   assert.equal(light!.border, BUILT_THEME.cssVars.light.border);
   assert.equal(shared!.radius, "1rem");
   // The built accent with variables of the user's.
-  assert.equal(composeTheme("orange", { theme: { radius: 4 } })?.cssVars.light?.primary, "#e27341");
+  assert.equal(
+    composeTheme(DEFAULT_ACCENT, { theme: { radius: 4 } })?.cssVars.light?.primary,
+    accentVars(DEFAULT_ACCENT).light.primary,
+  );
 });
 
 test("a custom theme is read with its structure and names checked; NSH checks the values", () => {
@@ -144,7 +162,7 @@ test("a custom theme is read with its structure and names checked; NSH checks th
     '{"theme":{"radius":"0.75rem","font-sans":"Inter, PingFang SC","font-mono":"JetBrains Mono","font-size-reply":18,"font-size-code":"13pt"},"light":{"primary":"oklch(0.6 0.15 40)"}}',
   );
   assert.ok(rich.ok);
-  const composed = composeTheme("orange", rich.theme);
+  const composed = composeTheme(DEFAULT_ACCENT, rich.theme);
   assert.deepEqual(composed?.cssVars.theme, { radius: "0.75rem" }, "font tokens stay out of NSH cssVars");
   assert.deepEqual(extractThemeTypography(rich.theme), {
     uiFont: null,
@@ -205,7 +223,7 @@ test("UI theme overrides stay separate from the reading and code fonts and NSH t
       composerSize: null,
       codeSize: null,
     });
-    assert.equal(composeTheme("orange", parsed.theme), null);
+    assert.equal(composeTheme(DEFAULT_ACCENT, parsed.theme), null);
   }
   for (const value of [11.9, "16.1pt", 28, "12em", "14", null]) {
     const parsed = parseCustomTheme(JSON.stringify({ theme: { "font-size-ui": value } }));
@@ -217,4 +235,42 @@ test("UI theme overrides stay separate from the reading and code fonts and NSH t
     assert.ok(!parsed.ok);
     assert.match(parsed.error, /"theme.font-ui" 应为有效的字体名称/);
   }
+});
+
+test("opening a missing theme file cannot pin the example palette, radius or fonts", () => {
+  for (const current of ["", "  \n "]) {
+    const seed = themeFileSeed(current);
+    assert.equal(seed, "{}\n");
+    const parsed = parseCustomTheme(seed);
+    assert.ok(parsed.ok);
+    assert.deepEqual(parsed.theme, {});
+    assert.equal(composeTheme(DEFAULT_ACCENT, parsed.theme), null);
+    const nextAccent = ACCENTS.find((accent) => accent.id !== DEFAULT_ACCENT)!;
+    const nextTheme = composeTheme(undefined, parsed.theme, nextAccent.id);
+    assert.equal(nextTheme?.cssVars.light?.primary, nextAccent.light.color);
+    assert.equal(nextTheme?.cssVars.dark?.primary, nextAccent.dark.color);
+    assert.deepEqual(nextTheme?.cssVars.theme, BUILT_THEME.cssVars.theme);
+    const fonts = extractThemeTypography(parsed.theme);
+    const future = { ...DEFAULT_TYPOGRAPHY, reply: { size: 17, weight: 500 } };
+    assert.deepEqual(themedTextStyle("reply", future, fonts), future.reply);
+  }
+  const active = '{"theme":{"font-size-code":18}}\n';
+  assert.equal(themeFileSeed(active), active);
+});
+
+test("structured theme errors translate cleanly at display time across locale switches", () => {
+  // Parsed before English locale activates (while fallback is zh-CN): detail remains structured.
+  const parsed = withFallbackLocale("zh-CN", () =>
+    parseCustomTheme(JSON.stringify({ theme: { unknownColor: "#fff" } })),
+  );
+  assert.ok(!parsed.ok);
+  assert.deepEqual(parsed.detail, { kind: "unknownVar", scope: "theme", name: "unknownColor" });
+  assert.equal(
+    withFallbackLocale("zh-CN", () => formatThemeError(parsed.detail)),
+    '"theme" 里没有变量 "unknownColor"',
+  );
+  assert.equal(
+    withFallbackLocale("en", () => formatThemeError(parsed.detail)),
+    'Unknown variable "unknownColor" in "theme"',
+  );
 });

@@ -15,7 +15,8 @@ import {
   MESSAGE_MAX_ATTACHMENTS,
   PASTE_ATTACHMENT_BYTES,
 } from "@suco/protocol";
-import { HOVER_REVEAL, Icon, IconButton } from "../../components/index.ts";
+import { openAttachment } from "../workbench/openFile.ts";
+import { PressSurface, HOVER_REVEAL, Icon, IconButton } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -23,17 +24,21 @@ import { folderName, isFolderUrl } from "../projects/paths.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { FILE_CATEGORY_META, fileCategory } from "./fileLinks.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type TakeFlight } from "./Images.tsx";
+import { t, tp } from "../../platform/i18n.ts";
 
 export type PendingAttachment =
   | { localId: number; name: string; status: "uploading" }
   | { localId: number; name: string; status: "ready"; attachment: ResourceRef; localUrl?: string; staged?: boolean }
-  | { localId: number; name: string; status: "failed"; error: string };
+  | { localId: number; name: string; status: "failed"; error: unknown };
 
 /** By composer (thread id, or the home page's key). */
 const pending = signal<ReadonlyMap<unknown, readonly PendingAttachment[]>>(new Map());
 let nextLocalId = 0;
 
 export const attachmentsOf = (key: unknown): readonly PendingAttachment[] => pending().get(key) ?? [];
+
+export const hasUploadingAttachments = (key: unknown): boolean =>
+  attachmentsOf(key).some((e) => e.status === "uploading");
 
 function update(key: unknown, change: (list: readonly PendingAttachment[]) => readonly PendingAttachment[]) {
   const next = new Map(pending());
@@ -57,7 +62,7 @@ const roomTaken = (key: unknown) => attachmentsOf(key).length + (reserved.get(ke
  */
 export function reserveAttachments(key: unknown, count: number): (() => void) | null {
   if (roomTaken(key) + count > MESSAGE_MAX_ATTACHMENTS) {
-    showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+    showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
     return null;
   }
   const current = deviceCache.capture();
@@ -75,7 +80,7 @@ export function reserveAttachments(key: unknown, count: number): (() => void) | 
 /** Adds an attachment that becomes ready once `keep` resolves with what the Host kept. */
 function add(key: unknown, name: string, keep: () => Promise<UserInputRef>, bytes?: Uint8Array): void {
   if (roomTaken(key) >= MESSAGE_MAX_ATTACHMENTS) {
-    showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+    showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
     return;
   }
   const localId = ++nextLocalId;
@@ -107,13 +112,13 @@ function add(key: unknown, name: string, keep: () => Promise<UserInputRef>, byte
         settle(null);
         return folderRefused(name);
       }
-      settle({ localId, name, status: "failed", error: describeFailure(error) });
+      settle({ localId, name, status: "failed", error });
     },
   );
 }
 
 function folderRefused(name: string): void {
-  showToast(`${name} 是文件夹，不能作为附件。添加项目请点击侧边栏的「添加项目」`, { tone: "error" });
+  showToast(t("attachments.folderRefused", { name }), { tone: "error" });
 }
 
 export function addBytes(key: unknown, name: string, mime: string, bytes: Uint8Array): void {
@@ -134,7 +139,8 @@ export function addLocalFile(key: unknown, uri: string): void {
 export function restoreAttachments(key: unknown, resources: readonly ResourceRef[]): void {
   if (resources.length === 0) return;
   const room = MESSAGE_MAX_ATTACHMENTS - attachmentsOf(key).length;
-  if (resources.length > room) showToast(`一条消息最多 ${MESSAGE_MAX_ATTACHMENTS} 个附件`, { tone: "error" });
+  if (resources.length > room)
+    showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
   const kept = resources.slice(0, Math.max(0, room)).map((attachment): PendingAttachment => ({
     localId: ++nextLocalId,
     name: resourceName(attachment),
@@ -154,14 +160,78 @@ export function clearSentAttachments(key: unknown, sent: readonly ResourceRef[])
   update(key, (list) => list.filter((e) => e.status !== "ready" || !ids.has(resourceKey(e.attachment))));
 }
 
-/** The draft's resources move with the home page's first message to the new conversation. */
+/** Moves pending attachments from `from` to `to`, keeping existing target items and respecting the max count. */
 export function moveAttachments(from: unknown, to: unknown): void {
+  if (from === to) return;
   const list = attachmentsOf(from);
   if (list.length === 0) return;
   const next = new Map(pending());
+  const current = next.get(to) ?? [];
+  const room = Math.max(0, MESSAGE_MAX_ATTACHMENTS - current.length);
+  if (list.length > room) {
+    showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
+  }
+  const kept = list.slice(0, room);
+  const dropped = list.slice(room);
+  const merged = [...current, ...kept];
+  const activeUrls = new Set(merged.flatMap((e) => (e.status === "ready" && e.localUrl ? [e.localUrl] : [])));
+  for (const e of dropped) {
+    if (e.status === "ready" && e.localUrl && !activeUrls.has(e.localUrl)) {
+      URL.revokeObjectURL(e.localUrl);
+    }
+  }
   next.delete(from);
+  if (merged.length > 0) next.set(to, merged);
+  else next.delete(to);
   pending.set(next);
-  update(to, (current) => [...current, ...list]);
+}
+
+function revokeUnusedUrls(
+  dropped: readonly PendingAttachment[],
+  remaining: Iterable<readonly PendingAttachment[]>,
+): void {
+  const active = new Set<string>();
+  for (const list of remaining) {
+    for (const e of list) if (e.status === "ready" && e.localUrl) active.add(e.localUrl);
+  }
+  for (const e of dropped) {
+    if (e.status === "ready" && e.localUrl && !active.has(e.localUrl)) URL.revokeObjectURL(e.localUrl);
+  }
+}
+
+/** Drops all pending attachments for `key` and revokes any object URLs no longer referenced elsewhere. */
+export function clearAttachments(key: unknown): void {
+  const current = attachmentsOf(key);
+  if (current.length === 0) return;
+  const next = new Map(pending());
+  next.delete(key);
+  revokeUnusedUrls(current, next.values());
+  pending.set(next);
+}
+
+/** Atomically replaces `to`'s attachments with `from`'s (even if `from` is empty) without truncation (R1-6). */
+export function replaceAttachments(from: unknown, to: unknown): void {
+  if (from === to) return;
+  const next = new Map(pending());
+  const source = next.get(from) ?? [];
+  const dropped = next.get(to) ?? [];
+  next.delete(from);
+  if (source.length > 0) next.set(to, source);
+  else next.delete(to);
+  revokeUnusedUrls(dropped, next.values());
+  pending.set(next);
+}
+
+/** Appends `from`'s attachments to `to` without truncation (caller guarantees combined count <= limit). */
+export function mergeAttachmentsExact(from: unknown, to: unknown): void {
+  if (from === to) return;
+  const next = new Map(pending());
+  const source = next.get(from) ?? [];
+  if (source.length === 0) return;
+  const target = next.get(to) ?? [];
+  next.delete(from);
+  next.set(to, [...target, ...source]);
+  pending.set(next);
 }
 
 /**
@@ -170,8 +240,8 @@ export function moveAttachments(from: unknown, to: unknown): void {
  */
 export function readyAttachments(key: unknown): { resources: ResourceRef[] } | { problem: string } {
   const list = attachmentsOf(key);
-  if (list.some((e) => e.status === "uploading")) return { problem: "附件还在上传，稍等一下再发送" };
-  if (list.some((e) => e.status === "failed")) return { problem: "有附件上传失败，移除后再发送" };
+  if (list.some((e) => e.status === "uploading")) return { problem: t("attachments.waitUploading") };
+  if (list.some((e) => e.status === "failed")) return { problem: t("attachments.removeFailedFirst") };
   return { resources: list.flatMap((e) => (e.status === "ready" ? [e.attachment] : [])) };
 }
 
@@ -190,7 +260,7 @@ export async function pickAttachments(key: unknown): Promise<void> {
   try {
     picked = await Picker.pickFiles({ multiple: true, maxSize: ATTACHMENT_MAX_BYTES });
   } catch (error) {
-    showToast(`选择文件失败：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("attachments.pickFailed", { error: describeFailure(error) }), { tone: "error" });
     return;
   }
   for (const file of picked) {
@@ -204,7 +274,7 @@ export async function pickAttachments(key: unknown): Promise<void> {
 }
 
 export function tooLarge(name: string): void {
-  showToast(`${name} 超过 ${ATTACHMENT_MAX_BYTES / 1024 / 1024} MB，不能作为附件`, { tone: "error" });
+  showToast(t("attachments.tooLarge", { name, maxMb: ATTACHMENT_MAX_BYTES / 1024 / 1024 }), { tone: "error" });
 }
 
 function pathOfFileUrl(uri: string): string | null {
@@ -254,8 +324,8 @@ export function ComposerImages(props: { composerKey: unknown }) {
                 when={entry().status === "ready" ? entry() : null}
                 else={
                   <View
-                    accessibilityLabel={`${entry().name} 上传中…`}
-                    tooltip={`${entry().name} 上传中…`}
+                    accessibilityLabel={t("attachments.uploadingNamed", { name: entry().name })}
+                    tooltip={t("attachments.uploadingNamed", { name: entry().name })}
                     class="h-12 w-12 items-center justify-center rounded-lg bg-secondary"
                   >
                     <Icon name="attach" size={16} class="text-faint" />
@@ -270,15 +340,15 @@ export function ComposerImages(props: { composerKey: unknown }) {
                       localUrl={e.localUrl}
                       height={48}
                       square
-                      label={`预览 ${e.name}`}
+                      label={t("attachments.previewNamed", { name: e.name })}
                       onPress={(takeFlight) => open(e.localId, takeFlight)}
                     />
                   );
                 }}
               </If>
               <BaseButton
-                accessibilityLabel={`移除 ${entry().name}`}
-                tooltip="移除"
+                accessibilityLabel={t("attachments.removeNamed", { name: entry().name })}
+                tooltip={t("attachments.remove")}
                 onPress={() => removeAttachment(props.composerKey, entry().localId)}
                 class={`absolute -right-[5px] -top-[5px] h-4 w-4 items-center justify-center rounded-full bg-foreground opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
                 focusVisibleStyle={{ opacity: 1 }}
@@ -290,7 +360,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
         </Each>
         <If when={more() > 0}>
           <BaseButton
-            accessibilityLabel={`还有 ${more()} 张图片，点击预览`}
+            accessibilityLabel={tp("attachments.moreImagesA11y.one", "attachments.moreImagesA11y.other", more())}
             onPress={() => {
               // The first of those not shown that is in already (one still on its way cannot show yet).
               const next = images()
@@ -336,16 +406,17 @@ export function AttachmentBar(props: { composerKey: unknown }) {
               <Text class={`${uiText("xs")} ${entry().status === "failed" ? "text-destructive" : "text-faint"}`}>
                 {(() => {
                   const e = entry();
-                  if (e.status === "uploading") return "上传中…";
-                  if (e.status === "failed") return `失败：${e.error}`;
+                  if (e.status === "uploading") return t("attachments.uploading");
+                  if (e.status === "failed")
+                    return t("attachments.failedWithError", { error: describeFailure(e.error) });
                   return sizeText(e.attachment.size);
                 })()}
               </Text>
               <IconButton
                 icon="close"
                 size="2xs"
-                label={`移除 ${entry().name}`}
-                tooltip="移除"
+                label={t("attachments.removeNamed", { name: entry().name })}
+                tooltip={t("attachments.remove")}
                 onPress={() => removeAttachment(props.composerKey, entry().localId)}
               />
             </View>
@@ -357,7 +428,7 @@ export function AttachmentBar(props: { composerKey: unknown }) {
 }
 
 /** The files a sent message carries, under its text (its images show above it, `MessageImages`). */
-export function SentAttachments(props: { resources: readonly ResourceRef[]; flat?: boolean }) {
+export function SentAttachments(props: { threadId: string; resources: readonly ResourceRef[]; flat?: boolean }) {
   const files = () => props.resources.filter((a) => !showsAsImage(a));
   return (
     <If when={files().length > 0}>
@@ -367,15 +438,21 @@ export function SentAttachments(props: { resources: readonly ResourceRef[]; flat
             <View
               class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md border border-border pl-2 pr-1"}`}
             >
-              <Icon
-                name={FILE_CATEGORY_META[fileCategory(resourceName(a()))].icon}
-                size={12}
-                class={FILE_CATEGORY_META[fileCategory(resourceName(a()))].color}
-              />
-              <Text class={`line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`}>
-                {resourceName(a())}
-              </Text>
-              <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
+              <PressSurface
+                accessibilityLabel={resourceName(a())}
+                class="min-w-0 shrink flex-row items-center gap-1.5 rounded-md"
+                onPress={(event) => openAttachment(props.threadId, a(), event.modifiers.shift)}
+              >
+                <Icon
+                  name={FILE_CATEGORY_META[fileCategory(resourceName(a()))].icon}
+                  size={12}
+                  class={FILE_CATEGORY_META[fileCategory(resourceName(a()))].color}
+                />
+                <Text class={`line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`}>
+                  {resourceName(a())}
+                </Text>
+                <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
+              </PressSurface>
               <ResourceActionMenu resource={a()} surface="message_file" />
             </View>
           )}

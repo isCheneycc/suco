@@ -2,9 +2,8 @@
 // loaded history pages), orders items via `selectThreadAndDelegatedPrompts`, and shows a compact switcher when queue.length > 1.
 import { uiText } from "../../../platform/fonts.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
 import type { Task } from "@suco/protocol";
-import { IconButton, ProviderIcon, TooltipText } from "../../../components/index.ts";
+import { PressSurface, IconButton, ProviderIcon, TooltipText } from "../../../components/index.ts";
 import { openDelegation } from "../../side/side.ts";
 import { orchestration, promptSessions } from "../../../stores/host.ts";
 import {
@@ -15,6 +14,7 @@ import {
 } from "../../../stores/promptDock.ts";
 import type { Pane } from "../panes.ts";
 import { renderPromptDock } from "./promptRegistry.tsx";
+import { t } from "../../../platform/i18n.ts";
 
 /** Per-(pane, threadId) manually selected dock item id so `PromptDockHost` and `ComposerBox` stay strictly in sync. */
 const selectedDockItemByPaneThread = signal<ReadonlyMap<string, string>>(new Map());
@@ -62,12 +62,14 @@ export function blockingPromptComposerHint(threadId: string | null, pane: Pane):
 
 function PromptSource(props: { task: Task; busy: boolean }) {
   const label = () =>
-    props.task.number > 0 ? `来自 #${props.task.number} ${props.task.title}` : `来自委派：${props.task.title}`;
+    props.task.number > 0
+      ? t("dock.fromTaskNumber", { number: props.task.number, title: props.task.title })
+      : t("dock.fromDelegation", { title: props.task.title });
   return (
-    <BaseButton
+    <PressSurface
       accessibilityLabel={label()}
       tooltip={<TooltipText text={label()} />}
-      onPress={() => openDelegation(props.task)}
+      onPress={(event) => openDelegation(props.task, event.modifiers.shift)}
       disabled={props.busy}
       class="group min-w-0 flex-row items-center gap-1.5 px-3 pt-2.5 cursor-pointer"
     >
@@ -75,7 +77,7 @@ function PromptSource(props: { task: Task; busy: boolean }) {
       <Text class={`line-clamp-1 min-w-0 shrink ${uiText(12)} text-muted-foreground group-hover:text-foreground`}>
         {label()}
       </Text>
-    </BaseButton>
+    </PressSurface>
   );
 }
 
@@ -116,12 +118,12 @@ export function PromptDockHost(props: { threadId: string; pane: Pane; hasOtherDo
           <If when={queue().length > 1}>
             <View class="flex-row items-center justify-between px-1">
               <Text class={`${uiText("xs")} tabular-nums text-muted-foreground`}>
-                {`待处理 ${activeIndex() + 1}/${queue().length}`}
+                {t("dock.pendingCounter", { current: activeIndex() + 1, total: queue().length })}
               </Text>
               <View class="flex-row items-center gap-0.5">
                 <IconButton
                   icon="chevronLeft"
-                  label="上一个待处理"
+                  label={t("dock.previousPending")}
                   size="sm"
                   iconSize={12}
                   disabled={submitting()}
@@ -129,7 +131,7 @@ export function PromptDockHost(props: { threadId: string; pane: Pane; hasOtherDo
                 />
                 <IconButton
                   icon="chevronRight"
-                  label="下一个待处理"
+                  label={t("dock.nextPending")}
                   size="sm"
                   iconSize={12}
                   disabled={submitting()}

@@ -7,12 +7,16 @@ import { Chevron } from "../../components/index.ts";
 import { type ConversationRow, type ToolOutcome } from "../../stores/conversation.ts";
 import { isToolsExpanded, setToolsExpanded } from "./expanded.ts";
 import { ItemRow } from "./Message.tsx";
+import { t, tp } from "../../platform/i18n.ts";
 
 export const OUTCOME: Record<ToolOutcome["status"], { label: (n: number) => string; tone: string }> = {
-  failed: { label: (n) => `${n} 个失败`, tone: "text-destructive" },
+  failed: { label: (n) => tp("session.outcomeFailed.one", "session.outcomeFailed.other", n), tone: "text-destructive" },
   // Turned down by the user, or cut off: outcomes as any, not warnings (as a call's own row says them).
-  declined: { label: (n) => `${n} 个已拒绝`, tone: "text-faint" },
-  interrupted: { label: (n) => `${n} 个已中断`, tone: "text-faint" },
+  declined: { label: (n) => tp("session.outcomeDeclined.one", "session.outcomeDeclined.other", n), tone: "text-faint" },
+  interrupted: {
+    label: (n) => tp("session.outcomeInterrupted.one", "session.outcomeInterrupted.other", n),
+    tone: "text-faint",
+  },
 };
 
 type Row = Extract<ConversationRow, { kind: "item" }>;
@@ -26,9 +30,7 @@ export function ToolGroup(props: { rows: readonly Row[]; summary: string; outcom
   return (
     <View class="gap-1.5">
       <BaseButton
-        accessibilityLabel={`${props.summary}${outcomes()
-          .map((o) => `，${o.text}`)
-          .join("")}`}
+        accessibilityLabel={[props.summary, ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
         expanded={open()}
         onPress={() => setToolsExpanded(rowKeys(props.rows), !open())}
         class="group h-7 max-w-full flex-row items-center gap-1.5 self-start"

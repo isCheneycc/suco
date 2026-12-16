@@ -4,19 +4,12 @@
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, computed, effect, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, Button as BaseButton } from "nsh/base";
-import type { GitStatus, McpServer, ModelSelection, Thread } from "@suco/protocol";
+import type { McpServer, ModelSelection, Thread } from "@suco/protocol";
 import { Chevron, Icon, ProviderIcon, Tag } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
-import {
-  liveSessions,
-  onGitChanged,
-  onOrchestrationEvent,
-  orchestration,
-  providers,
-  sessionPlugins,
-} from "../../stores/host.ts";
+import { liveSessions, orchestration, providers, sessionPlugins } from "../../stores/host.ts";
 import { pluginsFor } from "../../stores/sessionPlugins.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -31,13 +24,17 @@ import {
   participatingModels,
   writableScope,
 } from "../../stores/overview.ts";
+import { browseFiles } from "../workbench/openFile.ts";
 import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
+import { changesOf, loadChanges, watchChanges } from "../changes/data.ts";
+import { showWorkbenchTab } from "../../layouts/panels.ts";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { Line, Section, tokens } from "./parts.tsx";
 import { sendMessage } from "../session/actions.ts";
 import { modelLabelOf } from "../session/DelegationBlock.tsx";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
 import { providerDisplayName, providerMcpStatusCapability } from "../../stores/providerMeta.ts";
+import { t, tp } from "../../platform/i18n.ts";
 
 /** Keeps slash commands like `/mcp` together so CoreText does not split `/` onto the previous line. */
 const preventSlashBreak = (text: string) => text.replace(/\/(?=[A-Za-z0-9_-])/g, "/\u2060");
@@ -45,16 +42,14 @@ const preventSlashBreak = (text: string) => text.replace(/\/(?=[A-Za-z0-9_-])/g,
 /** How many plugins show before folding the rest behind "查看更多". */
 const PLUGIN_PREVIEW_LIMIT = 5;
 
-const MCP_STATES: Record<McpServer["state"], { label: string; tone: string }> = {
-  connected: { label: "已连接", tone: "text-success" },
-  starting: { label: "连接中", tone: "text-muted-foreground" },
-  failed: { label: "连接失败", tone: "text-destructive" },
-  needs_auth: { label: "需要登录", tone: "text-warning" },
-  disabled: { label: "已停用", tone: "text-faint" },
-  unknown: { label: "状态未知", tone: "text-faint" },
+const MCP_STATE_TONES: Record<McpServer["state"], string> = {
+  connected: "text-success",
+  starting: "text-muted-foreground",
+  failed: "text-destructive",
+  needs_auth: "text-warning",
+  disabled: "text-faint",
+  unknown: "text-faint",
 };
-
-type GitLoad = { status: "loading" } | { status: "ready"; git: GitStatus | null } | { status: "failed"; error: string };
 
 export function OverviewPanel(props: {
   thread: Thread;
@@ -71,14 +66,18 @@ export function OverviewPanel(props: {
   /** Why the conversation's records cannot be counted yet, kept apart from an empty one. */
   const unavailable = () => {
     const load = conversations().get(thread().id);
-    if (!load || load.status === "loading") return "读取中…";
-    if (load.status === "failed") return load.forbidden ? "无权查看这个会话的记录" : `读不到会话记录：${load.error}`;
+    if (!load || load.status === "loading") return t("overview.loading");
+    if (load.status === "failed") {
+      return load.forbidden
+        ? t("overview.forbidden")
+        : t("overview.loadFailed", { error: describeFailure(load.error) });
+    }
     return null;
   };
   /** Older pages not loaded yet: the totals cover what is loaded. */
   const partial = () => state()?.hasMore === true;
   const running = () =>
-    [...(state()?.turns.values() ?? [])].some((t) => t.status === "pending" || t.status === "running");
+    [...(state()?.turns.values() ?? [])].some((turn) => turn.status === "pending" || turn.status === "running");
   const models = computed(() =>
     mergeSameModels(withDelegated(participatingModels(state(), thread()), thread().id), sameModelName, thread().model),
   );
@@ -94,44 +93,19 @@ export function OverviewPanel(props: {
     return id === null ? undefined : orchestration().projects.get(id);
   };
 
-  const git = signal<GitLoad>({ status: "loading" });
-  let asked = 0;
-  const refresh = async (threadId: string, quiet = false) => {
-    const ask = ++asked;
-    if (!quiet) git.set({ status: "loading" });
-    try {
-      const status = await connection.request("git.status", { threadId });
-      if (ask === asked) git.set({ status: "ready", git: status });
-    } catch (error) {
-      if (ask === asked) git.set({ status: "failed", error: describeFailure(error) });
-    }
-  };
+  watchChanges(thread);
   const pluginsExpanded = signal(false);
+  const threadId = computed(() => thread().id);
   effect(() => {
-    const id = thread().id;
-    untracked(() => {
-      pluginsExpanded.set(false);
-      void refresh(id);
-    });
-  });
-  const offEvents = onOrchestrationEvent((event) => {
-    if (event.type === "turn.completed" && event.payload.threadId === untracked(thread).id)
-      void refresh(event.payload.threadId, true);
-  });
-  const offGit = onGitChanged((top) => {
-    const now = untracked(git);
-    if (now.status === "ready" && now.git?.top === top) void refresh(untracked(thread).id, true);
-  });
-  cleanup(() => {
-    offEvents();
-    offGit();
+    threadId();
+    pluginsExpanded.set(false);
   });
 
   const scope = () => {
     const s = writableScope(mode());
-    if (s === "computer") return "整台电脑";
-    if (s === "none") return "只读";
-    return project()?.name ?? "会话文件夹";
+    if (s === "computer") return t("overview.scopeComputer");
+    if (s === "none") return t("overview.scopeReadOnly");
+    return project()?.name ?? t("overview.sessionFolder");
   };
 
   const provider = () => thread().model.provider;
@@ -150,7 +124,7 @@ export function OverviewPanel(props: {
     try {
       await connection.request("mcp.status", { threadId: id });
     } catch (error) {
-      showToast(`读取 MCP 状态失败：${describeFailure(error)}`, { tone: "error" });
+      showToast(t("overview.mcpCheckFailed", { error: describeFailure(error) }), { tone: "error" });
     } finally {
       if (untracked(checkingThreadId) === id) checkingThreadId.set(null);
     }
@@ -162,15 +136,19 @@ export function OverviewPanel(props: {
       style={props.maxHeight === undefined ? undefined : { maxHeight: props.maxHeight }}
       contentClass="pb-4"
     >
-      <OverviewConflictHint threadId={thread().id} onNavigate={props.onNavigate} />
       <If when={goal()}>
         {(g) => (
           // The goal while there is one: the line over the composer has the same, cut to one line.
-          <Section title="目标" detail={g().iterations > 0 ? `第 ${g().iterations} 轮` : undefined}>
+          <Section
+            title={t("overview.goalSection")}
+            detail={g().iterations > 0 ? t("overview.goalRound", { count: g().iterations }) : undefined}
+          >
             <Text class={`${uiText("sm", 400, 20)} text-foreground`}>{g().condition}</Text>
             <If when={g().lastReason}>
               {(reason) => (
-                <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{`上次检查：${reason()}`}</Text>
+                <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
+                  {t("overview.goalLastCheck", { reason: reason() })}
+                </Text>
               )}
             </If>
           </Section>
@@ -179,39 +157,49 @@ export function OverviewPanel(props: {
       {/* Only when more than one model took part: a lone model is the composer's already, and while the records
           load or fail the context section says so. */}
       <If when={unavailable() === null && models().length > 1}>
-        <Section title="模型">
+        <Section title={t("overview.modelsSection")}>
           <View class="flex-row flex-wrap gap-2 pt-0.5">
             <Each of={models()}>{(m) => <ModelAvatar model={m()} />}</Each>
           </View>
           <If when={partial()}>
-            <Text class={`${uiText("xs")} text-faint`}>较早的记录还没加载，未计入</Text>
+            <Text class={`${uiText("xs")} text-faint`}>{t("overview.partialHistoryNote")}</Text>
           </If>
         </Section>
       </If>
 
       <Section
-        title="上下文"
+        title={t("overview.contextSection")}
         action={
           <If when={context() !== null}>
             <BaseButton
-              accessibilityLabel="压缩会话"
+              accessibilityLabel={t("overview.compactAction")}
               disabled={running()}
               onPress={() => void sendMessage(thread().id, "/compact")}
               class="group -mr-1.5 h-6 shrink-0 flex-row items-center rounded-md px-1.5 hover:bg-accent disabled:opacity-40"
             >
-              <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>压缩会话</Text>
+              <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+                {t("overview.compactAction")}
+              </Text>
             </BaseButton>
           </If>
         }
       >
         <If
           when={context()}
-          else={<Text class={`${uiText("sm")} text-muted-foreground`}>{unavailable() ?? "回合结束后显示"}</Text>}
+          else={
+            <Text class={`${uiText("sm")} text-muted-foreground`}>
+              {unavailable() ?? t("overview.contextAfterTurn")}
+            </Text>
+          }
         >
           {(c) => (
             <View class="gap-1.5">
               <Line
-                label={c().window ? `已用 ${Math.round((c().used / c().window!) * 100)}%` : "已用"}
+                label={
+                  c().window
+                    ? t("overview.contextUsedPercent", { percent: Math.round((c().used / c().window!) * 100) })
+                    : t("overview.contextUsed")
+                }
                 value={c().window ? `${tokens(c().used)} / ${tokens(c().window!)}` : tokens(c().used)}
               />
               <If when={c().window}>
@@ -236,17 +224,28 @@ export function OverviewPanel(props: {
         </If>
       </Section>
 
-      <Section title="环境">
-        <Line
-          icon="laptop"
-          label="本机"
-          value={project()?.name ?? "会话文件夹"}
-          tooltip={orchestration().workspaces.get(thread().workspaceId)?.path}
-        />
+      <Section title={t("overview.environmentSection")}>
+        <BaseButton
+          accessibilityLabel={t("overview.browseFiles")}
+          class="-mx-1.5 rounded-md px-1.5 hover:bg-accent"
+          onPress={() => {
+            const id = thread().id;
+            props.onNavigate?.();
+            browseFiles(id);
+          }}
+        >
+          <Line
+            icon="laptop"
+            label={t("overview.localMachine")}
+            value={project()?.name ?? t("overview.sessionFolder")}
+            tooltip={orchestration().workspaces.get(thread().workspaceId)?.path}
+          />
+        </BaseButton>
         <If when={project()}>
-          <GitLine load={git()} />
+          <GitLine threadId={thread().id} onNavigate={props.onNavigate} />
+          <OverviewConflictHint threadId={thread().id} onNavigate={props.onNavigate} />
         </If>
-        <Line icon="folder" label="可写范围" value={scope()} />
+        <Line icon="folderWrite" label={t("overview.writableScope")} value={scope()} />
       </Section>
 
       <Each of={thread().projectId ? [thread().projectId!] : []} key={(id) => id}>
@@ -254,14 +253,14 @@ export function OverviewPanel(props: {
           <WorktreeSection
             projectId={id()}
             workspaceId={thread().workspaceId}
-            refreshGit={() => void refresh(thread().id, true)}
+            refreshGit={() => void loadChanges(thread().id, true)}
           />
         )}
       </Each>
 
       {/* Only while there are some, or the records load or fail: no section that only says there are none. */}
       <If when={unavailable() !== null || agents().length > 0}>
-        <Section title="子 Agent">
+        <Section title={t("overview.subAgentsSection")}>
           <If
             when={agents().length > 0}
             else={<Text class={`${uiText("sm")} text-muted-foreground`}>{unavailable()}</Text>}
@@ -272,18 +271,20 @@ export function OverviewPanel(props: {
       </If>
 
       <Section
-        title="MCP"
+        title={t("overview.mcpSection")}
         action={
           <If when={mcpCapability().state === "supported" && servers() === null}>
             <BaseButton
-              accessibilityLabel="检查状态"
+              accessibilityLabel={t("overview.checkStatus")}
               busy={mcpChecking()}
               disabled={mcpChecking()}
               onPress={() => void checkMcp()}
               class="group -mr-1.5 h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent disabled:opacity-50"
             >
               <Icon name="refresh" size={12} class="text-muted-foreground group-hover:text-foreground" />
-              <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>检查状态</Text>
+              <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+                {t("overview.checkStatus")}
+              </Text>
             </BaseButton>
           </If>
         }
@@ -294,14 +295,20 @@ export function OverviewPanel(props: {
             <Text class={`${uiText("sm", 400, 20)} text-muted-foreground`}>
               {(() => {
                 const cap = mcpCapability();
-                return cap.state === "unsupported" ? preventSlashBreak(cap.hint) : "读取中…";
+                return cap.state === "unsupported" ? preventSlashBreak(cap.hint) : t("overview.loading");
               })()}
             </Text>
           }
         >
-          <If when={servers()} else={<Text class={`${uiText("sm")} text-muted-foreground`}>会话开始运行后显示</Text>}>
+          <If
+            when={servers()}
+            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.mcpAfterStart")}</Text>}
+          >
             {(list) => (
-              <If when={list().length > 0} else={<Text class={`${uiText("sm")} text-muted-foreground`}>暂无</Text>}>
+              <If
+                when={list().length > 0}
+                else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.none")}</Text>}
+              >
                 <Each of={list()} key={(s) => s.name}>
                   {(server) => <McpRow server={server()} threadId={thread().id} />}
                 </Each>
@@ -313,8 +320,11 @@ export function OverviewPanel(props: {
 
       {/* No section for none: one while they are not read yet, or once there are some. */}
       <If when={plugins()?.length !== 0}>
-        <Section title="插件">
-          <If when={plugins()} else={<Text class={`${uiText("sm")} text-muted-foreground`}>暂未读取</Text>}>
+        <Section title={t("overview.pluginsSection")}>
+          <If
+            when={plugins()}
+            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.notLoadedYet")}</Text>}
+          >
             {(list) => (
               <>
                 <Each of={pluginsExpanded() ? list() : list().slice(0, PLUGIN_PREVIEW_LIMIT)}>
@@ -327,13 +337,19 @@ export function OverviewPanel(props: {
                 </Each>
                 <If when={list().length > PLUGIN_PREVIEW_LIMIT}>
                   <BaseButton
-                    accessibilityLabel={pluginsExpanded() ? "收起插件列表" : `查看更多插件（共 ${list().length} 个）`}
+                    accessibilityLabel={
+                      pluginsExpanded()
+                        ? t("overview.collapsePlugins")
+                        : t("overview.expandPlugins", { count: list().length })
+                    }
                     expanded={pluginsExpanded()}
                     onPress={() => pluginsExpanded.set(!pluginsExpanded())}
                     class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md px-1.5 hover:bg-accent"
                   >
                     <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
-                      {pluginsExpanded() ? "收起" : `查看更多（共 ${list().length} 个）`}
+                      {pluginsExpanded()
+                        ? t("overview.collapse")
+                        : t("overview.showMoreCount", { count: list().length })}
                     </Text>
                   </BaseButton>
                 </If>
@@ -355,27 +371,29 @@ async function signIn(threadId: string, server: string): Promise<void> {
   try {
     start = await connection.request("mcp.login", { threadId, server });
   } catch (error) {
-    showToast(`登录 ${server} 失败：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("overview.mcpSignInFailed", { server, error: describeFailure(error) }), { tone: "error" });
     return;
   }
   if (start.authorizationUrl) {
     const opened = await openUrl(start.authorizationUrl).then(
       (result) => result.opened,
       (error: unknown) => {
-        showToast(`打不开登录页：${error instanceof Error ? error.message : String(error)}`, { tone: "error" });
+        showToast(t("overview.mcpOpenLoginFailed", { error: error instanceof Error ? error.message : String(error) }), {
+          tone: "error",
+        });
         return null;
       },
     );
-    if (opened === false) showToast("打不开登录页：没有可以打开它的应用", { tone: "error" });
+    if (opened === false) showToast(t("overview.mcpOpenLoginNoApp"), { tone: "error" });
   }
   if (!start.callbackExpected) return;
   const { action, value } = await AlertDialog.show({
-    title: `登录 ${server}`,
-    description: "在浏览器完成登录后，把最终跳转的地址粘贴到这里。",
+    title: t("overview.mcpSignInTitle", { server }),
+    description: t("overview.mcpSignInDesc"),
     input: { placeholder: "http://localhost:…", required: true },
     actions: [
-      { id: "cancel", label: "取消", role: "cancel" },
-      { id: "submit", label: "完成登录" },
+      { id: "cancel", label: t("common.cancel"), role: "cancel" },
+      { id: "submit", label: t("overview.mcpFinishSignIn") },
     ],
     closeOnEscape: true,
   });
@@ -384,29 +402,32 @@ async function signIn(threadId: string, server: string): Promise<void> {
   try {
     await connection.request("mcp.submitCallback", { threadId, server, callbackUrl });
   } catch (error) {
-    showToast(`登录 ${server} 失败：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("overview.mcpSignInFailed", { server, error: describeFailure(error) }), { tone: "error" });
   }
 }
 
 function McpRow(props: { server: McpServer; threadId: string }) {
-  const state = () => MCP_STATES[props.server.state];
+  const tone = () => MCP_STATE_TONES[props.server.state];
+  const stateLabel = () => t(`overview.mcpState.${props.server.state}`);
   return (
     <View class="gap-0.5">
       <View class="min-h-6 flex-row items-center gap-2">
         <Text class={`line-clamp-1 flex-1 ${uiText("sm")} text-foreground`}>{props.server.name}</Text>
         <If when={props.server.toolCount !== null && props.server.state === "connected"}>
-          <Text class={`${uiText("xs")} text-faint`}>{`${props.server.toolCount} 个工具`}</Text>
+          <Text class={`${uiText("xs")} text-faint`}>
+            {tp("overview.mcpToolCount.one", "overview.mcpToolCount.other", props.server.toolCount!)}
+          </Text>
         </If>
         <If
           when={props.server.state === "needs_auth"}
-          else={<Text class={`${uiText("xs")} ${state().tone}`}>{state().label}</Text>}
+          else={<Text class={`${uiText("xs")} ${tone()}`}>{stateLabel()}</Text>}
         >
           <BaseButton
-            accessibilityLabel={`登录 ${props.server.name}`}
+            accessibilityLabel={t("overview.mcpSignInTitle", { server: props.server.name })}
             onPress={() => void signIn(props.threadId, props.server.name)}
             class="rounded-md px-1.5 py-0.5 hover:bg-accent"
           >
-            <Text class={`${uiText("xs")} text-warning`}>登录</Text>
+            <Text class={`${uiText("xs")} text-warning`}>{t("overview.mcpSignInButton")}</Text>
           </BaseButton>
         </If>
       </View>
@@ -417,41 +438,64 @@ function McpRow(props: { server: McpServer; threadId: string }) {
   );
 }
 
-function GitLine(props: { load: GitLoad }) {
-  const load = () => props.load;
+function GitLine(props: { threadId: string; onNavigate?: () => void }) {
+  const load = () => changesOf(props.threadId);
   const ready = () => {
     const l = load();
-    return l.status === "ready" ? l.git : null;
+    return l?.status === "ready" && l.changes.state === "ready" ? l.changes : null;
   };
   const failure = () => {
     const l = load();
-    return l.status === "failed" ? l.error : null;
+    return l?.status === "failed" ? l : null;
+  };
+  const open = () => {
+    const sourceThreadId = props.threadId;
+    props.onNavigate?.();
+    showWorkbenchTab({ kind: "changes", sourceThreadId });
   };
   return (
-    <View class="min-h-7 flex-row items-center gap-2">
+    <BaseButton
+      accessibilityLabel={t("overview.viewChanges")}
+      onPress={open}
+      class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent"
+    >
       <Icon name="branch" size={16} class="text-muted-foreground" />
-      <Text class={`line-clamp-1 flex-1 font-mono ${uiText("sm")} text-foreground`}>
+      <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiText("sm")} text-foreground`}>
         {(() => {
           const l = load();
-          if (l.status === "loading") return "读取中…";
-          if (l.status === "failed") return "读不到 Git 状态";
-          if (l.git === null) return "不是 Git 仓库";
-          return l.git.branch ?? `分离于 ${l.git.head ?? "?"}`;
+          if (!l || l.status === "loading") return t("overview.loading");
+          if (l.status === "failed") return l.forbidden ? t("overview.gitForbidden") : t("overview.gitUnavailable");
+          if (l.changes.state !== "ready") return t("overview.notGitRepo");
+          return l.changes.branch ?? t("overview.detachedAt", { head: l.changes.head ?? "?" });
         })()}
       </Text>
-      <If when={ready()}>
+      <If when={ready()?.summary}>
         {(g) => (
-          <If when={g().files > 0} else={<Text class={`${uiText("sm")} text-muted-foreground`}>没有改动</Text>}>
+          <If
+            when={g().total > 0}
+            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("overview.noChanges")}</Text>}
+          >
             <View class="flex-row gap-1.5">
-              <Text class={`${uiText("sm")} text-success`}>{`+${g().added}`}</Text>
-              <Text class={`${uiText("sm")} text-destructive`}>{`−${g().removed}`}</Text>
-              <Text class={`${uiText("sm")} text-muted-foreground`}>{`${g().files} 个文件`}</Text>
+              <If when={g().added !== null && g().removed !== null}>
+                <Text class={`${uiText("sm")} text-success`}>{`+${g().added}`}</Text>
+                <Text class={`${uiText("sm")} text-destructive`}>{`−${g().removed}`}</Text>
+              </If>
+              <Text class={`${uiText("sm")} text-muted-foreground`}>
+                {tp("overview.changedFilesCount.one", "overview.changedFilesCount.other", g().total)}
+              </Text>
             </View>
           </If>
         )}
       </If>
-      <If when={failure()}>{(e) => <Text class={`line-clamp-1 ${uiText("xs")} text-destructive`}>{e()}</Text>}</If>
-    </View>
+      <If when={failure()}>
+        {(e) => (
+          <Text class={`line-clamp-1 min-w-0 shrink ${uiText("xs")} text-destructive`}>
+            {describeFailure(e().error)}
+          </Text>
+        )}
+      </If>
+      <Icon name="chevronRight" size={12} class="shrink-0 text-faint" />
+    </BaseButton>
   );
 }
 
@@ -467,23 +511,23 @@ function AgentRow(props: { agent: NativeAgent }) {
     const a = agent();
     switch (a.status) {
       case "running":
-        return `运行中 ${formatElapsed(now() - a.startedAt)}`;
+        return t("overview.agentRunning", { elapsed: formatElapsed(now() - a.startedAt) });
       case "completed":
-        return `完成 ${formatElapsed((a.endedAt ?? a.startedAt) - a.startedAt)}`;
+        return t("overview.agentCompleted", { elapsed: formatElapsed((a.endedAt ?? a.startedAt) - a.startedAt) });
       case "failed":
-        return "失败";
+        return t("overview.agentFailed");
       case "declined":
-        return "已拒绝";
+        return t("overview.agentDeclined");
       case "interrupted":
-        return "已中断";
+        return t("overview.agentInterrupted");
       case "unknown":
-        return "状态未知";
+        return t("overview.agentUnknown");
     }
   };
   return (
     <View class="gap-1">
       <BaseButton
-        accessibilityLabel={`${agent().name}，${status()}`}
+        accessibilityLabel={t("overview.agentA11y", { name: agent().name, status: status() })}
         onPress={() => expanded.set(!expanded())}
         class="-mx-2 min-h-7 flex-row items-center gap-2 rounded-md px-2 py-1 hover:bg-accent"
       >
@@ -502,7 +546,8 @@ function AgentRow(props: { agent: NativeAgent }) {
         <View class="ml-5 rounded-md bg-muted px-2.5 py-2">
           <View selectable>
             <Text class={`${uiText("xs")} text-muted-foreground`}>
-              {agent().output ?? (agent().status === "running" ? "还在运行，结束后显示结果" : "没有输出")}
+              {agent().output ??
+                (agent().status === "running" ? t("overview.agentRunningOutput") : t("overview.agentNoOutput"))}
             </Text>
           </View>
         </View>
@@ -545,21 +590,28 @@ const avatarName = (s: ModelSelection) => `${providerDisplayName(s.provider, pro
  * hover. */
 function ModelAvatar(props: { model: ParticipatingModel }) {
   const m = () => props.model;
-  const state = () => (m().running ? "运行中" : m().current ? "当前模型" : m().delegated ? "已委派" : "参与过");
+  const state = () =>
+    m().running
+      ? t("overview.modelRunning")
+      : m().current
+        ? t("overview.modelCurrent")
+        : m().delegated
+          ? t("overview.modelDelegated")
+          : t("overview.modelParticipated");
   return (
     <View
-      accessibilityLabel={`${avatarName(m().selection)}，${state()}`}
+      accessibilityLabel={t("overview.modelA11y", { name: avatarName(m().selection), state: state() })}
       tooltip={
         <View class={`gap-0.5 rounded-lg bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
           <Text class={`${uiText("xs", 500)} text-background`}>{avatarName(m().selection)}</Text>
           <Text class={`${uiText("xs")} text-background/70`}>
             {[
-              m().selection.effort ? `推理强度 ${EFFORT_LABELS[m().selection.effort!]}` : null,
+              m().selection.effort ? t("overview.modelEffort", { effort: EFFORT_LABELS[m().selection.effort!] }) : null,
               state(),
               m().turns > 0 ? `${tokens(m().tokens)} tokens` : null,
             ]
               .filter(Boolean)
-              .join("，")}
+              .join(t("checklist.listJoiner"))}
           </Text>
         </View>
       }
@@ -588,11 +640,11 @@ function ModelAvatar(props: { model: ParticipatingModel }) {
 }
 
 /** Context breakdown categories, ordered darkest first for the bar and legend. */
-const CONTEXT_GROUP_STYLE: Record<ContextGroup, { label: string; shade: string }> = {
-  conversation: { label: "对话", shade: "bg-foreground/70" },
-  tools: { label: "工具与 Skills", shade: "bg-foreground/50" },
-  system: { label: "系统提示与规则", shade: "bg-foreground/30" },
-  other: { label: "其他", shade: "bg-foreground/20" },
+const CONTEXT_GROUP_SHADES: Record<ContextGroup, string> = {
+  conversation: "bg-foreground/70",
+  tools: "bg-foreground/50",
+  system: "bg-foreground/30",
+  other: "bg-foreground/20",
 };
 
 /** Claude's context by kind: one bar of the window, then a line per kind with its share of the window. */
@@ -604,7 +656,7 @@ function ContextParts(props: { usage: ContextUsage; window: number }) {
         <Each of={props.usage.parts}>
           {(part) => (
             <View
-              class={`h-full ${CONTEXT_GROUP_STYLE[part().group].shade}`}
+              class={`h-full ${CONTEXT_GROUP_SHADES[part().group]}`}
               style={{ width: `${Math.min(100, share(part().tokens))}%` }}
             />
           )}
@@ -613,8 +665,8 @@ function ContextParts(props: { usage: ContextUsage; window: number }) {
       <Each of={props.usage.parts}>
         {(part) => (
           <View class="min-h-6 flex-row items-center gap-2">
-            <View class={`h-2 w-2 rounded-sm ${CONTEXT_GROUP_STYLE[part().group].shade}`} />
-            <Text class={`flex-1 ${uiText(13)} text-foreground`}>{CONTEXT_GROUP_STYLE[part().group].label}</Text>
+            <View class={`h-2 w-2 rounded-sm ${CONTEXT_GROUP_SHADES[part().group]}`} />
+            <Text class={`flex-1 ${uiText(13)} text-foreground`}>{t(`overview.contextGroup.${part().group}`)}</Text>
             <Text class={`${uiText(13)} text-muted-foreground`}>{tokens(part().tokens)}</Text>
             <Text class={`min-w-11 text-right ${uiText(13)} text-faint`}>{`${share(part().tokens).toFixed(1)}%`}</Text>
           </View>

@@ -5,8 +5,8 @@
 import { cleanup, effect, type KeyBindingOptions, keymap, signal, untracked } from "nsh";
 import { bindShortcuts } from "../../platform/shortcuts.ts";
 import { closeTopModal, modalOpen } from "../../platform/modals.ts";
-import { type Pane, type PaneKey, resolvePane, routePaneKey } from "../../stores/paneRouting.ts";
-import { sideMaximized, sideView } from "../../stores/ui.ts";
+import { type FocusDomain, type Pane, type PaneKey, resolvePane, routePaneKey } from "../../stores/paneRouting.ts";
+import { panel, shownTab, visibleConversation } from "../../stores/workbenchState.ts";
 
 export type { Pane } from "../../stores/paneRouting.ts";
 
@@ -32,7 +32,7 @@ export interface ComposerActions {
 }
 
 /** The pane that last took the focus (its `onFocusIn`), or was opened or closed on purpose. */
-export const activePane = signal<Pane>("main");
+export const activePane = signal<FocusDomain>("main");
 
 const lists = new Map<Pane, ListActions>();
 const composers = new Map<Pane, ComposerActions>();
@@ -55,16 +55,14 @@ export const registerPaneList = (pane: Pane, actions: ListActions) => register(l
 /** Called while the composer renders; its actions go with it. */
 export const registerPaneComposer = (pane: Pane, actions: ComposerActions) => register(composers, pane, actions);
 
-/** The pane keys go to now: the side one when it fills the view or while active & shown. */
-export function currentPane(): Pane {
-  registered();
-  return resolvePane(activePane(), composers.has("side"), sideView() !== null && sideMaximized());
+export const rightDomain = () => (visibleConversation() ? "side" : "workbench");
+
+export function currentPane(): FocusDomain {
+  return resolvePane(activePane(), shownTab() ? rightDomain() : null, panel().coversMain);
 }
 
-/** Whether `pane` is currently visible (not hidden behind a maximized side panel or closed). */
-export function paneVisible(pane: Pane): boolean {
-  const sideFills = sideView() !== null && sideMaximized();
-  return pane === "main" ? !sideFills : sideView() !== null;
+export function ownsKeys(pane: Pane): boolean {
+  return currentPane() === pane;
 }
 
 /** Whether `pane`'s in-conversation find bar (`⌘F`) is currently open. */
@@ -91,9 +89,11 @@ export function focusPane(pane: Pane): void {
 }
 
 /** One key for one pane, after whatever floats over both. */
-export function dispatchPaneKey(pane: Pane, key: PaneKey): void {
-  const list = lists.get(pane);
-  const route = routePaneKey(key, { modal: untracked(modalOpen), findOpen: list?.findOpen() ?? false });
+export function dispatchPaneKey(pane: FocusDomain, key: PaneKey): void {
+  // An editor may still have native focus during a tab transition.
+  if (pane !== untracked(currentPane)) return;
+  const list = pane === "workbench" ? undefined : lists.get(pane);
+  const route = routePaneKey(key, { pane, modal: untracked(modalOpen), findOpen: list?.findOpen() ?? false });
   switch (route) {
     case "closeModal":
       closeTopModal();
@@ -104,20 +104,23 @@ export function dispatchPaneKey(pane: Pane, key: PaneKey): void {
       list?.find();
       return;
     case "cycleMode":
-      composers.get(pane)?.cycleMode();
+      currentComposer()?.cycleMode();
       return;
     case "dismissFind":
       // Back to the pane's composer, as the bar's close button does.
-      if (list?.dismissFind()) composers.get(pane)?.focus();
+      if (list?.dismissFind()) currentComposer()?.focus();
       return;
     case "stop":
-      composers.get(pane)?.stop();
+      currentComposer()?.stop();
       return;
   }
 }
 
 /** The composer of the pane with the keys. */
-const currentComposer = () => composers.get(untracked(currentPane));
+const currentComposer = () => {
+  const pane = untracked(currentPane);
+  return pane === "workbench" ? undefined : composers.get(pane);
+};
 
 const routeToCurrent = (key: PaneKey) => () => dispatchPaneKey(untracked(currentPane), key);
 

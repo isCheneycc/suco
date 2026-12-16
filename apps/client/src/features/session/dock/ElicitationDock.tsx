@@ -8,8 +8,9 @@ import type { RuntimeRequest, RuntimeRequestRecord } from "@suco/protocol";
 import { Choice, Icon, Toggle } from "../../../components/index.ts";
 import { showToast } from "../../../stores/toast.ts";
 import { type Field, fieldsOf, type FieldValue, formContent, valueIn } from "../elicitation.ts";
-import { currentPane, type Pane } from "../panes.ts";
+import { ownsKeys, type Pane } from "../panes.ts";
 import { bindDockKeys, dockResponder, DockActionButton, PromptDockShell, SettledStatus } from "./ApprovalDock.tsx";
+import { t } from "../../../platform/i18n.ts";
 
 type ElicitationRequest = Extract<RuntimeRequest, { kind: "elicitation" }>;
 
@@ -56,7 +57,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
 
   // Focus-safe Escape while typing in an elicitation <Input>: 1st Escape blurs the field without cancelling.
   effect(() => {
-    if (currentPane() !== props.pane || !inputFocused() || composing()) return;
+    if (!ownsKeys(props.pane) || !inputFocused() || composing()) return;
     cleanup(
       keymap.bind(
         "escape",
@@ -78,7 +79,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
   });
 
   const handleFieldSubmit = () => {
-    if (currentPane() !== props.pane || untracked(composing) || untracked(busy)) return;
+    if (!ownsKeys(props.pane) || untracked(composing) || untracked(busy)) return;
     if (!untracked(unsupported) && untracked(problem) === null) void decide("accept");
   };
 
@@ -86,14 +87,14 @@ export function ElicitationDock(props: ElicitationDockProps) {
     <PromptDockShell
       icon="chat"
       tone="link"
-      title={`${props.request.server} 请求信息`}
+      title={t("dock.elicitationTitle", { server: props.request.server })}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
       footerLeft={(layout) => (
         <>
           <DockActionButton
             layout={layout}
-            label="取消"
+            label={t("common.cancel")}
             variant="ghost-danger"
             shortcut="Esc"
             disabled={busy()}
@@ -102,7 +103,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
           />
           <DockActionButton
             layout={layout}
-            label="拒绝"
+            label={t("dock.deny")}
             variant="ghost-danger"
             disabled={busy()}
             busy={pendingAction() === "decline"}
@@ -114,7 +115,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
         <If when={!unsupported()}>
           <DockActionButton
             layout={layout}
-            label="提交"
+            label={t("dock.submit")}
             variant="primary"
             shortcut="Enter"
             disabled={problem() !== null || busy()}
@@ -132,10 +133,10 @@ export function ElicitationDock(props: ElicitationDockProps) {
         {(url) => (
           <BaseButton
             disabled={busy()}
-            accessibilityLabel="打开链接"
+            accessibilityLabel={t("dock.openLink")}
             onPress={() => {
               openUrl(url()).catch((error: unknown) =>
-                showToast(`打不开链接：${error instanceof Error ? error.message : String(error)}`, {
+                showToast(t("dock.openLinkFailed", { error: error instanceof Error ? error.message : String(error) }), {
                   tone: "error",
                 }),
               );
@@ -143,7 +144,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
             class="h-7 self-start flex-row items-center gap-1.5 hover:opacity-75"
           >
             <Icon name="externalLink" size={12} class="text-link" />
-            <Text class={`${uiText("xs", 500)} text-link`}>打开链接</Text>
+            <Text class={`${uiText("xs", 500)} text-link`}>{t("dock.openLink")}</Text>
           </BaseButton>
         )}
       </If>
@@ -177,10 +178,10 @@ export function ElicitationDock(props: ElicitationDockProps) {
       </If>
 
       <If when={props.request.schemaTruncated}>
-        <Text class={`${uiText("xs")} text-warning`}>表单太大，未能完整保存，只能拒绝或取消。</Text>
+        <Text class={`${uiText("xs")} text-warning`}>{t("dock.schemaTruncated")}</Text>
       </If>
       <If when={!props.request.schemaTruncated && unsupported()}>
-        <Text class={`${uiText("xs")} text-warning`}>表单里有 Suco 还不支持的字段，只能拒绝或取消。</Text>
+        <Text class={`${uiText("xs")} text-warning`}>{t("dock.schemaUnsupported")}</Text>
       </If>
       <If when={!unsupported() && problem()}>{(text) => <Text class={`${uiText("xs")} text-faint`}>{text()}</Text>}</If>
     </PromptDockShell>
@@ -198,7 +199,8 @@ function FieldInput(props: {
   onComposingChange: (composing: boolean) => void;
 }) {
   let inputRef: InputRef | undefined;
-  const label = () => `${props.field.title}${props.field.required ? "（必填）" : ""}`;
+  const label = () =>
+    props.field.required ? t("dock.fieldRequired", { title: props.field.title }) : props.field.title;
   const f = () => props.field;
   const choices = () => {
     const field = f();
@@ -289,7 +291,9 @@ export function SettledElicitationCard(props: { record: RuntimeRequestRecord }) 
           <View class="flex-row items-center justify-between gap-2">
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <Icon name="chat" size={12} class="shrink-0 text-muted-foreground" />
-              <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>{`${r().server} 请求信息`}</Text>
+              <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>
+                {t("dock.elicitationTitle", { server: r().server })}
+              </Text>
             </View>
             <SettledStatus record={props.record} />
           </View>

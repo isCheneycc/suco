@@ -1,21 +1,24 @@
 // What the main view shows while the Host is not (yet) there (loading and failure kept apart).
 import { uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import { cleanup, signal, Text, View } from "nsh";
 import { Button, ErrorState, Icon, SucoLogo } from "../../components/index.ts";
+import { describeConnectionError } from "../../services/connectionErrors.ts";
 import { connection } from "../../services/host.ts";
 import { orchestrationSync } from "../../stores/host.ts";
 
 const status = () => connection.status();
+const statusError = () => describeConnectionError(status().error, status().errorDetail);
 const failureTitle = () => {
   switch (status().failure) {
     case "session_revoked":
-      return "设备授权已失效";
+      return t("connection.sessionRevokedTitle");
     case "launch":
-      return "后台服务启动失败";
+      return t("connection.launchFailedTitle");
     case "environment_mismatch":
-      return "执行环境不匹配";
+      return t("connection.envMismatchTitle");
     default:
-      return "后台服务版本与应用不匹配";
+      return t("connection.versionMismatchTitle");
   }
 };
 
@@ -27,19 +30,19 @@ export function StartupState() {
       <If
         when={status().phase === "incompatible"}
         else={
-          <If when={status().error}>
+          <If when={statusError()}>
             {(error) => (
               <ErrorState
-                title="后台服务启动失败，正在自动重试"
+                title={t("connection.retryingTitle")}
                 error={error()}
-                retryLabel="立即重试"
+                retryLabel={t("common.retryNow")}
                 onRetry={() => connection.retryNow()}
               />
             )}
           </If>
         }
       >
-        <ErrorState title={failureTitle()} error={status().error ?? ""} />
+        <ErrorState title={failureTitle()} error={statusError() ?? ""} />
       </If>
     </View>
   );
@@ -55,11 +58,11 @@ export function StartupSplash() {
   const timer = setTimeout(() => slow.set(true), SPLASH_AFTER_MS);
   cleanup(() => clearTimeout(timer));
   return (
-    <If when={!orchestrationSync().loaded && !status().error && status().phase !== "incompatible"}>
+    <If when={!orchestrationSync().loaded && !statusError() && status().phase !== "incompatible"}>
       <View
         desktop={{ windowDrag: true }}
         class="absolute inset-0 z-50 items-center justify-center bg-background"
-        accessibilityLabel="正在启动后台服务…"
+        accessibilityLabel={t("connection.startingLabel")}
       >
         <If when={slow()}>
           <SucoLogo height={56} />
@@ -78,12 +81,14 @@ export function ReconnectBanner() {
         <View class="flex-1" selectable>
           <Text class={`line-clamp-1 ${uiText("xs")} text-muted-foreground`}>
             {status().phase === "incompatible"
-              ? `${failureTitle()}：${status().error ?? ""}`
-              : `连接中断，正在重连${status().error ? `：${status().error}` : "…"}`}
+              ? t("connection.incompatibleBanner", { title: failureTitle(), error: statusError() ?? "" })
+              : statusError()
+                ? t("connection.reconnectingBannerWithError", { error: statusError()! })
+                : t("connection.reconnectingBanner")}
           </Text>
         </View>
         <If when={status().phase === "reconnecting"}>
-          <Button label="立即重试" variant="ghost" onPress={() => connection.retryNow()} class="min-h-7" />
+          <Button label={t("common.retryNow")} variant="ghost" onPress={() => connection.retryNow()} class="min-h-7" />
         </If>
       </View>
     </If>

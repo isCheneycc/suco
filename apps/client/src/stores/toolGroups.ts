@@ -7,6 +7,7 @@
 import type { Item, ToolCall, ToolStatus } from "@suco/protocol";
 import { type ConversationRow, type ToolOutcome, toolRunning } from "./conversation.ts";
 import { isNativeAgentTool, type ToolActivity, toolActivity } from "./toolDisplay.ts";
+import { tr, trPlural } from "./i18n.ts";
 
 type ItemRow = Extract<ConversationRow, { kind: "item" }>;
 type ToolRow = ItemRow & { item: Extract<Item, { kind: "tool_call" }> };
@@ -109,18 +110,27 @@ export function toolsSummary(tools: readonly ToolCall[]): string {
     else locals.push(activity);
   }
   const localCount = locals.length;
-  if (localCount === 0) return `${delegates} 个委派`;
-  if (delegates > 0) return `${localCount} 步操作，${delegates} 个委派`;
+  if (localCount === 0) {
+    return trPlural("tools.summary.delegationsOnly.one", "tools.summary.delegationsOnly.other", delegates);
+  }
+  if (delegates > 0) {
+    return tr("tools.summary.stepsAndDelegations", {
+      steps: trPlural("tools.summary.stepsOnly.one", "tools.summary.stepsOnly.other", localCount),
+      delegates: trPlural("tools.summary.delegationsOnly.one", "tools.summary.delegationsOnly.other", delegates),
+    });
+  }
 
   const kinds = new Set(locals.map((a) => a.kind));
-  if (kinds.size > 1) return `${localCount} 步操作`;
+  if (kinds.size > 1) return trPlural("tools.summary.stepsOnly.one", "tools.summary.stepsOnly.other", localCount);
 
   const onlyKind = locals[0]!.kind;
   if (onlyKind === "web") {
-    return locals.every((a) => a.settledLabel === "访问网页") ? "访问网页" : "搜索网页";
+    const fetchLabel = tr("tools.activity.webFetch");
+    return locals.every((a) => a.settledLabel === fetchLabel) ? fetchLabel : tr("tools.activity.web");
   }
   if (onlyKind === "image") {
-    return locals.every((a) => a.settledLabel === "生成图片") ? "生成图片" : "查看图片";
+    const genLabel = tr("tools.activity.imageGen");
+    return locals.every((a) => a.settledLabel === genLabel) ? genLabel : tr("tools.activity.imageView");
   }
   return locals[0]!.settledLabel;
 }

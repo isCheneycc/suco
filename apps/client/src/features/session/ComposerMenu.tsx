@@ -26,6 +26,7 @@ import {
   shouldTriggerAt,
   skillEntries,
   slashEntries,
+  TRIGGER_PREFIXES,
   type SucoAction,
   mentionedModelOf,
   mentionModeOf,
@@ -34,9 +35,8 @@ import {
   withMentionMode,
 } from "./composerText.ts";
 import type { MentionMode, NativeCommand, ProviderId } from "@suco/protocol";
+import { t } from "../../platform/i18n.ts";
 
-/** Besides a space (or the start of a line), these may come right before a trigger: Chinese text has no spaces. */
-const PREFIXES = [" ", "，", "。", "、", "：", "；", "！", "？", "（", "(", "["];
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };
 /** Models of each provider the `@` list shows before anything is typed, so files still show below them. */
 const MODELS_UNFILTERED = 3;
@@ -48,11 +48,27 @@ const FILE_SEARCH_DELAY_MS = 80;
 /** What a picked model's tag may be locked to: `auto` leaves it to the conversation's model. */
 type TagMode = MentionMode | "auto";
 const TAG_MODES: readonly TagMode[] = ["auto", "reply", "delegate"];
-export const TAG_MODE_LABELS: Record<TagMode, string> = { auto: "自动", reply: "直接回复", delegate: "后台委派" };
+export const TAG_MODE_LABELS: Record<TagMode, string> = {
+  get auto() {
+    return t("composerMenu.tagMode.auto");
+  },
+  get reply() {
+    return t("composerMenu.tagMode.reply");
+  },
+  get delegate() {
+    return t("composerMenu.tagMode.delegate");
+  },
+};
 const TAG_MODE_HINTS: Record<TagMode, string> = {
-  auto: "由当前模型判断直接回复还是后台委派",
-  reply: "在当前对话回复；只 @ 它时直接发给它",
-  delegate: "交给它在后台处理，完成后交回结果",
+  get auto() {
+    return t("composerMenu.tagModeHint.auto");
+  },
+  get reply() {
+    return t("composerMenu.tagModeHint.reply");
+  },
+  get delegate() {
+    return t("composerMenu.tagModeHint.delegate");
+  },
 };
 const TAG_MODE_ICONS = { auto: "at", reply: "reply", delegate: "delegate" } as const;
 
@@ -79,7 +95,10 @@ function TagChip(props: RichNodeViewProps) {
     <If when={model()} else={chip()}>
       {/* A picked model: pressing it locks how the message involves it. */}
       <PopupMenu
-        label={`${label()}：${TAG_MODE_LABELS[mentionModeOf(text()) ?? "auto"]}`}
+        label={t("composerMenu.tagMenuLabel", {
+          label: label(),
+          mode: TAG_MODE_LABELS[mentionModeOf(text()) ?? "auto"],
+        })}
         trigger={chip()}
         placement="top"
         align="start"
@@ -138,7 +157,7 @@ export const MenuTriggers = defineExtension({
       suggestion({
         key,
         char: TRIGGERS[key],
-        allowedPrefixes: PREFIXES,
+        allowedPrefixes: TRIGGER_PREFIXES,
         // `@` right after any character: "让@Sol 去做" names a model mid-sentence.
         anyPrefix: key === "at",
         captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab"],
@@ -467,7 +486,9 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                     </BaseButton>
                     <If when={selected()}>
                       <BaseButton
-                        accessibilityLabel={`切换模式：${TAG_MODE_LABELS[state.modelMode]}`}
+                        accessibilityLabel={t("composerMenu.switchModeA11y", {
+                          mode: TAG_MODE_LABELS[state.modelMode],
+                        })}
                         onPress={() => {
                           cycleModelMode();
                           editor.focus();
@@ -491,19 +512,19 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           }}
         </Each>
         <If when={state.loading && state.entries.length === 0}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>正在搜索文件…</Text>
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.searchingFiles")}</Text>
         </If>
         <If when={state.commands === "loading"}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>正在加载命令…</Text>
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.loadingCommands")}</Text>
         </If>
         <If when={state.commands === "error" ? context.commandsError() : null}>
           {(error) => (
             <View class="flex-row items-center gap-2 px-2 py-0.5">
-              <Text
-                class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}
-              >{`命令列表加载失败：${error()}`}</Text>
+              <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
+                {t("composerMenu.commandsLoadFailed", { error: error() })}
+              </Text>
               <Button
-                label="重试"
+                label={t("common.retry")}
                 variant="ghost"
                 class="min-h-6"
                 onPress={() => {
@@ -515,15 +536,19 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           )}
         </If>
         <If when={state.error}>
-          {(error) => <Text class={`px-2 py-1 ${uiText("xs")} text-destructive`}>{`文件搜索失败：${error()}`}</Text>}
+          {(error) => (
+            <Text class={`px-2 py-1 ${uiText("xs")} text-destructive`}>
+              {t("composerMenu.fileSearchFailed", { error: error() })}
+            </Text>
+          )}
         </If>
         <If when={state.truncated || state.entries.length >= MENU_LIMIT}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>只显示部分结果，继续输入可以缩小范围</Text>
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.truncatedHint")}</Text>
         </If>
         <If when={state.trigger === "at" && isModelEntry(state.entries[state.index])}>
           <View class="mt-1 flex-row items-center justify-between border-t border-border px-2 pb-0.5 pt-1.5">
-            <Text class={`${uiText(11)} text-faint`}>Tab 切换模式</Text>
-            <Text class={`${uiText(11)} text-faint`}>Enter 选中</Text>
+            <Text class={`${uiText(11)} text-faint`}>{t("composerMenu.tabSwitchMode")}</Text>
+            <Text class={`${uiText(11)} text-faint`}>{t("composerMenu.enterSelect")}</Text>
           </View>
         </If>
       </View>

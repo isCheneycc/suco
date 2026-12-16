@@ -9,6 +9,8 @@ export function Drawer(props: {
   width: number;
   label: string;
   onClose: () => void;
+  /** A conversation in a drawer owns Escape just like a docked conversation. */
+  onEscape?: () => void;
   children?: JSX.Element;
 }) {
   // Esc closes it. The window's own Esc (the pane router, `features/session/panes.ts`) is bound first and would take
@@ -16,12 +18,13 @@ export function Drawer(props: {
   // conversation's editor in it keeps its Esc (it stops that conversation's turn).
   effect(() => {
     if (!props.open) return;
-    cleanup(keymap.bind("escape", () => props.onClose()));
+    cleanup(keymap.bind("escape", () => (props.onEscape ?? props.onClose)()));
   });
   return (
     <Sheet
       open={props.open}
       side={props.side}
+      closeOnEscape={!props.onEscape}
       accessibilityLabel={props.label}
       onOpenChange={({ open }) => {
         if (!open) props.onClose();

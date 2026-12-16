@@ -58,21 +58,20 @@ export interface VisibilityInput {
   /** False when the main window is closed while `stayInMenuBar` is enabled. */
   windowOpen: boolean;
   mainView: { kind: "home" } | { kind: "archived" } | { kind: "thread"; threadId: string };
-  sideView: { threadId: string } | null;
-  /** True when the side panel fills the main view, hiding `mainView`. */
-  sideMaximized: boolean;
+  visibleConversation: { threadId: string } | null;
+  /** A maximized workbench or a modal drawer covers main. */
+  mainCovered: boolean;
 }
 
 /**
  * Threads actually visible to the user right now: empty while the window is closed, and excluding the main view's
- * thread while a maximized side panel covers it.
+ * thread while the workbench covers it.
  */
 export function visibleThreadIds(input: VisibilityInput): ReadonlySet<string> {
   const out = new Set<string>();
   if (!input.windowOpen) return out;
-  const sideHidesMain = input.sideView !== null && input.sideMaximized;
-  if (input.mainView.kind === "thread" && !sideHidesMain) out.add(input.mainView.threadId);
-  if (input.sideView !== null) out.add(input.sideView.threadId);
+  if (input.mainView.kind === "thread" && !input.mainCovered) out.add(input.mainView.threadId);
+  if (input.visibleConversation !== null) out.add(input.visibleConversation.threadId);
   return out;
 }
 
@@ -145,7 +144,7 @@ export function syncSidebarActivityBaseline(
   };
 }
 
-/** Marks threads currently displayed in `mainView` or `sideView` as read, clearing unread completed and failed flags. */
+/** Marks threads currently displayed in `mainView` or `visibleConversation` as read, clearing unread completed and failed flags. */
 export function markThreadsViewed(
   activity: SidebarActivityState,
   threadIds: Iterable<string>,

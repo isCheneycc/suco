@@ -3,9 +3,15 @@
 // and immediate withdrawal when live detection reports any failure or sign-out.
 import { ModelInfo, ModelSelection, ProviderCapabilities, ProviderId, type ProviderSnapshot } from "@suco/protocol";
 import { z } from "zod";
+import {
+  CLIENT_STORAGE,
+  parseStorageEnvelope,
+  serializeVersionedPayload,
+  type StorageInvalidReason,
+} from "./clientStorage.ts";
 import { isProviderDisabled } from "./providerMeta.ts";
 
-export const PROVIDER_CACHE_STORAGE_KEY = "suco.providerCache.v1";
+export const PROVIDER_CACHE_STORAGE_KEY = CLIENT_STORAGE.providerCache.key;
 
 export const CachedProvider = z.object({
   provider: ProviderId,
@@ -16,30 +22,36 @@ export const CachedProvider = z.object({
 export type CachedProvider = z.infer<typeof CachedProvider>;
 
 export const ProviderCacheData = z.object({
-  version: z.literal(1),
+  schemaVersion: z.literal(CLIENT_STORAGE.providerCache.version),
   providers: z.array(CachedProvider),
   defaultModel: ModelSelection.nullable(),
 });
 export type ProviderCacheData = z.infer<typeof ProviderCacheData>;
 
 export const EMPTY_PROVIDER_CACHE: ProviderCacheData = {
-  version: 1,
+  schemaVersion: CLIENT_STORAGE.providerCache.version,
   providers: [],
   defaultModel: null,
 };
 
-/** Parses persisted provider cache JSON; tolerates corruption and skips invalid individual providers. */
-export function parseProviderCache(raw: string | null): ProviderCacheData {
-  if (!raw) return EMPTY_PROVIDER_CACHE;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return EMPTY_PROVIDER_CACHE;
+export type ProviderCacheStorageResult =
+  | { status: "missing"; data: ProviderCacheData }
+  | { status: "ok"; data: ProviderCacheData }
+  | { status: "invalid_format"; reason: StorageInvalidReason | "invalid_providers"; data: ProviderCacheData }
+  | { status: "unsupported_version"; found: number; supported: number; data: ProviderCacheData };
+
+/** Parses persisted provider cache JSON while preserving envelope status for overwrite protection. */
+export function parseProviderCacheStorage(raw: string | null): ProviderCacheStorageResult {
+  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.providerCache.version);
+  if (envelope.status === "missing") return { status: "missing", data: EMPTY_PROVIDER_CACHE };
+  if (envelope.status === "unsupported_version") return { ...envelope, data: EMPTY_PROVIDER_CACHE };
+  if (envelope.status === "invalid_format") {
+    return { status: "invalid_format", reason: envelope.reason, data: EMPTY_PROVIDER_CACHE };
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return EMPTY_PROVIDER_CACHE;
-  const obj = parsed as { version?: unknown; providers?: unknown; defaultModel?: unknown };
-  if (obj.version !== 1 || !Array.isArray(obj.providers)) return EMPTY_PROVIDER_CACHE;
+  const obj = envelope.payload;
+  if (!Array.isArray(obj.providers)) {
+    return { status: "invalid_format", reason: "invalid_providers", data: EMPTY_PROVIDER_CACHE };
+  }
 
   const providers: CachedProvider[] = [];
   const seen = new Set<string>();
@@ -56,11 +68,22 @@ export function parseProviderCache(raw: string | null): ProviderCacheData {
     if (res.success) defaultModel = res.data;
   }
 
-  return { version: 1, providers, defaultModel };
+  return {
+    status: "ok",
+    data: { schemaVersion: CLIENT_STORAGE.providerCache.version, providers, defaultModel },
+  };
+}
+
+/** Parses persisted provider cache JSON; tolerates corruption and skips invalid individual providers. */
+export function parseProviderCache(raw: string | null): ProviderCacheData {
+  return parseProviderCacheStorage(raw).data;
 }
 
 export function serializeProviderCache(data: ProviderCacheData): string {
-  return JSON.stringify(data);
+  return serializeVersionedPayload(CLIENT_STORAGE.providerCache.version, {
+    providers: data.providers,
+    defaultModel: data.defaultModel,
+  });
 }
 
 function defaultModelFromReady(
@@ -135,7 +158,7 @@ export function mergeLiveIntoProviderCache(
     }
   }
 
-  return { version: 1, providers: nextProviders, defaultModel: nextDefault };
+  return { schemaVersion: CLIENT_STORAGE.providerCache.version, providers: nextProviders, defaultModel: nextDefault };
 }
 
 function cachedToSnapshot(cached: CachedProvider): ProviderSnapshot {

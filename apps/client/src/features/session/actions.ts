@@ -13,7 +13,7 @@ import type {
 } from "@suco/protocol";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
-import { queueRestoreBatches } from "../../stores/conversation.ts";
+import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
 import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
 import { enabledProviders, providerDirectGoalClear, providerDisplayName } from "../../stores/providerMeta.ts";
@@ -21,8 +21,9 @@ import { showToast } from "../../stores/toast.ts";
 import { rememberSentDoc } from "../../stores/sentDocs.ts";
 import { openFrozenRestore } from "./rewindActions.ts";
 import { canCreate, failureMessage } from "../worktrees/access.ts";
-import { blockLabels, type createWorktreeIntent, isolatedBinding } from "../../stores/worktrees.ts";
+import { acceptsFirstDraft, blockLabels, type createWorktreeIntent, isolatedBinding } from "../../stores/worktrees.ts";
 import { openThread } from "../../stores/ui.ts";
+import { t } from "../../platform/i18n.ts";
 
 async function run(command: ClientCommand, failure: string): Promise<boolean> {
   const current = deviceCache.capture();
@@ -38,10 +39,10 @@ async function run(command: ClientCommand, failure: string): Promise<boolean> {
       command.threadId
     ) {
       void openFrozenRestore(command.threadId);
-      showToast(`${failure}：${error.message}`, { tone: "error" });
+      showToast(t("session.actionFailed", { action: failure, error: describeFailure(error) }), { tone: "error" });
       return false;
     }
-    showToast(`${failure}：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("session.actionFailed", { action: failure, error: describeFailure(error) }), { tone: "error" });
     return false;
   }
 }
@@ -55,8 +56,12 @@ export type Outcome = "done" | "refused" | "unknown";
  * A command whose outcome matters (a message rides on it): after a lost connection or no answer it goes again with
  * the same id, which the Host answers from what the first one did; still no answer, it is `unknown`.
  */
-async function runSurely(command: ClientCommand, failure: string): Promise<Outcome> {
-  const commandId = newId();
+async function runSurely(
+  command: ClientCommand,
+  failure: string,
+  commandId: string = newId(),
+  onRefused?: (reason: string | null) => void,
+): Promise<Outcome> {
   const current = deviceCache.capture();
   for (let attempt = 1; ; attempt++) {
     try {
@@ -74,7 +79,8 @@ async function runSurely(command: ClientCommand, failure: string): Promise<Outco
       )
         return "unknown";
       if (unknown) return "unknown";
-      showToast(`${failure}：${describeFailure(error)}`, { tone: "error" });
+      if (error instanceof RequestError) onRefused?.(error.reason);
+      showToast(t("session.actionFailed", { action: failure, error: describeFailure(error) }), { tone: "error" });
       return "refused";
     }
   }
@@ -86,7 +92,7 @@ export async function refreshProvider(provider: ProviderId): Promise<void> {
   try {
     await connection.request("providers.refresh", { provider });
   } catch (error) {
-    showToast(`命令列表加载失败：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("session.loadCommandsFailed", { error: describeFailure(error) }), { tone: "error" });
   }
 }
 
@@ -110,6 +116,8 @@ export async function sendMessage(
   steer = false,
   /** Another model that answers this message alone, the conversation's model unchanged. */
   modelOverride: ModelSelection | null = null,
+  /** Optional atomic guard: Host rejects if the thread's permissionMode changed. */
+  expectedPermissionMode?: PermissionMode,
 ): Promise<boolean> {
   const current = deviceCache.capture();
   const messageId = newId();
@@ -123,8 +131,9 @@ export async function sendMessage(
       references,
       ...(steer ? { steer } : {}),
       ...(modelOverride ? { modelOverride } : {}),
+      ...(expectedPermissionMode !== undefined ? { expectedPermissionMode } : {}),
     },
-    "发送失败",
+    t("session.sendFailed"),
   );
   if (current() && sent && doc !== undefined) rememberSentDoc(messageId, doc, text, references);
   return sent;
@@ -144,7 +153,7 @@ export function defaultModel(
 }
 
 function isolationFailed(why: string) {
-  showToast(`无法创建独立 Worktree：${why}`, { tone: "error" });
+  showToast(t("session.isolationFailed", { reason: why }), { tone: "error" });
   return null;
 }
 
@@ -158,7 +167,7 @@ export async function startConversation(
   resources: ResourceRef[],
   model: ModelSelection,
   permissionMode: PermissionMode,
-  onCreated: (threadId: string) => void,
+  onCreated: (threadId: string) => boolean,
   references: string[] = [],
   projectId: string | null = null,
   doc?: unknown,
@@ -170,54 +179,111 @@ export async function startConversation(
   let binding: { workspaceId: string } | undefined;
   if (isolation) {
     if (!projectId || isolation.projectId !== projectId) return isolationFailed(blockLabels.invalid_workspace);
-    if (!canCreate()) return isolationFailed("没有创建会话或发送消息的权限");
+    if (!canCreate()) return isolationFailed(t("session.noCreateOrSendPermission"));
     try {
-      const { workspace } = await connection.request("worktree.create", isolation.begin(newId));
-      isolation.finish("success");
-      if (!current()) return null;
-      if (!canCreate()) return isolationFailed("没有创建会话或发送消息的权限");
-      binding = isolatedBinding(workspace, projectId, connection.environmentId);
+      // A request with a lost reply must be replayed verbatim, even after HEAD moved.
+      if (!isolation.locked() && isolation.choice) {
+        const source = await connection.request("git.branchInfo", { projectId });
+        if (!current()) return null;
+        if (!canCreate()) return isolationFailed(t("session.noCreateOrSendPermission"));
+        if (!source?.atRoot || source.head !== isolation.choice.head || source.branch !== isolation.choice.source)
+          return isolationFailed(t("branchPicker.sourceChanged"));
+      }
+      for (;;) {
+        try {
+          const { workspace } = await connection.request("worktree.create", isolation.begin(newId, text));
+          if (!current()) return null;
+          if (!canCreate()) return isolationFailed(t("session.noCreateOrSendPermission"));
+          binding = isolatedBinding(workspace, projectId, connection.environmentId);
+          break;
+        } catch (error) {
+          if (!current()) return null;
+          if (error instanceof RequestError && error.code === "command_rejected") {
+            if (error.reason === "branch_exists" && canCreate() && isolation.retryCollision(newId)) continue;
+            if (error.reason !== "command_conflict") isolation.finish(error.code);
+            if (error.reason === "branch_exists") return isolationFailed(t("branchPicker.taken"));
+          }
+          throw error;
+        }
+      }
     } catch (error) {
-      if (error instanceof RequestError) isolation.finish(error.code);
       return current() ? isolationFailed(failureMessage(error)) : null;
     }
   }
-  const threadId = newId();
-  const created = await run(
-    {
-      type: "thread.create",
-      threadId,
-      projectId,
-      title: "",
-      model,
-      permissionMode,
-      ...binding,
-    },
-    "新建会话失败",
-  );
-  if (!created || !current()) return null;
-  onCreated(threadId);
+  const failure = t("session.createSessionFailed");
+  let threadId: string;
+  let review = false;
+  if (isolation && binding) {
+    const { command, commandId } = isolation.thread(newId, { ...binding, model, permissionMode });
+    threadId = command.threadId;
+    const outcome = await runSurely(command, failure, commandId, isolation.onThreadRefused);
+    if (!current()) return null;
+    if (outcome === "unknown") return isolationFailed(t("branchPicker.uncertain"));
+    if (outcome !== "done") return null;
+    const bound = orchestration().threads.get(threadId);
+    if (
+      !acceptsFirstDraft(bound, command) ||
+      !bound ||
+      orchestration().activeTurns.has(threadId) ||
+      orchestration().queues.get(threadId)?.length
+    )
+      return isolationFailed(t("branchPicker.conflict"));
+    review =
+      command.permissionMode !== permissionMode ||
+      bound.permissionMode !== permissionMode ||
+      JSON.stringify(command.model) !== JSON.stringify(model) ||
+      bound.model.provider !== model.provider ||
+      bound.model.model !== model.model;
+  } else {
+    threadId = newId();
+    if (
+      !(await run({ type: "thread.create", threadId, projectId, title: "", model, permissionMode }, failure)) ||
+      !current()
+    )
+      return null;
+  }
+  if (!onCreated(threadId)) return isolationFailed(t("branchPicker.conflict"));
+  isolation?.finish("success");
   openThread(threadId);
-  return (await sendMessage(threadId, text, resources, references, doc, false, modelOverride)) ? threadId : null;
+  if (review) {
+    showToast(t("branchPicker.review"));
+    return null;
+  }
+  return (await sendMessage(
+    threadId,
+    text,
+    resources,
+    references,
+    doc,
+    false,
+    modelOverride,
+    isolation ? permissionMode : undefined,
+  ))
+    ? threadId
+    : null;
 }
 
 /** `/clear`: the next message starts a new provider conversation. */
-export const clearContext = (threadId: string) => run({ type: "thread.clearContext", threadId }, "清空上下文失败");
+export const clearContext = (threadId: string) =>
+  run({ type: "thread.clearContext", threadId }, t("session.clearContextFailed"));
 
 export async function interruptTurn(threadId: string): Promise<boolean> {
   const state = orchestration();
   const turn = state.activeTurns.get(threadId);
-  if (turn) return run({ type: "turn.interrupt", threadId, turnId: turn.id }, "停止失败");
+  if (turn) return run({ type: "turn.interrupt", threadId, turnId: turn.id }, t("session.stopFailed"));
   const tasks = [...state.tasks.values()]
-    .filter((t) => t.requesterThreadId === threadId && ACTIVE_TASK_STATUSES.includes(t.status))
-    .map((t) => ({ taskId: t.id, generation: t.generation }));
-  return tasks.length > 0 && run({ type: "tasks.interrupt", threadId, tasks }, "停止失败");
+    .filter((tsk) => tsk.requesterThreadId === threadId && ACTIVE_TASK_STATUSES.includes(tsk.status))
+    .map((tsk) => ({ taskId: tsk.id, generation: tsk.generation }));
+  return tasks.length > 0 && run({ type: "tasks.interrupt", threadId, tasks }, t("session.stopFailed"));
 }
 
 /** Esc in the side panel stops just the selected turn. */
 export async function interruptTurnOnly(threadId: string) {
   const turn = orchestration().activeTurns.get(threadId);
-  return turn !== undefined && run({ type: "turn.interrupt", threadId, turnId: turn.id, withTasks: false }, "停止失败");
+  return (
+    turn !== undefined &&
+    run({ type: "turn.interrupt", threadId, turnId: turn.id, withTasks: false }, t("session.stopFailed"))
+  );
 }
 
 /**
@@ -231,7 +297,7 @@ export async function readGoal(
     const res = await connection.request("thread.goal.get", { threadId });
     return { ok: true, goal: res.goal };
   } catch (error) {
-    showToast(`读取目标失败：${describeFailure(error)}`, { tone: "error" });
+    showToast(t("session.readGoalFailed", { error: describeFailure(error) }), { tone: "error" });
     return { ok: false };
   }
 }
@@ -246,7 +312,7 @@ export async function endGoal(threadId: string, provider: ProviderId, running: b
       await connection.request("thread.goal.clear", { threadId });
       return true;
     } catch (error) {
-      showToast(`结束目标失败：${describeFailure(error)}`, { tone: "error" });
+      showToast(t("session.endGoalFailed", { error: describeFailure(error) }), { tone: "error" });
       return false;
     }
   }
@@ -257,7 +323,7 @@ export async function endGoal(threadId: string, provider: ProviderId, running: b
 export const respond = (record: RuntimeRequestRecord, answer: RuntimeAnswer) =>
   run(
     { type: "request.respond", threadId: record.threadId, requestId: record.id, ...requestTarget(record), answer },
-    "回复失败",
+    t("session.replyFailed"),
   );
 
 /** Pauses the Host's non-blocking auto-resolve countdown on first user interaction (idempotent, silent on race). */
@@ -271,10 +337,19 @@ export async function pauseAutoResolve(threadId: string, requestId: string): Pro
 }
 
 export const removeQueued = (threadId: string, messageId: string) =>
-  run({ type: "queue.remove", threadId, messageId }, "删除失败");
+  run({ type: "queue.remove", threadId, messageId }, t("session.deleteFailed"));
 export const sendQueuedNow = (threadId: string, messageId: string) =>
-  run({ type: "queue.sendNow", threadId, messageId }, "立即发送失败");
-export const resumeQueue = (threadId: string) => run({ type: "queue.resume", threadId }, "继续失败");
+  run({ type: "queue.sendNow", threadId, messageId }, t("session.sendNowFailed"));
+export const resumeQueue = (threadId: string, plan: ResumeQueuePlan = resumeQueuePlan(orchestration(), threadId)) =>
+  run(
+    {
+      type: "queue.resume",
+      threadId,
+      entryIds: plan.entryIds,
+      ...(plan.expectedPermissionMode !== undefined ? { expectedPermissionMode: plan.expectedPermissionMode } : {}),
+    },
+    t("session.resumeFailed"),
+  );
 /**
  * Undoes withdrawing or clearing queued messages: back where they were, held ones held (`queue.restore`). An undo
  * too large for one command goes after the others instead, so that its commands cannot decide apart.
@@ -295,9 +370,9 @@ export async function restoreQueued(
       // What did not come back can still, placed as decided (what did is left as it is).
       const rest = new Set(batches.slice(i).flatMap((b) => b.map((e) => e.messageId)));
       const left = entries.filter((e) => rest.has(e.id));
-      showToast(`撤销失败：${describeFailure(error)}`, {
+      showToast(t("session.undoFailed", { error: describeFailure(error) }), {
         tone: "error",
-        action: { label: "重试", run: () => void restoreQueued(threadId, left, atEnd) },
+        action: { label: t("common.retry"), run: () => void restoreQueued(threadId, left, atEnd) },
       });
       return;
     }
@@ -306,12 +381,12 @@ export async function restoreQueued(
 
 /** Takes a queued message off the queue to edit it: whether it left matters, or the message could be lost. */
 export const takeQueued = (threadId: string, messageId: string) =>
-  runSurely({ type: "queue.remove", threadId, messageId }, "删除失败");
+  runSurely({ type: "queue.remove", threadId, messageId }, t("session.deleteFailed"));
 
 export const setModel = (threadId: string, model: ModelSelection) =>
-  run({ type: "thread.setModel", threadId, model }, "切换模型失败");
+  run({ type: "thread.setModel", threadId, model }, t("session.switchModelFailed"));
 export const setPermissionMode = (threadId: string, permissionMode: PermissionMode) =>
-  run({ type: "thread.setPermissionMode", threadId, permissionMode }, "切换权限失败");
+  run({ type: "thread.setPermissionMode", threadId, permissionMode }, t("session.switchPermissionFailed"));
 
 /**
  * "Force stop": stops the turn without waiting for the provider. When that needs the shared provider
@@ -330,21 +405,21 @@ export async function forceStop(threadId: string, turnId: string): Promise<void>
         restartInterrupting: confirmed,
       });
     } catch (error) {
-      showToast(`强制停止失败：${describeFailure(error)}`, { tone: "error" });
+      showToast(t("session.forceStopFailed", { error: describeFailure(error) }), { tone: "error" });
       return;
     }
     if (result.outcome === "stopped") return;
     if (result.outcome === "failed") {
-      showToast("强制停止失败，会话仍在运行，可以再试一次", { tone: "error" });
+      showToast(t("session.forceStopStillRunning"), { tone: "error" });
       return;
     }
     const name = providerDisplayName(result.provider, providers());
     const { action } = await AlertDialog.show({
-      title: "强制停止",
-      description: `强制停止需要重启 ${name} 进程，会中断另外 ${result.othersRunning} 个运行中的 ${name} 会话。`,
+      title: t("session.forceStopTitle"),
+      description: t("session.forceStopDesc", { name, count: result.othersRunning }),
       actions: [
-        { id: "restart", label: "重启并停止", role: "destructive" },
-        { id: "cancel", label: "取消", role: "cancel" },
+        { id: "restart", label: t("session.restartAndStop"), role: "destructive" },
+        { id: "cancel", label: t("common.cancel"), role: "cancel" },
       ],
       closeOnEscape: true,
     });
@@ -360,5 +435,5 @@ export function providerOf(provider: ProviderId): ProviderSnapshot | undefined {
 
 /** Stops a delegated task with everything below it. */
 export function cancelTask(taskId: string, generation: number): Promise<boolean> {
-  return run({ type: "task.cancel", taskId, generation }, "停止任务失败");
+  return run({ type: "task.cancel", taskId, generation }, t("session.stopTaskFailed"));
 }

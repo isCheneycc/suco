@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WorktreeBlock, type Turn, type WorktreeStatus } from "@suco/protocol";
 import { DeviceCache } from "../services/streams.ts";
+import { withFallbackLocale } from "./i18n.ts";
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
 import {
@@ -65,11 +66,25 @@ test("labels match every delivery state, strategy, removal code and delivery rej
 });
 
 test("summary counts tracked and untracked changes, never reports fallback zeros on inspection failure", () => {
-  assert.equal(worktreeSummary({ ...row, changedCount: 3, untrackedCount: 1 }), "领先 1 个提交 · 3 项未提交改动");
+  assert.equal(worktreeSummary({ ...row, changedCount: 3, untrackedCount: 1 }), "自创建以来 1 个提交 · 3 项未提交改动");
   assert.equal(
     worktreeSummary({ ...row, changedCount: undefined, untrackedCount: 1 }),
-    "领先 1 个提交 · 1 个未跟踪文件",
+    "自创建以来 1 个提交 · 1 个未跟踪文件",
   );
+  withFallbackLocale("en", () => {
+    assert.equal(
+      worktreeSummary({ ...row, aheadCount: 1, changedCount: 0 }),
+      "1 commit since creation · 0 uncommitted changes",
+    );
+    assert.equal(
+      worktreeSummary({ ...row, aheadCount: 0, changedCount: 0 }),
+      "0 commits since creation · 0 uncommitted changes",
+    );
+    assert.equal(
+      worktreeSummary({ ...row, aheadCount: 2, changedCount: 1 }),
+      "2 commits since creation · 1 uncommitted change",
+    );
+  });
   const broken: WorktreeStatus = {
     ...row,
     error: "ENOENT /tmp/w",
@@ -254,7 +269,7 @@ test("workspace occupancy needs evidence before reporting bound threads", () => 
 
 test("unknown writer overlap blocks actions but keeps verified Git information", () => {
   const peer: WorktreeStatus = { ...row, removable: false, blockedReasons: ["worktree_failed"], error: "ENOENT peer" };
-  assert.equal(worktreeSummary(peer), "领先 1 个提交 · 0 项未提交改动");
+  assert.equal(worktreeSummary(peer), "自创建以来 1 个提交 · 0 项未提交改动");
   assert.deepEqual(worktreeActions(peer, "write", false), disabled);
   assert.match(removalReasons(peer), /无法确认活跃回合是否影响此工作区.*ENOENT peer/);
 });

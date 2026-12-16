@@ -8,7 +8,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { type JSX, reduceMotion, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ResourceRef, ModelSelection, Task, Turn, TurnChecklist } from "@suco/protocol";
-import { Chevron, Icon, ProviderIcon, ShimmerText, Tag, ThinkingOrb } from "../../components/index.ts";
+import { PressSurface, Chevron, Icon, ProviderIcon, ShimmerText, Tag, ThinkingOrb } from "../../components/index.ts";
 import type { EpisodeStep, ToolOutcome } from "../../stores/conversation.ts";
 import { childWasMade, taskElapsedMs } from "../../stores/delegations.ts";
 import { formatDuration } from "../../stores/episodes.ts";
@@ -22,6 +22,7 @@ import { Markdown, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
+import { t, tp } from "../../platform/i18n.ts";
 
 /**
  * Collapsible work section of a live or settled request episode.
@@ -29,6 +30,7 @@ import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
  * transitions with zero unmount/remount, and respects manual expansion (never auto-expanded by `⌘F`).
  */
 export function EpisodeRow(props: {
+  threadId: string;
   episodeId: string;
   live: boolean;
   spinning: boolean;
@@ -47,16 +49,19 @@ export function EpisodeRow(props: {
   const outcomes = () => [
     ...props.outcomes.map((o) => ({ text: OUTCOME[o.status].label(o.n), tone: OUTCOME[o.status].tone })),
     ...((props.checklistFailed ?? 0) > 0
-      ? [{ text: `${props.checklistFailed} 步失败`, tone: "text-destructive" }]
+      ? [
+          {
+            text: tp("checklist.failedSteps.one", "checklist.failedSteps.other", props.checklistFailed!),
+            tone: "text-destructive",
+          },
+        ]
       : []),
   ];
 
   return (
     <View class="gap-1.5">
       <BaseButton
-        accessibilityLabel={`${props.summary}${outcomes()
-          .map((o) => `，${o.text}`)
-          .join("")}`}
+        accessibilityLabel={[props.summary, ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
         disabled={!canExpand()}
         expanded={canExpand() ? open() : undefined}
         onPress={() => {
@@ -101,7 +106,7 @@ export function EpisodeRow(props: {
       </BaseButton>
       {/* Screenshots produced by tools stay visible even while the episode work fold is collapsed. */}
       <If when={!open() && props.images.length > 0}>
-        <MessageImages tool images={props.images} align="start" />
+        <MessageImages threadId={props.threadId} tool images={props.images} align="start" />
       </If>
       <If when={open()}>
         <View class="gap-1.5">
@@ -175,14 +180,16 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean }) {
   };
   const status = () => TASK_STATUS[task().status];
   return (
-    <BaseButton
+    <PressSurface
       accessibilityLabel={
         childExists()
-          ? `打开子会话：${modelLabelOf(task().target)} ${task().title}`
-          : `${modelLabelOf(task().target)} ${task().title}${childDeleted() ? "，已删除" : ""}`
+          ? t("session.openChildSessionWithModel", { model: modelLabelOf(task().target), title: task().title })
+          : childDeleted()
+            ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(task().target), title: task().title })
+            : `${modelLabelOf(task().target)} ${task().title}`
       }
       disabled={!childExists()}
-      onPress={() => openDelegation(task())}
+      onPress={(event) => openDelegation(task(), event.modifiers.shift)}
       class={`group -mx-1.5 flex-row items-center gap-2 rounded-[7px] px-1.5 py-[5px] ${
         childExists() ? "hover:bg-accent" : "opacity-75"
       }`}
@@ -213,11 +220,11 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean }) {
         </If>
       </If>
       <If when={elapsed()}>
-        {(t) => (
+        {(duration) => (
           <Text
             class={`shrink-0 ${uiText(12.5)} tabular-nums ${task().status === "completed" ? "text-success" : "text-faint"}`}
           >
-            {t()}
+            {duration()}
           </Text>
         )}
       </If>
@@ -225,13 +232,13 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean }) {
         when={childExists()}
         else={
           <If when={childDeleted()}>
-            <Text class={`shrink-0 ${uiText("xs")} text-faint`}>已删除</Text>
+            <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("session.deleted")}</Text>
           </If>
         }
       >
         <Icon name="chevronRight" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
       </If>
-    </BaseButton>
+    </PressSurface>
   );
 }
 
@@ -243,7 +250,9 @@ export function WaitingDelegationsRow(props: { count: number }) {
         <ThinkingOrb size={16} />
       </View>
       <Text class={`${uiText("sm", 400, 20)} text-faint`}>
-        {props.count === 1 ? "等待委派" : `等待 ${props.count} 个委派`}
+        {props.count === 1
+          ? t("conversation.waitingDelegation")
+          : tp("conversation.waitingDelegations.one", "conversation.waitingDelegations.other", props.count)}
       </Text>
     </View>
   );

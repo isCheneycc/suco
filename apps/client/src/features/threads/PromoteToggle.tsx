@@ -4,6 +4,7 @@
 import type { JSX } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { IconButton } from "../../components/index.ts";
+import { t } from "../../platform/i18n.ts";
 import { orchestration } from "../../stores/host.ts";
 import { isDelegated } from "../../stores/sidebarModel.ts";
 import { setPromoted } from "./actions.ts";
@@ -21,20 +22,20 @@ export function PromoteToggle(props: {
   class?: string;
 }): JSX.Element {
   const thread = () => {
-    const t = orchestration().threads.get(props.threadId);
-    return canPromoteThread(t) ? t : undefined;
+    const item = orchestration().threads.get(props.threadId);
+    return canPromoteThread(item) ? item : undefined;
   };
   return (
     <If when={thread()}>
-      {(t) => (
+      {(item) => (
         <IconButton
-          icon={t().promotedAt !== null ? "sidebarOut" : "sidebarIn"}
-          label={t().promotedAt !== null ? "移出侧边栏" : "提到侧边栏"}
+          icon={item().promotedAt !== null ? "sidebarOut" : "sidebarIn"}
+          label={item().promotedAt !== null ? t("sidebar.removeFromSidebar") : t("sidebar.promoteToSidebar")}
           size={props.size}
           tooltip
           tooltipPlacement={props.tooltipPlacement}
           tooltipAlign={props.tooltipAlign}
-          onPress={() => void setPromoted(t(), t().promotedAt === null)}
+          onPress={() => void setPromoted(item(), item().promotedAt === null)}
           class={props.class}
         />
       )}

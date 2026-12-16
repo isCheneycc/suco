@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withFallbackLocale } from "./i18n.ts";
+import { extractThemeTypography } from "./theme.ts";
 import {
+  codeMetrics,
   DEFAULT_TYPOGRAPHY,
+  UI_DESIGN_BASE,
+  TEXT_WEIGHTS,
   isDefaultTypography,
   lineHeight,
   parseTypography,
   TEXT_SIZES,
+  textChoices,
   uiTextClass,
   uiWeight,
 } from "./typography.ts";
@@ -23,22 +29,20 @@ test("keeps what was picked, and only sizes and weights still offered", () => {
     code: { size: 12, weight: 450 },
   });
   assert.deepEqual(read, {
-    ui: { size: 14, weight: 400 },
+    ui: DEFAULT_TYPOGRAPHY.ui,
     reply: { size: 18, weight: 500 },
     composer: { size: DEFAULT_TYPOGRAPHY.composer.size, weight: 600 },
     code: { size: 12, weight: DEFAULT_TYPOGRAPHY.code.weight },
   });
-  assert.equal(isDefaultTypography(read), false);
+  assert.equal(isDefaultTypography({ ...read, ui: { ...read.ui, size: read.ui.size + 1 } }), false);
   assert.equal(isDefaultTypography(parseTypography({})), true);
 });
 
-test("the defaults are the ones asked for: replies 16, the composer and code 14, regular weight", () => {
-  assert.deepEqual(DEFAULT_TYPOGRAPHY, {
-    ui: { size: 14, weight: 400 },
-    reply: { size: 16, weight: 400 },
-    composer: { size: 14, weight: 400 },
-    code: { size: 14, weight: 400 },
-  });
+test("each default is selectable and line heights round to whole points", () => {
+  for (const role of ["ui", "reply", "composer", "code"] as const) {
+    assert.ok(TEXT_SIZES[role].includes(DEFAULT_TYPOGRAPHY[role].size));
+    assert.ok(TEXT_WEIGHTS.includes(DEFAULT_TYPOGRAPHY[role].weight));
+  }
   assert.equal(lineHeight(16, 1.7), 27);
   assert.equal(lineHeight(14, 20 / 13), 22);
 });
@@ -53,13 +57,16 @@ test("UI choices round-trip independently and a UI-only change enables reset", (
     const saved = { ...DEFAULT_TYPOGRAPHY, ui };
     const restored = parseTypography(JSON.parse(JSON.stringify(saved)));
     assert.deepEqual(restored, saved);
-    assert.equal(isDefaultTypography(restored), false);
+    assert.equal(
+      isDefaultTypography(restored),
+      ui.size === DEFAULT_TYPOGRAPHY.ui.size && ui.weight === DEFAULT_TYPOGRAPHY.ui.weight,
+    );
   }
   assert.deepEqual(parseTypography({ ui: { size: 17, weight: 450 } }), DEFAULT_TYPOGRAPHY);
 });
 
 test("UI labels keep their relative sizes and scale line spacing, with a floor for small captions", () => {
-  const regular = DEFAULT_TYPOGRAPHY.ui;
+  const regular = UI_DESIGN_BASE;
   assert.equal(uiTextClass(regular, "sm"), "text-sm");
   assert.equal(uiTextClass(regular, 11.5, 400, 16), "text-[11.5px] leading-[16px]");
   const small = { size: 12, weight: 400 };
@@ -78,4 +85,56 @@ test("emphasis advances with the UI weight, capped at bold", () => {
   assert.deepEqual(levels(500), [500, 600, 700, 700]);
   assert.deepEqual(levels(600), [600, 700, 700, 700]);
   assert.deepEqual(levels(700), [700, 700, 700, 700]);
+});
+
+test("changing the actual product default cannot move the component design baseline", () => {
+  const original = DEFAULT_TYPOGRAPHY.ui;
+  try {
+    DEFAULT_TYPOGRAPHY.ui = { size: 13, weight: 500 };
+    const ui = parseTypography({}).ui;
+    assert.equal(uiTextClass(ui, "sm"), "text-[13px] leading-[19px] font-[500]");
+    assert.equal(uiWeight(ui.weight, 500), 600);
+    assert.equal(uiTextClass(UI_DESIGN_BASE, "sm"), "text-sm");
+  } finally {
+    DEFAULT_TYPOGRAPHY.ui = original;
+  }
+});
+
+test("code previews and diff rows use the file size override and preserve the device weight", () => {
+  const chosen = { ...DEFAULT_TYPOGRAPHY, code: { size: 14, weight: 600 } };
+  const file = extractThemeTypography({ theme: { "font-size-code": "18pt" } });
+  assert.deepEqual(codeMetrics(chosen, file), { size: 18, weight: 600, rowHeight: 28 });
+  assert.deepEqual(codeMetrics(chosen, extractThemeTypography({})), { size: 14, weight: 600, rowHeight: 22 });
+});
+
+test("font choices always separate inheritance from every fixed size and weight", () => {
+  const weights: Record<number, string> = { 400: "常规", 500: "中等", 600: "半粗", 700: "粗体" };
+  for (const role of ["ui", "reply", "composer", "code"] as const) {
+    const { size, weight } = DEFAULT_TYPOGRAPHY[role];
+    assert.deepEqual(textChoices(role, "size"), [
+      { value: "default", title: `跟随默认（${size} pt）` },
+      ...TEXT_SIZES[role].map((n) => ({ value: String(n), title: `${n} pt` })),
+    ]);
+    assert.deepEqual(textChoices(role, "weight"), [
+      { value: "default", title: `跟随默认（${weights[weight]}）` },
+      { value: "400", title: "常规" },
+      { value: "500", title: "中等" },
+      { value: "600", title: "半粗" },
+      { value: "700", title: "粗体" },
+    ]);
+  }
+  const changed = { ...DEFAULT_TYPOGRAPHY, ui: { size: 13, weight: 500 } };
+  assert.deepEqual(textChoices("ui", "size", changed)[0], { value: "default", title: "跟随默认（13 pt）" });
+  assert.deepEqual(textChoices("ui", "weight", changed)[0], { value: "default", title: "跟随默认（中等）" });
+  for (const field of ["size", "weight"] as const) {
+    const items = textChoices("ui", field, changed);
+    assert.deepEqual(items.slice(1), textChoices("ui", field).slice(1));
+    assert.equal(new Set(items.map((item) => item.title)).size, items.length);
+  }
+  withFallbackLocale("en", () => {
+    assert.deepEqual(textChoices("ui", "size")[0], { value: "default", title: "Default (14 pt)" });
+    assert.deepEqual(textChoices("ui", "weight")[0], { value: "default", title: "Default (Regular)" });
+    assert.deepEqual(textChoices("reply", "size")[0], { value: "default", title: "Default (16 pt)" });
+    assert.deepEqual(textChoices("ui", "weight", changed)[0], { value: "default", title: "Default (Medium)" });
+  });
 });

@@ -1,13 +1,14 @@
 // Sidebar groups: what the name field accepts, as the Host checks it (`group.create`,
 // `group.rename`), and what a group holds. Pure, for node:test.
 import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 
 /** Why `name` cannot name a group, `null` when it can: the Host trims it and counts it as here. */
 export function groupNameError(name: string): string | null {
   const trimmed = name.trim();
-  if (trimmed === "") return "请输入分组名称";
-  if (trimmed.length > GROUP_NAME_MAX_LENGTH) return `分组名称不能超过 ${GROUP_NAME_MAX_LENGTH} 字`;
+  if (trimmed === "") return tr("threads.groupNameRequired");
+  if (trimmed.length > GROUP_NAME_MAX_LENGTH) return tr("threads.groupNameTooLong", { max: GROUP_NAME_MAX_LENGTH });
   return null;
 }
 

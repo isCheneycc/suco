@@ -3,16 +3,26 @@
 import { cleanup, computed, signal, Text, View } from "nsh";
 import { Button as BaseButton, DiffView, TextView } from "nsh/base";
 import type { ModelSelection, RpcResult, Task } from "@suco/protocol";
-import { codeFamily, uiText } from "../../platform/fonts.ts";
-import { lineHeight } from "../../stores/typography.ts";
+import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { connection, describeFailure } from "../../services/host.ts";
-import { Button, Chevron, Icon, ProviderIcon, Tag, type TagTone, ThinkingOrb } from "../../components/index.ts";
-import { childWasMade, taskElapsedMs, taskSummaryFolder } from "../../stores/delegations.ts";
+import {
+  PressSurface,
+  Button,
+  Chevron,
+  Icon,
+  ProviderIcon,
+  Tag,
+  type TagTone,
+  ThinkingOrb,
+} from "../../components/index.ts";
+import { conversations } from "../../stores/conversations.ts";
+import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryFolder } from "../../stores/delegations.ts";
+import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
-import { fontSmoothingClass, typography } from "../../stores/ui.ts";
+import { fontSmoothingClass } from "../../stores/ui.ts";
 import { openDelegation } from "../side/side.ts";
 import { cancelTask } from "./actions.ts";
 import {
@@ -21,18 +31,54 @@ import {
   MarkdownCustomNode,
   markdownStyles,
   pressLink,
-  WEB_LINK_CONTEXT_MENU,
+  webLinkContextMenu,
 } from "./Message.tsx";
 import { isDelegationExpanded, setToggled } from "./expanded.ts";
+import { t, tp } from "../../platform/i18n.ts";
 
-export const TASK_STATUS: Record<Task["status"], { label: string; tone: TagTone }> = {
-  pending_approval: { label: "待确认", tone: "warning" },
-  running: { label: "运行中", tone: "neutral" },
-  completed: { label: "已完成", tone: "success" },
-  failed: { label: "失败", tone: "danger" },
-  interrupted: { label: "已中断", tone: "neutral" },
-  cancelled: { label: "已停止", tone: "neutral" },
-  denied: { label: "已拒绝", tone: "neutral" },
+export const TASK_STATUS: Record<Task["status"], { readonly label: string; tone: TagTone }> = {
+  pending_approval: {
+    get label() {
+      return t("delegationBlock.status.pending_approval");
+    },
+    tone: "warning",
+  },
+  running: {
+    get label() {
+      return t("delegationBlock.status.running");
+    },
+    tone: "neutral",
+  },
+  completed: {
+    get label() {
+      return t("delegationBlock.status.completed");
+    },
+    tone: "success",
+  },
+  failed: {
+    get label() {
+      return t("delegationBlock.status.failed");
+    },
+    tone: "danger",
+  },
+  interrupted: {
+    get label() {
+      return t("delegationBlock.status.interrupted");
+    },
+    tone: "neutral",
+  },
+  cancelled: {
+    get label() {
+      return t("delegationBlock.status.cancelled");
+    },
+    tone: "neutral",
+  },
+  denied: {
+    get label() {
+      return t("delegationBlock.status.denied");
+    },
+    tone: "neutral",
+  },
 };
 
 /** A model's name as its provider lists it (remembered from an earlier start until the catalog comes; its id when
@@ -63,8 +109,8 @@ export function DelegationBlock(props: { task: Task }) {
   // Ticks while it actively runs, for the timer in the header.
   const now = signal(Date.now());
   const timer = setInterval(() => {
-    const t = task();
-    if (t.status === "running" && t.startedAt !== null) now.set(Date.now());
+    const current = task();
+    if (current.status === "running" && current.startedAt !== null) now.set(Date.now());
   }, 1000);
   cleanup(() => clearInterval(timer));
   const time = computed(() => {
@@ -77,10 +123,10 @@ export function DelegationBlock(props: { task: Task }) {
     <View class="rounded-xl border border-border px-3.5 pb-3 pt-2.5">
       <View class="flex-row items-center gap-2">
         <ProviderIcon provider={task().target.provider} size={16} />
-        <BaseButton
-          accessibilityLabel={`打开子会话：${task().title}`}
+        <PressSurface
+          accessibilityLabel={t("session.openChildSession", { title: task().title })}
           disabled={!childExists()}
-          onPress={() => openDelegation(task())}
+          onPress={(event) => openDelegation(task(), event.modifiers.shift)}
           class="group min-w-0 flex-1 flex-row items-center gap-2 rounded-md"
         >
           <Text
@@ -89,9 +135,9 @@ export function DelegationBlock(props: { task: Task }) {
             {modelLabelOf(task().target)}
           </Text>
           <Text class={`line-clamp-1 ${uiText(13)} text-faint`}>
-            {task().source === "user" ? "你指定" : "Agent 委派"}
+            {task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent")}
           </Text>
-        </BaseButton>
+        </PressSurface>
         {/* Its stable number in the task tree (the delegations Tab's `#N`), ahead of its state so the icon lines up
             with the title and the text under it; 0: from before numbers, deleted since. */}
         <If when={task().number > 0}>
@@ -108,14 +154,14 @@ export function DelegationBlock(props: { task: Task }) {
           <ThinkingOrb size={16} />
         </If>
         <If when={time()}>
-          {(t) => (
+          {(duration) => (
             <Text class={`${uiText(13)} tabular-nums ${task().status === "completed" ? "text-success" : "text-faint"}`}>
-              {t()}
+              {duration()}
             </Text>
           )}
         </If>
         <BaseButton
-          accessibilityLabel={folded() ? "展开委派块" : "收起委派块"}
+          accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
           expanded={!folded()}
           onPress={() => setToggled(`delegation:${task().id}`, !folded())}
           class="group h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
@@ -123,14 +169,14 @@ export function DelegationBlock(props: { task: Task }) {
           <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />
         </BaseButton>
       </View>
-      <BaseButton
-        accessibilityLabel={`打开子会话：${task().title}`}
+      <PressSurface
+        accessibilityLabel={t("session.openChildSession", { title: task().title })}
         disabled={!childExists()}
-        onPress={() => openDelegation(task())}
+        onPress={(event) => openDelegation(task(), event.modifiers.shift)}
         class={`group self-start rounded-md ${folded() ? "mt-1" : "mb-1.5 mt-1"}`}
       >
         <Text class={`line-clamp-2 ${uiText("sm", 500)} text-foreground group-hover:underline`}>{task().title}</Text>
-      </BaseButton>
+      </PressSurface>
       <If when={!folded()}>
         <View class="gap-1.5">
           <If when={task().summary}>
@@ -140,7 +186,7 @@ export function DelegationBlock(props: { task: Task }) {
                   document={cachedMarkdownDocument(summary(), true)}
                   selectable
                   links="report"
-                  contextMenu={WEB_LINK_CONTEXT_MENU}
+                  contextMenu={webLinkContextMenu()}
                   renderCustom={(node) => <MarkdownCustomNode node={node} folder={summaryFolder()} />}
                   onLinkPress={({ url }) => pressLink(url, summaryFolder())}
                   class={`text-muted-foreground ${fontSmoothingClass()}`}
@@ -156,12 +202,28 @@ export function DelegationBlock(props: { task: Task }) {
           </If>
           <If when={task().writeScope}>
             {(scope) => (
-              <Text class={`line-clamp-2 ${uiText("xs")} text-faint`}>{`可写范围：${scope().join("、")}`}</Text>
+              <Text class={`line-clamp-2 ${uiText("xs")} text-faint`}>
+                {t("delegationBlock.writeScope", { paths: scope().join(t("delegationBlock.scopeJoiner")) })}
+              </Text>
             )}
           </If>
-          <If when={task().error}>{(error) => <Text class={`${uiText("sm")} text-destructive`}>{error()}</Text>}</If>
+          <If when={task().error}>
+            {(error) => {
+              const tsk = task();
+              const childLoad = conversations().get(tsk.childThreadId);
+              const resultTurnProvider =
+                tsk.resultTurnId && childLoad?.status === "ready"
+                  ? childLoad.state.turns.get(tsk.resultTurnId)?.model.provider
+                  : undefined;
+              const childProvider = orchestration().threads.get(tsk.childThreadId)?.model.provider;
+              const provider = taskErrorProvider(tsk, childProvider, resultTurnProvider);
+              return (
+                <Text class={`${uiText("sm")} text-destructive`}>{formatTurnError(error(), provider) ?? error()}</Text>
+              );
+            }}
+          </If>
           <If when={!childExists() && childWasMade(task())}>
-            <Text class={`${uiText("xs")} text-faint`}>子会话已删除</Text>
+            <Text class={`${uiText("xs")} text-faint`}>{t("delegations.childDeleted")}</Text>
           </If>
           <If when={hasChanges() && task().writeScope}>
             <ScopeCheck task={task()} />
@@ -188,13 +250,19 @@ export function ScopeCheck(props: { task: Task }) {
   return (
     <>
       <If when={check()?.error}>
-        {(error) => <Text class={`${uiText("xs")} text-faint`}>{`无法检查范围外改动：${error()}`}</Text>}
+        {(error) => (
+          <Text class={`${uiText("xs")} text-faint`}>{t("delegationBlock.scopeCheckError", { error: error() })}</Text>
+        )}
       </If>
       <If when={outside()}>
         {(o) => (
           <View selectable>
             <Text class={`line-clamp-3 ${uiText("xs")} text-warning`}>
-              {`范围外改动 ${o().paths.length}${o().more ? "+" : ""} 个文件：${o().paths.join("、")}`}
+              {t("delegationBlock.outsideChanges", {
+                count: o().paths.length,
+                more: o().more ? "+" : "",
+                paths: o().paths.join(t("delegationBlock.scopeJoiner")),
+              })}
             </Text>
           </View>
         )}
@@ -206,17 +274,11 @@ export function ScopeCheck(props: { task: Task }) {
 type ChangesState =
   | { status: "closed" }
   | { status: "loading" }
-  | { status: "failed"; message: string }
+  | { status: "failed"; error: unknown }
   | { status: "ready"; changes: RpcResult<"task.changes"> };
 
 const note = (status: RpcResult<"task.changes">["status"]) =>
-  ({
-    complete: "",
-    pending: "改动还在记录中，请稍后刷新",
-    unavailable: "部分回合缺少快照，无法核对全部改动",
-    conflict: "部分文件有并行修改，不列出未确认改动",
-    incomplete: "部分改动无法确认归属，未列出",
-  })[status];
+  status === "complete" ? "" : t(`delegationBlock.changesNote.${status}`);
 
 /**
  * Confirmed patches for task turns only. An incomplete capture cannot prove an empty diff.
@@ -231,7 +293,7 @@ function TaskChanges(props: { taskId: string; generation: number; available: boo
       const changes = await connection.request("task.changes", { taskId: props.taskId });
       if (mine === request) state.set({ status: "ready", changes });
     } catch (error) {
-      if (mine === request) state.set({ status: "failed", message: describeFailure(error) });
+      if (mine === request) state.set({ status: "failed", error });
     }
   };
   const open = () => state().status !== "closed";
@@ -247,9 +309,9 @@ function TaskChanges(props: { taskId: string; generation: number; available: boo
     <View class="gap-1.5 border-t border-border/70 pt-1.5">
       <View class="flex-row items-center justify-end gap-2">
         <If when={props.available}>
-          <View class="relative min-w-0 flex-1">
+          <View class="min-w-0 flex-1 flex-row items-center gap-1">
             <BaseButton
-              accessibilityLabel={open() ? "收起改动" : "查看改动"}
+              accessibilityLabel={open() ? t("delegationBlock.collapseChanges") : t("delegationBlock.viewChanges")}
               expanded={open()}
               onPress={() => {
                 if (open()) {
@@ -257,16 +319,18 @@ function TaskChanges(props: { taskId: string; generation: number; available: boo
                   state.set({ status: "closed" });
                 } else void load();
               }}
-              class="group h-7 w-full cursor-pointer flex-row items-center gap-1"
+              class="group h-7 cursor-pointer flex-row items-center gap-1"
             >
               <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" />
-              <Text class={`${uiText(12)} text-muted-foreground group-hover:text-foreground`}>改动</Text>
+              <Text class={`${uiText(12)} text-muted-foreground group-hover:text-foreground`}>
+                {t("delegationBlock.changes")}
+              </Text>
             </BaseButton>
             <If when={state().status === "ready" || state().status === "failed"}>
               <BaseButton
-                accessibilityLabel="刷新改动"
+                accessibilityLabel={t("delegationBlock.refreshChanges")}
                 onPress={() => void load()}
-                class="group absolute left-11 top-0 h-7 w-6 cursor-pointer items-center justify-center"
+                class="group h-7 w-6 cursor-pointer items-center justify-center"
               >
                 <Icon name="refresh" size={12} class="text-faint group-hover:text-foreground" />
               </BaseButton>
@@ -275,7 +339,7 @@ function TaskChanges(props: { taskId: string; generation: number; available: boo
         </If>
         <If when={props.active}>
           <Button
-            label="停止任务"
+            label={t("delegationBlock.stopTask")}
             size="sm"
             variant="ghost-destructive"
             icon="stop"
@@ -285,33 +349,41 @@ function TaskChanges(props: { taskId: string; generation: number; available: boo
       </View>
       <If when={props.available}>
         <If when={state().status === "loading"}>
-          <Text class={`${uiText("xs")} text-faint`}>正在读取改动…</Text>
+          <Text class={`${uiText("xs")} text-faint`}>{t("delegationBlock.loadingChanges")}</Text>
         </If>
         <If when={failed()}>
-          {(f) => <Text class={`${uiText("xs")} text-destructive`}>{`读不到改动：${f().message}`}</Text>}
+          {(f) => (
+            <Text class={`${uiText("xs")} text-destructive`}>
+              {t("delegationBlock.changesLoadFailed", { error: describeFailure(f().error) })}
+            </Text>
+          )}
         </If>
         <If when={ready()}>
           {(changes) => (
             <If
               when={changes().files > 0}
-              else={<Text class={`${uiText("xs")} text-faint`}>{note(changes().status) || "没有改动"}</Text>}
+              else={
+                <Text class={`${uiText("xs")} text-faint`}>
+                  {note(changes().status) || t("delegationBlock.noChanges")}
+                </Text>
+              }
             >
               <View class="gap-1">
                 <Text class={`${uiText("xs")} text-faint`}>
                   {note(changes().status) ? note(changes().status) + " · " : ""}
                   {changes().truncated
-                    ? `${changes().files} 个文件，改动太多，只显示前一部分`
-                    : `${changes().files} 个文件`}
+                    ? t("delegationBlock.filesTruncated", { count: changes().files })
+                    : tp("delegationBlock.filesCount.one", "delegationBlock.filesCount.other", changes().files)}
                 </Text>
                 <DiffView
                   patch={changes().patch}
                   layout="unified"
                   fontFamily={codeFamily()}
                   // Code's size as picked; rows as the view's own are to its 13pt (20pt).
-                  fontSize={typography().code.size}
-                  lineHeight={lineHeight(typography().code.size, 20 / 13)}
+                  fontSize={codeStyle().size}
+                  lineHeight={codeStyle().rowHeight}
                   // The weight goes on the view: its rows take their text's style from it.
-                  class={`h-80 overflow-hidden border-t border-border/70 font-[${typography().code.weight}] ${fontSmoothingClass()}`}
+                  class={`h-80 overflow-hidden border-t border-border/70 font-[${codeStyle().weight}] ${fontSmoothingClass()}`}
                 />
               </View>
             </If>

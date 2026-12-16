@@ -4,8 +4,12 @@
 // it in place. In development the Host runs from source with the `node` on PATH (Node strips the types).
 import { homedir } from "os";
 
+export type AppEnvironment = "production" | "verify" | "dev";
+
 export interface HostCommand {
   mode: "dev" | "packaged";
+  /** Product runtime environment derived from mode and bundle/app-id identity (never conflating verify with production). */
+  environment: AppEnvironment;
   /** What NSH launches; granted verbatim in nsh.json. */
   executable: string;
   args: string[];
@@ -25,6 +29,11 @@ function isVerifyApp(here: string, appDataDir: string | null): boolean {
   return trimmed.endsWith(`/${VERIFY_APP_ID}`) || trimmed === VERIFY_APP_ID;
 }
 
+export function resolveAppEnvironment(mode: HostCommand["mode"], isVerify: boolean): AppEnvironment {
+  if (mode === "dev") return "dev";
+  return isVerify ? "verify" : "production";
+}
+
 export function resolveHostCommandFrom(
   moduleUrl: string,
   homeDir: string | null,
@@ -36,9 +45,11 @@ export function resolveHostCommandFrom(
     const contents = here.slice(0, app + APP_MARKER.length);
     const home = homeDir?.replace(/\/+$/, "") ?? "";
     if (!home) throw new Error("the app has no home directory");
-    const folder = isVerifyApp(here, appDataDir) ? ".suco-verify" : ".suco";
+    const verify = isVerifyApp(here, appDataDir);
+    const folder = verify ? ".suco-verify" : ".suco";
     return {
       mode: "packaged",
+      environment: resolveAppEnvironment("packaged", verify),
       executable: "/usr/bin/env",
       args: [`${contents}Resources/host/node`, `${contents}Resources/host/host.mjs`],
       dataDir: `${home}/${folder}`,
@@ -49,6 +60,7 @@ export function resolveHostCommandFrom(
   const root = here.slice(0, client + 1);
   return {
     mode: "dev",
+    environment: resolveAppEnvironment("dev", false),
     executable: "node",
     args: [`${root}apps/agent-host/src/main.ts`],
     dataDir: `${root}.suco-dev`,

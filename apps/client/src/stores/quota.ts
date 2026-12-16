@@ -1,6 +1,7 @@
 // How quota reads in the app: window names, reset times and how close to the limit the closest window
 // is. Pure (no NSH imports) so node:test can cover it.
 import type { ProviderSnapshot, QuotaWindow } from "@suco/protocol";
+import { tr, trPlural } from "./i18n.ts";
 
 /** A window at or past this share is shown in the warning color, at `QUOTA_DANGER` in the danger color. */
 export const QUOTA_WARNING = 80;
@@ -15,27 +16,31 @@ export function windowLabel(w: QuotaWindow): string {
   const mins = w.durationMins;
   let label: string;
   if (mins === null) label = w.id;
-  else if (mins === WEEK) label = "本周";
-  else if (mins === DAY) label = "今日";
-  else if (mins % DAY === 0) label = `${mins / DAY} 天窗口`;
-  else if (mins % HOUR === 0) label = `${mins / HOUR} 小时窗口`;
-  else label = `${mins} 分钟窗口`;
-  return w.scope ? `${label}（${w.scope}）` : label;
+  else if (mins === WEEK) label = tr("quota.windowWeek");
+  else if (mins === DAY) label = tr("quota.windowDay");
+  else if (mins % DAY === 0) label = trPlural("quota.windowDays.one", "quota.windowDays.other", mins / DAY);
+  else if (mins % HOUR === 0) label = trPlural("quota.windowHours.one", "quota.windowHours.other", mins / HOUR);
+  else label = trPlural("quota.windowMins.one", "quota.windowMins.other", mins);
+  return w.scope ? tr("quota.windowWithScope", { label, scope: w.scope }) : label;
 }
 
 /** "2 小时 10 分后重置"; `null` when the provider gave no time. */
 export function resetText(resetsAt: number | null, now: number): string | null {
   if (resetsAt === null) return null;
   const mins = Math.ceil((resetsAt - now) / 60_000);
-  if (mins <= 0) return "即将重置";
-  if (mins < HOUR) return `${mins} 分钟后重置`;
+  if (mins <= 0) return tr("quota.resetSoon");
+  if (mins < HOUR) return trPlural("quota.resetMins.one", "quota.resetMins.other", mins);
   if (mins < DAY) {
     const m = mins % HOUR;
-    return m === 0 ? `${mins / HOUR} 小时后重置` : `${Math.floor(mins / HOUR)} 小时 ${m} 分后重置`;
+    return m === 0
+      ? trPlural("quota.resetHours.one", "quota.resetHours.other", mins / HOUR)
+      : tr("quota.resetHoursMins", { hours: Math.floor(mins / HOUR), mins: m });
   }
   const days = Math.floor(mins / DAY);
   const hours = Math.floor((mins % DAY) / HOUR);
-  return hours === 0 ? `${days} 天后重置` : `${days} 天 ${hours} 小时后重置`;
+  return hours === 0
+    ? trPlural("quota.resetDays.one", "quota.resetDays.other", days)
+    : tr("quota.resetDaysHours", { days, hours });
 }
 
 export type QuotaLevel = "normal" | "warning" | "danger";
@@ -70,10 +75,10 @@ export function minRemainingPercent(snapshots: readonly ProviderSnapshot[] | nul
 /** "3 分钟前更新". */
 export function updatedText(updatedAt: number, now: number): string {
   const mins = Math.floor((now - updatedAt) / 60_000);
-  if (mins < 1) return "刚刚更新";
-  if (mins < HOUR) return `${mins} 分钟前更新`;
-  if (mins < DAY) return `${Math.floor(mins / HOUR)} 小时前更新`;
-  return `${Math.floor(mins / DAY)} 天前更新`;
+  if (mins < 1) return tr("quota.updatedJustNow");
+  if (mins < HOUR) return trPlural("quota.updatedMins.one", "quota.updatedMins.other", mins);
+  if (mins < DAY) return trPlural("quota.updatedHours.one", "quota.updatedHours.other", Math.floor(mins / HOUR));
+  return trPlural("quota.updatedDays.one", "quota.updatedDays.other", Math.floor(mins / DAY));
 }
 
 /** Most recent quota `updatedAt` across `snapshots`, or `null` when none have a quota reading yet. */

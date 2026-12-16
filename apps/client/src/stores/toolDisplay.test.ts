@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { withFallbackLocale } from "./i18n.ts";
 import type { ToolCall } from "@suco/protocol";
 import {
   clip,
@@ -439,6 +440,26 @@ describe("semantic normalized tool fields", () => {
     assert.equal(
       toolIconKind({ kind: "other", name: "open_page", input: { url: "https://docs.example.com/a" } }),
       "globe",
+    );
+  });
+
+  test("multi-file read label uses total count phrasing accurately in both zh-CN and en", () => {
+    const multiRead = {
+      kind: "command" as const,
+      command: "cat src/a.ts src/b.ts",
+      cwd: null,
+      actions: [
+        { type: "read" as const, name: "a.ts", path: "src/a.ts" },
+        { type: "read" as const, name: "b.ts", path: "src/b.ts" },
+      ],
+    };
+    assert.equal(
+      withFallbackLocale("zh-CN", () => toolLabel(multiRead)),
+      "读取 src/a.ts 等 2 个文件",
+    );
+    assert.equal(
+      withFallbackLocale("en", () => toolLabel(multiRead)),
+      "Read 2 files including src/a.ts",
     );
   });
 });

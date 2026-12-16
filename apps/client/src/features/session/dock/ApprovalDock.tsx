@@ -15,9 +15,10 @@ import { respond } from "../actions.ts";
 import { isToggled, setToggled } from "../expanded.ts";
 import { markdownSummary } from "../fileLinks.ts";
 import { cachedMarkdownDocument, Markdown } from "../Message.tsx";
-import { currentPane, type Pane, paneFindOpen, paneVisible } from "../panes.ts";
+import { ownsKeys, type Pane, paneFindOpen } from "../panes.ts";
 import { PERMISSION_LABELS } from "../Pickers.tsx";
 import { closedLabel, deliveryTone } from "../requests.ts";
+import { t } from "../../../platform/i18n.ts";
 
 type ToolApprovalRequest = Extract<RuntimeRequest, { kind: "tool_approval" }>;
 type PlanApprovalRequest = Extract<RuntimeRequest, { kind: "plan_approval" }>;
@@ -35,7 +36,7 @@ interface DockLayout {
 }
 
 function dockKeysActive(pane: Pane) {
-  return paneVisible(pane) && currentPane() === pane && !modalOpen() && !paneFindOpen(pane);
+  return ownsKeys(pane) && !modalOpen() && !paneFindOpen(pane);
 }
 
 /** Shared docked confirmation card shell (Scheme 1), aligned with `QuestionDock`. */
@@ -106,7 +107,11 @@ export function DockActionButton(props: {
       variant={
         props.variant === "primary" ? "primary" : props.variant === "ghost-danger" ? "ghost-destructive" : "ghost"
       }
-      tooltip={props.shortcut ? <TooltipText text={`${props.label}（${props.shortcut}）`} /> : undefined}
+      tooltip={
+        props.shortcut ? (
+          <TooltipText text={t("dock.shortcutTooltip", { label: props.label, shortcut: props.shortcut })} />
+        ) : undefined
+      }
       disabled={props.disabled}
       busy={props.busy}
       onPress={props.onPress}
@@ -182,15 +187,17 @@ function toolApprovalIcon(tool: ToolApprovalRequest["tool"]): IconName {
 function toolApprovalTitle(tool: ToolApprovalRequest["tool"]): string {
   switch (tool.kind) {
     case "command":
-      return "运行终端命令";
+      return t("dock.toolApproval.command");
     case "file_change":
-      return tool.changes.length > 1 ? `修改 ${tool.changes.length} 个文件` : "修改文件";
+      return tool.changes.length > 1
+        ? t("dock.toolApproval.fileChangeMany", { count: tool.changes.length })
+        : t("dock.toolApproval.fileChangeOne");
     case "mcp":
-      return "调用 MCP 工具";
+      return t("dock.toolApproval.mcp");
     case "web_search":
-      return "联网搜索";
+      return t("dock.toolApproval.webSearch");
     case "other":
-      return "使用工具";
+      return t("dock.toolApproval.other");
   }
 }
 
@@ -236,12 +243,12 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
 
   const tool = () => props.request.tool;
   const meta = () => {
-    const t = tool();
-    return t.kind === "mcp" ? t.server : threadProjectName(props.record.threadId);
+    const current = tool();
+    return current.kind === "mcp" ? current.server : threadProjectName(props.record.threadId);
   };
   const fileChanges = () => {
-    const t = tool();
-    return t.kind === "file_change" ? t.changes.map((c, idx) => ({ ...c, key: `${idx}:${c.path}` })) : null;
+    const current = tool();
+    return current.kind === "file_change" ? current.changes.map((c, idx) => ({ ...c, key: `${idx}:${c.path}` })) : null;
   };
 
   return (
@@ -255,7 +262,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}
-          label="拒绝"
+          label={t("dock.deny")}
           variant="ghost-danger"
           shortcut="Esc"
           disabled={busy()}
@@ -268,7 +275,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
           <If when={props.request.allowForSession}>
             <DockActionButton
               layout={layout}
-              label="本会话都允许"
+              label={t("dock.allowForSession")}
               variant="secondary"
               disabled={busy()}
               busy={pendingAction() === "session"}
@@ -277,7 +284,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
           </If>
           <DockActionButton
             layout={layout}
-            label="允许"
+            label={t("dock.allow")}
             variant="primary"
             shortcut="Enter"
             disabled={busy()}
@@ -343,7 +350,7 @@ export function PlanApprovalDock(props: ApprovalDockProps<PlanApprovalRequest>) 
   const approve = () => void send("once", { kind: "approve", scope: "once" });
   const revise = () => {
     void send("deny", { kind: "deny", message: null }).then((ok) => {
-      if (ok) showToast("在输入框里写下要怎么改");
+      if (ok) showToast(t("dock.planReviseToast"));
     });
   };
 
@@ -358,14 +365,14 @@ export function PlanApprovalDock(props: ApprovalDockProps<PlanApprovalRequest>) 
     <PromptDockShell
       icon="list"
       tone="warning"
-      title="确认执行计划"
+      title={t("dock.confirmPlanTitle")}
       meta={threadProjectName(props.record.threadId)}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}
-          label="修改计划"
+          label={t("dock.revisePlan")}
           variant="secondary"
           shortcut="Esc"
           disabled={busy()}
@@ -376,7 +383,7 @@ export function PlanApprovalDock(props: ApprovalDockProps<PlanApprovalRequest>) 
       footerRight={(layout) => (
         <DockActionButton
           layout={layout}
-          label="按计划执行"
+          label={t("dock.executePlan")}
           variant="primary"
           shortcut="Enter"
           disabled={busy()}
@@ -404,11 +411,13 @@ function ExpandableTaskWell(props: { id: string; text: string; clampLines?: numb
       <If when={long()}>
         <BaseButton
           disabled={props.disabled}
-          accessibilityLabel={full() ? "收起任务全文" : "展开任务全文"}
+          accessibilityLabel={full() ? t("dock.collapseTaskText") : t("dock.expandTaskText")}
           onPress={() => setToggled(`request:${props.id}`, !full())}
           class="self-start rounded-md px-1.5 py-0.5 hover:bg-accent"
         >
-          <Text class={`${uiText("xs")} text-muted-foreground`}>{full() ? "收起" : "展开全文"}</Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>
+            {full() ? t("overview.collapse") : t("dock.expandFull")}
+          </Text>
         </BaseButton>
       </If>
     </View>
@@ -436,14 +445,14 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
     <PromptDockShell
       icon="shield"
       tone="warning"
-      title={props.request.followup ? "追加委派申请更高权限" : "委派申请更高权限"}
+      title={props.request.followup ? t("dock.delegationFollowupTitle") : t("dock.delegationTitle")}
       meta={meta()}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}
-          label="拒绝"
+          label={t("dock.deny")}
           variant="ghost-danger"
           shortcut="Esc"
           disabled={busy()}
@@ -454,7 +463,7 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
       footerRight={(layout) => (
         <DockActionButton
           layout={layout}
-          label="允许"
+          label={t("dock.allow")}
           variant="primary"
           shortcut="Enter"
           disabled={busy()}
@@ -479,9 +488,9 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
 function PermissionLine(props: { request: DelegationApprovalRequest }) {
   return (
     <View class="flex-row items-center gap-1">
-      <Text
-        class={`${uiText(11.5)} text-muted-foreground`}
-      >{`权限：${PERMISSION_LABELS[props.request.requesterMode]}`}</Text>
+      <Text class={`${uiText(11.5)} text-muted-foreground`}>
+        {t("dock.permissionFrom", { mode: PERMISSION_LABELS[props.request.requesterMode] })}
+      </Text>
       <Text class={`${uiText(11.5)} text-faint`}>→</Text>
       <Text class={`${uiText(11.5, 500)} text-warning`}>{PERMISSION_LABELS[props.request.permissionMode]}</Text>
     </View>
@@ -505,7 +514,7 @@ export function SettledPlanCard(props: { record: RuntimeRequestRecord }) {
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-1.5">
                 <Icon name="list" size={12} class="text-muted-foreground" />
-                <Text class={`${uiText(13, 500)} text-foreground`}>执行计划</Text>
+                <Text class={`${uiText(13, 500)} text-foreground`}>{t("dock.executionPlan")}</Text>
               </View>
               <SettledStatus record={props.record} />
             </View>
@@ -521,11 +530,13 @@ export function SettledPlanCard(props: { record: RuntimeRequestRecord }) {
             </If>
             <If when={long()}>
               <BaseButton
-                accessibilityLabel={full() ? "收起计划全文" : "展开计划全文"}
+                accessibilityLabel={full() ? t("dock.collapsePlanText") : t("dock.expandPlanText")}
                 onPress={() => setToggled(`request:${props.record.id}`, !full())}
                 class="self-start py-0.5 hover:opacity-75"
               >
-                <Text class={`${uiText("xs")} text-muted-foreground`}>{full() ? "收起" : "展开全文"}</Text>
+                <Text class={`${uiText("xs")} text-muted-foreground`}>
+                  {full() ? t("overview.collapse") : t("dock.expandFull")}
+                </Text>
               </BaseButton>
             </If>
           </View>
@@ -546,7 +557,7 @@ export function SettledDelegationApprovalCard(props: { record: RuntimeRequestRec
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <Icon name="shield" size={12} class="shrink-0 text-muted-foreground" />
               <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>
-                {r().followup ? "追加委派申请更高权限" : "委派申请更高权限"}
+                {r().followup ? t("dock.delegationFollowupTitle") : t("dock.delegationTitle")}
               </Text>
             </View>
             <SettledStatus record={props.record} />

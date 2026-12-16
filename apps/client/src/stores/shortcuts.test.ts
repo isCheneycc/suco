@@ -3,15 +3,18 @@ import { test } from "node:test";
 import {
   checkBinding,
   clearBinding,
+  createShortcutsStorageController,
   DEFAULT_BINDINGS,
   isDefaultBindings,
   normalizeKeystroke,
   parseBindings,
+  parseShortcutsStorage,
   type PressedKey,
   rebind,
   recordKey,
   resetBinding,
   savedBindings,
+  serializeShortcutsStorage,
   SHORTCUTS,
 } from "./shortcuts.ts";
 
@@ -168,4 +171,185 @@ test("recordKey prefers layout-produced ASCII key on non-US keyboards and falls 
     recordKey({ key: "÷", code: "Slash", modifiers: { platform: true, control: false, alt: true, shift: false } }),
     { kind: "keys", keys: "mod+alt+/" },
   );
+});
+
+test("S-01: suco.shortcuts envelope round-trips unbound nulls, resets defaults, rejects legacy bare map and detects newer versions", () => {
+  assert.deepEqual(parseShortcutsStorage(null), { status: "missing", bindings: DEFAULT_BINDINGS });
+
+  const changed = rebind(clearBinding(DEFAULT_BINDINGS, "summon"), "find", "mod+shift+f");
+  assert.ok(changed.ok);
+  const raw = serializeShortcutsStorage(changed.bindings);
+  assert.deepEqual(JSON.parse(raw), {
+    schemaVersion: 1,
+    bindings: { find: "mod+shift+f", summon: null },
+  });
+  assert.deepEqual(parseShortcutsStorage(raw), { status: "ok", bindings: changed.bindings });
+
+  // Reset to defaults serializes empty `bindings: {}` inside schemaVersion 1 envelope.
+  const resetRaw = serializeShortcutsStorage(DEFAULT_BINDINGS);
+  assert.deepEqual(JSON.parse(resetRaw), { schemaVersion: 1, bindings: {} });
+  assert.deepEqual(parseShortcutsStorage(resetRaw), { status: "ok", bindings: DEFAULT_BINDINGS });
+
+  // Legacy bare map (no schemaVersion / no bindings wrapper) is rejected cleanly.
+  assert.equal(parseShortcutsStorage(JSON.stringify({ find: "mod+shift+f", summon: null })).status, "invalid_format");
+  assert.equal(parseShortcutsStorage("{broken").status, "invalid_format");
+  assert.equal(parseShortcutsStorage(JSON.stringify({ schemaVersion: 1, bindings: [] })).status, "invalid_format");
+
+  // Unsupported higher version returns defaults + unsupported_version status.
+  assert.deepEqual(parseShortcutsStorage(JSON.stringify({ schemaVersion: 2, bindings: {} })), {
+    status: "unsupported_version",
+    found: 2,
+    supported: 1,
+    bindings: DEFAULT_BINDINGS,
+  });
+});
+
+test("R1-8: shortcuts storage controller blocks overwrites on read_error, re-probes safely, and preserves recovered v1 bindings", async () => {
+  // 1. Persistent read_error rejects writes without touching storage.
+  {
+    let sets = 0;
+    const ctrl = createShortcutsStorageController({
+      getItem: async () => {
+        throw new Error("EIO");
+      },
+      setItem: async () => {
+        sets++;
+      },
+    });
+    const loaded = await ctrl.load();
+    assert.equal(loaded.status, "read_error");
+    const edited = rebind(DEFAULT_BINDINGS, "find", "mod+shift+f");
+    assert.ok(edited.ok);
+    await assert.rejects(ctrl.save(edited.bindings, DEFAULT_BINDINGS), /EIO/);
+    assert.equal(sets, 0);
+  }
+
+  // 2. Transient read_error that recovers to schemaVersion:2 still refuses to overwrite.
+  {
+    const v2Raw = JSON.stringify({ schemaVersion: 2, bindings: { find: "mod+shift+f" } });
+    let failRead = true;
+    let savedValue = v2Raw;
+    let sets = 0;
+    const ctrl = createShortcutsStorageController({
+      getItem: async () => {
+        if (failRead) throw new Error("temporary read failure");
+        return savedValue;
+      },
+      setItem: async (_k, v) => {
+        sets++;
+        savedValue = v;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+    const edited = rebind(DEFAULT_BINDINGS, "newChat", "mod+shift+n");
+    assert.ok(edited.ok);
+    await assert.rejects(ctrl.save(edited.bindings, DEFAULT_BINDINGS), /unsupported shortcuts schemaVersion 2/);
+    assert.equal(sets, 0);
+    assert.equal(savedValue, v2Raw);
+  }
+
+  // 3. Transient read_error that recovers to valid v1 merges the user's edit onto the real disk baseline.
+  {
+    const diskBindings = rebind(DEFAULT_BINDINGS, "find", "mod+shift+f");
+    assert.ok(diskBindings.ok);
+    let stored = serializeShortcutsStorage(diskBindings.bindings);
+    let failRead = true;
+    const ctrl = createShortcutsStorageController({
+      getItem: async () => {
+        if (failRead) throw new Error("temporary read failure");
+        return stored;
+      },
+      setItem: async (_k, v) => {
+        stored = v;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+    // User edits only `newChat` while UI showed defaults after the transient read_error.
+    const edited = rebind(DEFAULT_BINDINGS, "newChat", "mod+shift+n");
+    assert.ok(edited.ok);
+    const persisted = await ctrl.save(edited.bindings, DEFAULT_BINDINGS);
+    assert.equal(persisted.newChat, "mod+shift+n", "applied user's new edit");
+    assert.equal(persisted.find, "mod+shift+f", "preserved existing custom binding from recovered disk baseline");
+    const parsed = parseShortcutsStorage(stored);
+    assert.equal(parsed.status, "ok");
+    if (parsed.status === "ok") {
+      assert.equal(parsed.bindings.newChat, "mod+shift+n");
+      assert.equal(parsed.bindings.find, "mod+shift+f");
+    }
+  }
+});
+
+test("R2-2 & R2-3: shortcuts recovery rejects conflicting rebind without clobbering disk and keeps read_error guard when setItem fails", async () => {
+  // R2-2: disk has find = mod+shift+f; startup hit read_error; user assigns newChat = mod+shift+f -> rejected, disk intact.
+  {
+    const diskBindings = rebind(DEFAULT_BINDINGS, "find", "mod+shift+f");
+    assert.ok(diskBindings.ok);
+    const initialRaw = serializeShortcutsStorage(diskBindings.bindings);
+    let stored = initialRaw;
+    let failRead = true;
+    let sets = 0;
+    const recovered: { value: typeof DEFAULT_BINDINGS | null } = { value: null };
+    const ctrl = createShortcutsStorageController(
+      {
+        getItem: async () => {
+          if (failRead) throw new Error("EIO");
+          return stored;
+        },
+        setItem: async (_k, v) => {
+          sets++;
+          stored = v;
+        },
+      },
+      { onRecovered: (b) => (recovered.value = b) },
+    );
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+    const conflicting = rebind(DEFAULT_BINDINGS, "newChat", "mod+shift+f");
+    assert.ok(conflicting.ok);
+    await assert.rejects(ctrl.save(conflicting.bindings, DEFAULT_BINDINGS), /conflicts with find/);
+    assert.equal(sets, 0, "must never overwrite disk when recovered baseline conflicts");
+    assert.equal(stored, initialRaw, "disk custom binding find=mod+shift+f stays intact");
+    assert.equal(recovered.value?.find, "mod+shift+f", "UI receives recovered disk baseline");
+  }
+
+  // R2-3: startup read_error -> first save re-probes ok but setItem throws -> second save still re-probes and keeps disk find.
+  {
+    const diskBindings = rebind(DEFAULT_BINDINGS, "find", "mod+shift+f");
+    assert.ok(diskBindings.ok);
+    let stored = serializeShortcutsStorage(diskBindings.bindings);
+    let failRead = true;
+    let failWrite = true;
+    const ctrl = createShortcutsStorageController({
+      getItem: async () => {
+        if (failRead) throw new Error("EIO");
+        return stored;
+      },
+      setItem: async (_k, v) => {
+        if (failWrite) throw new Error("QuotaExceeded");
+        stored = v;
+      },
+    });
+    assert.equal((await ctrl.load()).status, "read_error");
+    failRead = false;
+
+    const firstEdit = rebind(DEFAULT_BINDINGS, "newChat", "mod+shift+n");
+    assert.ok(firstEdit.ok);
+    await assert.rejects(ctrl.save(firstEdit.bindings, DEFAULT_BINDINGS), /QuotaExceeded/);
+
+    // UI still holds DEFAULT_BINDINGS because first save rejected. Second save succeeds on another shortcut.
+    failWrite = false;
+    const secondEdit = rebind(DEFAULT_BINDINGS, "sidebar", "mod+alt+b");
+    assert.ok(secondEdit.ok);
+    const persisted = await ctrl.save(secondEdit.bindings, DEFAULT_BINDINGS);
+    assert.equal(persisted.sidebar, "mod+alt+b");
+    assert.equal(persisted.find, "mod+shift+f", "disk custom binding preserved after earlier setItem failure");
+    const parsed = parseShortcutsStorage(stored);
+    assert.equal(parsed.status, "ok");
+    if (parsed.status === "ok") {
+      assert.equal(parsed.bindings.sidebar, "mod+alt+b");
+      assert.equal(parsed.bindings.find, "mod+shift+f");
+    }
+  }
 });

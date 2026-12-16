@@ -7,6 +7,7 @@ import { Chevron } from "../../../components/index.ts";
 import type { ComposerDockProgress } from "../../../stores/composerDock.ts";
 import type { Pane } from "../panes.ts";
 import { ChecklistStatusMark, ChecklistStepsList } from "./ChecklistSnapshotCard.tsx";
+import { t } from "../../../platform/i18n.ts";
 
 const MINI_PROGRESS_WIDTH = 36;
 
@@ -15,10 +16,14 @@ function CountLabel(props: { progress: ComposerDockProgress }) {
     <View class="shrink-0 flex-row items-center gap-1">
       <Text class={`${uiText("xs")} tabular-nums text-muted-foreground`}>{props.progress.summary.ratioText}</Text>
       <If when={props.progress.summary.skipped > 0}>
-        <Text class={`${uiText("xs")} tabular-nums text-faint`}>{`${props.progress.summary.skipped} 跳过`}</Text>
+        <Text class={`${uiText("xs")} tabular-nums text-faint`}>
+          {t("checklist.skippedShort", { count: props.progress.summary.skipped })}
+        </Text>
       </If>
       <If when={props.progress.summary.failed > 0}>
-        <Text class={`${uiText("xs")} tabular-nums text-destructive`}>{`${props.progress.summary.failed} 失败`}</Text>
+        <Text class={`${uiText("xs")} tabular-nums text-destructive`}>
+          {t("checklist.failedShort", { count: props.progress.summary.failed })}
+        </Text>
       </If>
     </View>
   );
@@ -72,12 +77,12 @@ export function ChecklistDock(props: {
         style={{ boxShadow: "0 1px 6px rgba(0, 0, 0, 0.03)" }}
       >
         <BaseButton
-          accessibilityLabel="收起步骤清单"
+          accessibilityLabel={t("dock.collapseChecklist")}
           expanded
           onPress={props.onToggle}
           class="group min-h-8 w-full flex-row items-center gap-2 border-b border-border/70 px-3 hover:bg-accent/60"
         >
-          <Text class={`flex-1 ${uiText("xs", 500)} text-muted-foreground`}>步骤</Text>
+          <Text class={`flex-1 ${uiText("xs", 500)} text-muted-foreground`}>{t("dock.stepsHeader")}</Text>
           <CountLabel progress={props.progress} />
           <Chevron open size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
         </BaseButton>

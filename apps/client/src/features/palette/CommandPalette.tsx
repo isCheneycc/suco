@@ -1,9 +1,13 @@
+import { browseFiles } from "../workbench/openFile.ts";
+import { closeTabs } from "../workbench/WorkbenchTabBar.tsx";
+import { visibleConversation, workbench, panel } from "../../stores/workbenchState.ts";
 // ⌘K "搜索与命令": one field over the open conversation's delegations (by
 // `#N`), the conversations, every conversation's messages (the Host searches them), the models to hand the message
 // to, the app's actions and the settings. `stores/commandPalette.ts` decides what it lists; this shows it and runs
 // the choice. `nsh/base`'s Command draws the list and moves the highlight (↑↓, Enter, the pointer); it does not
 // filter (`filterable={false}`): the query is matched here, fuzzily.
 import { uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle, windowSize } from "nsh";
 import { shortcuts } from "../../platform/shortcuts.ts";
@@ -33,12 +37,19 @@ import {
   openArchived,
   openHome,
   openThread,
+  rowDensity,
   setAppearance,
   setSidebarMode,
   sidebarMode,
-  sideView,
 } from "../../stores/ui.ts";
-import { showTab, sidebarShown, toggleRightPanel, toggleSidebar } from "../../layouts/panels.ts";
+import {
+  overviewFloatingShown,
+  compact,
+  showTab,
+  sidebarShown,
+  toggleRightPanel,
+  toggleSidebar,
+} from "../../layouts/panels.ts";
 import { locateMessage, locateTask } from "../delegations/locate.ts";
 import { openDelegation } from "../side/side.ts";
 import { currentPane, focusPane } from "../session/panes.ts";
@@ -67,7 +78,8 @@ const currentThread = () => {
  * else the main view's.
  */
 const composerThread = () => {
-  const side = sideView();
+  if (currentPane() === "workbench") return undefined;
+  const side = visibleConversation();
   if (side && currentPane() === "side") return orchestration().threads.get(side.threadId);
   return currentThread();
 };
@@ -90,7 +102,7 @@ function modelChoices(): ModelChoice[] | null {
 }
 
 /** The sidebar listed `mode`'s way, and shown when it was hidden. */
-function showSidebarAs(mode: "grouped" | "byProject") {
+function showSidebarAs(mode: "grouped" | "byProject" | "revealProject") {
   setSidebarMode(mode);
   if (!sidebarShown()) toggleSidebar();
 }
@@ -105,13 +117,22 @@ const COMMANDS: Record<PaletteCommand, () => void> = {
   tabOverview: () => showTab("overview"),
   tabDelegations: () => showTab("delegations"),
   tabChanges: () => showTab("changes"),
+  browseFiles: () => {
+    const thread = currentThread();
+    if (thread) browseFiles(thread.id);
+  },
+  closeOthers: () => {
+    const s = workbench();
+    if (s) closeTabs(s.tabs.filter((tab) => tab.id !== s.activeTabId));
+  },
+  closeAll: () => closeTabs(workbench()?.tabs ?? []),
   fork: () => {
     const thread = currentThread();
     if (thread) openFork(thread.id);
   },
   openSide: () => {
     const thread = currentThread();
-    if (thread) void openSideChat(thread.id);
+    if (thread && thread.origin !== "side") void openSideChat(thread.id);
   },
   newGroup: () => openNewGroup(),
   sidebarGrouped: () => showSidebarAs("grouped"),
@@ -123,7 +144,7 @@ const COMMANDS: Record<PaletteCommand, () => void> = {
 
 function changeAppearance(value: "system" | "light" | "dark") {
   return setAppearance(value).catch((error: unknown) =>
-    showToast(`外观已切换，但没有保存：${describeFailure(error)}`, { tone: "error" }),
+    showToast(t("settings.appearance.appearanceSwitchedUnsaved", { error: describeFailure(error) }), { tone: "error" }),
   );
 }
 
@@ -179,8 +200,10 @@ export function CommandPalette() {
       messages: messages(),
       appearance: appearance(),
       rightPanel: thread !== undefined,
+      tabCount: workbench()?.tabs.length,
+      rightShown: panel().expanded || panel().dockedOverview || overviewFloatingShown(),
       fork: thread !== undefined,
-      side: thread !== undefined && thread.archivedAt === null,
+      side: thread !== undefined && thread.archivedAt === null && thread.origin !== "side",
       shortcuts: shortcuts(),
       sidebarMode: sidebarMode(),
     });
@@ -245,7 +268,7 @@ export function CommandPalette() {
         return openThread(action.threadId);
       case "openTask": {
         const task = orchestration().tasks.get(action.taskId);
-        if (!task) return showToast("这条委派已不存在", { tone: "error" });
+        if (!task) return showToast(t("search.taskMissing"), { tone: "error" });
         openDelegation(task);
         // The dialog gives the focus back to where it was as it goes: the side panel takes it (and the keys) again.
         refocusSide = true;
@@ -253,15 +276,16 @@ export function CommandPalette() {
       }
       case "locateTask": {
         const task = orchestration().tasks.get(action.taskId);
-        if (!task) return showToast("这条委派已不存在", { tone: "error" });
+        if (!task) return showToast(t("search.taskMissing"), { tone: "error" });
         locateTask(task);
-        // The delegations Tab says how it goes (and why it could not get there).
-        return showTab("delegations");
+        // On a narrow window the drawer would immediately cover the location again.
+        if (!compact()) showTab("delegations");
+        return;
       }
       case "revealProject": {
         // A project removed while the palette was open: nothing to show.
         if (!orchestration().projects.has(action.projectId)) return;
-        showSidebarAs("byProject");
+        showSidebarAs("revealProject");
         expandGroup(action.projectId);
         revealRow.set(`header:${action.projectId}`);
         return;
@@ -272,7 +296,7 @@ export function CommandPalette() {
         const entry = modelEntries(mentionableProviders()).find((e) => e.key === action.key);
         const threadId = composerThread()?.id ?? null;
         if (!entry || entry.kind !== "tag" || !insertModelTag(threadId, entry.tag)) {
-          return showToast("未能插入模型，请在输入框里输入 @ 选择", { tone: "error" });
+          return showToast(t("search.mentionInsertFailed"), { tone: "error" });
         }
         refocus = { threadId };
         return;
@@ -304,14 +328,14 @@ export function CommandPalette() {
       <Dialog
         open={paletteOpen()}
         animation="none"
-        accessibilityLabel="搜索与命令"
+        accessibilityLabel={t("search.title")}
         onOpenChange={({ open }) => {
           if (!open) closePalette();
         }}
         onClose={() => {
           // The dialog may hand the focus back to where it was as it goes: the composer that got a tag takes it again.
           if (refocus) focusComposer(refocus.threadId);
-          else if (refocusSide && sideView()) focusPane("side");
+          else if (refocusSide && visibleConversation()) focusPane("side");
           refocus = null;
           refocusSide = false;
         }}
@@ -326,9 +350,9 @@ export function CommandPalette() {
             items={items()}
             filterable={false}
             query={query()}
-            placeholder="搜索会话、#委派序号或命令…"
-            accessibilityLabel="搜索与命令"
-            searchAccessibilityLabel="搜索会话、委派序号或命令"
+            placeholder={t("search.placeholder")}
+            accessibilityLabel={t("search.title")}
+            searchAccessibilityLabel={t("search.searchLabel")}
             autoFocus
             onQueryChange={({ query: q }) => {
               query.set(q);
@@ -344,11 +368,13 @@ export function CommandPalette() {
             searchBarClass="h-12 flex-row items-center gap-2.5 border-b border-border px-4"
             searchClass={`h-12 flex-1 ${uiText(15)} text-foreground`}
             searchPrefix={<Icon name="search" size={16} class="text-muted-foreground" />}
-            listClass="max-h-[420px] min-h-0 shrink p-1.5"
+            listClass="max-h-[420px] min-h-0 shrink px-1.5"
+            listStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
             groupClass={`px-2.5 pb-1 pt-2 ${uiText("xs", 500)} text-muted-foreground`}
             separatorClass="mx-1 my-1 h-px bg-border"
-            itemClass="group min-h-9 flex-row items-center rounded-lg px-2.5 py-1.5 focus:bg-accent disabled:opacity-100"
-            empty={<Text class={`py-8 text-center ${uiText("sm")} text-muted-foreground`}>没有找到匹配的内容</Text>}
+            itemClass="group flex-row items-center rounded-lg px-2.5 focus:bg-accent disabled:opacity-100"
+            itemStyle={{ ...rowDensity("list").style, paddingVertical: rowDensity("list").padding }}
+            empty={<Text class={`py-8 text-center ${uiText("sm")} text-muted-foreground`}>{t("search.empty")}</Text>}
             renderGroup={(g) => <Text class={`${uiText("xs", 500)} text-muted-foreground`}>{g.heading}</Text>}
             renderItem={(e) => <PaletteRowView entry={e} row={byId.get(e.id)?.row ?? { title: e.label }} />}
           />

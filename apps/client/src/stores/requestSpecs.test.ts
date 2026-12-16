@@ -7,6 +7,7 @@ import { delegationEntryOf } from "./delegations.ts";
 import { watchActivity } from "./notifications.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread as makeFixtureThread } from "./testFixtures.ts";
+import { withFallbackLocale } from "./i18n.ts";
 import {
   isApprovalRequest,
   isInputRequest,
@@ -19,6 +20,7 @@ import {
   requestDockPriority,
   requestPendingSurface,
   requestSearchableText,
+  userInputQuestionText,
 } from "./requestSpecs.ts";
 import { buildSidebar } from "./sidebarModel.ts";
 
@@ -498,5 +500,59 @@ describe("requestSpecs descriptors & 5 isBlocking consumers", () => {
     };
     assert.equal(thinkingTurn(conv, [], [makeUserInputRecord("r1", "t1", { blocking: true })]), null);
     assert.equal(thinkingTurn(conv, [], [makeUserInputRecord("r2", "t1", { blocking: false })]), turn);
+  });
+
+  test("userInputQuestionText translates only Host-synthesized fallbacks and keeps model text verbatim", () => {
+    const numFallback = {
+      id: "q1",
+      header: null,
+      question: "问题 2",
+      questionFallback: { kind: "question_number" as const, number: 2 },
+      mode: "single" as const,
+      options: [],
+      allowOther: false,
+      isSecret: false,
+      required: true,
+    };
+    const replyFallback = {
+      id: "q2",
+      header: null,
+      question: "请输入回复",
+      questionFallback: { kind: "reply_prompt" as const },
+      mode: "text" as const,
+      options: [],
+      allowOther: false,
+      isSecret: false,
+      required: true,
+    };
+    const explicitChinese = {
+      id: "q3",
+      header: null,
+      question: "问题 2",
+      mode: "text" as const,
+      options: [],
+      allowOther: false,
+      isSecret: false,
+      required: true,
+    };
+
+    withFallbackLocale("en", () => {
+      assert.equal(userInputQuestionText(numFallback), "Question 2");
+      assert.equal(userInputQuestionText(replyFallback), "Please enter your reply");
+      assert.equal(userInputQuestionText(explicitChinese), "问题 2");
+      const rec: RuntimeRequestRecord = {
+        ...makeUserInputRecord("r-fb", "t1"),
+        request: { kind: "user_input", blocking: true, questions: [numFallback, replyFallback, explicitChinese] },
+      };
+      const search = requestSearchableText(rec);
+      assert.ok(search.includes("Question 2"));
+      assert.ok(search.includes("Please enter your reply"));
+      assert.ok(search.includes("问题 2"));
+    });
+
+    withFallbackLocale("zh-CN", () => {
+      assert.equal(userInputQuestionText(numFallback), "问题 2");
+      assert.equal(userInputQuestionText(replyFallback), "请输入回复");
+    });
   });
 });

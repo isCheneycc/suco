@@ -1,8 +1,15 @@
 import { effect, lifecycle, mount, untracked } from "nsh";
 import { Application, Window } from "nsh/desktop";
 import { z } from "zod";
+import { fileFocus } from "./src/features/workbench/openFile.ts";
+import { openRequestThread } from "./src/features/workbench/requests.ts";
+import { revealMain } from "./src/layouts/panels.ts";
 import { AppShell } from "./src/layouts/AppShell.tsx";
-import { flushDrafts, loadDrafts, pruneDrafts } from "./src/platform/drafts.ts";
+import { draftStore, flushDrafts, loadDrafts, pruneDrafts, threadDraftKey } from "./src/platform/drafts.ts";
+import { pendingPromoteConflictIds, transferComposerDraft } from "./src/features/session/Composer.tsx";
+import { attachmentsOf } from "./src/features/session/ComposerAttachments.tsx";
+import { liveThreadIdsForDraftPrune, reconcilePromotedDrafts } from "./src/stores/sideChat.ts";
+import { initLocaleSync } from "./src/platform/i18n.ts";
 import { loadProviderCache } from "./src/platform/providerCache.ts";
 import { startApplicationMenu } from "./src/platform/menu.ts";
 import { startNotifications } from "./src/platform/notifications.ts";
@@ -11,7 +18,7 @@ import { showTray } from "./src/platform/tray.ts";
 import { quotaOpen } from "./src/features/quota/QuotaButton.tsx";
 import { startUpdates } from "./src/platform/updates.ts";
 import { connection } from "./src/services/host.ts";
-import { orchestration, orchestrationSync } from "./src/stores/host.ts";
+import { onOrchestrationEvent, orchestration, orchestrationSync } from "./src/stores/host.ts";
 import { lastThread, loadUiState, mainView, openThread, windowOpen } from "./src/stores/ui.ts";
 import { loadModelNames } from "./src/stores/modelNames.ts";
 import { startSidebarActivity } from "./src/features/threads/activity.ts";
@@ -22,12 +29,20 @@ z.config({ jitless: true });
 
 async function main() {
   startSidebarActivity();
+  // Load language preference and activate NSH locale before theme parsing and Host startup.
+  await loadUiState(initLocaleSync);
+  initLocaleSync();
   connection.start();
-  await loadUiState();
   await loadShortcuts();
   await loadModelNames();
   await loadProviderCache();
   await loadDrafts();
+  // Event-driven migration: survives RPC timeout or lost reply whenever `thread.sidePromoted` arrives (R1-5).
+  onOrchestrationEvent((event) => {
+    if (event.type === "thread.sidePromoted") {
+      void transferComposerDraft(event.payload.sideThreadId, event.payload.threadId);
+    }
+  });
   startApplicationMenu();
   showTray();
   startGlobalShortcut();
@@ -36,7 +51,7 @@ async function main() {
     windowOpen.set(true);
     setTimeout(() => Window.get("main")?.focus(), 0);
     if (target.kind === "quota") quotaOpen.set(true);
-    else openOnceLoaded(target.threadId);
+    else openOnceLoaded(target.threadId, target.requestId);
   });
   // Closing the window keeps the app (and its conversations) running in the menu bar, or quits, as set.
   Application.setQuitMode("explicit");
@@ -58,6 +73,9 @@ async function main() {
       defaultSize={{ width: 1280, height: 820 }}
       minSize={{ width: 480, height: 420 }}
       open={windowOpen()}
+      onFocusChange={({ focused }) => {
+        if (focused) fileFocus.set(fileFocus() + 1);
+      }}
       onOpenChange={({ open }) => {
         if (open) return;
         if (orchestration().settings.stayInMenuBar) {
@@ -75,25 +93,48 @@ async function main() {
 }
 
 /** Opens a conversation once the conversations are known (a notification may start the app), if it is there. */
-function openOnceLoaded(threadId: string) {
+function openOnceLoaded(threadId: string, requestId?: string) {
   let done = false;
   effect(() => {
     if (done || !orchestrationSync().loaded) return;
     done = true;
     untracked(() => {
-      if (orchestration().threads.has(threadId)) openThread(threadId);
+      const state = orchestration();
+      if (requestId) {
+        for (const [id, requests] of state.pendingRequests) {
+          if (requests.some((r) => r.id === requestId) && openRequestThread(id)) return;
+        }
+      }
+      if (state.threads.has(threadId)) {
+        openThread(threadId);
+        revealMain();
+      }
     });
   });
 }
 
-/** Drops persisted drafts belonging to deleted conversations once the Host snapshot is loaded. */
+/** Reconciles promoted side-chat drafts (R1-5) on load and reconnect BEFORE pruning orphaned drafts. */
 function pruneDraftsOnceLoaded() {
-  let done = false;
+  let pruned = false;
+  let lastGen = -1;
   effect(() => {
-    if (done || !orchestrationSync().loaded) return;
-    done = true;
+    const sync = orchestrationSync();
+    if (!sync.loaded || !sync.caughtUp || sync.generation === lastGen) return;
+    lastGen = sync.generation;
+    const shouldPrune = !pruned;
+    pruned = true;
     untracked(() => {
-      void pruneDrafts(new Set(orchestration().threads.keys()));
+      const threads = orchestration().threads;
+      const run = reconcilePromotedDrafts(
+        threads.values(),
+        (sideId) => draftStore.has(threadDraftKey(sideId)) || attachmentsOf(sideId).length > 0,
+        (sideId, childId) => transferComposerDraft(sideId, childId),
+      );
+      if (shouldPrune) {
+        void run.finally(() => {
+          void pruneDrafts(liveThreadIdsForDraftPrune(orchestration().threads.keys(), pendingPromoteConflictIds()));
+        });
+      }
     });
   });
 }

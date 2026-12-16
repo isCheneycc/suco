@@ -340,12 +340,23 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
         event.payload.threadId,
         patchEntries(event.payload.entryIds, { pausedAt: event.payload.pausedAt, pauseReason: event.payload.reason }),
       );
-    case "queue.resumed":
-      return updateQueue(
-        state,
-        event.payload.threadId,
-        patchEntries(event.payload.entryIds, { pausedAt: null, pauseReason: null }),
+    case "queue.resumed": {
+      const ids = new Set(event.payload.entryIds);
+      const confirmed = event.payload.confirmedPermissionMode;
+      return updateQueue(state, event.payload.threadId, (entries) =>
+        entries.map((e) => {
+          if (!ids.has(e.id)) return e;
+          return {
+            ...e,
+            pausedAt: null,
+            pauseReason: null,
+            ...(confirmed !== undefined && e.expectedPermissionMode != null
+              ? { expectedPermissionMode: confirmed }
+              : {}),
+          };
+        }),
       );
+    }
     case "turn.requested": {
       const { turn, message } = event.payload;
       let withTurn = { ...state, activeTurns: withKey(state.activeTurns, turn.threadId, turn) };
