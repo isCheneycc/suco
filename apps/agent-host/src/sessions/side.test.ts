@@ -86,6 +86,26 @@ const handedOff = (s: FakeSession, turn = s.turns.length - 1) => {
 const rejected = (code: string) => (error: unknown) => error instanceof CommandRejected && error.code === code;
 
 describe("side chats (旁聊)", () => {
+  test("workspace commands use the live side conversation, which has no persistent binding", async () => {
+    const h = await setup({ codex: { capabilities: { commandScope: "session" } } });
+    const seen: (string | undefined)[] = [];
+    Object.assign(h.codex, {
+      async commandsForDirectory(_cwd: string, nativeId?: string) {
+        seen.push(nativeId);
+        return { commands: [], error: null };
+      },
+    });
+    h.run({ type: "thread.setModel", threadId: "t1", model: CODEX });
+    await h.exchange("t1", "main", h.codex);
+    const threadId = await h.open();
+    await h.send(threadId, "side");
+    const side = h.codex.sessions.find((s) => s.input.threadId === threadId)!;
+    assert.equal(h.read.nativeThreadId(threadId, CODEX.provider), undefined);
+    await h.rpc["providers.workspaceCommands"]({ threadId, provider: CODEX.provider });
+    assert.deepEqual(seen, [side.nativeThreadId]);
+    await h.reply(side);
+  });
+
   test("open: a read-only thread under the conversation, its session a temporary fork of the main one, never bound", async () => {
     const h = await setup();
     await h.exchange("t1", "项目代号 LANTERN-91");

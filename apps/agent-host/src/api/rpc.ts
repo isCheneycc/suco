@@ -1112,9 +1112,7 @@ export function createRpcHandlers(
         check();
       }
       const nativeId = () =>
-        scope === "session" && "threadId" in target
-          ? orchestrator.readModel.nativeThreadId(target.threadId, provider)
-          : undefined;
+        scope === "session" && "threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined;
       const sessionId = nativeId();
       const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", () =>
         discover(workspace.path, sessionId),

@@ -621,6 +621,12 @@ export class SessionManager {
     await this.restartProvider(provider);
   }
 
+  /** Only an open, non-guest session can advertise commands. Side conversations are never persisted. */
+  commandSessionId(threadId: string, provider: ProviderId): string | undefined {
+    const state = this.#threads.get(threadId);
+    return state?.provider === provider && state.guestModel === null ? state.runtime?.nativeThreadId : undefined;
+  }
+
   /** Number of active (pending/running) turns currently running on `provider`. */
   activeTurnsForProvider(provider: ProviderId): number {
     return this.#orchestrator.readModel.activeTurns().filter((t) => t.model.provider === provider).length;
