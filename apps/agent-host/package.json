@@ -17,6 +17,7 @@
     "@suco/shared": "workspace:*",
     "fastify": "5.12.8",
     "ws": "8.23.1",
+    "yaml": "2.9.1",
     "zod": "4.6.7"
   },
   "devDependencies": {

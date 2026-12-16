@@ -756,10 +756,13 @@ export const RpcMethods = {
     }),
     result: ArtifactRef,
   },
-  /** Codex resolves user, plugin and repository skills together for one composer. Never accept a client path. */
-  "providers.codexSkills": {
+  /** Resolve a composer catalog against an existing workspace. Never accept a client path. */
+  "providers.workspaceCommands": {
     scope: "read",
-    params: z.union([z.strictObject({ threadId: Id }), z.strictObject({ projectId: Id })]),
+    params: z.union([
+      z.strictObject({ provider: ProviderId, threadId: Id }),
+      z.strictObject({ provider: ProviderId, projectId: Id.nullable() }),
+    ]),
     result: z.object({ commands: z.array(NativeCommand), error: z.string().nullable() }),
   },
   "providers.list": { scope: "read", params: z.object({}), result: z.array(ProviderSnapshot) },

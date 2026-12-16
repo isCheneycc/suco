@@ -261,8 +261,8 @@ rl.on("line", (line) => {
 test("Codex scopes repository skills to a directory without changing global discovery", async () => {
   const { adapter } = setupFakeCodex({ mode: "delta_and_completed" });
   assert.equal((await adapter.detect()).state, "ready");
-  const a = await adapter.skillsForDirectory("/a");
-  const b = await adapter.skillsForDirectory("/b");
+  const a = await adapter.commandsForDirectory("/a");
+  const b = await adapter.commandsForDirectory("/b");
   assert.equal(a.error, null);
   assert.match(b.error ?? "", /bad\/SKILL.md: missing name/);
   assert.deepEqual(

@@ -99,13 +99,16 @@ export interface HarnessAdapter {
   detect(): Promise<ProviderStatus>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
-  /** Complete skill list for this working directory, never shared with provider-wide discovery. */
-  skillsForDirectory?(cwd: string): Promise<{ commands: NativeCommand[]; error: string | null }>;
+  /** Passive command and skill list, scoped to this workspace and the bound native session. */
+  commandsForDirectory?(
+    cwd: string | null,
+    nativeThreadId?: string,
+  ): Promise<{ commands: NativeCommand[]; error: string | null }>;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
   /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */
   onQuotaChanged(listener: (quota: Quota) => void): () => void;
-  /** Commands and skills pushed by the provider once a session opens (Antigravity `available_commands_update`). */
+  /** Provider-wide updates only. Never publish session commands here. */
   onCommandsChanged?(listener: (commands: NativeCommand[]) => void): () => void;
   openSession(input: OpenSessionInput): Promise<SessionRuntime>;
   /**
@@ -501,6 +504,7 @@ export type HarnessEvent =
   | { type: "request.opened"; turnId: string | null; requestId: string; request: RuntimeRequest }
   | { type: "request.resolved"; requestId: string; status?: "cancelled" | "expired" }
   | { type: "mcp.updated"; servers: McpServer[] }
+  | { type: "commands.updated"; names: string[] }
   | { type: "plugins.updated"; plugins: Plugin[] }
   | { type: "mcp.loginCompleted"; server: string; success: boolean; error: string | null }
   | { type: "prompt.suggested"; text: string }

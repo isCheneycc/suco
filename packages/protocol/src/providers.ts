@@ -85,15 +85,18 @@ export const ModelInfo = z.object({
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;
 
-export const NativeCommand = z.object({
+const CommandInfo = z.object({
   name: z.string(),
   description: z.string(),
   argumentHint: z.string().nullable(),
-  /** Skills and commands share Claude's `/` namespace; Codex skills are invoked as `$name`. */
-  kind: z.enum(["command", "skill"]),
   /** Where it comes from, as the provider reports it (user, project, plugin name, system…). */
   source: z.string().nullable(),
 });
+export const NativeCommand = z.discriminatedUnion("kind", [
+  CommandInfo.extend({ kind: z.enum(["command", "skill"]) }),
+  // Project-relative file reference, never a native slash command.
+  CommandInfo.extend({ kind: z.literal("skillFile"), path: z.string().min(1) }),
+]);
 export type NativeCommand = z.infer<typeof NativeCommand>;
 
 export const McpServerState = z.enum(["connected", "starting", "failed", "needs_auth", "disabled", "unknown"]);
@@ -162,6 +165,8 @@ export const ProviderCapabilities = z.object({
   ultracode: z.boolean(),
   /** Prefix used when invoking native skills in message text (`/` or `$`). */
   skillPrefix: z.enum(["/", "$"]).default("/"),
+  /** Omitted uses the provider snapshot. Project lookups require a project. Session lookups also support scratch and home. */
+  commandScope: z.enum(["project", "session"]).optional(),
   /** Provider supports clearing a persisted goal directly via RPC without sending a `/goal clear` message. */
   directGoalClear: z.boolean().default(false),
   /** Brand text accent for mentions and delegation headers. */

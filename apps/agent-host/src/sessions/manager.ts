@@ -307,6 +307,7 @@ interface ThreadState {
   mcpServers: McpServer[] | null;
   /** Kept when the session closes: what the thread's provider loads changes only with its settings. */
   plugins: { provider: ProviderId; list: Plugin[] } | null;
+  commandNames?: { provider: ProviderId; names: string[] };
   /** The active provider conversation's goal; cached per native thread id. */
   goal: ThreadGoal | null;
   /** Which native conversation `goal` belongs to (`null` when none). */
@@ -2391,6 +2392,10 @@ export class SessionManager {
         state.mcpServers = event.servers;
         this.#emitSession(state);
         return;
+      case "commands.updated":
+        if (state.provider) state.commandNames = { provider: state.provider, names: event.names };
+        this.#emitSession(state);
+        return;
       case "plugins.updated":
         if (state.provider) state.plugins = { provider: state.provider, list: event.plugins };
         this.#emitSession(state);
@@ -2965,6 +2970,7 @@ export class SessionManager {
       appliedPermissionMode: state.appliedMode,
       mcpServers: state.mcpServers,
       plugins: state.plugins,
+      ...(state.commandNames && { commandNames: state.commandNames }),
       goal: state.goal,
       suggestion: state.suggestion,
       stop: this.#liveStop(state.threadId),

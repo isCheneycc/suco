@@ -1,4 +1,5 @@
 // Antigravity harness adapter over one shared `agy acp` process.
+import { antigravityCommands } from "./skills.ts";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { readRegular } from "../../resources/files.ts";
@@ -67,7 +68,6 @@ import {
   isSucoMcpToolCall,
   mergeAcpUsage,
   parseAntigravityElicitation,
-  parseAvailableCommands,
   permissionRuntimeRequest,
   pickAllowOnceOptionId,
   pickPermissionOptionId,
@@ -101,24 +101,6 @@ const MCP_LOGIN_HINT = "请在终端运行 agy 后使用 /mcp 登录该服务";
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-function sameCommands(a: readonly NativeCommand[], b: readonly NativeCommand[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const left = a[i]!;
-    const right = b[i]!;
-    if (
-      left.name !== right.name ||
-      left.description !== right.description ||
-      left.argumentHint !== right.argumentHint ||
-      left.kind !== right.kind ||
-      left.source !== right.source
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
 async function within<T>(call: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   try {
@@ -145,6 +127,8 @@ export interface AntigravityAdapterOptions {
   clientVersion: string;
   now?: () => number;
   logFile?: string;
+  /** Override the passive skill roots in isolated tests. */
+  home?: string;
   /** Optional custom ACP transport factory for tests. */
   transportFactory?: AcpTransportFactory;
   /** Optional CLI override for tests (skips real `agy` CLI detection/discovery). */
@@ -176,6 +160,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     promptSuggestions: false,
     ultracode: false,
     skillPrefix: "/",
+    commandScope: "session",
     directGoalClear: false,
     accent: "foreground",
     mcpStatus: false,
@@ -202,7 +187,6 @@ export class AntigravityAdapter implements HarnessAdapter {
   readonly #earlyUpdates = new WeakMap<AntigravityAcpClient, Map<string, AcpNotification[]>>();
   readonly #closing = new Map<string, Promise<void>>();
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
-  readonly #commandListeners = new Set<(commands: NativeCommand[]) => void>();
   readonly #dying = new Set<AntigravityAcpClient>();
   #executable: string | null;
   #completeCwd: string | null = null;
@@ -211,8 +195,6 @@ export class AntigravityAdapter implements HarnessAdapter {
   #client: Promise<AntigravityAcpClient> | null = null;
   #restarting: Promise<void> | null = null;
   #models: ModelInfo[] | null = null;
-  #cachedCommands: NativeCommand[] = [];
-
   constructor(options: AntigravityAdapterOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
@@ -266,10 +248,19 @@ export class AntigravityAdapter implements HarnessAdapter {
       executable,
     );
     this.#models = discovery.models;
-    return {
-      ...discovery,
-      commands: discovery.commands.length > 0 ? discovery.commands : this.#cachedCommands.map((c) => ({ ...c })),
-    };
+    return discovery;
+  }
+
+  async commandsForDirectory(cwd: string | null, nativeThreadId?: string) {
+    return antigravityCommands(
+      cwd,
+      () => {
+        // ACP can announce, replace or clear the session's catalog while metadata is being read.
+        const session = nativeThreadId ? this.#sessions.get(nativeThreadId) : undefined;
+        return session && session.cwd === cwd ? session.commands : null;
+      },
+      this.#options.home,
+    );
   }
 
   async readQuota(): Promise<Quota> {
@@ -295,11 +286,6 @@ export class AntigravityAdapter implements HarnessAdapter {
   onQuotaChanged(listener: (quota: Quota) => void): () => void {
     this.#quotaListeners.add(listener);
     return () => this.#quotaListeners.delete(listener);
-  }
-
-  onCommandsChanged(listener: (commands: NativeCommand[]) => void): () => void {
-    this.#commandListeners.add(listener);
-    return () => this.#commandListeners.delete(listener);
   }
 
   async openSession(input: OpenSessionInput): Promise<SessionRuntime> {
@@ -635,18 +621,6 @@ export class AntigravityAdapter implements HarnessAdapter {
     return this.#models?.find((m) => m.id === modelId);
   }
 
-  rememberCommands(commands: NativeCommand[]): void {
-    if (sameCommands(this.#cachedCommands, commands)) return;
-    this.#cachedCommands = commands.map((c) => ({ ...c }));
-    for (const listener of this.#commandListeners) {
-      try {
-        listener(this.#cachedCommands.map((c) => ({ ...c })));
-      } catch (error) {
-        this.#options.log("antigravity command listener failed", error);
-      }
-    }
-  }
-
   forget(sessionId: string): void {
     this.#sessions.delete(sessionId);
   }
@@ -704,11 +678,6 @@ export class AntigravityAdapter implements HarnessAdapter {
 
   #routeNotification(n: AcpNotification, client: AntigravityAcpClient): void {
     if (n.method !== "session/update") return;
-    const update = n.params.update as Record<string, unknown> | undefined;
-    if (update?.sessionUpdate === "available_commands_update") {
-      const parsed = parseAvailableCommands(update.availableCommands);
-      if (parsed !== null) this.rememberCommands(parsed);
-    }
     const sessionId = typeof n.params.sessionId === "string" ? n.params.sessionId : null;
     if (!sessionId) return;
     const session = this.#sessions.get(sessionId);
@@ -820,6 +789,7 @@ export class AntigravitySession implements SessionRuntime {
   readonly #adapter: AntigravityAdapter;
   readonly #client: AntigravityAcpClient;
   readonly #mapper: AntigravitySessionMapper;
+  readonly cwd: string;
   readonly #emit: (event: HarnessEvent) => void;
   readonly #pending = new Map<string, PendingAcpRequest>();
   #mode: PermissionMode;
@@ -840,6 +810,7 @@ export class AntigravitySession implements SessionRuntime {
   ) {
     this.#adapter = adapter;
     this.#client = client;
+    this.cwd = input.cwd;
     this.#mapper = new AntigravitySessionMapper((...parts) => adapter.log(...parts));
     this.nativeThreadId = sessionId;
     this.#emit = input.onEvent;
@@ -847,6 +818,10 @@ export class AntigravitySession implements SessionRuntime {
     this.#mode = input.permissionMode === "full" ? "ask" : input.permissionMode;
     this.#preface = input.side?.preface || null;
     this.#syncConfigOptions(openResult.configOptions);
+  }
+
+  get commands(): NativeCommand[] | null {
+    return this.#mapper.availableCommands;
   }
 
   get client(): AntigravityAcpClient {

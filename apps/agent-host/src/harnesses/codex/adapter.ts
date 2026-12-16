@@ -193,6 +193,7 @@ export class CodexAdapter implements HarnessAdapter {
     promptSuggestions: false,
     ultracode: false,
     skillPrefix: "$",
+    commandScope: "project",
     directGoalClear: true,
     accent: "foreground",
     mcpStatus: true,
@@ -335,7 +336,8 @@ export class CodexAdapter implements HarnessAdapter {
     return work;
   }
 
-  async skillsForDirectory(cwd: string) {
+  async commandsForDirectory(cwd: string | null) {
+    if (cwd === null) throw new Error("Codex workspace required");
     const server = await this.#ensureServer();
     const result = obj(await server.request("skills/list", { cwds: [cwd], forceReload: true }));
     const entry = arr(result.data).find((item) => item.cwd === cwd);

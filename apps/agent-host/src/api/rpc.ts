@@ -1079,19 +1079,47 @@ export function createRpcHandlers(
       );
       return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
     },
-    "providers.codexSkills": async (target, ctx) => {
+    "providers.workspaceCommands": async (target, ctx) => {
+      const { provider } = target;
+      const check = () => {
+        assertProviderAvailable(providers, provider);
+        if (providers.snapshot(provider)?.status.state !== "ready")
+          throw new InvalidRequest(`${provider} commands are unavailable`);
+      };
+      check();
+      const adapter = providers.adapter(provider);
+      const scope = adapter?.capabilities.commandScope;
+      if (!scope || !adapter?.commandsForDirectory) throw new InvalidRequest(`${provider} commands are unavailable`);
+      const discover = adapter.commandsForDirectory.bind(adapter);
+      if ("projectId" in target && target.projectId === null) {
+        if (scope !== "session") throw new InvalidRequest("project required for command discovery");
+        const result = await discover(null);
+        ctx?.authorize?.();
+        check();
+        return result;
+      }
       const get = () => {
-        assertProviderAvailable(providers, "codex");
+        check();
         return "threadId" in target
           ? composerWorkspace(target.threadId, null)
           : composerWorkspace(null, target.projectId);
       };
       const workspace = get();
-      const adapter = providers.adapter("codex");
-      if (!adapter?.skillsForDirectory || providers.snapshot("codex")?.status.state !== "ready")
-        throw new InvalidRequest("Codex skills are unavailable");
-      const discover = adapter.skillsForDirectory.bind(adapter);
-      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", () => discover(workspace.path));
+      if (workspace.kind === "scratch" && "threadId" in target) {
+        if (scope !== "session") throw new InvalidRequest("project required for command discovery");
+        await sessions.workingDirectory(orchestrator.readModel.thread(target.threadId)!);
+        ctx?.authorize?.();
+        check();
+      }
+      const nativeId = () =>
+        scope === "session" && "threadId" in target
+          ? orchestrator.readModel.nativeThreadId(target.threadId, provider)
+          : undefined;
+      const sessionId = nativeId();
+      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", () =>
+        discover(workspace.path, sessionId),
+      );
+      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during command discovery");
       return result;
     },
     "providers.list": async () => providers.snapshots(),

@@ -1,0 +1,116 @@
+import { readSync } from "node:fs";
+import { readdir, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, relative } from "node:path";
+import { parse } from "yaml";
+import type { NativeCommand } from "@suco/protocol";
+import { inspectRegular } from "../../resources/files.ts";
+import { inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
+
+const HEADER_LIMIT = 16 * 1024;
+const MAX_SKILLS = 512;
+
+function metadata(path: string, workspace: string | null) {
+  return inspectRegular(path, (fd, info, real) => {
+    if (workspace && !inWorkspaceCheckout(workspace, real)) throw new Error("skill moved outside the workspace");
+    const bytes = Buffer.alloc(Math.min(HEADER_LIMIT, Number(info.size)));
+    const text = bytes.toString("utf8", 0, readSync(fd, bytes, 0, bytes.length, 0));
+    const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
+    if (!header) throw new Error("missing or oversized SKILL.md front matter");
+    const data = parse(header[1]!, { maxAliasCount: 0, logLevel: "error", prettyErrors: false }) as Record<
+      string,
+      unknown
+    > | null;
+    if (typeof data?.name !== "string" || !data.name.trim()) throw new Error("missing skill name");
+    return {
+      name: data.name.trim(),
+      description: typeof data.description === "string" ? data.description.trim().slice(0, 1024) : "",
+    };
+  });
+}
+
+// ACP only announces commands after a real session starts. Completion must never open a session,
+// run project hooks or start MCP servers. Inspect only direct children of standard skill folders.
+export async function antigravityCommands(
+  cwd: string | null,
+  currentCommands: () => readonly NativeCommand[] | null,
+  home = homedir(),
+) {
+  const skills = new Map<string, NativeCommand>();
+  const references = new Map<string, NativeCommand>();
+  const errors: string[] = [];
+  const workspace = cwd && (await realpath(cwd));
+  const roots = [
+    ...(workspace
+      ? [".agents", ".agent"].map((base) => ({ root: join(workspace, base, "skills"), project: workspace }))
+      : []),
+    ...[".gemini/config/skills", ".gemini/antigravity-cli/skills"].map((path) => ({
+      root: join(home, path),
+      project: null,
+    })),
+  ];
+  for (const { root, project } of roots) {
+    try {
+      const dir = await realpath(root);
+      if (project && !inWorkspaceCheckout(project, dir)) throw new Error("skills directory outside workspace");
+      const entries = await readdir(dir, { withFileTypes: true });
+      if (entries.length > MAX_SKILLS) errors.push(`${root}: more than ${MAX_SKILLS} entries`);
+      for (const entry of entries.slice(0, MAX_SKILLS)) {
+        if ((!entry.isDirectory() && !entry.isSymbolicLink()) || entry.name.startsWith(".")) continue;
+        const path = join(dir, entry.name, "SKILL.md");
+        try {
+          // Project links into an external hub are not native commands unless ACP advertises
+          // them. Offer the local path only. Never import the target's content or expand access.
+          const folder = await realpath(join(dir, entry.name));
+          if (project && !inWorkspaceCheckout(project, join(folder, "SKILL.md"))) {
+            if (!entry.isSymbolicLink() || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}$/.test(entry.name)) continue;
+            if (!references.has(entry.name) && (await stat(path)).isFile())
+              references.set(entry.name, {
+                name: entry.name,
+                description: "",
+                argumentHint: null,
+                kind: "skillFile",
+                path: relative(project, join(root, entry.name, "SKILL.md")),
+                source: "project",
+              });
+            continue;
+          }
+          const { name, description } = metadata(path, project);
+          if (!/^[^\s/\\\p{C}]{1,160}$/u.test(name)) throw new Error("invalid skill name");
+          if (!skills.has(name))
+            skills.set(name, {
+              name,
+              description,
+              argumentHint: null,
+              kind: "skill",
+              source: project ? "project" : "user",
+            });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(`${path}: ${String(error)}`);
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(`${root}: ${String(error)}`);
+    }
+  }
+  // ACP announces built-ins, plugins and skills together. Its list (including []) determines
+  // which names can be sent as slash commands. Never shadow a native name with a file reference.
+  const native = currentCommands();
+  const commands = new Map<string, NativeCommand>();
+  if (native === null) {
+    for (const [name, skill] of skills) commands.set(name, skill);
+    for (const [name, reference] of references) {
+      if (skills.get(name)?.source !== "project") commands.set(name, reference);
+    }
+  } else {
+    for (const command of native) {
+      if (commands.has(command.name)) continue;
+      const skill = skills.get(command.name) ?? references.get(command.name);
+      commands.set(command.name, skill ? { ...command, kind: "skill", source: skill.source } : { ...command });
+    }
+    for (const [name, reference] of references) {
+      if (!commands.has(name)) commands.set(name, reference);
+    }
+  }
+  return { commands: [...commands.values()], error: errors.length ? errors.slice(0, 8).join("\n") : null };
+}

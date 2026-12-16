@@ -55,42 +55,102 @@ function setup(adapters: FakeAdapter[] = []) {
 }
 
 test("Codex skills resolve a home project or bound thread and never publish a shared catalog", async (t) => {
-  const target = RpcMethods["providers.codexSkills"].params;
-  for (const invalid of [{}, { cwd: "/tmp" }, { projectId: "a", threadId: "t" }, { projectId: "a", cwd: "/tmp" }])
+  const target = RpcMethods["providers.workspaceCommands"].params;
+  for (const invalid of [
+    {},
+    { projectId: "a" },
+    { provider: "invalid id", projectId: "a" },
+    { provider: "codex", cwd: "/tmp" },
+    { provider: "antigravity", projectId: "a", threadId: "t" },
+    { provider: "antigravity", projectId: "a", cwd: "/tmp" },
+  ])
     assert.equal(target.safeParse(invalid).success, false);
-  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
-    async skillsForDirectory(cwd: string) {
-      return {
-        commands: [{ name: "publish", description: cwd, kind: "skill" as const, source: "repo", argumentHint: null }],
-        error: null,
-      };
+  const adapter = Object.assign(
+    new FakeAdapter({ provider: "codex", displayName: "Codex", capabilities: { commandScope: "project" } }),
+    {
+      async commandsForDirectory(cwd: string) {
+        return {
+          commands: [{ name: "publish", description: cwd, kind: "skill" as const, source: "repo", argumentHint: null }],
+          error: null,
+        };
+      },
     },
-  });
+  );
   const h = setup([adapter]);
   t.after(async () => {
     await h.providers.stop();
     h.db.close();
   });
   await h.providers.refresh("codex");
-  const lookup = h.handlers["providers.codexSkills"];
+  const lookup = h.handlers["providers.workspaceCommands"];
   const a = realpathSync(mkdtempSync(join(scratch, "skills-a-")));
   const b = realpathSync(mkdtempSync(join(scratch, "skills-b-")));
   h.run({ type: "project.create", projectId: "a", name: "a", path: a });
   h.run({ type: "project.create", projectId: "b", name: "b", path: b });
   h.run({ type: "thread.create", threadId: "t", projectId: "a", title: "", ...THREAD_DEFAULTS });
-  assert.equal((await lookup({ threadId: "t" })).commands[0]?.description, a);
-  assert.equal((await lookup({ projectId: "b" })).commands[0]?.description, b);
+  assert.equal((await lookup({ provider: "codex", threadId: "t" })).commands[0]?.description, a);
+  assert.equal((await lookup({ provider: "codex", projectId: "b" })).commands[0]?.description, b);
   assert.deepEqual(h.providers.snapshot("codex")?.commands, []);
-  await assert.rejects(lookup({ threadId: "missing" }), InvalidRequest);
-  const restored = lookup({ threadId: "t" });
+  await assert.rejects(lookup({ provider: "codex", threadId: "missing" }), InvalidRequest);
+  await assert.rejects(lookup({ provider: "codex", projectId: null }), InvalidRequest);
+  await assert.rejects(lookup({ provider: "unknown", projectId: "a" }), InvalidRequest);
+  const restored = lookup({ provider: "codex", threadId: "t" });
   renameSync(a, a + "-moved");
   renameSync(a + "-moved", a);
   await assert.rejects(restored, /workspace checkout changed/);
-  const pending = lookup({ threadId: "t" });
+  const pending = lookup({ provider: "codex", threadId: "t" });
   renameSync(a, a + "-moved");
   symlinkSync(b, a);
   await assert.rejects(pending);
-  await assert.rejects(lookup({ projectId: "a" }));
+  await assert.rejects(lookup({ provider: "codex", projectId: "a" }));
+});
+
+test("workspace commands select the requested provider and reject unauthorized or unavailable results", async (t) => {
+  const adapter = Object.assign(
+    new FakeAdapter({ provider: "example-acp", displayName: "Example ACP", capabilities: { commandScope: "session" } }),
+    {
+      async commandsForDirectory(cwd: string | null) {
+        return {
+          commands: [
+            {
+              name: "native",
+              description: cwd ?? "home",
+              kind: "command" as const,
+              source: "example-acp",
+              argumentHint: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+  );
+  const h = setup([adapter]);
+  t.after(async () => {
+    await h.providers.stop();
+    h.db.close();
+  });
+  await h.providers.refresh("example-acp");
+  const lookup = h.handlers["providers.workspaceCommands"];
+  const cwd = realpathSync(mkdtempSync(join(scratch, "example-")));
+  h.run({ type: "project.create", projectId: "example", name: "example", path: cwd });
+  h.run({ type: "thread.create", threadId: "thread", projectId: "example", title: "", ...THREAD_DEFAULTS });
+  const provider = "example-acp";
+  assert.equal((await lookup({ provider, projectId: null })).commands[0]?.description, "home");
+  assert.equal((await lookup({ provider, threadId: "thread" })).commands[0]?.description, cwd);
+  await assert.rejects(lookup({ provider: "codex", threadId: "thread" }), InvalidRequest);
+  await assert.rejects(
+    lookup(
+      { provider, projectId: "example" },
+      {
+        connectionId: "test",
+        authorize() {
+          throw new Forbidden("revoked");
+        },
+      },
+    ),
+    Forbidden,
+  );
 });
 
 const within = <T>(promise: Promise<T>, ms = 2000) =>

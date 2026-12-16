@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, test } from "node:test";
-import type { ModelSelection, NativeCommand } from "@suco/protocol";
+import type { ModelSelection } from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
 import { Orchestrator } from "../../orchestration/orchestrator.ts";
@@ -300,6 +300,7 @@ function createAdapter(behavior: FakeAcpBehavior = {}, options: { completeTimeou
     clientVersion: "0.2.0-test",
     transportFactory: fake.factory,
     executableOverride: "/usr/local/bin/agy",
+    home: dir,
     ...(options.completeTimeoutMs !== undefined ? { completeTimeoutMs: options.completeTimeoutMs } : {}),
   });
   cleanups.push(async () => {
@@ -714,7 +715,6 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       openSession: adapter.openSession.bind(adapter),
       close: adapter.close.bind(adapter),
       onQuotaChanged: adapter.onQuotaChanged.bind(adapter),
-      onCommandsChanged: adapter.onCommandsChanged.bind(adapter),
     });
     const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });
     const providers = new ProviderRegistry([readyAdapter], { log: () => {}, quotaIntervalMs: 0 });
@@ -1080,7 +1080,6 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       openSession: adapterB.openSession.bind(adapterB),
       close: adapterB.close.bind(adapterB),
       onQuotaChanged: adapterB.onQuotaChanged.bind(adapterB),
-      onCommandsChanged: adapterB.onCommandsChanged.bind(adapterB),
     });
     const orchB = new Orchestrator(dbB, { scratchRoot: join(dirB, "scratch") });
     const provB = new ProviderRegistry([readyB], { log: () => {}, quotaIntervalMs: 0 });
@@ -1281,7 +1280,6 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       openSession: a3.openSession.bind(a3),
       close: a3.close.bind(a3),
       onQuotaChanged: a3.onQuotaChanged.bind(a3),
-      onCommandsChanged: a3.onCommandsChanged.bind(a3),
     });
     const orch3 = new Orchestrator(db3, { scratchRoot: join(dir3, "scratch") });
     const prov3 = new ProviderRegistry([ready3], { log: () => {}, quotaIntervalMs: 0 });
@@ -1568,182 +1566,57 @@ exit 0
     assert.ok(reopened.nativeThreadId);
   });
 
-  test("available_commands_update notifies onCommandsChanged immediately, deduplicates repeats, and survives discover()", async () => {
-    const dir = makeTempDir("suco-agy-cmd-");
-    dirs.push(dir);
-    const fakeBin = join(dir, "agy");
-    writeFileSync(
-      fakeBin,
-      `#!/bin/sh
-if [ "$1" = "models" ]; then
-  echo "gemini-4-hydrogen-low  Gemini 4 Hydrogen (Low)"
-  exit 0
-fi
-if [ "$1" = "plugin" ]; then
-  echo "[]"
-  exit 0
-fi
-exit 0
-`,
-    );
-    chmodSync(fakeBin, 0o755);
-
+  test("ACP commands belong to the native session, including early updates, replacements and clears", async () => {
     const { adapter, fake } = createAdapter({});
-    const db = openDatabase(join(dir, "state.sqlite"));
-    const dirAdapter = new AntigravityAdapter({
-      processes: new ProcessSupervisor(db, () => {}),
-      log: () => {},
-      path: async () => `${dir}:${process.env.PATH ?? ""}`,
-      clientVersion: "0.2.0-test",
-      executableOverride: fakeBin,
-      transportFactory: fake.factory,
-    });
-    cleanups.push(async () => {
-      await dirAdapter.close();
-      db.close();
-    });
-
-    // A throwing listener must not prevent subsequent listeners from receiving updates.
-    dirAdapter.onCommandsChanged(() => {
-      throw new Error("boom");
-    });
-    const received: NativeCommand[][] = [];
-    const unsubscribe = dirAdapter.onCommandsChanged((commands) => {
-      received.push(commands);
-      // Mutating the delivered copy must not corrupt adapter cache.
-      commands.push({
-        name: "mutated",
-        description: "should not stick",
-        argumentHint: null,
-        kind: "command",
-        source: "antigravity",
+    const cwd = makeTempDir("suco-agy-cmd-");
+    dirs.push(cwd);
+    const reports: [string, string[]][] = [];
+    for (const threadId of ["one", "two"]) {
+      await adapter.openSession({
+        threadId,
+        cwd,
+        resume: null,
+        selection: HYDROGEN_LOW,
+        permissionMode: "ask",
+        suco: null,
+        onEvent: (event) => {
+          if (event.type === "commands.updated") reports.push([threadId, event.names]);
+        },
       });
-    });
-
-    await dirAdapter.openSession({
-      threadId: "t-cmd-push",
-      cwd: "/tmp",
-      resume: null,
-      selection: HYDROGEN_LOW,
-      permissionMode: "ask",
-      suco: null,
-      onEvent: () => {},
-    });
-
-    await waitFor(() => (received.length >= 1 ? received[0] : undefined));
-    assert.equal(received.length, 1);
-    assert.deepEqual(received[0]!.slice(0, 1), [
-      {
-        name: "plan",
-        description: "Plan carefully",
-        argumentHint: null,
-        kind: "command",
-        source: "antigravity",
-      },
-    ]);
-
-    // Same update again -> deduplicated, no second callback.
-    const acp = fake.instances[0]!;
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: {
-        sessionUpdate: "available_commands_update",
-        availableCommands: [{ name: "plan", description: "Plan carefully" }],
-      },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(received.length, 1);
-
-    // Changed list -> triggers callback with fresh copy.
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: {
-        sessionUpdate: "available_commands_update",
-        availableCommands: [
-          { name: "/plan", description: "Plan carefully" },
-          { name: "review", description: "Review diff", input: { hint: "<branch>" } },
-        ],
-      },
-    });
-    await waitFor(() => (received.length >= 2 ? received[1] : undefined));
-    assert.equal(received.length, 2);
-    assert.equal(received[1]!.length, 3); // 2 real + 1 mutated by listener
-
-    // Subsequent discover() still preserves cached commands (copy, unaffected by listener mutation).
-    const discovered = await dirAdapter.discover();
-    assert.deepEqual(discovered.commands, [
-      {
-        name: "plan",
-        description: "Plan carefully",
-        argumentHint: null,
-        kind: "command",
-        source: "antigravity",
-      },
-      {
-        name: "review",
-        description: "Review diff",
-        argumentHint: "<branch>",
-        kind: "command",
-        source: "antigravity",
-      },
-    ]);
-
-    // Missing, non-array, or non-empty all-invalid availableCommands payloads are ignored (do not wipe cache or broadcast).
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update", availableCommands: null },
-    });
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update" },
-    });
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update", availableCommands: [{}] },
-    });
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "/" }, { name: "   " }] },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(received.length, 2);
-    assert.equal((await dirAdapter.discover()).commands.length, 2);
-
-    // Valid empty array clears cached commands, notifies listeners, and discover() reflects [].
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update", availableCommands: [] },
-    });
-    await waitFor(() => (received.length >= 3 ? received[2] : undefined));
-    assert.equal(received.length, 3);
-    assert.deepEqual(received[2]!.slice(0, -1), []); // listener pushed 1 mutated item onto []
-    assert.deepEqual((await dirAdapter.discover()).commands, []);
-
-    // Repeating empty array is deduplicated.
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: { sessionUpdate: "available_commands_update", availableCommands: [] },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(received.length, 3);
-
-    unsubscribe();
-    acp.sendNotification("session/update", {
-      sessionId: "sess-1",
-      update: {
-        sessionUpdate: "available_commands_update",
-        availableCommands: [{ name: "other", description: "Other" }],
-      },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(received.length, 3);
-    assert.equal(adapter.capabilities.mcpStatus, false);
-    assert.equal(adapter.capabilities.mcpStatusHint, "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看");
-    assert.equal(adapter.capabilities.mcpStatusHintCode, "antigravity_acp_unsupported");
-    assert.deepEqual(adapter.capabilities.nativeModeDescriptors?.full, {
-      mode: "default",
-      noteCode: "session_auto_approve",
-    });
+    }
+    const names = async (id: string) => (await adapter.commandsForDirectory(cwd, id)).commands.map((c) => c.name);
+    const update = (id: string, availableCommands: unknown) =>
+      fake.instances[0]!.sendNotification("session/update", {
+        sessionId: id,
+        update: { sessionUpdate: "available_commands_update", availableCommands },
+      });
+    assert.deepEqual(await names("sess-1"), ["plan"]);
+    update("sess-1", [{ name: "/review", description: "Review", input: { hint: "<branch>" } }]);
+    update("sess-2", [{ name: "other" }]);
+    update("unknown", [{ name: "unbound" }]);
+    await new Promise((r) => setImmediate(r));
+    const first = await adapter.commandsForDirectory(cwd, "sess-1");
+    assert.deepEqual(
+      first.commands.map((c) => [c.name, c.argumentHint]),
+      [["review", "<branch>"]],
+    );
+    first.commands.length = 0;
+    for (const invalid of [null, undefined, [{}], [{ name: "/" }]]) update("sess-1", invalid);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(await names("sess-1"), ["review"]);
+    assert.deepEqual(await names("sess-2"), ["other"]);
+    update("sess-1", []);
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(
+      reports.filter(([thread]) => thread === "one"),
+      [
+        ["one", ["plan"]],
+        ["one", ["review"]],
+        ["one", []],
+      ],
+    );
+    assert.deepEqual(await names("sess-1"), []);
+    assert.deepEqual(await names("sess-2"), ["other"]);
   });
 
   test("SessionManager reflects appliedPermissionMode across ask <-> full and review -> full switches", async () => {
@@ -1774,7 +1647,6 @@ exit 0
       openSession: adapter.openSession.bind(adapter),
       close: adapter.close.bind(adapter),
       onQuotaChanged: adapter.onQuotaChanged.bind(adapter),
-      onCommandsChanged: adapter.onCommandsChanged.bind(adapter),
     });
 
     const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });

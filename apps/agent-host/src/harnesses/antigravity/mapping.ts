@@ -1098,7 +1098,7 @@ export class AntigravitySessionMapper {
   #stepCallSeq = 0;
   #lastCommittedStepSeq = 0;
   #latestContext: { used: number; size: number } | null = null;
-  #availableCommands: NativeCommand[] = [];
+  #availableCommands: NativeCommand[] | null = null;
   #interrupting = false;
 
   constructor(log?: (...parts: unknown[]) => void) {
@@ -1109,7 +1109,7 @@ export class AntigravitySessionMapper {
     return this.#turnId;
   }
 
-  get availableCommands(): NativeCommand[] {
+  get availableCommands(): NativeCommand[] | null {
     return this.#availableCommands;
   }
 
@@ -1195,6 +1195,7 @@ export class AntigravitySessionMapper {
       const parsed = parseAvailableCommands(update.availableCommands);
       if (parsed !== null) {
         this.#availableCommands = parsed;
+        return [{ type: "commands.updated", names: parsed.map((command) => command.name) }];
       }
       return [];
     }

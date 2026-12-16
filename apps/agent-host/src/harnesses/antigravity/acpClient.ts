@@ -85,7 +85,8 @@ function createProcessTransport(options: AcpClientOptions): AcpTransport {
   const logFile = options.logFile ?? join(processTempRoot(), "suco-agy-acp.log");
   const managed: ManagedProcess = options.processes.spawn({
     command: options.executable,
-    args: ["acp", "--log-file", logFile, "--disable-telemetry"],
+    // In single-process mode overlapping session/new calls can combine workspace customizations.
+    args: ["acp", "--process-per-session", "--log-file", logFile, "--disable-telemetry"],
     label: "agy acp",
     env: options.env,
     stdio: ["pipe", "pipe", "pipe"],

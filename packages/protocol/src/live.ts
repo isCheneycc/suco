@@ -85,6 +85,8 @@ export const LiveSession = z.object({
    * after it closes. `null`: none reported since the Host started.
    */
   plugins: z.object({ provider: ProviderId, list: z.array(Plugin) }).nullable(),
+  /** Names announced by this session, for sent messages only. Never use as a workspace catalog. */
+  commandNames: z.object({ provider: ProviderId, names: z.array(z.string()) }).optional(),
   /**
    * The goal of the thread's provider conversation. Claude's lives in its session and goes when the
    * session closes; Codex keeps its own with the conversation, so it is kept after the session closes too.
