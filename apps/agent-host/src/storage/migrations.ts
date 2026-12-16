@@ -739,6 +739,10 @@ export const MIGRATIONS: readonly Migration[] = [
   ALTER TABLE turns ADD COLUMN expected_permission_mode TEXT;
   ALTER TABLE threads ADD COLUMN promoted_from_side_id TEXT;
   `,
+  // 39: Persist explicitly selected skill mentions on queued entries (NULL distinguishes legacy entries from empty []).
+  `
+  ALTER TABLE queue_entries ADD COLUMN skill_mentions TEXT;
+  `,
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

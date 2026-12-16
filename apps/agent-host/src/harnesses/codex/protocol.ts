@@ -34,8 +34,11 @@ export interface CollaborationMode {
   settings: { model: string; reasoning_effort: string | null; developer_instructions: null };
 }
 
-/** What a turn's input holds: text, and images Codex reads from local paths. */
-export type UserInput = { type: "text"; text: string; text_elements: [] } | { type: "localImage"; path: string };
+/** What a turn's input holds: text, verified skills, and images Codex reads from local paths. */
+export type UserInput =
+  | { type: "text"; text: string; text_elements: [] }
+  | { type: "localImage"; path: string }
+  | { type: "skill"; name: string; path: string };
 
 /** Overrides sent on every turn/start (and thread/start, resume) so nothing is inherited from config.toml. */
 export interface PermissionOverrides {

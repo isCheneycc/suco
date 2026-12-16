@@ -1265,11 +1265,27 @@ export class SessionManager {
           threadCwd(read, thread);
         };
         checkDelivery();
+        const adapter = this.#providers.adapter(turn.model.provider);
+        const keepLeadingSlash =
+          reminder !== null && adapter?.capabilities.skillPosition === "leading" && text.trimStart().startsWith("/");
+        const turnText =
+          reminder === null ? text : keepLeadingSlash ? `${text}\n\n${reminder}` : `${reminder}\n\n${text}`;
+        const turnSkills =
+          message.origin === "user" && message.skills?.length && text === message.text
+            ? reminder === null || keepLeadingSlash
+              ? message.skills
+              : message.skills.map((s) => ({
+                  ...s,
+                  start: s.start + reminder.length + 2,
+                  end: s.end + reminder.length + 2,
+                }))
+            : undefined;
         await runtime.startTurn(
           {
             inputId: message.id,
-            text: reminder === null ? text : `${reminder}\n\n${text}`,
+            text: turnText,
             origin: message.origin,
+            ...(turnSkills ? { skills: turnSkills } : {}),
             attachments: this.#turnAttachments(message.resources),
             ...(inline ? { handoff: handoff.package } : {}),
           },
@@ -2013,6 +2029,8 @@ export class SessionManager {
         {
           inputId: entry.id,
           text: entry.text,
+          origin: entry.origin,
+          ...(entry.origin === "user" && entry.skills?.length ? { skills: entry.skills } : {}),
           attachments: this.#turnAttachments(entry.resources),
         },
         checkDelivery,

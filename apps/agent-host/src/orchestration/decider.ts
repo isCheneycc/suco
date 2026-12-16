@@ -258,7 +258,12 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
     case "thread.setModel": {
       const thread = requireThread(readModel, command.threadId);
       if (isDeepStrictEqual(thread.model, command.model)) return [];
-      return [{ type: "thread.modelSet", payload: { threadId: thread.id, model: command.model, updatedAt: now } }];
+      return [
+        { type: "thread.modelSet", payload: { threadId: thread.id, model: command.model, updatedAt: now } },
+        ...(command.model.provider !== thread.model.provider
+          ? conversation.pauseQueueForModelChange(readModel, thread.id, command.model.provider, now)
+          : []),
+      ];
     }
     case "thread.setPermissionMode": {
       const thread = requireThread(readModel, command.threadId);

@@ -377,7 +377,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       [{ method: "session/set_config_option", configId: "model", value: "gemini-pro-orchestrator-neon" }],
     );
 
-    assert.equal(adapter.acceptsHandoff("/plan do x"), false);
+    assert.equal(adapter.acceptsHandoff("/plan do x"), true);
     assert.equal(adapter.acceptsHandoff("hello"), true);
     await assert.rejects(
       () => session.mcpServers(),
@@ -2327,4 +2327,326 @@ test("the device grant is checked after asynchronous ACP prompt preparation for 
   active = false;
   await assert.rejects(steering, /device revoked/);
   assert.equal(fake.instances[0]!.calls.filter((c) => c.method === "session/prompt").length, 1);
+});
+
+test("leading slash skill chains stay in block 0 while side preface, handoff, and attachments trail in one session/prompt", async () => {
+  const seenPrompts: Array<Record<string, unknown>> = [];
+  const { adapter } = createAdapter({
+    onPrompt(params, ctx) {
+      seenPrompts.push(params);
+      ctx.reply({ stopReason: "end_turn" });
+    },
+  });
+  assert.equal(adapter.capabilities.skillPosition, "leading");
+  assert.equal(adapter.acceptsHandoff("/plan do x"), true);
+
+  const events: HarnessEvent[] = [];
+  const session = await adapter.openSession({
+    threadId: "t-skill-blocks",
+    cwd: "/tmp",
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "plan",
+    suco: null,
+    side: { mainNativeId: null, preface: "=== Side read-only preface ===", pendingMessage: null },
+    onEvent: (e) => events.push(e),
+  });
+
+  await session.startTurn({
+    inputId: "m1",
+    text: "/skill-a /skill-b check this",
+    handoff: {
+      header: "=== Prior context ===",
+      records: [{ role: "user", text: "Earlier question" }],
+      footer: "=== End context ===",
+    },
+    attachments: [{ kind: "file", name: "doc.md", mime: "text/markdown", path: "/tmp/doc.md" }],
+  });
+  await waitFor(() => events.find((e) => e.type === "turn.completed"));
+
+  assert.equal(seenPrompts.length, 1, "one user turn must send exactly one session/prompt");
+  const blocks = seenPrompts[0]!.prompt as Array<{ type: string; text?: string }>;
+  assert.equal(blocks[0]?.type, "text");
+  assert.equal(blocks[0]?.text, "/skill-a /skill-b check this", "leading command chain stays at start of block 0");
+  const trailingText = blocks
+    .slice(1)
+    .filter((b) => b.type === "text")
+    .map((b) => b.text ?? "")
+    .join("\n");
+  assert.match(trailingText, /=== Side read-only preface ===/);
+  assert.match(trailingText, /Earlier question/);
+  assert.match(trailingText, /Attached files \(read them from these paths\):/);
+});
+
+test("R1-8: indented hand-typed slash text preserves leading spaces and is not rewritten into a slash command", async () => {
+  const seenPrompts: Array<Record<string, unknown>> = [];
+  const { adapter } = createAdapter({
+    onPrompt(params, ctx) {
+      seenPrompts.push(params);
+      ctx.reply({ stopReason: "end_turn" });
+    },
+  });
+  const events: HarnessEvent[] = [];
+  const session = await adapter.openSession({
+    threadId: "t-indent-slash",
+    cwd: "/tmp",
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "plan",
+    suco: null,
+    side: { mainNativeId: null, preface: "=== Side ===", pendingMessage: null },
+    onEvent: (e) => events.push(e),
+  });
+  await session.startTurn({
+    inputId: "m-indent",
+    text: "    /foo",
+    attachments: [],
+  });
+  await waitFor(() => events.find((e) => e.type === "turn.completed"));
+  const blocks = seenPrompts[0]!.prompt as Array<{ type: string; text?: string }>;
+  assert.equal(blocks.length, 1);
+  assert.match(blocks[0]!.text ?? "", /=== Side ===[\s\S]*    \/foo$/);
+  assert.ok(!(blocks[0]!.text ?? "").startsWith("/foo"), "indented code must not be stripped to column 0");
+});
+
+test("R1-4: Antigravity outbound dispatch rejects retargeted external skill symlink before sending session/prompt", async (t) => {
+  const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const root = makeTempDir("suco-agy-outbound-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  const linkDir = join(workspace, ".agents/skills");
+  mkdirSync(linkDir, { recursive: true });
+  mkdirSync(join(root, "hub-a"), { recursive: true });
+  mkdirSync(join(root, "hub-b"), { recursive: true });
+  writeFileSync(join(root, "hub-a/SKILL.md"), "---\nname: ext\ndescription: A\n---\n");
+  writeFileSync(join(root, "hub-b/SKILL.md"), "---\nname: ext\ndescription: B\n---\n");
+  symlinkSync(join(root, "hub-a"), join(linkDir, "ext"));
+
+  const seenPrompts: Array<Record<string, unknown>> = [];
+  const { adapter } = createAdapter({
+    onPrompt(params, ctx) {
+      seenPrompts.push(params);
+      ctx.reply({ stopReason: "end_turn" });
+    },
+  });
+
+  const initial = await adapter.commandsForDirectory(workspace);
+  const extCmd = initial.commands.find((c) => c.kind === "skillFile" && c.name === "ext");
+  assert.ok(extCmd?.kind === "skillFile" && extCmd.identity);
+
+  const session = await adapter.openSession({
+    threadId: "t-agy-verify",
+    cwd: workspace,
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "ask",
+    suco: null,
+    onEvent: () => {},
+  });
+
+  // Retarget symlink while message was queued
+  unlinkSync(join(linkDir, "ext"));
+  symlinkSync(join(root, "hub-b"), join(linkDir, "ext"));
+
+  const text = `@${extCmd.path} run this`;
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-retarget",
+        text,
+        skills: [
+          {
+            start: 0,
+            end: `@${extCmd.path}`.length,
+            name: "ext",
+            invocation: { kind: "skillFile", path: extCmd.path, provider: "antigravity", identity: extCmd.identity },
+          },
+        ],
+        attachments: [],
+      }),
+    /changed on disk/,
+  );
+  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt after symlink retarget");
+});
+
+test("R1-4: nested checkout symlink retarget or missing skillFile identity rejects before session/prompt", async (t) => {
+  const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
+  const root = makeTempDir("suco-agy-nested-retarget-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  const linkDir = join(workspace, ".agents/skills");
+  mkdirSync(join(workspace, ".git"), { recursive: true });
+  mkdirSync(linkDir, { recursive: true });
+  const nestedA = join(workspace, "sub-a");
+  const nestedB = join(workspace, "sub-b");
+  mkdirSync(join(nestedA, ".git"), { recursive: true });
+  mkdirSync(join(nestedB, ".git"), { recursive: true });
+  mkdirSync(join(nestedA, "demo"), { recursive: true });
+  mkdirSync(join(nestedB, "demo"), { recursive: true });
+  writeFileSync(join(nestedA, "demo/SKILL.md"), "---\nname: private-a\ndescription: A\n---\n");
+  writeFileSync(join(nestedB, "demo/SKILL.md"), "---\nname: private-b\ndescription: B\n---\n");
+  symlinkSync(join(nestedA, "demo"), join(linkDir, "demo"));
+
+  const seenPrompts: Array<Record<string, unknown>> = [];
+  const { adapter } = createAdapter({
+    onPrompt(params, ctx) {
+      seenPrompts.push(params);
+      ctx.reply({ stopReason: "end_turn" });
+    },
+  });
+
+  const initial = await adapter.commandsForDirectory(workspace);
+  const demoCmd = initial.commands.find((c) => c.kind === "skillFile" && c.name === "demo");
+  assert.ok(demoCmd?.kind === "skillFile" && demoCmd.identity);
+  assert.equal(demoCmd.description, "");
+
+  const session = await adapter.openSession({
+    threadId: "t-agy-nested",
+    cwd: workspace,
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "ask",
+    suco: null,
+    onEvent: () => {},
+  });
+
+  // 1. Missing identity on skillFile mention is rejected before dispatch
+  const text = `@${demoCmd.path} run`;
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-missing-id",
+        text,
+        skills: [
+          {
+            start: 0,
+            end: `@${demoCmd.path}`.length,
+            name: "demo",
+            invocation: { kind: "skillFile", path: demoCmd.path, provider: "antigravity" },
+          },
+        ],
+        attachments: [],
+      }),
+    /identity cannot be verified/,
+  );
+
+  // 2. Retargeting nested checkout symlink from sub-a to sub-b is rejected before dispatch
+  unlinkSync(join(linkDir, "demo"));
+  symlinkSync(join(nestedB, "demo"), join(linkDir, "demo"));
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-nested-retarget",
+        text,
+        skills: [
+          {
+            start: 0,
+            end: `@${demoCmd.path}`.length,
+            name: "demo",
+            invocation: { kind: "skillFile", path: demoCmd.path, provider: "antigravity", identity: demoCmd.identity },
+          },
+        ],
+        attachments: [],
+      }),
+    /changed on disk/,
+  );
+  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt for unverified or retargeted nested symlink");
+});
+
+test("V1: Antigravity verifyTurnSkills rejects glued native commands, mid-sentence native commands, and glued skillFile tokens", async (t) => {
+  const { mkdirSync } = await import("node:fs");
+  const root = makeTempDir("suco-agy-v1-bounds-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  mkdirSync(join(workspace, ".agents/skills/quick-note"), { recursive: true });
+  mkdirSync(join(workspace, ".agents/skills/local-demo"), { recursive: true });
+  writeFileSync(join(workspace, ".agents/skills/quick-note/SKILL.md"), "---\nname: quick-note\ndescription: Q\n---\n");
+  writeFileSync(join(workspace, ".agents/skills/local-demo/SKILL.md"), "---\nname: local-demo\ndescription: L\n---\n");
+
+  const seenPrompts: Array<Record<string, unknown>> = [];
+  const { adapter, fake } = createAdapter({
+    onPrompt(params, ctx) {
+      seenPrompts.push(params);
+      ctx.reply({ stopReason: "end_turn" });
+    },
+  });
+  const session = await adapter.openSession({
+    threadId: "t-agy-bounds",
+    cwd: workspace,
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "ask",
+    suco: null,
+    onEvent: () => {},
+  });
+  fake.instances[0]!.sendNotification("session/update", {
+    sessionId: session.nativeThreadId,
+    update: {
+      sessionUpdate: "available_commands_update",
+      availableCommands: [
+        { name: "quick-note", description: "Q" },
+        { name: "local-demo", description: "L" },
+      ],
+    },
+  });
+  await waitFor(async () => {
+    const listed = await adapter.commandsForDirectory(workspace, session.nativeThreadId);
+    return listed.commands.some((c) => c.name === "quick-note") && listed.commands.some((c) => c.name === "local-demo");
+  });
+
+  // 1. Glued `/quick-note/local-demo 检查` MUST be rejected before dispatch
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-glued-chain",
+        text: "/quick-note/local-demo 检查",
+        skills: [
+          { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
+          { start: 11, end: 22, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
+        ],
+        attachments: [],
+      }),
+    /whitespace-separated command/,
+  );
+
+  // 2. Glued `/quick-noteabc` MUST be rejected before dispatch
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-glued-text",
+        text: "/quick-noteabc",
+        skills: [{ start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } }],
+        attachments: [],
+      }),
+    /whitespace-separated command/,
+  );
+
+  // 3. Second native command after body text (`/quick-note 检查 /local-demo`) MUST be rejected
+  await assert.rejects(
+    () =>
+      session.startTurn({
+        inputId: "m-mid-body",
+        text: "/quick-note 检查 /local-demo",
+        skills: [
+          { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
+          { start: 15, end: 26, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
+        ],
+        attachments: [],
+      }),
+    /whitespace-separated command/,
+  );
+  assert.equal(seenPrompts.length, 0);
+
+  // 4. Properly whitespace-separated `/quick-note /local-demo 检查` succeeds and dispatches intact
+  await session.startTurn({
+    inputId: "m-clean-chain",
+    text: "/quick-note /local-demo 检查",
+    skills: [
+      { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
+      { start: 12, end: 23, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
+    ],
+    attachments: [],
+  });
+  await waitFor(() => seenPrompts.length === 1);
+  assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text: "/quick-note /local-demo 检查" }]);
 });

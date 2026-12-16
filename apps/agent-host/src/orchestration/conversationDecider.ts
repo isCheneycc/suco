@@ -16,7 +16,15 @@ import type {
   TurnRequester,
 } from "@suco/protocol";
 import { isDeepStrictEqual } from "node:util";
-import { ACTIVE_TASK_STATUSES, MAX_GUEST_CHAIN, shownText, threadReference } from "@suco/protocol";
+import {
+  ACTIVE_TASK_STATUSES,
+  MAX_GUEST_CHAIN,
+  type MessageSkillMention,
+  rebaseSkillMentions,
+  shownText,
+  threadReference,
+  validateMessageSkillMentions,
+} from "@suco/protocol";
 import { defaultThreadTitle } from "@suco/shared";
 import type { DecideContext } from "./decider.ts";
 import type { ReadModel } from "./readModel.ts";
@@ -51,6 +59,33 @@ export const HOST_RESTARTED = "The Host restarted before this turn finished";
 
 export { takeOrdinal };
 
+/** True when any explicit skill mention in `entry` is unbound or bound to a different provider than `targetProvider`. */
+function hasSkillProviderMismatch(
+  entry: { guest?: GuestTurn | null; skills?: readonly MessageSkillMention[] },
+  targetProvider: ProviderId,
+): boolean {
+  if (!entry.skills || entry.skills.length === 0) return false;
+  const effectiveProvider = entry.guest?.model.provider ?? targetProvider;
+  return entry.skills.some((s) => s.invocation.provider !== effectiveProvider);
+}
+
+/** Stamps the effective target provider onto explicit skill mentions and rejects cross-provider mismatches. */
+function bindSkillProviders(
+  skills: readonly MessageSkillMention[] | undefined,
+  effectiveProvider: ProviderId,
+): MessageSkillMention[] | undefined {
+  if (skills === undefined) return undefined;
+  return skills.map((s) => {
+    if (s.invocation.provider !== undefined && s.invocation.provider !== effectiveProvider) {
+      throw new CommandRejected(
+        "invalid_skill_mentions",
+        `skill "${s.name}" targets ${s.invocation.provider}, not ${effectiveProvider}`,
+      );
+    }
+    return { ...s, invocation: { ...s.invocation, provider: effectiveProvider } };
+  });
+}
+
 export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
@@ -65,6 +100,10 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   }
   const resources = command.resources ?? [];
   requireBody(command.text, resources);
+  if (command.skills !== undefined) {
+    const skillError = validateMessageSkillMentions(command.text, command.skills);
+    if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
+  }
   // Until a small model names it, a conversation is called by its first message.
   const title =
     thread.title === ""
@@ -74,11 +113,14 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     title === "" ? [] : [{ type: "thread.renamed", payload: { threadId: thread.id, title, updatedAt: now } }];
   const queue = readModel.queue(thread.id);
   const guest = userGuest(thread, command.modelOverride ?? null);
+  const effectiveProvider = (guest?.model ?? thread.model).provider;
+  const boundSkills = bindSkillProviders(command.skills, effectiveProvider);
   const message = {
     id: command.messageId,
     text: command.text,
     resources,
     references: command.references ?? [],
+    ...(boundSkills !== undefined ? { skills: boundSkills } : {}),
     guest,
     ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
   };
@@ -99,11 +141,13 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   };
   const events: EventDraft[] = [...named, { type: "queue.added", payload: { entry } }];
   // A message for another speaker than the running turn's waits for it to end instead (never sent to the wrong model).
+  const activeTurn = readModel.activeTurn(thread.id);
   if (
     command.steer &&
     busy(ctx, thread.id, queue) &&
     !command.text.trimStart().startsWith("/") &&
-    steersInto(readModel.activeTurn(thread.id), guest)
+    steersInto(activeTurn, guest) &&
+    (!activeTurn || !hasSkillProviderMismatch(entry, activeTurn.model.provider))
   ) {
     events.push({ type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id } });
     return events;
@@ -147,12 +191,48 @@ export function markUndone(command: Of<"turn.markUndone">, { readModel, now }: D
 
 export function editQueued(command: Of<"queue.edit">, { readModel }: DecideContext): EventDraft[] {
   const entry = requireUserQueued(readModel, command.threadId, command.messageId);
-  if (entry.text === command.text) return [];
+  const thread = requireLiveThread(readModel, command.threadId);
+  // Only inherit an existing provider binding when every existing skill is bound to the same unique provider;
+  // unbound or mixed-provider entries stay unconfirmed until skills are explicitly re-selected or cleared.
+  const existingProviders = new Set(
+    (entry.skills ?? []).map((s) => s.invocation.provider).filter((p): p is ProviderId => p !== undefined),
+  );
+  const entryHadUnboundSkills = entry.skills?.some((s) => s.invocation.provider === undefined) ?? false;
+  const hasMixedProviders = existingProviders.size > 1;
+  const existingBoundProvider =
+    !entryHadUnboundSkills && existingProviders.size === 1 ? [...existingProviders][0] : undefined;
+  const boundProvider =
+    existingBoundProvider ??
+    (entryHadUnboundSkills || hasMixedProviders || entry.pauseReason === "skill_provider_changed"
+      ? undefined
+      : (entry.guest?.model ?? thread.model).provider);
+  if (command.skills !== undefined) {
+    const skillError = validateMessageSkillMentions(command.text, command.skills);
+    if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
+  }
+  const nextSkills =
+    command.skills !== undefined
+      ? boundProvider !== undefined
+        ? bindSkillProviders(command.skills, boundProvider)
+        : command.skills
+      : entry.skills !== undefined
+        ? rebaseSkillMentions(entry.text, command.text, entry.skills)
+        : undefined;
+  if (entry.text === command.text && isDeepStrictEqual(entry.skills, nextSkills)) return [];
   requireBody(command.text, entry.resources);
   // Editing is plain text: a referenced conversation whose marker is gone is no longer referenced; none is added.
   const references = entry.references.filter((id) => command.text.includes(threadReference(id)));
   return [
-    { type: "queue.edited", payload: { threadId: entry.threadId, entryId: entry.id, text: command.text, references } },
+    {
+      type: "queue.edited",
+      payload: {
+        threadId: entry.threadId,
+        entryId: entry.id,
+        text: command.text,
+        references,
+        ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
+      },
+    },
   ];
 }
 
@@ -177,12 +257,19 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
     );
   }
   if (!busy(ctx, thread.id, readModel.queue(thread.id))) {
+    if (hasSkillProviderMismatch(entry, thread.model.provider)) {
+      throw new CommandRejected(
+        "invalid_skill_mentions",
+        `queued message ${entry.id} has skills selected for another provider; edit it before sending`,
+      );
+    }
     return requestTurn(ctx, thread, entry, "user");
   }
   if (entry.text.trimStart().startsWith("/")) {
     throw new CommandRejected("steer_unsupported", "slash commands wait for the turn to end (PRD §4.2)");
   }
-  if (!steersInto(readModel.activeTurn(thread.id), entry.guest)) {
+  const active = readModel.activeTurn(thread.id);
+  if (!steersInto(active, entry.guest) || (active && hasSkillProviderMismatch(entry, active.model.provider))) {
     throw new CommandRejected(
       "steer_unsupported",
       "a message for another model than the one running waits for its turn to end",
@@ -211,7 +298,9 @@ function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): Res
     );
   }
   const queue = readModel.queue(thread.id);
-  const heldEntries = queue.filter((e) => !e.steering && e.pausedAt !== null);
+  const heldEntries = queue.filter(
+    (e) => !e.steering && e.pausedAt !== null && !hasSkillProviderMismatch(e, thread.model.provider),
+  );
   let pausedEntries: QueueEntry[];
   if (command.entryIds !== undefined) {
     const allowed = new Set(command.entryIds);
@@ -324,15 +413,19 @@ export function buildRestoredQueue(
   const keepPlaces = !command.atEnd && back.every((e) => !taken.has(e.position));
   let last = queue.at(-1)?.position ?? 0;
   const entries: QueueEntry[] = back.map((e) => {
+    const guest = userGuest(thread, e.modelOverride ?? null);
     const expected = e.expectedPermissionMode ?? null;
     const permissionMismatch = expected !== null && expected !== thread.permissionMode;
-    const pauseReason = e.pauseReason ?? (permissionMismatch ? "permission_changed" : null);
+    const skillMismatch = hasSkillProviderMismatch({ guest, skills: e.skills }, thread.model.provider);
+    const pauseReason =
+      e.pauseReason ?? (permissionMismatch ? "permission_changed" : skillMismatch ? "skill_provider_changed" : null);
     return {
       id: e.messageId,
       threadId: thread.id,
       text: e.text,
       resources: e.resources,
       references: e.references,
+      ...(e.skills !== undefined ? { skills: e.skills } : {}),
       position: keepPlaces ? e.position : ++last,
       steering: false,
       pausedAt: pauseReason ? now : null,
@@ -340,7 +433,7 @@ export function buildRestoredQueue(
       origin: "user",
       taskId: null,
       generation: null,
-      guest: userGuest(thread, e.modelOverride ?? null),
+      guest,
       ...(expected ? { expectedPermissionMode: expected } : {}),
       createdAt: now,
     };
@@ -354,7 +447,13 @@ export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext):
   const thread = requireLiveThread(readModel, command.threadId);
   const { entries, ordered } = buildRestoredQueue(command, readModel, thread, now);
   if (entries.length === 0) return [];
-  for (const e of entries) requireBody(e.text, e.resources);
+  for (const e of entries) {
+    requireBody(e.text, e.resources);
+    if (e.skills !== undefined) {
+      const skillError = validateMessageSkillMentions(e.text, e.skills);
+      if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
+    }
+  }
   return [
     ...entries.map((entry): EventDraft => ({ type: "queue.added", payload: { entry } })),
     ...startNext(ctx, thread, ordered),
@@ -753,10 +852,16 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
   if (thread && thread.archivedAt === null) {
     const permissionMismatch =
       entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode;
-    if (permissionMismatch) {
+    const skillMismatch = !permissionMismatch && hasSkillProviderMismatch(entry, thread.model.provider);
+    const pauseReason = permissionMismatch
+      ? ("permission_changed" as const)
+      : skillMismatch
+        ? ("skill_provider_changed" as const)
+        : null;
+    if (pauseReason) {
       events.push({
         type: "queue.paused",
-        payload: { threadId: entry.threadId, entryIds: [entry.id], pausedAt: now, reason: "permission_changed" },
+        payload: { threadId: entry.threadId, entryIds: [entry.id], pausedAt: now, reason: pauseReason },
       });
     }
     const updated = queue.map((e) =>
@@ -765,7 +870,7 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
             ...e,
             steering: false,
             position,
-            ...(permissionMismatch ? { pausedAt: now, pauseReason: "permission_changed" as const } : {}),
+            ...(pauseReason ? { pausedAt: now, pauseReason } : {}),
           }
         : e,
     );
@@ -825,6 +930,29 @@ export function pauseQueueForPermissionChange(
     {
       type: "queue.paused",
       payload: { threadId, entryIds: toPause, pausedAt: now, reason: "permission_changed" },
+    },
+  ];
+}
+
+/**
+ * Pauses unpaused, non-steering queued messages carrying explicit skill selections bound to another provider
+ * when the thread switches provider (R1-2), keeping their original text intact for editing or switching back.
+ */
+export function pauseQueueForModelChange(
+  readModel: ReadModel,
+  threadId: string,
+  nextProvider: ProviderId,
+  now: number,
+): EventDraft[] {
+  const toPause = readModel
+    .queue(threadId)
+    .filter((e) => e.pausedAt === null && !e.steering && hasSkillProviderMismatch(e, nextProvider))
+    .map((e) => e.id);
+  if (toPause.length === 0) return [];
+  return [
+    {
+      type: "queue.paused",
+      payload: { threadId, entryIds: toPause, pausedAt: now, reason: "skill_provider_changed" },
     },
   ];
 }
@@ -1002,6 +1130,15 @@ function selectNextTurn(
       rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
+    // A queued message with explicit skills bound to a different provider pauses instead of dispatching to the wrong provider.
+    if (hasSkillProviderMismatch(next, thread.model.provider)) {
+      events.push({
+        type: "queue.paused",
+        payload: { threadId: thread.id, entryIds: [next.id], pausedAt: ctx.now, reason: "skill_provider_changed" },
+      });
+      rest = rest.filter((e) => e.id !== next.id);
+      continue;
+    }
     return { events, next };
   }
 }
@@ -1080,6 +1217,7 @@ export interface TurnMessage {
   taskId?: string | null;
   generation?: number | null;
   references?: readonly string[];
+  skills?: readonly MessageSkillMention[];
   /** Another model speaks in the turn (its `guest`); the turn then runs on `guest.model`. */
   guest?: GuestTurn | null;
   /** Optional permission mode constraint carried into the Turn record (R1-4). */
@@ -1155,6 +1293,7 @@ export function requestTurn(
     origin,
     taskId: message.taskId ?? null,
     references: [...(message.references ?? [])],
+    ...(message.skills !== undefined ? { skills: [...message.skills] } : {}),
     ...(guest ? { guest } : {}),
   };
   const events: EventDraft[] = [{ type: "turn.requested", payload: { turn, message: item } }];
@@ -1176,6 +1315,7 @@ function steered(entry: QueueEntry, turnId: string, ordinal: number, now: number
     origin: entry.origin,
     taskId: entry.taskId,
     references: entry.references,
+    ...(entry.skills !== undefined ? { skills: entry.skills } : {}),
     steered: true,
     ...(entry.guest ? { guest: entry.guest } : {}),
   };

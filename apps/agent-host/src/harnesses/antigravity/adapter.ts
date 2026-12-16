@@ -9,6 +9,7 @@ import {
   type Effort,
   type McpLoginStart,
   type McpServer,
+  type MessageSkillMention,
   type ModelInfo,
   type ModelSelection,
   type NativeCommand,
@@ -36,6 +37,7 @@ import {
   type OpenSessionInput,
   pickLightweightModel,
   type ProviderDiscovery,
+  renderHandoff,
   ResumeUnavailable,
   type RuleFileInput,
   type SessionRuntime,
@@ -160,6 +162,8 @@ export class AntigravityAdapter implements HarnessAdapter {
     promptSuggestions: false,
     ultracode: false,
     skillPrefix: "/",
+    skillPosition: "leading",
+    skillFileReferences: true,
     commandScope: "session",
     directGoalClear: false,
     accent: "foreground",
@@ -187,6 +191,7 @@ export class AntigravityAdapter implements HarnessAdapter {
   readonly #earlyUpdates = new WeakMap<AntigravityAcpClient, Map<string, AcpNotification[]>>();
   readonly #closing = new Map<string, Promise<void>>();
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
+  private readonly commandListeners = new Set<(commands: NativeCommand[]) => void>();
   readonly #dying = new Set<AntigravityAcpClient>();
   #executable: string | null;
   #completeCwd: string | null = null;
@@ -195,6 +200,7 @@ export class AntigravityAdapter implements HarnessAdapter {
   #client: Promise<AntigravityAcpClient> | null = null;
   #restarting: Promise<void> | null = null;
   #models: ModelInfo[] | null = null;
+  private discoverEpoch = 0;
   constructor(options: AntigravityAdapterOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
@@ -210,9 +216,14 @@ export class AntigravityAdapter implements HarnessAdapter {
     return this.#executable;
   }
 
-  /** Inline handoff would hide a leading slash command from Antigravity's command parser. */
-  acceptsHandoff(text: string): boolean {
-    return !text.trimStart().startsWith("/");
+  /** Leading slash commands stay in block 0 while handoff context follows in a trailing context block. */
+  acceptsHandoff(_text: string): boolean {
+    return true;
+  }
+
+  onCommandsChanged(listener: (commands: NativeCommand[]) => void): () => void {
+    this.commandListeners.add(listener);
+    return () => this.commandListeners.delete(listener);
   }
 
   probeVersion(): Promise<CliVersionProbe> {
@@ -238,17 +249,30 @@ export class AntigravityAdapter implements HarnessAdapter {
   async discover(): Promise<ProviderDiscovery> {
     const executable = this.#executable;
     if (!executable) throw new Error("antigravity is not available (run detect first)");
-    const discovery = await discoverAntigravity(
-      {
-        processes: this.#options.processes,
-        log: this.#options.log,
-        path: this.#options.path,
-        now: this.#now,
-      },
-      executable,
-    );
+    const epoch = ++this.discoverEpoch;
+    // Publish passive global user skills immediately without waiting for slow `agy models` / `agy plugin list`.
+    const passivePromise = antigravityCommands(null, () => null, this.#options.home)
+      .then((res) => {
+        if (this.discoverEpoch === epoch) {
+          for (const listener of this.commandListeners) listener(res.commands);
+        }
+        return res.commands;
+      })
+      .catch(() => [] as NativeCommand[]);
+    const [discovery, passiveCommands] = await Promise.all([
+      discoverAntigravity(
+        {
+          processes: this.#options.processes,
+          log: this.#options.log,
+          path: this.#options.path,
+          now: this.#now,
+        },
+        executable,
+      ),
+      passivePromise,
+    ]);
     this.#models = discovery.models;
-    return discovery;
+    return { ...discovery, commands: passiveCommands };
   }
 
   async commandsForDirectory(cwd: string | null, nativeThreadId?: string) {
@@ -261,6 +285,71 @@ export class AntigravityAdapter implements HarnessAdapter {
       },
       this.#options.home,
     );
+  }
+
+  /**
+   * Re-verifies explicitly user-selected skill mentions right before dispatching an Antigravity ACP prompt:
+   * checks external `skillFile` links against fresh disk path + opaque identity and checks native slash
+   * skills against the active session/workspace command list and column-0 leading placement.
+   */
+  async verifyTurnSkills(
+    cwd: string,
+    nativeThreadId: string,
+    text: string,
+    mentions: readonly MessageSkillMention[] | undefined,
+  ): Promise<void> {
+    if (!mentions || mentions.length === 0) return;
+    const { commands } = await this.commandsForDirectory(cwd, nativeThreadId);
+    for (const mention of mentions) {
+      if (mention.invocation.provider && mention.invocation.provider !== "antigravity") {
+        throw new Error(`Skill "${mention.name}" was selected for ${mention.invocation.provider}, not antigravity`);
+      }
+      if (mention.invocation.kind === "skillFile") {
+        const expectedPath = mention.invocation.path;
+        const expected = `@${expectedPath}`;
+        if (mention.start < 0 || mention.end > text.length || text.slice(mention.start, mention.end) !== expected) {
+          throw new Error(`Skill "${mention.name}" span does not match message text`);
+        }
+        const leftOk = mention.start === 0 || /\s/.test(text[mention.start - 1]!);
+        const rightOk = mention.end === text.length || /\s/.test(text[mention.end]!);
+        if (!leftOk || !rightOk) {
+          throw new Error(`Skill "${mention.name}" must be separated from adjacent tokens by whitespace`);
+        }
+        const matched = commands.find((c) => c.kind === "skillFile" && c.path === expectedPath);
+        if (!matched) {
+          throw new Error(`Skill "${mention.name}" is no longer available at ${expectedPath}`);
+        }
+        if (!matched.identity || !mention.invocation.identity) {
+          throw new Error(`Skill "${mention.name}" identity cannot be verified; re-select it before sending`);
+        }
+        if (matched.identity !== mention.invocation.identity) {
+          throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
+        }
+        continue;
+      }
+      if (
+        mention.start < 0 ||
+        mention.end > text.length ||
+        text.slice(mention.start, mention.end) !== `/${mention.name}`
+      ) {
+        throw new Error(`Skill "${mention.name}" span does not match message text`);
+      }
+      const prefix = text.slice(0, mention.start);
+      const inLeadingChain = text.startsWith("/") && (prefix === "" || /^(?:\/[^\s/\\]+[ \t]+)+$/.test(prefix));
+      const rightBoundaryOk = mention.end === text.length || /\s/.test(text[mention.end]!);
+      if (!inLeadingChain || !rightBoundaryOk) {
+        throw new Error(
+          `Antigravity native skill "${mention.name}" must be a whitespace-separated command at the start of the message`,
+        );
+      }
+      const matched = commands.find((c) => c.name === mention.name && c.kind !== "skillFile");
+      if (!matched) {
+        throw new Error(`Skill "${mention.name}" is unavailable in the active Antigravity session`);
+      }
+      if (mention.invocation.identity && matched.identity && matched.identity !== mention.invocation.identity) {
+        throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
+      }
+    }
   }
 
   async readQuota(): Promise<Quota> {
@@ -975,6 +1064,9 @@ export class AntigravitySession implements SessionRuntime {
       throw new Error("antigravity session already has an active turn");
     }
 
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      await this.#adapter.verifyTurnSkills(this.cwd, this.nativeThreadId, input.text, input.skills);
+    }
     const blocks = await this.#buildPromptBlocks(input, { includePreface: true });
     if (this.#closed) throw new Error("antigravity session was closed before starting turn");
     if (!this.#client.writable) throw new Error("agy acp process is not running");
@@ -1013,6 +1105,13 @@ export class AntigravitySession implements SessionRuntime {
     if (this.#closed || !turn || turn.settled) throw new SteerRejected();
     if (!this.#client.writable) throw new Error("agy acp process is not running");
 
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      try {
+        await this.#adapter.verifyTurnSkills(this.cwd, this.nativeThreadId, input.text, input.skills);
+      } catch (error) {
+        throw new SteerRejected(error instanceof Error ? error.message : String(error));
+      }
+    }
     const blocks = await this.#buildPromptBlocks(input, { includePreface: false });
     if (this.#closed || this.#activeTurn !== turn || turn.settled) throw new SteerRejected();
     if (!this.#client.writable) throw new Error("agy acp process is not running");
@@ -1491,16 +1590,35 @@ export class AntigravitySession implements SessionRuntime {
   }
 
   async #buildPromptBlocks(input: TurnInput, options: { includePreface: boolean }): Promise<AcpPromptContentBlock[]> {
-    let text = input.text;
     const preface = options.includePreface ? this.#preface : null;
-    if (preface !== null) {
-      text = withSidePreface(text, [preface]);
-    }
-    text = withHandoff(text, input.handoff);
-    text = withFileAttachments(text, input.attachments);
-
     const blocks: AcpPromptContentBlock[] = [];
-    if (text) blocks.push({ type: "text", text });
+
+    // Antigravity's ACP slash parser only triggers leading `/command` chains at column 0 of block 0.
+    // Check `input.text.startsWith("/")` without trimming so indented text (e.g. 4-space Markdown code
+    // `    /foo`) is never rewritten into a slash command. Keep the exact leading command text in block 0,
+    // and deliver side-chat constraints, handoff history, and file attachments in trailing text blocks.
+    if (input.text.startsWith("/")) {
+      blocks.push({ type: "text", text: input.text });
+      const contextParts: string[] = [];
+      if (preface !== null) contextParts.push(preface);
+      if (input.handoff) contextParts.push(renderHandoff(input.handoff));
+      if (contextParts.length > 0) {
+        blocks.push({
+          type: "text",
+          text: `=== Suco context (applies to the request above) ===\n${contextParts.join("\n\n")}`,
+        });
+      }
+      const filesText = withFileAttachments("", input.attachments);
+      if (filesText) blocks.push({ type: "text", text: filesText });
+    } else {
+      let text = input.text;
+      if (preface !== null) {
+        text = withSidePreface(text, [preface]);
+      }
+      text = withHandoff(text, input.handoff);
+      text = withFileAttachments(text, input.attachments);
+      if (text) blocks.push({ type: "text", text });
+    }
 
     for (const { label, image } of numberedImages(input.attachments)) {
       const data = readRegular(image.path, image.expected).toString("base64");

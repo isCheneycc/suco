@@ -4,6 +4,7 @@ import type {
   Effort,
   McpLoginStart,
   McpServer,
+  MessageSkillMention,
   ModelInfo,
   ModelSelection,
   NativeCommand,
@@ -14,6 +15,7 @@ import type {
   RuleFile,
   RuntimeAnswer,
 } from "@suco/protocol";
+import { skillFileIdentity } from "../skillIdentity.ts";
 import { makeTempDir } from "../../temp.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
@@ -67,21 +69,41 @@ const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
 
-function codexSkills(skills: Obj[]): NativeCommand[] {
-  const byName = new Map<string, NativeCommand>();
+interface CodexSkillRecord {
+  command: NativeCommand;
+  path: string | null;
+}
+
+async function codexSkillsDetailed(skills: Obj[]): Promise<CodexSkillRecord[]> {
+  const byName = new Map<string, { raw: Obj; name: string; source: string | null; path: string | null }>();
   for (const skill of skills) {
     const name = str(skill.name);
     if (!name || skill.enabled === false) continue;
     if (byName.has(name) && skill.scope !== "repo") continue;
+    const path = str(skill.path);
     byName.set(name, {
+      raw: skill,
       name,
-      description: str(skill.description) ?? "",
-      argumentHint: null,
-      kind: "skill",
       source: str(skill.pluginId) ?? str(skill.scope),
+      path: path && path.length > 0 ? path : null,
     });
   }
-  return [...byName.values()];
+  const records: CodexSkillRecord[] = [];
+  for (const entry of byName.values()) {
+    const identity = entry.path ? await skillFileIdentity(entry.path) : undefined;
+    records.push({
+      path: entry.path,
+      command: {
+        name: entry.name,
+        description: str(entry.raw.description) ?? "",
+        argumentHint: null,
+        kind: "skill",
+        source: entry.source,
+        ...(identity ? { identity } : {}),
+      },
+    });
+  }
+  return records;
 }
 
 /** The account feature flag behind each Codex service tier (`experimentalFeature/list`). */
@@ -193,6 +215,7 @@ export class CodexAdapter implements HarnessAdapter {
     promptSuggestions: false,
     ultracode: false,
     skillPrefix: "$",
+    skillPosition: "anywhere",
     commandScope: "project",
     directGoalClear: true,
     accent: "foreground",
@@ -342,15 +365,76 @@ export class CodexAdapter implements HarnessAdapter {
     return () => this.#commandListeners.delete(listener);
   }
 
-  async commandsForDirectory(cwd: string | null) {
-    if (cwd === null) throw new Error("Codex workspace required");
+  async #listSkillsForCwd(cwd: string): Promise<{ records: CodexSkillRecord[]; error: string | null }> {
     const server = await this.#ensureServer();
     const result = obj(await server.request("skills/list", { cwds: [cwd], forceReload: true }));
     const entry = arr(result.data).find((item) => item.cwd === cwd);
     if (!entry || !Array.isArray(entry.skills)) throw new Error(`Codex skills/list returned no skills list for ${cwd}`);
     // A malformed SKILL.md does not invalidate the other entries in the same response.
     const errors = arr(entry.errors).map((e) => `${e.path ?? cwd}: ${e.message ?? JSON.stringify(e)}`);
-    return { commands: codexSkills(arr(entry.skills)), error: errors.length ? errors.join("\n") : null };
+    const records = await codexSkillsDetailed(arr(entry.skills));
+    return { records, error: errors.length ? errors.join("\n") : null };
+  }
+
+  async commandsForDirectory(cwd: string | null) {
+    if (cwd === null) throw new Error("Codex workspace required");
+    const { records, error } = await this.#listSkillsForCwd(cwd);
+    return { commands: records.map((r) => r.command), error };
+  }
+
+  /**
+   * Verifies every explicitly user-selected skill mention against Codex's own `skills/list` for `cwd`.
+   * Paths come exclusively from the Host-verified catalog (never from client data); any missing, disabled,
+   * source-mismatched, identity-mismatched, wrong-provider, or text-mismatched explicit mention fails
+   * pre-dispatch instead of silently sending unverified text or a substituted skill.
+   */
+  async verifyTurnSkills(
+    cwd: string,
+    text: string,
+    mentions: readonly MessageSkillMention[] | undefined,
+  ): Promise<UserInput[]> {
+    if (!mentions || mentions.length === 0) return [];
+    const { records } = await this.#listSkillsForCwd(cwd);
+    const byName = new Map(records.map((r) => [r.command.name, r] as const));
+    const seen = new Set<string>();
+    const verified: UserInput[] = [];
+    for (const mention of mentions) {
+      if (mention.invocation.kind !== "skill") {
+        throw new Error(`Skill "${mention.name}" is not a native Codex skill`);
+      }
+      if (mention.invocation.provider && mention.invocation.provider !== "codex") {
+        throw new Error(`Skill "${mention.name}" was selected for ${mention.invocation.provider}, not codex`);
+      }
+      if (
+        mention.start < 0 ||
+        mention.end > text.length ||
+        text.slice(mention.start, mention.end) !== `$${mention.name}`
+      ) {
+        throw new Error(`Skill "${mention.name}" span does not match message text`);
+      }
+      const leftOk = mention.start === 0 || /[\s，。、：；！？（“‘([]/.test(text[mention.start - 1]!);
+      const rightOk = mention.end === text.length || /[\s,.;:!?)\]}>，。！？；：、）】》」』]/.test(text[mention.end]!);
+      if (!leftOk || !rightOk) {
+        throw new Error(`Skill "${mention.name}" must be cleanly separated from adjacent tokens`);
+      }
+      const record = byName.get(mention.name);
+      if (!record?.path) {
+        throw new Error(`Skill "${mention.name}" is unavailable or disabled in the active workspace`);
+      }
+      if (mention.invocation.source && record.command.source !== mention.invocation.source) {
+        throw new Error(
+          `Skill "${mention.name}" source changed (expected ${mention.invocation.source}, found ${record.command.source ?? "unknown"})`,
+        );
+      }
+      if (mention.invocation.identity && record.command.identity !== mention.invocation.identity) {
+        throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
+      }
+      const key = `${mention.name}\0${record.path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      verified.push({ type: "skill", name: mention.name, path: record.path });
+    }
+    return verified;
   }
 
   discover(): Promise<ProviderDiscovery> {
@@ -362,12 +446,14 @@ export class CodexAdapter implements HarnessAdapter {
       try {
         const server = await this.#ensureServer();
         const [commands, modelList, pluginList, features] = await Promise.all([
-          server.request("skills/list", { cwds: [] }).then((skillList) => {
+          server.request("skills/list", { cwds: [] }).then(async (skillList) => {
             // Even with cwds: [] the server may include its launch repository. Only publish
             // global entries, without waiting for model and marketplace discovery.
-            const globalSkills = codexSkills(
-              arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
-            );
+            const globalSkills = (
+              await codexSkillsDetailed(
+                arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
+              )
+            ).map((r) => r.command);
             // Another request may have failed first, allowing a retry in the same epoch.
             if (this.#discoverPromise?.promise === promise) {
               for (const listener of this.#commandListeners) listener(globalSkills);
@@ -1685,6 +1771,20 @@ export class CodexSession implements SessionRuntime {
       throw new Error("turn stopped before dispatch");
     }
     // Selection can refresh the model catalog asynchronously, including before /goal settings.
+    let verifiedSkills: UserInput[] = [];
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      if (goal) {
+        throw new Error(
+          "Codex /goal cannot invoke explicitly selected skills; remove the skill tag or send a regular message",
+        );
+      }
+      if (!isCompact) {
+        verifiedSkills = await this.#adapter.verifyTurnSkills(this.#cwd, input.text, input.skills);
+      }
+    }
+    if (this.#closed || this.#turnEpoch !== epoch) {
+      throw new Error("turn stopped before dispatch");
+    }
     authorize?.();
     this.#mapper.expectTurn(input.inputId);
     this.#turnMode = this.#mode;
@@ -1715,7 +1815,10 @@ export class CodexSession implements SessionRuntime {
       const preface = this.#preface;
       const result = await this.#server.request("turn/start", {
         threadId: this.nativeThreadId,
-        input: this.#input(preface === null ? input : { ...input, text: withSidePreface(input.text, [preface]) }),
+        input: this.#input(
+          preface === null ? input : { ...input, text: withSidePreface(input.text, [preface]) },
+          verifiedSkills,
+        ),
         model: settings!.model,
         effort: settings!.effort,
         summary: CODEX_REASONING_SUMMARY,
@@ -1736,15 +1839,25 @@ export class CodexSession implements SessionRuntime {
     }
   }
 
-  async steerTurn(input: TurnInput): Promise<void> {
+  async steerTurn(input: TurnInput, authorize?: () => void): Promise<void> {
     const turnId = this.#mapper.turnId;
     if (!turnId) throw new SteerRejected();
+    let verifiedSkills: UserInput[] = [];
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      try {
+        verifiedSkills = await this.#adapter.verifyTurnSkills(this.#cwd, input.text, input.skills);
+      } catch (error) {
+        throw new SteerRejected(message(error));
+      }
+    }
+    if (this.#closed || this.#mapper.turnId !== turnId) throw new SteerRejected();
+    authorize?.();
     this.#mapper.expectSteer(input.inputId);
     try {
       await this.#server.request("turn/steer", {
         threadId: this.nativeThreadId,
         expectedTurnId: turnId,
-        input: this.#input(input),
+        input: this.#input(input, verifiedSkills),
       });
     } catch (error) {
       this.#mapper.cancelSteer(input.inputId);
@@ -2007,16 +2120,16 @@ export class CodexSession implements SessionRuntime {
   }
 
   /**
-   * The user's text (with the paths of file attachments), then the images as local files Codex reads itself, each
-   * after its number and name.
+   * The user's text (with the paths of file attachments), then verified skill items, then the images as local
+   * files Codex reads itself, each after its number and name.
    */
-  #input(input: TurnInput): UserInput[] {
+  #input(input: TurnInput, verifiedSkills: readonly UserInput[] = []): UserInput[] {
     const text = withFileAttachments(input.text, input.attachments);
     const images = numberedImages(input.attachments).flatMap(({ label, image }): UserInput[] => [
       this.#text(label),
       { type: "localImage", path: image.path },
     ]);
-    return [...(text ? [this.#text(text)] : []), ...images];
+    return [...(text ? [this.#text(text)] : []), ...verifiedSkills, ...images];
   }
 }
 

@@ -4,6 +4,7 @@ import type {
   Effort,
   McpLoginStart,
   McpServer,
+  MessageSkillMention,
   ModelInfo,
   ModelSelection,
   NativeCommand,
@@ -246,6 +247,8 @@ export interface TurnInput {
   text: string;
   /** Who authored the input: only explicit user actions carry user authorization for goal mutations. */
   origin?: "user" | "agent" | "system";
+  /** Explicitly user-selected skill mentions (UTF-16 offsets into `text`); never inferred from plain text. */
+  skills?: readonly MessageSkillMention[];
   attachments: TurnAttachment[];
   /**
    * What the conversation has not seen of the thread yet (another provider's turns), given to

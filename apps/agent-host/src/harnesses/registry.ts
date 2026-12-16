@@ -57,7 +57,9 @@ function sameCommands(a: readonly NativeCommand[] | null, b: readonly NativeComm
       left.description !== right.description ||
       left.argumentHint !== right.argumentHint ||
       left.kind !== right.kind ||
-      left.source !== right.source
+      left.source !== right.source ||
+      left.identity !== right.identity ||
+      (left.kind === "skillFile" && right.kind === "skillFile" && left.path !== right.path)
     ) {
       return false;
     }

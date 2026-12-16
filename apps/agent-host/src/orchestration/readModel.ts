@@ -9,6 +9,7 @@ import type {
   Item,
   ItemContent,
   MessageOrigin,
+  MessageSkillMention,
   ModelSelection,
   OrchestrationSnapshot,
   OrchestrationEvent,
@@ -214,6 +215,7 @@ interface QueueRow {
   task_id: string | null;
   generation: number | null;
   message_references: string;
+  skill_mentions: string | null;
   guest: string | null;
   expected_permission_mode: string | null;
   created_at: number;
@@ -367,6 +369,7 @@ const toQueueEntry = (r: QueueRow): QueueEntry => ({
   taskId: r.task_id,
   generation: r.generation,
   references: JSON.parse(r.message_references) as string[],
+  ...(r.skill_mentions !== null ? { skills: JSON.parse(r.skill_mentions) as MessageSkillMention[] } : {}),
   guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
   ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
   createdAt: r.created_at,

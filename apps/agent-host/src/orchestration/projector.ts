@@ -535,8 +535,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO queue_entries
            (id, thread_id, text, resources, position, steering, paused_at, pause_reason, created_at, origin,
-            task_id, generation, message_references, guest, expected_permission_mode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            task_id, generation, message_references, guest, expected_permission_mode, skill_mentions)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
@@ -553,6 +553,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         JSON.stringify(e.references),
         e.guest === null ? null : JSON.stringify(e.guest),
         e.expectedPermissionMode ?? null,
+        e.skills === undefined ? null : JSON.stringify(e.skills),
       );
       return;
     }
@@ -561,6 +562,12 @@ export function project(db: Database, event: OrchestrationEvent): void {
       if (event.payload.references) {
         db.prepare("UPDATE queue_entries SET message_references = ? WHERE id = ?").run(
           JSON.stringify(event.payload.references),
+          event.payload.entryId,
+        );
+      }
+      if (event.payload.skills !== undefined) {
+        db.prepare("UPDATE queue_entries SET skill_mentions = ? WHERE id = ?").run(
+          JSON.stringify(event.payload.skills),
           event.payload.entryId,
         );
       }

@@ -6,6 +6,7 @@ import { parse } from "yaml";
 import type { NativeCommand } from "@suco/protocol";
 import { inspectRegular } from "../../resources/files.ts";
 import { contains, inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
+import { hashSkillRealPath } from "../skillIdentity.ts";
 
 const HEADER_LIMIT = 16 * 1024;
 const MAX_SKILLS = 512;
@@ -26,6 +27,7 @@ function metadata(path: string, workspace: string | null, linkedFolder?: string)
     return {
       name: data.name.trim(),
       description: typeof data.description === "string" ? data.description.trim().slice(0, 1024) : "",
+      identity: hashSkillRealPath(real),
     };
   });
 }
@@ -66,6 +68,7 @@ export async function antigravityCommands(
           if (project && !inWorkspaceCheckout(project, join(folder, "SKILL.md"))) {
             if (!entry.isSymbolicLink() || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}$/.test(entry.name)) continue;
             if (references.has(entry.name) || !(await stat(path)).isFile()) continue;
+            const targetReal = await realpath(path);
             const reference: NativeCommand = {
               name: entry.name,
               description: "",
@@ -73,13 +76,19 @@ export async function antigravityCommands(
               kind: "skillFile",
               path: relative(project, join(root, entry.name, "SKILL.md")),
               source: "project",
+              identity: hashSkillRealPath(targetReal),
             };
-            // Keep the reference usable if optional metadata is invalid. Skip nested checkouts.
+            // Keep the reference usable if optional metadata is invalid. Skip reading metadata from nested checkouts,
+            // while still binding an opaque target-path hash so retargeted links are detected before dispatch.
             references.set(entry.name, reference);
-            if (!contains(project, folder)) reference.description = metadata(path, project, folder).description;
+            if (!contains(project, folder)) {
+              const meta = metadata(path, project, folder);
+              reference.description = meta.description;
+              reference.identity = meta.identity;
+            }
             continue;
           }
-          const { name, description } = metadata(path, project);
+          const { name, description, identity } = metadata(path, project);
           if (!/^[^\s/\\\p{C}]{1,160}$/u.test(name)) throw new Error("invalid skill name");
           if (!skills.has(name))
             skills.set(name, {
@@ -88,6 +97,7 @@ export async function antigravityCommands(
               argumentHint: null,
               kind: "skill",
               source: project ? "project" : "user",
+              identity,
             });
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") errors.push(`${path}: ${String(error)}`);
@@ -110,6 +120,8 @@ export async function antigravityCommands(
     for (const command of native) {
       if (commands.has(command.name)) continue;
       const skill = skills.get(command.name) ?? references.get(command.name);
+      // ACP only advertises command names (no file path), so never attach an unverified disk-scanned
+      // file `identity` to an ACP-advertised command: cross-provider auto-conversion requires confirmed identity.
       commands.set(
         command.name,
         skill

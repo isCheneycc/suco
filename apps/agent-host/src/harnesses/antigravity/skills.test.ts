@@ -72,6 +72,8 @@ test("a link into a nested checkout exposes only a project file reference", asyn
   assert.ok(link?.kind === "skillFile");
   assert.equal(link.path, ".agent/skills/demo/SKILL.md");
   assert.equal(link.description, "");
+  assert.ok(link.identity && /^file:[a-f0-9]{32}$/.test(link.identity));
+  assert.ok(!JSON.stringify(result.commands).includes("subrepo"), "identity must not leak nested checkout path");
   assert.deepEqual(
     result.commands.map((c) => [c.name, c.kind]),
     [["demo", "skillFile"]],
@@ -92,4 +94,33 @@ test("linked skill metadata errors retain the project path without following a s
   assert.match(result.error ?? "", /demo\/SKILL.md/);
   assert.equal(result.commands[0]?.description, "");
   assert.equal(result.commands[0]?.kind, "skillFile");
+});
+
+test("skills and non-nested external links expose opaque sha256 identities matching ACP-advertised entries", async (t) => {
+  const root = makeTempDir("suco-skills-id-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  const dir = join(workspace, ".agents/skills");
+  mkdirSync(dir, { recursive: true });
+  add(join(dir, "local-skill"), "name: local-skill\ndescription: Local");
+  add(join(root, "hub/ext"), "name: ext\ndescription: External");
+  symlinkSync(join(root, "hub/ext"), join(dir, "ext"));
+
+  const cold = await antigravityCommands(workspace, () => null, join(root, "empty"));
+  const local = cold.commands.find((c) => c.name === "local-skill");
+  const ext = cold.commands.find((c) => c.name === "ext");
+  assert.ok(local?.identity && /^file:[a-f0-9]{32}$/.test(local.identity));
+  assert.ok(ext?.identity && /^file:[a-f0-9]{32}$/.test(ext.identity));
+  assert.notEqual(local.identity, ext.identity);
+  assert.ok(!JSON.stringify(cold.commands).includes(root), "identity must not leak absolute path");
+
+  const active = await antigravityCommands(
+    workspace,
+    () => [{ name: "local-skill", kind: "command", description: "", source: "antigravity", argumentHint: null }],
+    join(root, "empty"),
+  );
+  // R1-6: ACP only reports command names, so ACP-advertised commands must NOT claim a disk-scanned file identity.
+  assert.equal(active.commands.find((c) => c.name === "local-skill")?.identity, undefined);
+  // Unshadowed external project symlinks keep their verified file identity.
+  assert.equal(active.commands.find((c) => c.name === "ext")?.identity, ext.identity);
 });
