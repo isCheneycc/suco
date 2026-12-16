@@ -56,7 +56,7 @@ describe("websocket gateway", () => {
     const early = await socket.next();
     assert.equal(early.type === "error" && early.error.code, "not_ready");
 
-    socket.send({ type: "hello", minProtocolVersion: 37, maxProtocolVersion: 37 });
+    socket.send({ type: "hello", minProtocolVersion: 38, maxProtocolVersion: 38 });
     const refusal = await socket.next();
     assert.equal(refusal.type === "error" && refusal.error.code, "host_too_old");
     assert.equal((await socket.closed).code, CloseCode.protocolMismatch);
@@ -98,13 +98,13 @@ describe("websocket gateway", () => {
     socket.send({
       type: "hello",
       minProtocolVersion: 20,
-      maxProtocolVersion: 36,
+      maxProtocolVersion: 37,
       expectedEnvironmentId: host.environmentId,
       clientPlatform: "desktop",
     });
     assert.deepEqual(await socket.next(), {
       type: "welcome",
-      protocolVersion: 36,
+      protocolVersion: 37,
       mode: "hosted",
       hostPid: process.pid,
       environmentId: host.environmentId,

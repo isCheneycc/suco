@@ -4,8 +4,8 @@ import { z } from "zod";
 export const LAUNCH_PROTOCOL_VERSION = 1;
 /** The launcher must not repeatedly restart an incompatible binary. */
 export const LAUNCH_MISMATCH_EXIT_CODE = 78;
-export const MIN_PROTOCOL_VERSION = 36;
-export const MAX_PROTOCOL_VERSION = 36;
+export const MIN_PROTOCOL_VERSION = 37;
+export const MAX_PROTOCOL_VERSION = 37;
 export const PROTOCOL_VERSION = MAX_PROTOCOL_VERSION;
 
 export const HostMode = z.enum(["hosted", "daemon"]);

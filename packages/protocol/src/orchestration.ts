@@ -7,6 +7,7 @@ import {
   Item,
   MessageResources,
   MessageReferences,
+  MessageSkillMentions,
   MessageBody,
   PauseReason,
   ProviderItemContent,
@@ -255,6 +256,7 @@ export const QueueRestoreEntry = z.object({
   text: MessageBody,
   resources: MessageResources,
   references: MessageReferences,
+  skills: MessageSkillMentions.optional(),
   position: z.number().int(),
   /** Why it was held, when it was. */
   pauseReason: PauseReason.nullable(),
@@ -364,6 +366,8 @@ const clientCommandSchemas = [
     resources: MessageResources.optional(),
     /** Conversations picked with `@`: the agent may read them. */
     references: MessageReferences.optional(),
+    /** Explicitly selected skill mentions in `text` (UTF-16 offsets). */
+    skills: MessageSkillMentions.optional(),
     /**
      * Steer: while a turn runs, the message goes into it as `queue.sendNow` would take it; idle, it starts
      * a turn as any message. Slash commands still wait for the turn to end.
@@ -381,7 +385,13 @@ const clientCommandSchemas = [
      */
     expectedPermissionMode: PermissionMode.optional(),
   }),
-  z.object({ type: z.literal("queue.edit"), threadId: Id, messageId: Id, text: MessageBody }),
+  z.object({
+    type: z.literal("queue.edit"),
+    threadId: Id,
+    messageId: Id,
+    text: MessageBody,
+    skills: MessageSkillMentions.optional(),
+  }),
   /**
    * `/clear`: the next turn starts a new provider conversation; what came before stays visible,
    * divided from it. Refused while a turn runs.
@@ -782,6 +792,8 @@ export const CommandRejectionCode = z.enum([
   "thread_busy",
   /** An attachment the Host does not keep, or whose details do not match what it keeps. */
   "resource_invalid",
+  /** Skill mentions are out of bounds, overlapping, or inconsistent with the message text. */
+  "invalid_skill_mentions",
   "revision_conflict",
   "turn_not_found",
   "task_not_found",
@@ -992,10 +1004,16 @@ const eventSchemas = [
   event("task.changed", z.object({ task: Task })),
   event("settings.changed", z.object({ settings: Settings, patch: SettingsPatch.optional() })),
   event("queue.added", z.object({ entry: QueueEntry })),
-  /** `references`: what the entry still references (markers removed from the text drop theirs). */
+  /** `references` / `skills`: updated mentions after an edit (invalidated ones dropped). */
   event(
     "queue.edited",
-    z.object({ threadId: Id, entryId: Id, text: z.string(), references: MessageReferences.optional() }),
+    z.object({
+      threadId: Id,
+      entryId: Id,
+      text: z.string(),
+      references: MessageReferences.optional(),
+      skills: MessageSkillMentions.optional(),
+    }),
   ),
   event("queue.removed", z.object({ threadId: Id, entryId: Id })),
   event("queue.steerRequested", z.object({ threadId: Id, entryId: Id })),

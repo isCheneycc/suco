@@ -2,7 +2,7 @@ import { ResourceRef, ArtifactRef } from "./resources.ts";
 import { z } from "zod";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
-import { ModelSelection, PermissionMode } from "./providers.ts";
+import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus } from "./runtime.ts";
 import { isWellFormedText, text } from "./text.ts";
 
@@ -235,6 +235,194 @@ export type MessageOrigin = z.infer<typeof MessageOrigin>;
 export const MESSAGE_REFERENCES_MAX = 20;
 export const MessageReferences = z.array(Id).max(MESSAGE_REFERENCES_MAX);
 
+/** Explicitly selected skill mentions on a user message: at most this many. */
+export const MESSAGE_SKILLS_MAX = 64;
+export const SKILL_NAME_MAX_LENGTH = 160;
+export const SKILL_SOURCE_MAX_LENGTH = 160;
+export const SKILL_PATH_MAX_LENGTH = 512;
+export const SKILL_DESCRIPTION_MAX_LENGTH = 1024;
+
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** True when `value` is a safe, project-relative POSIX `SKILL.md` path (no traversal, absolute root, backslash, or drive). */
+export function isSafeRelativeSkillPath(value: string): boolean {
+  if (value.length === 0 || value.length > SKILL_PATH_MAX_LENGTH) return false;
+  if (!isWellFormedText(value) || hasControlChar(value)) return false;
+  if (value.startsWith("/") || value.startsWith("~") || value.includes("\\") || WINDOWS_DRIVE_RE.test(value)) {
+    return false;
+  }
+  const segments = value.split("/");
+  return (
+    segments.length >= 2 &&
+    segments.at(-1) === "SKILL.md" &&
+    segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+  );
+}
+
+const SafeRelativeSkillPath = text()
+  .min(1)
+  .max(SKILL_PATH_MAX_LENGTH)
+  .refine(isSafeRelativeSkillPath, "must be a safe project-relative path");
+
+const OpaqueSkillIdentity = text()
+  .min(1)
+  .max(128)
+  .regex(/^[a-z0-9]+:[a-f0-9]{16,64}$/, "must be an opaque Host-issued skill identity");
+
+/** Invocation metadata for a selected skill, separated from display-only fields. */
+export const SkillMentionInvocation = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("skill"),
+    source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+    /** Target provider bound when this skill was selected (prevents cross-provider dispatch after switching). */
+    provider: ProviderId.optional(),
+    /** Opaque Host-computed identity token (never a raw machine path) for outbound re-verification. */
+    identity: OpaqueSkillIdentity.optional(),
+  }),
+  z.object({
+    kind: z.literal("skillFile"),
+    path: SafeRelativeSkillPath,
+    source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+    /** Target provider bound when this skill was selected. */
+    provider: ProviderId.optional(),
+    /** Opaque Host-computed identity token (never a raw machine path) for outbound re-verification. */
+    identity: OpaqueSkillIdentity.optional(),
+  }),
+]);
+export type SkillMentionInvocation = z.infer<typeof SkillMentionInvocation>;
+
+/** Display-only metadata captured at selection time; never used to build provider invocations. */
+export const SkillMentionDisplay = z.object({
+  description: text().max(SKILL_DESCRIPTION_MAX_LENGTH).optional(),
+});
+export type SkillMentionDisplay = z.infer<typeof SkillMentionDisplay>;
+
+/**
+ * One explicit skill selection inside a user message. `start` and `end` are UTF-16 code-unit offsets
+ * (`[start, end)`) into the final persisted message `text`.
+ */
+export const MessageSkillMention = z
+  .object({
+    start: z.number().int().nonnegative(),
+    end: z.number().int().positive(),
+    name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
+    display: SkillMentionDisplay.optional(),
+    invocation: SkillMentionInvocation,
+  })
+  .refine((m) => m.start < m.end, "skill mention end must exceed start");
+export type MessageSkillMention = z.infer<typeof MessageSkillMention>;
+
+export const MessageSkillMentions = z.array(MessageSkillMention).max(MESSAGE_SKILLS_MAX);
+
+const isHighSurrogateCode = (code: number) => code >= 0xd800 && code <= 0xdbff;
+const isLowSurrogateCode = (code: number) => code >= 0xdc00 && code <= 0xdfff;
+
+function splitsSurrogate(body: string, offset: number): boolean {
+  return (
+    offset > 0 &&
+    offset < body.length &&
+    isHighSurrogateCode(body.charCodeAt(offset - 1)) &&
+    isLowSurrogateCode(body.charCodeAt(offset))
+  );
+}
+
+/**
+ * Validates that `mentions` are ordered, non-overlapping, within bounds of `body` (UTF-16 code units),
+ * respect surrogate boundaries, and match the exact slice of `body` for their invocation form.
+ * Returns a diagnostic reason string when invalid, or `null` when valid.
+ */
+export function validateMessageSkillMentions(body: string, mentions: readonly MessageSkillMention[]): string | null {
+  if (mentions.length > MESSAGE_SKILLS_MAX) {
+    return `too many skill mentions (${mentions.length} > ${MESSAGE_SKILLS_MAX})`;
+  }
+  let prevEnd = 0;
+  for (let i = 0; i < mentions.length; i++) {
+    const m = mentions[i]!;
+    if (!Number.isInteger(m.start) || !Number.isInteger(m.end) || m.start < 0 || m.end <= m.start) {
+      return `skill mention #${i} has invalid range [${m.start}, ${m.end})`;
+    }
+    if (m.end > body.length) {
+      return `skill mention #${i} range [${m.start}, ${m.end}) exceeds text length ${body.length}`;
+    }
+    if (m.start < prevEnd) {
+      return `skill mention #${i} overlaps or is out of order (${m.start} < ${prevEnd})`;
+    }
+    if (splitsSurrogate(body, m.start) || splitsSurrogate(body, m.end)) {
+      return `skill mention #${i} splits a UTF-16 surrogate pair`;
+    }
+    const slice = body.slice(m.start, m.end);
+    if (m.invocation.kind === "skill") {
+      if (slice !== `/${m.name}` && slice !== `$${m.name}`) {
+        return `skill mention #${i} slice ${JSON.stringify(slice)} does not match skill ${JSON.stringify(m.name)}`;
+      }
+    } else {
+      if (!isSafeRelativeSkillPath(m.invocation.path)) {
+        return `skill mention #${i} has unsafe path ${JSON.stringify(m.invocation.path)}`;
+      }
+      if (slice !== `@${m.invocation.path}`) {
+        return `skill mention #${i} slice ${JSON.stringify(slice)} does not match @${m.invocation.path}`;
+      }
+    }
+    prevEnd = m.end;
+  }
+  return null;
+}
+
+/**
+ * Rebases existing skill mentions after a plain-text edit from `prevText` to `nextText` using the maximal
+ * common prefix/suffix splice. Mentions wholly before or after the edited region shift cleanly; mentions
+ * overlapping the edited region or failing consistency validation are dropped.
+ */
+export function rebaseSkillMentions(
+  prevText: string,
+  nextText: string,
+  mentions: readonly MessageSkillMention[],
+): MessageSkillMention[] {
+  if (mentions.length === 0) return [];
+  if (prevText === nextText) {
+    return validateMessageSkillMentions(nextText, mentions) === null ? [...mentions] : [];
+  }
+  const maxPrefix = Math.min(prevText.length, nextText.length);
+  let prefix = 0;
+  while (prefix < maxPrefix && prevText.charCodeAt(prefix) === nextText.charCodeAt(prefix)) prefix++;
+  // Avoid splitting a surrogate pair at the boundary.
+  if (splitsSurrogate(prevText, prefix) || splitsSurrogate(nextText, prefix)) prefix--;
+  const maxSuffix = Math.min(prevText.length - prefix, nextText.length - prefix);
+  let suffix = 0;
+  while (
+    suffix < maxSuffix &&
+    prevText.charCodeAt(prevText.length - 1 - suffix) === nextText.charCodeAt(nextText.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  if (splitsSurrogate(prevText, prevText.length - suffix) || splitsSurrogate(nextText, nextText.length - suffix)) {
+    suffix--;
+  }
+  const prevTailStart = prevText.length - suffix;
+  const delta = nextText.length - prevText.length;
+  const rebased: MessageSkillMention[] = [];
+  for (const m of mentions) {
+    let nextMention: MessageSkillMention | null = null;
+    if (m.end <= prefix) {
+      nextMention = m;
+    } else if (m.start >= prevTailStart) {
+      nextMention = { ...m, start: m.start + delta, end: m.end + delta };
+    }
+    if (nextMention && validateMessageSkillMentions(nextText, [...rebased, nextMention]) === null) {
+      rebased.push(nextMention);
+    }
+  }
+  return rebased;
+}
+
 const UserMessageContent = z.object({
   kind: z.literal("user_message"),
   text: text(),
@@ -248,6 +436,11 @@ const UserMessageContent = z.object({
    * has that the task names, never from text alone.
    */
   references: MessageReferences.default([]),
+  /**
+   * Explicitly selected skill mentions in `text`. Omitted (`undefined`) on legacy records from before
+   * skill mentions were persisted; empty array (`[]`) on new user messages with no selected skills.
+   */
+  skills: MessageSkillMentions.optional(),
   /** Steered into a turn already running, rather than the message that started it. */
   steered: z.boolean().optional(),
   /** For another model to speak in one turn (its turn's `guest`); an `agent` one is the inviting agent's note. */
@@ -309,7 +502,14 @@ export type Item = z.infer<typeof Item>;
  * Why a queued message waits for the user: they stopped the turn, the Host restarted, a "send now" may or may
  * not have reached the provider (its session failed before confirming), or the conversation was archived.
  */
-export const PauseReason = z.enum(["stopped", "host_restarted", "steer_uncertain", "archived", "permission_changed"]);
+export const PauseReason = z.enum([
+  "stopped",
+  "host_restarted",
+  "steer_uncertain",
+  "archived",
+  "permission_changed",
+  "skill_provider_changed",
+]);
 export type PauseReason = z.infer<typeof PauseReason>;
 
 /** A message waiting for the running turn to end. */
@@ -335,6 +535,8 @@ export const QueueEntry = z.object({
   generation: z.number().int().positive().nullable().default(null),
   /** As the message's `references`. */
   references: MessageReferences.default([]),
+  /** Explicitly selected skill mentions; omitted (`undefined`) on legacy entries, `[]` when explicitly empty. */
+  skills: MessageSkillMentions.optional(),
   /** For another model to speak in the turn it starts (an `agent` one: queued by `invite_reply`, locked as tasks are). */
   guest: GuestTurn.nullable().default(null),
   /** Optional permission mode required when queued; pauses on permission change until user explicitly resumes. */

@@ -91,6 +91,11 @@ const CommandInfo = z.object({
   argumentHint: z.string().nullable(),
   /** Where it comes from, as the provider reports it (user, project, plugin name, system…). */
   source: z.string().nullable(),
+  /**
+   * Host-computed opaque file identity (never a raw machine path) used to verify whether two catalogs
+   * refer to the same underlying skill across provider or workspace switches.
+   */
+  identity: z.string().min(1).max(128).optional(),
 });
 export const NativeCommand = z.discriminatedUnion("kind", [
   CommandInfo.extend({ kind: z.enum(["command", "skill"]) }),
@@ -165,6 +170,10 @@ export const ProviderCapabilities = z.object({
   ultracode: z.boolean(),
   /** Prefix used when invoking native skills in message text (`/` or `$`). */
   skillPrefix: z.enum(["/", "$"]).default("/"),
+  /** Where native skills (`kind: "skill"`) trigger reliably: `"leading"` (leading command chain) or `"anywhere"` (omitted). */
+  skillPosition: z.enum(["anywhere", "leading"]).optional(),
+  /** Whether the provider supports project-relative `@.agents/skills/<name>/SKILL.md` file references. */
+  skillFileReferences: z.boolean().optional(),
   /** Omitted uses the provider snapshot. Project lookups require a project. Session lookups also support scratch and home. */
   commandScope: z.enum(["project", "session"]).optional(),
   /** Provider supports clearing a persisted goal directly via RPC without sending a `/goal clear` message. */
