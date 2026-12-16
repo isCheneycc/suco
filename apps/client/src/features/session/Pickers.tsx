@@ -4,7 +4,6 @@ import { uiText } from "../../platform/fonts.ts";
 import {
   Animated,
   AnimatedValue,
-  batch,
   cleanup,
   colorScheme,
   computed,
@@ -33,7 +32,6 @@ import {
   PopupMenu,
   PopupPanel,
   ProviderIcon,
-  TooltipText,
 } from "../../components/index.ts";
 import { openSettings } from "../settings/actions.ts";
 import { providerCache } from "../../platform/providerCache.ts";
@@ -832,15 +830,14 @@ const FAVORITES_TAB = "__favorites__" as const;
 type PickerTab = typeof FAVORITES_TAB | ProviderId;
 
 const newPickerSession = () => ({
-  onceMode: signal(false),
   previewEfforts: signal<Readonly<Record<string, Effort>>>({}),
   previewSpeeds: signal<Readonly<Record<string, string | null>>>({}),
   previewCybers: signal<Readonly<Record<string, string>>>({}),
 });
 
 /**
- * The model picker panel: top standalone provider icon bar (`★` favorites first, then enabled providers; optional
- * "仅本轮" toggle in conversations), active tab's model list, 18pt silk-gradient effort slider, and data-driven
+ * The model picker panel: provider icon bar (favorites first), active tab's model list,
+ * 18pt silk-gradient effort slider, and data-driven
  * capability rows (Fast Mode, Cyber when >1 option, Ultracode). Choosing a model closes the panel; adjusting effort
  * or capabilities keeps it open.
  */
@@ -850,8 +847,6 @@ export function ModelPicker(props: {
   /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
   placement?: "top" | "bottom";
   align?: "start" | "end";
-  /** In a conversation: the model set for the next message alone, and how to set it. */
-  once?: { model: ModelSelection | null; onChoose: (selection: ModelSelection) => void };
   /** Opens the menu each time it changes. */
   request?: ModelMenuRequest | null;
   /** Read live Host snapshots only (never SWR cache); used by Settings › 默认模型 (R2-3). */
@@ -872,7 +867,6 @@ export function ModelPicker(props: {
   // panel. Swap the rendered session only after the new trigger has been measured.
   let requestedSession = newPickerSession();
   const displayed = signal(requestedSession);
-  const onceMode = () => displayed().onceMode();
   let disposed = false;
   let pending: Promise<unknown> | null = null;
   let chainSelection: ModelSelection | null = null;
@@ -948,39 +942,6 @@ export function ModelPicker(props: {
             ...(allowCyber && Object.hasOwn(cybers, provider) ? { cyber: cybers[provider] } : {}),
           }
         : undefined;
-    if (props.once && untracked(requestedSession.onceMode)) {
-      const entry = pickerCatalog(provider)?.find((m) => m.id === model);
-      const carried = carrySelection(
-        props.selection,
-        provider,
-        model,
-        entry,
-        providerCapabilities(provider, pickerProviders()).ultracode,
-      );
-      const resolvedEffort = resolveEffortForModel({
-        fromProvider: props.selection.provider,
-        fromEffort: effort(),
-        targetProvider: provider,
-        targetModel: entry,
-        remembered: untracked(providerEfforts),
-      });
-      props.once.onChoose({
-        ...carried,
-        effort: resolvedEffort,
-        ...(preview?.speed !== undefined &&
-        entry &&
-        (preview.speed === null || entry.speeds.some((x) => x.id === preview.speed && x.available !== false))
-          ? { speed: preview.speed }
-          : {}),
-        ...(preview?.cyber !== undefined &&
-        entry &&
-        preview.cyber !== null &&
-        visibleCyberPrograms(entry.cyberPrograms).includes(preview.cyber)
-          ? { cyber: preview.cyber }
-          : {}),
-      });
-      return;
-    }
     let backfill: { provider: ProviderId; effort: Effort } | null = null;
     void enqueue((current) => {
       const next = withModel(current, provider, model, liveOnly(), preview);
@@ -1079,7 +1040,6 @@ export function ModelPicker(props: {
     | { kind: "current"; provider: ProviderId; model: ModelInfo }
     | { kind: "preview"; provider: ProviderId; model: ModelInfo }
     | null => {
-    if (onceMode()) return null;
     const tab = resolvedTab();
     if (!tab) return null;
     if (tab === FAVORITES_TAB || tab === props.selection.provider) {
@@ -1117,11 +1077,8 @@ export function ModelPicker(props: {
     return target?.kind === "current" && ultracodeOf(target.provider);
   };
   const hasCapabilities = () => hasSpeeds() || hasCyber() || hasUltracode();
-  /** The check: the model set for the next message while choosing one, else the conversation's. */
-  const isCurrent = (provider: ProviderId, model: string) => {
-    const shown = props.once && onceMode() ? props.once.model : props.selection;
-    return shown?.provider === provider && shown.model === model;
-  };
+  const isCurrent = (provider: ProviderId, model: string) =>
+    props.selection.provider === provider && props.selection.model === model;
   const setOpen = (value: boolean) => {
     if (value && !untracked(open)) requestedSession = newPickerSession();
     open.set(value);
@@ -1146,11 +1103,7 @@ export function ModelPicker(props: {
         return;
       }
       if (requestedSession !== displayed()) return;
-      // Invoking the shortcut in an already open picker targets the conversation again.
-      batch(() => {
-        requestedSession.onceMode.set(false);
-        activeTab.set(defaultActiveTab());
-      });
+      activeTab.set(defaultActiveTab());
     });
   });
 
@@ -1165,7 +1118,6 @@ export function ModelPicker(props: {
             if (!untracked(open)) return;
             const f = untracked(pickerFavorites).find((x) => x.key === i + 1);
             if (!f) return;
-            // Chosen as the menu says ("仅本轮发言" or not) before closing it, which turns that off.
             chooseModel(f.favorite.provider, f.model.id);
             setOpen(false);
           },
@@ -1196,64 +1148,45 @@ export function ModelPicker(props: {
           </View>
         }
       >
-        {/* Zone 1: Standalone provider icon buttons (no segmented pill wrapper), ★ favorites first + optional 仅本轮. */}
-        <View class="flex-row items-center justify-between gap-1 px-1 py-0.5">
-          <View class="flex-row items-center gap-1">
-            <Button
-              accessibilityLabel={t("picker.favorites")}
-              tooltip={t("picker.favorites")}
-              role="tab"
-              selected={resolvedTab() === FAVORITES_TAB}
-              onPress={() => activeTab.set(FAVORITES_TAB)}
-              class={`h-7 w-7 items-center justify-center rounded-lg ${
-                resolvedTab() === FAVORITES_TAB ? "bg-foreground/10" : "hover:bg-accent"
-              }`}
-            >
-              <Icon
-                name={resolvedTab() === FAVORITES_TAB ? "starFilled" : "star"}
-                size={16}
-                class={resolvedTab() === FAVORITES_TAB ? "text-primary" : "text-muted-foreground"}
-              />
-            </Button>
-            <Each of={pickerProviders()}>
-              {(snapshot) => {
-                const selected = () => resolvedTab() === snapshot().provider;
-                const name = () => providerDisplayName(snapshot().provider, pickerProviders());
-                const dim = () => unavailableReason(snapshot()) !== null;
-                return (
-                  <Button
-                    accessibilityLabel={name()}
-                    tooltip={name()}
-                    role="tab"
-                    selected={selected()}
-                    onPress={() => activeTab.set(snapshot().provider)}
-                    class={`h-7 w-7 items-center justify-center rounded-lg ${
-                      selected() ? "bg-foreground/10" : "hover:bg-accent"
-                    }`}
-                  >
-                    <ProviderIcon provider={snapshot().provider} size={16} dim={dim()} />
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-          <If when={props.once}>
-            <Button
-              accessibilityLabel={t("picker.onceOnlyA11y")}
-              tooltip={<TooltipText fixedTypography text={t("picker.onceOnlyA11y")} />}
-              role="checkbox"
-              selected={onceMode()}
-              onPress={() => displayed().onceMode.set(!onceMode())}
-              class={`h-7 flex-row items-center gap-1 rounded-lg px-2 ${
-                onceMode() ? "bg-primary/15" : "hover:bg-accent"
-              }`}
-            >
-              <Icon name="reply" size={12} class={onceMode() ? "text-primary" : "text-muted-foreground"} />
-              <Text class={`text-xs ${onceMode() ? "font-medium text-primary" : "text-muted-foreground"}`}>
-                {t("picker.onceOnly")}
-              </Text>
-            </Button>
-          </If>
+        {/* Zone 1: Provider tabs, favorites first. */}
+        <View class="flex-row items-center gap-1 px-1 py-0.5">
+          <Button
+            accessibilityLabel={t("picker.favorites")}
+            tooltip={t("picker.favorites")}
+            role="tab"
+            selected={resolvedTab() === FAVORITES_TAB}
+            onPress={() => activeTab.set(FAVORITES_TAB)}
+            class={`h-7 w-7 items-center justify-center rounded-lg ${
+              resolvedTab() === FAVORITES_TAB ? "bg-foreground/10" : "hover:bg-accent"
+            }`}
+          >
+            <Icon
+              name={resolvedTab() === FAVORITES_TAB ? "starFilled" : "star"}
+              size={16}
+              class={resolvedTab() === FAVORITES_TAB ? "text-primary" : "text-muted-foreground"}
+            />
+          </Button>
+          <Each of={pickerProviders()}>
+            {(snapshot) => {
+              const selected = () => resolvedTab() === snapshot().provider;
+              const name = () => providerDisplayName(snapshot().provider, pickerProviders());
+              const dim = () => unavailableReason(snapshot()) !== null;
+              return (
+                <Button
+                  accessibilityLabel={name()}
+                  tooltip={name()}
+                  role="tab"
+                  selected={selected()}
+                  onPress={() => activeTab.set(snapshot().provider)}
+                  class={`h-7 w-7 items-center justify-center rounded-lg ${
+                    selected() ? "bg-foreground/10" : "hover:bg-accent"
+                  }`}
+                >
+                  <ProviderIcon provider={snapshot().provider} size={16} dim={dim()} />
+                </Button>
+              );
+            }}
+          </Each>
         </View>
 
         <PanelDivider />
@@ -1311,7 +1244,6 @@ export function ModelPicker(props: {
                       {/* A conversation's model the catalog no longer lists still shows, checked. */}
                       <If
                         when={
-                          !onceMode() &&
                           props.selection.provider === snapshot().provider &&
                           !snapshot().models?.some((m) => m.id === props.selection.model)
                         }

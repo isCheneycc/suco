@@ -1705,8 +1705,6 @@
     "openProviderSettingsA11y": "Open provider settings",
     "goToProviderSettings": "Open Provider Settings",
     "favorites": "Favorites",
-    "onceOnlyA11y": "This turn only",
-    "onceOnly": "Once",
     "favoritesEmpty": "Click the star on any model to favorite it",
     "unfavoriteModel": "Unfavorite %{label}",
     "favoriteModel": "Favorite %{label}",

@@ -1705,8 +1705,6 @@
     "openProviderSettingsA11y": "打开提供方设置",
     "goToProviderSettings": "前往提供方设置",
     "favorites": "收藏",
-    "onceOnlyA11y": "仅本轮发言",
-    "onceOnly": "仅本轮",
     "favoritesEmpty": "点击模型右侧星标即可收藏",
     "unfavoriteModel": "取消收藏 %{label}",
     "favoriteModel": "收藏 %{label}",

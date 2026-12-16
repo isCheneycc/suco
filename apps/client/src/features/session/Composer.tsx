@@ -1643,19 +1643,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
                   align="end"
                   onChange={changeModel}
                   request={menuRequest()}
-                  once={
-                    // A side chat answers in its own session: no other model for one message.
-                    props.thread && props.thread.origin !== "side"
-                      ? {
-                          model: turnOverrideOf(props.thread),
-                          onChoose: (model) => {
-                            if (!props.thread) return;
-                            setTurnOverride(props.thread.id, turnOverrideFor(props.thread.model, model));
-                            editor.focus();
-                          },
-                        }
-                      : undefined
-                  }
                 />
               )}
             </If>
