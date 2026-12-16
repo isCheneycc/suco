@@ -14,7 +14,7 @@ const file = (path: string) => ({
 });
 test("v30 manifests reject absolute, ambiguous or colliding paths, links and missing entries", () => {
   assert.ok(ArtifactDraft.safeParse({ entryPath: "index.html", entries: [file("index.html")] }).success);
-  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 31, maxProtocolVersion: 31 });
+  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 34, maxProtocolVersion: 34 });
   for (const path of ["/x", "C:/x", "a//b", "../file", "a/./file", "x/..", "x\\y", "a\0b", "a\nb", "./x", "foo/"]) {
     assert.equal(ArtifactDraft.safeParse({ entryPath: path, entries: [file(path)] }).success, false, path);
   }
@@ -44,4 +44,14 @@ test("v30 manifests reject absolute, ambiguous or colliding paths, links and mis
     }).success,
     false,
   );
+});
+
+test("v34 preview supports explicit selection and bound renewal only, never absolute path requests", () => {
+  const params = RpcMethods["preview.openFile"].params;
+  const ok = (source: unknown) => params.safeParse({ threadId: "t", source }).success;
+  assert.ok(ok({ kind: "pick" }));
+  assert.ok(!ok({ kind: "pick", path: "/tmp/file" }));
+  assert.ok(!ok({ kind: "external", path: "/tmp/file" }));
+  assert.ok(!ok({ kind: "workspace", workspaceId: "w", path: "../file", revision: "a".repeat(64) }));
+  assert.ok(!ok({ kind: "workspace", workspaceId: "w", path: "/tmp/file", revision: "a".repeat(64) }));
 });

@@ -2,14 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   CommandAction,
+  formatHostTurnError,
+  HOST_TURN_ERROR_CODES,
   ItemContent,
   ModelInfo,
   ModelSelection,
   modelMention,
   modelMentionsIn,
+  parseHostTurnError,
   PICKED_MODEL_PATTERN,
   ProviderId,
   ProviderSnapshot,
+  RpcError,
+  RpcMethods,
+  RuntimeRequest,
   Settings,
   SettingsPatch,
   SideAnchor,
@@ -355,4 +361,154 @@ test("TitleModel and Settings.titleModel parse null, off, ModelSelection, and le
   assert.equal(SettingsPatch.parse({ titleModel: "off" }).titleModel, "off");
   assert.deepEqual(SettingsPatch.parse({ titleModel: custom }).titleModel, custom);
   assert.equal(SettingsPatch.safeParse({ titleModel: "auto" }).success, false);
+});
+
+test("Host i18n structured protocol extensions are optional and backward compatible", () => {
+  const withStructuredProvider = ProviderSnapshot.parse({
+    provider: "antigravity",
+    displayName: "Antigravity",
+    status: { state: "checking" },
+    update: {
+      latestVersion: "1.6.0",
+      hasUpdate: true,
+      canUpdate: false,
+      reason: "legacy reason",
+      reasonCode: "homebrew",
+      reasonParams: { path: "/opt/homebrew/bin/agy" },
+      checkedAt: 100,
+      error: null,
+      errorCode: "invalid_version_format",
+      errorParams: { url: "https://example.invalid/manifest.json" },
+    },
+    models: null,
+    commands: null,
+    plugins: null,
+    discoveryError: null,
+    quota: null,
+    capabilities: {
+      steer: true,
+      planMode: true,
+      contextBreakdown: false,
+      promptSuggestions: false,
+      ultracode: false,
+      mcpStatus: false,
+      mcpStatusHint: "legacy hint",
+      mcpStatusHintCode: "antigravity_acp_unsupported",
+      nativeModes: { full: "default (会话内自动批准)" },
+      nativeModeDescriptors: { full: { mode: "default", noteCode: "session_auto_approve" } },
+    },
+    updatedAt: 100,
+  });
+  assert.equal(withStructuredProvider.capabilities.mcpStatusHintCode, "antigravity_acp_unsupported");
+  assert.deepEqual(withStructuredProvider.capabilities.nativeModeDescriptors?.full, {
+    mode: "default",
+    noteCode: "session_auto_approve",
+  });
+  assert.equal(withStructuredProvider.update?.reasonCode, "homebrew");
+  assert.deepEqual(withStructuredProvider.update?.reasonParams, { path: "/opt/homebrew/bin/agy" });
+  assert.equal(withStructuredProvider.update?.errorCode, "invalid_version_format");
+
+  // export.markdown accepts omitted or explicit locale and rejects unknown values.
+  assert.deepEqual(RpcMethods["export.markdown"].params.parse({ directory: "/tmp" }), { directory: "/tmp" });
+  assert.deepEqual(RpcMethods["export.markdown"].params.parse({ directory: "/tmp", locale: "en" }), {
+    directory: "/tmp",
+    locale: "en",
+  });
+  assert.equal(RpcMethods["export.markdown"].params.safeParse({ directory: "/tmp", locale: "fr" }).success, false);
+
+  // preview.openFile pick accepts omitted or explicit title and rejects empty / lone-surrogate / overlong titles.
+  assert.deepEqual(RpcMethods["preview.openFile"].params.parse({ threadId: "t1", source: { kind: "pick" } }), {
+    threadId: "t1",
+    source: { kind: "pick" },
+  });
+  assert.deepEqual(
+    RpcMethods["preview.openFile"].params.parse({
+      threadId: "t1",
+      source: { kind: "pick", title: "Preview External File…" },
+    }),
+    { threadId: "t1", source: { kind: "pick", title: "Preview External File…" } },
+  );
+  assert.equal(
+    RpcMethods["preview.openFile"].params.safeParse({ threadId: "t1", source: { kind: "pick", title: "" } }).success,
+    false,
+  );
+  assert.equal(
+    RpcMethods["preview.openFile"].params.safeParse({
+      threadId: "t1",
+      source: { kind: "pick", title: "bad\uD800title" },
+    }).success,
+    false,
+  );
+  assert.equal(
+    RpcMethods["preview.openFile"].params.safeParse({
+      threadId: "t1",
+      source: { kind: "pick", title: "x".repeat(201) },
+    }).success,
+    false,
+  );
+
+  // UserInputQuestion accepts omitted or structured questionFallback.
+  const userInput = RuntimeRequest.parse({
+    kind: "user_input",
+    questions: [
+      { id: "q1", question: "问题 1", questionFallback: { kind: "question_number", number: 1 }, mode: "single" },
+      { id: "q2", question: "请输入回复", questionFallback: { kind: "reply_prompt" }, mode: "text" },
+      { id: "q3", question: "Explicit question", mode: "text" },
+    ],
+  });
+  assert.equal(userInput.kind, "user_input");
+  assert.deepEqual(userInput.questions[0]?.questionFallback, { kind: "question_number", number: 1 });
+  assert.deepEqual(userInput.questions[1]?.questionFallback, { kind: "reply_prompt" });
+  assert.equal(userInput.questions[2]?.questionFallback, undefined);
+
+  // RpcError accepts omitted or explicit reasonParams.
+  assert.equal(RpcError.parse({ code: "invalid_params", message: "err" }).reasonParams, undefined);
+  assert.deepEqual(
+    RpcError.parse({
+      code: "invalid_params",
+      message: "err",
+      reason: "provider_update_active_sessions",
+      reasonParams: { name: "Codex", count: 2 },
+    }).reasonParams,
+    { name: "Codex", count: 2 },
+  );
+
+  // Host turn error marker round-trips canonical English and legacy Chinese forms losslessly (whitespace, multiline, nested parens).
+  const rawDetail = " 401\n   (trace (nested))\n";
+  const formatted = formatHostTurnError(HOST_TURN_ERROR_CODES.antigravityAuthExpired, rawDetail);
+  assert.deepEqual(parseHostTurnError(formatted), {
+    code: "antigravity_auth_expired",
+    detail: rawDetail,
+  });
+  assert.deepEqual(parseHostTurnError(formatHostTurnError(HOST_TURN_ERROR_CODES.antigravityAuthExpired, "   ")), {
+    code: "antigravity_auth_expired",
+    detail: "   ",
+  });
+  assert.deepEqual(parseHostTurnError(formatHostTurnError(HOST_TURN_ERROR_CODES.antigravityAuthExpired, "")), {
+    code: "antigravity_auth_expired",
+    detail: "",
+  });
+  assert.deepEqual(parseHostTurnError(formatHostTurnError(HOST_TURN_ERROR_CODES.antigravityAuthExpired, null)), {
+    code: "antigravity_auth_expired",
+    detail: "",
+  });
+  assert.deepEqual(
+    parseHostTurnError("Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（401 unauthenticated）"),
+    { code: "antigravity_auth_expired", detail: "401 unauthenticated" },
+  );
+  assert.equal(parseHostTurnError("raw upstream error"), null);
+
+  // thread.fork accepts omitted or explicit locale while staying backward-compatible.
+  const forkBase = {
+    commandId: "cmd-fork-1",
+    threadId: "f1",
+    sourceThreadId: "t1",
+    throughTurnId: "turn-1",
+    title: "",
+    asChild: false,
+  };
+  assert.equal(RpcMethods["thread.fork"].params.parse(forkBase).locale, undefined);
+  assert.equal(RpcMethods["thread.fork"].params.parse({ ...forkBase, locale: "en" }).locale, "en");
+  assert.equal(RpcMethods["thread.fork"].params.parse({ ...forkBase, locale: "zh-CN" }).locale, "zh-CN");
+  assert.equal(RpcMethods["thread.fork"].params.safeParse({ ...forkBase, locale: "fr" }).success, false);
 });

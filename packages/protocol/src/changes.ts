@@ -97,6 +97,14 @@ export const ChangedFile = z.object({
 });
 export type ChangedFile = z.infer<typeof ChangedFile>;
 
+export const GitChangesSummary = z.strictObject({
+  total: z.number().int().nonnegative(),
+  mine: z.number().int().nonnegative(),
+  /** Binary files contribute no lines. Unknown totals are never reported as zero. */
+  added: z.number().int().nonnegative().nullable(),
+  removed: z.number().int().nonnegative().nullable(),
+});
+
 /**
  * The uncommitted changes in a conversation's project folder. `noProject`: a conversation without a project (its
  * scratch folder is not the user's work); `notRepo`: the folder is in no git repository.
@@ -104,17 +112,28 @@ export type ChangedFile = z.infer<typeof ChangedFile>;
 export const GitChanges = z.discriminatedUnion("state", [
   z.object({ state: z.literal("noProject") }),
   z.object({ state: z.literal("notRepo") }),
-  z.object({
-    state: z.literal("ready"),
-    /** The repository's top folder; `live.gitChanged` names it. */
-    top: z.string(),
-    branch: z.string().nullable(),
-    head: z.string().nullable(),
-    files: z.array(ChangedFile),
-    /** Every changed file in the folder; `truncated`: more than `files` lists. */
-    total: z.number().int().nonnegative(),
-    truncated: z.boolean(),
-  }),
+  z
+    .object({
+      state: z.literal("ready"),
+      /** The repository's top folder; `live.gitChanged` names it. */
+      top: z.string(),
+      branch: z.string().nullable(),
+      head: z.string().nullable(),
+      files: z.array(ChangedFile).max(GIT_CHANGES_MAX_FILES),
+      summary: GitChangesSummary,
+      /** Every changed file in the folder; `truncated`: more than `files` lists. */
+      total: z.number().int().nonnegative(),
+      truncated: z.boolean(),
+    })
+    .refine(
+      ({ total, summary, files, truncated }) =>
+        total === summary.total &&
+        summary.mine <= total &&
+        files.length === Math.min(total, GIT_CHANGES_MAX_FILES) &&
+        truncated === total > files.length &&
+        files.filter((f) => f.mine).length <= summary.mine &&
+        summary.mine <= total - files.filter((f) => !f.mine).length,
+    ),
 ]);
 export type GitChanges = z.infer<typeof GitChanges>;
 

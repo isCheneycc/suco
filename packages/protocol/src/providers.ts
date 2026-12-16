@@ -142,6 +142,18 @@ export const ProviderSetup = z.object({
 });
 export type ProviderSetup = z.infer<typeof ProviderSetup>;
 
+export const McpStatusHintCode = z.enum(["antigravity_acp_unsupported"]);
+export type McpStatusHintCode = z.infer<typeof McpStatusHintCode>;
+
+export const NativeModeNoteCode = z.enum(["session_auto_approve"]);
+export type NativeModeNoteCode = z.infer<typeof NativeModeNoteCode>;
+
+export const NativeModeDescriptor = z.object({
+  mode: z.string(),
+  noteCode: NativeModeNoteCode.optional(),
+});
+export type NativeModeDescriptor = z.infer<typeof NativeModeDescriptor>;
+
 export const ProviderCapabilities = z.object({
   steer: z.boolean(),
   planMode: z.boolean(),
@@ -158,8 +170,12 @@ export const ProviderCapabilities = z.object({
   mcpStatus: z.boolean().default(true),
   /** Short hint shown in the overview MCP section when `mcpStatus` is `false`. */
   mcpStatusHint: z.string().optional(),
+  /** Structured hint code for the overview MCP section when `mcpStatus` is `false`; clients translate locally. */
+  mcpStatusHintCode: McpStatusHintCode.optional(),
   /** Provider-native permission mode labels shown in Settings (`PermissionMode` → native description). */
   nativeModes: z.partialRecord(PermissionMode, z.string()).optional(),
+  /** Structured native permission-mode descriptors (`PermissionMode` → raw CLI mode + optional translatable note). */
+  nativeModeDescriptors: z.partialRecord(PermissionMode, NativeModeDescriptor).optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 
@@ -174,6 +190,32 @@ export const ProviderInstallKind = z.enum([
 ]);
 export type ProviderInstallKind = z.infer<typeof ProviderInstallKind>;
 
+export const ProviderUpdateReasonCode = z.enum([
+  "homebrew",
+  "external_or_readonly",
+  "not_standalone_binary",
+  "not_writable_manual",
+  "managed_global",
+  "managed_project",
+  "managed_env",
+  "managed_by",
+  "npm_not_found",
+  "dir_not_writable_manual",
+  "npm_unconfirmed",
+  "npm_global_not_writable",
+  "external_tool",
+  "project_launcher_script",
+  "not_writable_tool",
+  "unsupported_path",
+]);
+export type ProviderUpdateReasonCode = z.infer<typeof ProviderUpdateReasonCode>;
+
+export const ProviderUpdateErrorCode = z.enum(["unsupported_platform", "invalid_version_format"]);
+export type ProviderUpdateErrorCode = z.infer<typeof ProviderUpdateErrorCode>;
+
+export const StructuredTextParams = z.record(z.string(), z.union([z.string(), z.number()]));
+export type StructuredTextParams = z.infer<typeof StructuredTextParams>;
+
 /** Result of checking upstream release channels and local install writability for a provider CLI. */
 export const ProviderUpdateInfo = z.object({
   latestVersion: z.string().nullable(),
@@ -184,9 +226,17 @@ export const ProviderUpdateInfo = z.object({
   updateCommand: z.string().nullable().optional(),
   /** Human-readable explanation when `canUpdate` is `false` (names the actual executable path and install source). */
   reason: z.string().nullable().optional(),
+  /** Structured reason code when `canUpdate` is `false`; clients translate locally using `reasonParams`. */
+  reasonCode: ProviderUpdateReasonCode.nullable().optional(),
+  /** Interpolation parameters paired with `reasonCode` (e.g. `path`, `manager`). */
+  reasonParams: StructuredTextParams.nullable().optional(),
   checkedAt: Timestamp,
   /** Raw error from upstream version check when the check failed; never swallowed. */
   error: z.string().nullable().optional(),
+  /** Structured error code when upstream version check failed with a known Host-generated error. */
+  errorCode: ProviderUpdateErrorCode.nullable().optional(),
+  /** Interpolation parameters paired with `errorCode` (e.g. `target`, `url`). */
+  errorParams: StructuredTextParams.nullable().optional(),
 });
 export type ProviderUpdateInfo = z.infer<typeof ProviderUpdateInfo>;
 

@@ -220,8 +220,12 @@ export const ContentTarget = z
     ref: ResourceRef,
     purpose: z.enum(["image", "download"]),
     filePath: ResourcePath.optional(),
+    live: z.strictObject({ threadId: Id, revision: Digest }).optional(),
   })
-  .refine(({ ref, filePath }) => filePath === undefined || ref.kind === "artifact_revision");
+  .refine(({ ref, filePath }) => filePath === undefined || ref.kind === "artifact_revision")
+  .refine(
+    ({ ref, purpose, live }) => !live || (purpose === "download" && ref.kind === "workspace_file" && !ref.digest),
+  );
 export type ContentTarget = z.infer<typeof ContentTarget>;
 export const AnnotationInput = Annotation.pick({ filePath: true, body: true })
   .extend({ anchor: AnnotationAnchor })

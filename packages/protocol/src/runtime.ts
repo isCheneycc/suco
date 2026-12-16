@@ -69,10 +69,18 @@ export type UserInputOption = z.infer<typeof UserInputOption>;
 export const UserInputMode = z.enum(["single", "multiple", "text"]);
 export type UserInputMode = z.infer<typeof UserInputMode>;
 
+export const UserInputQuestionFallback = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("question_number"), number: z.number().int().positive() }),
+  z.object({ kind: z.literal("reply_prompt") }),
+]);
+export type UserInputQuestionFallback = z.infer<typeof UserInputQuestionFallback>;
+
 export const UserInputQuestion = z.object({
   id: UserInputId,
   header: text().max(USER_INPUT_LABEL_MAX_LENGTH).nullable().default(null),
   question: text().min(1).max(USER_INPUT_TEXT_MAX_LENGTH),
+  /** Present only when the Host synthesized a fallback `question` because the provider omitted a title/description. */
+  questionFallback: UserInputQuestionFallback.optional(),
   mode: UserInputMode,
   options: z.array(UserInputOption).max(USER_INPUT_OPTIONS_MAX).default([]),
   allowOther: z.boolean().default(false),

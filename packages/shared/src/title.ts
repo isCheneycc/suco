@@ -33,21 +33,50 @@ export function cleanGeneratedTitle(answer: string): string {
   return firstChars(bare, GENERATED_TITLE_MAX_LENGTH);
 }
 
-/** Suffix added to a fork's title from its source's when the user gave none. */
-export const FORK_TITLE_SUFFIX = "（分叉）";
+/** Supported locales for default fork title generation (defaults to `"zh-CN"`). */
+export type ForkTitleLocale = "zh-CN" | "en";
 
-/**
- * The title of a fork the user left untitled: its source's with `FORK_TITLE_SUFFIX`, the source's cut (never inside
- * a character) so both fit `maxLength` UTF-16 units; `""` for an untitled source (named then as a new conversation).
- */
-export function forkTitle(sourceTitle: string, maxLength = 200): string {
-  const title = sourceTitle.trim();
-  if (title === "") return "";
-  const room = maxLength - FORK_TITLE_SUFFIX.length;
+/** Suffix added to a fork's title from its source's when the user gave none (zh-CN). */
+export const FORK_TITLE_SUFFIX = "（分叉）";
+/** Suffix added to a fork's title from its source's when the user gave none (en). */
+export const FORK_TITLE_SUFFIX_EN = " (Fork)";
+
+const TRAILING_FORK_SUFFIX = /(?:\s*（分叉）|\s+\(Fork\))+$/i;
+const SOLE_FORK_SUFFIX = /^(?:（分叉）|\(Fork\))(?:\s*(?:（分叉）|\(Fork\)))*$/i;
+
+export function forkTitleSuffix(locale?: ForkTitleLocale): string {
+  return locale === "en" ? FORK_TITLE_SUFFIX_EN : FORK_TITLE_SUFFIX;
+}
+
+function sliceCodePoints(text: string, maxLength: number): string {
+  if (maxLength <= 0) return "";
   let kept = "";
-  for (const ch of title) {
-    if (kept.length + ch.length > room) break;
+  for (const ch of text) {
+    if (kept.length + ch.length > maxLength) break;
     kept += ch;
   }
-  return `${kept.trimEnd()}${FORK_TITLE_SUFFIX}`;
+  return kept;
+}
+
+/**
+ * The title of a fork the user left untitled: its source's with the creation locale's fork suffix
+ * (`（分叉）` or ` (Fork)`), stripping any existing trailing fork suffix to prevent stacking (including after
+ * truncation), and cutting the source (never inside a character) so both fit `maxLength` UTF-16 units; `""` for an
+ * untitled source.
+ */
+export function forkTitle(sourceTitle: string, maxLength = 200, locale?: ForkTitleLocale): string {
+  if (maxLength <= 0) return "";
+  const title = sourceTitle.trim();
+  if (title === "") return "";
+  if (SOLE_FORK_SUFFIX.test(title)) return sliceCodePoints(title, maxLength);
+  const stripped = title.replace(TRAILING_FORK_SUFFIX, "").trimEnd();
+  if (stripped === "") return sliceCodePoints(title, maxLength);
+  const suffix = forkTitleSuffix(locale);
+  const room = maxLength - suffix.length;
+  if (room <= 0) return sliceCodePoints(title, maxLength);
+  const cut = sliceCodePoints(stripped, room).trimEnd();
+  if (cut === "" || SOLE_FORK_SUFFIX.test(cut)) return cut || sliceCodePoints(title, maxLength);
+  const normalized = cut.replace(TRAILING_FORK_SUFFIX, "").trimEnd();
+  if (normalized === "") return cut;
+  return `${normalized}${suffix}`;
 }

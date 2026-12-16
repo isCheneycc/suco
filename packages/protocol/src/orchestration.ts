@@ -22,7 +22,7 @@ import { EnvironmentId } from "./host.ts";
 import { ClientCommandId, Id, Timestamp } from "./ids.ts";
 import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage } from "./runtime.ts";
-import { DEFAULT_SETTINGS, Settings, SettingsPatch } from "./settings.ts";
+import { DEFAULT_SETTINGS, Settings, SettingsPatch, UiLocale } from "./settings.ts";
 import {
   PARENT_REPORT_SUMMARY_MAX_LENGTH,
   SCOPE_PATHS_MAX,
@@ -188,6 +188,8 @@ export const Thread = z.object({
    * instead of under its project. `null`: in none, and for every thread made (a fork or a child too) until moved.
    */
   groupId: Id.nullable().default(null),
+  /** Original side-chat id when this child conversation was created via `side.promote` (R1-5). */
+  promotedFromSideId: Id.nullable().optional(),
   createdAt: Timestamp,
   updatedAt: Timestamp,
 });
@@ -258,6 +260,8 @@ export const QueueRestoreEntry = z.object({
   pauseReason: PauseReason.nullable(),
   /** The model it was sent to for one turn (`thread.sendMessage` `modelOverride`), when it was. */
   modelOverride: ModelSelection.nullable().optional(),
+  /** Permission mode constraint carried when originally queued (R1-4). */
+  expectedPermissionMode: PermissionMode.nullable().optional(),
 });
 export type QueueRestoreEntry = z.infer<typeof QueueRestoreEntry>;
 
@@ -371,6 +375,11 @@ const clientCommandSchemas = [
      * instead). The thread's own model given here is a plain message.
      */
     modelOverride: ModelSelection.optional(),
+    /**
+     * Optional atomic precondition: when set, the Host rejects with `permission_mode_changed` unless the
+     * thread's current `permissionMode` matches.
+     */
+    expectedPermissionMode: PermissionMode.optional(),
   }),
   z.object({ type: z.literal("queue.edit"), threadId: Id, messageId: Id, text: MessageBody }),
   /**
@@ -385,8 +394,21 @@ const clientCommandSchemas = [
    * commands are never steered.
    */
   z.object({ type: z.literal("queue.sendNow"), threadId: Id, messageId: Id }),
-  /** Un-pauses entries paused by stop or a Host restart and starts the first when idle. */
-  z.object({ type: z.literal("queue.resume"), threadId: Id }),
+  /** Un-pauses entries paused by stop, permission change, archive or a Host restart and starts the first when idle. */
+  z.object({
+    type: z.literal("queue.resume"),
+    threadId: Id,
+    /**
+     * Optional explicit scope of held entry IDs confirmed by the user. When omitted, the Host refuses cross-mode
+     * rebinding of protected entries (`permission_mode_changed`) so late-arriving paused entries cannot piggyback.
+     */
+    entryIds: z.array(Id).optional(),
+    /**
+     * Optional permission mode confirmed by the user when resuming protected entries: must match
+     * `thread.permissionMode`, and protected entries remain constrained to this mode until run.
+     */
+    expectedPermissionMode: PermissionMode.optional(),
+  }),
   /**
    * Undoes withdrawing or clearing the user's queued messages: each comes back where it was, a held one
    * held again; an idle thread starts the first that may run. One already back is left as it is. A place taken
@@ -655,6 +677,7 @@ const internalCommandSchemas = [
     throughTurnId: Id,
     title: ThreadTitle,
     asChild: z.boolean(),
+    locale: UiLocale.optional(),
     conversations: z.array(NativeCut).max(NATIVE_CUTS_MAX),
   }),
   /**
@@ -828,6 +851,12 @@ export const CommandRejectionCode = z.enum([
   "report_refused",
   /** The turn reported to the parent already: one report per turn. */
   "already_reported_in_turn",
+  /** `thread.sendMessage` / `queue.resume` refused because `thread.permissionMode` no longer matches `expectedPermissionMode`. */
+  "permission_mode_changed",
+  /** Persisted Host settings row is unreadable or structurally invalid; refusing silent overwrite. */
+  "settings_corrupt",
+  /** Persisted Host settings row uses a newer `schemaVersion` than this Host supports; refusing silent overwrite. */
+  "settings_unsupported_version",
 ]);
 export type CommandRejectionCode = z.infer<typeof CommandRejectionCode>;
 
@@ -961,7 +990,7 @@ const eventSchemas = [
   event("task.created", z.object({ task: Task })),
   /** The task as it now is (status, generation, summary). */
   event("task.changed", z.object({ task: Task })),
-  event("settings.changed", z.object({ settings: Settings })),
+  event("settings.changed", z.object({ settings: Settings, patch: SettingsPatch.optional() })),
   event("queue.added", z.object({ entry: QueueEntry })),
   /** `references`: what the entry still references (markers removed from the text drop theirs). */
   event(
@@ -973,7 +1002,15 @@ const eventSchemas = [
   /** Back to the front of the queue, no longer steering (a pause set meanwhile stays). */
   event("queue.steerFailed", z.object({ threadId: Id, entryId: Id, position: z.number().int() })),
   event("queue.paused", z.object({ threadId: Id, entryIds: z.array(Id), pausedAt: Timestamp, reason: PauseReason })),
-  event("queue.resumed", z.object({ threadId: Id, entryIds: z.array(Id) })),
+  event(
+    "queue.resumed",
+    z.object({
+      threadId: Id,
+      entryIds: z.array(Id),
+      /** Permission mode confirmed for protected entries resumed by this event (preserved across subsequent switches). */
+      confirmedPermissionMode: PermissionMode.optional(),
+    }),
+  ),
   /**
    * A turn was committed with its user message. When the message came from the queue, the entry with the
    * message's id is gone.

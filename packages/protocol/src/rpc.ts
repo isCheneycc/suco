@@ -14,8 +14,9 @@ import {
   THREAD_HISTORY_MAX_ITEMS,
   ViewHistory,
 } from "./orchestration.ts";
-import { TaskChanges, GitChanges, GitFileDiff, RelativeFilePath } from "./changes.ts";
+import { TaskChanges, ChangedFile, GitChanges, GitFileDiff, RelativeFilePath } from "./changes.ts";
 import {
+  ResourcePath,
   ResourceRef,
   ResourceActionIntent,
   LocalResourceResolution,
@@ -33,8 +34,13 @@ import {
   ArtifactRevision,
   UserInputRef,
 } from "./resources.ts";
-import { McpServer, ProviderId, ProviderSnapshot } from "./providers.ts";
-import { isWellFormedText } from "./text.ts";
+import { McpServer, ProviderId, ProviderSnapshot, StructuredTextParams } from "./providers.ts";
+import { UiLocale } from "./settings.ts";
+import { isWellFormedText, text } from "./text.ts";
+
+/** Supported locales for Host-generated exports (defaults to `"zh-CN"` when omitted). */
+export const ExportLocale = UiLocale;
+export type ExportLocale = UiLocale;
 
 // WebSocket messages. One connection per client carries every request and subscription;
 // each frame the Host sends must stay below 8 MiB or NSH drops the whole connection.
@@ -105,6 +111,19 @@ export type WorktreeStatus = z.infer<typeof WorktreeStatus>;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Client → Host frames above this are refused by the Host's WebSocket server. */
 export const MAX_CLIENT_FRAME_BYTES = 1024 * 1024;
+export const FILE_PREVIEW_BYTES = 512 * 1024;
+export const FileEntry = z.object({
+  name: z.string().min(1).max(255),
+  path: ResourcePath,
+  directory: z.boolean(),
+  symlink: z.boolean(),
+  size: z.int().nonnegative(),
+});
+export type FileEntry = z.infer<typeof FileEntry>;
+const FileRevision = z.string().regex(/^[a-f0-9]{64}$/);
+const DirectoryCursor = z.int().nonnegative();
+const FileAddress = z.strictObject({ threadId: Id, path: ResourcePath });
+const FileMetadata = z.object({ revision: FileRevision, size: z.int().nonnegative(), mime: z.string().max(200) });
 export const FILE_SEARCH_MAX_RESULTS = 200;
 /** The most of a task's diff one response carries, well under the frame limit. */
 export const TASK_CHANGES_MAX_BYTES = 2 * 1024 * 1024;
@@ -344,6 +363,49 @@ export const RpcMethods = {
     params: z.object({ threadId: Id, requestId: Id }),
     result: z.object({ paused: z.boolean() }),
   },
+  "files.context": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id }),
+    result: z.object({
+      workspaceId: Id,
+      environmentId: EnvironmentId,
+      checkoutId: Id,
+      name: z.string(),
+      git: z.boolean(),
+    }),
+  },
+  "files.listDir": {
+    scope: "read",
+    params: z.strictObject({
+      threadId: Id,
+      dir: z.union([z.literal(""), ResourcePath]),
+      cursor: DirectoryCursor.optional(),
+      limit: z.int().min(1).max(256).optional(),
+    }),
+    result: z.object({ entries: z.array(FileEntry).max(256), cursor: DirectoryCursor.nullable() }),
+  },
+  "files.stat": {
+    scope: "read",
+    params: FileAddress,
+    result: z.discriminatedUnion("exists", [
+      z.object({ exists: z.literal(false) }),
+      FileMetadata.extend({ exists: z.literal(true), kind: z.enum(["file", "directory", "symlink", "other"]) }),
+    ]),
+  },
+  "files.read": {
+    scope: "read",
+    params: FileAddress.extend({ ifRevision: FileRevision.optional() }),
+    result: z.union([
+      z.strictObject({ notModified: z.literal(true) }),
+      z.strictObject({ missing: z.literal(true) }),
+      FileMetadata.extend({ binary: z.literal(true) }),
+      FileMetadata.extend({
+        binary: z.literal(false),
+        text: z.string().max(FILE_PREVIEW_BYTES),
+        truncated: z.boolean(),
+      }),
+    ]),
+  },
   /**
    * Files of the thread's working directory (its project, or its scratch directory) matching `query`, best first
    * (`@` files). Paths are relative, with `/`. `truncated`: the directory has more files than the index
@@ -357,6 +419,8 @@ export const RpcMethods = {
       projectId: Id.nullable(),
       query: z.string().max(500),
       limit: z.number().int().min(1).max(FILE_SEARCH_MAX_RESULTS),
+      /** Bypass the short-lived listing cache (e.g. on focus/workspace change/retry refresh). */
+      fresh: z.boolean().optional(),
     }),
     result: z.object({ paths: z.array(z.string()), truncated: z.boolean() }),
   },
@@ -387,6 +451,7 @@ export const RpcMethods = {
       messages: z.number().int().nonnegative(),
       files: UndoPreview.nullable(),
       filesUnavailable: z.string().nullable(),
+      filesUnavailableReason: z.string().nullable().optional(),
       frozenRestore: FrozenRestore.nullable(),
     }),
   },
@@ -446,6 +511,7 @@ export const RpcMethods = {
       throughTurnId: Id.nullable(),
       title: z.string().max(200),
       asChild: z.boolean(),
+      locale: UiLocale.optional(),
     }),
     result: z.object({ throughTurnId: Id }),
   },
@@ -477,20 +543,36 @@ export const RpcMethods = {
     params: z.object({ taskId: Id }),
     result: TaskChanges,
   },
-  /**
-   * The overview's Git section: the branch and uncommitted changes of the repository the thread works
-   * in, `null` outside a repository. The Host then watches its `.git` and says when it changes (`live.gitChanged`).
-   */
+  /** Default checkout for a new session. The Host resolves the project, never a client-supplied path. */
+  "git.branchInfo": {
+    scope: "read",
+    params: z.strictObject({ projectId: Id }),
+    result: z
+      .strictObject({ branch: z.string().nullable(), head: z.string().nullable(), atRoot: z.boolean() })
+      .nullable(),
+  },
+  /** The overview's Git section, null outside a repository. This read does not subscribe. */
   "git.status": {
     scope: "read",
     params: z.object({ threadId: Id }),
     result: GitStatus.nullable(),
   },
+  /** Idempotent per live socket and thread. Disable or close the stream to release the lease. */
+  "git.watchChanges": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id, workspaceId: Id, enabled: z.boolean() }),
+    result: z.strictObject({ top: z.string().nullable() }),
+  },
+  /** Exact current path, regardless of list truncation. Null only for an unchanged file. */
+  "git.fileChange": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id, workspaceId: Id, path: RelativeFilePath }),
+    result: ChangedFile.nullable(),
+  },
   /**
    * The "改动" Tab: the uncommitted changes in the thread's project folder, as git reports them against
    * HEAD (untracked files that are not ignored included), at most `GIT_CHANGES_MAX_FILES` of them, each with the
-   * conversations that changed it (`file_touches`). Read-only; the Host watches the repository's `.git` from then on
-   * (`live.gitChanged`). Fails with git's own error when git cannot read the folder.
+   * conversations that changed it (`file_touches`). The summary covers all files before truncation. Fails with git's own error when git cannot read the folder.
    */
   "git.changes": {
     scope: "read",
@@ -504,7 +586,12 @@ export const RpcMethods = {
    */
   "git.fileDiff": {
     scope: "read",
-    params: z.object({ threadId: Id, path: RelativeFilePath, oldPath: RelativeFilePath.nullable().optional() }),
+    params: z.strictObject({
+      threadId: Id,
+      workspaceId: Id,
+      path: RelativeFilePath,
+      oldPath: RelativeFilePath.nullable().optional(),
+    }),
     result: GitFileDiff,
   },
   /**
@@ -539,7 +626,7 @@ export const RpcMethods = {
    */
   "export.markdown": {
     scope: "export",
-    params: z.object({ directory: z.string().min(1).max(4096) }),
+    params: z.object({ directory: z.string().min(1).max(4096), locale: ExportLocale.optional() }),
     result: z.object({ folder: z.string(), files: z.number().int().nonnegative() }),
   },
   /** Keeps a copy of a local file (dropped or pasted from the file manager) as an attachment. */
@@ -581,6 +668,31 @@ export const RpcMethods = {
     scope: "write",
     params: z.strictObject({ commandId: ClientCommandId, annotationId: z.uuid(), status: Annotation.shape.status }),
     result: z.strictObject({}),
+  },
+  // No external path is accepted over RPC. Only the local system picker may introduce a file.
+  "preview.openFile": {
+    scope: "read",
+    params: z.strictObject({
+      threadId: Id,
+      source: z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("workspace"), workspaceId: Id, path: ResourcePath, revision: FileRevision }),
+        z.strictObject({ kind: z.literal("resource"), resource: ResourceRef }),
+        z.strictObject({ kind: z.literal("pick"), title: text().min(1).max(200).optional() }),
+        z.strictObject({ kind: z.literal("external"), previewSessionId: z.uuid() }),
+      ]),
+    }),
+    result: z
+      .strictObject({
+        id: z.uuid(),
+        origin: z.string().regex(/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/),
+        nonce: PreviewGrant.shape.nonce,
+        expiresAt: Timestamp,
+        name: z.string().min(1).max(4096),
+        size: z.int().nonnegative(),
+        kind: z.enum(["pdf", "image", "text", "binary"]),
+        text: z.string().max(FILE_PREVIEW_BYTES).optional(),
+      })
+      .nullable(),
   },
   "preview.createSession": {
     scope: "read",
@@ -726,10 +838,12 @@ export const RpcError = z.object({
   code: RpcErrorCode,
   message: z.string(),
   /**
-   * For `command_rejected`: the `CommandRejectionCode`. For `invalid_params`, when the client acts on why: e.g.
-   * `ATTACHMENT_FOLDER_REASON`.
+   * For `command_rejected`: the `CommandRejectionCode`. For `invalid_params` or structured Host errors, when the
+   * client acts on or localizes why: e.g. `ATTACHMENT_FOLDER_REASON`, `restore_stale`, `provider_disabled`.
    */
   reason: z.string().optional(),
+  /** Optional interpolation parameters paired with `reason` for client-side localization. */
+  reasonParams: StructuredTextParams.optional(),
 });
 export type RpcError = z.infer<typeof RpcError>;
 
@@ -790,7 +904,7 @@ export const HostMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("live.session"), session: LiveSession }),
   z.object({ type: z.literal("live.delta"), delta: LiveDelta }),
   z.object({ type: z.literal("live.mcpLogin"), result: McpLoginResult }),
-  /** Stream `live`: a repository's `.git` changed (commit, checkout, staging): refetch `git.status` for it. */
+  /** A subscribed workspace or its Git metadata changed. Refetch the inventory. */
   z.object({ type: z.literal("live.gitChanged"), top: z.string() }),
   /** Connection-level problem not tied to a request. */
   z.object({ type: z.literal("error"), error: RpcError }),

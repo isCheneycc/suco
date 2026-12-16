@@ -2,7 +2,7 @@ import { ResourceRef, ArtifactRef } from "./resources.ts";
 import { z } from "zod";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
-import { ModelSelection } from "./providers.ts";
+import { ModelSelection, PermissionMode } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus } from "./runtime.ts";
 import { isWellFormedText, text } from "./text.ts";
 
@@ -36,6 +36,47 @@ export const HOST_STOP_REASONS = {
   forceStopped: "The provider did not confirm the stop in time; Suco stopped it by force",
   providerRestarted: "The provider was restarted to force another session's stop",
 } as const;
+
+/**
+ * Structured `error` markers a Host adapter may persist on a failed turn (e.g. Antigravity auth expiry).
+ * Keeps readable English text in logs, handoffs, and older clients while allowing lazy client translation.
+ */
+export const HOST_TURN_ERROR_CODES = {
+  antigravityAuthExpired: "antigravity_auth_expired",
+} as const;
+export type HostTurnErrorCode = (typeof HOST_TURN_ERROR_CODES)[keyof typeof HOST_TURN_ERROR_CODES];
+
+const ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX = "Antigravity authentication expired; run `agy login` in your terminal";
+const ANTIGRAVITY_AUTH_EXPIRED_LEGACY_ZH = /^Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（([\s\S]*)）$/;
+
+export function formatHostTurnError(code: HostTurnErrorCode, detail?: string | null): string {
+  if (code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {
+    return detail !== undefined && detail !== null && detail.length > 0
+      ? `${ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX} (${detail})`
+      : ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX;
+  }
+  return detail && detail.length > 0 ? detail : code;
+}
+
+export function parseHostTurnError(
+  error: string | null | undefined,
+): { code: HostTurnErrorCode; detail: string } | null {
+  if (!error) return null;
+  if (error === ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX) {
+    return { code: HOST_TURN_ERROR_CODES.antigravityAuthExpired, detail: "" };
+  }
+  if (error.startsWith(`${ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX} (`) && error.endsWith(")")) {
+    return {
+      code: HOST_TURN_ERROR_CODES.antigravityAuthExpired,
+      detail: error.slice(ANTIGRAVITY_AUTH_EXPIRED_EN_PREFIX.length + 2, -1),
+    };
+  }
+  const legacy = ANTIGRAVITY_AUTH_EXPIRED_LEGACY_ZH.exec(error);
+  if (legacy) {
+    return { code: HOST_TURN_ERROR_CODES.antigravityAuthExpired, detail: legacy[1] ?? "" };
+  }
+  return null;
+}
 
 export const TurnStatus = z.enum(["pending", "running", "completed", "interrupted", "failed"]);
 export type TurnStatus = z.infer<typeof TurnStatus>;
@@ -165,6 +206,8 @@ export const Turn = z.object({
   generation: z.number().int().positive().nullable().default(null),
   /** Set when another model speaks for this turn only; `model` is then that model. */
   guest: GuestTurn.nullable().default(null),
+  /** Optional permission mode required when this turn was requested; prevents silent escalation before execution. */
+  expectedPermissionMode: PermissionMode.nullable().optional(),
   /** The provider's id for the turn, once started. */
   nativeTurnId: z.string().nullable(),
   /** Set when the user pressed stop; the turn ends once the provider confirms. */
@@ -263,10 +306,10 @@ export const Item = z.intersection(ItemMeta, ItemContent);
 export type Item = z.infer<typeof Item>;
 
 /**
- * Why a queued message waits for the user: they stopped the turn, the Host restarted, or a "send now" may or may
- * not have reached the provider (its session failed before confirming), so sending it again could repeat it.
+ * Why a queued message waits for the user: they stopped the turn, the Host restarted, a "send now" may or may
+ * not have reached the provider (its session failed before confirming), or the conversation was archived.
  */
-export const PauseReason = z.enum(["stopped", "host_restarted", "steer_uncertain"]);
+export const PauseReason = z.enum(["stopped", "host_restarted", "steer_uncertain", "archived", "permission_changed"]);
 export type PauseReason = z.infer<typeof PauseReason>;
 
 /** A message waiting for the running turn to end. */
@@ -294,6 +337,8 @@ export const QueueEntry = z.object({
   references: MessageReferences.default([]),
   /** For another model to speak in the turn it starts (an `agent` one: queued by `invite_reply`, locked as tasks are). */
   guest: GuestTurn.nullable().default(null),
+  /** Optional permission mode required when queued; pauses on permission change until user explicitly resumes. */
+  expectedPermissionMode: PermissionMode.nullable().optional(),
   createdAt: Timestamp,
 });
 export type QueueEntry = z.infer<typeof QueueEntry>;

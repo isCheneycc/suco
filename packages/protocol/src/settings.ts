@@ -6,6 +6,10 @@ import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 // (delegation permissions, retention); the client applies the rest. Every field has a default, so settings saved
 // by an older version still read.
 
+/** Supported UI locales passed to Host operations that generate localized defaults or documents. */
+export const UiLocale = z.enum(["zh-CN", "en"]);
+export type UiLocale = z.infer<typeof UiLocale>;
+
 /** What the app shows when it starts: a new conversation, or the one open when it was last used. */
 export const LaunchView = z.enum(["home", "last"]);
 /** The key that sends a message; the other one inserts a line break. */
@@ -53,6 +57,262 @@ export const Settings = z.object({
 export type Settings = z.infer<typeof Settings>;
 
 export const DEFAULT_SETTINGS: Settings = Settings.parse({});
+
+/** Schema version written to persisted Host settings rows (`settings.value`). Unversioned valid rows remain readable. */
+export const SETTINGS_SCHEMA_VERSION = 1;
+
+/** Built-in provider ids used as the conservative fallback set when `disabledProviders` or `providerPermissionModes` is malformed. */
+export const DEFAULT_KNOWN_PROVIDERS: readonly ProviderId[] = ["claude", "codex", "antigravity"];
+
+export type SettingsFieldName = keyof Settings;
+
+export type StoredSettingsInspection =
+  | {
+      status: "missing";
+      settings: Settings;
+      raw: null;
+      schemaVersion: null;
+      invalidFields: readonly SettingsFieldName[];
+      invalidProviderModes: readonly ProviderId[];
+    }
+  | {
+      status: "ok" | "partial";
+      settings: Settings;
+      raw: Readonly<Record<string, unknown>>;
+      schemaVersion: number | null;
+      invalidFields: readonly SettingsFieldName[];
+      invalidProviderModes: readonly ProviderId[];
+    }
+  | {
+      status: "corrupt";
+      settings: Settings;
+      error: string;
+      cause?: unknown;
+    }
+  | {
+      status: "unsupported_version";
+      schemaVersion: number;
+      settings: Settings;
+      error: string;
+    };
+
+/**
+ * Most conservative settings applied when the persisted `settings` row is wholly unreadable or from a newer version,
+ * so the Host can still boot safely for diagnostics and explicit `data.clear` without enabling providers or widening permissions.
+ */
+export function failSafeSettings(knownProviders: readonly ProviderId[] = DEFAULT_KNOWN_PROVIDERS): Settings {
+  const known = [...new Set(knownProviders)];
+  return {
+    ...DEFAULT_SETTINGS,
+    defaultPermissionMode: "plan",
+    providerPermissionModes: Object.fromEntries(known.map((provider) => [provider, "plan" as const])),
+    delegationPermission: "ask",
+    retention: "forever",
+    titleModel: "off",
+    disabledProviders: [...known],
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Parses a persisted Host settings row with field-level isolation and conservative security fallbacks.
+ * Distinguishes `missing`, `ok`, `partial` (field-level invalid values), `corrupt` (unreadable JSON / non-object /
+ * invalid `schemaVersion`), and `unsupported_version` (`schemaVersion > SETTINGS_SCHEMA_VERSION`).
+ */
+export function parseStoredSettings(
+  rawText: string | null,
+  knownProviders: readonly ProviderId[] = DEFAULT_KNOWN_PROVIDERS,
+): StoredSettingsInspection {
+  if (rawText === null) {
+    return {
+      status: "missing",
+      settings: {
+        ...DEFAULT_SETTINGS,
+        providerPermissionModes: { ...DEFAULT_SETTINGS.providerPermissionModes },
+        disabledProviders: [...DEFAULT_SETTINGS.disabledProviders],
+      },
+      raw: null,
+      schemaVersion: null,
+      invalidFields: [],
+      invalidProviderModes: [],
+    };
+  }
+
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(rawText);
+  } catch (cause) {
+    return {
+      status: "corrupt",
+      settings: failSafeSettings(knownProviders),
+      error: `invalid settings JSON: ${cause instanceof Error ? cause.message : String(cause)}`,
+      cause,
+    };
+  }
+
+  if (!isPlainObject(parsedJson)) {
+    return {
+      status: "corrupt",
+      settings: failSafeSettings(knownProviders),
+      error: "stored settings must be a JSON object",
+    };
+  }
+
+  let schemaVersion: number | null = null;
+  if (Object.hasOwn(parsedJson, "schemaVersion")) {
+    const version = parsedJson.schemaVersion;
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 1) {
+      return {
+        status: "corrupt",
+        settings: failSafeSettings(knownProviders),
+        error: `invalid settings schemaVersion: ${JSON.stringify(version)}`,
+      };
+    }
+    if (version > SETTINGS_SCHEMA_VERSION) {
+      return {
+        status: "unsupported_version",
+        schemaVersion: version,
+        settings: failSafeSettings(knownProviders),
+        error: `unsupported settings schemaVersion ${version} (supported: ${SETTINGS_SCHEMA_VERSION})`,
+      };
+    }
+    schemaVersion = version;
+  }
+
+  const known = [...new Set(knownProviders)];
+  const invalidFields: SettingsFieldName[] = [];
+  const invalidProviderModes: ProviderId[] = [];
+
+  const readField = <K extends SettingsFieldName>(
+    key: K,
+    schema: z.ZodType<Settings[K]>,
+    missingDefault: Settings[K],
+    invalidFallback: Settings[K],
+  ): Settings[K] => {
+    if (!Object.hasOwn(parsedJson, key)) return missingDefault;
+    const result = schema.safeParse(parsedJson[key]);
+    if (result.success) return result.data;
+    invalidFields.push(key);
+    return invalidFallback;
+  };
+
+  const launchView = readField("launchView", LaunchView, DEFAULT_SETTINGS.launchView, DEFAULT_SETTINGS.launchView);
+  const defaultModel = readField(
+    "defaultModel",
+    ModelSelection.nullable(),
+    DEFAULT_SETTINGS.defaultModel,
+    DEFAULT_SETTINGS.defaultModel,
+  );
+  const defaultProjectId = readField(
+    "defaultProjectId",
+    Id.nullable(),
+    DEFAULT_SETTINGS.defaultProjectId,
+    DEFAULT_SETTINGS.defaultProjectId,
+  );
+  const sendKey = readField("sendKey", SendKey, DEFAULT_SETTINGS.sendKey, DEFAULT_SETTINGS.sendKey);
+  const stayInMenuBar = readField(
+    "stayInMenuBar",
+    z.boolean(),
+    DEFAULT_SETTINGS.stayInMenuBar,
+    DEFAULT_SETTINGS.stayInMenuBar,
+  );
+  // Conservative security fallbacks when present but invalid: never widen permissions, retention, or auto-execution.
+  const defaultPermissionMode = readField(
+    "defaultPermissionMode",
+    PermissionMode,
+    DEFAULT_SETTINGS.defaultPermissionMode,
+    "plan",
+  );
+  const delegationPermission = readField(
+    "delegationPermission",
+    DelegationPermission,
+    DEFAULT_SETTINGS.delegationPermission,
+    "ask",
+  );
+  const retention = readField("retention", Retention, DEFAULT_SETTINGS.retention, "forever");
+  const editor = readField("editor", Editor, DEFAULT_SETTINGS.editor, DEFAULT_SETTINGS.editor);
+  const onboarded = readField("onboarded", z.boolean(), DEFAULT_SETTINGS.onboarded, DEFAULT_SETTINGS.onboarded);
+  const titleModel = readField("titleModel", StoredTitleModel, DEFAULT_SETTINGS.titleModel, "off");
+
+  let providerPermissionModes: Settings["providerPermissionModes"] = {};
+  if (Object.hasOwn(parsedJson, "providerPermissionModes")) {
+    const rawModes = parsedJson.providerPermissionModes;
+    if (!isPlainObject(rawModes)) {
+      invalidFields.push("providerPermissionModes");
+      providerPermissionModes = Object.fromEntries(known.map((provider) => [provider, "plan" as const]));
+    } else {
+      let hasInvalidKey = false;
+      for (const [rawKey, rawMode] of Object.entries(rawModes)) {
+        const parsedKey = ProviderId.safeParse(rawKey);
+        if (!parsedKey.success) {
+          hasInvalidKey = true;
+          continue;
+        }
+        const parsedMode = PermissionMode.nullable().safeParse(rawMode);
+        if (parsedMode.success) {
+          providerPermissionModes[parsedKey.data] = parsedMode.data;
+        } else {
+          providerPermissionModes[parsedKey.data] = "plan";
+          invalidProviderModes.push(parsedKey.data);
+        }
+      }
+      if (hasInvalidKey) invalidFields.push("providerPermissionModes");
+    }
+  }
+
+  let disabledProviders: ProviderId[] = [];
+  if (Object.hasOwn(parsedJson, "disabledProviders")) {
+    const rawDisabled = parsedJson.disabledProviders;
+    if (!Array.isArray(rawDisabled)) {
+      invalidFields.push("disabledProviders");
+      disabledProviders = [...known];
+    } else {
+      const validIds: ProviderId[] = [];
+      let hasInvalidItem = false;
+      for (const item of rawDisabled) {
+        const parsedItem = ProviderId.safeParse(item);
+        if (parsedItem.success) validIds.push(parsedItem.data);
+        else hasInvalidItem = true;
+      }
+      if (hasInvalidItem) {
+        invalidFields.push("disabledProviders");
+        disabledProviders = [...new Set([...validIds, ...known])];
+      } else {
+        disabledProviders = [...new Set(validIds)];
+      }
+    }
+  }
+
+  const settings: Settings = {
+    launchView,
+    defaultModel,
+    defaultProjectId,
+    sendKey,
+    stayInMenuBar,
+    defaultPermissionMode,
+    providerPermissionModes,
+    delegationPermission,
+    retention,
+    editor,
+    onboarded,
+    disabledProviders,
+    titleModel,
+  };
+
+  return {
+    status: invalidFields.length > 0 || invalidProviderModes.length > 0 ? "partial" : "ok",
+    settings,
+    raw: parsedJson,
+    schemaVersion,
+    invalidFields,
+    invalidProviderModes,
+  };
+}
 
 /**
  * What `settings.update` changes; fields left out stay. No defaults here (`partial()` of `Settings` would fill
