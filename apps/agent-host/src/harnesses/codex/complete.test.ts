@@ -101,8 +101,16 @@ rl.on("line", (line) => {
           },
         ],
       });
-    case "skills/list":
-      return reply({ data: [] });
+    case "skills/list": {
+      const cwd = msg.params.cwds[0] ?? "/launch";
+      const skills = [
+        { name: "shared", scope: "user" },
+        { name: "disabled", scope: "repo", enabled: false },
+        { name: "local", scope: "repo", description: cwd },
+        { name: "local", scope: "user" },
+      ];
+      return reply({ data: [{ cwd, skills, errors: cwd === "/b" ? [{ path: "bad/SKILL.md", message: "missing name" }] : [] }] });
+    }
     case "plugin/list":
       return reply({ marketplaces: [] });
     case "experimentalFeature/list":
@@ -249,6 +257,27 @@ rl.on("line", (line) => {
 
   return { adapter, readLog, readServerResponses, readPids, setMode };
 }
+
+test("Codex scopes repository skills to a directory without changing global discovery", async () => {
+  const { adapter } = setupFakeCodex({ mode: "delta_and_completed" });
+  assert.equal((await adapter.detect()).state, "ready");
+  const a = await adapter.skillsForDirectory("/a");
+  const b = await adapter.skillsForDirectory("/b");
+  assert.equal(a.error, null);
+  assert.match(b.error ?? "", /bad\/SKILL.md: missing name/);
+  assert.deepEqual(
+    a.commands.map((c) => [c.name, c.source, c.description]),
+    [
+      ["shared", "user", ""],
+      ["local", "repo", "/a"],
+    ],
+  );
+  assert.equal(b.commands.find((c) => c.name === "local")?.description, "/b");
+  assert.deepEqual(
+    (await adapter.discover()).commands.map((c) => c.source),
+    ["user", "user"],
+  );
+});
 
 describe("CodexAdapter.complete", () => {
   test("closing cancels a completion before it can allocate a working directory; reopening still works", async () => {

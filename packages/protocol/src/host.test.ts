@@ -56,9 +56,9 @@ const range = (minProtocolVersion: number, maxProtocolVersion: number) => ({
 test("hello requires a valid range and selects the highest common version", () => {
   assert.equal(negotiateProtocol(range(21, 24), range(22, 26)), 24);
   assert.equal(negotiateProtocol(range(22, 26), range(21, 24)), 24);
-  assert.equal(negotiateProtocol(range(19, 33)), "client_too_old");
-  assert.equal(negotiateProtocol(range(33, 34)), 34);
-  assert.equal(negotiateProtocol(range(35, 36)), "host_too_old");
+  assert.equal(negotiateProtocol(range(19, 34)), "client_too_old");
+  assert.equal(negotiateProtocol(range(34, 35)), 35);
+  assert.equal(negotiateProtocol(range(36, 37)), "host_too_old");
   assert.ok(!ClientMessage.safeParse({ type: "hello", protocolVersion: 22 }).success);
   assert.ok(!ClientMessage.safeParse({ type: "hello", ...range(24, 22) }).success);
 });

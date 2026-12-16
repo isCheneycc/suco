@@ -99,6 +99,8 @@ export interface HarnessAdapter {
   detect(): Promise<ProviderStatus>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
+  /** Complete skill list for this working directory, never shared with provider-wide discovery. */
+  skillsForDirectory?(cwd: string): Promise<{ commands: NativeCommand[]; error: string | null }>;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
   /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */

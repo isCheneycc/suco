@@ -42,10 +42,10 @@ import { Forbidden } from "./view.ts";
 const scratch = makeTempDir("suco-rpc-");
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
-function setup() {
+function setup(adapters: FakeAdapter[] = []) {
   const db = openDatabase(":memory:");
   const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
-  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const providers = new ProviderRegistry(adapters, { log: () => {}, quotaIntervalMs: 0 });
   // Not started: a requested turn stays pending, as one starting would.
   const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
   const handlers = createRpcHandlers(orchestrator, providers, sessions);
@@ -53,6 +53,45 @@ function setup() {
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++n}`, command });
   return { db, orchestrator, providers, sessions, handlers, run };
 }
+
+test("Codex skills resolve a home project or bound thread and never publish a shared catalog", async (t) => {
+  const target = RpcMethods["providers.codexSkills"].params;
+  for (const invalid of [{}, { cwd: "/tmp" }, { projectId: "a", threadId: "t" }, { projectId: "a", cwd: "/tmp" }])
+    assert.equal(target.safeParse(invalid).success, false);
+  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+    async skillsForDirectory(cwd: string) {
+      return {
+        commands: [{ name: "publish", description: cwd, kind: "skill" as const, source: "repo", argumentHint: null }],
+        error: null,
+      };
+    },
+  });
+  const h = setup([adapter]);
+  t.after(async () => {
+    await h.providers.stop();
+    h.db.close();
+  });
+  await h.providers.refresh("codex");
+  const lookup = h.handlers["providers.codexSkills"];
+  const a = realpathSync(mkdtempSync(join(scratch, "skills-a-")));
+  const b = realpathSync(mkdtempSync(join(scratch, "skills-b-")));
+  h.run({ type: "project.create", projectId: "a", name: "a", path: a });
+  h.run({ type: "project.create", projectId: "b", name: "b", path: b });
+  h.run({ type: "thread.create", threadId: "t", projectId: "a", title: "", ...THREAD_DEFAULTS });
+  assert.equal((await lookup({ threadId: "t" })).commands[0]?.description, a);
+  assert.equal((await lookup({ projectId: "b" })).commands[0]?.description, b);
+  assert.deepEqual(h.providers.snapshot("codex")?.commands, []);
+  await assert.rejects(lookup({ threadId: "missing" }), InvalidRequest);
+  const restored = lookup({ threadId: "t" });
+  renameSync(a, a + "-moved");
+  renameSync(a + "-moved", a);
+  await assert.rejects(restored, /workspace checkout changed/);
+  const pending = lookup({ threadId: "t" });
+  renameSync(a, a + "-moved");
+  symlinkSync(b, a);
+  await assert.rejects(pending);
+  await assert.rejects(lookup({ projectId: "a" }));
+});
 
 const within = <T>(promise: Promise<T>, ms = 2000) =>
   Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), ms))]);

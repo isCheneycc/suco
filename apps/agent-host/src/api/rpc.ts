@@ -209,6 +209,55 @@ export function createRpcHandlers(
   const { resources } = orchestrator;
   const { files, checkpoints, git, changes: gitChanges } = extras;
   const { workspaceFiles } = resources;
+  function composerWorkspace(threadId: string | null, projectId: string | null) {
+    const model = orchestrator.readModel;
+    const thread = threadId !== null ? model.thread(threadId) : undefined;
+    const id =
+      threadId !== null
+        ? thread?.workspaceId
+        : projectId !== null
+          ? model.project(projectId)?.defaultWorkspaceId
+          : undefined;
+    if (!id) throw new InvalidRequest("unknown conversation or project");
+    const workspace = model.requireWorkspace(id);
+    if (
+      workspace.environmentId !== resources.environmentId ||
+      workspace.projectId !== (thread ? thread.projectId : projectId)
+    )
+      throw new InvalidRequest("workspace binding changed");
+    if (thread) sessions.workingPath(thread);
+    return workspace;
+  }
+  async function searchWorkspace<T>(
+    workspace: ReturnType<typeof composerWorkspace>,
+    get: () => ReturnType<typeof composerWorkspace>,
+    ctx: RpcCallContext | undefined,
+    operation: "file search" | "skill discovery",
+    read: (version: string, retry: boolean) => Promise<T>,
+  ) {
+    const before = workspaceFiles.bind(workspace);
+    const initialRoot = fileVersion(workspace.path);
+    const deadline = Date.now() + 500;
+    for (let attempt = 0; ; attempt++) {
+      const version = before.searchVersion();
+      const result = await read(version, attempt > 0);
+      ctx?.authorize?.();
+      const current = get();
+      const after = workspaceFiles.bind(current);
+      if (version === after.searchVersion()) return { result, after };
+      // Sibling churn can change an ancestor. Discard that listing and use a
+      // fresh cache key. Never retry against a different binding or checkout.
+      if (
+        current.id !== workspace.id ||
+        current.version !== workspace.version ||
+        before.checkout.checkoutId !== after.checkout.checkoutId ||
+        fileVersion(workspace.path) !== initialRoot ||
+        attempt >= 4 ||
+        Date.now() >= deadline
+      )
+        throw new InvalidRequest(`workspace checkout changed during ${operation}`);
+    }
+  }
   async function readWorkspace<T>(
     threadId: string,
     ctx: RpcCallContext | undefined,
@@ -1021,57 +1070,29 @@ export function createRpcHandlers(
       if (!files) throw new InvalidRequest("file search is not available on this Host");
       if (threadId === null && projectId === null) return { paths: [], truncated: false };
       const model = orchestrator.readModel;
-      const get = () => {
-        const thread = threadId !== null ? model.thread(threadId) : undefined;
-        const id =
-          threadId !== null
-            ? thread?.workspaceId
-            : projectId !== null
-              ? model.project(projectId)?.defaultWorkspaceId
-              : undefined;
-        if (!id) throw new InvalidRequest("unknown conversation or project");
-        const workspace = model.requireWorkspace(id);
-        if (
-          workspace.environmentId !== resources.environmentId ||
-          workspace.projectId !== (thread ? thread.projectId : projectId)
-        )
-          throw new InvalidRequest("workspace binding changed");
-        if (thread) sessions.workingPath(thread);
-        return workspace;
-      };
+      const get = () => composerWorkspace(threadId, projectId);
       const workspace = get();
       if (threadId !== null && workspace.kind === "scratch") await sessions.workingDirectory(model.thread(threadId)!);
       ctx?.authorize?.();
-      const before = workspaceFiles.bind(workspace);
-      const initialRoot = fileVersion(workspace.path);
-      const deadline = Date.now() + 500;
-      for (let attempt = 0; ; attempt++) {
-        const version = before.searchVersion();
-        const result = await files.search(
-          workspace.path,
-          query,
-          limit,
-          workspace.kind === "scratch",
-          version,
-          Boolean(fresh) || attempt > 0,
-        );
-        ctx?.authorize?.();
-        const current = get();
-        const after = workspaceFiles.bind(current);
-        if (version === after.searchVersion())
-          return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
-        // Sibling churn can change an ancestor. Discard that listing and use a
-        // fresh cache key. Never retry against a different binding or checkout.
-        if (
-          current.id !== workspace.id ||
-          current.version !== workspace.version ||
-          before.checkout.checkoutId !== after.checkout.checkoutId ||
-          fileVersion(workspace.path) !== initialRoot ||
-          attempt >= 4 ||
-          Date.now() >= deadline
-        )
-          throw new InvalidRequest("workspace checkout changed during file search");
-      }
+      const { result, after } = await searchWorkspace(workspace, get, ctx, "file search", (version, retry) =>
+        files.search(workspace.path, query, limit, workspace.kind === "scratch", version, Boolean(fresh) || retry),
+      );
+      return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
+    },
+    "providers.codexSkills": async (target, ctx) => {
+      const get = () => {
+        assertProviderAvailable(providers, "codex");
+        return "threadId" in target
+          ? composerWorkspace(target.threadId, null)
+          : composerWorkspace(null, target.projectId);
+      };
+      const workspace = get();
+      const adapter = providers.adapter("codex");
+      if (!adapter?.skillsForDirectory || providers.snapshot("codex")?.status.state !== "ready")
+        throw new InvalidRequest("Codex skills are unavailable");
+      const discover = adapter.skillsForDirectory.bind(adapter);
+      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", () => discover(workspace.path));
+      return result;
     },
     "providers.list": async () => providers.snapshots(),
     "providers.refresh": async ({ provider }) => {

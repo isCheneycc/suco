@@ -34,7 +34,7 @@ import {
   ArtifactRevision,
   UserInputRef,
 } from "./resources.ts";
-import { McpServer, ProviderId, ProviderSnapshot, StructuredTextParams } from "./providers.ts";
+import { McpServer, NativeCommand, ProviderId, ProviderSnapshot, StructuredTextParams } from "./providers.ts";
 import { UiLocale } from "./settings.ts";
 import { isWellFormedText, text } from "./text.ts";
 
@@ -755,6 +755,12 @@ export const RpcMethods = {
       draft: ArtifactDraft,
     }),
     result: ArtifactRef,
+  },
+  /** Codex resolves user, plugin and repository skills together for one composer. Never accept a client path. */
+  "providers.codexSkills": {
+    scope: "read",
+    params: z.union([z.strictObject({ threadId: Id }), z.strictObject({ projectId: Id })]),
+    result: z.object({ commands: z.array(NativeCommand), error: z.string().nullable() }),
   },
   "providers.list": { scope: "read", params: z.object({}), result: z.array(ProviderSnapshot) },
   /** Re-detects the provider (install, version, login), then rediscovers models and commands and re-reads quota. */

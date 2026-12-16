@@ -67,6 +67,23 @@ const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
 
+function codexSkills(skills: Obj[]): NativeCommand[] {
+  const byName = new Map<string, NativeCommand>();
+  for (const skill of skills) {
+    const name = str(skill.name);
+    if (!name || skill.enabled === false) continue;
+    if (byName.has(name) && skill.scope !== "repo") continue;
+    byName.set(name, {
+      name,
+      description: str(skill.description) ?? "",
+      argumentHint: null,
+      kind: "skill",
+      source: str(skill.pluginId) ?? str(skill.scope),
+    });
+  }
+  return [...byName.values()];
+}
+
 /** The account feature flag behind each Codex service tier (`experimentalFeature/list`). */
 const TIER_FEATURES: Record<string, string> = { priority: "fast_mode", ultrafast: "ultrafast_mode" };
 /** Best-effort calls on close: never wait long, never throw (the app-server may be gone already). */
@@ -318,6 +335,16 @@ export class CodexAdapter implements HarnessAdapter {
     return work;
   }
 
+  async skillsForDirectory(cwd: string) {
+    const server = await this.#ensureServer();
+    const result = obj(await server.request("skills/list", { cwds: [cwd], forceReload: true }));
+    const entry = arr(result.data).find((item) => item.cwd === cwd);
+    if (!entry || !Array.isArray(entry.skills)) throw new Error(`Codex skills/list returned no skills list for ${cwd}`);
+    // A malformed SKILL.md does not invalidate the other entries in the same response.
+    const errors = arr(entry.errors).map((e) => `${e.path ?? cwd}: ${e.message ?? JSON.stringify(e)}`);
+    return { commands: codexSkills(arr(entry.skills)), error: errors.length ? errors.join("\n") : null };
+  }
+
   discover(): Promise<ProviderDiscovery> {
     const epoch = this.#catalogEpoch;
     if (this.#discoverPromise && this.#discoverPromise.epoch === epoch) {
@@ -341,17 +368,10 @@ export class CodexAdapter implements HarnessAdapter {
         );
         const models = parseCodexModels(modelList, featureEnabled);
         if (this.#catalogEpoch === epoch) this.#models = models;
-        const commands: NativeCommand[] = arr(obj(skillList).data)
-          .flatMap((entry) => arr(entry.skills))
-          .filter((skill) => skill.enabled !== false)
-          .map((skill) => ({
-            name: str(skill.name) ?? "",
-            description: str(skill.description) ?? "",
-            argumentHint: null,
-            kind: "skill" as const,
-            source: str(skill.pluginId) ?? str(skill.scope),
-          }));
-        // plugin/list returns whole marketplaces (20k+ entries): keep only what is installed and enabled.
+        // An app-server launched from a repository may report its local skills even for cwds: [].
+        const commands = codexSkills(
+          arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
+        );
         const plugins: Plugin[] = arr(obj(pluginList).marketplaces)
           .flatMap((marketplace) => arr(marketplace.plugins))
           .filter((plugin) => plugin.installed === true && plugin.enabled !== false)
