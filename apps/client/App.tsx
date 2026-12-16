@@ -70,6 +70,9 @@ async function main() {
       // The app draws its own top bars: the traffic lights sit in their
       // first 48 pt; top bars drag the window and leave the traffic lights room (platform/windowControls.ts).
       titleBar={{ style: "hidden", height: 48 }}
+      // Zoom on the current desktop until NSH has a saved placement for this window.
+      defaultMode="maximized"
+      restoreBounds
       defaultSize={{ width: 1280, height: 820 }}
       minSize={{ width: 480, height: 420 }}
       open={windowOpen()}
