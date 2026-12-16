@@ -5,14 +5,15 @@ import { join, relative } from "node:path";
 import { parse } from "yaml";
 import type { NativeCommand } from "@suco/protocol";
 import { inspectRegular } from "../../resources/files.ts";
-import { inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
+import { contains, inWorkspaceCheckout } from "../../workspaces/checkoutIdentity.ts";
 
 const HEADER_LIMIT = 16 * 1024;
 const MAX_SKILLS = 512;
 
-function metadata(path: string, workspace: string | null) {
+function metadata(path: string, workspace: string | null, linkedFolder?: string) {
   return inspectRegular(path, (fd, info, real) => {
-    if (workspace && !inWorkspaceCheckout(workspace, real)) throw new Error("skill moved outside the workspace");
+    if (linkedFolder ? real !== join(linkedFolder, "SKILL.md") : workspace && !inWorkspaceCheckout(workspace, real))
+      throw new Error("skill moved outside the expected directory");
     const bytes = Buffer.alloc(Math.min(HEADER_LIMIT, Number(info.size)));
     const text = bytes.toString("utf8", 0, readSync(fd, bytes, 0, bytes.length, 0));
     const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
@@ -60,19 +61,22 @@ export async function antigravityCommands(
         const path = join(dir, entry.name, "SKILL.md");
         try {
           // Project links into an external hub are not native commands unless ACP advertises
-          // them. Offer the local path only. Never import the target's content or expand access.
+          // them. Read the description for completion, but send only the project-relative path.
           const folder = await realpath(join(dir, entry.name));
           if (project && !inWorkspaceCheckout(project, join(folder, "SKILL.md"))) {
             if (!entry.isSymbolicLink() || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159}$/.test(entry.name)) continue;
-            if (!references.has(entry.name) && (await stat(path)).isFile())
-              references.set(entry.name, {
-                name: entry.name,
-                description: "",
-                argumentHint: null,
-                kind: "skillFile",
-                path: relative(project, join(root, entry.name, "SKILL.md")),
-                source: "project",
-              });
+            if (references.has(entry.name) || !(await stat(path)).isFile()) continue;
+            const reference: NativeCommand = {
+              name: entry.name,
+              description: "",
+              argumentHint: null,
+              kind: "skillFile",
+              path: relative(project, join(root, entry.name, "SKILL.md")),
+              source: "project",
+            };
+            // Keep the reference usable if optional metadata is invalid. Skip nested checkouts.
+            references.set(entry.name, reference);
+            if (!contains(project, folder)) reference.description = metadata(path, project, folder).description;
             continue;
           }
           const { name, description } = metadata(path, project);
@@ -106,7 +110,17 @@ export async function antigravityCommands(
     for (const command of native) {
       if (commands.has(command.name)) continue;
       const skill = skills.get(command.name) ?? references.get(command.name);
-      commands.set(command.name, skill ? { ...command, kind: "skill", source: skill.source } : { ...command });
+      commands.set(
+        command.name,
+        skill
+          ? {
+              ...command,
+              kind: "skill",
+              source: skill.source,
+              description: command.description || skill.description,
+            }
+          : { ...command },
+      );
     }
     for (const [name, reference] of references) {
       if (!commands.has(name)) commands.set(name, reference);

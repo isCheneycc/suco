@@ -28,7 +28,9 @@ test("passive discovery keeps project and global precedence and only offers exte
   assert.deepEqual(cold.commands.map((c) => c.name).toSorted(), ["linked-skill", "personal", "shared"]);
   assert.equal(cold.commands.find((c) => c.name === "shared")?.description, "Project description");
   assert.equal(cold.commands.find((c) => c.name === "linked-skill")?.kind, "skillFile");
-  assert.equal(JSON.stringify(cold).includes("outside"), false);
+  assert.equal(cold.commands.find((c) => c.name === "linked-skill")?.description, "outside");
+  assert.ok(!JSON.stringify(cold.commands).includes("body"));
+  assert.ok(!JSON.stringify(cold.commands).includes(root));
   const global = await antigravityCommands(null, () => null, home);
   assert.deepEqual(global.commands.map((c) => c.name).toSorted(), ["linked-skill", "personal", "shared"]);
   assert.equal(global.error, null);
@@ -44,6 +46,10 @@ test("passive discovery keeps project and global precedence and only offers exte
     source: "antigravity",
     argumentHint: null,
   };
+  const blank = await antigravityCommands(workspace, () => [{ ...advertised, description: "" }], home);
+  assert.equal(blank.commands[0]?.description, ""); // The advertised user skill wins over the link.
+  const linked = await antigravityCommands(workspace, () => [{ ...advertised, description: "" }], join(root, "empty"));
+  assert.equal(linked.commands[0]?.description, "outside");
   const active = await antigravityCommands(workspace, () => [advertised, advertised], home);
   assert.deepEqual(
     active.commands.map((c) => [c.name, c.kind, c.description]),
@@ -58,15 +64,32 @@ test("a link into a nested checkout exposes only a project file reference", asyn
   const nested = join(root, "subrepo");
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(nested, ".git"), { recursive: true });
-  add(join(nested, "demo"), "name: private-name");
+  add(join(nested, "demo"), "name: private-name\ndescription: private");
   symlinkSync(join(nested, "demo"), join(dir, "demo"));
   const result = await antigravityCommands(root, () => null, join(root, "empty"));
   assert.equal(result.error, null);
   const link = result.commands[0];
   assert.ok(link?.kind === "skillFile");
   assert.equal(link.path, ".agent/skills/demo/SKILL.md");
+  assert.equal(link.description, "");
   assert.deepEqual(
     result.commands.map((c) => [c.name, c.kind]),
     [["demo", "skillFile"]],
   );
+});
+
+test("linked skill metadata errors retain the project path without following a second file link", async (t) => {
+  const root = makeTempDir("suco-skills-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "repo");
+  const dir = join(workspace, ".agents/skills");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(root, "redirect"));
+  add(join(root, "other"), "name: other\ndescription: private");
+  symlinkSync(join(root, "other/SKILL.md"), join(root, "redirect/SKILL.md"));
+  symlinkSync(join(root, "redirect"), join(dir, "demo"));
+  const result = await antigravityCommands(workspace, () => [], root);
+  assert.match(result.error ?? "", /demo\/SKILL.md/);
+  assert.equal(result.commands[0]?.description, "");
+  assert.equal(result.commands[0]?.kind, "skillFile");
 });

@@ -234,17 +234,6 @@ export function skillText(skillPrefix: ProviderSkillPrefix, name: string): strin
 }
 
 function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): MenuEntry {
-  if (command.kind === "skillFile") {
-    const { path } = command;
-    return {
-      kind: "tag",
-      key: `skillFile:${command.name}`,
-      label: `/${command.name}`,
-      detail: tr("composerMenu.skillFile"),
-      group: tr("composerMenu.group.skills"),
-      tag: { kind: "file", text: `@${path}`, label: `@${path}`, detail: path },
-    };
-  }
   const text = skillText(skillPrefix, command.name);
   const baseDetail = command.description || tr("composerMenu.skillFallback");
   return {
@@ -254,7 +243,12 @@ function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): M
     detail: command.source
       ? tr("composerMenu.skillSource", { detail: baseDetail, source: command.source })
       : baseDetail,
-    tag: { kind: "skill", text, label: text, detail: command.description },
+    tag: {
+      kind: "skill",
+      text: command.kind === "skillFile" ? `@${command.path}` : text,
+      label: text,
+      detail: command.description,
+    },
   };
 }
 

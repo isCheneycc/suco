@@ -548,7 +548,9 @@ test("an unadvertised skill link serializes as an explicit project file, never a
   };
   const [entry] = filterEntries(slashEntries("/", [command], { atStart: true, suco: [] }), "pub");
   assert.ok(entry?.kind === "tag");
-  assert.equal(entry.tag.kind, "file");
+  const [ordinary] = slashEntries("/", [native("publish", "skill", "project")], { atStart: true, suco: [] });
+  assert.ok(ordinary?.kind === "tag");
+  assert.deepEqual({ ...entry, tag: { ...entry.tag, text: ordinary.tag.text } }, ordinary);
   assert.equal(
     messageText({ type: "doc", content: [{ type: "paragraph", content: [tagNode(entry.tag)] }] }),
     "@.agents/skills/publish/SKILL.md",

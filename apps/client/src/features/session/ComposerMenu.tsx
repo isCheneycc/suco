@@ -73,6 +73,14 @@ const TAG_MODE_HINTS: Record<TagMode, string> = {
 };
 const TAG_MODE_ICONS = { auto: "at", reply: "reply", delegate: "delegate" } as const;
 
+function TagTooltip(props: { text: string }) {
+  return (
+    <View class={`max-w-[360px] rounded-md bg-foreground px-2 py-1 ${uiFont()}`}>
+      <Text class={`${uiText("xs")} text-background`}>{props.text}</Text>
+    </View>
+  );
+}
+
 function TagChip(props: RichNodeViewProps) {
   const detail = () => String(props.node.attrs.detail ?? "");
   const text = () => String(props.node.attrs.text ?? "");
@@ -83,7 +91,7 @@ function TagChip(props: RichNodeViewProps) {
     <View
       class={`flex-row items-center gap-1 rounded px-1 ${props.selected ? "bg-primary/25" : "bg-primary/10"}`}
       // A model's logo says its provider; its own menu would sit under the tooltip.
-      tooltip={detail() && !model() ? <Text class={`${uiFont()} ${uiText("xs")}`}>{detail()}</Text> : undefined}
+      tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
     >
       <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
       <Text class="text-[14px] text-primary">{label()}</Text>
@@ -503,8 +511,12 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           {(entry, i) => {
             const selected = () => first + i() === state.index;
             const locked = () => state.modelMode !== "auto";
+            const description = () => {
+              const item = entry();
+              return item.kind === "tag" && item.tag.kind === "skill" ? item.tag.detail : "";
+            };
             return (
-              <View>
+              <View tooltip={description() ? <TagTooltip text={description()} /> : undefined}>
                 <If when={i() === 0 || entryGroup(shown[i() - 1]!) !== entryGroup(entry())}>
                   <Text class={headingClass}>{entryGroup(entry())}</Text>
                 </If>
@@ -579,7 +591,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         <If when={state.loading && state.entries.length === 0}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.searchingFiles")}</Text>
         </If>
-        <If when={state.commands === "loading"}>
+        <If when={state.commands === "loading" && state.entries.length === 0}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.loadingCommands")}</Text>
         </If>
         <If when={state.commands === "error" ? commandsError() : null}>

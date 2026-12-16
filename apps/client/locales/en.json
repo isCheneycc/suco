@@ -1604,7 +1604,6 @@
     "clearDetail": "Clear context and start fresh",
     "forkDetail": "Copy history into a new forked session",
     "sideDetail": "Open a side chat (read-only by default) without affecting the main session",
-    "skillFile": "File reference",
     "skillFallback": "Skill",
     "skillSource": "%{detail} (%{source})",
     "commandFallback": "Command",

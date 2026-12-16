@@ -1604,7 +1604,6 @@
     "clearDetail": "清空上下文，重新开始",
     "forkDetail": "复制前文，分叉出新会话",
     "sideDetail": "打开默认只读的旁聊，不污染主对话",
-    "skillFile": "文件引用",
     "skillFallback": "Skill",
     "skillSource": "%{detail}（%{source}）",
     "commandFallback": "命令",
