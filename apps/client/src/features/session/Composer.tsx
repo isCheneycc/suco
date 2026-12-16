@@ -1336,16 +1336,15 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     provider: () => selection()?.provider ?? null,
     skillPrefix: () => providerSkillPrefix(selection()?.provider, providers()),
     commands: () => providers()?.find((p) => p.provider === selection()?.provider)?.commands ?? null,
-    codexSkillTarget: () => {
-      if (
-        selection()?.provider !== "codex" ||
-        providers()?.find((p) => p.provider === "codex")?.status.state !== "ready"
-      )
-        return null;
+    commandTarget: () => {
+      const provider = selection()?.provider;
+      const snapshot = providers()?.find((p) => p.provider === provider);
+      const scope = snapshot?.capabilities.commandScope;
+      if (!provider || !scope || snapshot?.status.state !== "ready") return null;
       const thread = props.thread;
-      if (thread) return thread.projectId === null ? null : { threadId: thread.id };
-      const projectId = homeProjectId();
-      return projectId ? { projectId } : null;
+      const projectId = thread ? thread.projectId : homeProjectId();
+      if (!projectId && scope === "project") return null;
+      return thread ? { provider, threadId: thread.id } : { provider, projectId };
     },
     suco: () => {
       const current = selection();

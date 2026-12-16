@@ -234,6 +234,17 @@ export function skillText(skillPrefix: ProviderSkillPrefix, name: string): strin
 }
 
 function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): MenuEntry {
+  if (command.kind === "skillFile") {
+    const { path } = command;
+    return {
+      kind: "tag",
+      key: `skillFile:${command.name}`,
+      label: `/${command.name}`,
+      detail: tr("composerMenu.skillFile"),
+      group: tr("composerMenu.group.skills"),
+      tag: { kind: "file", text: `@${path}`, label: `@${path}`, detail: path },
+    };
+  }
   const text = skillText(skillPrefix, command.name);
   const baseDetail = command.description || tr("composerMenu.skillFallback");
   return {
@@ -250,7 +261,10 @@ function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): M
 /** Only the provider's skills, prefixed with `skillPrefix` (used when typing `$` on `$`-prefixed providers). */
 export function skillEntries(skillPrefix: ProviderSkillPrefix, commands: readonly NativeCommand[] | null): MenuEntry[] {
   const entries: MenuEntry[] = [];
-  for (const command of commands ?? []) if (command.kind === "skill") entries.push(skillEntry(skillPrefix, command));
+  for (const command of commands ?? []) {
+    if (command.kind === "skill" || (command.kind === "skillFile" && skillPrefix === "/"))
+      entries.push(skillEntry(skillPrefix, command));
+  }
   return entries;
 }
 

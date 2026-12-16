@@ -171,7 +171,7 @@ export interface MenuContext {
   provider: () => ProviderId | null;
   skillPrefix: () => ProviderSkillPrefix;
   commands: () => readonly NativeCommand[] | null;
-  codexSkillTarget: () => RpcParams<"providers.codexSkills"> | null;
+  commandTarget: () => RpcParams<"providers.workspaceCommands"> | null;
   /** Suco's own commands for the current model (`sucoEntries`). */
   suco: () => readonly MenuEntry[];
   searchFiles: (query: string) => Promise<{ paths: string[]; truncated: boolean }>;
@@ -314,14 +314,14 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     });
   };
 
-  // Resolve the full Codex catalog once per open menu and directory. Query edits only filter it locally.
+  // Resolve the provider catalog once per open menu and directory. Query edits only filter it locally.
   const scoped = signal<{ commands: NativeCommand[] | null; error: string | null } | null>(null);
   let activeTarget: string | null = null;
   let request = 0;
-  const loadSkills = (retry = false) => {
+  const loadCommands = (retry = false) => {
     const trigger = menu()?.trigger;
-    const target = trigger === "slash" || trigger === "skill" ? context.codexSkillTarget() : null;
-    const key = target && ("threadId" in target ? `thread:${target.threadId}` : `project:${target.projectId}`);
+    const target = trigger === "slash" || trigger === "skill" ? context.commandTarget() : null;
+    const key = target && JSON.stringify(target);
     if (!retry && activeTarget === key) return;
     activeTarget = key;
     const id = ++request;
@@ -330,7 +330,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       return;
     }
     scoped.set({ commands: null, error: null });
-    void connection.request("providers.codexSkills", target).then(
+    void connection.request("providers.workspaceCommands", target).then(
       (result) => {
         if (id === request) scoped.set(result);
       },
@@ -339,7 +339,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       },
     );
   };
-  effect(() => loadSkills());
+  effect(() => loadCommands());
   cleanup(() => {
     request++;
   });
@@ -593,7 +593,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                 variant="ghost"
                 class="min-h-6"
                 onPress={() => {
-                  if (scoped()) loadSkills(true);
+                  if (scoped()) loadCommands(true);
                   else context.retryCommands();
                   editor.focus();
                 }}

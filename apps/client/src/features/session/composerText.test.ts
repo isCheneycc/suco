@@ -39,7 +39,7 @@ import {
   withMentionMode,
 } from "./composerText.ts";
 
-const native = (name: string, kind: NativeCommand["kind"], source: string | null = null): NativeCommand => ({
+const native = (name: string, kind: "skill" | "command", source: string | null = null): NativeCommand => ({
   name,
   description: `${name} description`,
   argumentHint: null,
@@ -538,4 +538,20 @@ test("shouldTriggerAt rejects queries containing quotes or non-query punctuation
   for (const query of ['"', '"功能', "a'", "`x", "”", "功能，继续", "Sol）", "a]"]) {
     assert.equal(shouldTriggerAt(" ", query), false, `reject query=${JSON.stringify(query)}`);
   }
+});
+
+test("an unadvertised skill link serializes as an explicit project file, never as a slash command", () => {
+  const command: NativeCommand = {
+    ...native("publish", "skill", "project"),
+    kind: "skillFile",
+    path: ".agents/skills/publish/SKILL.md",
+  };
+  const [entry] = filterEntries(slashEntries("/", [command], { atStart: true, suco: [] }), "pub");
+  assert.ok(entry?.kind === "tag");
+  assert.equal(entry.tag.kind, "file");
+  assert.equal(
+    messageText({ type: "doc", content: [{ type: "paragraph", content: [tagNode(entry.tag)] }] }),
+    "@.agents/skills/publish/SKILL.md",
+  );
+  assert.deepEqual(slashEntries("$", [command], { atStart: true, suco: [] }), []);
 });

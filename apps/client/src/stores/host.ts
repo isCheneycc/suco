@@ -40,6 +40,8 @@ export const providers = signal<readonly ProviderSnapshot[] | null>(null);
 export const liveSessions = signal<ReadonlyMap<string, LiveSession>>(new Map());
 /** What each thread's sessions loaded, kept after they close (`sessionPlugins.ts`). */
 export const sessionPlugins = signal<SessionPlugins>(new Map());
+type SessionCommands = NonNullable<LiveSession["commandNames"]>;
+export const sessionCommands = signal<ReadonlyMap<string, SessionCommands>>(new Map());
 
 /**
  * Streaming text by item id. Mutated in place on each delta; each thread's version (`liveVersionOf`) ticks at
@@ -213,6 +215,9 @@ export const streamHandlers: StreamHandlers = {
       for (const item of state.items) liveItems.set(item.itemId, item);
       liveSessions.set(new Map(state.sessions.map((s) => [s.threadId, s])));
       sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
+      sessionCommands.set(
+        new Map(state.sessions.flatMap((s) => (s.commandNames ? [[s.threadId, s.commandNames] as const] : []))),
+      );
       touchLive(null);
     },
     session(session) {
@@ -223,6 +228,16 @@ export const streamHandlers: StreamHandlers = {
       else next.set(session.threadId, session);
       liveSessions.set(next);
       if (session.plugins) sessionPlugins.set(withSessionPlugins(sessionPlugins(), [session]));
+      if (session.commandNames) {
+        const kept = sessionCommands().get(session.threadId);
+        const { provider, names } = session.commandNames;
+        if (
+          kept?.provider !== provider ||
+          kept.names.length !== names.length ||
+          names.some((n, i) => n !== kept.names[i])
+        )
+          sessionCommands.set(new Map(sessionCommands()).set(session.threadId, session.commandNames));
+      }
     },
     delta(delta) {
       const item = liveItems.get(delta.itemId);

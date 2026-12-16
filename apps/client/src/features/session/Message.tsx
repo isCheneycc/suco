@@ -57,7 +57,7 @@ import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
-import { deviceCache, orchestration, providers } from "../../stores/host.ts";
+import { deviceCache, orchestration, providers, sessionCommands } from "../../stores/host.ts";
 import {
   CODE_CHUNK_LINES,
   commandIn,
@@ -354,9 +354,16 @@ export function markdownClasses() {
 }
 
 /** The commands and skills a provider has, as a message writes them (`/review`, `$deploy`). */
-function commandNames(provider: ProviderId | undefined): ReadonlySet<string> {
+function commandNames(provider: ProviderId | undefined, threadId: string): ReadonlySet<string> {
   const snapshots = providers();
-  const commands = snapshots?.find((p) => p.provider === provider)?.commands ?? [];
+  const snapshot = snapshots?.find((p) => p.provider === provider);
+  if (snapshot?.capabilities.commandScope === "session") {
+    const reported = sessionCommands().get(threadId);
+    // Only names in the sent-message grammar may enter its regex.
+    const names = reported?.provider === snapshot.provider ? reported.names : [];
+    return new Set(names.filter((n) => /^[\p{L}\p{N}_:./-]+$/u.test(n)).map((n) => "/" + n));
+  }
+  const commands = snapshot?.commands ?? [];
   const skillPrefix = providerSkillPrefix(provider, snapshots);
   return new Set(commands.map((c) => `${c.kind === "skill" ? skillPrefix : "/"}${c.name}`));
 }
@@ -457,7 +464,7 @@ export function UserMessage(props: {
   waiting?: boolean;
   fromParent?: boolean;
 }) {
-  const commands = () => commandNames(props.provider);
+  const commands = () => commandNames(props.provider, props.threadId);
   const doc = computed<TextViewDocument>(() => {
     if (shownText(props.text, props.references) === "") return { blocks: [] };
     const md = displayMarkdown(messageMarkdown(props.text, props.references));
