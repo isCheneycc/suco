@@ -1,0 +1,72 @@
+<a id="top"></a>
+
+<p align="right"><a href="./README.md">English</a> · <strong>简体中文</strong></p>
+
+![SUCO](./assets/readme/hero.png)
+
+<p align="center">
+  <a href="https://suco.work/">官网</a> ·
+  <a href="https://github.com/isCheneycc/suco/releases/latest">下载 macOS 版</a> ·
+  <a href="#本地开发">本地开发</a>
+</p>
+
+**Suco** 是一款开源的 macOS 原生 AI 编程工作台。在同一个会话里，你可以让 Codex 和 Antigravity 接力写代码，随时请另一个模型提个建议，或把任务分给它们并行处理。
+
+![Suco 工作台演示，左侧是会话列表，中间讨论搜索快捷键，右侧展示代码改动](./assets/readme/workbench-zh.png)
+
+## 在一个会话里协作
+
+- **跨模型接力**。先和 Codex 商量快捷键怎么设计，再切到 Antigravity 写代码。Suco 会把相关上下文一起带过去。
+- **单轮插话**。输入 `@Antigravity`，问问新快捷键会不会和编辑器冲突。下一条消息仍由 Codex 接着处理。
+- **并行委派**。让一个模型检查快捷键冲突，另一个同时补测试。任务完成后，结果会回到当前会话。
+
+## 原生界面与本地数据
+
+Suco 使用 NSH 和 AppKit 构建原生界面。本地 Node.js Agent Host 调用你已登录的编程助手 CLI，并将会话记录保存在 Mac 上的 SQLite 数据库中。使用在线模型时，CLI 会将请求发送给对应的模型服务商。
+
+## 本地开发
+
+需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.9.0 和 Rust 工具链。
+
+```bash
+git clone https://github.com/isCheneycc/suco.git
+cd suco
+pnpm install
+pnpm dev
+```
+
+<details>
+<summary>项目结构、检查与打包</summary>
+
+运行 `pnpm check` 执行项目检查和构建。打包还需要官方签名的 Node.js 24 二进制文件、NSH 的 `macos-linker` 组件和 Xcode 26 或更高版本。
+
+```bash
+nsh component add macos-linker
+SUCO_VERIFY=1 pnpm package:macos
+```
+
+开发模式使用 `.suco-dev/`。验证版输出到 `apps/client/.nsh/dist-verify.noindex/Suco Verify.app`，使用 `~/.suco-verify/`。普通打包版与已安装的正式应用共用 `~/.suco/`。
+
+正式应用打包、签名、公证与发布属于维护者流程，详见 [`scripts/package-macos.ts`](scripts/package-macos.ts) 与 [`scripts/release-macos.ts`](scripts/release-macos.ts)：
+
+- **正式打包**：`SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos`（输出到 `apps/client/.nsh/dist.noindex/Suco.app`，读写 `~/.suco/`）
+- **签名与公证变量**：`SUCO_SIGN_ID`（签名证书身份，`-` 为 ad hoc）、`SUCO_NOTARY_PROFILE`（`notarytool` 公证 profile）、`SUCO_ZIP=1`（生成更新用 zip 归档）
+- **正式发版**：`pnpm release:macos <release-notes.md>`（生成已签名并公证的更新 zip、安装用 DMG 与更新清单）
+
+```text
+apps/
+  agent-host/    本地 Node.js Agent Host（Fastify + SQLite + Harness 适配层）
+  client/        NSH 原生桌面客户端（TSX 界面 + Rust 原生扩展 ext/suco-native）
+packages/
+  protocol/      Host 与客户端共享的协议类型与 zod schema
+  shared/        两端共用的纯 TypeScript 工具函数
+scripts/         本地开发、macOS 打包与发布脚本
+```
+
+</details>
+
+## 后续计划
+
+我们计划支持自定义工作流，让你保存常用的协作步骤，指定每一步由哪个模型处理，以及哪些步骤需要你确认。
+
+[MIT 许可证](./LICENSE) · [回到顶部](#top)
