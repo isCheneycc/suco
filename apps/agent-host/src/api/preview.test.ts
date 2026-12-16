@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, realpathSync, mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -20,6 +20,9 @@ import {
   type Scope,
   type ArtifactRef,
 } from "@suco/protocol";
+import { PreviewServer } from "./previewServer.ts";
+import { LocalAuth } from "./auth.ts";
+import { selectedFile } from "../resources/previewFile.ts";
 import { startHost } from "../host.ts";
 import { digestOf } from "../resources/files.ts";
 import { makeTempDir } from "../temp.ts";
@@ -625,4 +628,181 @@ test("3B R1-5: annotation response overhead cannot leave a write behind", async 
   assert.equal(Buffer.byteLength(JSON.stringify(message)), PREVIEW_MESSAGE_MAX_BYTES);
   await assert.rejects(rpc(admin, "preview.bridgeAction", message), /too large/);
   assert.equal(host.resources.annotations(page.revisionId).length, 0);
+});
+
+test("file preview binds the workspace revision, serves single ranges and cuts off a paused range on revocation", async (t) => {
+  const { admin, host } = await setup(t);
+  const threadId = "t";
+  const workspaceId = host.orchestrator.readModel.thread(threadId)!.workspaceId;
+  const root = host.orchestrator.readModel.requireWorkspace(workspaceId).path;
+  mkdirSync(root, { recursive: true });
+  const path = "preview.pdf";
+  const file = join(root, path);
+  const bytes = Buffer.alloc(13 * 1024 * 1024, 65);
+  bytes.write("%PDF-1.6");
+  writeFileSync(file, bytes);
+  const stat = await rpc(admin, "files.stat", { threadId, path });
+  assert.ok(stat.exists);
+  const source = { kind: "workspace", workspaceId, path, revision: stat.revision };
+  const open = () => rpc(admin, "preview.openFile", { threadId, source });
+  const g = await open();
+  assert.ok(g);
+  assert.equal(g.kind, "pdf");
+  const base = g.origin + "/p/" + g.id + "/";
+  const url = base + "content";
+  const headers = { authorization: "Bearer " + g.nonce };
+  assert.equal((await fetch(url)).status, 403);
+  assert.equal((await fetch(url, { headers: { ...headers, origin: "https://other.invalid" } })).status, 403);
+  for (const [range, content, start] of [
+    ["bytes=1-3", "PDF", 1],
+    ["bytes=-2", "AA", bytes.length - 2],
+    [`bytes=${bytes.length - 3}-`, "AAA", bytes.length - 3],
+    [`bytes=${bytes.length - 1}-99999999`, "A", bytes.length - 1],
+  ] as const) {
+    const res = await fetch(url, { headers: { ...headers, range } });
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get("accept-ranges"), "bytes");
+    assert.equal(res.headers.get("content-range"), `bytes ${start}-${start + content.length - 1}/${bytes.length}`);
+    assert.equal(await res.text(), content);
+  }
+  for (const range of [
+    "bytes=-0",
+    "bytes=-",
+    "bytes=5-2",
+    "bytes=1-3,6-7",
+    "bytes=99999999999999999999-",
+    "bytes=20000000-",
+    "items=1-2",
+  ]) {
+    const res = await fetch(url, { headers: { ...headers, range } });
+    assert.equal(res.status, 416, range);
+    assert.equal(res.headers.get("content-range"), "bytes */" + bytes.length);
+  }
+  assert.equal((await fetch(base + "viewer.html")).status, 403);
+  const viewer = await fetch(base + "viewer.html", { headers });
+  assert.equal(viewer.status, 200);
+  const viewerHtml = await viewer.text();
+  assert.ok(viewerHtml.includes(g.nonce));
+  assert.ok(viewerHtml.includes('<html lang="en">'));
+  const zhViewer = await fetch(base + "viewer.html?lang=zh-CN", { headers });
+  assert.equal(zhViewer.status, 200);
+  assert.ok((await zhViewer.text()).includes('<html lang="zh-CN">'));
+  const badLangViewer = await fetch(base + "viewer.html?lang=fr%22%3E%3Cscript%3E", { headers });
+  assert.equal(badLangViewer.status, 200);
+  assert.ok((await badLangViewer.text()).includes('<html lang="en">'));
+  const csp = viewer.headers.get("content-security-policy")!;
+  assert.ok(csp.includes("worker-src " + base + "pdf.worker.mjs;"));
+  assert.ok(csp.includes("connect-src " + url + " " + base + "cmaps/;"));
+  assert.ok(csp.includes(" " + base + "openjpeg_nowasm_fallback.js;"));
+  const cmap = await fetch(base + "cmaps/GBK-EUC-H.bcmap");
+  assert.equal(cmap.status, 200);
+  assert.equal(cmap.headers.get("content-type"), "application/octet-stream");
+  assert.ok((await cmap.arrayBuffer()).byteLength > 0);
+  for (const blockedPath of [
+    "cmaps/LICENSE",
+    "cmaps/missing.bcmap",
+    "cmaps/other.js",
+    "openjpeg.wasm",
+    "LICENSE_OPENJPEG",
+  ])
+    assert.equal((await fetch(base + blockedPath)).status, 404);
+  for (const asset of ["viewer.mjs", "pdf.mjs", "pdf.worker.mjs", "openjpeg_nowasm_fallback.js"]) {
+    const res = await fetch(base + asset);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "text/javascript");
+    assert.ok((await res.text()).length > 1000);
+  }
+  for (const blocked of ["/ws", "/resources", SESSION_PATH, "/auth/token", new URL(base + "LICENSE").pathname])
+    assert.equal((await fetch(g.origin + blocked, { headers })).status, 404);
+  await assert.rejects(TestSocket.connect(Number(new URL(g.origin).port), "bogus"));
+  const response = await fetch(url, { headers: { ...headers, range: "bytes=1-" } });
+  const reader = response.body!.getReader();
+  assert.equal((await reader.read()).done, false);
+  await rpc(admin, "preview.revokeSession", { previewSessionId: g.id });
+  await assert.rejects(async () => {
+    while (!(await reader.read()).done) {
+      /* drain */
+    }
+  }, /terminated|aborted|reset/i);
+  const next = await open();
+  assert.ok(next);
+  writeFileSync(file, "replacement");
+  await assert.rejects(open());
+  await assert.rejects(async () => {
+    await (
+      await fetch(next.origin + "/p/" + next.id + "/content", { headers: { authorization: "Bearer " + next.nonce } })
+    ).text();
+  });
+});
+
+test("immutable file preview is revision-specific, cannot use bridge writes or an arbitrary external path", async (t) => {
+  const { admin, create, revise, host, tick, pair } = await setup(t);
+  const resource = await create(html("first"));
+  await revise(resource, html("second"));
+  const params = { threadId: "t", source: { kind: "resource", resource } };
+  const g = await rpc(admin, "preview.openFile", params);
+  assert.ok(g);
+  assert.equal(g.text, "first");
+  const url = g.origin + "/p/" + g.id + "/content";
+  const headers = { authorization: "Bearer " + g.nonce };
+  assert.equal(await (await fetch(url, { headers })).text(), "first");
+  assert.equal((await fetch(new URL("viewer.html", url), { headers })).status, 404);
+  assert.equal((await fetch(url, { headers: { authorization: "Bearer wrong" } })).status, 403);
+  await assert.rejects(
+    rpc(admin, "preview.openFile", {
+      ...params,
+      source: { kind: "resource", resource: { ...resource, title: "forged" } },
+    }),
+  );
+  host.orchestrator.dispatch({
+    commandId: randomUUID(),
+    command: { type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS },
+  });
+  await assert.rejects(rpc(admin, "preview.openFile", { ...params, threadId: "other" }), /forbidden/);
+  const reader = await pair(["read"]);
+  await assert.rejects(
+    rpc(reader.socket, "preview.openFile", { threadId: "t", source: { kind: "pick" } }),
+    /forbidden/,
+  );
+  await assert.rejects(
+    rpc(admin, "preview.openFile", { threadId: "t", source: { kind: "external", previewSessionId: g.id } }),
+  );
+  tick(610000);
+  assert.equal((await fetch(url, { headers })).status, 403);
+});
+
+test("a selected file cannot be reopened on a different connection, elevated to a bridge or extended beyond the picker lease", async (t) => {
+  const { host } = await setup(t);
+  let now = Date.now();
+  const auth = new LocalAuth(newSecret(), () => now, host.db);
+  const device = auth.createSession();
+  const owner = auth.device(device.sessionId, device.authVersion)!;
+  const previews = new PreviewServer(
+    host.db,
+    auth,
+    { environmentId: host.environmentId, hostInstanceId: host.hostInstanceId, mode: "hosted" },
+    host.resources,
+  );
+  t.after(() => previews.close());
+  const path = join(makeTempDir("suco-preview-external-"), "selected.txt");
+  t.after(() => rmSync(join(path, ".."), { recursive: true, force: true }));
+  writeFileSync(path, "selected text");
+  const info = statSync(path, { bigint: true });
+  const file = selectedFile(realpathSync.native(path), String(info.dev), String(info.ino), [host.resources.root]);
+  const root = await previews.openFile(file, "t", owner, "connection", true);
+  assert.throws(() => previews.reopenExternal(root.id, "t", owner, "another"));
+  assert.throws(() => previews.reopenExternal(root.id, "unknown", owner, "connection"));
+  assert.throws(() => previews.channel(root.id, owner));
+  now += 500000;
+  const child = await previews.reopenExternal(root.id, "t", owner, "connection");
+  assert.equal(child.expiresAt, root.expiresAt);
+  assert.notEqual(root.nonce, child.nonce);
+  const url = child.origin + "/p/" + child.id + "/content";
+  assert.equal(
+    await (await fetch(url, { headers: { authorization: "Bearer " + child.nonce } })).text(),
+    "selected text",
+  );
+  previews.revoke(root.id, owner);
+  await inactive(url);
+  assert.throws(() => previews.reopenExternal(root.id, "t", owner, "connection"));
 });

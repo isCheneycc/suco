@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, test } from "node:test";
 import type { ModelSelection, NativeCommand } from "@suco/protocol";
+import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
 import { Orchestrator } from "../../orchestration/orchestrator.ts";
 import { ProcessSupervisor } from "../../processes/supervisor.ts";
@@ -377,9 +378,18 @@ describe("AntigravityAdapter integration with mock ACP", () => {
 
     assert.equal(adapter.acceptsHandoff("/plan do x"), false);
     assert.equal(adapter.acceptsHandoff("hello"), true);
-    await assert.rejects(() => session.mcpServers(), /暂不支持查询实时 MCP 服务状态/);
-    await assert.rejects(() => session.mcpLogin("figma"), /agy.*\/mcp/);
-    await assert.rejects(() => session.mcpSubmitCallback("figma", "http://x"), /agy.*\/mcp/);
+    await assert.rejects(
+      () => session.mcpServers(),
+      (err: unknown) => err instanceof StructuredHostError && err.reason === "antigravity_mcp_status_unsupported",
+    );
+    await assert.rejects(
+      () => session.mcpLogin("figma"),
+      (err: unknown) => err instanceof StructuredHostError && err.reason === "antigravity_mcp_login_unsupported",
+    );
+    await assert.rejects(
+      () => session.mcpSubmitCallback("figma", "http://x"),
+      (err: unknown) => err instanceof StructuredHostError && err.reason === "antigravity_mcp_login_unsupported",
+    );
   });
 
   test("auto-approves both eager and lazy Suco MCP tool calls even in plan/ask modes, and enforces 5-tier permissions", async () => {
@@ -1729,6 +1739,11 @@ exit 0
     assert.equal(received.length, 3);
     assert.equal(adapter.capabilities.mcpStatus, false);
     assert.equal(adapter.capabilities.mcpStatusHint, "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看");
+    assert.equal(adapter.capabilities.mcpStatusHintCode, "antigravity_acp_unsupported");
+    assert.deepEqual(adapter.capabilities.nativeModeDescriptors?.full, {
+      mode: "default",
+      noteCode: "session_auto_approve",
+    });
   });
 
   test("SessionManager reflects appliedPermissionMode across ask <-> full and review -> full switches", async () => {
@@ -2384,6 +2399,32 @@ describe("AntigravitySession update_steps permissions and steer tracking", () =>
     await waitFor(() => events.find((e) => e.type === "input.steered" && e.inputId === "m2"));
     resolveSecond();
     await waitFor(() => events.find((e) => e.type === "turn.completed"));
+  });
+
+  test("auth-expired prompt failure emits structured Host turn error marker preserving rpcMessage", async () => {
+    const { adapter } = createAdapter({
+      onPrompt(_params, ctx) {
+        ctx.replyError(-32000, "Authentication required: token expired");
+      },
+    });
+    const events: HarnessEvent[] = [];
+    const session = await adapter.openSession({
+      threadId: "t-auth-expired",
+      cwd: "/tmp",
+      resume: null,
+      selection: HYDROGEN_LOW,
+      permissionMode: "ask",
+      suco: null,
+      onEvent: (e) => events.push(e),
+    });
+    await session.startTurn({ inputId: "m1", text: "hi", attachments: [] });
+    const done = await waitFor(() => events.find((e) => e.type === "turn.completed"));
+    assert.equal(done.type, "turn.completed");
+    assert.equal(done.status, "failed");
+    assert.equal(
+      done.error,
+      "Antigravity authentication expired; run `agy login` in your terminal (Authentication required: token expired)",
+    );
   });
 });
 

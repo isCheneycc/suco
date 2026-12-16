@@ -3,9 +3,9 @@
 // directory that skips dependency and build folders. Kept for a short while per directory, so typing a query
 // does not list the files again on every key.
 import { gitEnvironment } from "../git/environment.ts";
-import type { Dirent } from "node:fs";
+import { realpathSync, type Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fuzzyFilter } from "@suco/shared";
 import type { ProcessSupervisor, RunResult } from "../processes/supervisor.ts";
 
@@ -24,6 +24,31 @@ interface Listing {
   truncated: boolean;
 }
 
+interface CacheEntry {
+  at: number;
+  version: string;
+  realDir: string;
+  listing: Promise<Listing>;
+}
+
+function normalizeDir(dir: string): string {
+  return resolve(dir);
+}
+
+function tryRealpath(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function isSameOrSubdir(candidate: string, root: string): boolean {
+  if (candidate === root) return true;
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate.startsWith(prefix);
+}
+
 export interface FileIndexOptions {
   supervisor: ProcessSupervisor;
   ttlMs?: number;
@@ -35,7 +60,9 @@ export class FileIndex {
   readonly #ttlMs: number;
   readonly #now: () => number;
   /** By directory: the listing and when it was taken, or the listing under way. */
-  readonly #cache = new Map<string, { at: number; listing: Promise<Listing> }>();
+  readonly #cache = new Map<string, CacheEntry>();
+  /** Monotonic invalidation counter so in-flight listings never repopulate stale results after invalidate(). */
+  #epoch = 0;
 
   constructor(options: FileIndexOptions) {
     this.#supervisor = options.supervisor;
@@ -43,23 +70,59 @@ export class FileIndex {
     this.#now = options.now ?? Date.now;
   }
 
+  /**
+   * Invalidates cached listings for `dir` and any cached subdirectories underneath it (matching both logical
+   * and resolved realpaths). Omit `dir` to clear all cached directories.
+   */
+  invalidate(dir?: string): void {
+    this.#epoch++;
+    if (dir === undefined) {
+      this.#cache.clear();
+      return;
+    }
+    const logicalTarget = normalizeDir(dir);
+    const realTarget = tryRealpath(dir);
+    for (const [key, entry] of this.#cache) {
+      if (isSameOrSubdir(normalizeDir(key), logicalTarget) || isSameOrSubdir(entry.realDir, realTarget)) {
+        this.#cache.delete(key);
+      }
+    }
+  }
+
   /** The best `limit` files of `dir` for `query`; an empty query gives the first files listed. */
-  async search(dir: string, query: string, limit: number, scratch = false): Promise<Listing> {
+  async search(
+    dir: string,
+    query: string,
+    limit: number,
+    scratch = false,
+    version = "",
+    fresh = false,
+  ): Promise<Listing> {
     // Do not let git discover an enclosing repository in the Host data directory.
-    const listing = scratch ? await walk(dir) : await this.#listing(dir);
+    const listing = scratch ? await walk(dir) : await this.#listing(dir, version, fresh);
     return { paths: fuzzyFilter(listing.paths, query, (p) => p, limit), truncated: listing.truncated };
   }
 
-  #listing(dir: string): Promise<Listing> {
+  #listing(dir: string, version: string, fresh: boolean): Promise<Listing> {
     const cached = this.#cache.get(dir);
-    if (cached && this.#now() - cached.at < this.#ttlMs) return cached.listing;
+    if (!fresh && cached && cached.version === version && this.#now() - cached.at < this.#ttlMs) {
+      return cached.listing;
+    }
+    const startEpoch = this.#epoch;
     const listing = this.#list(dir);
-    const entry = { at: this.#now(), listing };
+    const entry: CacheEntry = { at: this.#now(), version, realDir: tryRealpath(dir), listing };
     this.#cache.set(dir, entry);
-    // A failed listing is not kept: the next query tries again.
-    listing.catch(() => {
-      if (this.#cache.get(dir) === entry) this.#cache.delete(dir);
-    });
+    // Evict on failure, or if an invalidation arrived while this listing was in flight.
+    listing.then(
+      () => {
+        if (this.#epoch !== startEpoch && this.#cache.get(dir) === entry) {
+          this.#cache.delete(dir);
+        }
+      },
+      () => {
+        if (this.#cache.get(dir) === entry) this.#cache.delete(dir);
+      },
+    );
     return listing;
   }
 
@@ -82,8 +145,31 @@ export class FileIndex {
       });
     }
     if (git.code === 0 && !git.timedOut) {
+      // Exclude tracked files deleted or renamed in the working tree without staging (R1-9).
+      let deleted: RunResult;
+      try {
+        deleted = await this.#supervisor.run({
+          command: "git",
+          args: ["-c", "core.quotePath=false", "ls-files", "-z", "--deleted"],
+          label: "git ls-files --deleted",
+          cwd: dir,
+          env: gitEnvironment(),
+          timeoutMs: GIT_TIMEOUT_MS,
+          maxOutputBytes: 64 * 1024 * 1024,
+        });
+      } catch (error) {
+        throw new Error(
+          `git ls-files --deleted could not start: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+      if (deleted.code !== 0 || deleted.timedOut) {
+        const why = deleted.timedOut ? "timed out" : deleted.stderr.trim().slice(-500) || `exited with ${deleted.code}`;
+        throw new Error(`git ls-files --deleted failed: ${why}`);
+      }
+      const removed = new Set(deleted.stdout.split("\0").filter((p) => p !== ""));
       // `--cached` lists a file once per merge stage while it is in conflict.
-      const paths = [...new Set(git.stdout.split("\0").filter((p) => p !== ""))];
+      const paths = [...new Set(git.stdout.split("\0").filter((p) => p !== "" && !removed.has(p)))];
       return { paths: paths.slice(0, FILE_INDEX_MAX_FILES), truncated: paths.length > FILE_INDEX_MAX_FILES };
     }
     // Only a folder outside any repository is walked: in one, a git failure must not show files git ignores.

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   ResourceRef,
   resourceKey,
+  SETTINGS_SCHEMA_VERSION,
   type Item,
   type NativeCut,
   type OrchestrationEvent,
@@ -383,11 +384,58 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare("UPDATE threads SET updated_at = ? WHERE id = ?").run(event.occurredAt, to);
       return;
     }
-    case "settings.changed":
+    case "settings.changed": {
+      const { settings, patch } = event.payload;
+      let nextStored: Record<string, unknown> = { schemaVersion: SETTINGS_SCHEMA_VERSION, ...settings };
+      if (patch !== undefined) {
+        const existingRow = db.prepare("SELECT value FROM settings WHERE id = 1").get() as
+          | { value: string }
+          | undefined;
+        if (existingRow) {
+          try {
+            const parsed: unknown = JSON.parse(existingRow.value);
+            if (
+              parsed !== null &&
+              typeof parsed === "object" &&
+              !Array.isArray(parsed) &&
+              (!Object.hasOwn(parsed, "schemaVersion") ||
+                (parsed as Record<string, unknown>).schemaVersion === SETTINGS_SCHEMA_VERSION)
+            ) {
+              const merged: Record<string, unknown> = {
+                ...(parsed as Record<string, unknown>),
+                schemaVersion: SETTINGS_SCHEMA_VERSION,
+              };
+              for (const [key, value] of Object.entries(patch)) {
+                if (value === undefined) continue;
+                if (
+                  key === "providerPermissionModes" &&
+                  value !== null &&
+                  typeof value === "object" &&
+                  !Array.isArray(value)
+                ) {
+                  const baseModes =
+                    merged.providerPermissionModes !== null &&
+                    typeof merged.providerPermissionModes === "object" &&
+                    !Array.isArray(merged.providerPermissionModes)
+                      ? (merged.providerPermissionModes as Record<string, unknown>)
+                      : {};
+                  merged.providerPermissionModes = { ...baseModes, ...(value as Record<string, unknown>) };
+                } else {
+                  merged[key] = value;
+                }
+              }
+              nextStored = merged;
+            }
+          } catch {
+            // Fall back to full payload when existing row is not parseable JSON.
+          }
+        }
+      }
       db.prepare(
         "INSERT INTO settings (id, value) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET value = excluded.value",
-      ).run(JSON.stringify(event.payload.settings));
+      ).run(JSON.stringify(nextStored));
       return;
+    }
     case "task.created":
     case "task.changed": {
       const t = event.payload.task;
@@ -487,8 +535,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO queue_entries
            (id, thread_id, text, resources, position, steering, paused_at, pause_reason, created_at, origin,
-            task_id, generation, message_references, guest)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            task_id, generation, message_references, guest, expected_permission_mode)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
@@ -504,6 +552,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         e.generation,
         JSON.stringify(e.references),
         e.guest === null ? null : JSON.stringify(e.guest),
+        e.expectedPermissionMode ?? null,
       );
       return;
     }
@@ -548,8 +597,18 @@ export function project(db: Database, event: OrchestrationEvent): void {
       }
       return;
     case "queue.resumed":
-      for (const id of event.payload.entryIds) {
-        db.prepare("UPDATE queue_entries SET paused_at = NULL, pause_reason = NULL WHERE id = ?").run(id);
+      if (event.payload.confirmedPermissionMode !== undefined) {
+        const stmt = db.prepare(
+          "UPDATE queue_entries SET paused_at = NULL, pause_reason = NULL, expected_permission_mode = CASE WHEN expected_permission_mode IS NOT NULL THEN ? ELSE NULL END WHERE id = ?",
+        );
+        for (const id of event.payload.entryIds) {
+          stmt.run(event.payload.confirmedPermissionMode, id);
+        }
+      } else {
+        const stmt = db.prepare("UPDATE queue_entries SET paused_at = NULL, pause_reason = NULL WHERE id = ?");
+        for (const id of event.payload.entryIds) {
+          stmt.run(id);
+        }
       }
       return;
     case "turn.requested": {
@@ -557,8 +616,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO turns (workspace_id, workspace_version, id, thread_id, ordinal, status, requested_by, model, fresh_context, native_turn_id,
            interrupt_requested_at, error, usage, created_at, started_at, completed_at, checklist, task_id, generation,
-           guest)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           guest, expected_permission_mode)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         t.workspaceId,
         t.workspaceVersion,
@@ -580,6 +639,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         t.taskId,
         t.generation,
         t.guest === null ? null : JSON.stringify(t.guest),
+        t.expectedPermissionMode ?? null,
       );
       db.prepare("DELETE FROM queue_entries WHERE id = ?").run(event.payload.message.id);
       upsertItem(db, event.payload.message);
@@ -948,8 +1008,8 @@ function insertThread(db: Database, t: Thread): void {
   db.prepare(
     `INSERT INTO threads (workspace_id, id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model,
        permission_mode, pinned_at, archived_at, archived_with, user_messaged_at, promoted_at,
-       parent_summary_through, parent_summary_after, group_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       parent_summary_through, parent_summary_after, group_id, promoted_from_side_id, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     t.workspaceId,
     t.id,
@@ -969,6 +1029,7 @@ function insertThread(db: Database, t: Thread): void {
     t.parentSummaryThrough,
     t.parentSummaryAfter,
     t.groupId,
+    t.promotedFromSideId ?? null,
     t.createdAt,
     t.updatedAt,
   );

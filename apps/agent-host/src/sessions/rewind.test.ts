@@ -17,6 +17,7 @@ import { type FakeAdapterOptions, FakeAdapter, type FakeSession } from "../harne
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { project } from "../orchestration/projector.ts";
+import { ReadModel } from "../orchestration/readModel.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { openDatabase, transaction } from "../storage/db.ts";
 import { TEST_MODEL, THREAD_DEFAULTS } from "../testing/fixtures.ts";
@@ -652,7 +653,7 @@ describe("fork (PRD §7.2 E)", () => {
     transaction(fresh, () => {
       for (const event of h.orchestrator.events.readAfter(0, 10_000)) project(fresh, event);
     });
-    const rebuilt = new Orchestrator(fresh).readModel;
+    const rebuilt = new ReadModel(fresh);
     for (const id of ["t1", "f1"]) {
       const { sequence: _a, ...was } = h.read.history(id, null, 100);
       const { sequence: _b, ...now } = rebuilt.history(id, null, 100);

@@ -8,11 +8,13 @@ import {
   type CommandAck,
   Id,
   type OrchestrationEvent,
+  type ProviderId,
   type RequestDeliveryStatus,
   type Workspace,
 } from "@suco/protocol";
 import { type Database, environmentId, transaction } from "../storage/db.ts";
 import { defaultScratchRoot } from "../storage/workspaces.ts";
+import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
 import { decide } from "./decider.ts";
 import { EventStore } from "./eventStore.ts";
 import { project } from "./projector.ts";
@@ -22,6 +24,7 @@ import { CommandRejected, type Reactor } from "./types.ts";
 export interface OrchestratorOptions {
   scratchRoot?: string;
   resourcesRoot?: string;
+  knownProviders?: readonly ProviderId[];
   /** Maps committed events to outbox effects; none by default. */
   reactor?: Reactor;
   now?: () => number;
@@ -72,6 +75,7 @@ export class Orchestrator {
   readonly environmentId: string;
   readonly #scratchRoot: string;
   readonly resources: ResourceStore;
+  readonly codexArchives: CodexArchives;
   readonly readModel: ReadModel;
   readonly events: EventStore;
   readonly restorePlans: RestorePlans;
@@ -86,13 +90,14 @@ export class Orchestrator {
     this.#db = db;
     this.environmentId = environmentId(db);
     this.#scratchRoot = options.scratchRoot ?? defaultScratchRoot(db);
-    this.readModel = new ReadModel(db);
-    this.resources = new ResourceStore(options.resourcesRoot ?? join(this.#scratchRoot, "resources"), this, db);
-    this.events = new EventStore(db);
-    this.#reactor = options.reactor ?? (() => []);
     this.#now = options.now ?? Date.now;
     this.#newId = options.newId ?? randomUUID;
     this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
+    this.readModel = new ReadModel(db, { knownProviders: options.knownProviders });
+    this.codexArchives = new CodexArchives(db, this.readModel, this.#now);
+    this.resources = new ResourceStore(options.resourcesRoot ?? join(this.#scratchRoot, "resources"), this, db);
+    this.events = new EventStore(db);
+    this.#reactor = options.reactor ?? (() => []);
     this.restorePlans = new RestorePlans(db, this.environmentId, this.#onListenerError);
   }
 
@@ -242,7 +247,7 @@ export class Orchestrator {
       }
       this.resources.clear();
       this.#db.exec(
-        "DELETE FROM worktree_operations; DELETE FROM outbox; UPDATE command_receipts SET result_json = NULL WHERE result_json IS NOT NULL",
+        "DELETE FROM worktree_operations; DELETE FROM outbox; DELETE FROM codex_archives; UPDATE command_receipts SET result_json = NULL WHERE result_json IS NOT NULL",
       );
     }
     const now = this.#now();
@@ -328,14 +333,17 @@ export class Orchestrator {
       if (draft.type === "thread.sidePromoted")
         this.resources.validatePromotion(draft.payload.sideThreadId, draft.payload.running);
       const event = this.events.append(draft, now, commandId);
+      const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
       project(this.#db, event);
-      for (const effect of this.#reactor(event)) {
+      const archives = archiveReactor(event, snapshot);
+      for (const effect of archives) this.codexArchives.supersede(effect.payload);
+      for (const effect of [...this.#reactor(event), ...archives]) {
         this.#db
           .prepare(
             `INSERT INTO outbox (kind, payload, source_sequence, status, available_at, created_at, updated_at)
              VALUES (?, ?, ?, 'pending', ?, ?, ?)`,
           )
-          .run(effect.kind, JSON.stringify(effect.payload), event.sequence, now, now, now);
+          .run(effect.kind, JSON.stringify(effect.payload), event.sequence, effect.availableAt ?? now, now, now);
       }
       committed.push(event);
       sequence = event.sequence;
@@ -344,6 +352,12 @@ export class Orchestrator {
       this.#db
         .prepare("UPDATE command_receipts SET delivery_status = 'uncertain' WHERE delivery_status = 'pending'")
         .run();
+      this.#db
+        .prepare(
+          `UPDATE outbox SET available_at = ?, updated_at = ?
+           WHERE kind = ? AND status = 'pending' AND json_extract(payload, '$.reason') = 'rearchive'`,
+        )
+        .run(now, now, CODEX_ARCHIVE);
     }
     this.#db
       .prepare(

@@ -187,6 +187,7 @@ export function promoteSide(command: Of<"side.promote">, ctx: DecideContext): Ev
     parentSummaryThrough: null,
     parentSummaryAfter: null,
     groupId: null,
+    promotedFromSideId: side.id,
     createdAt: now,
     updatedAt: now,
   };

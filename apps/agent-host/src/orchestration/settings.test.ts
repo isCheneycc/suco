@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { type Command, DEFAULT_SETTINGS } from "@suco/protocol";
+import {
+  type Command,
+  DEFAULT_KNOWN_PROVIDERS,
+  DEFAULT_SETTINGS,
+  failSafeSettings,
+  SETTINGS_SCHEMA_VERSION,
+  parseStoredSettings,
+} from "@suco/protocol";
+import { ViewAuthorizer } from "../api/view.ts";
 import { delegatedMode } from "../harnesses/permissions.ts";
 import { openDatabase } from "../storage/db.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
@@ -206,5 +214,265 @@ describe("clear local data", () => {
     });
     assert.deepEqual([h.read.threads().length, h.read.projects().length], [0, 0]);
     assert.deepEqual(h.read.settings(), DEFAULT_SETTINGS);
+  });
+});
+
+describe("A-02: Host settings field isolation, conservative fallbacks, and version/corruption protection", () => {
+  test("invalid editor isolates to fallback while preserving valid settings, unknown fields, and untouched raw value across unrelated updates", () => {
+    const db = openDatabase(":memory:");
+    const initialRaw = {
+      disabledProviders: ["codex"],
+      defaultPermissionMode: "plan",
+      retention: "90",
+      onboarded: true,
+      editor: "unsupported-editor",
+      unknownExtra: { keep: 1 },
+    };
+    db.prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)").run(JSON.stringify(initialRaw));
+    const orchestrator = new Orchestrator(db, { now: () => 1_000 });
+    const read = orchestrator.readModel;
+
+    // 1. Field-level isolation: valid fields preserved, only invalid editor falls back to "system"
+    const inspected = read.inspectSettings();
+    assert.equal(inspected.status, "partial");
+    assert.deepEqual(inspected.invalidFields, ["editor"]);
+    assert.deepEqual(inspected.invalidProviderModes, []);
+    const loaded = read.settings();
+    assert.deepEqual(loaded.disabledProviders, ["codex"]);
+    assert.equal(loaded.defaultPermissionMode, "plan");
+    assert.equal(loaded.retention, "90");
+    assert.equal(loaded.onboarded, true);
+    assert.equal(loaded.editor, "system");
+
+    // 2. Unrelated update (sendKey) writes schemaVersion=1 and preserves valid settings, unknownExtra, and raw editor
+    const committed: unknown[] = [];
+    orchestrator.onCommitted((events) => committed.push(...events));
+    orchestrator.dispatch({
+      commandId: "upd-sendkey",
+      command: { type: "settings.update", patch: { sendKey: "mod+enter" } },
+    });
+    const storedAfterSendKey = JSON.parse(
+      String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
+    ) as Record<string, unknown>;
+    assert.equal(storedAfterSendKey.schemaVersion, SETTINGS_SCHEMA_VERSION);
+    assert.equal(storedAfterSendKey.sendKey, "mod+enter");
+    assert.deepEqual(storedAfterSendKey.disabledProviders, ["codex"]);
+    assert.equal(storedAfterSendKey.defaultPermissionMode, "plan");
+    assert.equal(storedAfterSendKey.retention, "90");
+    assert.equal(storedAfterSendKey.onboarded, true);
+    assert.deepEqual(storedAfterSendKey.unknownExtra, { keep: 1 });
+    assert.equal(storedAfterSendKey.editor, "unsupported-editor", "untouched invalid value stays intact on disk");
+
+    // Event, readModel.settings(), and snapshot all agree; ViewAuthorizer strips internal patch on wire
+    const settingsEvent = orchestrator.events.readAfter(0, 10).find((e) => e.type === "settings.changed");
+    assert.ok(settingsEvent && settingsEvent.type === "settings.changed");
+    assert.deepEqual(settingsEvent.payload.settings, read.settings());
+    assert.deepEqual(read.snapshot().settings, read.settings());
+    const auth = new ViewAuthorizer({
+      environmentId: orchestrator.environmentId,
+      sessionId: "s1",
+      subjectId: "u1",
+      deviceId: "d1",
+      deviceName: "dev",
+      scopes: ["read", "write", "admin"],
+      authVersion: 1,
+      createdAt: 1,
+      expiresAt: 100000,
+      lastSeenAt: 1,
+      revokedAt: null,
+    });
+    const wired = auth.event(settingsEvent);
+    assert.ok(wired && wired.type === "settings.changed");
+    assert.equal("patch" in wired.payload, false, "wire event strips internal patch");
+
+    // 3. Explicit repair to editor="system" emits event and repairs disk row even though effective value was already "system"
+    const seqBeforeRepair = orchestrator.events.headSequence();
+    orchestrator.dispatch({
+      commandId: "repair-editor",
+      command: { type: "settings.update", patch: { editor: "system" } },
+    });
+    assert.ok(orchestrator.events.headSequence() > seqBeforeRepair, "explicit repair emits settings.changed");
+    const storedAfterRepair = JSON.parse(
+      String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
+    ) as Record<string, unknown>;
+    assert.equal(storedAfterRepair.editor, "system");
+    assert.deepEqual(storedAfterRepair.unknownExtra, { keep: 1 });
+    assert.equal(read.inspectSettings().status, "ok");
+  });
+
+  test("security-sensitive invalid fields fail closed without widening permissions, retention, title generation, or enabled providers", () => {
+    const known = ["claude", "codex", "antigravity", "custom-p"] as const;
+    const db = openDatabase(":memory:");
+    db.prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)").run(
+      JSON.stringify({
+        defaultPermissionMode: "godmode",
+        providerPermissionModes: { claude: "bogus", codex: "auto", "INVALID KEY": "full" },
+        delegationPermission: "yolo",
+        retention: "1",
+        titleModel: "invalid-model",
+        disabledProviders: ["extra-disabled", 42],
+      }),
+    );
+    const orchestrator = new Orchestrator(db, { now: () => 1_000, knownProviders: known });
+    const inspected = orchestrator.readModel.inspectSettings();
+    assert.equal(inspected.status, "partial");
+    assert.equal(inspected.settings.defaultPermissionMode, "plan");
+    assert.deepEqual(inspected.settings.providerPermissionModes, { claude: "plan", codex: "auto" });
+    assert.equal(inspected.settings.delegationPermission, "ask");
+    assert.equal(inspected.settings.retention, "forever");
+    assert.equal(inspected.settings.titleModel, "off");
+    assert.deepEqual(inspected.settings.disabledProviders, [
+      "extra-disabled",
+      "claude",
+      "codex",
+      "antigravity",
+      "custom-p",
+    ]);
+    assert.deepEqual(inspected.invalidProviderModes, ["claude"]);
+
+    // Explicitly repairing claude to "plan" updates claude on disk while preserving invalid key and codex="auto"
+    orchestrator.dispatch({
+      commandId: "fix-claude-mode",
+      command: { type: "settings.update", patch: { providerPermissionModes: { claude: "plan" } } },
+    });
+    const stored = JSON.parse(
+      String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
+    ) as { providerPermissionModes: Record<string, unknown> };
+    assert.equal(stored.providerPermissionModes.claude, "plan");
+    assert.equal(stored.providerPermissionModes.codex, "auto");
+    assert.equal(stored.providerPermissionModes["INVALID KEY"], "full");
+
+    // Non-plain-object providerPermissionModes and non-array disabledProviders fail closed for all known providers
+    const nonObj = parseStoredSettings(
+      JSON.stringify({ providerPermissionModes: "full", disabledProviders: "none" }),
+      known,
+    );
+    assert.equal(nonObj.status, "partial");
+    assert.deepEqual(nonObj.settings.providerPermissionModes, {
+      claude: "plan",
+      codex: "plan",
+      antigravity: "plan",
+      "custom-p": "plan",
+    });
+    assert.deepEqual(nonObj.settings.disabledProviders, [...known]);
+
+    // Patching one provider when raw providerPermissionModes was non-object keeps conservative plan for other providers in DB & snapshot
+    const db2 = openDatabase(":memory:");
+    db2
+      .prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)")
+      .run(JSON.stringify({ providerPermissionModes: "full" }));
+    const o2 = new Orchestrator(db2, { now: () => 1_000, knownProviders: known });
+    o2.dispatch({
+      commandId: "fix-nonobj",
+      command: { type: "settings.update", patch: { providerPermissionModes: { claude: "ask" } } },
+    });
+    const ev = o2.events.readAfter(0, 10).find((e) => e.type === "settings.changed");
+    assert.ok(ev && ev.type === "settings.changed");
+    assert.deepEqual(o2.readModel.settings().providerPermissionModes, {
+      claude: "ask",
+      codex: "plan",
+      antigravity: "plan",
+      "custom-p": "plan",
+    });
+    assert.deepEqual(ev.payload.settings, o2.readModel.settings());
+  });
+
+  test("corrupt rows and future schemaVersion expose fail-safe read settings, reject settings.update atomically without modifying DB, and allow data.clear reset", () => {
+    const cases: Array<{
+      label: string;
+      raw: string;
+      expectedStatus: "corrupt" | "unsupported_version";
+      expectedCode: "settings_corrupt" | "settings_unsupported_version";
+    }> = [
+      { label: "broken JSON", raw: "{not-json", expectedStatus: "corrupt", expectedCode: "settings_corrupt" },
+      { label: "array root", raw: "[]", expectedStatus: "corrupt", expectedCode: "settings_corrupt" },
+      { label: "null root", raw: "null", expectedStatus: "corrupt", expectedCode: "settings_corrupt" },
+      {
+        label: "zero schemaVersion",
+        raw: JSON.stringify({ schemaVersion: 0 }),
+        expectedStatus: "corrupt",
+        expectedCode: "settings_corrupt",
+      },
+      {
+        label: "string schemaVersion",
+        raw: JSON.stringify({ schemaVersion: "1" }),
+        expectedStatus: "corrupt",
+        expectedCode: "settings_corrupt",
+      },
+      {
+        label: "fractional schemaVersion",
+        raw: JSON.stringify({ schemaVersion: 1.5 }),
+        expectedStatus: "corrupt",
+        expectedCode: "settings_corrupt",
+      },
+      {
+        label: "future schemaVersion 2",
+        raw: JSON.stringify({ schemaVersion: 2, sendKey: "mod+enter" }),
+        expectedStatus: "unsupported_version",
+        expectedCode: "settings_unsupported_version",
+      },
+    ];
+
+    for (const c of cases) {
+      const db = openDatabase(":memory:");
+      db.prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)").run(c.raw);
+      const orchestrator = new Orchestrator(db, { now: () => 1_000 });
+      const read = orchestrator.readModel;
+
+      const inspected = read.inspectSettings();
+      assert.equal(inspected.status, c.expectedStatus, `${c.label}: inspectSettings reports ${c.expectedStatus}`);
+      assert.deepEqual(
+        read.settings(),
+        failSafeSettings(DEFAULT_KNOWN_PROVIDERS),
+        `${c.label}: read.settings() returns conservative fail-safe defaults`,
+      );
+      assert.deepEqual(read.snapshot().settings, failSafeSettings(DEFAULT_KNOWN_PROVIDERS));
+
+      const seqBefore = orchestrator.events.headSequence();
+      assert.throws(
+        () =>
+          orchestrator.dispatch({
+            commandId: "try-update",
+            command: { type: "settings.update", patch: { sendKey: "mod+enter" } },
+          }),
+        (err: unknown) => err instanceof CommandRejected && err.code === c.expectedCode,
+        `${c.label}: settings.update throws CommandRejected(${c.expectedCode})`,
+      );
+      assert.equal(orchestrator.events.headSequence(), seqBefore, `${c.label}: rejected update writes no events`);
+      assert.equal(
+        (db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value,
+        c.raw,
+        `${c.label}: raw DB row remains byte-for-byte untouched`,
+      );
+
+      // Explicit data.clear still succeeds and resets to v1 DEFAULT_SETTINGS
+      orchestrator.dispatch({
+        commandId: "clear-all",
+        command: {
+          type: "data.clear",
+          environmentId: orchestrator.environmentId,
+          expectedScope: orchestrator.clearScope(),
+        },
+      });
+      assert.equal(read.inspectSettings().status, "ok");
+      assert.deepEqual(read.settings(), DEFAULT_SETTINGS);
+      const resetStored = JSON.parse(
+        String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
+      ) as Record<string, unknown>;
+      assert.equal(resetStored.schemaVersion, SETTINGS_SCHEMA_VERSION);
+    }
+  });
+
+  test("legacy valid settings row without schemaVersion remains fully compatible", () => {
+    const db = openDatabase(":memory:");
+    db.prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)").run(
+      JSON.stringify({ ...DEFAULT_SETTINGS, retention: "30", onboarded: true }),
+    );
+    const orchestrator = new Orchestrator(db, { now: () => 1_000 });
+    const inspected = orchestrator.readModel.inspectSettings();
+    assert.equal(inspected.status, "ok");
+    assert.equal(inspected.schemaVersion, null);
+    assert.equal(inspected.settings.retention, "30");
+    assert.equal(inspected.settings.onboarded, true);
   });
 });

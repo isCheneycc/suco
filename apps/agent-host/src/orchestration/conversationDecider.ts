@@ -6,6 +6,8 @@ import type {
   Item,
   ModelSelection,
   MessageOrigin,
+  PermissionMode,
+  ProviderId,
   QueueEntry,
   RuntimeAnswer,
   RuntimeRequest,
@@ -52,6 +54,12 @@ export { takeOrdinal };
 export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
+  if (command.expectedPermissionMode !== undefined && thread.permissionMode !== command.expectedPermissionMode) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, expected ${command.expectedPermissionMode}`,
+    );
+  }
   if (readModel.messageIdTaken(command.messageId)) {
     throw new CommandRejected("message_exists", `message ${command.messageId} already exists`);
   }
@@ -72,6 +80,7 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     resources,
     references: command.references ?? [],
     guest,
+    ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
   };
   if (!busy(ctx, thread.id, queue) && !firstRunnable(queue)) {
     return [...named, ...requestTurn(ctx, thread, message, "user")];
@@ -161,6 +170,12 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
   }
   if (entry.steering) return [];
   requireUserEntry(entry);
+  if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, expected ${entry.expectedPermissionMode}`,
+    );
+  }
   if (!busy(ctx, thread.id, readModel.queue(thread.id))) {
     return requestTurn(ctx, thread, entry, "user");
   }
@@ -176,21 +191,113 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
   return [{ type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id } }];
 }
 
-export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): EventDraft[] {
-  const { readModel } = ctx;
+interface ResumeQueuePlan {
+  thread: Thread;
+  pausedIds: string[];
+  confirmedPermissionMode: PermissionMode | undefined;
+  nextQueue: QueueEntry[];
+}
+
+/**
+ * Validates `queue.resume` permission/scope constraints and builds the post-resume queue.
+ * Shared by `resumeQueue` and `nextResumedTurnProvider` so RPC commit-boundary checks stay single-source.
+ */
+function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): ResumeQueuePlan {
   const thread = requireLiveThread(readModel, command.threadId);
+  if (command.expectedPermissionMode !== undefined && command.expectedPermissionMode !== thread.permissionMode) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, expected ${command.expectedPermissionMode}`,
+    );
+  }
   const queue = readModel.queue(thread.id);
-  const paused = queue.filter((e) => e.pausedAt !== null).map((e) => e.id);
+  const heldEntries = queue.filter((e) => !e.steering && e.pausedAt !== null);
+  let pausedEntries: QueueEntry[];
+  if (command.entryIds !== undefined) {
+    const allowed = new Set(command.entryIds);
+    pausedEntries = heldEntries.filter((e) => allowed.has(e.id));
+  } else {
+    // Without an explicit entryIds scope, refuse cross-mode rebinding of protected entries so entries
+    // that paused while the command was in flight cannot piggyback on another entry's confirmation.
+    if (
+      heldEntries.some((e) => e.expectedPermissionMode != null && e.expectedPermissionMode !== thread.permissionMode)
+    ) {
+      throw new CommandRejected(
+        "permission_mode_changed",
+        `thread ${thread.id} permissionMode is ${thread.permissionMode}, cross-mode resume requires explicit entryIds and expectedPermissionMode`,
+      );
+    }
+    pausedEntries = heldEntries;
+  }
+  const hasProtectedPaused = pausedEntries.some((e) => e.expectedPermissionMode != null);
+  if (
+    command.expectedPermissionMode === undefined &&
+    pausedEntries.some((e) => e.expectedPermissionMode != null && e.expectedPermissionMode !== thread.permissionMode)
+  ) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, protected paused entries require explicit expectedPermissionMode`,
+    );
+  }
+  const pausedIds = pausedEntries.map((e) => e.id);
+  const pausedSet = new Set(pausedIds);
+  const confirmedPermissionMode = hasProtectedPaused ? thread.permissionMode : undefined;
+  const nextQueue = queue.map((e) => {
+    if (!pausedSet.has(e.id)) return e;
+    return {
+      ...e,
+      pausedAt: null,
+      pauseReason: null,
+      ...(e.expectedPermissionMode != null ? { expectedPermissionMode: thread.permissionMode } : {}),
+    };
+  });
+  return { thread, pausedIds, confirmedPermissionMode, nextQueue };
+}
+
+export function resumeQueue(command: Of<"queue.resume">, ctx: DecideContext): EventDraft[] {
+  const { thread, pausedIds, confirmedPermissionMode, nextQueue } = planResumeQueue(command, ctx.readModel);
   const events: EventDraft[] = [];
-  if (paused.length > 0) events.push({ type: "queue.resumed", payload: { threadId: thread.id, entryIds: paused } });
-  events.push(
-    ...startNext(
-      ctx,
-      thread,
-      queue.map((e) => ({ ...e, pausedAt: null, pauseReason: null })),
-    ),
-  );
+  if (pausedIds.length > 0) {
+    events.push({
+      type: "queue.resumed",
+      payload: {
+        threadId: thread.id,
+        entryIds: pausedIds,
+        ...(confirmedPermissionMode !== undefined ? { confirmedPermissionMode } : {}),
+      },
+    });
+  }
+  events.push(...startNext(ctx, thread, nextQueue));
   return events;
+}
+
+/**
+ * Pure query for RPC commit-boundary provider checks: returns the provider of the exact queued entry that
+ * `resumeQueue` would pass to `requestTurn`, or `undefined` when decider validation would reject the command
+ * (allowing `orchestrator.dispatch` to surface the canonical `CommandRejected`), when the thread is busy,
+ * or when no entry is startable.
+ */
+export function nextResumedTurnProvider(
+  command: Of<"queue.resume">,
+  readModel: ReadModel,
+  now = Date.now(),
+): ProviderId | undefined {
+  let planned: ResumeQueuePlan;
+  try {
+    planned = planResumeQueue(command, readModel);
+  } catch (error) {
+    if (error instanceof CommandRejected) return undefined;
+    throw error;
+  }
+  const ctx: DecideContext = {
+    environmentId: "",
+    scratchRoot: "",
+    readModel,
+    now,
+    newId: () => "",
+  };
+  const { next } = selectNextTurn(ctx, planned.thread, planned.nextQueue);
+  return next ? (next.guest?.model.provider ?? planned.thread.model.provider) : undefined;
 }
 
 /**
@@ -216,22 +323,28 @@ export function buildRestoredQueue(
   const taken = new Set(queue.map((e) => e.position));
   const keepPlaces = !command.atEnd && back.every((e) => !taken.has(e.position));
   let last = queue.at(-1)?.position ?? 0;
-  const entries: QueueEntry[] = back.map((e) => ({
-    id: e.messageId,
-    threadId: thread.id,
-    text: e.text,
-    resources: e.resources,
-    references: e.references,
-    position: keepPlaces ? e.position : ++last,
-    steering: false,
-    pausedAt: e.pauseReason ? now : null,
-    pauseReason: e.pauseReason,
-    origin: "user",
-    taskId: null,
-    generation: null,
-    guest: userGuest(thread, e.modelOverride ?? null),
-    createdAt: now,
-  }));
+  const entries: QueueEntry[] = back.map((e) => {
+    const expected = e.expectedPermissionMode ?? null;
+    const permissionMismatch = expected !== null && expected !== thread.permissionMode;
+    const pauseReason = e.pauseReason ?? (permissionMismatch ? "permission_changed" : null);
+    return {
+      id: e.messageId,
+      threadId: thread.id,
+      text: e.text,
+      resources: e.resources,
+      references: e.references,
+      position: keepPlaces ? e.position : ++last,
+      steering: false,
+      pausedAt: pauseReason ? now : null,
+      pauseReason,
+      origin: "user",
+      taskId: null,
+      generation: null,
+      guest: userGuest(thread, e.modelOverride ?? null),
+      ...(expected ? { expectedPermissionMode: expected } : {}),
+      createdAt: now,
+    };
+  });
   const ordered = [...queue, ...entries].toSorted((a, b) => a.position - b.position);
   return { entries, ordered };
 }
@@ -628,7 +741,7 @@ export function markCompleted(command: Of<"turn.markCompleted">, ctx: DecideCont
 }
 
 export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: DecideContext): EventDraft[] {
-  const { readModel } = ctx;
+  const { readModel, now } = ctx;
   const entry = readModel.queueEntry(command.messageId);
   if (!entry || entry.threadId !== command.threadId || !entry.steering) return [];
   const queue = readModel.queue(entry.threadId);
@@ -638,7 +751,24 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
   ];
   const thread = readModel.thread(entry.threadId);
   if (thread && thread.archivedAt === null) {
-    const updated = queue.map((e) => (e.id === entry.id ? { ...e, steering: false, position } : e));
+    const permissionMismatch =
+      entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode;
+    if (permissionMismatch) {
+      events.push({
+        type: "queue.paused",
+        payload: { threadId: entry.threadId, entryIds: [entry.id], pausedAt: now, reason: "permission_changed" },
+      });
+    }
+    const updated = queue.map((e) =>
+      e.id === entry.id
+        ? {
+            ...e,
+            steering: false,
+            position,
+            ...(permissionMismatch ? { pausedAt: now, pauseReason: "permission_changed" as const } : {}),
+          }
+        : e,
+    );
     events.push(
       ...startNext(
         ctx,
@@ -646,8 +776,57 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
         updated.toSorted((a, b) => a.position - b.position),
       ),
     );
+  } else if (thread && thread.archivedAt !== null) {
+    events.push({
+      type: "queue.paused",
+      payload: { threadId: entry.threadId, entryIds: [entry.id], pausedAt: now, reason: "archived" },
+    });
   }
   return events;
+}
+
+/**
+ * Pauses unpaused, non-steering queued messages when a thread is archived so they never run unexpectedly on
+ * unarchive or block native archive convergence. In-flight steers and existing pause reasons are preserved.
+ */
+export function pauseQueueForArchive(readModel: ReadModel, threadId: string, now: number): EventDraft[] {
+  const toPause = readModel
+    .queue(threadId)
+    .filter((e) => e.pausedAt === null && !e.steering)
+    .map((e) => e.id);
+  if (toPause.length === 0) return [];
+  return [
+    {
+      type: "queue.paused",
+      payload: { threadId, entryIds: toPause, pausedAt: now, reason: "archived" },
+    },
+  ];
+}
+
+/**
+ * Pauses unpaused, non-steering queued messages whose `expectedPermissionMode` no longer matches `nextMode`
+ * so a permission escalation never runs them silently (R1-4).
+ */
+export function pauseQueueForPermissionChange(
+  readModel: ReadModel,
+  threadId: string,
+  nextMode: PermissionMode,
+  now: number,
+): EventDraft[] {
+  const toPause = readModel
+    .queue(threadId)
+    .filter(
+      (e) =>
+        e.pausedAt === null && !e.steering && e.expectedPermissionMode != null && e.expectedPermissionMode !== nextMode,
+    )
+    .map((e) => e.id);
+  if (toPause.length === 0) return [];
+  return [
+    {
+      type: "queue.paused",
+      payload: { threadId, entryIds: toPause, pausedAt: now, reason: "permission_changed" },
+    },
+  ];
 }
 
 export function markSteerUncertain(command: Of<"queue.markSteerUncertain">, ctx: DecideContext): EventDraft[] {
@@ -779,19 +958,22 @@ function busy(ctx: DecideContext, threadId: string, queue: readonly QueueEntry[]
   return (active !== undefined && active.id !== ending) || turnStaged(ctx, threadId) || queue.some((e) => e.steering);
 }
 
-/** Starts a turn with the first runnable entry of `queue` (in run order), if the thread is not busy. */
-export function startNext(
+/**
+ * Selects the next entry of `queue` (in run order) that `startNext` would pass to `requestTurn`, collecting
+ * any cleanup or hold events for skipped entries. Returns `next: undefined` when busy or nothing is startable.
+ */
+function selectNextTurn(
   ctx: DecideContext,
   thread: Thread,
   queue: readonly QueueEntry[],
   ending?: string,
-): EventDraft[] {
-  if (busy(ctx, thread.id, queue, ending)) return [];
+): { events: EventDraft[]; next: QueueEntry | undefined } {
+  if (busy(ctx, thread.id, queue, ending)) return { events: [], next: undefined };
   const events: EventDraft[] = [];
   let rest = queue;
   for (;;) {
     const next = firstRunnable(rest);
-    if (!next) return events;
+    if (!next) return { events, next: undefined };
     // A wake-up checked again before it goes: its task moved on (a follow-up, cancelled) meanwhile.
     if (next.origin === "system" && staleWake(ctx, next)) {
       events.push(queueRemoved(ctx, next));
@@ -811,8 +993,29 @@ export function startNext(
       rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
-    return [...events, ...requestTurn(ctx, thread, next, "user")];
+    // A queued message constrained to a prior permission mode pauses instead of escalating silently (R1-4).
+    if (next.expectedPermissionMode != null && next.expectedPermissionMode !== thread.permissionMode) {
+      events.push({
+        type: "queue.paused",
+        payload: { threadId: thread.id, entryIds: [next.id], pausedAt: ctx.now, reason: "permission_changed" },
+      });
+      rest = rest.filter((e) => e.id !== next.id);
+      continue;
+    }
+    return { events, next };
   }
+}
+
+/** Starts a turn with the first runnable entry of `queue` (in run order), if the thread is not busy. */
+export function startNext(
+  ctx: DecideContext,
+  thread: Thread,
+  queue: readonly QueueEntry[],
+  ending?: string,
+): EventDraft[] {
+  const { events, next } = selectNextTurn(ctx, thread, queue, ending);
+  if (!next) return events;
+  return [...events, ...requestTurn(ctx, thread, next, "user")];
 }
 
 /**
@@ -879,6 +1082,8 @@ export interface TurnMessage {
   references?: readonly string[];
   /** Another model speaks in the turn (its `guest`); the turn then runs on `guest.model`. */
   guest?: GuestTurn | null;
+  /** Optional permission mode constraint carried into the Turn record (R1-4). */
+  expectedPermissionMode?: PermissionMode | null;
 }
 
 export function requestTurn(
@@ -928,6 +1133,7 @@ export function requestTurn(
     taskId: task?.taskId ?? null,
     generation: task?.generation ?? null,
     guest,
+    ...(message.expectedPermissionMode ? { expectedPermissionMode: message.expectedPermissionMode } : {}),
     nativeTurnId: null,
     interruptRequestedAt: null,
     error: null,
@@ -1037,11 +1243,12 @@ function requireTurn(readModel: ReadModel, threadId: string, turnId: string): Tu
   return turn;
 }
 
-/** A queued message the user wrote and may still change: not being sent now. */
+/** A queued message the user wrote and may still change: on a live thread, and not being sent now. */
 function requireUserQueued(readModel: ReadModel, threadId: string, messageId: string): QueueEntry {
+  const thread = requireLiveThread(readModel, threadId);
   const entry = readModel.queueEntry(messageId);
-  if (!entry || entry.threadId !== threadId) {
-    throw new CommandRejected("message_not_found", `no queued message ${messageId} in ${threadId}`);
+  if (!entry || entry.threadId !== thread.id) {
+    throw new CommandRejected("message_not_found", `no queued message ${messageId} in ${thread.id}`);
   }
   if (entry.steering) throw new CommandRejected("message_steering", `message ${messageId} is being sent now`);
   requireUserEntry(entry);

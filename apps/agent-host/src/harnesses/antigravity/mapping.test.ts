@@ -9,6 +9,7 @@ import {
   mapAcpToolCall,
   mapAvailableCommands,
   mergeAcpUsage,
+  parseAntigravityElicitation,
   parseAvailableCommands,
   parseLoginStatus,
   parseModelsOutput,
@@ -584,5 +585,31 @@ describe("AntigravitySessionMapper", () => {
     assert.ok(finished.some((e) => e.type === "tool.completed" && e.itemId === "mcp-1"));
     assert.ok(!finished.some((e) => e.type === "tool.completed" && e.itemId === "step-open"));
     assert.equal(mapper.openToolIds.size, 0);
+  });
+
+  test("parseAntigravityElicitation sets questionFallback only when provider omits title/description", () => {
+    const mapped = parseAntigravityElicitation({
+      sessionId: "s-1",
+      elicitationId: "e-fb",
+      mode: "form",
+      message: "Please answer",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          q1: { type: "string", oneOf: [{ const: "a", title: "A" }] },
+          q2: { type: "string", title: "问题 2", oneOf: [{ const: "b", title: "B" }] },
+          q3_other: { type: "string" },
+          q4_other: { type: "string", title: "请输入回复" },
+        },
+      },
+    });
+    assert.equal(mapped.runtime.kind, "user_input");
+    assert.equal(mapped.runtime.questions.length, 4);
+    assert.deepEqual(mapped.runtime.questions[0]?.questionFallback, { kind: "question_number", number: 1 });
+    assert.equal(mapped.runtime.questions[1]?.questionFallback, undefined);
+    assert.equal(mapped.runtime.questions[1]?.question, "问题 2");
+    assert.deepEqual(mapped.runtime.questions[2]?.questionFallback, { kind: "reply_prompt" });
+    assert.equal(mapped.runtime.questions[3]?.questionFallback, undefined);
+    assert.equal(mapped.runtime.questions[3]?.question, "请输入回复");
   });
 });

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="__LANG__">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="proof" content="__NONCE__" />
+    <style>
+      body {
+        margin: 0;
+        padding: 12px;
+        background: #eee;
+      }
+      main {
+        position: relative;
+        margin: auto;
+        background: white;
+        box-shadow: 0 1px 5px #0002;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      .textLayer {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        line-height: 1;
+        transform-origin: 0 0;
+        -webkit-text-size-adjust: none;
+        --min-font-size: 1;
+        --scale-round-x: 1px;
+        --scale-round-y: 1px;
+      }
+      .textLayer span,
+      .textLayer br {
+        position: absolute;
+        white-space: pre;
+        cursor: text;
+        color: transparent;
+        transform-origin: 0 0;
+        font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height, 0px));
+        transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(calc(1 / var(--min-font-size)));
+      }
+      .textLayer[data-main-rotation="90"] {
+        transform: rotate(90deg) translateY(-100%);
+      }
+      .textLayer[data-main-rotation="180"] {
+        transform: rotate(180deg) translate(-100%, -100%);
+      }
+      .textLayer[data-main-rotation="270"] {
+        transform: rotate(270deg) translateX(-100%);
+      }
+      .textLayer .markedContent {
+        display: contents;
+      }
+      ::selection {
+        background: #3182f650;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #222;
+        }
+      }
+    </style>
+    <script type="module" src="viewer.mjs"></script>
+  </head>
+  <body>
+    <main>
+      <canvas></canvas>
+      <div class="textLayer"></div>
+    </main>
+  </body>
+</html>

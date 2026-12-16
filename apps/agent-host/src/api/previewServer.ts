@@ -8,7 +8,9 @@ import type { ResourceStore } from "../resources/store.ts";
 import type { Database } from "../storage/db.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, type ViewAuthorizer } from "./view.ts";
-import { guardedStream } from "./contentStream.ts";
+import { identify, type PreviewFile, type FileGrant } from "../resources/previewFile.ts";
+import { normalizePdfViewerLang, pdfAsset, pdfPolicy } from "./pdfAssets.ts";
+import { byteRange, guardedStream } from "./contentStream.ts";
 
 const TTL = 10 * 60 * 1000;
 const secret = () => randomBytes(32).toString("base64url");
@@ -20,7 +22,15 @@ export type PreviewChannel = {
   nonceHash: string;
   authVersion: number;
 };
-type Active = PreviewChannel & {
+type FileChannel = Omit<PreviewChannel, "session"> & {
+  session: Omit<Session, "artifactId" | "revisionId">;
+  file: PreviewFile;
+  kind: FileGrant["kind"];
+  threadId: string;
+  picked: boolean;
+  parent?: string;
+};
+type Active = ((PreviewChannel & { file: null }) | FileChannel) & {
   server: Server;
   timer: NodeJS.Timeout;
   policy: string;
@@ -113,20 +123,9 @@ export class PreviewServer {
   ): Promise<PreviewGrant> {
     const { artifactId, revisionId, allowedActions = ["read_manifest"], frameOrigin } = params;
     const csp = policy(frameOrigin);
-    this.#auth.authorize(view, ["read"]);
-    if (this.#closed || this.#active.size + this.#pending.size >= 128) throw new Forbidden("preview unavailable");
-    const id = randomUUID();
-    const server = createServer((req, res) => this.#serve(id, req, res));
-    server.on("upgrade", (_req, socket) => socket.destroy());
-    this.#pending.add(server);
-    try {
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      if (this.#closed) throw new Forbidden("host closed");
-      const addr = server.address();
-      if (!addr || typeof addr === "string") throw new Error("preview bind failed");
-      const origin = "http://127.0.0.1:" + addr.port;
-      this.#auth.authorize(view, ["read"]);
+    return this.#start(view, connectionId, (common, nonce) => {
+      const { session: base, nonceHash, channelId } = common;
+      const { id, origin, expiresAt, createdAt: now } = base;
       const a = this.#store.artifact(artifactId),
         r = this.#store.revision(artifactId, revisionId),
         m = this.#store.manifest(r.manifestId);
@@ -134,25 +133,7 @@ export class PreviewServer {
       if (media(ref.mime) !== "text/html") invalid("preview requires an HTML entry");
       this.#store.read(ref);
       this.#auth.authorize(view, ["read"]);
-      const now = this.#auth.now(),
-        expiresAt = Math.min(now + TTL, view.session.expiresAt);
-      const nonce = secret(),
-        nonceHash = digestOf(nonce),
-        channelId = secret();
-      const session: Session = {
-        id,
-        environmentId: this.#host.environmentId,
-        hostInstanceId: this.#host.hostInstanceId,
-        sessionId: view.session.sessionId,
-        actorId: digestOf(this.#auth.commandActor(view)),
-        artifactId,
-        revisionId,
-        origin,
-        allowedActions,
-        expiresAt,
-        revokedAt: null,
-        createdAt: now,
-      };
+      const session: Session = { ...base, artifactId, revisionId, allowedActions };
       this.#db
         .prepare("INSERT INTO preview_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
         .run(
@@ -170,19 +151,10 @@ export class PreviewServer {
           null,
           now,
         );
-      const timer = setTimeout(() => {
-        const active = this.#active.get(id);
-        if (active) this.#end(active);
-      }, expiresAt - now);
-      timer.unref();
       this.#active.set(id, {
+        ...common,
         session,
-        server,
-        timer,
-        connectionId,
-        channelId,
-        nonceHash,
-        authVersion: view.session.authVersion,
+        file: null,
         policy: csp,
         entryPolicy: policy(frameOrigin, params.inlineScriptHashes, params.inlineStyleHashes),
         entryPath: m.entryPath,
@@ -194,6 +166,114 @@ export class PreviewServer {
         channelId,
         entryUrl: origin + "/p/" + id + "/" + m.entryPath.split("/").map(encodeURIComponent).join("/"),
       };
+    });
+  }
+  async openFile(
+    file: PreviewFile,
+    threadId: string,
+    view: ViewAuthorizer,
+    connectionId: string,
+    picked = false,
+    parent?: string,
+  ): Promise<FileGrant> {
+    return this.#start(
+      view,
+      connectionId,
+      (common, nonce) => {
+        if (!file.valid()) throw new Forbidden("file preview revoked");
+        const info = identify(file);
+        const { id, origin, expiresAt } = common.session;
+        this.#active.set(id, {
+          ...common,
+          file,
+          threadId,
+          kind: info.kind,
+          picked,
+          parent,
+          policy: "default-src 'none'; sandbox",
+          entryPolicy: "",
+          entryPath: "",
+          framed: false,
+        });
+        return { id, origin, nonce, expiresAt, ...info };
+      },
+      parent,
+    );
+  }
+  reopenExternal(id: string, threadId: string, view: ViewAuthorizer, connectionId: string) {
+    const entry = this.#active.get(id);
+    if (
+      !entry?.file ||
+      !entry.picked ||
+      entry.threadId !== threadId ||
+      entry.connectionId !== connectionId ||
+      entry.session.sessionId !== view.session.sessionId ||
+      !this.#valid(entry)
+    )
+      throw new Forbidden("external preview expired");
+    return this.openFile(entry.file, threadId, view, connectionId, false, id);
+  }
+  async #start<T>(
+    view: ViewAuthorizer,
+    connectionId: string,
+    create: (
+      common: Omit<FileChannel, "file" | "kind" | "threadId" | "picked"> & { server: Server; timer: NodeJS.Timeout },
+      nonce: string,
+    ) => T,
+    parent?: string,
+  ): Promise<T> {
+    this.#auth.authorize(view, ["read"]);
+    if (this.#closed || this.#active.size + this.#pending.size >= 128) throw new Forbidden("preview unavailable");
+    const id = randomUUID();
+    const server = createServer((req, res) => this.#serve(id, req, res));
+    server.on("upgrade", (_req, socket) => socket.destroy());
+    this.#pending.add(server);
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      if (this.#closed) throw new Forbidden("host closed");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("preview bind failed");
+      const origin = "http://127.0.0.1:" + addr.port;
+      this.#auth.authorize(view, ["read"]);
+      const now = this.#auth.now();
+      const owner = parent ? this.#active.get(parent) : null;
+      if (parent && (!owner || !this.#valid(owner))) throw new Forbidden("external preview expired");
+      const expiresAt = Math.min(now + TTL, view.session.expiresAt, owner?.session.expiresAt ?? Infinity);
+      const nonce = secret();
+      const timer = setTimeout(() => {
+        const entry = this.#active.get(id);
+        if (entry) this.#end(entry);
+      }, expiresAt - now);
+      timer.unref();
+      try {
+        return create(
+          {
+            session: {
+              id,
+              environmentId: this.#host.environmentId,
+              hostInstanceId: this.#host.hostInstanceId,
+              sessionId: view.session.sessionId,
+              actorId: digestOf(this.#auth.commandActor(view)),
+              origin,
+              allowedActions: [],
+              expiresAt,
+              revokedAt: null,
+              createdAt: now,
+            },
+            server,
+            timer,
+            connectionId,
+            channelId: secret(),
+            nonceHash: digestOf(nonce),
+            authVersion: view.session.authVersion,
+          },
+          nonce,
+        );
+      } catch (error) {
+        clearTimeout(timer);
+        throw error;
+      }
     } catch (error) {
       server.close();
       server.closeAllConnections();
@@ -206,31 +286,31 @@ export class PreviewServer {
     const { session: s, authVersion } = entry;
     if (this.#closed || this.#active.get(s.id) !== entry || s.expiresAt <= this.#auth.now()) return false;
     const view = this.#auth.device(s.sessionId, authVersion);
-    return (
-      !!view?.allows("read") &&
-      !!this.#db
-        .prepare(`SELECT 1 FROM preview_sessions WHERE id=? AND environment_id=?
+    if (!view?.allows("read")) return false;
+    if (entry.file) return (!entry.parent || this.#active.has(entry.parent)) && entry.file.valid();
+    return !!this.#db
+      .prepare(`SELECT 1 FROM preview_sessions WHERE id=? AND environment_id=?
     AND host_instance_id=? AND session_id=? AND actor_id=? AND artifact_id=? AND revision_id=? AND origin=?
     AND revoked_at IS NULL AND expires_at>? AND nonce_hash=? AND allowed_actions_json=?`)
-        .get(
-          s.id,
-          this.#host.environmentId,
-          this.#host.hostInstanceId,
-          s.sessionId,
-          s.actorId,
-          s.artifactId,
-          s.revisionId,
-          s.origin,
-          this.#auth.now(),
-          entry.nonceHash,
-          JSON.stringify(s.allowedActions),
-        )
-    );
+      .get(
+        s.id,
+        this.#host.environmentId,
+        this.#host.hostInstanceId,
+        s.sessionId,
+        s.actorId,
+        entry.session.artifactId,
+        entry.session.revisionId,
+        s.origin,
+        this.#auth.now(),
+        entry.nonceHash,
+        JSON.stringify(s.allowedActions),
+      );
   }
   channel(id: string, view: ViewAuthorizer): PreviewChannel {
     const entry = this.#active.get(id);
     if (
       !entry ||
+      entry.file ||
       entry.session.sessionId !== view.session.sessionId ||
       entry.authVersion !== view.session.authVersion ||
       !this.#valid(entry)
@@ -251,6 +331,12 @@ export class PreviewServer {
     clearTimeout(entry.timer);
     entry.server.close();
     entry.server.closeAllConnections();
+    if (entry.file) {
+      if (entry.picked)
+        for (const child of this.#active.values())
+          if (child.file && child.parent === entry.session.id) this.#end(child);
+      return;
+    }
     this.#db
       .prepare("UPDATE preview_sessions SET revoked_at=? WHERE id=? AND revoked_at IS NULL")
       .run(this.#auth.now(), entry.session.id);
@@ -297,7 +383,30 @@ export class PreviewServer {
     const { session: s } = entry;
     try {
       if (!this.#valid(entry)) return fail(403, "inactive preview");
-      const file = this.#store.revisionFile(s.artifactId, s.revisionId, path);
+      if (entry.file) {
+        if (entry.picked) return fail(403, "selection only");
+        const authorized =
+          req.headers.authorization?.startsWith("Bearer ") &&
+          digestOf(req.headers.authorization.slice(7)) === entry.nonceHash;
+        if (path === "content") {
+          if (!authorized) return fail(403, "forbidden");
+          res.setHeader("Content-Type", "application/octet-stream");
+          return this.#stream(entry, req, res, entry.file);
+        }
+        if (entry.kind !== "pdf") return fail(404, "not found");
+        if (path === "viewer.html" && !authorized) return fail(403, "forbidden");
+        const lang =
+          path === "viewer.html"
+            ? normalizePdfViewerLang(new URL(req.url ?? "", s.origin).searchParams.get("lang"))
+            : "en";
+        const asset = pdfAsset(path, req.headers.authorization?.slice(7) ?? "", lang);
+        if (!asset) return fail(404, "not found");
+        res.setHeader("Content-Security-Policy", pdfPolicy(s.origin + prefix));
+        res.setHeader("Content-Type", asset.mime);
+        res.setHeader("Content-Length", asset.bytes.length);
+        return res.end(asset.bytes);
+      }
+      const file = this.#store.revisionFile(entry.session.artifactId, entry.session.revisionId, path);
       if (!this.#valid(entry)) return fail(403, "inactive preview");
       const mime = media(file.mime);
       if (mime === "text/html") {
@@ -312,13 +421,46 @@ export class PreviewServer {
         if (path === entry.entryPath) res.setHeader("Content-Security-Policy", entry.entryPolicy);
       }
       res.setHeader("Content-Type", types.has(mime) ? mime : "application/octet-stream");
-      res.setHeader("Content-Length", file.bytes.length);
-      // Revocation closes every socket of this server, including responses blocked on backpressure.
-      guardedStream(res, file.bytes, () => this.#valid(entry), s.expiresAt - this.#auth.now()).pipe(res);
+      // A partial HTML/script response must never turn an untrusted substring into an executable document.
+      this.#stream(
+        entry,
+        req,
+        res,
+        { size: file.bytes.length, read: (offset, count) => file.bytes.subarray(offset, offset + count) },
+        !["text/html", "text/css", "text/javascript", "application/javascript"].includes(mime),
+      );
     } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "resource_invalid")
         return fail(404, "invalid resource");
       return fail(500, "missing or damaged resource");
     }
+  }
+  #stream(
+    entry: Active,
+    req: IncomingMessage,
+    res: ServerResponse,
+    file: Pick<PreviewFile, "size" | "read">,
+    allowRange = true,
+  ) {
+    const header = allowRange ? req.headers.range : undefined;
+    const range = byteRange(header, file.size);
+    if (allowRange) res.setHeader("Accept-Ranges", "bytes");
+    if (!range) {
+      res.writeHead(416, { "Content-Range": "bytes */" + file.size, "Content-Length": 0 });
+      res.end();
+      return;
+    }
+    const { start, length } = range;
+    if (header !== undefined) {
+      res.statusCode = 206;
+      res.setHeader("Content-Range", `bytes ${start}-${start + length - 1}/${file.size}`);
+    }
+    res.setHeader("Content-Length", length);
+    guardedStream(
+      res,
+      { length, read: (offset, count) => file.read(start + offset, count) },
+      () => this.#valid(entry),
+      entry.session.expiresAt - this.#auth.now(),
+    ).pipe(res);
   }
 }

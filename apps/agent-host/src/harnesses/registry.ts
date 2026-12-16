@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import type { NativeCommand, ProviderId, ProviderSnapshot, ProviderUpdateInfo, Quota, RuleFile } from "@suco/protocol";
+import { StructuredHostError } from "../errors.ts";
 import type { Log } from "../log.ts";
 import { mergeRuleFiles } from "../rules/files.ts";
 import { isNewerVersion, type ProviderCliUpdater } from "./cliUpdates.ts";
@@ -264,14 +265,30 @@ export class ProviderRegistry {
     return this.#updating.has(provider);
   }
 
+  providerName(provider: ProviderId): string {
+    return this.#snapshots.get(provider)?.displayName || provider;
+  }
+
   disabledError(provider: ProviderId): string {
-    const name = this.#snapshots.get(provider)?.displayName || provider;
+    const name = this.providerName(provider);
     return `${name} 已在设置中停用，请先到「设置 › 提供方」开启`;
   }
 
   updatingError(provider: ProviderId): string {
-    const name = this.#snapshots.get(provider)?.displayName || provider;
+    const name = this.providerName(provider);
     return `${name} 正在更新中，请稍候完成后再试`;
+  }
+
+  disabledHostError(provider: ProviderId): StructuredHostError {
+    return new StructuredHostError("provider_disabled", this.disabledError(provider), {
+      name: this.providerName(provider),
+    });
+  }
+
+  updatingHostError(provider: ProviderId): StructuredHostError {
+    return new StructuredHostError("provider_updating", this.updatingError(provider), {
+      name: this.providerName(provider),
+    });
   }
 
   /**
@@ -746,15 +763,23 @@ export class ProviderRegistry {
   ): Promise<{ snapshot: ProviderSnapshot; previousVersion: string | null; currentVersion: string | null }> {
     const adapter = this.#adapters.get(provider);
     if (!adapter) throw new Error(`provider ${provider} is not configured on this Host`);
-    if (this.#disabled.has(provider)) throw new Error(this.disabledError(provider));
-    if (!this.#updater) throw new Error("此 Host 未启用提供方 CLI 更新功能");
-    const name = this.#snapshots.get(provider)?.displayName || provider;
-    if (this.#updating.has(provider)) throw new Error(`${name} 正在更新中，请稍候`);
+    if (this.#disabled.has(provider)) throw this.disabledHostError(provider);
+    if (!this.#updater) {
+      throw new StructuredHostError("provider_update_unavailable", "此 Host 未启用提供方 CLI 更新功能");
+    }
+    const name = this.providerName(provider);
+    if (this.#updating.has(provider)) {
+      throw new StructuredHostError("provider_update_in_progress", `${name} 正在更新中，请稍候`, { name });
+    }
 
     // Refuse immediately when turns are already active BEFORE bumping epoch, so an in-flight refresh keeps settling (R2-1).
     const activeBeforeLock = guard.activeTurns();
     if (activeBeforeLock > 0) {
-      throw new Error(`当前有 ${activeBeforeLock} 个使用 ${name} 的会话正在运行，请先停止后再更新`);
+      throw new StructuredHostError(
+        "provider_update_active_sessions",
+        `当前有 ${activeBeforeLock} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
+        { name, count: activeBeforeLock },
+      );
     }
 
     // Hold the per-provider update lock synchronously before any await so no new turn can open during drain/update.
@@ -769,7 +794,11 @@ export class ProviderRegistry {
 
       const running = guard.activeTurns();
       if (running > 0) {
-        throw new Error(`当前有 ${running} 个使用 ${name} 的会话正在运行，请先停止后再更新`);
+        throw new StructuredHostError(
+          "provider_update_active_sessions",
+          `当前有 ${running} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
+          { name, count: running },
+        );
       }
 
       let current = this.#snapshots.get(provider)!;
@@ -778,11 +807,27 @@ export class ProviderRegistry {
         current = await this.refresh(provider, { allowWhileUpdating: true });
         executable = current.executable ?? statusExecutable(current.status, adapter);
       }
-      if (!executable) throw new Error(`${name} 尚未安装，无法直接更新`);
+      if (!executable) {
+        throw new StructuredHostError("provider_update_not_installed", `${name} 尚未安装，无法直接更新`, { name });
+      }
       const previousVersion = statusVersion(current.status);
       const plan = await this.#updater.inspect(provider, executable);
       if (!plan.canUpdate || !plan.exec) {
-        throw new Error(plan.reason || `${name} 当前安装方式不支持在 Suco 内直接更新`);
+        if (plan.reasonCode) {
+          throw new StructuredHostError(
+            `provider_update_${plan.reasonCode}`,
+            plan.reason || `${name} 当前安装方式不支持在 Suco 内直接更新`,
+            { name, ...plan.reasonParams },
+          );
+        }
+        if (plan.reason && plan.reason.trim()) {
+          throw new Error(plan.reason);
+        }
+        throw new StructuredHostError(
+          "provider_update_unsupported_install",
+          `${name} 当前安装方式不支持在 Suco 内直接更新`,
+          { name },
+        );
       }
 
       guard.authorize?.();
@@ -791,7 +836,11 @@ export class ProviderRegistry {
       // Re-check after draining idle sessions while `#updating` is held: zero turns can start now.
       const runningNow = guard.activeTurns();
       if (runningNow > 0) {
-        throw new Error(`当前有 ${runningNow} 个使用 ${name} 的会话正在运行，请先停止后再更新`);
+        throw new StructuredHostError(
+          "provider_update_active_sessions",
+          `当前有 ${runningNow} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
+          { name, count: runningNow },
+        );
       }
 
       await adapter.close().catch((error: unknown) => this.#log(`closing ${provider} before update failed`, error));

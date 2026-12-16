@@ -1,5 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import { type SucoTools, ToolError } from "../delegation/tools.ts";
+import { PRODUCT_VERSION } from "../version.ts";
 
 // The Suco MCP endpoint: Streamable HTTP with JSON responses only (no SSE), one for the whole
 // Host. The bearer token names the calling thread. Loopback only, behind the Host/Origin check every route has.
@@ -43,7 +44,7 @@ async function handle(tools: SucoTools, threadId: string, message: JsonRpcMessag
       return ok({
         protocolVersion: typeof asked === "string" ? asked : PROTOCOL_VERSION,
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "suco", version: "0.1.0" },
+        serverInfo: { name: "suco", version: PRODUCT_VERSION },
       });
     }
     case "ping":

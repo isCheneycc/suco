@@ -913,10 +913,12 @@ function tryParseNativeAskQuestion(
         const options = parseConstOptions(main.oneOf);
         if (!options) return null;
         const questionId = mainKey!;
+        const explicitQuestion = str(main.title) ?? str(main.description);
         questions.push({
           id: questionId,
           header: null,
-          question: str(main.title) ?? str(main.description) ?? `问题 ${n}`,
+          question: explicitQuestion ?? `问题 ${n}`,
+          ...(explicitQuestion === null ? { questionFallback: { kind: "question_number", number: n } } : {}),
           mode: "single",
           options,
           allowOther: otherKey !== null,
@@ -936,10 +938,12 @@ function tryParseNativeAskQuestion(
         const options = parseConstOptions(main.items.anyOf);
         if (!options) return null;
         const questionId = mainKey!;
+        const explicitQuestion = str(main.title) ?? str(main.description);
         questions.push({
           id: questionId,
           header: null,
-          question: str(main.title) ?? str(main.description) ?? `问题 ${n}`,
+          question: explicitQuestion ?? `问题 ${n}`,
+          ...(explicitQuestion === null ? { questionFallback: { kind: "question_number", number: n } } : {}),
           mode: "multiple",
           options,
           allowOther: otherKey !== null,
@@ -954,10 +958,12 @@ function tryParseNativeAskQuestion(
 
     if (other !== undefined && otherKey !== null) {
       const otherObj = other as Obj;
+      const explicitQuestion = str(otherObj.title);
       questions.push({
         id: otherKey,
         header: null,
-        question: str(otherObj.title) || "请输入回复",
+        question: explicitQuestion || "请输入回复",
+        ...(!explicitQuestion ? { questionFallback: { kind: "reply_prompt" } } : {}),
         mode: "text",
         options: [],
         allowOther: false,

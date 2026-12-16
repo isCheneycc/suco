@@ -42,14 +42,27 @@ const defaultRetryDelay = (attempt: number) => Math.min(250 * 2 ** (attempt - 1)
  * since the row first deferred in this worker run.
  */
 export class EffectDeferred extends Error {
+  readonly availableAt?: number;
   readonly delayMs: number;
   readonly maxWaitMs: number;
 
-  constructor(message: string, options: { delayMs?: number; maxWaitMs?: number } = {}) {
+  constructor(message: string, options: { availableAt?: number; delayMs?: number; maxWaitMs?: number } = {}) {
     super(message);
     this.name = "EffectDeferred";
+    this.availableAt = options.availableAt;
     this.delayMs = options.delayMs ?? 2_000;
     this.maxWaitMs = options.maxWaitMs ?? 60_000;
+  }
+}
+
+/**
+ * Thrown by an effect handler when a failure is deterministic and unrecoverable (e.g., safety refusal on
+ * external state divergence). Transitions the outbox row straight to terminal `failed` without further retries.
+ */
+export class EffectPermanentError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "EffectPermanentError";
   }
 }
 
@@ -125,6 +138,8 @@ export class EffectWorker {
     for (const id of this.#deferred.keys()) {
       const info = kind ? stmt.run(now, id, kind) : stmt.run(now, id);
       if (info.changes > 0) woke = true;
+      // An environment clear or a newer native lifecycle intent may have discarded this row.
+      else if (!this.#db.prepare("SELECT 1 FROM outbox WHERE id=?").get(id)) this.#deferred.delete(id);
     }
     if (woke) this.wake();
   }
@@ -179,9 +194,9 @@ export class EffectWorker {
     try {
       if (!handler) throw new Error(`no handler for effect kind "${row.kind}"`);
       const commands = (await handler(JSON.parse(row.payload), { effectId: row.id, attempt })) ?? [];
-      // Clearing an environment also discards pending effects. A handler already in flight
-      // must not reintroduce old data, even if a later thread reuses the same client id.
-      if (!this.#db.prepare("SELECT 1 FROM outbox WHERE id=?").get(row.id)) {
+      // Clearing an environment or inline compensation may have already finalized or discarded this row.
+      // A handler already in flight must not reintroduce old data or overwrite a terminal state.
+      if (!this.#db.prepare("SELECT 1 FROM outbox WHERE id=? AND status='pending'").get(row.id)) {
         this.#deferred.delete(row.id);
         return;
       }
@@ -192,7 +207,9 @@ export class EffectWorker {
       }));
       this.#orchestrator.dispatchAll(envelopes, () => {
         this.#db
-          .prepare("UPDATE outbox SET status = 'done', attempts = ?, last_error = NULL, updated_at = ? WHERE id = ?")
+          .prepare(
+            "UPDATE outbox SET status = 'done', attempts = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status = 'pending'",
+          )
           .run(attempt, this.#now(), row.id);
       });
       this.#deferred.delete(row.id);
@@ -202,25 +219,32 @@ export class EffectWorker {
       if (error instanceof EffectDeferred) {
         const firstAt = this.#deferred.get(row.id) ?? now;
         if (now - firstAt < error.maxWaitMs) {
+          const availableAt = error.availableAt ?? now + error.delayMs;
           this.#deferred.set(row.id, firstAt);
-          this.#log(`effect ${row.id} (${row.kind}) waiting (${error.delayMs} ms): ${message}`);
+          this.#log(`effect ${row.id} (${row.kind}) waiting (${availableAt - now} ms): ${message}`);
           this.#db
-            .prepare("UPDATE outbox SET last_error = ?, available_at = ?, updated_at = ? WHERE id = ?")
-            .run(message, now + error.delayMs, now, row.id);
+            .prepare(
+              "UPDATE outbox SET last_error = ?, available_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+            )
+            .run(message, availableAt, now, row.id);
           return;
         }
       }
       this.#deferred.delete(row.id);
-      if (!handler || attempt >= this.#maxAttempts) {
+      if (!handler || error instanceof EffectPermanentError || attempt >= this.#maxAttempts) {
         this.#log(`effect ${row.id} (${row.kind}) failed for good after ${attempt} attempt(s): ${message}`);
         this.#db
-          .prepare("UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
+          .prepare(
+            "UPDATE outbox SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+          )
           .run(attempt, message, now, row.id);
       } else {
         const delay = this.#retryDelay(attempt);
         this.#log(`effect ${row.id} (${row.kind}) attempt ${attempt} failed, retry in ${delay} ms: ${message}`);
         this.#db
-          .prepare("UPDATE outbox SET attempts = ?, last_error = ?, available_at = ?, updated_at = ? WHERE id = ?")
+          .prepare(
+            "UPDATE outbox SET attempts = ?, last_error = ?, available_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+          )
           .run(attempt, message, now + delay, now, row.id);
       }
     }

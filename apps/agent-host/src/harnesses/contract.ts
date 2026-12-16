@@ -141,12 +141,14 @@ export interface HarnessAdapter {
    * Clears a persisted provider conversation's goal by native id without opening or creating a session.
    * Absent when the provider ends a goal via a message instead.
    */
-  clearGoal?(nativeThreadId: string): Promise<void>;
+  clearGoal?(nativeThreadId: string, authorize?: () => void): Promise<void>;
   /** Releases shared resources (Codex's app-server process). */
   close(): Promise<void>;
 }
 
 export interface ForkConversationInput {
+  /** Recheck the grant after waiting for the native thread or querying its archive status. */
+  authorizeNative?: () => void;
   nativeThreadId: string;
   /** The folder the conversation works in. */
   cwd: string;
@@ -169,6 +171,9 @@ export interface OpenSessionInput {
   cwd: string;
   /** Native thread/session to resume; `null` starts a new one. */
   resume: string | null;
+  /** A read-only operation (MCP status) may not restore an archived provider thread. */
+  readOnly?: boolean;
+  authorizeNative?: () => void;
   selection: ModelSelection;
   permissionMode: PermissionMode;
   /**

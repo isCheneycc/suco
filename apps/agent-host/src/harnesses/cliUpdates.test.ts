@@ -3,12 +3,14 @@ import { describe, test } from "node:test";
 import {
   antigravityManifestTarget,
   compareSemver,
+  createProviderCliUpdater,
   fetchLatestCliVersion,
   inspectCliInstall,
   type InspectInstallDeps,
   isNewerVersion,
   shellQuote,
 } from "./cliUpdates.ts";
+import { StructuredHostError } from "../errors.ts";
 
 describe("semver comparison", () => {
   test("compares releases and never reports prereleases or older versions as updates over stable", () => {
@@ -338,5 +340,111 @@ describe("install source detection", () => {
   test("shellQuote quotes only paths with special characters", () => {
     assert.equal(shellQuote("/Users/me/.local/share/codex-cli"), "/Users/me/.local/share/codex-cli");
     assert.equal(shellQuote("/Users/my name/codex's"), "'/Users/my name/codex'\\''s'");
+  });
+
+  test("emits structured errorCode/reasonCode and StructuredHostError while preserving raw CLI errors", async () => {
+    const unsupported = await fetchLatestCliVersion("antigravity", { platform: "win32", arch: "x64" });
+    assert.equal(unsupported.errorCode, "unsupported_platform");
+    assert.deepEqual(unsupported.errorParams, { target: "win32/x64" });
+
+    const malformed = await fetchLatestCliVersion("codex", {
+      fetch: (async () =>
+        new Response(JSON.stringify({ version: "not-semver" }), { status: 200 })) as typeof globalThis.fetch,
+    });
+    assert.equal(malformed.errorCode, "invalid_version_format");
+    assert.match(String(malformed.errorParams?.url ?? ""), /@openai\/codex\/latest/);
+
+    const brew = await inspectCliInstall(
+      "antigravity",
+      "/opt/homebrew/bin/agy",
+      "/usr/bin",
+      fakeDeps({ realpath: async () => "/opt/homebrew/Cellar/antigravity/1.0/bin/agy" }),
+    );
+    assert.equal(brew.reasonCode, "homebrew");
+    assert.deepEqual(brew.reasonParams, { path: "/opt/homebrew/Cellar/antigravity/1.0/bin/agy" });
+
+    const updater = createProviderCliUpdater({
+      processes: {
+        async run(opts: { args: string[] }) {
+          if (opts.args[0] === "timeout") return { code: null, stdout: "", stderr: "", timedOut: true };
+          return { code: 1, stdout: "", stderr: "EACCES: permission denied", timedOut: false };
+        },
+      } as never,
+      shellPath: async () => "/usr/bin",
+    });
+
+    await assert.rejects(
+      () => updater.runUpdate("antigravity", brew),
+      (err: unknown) =>
+        err instanceof StructuredHostError &&
+        err.reason === "provider_update_homebrew" &&
+        err.reasonParams?.path === "/opt/homebrew/Cellar/antigravity/1.0/bin/agy",
+    );
+
+    await assert.rejects(
+      () =>
+        updater.runUpdate("antigravity", {
+          resolvedPath: "/usr/local/bin/agy",
+          installKind: "standalone",
+          canUpdate: true,
+          updateCommand: "agy update",
+          reason: null,
+          exec: { command: "/usr/local/bin/agy", args: ["timeout"] },
+        }),
+      (err: unknown) =>
+        err instanceof StructuredHostError &&
+        err.reason === "provider_update_timeout" &&
+        err.reasonParams?.seconds === 120,
+    );
+
+    // Raw non-zero CLI stderr stays an ordinary Error without a synthetic reason code.
+    await assert.rejects(
+      () =>
+        updater.runUpdate("antigravity", {
+          resolvedPath: "/usr/local/bin/agy",
+          installKind: "standalone",
+          canUpdate: true,
+          updateCommand: "agy update",
+          reason: null,
+          exec: { command: "/usr/local/bin/agy", args: ["update"] },
+        }),
+      (err: unknown) =>
+        !(err instanceof StructuredHostError) && err instanceof Error && err.message === "EACCES: permission denied",
+    );
+
+    // R1-4: legacy/custom CliInstallPlan with free-text reason and no reasonCode preserves its verbatim reason (whitespace included).
+    const rawCustomReason = "  Custom manager\n  at /opt/custom\n";
+    await assert.rejects(
+      () =>
+        updater.runUpdate("codex", {
+          resolvedPath: "/opt/custom/codex",
+          installKind: "external",
+          canUpdate: false,
+          updateCommand: null,
+          reason: rawCustomReason,
+          exec: null,
+        }),
+      (err: unknown) =>
+        !(err instanceof StructuredHostError) && err instanceof Error && err.message === rawCustomReason,
+    );
+
+    // Plan with neither reasonCode nor non-blank free-text reason falls back to generic provider_update_unsupported_install.
+    for (const blankReason of [null, "   \n  "]) {
+      await assert.rejects(
+        () =>
+          updater.runUpdate("codex", {
+            resolvedPath: "/opt/custom/codex",
+            installKind: "external",
+            canUpdate: false,
+            updateCommand: null,
+            reason: blankReason,
+            exec: null,
+          }),
+        (err: unknown) =>
+          err instanceof StructuredHostError &&
+          err.reason === "provider_update_unsupported_install" &&
+          err.reasonParams?.name === "codex",
+      );
+    }
   });
 });

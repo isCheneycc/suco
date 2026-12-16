@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@types/ws": "8.18.2",
+    "pdfjs-dist": "5.4.624",
     "tsdown": "0.23.8"
   }
 }

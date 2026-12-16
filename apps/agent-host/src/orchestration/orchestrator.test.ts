@@ -4,6 +4,7 @@ import type { Command, OrchestrationEvent, Thread } from "@suco/protocol";
 import { openDatabase, transaction } from "../storage/db.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { project } from "./projector.ts";
+import { ReadModel } from "./readModel.ts";
 import { CommandRejected } from "./types.ts";
 import { confirm, confirmCurrent, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 
@@ -335,7 +336,7 @@ describe("orchestrator", () => {
     transaction(fresh, () => {
       for (const event of o.orchestrator.events.readAfter(0, 1000)) project(fresh, event);
     });
-    const rebuilt = new Orchestrator(fresh).readModel;
+    const rebuilt = new ReadModel(fresh);
     assert.deepEqual(rebuilt.projects(), o.orchestrator.readModel.projects());
     assert.deepEqual(rebuilt.threads(), o.orchestrator.readModel.threads());
   });

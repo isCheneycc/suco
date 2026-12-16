@@ -27,6 +27,32 @@ export function manifestDigest(entry: string, entries: ManifestEntry[]) {
   return digestOf(JSON.stringify([entry, entries.map((e) => [e.path, e.blobDigest, e.size, e.mime])]));
 }
 
+/**
+ * Loads and verifies a manifest's structure, entry-path membership, digest, and total size in SQLite.
+ * Shared by read paths (`ResourceCatalog.manifest`) and sweep integrity guards (`assertActiveReferencesIntact`).
+ */
+export function verifyManifest(db: Database, environmentId: string, manifestId: string): Manifest {
+  const row = db
+    .prepare(
+      "SELECT id,environment_id environmentId,entry_path entryPath,digest,total_size totalSize,created_at createdAt FROM manifests WHERE id=? AND environment_id=?",
+    )
+    .get(manifestId, environmentId);
+  if (!row) invalid("unknown manifest");
+  const entries = db
+    .prepare(
+      "SELECT path,blob_digest blobDigest,size,mime FROM manifest_entries WHERE manifest_id=? AND environment_id=? ORDER BY path COLLATE BINARY",
+    )
+    .all(manifestId, environmentId);
+  const m = Manifest.parse({ ...row, entries });
+  if (
+    !m.entries.some((e) => e.path === m.entryPath) ||
+    m.digest !== manifestDigest(m.entryPath, m.entries) ||
+    m.entries.reduce((n, e) => n + e.size, 0) !== m.totalSize
+  )
+    invalid("manifest digest or size mismatch");
+  return m;
+}
+
 export function projectPublication(db: Database, { artifact: a, manifest: m, revision: r }: ArtifactPublication) {
   if (
     r.environmentId !== a.environmentId ||
@@ -157,24 +183,7 @@ export class ResourceCatalog {
     };
   }
   manifest(id: string) {
-    const row = this.db
-      .prepare(
-        "SELECT id,environment_id environmentId,entry_path entryPath,digest,total_size totalSize,created_at createdAt FROM manifests WHERE id=? AND environment_id=?",
-      )
-      .get(id, this.environmentId);
-    if (!row) invalid("unknown manifest");
-    const entries = this.db
-      .prepare(
-        "SELECT path,blob_digest blobDigest,size,mime FROM manifest_entries WHERE manifest_id=? ORDER BY path COLLATE BINARY",
-      )
-      .all(id);
-    const m = Manifest.parse({ ...row, entries });
-    if (
-      m.digest !== manifestDigest(m.entryPath, m.entries) ||
-      m.entries.reduce((n, e) => n + e.size, 0) !== m.totalSize
-    )
-      invalid("manifest digest or size mismatch");
-    return m;
+    return verifyManifest(this.db, this.environmentId, id);
   }
   annotation(id: string) {
     const row = this.db.prepare(annotationSelect + " WHERE environment_id=? AND id=?").get(this.environmentId, id);

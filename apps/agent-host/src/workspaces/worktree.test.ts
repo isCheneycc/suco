@@ -164,6 +164,21 @@ test("shared turns stay concurrent, explicit bindings isolate files, touch ident
   resolve();
 });
 
+test("named Worktree pins the chosen commit, replays its receipt and leaves uncommitted edits in the source", async (t) => {
+  const h = await setup(t);
+  writeFileSync(join(h.repo, "file"), "local edit");
+  const args = { commandId: randomUUID(), baseRef: h.base, branch: "suco/improve-login-layout" };
+  const first = await h.create(args);
+  assert.equal(first.workspace.branch, args.branch);
+  assert.deepEqual(await h.create(args), first);
+  assert.equal(readFileSync(join(first.workspace.path, "file"), "utf8"), "initial");
+  assert.equal(readFileSync(join(h.repo, "file"), "utf8"), "local edit");
+  await assert.rejects(h.create({ branch: args.branch }), { code: "branch_exists" });
+  assert.equal((await h.list()).length, 1);
+  h.thread("bound", first.workspace.id);
+  assert.equal(h.read.thread("bound")?.workspaceId, first.workspace.id);
+});
+
 test("invalid isolation never binds a default, including delegate_task and cross-project requests", async (t) => {
   const h = await setup(t);
   const plain = join(h.dataDir, "plain");
@@ -900,4 +915,24 @@ test("4A R1-7: denying a task commits even when the automatic wake cannot run", 
   assert.equal(h.read.pendingRequests("p").length, 0);
   assert.equal(h.read.latestTurn("p")!.status, "failed");
   assert.equal(h.adapter.sessions.length, 0);
+});
+
+test("workspace file reads stay in their managed worktree", async (t) => {
+  const h = await setup(t);
+  const { workspace } = await h.create();
+  h.thread("local");
+  h.thread("other", workspace.id);
+  writeFileSync(join(workspace.path, "file"), "separate");
+  const context = await h.rpc["files.context"]({ threadId: "other" });
+  assert.equal(context.checkoutId, workspace.checkoutId);
+  assert.equal(context.git, true);
+  for (const [threadId, expected] of [
+    ["other", "separate"],
+    ["local", "initial"],
+  ] as const) {
+    const file = await h.rpc["files.read"]({ threadId, path: "file" });
+    assert.ok("text" in file && file.text === expected);
+  }
+  await h.git(workspace.path, "switch", "--detach");
+  await assert.rejects(h.rpc["files.read"]({ threadId: "other", path: "file" }), /branch changed/);
 });

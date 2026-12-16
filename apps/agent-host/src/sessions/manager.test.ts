@@ -2716,7 +2716,10 @@ describe("cross-provider handoff", () => {
     switchTo(h, CODEX);
     await h.send("m2", "b");
     unknown = false;
-    await h.sessions.mcpStatus("t1");
+    const previous = h.read.nativeThreadId("t1", "codex");
+    await assert.rejects(h.sessions.mcpStatus("t1"), /unconfirmed Codex handoff/);
+    assert.equal(h.read.nativeThreadId("t1", "codex"), previous, "only a write may replace the binding");
+    assert.equal(h.codex!.sessions.length, 1);
     await h.send("m3", "c");
     const last = h.codex!.sessions.at(-1)!;
     assert.equal(last.input.resume, null, "a new conversation");

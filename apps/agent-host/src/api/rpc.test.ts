@@ -1,8 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
+import { FileIndex } from "../files/fileIndex.ts";
+import { GitStatusReader } from "../git/status.ts";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { ATTACHMENT_FOLDER_REASON, type Command, RpcMethods } from "@suco/protocol";
+import {
+  ATTACHMENT_FOLDER_REASON,
+  type Command,
+  type ModelSelection,
+  type ProviderId,
+  RpcMethods,
+} from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
 import { GitChangesReader } from "../git/changes.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
@@ -10,11 +31,13 @@ import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
+import { project as projectHostEvent } from "../orchestration/projector.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { createRpcHandlers, finishClear, InvalidRequest } from "./rpc.ts";
+import { Forbidden } from "./view.ts";
 
 const scratch = makeTempDir("suco-rpc-");
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -28,7 +51,7 @@ function setup() {
   const handlers = createRpcHandlers(orchestrator, providers, sessions);
   let n = 0;
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++n}`, command });
-  return { db, orchestrator, handlers, run };
+  return { db, orchestrator, providers, sessions, handlers, run };
 }
 
 const within = <T>(promise: Promise<T>, ms = 2000) =>
@@ -117,20 +140,122 @@ test("git changes: no project, a folder in no repository, and paths leading out 
   const handlers = createRpcHandlers(orchestrator, providers, sessions, { changes });
   let n = 0;
   const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++n}`, command });
-  const folder = mkdtempSync(join(scratch, "plain-"));
+  const folder = realpathSync(mkdtempSync(join(scratch, "plain-")));
   run({ type: "project.create", projectId: "p", name: "plain", path: folder });
   run({ type: "thread.create", threadId: "loose", projectId: null, title: "", ...THREAD_DEFAULTS });
   run({ type: "thread.create", threadId: "t", projectId: "p", title: "", ...THREAD_DEFAULTS });
   assert.deepEqual(await handlers["git.changes"]({ threadId: "loose" }), { state: "noProject" });
   assert.deepEqual(await handlers["git.changes"]({ threadId: "t" }), { state: "notRepo" });
-  await assert.rejects(handlers["git.fileDiff"]({ threadId: "t", path: "a.txt" }), InvalidRequest);
-  await assert.rejects(handlers["git.fileDiff"]({ threadId: "loose", path: "a.txt" }), InvalidRequest);
-  const params = RpcMethods["git.fileDiff"].params;
-  for (const path of ["../a", "/etc/passwd", "a/../../b", "a//b", "./a", "a\u0000b"]) {
-    assert.equal(params.safeParse({ threadId: "t", path }).success, false, `refused: ${JSON.stringify(path)}`);
+  const workspaceId = orchestrator.readModel.thread("t")!.workspaceId;
+  for (const method of ["git.fileDiff", "git.fileChange"] as const) {
+    for (const threadId of ["t", "loose"])
+      await assert.rejects(handlers[method]({ threadId, workspaceId, path: "a.txt" }), InvalidRequest);
+    await assert.rejects(handlers[method]({ threadId: "t", workspaceId: "wrong", path: "a.txt" }), /not bound/);
+    const params = RpcMethods[method].params;
+    for (const path of ["../a", "/etc/passwd", "a/../../b", "a//b", "./a", "a\u0000b"]) {
+      assert.equal(
+        params.safeParse({ threadId: "t", workspaceId, path }).success,
+        false,
+        `refused: ${JSON.stringify(path)}`,
+      );
+    }
+    assert.ok(params.safeParse({ threadId: "t", workspaceId, path: "src/中文 name.ts" }).success);
+    assert.ok(!params.safeParse({ threadId: "t", path: "a.txt" }).success);
   }
-  assert.equal(params.safeParse({ threadId: "t", path: "src/中文 name.ts", oldPath: null }).success, true);
   db.close();
+});
+
+test("Git reads and watches refuse a project root redirected into another checkout", async (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const supervisor = new ProcessSupervisor(db, () => {});
+  const git = new GitStatusReader({ supervisor, log: () => {} });
+  t.after(() => git.close());
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, {
+    changes: new GitChangesReader({ supervisor }),
+    files: new FileIndex({ supervisor }),
+    git,
+  });
+  const parent = realpathSync(mkdtempSync(join(scratch, "root-")));
+  const redirect = realpathSync(mkdtempSync(join(scratch, "other-")));
+  const root = join(parent, "repo");
+  const other = join(redirect, "repo");
+  for (const cwd of [root, other]) {
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q"], { cwd });
+  }
+  const threadId = "bound";
+  orchestrator.dispatch({ commandId: "p", command: { type: "project.create", projectId: "p", name: "p", path: root } });
+  orchestrator.dispatch({
+    commandId: "t",
+    command: { type: "thread.create", threadId, projectId: "p", title: "", ...THREAD_DEFAULTS },
+  });
+  const workspaceId = orchestrator.readModel.thread(threadId)!.workspaceId;
+  const query = { threadId, workspaceId, path: "x" };
+  assert.equal((await handlers["git.branchInfo"]({ projectId: "p" }))?.atRoot, true);
+  await assert.rejects(handlers["git.branchInfo"]({ projectId: "unknown" }), InvalidRequest);
+  // Redirect either the root itself or its parent after Host authorization, then restore
+  // it before the RPC sees the result. Moving a parent leaves the root's own ctime intact.
+  writeFileSync(join(other, "x"), "foreign content");
+  const run = supervisor.run.bind(supervisor);
+  for (const [from, to] of [
+    [parent, redirect],
+    [root, other],
+  ] as const) {
+    let redirected = false;
+    const hook = t.mock.method(supervisor, "run", async (request: Parameters<typeof run>[0]) => {
+      if (redirected) return run(request);
+      redirected = true;
+      renameSync(from, from + "-moved");
+      symlinkSync(to, from);
+      try {
+        return await run(request);
+      } finally {
+        unlinkSync(from);
+        renameSync(from + "-moved", from);
+      }
+    });
+    for (const read of [
+      () => handlers["git.changes"]({ threadId }),
+      () => handlers["git.status"]({ threadId }),
+      () => handlers["git.branchInfo"]({ projectId: "p" }),
+      () => handlers["git.fileChange"](query),
+      () => handlers["git.fileDiff"](query),
+    ]) {
+      redirected = false;
+      await assert.rejects(read(), /workspace checkout changed/);
+      assert.ok(redirected);
+      assert.equal(realpathSync(root), root);
+    }
+    hook.mock.restore();
+  }
+  const pending = handlers["git.changes"]({ threadId });
+  renameSync(root, root + "-moved");
+  symlinkSync(other, root);
+  await assert.rejects(pending, InvalidRequest);
+  await assert.rejects(handlers["git.changes"]({ threadId }), InvalidRequest);
+  await assert.rejects(handlers["git.fileChange"](query), InvalidRequest);
+  await assert.rejects(handlers["git.fileDiff"](query), InvalidRequest);
+  await assert.rejects(
+    handlers["git.watchChanges"](
+      { threadId, workspaceId, enabled: true },
+      { connectionId: "test", setGitWatch: () => assert.fail("redirected watch") },
+    ),
+    InvalidRequest,
+  );
+  unlinkSync(root);
+  renameSync(other, root);
+  for (const read of [
+    () => handlers["git.changes"]({ threadId }),
+    () => handlers["git.fileDiff"](query),
+    () => handlers["git.fileChange"](query),
+    () => handlers["files.search"]({ threadId, projectId: null, query: "x", limit: 10 }),
+    () => handlers["files.search"]({ threadId: null, projectId: "p", query: "x", limit: 10 }),
+  ])
+    await assert.rejects(read());
 });
 
 test("queue.restore rejects when the first non-taken entry targets a disabled provider (R1-2)", async () => {
@@ -224,4 +349,823 @@ test("clear immediately denies reads and re-use before the asynchronous attachme
     command: { type: "data.clear", ...(await h.handlers["data.clearPreview"]({})) },
   });
   assert.equal(during, false);
+});
+
+test("workspace file RPCs only read the conversation binding, including scratch; reject aliases and root replacement", async (t) => {
+  const { run, handlers, db, orchestrator } = setup();
+  t.after(() => db.close());
+  const path = realpathSync(mkdtempSync(join(scratch, "plain-")));
+  run({ type: "project.create", projectId: "p", name: "plain", path });
+  run({ type: "thread.create", threadId: "t", projectId: "p", title: "", ...THREAD_DEFAULTS });
+  run({ type: "thread.create", threadId: "s", projectId: null, title: "", ...THREAD_DEFAULTS });
+  const threadId = "t";
+  for (const name of ["files.context", "files.listDir", "files.stat", "files.read"] as const) {
+    assert.equal(RpcMethods[name].scope, "read");
+    assert.ok(!RpcMethods[name].params.safeParse({ threadId, workspaceId: "other", path: "x" }).success);
+  }
+  await assert.rejects(handlers["files.context"]({ threadId: "missing" }), InvalidRequest);
+  const context = await handlers["files.context"]({ threadId });
+  assert.equal(context.workspaceId, orchestrator.readModel.thread(threadId)!.workspaceId);
+  assert.equal(context.git, false);
+  assert.notEqual((await handlers["files.context"]({ threadId: "s" })).workspaceId, context.workspaceId);
+  writeFileSync(join(path, "readme.md"), "你好");
+  const query = { threadId, path: "readme.md" };
+  const result = await handlers["files.read"](query);
+  assert.ok("text" in result && result.text === "你好");
+  assert.deepEqual(await handlers["files.read"]({ ...query, ifRevision: result.revision }), { notModified: true });
+  assert.deepEqual(await handlers["files.stat"](query), {
+    exists: true,
+    revision: result.revision,
+    size: 6,
+    mime: "text/markdown",
+    kind: "file",
+  });
+  assert.deepEqual(await handlers["files.read"]({ ...query, threadId: "s" }), { missing: true });
+  assert.deepEqual(await handlers["files.stat"]({ ...query, path: "gone" }), { exists: false });
+  const download = {
+    purpose: "download" as const,
+    live: { threadId, revision: result.revision },
+    ref: {
+      kind: "workspace_file" as const,
+      workspaceId: context.workspaceId,
+      environmentId: context.environmentId,
+      repoPath: "readme.md",
+      name: "readme.md",
+      size: 0,
+      mime: "application/octet-stream",
+    },
+  };
+  assert.ok(RpcMethods["resources.grantRead"].params.safeParse(download).success);
+  assert.ok(!RpcMethods["resources.grantRead"].params.safeParse({ ...download, purpose: "image" }).success);
+  assert.equal(orchestrator.resources.content(download).bytes.toString(), "你好");
+  assert.throws(() => orchestrator.resources.content({ ...download, live: { ...download.live, threadId: "s" } }));
+  writeFileSync(join(path, "readme.md"), "version two");
+  assert.throws(() => orchestrator.resources.content(download));
+  const moved = path + "-old";
+  renameSync(path, moved);
+  symlinkSync(moved, path);
+  await assert.rejects(handlers["files.listDir"]({ threadId, dir: "" }));
+  unlinkSync(path);
+  mkdirSync(path);
+  writeFileSync(join(path, "readme.md"), "replacement");
+  await assert.rejects(handlers["files.read"](query), /unsafe/);
+});
+
+test("R2-1 an inaccessible child does not hide readable siblings or grant access to its contents", async (t) => {
+  const { run, handlers, db } = setup();
+  t.after(() => db.close());
+  const path = realpathSync(mkdtempSync(join(scratch, "permissions-")));
+  const blocked = join(path, "blocked");
+  mkdirSync(blocked);
+  writeFileSync(join(blocked, "secret"), "private");
+  writeFileSync(join(path, "plain"), "visible");
+  chmodSync(blocked, 0o000);
+  t.after(() => chmodSync(blocked, 0o700));
+  const threadId = "t";
+  run({ type: "project.create", projectId: "p", name: "plain", path });
+  run({ type: "thread.create", threadId, projectId: "p", title: "", ...THREAD_DEFAULTS });
+  const page = await handlers["files.listDir"]({ threadId, dir: "", limit: 1 });
+  assert.deepEqual(
+    page.entries.map((entry) => entry.name),
+    ["plain"],
+  );
+  assert.equal(page.cursor, null);
+  await assert.rejects(handlers["files.listDir"]({ threadId, dir: "blocked" }), Forbidden);
+  await assert.rejects(handlers["files.read"]({ threadId, path: "blocked/secret" }), Forbidden);
+});
+
+test("R1-1 and R1-3 managed resource storage and nested checkouts stay outside file browsing", async (t) => {
+  const root = realpathSync(mkdtempSync(join(scratch, "boundaries-")));
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch, resourcesRoot: join(root, "resources") });
+  const providers = new ProviderRegistry([], { log: () => {}, quotaIntervalMs: 0 });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const files = new FileIndex({ supervisor: new ProcessSupervisor(db, () => {}) });
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, { files });
+  const threadId = "t";
+  orchestrator.dispatch({ commandId: "p", command: { type: "project.create", projectId: "p", name: "p", path: root } });
+  orchestrator.dispatch({
+    commandId: "t",
+    command: { type: "thread.create", threadId, projectId: "p", title: "", ...THREAD_DEFAULTS },
+  });
+  const context = await handlers["files.context"]({ threadId });
+  for (const dir of ["resources", "nested"]) {
+    mkdirSync(join(root, dir), { recursive: true });
+
+    const path = dir + "/private.txt";
+    writeFileSync(join(root, path), "private");
+    const before = new WorkspaceFileAccess()
+      .bind(orchestrator.readModel.requireWorkspace(context.workspaceId))
+      .stat(path);
+    assert.ok(before.exists);
+    const raw = before.revision;
+    if (dir === "nested") mkdirSync(join(root, dir, ".git"));
+    const query = { threadId, path };
+    await assert.rejects(handlers["files.listDir"]({ threadId, dir }));
+    await assert.rejects(handlers["files.stat"]({ threadId, path: dir }));
+    await assert.rejects(handlers["files.stat"](query));
+    await assert.rejects(handlers["files.read"](query));
+    assert.throws(() =>
+      orchestrator.resources.content({
+        purpose: "download",
+        live: { threadId, revision: raw },
+        ref: {
+          kind: "workspace_file",
+          workspaceId: context.workspaceId,
+          environmentId: context.environmentId,
+          repoPath: path,
+          name: "private.txt",
+          size: 0,
+          mime: "application/octet-stream",
+        },
+      }),
+    );
+  }
+  assert.deepEqual((await handlers["files.listDir"]({ threadId, dir: "" })).entries, []);
+  const search = files.search.bind(files);
+  let once = true;
+  t.mock.method(files, "search", async (...args: Parameters<typeof search>) => {
+    if (once) {
+      once = false;
+      mkdirSync(root + "-sibling");
+      return { paths: ["from-unstable-listing"], truncated: false };
+    }
+    return search(...args);
+  });
+  assert.deepEqual(
+    (await handlers["files.search"]({ threadId, projectId: null, query: "private", limit: 10 })).paths,
+    [],
+  );
+});
+
+test("preview.openFile pick forwards optional title and export.markdown forwards optional locale", async (t) => {
+  const { run, db, orchestrator, providers, sessions } = setup();
+  t.after(() => db.close());
+  run({ type: "thread.create", threadId: "t-rpc", projectId: null, title: "", ...THREAD_DEFAULTS });
+
+  const pickedTitles: Array<string | undefined> = [];
+  const fakeAuth = {
+    authorize: () => {},
+    isBootstrap: () => true,
+  } as never;
+  const fakePreviews = {} as never;
+  const handlers = createRpcHandlers(orchestrator, providers, sessions, {
+    auth: fakeAuth,
+    previews: fakePreviews,
+    pickPreviewFile: async (title) => {
+      pickedTitles.push(title);
+      return null;
+    },
+  });
+  const ctx = {
+    connectionId: "c1",
+    localDesktop: true,
+    view: {} as never,
+    authorize: () => {},
+  };
+
+  assert.equal(await handlers["preview.openFile"]({ threadId: "t-rpc", source: { kind: "pick" } }, ctx), null);
+  assert.equal(
+    await handlers["preview.openFile"](
+      { threadId: "t-rpc", source: { kind: "pick", title: "Preview External File…" } },
+      ctx,
+    ),
+    null,
+  );
+  assert.deepEqual(pickedTitles, [undefined, "Preview External File…"]);
+
+  const exportRoot = realpathSync(mkdtempSync(join(scratch, "rpc-export-")));
+  const exported = await handlers["export.markdown"]({ directory: exportRoot, locale: "en" });
+  assert.equal(exported.files, 1);
+  assert.ok(existsSync(join(exported.folder, "New Session-t-rpc.md")));
+});
+
+function modelFor(provider: ProviderId): ModelSelection {
+  return {
+    ...THREAD_DEFAULTS.model,
+    provider,
+    model: provider === "antigravity" ? "gemini-4-neon" : "gpt-6.2-sol",
+  };
+}
+
+function createProviderTestRig(disabledProviders: readonly ProviderId[] = []) {
+  const db = openDatabase(":memory:");
+  const orchestrator = new Orchestrator(db, { scratchRoot: scratch });
+  const adapters = (["codex", "antigravity"] as const).map(
+    (provider) => new FakeAdapter({ provider, displayName: provider }),
+  );
+  const gates = new Map<ProviderId, { entered: () => void; release: Promise<void> }>();
+  const updater = {
+    check: async () => ({
+      latestVersion: "9.9.9",
+      hasUpdate: false,
+      canUpdate: true,
+      installKind: "npm-prefix" as const,
+      updateCommand: "npm install",
+      reason: null,
+      checkedAt: 1,
+      error: null,
+    }),
+    inspect: async () => ({
+      resolvedPath: "/fake/bin/cli",
+      installKind: "npm-prefix" as const,
+      canUpdate: true,
+      updateCommand: "npm install",
+      reason: null,
+      exec: { command: "npm", args: ["install"] },
+    }),
+    runUpdate: async (provider: ProviderId) => {
+      const gate = gates.get(provider);
+      gate?.entered();
+      await gate?.release;
+    },
+  };
+  const providers = new ProviderRegistry(adapters, {
+    log: () => {},
+    quotaIntervalMs: 0,
+    disabledProviders,
+    updater,
+  });
+  const sessions = new SessionManager({ orchestrator, providers, log: () => {} });
+  const handlers = createRpcHandlers(orchestrator, providers, sessions);
+  let seq = 0;
+  const run = (command: Command) => orchestrator.dispatch({ commandId: `c-${++seq}`, command });
+
+  async function startUpdating(provider: ProviderId): Promise<() => Promise<void>> {
+    await providers.refresh(provider);
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    gates.set(provider, { entered, release: releasePromise });
+    const updating = providers.updateProvider(provider, {
+      activeTurns: () => 0,
+      closeIdleSessions: async () => {},
+    });
+    await enteredPromise;
+    return async () => {
+      release();
+      await updating;
+      gates.delete(provider);
+    };
+  }
+
+  return { db, orchestrator, providers, sessions, handlers, run, startUpdating };
+}
+
+function setupMixedPausedQueue(
+  headProvider: ProviderId,
+  targetProvider: ProviderId,
+  disabledProviders: readonly ProviderId[] = [],
+) {
+  const rig = createProviderTestRig(disabledProviders);
+  const threadId = "t-mixed";
+  rig.run({
+    type: "thread.create",
+    threadId,
+    projectId: null,
+    title: "",
+    ...THREAD_DEFAULTS,
+    model: modelFor(headProvider),
+  });
+  rig.run({ type: "thread.sendMessage", threadId, messageId: "A", text: "A" });
+  const turnId = rig.orchestrator.readModel.activeTurn(threadId)!.id;
+  rig.run({ type: "turn.markStarted", threadId, turnId, nativeTurnId: "nA", conversation: "conv" });
+  rig.run({ type: "thread.sendMessage", threadId, messageId: "B", text: "B" });
+  rig.run({
+    type: "thread.sendMessage",
+    threadId,
+    messageId: "D",
+    text: "D",
+    modelOverride: modelFor(targetProvider),
+  });
+  rig.run({ type: "queue.sendNow", threadId, messageId: "B" });
+  rig.run({ type: "turn.interrupt", threadId, turnId });
+  rig.run({ type: "queue.markSteerFailed", threadId, messageId: "B" });
+  rig.run({ type: "turn.markCompleted", threadId, turnId, status: "interrupted", error: null, usage: null });
+  return { ...rig, threadId };
+}
+
+test("queue.resume checks availability of the actually scheduled entry across mixed providers", async () => {
+  const pairs: ReadonlyArray<readonly [ProviderId, ProviderId]> = [
+    ["codex", "antigravity"],
+    ["antigravity", "codex"],
+  ];
+
+  for (const [headProvider, targetProvider] of pairs) {
+    // 1. Only head provider disabled -> resuming target entry D succeeds, B stays paused.
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider, [headProvider]);
+      try {
+        await rig.handlers["orchestration.dispatch"]({
+          commandId: `resume-head-disabled-${headProvider}`,
+          command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+        });
+        const active = rig.orchestrator.readModel.activeTurn(rig.threadId);
+        assert.equal(active?.status, "pending");
+        assert.equal(active?.model.provider, targetProvider);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [["B", "stopped"]],
+        );
+      } finally {
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+
+    // 2. Only target provider disabled -> rejected before commit with 0 events; retry after re-enabling starts D.
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider, [targetProvider]);
+      try {
+        const seqBefore = rig.orchestrator.events.headSequence();
+        await assert.rejects(
+          rig.handlers["orchestration.dispatch"]({
+            commandId: `resume-target-disabled-${targetProvider}`,
+            command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+          }),
+          (error: unknown) => error instanceof InvalidRequest && error.reason === "provider_disabled",
+        );
+        assert.equal(rig.orchestrator.events.headSequence(), seqBefore, "rejected resume commits 0 events");
+        assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [
+            ["B", "stopped"],
+            ["D", "stopped"],
+          ],
+        );
+
+        await rig.providers.setDisabledProviders([]);
+        await rig.handlers["orchestration.dispatch"]({
+          commandId: `resume-target-disabled-${targetProvider}`,
+          command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+        });
+        const active = rig.orchestrator.readModel.activeTurn(rig.threadId);
+        assert.equal(active?.status, "pending");
+        assert.equal(active?.model.provider, targetProvider);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [["B", "stopped"]],
+        );
+      } finally {
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+
+    // 3. Only target provider updating -> rejected before commit with 0 events; retry after update finishes starts D.
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider);
+      let finishUpdating: (() => Promise<void>) | undefined;
+      try {
+        finishUpdating = await rig.startUpdating(targetProvider);
+        assert.equal(rig.providers.isUpdating(targetProvider), true);
+        const seqBefore = rig.orchestrator.events.headSequence();
+        await assert.rejects(
+          rig.handlers["orchestration.dispatch"]({
+            commandId: `resume-target-updating-${targetProvider}`,
+            command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+          }),
+          (error: unknown) => error instanceof InvalidRequest && error.reason === "provider_updating",
+        );
+        assert.equal(rig.orchestrator.events.headSequence(), seqBefore, "updating rejection commits 0 events");
+        assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [
+            ["B", "stopped"],
+            ["D", "stopped"],
+          ],
+        );
+
+        await finishUpdating();
+        finishUpdating = undefined;
+        assert.equal(rig.providers.isUpdating(targetProvider), false);
+
+        await rig.handlers["orchestration.dispatch"]({
+          commandId: `resume-target-updating-${targetProvider}`,
+          command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+        });
+        const active = rig.orchestrator.readModel.activeTurn(rig.threadId);
+        assert.equal(active?.status, "pending");
+        assert.equal(active?.model.provider, targetProvider);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [["B", "stopped"]],
+        );
+      } finally {
+        if (finishUpdating) await finishUpdating();
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+
+    // 4. Both providers enabled -> only D starts, B remains paused.
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider);
+      try {
+        await rig.handlers["orchestration.dispatch"]({
+          commandId: `resume-both-enabled-${headProvider}`,
+          command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D"] },
+        });
+        const active = rig.orchestrator.readModel.activeTurn(rig.threadId);
+        assert.equal(active?.status, "pending");
+        assert.equal(active?.model.provider, targetProvider);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [["B", "stopped"]],
+        );
+      } finally {
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+
+    // 5. Multi-entry resume (`entryIds: ["D", "B"]`) follows queue order (main-model B first, not entryIds order).
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider, [headProvider]);
+      try {
+        const seqBefore = rig.orchestrator.events.headSequence();
+        await assert.rejects(
+          rig.handlers["orchestration.dispatch"]({
+            commandId: `resume-multi-head-disabled-${headProvider}`,
+            command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D", "B"] },
+          }),
+          (error: unknown) => error instanceof InvalidRequest && error.reason === "provider_disabled",
+        );
+        assert.equal(
+          rig.orchestrator.events.headSequence(),
+          seqBefore,
+          "no event committed when main-model head B is disabled",
+        );
+        assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [
+            ["B", "stopped"],
+            ["D", "stopped"],
+          ],
+        );
+      } finally {
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+    {
+      const rig = setupMixedPausedQueue(headProvider, targetProvider, [targetProvider]);
+      try {
+        await rig.handlers["orchestration.dispatch"]({
+          commandId: `resume-multi-head-enabled-${headProvider}`,
+          command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["D", "B"] },
+        });
+        const active = rig.orchestrator.readModel.activeTurn(rig.threadId);
+        assert.equal(active?.status, "pending");
+        assert.equal(active?.model.provider, headProvider);
+        assert.deepEqual(
+          rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+          [["D", null]],
+        );
+      } finally {
+        await rig.providers.stop();
+        rig.db.close();
+      }
+    }
+  }
+});
+
+test("queue.resume does not falsely reject disabled providers when no entry is startable", async () => {
+  // 1. Empty queue with thread's main provider disabled.
+  {
+    const rig = createProviderTestRig(["codex"]);
+    try {
+      rig.run({
+        type: "thread.create",
+        threadId: "t-empty",
+        projectId: null,
+        title: "",
+        ...THREAD_DEFAULTS,
+        model: modelFor("codex"),
+      });
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-empty",
+        command: { type: "queue.resume", threadId: "t-empty" },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-empty"), undefined);
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+
+  // 2. entryIds misses all paused entries (remaining paused entry uses disabled codex).
+  {
+    const rig = setupMixedPausedQueue("codex", "antigravity", ["codex"]);
+    try {
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-miss",
+        command: { type: "queue.resume", threadId: rig.threadId, entryIds: ["missing"] },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn(rig.threadId), undefined);
+      assert.deepEqual(
+        rig.orchestrator.readModel.queue(rig.threadId).map((e) => [e.id, e.pauseReason]),
+        [
+          ["B", "stopped"],
+          ["D", "stopped"],
+        ],
+      );
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+
+  // 3. Only unpaused entry after resume is a staleWake (generation moved on) -> skipped, no false codex rejection.
+  {
+    const rig = createProviderTestRig(["codex"]);
+    try {
+      rig.run({
+        type: "thread.create",
+        threadId: "t-stale",
+        projectId: null,
+        title: "",
+        ...THREAD_DEFAULTS,
+        model: modelFor("codex"),
+      });
+      rig.run({
+        type: "task.delegate",
+        threadId: "t-stale",
+        taskId: "task-1",
+        childThreadId: "child-1",
+        title: "sub",
+        task: "do work",
+        summary: null,
+        contextMode: "task_only",
+        target: modelFor("codex"),
+        permissionMode: "ask",
+        projectId: null,
+        needsApproval: false,
+      });
+      // Parent starts a turn so child completion queues a wake-up instead of starting it immediately.
+      rig.run({ type: "thread.sendMessage", threadId: "t-stale", messageId: "A", text: "A" });
+      const parentTurnId = rig.orchestrator.readModel.activeTurn("t-stale")!.id;
+      const childTurnId = rig.orchestrator.readModel.activeTurn("child-1")!.id;
+      rig.run({
+        type: "turn.markCompleted",
+        threadId: "child-1",
+        turnId: childTurnId,
+        status: "completed",
+        error: null,
+        usage: null,
+      });
+      assert.equal(rig.orchestrator.readModel.queue("t-stale").length, 1);
+      // Interrupt parent without cancelling tasks so the wake-up pauses as "stopped".
+      rig.run({ type: "turn.interrupt", threadId: "t-stale", turnId: parentTurnId, withTasks: false });
+      // Bump task generation via follow-up so the paused gen-1 wake-up becomes stale.
+      rig.run({ type: "task.followup", taskId: "task-1", messageId: "f-1", message: "more work" });
+      rig.run({
+        type: "turn.markCompleted",
+        threadId: "t-stale",
+        turnId: parentTurnId,
+        status: "interrupted",
+        error: null,
+        usage: null,
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
+      assert.equal(rig.orchestrator.readModel.queue("t-stale")[0]?.origin, "system");
+      assert.notEqual(rig.orchestrator.readModel.queue("t-stale")[0]?.pausedAt, null);
+
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-stale-wake",
+        command: { type: "queue.resume", threadId: "t-stale" },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-stale"), undefined);
+      assert.deepEqual(rig.orchestrator.readModel.queue("t-stale"), []);
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+
+  // 4. Unpaused entry skipped due to permission mismatch -> no false disabled-provider rejection.
+  {
+    const rig = createProviderTestRig(["codex"]);
+    try {
+      rig.run({
+        type: "thread.create",
+        threadId: "t-perm-skip",
+        projectId: null,
+        title: "",
+        ...THREAD_DEFAULTS,
+        model: modelFor("codex"),
+        permissionMode: "plan",
+      });
+      rig.run({
+        type: "thread.sendMessage",
+        threadId: "t-perm-skip",
+        messageId: "A",
+        text: "A",
+        expectedPermissionMode: "plan",
+      });
+      const turnId = rig.orchestrator.readModel.activeTurn("t-perm-skip")!.id;
+      rig.run({
+        type: "thread.sendMessage",
+        threadId: "t-perm-skip",
+        messageId: "B",
+        text: "B",
+        expectedPermissionMode: "plan",
+      });
+      rig.run({ type: "thread.setPermissionMode", threadId: "t-perm-skip", permissionMode: "full" });
+      rig.run({
+        type: "turn.markCompleted",
+        threadId: "t-perm-skip",
+        turnId,
+        status: "completed",
+        error: null,
+        usage: null,
+      });
+      // Simulate an unpaused entry still carrying the prior permission mode (e.g. legacy queue.resumed).
+      projectHostEvent(rig.db, {
+        sequence: 99999,
+        eventId: "legacy-resume-perm-skip",
+        occurredAt: Date.now(),
+        commandId: null,
+        type: "queue.resumed",
+        payload: { threadId: "t-perm-skip", entryIds: ["B"] },
+      });
+      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pausedAt, null);
+      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.expectedPermissionMode, "plan");
+
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-perm-skip",
+        command: { type: "queue.resume", threadId: "t-perm-skip", entryIds: [] },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-perm-skip"), undefined);
+      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.pauseReason, "permission_changed");
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+
+  // 5. Thread has an active turn (busy) -> resuming a paused disabled-provider entry does not start a turn or reject.
+  {
+    const rig = createProviderTestRig(["antigravity"]);
+    try {
+      rig.run({
+        type: "thread.create",
+        threadId: "t-active",
+        projectId: null,
+        title: "",
+        ...THREAD_DEFAULTS,
+        model: modelFor("codex"),
+      });
+      rig.run({ type: "thread.sendMessage", threadId: "t-active", messageId: "A", text: "A" });
+      const turnId = rig.orchestrator.readModel.activeTurn("t-active")!.id;
+      rig.run({
+        type: "thread.sendMessage",
+        threadId: "t-active",
+        messageId: "D",
+        text: "D",
+        modelOverride: modelFor("antigravity"),
+      });
+      rig.run({ type: "turn.interrupt", threadId: "t-active", turnId });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
+      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
+
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-while-active",
+        command: { type: "queue.resume", threadId: "t-active", entryIds: ["D"] },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-active")?.id, turnId);
+      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+
+  // 6. Thread is idle on turns but has an in-flight steering entry (busy) -> does not start a turn or reject.
+  {
+    const rig = createProviderTestRig(["antigravity"]);
+    try {
+      rig.run({
+        type: "thread.create",
+        threadId: "t-steering",
+        projectId: null,
+        title: "",
+        ...THREAD_DEFAULTS,
+        model: modelFor("codex"),
+      });
+      rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "A", text: "A" });
+      const turnId = rig.orchestrator.readModel.activeTurn("t-steering")!.id;
+      rig.run({ type: "turn.markStarted", threadId: "t-steering", turnId, nativeTurnId: "nA", conversation: "conv" });
+      rig.run({ type: "thread.sendMessage", threadId: "t-steering", messageId: "B", text: "B" });
+      rig.run({
+        type: "thread.sendMessage",
+        threadId: "t-steering",
+        messageId: "D",
+        text: "D",
+        modelOverride: modelFor("antigravity"),
+      });
+      rig.run({ type: "queue.sendNow", threadId: "t-steering", messageId: "B" });
+      rig.run({ type: "turn.interrupt", threadId: "t-steering", turnId });
+      rig.run({
+        type: "turn.markCompleted",
+        threadId: "t-steering",
+        turnId,
+        status: "interrupted",
+        error: null,
+        usage: null,
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
+      assert.equal(rig.orchestrator.readModel.queueEntry("B")?.steering, true);
+      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "stopped");
+
+      await rig.handlers["orchestration.dispatch"]({
+        commandId: "resume-while-steering",
+        command: { type: "queue.resume", threadId: "t-steering", entryIds: ["D"] },
+      });
+      assert.equal(rig.orchestrator.readModel.activeTurn("t-steering"), undefined);
+      assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pausedAt, null);
+    } finally {
+      await rig.providers.stop();
+      rig.db.close();
+    }
+  }
+});
+
+test("F-01 permission and scope rejections in queue.resume are not masked by disabled providers", async () => {
+  const rig = createProviderTestRig(["codex", "antigravity"]);
+  try {
+    const threadId = "t-f01-mask";
+    rig.run({
+      type: "thread.create",
+      threadId,
+      projectId: null,
+      title: "",
+      ...THREAD_DEFAULTS,
+      model: modelFor("codex"),
+      permissionMode: "plan",
+    });
+    rig.run({
+      type: "thread.sendMessage",
+      threadId,
+      messageId: "A",
+      text: "A",
+      expectedPermissionMode: "plan",
+    });
+    const turnId = rig.orchestrator.readModel.activeTurn(threadId)!.id;
+    rig.run({
+      type: "thread.sendMessage",
+      threadId,
+      messageId: "D",
+      text: "D",
+      modelOverride: modelFor("antigravity"),
+      expectedPermissionMode: "plan",
+    });
+    rig.run({ type: "thread.setPermissionMode", threadId, permissionMode: "full" });
+    rig.run({
+      type: "turn.markCompleted",
+      threadId,
+      turnId,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+
+    const seqBefore = rig.orchestrator.events.headSequence();
+    const cases: ReadonlyArray<{ id: string; command: Extract<Command, { type: "queue.resume" }> }> = [
+      {
+        id: "f01-missing-entryIds",
+        command: { type: "queue.resume", threadId, expectedPermissionMode: "full" },
+      },
+      {
+        id: "f01-mismatched-mode",
+        command: { type: "queue.resume", threadId, entryIds: ["D"], expectedPermissionMode: "plan" },
+      },
+      {
+        id: "f01-missing-mode",
+        command: { type: "queue.resume", threadId, entryIds: ["D"] },
+      },
+    ];
+
+    for (const c of cases) {
+      await assert.rejects(
+        rig.handlers["orchestration.dispatch"]({ commandId: c.id, command: c.command }),
+        (error: unknown) => error instanceof CommandRejected && error.code === "permission_mode_changed",
+      );
+    }
+    assert.equal(rig.orchestrator.events.headSequence(), seqBefore, "F-01 rejections commit 0 events");
+    assert.equal(rig.orchestrator.readModel.activeTurn(threadId), undefined);
+    assert.equal(rig.orchestrator.readModel.queueEntry("D")?.pauseReason, "permission_changed");
+  } finally {
+    await rig.providers.stop();
+    rig.db.close();
+  }
 });

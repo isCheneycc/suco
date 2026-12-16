@@ -5,10 +5,17 @@ import { maintainCheckpoints } from "./checkpoints/gc.ts";
 import { repoPaths } from "./checkpoints/delta.ts";
 import { captureHandler } from "./checkpoints/capture.ts";
 import { randomUUID } from "node:crypto";
-import { rmSync } from "node:fs";
+import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { ATTACHMENT_MAX_BYTES, type HostIdentity, type HostMode, INTERNAL_COMMAND_ID_PREFIX } from "@suco/protocol";
+import {
+  ATTACHMENT_MAX_BYTES,
+  DEFAULT_KNOWN_PROVIDERS,
+  type HostIdentity,
+  type HostMode,
+  INTERNAL_COMMAND_ID_PREFIX,
+} from "@suco/protocol";
 import type { FastifyInstance } from "fastify";
+import { pickPreviewFile } from "./resources/previewFile.ts";
 import { PreviewServer } from "./api/previewServer.ts";
 import { LocalAuth } from "./api/auth.ts";
 import { createHostServer, listenOnFreePort } from "./api/http.ts";
@@ -22,6 +29,8 @@ import { loginShellPath } from "./harnesses/environment.ts";
 import { ProviderRegistry } from "./harnesses/registry.ts";
 import type { Log } from "./log.ts";
 import { type EffectHandler, EffectWorker } from "./orchestration/effects.ts";
+import { CODEX_ARCHIVE } from "./orchestration/codexArchives.ts";
+import { codexArchiveHandler } from "./sessions/codexArchives.ts";
 import { Orchestrator } from "./orchestration/orchestrator.ts";
 import type { Reactor } from "./orchestration/types.ts";
 import type { ResourceStore } from "./resources/store.ts";
@@ -41,6 +50,13 @@ import { acquireDataDirLock, canonicalFilePath } from "./storage/lock.ts";
 import { makeTempDir } from "./temp.ts";
 
 const RETENTION_INTERVAL_MS = 60 * 60 * 1000;
+const CODEX_ARCHIVE_WAKE_EVENTS = new Set([
+  "turn.completed",
+  "queue.paused",
+  "request.closed",
+  "request.deliveryUpdated",
+  "task.changed",
+]);
 
 export interface HostOptions {
   mode?: HostMode;
@@ -96,6 +112,51 @@ export interface RunningHost extends HostIdentity {
   close(): Promise<void>;
 }
 
+function hasNonIgnoredEntries(dir: string): boolean {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isDirectory()) return true;
+  return readdirSync(dir).some((name) => name !== ".DS_Store");
+}
+
+function assertNoOrphanedDataOnMissingDb(dataDir: string, resourcesRoot: string, defaultScratchRoot: string | null) {
+  for (const sub of ["staging", "inputs", "snapshots", "artifacts", "blobs"]) {
+    const dir = join(resourcesRoot, sub);
+    if (hasNonIgnoredEntries(dir)) {
+      throw new Error(
+        `database file is missing while existing resource data remains in ${dir}; refusing to initialize a new database`,
+      );
+    }
+  }
+  const worktreesDir = join(dataDir, "worktrees");
+  if (hasNonIgnoredEntries(worktreesDir)) {
+    throw new Error(
+      `database file is missing while existing worktrees remain in ${worktreesDir}; refusing to initialize a new database`,
+    );
+  }
+  if (defaultScratchRoot !== null && hasNonIgnoredEntries(defaultScratchRoot)) {
+    throw new Error(
+      `database file is missing while existing scratch data remains in ${defaultScratchRoot}; refusing to initialize a new database`,
+    );
+  }
+}
+
+function assertDirectoryEnvironment(dir: string, expectedEnvironmentId: string, label: string): void {
+  const info = lstatSync(dir, { throwIfNoEntry: false });
+  if (!info) return;
+  if (!info.isDirectory()) {
+    throw new Error(`${label} path ${dir} is not a directory; refusing to start`);
+  }
+  for (const name of readdirSync(dir)) {
+    if (name === ".DS_Store") continue;
+    if (name !== expectedEnvironmentId) {
+      throw new Error(
+        `environment conflict in ${label}: found ${name}, expected ${expectedEnvironmentId}; refusing to start`,
+      );
+    }
+  }
+}
+
 /** Shared execution core. The entry point owns process lifetime, never the WebSocket. */
 export async function startHost(options: HostOptions): Promise<RunningHost> {
   // One canonical path for both the lock and the database: a symlinked path must not derive a second lock.
@@ -112,9 +173,13 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
     const beside = (name: string) =>
       join(databasePath === null ? (temporary ??= makeTempDir("suco-memory-")) : dirname(databasePath), name);
     const scratchRoot = options.scratchRoot ?? beside("scratch");
-    db = openDatabase(databasePath ?? ":memory:", scratchRoot);
     const resourcesRoot = options.resourcesRoot ?? beside("resources");
-    return await wire(options, db, { scratchRoot, resourcesRoot, dataDir: dirname(beside("worktrees")) }, release);
+    const dataDir = dirname(beside("worktrees"));
+    if (databasePath !== null && lstatSync(databasePath, { throwIfNoEntry: false }) === undefined) {
+      assertNoOrphanedDataOnMissingDb(dataDir, resourcesRoot, options.scratchRoot === undefined ? scratchRoot : null);
+    }
+    db = openDatabase(databasePath ?? ":memory:", scratchRoot);
+    return await wire(options, db, { scratchRoot, resourcesRoot, dataDir, isFileDb: databasePath !== null }, release);
   } catch (error) {
     try {
       db?.close();
@@ -128,7 +193,12 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
 async function wire(
   options: HostOptions,
   db: Database,
-  { scratchRoot, resourcesRoot, dataDir }: { scratchRoot: string; resourcesRoot: string; dataDir: string },
+  {
+    scratchRoot,
+    resourcesRoot,
+    dataDir,
+    isFileDb,
+  }: { scratchRoot: string; resourcesRoot: string; dataDir: string; isFileDb: boolean },
   release: () => void,
 ): Promise<RunningHost> {
   const { log } = options;
@@ -137,14 +207,21 @@ async function wire(
     hostInstanceId: randomUUID(),
     mode: options.mode ?? "hosted",
   };
+  assertDirectoryEnvironment(join(resourcesRoot, "blobs"), identity.environmentId, "resources/blobs");
+  if (isFileDb) {
+    assertDirectoryEnvironment(join(dataDir, "worktrees"), identity.environmentId, "worktrees");
+  }
   const processes = new ProcessSupervisor(db, log);
   const reaped = processes.reapOrphans();
   if (reaped > 0) log(`reaped ${reaped} orphaned process group(s)`);
 
+  const adapters = options.adapters?.(processes) ?? [];
+  const knownProviders = [...new Set([...DEFAULT_KNOWN_PROVIDERS, ...adapters.map((a) => a.provider)])];
   const reactor = options.reactor;
   const orchestrator = new Orchestrator(db, {
     scratchRoot,
     resourcesRoot,
+    knownProviders,
     reactor: (event) => [
       ...(reactor?.(event) ?? []),
       ...(options.titles ? titleReactor(event) : []),
@@ -162,13 +239,19 @@ async function wire(
   let cachedShellPath: Promise<string> | null = null;
   const shellPath = options.shellPath ?? (() => (cachedShellPath ??= loginShellPath(processes)));
   const updater = options.updater ?? createProviderCliUpdater({ processes, shellPath, now: options.now });
-  const providers = new ProviderRegistry(options.adapters?.(processes) ?? [], {
+  const inspectedSettings = orchestrator.readModel.inspectSettings();
+  if (inspectedSettings.status === "corrupt" || inspectedSettings.status === "unsupported_version") {
+    log(
+      `stored settings unreadable (${inspectedSettings.status}): ${inspectedSettings.error}; starting with fail-safe defaults`,
+    );
+  }
+  const providers = new ProviderRegistry(adapters, {
     log,
     now: options.now,
     quotaIntervalMs: options.quotaIntervalMs,
     autoCheckUpdates: options.autoCheckProviderUpdates,
     updateCheckIntervalMs: options.updateCheckIntervalMs,
-    disabledProviders: orchestrator.readModel.settings().disabledProviders,
+    disabledProviders: inspectedSettings.settings.disabledProviders,
     updater,
   });
   const checkpoints = new Checkpoints({ supervisor: processes, log, environmentId: identity.environmentId });
@@ -192,16 +275,34 @@ async function wire(
   handlers[SCOPE_CHECK_EFFECT] = scopeCheckHandler(orchestrator, turnChanges);
   handlers[TOOL_TOUCHES_EFFECT] ??= toolTouchesHandler(orchestrator);
   handlers[TURN_TOUCHES_EFFECT] ??= captureHandler(orchestrator, checkpoints, (id) => sessions.endSaved(id));
+  handlers[CODEX_ARCHIVE] ??= codexArchiveHandler(orchestrator.codexArchives, providers, (threadId, id) =>
+    sessions.releaseIdleCodex(threadId, id),
+  );
   const effects = new EffectWorker(db, orchestrator, {
     handlers,
     log,
     localKinds: [TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, SCOPE_CHECK_EFFECT],
   });
+  orchestrator.codexArchives.setOnWake(() => effects.wake());
   const { resources } = orchestrator;
-  // A "clear local data" cut short before its resources went: they go now.
-  finishClear(orchestrator, resources).catch((error: unknown) => log("finishing a clear failed", error));
+  const runSweep = () => {
+    const result = resources.sweep();
+    if (result.preservedUnknown.length > 0) {
+      const sample = result.preservedUnknown.slice(0, 5).join(", ");
+      const more = result.preservedUnknown.length > 5 ? ` (+${result.preservedUnknown.length - 5} more)` : "";
+      log(
+        `resource sweep preserved ${result.preservedUnknown.length} unverified disk entry(ies) without deleting: ${sample}${more}`,
+      );
+    }
+    return result;
+  };
+  // A "clear local data" cut short before its resources went: complete synchronously before listening or sweeping.
+  await finishClear(orchestrator, resources);
+  // Startup sweep enforces identity and active-reference integrity guards; integrity failures abort startup.
+  runSweep();
 
   const git = new GitStatusReader({ supervisor: processes, log });
+  const files = new FileIndex({ supervisor: processes });
   let port = 0;
   const sessions = new SessionManager({
     orchestrator,
@@ -261,17 +362,19 @@ async function wire(
     handlers: createRpcHandlers(orchestrator, providers, sessions, {
       auth,
       previews,
+      ...(identity.mode === "hosted"
+        ? { pickPreviewFile: (title?: string) => pickPreviewFile(processes, [dataDir, resourcesRoot], title) }
+        : {}),
       worktrees,
       restoreHook: options.restoreHook,
-      files: new FileIndex({ supervisor: processes }),
+      files,
       checkpoints,
       git,
-      changes: new GitChangesReader({ supervisor: processes, git }),
+      changes: new GitChangesReader({ supervisor: processes }),
       log,
     }),
     log,
     replayLimit: options.replayLimit,
-    git,
   });
   if (identity.mode === "daemon" && options.portBase !== undefined) {
     await http.listen({ host: "127.0.0.1", port: options.portBase });
@@ -284,15 +387,31 @@ async function wire(
   }
   const sweep = () => {
     try {
-      resources.sweep();
+      runSweep();
     } catch (error) {
       log("resource sweep failed", error);
     }
   };
-  sweep();
 
-  const unsubscribeSettings = orchestrator.onCommitted((events) => {
+  const unsubscribeCommitted = orchestrator.onCommitted((events) => {
+    let wakeCodexArchive = false;
+    const invalidatedWorkspaces = new Set<string>();
+    const invalidateThreadWorkspace = (threadId: string) => {
+      const workspaceId = orchestrator.readModel.thread(threadId)?.workspaceId;
+      if (workspaceId) invalidatedWorkspaces.add(workspaceId);
+    };
     for (const event of events) {
+      if (CODEX_ARCHIVE_WAKE_EVENTS.has(event.type)) wakeCodexArchive = true;
+      if (event.type === "files.turnCaptured") {
+        invalidatedWorkspaces.add(event.payload.set.workspaceId);
+      } else if (
+        event.type === "files.touched" ||
+        event.type === "turn.completed" ||
+        event.type === "thread.rolledBack" ||
+        event.type === "turn.undone"
+      ) {
+        invalidateThreadWorkspace(event.payload.threadId);
+      }
       if (event.type !== "settings.changed") continue;
       const nextDisabled = event.payload.settings.disabledProviders;
       void providers
@@ -302,8 +421,16 @@ async function wire(
         })
         .catch((error: unknown) => log("syncing disabled providers failed", error));
     }
+    for (const workspaceId of invalidatedWorkspaces) {
+      const workspace = orchestrator.readModel.workspace(workspaceId);
+      if (workspace) files.invalidate(workspace.path);
+    }
+    if (wakeCodexArchive) effects.wakeDeferred(CODEX_ARCHIVE);
   });
-  const unsubscribeProviders = providers.onChange(() => effects.wakeDeferred(TITLE_EFFECT));
+  const unsubscribeProviders = providers.onChange((snapshot) => {
+    effects.wakeDeferred(TITLE_EFFECT);
+    if (snapshot.provider === "codex" && snapshot.status.state === "ready") effects.wakeDeferred(CODEX_ARCHIVE);
+  });
   effects.start();
   providers.start();
   sessions.start();
@@ -331,7 +458,7 @@ async function wire(
   const close = () =>
     (closing ??= (async () => {
       clearInterval(retention);
-      unsubscribeSettings();
+      unsubscribeCommitted();
       unsubscribeProviders();
       previews.close();
       gateway.close();

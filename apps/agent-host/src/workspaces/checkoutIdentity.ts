@@ -3,7 +3,7 @@ import { lstatSync, opendirSync, readSync, readlinkSync, realpathSync, statSync 
 import { opendir, stat } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { inspectRegular } from "../resources/files.ts";
-import type { CheckoutIdentity, Workspace } from "@suco/protocol";
+import type { CheckoutIdentity, FileIdentity, Workspace } from "@suco/protocol";
 
 type Location = Pick<Workspace, "environmentId" | "path" | "kind">;
 type Directory = CheckoutIdentity["root"];
@@ -76,7 +76,7 @@ function caseInsensitive(root: Pick<Directory, "dev" | "realpath">): boolean {
   throw new Error(`unknown filesystem case rules at ${root.realpath}`);
 }
 
-function targetCaseInsensitive(full: string, cache: Map<string, boolean>): boolean {
+function targetCaseInsensitive(full: string, cache: Map<string, boolean>, devCache?: Map<string, boolean>): boolean {
   let parent = dirname(full);
   for (;;) {
     const known = cache.get(parent);
@@ -84,7 +84,10 @@ function targetCaseInsensitive(full: string, cache: Map<string, boolean>): boole
     const info = statSync(parent, { bigint: true, throwIfNoEntry: false });
     if (info) {
       if (!info.isDirectory()) throw new Error(`not a directory: ${parent}`);
-      const fold = caseInsensitive({ realpath: parent, dev: String(info.dev) });
+      const dev = String(info.dev);
+      const byDev = devCache?.get(dev);
+      const fold = byDev !== undefined ? byDev : caseInsensitive({ realpath: parent, dev });
+      devCache?.set(dev, fold);
       cache.set(parent, fold);
       return fold;
     }
@@ -199,19 +202,64 @@ export function assertManagedCheckout(w: Workspace) {
   return id;
 }
 
+function resolvePhysicalCached(resolvedPath: string, parentReal: Map<string, string>): string {
+  const parent = dirname(resolvedPath);
+  if (parent === resolvedPath) return physicalPath(resolvedPath);
+  const leafInfo = lstatSync(resolvedPath, { throwIfNoEntry: false });
+  if (leafInfo?.isSymbolicLink()) return physicalPath(resolvedPath);
+  let realParent = parentReal.get(parent);
+  if (realParent === undefined) {
+    try {
+      realParent = realpathSync.native(parent);
+      parentReal.set(parent, realParent);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return physicalPath(resolvedPath);
+      throw error;
+    }
+  }
+  return join(realParent, basename(resolvedPath));
+}
+
+function computeFileKey(
+  identity: CheckoutIdentity,
+  path: string,
+  caseRules: Map<string, boolean>,
+  devCaseRules: Map<string, boolean>,
+  parentReal: Map<string, string>,
+): FileIdentity {
+  const { environmentId, checkoutId, root, workspaceRoot } = identity;
+  const full = resolvePhysicalCached(resolve(workspaceRoot.realpath, path), parentReal);
+  const fold = targetCaseInsensitive(full, caseRules, devCaseRules);
+  const canonical = normalize(full, fold);
+  return {
+    fileKey: hash(environmentId, checkoutId, normalize(relative(root.realpath, full).split(sep).join("/"), fold)),
+    physicalKey: hash(environmentId, canonical),
+  };
+}
+
 /** Use checkout-relative keys normally. Real paths also meet across nested repositories,
  * non-Git roots, and links into a different checkout. Keep both opaque on the wire. */
-export function fileKeys(identity: CheckoutIdentity, paths: readonly string[]) {
-  const { environmentId, checkoutId, root, workspaceRoot } = identity;
+export function fileKeys(identity: CheckoutIdentity, paths: readonly string[]): FileIdentity[] {
   const caseRules = new Map<string, boolean>();
+  const devCaseRules = new Map<string, boolean>();
+  const parentReal = new Map<string, string>();
+  return paths.map((path) => computeFileKey(identity, path, caseRules, devCaseRules, parentReal));
+}
+
+/**
+ * Batch-safe variant of `fileKeys`: shares volume case-rule and parent realpath caches across the batch
+ * while isolating per-file errors (such as ELOOP or EACCES) as `null`.
+ */
+export function tryFileKeys(identity: CheckoutIdentity, paths: readonly string[]): (FileIdentity | null)[] {
+  const caseRules = new Map<string, boolean>();
+  const devCaseRules = new Map<string, boolean>();
+  const parentReal = new Map<string, string>();
   return paths.map((path) => {
-    const full = physicalPath(resolve(workspaceRoot.realpath, path));
-    const fold = targetCaseInsensitive(full, caseRules);
-    const canonical = normalize(full, fold);
-    return {
-      fileKey: hash(environmentId, checkoutId, normalize(relative(root.realpath, full).split(sep).join("/"), fold)),
-      physicalKey: hash(environmentId, canonical),
-    };
+    try {
+      return computeFileKey(identity, path, caseRules, devCaseRules, parentReal);
+    } catch {
+      return null;
+    }
   });
 }
 

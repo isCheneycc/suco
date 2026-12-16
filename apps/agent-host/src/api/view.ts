@@ -8,21 +8,28 @@ import {
   type ViewSnapshot,
   type Turn,
 } from "@suco/protocol";
+import { redactNativeIds } from "../harnesses/redact.ts";
 import { type Database, transaction } from "../storage/db.ts";
 
 export class Forbidden extends Error {}
 
 /** The client projects turn state, but never needs a locator for the provider conversation. */
-export const viewTurn = (turn: Turn): Turn => ({ ...turn, nativeTurnId: null });
+export const viewTurn = (turn: Turn, nativeIds?: Iterable<string>): Turn => ({
+  ...turn,
+  nativeTurnId: null,
+  error: turn.error !== null && nativeIds ? redactNativeIds(turn.error, nativeIds) : turn.error,
+});
 
 /** All read grants cover this environment's conversations, pages, live state and images.
  * Global settings are a separate management view. Bump the rule version when the filter changes. */
 export class ViewAuthorizer {
   readonly session: DeviceSession;
   readonly viewHash: string;
+  readonly #nativeIdsOf?: (threadId: string) => Iterable<string>;
 
-  constructor(session: DeviceSession) {
+  constructor(session: DeviceSession, nativeIdsOf?: (threadId: string) => Iterable<string>) {
     this.session = session;
+    this.#nativeIdsOf = nativeIdsOf;
     this.viewHash = createHash("sha256")
       .update(JSON.stringify(["view-v2", ...session.scopes.toSorted()]))
       .digest("hex");
@@ -38,7 +45,7 @@ export class ViewAuthorizer {
 
   snapshot({ sequence: _sequence, settings, ...lists }: OrchestrationSnapshot): ViewSnapshot {
     this.require(["read"]);
-    lists.activeTurns = lists.activeTurns.map(viewTurn);
+    lists.activeTurns = lists.activeTurns.map((t) => viewTurn(t, this.#nativeIdsOf?.(t.threadId)));
     return this.allows("admin") ? { ...lists, settings } : lists;
   }
 
@@ -50,6 +57,8 @@ export class ViewAuthorizer {
     this.require(["read"]);
     if (event.type === this.excludedType) return null;
     switch (event.type) {
+      case "settings.changed":
+        return { ...event, payload: { settings: event.payload.settings } };
       case "item.recorded":
         return { ...event, payload: { item: event.payload.item, physicalKeys: event.payload.physicalKeys } };
       case "files.turnCaptured":
@@ -77,10 +86,21 @@ export class ViewAuthorizer {
         return { ...event, payload: { ...event.payload, nativeTurnId: "", conversation: null } };
       case "turn.handoffDelivered":
         return { ...event, payload: { ...event.payload, conversation: "" } };
-      case "turn.completed":
-        return { ...event, payload: { ...event.payload, nativeAnchor: null } };
+      case "turn.completed": {
+        const error =
+          event.payload.error !== null && this.#nativeIdsOf
+            ? redactNativeIds(event.payload.error, this.#nativeIdsOf(event.payload.threadId))
+            : event.payload.error;
+        return { ...event, payload: { ...event.payload, error, nativeAnchor: null } };
+      }
       case "turn.requested":
-        return { ...event, payload: { ...event.payload, turn: viewTurn(event.payload.turn) } };
+        return {
+          ...event,
+          payload: {
+            ...event.payload,
+            turn: viewTurn(event.payload.turn, this.#nativeIdsOf?.(event.payload.turn.threadId)),
+          },
+        };
       default:
         return event;
     }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { connect } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -55,7 +56,7 @@ describe("websocket gateway", () => {
     const early = await socket.next();
     assert.equal(early.type === "error" && early.error.code, "not_ready");
 
-    socket.send({ type: "hello", minProtocolVersion: 32, maxProtocolVersion: 32 });
+    socket.send({ type: "hello", minProtocolVersion: 35, maxProtocolVersion: 35 });
     const refusal = await socket.next();
     assert.equal(refusal.type === "error" && refusal.error.code, "host_too_old");
     assert.equal((await socket.closed).code, CloseCode.protocolMismatch);
@@ -97,13 +98,13 @@ describe("websocket gateway", () => {
     socket.send({
       type: "hello",
       minProtocolVersion: 20,
-      maxProtocolVersion: 31,
+      maxProtocolVersion: 34,
       expectedEnvironmentId: host.environmentId,
       clientPlatform: "desktop",
     });
     assert.deepEqual(await socket.next(), {
       type: "welcome",
-      protocolVersion: 31,
+      protocolVersion: 34,
       mode: "hosted",
       hostPid: process.pid,
       environmentId: host.environmentId,
@@ -202,6 +203,39 @@ describe("websocket gateway", () => {
     assert.deepEqual(createdThreads([await socket.next()]), ["after-snapshot"]);
     await socket.snapshot("invalid");
     socket.close();
+  });
+
+  test("live Git invalidations stay on the subscribing socket and stop on unsubscribe", async (t) => {
+    const dir = realpathSync(makeTempDir("suco-watch-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    const socket = await TestSocket.open(host.port, secret);
+    const other = await TestSocket.open(host.port, secret);
+    for (const s of [socket, other]) {
+      t.after(() => s.close());
+      s.send({ type: "subscribe", stream: "live" });
+      assert.equal((await s.next()).type, "live");
+    }
+    const threadId = "watch-thread";
+    const projectId = "watch-project";
+    await dispatch(socket, { type: "project.create", projectId, name: "watch", path: dir });
+    await dispatch(socket, { type: "thread.create", threadId, projectId, title: "watch", ...THREAD_DEFAULTS });
+    const workspaceId = host.orchestrator.readModel.thread(threadId)!.workspaceId;
+    const params = { threadId, workspaceId, enabled: true };
+    assert.equal((await socket.request("git.watchChanges", { ...params, workspaceId: "other" })).type, "responseError");
+    assert.equal((await socket.request("git.watchChanges", params)).type, "response");
+    assert.equal((await socket.request("git.changes", { threadId })).type, "response");
+    writeFileSync(join(dir, "a"), "first");
+    assert.deepEqual(await socket.next(5000), { type: "live.gitChanged", top: dir });
+    assert.equal((await other.request("git.watchChanges", params)).type, "response");
+    const result = await other.request("git.fileChange", { threadId, workspaceId, path: "a" });
+    assert.equal(result.type, "response");
+    assert.ok(result.type === "response" && result.result);
+    assert.equal((await socket.request("git.watchChanges", { ...params, enabled: false })).type, "response");
+    assert.deepEqual(other.drain(), []);
+    writeFileSync(join(dir, "a"), "again");
+    assert.deepEqual(await other.next(5000), { type: "live.gitChanged", top: dir });
+    assert.deepEqual(socket.drain(), []);
   });
 
   test("project.create stores the real path and refuses paths that are not existing directories", async () => {
@@ -445,14 +479,20 @@ describe("providers stream", () => {
       },
     });
     assert.equal(refusedCreate.type, "responseError");
+    assert.equal(refusedCreate.error.reason, "provider_disabled");
+    assert.deepEqual(refusedCreate.error.reasonParams, { name: "Codex" });
     assert.match(refusedCreate.error.message, /Codex 已在设置中停用/);
 
     const refusedRefresh = await socket.request("providers.refresh", { provider: "codex" });
     assert.equal(refusedRefresh.type, "responseError");
+    assert.equal(refusedRefresh.error.reason, "provider_disabled");
+    assert.deepEqual(refusedRefresh.error.reasonParams, { name: "Codex" });
     assert.match(refusedRefresh.error.message, /Codex 已在设置中停用/);
 
     const refusedRefreshQuota = await socket.request("providers.refreshQuota", { provider: "codex" });
     assert.equal(refusedRefreshQuota.type, "responseError");
+    assert.equal(refusedRefreshQuota.error.reason, "provider_disabled");
+    assert.deepEqual(refusedRefreshQuota.error.reasonParams, { name: "Codex" });
     assert.match(refusedRefreshQuota.error.message, /Codex 已在设置中停用/);
 
     // Re-enable -> thread.create succeeds.

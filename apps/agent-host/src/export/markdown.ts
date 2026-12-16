@@ -1,13 +1,189 @@
-import { resourceName, resourceVersion } from "@suco/protocol";
+import {
+  HOST_TURN_ERROR_CODES,
+  parseHostTurnError,
+  resourceName,
+  resourceVersion,
+  type ExportLocale,
+  type Item,
+  type Project,
+  type ProviderId,
+  type RuntimeRequestRecord,
+  type Task,
+  type TaskStatus,
+  type Thread,
+  type ToolItemStatus,
+  type Turn,
+  type UserInputQuestion,
+} from "@suco/protocol";
 import type { ResourceStore } from "../resources/store.ts";
 // "Export all conversations as Markdown": one file per conversation, with its messages, tool calls in
 // brief, and its delegations (what was handed to whom, and what came back). Pure rendering, plus the writer.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { Item, Project, ProviderId, RuntimeRequestRecord, Task, Thread, Turn } from "@suco/protocol";
 import type { ReadModel } from "../orchestration/readModel.ts";
 
 const PAGE = 500;
+
+interface ExportStrings {
+  untitledSession: string;
+  noProject: string;
+  projectLine: (name: string) => string;
+  createdLine: (stamp: string) => string;
+  parentSessionLine: (title: string) => string;
+  parentAgent: string;
+  userSelf: string;
+  headingWithTime: (who: string, stamp: string) => string;
+  attachmentLine: (name: string, version: string | undefined) => string;
+  fileChangeJoiner: string;
+  webSearch: (query: string) => string;
+  toolLine: (status: string, what: string) => string;
+  delegationHeader: (title: string, provider: string, model: string, status: string) => string;
+  errorQuote: (error: string) => string;
+  userInputHeading: (stamp: string) => string;
+  deliveryFailed: string;
+  deliveryUncertain: string;
+  deliveryPending: string;
+  statusQuote: (status: string) => string;
+  questionWithHeader: (header: string, question: string) => string;
+  secretSubmitted: string;
+  notFilled: string;
+  otherAnswer: (text: string) => string;
+  answerLine: (title: string, answer: string) => string;
+  statusCancelled: string;
+  statusExpired: string;
+  statusSkipped: string;
+  statusPending: string;
+  questionNumberFallback: (number: number) => string;
+  replyPromptFallback: string;
+  toolStatus: Readonly<Record<ToolItemStatus, string>>;
+  taskStatus: Readonly<Record<TaskStatus, string>>;
+  antigravityAuthExpired: string;
+  antigravityAuthExpiredWithDetail: (detail: string) => string;
+}
+
+const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
+  "zh-CN": {
+    untitledSession: "新对话",
+    noProject: "无项目",
+    projectLine: (name) => `- 项目：${name}`,
+    createdLine: (stamp) => `- 创建：${stamp}`,
+    parentSessionLine: (title) => `- 父会话：${title}`,
+    parentAgent: "父会话的 Agent",
+    userSelf: "你",
+    headingWithTime: (who, stamp) => `## ${who}（${stamp}）`,
+    attachmentLine: (name, version) => `- 附件：${name} @${version}`,
+    fileChangeJoiner: "，",
+    webSearch: (query) => `搜索：${query}`,
+    toolLine: (status, what) => `- 工具（${status}）：${what}`,
+    delegationHeader: (title, provider, model, status) => `> 委派「${title}」给 ${provider} ${model}：${status}`,
+    errorQuote: (error) => `> 错误：${error}`,
+    userInputHeading: (stamp) => `## 交互提问（${stamp}）`,
+    deliveryFailed: "发送失败",
+    deliveryUncertain: "投递未确认",
+    deliveryPending: "发送中",
+    statusQuote: (status) => `> 状态：${status}`,
+    questionWithHeader: (header, question) => `${header}：${question}`,
+    secretSubmitted: "已提交（已隐藏）",
+    notFilled: "未填写",
+    otherAnswer: (text) => `其他：${text}`,
+    answerLine: (title, answer) => `- **${title}**：${answer}`,
+    statusCancelled: "已撤回",
+    statusExpired: "已失效",
+    statusSkipped: "已跳过",
+    statusPending: "待回答",
+    questionNumberFallback: (number) => `问题 ${number}`,
+    replyPromptFallback: "请输入回复",
+    toolStatus: {
+      running: "运行中",
+      completed: "已完成",
+      failed: "失败",
+      declined: "已拒绝",
+      interrupted: "已中断",
+    },
+    taskStatus: {
+      pending_approval: "待审批",
+      running: "运行中",
+      completed: "已完成",
+      failed: "失败",
+      interrupted: "已中断",
+      cancelled: "已取消",
+      denied: "已拒绝",
+    },
+    antigravityAuthExpired: "Antigravity 登录状态已失效，请在终端运行 agy login 重新登录",
+    antigravityAuthExpiredWithDetail: (detail) =>
+      `Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（${detail}）`,
+  },
+  en: {
+    untitledSession: "New Session",
+    noProject: "No project",
+    projectLine: (name) => `- Project: ${name}`,
+    createdLine: (stamp) => `- Created: ${stamp}`,
+    parentSessionLine: (title) => `- Parent session: ${title}`,
+    parentAgent: "Parent Session Agent",
+    userSelf: "You",
+    headingWithTime: (who, stamp) => `## ${who} (${stamp})`,
+    attachmentLine: (name, version) => `- Attachment: ${name} @${version}`,
+    fileChangeJoiner: ", ",
+    webSearch: (query) => `Search: ${query}`,
+    toolLine: (status, what) => `- Tool (${status}): ${what}`,
+    delegationHeader: (title, provider, model, status) => `> Delegated "${title}" to ${provider} ${model}: ${status}`,
+    errorQuote: (error) => `> Error: ${error}`,
+    userInputHeading: (stamp) => `## Interactive Prompt (${stamp})`,
+    deliveryFailed: "Delivery failed",
+    deliveryUncertain: "Delivery unconfirmed",
+    deliveryPending: "Sending",
+    statusQuote: (status) => `> Status: ${status}`,
+    questionWithHeader: (header, question) => `${header}: ${question}`,
+    secretSubmitted: "Submitted (hidden)",
+    notFilled: "Not answered",
+    otherAnswer: (text) => `Other: ${text}`,
+    answerLine: (title, answer) => `- **${title}**: ${answer}`,
+    statusCancelled: "Cancelled",
+    statusExpired: "Expired",
+    statusSkipped: "Skipped",
+    statusPending: "Pending",
+    questionNumberFallback: (number) => `Question ${number}`,
+    replyPromptFallback: "Please enter your reply",
+    toolStatus: {
+      running: "Running",
+      completed: "Completed",
+      failed: "Failed",
+      declined: "Declined",
+      interrupted: "Interrupted",
+    },
+    taskStatus: {
+      pending_approval: "Pending approval",
+      running: "Running",
+      completed: "Completed",
+      failed: "Failed",
+      interrupted: "Interrupted",
+      cancelled: "Cancelled",
+      denied: "Denied",
+    },
+    antigravityAuthExpired: "Antigravity sign-in expired. Run agy login in your terminal to sign in again.",
+    antigravityAuthExpiredWithDetail: (detail) =>
+      `Antigravity sign-in expired. Run agy login in your terminal to sign in again (${detail}).`,
+  },
+};
+
+function exportStrings(locale?: ExportLocale): ExportStrings {
+  return locale === "en" ? EXPORT_STRINGS.en : EXPORT_STRINGS["zh-CN"];
+}
+
+function questionText(q: Pick<UserInputQuestion, "question" | "questionFallback">, s: ExportStrings): string {
+  if (q.questionFallback?.kind === "question_number") return s.questionNumberFallback(q.questionFallback.number);
+  if (q.questionFallback?.kind === "reply_prompt") return s.replyPromptFallback;
+  return q.question;
+}
+
+function formatExportTaskError(error: string, provider: ProviderId, s: ExportStrings): string {
+  if (provider !== "antigravity") return error;
+  const parsed = parseHostTurnError(error);
+  if (parsed?.code === HOST_TURN_ERROR_CODES.antigravityAuthExpired) {
+    return parsed.detail ? s.antigravityAuthExpiredWithDetail(parsed.detail) : s.antigravityAuthExpired;
+  }
+  return error;
+}
 
 function providerName(provider: ProviderId, names?: ReadonlyMap<ProviderId, string>): string {
   const known = names?.get(provider)?.trim();
@@ -23,17 +199,21 @@ export interface ConversationRecord {
   items: readonly Item[];
   requests?: readonly RuntimeRequestRecord[];
   tasks: readonly Task[];
+  /** Actual execution provider for a failed task (when follow-up switched the child's model away from `task.target`). */
+  taskErrorProviders?: ReadonlyMap<string, ProviderId>;
   providerNames?: ReadonlyMap<ProviderId, string>;
+  locale?: ExportLocale;
 }
 
 const time = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
 
 /** A conversation as Markdown. */
 export function renderConversation(r: ConversationRecord): string {
+  const s = exportStrings(r.locale);
   const turns = new Map(r.turns.map((t) => [t.id, t]));
-  const lines = [`# ${r.thread.title || "新对话"}`, ""];
-  lines.push(`- 项目：${r.project?.name ?? "无项目"}`, `- 创建：${time(r.thread.createdAt)}`);
-  if (r.parent) lines.push(`- 父会话：${r.parent.title || "新对话"}`);
+  const lines = [`# ${r.thread.title || s.untitledSession}`, ""];
+  lines.push(s.projectLine(r.project?.name ?? s.noProject), s.createdLine(time(r.thread.createdAt)));
+  if (r.parent) lines.push(s.parentSessionLine(r.parent.title || s.untitledSession));
   const entries: { ordinal: number; text: string }[] = [];
   for (const item of r.items) {
     const turn = turns.get(item.turnId);
@@ -45,14 +225,14 @@ export function renderConversation(r: ConversationRecord): string {
         const who = inviter
           ? `${providerName(inviter.provider, r.providerNames)} ${inviter.model}`
           : item.origin === "agent"
-            ? "父会话的 Agent"
+            ? s.parentAgent
             : item.origin === "system"
               ? "Suco"
-              : "你";
-        const files = item.resources.map((a) => `- 附件：${resourceName(a)} @${resourceVersion(a)}`).join("\n");
+              : s.userSelf;
+        const files = item.resources.map((a) => s.attachmentLine(resourceName(a), resourceVersion(a))).join("\n");
         entries.push({
           ordinal: item.ordinal,
-          text: `## ${who}（${time(item.createdAt)}）\n\n${item.text}${files ? `\n\n${files}` : ""}`,
+          text: `${s.headingWithTime(who, time(item.createdAt))}\n\n${item.text}${files ? `\n\n${files}` : ""}`,
         });
         break;
       }
@@ -65,17 +245,17 @@ export function renderConversation(r: ConversationRecord): string {
           tool.kind === "command"
             ? `\`${tool.command}\``
             : tool.kind === "file_change"
-              ? tool.changes.map((c) => `${c.change} \`${c.path}\``).join("，")
+              ? tool.changes.map((c) => `${c.change} \`${c.path}\``).join(s.fileChangeJoiner)
               : tool.kind === "mcp"
                 ? `${tool.server}.${tool.tool}`
                 : tool.kind === "web_search"
-                  ? `搜索：${tool.query}`
+                  ? s.webSearch(tool.query)
                   : tool.name;
         entries.push({
           ordinal: item.ordinal,
           text: [
-            `- 工具（${item.status}）：${what}`,
-            ...(item.resources ?? []).map((a) => `- 附件：${a.title} @${a.revisionId}`),
+            s.toolLine(s.toolStatus[item.status] ?? item.status, what),
+            ...(item.resources ?? []).map((a) => s.attachmentLine(a.title, a.revisionId)),
           ].join("\n"),
         });
         break;
@@ -86,14 +266,24 @@ export function renderConversation(r: ConversationRecord): string {
   }
   for (const req of r.requests ?? []) {
     if (req.request.kind !== "user_input") continue;
-    const rendered = renderUserInputRequest(req);
+    const rendered = renderUserInputRequest(req, s);
     if (rendered) entries.push({ ordinal: req.ordinal, text: rendered });
   }
   for (const task of r.tasks) {
+    const errorProvider = r.taskErrorProviders?.get(task.id) ?? task.target.provider;
     const quote = [
-      `> 委派「${task.title}」给 ${providerName(task.target.provider, r.providerNames)} ${task.target.model}：${task.status}`,
+      s.delegationHeader(
+        task.title,
+        providerName(task.target.provider, r.providerNames),
+        task.target.model,
+        s.taskStatus[task.status] ?? task.status,
+      ),
       ...(task.summary ? task.summary.split("\n").map((l) => `> ${l}`) : []),
-      ...(task.error ? [`> 错误：${task.error}`] : []),
+      ...(task.error
+        ? formatExportTaskError(task.error, errorProvider, s)
+            .split(/\r?\n/)
+            .map((line, index) => (index === 0 ? s.errorQuote(line) : `> ${line}`))
+        : []),
     ];
     entries.push({ ordinal: task.ordinal, text: quote.join("\n") });
   }
@@ -126,70 +316,73 @@ function allItems(
   };
 }
 
-function renderUserInputRequest(record: RuntimeRequestRecord): string | null {
+function renderUserInputRequest(record: RuntimeRequestRecord, s: ExportStrings): string | null {
   if (record.request.kind !== "user_input") return null;
-  const heading = `## 交互提问（${time(record.createdAt)}）`;
+  const heading = s.userInputHeading(time(record.createdAt));
   const lines: string[] = [heading, ""];
   if (record.request.promptMessage) {
     lines.push(record.request.promptMessage, "");
   }
   const deliveryNote =
     record.status === "answered" && record.deliveryStatus === "failed"
-      ? "发送失败"
+      ? s.deliveryFailed
       : record.status === "answered" && record.deliveryStatus === "uncertain"
-        ? "投递未确认"
+        ? s.deliveryUncertain
         : record.status === "answered" && record.deliveryStatus === "pending"
-          ? "发送中"
+          ? s.deliveryPending
           : null;
   const submitted =
     record.status === "answered" && record.answer?.kind === "user_input" && record.answer.action === "submit";
   if (submitted && record.answer?.kind === "user_input") {
-    if (deliveryNote) lines.push(`> 状态：${deliveryNote}`, "");
+    if (deliveryNote) lines.push(s.statusQuote(deliveryNote), "");
     const answers = record.answer.answers;
     for (const q of record.request.questions) {
-      const title = q.header ? `${q.header}：${q.question}` : q.question;
+      const qText = questionText(q, s);
+      const title = q.header ? s.questionWithHeader(q.header, qText) : qText;
       const entry = Object.hasOwn(answers, q.id) ? answers[q.id] : undefined;
       let answerText: string;
       if (q.isSecret) {
         const provided =
           entry !== undefined &&
           (entry.redacted === true || entry.optionIds.length > 0 || (entry.text !== null && entry.text.trim() !== ""));
-        answerText = provided ? "已提交（已隐藏）" : "未填写";
+        answerText = provided ? s.secretSubmitted : s.notFilled;
       } else {
         const labels = (entry?.optionIds ?? []).map((id) => q.options.find((o) => o.id === id)?.label ?? id);
         const parts = [...labels];
         const freeText = entry?.text?.trim() ?? "";
-        if (freeText) parts.push(q.mode === "text" ? freeText : `其他：${freeText}`);
-        answerText = parts.length > 0 ? parts.join(" · ") : "未填写";
+        if (freeText) parts.push(q.mode === "text" ? freeText : s.otherAnswer(freeText));
+        answerText = parts.length > 0 ? parts.join(" · ") : s.notFilled;
       }
-      lines.push(`- **${title}**：${answerText}`);
+      lines.push(s.answerLine(title, answerText));
     }
     return lines.join("\n");
   }
   const statusLabel =
     record.status === "cancelled"
-      ? "已撤回"
+      ? s.statusCancelled
       : record.status === "expired"
-        ? "已失效"
+        ? s.statusExpired
         : record.status === "answered"
-          ? (deliveryNote ?? "已跳过")
-          : "待回答";
+          ? (deliveryNote ?? s.statusSkipped)
+          : s.statusPending;
   for (const q of record.request.questions) {
-    const title = q.header ? `${q.header}：${q.question}` : q.question;
+    const qText = questionText(q, s);
+    const title = q.header ? s.questionWithHeader(q.header, qText) : qText;
     lines.push(`- ${title}`);
   }
-  lines.push("", `> 状态：${statusLabel}`);
+  lines.push("", s.statusQuote(statusLabel));
   return lines.join("\n");
 }
 
 const unsafe = (text: string) => text.replace(/[/\\:*?"<>|]/g, "_").replace(/\p{Cc}/gu, "_");
 
 /** A name safe on every file system: the title, short, then the whole id (unique: titles repeat, id prefixes too). */
-export function fileName(thread: Thread): string {
-  const title = unsafe(thread.title || "新对话")
+export function fileName(thread: Thread, locale?: ExportLocale): string {
+  const fallback = exportStrings(locale).untitledSession;
+  const title = unsafe(thread.title || fallback)
     .slice(0, 60)
     .trim();
-  return `${title || "新对话"}-${unsafe(thread.id)}.md`;
+  return `${title || fallback}-${unsafe(thread.id)}.md`;
 }
 
 /** A new folder named for the minute, numbered when one of that name is there already. */
@@ -231,6 +424,7 @@ export async function exportConversations(
   providerNames?: ReadonlyMap<ProviderId, string>,
   authorize?: () => void,
   resources?: ResourceStore,
+  locale?: ExportLocale,
 ): Promise<{ folder: string; files: number }> {
   const folder = await newFolder(directory, now, authorize);
   const threads = read.threads();
@@ -244,6 +438,15 @@ export async function exportConversations(
     const release = resources?.lease(refs);
     try {
       resources?.validate(items);
+      const tasks = read.tasksRequestedBy(thread.id);
+      const taskErrorProviders = new Map<string, ProviderId>();
+      for (const task of tasks) {
+        if (!task.error) continue;
+        const resolved =
+          (task.resultTurnId ? read.turn(task.resultTurnId)?.model.provider : undefined) ??
+          byId.get(task.childThreadId)?.model.provider;
+        if (resolved) taskErrorProviders.set(task.id, resolved);
+      }
       const text = renderConversation({
         thread,
         project: thread.projectId ? read.project(thread.projectId) : undefined,
@@ -251,10 +454,12 @@ export async function exportConversations(
         turns,
         items,
         requests,
-        tasks: read.tasksRequestedBy(thread.id),
+        tasks,
+        taskErrorProviders,
         providerNames,
+        locale,
       });
-      await writeNew(folder, fileName(thread), text, authorize);
+      await writeNew(folder, fileName(thread, locale), text, authorize);
     } finally {
       release?.();
     }

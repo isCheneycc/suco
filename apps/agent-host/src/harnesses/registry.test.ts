@@ -356,6 +356,58 @@ test("checkUpdates and updateProvider guard active turns, concurrency, and refre
   await registry.stop();
 });
 
+test("updateProvider preserves custom free-text install plan reason when reasonCode is absent", async () => {
+  const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
+  codex.detect = async () => ({
+    state: "ready",
+    version: "0.175.0",
+    executable: "/opt/custom/codex",
+    account: { label: null, plan: null, billing: "subscription" },
+  });
+  let planReason: string | null = "  Custom manager\n  at /opt/custom\n";
+  const updater = {
+    check: async () => ({
+      latestVersion: "0.177.0",
+      hasUpdate: true,
+      canUpdate: false,
+      installKind: "external" as const,
+      updateCommand: null,
+      reason: planReason,
+      checkedAt: 100,
+      error: null,
+    }),
+    inspect: async () => ({
+      resolvedPath: "/opt/custom/codex",
+      installKind: "external" as const,
+      canUpdate: false,
+      updateCommand: null,
+      reason: planReason,
+      exec: null,
+    }),
+    runUpdate: async () => {},
+  };
+  const registry = new ProviderRegistry([codex], { log: quiet, quotaIntervalMs: 0, updater });
+  await assert.rejects(
+    registry.updateProvider("codex", { activeTurns: () => 0, closeIdleSessions: async () => {} }),
+    (err: unknown) =>
+      !(err instanceof Error && "reason" in err) &&
+      err instanceof Error &&
+      err.message === "  Custom manager\n  at /opt/custom\n",
+  );
+
+  // When both reasonCode and non-blank free-text reason are absent, fall back to generic structured reason.
+  for (const blank of [null, "  \n  "]) {
+    planReason = blank;
+    await assert.rejects(
+      registry.updateProvider("codex", { activeTurns: () => 0, closeIdleSessions: async () => {} }),
+      (err: unknown) =>
+        err instanceof Error && (err as { reason?: string }).reason === "provider_update_unsupported_install",
+    );
+  }
+
+  await registry.stop();
+});
+
 test("refresh pushes models as soon as discover() settles without waiting for a slow readQuota()", async () => {
   const adapter = new FakeAdapter({
     provider: "antigravity",

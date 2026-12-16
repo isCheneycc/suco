@@ -1,12 +1,14 @@
 // The "改动" Tab: a project folder's uncommitted changes against HEAD and one file's diff, read
 // with the git CLI only (never written: no index, branch or stash is touched). Paths given in are relative to the
 // project folder and checked again on disk, so no spelling or symbolic link reads a file outside it.
-import { fileKeys } from "../workspaces/checkoutIdentity.ts";
+import { tryFileKeys } from "../workspaces/checkoutIdentity.ts";
+import { gitCommand, type GitCheckout } from "./checkout.ts";
 import { gitEnvironment } from "./environment.ts";
 import { constants } from "node:fs";
 import { type FileHandle, lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
+  projectRelativePath,
   type FileIdentity,
   type CheckoutIdentity,
   type ChangedFile,
@@ -17,8 +19,7 @@ import {
   type GitChanges,
   type GitFileDiff,
 } from "@suco/protocol";
-import type { ProcessSupervisor, RunResult } from "../processes/supervisor.ts";
-import type { GitStatusReader } from "./status.ts";
+import type { ProcessSupervisor } from "../processes/supervisor.ts";
 
 const GIT_TIMEOUT_MS = 15_000;
 const MAX_OUTPUT_CHARS = 32 * 1024 * 1024;
@@ -39,65 +40,116 @@ export class OutsideFolder extends Error {}
 
 /** A repository's top folder, the project folder's path in it (`""` or ending in `/`), and the folder's real path. */
 interface Scope {
+  identity: GitCheckout;
   top: string;
   prefix: string;
   root: string;
 }
 
+function scopeOf(identity: CheckoutIdentity): Scope | null {
+  if (identity.kind !== "git") return null;
+  const top = identity.root.realpath;
+  const root = identity.workspaceRoot.realpath;
+  // Use the actual spelling, not the case-folded subtree prefix used for ownership.
+  const own = relative(top, root);
+  if (own === ".." || own.startsWith(`..${sep}`) || isAbsolute(own)) throw new OutsideFolder("invalid checkout root");
+  const prefix = own === "" ? "" : `${own.split(sep).join("/")}/`;
+  return { top, prefix, root, identity };
+}
+
+type Owners = (paths: string[], keys: FileIdentity[]) => { touchedBy: Map<string, FileToucher[]>; mine: Set<string> };
+
+export interface GitChangesReaderOptions {
+  supervisor: ProcessSupervisor;
+  /** Maximum total bytes read from untracked files to count lines (defaults to 16 MiB). */
+  countBudgetBytes?: number;
+  /** Optional observability hook invoked right before opening an untracked file for line counting (tests). */
+  onCountOpen?: (path: string) => void;
+}
+
 export class GitChangesReader {
   readonly #supervisor: ProcessSupervisor;
-  readonly #status: GitStatusReader | undefined;
+  readonly #countBudgetBytes: number;
+  readonly #onCountOpen?: (path: string) => void;
 
-  constructor(options: { supervisor: ProcessSupervisor; git?: GitStatusReader }) {
+  constructor(options: GitChangesReaderOptions) {
     this.#supervisor = options.supervisor;
-    this.#status = options.git;
+    this.#countBudgetBytes = options.countBudgetBytes ?? COUNT_BUDGET_BYTES;
+    this.#onCountOpen = options.onCountOpen;
   }
 
-  /**
-   * The uncommitted changes in `cwd` (a project folder), tracked and untracked, at most `GIT_CHANGES_MAX_FILES`.
-   * `owners`: who changed each listed file, and which the conversation asked about changed. The repository's `.git` is
-   * watched from then on (`live.gitChanged`).
-   */
-  async changes(
-    cwd: string,
-    owners: (paths: string[], keys: FileIdentity[]) => { touchedBy: Map<string, FileToucher[]>; mine: Set<string> },
-    identity?: CheckoutIdentity,
-  ): Promise<GitChanges> {
-    const scope = await this.#scope(cwd);
+  async changes(identity: CheckoutIdentity, owners: Owners): Promise<GitChanges> {
+    const scope = scopeOf(identity);
     if (!scope) return { state: "notRepo" };
-    const { top, prefix } = scope;
+    return this.#read(scope, owners);
+  }
+
+  async fileChange(identity: CheckoutIdentity, path: string, owners: Owners): Promise<ChangedFile | null> {
+    const scope = scopeOf(identity);
+    if (!scope) throw new NotRepository("the conversation's folder is not in a git repository");
+    await assertInside(scope.root, path);
+    const result = await this.#read(scope, owners, path);
+    return result.files[0] ?? null;
+  }
+
+  /** Read status with the whole project pathspec even for one file: narrowing it loses rename sources. */
+  async #read(scope: Scope, owners: Owners, path?: string) {
+    const { top, prefix, identity } = scope;
     const limit = prefix === "" ? [] : ["--", prefix];
-    const status = parsePorcelain(
-      await this.#git(top, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", ...limit]),
+    const status = await this.#inventory(scope);
+    const base = status.oid ?? (await this.#git(scope, ["hash-object", "-t", "tree", "/dev/null"])).trim();
+    const counts = parseNumstatFiles(await this.#git(scope, [...DIFF, base, "--numstat", "-z", "-M", ...limit]));
+    // numstat compares the working tree to HEAD. Its rename detection may split an index
+    // rename into a deletion and addition. Sum that whole delta once, independently of status.
+    let totalAdded: number | null = 0;
+    let totalRemoved = 0;
+    for (const [name, count] of counts) {
+      if (!name.startsWith(prefix)) continue;
+      totalAdded += count.added ?? 0;
+      totalRemoved += count.removed ?? 0;
+    }
+    const tracked = new Set(status.entries.filter((e) => e.status !== "untracked").map((e) => e.path));
+    const own = status.entries.filter(
+      (e) => e.path.startsWith(prefix) && (path === undefined || e.path === prefix + path),
     );
-    const base =
-      status.oid === null ? (await this.#git(top, ["hash-object", "-t", "tree", "/dev/null"])).trim() : "HEAD";
-    const counts = parseNumstatFiles(await this.#git(top, [...DIFF, base, "--numstat", "-z", "-M", ...limit]));
-    const own = status.entries.filter((e) => e.path.startsWith(prefix));
-    const listed = own.slice(0, GIT_CHANGES_MAX_FILES);
-    let budget = COUNT_BUDGET_BYTES;
+    let budget = this.#countBudgetBytes;
     const files: ChangedFile[] = [];
-    for (const entry of listed) {
+    for (const entry of own) {
       let added: number | null = null;
       let removed: number | null = null;
       let binary = false;
       if (entry.status === "untracked") {
-        const counted = await countLines(scope.root, entry.path.slice(prefix.length), budget);
-        budget -= counted.read;
-        added = counted.lines;
-        removed = counted.lines === null ? null : 0;
-        binary = counted.binary;
+        const beyondList = files.length >= GIT_CHANGES_MAX_FILES;
+        if (budget <= 0 || (beyondList && totalAdded === null)) {
+          added = null;
+          removed = null;
+          binary = false;
+          totalAdded = null;
+        } else {
+          const counted = await countLines(scope.root, entry.path.slice(prefix.length), budget, this.#onCountOpen);
+          budget = counted.budgetExhausted ? 0 : budget - counted.read;
+          added = counted.lines;
+          removed = counted.lines === null ? null : 0;
+          binary = counted.binary;
+          if (!binary && totalAdded !== null) totalAdded = added === null ? null : totalAdded + added;
+        }
       } else {
-        const count = counts.get(entry.path);
-        if (count) {
-          added = count.added;
-          removed = count.removed;
-          binary = count.binary;
+        const current = counts.get(entry.path);
+        const previous =
+          entry.status === "renamed" && entry.oldPath?.startsWith(prefix) && !tracked.has(entry.oldPath)
+            ? counts.get(entry.oldPath)
+            : undefined;
+        if (current || previous) {
+          binary = !!(current?.binary || previous?.binary);
+          if (!binary) {
+            added = (current?.added ?? 0) + (previous?.added ?? 0);
+            removed = (current?.removed ?? 0) + (previous?.removed ?? 0);
+          }
         }
       }
       files.push({
         path: entry.path.slice(prefix.length),
-        oldPath: entry.oldPath === null ? null : stripPrefix(entry.oldPath, prefix),
+        oldPath: entry.oldPath?.startsWith(prefix) ? entry.oldPath.slice(prefix.length) : null,
         status: entry.status,
         staged: entry.staged,
         unstaged: entry.unstaged,
@@ -108,107 +160,147 @@ export class GitChangesReader {
         mine: false,
       });
     }
+    const resolvedKeys = tryFileKeys(
+      identity,
+      files.map((file) => file.path),
+    );
     const paths: string[] = [];
     const keys: FileIdentity[] = [];
-    for (const file of files) {
-      if (identity) {
-        // An unreadable alias (including ELOOP) has no provable owner. Still list the Git entry.
-        try {
-          keys.push(fileKeys(identity, [file.path])[0]!);
-        } catch {
-          continue;
-        }
-      }
-      paths.push(file.path);
+    for (let i = 0; i < files.length; i++) {
+      const key = resolvedKeys[i];
+      // An unreadable alias (including ELOOP) has no provable owner. Still list the Git entry.
+      if (!key) continue;
+      keys.push(key);
+      paths.push(files[i]!.path);
     }
     const by = owners(paths, keys);
     for (const file of files) {
       file.touchedBy = by.touchedBy.get(file.path) ?? [];
       file.mine = by.mine.has(file.path);
     }
-    await this.#status?.watchTop(top);
+    const summary = {
+      total: files.length,
+      mine: files.filter((file) => file.mine).length,
+      added: totalAdded,
+      removed: totalRemoved,
+    };
     return {
-      state: "ready",
+      state: "ready" as const,
       top,
       branch: status.branch,
       head: status.oid === null ? null : status.oid.slice(0, 7),
-      files,
-      total: own.length,
-      truncated: own.length > listed.length,
+      files: files.slice(0, GIT_CHANGES_MAX_FILES),
+      summary,
+      total: summary.total,
+      truncated: summary.total > GIT_CHANGES_MAX_FILES,
     };
   }
 
   /**
-   * One file's change in `cwd` (a project folder) against HEAD: `path`, and `oldPath` for a rename, both relative to
+   * One file's change in the bound workspace against HEAD: `path`, and `oldPath` for a rename, both relative to
    * the folder (already spelled as `projectRelativePath` takes them). An untracked file shows as added. Throws
    * `NotRepository`, or `OutsideFolder` for a path whose folders lead out of the project folder.
    */
-  async fileDiff(cwd: string, path: string, oldPath: string | null = null): Promise<GitFileDiff> {
-    const scope = await this.#scope(cwd);
+  async fileDiff(identity: CheckoutIdentity, path: string, oldPath: string | null = null): Promise<GitFileDiff> {
+    const scope = scopeOf(identity);
     if (!scope) throw new NotRepository("the conversation's folder is not in a git repository");
-    const { top, prefix, root } = scope;
+    const { prefix, root } = scope;
     for (const p of oldPath === null ? [path] : [path, oldPath]) await assertInside(root, p);
-    const head = await this.#run(top, ["rev-parse", "--verify", "--quiet", "HEAD"]);
-    const base = head.code === 0 ? "HEAD" : (await this.#git(top, ["hash-object", "-t", "tree", "/dev/null"])).trim();
-    const specs = [prefix + path, ...(oldPath === null ? [] : [prefix + oldPath])];
-    const max = GIT_FILE_DIFF_MAX_BYTES;
-    const out = await this.#git(top, [...DIFF, "-M", base, "--", ...specs], max * 2 + 1);
-    if (out !== "") return cutPatch(path, out, max);
-    const untracked = (await this.#git(top, ["ls-files", "--others", "--exclude-standard", "-z", "--", prefix + path]))
-      .split("\0")
-      .includes(prefix + path);
-    // Neither changed nor new as git sees it: no change, if it is there or gone; a file git could not look at (a
-    // folder it may not read) is a failure, with the reason.
-    if (!untracked) {
+    // Git pathspecs also match descendants. Only pass exact status entries, including a verified rename source.
+    const status = await this.#inventory(scope);
+    const entry = status.entries.find((e) => e.path === prefix + path);
+    if (!entry) {
       await lstat(join(root, path)).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
       });
       return { path, patch: "", binary: false, truncated: false };
     }
+    const source = entry.oldPath?.startsWith(prefix) ? entry.oldPath.slice(prefix.length) : null;
+    if (oldPath !== null && oldPath !== source) throw new OutsideFolder("rename source no longer matches");
+    if (source !== null) await assertInside(root, source);
+    // A copy leaves the source in place. Its edits belong to a separate status entry.
+    oldPath = entry.status === "renamed" ? source : null;
+    const base = status.oid ?? (await this.#git(scope, ["hash-object", "-t", "tree", "/dev/null"])).trim();
+    const targets = [prefix + path, ...(oldPath === null ? [] : [prefix + oldPath])];
+    const max = GIT_FILE_DIFF_MAX_BYTES;
+    // A literal Git pathspec can still match a subtree. Read the NUL-delimited names and patch
+    // from the same diff. If a former file became a directory, exclude those unrelated paths.
+    const excluded = new Set<string>();
+    for (;;) {
+      const specs = [...targets.map((p) => `:(literal)${p}`), ...[...excluded].map((p) => `:(exclude,literal)${p}`)];
+      const out = await this.#git(
+        scope,
+        [...DIFF, "-M", "--patch", "--numstat", "-z", base, "--", ...specs],
+        max * 2 + 1,
+      );
+      if (!out) break;
+      const separator = out.indexOf("\0\0");
+      if (separator < 0) throw new Error("incomplete Git patch inventory");
+      const names = out.slice(0, separator).split("\0");
+      const unexpected = new Set<string>();
+      for (let i = 0; i < names.length; i++) {
+        const name = afterTabCounts(names[i]!);
+        const paths = name === "" ? [names[++i], names[++i]] : [name];
+        for (const p of paths) {
+          if (!p) throw new Error("invalid Git patch path");
+          if (!targets.includes(p)) unexpected.add(p);
+        }
+      }
+      if (!unexpected.size) return cutPatch(path, out.slice(separator + 2), max);
+      if (excluded.size) throw new Error("file set changed during Git diff");
+      for (const other of unexpected) excluded.add(other);
+    }
+    if (entry.status !== "untracked") return { path, patch: "", binary: false, truncated: false };
     return newFilePatch(root, path, max);
   }
 
-  /** `null`: not in a repository. The prefix comes from the real paths, never parsed from git's output. */
-  async #scope(cwd: string): Promise<Scope | null> {
-    const result = await this.#run(cwd, ["rev-parse", "--show-toplevel"]);
-    if (result.code !== 0 || result.timedOut) {
-      // Only git's own "not a repository" means none; anything else (a dubious owner, a timeout) is a failure.
-      if (!result.timedOut && /not a git repository/i.test(result.stderr)) return null;
-      const why = result.timedOut ? "timed out" : `exited with ${result.code}`;
-      throw new Error(`git rev-parse ${why}: ${result.stderr.trim().slice(-500)}`);
+  async #inventory(scope: Scope) {
+    const { prefix } = scope;
+    const status = parsePorcelain(
+      await this.#git(scope, [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-z",
+        "--untracked-files=all",
+        ...(prefix ? ["--", prefix] : []),
+      ]),
+    );
+    // A staged deletion followed by an untracked replacement has two records for one path.
+    // Keep the tracked delta (what git diff HEAD returns), counting its ownership only once.
+    const paths = new Map<string, StatusEntry>();
+    for (const entry of status.entries) {
+      const prior = paths.get(entry.path);
+      if (prior) {
+        prior.unstaged ||= entry.unstaged;
+      } else paths.set(entry.path, entry);
     }
-    const top = await realpath(result.stdout.replace(/\n$/, ""));
-    const root = await realpath(cwd);
-    const own = relative(top, root);
-    if (own === ".." || own.startsWith(`..${sep}`) || isAbsolute(own)) return null;
-    const prefix = own === "" ? "" : `${own.split(sep).join("/")}/`;
-    return { top, prefix, root };
+    return { ...status, entries: [...paths.values()] };
   }
 
-  async #git(cwd: string, args: string[], maxOutputChars = MAX_OUTPUT_CHARS): Promise<string> {
-    const result = await this.#run(cwd, args, maxOutputChars);
+  async #git(scope: Scope, args: string[], maxOutputChars = MAX_OUTPUT_CHARS): Promise<string> {
+    const result = await this.#supervisor.run({
+      // Pathspecs as literal paths: a name with `*` or `:` means only itself.
+      ...gitCommand(scope.identity, [
+        args.includes("--patch") ? "--no-literal-pathspecs" : "--literal-pathspecs",
+        "-c",
+        "core.quotePath=false",
+        ...args,
+      ]),
+      label: `git ${args[0]}`,
+      env: gitEnvironment(),
+      timeoutMs: GIT_TIMEOUT_MS,
+      maxOutputBytes: maxOutputChars,
+    });
     if (result.code !== 0 || result.timedOut) {
       const why = result.timedOut ? "timed out" : `exited with ${result.code}`;
       throw new Error(`git ${args[0]} ${why}: ${result.stderr.trim().slice(-500)}`);
     }
+    if (maxOutputChars === MAX_OUTPUT_CHARS && result.stdout.length >= MAX_OUTPUT_CHARS)
+      throw new Error(`git ${args[0]} output exceeded the change inventory limit`);
     return result.stdout;
   }
-
-  #run(cwd: string, args: string[], maxOutputBytes = MAX_OUTPUT_CHARS): Promise<RunResult> {
-    return this.#supervisor.run({
-      command: "git",
-      // Pathspecs as literal paths: a name with `*` or `:` means only itself.
-      args: ["--literal-pathspecs", "-c", "core.quotePath=false", ...args],
-      label: `git ${args[0]}`,
-      cwd,
-      env: gitEnvironment(),
-      timeoutMs: GIT_TIMEOUT_MS,
-      maxOutputBytes,
-    });
-  }
 }
-
-const stripPrefix = (path: string, prefix: string) => (path.startsWith(prefix) ? path.slice(prefix.length) : path);
 
 /**
  * `path` (relative to `root`, the project folder's real path) reaches its file through folders inside `root`: a
@@ -216,6 +308,7 @@ const stripPrefix = (path: string, prefix: string) => (path.startsWith(prefix) ?
  * as its target's name, never what it points to.
  */
 async function assertInside(root: string, path: string): Promise<void> {
+  if (projectRelativePath(path) === null || isAbsolute(path)) throw new OutsideFolder("invalid workspace path");
   let folder = dirname(join(root, path));
   // The deepest folder on the way that exists (a deleted file's folder may be gone too).
   for (;;) {
@@ -294,6 +387,12 @@ function ordinary(xy: string): ChangedFileStatus {
   if (code === "A") return "added";
   if (code === "D") return "deleted";
   return "modified";
+}
+
+function afterTabCounts(record: string) {
+  const header = /^(?:\d+|-)\t(?:\d+|-)\t/.exec(record);
+  if (!header) throw new Error("invalid Git patch inventory");
+  return record.slice(header[0].length);
 }
 
 /** From `git diff --numstat -z -M`: lines by (new) path; a binary file counts none. */
@@ -375,17 +474,21 @@ async function countLines(
   root: string,
   path: string,
   budget: number,
-): Promise<{ lines: number | null; binary: boolean; read: number }> {
-  const none = { lines: null, binary: false, read: 0 };
+  onOpen?: (path: string) => void,
+): Promise<{ lines: number | null; binary: boolean; read: number; budgetExhausted: boolean }> {
+  const none = { lines: null, binary: false, read: 0, budgetExhausted: false };
+  if (budget <= 0) return { ...none, budgetExhausted: true };
+  onOpen?.(path);
   // Only a count: a file that cannot be read is left uncounted (its diff says why).
   const opened = await openInside(root, path).catch(() => null);
-  if (opened?.kind === "link") return { lines: 1, binary: false, read: 0 };
+  if (opened?.kind === "link") return { lines: 1, binary: false, read: 0, budgetExhausted: false };
   if (opened?.kind !== "file") return none;
   try {
-    if (opened.size > COUNT_MAX_BYTES || opened.size > budget) return none;
+    if (opened.size > COUNT_MAX_BYTES) return none;
+    if (opened.size > budget) return { ...none, budgetExhausted: true };
     const bytes = await readHead(opened.handle, opened.size);
-    if (isBinary(bytes)) return { lines: null, binary: true, read: bytes.length };
-    return { lines: lineCount(bytes), binary: false, read: bytes.length };
+    if (isBinary(bytes)) return { lines: null, binary: true, read: bytes.length, budgetExhausted: false };
+    return { lines: lineCount(bytes), binary: false, read: bytes.length, budgetExhausted: false };
   } finally {
     await opened.handle.close();
   }

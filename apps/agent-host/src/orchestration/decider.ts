@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { ACTIVE_TASK_STATUSES, type Command, DEFAULT_SETTINGS, Settings, type Thread } from "@suco/protocol";
+import {
+  ACTIVE_TASK_STATUSES,
+  type Command,
+  DEFAULT_SETTINGS,
+  Settings,
+  type SettingsPatch,
+  type Thread,
+} from "@suco/protocol";
 import { assertNever } from "@suco/shared";
 import { initialWorkspace, localId } from "../workspaces/binding.ts";
 import { bindWorkspace, removedWorkspaces } from "./workspaceDecider.ts";
@@ -219,16 +226,16 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
     }
     case "thread.archive": {
       const thread = requireThread(readModel, command.threadId);
-      const targets = [thread, ...(command.includeChildren ? readModel.descendants(thread.id) : [])];
-      return targets
-        .filter((t) => t.archivedAt === null)
-        .map(
-          (t) =>
-            ({
-              type: "thread.archived",
-              payload: { threadId: t.id, archivedAt: now, archivedWith: t.id === thread.id ? null : thread.id },
-            }) as const,
-        );
+      const targets = [thread, ...(command.includeChildren ? readModel.descendants(thread.id) : [])].filter(
+        (t) => t.archivedAt === null,
+      );
+      return targets.flatMap((t) => [
+        {
+          type: "thread.archived",
+          payload: { threadId: t.id, archivedAt: now, archivedWith: t.id === thread.id ? null : thread.id },
+        } as const,
+        ...conversation.pauseQueueForArchive(readModel, t.id, now),
+      ]);
     }
     case "thread.unarchive": {
       const thread = requireThread(readModel, command.threadId);
@@ -261,6 +268,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
           type: "thread.permissionModeSet",
           payload: { threadId: thread.id, permissionMode: command.permissionMode, updatedAt: now },
         },
+        ...conversation.pauseQueueForPermissionChange(readModel, thread.id, command.permissionMode, now),
       ];
     }
     case "thread.sendMessage":
@@ -289,21 +297,54 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
     case "host.recover":
       return conversation.recover(ctx);
     case "settings.update": {
-      const current = readModel.settings();
+      const inspected = readModel.inspectSettings();
+      if (inspected.status === "corrupt") {
+        throw new CommandRejected("settings_corrupt", inspected.error);
+      }
+      if (inspected.status === "unsupported_version") {
+        throw new CommandRejected("settings_unsupported_version", inspected.error);
+      }
+      const current = inspected.settings;
+      const rawProviderModesIsObject =
+        inspected.raw !== null &&
+        Object.hasOwn(inspected.raw, "providerPermissionModes") &&
+        typeof inspected.raw.providerPermissionModes === "object" &&
+        inspected.raw.providerPermissionModes !== null &&
+        !Array.isArray(inspected.raw.providerPermissionModes);
       const parsed = Settings.parse({
         ...current,
         ...command.patch,
         providerPermissionModes: { ...current.providerPermissionModes, ...command.patch.providerPermissionModes },
       });
-      const next = {
+      const next: Settings = {
         ...parsed,
         disabledProviders: [...new Set(parsed.disabledProviders)],
       };
       if (next.defaultProjectId !== null && next.defaultProjectId !== current.defaultProjectId) {
         requireProject(readModel, next.defaultProjectId);
       }
-      if (isDeepStrictEqual(next, current)) return [];
-      return [{ type: "settings.changed", payload: { settings: next } }];
+      const touchesInvalidField = inspected.invalidFields.some(
+        (field) => Object.hasOwn(command.patch, field) && command.patch[field] !== undefined,
+      );
+      const touchesInvalidProviderMode =
+        command.patch.providerPermissionModes !== undefined &&
+        inspected.invalidProviderModes.some((provider) =>
+          Object.hasOwn(command.patch.providerPermissionModes!, provider),
+        );
+      if (isDeepStrictEqual(next, current) && !touchesInvalidField && !touchesInvalidProviderMode) return [];
+      const normalizedPatch: SettingsPatch = { ...command.patch };
+      if (normalizedPatch.disabledProviders !== undefined) {
+        normalizedPatch.disabledProviders = next.disabledProviders;
+      }
+      if (
+        normalizedPatch.providerPermissionModes !== undefined &&
+        inspected.raw !== null &&
+        Object.hasOwn(inspected.raw, "providerPermissionModes") &&
+        !rawProviderModesIsObject
+      ) {
+        normalizedPatch.providerPermissionModes = next.providerPermissionModes;
+      }
+      return [{ type: "settings.changed", payload: { settings: next, patch: normalizedPatch } }];
     }
     case "data.clear": {
       if (
@@ -315,31 +356,38 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       }
       // Children before parents, as deletes go; then the projects and the groups, then the settings.
       const threads = readModel.threads().toSorted((a, b) => b.depth - a.depth);
-      const settings = readModel.settings();
+      const inspected = readModel.inspectSettings();
+      const shouldResetSettings =
+        inspected.status !== "missing" &&
+        (inspected.status === "corrupt" ||
+          inspected.status === "unsupported_version" ||
+          inspected.status === "partial" ||
+          !isDeepStrictEqual(inspected.settings, DEFAULT_SETTINGS));
       return [
         ...threads.map((t) => ({ type: "thread.deleted", payload: { threadId: t.id } }) as const),
         ...readModel.projects().map((p) => ({ type: "project.deleted", payload: { projectId: p.id } }) as const),
         ...readModel.workspaces().map((w) => ({ type: "workspace.removed", payload: { workspaceId: w.id } }) as const),
         ...readModel.groups().map((g) => ({ type: "group.deleted", payload: { groupId: g.id } }) as const),
-        ...(isDeepStrictEqual(settings, DEFAULT_SETTINGS)
-          ? []
-          : [{ type: "settings.changed", payload: { settings: DEFAULT_SETTINGS } } as const]),
+        ...(shouldResetSettings
+          ? [{ type: "settings.changed", payload: { settings: DEFAULT_SETTINGS } } as const]
+          : []),
       ];
     }
     case "threads.archiveIdle": {
       const { retention } = readModel.settings();
       if (retention === "forever") return [];
       const before = now - Number(retention) * DAY_MS;
-      return readModel.idleRootThreads(before).flatMap((id) => [
-        { type: "thread.archived", payload: { threadId: id, archivedAt: now, archivedWith: null } } as const,
-        ...readModel
-          .descendants(id)
-          .filter((t) => t.archivedAt === null)
-          .map(
-            (t) =>
-              ({ type: "thread.archived", payload: { threadId: t.id, archivedAt: now, archivedWith: id } }) as const,
-          ),
-      ]);
+      return readModel.idleRootThreads(before).flatMap((id) => {
+        const descendants = readModel.descendants(id).filter((t) => t.archivedAt === null);
+        return [
+          { type: "thread.archived", payload: { threadId: id, archivedAt: now, archivedWith: null } } as const,
+          ...conversation.pauseQueueForArchive(readModel, id, now),
+          ...descendants.flatMap((t) => [
+            { type: "thread.archived", payload: { threadId: t.id, archivedAt: now, archivedWith: id } } as const,
+            ...conversation.pauseQueueForArchive(readModel, t.id, now),
+          ]),
+        ];
+      });
     }
     case "thread.bindNative":
       return conversation.bindNative(command, ctx);

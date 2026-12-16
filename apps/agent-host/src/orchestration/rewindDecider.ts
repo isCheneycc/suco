@@ -181,7 +181,7 @@ export function fork(command: Of<"thread.fork">, ctx: DecideContext): EventDraft
     workspaceId: binding.workspace.id,
     id: command.threadId,
     projectId: source.projectId,
-    title: command.title === "" ? forkTitle(source.title) : command.title,
+    title: command.title === "" ? forkTitle(source.title, undefined, command.locale) : command.title,
     parentThreadId: parent?.id ?? null,
     rootThreadId: parent?.rootThreadId ?? command.threadId,
     // Depth counts delegations only: under its source, it may delegate as far as the source may.

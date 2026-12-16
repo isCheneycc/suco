@@ -23,6 +23,7 @@ import { reportMessageId } from "../orchestration/taskDecider.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { threadCwd } from "../sessions/cwd.ts";
 import { SessionManager } from "../sessions/manager.ts";
+import { PRODUCT_VERSION } from "../version.ts";
 import { openDatabase } from "../storage/db.ts";
 import { TEST_MODEL } from "../testing/fixtures.ts";
 import { SucoTools, ToolError } from "./tools.ts";
@@ -1369,6 +1370,7 @@ describe("Suco MCP endpoint", () => {
       params: { protocolVersion: "2025-06-18" },
     });
     assert.equal(init.json().result.serverInfo.name, "suco");
+    assert.equal(init.json().result.serverInfo.version, PRODUCT_VERSION);
     assert.equal((await post(token, { jsonrpc: "2.0", method: "notifications/initialized" })).statusCode, 202);
     const list = await post(token, { jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.ok(list.json().result.tools.some((t: { name: string }) => t.name === "delegate_task"));

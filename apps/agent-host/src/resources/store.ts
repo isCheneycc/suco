@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -20,7 +20,8 @@ import {
   type Item,
   type RpcParams,
 } from "@suco/protocol";
-import { inWorkspaceCheckout, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
+import { inWorkspaceCheckout, resolveCheckout, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import type { Orchestrator, CommandIdentity } from "../orchestration/orchestrator.ts";
 import { type Database, transaction } from "../storage/db.ts";
@@ -43,22 +44,42 @@ import {
   safeName,
 } from "./files.ts";
 import { insertBlob, invalid, manifestDigest, reference, ResourceCatalog } from "./model.ts";
-import { collect, pruneFiles, resetResources } from "./sweep.ts";
+import {
+  assertResourceEnvironment,
+  clearPendingResourceRemovals,
+  collectDetails,
+  type PendingResourceRemovals,
+  pruneFiles,
+  type PruneResult,
+  recordPendingResourceRemovals,
+  resetResources,
+} from "./sweep.ts";
 
 export const STAGE_TTL = 24 * 60 * 60 * 1000;
+export interface SweepResult extends PruneResult {
+  deleted: number;
+  deletedCommitted: number;
+}
 type Publication = RpcParams<"artifacts.create"> | RpcParams<"artifacts.revise">;
 type Owner = { threadId: string; turnId: string };
 const bare = ({ purpose: _purpose, ...ref }: ResourceRef) => ref;
 
 export class ResourceStore extends ResourceCatalog {
   readonly root: string;
+  readonly workspaceFiles: WorkspaceFileAccess;
   readonly #host: Orchestrator;
   readonly #leases = new Set<readonly ResourceRef[]>();
   #closed = false;
   constructor(root: string, host: Orchestrator, db: Database) {
     super(db, host.environmentId);
     this.root = root;
+    this.workspaceFiles = new WorkspaceFileAccess(root);
     this.#host = host;
+    for (const w of host.readModel.workspaces()) this.workspaceFiles.observe(w);
+    host.onCommitted((events) => {
+      for (const event of events)
+        if (event.type === "workspace.created") this.workspaceFiles.observe(event.payload.workspace);
+    });
   }
   close() {
     this.#closed = true;
@@ -97,14 +118,19 @@ export class ResourceStore extends ResourceCatalog {
     };
     const path = managed(this.root, "staging", upload.uploadId);
     authorize?.();
-    publish(path, bytes, upload.digest);
+    recordPendingResourceRemovals(this.db, { staging: [upload.uploadId] });
     try {
-      authorize?.();
-      this.db
-        .prepare("INSERT INTO artifact_uploads VALUES(?,?,?,?,?,?)")
-        .run(upload.uploadId, this.environmentId, actor, upload.expiresAt, upload.digest, upload.size);
+      publish(path, bytes, upload.digest);
+      transaction(this.db, () => {
+        authorize?.();
+        this.db
+          .prepare("INSERT INTO artifact_uploads VALUES(?,?,?,?,?,?)")
+          .run(upload.uploadId, this.environmentId, actor, upload.expiresAt, upload.digest, upload.size);
+        clearPendingResourceRemovals(this.db, { staging: [upload.uploadId] });
+      });
     } catch (error) {
       rmSync(path, { force: true });
+      clearPendingResourceRemovals(this.db, { staging: [upload.uploadId] });
       throw error;
     }
     return upload;
@@ -145,8 +171,9 @@ export class ResourceStore extends ResourceCatalog {
     });
     const path = managed(this.root, "staging", ref.inputId);
     authorize?.();
-    publish(path, bytes, ref.blobDigest);
+    recordPendingResourceRemovals(this.db, { staging: [ref.inputId] });
     try {
+      publish(path, bytes, ref.blobDigest);
       transaction(this.db, () => {
         authorize?.();
         insertBlob(this.db, this.environmentId, ref.blobDigest, ref.size, now);
@@ -164,9 +191,11 @@ export class ResourceStore extends ResourceCatalog {
             now + STAGE_TTL,
             actorId,
           );
+        clearPendingResourceRemovals(this.db, { staging: [ref.inputId] });
       });
     } catch (error) {
       rmSync(path, { force: true });
+      clearPendingResourceRemovals(this.db, { staging: [ref.inputId] });
       throw error;
     }
     return ref;
@@ -252,7 +281,99 @@ export class ResourceStore extends ResourceCatalog {
     if (!entry) invalid("unknown manifest entry");
     return { bytes: this.#bytes(entry.blobDigest, entry.size), mime: entry.mime, name: basename(entry.path) };
   }
-  content({ ref, filePath, purpose }: ContentTarget) {
+  previewFile(threadId: string, resource: ResourceRef) {
+    const ref = ResourceRef.parse(resource);
+    const thread = this.#host.readModel.thread(threadId);
+    if (!thread || ref.environmentId !== this.environmentId) return null;
+    const expected = bare(ref);
+    const key =
+      ref.kind === "user_input" ? ref.inputId : ref.kind === "artifact_revision" ? ref.revisionId : ref.digest;
+    let holder: { table: "items" | "queue_entries"; id: string } | null = null;
+    const matchesRef = (raw: string) => isDeepStrictEqual(bare(ResourceRef.parse(JSON.parse(raw))), expected);
+    const checkHolder = (current: { table: "items" | "queue_entries"; id: string }): boolean => {
+      const sql =
+        current.table === "items"
+          ? `SELECT j.value ref FROM items i, json_each(i.content,'$.resources') j
+             WHERE i.id=?1 AND i.thread_id=?2
+               AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?3`
+          : `SELECT j.value ref FROM queue_entries q, json_each(q.resources) j
+             WHERE q.id=?1 AND q.thread_id=?2
+               AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?3`;
+      for (const row of this.db.prepare(sql).iterate(current.id, threadId, key!)) {
+        if (matchesRef(String(row.ref))) return true;
+      }
+      return false;
+    };
+    const valid = () => {
+      if (this.#host.readModel.thread(threadId)?.createdAt !== thread.createdAt) return false;
+      if (
+        ref.kind === "artifact_revision" &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM artifacts a JOIN artifact_revisions r ON r.artifact_id=a.id WHERE a.thread_id=? AND a.id=? AND r.id=? AND a.environment_id=?",
+          )
+          .get(threadId, ref.artifactId, ref.revisionId, this.environmentId)
+      )
+        return true;
+      if (
+        ref.kind === "user_input" &&
+        !this.db
+          .prepare("SELECT 1 FROM user_inputs WHERE id=? AND environment_id=? AND state='committed'")
+          .get(ref.inputId, this.environmentId)
+      )
+        return false;
+      // Forked messages may legitimately carry another conversation's immutable revision.
+      if (!key) return false;
+      if (holder !== null) {
+        if (checkHolder(holder)) return true;
+        holder = null;
+      }
+      const matches = this.db
+        .prepare(`
+        SELECT 'items' src, i.id id, j.value ref FROM items i, json_each(i.content,'$.resources') j WHERE i.thread_id=?1
+          AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?2
+        UNION ALL SELECT 'queue_entries' src, q.id id, j.value ref FROM queue_entries q, json_each(q.resources) j WHERE q.thread_id=?1
+          AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?2
+      `)
+        .iterate(threadId, key);
+      for (const row of matches) {
+        if (matchesRef(String(row.ref))) {
+          holder = { table: row.src === "items" ? "items" : "queue_entries", id: String(row.id) };
+          return true;
+        }
+      }
+      return false;
+    };
+    if (!valid()) return null;
+    const bytes = this.read(ref);
+    return {
+      name: ref.kind === "artifact_revision" ? basename(ref.entryPath) : ref.name,
+      size: bytes.length,
+      mime: ref.mime,
+      valid,
+      read: (start: number, length: number) => bytes.subarray(start, start + length),
+    };
+  }
+  content({ ref, filePath, purpose, live }: ContentTarget) {
+    if (live) {
+      const thread = this.#host.readModel.thread(live.threadId);
+      if (
+        purpose !== "download" ||
+        !thread ||
+        ref.kind !== "workspace_file" ||
+        ref.digest ||
+        ref.workspaceId !== thread.workspaceId ||
+        ref.environmentId !== this.environmentId ||
+        ref.name !== basename(ref.repoPath)
+      )
+        invalid("invalid workspace download");
+      const workspace = this.#host.readModel.requireWorkspace(thread.workspaceId);
+      if (workspace.projectId !== thread.projectId || workspace.environmentId !== this.environmentId)
+        invalid("workspace changed");
+      if (workspace.kind === "worktree") assertManagedCheckout(workspace);
+      const bytes = this.workspaceFiles.bind(workspace).download(ref.repoPath, live.revision);
+      return { bytes, name: ref.name, mime: "application/octet-stream" };
+    }
     // Validate the complete immutable reference, including ownership and all manifest members.
     const bytes = this.read(ref);
     const file =
@@ -331,6 +452,8 @@ export class ResourceStore extends ResourceCatalog {
         this.db
           .prepare("UPDATE user_inputs SET state='committed',committed_at=?,expires_at=NULL WHERE id=?")
           .run(Date.now(), ref.inputId);
+        // Once committed in this transaction, the staging copy is obsolete and eligible for verified sweep cleanup.
+        recordPendingResourceRemovals(this.db, { staging: [ref.inputId] });
       }
     } else if (ref.kind === "workspace_file") {
       if (ref.digest) {
@@ -411,7 +534,7 @@ export class ResourceStore extends ResourceCatalog {
         return { ok: false, reason: "workspace_unavailable" };
       let checkout;
       try {
-        checkout = resolveCheckout(workspace);
+        checkout = this.workspaceFiles.bind(workspace).checkout;
       } catch (error) {
         log(error);
         return { ok: false, reason: "workspace_unavailable" };
@@ -562,8 +685,23 @@ export class ResourceStore extends ResourceCatalog {
     const ref = reference(artifact, revision, manifest);
     if (artifact.kind === "image" && !imageMime(tree.find((e) => e.meta.path === manifest.entryPath)!.bytes))
       invalid("invalid image entry");
+    const createdBlobs = new Set<string>();
+    const revisionPair = `${artifact.id}/${revision.id}`;
+    const revisionDir = join(this.root, "artifacts", artifact.id, revision.id);
+    let createdRevisionDir = false;
     for (const { meta, bytes } of tree) {
-      publish(this.#blob(meta.blobDigest), bytes, meta.blobDigest);
+      const blobPath = this.#blob(meta.blobDigest);
+      // Register a blob for cleanup ONLY when this publish call is actually creating it on disk;
+      // pre-existing unknown files with the same digest are verified/reused by `publish()` and never owned here.
+      if (!createdBlobs.has(meta.blobDigest) && !lstatSync(blobPath, { throwIfNoEntry: false })) {
+        recordPendingResourceRemovals(this.db, { blobs: [meta.blobDigest] });
+        createdBlobs.add(meta.blobDigest);
+      }
+      publish(blobPath, bytes, meta.blobDigest);
+      if (!createdRevisionDir && !lstatSync(revisionDir, { throwIfNoEntry: false })) {
+        recordPendingResourceRemovals(this.db, { artifactRevisions: [revisionPair] });
+        createdRevisionDir = true;
+      }
       publish(managed(this.root, "artifacts", artifact.id, revision.id, meta.path), bytes, meta.blobDigest);
     }
     authorize?.();
@@ -573,6 +711,17 @@ export class ResourceStore extends ResourceCatalog {
       command: { type: "artifact.publish", publication: { artifact, manifest, revision } },
       rpcResult: ref,
     });
+    if (
+      this.db
+        .prepare("SELECT 1 FROM artifact_revisions WHERE id = ? AND environment_id = ? LIMIT 1")
+        .get(revision.id, environmentId) !== undefined
+    ) {
+      const committedRemovals: PendingResourceRemovals = {
+        ...(createdBlobs.size > 0 ? { blobs: [...createdBlobs] } : {}),
+        ...(createdRevisionDir ? { artifactRevisions: [revisionPair] } : {}),
+      };
+      clearPendingResourceRemovals(this.db, committedRemovals);
+    }
     return ref;
   }
   saveImageSync(owner: Owner, name: string, bytes: Uint8Array) {
@@ -613,9 +762,13 @@ export class ResourceStore extends ResourceCatalog {
   async remove() {
     pruneFiles(this.db, this.root, this.environmentId);
   }
-  sweep(now = Date.now()) {
+  sweep(now = Date.now()): SweepResult {
     this.#open();
-    transaction(this.db, () => collect(this.db, now, [...this.#leases].flat()));
-    pruneFiles(this.db, this.root, this.environmentId);
+    assertResourceEnvironment(this.db, this.root, this.environmentId);
+    const { deleted, deletedCommitted, removals } = transaction(this.db, () =>
+      collectDetails(this.db, now, [...this.#leases].flat(), this.environmentId),
+    );
+    const { removed, preservedUnknown } = pruneFiles(this.db, this.root, this.environmentId, { removals, now });
+    return { deleted, deletedCommitted, removed, preservedUnknown };
   }
 }

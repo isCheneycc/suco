@@ -15,7 +15,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { ATTACHMENT_MAX_BYTES, type Command, type ResourceRef, type WorkspaceFileRef } from "@suco/protocol";
+import {
+  ATTACHMENT_MAX_BYTES,
+  type Command,
+  type ResourceRef,
+  type WorkspaceFileRef,
+  resourceKey,
+} from "@suco/protocol";
 import { createRpcHandlers } from "../api/rpc.ts";
 import { exportConversations } from "../export/markdown.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
@@ -24,8 +30,14 @@ import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { makeTempDir } from "../temp.ts";
 import { THREAD_DEFAULTS, confirm } from "../testing/fixtures.ts";
-import { AttachmentIsFolder, AttachmentTooLarge, IMAGE_MAX_BYTES, safeName } from "./files.ts";
+import { AttachmentIsFolder, AttachmentTooLarge, digestOf, IMAGE_MAX_BYTES, safeName } from "./files.ts";
 import { STAGE_TTL } from "./store.ts";
+import {
+  assertActiveReferencesIntact,
+  EnvironmentIntegrityError,
+  PENDING_RESOURCE_REMOVALS_META_KEY,
+  readPendingResourceRemovals,
+} from "./sweep.ts";
 
 const PNG = Buffer.from("89504e470d0a1a0a", "hex");
 function setup(t: TestContext) {
@@ -709,4 +721,836 @@ test("3C R1-6: plain directories allow subfolders but reject nested checkout sna
     () => run({ type: "thread.sendMessage", threadId: "local", messageId: "m", text: "", resources: [ref] }),
     /checkout/,
   );
+});
+
+test("a preview requires the committed input, exact metadata and a message in this conversation", async (t) => {
+  const { s, send, run, complete, drop } = setup(t);
+  const file = await s.save("notes.md", "text/markdown", Buffer.from("你好"));
+  assert.equal(s.previewFile("t", file), null);
+  send([file]);
+  complete();
+  const source = s.previewFile("t", file);
+  assert.ok(source);
+  assert.equal(source.read(0, source.size).toString(), "你好");
+  run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
+  assert.equal(s.previewFile("other", file), null);
+  assert.equal(s.previewFile("t", { ...file, name: "other.md" }), null);
+  drop();
+  assert.equal(source.valid(), false);
+});
+
+test("preview ownership follows the last queue or message reference even while the bytes remain committed", async (t) => {
+  const { s, send, run, complete } = setup(t);
+  const shared = await s.save("shared.md", "", Buffer.from("shared"));
+  const queued = await s.save("queued.md", "", Buffer.from("queued"));
+  send([shared]);
+  send([shared, queued], "q");
+  const a = s.previewFile("t", shared);
+  const b = s.previewFile("t", queued);
+  assert.ok(a && b);
+  run({ type: "queue.remove", threadId: "t", messageId: "q" });
+  assert.equal(b.valid(), false);
+  assert.equal(s.previewFile("t", queued), null);
+  assert.equal(a.valid(), true);
+  assert.ok(s.previewFile("t", shared));
+  const fromTurnId = complete();
+  run({ type: "thread.rollBack", threadId: "t", fromTurnId, scope: null, conversations: [] });
+  assert.equal(a.valid(), false);
+  assert.equal(s.previewFile("t", shared), null);
+  assert.equal(s.read(shared).toString(), "shared");
+});
+
+test("P2-05: previewFile caches holder by primary key and re-resolves across queue->item transition, rollback, fork, and delete", async (t) => {
+  const { db, o, s, send, run, complete, drop } = setup(t);
+  const file = await s.save("large.bin", "application/octet-stream", Buffer.from("payload"));
+  // Start turn 1 without the file, then queue a message carrying the file.
+  run({ type: "thread.sendMessage", threadId: "t", messageId: "m1", text: "turn 1" });
+  send([file], "m2-queued");
+
+  let fullScans = 0;
+  let itemPrimaryChecks = 0;
+  let queuePrimaryChecks = 0;
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = ((sql: string) => {
+    if (sql.includes("UNION ALL SELECT 'queue_entries'")) fullScans++;
+    if (sql.includes("WHERE i.id=?1 AND i.thread_id=?2")) itemPrimaryChecks++;
+    if (sql.includes("WHERE q.id=?1 AND q.thread_id=?2")) queuePrimaryChecks++;
+    return origPrepare(sql);
+  }) as typeof db.prepare;
+
+  // 1. Initial lookup resolves to queue_entries; repeated valid() calls use primary key without full rescans.
+  const preview = s.previewFile("t", file);
+  assert.ok(preview);
+  assert.equal(fullScans, 1);
+  for (let i = 0; i < 10; i++) assert.equal(preview.valid(), true);
+  assert.equal(fullScans, 1, "repeated valid() checks must not rescan history");
+  assert.equal(queuePrimaryChecks, 10);
+
+  // 2. Completing turn 1 dequeues m2-queued into items -> one fallback rescan re-binds holder to items.
+  complete();
+  assert.equal(preview.valid(), true);
+  assert.equal(fullScans, 2, "queue->item transition triggers exactly one fallback re-resolution");
+  for (let i = 0; i < 10; i++) assert.equal(preview.valid(), true);
+  assert.equal(fullScans, 2, "subsequent valid() checks hit items primary key");
+  assert.equal(itemPrimaryChecks, 10);
+
+  // 3. Shared reference in a forked conversation keeps working independently via its own holder.
+  const turn2 = complete();
+  run({
+    type: "thread.fork",
+    threadId: "forked",
+    sourceThreadId: "t",
+    throughTurnId: turn2,
+    title: "fork",
+    asChild: false,
+    conversations: [],
+  });
+  const forkPreview = s.previewFile("forked", file);
+  assert.ok(forkPreview);
+  assert.equal(forkPreview.valid(), true);
+
+  // 4. Deleting the original thread immediately invalidates its preview while the fork stays valid.
+  drop();
+  assert.equal(o.readModel.thread("t"), undefined);
+  assert.equal(preview.valid(), false);
+  assert.equal(forkPreview.valid(), true);
+});
+
+test("R1-1 (A-01): sweep aborts with EnvironmentIntegrityError without deleting blobs or disk files when active message references missing user_inputs or blobs metadata", async (t) => {
+  // Case 1: Active item references committed user_input (with blobDigest); user_inputs row is missing, blobs row & disk file exist
+  {
+    const { s, o, db, send } = setup(t);
+    const ref = await s.save("important.txt", "text/plain", Buffer.from("keep-me-safe"));
+    send([ref]);
+    const materialized = s.materialize(ref).path;
+    const blobPath = join(s.root, "blobs", o.environmentId, ref.blobDigest);
+    assert.equal(existsSync(materialized), true);
+    assert.equal(existsSync(blobPath), true);
+
+    // Simulate lost user_inputs metadata while item still references ref and disk files are intact
+    db.prepare("DELETE FROM user_inputs WHERE id = ?").run(ref.inputId);
+
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) => err instanceof EnvironmentIntegrityError && /missing user_inputs metadata/.test(err.message),
+    );
+    assert.equal(
+      db.prepare("SELECT 1 FROM blobs WHERE environment_id = ? AND digest = ?").get(o.environmentId, ref.blobDigest) !==
+        undefined,
+      true,
+      "blobs metadata must NOT be deleted when active reference integrity check fails",
+    );
+    assert.equal(existsSync(blobPath), true, "blob file on disk must remain intact");
+    assert.equal(existsSync(materialized), true, "materialized input file on disk must remain intact");
+  }
+
+  // Case 2: Both user_inputs AND blobs rows missing while item still references ref and disk files exist
+  {
+    const { s, o, db, send } = setup(t);
+    const ref = await s.save("also-important.txt", "text/plain", Buffer.from("keep-me-too"));
+    send([ref]);
+    const materialized = s.materialize(ref).path;
+    const blobPath = join(s.root, "blobs", o.environmentId, ref.blobDigest);
+
+    db.prepare("DELETE FROM user_inputs WHERE id = ?").run(ref.inputId);
+    db.prepare("DELETE FROM blobs WHERE environment_id = ? AND digest = ?").run(o.environmentId, ref.blobDigest);
+
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) => err instanceof EnvironmentIntegrityError,
+    );
+    assert.equal(existsSync(blobPath), true, "blob file on disk must remain intact");
+    assert.equal(existsSync(materialized), true, "materialized input file on disk must remain intact");
+  }
+});
+
+test("A-01 (round-2 fix 3): sweep verifies manifest structure, digest, totalSize, and blob metadata with deduplication before deleting anything", async (t) => {
+  // 1. Astra Probe 3: multi-file artifact (index.html + style.css) pinned in resource_edit_pins; deleting style.css entry aborts sweep with 0 DB/disk deletions
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const ref = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "example",
+      kind: "html",
+      draft: {
+        entryPath: "index.html",
+        entries: [part("index.html", "<h1>hi</h1>"), part("style.css", "body{color:red}")],
+      },
+    });
+    const manifest = s.manifest(ref.manifestId);
+    assert.equal(manifest.entries.length, 2);
+    db.prepare("INSERT INTO resource_edit_pins VALUES(?,?,?,?)").run(
+      "t",
+      resourceKey(ref),
+      JSON.stringify(ref),
+      Date.now() + 60_000,
+    );
+    const cssEntry = manifest.entries.find((e) => e.path === "style.css")!;
+    const cssBlobPath = join(s.root, "blobs", o.environmentId, cssEntry.blobDigest);
+    assert.equal(existsSync(cssBlobPath), true);
+
+    // Intact manifest sweeps cleanly and retains both blobs
+    s.sweep();
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+    assert.equal(existsSync(cssBlobPath), true);
+
+    // Corrupt manifest by removing non-entry style.css row
+    db.prepare("DELETE FROM manifest_entries WHERE manifest_id = ? AND path = 'style.css'").run(ref.manifestId);
+    assert.throws(() => s.manifest(ref.manifestId), /manifest digest or size mismatch/);
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) =>
+        err instanceof EnvironmentIntegrityError && /manifest digest or size mismatch/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2, "style.css blob metadata must remain intact");
+    assert.equal(existsSync(cssBlobPath), true, "style.css blob file on disk must remain intact");
+  }
+
+  // 2. Tampered entry size (totalSize mismatch) & tampered manifest digest both abort sweep before any deletion
+  for (const kind of ["size", "digest"] as const) {
+    const { s, o, db, rpc, part } = setup(t);
+    const ref = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: `tamper-${kind}`,
+      kind: "html",
+      draft: {
+        entryPath: "index.html",
+        entries: [part("index.html", "hello"), part("style.css", "css")],
+      },
+    });
+    const manifest = s.manifest(ref.manifestId);
+    db.prepare("INSERT INTO resource_edit_pins VALUES(?,?,?,?)").run(
+      "t",
+      resourceKey(ref),
+      JSON.stringify(ref),
+      Date.now() + 60_000,
+    );
+    if (kind === "size") {
+      db.prepare("UPDATE manifests SET total_size = total_size + 1 WHERE id = ?").run(ref.manifestId);
+    } else {
+      db.prepare("UPDATE manifests SET digest = ? WHERE id = ?").run("0".repeat(64), ref.manifestId);
+    }
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) =>
+        err instanceof EnvironmentIntegrityError && /manifest digest or size mismatch/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+    for (const entry of manifest.entries) {
+      assert.equal(existsSync(join(s.root, "blobs", o.environmentId, entry.blobDigest)), true);
+    }
+  }
+
+  // 3. Live artifact owned only by a live thread (not in items/queue_entries/resource_edit_pins) is also protected
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const ref = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "thread-only",
+      kind: "html",
+      draft: {
+        entryPath: "index.html",
+        entries: [part("index.html", "page"), part("style.css", "body{}")],
+      },
+    });
+    const cssEntry = s.manifest(ref.manifestId).entries.find((e) => e.path === "style.css")!;
+    db.prepare("DELETE FROM manifest_entries WHERE manifest_id = ? AND path = 'style.css'").run(ref.manifestId);
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) =>
+        err instanceof EnvironmentIntegrityError && /manifest digest or size mismatch/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+    assert.equal(existsSync(join(s.root, "blobs", o.environmentId, cssEntry.blobDigest)), true);
+  }
+
+  // 4. Same manifest referenced multiple times is verified once (deduplicated) and intact sweep still collects unrelated expired drafts
+  {
+    const { s, o, db, rpc, part, send } = setup(t);
+    const ref = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "shared",
+      kind: "html",
+      draft: {
+        entryPath: "index.html",
+        entries: [part("index.html", "one"), part("style.css", "two")],
+      },
+    });
+    send([ref], "m-item");
+    send([ref], "m-queued");
+    db.prepare("INSERT INTO resource_edit_pins VALUES(?,?,?,?)").run(
+      "t",
+      resourceKey(ref),
+      JSON.stringify(ref),
+      Date.now() + 60_000,
+    );
+    const expiredDraft = await s.save("expired.txt", "text/plain", Buffer.from("drop-me"));
+    const expiredPath = s.stagingPath(expiredDraft);
+    assert.equal(existsSync(expiredPath), true);
+
+    let manifestEntryQueries = 0;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (sql.includes("FROM manifest_entries WHERE manifest_id=?")) manifestEntryQueries++;
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+    try {
+      assertActiveReferencesIntact(db, o.environmentId);
+    } finally {
+      db.prepare = origPrepare;
+    }
+    assert.equal(manifestEntryQueries, 1, "manifest verification must deduplicate by manifestId");
+
+    s.sweep(Date.now() + 2 * STAGE_TTL);
+    assert.equal(existsSync(expiredPath), false, "unrelated expired draft is still collected and pruned");
+    assert.equal(s.read(ref).toString(), "one");
+    assert.equal(s.revisionFile(ref.artifactId, ref.revisionId, "style.css").bytes.toString(), "two");
+  }
+});
+
+function seedUnknownResourceFiles(root: string, envId: string) {
+  const files = [
+    join(root, "staging", "unknown-staging"),
+    join(root, "blobs", envId, "f".repeat(64)),
+    join(root, "inputs", "unknown-input", "doc.txt"),
+    join(root, "snapshots", "unknown-snapshot", "snap.txt"),
+    join(root, "artifacts", "unknown-artifact", "rev-1", "index.html"),
+  ];
+  for (const file of files) {
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, `keep:${file}`);
+  }
+  return files;
+}
+
+test("A-01 (round-2 fix 2): explicit pending_resource_removals preserves unknown disk files across control scenarios and cleans only verified targets", async (t) => {
+  // 1. Control scenarios: empty DB, only settings.update, only unexpired draft, old clear_epoch + legacy boolean markers, mixed valid resources
+  for (const scenario of [
+    "empty-db",
+    "only-settings",
+    "unexpired-draft",
+    "old-clear-epoch-and-legacy-flags",
+    "mixed-valid-resources",
+  ] as const) {
+    const dir = makeTempDir(`suco-a01-ctrl-${scenario}-`);
+    const db = openDatabase(":memory:");
+    t.after(() => {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    const o = new Orchestrator(db, { scratchRoot: join(dir, "scratch"), resourcesRoot: join(dir, "resources") });
+    const s = o.resources;
+    const unknown = seedUnknownResourceFiles(s.root, o.environmentId);
+
+    if (scenario === "only-settings") {
+      o.dispatch({ commandId: randomUUID(), command: { type: "settings.update", patch: { sendKey: "mod+enter" } } });
+    } else if (scenario === "unexpired-draft") {
+      await s.save("live-draft.txt", "text/plain", Buffer.from("still-fresh"));
+    } else if (scenario === "old-clear-epoch-and-legacy-flags") {
+      db.prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES ('clear_epoch', 'old-epoch')").run();
+      db.prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES ('pending_sweep_prune', '1')").run();
+      db.prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES ('resource_activity', '1')").run();
+    } else if (scenario === "mixed-valid-resources") {
+      o.dispatch({
+        commandId: randomUUID(),
+        command: { type: "thread.create", threadId: "t", projectId: null, title: "", ...THREAD_DEFAULTS },
+      });
+      const valid = await s.save("valid.txt", "text/plain", Buffer.from("valid-content"));
+      o.dispatch({
+        commandId: randomUUID(),
+        command: { type: "thread.sendMessage", threadId: "t", messageId: "m1", text: "", resources: [valid] },
+      });
+      s.materialize(valid);
+    }
+
+    // Both initial sweep and subsequent periodic sweep must issue 0 deletions against unknown files
+    const first = s.sweep(Date.now());
+    const periodic = s.sweep(Date.now() + 1000);
+    for (const res of [first, periodic]) {
+      assert.equal(
+        res.removed.some((p) => p.includes("unknown-") || p.endsWith("f".repeat(64))),
+        false,
+        `${scenario}: unknown files must never be removed`,
+      );
+      assert.equal(res.preservedUnknown.length, 5, `${scenario}: all 5 unknown entries reported for diagnostics`);
+    }
+    for (const file of unknown) {
+      assert.equal(readFileSync(file, "utf8"), `keep:${file}`, `${scenario}: ${file} must remain untouched`);
+    }
+  }
+
+  // 2. Expired draft mixed with unknown files: only the expired draft is removed; all unknown files remain intact
+  {
+    const { s, o } = setup(t);
+    const unknown = seedUnknownResourceFiles(s.root, o.environmentId);
+    const draft = await s.save("expiring.txt", "text/plain", Buffer.from("expire-me"));
+    const stagedPath = s.stagingPath(draft);
+    const result = s.sweep(Date.now() + 2 * STAGE_TTL);
+    assert.equal(existsSync(stagedPath), false, "expired draft removed");
+    assert.deepEqual(result.removed, [`staging/${draft.inputId}`]);
+    assert.equal(result.preservedUnknown.length, 5);
+    for (const file of unknown) assert.equal(readFileSync(file, "utf8"), `keep:${file}`);
+  }
+
+  // 3. save() and stageArtifact() record exact staging id before disk write and clear it atomically on commit
+  {
+    const { s, db } = setup(t);
+    let saveCalls = 0;
+    let sawSavePending = false;
+    const saved = await s.save("window.txt", "text/plain", Buffer.from("w"), () => {
+      saveCalls++;
+      if (saveCalls === 3) {
+        const pending = readPendingResourceRemovals(db);
+        sawSavePending = (pending.staging?.length ?? 0) === 1;
+      }
+    });
+    assert.equal(sawSavePending, true, "save() records pending staging id before commit transaction");
+    assert.equal(
+      db.prepare("SELECT value FROM host_meta WHERE key = ?").get(PENDING_RESOURCE_REMOVALS_META_KEY),
+      undefined,
+    );
+    assert.equal(existsSync(s.stagingPath(saved)), true);
+
+    let stageCalls = 0;
+    let sawStagePending = false;
+    s.stageArtifact(Buffer.from("art"), "host", () => {
+      stageCalls++;
+      if (stageCalls === 2) {
+        const pending = readPendingResourceRemovals(db);
+        sawStagePending = (pending.staging?.length ?? 0) === 1;
+      }
+    });
+    assert.equal(sawStagePending, true, "stageArtifact() records pending staging id before commit transaction");
+    assert.equal(
+      db.prepare("SELECT value FROM host_meta WHERE key = ?").get(PENDING_RESOURCE_REMOVALS_META_KEY),
+      undefined,
+    );
+  }
+
+  // 4. Aborted artifact revise leaves exact artifactRevisions + new blob in pending_resource_removals; sweep cleans only the aborted revision
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const unknown = seedUnknownResourceFiles(s.root, o.environmentId);
+    const rev1 = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "doc",
+      kind: "html",
+      draft: { entryPath: "index.html", entries: [part("index.html", "v1")] },
+    });
+    const draft2 = { entryPath: "index.html", entries: [part("index.html", "v2-aborted")] };
+    assert.throws(
+      () =>
+        s.publish(
+          {
+            commandId: randomUUID(),
+            artifactId: rev1.artifactId,
+            expectedHeadRevisionId: rev1.revisionId,
+            draft: draft2,
+          },
+          o.identity("host", {}),
+          "user",
+          () => {
+            throw new Error("simulated-crash-before-dispatch");
+          },
+        ),
+      /simulated-crash-before-dispatch/,
+    );
+    const pending = readPendingResourceRemovals(db);
+    assert.equal(pending.artifactRevisions?.length, 1);
+    assert.equal(pending.blobs?.length, 1);
+    const abortedPair = pending.artifactRevisions![0]!;
+    const abortedDir = join(s.root, "artifacts", ...abortedPair.split("/"));
+    assert.equal(existsSync(abortedDir), true);
+
+    const res = s.sweep();
+    assert.equal(existsSync(abortedDir), false, "aborted revision directory is cleaned");
+    assert.equal(res.removed.includes(`artifacts/${abortedPair}`), true);
+    assert.equal(s.read(rev1).toString(), "v1", "committed rev1 remains intact");
+    assert.equal(
+      db.prepare("SELECT value FROM host_meta WHERE key = ?").get(PENDING_RESOURCE_REMOVALS_META_KEY),
+      undefined,
+    );
+    for (const file of unknown) assert.equal(readFileSync(file, "utf8"), `keep:${file}`);
+  }
+});
+
+test("R1-2 (A-01): expiring staged-only draft never deletes a same-digest blob file on disk while deleted materialized resources still clean their blobs", async (t) => {
+  // 1. Old DB has only a staged draft + blobs metadata row; disk already holds a newer committed blob with the same digest
+  {
+    const { s, o, db } = setup(t);
+    const body = Buffer.from("shared-payload-committed-later");
+    const draft = await s.save("draft.txt", "text/plain", body);
+    const stagedPath = s.stagingPath(draft);
+    const blobPath = join(s.root, "blobs", o.environmentId, draft.blobDigest);
+    assert.equal(existsSync(stagedPath), true);
+    assert.equal(existsSync(blobPath), false, "save() only writes staging/, not blobs/");
+
+    // Simulate newer disk state holding the materialized blob file with the exact same digest
+    mkdirSync(join(blobPath, ".."), { recursive: true });
+    writeFileSync(blobPath, body);
+
+    const res = s.sweep(Date.now() + 2 * STAGE_TTL);
+    assert.equal(existsSync(stagedPath), false, "expired staging file is removed");
+    assert.equal(db.prepare("SELECT count(*) n FROM user_inputs").get()?.n, 0);
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 0);
+    assert.deepEqual(res.removed, [`staging/${draft.inputId}`], "0 deletion attempts against blobs/<env>/<digest>");
+    assert.equal(readFileSync(blobPath).equals(body), true, "same-digest disk blob stays intact");
+    assert.equal(
+      res.preservedUnknown.includes(`blobs/${o.environmentId}/${draft.blobDigest}`),
+      true,
+      "unmaterialized same-digest disk blob is reported in preservedUnknown",
+    );
+  }
+
+  // 2. Materialized committed user_input, workspace_snapshot, and artifact still delete their disk blobs when collected
+  {
+    const { s, o, send, complete, drop, create } = setup(t);
+    const committedInput = await s.save("committed.txt", "text/plain", Buffer.from("input-bytes"));
+    send([committedInput], "m-in");
+    const inputBlobPath = join(s.root, "blobs", o.environmentId, committedInput.blobDigest);
+    assert.equal(existsSync(inputBlobPath), true);
+
+    const w = o.readModel.requireWorkspace(o.readModel.thread("t")!.workspaceId);
+    mkdirSync(w.path, { recursive: true });
+    writeFileSync(join(w.path, "snap.txt"), "snap-bytes");
+    const snapDigest = digestOf(Buffer.from("snap-bytes"));
+    complete();
+    send(
+      [
+        {
+          kind: "workspace_file",
+          name: "snap.txt",
+          environmentId: o.environmentId,
+          workspaceId: w.id,
+          repoPath: "snap.txt",
+          size: 10,
+          mime: "text/plain",
+        },
+      ],
+      "m-snap",
+    );
+    const snapBlobPath = join(s.root, "blobs", o.environmentId, snapDigest);
+    assert.equal(existsSync(snapBlobPath), true);
+
+    const artRef = await create("artifact-bytes");
+    const artDigest = digestOf(Buffer.from("artifact-bytes"));
+    const artBlobPath = join(s.root, "blobs", o.environmentId, artDigest);
+    assert.equal(existsSync(artBlobPath), true);
+
+    complete();
+    drop();
+    const res = s.sweep(Date.now() + 2 * STAGE_TTL);
+    assert.equal(existsSync(inputBlobPath), false, "deleted committed user_input blob cleaned");
+    assert.equal(existsSync(snapBlobPath), false, "deleted workspace_snapshot blob cleaned");
+    assert.equal(existsSync(artBlobPath), false, "deleted artifact blob cleaned");
+    assert.equal(existsSync(join(s.root, "artifacts", artRef.artifactId)), false);
+    assert.equal(res.removed.includes(`blobs/${o.environmentId}/${committedInput.blobDigest}`), true);
+    assert.equal(res.removed.includes(`blobs/${o.environmentId}/${snapDigest}`), true);
+    assert.equal(res.removed.includes(`blobs/${o.environmentId}/${artDigest}`), true);
+  }
+});
+
+test("R1-3 (A-01): failed artifact publish never deletes pre-existing unknown blobs or untouched entries in multi-entry publishes", async (t) => {
+  // 1. Pre-existing unknown blob on disk (verified in preservedUnknown) -> publish reuses it and fails before creating revision dir -> 0 deletions on that blob
+  {
+    const { s, o, db, part } = setup(t);
+    const existingBytes = Buffer.from("pre-existing-unknown-blob");
+    const existingDigest = digestOf(existingBytes);
+    const existingBlobPath = join(s.root, "blobs", o.environmentId, existingDigest);
+    mkdirSync(join(existingBlobPath, ".."), { recursive: true });
+    writeFileSync(existingBlobPath, existingBytes);
+
+    const before = s.sweep();
+    assert.equal(before.preservedUnknown.includes(`blobs/${o.environmentId}/${existingDigest}`), true);
+
+    // Block artifacts directory with a regular file so publish fails right after reusing existingBlobPath and before creating revision dir
+    writeFileSync(join(s.root, "artifacts"), "not-a-dir");
+    const draft = { entryPath: "index.html", entries: [part("index.html", "pre-existing-unknown-blob")] };
+    assert.throws(
+      () =>
+        s.publish(
+          { commandId: randomUUID(), threadId: "t", title: "blocked", kind: "html", draft },
+          o.identity("host", {}),
+        ),
+      /ENOTDIR|unsafe resource directory/,
+    );
+    const pending = readPendingResourceRemovals(db);
+    assert.equal(
+      pending.blobs?.includes(existingDigest) ?? false,
+      false,
+      "pre-existing unknown blob must NOT be registered in pending_resource_removals.blobs",
+    );
+
+    // Restore artifacts dir (remove blocker) and sweep -> existingBlobPath is still 100% untouched & preservedUnknown
+    rmSync(join(s.root, "artifacts"));
+    const after = s.sweep();
+    assert.equal(after.removed.includes(`blobs/${o.environmentId}/${existingDigest}`), false);
+    assert.equal(readFileSync(existingBlobPath).equals(existingBytes), true);
+    assert.equal(after.preservedUnknown.includes(`blobs/${o.environmentId}/${existingDigest}`), true);
+  }
+
+  // 2. Multi-entry publish fails on entry 1 (corrupt pre-existing file) -> untouched entry 2's pre-existing blob is never registered or deleted
+  {
+    const { s, o, db, part } = setup(t);
+    const entry1Bytes = Buffer.from("entry-one-body");
+    const entry2Bytes = Buffer.from("entry-two-body");
+    const entry1Digest = digestOf(entry1Bytes);
+    const entry2Digest = digestOf(entry2Bytes);
+    const blob1Path = join(s.root, "blobs", o.environmentId, entry1Digest);
+    const blob2Path = join(s.root, "blobs", o.environmentId, entry2Digest);
+    mkdirSync(join(blob1Path, ".."), { recursive: true });
+    // Entry 1 has mismatched bytes on disk so publish() throws on entry 1 before ever reaching entry 2
+    writeFileSync(blob1Path, "corrupted-1234");
+    writeFileSync(blob2Path, entry2Bytes);
+
+    const draft = {
+      entryPath: "a.html",
+      entries: [part("a.html", "entry-one-body"), part("b.css", "entry-two-body")],
+    };
+    assert.throws(
+      () =>
+        s.publish(
+          { commandId: randomUUID(), threadId: "t", title: "multi-fail", kind: "html", draft },
+          o.identity("host", {}),
+        ),
+      /digest mismatch/,
+    );
+    const pending = readPendingResourceRemovals(db);
+    assert.equal(pending.blobs?.includes(entry1Digest) ?? false, false);
+    assert.equal(pending.blobs?.includes(entry2Digest) ?? false, false);
+    assert.equal(pending.artifactRevisions?.length ?? 0, 0);
+
+    const after = s.sweep();
+    assert.deepEqual(after.removed, []);
+    assert.equal(readFileSync(blob2Path).equals(entry2Bytes), true, "untouched entry 2 blob stays intact");
+    assert.equal(after.preservedUnknown.includes(`blobs/${o.environmentId}/${entry2Digest}`), true);
+  }
+});
+
+test("R1-4 (A-01): orphaned artifact sweep deletes only known DB revisions and preserves unknown newer revisions on disk", async (t) => {
+  const { s, drop, create } = setup(t);
+  const r1 = await create("rev-1-body");
+  const r1Dir = join(s.root, "artifacts", r1.artifactId, r1.revisionId);
+  const unknownRevId = randomUUID();
+  const r2File = join(s.root, "artifacts", r1.artifactId, unknownRevId, "index.html");
+  mkdirSync(join(r2File, ".."), { recursive: true });
+  writeFileSync(r2File, "newer-unknown-revision-body");
+
+  // Before deleting thread: R2 is detected as unknown under the live artifact
+  const beforeDrop = s.sweep();
+  assert.equal(beforeDrop.preservedUnknown.includes(`artifacts/${r1.artifactId}/${unknownRevId}`), true);
+  assert.equal(existsSync(r1Dir), true);
+
+  // After deleting thread: sweep removes ONLY R1; R2 is untouched and still reported in preservedUnknown
+  drop();
+  const afterDrop = s.sweep();
+  assert.equal(existsSync(r1Dir), false, "known orphaned revision R1 is removed");
+  assert.equal(afterDrop.removed.includes(`artifacts/${r1.artifactId}/${r1.revisionId}`), true);
+  assert.equal(afterDrop.removed.includes(`artifacts/${r1.artifactId}`), false);
+  assert.equal(readFileSync(r2File, "utf8"), "newer-unknown-revision-body", "unknown revision R2 stays intact");
+  assert.equal(
+    afterDrop.preservedUnknown.includes(`artifacts/${r1.artifactId}/${unknownRevId}`),
+    true,
+    "preserved unknown revision R2 remains reported in preservedUnknown",
+  );
+});
+
+test("R2-1 (A-01): parent artifact directory cleanup uses atomic non-recursive rmdir for empty dirs and legacy entries", async (t) => {
+  // 1. Orphaned artifact with only known R1 removes R1 and its now-empty parent directory
+  {
+    const { s, drop, create } = setup(t);
+    const r1 = await create("only-known-rev");
+    const parentDir = join(s.root, "artifacts", r1.artifactId);
+    const r1Dir = join(parentDir, r1.revisionId);
+    assert.equal(existsSync(r1Dir), true);
+
+    drop();
+    const after = s.sweep();
+    assert.equal(after.removed.includes(`artifacts/${r1.artifactId}/${r1.revisionId}`), true);
+    assert.equal(existsSync(r1Dir), false);
+    assert.equal(existsSync(parentDir), false, "empty parent artifact dir is atomically removed");
+  }
+
+  // 2. Legacy `pending_resource_removals.artifacts` entry removes empty dir and keeps non-empty dir intact
+  {
+    const { s, db } = setup(t);
+    const emptyId = randomUUID();
+    const nonEmptyId = randomUUID();
+    const unknownRevId = randomUUID();
+    const emptyDir = join(s.root, "artifacts", emptyId);
+    const nonEmptyDir = join(s.root, "artifacts", nonEmptyId);
+    const unknownFile = join(nonEmptyDir, unknownRevId, "index.html");
+    mkdirSync(emptyDir, { recursive: true });
+    mkdirSync(join(unknownFile, ".."), { recursive: true });
+    writeFileSync(unknownFile, "concurrent-restored-rev");
+
+    db.prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)").run(
+      "pending_resource_removals",
+      JSON.stringify({ artifacts: [emptyId, nonEmptyId] }),
+    );
+
+    const after = s.sweep();
+    assert.equal(existsSync(emptyDir), false, "empty legacy artifact dir is removed");
+    assert.equal(after.removed.includes(`artifacts/${emptyId}`), true);
+    assert.equal(after.removed.includes(`artifacts/${nonEmptyId}`), false);
+    assert.equal(readFileSync(unknownFile, "utf8"), "concurrent-restored-rev");
+    assert.equal(after.preservedUnknown.includes(`artifacts/${nonEmptyId}/${unknownRevId}`), true);
+  }
+});
+
+test("R1-5 (A-01): sweep aborts before any deletion when artifact head, parent chain, annotation, or active preview_session points to a missing revision", async (t) => {
+  // 1. Live thread-owned artifact (no items/queue/pin refs) whose head_revision_id row is missing
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const ref = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "dangling-head",
+      kind: "html",
+      draft: {
+        entryPath: "index.html",
+        entries: [part("index.html", "<h1>head</h1>"), part("style.css", "body{}")],
+      },
+    });
+    const manifest = s.manifest(ref.manifestId);
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("DELETE FROM artifact_revisions WHERE id = ?").run(ref.revisionId);
+    db.exec("PRAGMA foreign_keys = ON");
+
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) => err instanceof EnvironmentIntegrityError && /head_revision_id.*missing/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM manifests").get()?.n, 1, "manifest row preserved");
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2, "all blob rows preserved");
+    for (const entry of manifest.entries) {
+      assert.equal(existsSync(join(s.root, "blobs", o.environmentId, entry.blobDigest)), true);
+    }
+  }
+
+  // 2. Dangling parent_revision_id in a 2-revision artifact
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const rev1 = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "chain",
+      kind: "html",
+      draft: { entryPath: "index.html", entries: [part("index.html", "v1")] },
+    });
+    const rev2 = await rpc["artifacts.revise"]({
+      commandId: randomUUID(),
+      artifactId: rev1.artifactId,
+      expectedHeadRevisionId: rev1.revisionId,
+      draft: { entryPath: "index.html", entries: [part("index.html", "v2")] },
+    });
+    const r1Digest = digestOf(Buffer.from("v1"));
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("DELETE FROM artifact_revisions WHERE id = ?").run(rev1.revisionId);
+    db.exec("PRAGMA foreign_keys = ON");
+
+    assert.throws(
+      () => s.sweep(Date.now() + 2 * STAGE_TTL),
+      (err: unknown) => err instanceof EnvironmentIntegrityError && /parent_revision_id.*missing/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM manifests").get()?.n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+    assert.equal(existsSync(join(s.root, "blobs", o.environmentId, r1Digest)), true);
+    assert.equal(s.revision(rev2.artifactId, rev2.revisionId).parentRevisionId, rev1.revisionId);
+  }
+
+  // 3. Dangling annotations.revision_id
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const rev1 = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "annotated",
+      kind: "html",
+      draft: { entryPath: "index.html", entries: [part("index.html", "note-v1")] },
+    });
+    const rev2 = await rpc["artifacts.revise"]({
+      commandId: randomUUID(),
+      artifactId: rev1.artifactId,
+      expectedHeadRevisionId: rev1.revisionId,
+      draft: { entryPath: "index.html", entries: [part("index.html", "note-v2")] },
+    });
+    const now = Date.now();
+    db.prepare("INSERT INTO annotations VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(
+      randomUUID(),
+      o.environmentId,
+      rev1.artifactId,
+      rev1.revisionId,
+      "index.html",
+      JSON.stringify({ line: 1 }),
+      "keep",
+      "user",
+      "open",
+      now,
+      now,
+    );
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("DELETE FROM artifact_revisions WHERE id = ?").run(rev1.revisionId);
+    db.prepare("UPDATE artifact_revisions SET parent_revision_id = NULL WHERE id = ?").run(rev2.revisionId);
+    db.exec("PRAGMA foreign_keys = ON");
+
+    assert.throws(
+      () => s.sweep(now + 2 * STAGE_TTL),
+      (err: unknown) =>
+        err instanceof EnvironmentIntegrityError && /annotation.*missing artifact_revision/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM manifests").get()?.n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+  }
+
+  // 4. Dangling active (unrevoked, unexpired) preview_sessions.revision_id
+  {
+    const { s, o, db, rpc, part } = setup(t);
+    const rev1 = await rpc["artifacts.create"]({
+      commandId: randomUUID(),
+      threadId: "t",
+      title: "previewed",
+      kind: "html",
+      draft: { entryPath: "index.html", entries: [part("index.html", "prev-v1")] },
+    });
+    const rev2 = await rpc["artifacts.revise"]({
+      commandId: randomUUID(),
+      artifactId: rev1.artifactId,
+      expectedHeadRevisionId: rev1.revisionId,
+      draft: { entryPath: "index.html", entries: [part("index.html", "prev-v2")] },
+    });
+    const now = Date.now();
+    db.prepare("INSERT INTO preview_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").run(
+      randomUUID(),
+      o.environmentId,
+      randomUUID(),
+      randomUUID(),
+      "user",
+      rev1.artifactId,
+      rev1.revisionId,
+      "https://preview.invalid",
+      "a".repeat(64),
+      "[]",
+      now + 60_000,
+      null,
+      now,
+    );
+    db.exec("PRAGMA foreign_keys = OFF");
+    db.prepare("DELETE FROM artifact_revisions WHERE id = ?").run(rev1.revisionId);
+    db.prepare("UPDATE artifact_revisions SET parent_revision_id = NULL WHERE id = ?").run(rev2.revisionId);
+    db.exec("PRAGMA foreign_keys = ON");
+
+    assert.throws(
+      () => s.sweep(now),
+      (err: unknown) =>
+        err instanceof EnvironmentIntegrityError && /preview_session.*missing artifact_revision/.test(err.message),
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM manifests").get()?.n, 2);
+    assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
+  }
 });

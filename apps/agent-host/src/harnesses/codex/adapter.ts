@@ -49,6 +49,14 @@ import { findExecutable } from "../environment.ts";
 import { codexPermissionOverrides } from "../permissions.ts";
 import { codexQuota } from "../quota.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
+import {
+  archiveIdle,
+  forkPreservingArchive,
+  restoreOwned,
+  useConversation,
+  type ArchiveIdleOptions,
+  type ArchiveOwnership,
+} from "./archive.ts";
 import { CODEX_SERVER_REQUEST_HANDLED, CodexAppServer, RpcError } from "./appServer.ts";
 import { parseGoalCommand } from "@suco/protocol";
 import { agentMessagePhaseOf, CODEX_NON_BLOCKING_TIMEOUT_MS, codexGoal, CodexThreadMapper } from "./mapping.ts";
@@ -186,13 +194,16 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #completes = new Map<string, PendingCodexComplete>();
   /** Last known goal per native thread, so idle close / reopen preserves the round count (`iterations`). */
   readonly #goalRounds = new Map<string, HarnessGoal>();
+  readonly #nativeWork = new Map<string, Promise<void>>();
+  archiveOwnership?: ArchiveOwnership;
+  releaseIdleNative?: (nativeThreadId: string) => Promise<void>;
   /** Sessions still closing, by native thread: resuming that thread waits, so a late unsubscribe cannot hit it. */
   readonly #closing = new Map<string, Promise<void>>();
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
   #executable: string | null = null;
   #completeCwd: string | null = null;
-  // Completions that are still opening have no thread id in #completes yet.
-  #openingCompletions = new AbortController();
+  // Queued native work and completions still opening must not outlive close().
+  #lifetime = new AbortController();
   #server: Promise<CodexAppServer> | null = null;
   /** A restart in progress: new sessions wait for it, other callers share it. */
   #restarting: Promise<void> | null = null;
@@ -409,26 +420,89 @@ export class CodexAdapter implements HarnessAdapter {
     return () => this.#quotaListeners.delete(listener);
   }
 
+  /** Serialize by source id, including side forks. A failed operation never poisons later requests. */
+  async #serial<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#nativeWork.get(id);
+    const lifetime = this.#lifetime.signal;
+    const result = (async () => {
+      await previous;
+      await this.#closing.get(id);
+      if (this.#restarting) await this.#restarting;
+      lifetime.throwIfAborted();
+      if (this.#dying.size) throw new Error("codex app-server restart incomplete");
+      return work();
+    })();
+    const tail = result.then(
+      () => {},
+      () => {},
+    );
+    this.#nativeWork.set(id, tail);
+    try {
+      return await result;
+    } finally {
+      if (this.#nativeWork.get(id) === tail) this.#nativeWork.delete(id);
+    }
+  }
+
+  hasActiveSession(nativeThreadId: string): boolean {
+    return this.#sessions.has(nativeThreadId);
+  }
+
+  async #releaseLocalSession(id: string, release?: () => Promise<void>): Promise<boolean> {
+    const session = this.#sessions.get(id);
+    if (session?.busy) return false;
+    if (session) await (release ? release() : this.releaseIdleNative?.(id));
+    await this.#closing.get(id);
+    return !this.#sessions.has(id);
+  }
+
+  syncArchive(
+    id: string,
+    archived: boolean,
+    current: () => boolean,
+    release: () => Promise<void>,
+    options?: ArchiveIdleOptions,
+  ): Promise<boolean> {
+    return this.#serial(id, async () => {
+      if (!current()) return true;
+      const ownership = this.archiveOwnership;
+      if (!ownership) throw new Error("Codex archive ownership unavailable");
+      const server = await this.#ensureServer();
+      if (!archived) {
+        await restoreOwned(server, id, ownership, current);
+        return true;
+      }
+      return archiveIdle(server, id, ownership, current, () => this.#releaseLocalSession(id, release), options);
+    });
+  }
+
   async openSession(input: OpenSessionInput): Promise<SessionRuntime> {
-    if (input.resume) await this.#closing.get(input.resume);
-    // Not on the app-server being ended (its exit would fail the new session), nor next to it.
-    await this.#restarting?.catch(() => {});
+    const source = input.side?.mainNativeId ?? input.resume;
+    if (source) return this.#serial(source, () => this.#open(input));
+    if (this.#restarting) await this.#restarting;
+    return this.#open(input);
+  }
+
+  async #open(input: OpenSessionInput): Promise<SessionRuntime> {
+    input.authorizeNative?.();
     const server = await this.#ensureServer();
     const settings = await this.resolveSelectionFresh(input.selection, { requireCyber: false });
     const common = codexThreadParams(input, settings);
     if (input.side) return this.#openSide(server, input, common);
     let resumed: unknown;
     if (input.resume) {
-      try {
-        resumed = await server.request("thread/resume", { threadId: input.resume, ...common, excludeTurns: true });
-      } catch (error) {
-        // Codex answered that it cannot: the Host starts a new conversation with the whole handoff instead.
-        if (error instanceof RpcError) throw new ResumeUnavailable(message(error), { cause: error });
-        throw error;
-      }
+      resumed = await useConversation(
+        server,
+        input.resume,
+        "thread/resume",
+        { threadId: input.resume, ...common, excludeTurns: true },
+        this.archiveOwnership,
+        input,
+      );
     }
-    const result = obj(resumed ?? (await server.request("thread/start", common)));
-    const threadId = str(obj(result.thread).id) ?? input.resume;
+    const result = obj(input.resume ? resumed : await server.request("thread/start", common));
+    const threadId = str(obj(result.thread).id);
+    if (input.resume && threadId !== input.resume) throw new Error("Codex did not resume the requested thread");
     if (!threadId) throw new Error("codex did not return a thread id");
     const session = new CodexSession(
       this,
@@ -455,18 +529,15 @@ export class CodexAdapter implements HarnessAdapter {
    */
   async #openSide(server: CodexAppServer, input: OpenSessionInput, common: Record<string, unknown>) {
     const side = input.side!;
-    if (side.mainNativeId) await this.#closing.get(side.mainNativeId);
     const { method, params } = codexSideRequest(side, common);
-    let result: unknown;
-    try {
-      result = await server.request(method, params);
-    } catch (error) {
-      // Codex answered that it cannot fork (no such thread on disk, a refused setting): the Host starts a new one.
-      if (method === "thread/fork" && error instanceof RpcError) {
-        throw new ResumeUnavailable(message(error), { cause: error });
-      }
-      throw error;
-    }
+    const result = side.mainNativeId
+      ? await forkPreservingArchive(server, side.mainNativeId, params, this.archiveOwnership, {
+          readOnly: input.readOnly,
+          authorizeNative: input.authorizeNative,
+          releaseSession: () => this.#releaseLocalSession(side.mainNativeId!),
+          hasActiveSession: (nativeId) => this.hasActiveSession(nativeId),
+        })
+      : await server.request(method, params);
     const threadId = str(obj(obj(result).thread).id);
     if (!threadId) throw new Error("codex did not return the side chat's thread id");
     const session = new CodexSession(this, server, threadId, input, null, side.preface, {
@@ -490,26 +561,28 @@ export class CodexAdapter implements HarnessAdapter {
 
   /** Reads a persisted Codex thread's goal directly by native id without resuming or re-binding a session. */
   async readGoal(nativeThreadId: string): Promise<HarnessGoal | null> {
-    const open = this.#sessions.get(nativeThreadId);
-    if (open) return open.readGoal();
-    await this.#closing.get(nativeThreadId);
-    await this.#restarting?.catch(() => {});
-    const server = await this.#ensureServer();
-    const result = obj(await server.request("thread/goal/get", { threadId: nativeThreadId }));
-    const goal = codexGoal(result.goal, this.#goalRounds.get(nativeThreadId) ?? null);
-    this.rememberGoal(nativeThreadId, goal);
-    return goal;
+    return this.#serial(nativeThreadId, async () => {
+      const open = this.#sessions.get(nativeThreadId);
+      if (open) return open.readGoal();
+      const server = await this.#ensureServer();
+      const result = obj(await server.request("thread/goal/get", { threadId: nativeThreadId }));
+      const goal = codexGoal(result.goal, this.#goalRounds.get(nativeThreadId) ?? null);
+      this.rememberGoal(nativeThreadId, goal);
+      return goal;
+    });
   }
 
   /** Clears a persisted Codex thread's goal directly by native id without opening a new session. */
-  async clearGoal(nativeThreadId: string): Promise<void> {
-    const open = this.#sessions.get(nativeThreadId);
-    if (open) return open.clearGoal();
-    await this.#closing.get(nativeThreadId);
-    await this.#restarting?.catch(() => {});
-    const server = await this.#ensureServer();
-    await server.request("thread/goal/clear", { threadId: nativeThreadId, origin: "user" });
-    this.rememberGoal(nativeThreadId, null);
+  async clearGoal(nativeThreadId: string, authorize?: () => void): Promise<void> {
+    return this.#serial(nativeThreadId, async () => {
+      authorize?.();
+      const open = this.#sessions.get(nativeThreadId);
+      if (open) return open.clearGoal();
+      const server = await this.#ensureServer();
+      authorize?.();
+      await server.request("thread/goal/clear", { threadId: nativeThreadId, origin: "user" });
+      this.rememberGoal(nativeThreadId, null);
+    });
   }
 
   /**
@@ -523,22 +596,34 @@ export class CodexAdapter implements HarnessAdapter {
     // Merged multi-round goal turns record the final completed native turn id in `anchor`.
     const lastTurnId = input.upTo.anchor ?? input.upTo.nativeTurnId;
     if (lastTurnId === null || lastTurnId.startsWith(SYNTHETIC_GOAL_TURN_PREFIX)) {
-      throw new Error("the turn has no Codex turn id to cut the thread at");
+      throw new ResumeUnavailable("the turn has no Codex turn id to cut the thread at");
     }
-    await this.#restarting?.catch(() => {});
-    const server = await this.#ensureServer();
-    const result = obj(
-      await server.request("thread/fork", {
-        threadId: input.nativeThreadId,
-        ephemeral: false,
-        lastTurnId,
-      }),
-    );
-    const threadId = str(obj(result.thread).id);
-    if (!threadId) throw new Error("codex did not return the copy's thread id");
-    // Loaded by the fork, with no session on it yet: let go, and a session resuming it waits for that (`#closing`).
-    this.closing(threadId, bounded(server.request("thread/unsubscribe", { threadId })));
-    return { nativeThreadId: threadId, anchors: null };
+    return this.#serial(input.nativeThreadId, async () => {
+      input.authorizeNative?.();
+      const server = await this.#ensureServer();
+      const result = obj(
+        await forkPreservingArchive(
+          server,
+          input.nativeThreadId,
+          {
+            threadId: input.nativeThreadId,
+            ephemeral: false,
+            lastTurnId,
+          },
+          this.archiveOwnership,
+          {
+            authorizeNative: input.authorizeNative,
+            releaseSession: () => this.#releaseLocalSession(input.nativeThreadId),
+            hasActiveSession: (nativeId) => this.hasActiveSession(nativeId),
+          },
+        ),
+      );
+      const threadId = str(obj(result.thread).id);
+      if (!threadId) throw new Error("codex did not return the copy's thread id");
+      // Loaded by the fork, with no session on it yet: let go, and a session resuming it waits for that (`#closing`).
+      this.closing(threadId, bounded(server.request("thread/unsubscribe", { threadId })));
+      return { nativeThreadId: threadId, anchors: null };
+    });
   }
 
   /**
@@ -547,7 +632,7 @@ export class CodexAdapter implements HarnessAdapter {
    * disabled at the provider execution layer. Picks the lightest discovered model and lowest effort when omitted.
    */
   async complete(prompt: string, options?: CompleteOptions): Promise<string> {
-    const { signal } = this.#openingCompletions;
+    const { signal } = this.#lifetime;
     await this.#restarting?.catch(() => {});
     signal.throwIfAborted();
     const server = await this.#ensureServer();
@@ -761,7 +846,7 @@ export class CodexAdapter implements HarnessAdapter {
 
   async close(): Promise<void> {
     const reason = new Error("codex adapter closed");
-    this.#openingCompletions.abort(reason);
+    this.#lifetime.abort(reason);
     this.#invalidateCatalog();
     for (const [threadId, complete] of this.#completes.entries()) {
       this.#completes.delete(threadId);
@@ -774,7 +859,7 @@ export class CodexAdapter implements HarnessAdapter {
       await server?.close();
     } finally {
       this.#removeCompleteCwd();
-      this.#openingCompletions = new AbortController();
+      this.#lifetime = new AbortController();
     }
   }
 
@@ -1841,6 +1926,17 @@ export class CodexSession implements SessionRuntime {
     const done = this.#stop();
     this.#adapter.closing(this.nativeThreadId, done);
     return done;
+  }
+
+  get busy(): boolean {
+    return !!(
+      this.#mapper.turnId ||
+      this.#pending.size ||
+      this.#logins.size ||
+      this.#goalStart ||
+      this.#goalEnd ||
+      this.#goalStopping
+    );
   }
 
   #clearGoalTimers(): void {

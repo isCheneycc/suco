@@ -1,4 +1,5 @@
 import type { NativeCut } from "@suco/protocol";
+import { ResumeUnavailable } from "../harnesses/contract.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { Log } from "../log.ts";
 import type { ConversationPlan } from "../orchestration/rewindDecider.ts";
@@ -52,6 +53,11 @@ export async function cutConversations(
     try {
       const copy = await adapter.forkConversation({
         nativeThreadId: plan.conversation,
+        authorizeNative: () => {
+          authorize?.();
+          if (providers.isDisabled(plan.provider)) throw providers.disabledHostError(plan.provider);
+          if (providers.isUpdating(plan.provider)) throw providers.updatingHostError(plan.provider);
+        },
         cwd,
         // Cut there even when nothing later went to it: the conversation may go on while it is copied.
         upTo: { nativeTurnId: last.turn.nativeTurnId, anchor: last.anchor },
@@ -70,6 +76,7 @@ export async function cutConversations(
               })),
       });
     } catch (error) {
+      if (plan.provider === "codex" && !(error instanceof ResumeUnavailable)) throw error;
       log(
         `${plan.provider} conversation ${plan.conversation}: could not copy it up to turn ${last.turn.id}; ${
           mode === "rollback" ? "letting it go" : "the fork starts it anew"

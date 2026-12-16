@@ -22,7 +22,9 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
+import { StructuredHostError } from "../errors.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
+import { extractCauseNativeIds, redactNativeIds } from "../harnesses/redact.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { Log } from "../log.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -45,8 +47,6 @@ export interface WsGatewayOptions {
   log: Log;
   /** A subscriber further behind than this many events gets a snapshot instead of a replay. */
   replayLimit?: number;
-  /** Repositories whose `.git` changed go out on the live stream (`live.gitChanged`). */
-  git?: { onChanged(listener: (top: string) => void): () => void };
 }
 
 interface Connection {
@@ -61,6 +61,7 @@ interface Connection {
   orchestrationCursor: { sequence: number; cursor: SyncCursor } | null;
   watchesProviders: boolean;
   watchesLive: boolean;
+  gitWatches: Map<string, () => void>;
 }
 
 const REPLAY_PAGE = 1000;
@@ -84,7 +85,7 @@ export class WsGateway {
   readonly #unsubscribe: () => void;
   readonly #unsubscribeProviders: () => void;
   readonly #unsubscribeLive: () => void;
-  readonly #unsubscribeGit: () => void;
+
   readonly #onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => this.#upgrade(req, socket, head);
 
   constructor(options: WsGatewayOptions) {
@@ -101,8 +102,6 @@ export class WsGateway {
     this.#unsubscribe = options.orchestrator.onCommitted((events) => this.#broadcast(events));
     this.#unsubscribeProviders = options.providers.onChange(() => this.#broadcastProviders());
     this.#unsubscribeLive = options.sessions.onLive((message) => this.#broadcastLive(message));
-    this.#unsubscribeGit =
-      options.git?.onChanged((top) => this.#broadcastLive({ type: "live.gitChanged", top })) ?? (() => {});
   }
 
   get connectionCount(): number {
@@ -115,7 +114,7 @@ export class WsGateway {
     this.#unsubscribe();
     this.#unsubscribeProviders();
     this.#unsubscribeLive();
-    this.#unsubscribeGit();
+
     this.#options.server.off("upgrade", this.#onUpgrade);
     for (const c of this.#connections) c.ws.close(CloseCode.shuttingDown, "host shutting down");
     this.#wss.close();
@@ -162,13 +161,16 @@ export class WsGateway {
     const connection: Connection = {
       id: randomUUID(),
       ws,
-      view: new ViewAuthorizer(session),
+      view: new ViewAuthorizer(session, (threadId) =>
+        this.#options.orchestrator.readModel.knownNativeThreadIds(threadId),
+      ),
       localDesktop: loopback,
       expiryTimer,
       protocolVersion: null,
       orchestrationCursor: null,
       watchesProviders: false,
       watchesLive: false,
+      gitWatches: new Map(),
     };
     this.#connections.add(connection);
     ws.on("message", (data, isBinary) => {
@@ -177,6 +179,7 @@ export class WsGateway {
     });
     ws.on("close", () => {
       clearTimeout(connection.expiryTimer);
+      this.#stopGit(connection);
       this.#connections.delete(connection);
       this.#options.sessions.onClientDisconnected(connection.id);
     });
@@ -277,8 +280,10 @@ export class WsGateway {
         return;
       case "unsubscribe":
         if (message.stream === "providers") connection.watchesProviders = false;
-        else if (message.stream === "live") connection.watchesLive = false;
-        else connection.orchestrationCursor = null;
+        else if (message.stream === "live") {
+          connection.watchesLive = false;
+          this.#stopGit(connection);
+        } else connection.orchestrationCursor = null;
         return;
     }
   }
@@ -309,6 +314,17 @@ export class WsGateway {
         localDesktop: connection.localDesktop,
         authorize,
         view,
+        setGitWatch: (threadId, subscribe) => {
+          connection.gitWatches.get(threadId)?.();
+          connection.gitWatches.delete(threadId);
+          if (!subscribe) return;
+          if (!connection.watchesLive) throw new InvalidRequest("subscribe to live before watching Git changes");
+          const stop = subscribe((top) => {
+            if (connection.watchesLive && this.#sessionAlive(connection) && this.#canRead(connection))
+              this.#sendOrClose(connection, { type: "live.gitChanged", top });
+          });
+          connection.gitWatches.set(threadId, stop);
+        },
         clearCommitted: (ack) =>
           this.#send(connection, { type: "response", id, ok: true, result: { duplicate: ack.duplicate } }),
       });
@@ -323,15 +339,25 @@ export class WsGateway {
       }
     } catch (error) {
       if (!this.#sessionAlive(connection)) return;
-      if (error instanceof Forbidden) return respondError({ code: "forbidden", message: error.message });
+      const redact = (message: string) => this.#redactRpcError(params, error, message);
+      if (error instanceof Forbidden) return respondError({ code: "forbidden", message: redact(error.message) });
       if (error instanceof CommandRejected) {
-        return respondError({ code: "command_rejected", reason: error.code, message: error.message });
+        return respondError({ code: "command_rejected", reason: error.code, message: redact(error.message) });
       }
       if (error instanceof InvalidRequest) {
         return respondError({
           code: "invalid_params",
-          message: error.message,
+          message: redact(error.message),
           ...(error.reason ? { reason: error.reason } : {}),
+          ...(error.reasonParams ? { reasonParams: error.reasonParams } : {}),
+        });
+      }
+      if (error instanceof StructuredHostError) {
+        return respondError({
+          code: "internal",
+          message: redact(error.message),
+          reason: error.reason,
+          ...(error.reasonParams ? { reasonParams: error.reasonParams } : {}),
         });
       }
       if (error instanceof RequestDeliveryError) {
@@ -339,12 +365,32 @@ export class WsGateway {
         return respondError({
           code: "internal",
           reason: error.state === "uncertain" ? "delivery_uncertain" : "delivery_failed",
-          message: error.message,
+          message: redact(error.message),
         });
       }
       this.#options.log(`request ${method} failed`, error);
-      respondError({ code: "internal", message: error instanceof Error ? error.message : String(error) });
+      respondError({ code: "internal", message: redact(error instanceof Error ? error.message : String(error)) });
     }
+  }
+
+  #redactRpcError(params: unknown, error: unknown, message: string): string {
+    const ids = new Set<string>(extractCauseNativeIds(error));
+    const read = this.#options.orchestrator.readModel;
+    const collectFrom = (obj: unknown) => {
+      if (!obj || typeof obj !== "object") return;
+      const record = obj as Record<string, unknown>;
+      for (const key of ["threadId", "sourceThreadId", "sideThreadId"] as const) {
+        const value = record[key];
+        if (typeof value === "string" && value.length > 0) {
+          for (const nativeId of read.knownNativeThreadIds(value)) ids.add(nativeId);
+        }
+      }
+    };
+    collectFrom(params);
+    if (params && typeof params === "object" && "command" in params) {
+      collectFrom((params as { command?: unknown }).command);
+    }
+    return redactNativeIds(message, ids);
   }
 
   #subscribe(connection: Connection, requested: SyncCursor | null): void {
@@ -505,7 +551,12 @@ export class WsGateway {
     }
   }
 
-  #broadcastLive(message: LiveMessage | { type: "live.gitChanged"; top: string }): void {
+  #stopGit(connection: Connection) {
+    for (const stop of connection.gitWatches.values()) stop();
+    connection.gitWatches.clear();
+  }
+
+  #broadcastLive(message: LiveMessage): void {
     for (const connection of this.#connections) {
       if (!connection.watchesLive || !this.#sessionAlive(connection) || !this.#canRead(connection)) continue;
       this.#sendOrClose(connection, message);
@@ -513,6 +564,7 @@ export class WsGateway {
   }
 
   #expire(connection: Connection, revoked = false): void {
+    this.#stopGit(connection);
     connection.watchesProviders = false;
     connection.watchesLive = false;
     connection.orchestrationCursor = null;
@@ -534,6 +586,13 @@ export class WsGateway {
 
   #broadcast(events: readonly OrchestrationEvent[]): void {
     for (const connection of this.#connections) {
+      if (connection.gitWatches.size)
+        for (const event of events) {
+          if (event.type !== "thread.deleted") continue;
+          const { threadId } = event.payload;
+          connection.gitWatches.get(threadId)?.();
+          connection.gitWatches.delete(threadId);
+        }
       if (connection.orchestrationCursor === null) continue;
       // Reading needs a live session, also for a subscriber that has been silent since it subscribed.
       if (!this.#sessionAlive(connection) || !this.#canRead(connection)) continue;

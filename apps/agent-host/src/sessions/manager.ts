@@ -59,6 +59,7 @@ import {
 import { RestoreGate } from "../checkpoints/restoreSafety.ts";
 import { endCheckpoint } from "../checkpoints/checkpoints.ts";
 import { atLeastAsStrict } from "../harnesses/permissions.ts";
+import { extractCauseNativeIds, redactNativeIds } from "../harnesses/redact.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { Log } from "../log.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -624,6 +625,26 @@ export class SessionManager {
     return this.#orchestrator.readModel.activeTurns().filter((t) => t.model.provider === provider).length;
   }
 
+  /** Called under the adapter's native lock. Never await the session chain here: a new open can be waiting on that lock. */
+  async releaseIdleCodex(threadId: string, nativeThreadId: string): Promise<void> {
+    const state = this.#threads.get(threadId);
+    if (
+      !state ||
+      state.provider !== "codex" ||
+      state.runtime?.nativeThreadId !== nativeThreadId ||
+      state.current ||
+      state.expecting ||
+      state.starting ||
+      state.opening ||
+      state.requestsByNative.size ||
+      this.#isBlocked(threadId) ||
+      this.#orchestrator.readModel.activeTurn(threadId)
+    )
+      return;
+    this.#clearIdle(state);
+    await this.#drop(state);
+  }
+
   /** Closes idle sessions bound to `provider` (used when disabling or before updating its CLI). */
   async closeIdleProviderSessions(provider: ProviderId): Promise<void> {
     const targets = [...this.#threads.values()].filter((s) => s.provider === provider);
@@ -683,14 +704,14 @@ export class SessionManager {
   }
 
   #assertProviderAvailable(provider: ProviderId): void {
-    if (this.#providers.isDisabled(provider)) throw new Error(this.#providers.disabledError(provider));
-    if (this.#providers.isUpdating(provider)) throw new Error(this.#providers.updatingError(provider));
+    if (this.#providers.isDisabled(provider)) throw this.#providers.disabledHostError(provider);
+    if (this.#providers.isUpdating(provider)) throw this.#providers.updatingHostError(provider);
   }
 
   /** Live MCP status of the thread's provider session, opening the session if needed. */
   async mcpStatus(threadId: string): Promise<McpServer[]> {
     const state = this.#state(threadId);
-    const runtime = await this.#openForThread(state);
+    const runtime = await this.#openForThread(state, undefined, true);
     const servers = await runtime.mcpServers();
     state.mcpServers = servers;
     this.#emitSession(state);
@@ -746,7 +767,8 @@ export class SessionManager {
    * Ends the main conversation's goal by pinned native id (`thread.goal.clear`), without touching a guest runtime
    * or opening a fresh native conversation when none is bound (e.g. after `/clear`).
    */
-  async clearGoal(threadId: string): Promise<void> {
+  async clearGoal(threadId: string, authorize?: () => void): Promise<void> {
+    authorize?.();
     const thread = this.#orchestrator.readModel.thread(threadId);
     if (!thread) throw new Error(`thread ${threadId} not found`);
     const state = this.#state(threadId);
@@ -767,7 +789,18 @@ export class SessionManager {
     if (mainRuntime?.clearGoal) {
       await mainRuntime.clearGoal();
     } else if (adapter?.clearGoal) {
-      await adapter.clearGoal(targetNativeId);
+      await adapter.clearGoal(targetNativeId, () => {
+        authorize?.();
+        this.#assertProviderAvailable(provider);
+        const read = this.#orchestrator.readModel;
+        if (
+          this.#stopped ||
+          this.#threads.get(threadId) !== state ||
+          read.thread(threadId)?.model.provider !== provider ||
+          read.nativeThreadId(threadId, provider) !== targetNativeId
+        )
+          throw new Error("the goal's conversation changed while waiting");
+      });
     } else {
       throw new Error("this provider ends a goal with the /goal clear message");
     }
@@ -795,7 +828,7 @@ export class SessionManager {
   }
 
   /** The thread's open session, opened (in the thread's order) with its current model when there is none. */
-  #openForThread(state: ThreadState, authorize?: () => void): Promise<SessionRuntime> {
+  #openForThread(state: ThreadState, authorize?: () => void, readOnly = false): Promise<SessionRuntime> {
     if (this.#stopped) return Promise.reject(new Error("the Host is shutting down"));
     return new Promise((resolve, reject) => {
       this.#enqueue(state, async () => {
@@ -806,7 +839,8 @@ export class SessionManager {
           const targetProvider = state.runtime && state.provider ? state.provider : thread.model.provider;
           this.#assertProviderAvailable(targetProvider);
           // The open session as it is: a running turn's session must not be swapped for the next turn's model.
-          const runtime = state.runtime ?? (await this.#ensureSession(state, thread, thread.model, { authorize }));
+          const runtime =
+            state.runtime ?? (await this.#ensureSession(state, thread, thread.model, { authorize, readOnly }));
           if (this.#threads.get(state.threadId) !== state) throw new Error(`thread ${state.threadId} was deleted`);
           if (!this.#orchestrator.readModel.activeTurn(state.threadId)) this.#armIdle(state);
           resolve(runtime);
@@ -1083,11 +1117,21 @@ export class SessionManager {
     // A guest speaks in a provider conversation of its own, never the thread's. A side chat has
     // its temporary session only.
     const guest = turn.guest !== null && thread.origin !== "side";
+    const checkExpectedPermission = () => {
+      if (turn.expectedPermissionMode == null) return;
+      const currentMode = read.thread(thread.id)?.permissionMode ?? thread.permissionMode;
+      if (currentMode !== turn.expectedPermissionMode) {
+        throw new Error(
+          `permission_mode_changed: thread permissionMode is ${currentMode}, expected ${turn.expectedPermissionMode}`,
+        );
+      }
+    };
     const text = providerText(turn, message.text);
     // From here a failing session ends this turn even before the provider knows about it (session.failed).
     state.starting = turnId;
     try {
       authorize?.();
+      checkExpectedPermission();
       const workspace = read.requireWorkspace(turn.workspaceId);
       if (
         workspace.environmentId !== this.#orchestrator.environmentId ||
@@ -1159,6 +1203,7 @@ export class SessionManager {
           state.selection = turn.model;
           continue;
         }
+        checkExpectedPermission();
         const mode = this.#modeFor(thread.id, turn.id, read.thread(thread.id)?.permissionMode ?? thread.permissionMode);
         if (state.modeFor !== mode) {
           // One attempt per mode: settled means the next turn runs under it or stricter; otherwise fail.
@@ -1209,6 +1254,7 @@ export class SessionManager {
         // even for internal turns with no issuing device.
         const checkDelivery = () => {
           authorize?.();
+          checkExpectedPermission();
           threadCwd(read, thread);
         };
         checkDelivery();
@@ -1243,14 +1289,16 @@ export class SessionManager {
         const provider = state.provider;
         const dropped = this.#detach(state);
         this.#settleSteers(state, dropped.steers);
-        this.#now(state, () => this.#forceStop(state, turnId, provider, dropped.runtime, errorText(error)));
+        this.#now(state, () =>
+          this.#forceStop(state, turnId, provider, dropped.runtime, this.#redactError(state, errorText(error), error)),
+        );
         return;
       }
       if (state.expecting?.turnId === turnId) state.expecting = null;
       this.#log(`starting turn ${turnId} failed`, error);
       // Past a plain stop (a restart failed its opening session on purpose, or it waits for one): the stop
       // machinery ends the turn, not this.
-      if (!this.#stops.has(turnId)) this.#complete(state, turnId, "failed", errorText(error));
+      if (!this.#stops.has(turnId)) this.#complete(state, turnId, "failed", errorText(error), error);
     } finally {
       if (state.starting === turnId) state.starting = null;
     }
@@ -1398,13 +1446,15 @@ export class SessionManager {
     state: ThreadState,
     thread: Thread,
     selection: ModelSelection,
-    options: { fresh?: boolean; guest?: boolean; authorize?: () => void } = {},
+    options: { fresh?: boolean; guest?: boolean; authorize?: () => void; readOnly?: boolean } = {},
   ): Promise<SessionRuntime> {
     this.#assertProviderAvailable(selection.provider);
     // A guest's conversation is its own per model; the thread's own is one per provider, whatever model it runs.
     const guestModel = options.guest === true ? selection.model : null;
     // A conversation that may hold a package twice is never used again, whichever way it would be.
     const fresh = options.fresh === true || this.#untrusted(thread.id, selection.provider, guestModel);
+    const readOnlyCodex = options.readOnly && selection.provider === "codex";
+    if (readOnlyCodex && fresh) throw new Error("cannot inspect MCP status after an unconfirmed Codex handoff");
     if (state.runtime && state.provider === selection.provider && state.guestModel === guestModel) {
       const avoid = this.#orchestrator.readModel.handoffUncertain(thread.id, state.runtime.nativeThreadId);
       if (!fresh && !avoid) return state.runtime;
@@ -1429,6 +1479,8 @@ export class SessionManager {
       fresh || side
         ? null
         : (this.#orchestrator.readModel.nativeThreadId(thread.id, selection.provider, guestModel) ?? null);
+    if (readOnlyCodex && !side && !resume && this.#orchestrator.readModel.thread(thread.id)?.archivedAt !== null)
+      throw new Error("cannot open a new Codex conversation for an archived session");
     state.opening = true;
     state.provider = selection.provider;
     state.guestModel = guestModel;
@@ -1454,6 +1506,13 @@ export class SessionManager {
           threadId: thread.id,
           cwd,
           resume: resumeId,
+          readOnly: options.readOnly,
+          authorizeNative: () => {
+            options.authorize?.();
+            this.#assertProviderAvailable(selection.provider);
+            if (this.#stopped || state.generation !== generation || this.#threads.get(thread.id) !== state)
+              throw new Error("the session was closed while opening");
+          },
           selection,
           permissionMode: thread.permissionMode,
           // A side chat delegates nothing: no Suco server.
@@ -1473,6 +1532,8 @@ export class SessionManager {
         });
       };
       const runtime = await open(resume).catch((error: unknown) => {
+        // A transport or archive recovery failure must not silently replace the native history.
+        if (readOnlyCodex || (selection.provider === "codex" && !(error instanceof ResumeUnavailable))) throw error;
         // A side chat's fork failed (the main conversation gone, the provider refused): a new temporary conversation,
         // handed the main conversation as it was when the side chat opened.
         if (side?.input.mainNativeId && side.fallback && state.generation === generation) {
@@ -1493,6 +1554,17 @@ export class SessionManager {
         );
         return open(null);
       });
+      // A status read cannot replace a binding that changed during the open, or bind a new thread
+      // to an archived session (which would immediately schedule a native archive).
+      if (readOnlyCodex && !side) {
+        const read = this.#orchestrator.readModel;
+        const bound = read.nativeThreadId(thread.id, selection.provider, guestModel) ?? null;
+        const canBind = resume ? runtime.nativeThreadId === resume : read.thread(thread.id)?.archivedAt === null;
+        if (bound !== resume || !canBind) {
+          await runtime.close();
+          throw new Error("cannot replace the Codex conversation while inspecting MCP status");
+        }
+      }
       if (
         state.generation !== generation ||
         this.#stopped ||
@@ -1765,12 +1837,14 @@ export class SessionManager {
 
   async #cwd(thread: Thread): Promise<string> {
     const dir = this.#cwdPath(thread);
-    if (this.#orchestrator.readModel.requireWorkspace(thread.workspaceId).kind === "scratch") {
+    const workspace = this.#orchestrator.readModel.requireWorkspace(thread.workspaceId);
+    if (workspace.kind === "scratch") {
       if (this.#stopped) throw new Error("the Host is stopping");
       const creating = mkdir(dir, { recursive: true });
       this.#scratchCreates.add(creating);
       try {
         await creating;
+        this.#orchestrator.resources.workspaceFiles.observe(workspace);
       } finally {
         this.#scratchCreates.delete(creating);
       }
@@ -1852,7 +1926,8 @@ export class SessionManager {
     failure: string | null = null,
   ): Promise<void> {
     if (this.#stopped) return; // the next Host start ends the turn (host.recover)
-    const stop: StopState = { threadId: state.threadId, provider, phase: "forcing", runtime, failure };
+    const redactedFailure = this.#redactError(state, failure);
+    const stop: StopState = { threadId: state.threadId, provider, phase: "forcing", runtime, failure: redactedFailure };
     this.#stops.set(turnId, stop);
     this.#emitStop(state.threadId);
     let result: ForceStopResult | "failed" = "stopped";
@@ -1910,7 +1985,9 @@ export class SessionManager {
         if (
           !current?.steering ||
           current.pausedAt !== null ||
-          read.activeTurn(entry.threadId)?.interruptRequestedAt !== null
+          read.activeTurn(entry.threadId)?.interruptRequestedAt !== null ||
+          (current.expectedPermissionMode != null &&
+            read.thread(entry.threadId)?.permissionMode !== current.expectedPermissionMode)
         ) {
           throw new SteerRejected();
         }
@@ -1919,7 +1996,7 @@ export class SessionManager {
           threadCwd(read, active);
         } catch (error) {
           // No provider input was sent. Preserve the grant on the queued message for any automatic start.
-          throw new SteerRejected(errorText(error));
+          throw new SteerRejected(this.#redactError(state, errorText(error), error) ?? undefined);
         }
       };
       checkDelivery();
@@ -2058,10 +2135,13 @@ export class SessionManager {
     } catch (error) {
       if (error instanceof RequestDeliveryError) {
         recordDelivery(error.state);
+        const message = this.#redactError(state, error.message, error) ?? error.message;
+        if (message !== error.message) throw new RequestDeliveryError(error.state, message, { cause: error });
         throw error;
       }
       recordDelivery("uncertain");
-      throw new RequestDeliveryError("uncertain", errorText(error), { cause: error });
+      const message = this.#redactError(state, errorText(error), error) ?? errorText(error);
+      throw new RequestDeliveryError("uncertain", message, { cause: error });
     }
   }
 
@@ -2080,7 +2160,7 @@ export class SessionManager {
       state.modeError = null;
       if (next !== mode) this.#log(`thread ${state.threadId}: ${mode} not available, using ${next}`);
     } catch (error) {
-      state.modeError = errorText(error);
+      state.modeError = this.#redactError(state, errorText(error), error);
       this.#log(`setting permission mode ${mode} failed`, error);
     }
     state.modeFor = atLeastAsStrict(state.nextMode, mode) ? mode : null;
@@ -2168,7 +2248,7 @@ export class SessionManager {
             threadId,
             turnId,
             status: event.status,
-            error: event.error,
+            error: this.#redactError(state, event.error),
             usage: event.usage,
             nativeAnchor: event.anchor ?? null,
           });
@@ -2644,9 +2724,32 @@ export class SessionManager {
     }
   }
 
-  #complete(state: ThreadState, turnId: string, status: "completed" | "interrupted" | "failed", error: string | null) {
+  #redactError(state: ThreadState, text: string | null, error?: unknown): string | null {
+    if (text === null) return null;
+    const ids = new Set(this.#orchestrator.readModel.knownNativeThreadIds(state.threadId));
+    if (state.runtime?.nativeThreadId) ids.add(state.runtime.nativeThreadId);
+    if (error !== undefined) {
+      for (const id of extractCauseNativeIds(error)) ids.add(id);
+    }
+    return redactNativeIds(text, ids);
+  }
+
+  #complete(
+    state: ThreadState,
+    turnId: string,
+    status: "completed" | "interrupted" | "failed",
+    error: string | null,
+    cause?: unknown,
+  ) {
     this.#saveEnd(state.threadId, turnId);
-    this.#dispatch({ type: "turn.markCompleted", threadId: state.threadId, turnId, status, error, usage: null });
+    this.#dispatch({
+      type: "turn.markCompleted",
+      threadId: state.threadId,
+      turnId,
+      status,
+      error: this.#redactError(state, error, cause),
+      usage: null,
+    });
   }
 
   /** Commits an internal command; returns whether it was accepted. A refusal is logged, never thrown. */

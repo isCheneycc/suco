@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { Command } from "@suco/protocol";
+import { type Command, OrchestrationSnapshot } from "@suco/protocol";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { makeTempDir } from "../temp.ts";
-import { migrate, openDatabase } from "./db.ts";
+import { environmentId, migrate, openDatabase } from "./db.ts";
 import { MIGRATIONS } from "./migrations.ts";
 
 const columns = (db: DatabaseSync, table: string) =>
@@ -292,7 +292,6 @@ test("migration 24: a v0.2 M7 database keeps its threads, none a side chat; side
 });
 
 test("migration 25 reconstructs multi-generation tasks.work_ms identically for snapshot and event replay", async () => {
-  const { Orchestrator } = await import("../orchestration/orchestrator.ts");
   const db = new DatabaseSync(":memory:");
   migrate(db, MIGRATIONS.slice(0, 24));
   assert.ok(!columns(db, "tasks").includes("work_ms"));
@@ -374,13 +373,16 @@ test("migration 25 reconstructs multi-generation tasks.work_ms identically for s
   `);
   migrate(db, MIGRATIONS);
   assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
-  const orchestrator = new Orchestrator(db);
+  const { ReadModel } = await import("../orchestration/readModel.ts");
+  const { EventStore } = await import("../orchestration/eventStore.ts");
+  const read = new ReadModel(db);
+  const events = new EventStore(db);
   // Snapshot reads exact multi-generation total (7000 ms), plus fallback for pruned settled row (3500 ms) and 0 for running.
-  assert.equal(orchestrator.readModel.task("two-gen")?.workMs, 7000);
-  assert.equal(orchestrator.readModel.task("pruned-done")?.workMs, 3500);
-  assert.equal(orchestrator.readModel.task("run")?.workMs, 0);
+  assert.equal(read.task("two-gen")?.workMs, 7000);
+  assert.equal(read.task("pruned-done")?.workMs, 3500);
+  assert.equal(read.task("run")?.workMs, 0);
   // Event replay upcasts the exact same cumulative workMs at every step and ends at 7000 ms.
-  const replayed = orchestrator.events.readAfter(0, 100);
+  const replayed = events.readAfter(0, 100);
   assert.deepEqual(
     replayed.map((e) => (e.type === "task.created" || e.type === "task.changed" ? e.payload.task.workMs : -1)),
     [0, 4000, 4000, 7000],
@@ -880,5 +882,512 @@ test("migration 36 preserves 1–35 byte for byte and adds strict worktree opera
     } finally {
       db.close();
     }
+  }
+});
+
+test("migration 38 upgrades v37 cleanly, adds expected_permission_mode columns, and passes quick_check", () => {
+  for (const startVersion of [0, 37]) {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, startVersion));
+      migrate(db, MIGRATIONS);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, MIGRATIONS.length);
+      assert.ok(columns(db, "queue_entries").includes("expected_permission_mode"));
+      assert.ok(columns(db, "turns").includes("expected_permission_mode"));
+      assert.ok(columns(db, "threads").includes("promoted_from_side_id"));
+      const check = db.prepare("PRAGMA quick_check").get() as { quick_check: string };
+      assert.equal(check.quick_check, "ok");
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("A-01 (db): openDatabase rejects missing DB with WAL/SHM, empty or non-regular files, user_version=0 files, and missing core tables", (t) => {
+  const root = makeTempDir("suco-a01-db-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  // 1. Missing DB with leftover -wal or -shm
+  for (const suffix of ["-wal", "-shm"]) {
+    const dir = join(root, `sidecar${suffix}`);
+    mkdirSync(dir, { recursive: true });
+    const dbPath = join(dir, "state.sqlite");
+    writeFileSync(`${dbPath}${suffix}`, "sidecar-bytes");
+    assert.throws(() => openDatabase(dbPath), /WAL\/SHM/);
+    assert.equal(existsSync(dbPath), false, "must not create state.sqlite");
+    assert.equal(readFileSync(`${dbPath}${suffix}`, "utf8"), "sidecar-bytes");
+  }
+
+  // 2. 0-byte database file
+  {
+    const dbPath = join(root, "zero.sqlite");
+    writeFileSync(dbPath, "");
+    assert.throws(() => openDatabase(dbPath), /empty/);
+    assert.equal(readFileSync(dbPath).byteLength, 0);
+  }
+
+  // 3. Non-regular path (directory)
+  {
+    const dbPath = join(root, "dir.sqlite");
+    mkdirSync(dbPath);
+    assert.throws(() => openDatabase(dbPath), /not a regular file/);
+  }
+
+  // 4. Existing SQLite file with user_version = 0
+  {
+    const dbPath = join(root, "v0.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("CREATE TABLE foreign_table (id INTEGER PRIMARY KEY);");
+    raw.close();
+    assert.throws(() => openDatabase(dbPath), /user_version = 0/);
+  }
+
+  // 5. v38 DB missing core table (host_meta)
+  {
+    const dbPath = join(root, "corrupt-v38.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`PRAGMA user_version = ${MIGRATIONS.length}; CREATE TABLE events (sequence INTEGER PRIMARY KEY);`);
+    raw.close();
+    assert.throws(() => openDatabase(dbPath), /missing core tables/);
+  }
+});
+
+test("A-01 (db): environmentId refuses generating a new identity when business data exists and rejects cross-environment rows", () => {
+  // 1. Missing host_meta.environment_id while workspaces already has data -> throws with zero writes
+  {
+    const db = openDatabase(":memory:");
+    try {
+      const env = environmentId(db);
+      db.prepare(
+        "INSERT INTO workspaces(id,environment_id,project_id,kind,path,version,created_at,updated_at) VALUES('w1',?,NULL,'scratch','/tmp/s',1,1,1)",
+      ).run(env);
+      db.prepare("DELETE FROM host_meta WHERE key = 'environment_id'").run();
+      assert.throws(() => environmentId(db), /environment_id is missing.*workspaces/);
+      assert.equal(
+        db.prepare("SELECT value FROM host_meta WHERE key = 'environment_id'").get(),
+        undefined,
+        "must not write a new environment_id",
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Stored environment_id mismatches a row in workspaces or blobs -> throws
+  {
+    const db = openDatabase(":memory:");
+    try {
+      const env = environmentId(db);
+      const otherEnv = "11111111-1111-4111-8111-111111111111";
+      assert.notEqual(env, otherEnv);
+      db.prepare(
+        "INSERT INTO workspaces(id,environment_id,project_id,kind,path,version,created_at,updated_at) VALUES('w-other',?,NULL,'scratch','/tmp/o',1,1,1)",
+      ).run(otherEnv);
+      assert.throws(() => environmentId(db), /environment identity mismatch.*workspaces/);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+function schemaShape(db: DatabaseSync) {
+  const tables = (
+    db
+      .prepare("SELECT name, type, strict FROM pragma_table_list WHERE name NOT LIKE 'sqlite_%' ORDER BY name")
+      .all() as Array<{ name: string; type: string; strict: number }>
+  ).map((t) => ({ name: t.name, type: t.type, strict: t.strict }));
+  const columnsByTable = Object.fromEntries(
+    tables
+      .filter((t) => t.type === "table")
+      .map((t) => [
+        t.name,
+        (
+          db.prepare(`PRAGMA table_info(${t.name})`).all() as Array<{
+            name: string;
+            type: string;
+            notnull: number;
+            dflt_value: string | null;
+            pk: number;
+          }>
+        ).map((c) => ({
+          name: c.name,
+          type: c.type,
+          notnull: c.notnull,
+          dflt_value: c.dflt_value,
+          pk: c.pk,
+        })),
+      ]),
+  );
+  const indexes = (
+    db
+      .prepare(
+        "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      )
+      .all() as Array<{ name: string; tbl_name: string; sql: string }>
+  ).map((r) => ({ name: r.name, tbl_name: r.tbl_name, sql: r.sql }));
+  const views = (
+    db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'view' ORDER BY name").all() as Array<{
+      name: string;
+      sql: string;
+    }>
+  ).map((r) => ({ name: r.name, sql: r.sql }));
+  return { tables, columnsByTable, indexes, views };
+}
+
+test("A-05: real file databases with historical data upgrade cleanly from v35, v36, and v37 to latest with schema parity, integrity, idempotency, rollback safety, and downgrade refusal", async () => {
+  const { ReadModel } = await import("../orchestration/readModel.ts");
+  const { EventStore } = await import("../orchestration/eventStore.ts");
+
+  const freshRef = openDatabase(":memory:");
+  const expectedShape = schemaShape(freshRef);
+  freshRef.close();
+  assert.ok(
+    expectedShape.views.some((v) => v.name === "captured_touches"),
+    "reference schema includes captured_touches view",
+  );
+
+  const dir = makeTempDir("suco-a05-upgrade-");
+  try {
+    const envId = "44444444-4444-4444-8444-444444444444";
+    const hmacKey = "a".repeat(64);
+    const blobDigest = "b".repeat(64);
+    const modelJson = JSON.stringify({
+      provider: "codex",
+      model: "gpt-6",
+      effort: null,
+      speed: null,
+      ultracode: false,
+    });
+    const targetJson = modelJson;
+    const inputRef = {
+      kind: "user_input",
+      environmentId: envId,
+      inputId: "in-1",
+      name: "note.txt",
+      size: 5,
+      blobDigest,
+      mime: "text/plain",
+      mediaKind: "file",
+    };
+
+    for (const startVersion of [35, 36, 37] as const) {
+      const dbFile = join(dir, `history-v${startVersion}.sqlite`);
+      const seed = new DatabaseSync(dbFile);
+      try {
+        seed.exec("PRAGMA foreign_keys = ON;");
+        migrate(seed, MIGRATIONS.slice(0, startVersion));
+
+        // 1. Identity & legacy unversioned settings (with titleModel="auto")
+        seed.prepare("INSERT INTO host_meta(key, value) VALUES ('environment_id', ?)").run(envId);
+        seed.prepare("INSERT INTO host_meta(key, value) VALUES ('cursor_hmac_key', ?)").run(hmacKey);
+        seed.prepare("INSERT INTO settings(id, value) VALUES (1, ?)").run(
+          JSON.stringify({
+            defaultPermissionMode: "plan",
+            retention: "90",
+            disabledProviders: ["codex"],
+            onboarded: true,
+            titleModel: "auto",
+          }),
+        );
+
+        // 2. Workspaces, projects, groups
+        seed
+          .prepare(
+            "INSERT INTO workspaces(id, environment_id, project_id, kind, path, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run("w-local", envId, "p1", "local", "/repo/demo", 1, 1000, 1000);
+        seed
+          .prepare(
+            "INSERT INTO workspaces(id, environment_id, project_id, kind, path, version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+          )
+          .run("w-scratch", envId, null, "scratch", "/tmp/scratch/t-arch", 1, 1000, 1000);
+        if (startVersion >= 36) {
+          seed
+            .prepare(
+              `INSERT INTO workspaces(id, environment_id, project_id, kind, path, version, source_workspace_id, base_ref, branch, checkout_id, managed, delivery_state, created_at, updated_at)
+               VALUES (?, ?, ?, 'worktree', ?, 1, 'w-local', 'main', 'feat/demo', 'chk-1', 1, 'active', 1000, 1000)`,
+            )
+            .run("w-wt", envId, "p1", "/data/worktrees/w-wt");
+          seed
+            .prepare(
+              `INSERT INTO worktree_operations(operation_id, command_id, environment_id, workspace_id, source_workspace_id, common_git_dir_key, kind, branch, base_ref, target_path, status, actor_id, created_at, updated_at)
+               VALUES ('op-1', 'cmd-wt-1', ?, 'w-wt', 'w-local', 'git-key-1', 'create', 'feat/demo', 'main', '/data/worktrees/w-wt', 'committed', 'host', 1000, 1000)`,
+            )
+            .run(envId);
+        }
+        seed
+          .prepare(
+            "INSERT INTO projects(id, name, path, default_workspace_id, created_at, updated_at) VALUES ('p1', 'Demo', '/repo/demo', 'w-local', 1000, 1000)",
+          )
+          .run();
+        seed.prepare("INSERT INTO groups(id, name, created_at, updated_at) VALUES ('g1', '工作组', 1000, 1000)").run();
+
+        // 3. Threads (main, archived, delegated child, side chat)
+        seed
+          .prepare(
+            `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, group_id, created_at, updated_at)
+             VALUES ('t-main', 'w-local', 'p1', 'Main Thread', NULL, 't-main', 0, 'user', ?, 'ask', 'g1', 1000, 2000)`,
+          )
+          .run(modelJson);
+        seed
+          .prepare(
+            `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, archived_at, created_at, updated_at)
+             VALUES ('t-arch', 'w-scratch', NULL, 'Archived Thread', NULL, 't-arch', 0, 'user', ?, 'ask', 5000, 1000, 5000)`,
+          )
+          .run(modelJson);
+        seed
+          .prepare(
+            `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+             VALUES ('t-child', 'w-local', 'p1', 'Delegated Child', 't-main', 't-main', 1, 'delegation', ?, 'ask', 1500, 1800)`,
+          )
+          .run(modelJson);
+        seed
+          .prepare(
+            `INSERT INTO threads(id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, side_anchor, created_at, updated_at)
+             VALUES ('t-side', 'w-local', 'p1', '', 't-main', 't-main', 0, 'side', ?, 'plan', ?, 1600, 1600)`,
+          )
+          .run(
+            modelJson,
+            JSON.stringify({
+              openedAt: 1600,
+              throughTurnId: "u1",
+              throughTurnOrdinal: 1,
+              throughOrdinal: 2,
+              runningTurnId: null,
+              mainRunningPartial: null,
+              mainNativeId: null,
+              claudeMessageUuid: null,
+              codexLastTurnId: null,
+              nativeCut: null,
+              contextAfter: 0,
+            }),
+          );
+
+        // 4. Turns, items, queue, native bindings, tasks, resources, events
+        seed
+          .prepare(
+            `INSERT INTO turns(id, workspace_id, workspace_version, thread_id, ordinal, status, requested_by, model, created_at, started_at, completed_at, conversation)
+             VALUES ('u1', 'w-local', 1, 't-main', 1, 'completed', 'user', ?, 1100, 1110, 1200, 'codex-native-main')`,
+          )
+          .run(modelJson);
+        seed
+          .prepare("INSERT INTO blobs(environment_id, digest, size, created_at) VALUES (?, ?, 5, 1000)")
+          .run(envId, blobDigest);
+        seed
+          .prepare(
+            `INSERT INTO user_inputs(id, environment_id, blob_digest, media_kind, name, mime, size, state, created_at, committed_at, expires_at, actor_id)
+             VALUES ('in-1', ?, ?, 'file', 'note.txt', 'text/plain', 5, 'committed', 1000, 1100, NULL, 'host')`,
+          )
+          .run(envId, blobDigest);
+        seed
+          .prepare(
+            `INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
+             VALUES ('i1', 't-main', 'u1', 1, 'user_message', ?, 1100, 1100)`,
+          )
+          .run(
+            JSON.stringify({
+              text: "hello from history",
+              resources: [inputRef],
+              origin: "user",
+              taskId: null,
+              references: [],
+            }),
+          );
+        seed
+          .prepare(
+            `INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
+             VALUES ('i2', 't-main', 'u1', 2, 'assistant_message', ?, 1200, 1200)`,
+          )
+          .run(JSON.stringify({ text: "historical reply" }));
+        seed
+          .prepare(
+            `INSERT INTO queue_entries(id, thread_id, text, resources, position, steering, paused_at, pause_reason, created_at, origin, task_id, generation, message_references, guest)
+             VALUES ('q1', 't-main', 'queued follow-up', '[]', 1, 0, NULL, NULL, 1300, 'user', NULL, NULL, '[]', NULL)`,
+          )
+          .run();
+        seed
+          .prepare(
+            "INSERT INTO provider_threads(thread_id, provider, native_thread_id, updated_at) VALUES ('t-main', 'codex', 'codex-native-main', 1000), ('t-arch', 'codex', 'codex-native-arch', 1000)",
+          )
+          .run();
+        seed
+          .prepare(
+            "INSERT INTO guest_threads(thread_id, provider, model, native_thread_id, updated_at) VALUES ('t-main', 'codex', 'gpt-guest', 'codex-native-guest', 1000)",
+          )
+          .run();
+        seed
+          .prepare(
+            `INSERT INTO tasks(id, requester_thread_id, child_thread_id, title, task, context, project_id, target, context_mode, permission_mode, source, generation, status, summary, error, outer_task_id, outer_generation, started_at, result_turn_id, ordinal, created_at, updated_at, completed_at, number, wave_id, wave_title, wave_started_at, work_ms)
+             VALUES ('task-1', 't-main', 't-child', 'Subtask', 'do work', NULL, 'p1', ?, 'task_only', 'ask', 'agent', 1, 'completed', 'done', NULL, NULL, NULL, 1500, NULL, 3, 1500, 1800, 1800, 1, 'wave-1', 'Subtask', 1500, 300)`,
+          )
+          .run(targetJson);
+
+        // Historical v35 workspace.created event without v36 checkoutId/managed/deliveryState fields
+        seed
+          .prepare("INSERT INTO events(event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, NULL)")
+          .run(
+            "ev-w-local",
+            "workspace.created",
+            JSON.stringify({
+              workspace: {
+                id: "w-local",
+                environmentId: envId,
+                projectId: "p1",
+                kind: "local",
+                path: "/repo/demo",
+                version: 1,
+                sourceWorkspaceId: null,
+                baseRef: null,
+                branch: null,
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+            }),
+            1000,
+          );
+        seed
+          .prepare("INSERT INTO events(event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, NULL)")
+          .run(
+            "ev-p1",
+            "project.created",
+            JSON.stringify({
+              project: {
+                id: "p1",
+                name: "Demo",
+                path: "/repo/demo",
+                defaultWorkspaceId: "w-local",
+                createdAt: 1000,
+                updatedAt: 1000,
+              },
+            }),
+            1000,
+          );
+
+        if (startVersion >= 37) {
+          seed.prepare("INSERT INTO codex_archives(native_thread_id) VALUES ('codex-native-arch')").run();
+        }
+      } finally {
+        seed.close();
+      }
+
+      // Upgrade real file DB via openDatabase()
+      const db = openDatabase(dbFile);
+      try {
+        assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, MIGRATIONS.length);
+        assert.equal(environmentId(db), envId);
+        assert.equal(db.prepare("SELECT value FROM host_meta WHERE key = 'cursor_hmac_key'").get()?.value, hmacKey);
+
+        // ReadModel, EventStore, and OrchestrationSnapshot parse cleanly
+        const read = new ReadModel(db);
+        const eventStore = new EventStore(db);
+        const snap = OrchestrationSnapshot.parse(read.snapshot());
+        assert.equal(snap.projects.length, 1);
+        assert.equal(snap.groups.length, 1);
+        assert.equal(snap.threads.length, 4);
+        assert.equal(snap.queue.length, 1);
+        assert.equal(snap.tasks.length, 1);
+
+        // Settings & legacy titleModel="auto" preserved
+        assert.equal(snap.settings.titleModel, null);
+        assert.equal(snap.settings.retention, "90");
+        assert.equal(snap.settings.defaultPermissionMode, "plan");
+        assert.deepEqual(snap.settings.disabledProviders, ["codex"]);
+        assert.equal(snap.settings.onboarded, true);
+
+        // History, bindings, and historical events readable
+        const history = read.history("t-main", null, 50);
+        assert.equal(history.turns.length, 1);
+        assert.equal(history.items.length, 2);
+        assert.equal(read.nativeThreadId("t-main", "codex"), "codex-native-main");
+        assert.equal(read.nativeThreadId("t-main", "codex", "gpt-guest"), "codex-native-guest");
+        const replayedEvents = eventStore.readAfter(0, 100);
+        assert.equal(replayedEvents.length, 2);
+        assert.equal(replayedEvents[0]?.type, "workspace.created");
+        if (replayedEvents[0]?.type === "workspace.created") {
+          assert.equal(replayedEvents[0].payload.workspace.managed, false);
+          assert.equal(replayedEvents[0].payload.workspace.deliveryState, "active");
+        }
+
+        // New column defaults & ownership invariants
+        const wLocal = read.workspace("w-local")!;
+        assert.equal(wLocal.checkoutId, null);
+        assert.equal(wLocal.managed, false);
+        assert.equal(wLocal.deliveryState, "active");
+        if (startVersion >= 36) {
+          const wWt = read.workspace("w-wt")!;
+          assert.equal(wWt.managed, true);
+          assert.equal(wWt.checkoutId, "chk-1");
+          assert.equal(wWt.deliveryState, "active");
+          assert.equal(db.prepare("SELECT count(*) n FROM worktree_operations").get()?.n, 1);
+        }
+        const archivedOwned = (
+          db.prepare("SELECT native_thread_id FROM codex_archives ORDER BY native_thread_id").all() as Array<{
+            native_thread_id: string;
+          }>
+        ).map((r) => r.native_thread_id);
+        assert.deepEqual(
+          archivedOwned,
+          startVersion >= 37 ? ["codex-native-arch"] : [],
+          `v${startVersion}: existing bindings must never gain unowned archive ownership`,
+        );
+        assert.equal(read.queueEntry("q1")?.expectedPermissionMode, undefined);
+        assert.equal(read.turn("u1")?.expectedPermissionMode, undefined);
+        assert.equal(read.thread("t-child")?.promotedFromSideId, undefined);
+
+        // Exact schema parity with fresh DB
+        assert.deepEqual(schemaShape(db), expectedShape, `v${startVersion} schema must match fresh v38 DB exactly`);
+
+        // SQLite integrity checks
+        assert.equal((db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check, "ok");
+        assert.equal((db.prepare("PRAGMA quick_check").get() as { quick_check: string }).quick_check, "ok");
+        assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+
+        // Idempotency: repeated migrate() is a no-op
+        migrate(db, MIGRATIONS);
+        assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, MIGRATIONS.length);
+
+        // Old Host refuses newer schema (migrate with v37 slice)
+        assert.throws(() => migrate(db, MIGRATIONS.slice(0, 37)), /newer than this Host/);
+
+        // Failed migration transaction rollback leaves user_version, data, and integrity intact
+        assert.throws(
+          () =>
+            migrate(db, [
+              ...MIGRATIONS,
+              (d) => {
+                d.exec("UPDATE threads SET title = 'CORRUPTED' WHERE id = 't-main'");
+                throw new Error("simulated migration crash");
+              },
+            ]),
+          /simulated migration crash/,
+        );
+        assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, MIGRATIONS.length);
+        assert.equal(read.thread("t-main")?.title, "Main Thread");
+        assert.equal((db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check, "ok");
+      } finally {
+        db.close();
+      }
+
+      // Reopening upgraded file DB is idempotent
+      const reopened = openDatabase(dbFile);
+      try {
+        assert.equal(environmentId(reopened), envId);
+        assert.equal(new ReadModel(reopened).thread("t-main")?.title, "Main Thread");
+      } finally {
+        reopened.close();
+      }
+
+      // Future schema file DB is refused by openDatabase without modifying the file
+      const futureFile = join(dir, `future-from-v${startVersion}.sqlite`);
+      copyFileSync(dbFile, futureFile);
+      const bump = new DatabaseSync(futureFile);
+      bump.exec(`PRAGMA user_version = ${MIGRATIONS.length + 1}`);
+      bump.close();
+      const digestBefore = createHash("sha256").update(readFileSync(futureFile)).digest("hex");
+      assert.throws(() => openDatabase(futureFile), /newer than this Host/);
+      assert.equal(createHash("sha256").update(readFileSync(futureFile)).digest("hex"), digestBefore);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -727,6 +727,18 @@ export const MIGRATIONS: readonly Migration[] = [
   ) STRICT;
   CREATE INDEX worktree_history ON worktree_operations(workspace_id,kind,status);
   `,
+  // 37: Host-only ownership of Codex archives. No backfill of pre-existing native conversations.
+  `
+  CREATE TABLE codex_archives (native_thread_id TEXT PRIMARY KEY) STRICT;
+  CREATE INDEX codex_main_owners ON provider_threads(native_thread_id) WHERE provider='codex';
+  CREATE INDEX codex_guest_owners ON guest_threads(native_thread_id) WHERE provider='codex';
+  `,
+  // 38: Persist expected permission mode on queued entries/turns (R1-4) and promoted side origin on threads (R1-5).
+  `
+  ALTER TABLE queue_entries ADD COLUMN expected_permission_mode TEXT;
+  ALTER TABLE turns ADD COLUMN expected_permission_mode TEXT;
+  ALTER TABLE threads ADD COLUMN promoted_from_side_id TEXT;
+  `,
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

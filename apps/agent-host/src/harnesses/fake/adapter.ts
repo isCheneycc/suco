@@ -309,8 +309,9 @@ export class FakeSession implements SessionRuntime {
     this.#onTurn?.(this, input);
   }
 
-  async steerTurn(input: TurnInput): Promise<void> {
+  async steerTurn(input: TurnInput, authorize?: () => void): Promise<void> {
     if (!this.#steer || !this.turnId) throw new SteerRejected();
+    authorize?.();
     this.steers.push(input);
     this.emit({ type: "input.steered", turnId: this.turnId, inputId: input.inputId });
   }

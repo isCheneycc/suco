@@ -1,27 +1,173 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { EnvironmentId } from "@suco/protocol";
 import { DatabaseSync } from "node:sqlite";
 import { type Migration, MIGRATIONS } from "./migrations.ts";
 
 export type Database = DatabaseSync;
 
+/** All 16 tables that persist an `environment_id` column (v38 schema). */
+export const ENVIRONMENT_SCOPED_TABLES = [
+  "workspaces",
+  "device_sessions",
+  "pairing_codes",
+  "turn_change_sets",
+  "restore_plans",
+  "blobs",
+  "manifests",
+  "manifest_entries",
+  "artifacts",
+  "artifact_revisions",
+  "user_inputs",
+  "artifact_uploads",
+  "workspace_snapshots",
+  "annotations",
+  "preview_sessions",
+  "worktree_operations",
+] as const;
+
+/** Resource metadata tables carrying `environment_id`. */
+export const RESOURCE_SCOPED_TABLES = [
+  "blobs",
+  "manifests",
+  "manifest_entries",
+  "artifacts",
+  "artifact_revisions",
+  "user_inputs",
+  "artifact_uploads",
+  "workspace_snapshots",
+  "annotations",
+  "preview_sessions",
+] as const;
+
+/** Business and metadata tables checked before allowing generation of a new `environment_id`. */
+const PERSISTED_DATA_TABLES = [
+  "host_meta",
+  "events",
+  "command_receipts",
+  "outbox",
+  "settings",
+  "projects",
+  "workspaces",
+  "groups",
+  "threads",
+  "turns",
+  "items",
+  "queue_entries",
+  "runtime_requests",
+  "tasks",
+  "task_numbers",
+  "provider_threads",
+  "guest_threads",
+  "codex_archives",
+  "file_touches",
+  "file_conflicts",
+  "device_sessions",
+  "pairing_codes",
+  "turn_change_sets",
+  "turn_file_changes",
+  "restore_plans",
+  "restore_plan_files",
+  "worktree_operations",
+  "blobs",
+  "manifests",
+  "manifest_entries",
+  "artifacts",
+  "artifact_revisions",
+  "user_inputs",
+  "artifact_uploads",
+  "workspace_snapshots",
+  "resource_edit_pins",
+  "annotations",
+  "preview_sessions",
+] as const;
+
+/** O(1) check per table ensuring no persisted row belongs to a different environment. */
+export function assertEnvironmentConsistent(
+  db: Database,
+  expectedEnvironmentId: string,
+  tables: readonly string[] = ENVIRONMENT_SCOPED_TABLES,
+): void {
+  for (const table of tables) {
+    const mismatch = db
+      .prepare(`SELECT environment_id FROM ${table} WHERE environment_id <> ? LIMIT 1`)
+      .get(expectedEnvironmentId) as { environment_id: unknown } | undefined;
+    if (mismatch) {
+      throw new Error(
+        `environment identity mismatch in table ${table}: expected ${expectedEnvironmentId}, found ${String(mismatch.environment_id)}`,
+      );
+    }
+  }
+}
+
+function firstNonEmptyTable(db: Database): string | null {
+  for (const table of PERSISTED_DATA_TABLES) {
+    if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined) return table;
+  }
+  return null;
+}
+
 /**
  * Opens (or creates) the Host database and brings it to the latest schema. `:memory:` works for tests.
  * WAL + synchronous=NORMAL: every write is a transaction that survives the Host being SIGKILLed.
  */
 export function openDatabase(path: string, scratchRoot?: string): Database {
+  let existedBefore = false;
+  if (path !== ":memory:") {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) {
+      if (
+        lstatSync(`${path}-wal`, { throwIfNoEntry: false }) !== undefined ||
+        lstatSync(`${path}-shm`, { throwIfNoEntry: false }) !== undefined
+      ) {
+        throw new Error(
+          `database file ${path} is missing while WAL/SHM sidecar files exist; refusing to initialize a new database`,
+        );
+      }
+    } else {
+      if (!info.isFile() || info.size === 0) {
+        throw new Error(
+          `database path ${path} is ${!info.isFile() ? "not a regular file" : "empty (0 bytes)"}; refusing to initialize`,
+        );
+      }
+      existedBefore = true;
+    }
+  }
   const db = new DatabaseSync(path);
   try {
     // Check before changing even the journal mode of a database owned by a newer Host.
     const current = schemaVersion(db, MIGRATIONS);
-    // v28 starts with a separate environment, including for a daemon explicitly pointed at an old directory.
-    // Refuse before changing journal mode, schema or environment identity, even when there is no conversation yet.
-    if (current > 0 && current < 35)
+    if (current === 0) {
+      if (existedBefore) {
+        throw new Error(`existing database file ${path} has user_version = 0; refusing to migrate or overwrite`);
+      }
+      const unexpectedTable = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")
+        .get() as { name: string } | undefined;
+      if (unexpectedTable) {
+        throw new Error(
+          `database has existing table ${unexpectedTable.name} while user_version = 0; refusing to migrate`,
+        );
+      }
+    } else if (current < 35) {
+      // v28 starts with a separate environment, including for a daemon explicitly pointed at an old directory.
+      // Refuse before changing journal mode, schema or environment identity, even when there is no conversation yet.
       throw new Error("legacy environment requires a separate data directory for protocol 28");
+    } else {
+      const coreTables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('host_meta', 'events')")
+        .all() as { name: string }[];
+      if (coreTables.length !== 2) {
+        throw new Error(`database at schema v${current} is missing core tables (host_meta/events)`);
+      }
+    }
     db.exec(
       "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
     );
     applyMigrations(db, MIGRATIONS, current, scratchRoot);
+    if (current === 0) {
+      environmentId(db);
+    }
     return db;
   } catch (error) {
     db.close();
@@ -29,11 +175,21 @@ export function openDatabase(path: string, scratchRoot?: string): Database {
   }
 }
 
-/** Called under the data-directory lock. Invalid persisted identities must never be silently replaced. */
+/** Called under the data-directory lock. Invalid or missing identities on non-empty databases must never be replaced. */
 export function environmentId(db: Database): string {
   return transaction(db, () => {
     const stored = db.prepare("SELECT value FROM host_meta WHERE key = 'environment_id'").get();
-    if (stored) return EnvironmentId.parse(stored.value);
+    if (stored) {
+      const id = EnvironmentId.parse(stored.value);
+      assertEnvironmentConsistent(db, id);
+      return id;
+    }
+    const populated = firstNonEmptyTable(db);
+    if (populated !== null) {
+      throw new Error(
+        `environment_id is missing from host_meta while table ${populated} already contains data; refusing to generate a new identity`,
+      );
+    }
     const id = randomUUID();
     db.prepare("INSERT INTO host_meta (key,value) VALUES ('environment_id',?)").run(id);
     return id;

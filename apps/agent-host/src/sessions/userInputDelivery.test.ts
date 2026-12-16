@@ -528,6 +528,7 @@ describe("user_input end-to-end isSecret zero-disk redaction & single-channel de
 
     // Upgrade to latest (v28 + v29 backfill) and run `host.recover`.
     migrate(db, MIGRATIONS);
+    db.prepare("INSERT INTO host_meta (key, value) VALUES ('environment_id', ?)").run(randomUUID());
     const orchestrator = new Orchestrator(db, { scratchRoot: join(dir, "scratch") });
     orchestrator.dispatch({ commandId: "cmd-recover-upgrade", command: { type: "host.recover" } });
 
@@ -726,6 +727,7 @@ describe("user_input end-to-end isSecret zero-disk redaction & single-channel de
     migrate(db, MIGRATIONS);
     const elapsedMs = performance.now() - startedAt;
 
+    db.prepare("INSERT INTO host_meta (key, value) VALUES ('environment_id', ?)").run(randomUUID());
     const orchestrator = new Orchestrator(db);
     assert.equal(orchestrator.receiptDeliveryStatus("cmd-bulk-0"), "delivered");
     assert.equal(orchestrator.receiptDeliveryStatus("cmd-bulk-2"), "failed");

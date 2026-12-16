@@ -3,11 +3,13 @@ import { execFileSync } from "node:child_process";
 import { realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
+import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { makeTempDir } from "../temp.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 import { openDatabase } from "../storage/db.ts";
 import { GitStatusReader, parseNumstat, parseStatus } from "./status.ts";
 
+const checkout = (path: string) => resolveCheckout({ path, kind: "local", environmentId: "test" });
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const done of cleanup.splice(0)) done();
@@ -66,11 +68,26 @@ describe("git status parsing", () => {
   });
 });
 
+test("composer branch info distinguishes plain folders, unborn branches, commits and detached HEAD", async () => {
+  const r = reader(),
+    dir = repo();
+  const plain = makeTempDir("suco-plain-");
+  cleanup.push(() => rmSync(plain, { recursive: true, force: true }));
+  assert.equal(await r.branchInfo(checkout(realpathSync(plain))), null);
+  assert.deepEqual(await r.branchInfo(checkout(dir)), { branch: "main", head: null, atRoot: true });
+  git(dir, "commit", "--allow-empty", "-qm", "start");
+  const attached = await r.branchInfo(checkout(dir));
+  assert.equal(attached?.branch, "main");
+  assert.match(attached!.head!, /^[a-f0-9]{40,64}$/);
+  git(dir, "checkout", "-q", "--detach");
+  assert.deepEqual(await r.branchInfo(checkout(dir)), { ...attached, branch: null });
+});
+
 describe("git status reader", () => {
   test("outside a repository: null", async () => {
     const dir = realpathSync(makeTempDir("suco-nogit-"));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-    assert.equal(await reader().status(dir), null);
+    assert.equal(await reader().status(checkout(dir)), null);
   });
 
   test("before the first commit, then with changes against HEAD", async () => {
@@ -78,11 +95,18 @@ describe("git status reader", () => {
     writeFileSync(join(dir, "a.txt"), "one\ntwo\n");
     git(dir, "add", "a.txt");
     const r = reader();
-    assert.deepEqual(await r.status(dir), { top: dir, branch: "main", head: null, added: 2, removed: 0, files: 1 });
+    assert.deepEqual(await r.status(checkout(dir)), {
+      top: dir,
+      branch: "main",
+      head: null,
+      added: 2,
+      removed: 0,
+      files: 1,
+    });
     git(dir, "commit", "-q", "-m", "first");
     writeFileSync(join(dir, "a.txt"), "one\n");
     writeFileSync(join(dir, "new.txt"), "x\n");
-    const status = await r.status(dir);
+    const status = await r.status(checkout(dir));
     assert.equal(status?.branch, "main");
     assert.match(status?.head ?? "", /^[0-9a-f]{7}$/);
     assert.deepEqual(
@@ -95,13 +119,35 @@ describe("git status reader", () => {
     );
   });
 
-  test("says when .git changes", async () => {
-    const dir = repo();
-    writeFileSync(join(dir, "a.txt"), "one\n");
-    const r = reader();
-    await r.status(dir);
-    const changed = new Promise<string>((resolve) => r.onChanged(resolve));
-    git(dir, "add", "a.txt");
-    assert.equal(await changed, dir);
-  });
+  test(
+    "working files and staging notify only active leases, including shared checkouts",
+    { timeout: 10000 },
+    async () => {
+      const dir = repo();
+      const identity = resolveCheckout({ path: dir, kind: "local", environmentId: "test" });
+      assert.equal(identity.kind, "git");
+      const r = reader();
+      let called = 0;
+      const off = r.watchChanges(identity, () => called++);
+      let other!: () => void;
+      const files = new Promise<void>((resolve) => {
+        other = r.watchChanges(identity, resolve);
+      });
+      off();
+      // The initial inventory follows subscription, before editing the working copy.
+      await r.status(checkout(dir));
+      writeFileSync(join(dir, "a.txt"), "one\n");
+      await files;
+      assert.equal(called, 0);
+      let last!: () => void;
+      const index = new Promise<void>((resolve) => {
+        last = r.watchChanges(identity, resolve);
+      });
+      other();
+      git(dir, "add", "a.txt");
+      await index;
+      last();
+      last();
+    },
+  );
 });

@@ -9,6 +9,7 @@ export type EventDraft = {
 export interface EffectDraft {
   kind: string;
   payload: unknown;
+  availableAt?: number;
 }
 
 /** Maps a committed event to the side effects it needs. Pure: no I/O. */

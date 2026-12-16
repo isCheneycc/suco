@@ -4,7 +4,15 @@
 import { constants } from "node:fs";
 import { access, open, readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { ProviderId, ProviderInstallKind, ProviderUpdateInfo } from "@suco/protocol";
+import type {
+  ProviderId,
+  ProviderInstallKind,
+  ProviderUpdateErrorCode,
+  ProviderUpdateInfo,
+  ProviderUpdateReasonCode,
+  StructuredTextParams,
+} from "@suco/protocol";
+import { StructuredHostError } from "../errors.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import { findExecutable } from "./environment.ts";
 
@@ -102,6 +110,8 @@ export function antigravityManifestTarget(
 export interface UpstreamVersionResult {
   latestVersion: string | null;
   error: string | null;
+  errorCode?: ProviderUpdateErrorCode;
+  errorParams?: StructuredTextParams;
 }
 
 export interface FetchLatestOptions {
@@ -127,9 +137,12 @@ export async function fetchLatestCliVersion(
   } else if (provider === "antigravity") {
     const target = antigravityManifestTarget(options.platform, options.arch);
     if (!target) {
+      const targetLabel = `${options.platform ?? process.platform}/${options.arch ?? process.arch}`;
       return {
         latestVersion: null,
-        error: `暂不支持当前平台（${options.platform ?? process.platform}/${options.arch ?? process.arch}）的 Antigravity 版本检查`,
+        error: `暂不支持当前平台（${targetLabel}）的 Antigravity 版本检查`,
+        errorCode: "unsupported_platform",
+        errorParams: { target: targetLabel },
       };
     }
     url = `${ANTIGRAVITY_MANIFEST_BASE}/${target}.json`;
@@ -151,7 +164,12 @@ export async function fetchLatestCliVersion(
         ? (body as { version: string }).version.trim()
         : null;
     if (!version || !parseSemver(version)) {
-      return { latestVersion: null, error: `上游返回的版本格式无法解析（${url}）` };
+      return {
+        latestVersion: null,
+        error: `上游返回的版本格式无法解析（${url}）`,
+        errorCode: "invalid_version_format",
+        errorParams: { url },
+      };
     }
     return { latestVersion: version, error: null };
   } catch (error) {
@@ -170,6 +188,8 @@ export interface CliInstallPlan {
   canUpdate: boolean;
   updateCommand: string | null;
   reason: string | null;
+  reasonCode?: ProviderUpdateReasonCode;
+  reasonParams?: StructuredTextParams;
   exec: CliUpdateExecution | null;
 }
 
@@ -274,6 +294,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: cmd,
         reason: `当前运行的 Antigravity 位于 Homebrew 目录（${resolvedPath}），请使用 Homebrew 更新。`,
+        reasonCode: "homebrew",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -284,6 +306,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: null,
         reason: `当前运行的 Antigravity 位于外部或只读目录（${resolvedPath}），请使用安装它的应用或工具更新。`,
+        reasonCode: "external_or_readonly",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -294,6 +318,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: null,
         reason: `当前运行的 Antigravity 不是独立二进制文件（${resolvedPath}），请使用安装它的工具更新。`,
+        reasonCode: "not_standalone_binary",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -313,6 +339,8 @@ export async function inspectCliInstall(
       canUpdate: false,
       updateCommand: "agy update",
       reason: `当前运行的 Antigravity（${resolvedPath}）无写权限，请在终端手动更新。`,
+      reasonCode: "not_writable_manual",
+      reasonParams: { path: resolvedPath },
       exec: null,
     };
   }
@@ -327,6 +355,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: cmd,
         reason: `当前运行的 Codex 位于 Homebrew 目录（${resolvedPath}），请使用 Homebrew 更新。`,
+        reasonCode: "homebrew",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -338,6 +368,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: null,
         reason: `当前运行的 Codex 位于外部应用或只读目录（${resolvedPath}），请使用安装它的应用或工具更新。`,
+        reasonCode: "external_or_readonly",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -359,6 +391,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: "pnpm add -g @openai/codex@latest",
           reason: `当前运行的 Codex 由 pnpm 全局管理（${resolvedPath}），请使用 pnpm 更新。`,
+          reasonCode: "managed_global",
+          reasonParams: { path: resolvedPath, manager: "pnpm" },
           exec: null,
         };
       }
@@ -371,6 +405,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: `pnpm --dir ${shellQuote(projectDir)} add @openai/codex@latest`,
           reason: `当前运行的 Codex 位于项目 pnpm 目录（${resolvedPath}），请在该项目中使用 pnpm 更新。`,
+          reasonCode: "managed_project",
+          reasonParams: { path: resolvedPath, manager: "pnpm" },
           exec: null,
         };
       }
@@ -381,6 +417,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: null,
           reason: `当前运行的 Codex 由 pnpm 管理（${resolvedPath}），请使用安装它的 pnpm 环境更新。`,
+          reasonCode: "managed_env",
+          reasonParams: { path: resolvedPath, manager: "pnpm" },
           exec: null,
         };
       }
@@ -391,6 +429,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: "bun add -g @openai/codex@latest",
           reason: `当前运行的 Codex 由 Bun 管理（${resolvedPath}），请使用 Bun 更新。`,
+          reasonCode: "managed_by",
+          reasonParams: { path: resolvedPath, manager: "Bun" },
           exec: null,
         };
       }
@@ -401,6 +441,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: "yarn global add @openai/codex@latest",
           reason: `当前运行的 Codex 由 Yarn 管理（${resolvedPath}），请使用 Yarn 更新。`,
+          reasonCode: "managed_by",
+          reasonParams: { path: resolvedPath, manager: "Yarn" },
           exec: null,
         };
       }
@@ -420,6 +462,8 @@ export async function inspectCliInstall(
             canUpdate: false,
             updateCommand: foreign.command,
             reason: `当前运行的 Codex 由 ${foreign.name} 管理（${resolvedPath}），请使用 ${foreign.name} 更新。`,
+            reasonCode: "managed_by",
+            reasonParams: { path: resolvedPath, manager: foreign.name },
             exec: null,
           };
         }
@@ -447,6 +491,8 @@ export async function inspectCliInstall(
             reason: !npmPath
               ? `当前运行的 Codex 位于 ${resolvedPath}，但未在 PATH 中找到 npm，请在终端手动更新。`
               : `当前运行的 Codex 位于 ${resolvedPath}，所在目录无写权限，请手动更新。`,
+            reasonCode: !npmPath ? "npm_not_found" : "dir_not_writable_manual",
+            reasonParams: { path: resolvedPath },
             exec: null,
           };
         }
@@ -456,6 +502,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: null,
           reason: `当前运行的 Codex 位于 ${resolvedPath}，无法确认由 npm 管理，请使用安装它的工具更新。`,
+          reasonCode: "npm_unconfirmed",
+          reasonParams: { path: resolvedPath },
           exec: null,
         };
       }
@@ -482,6 +530,8 @@ export async function inspectCliInstall(
             canUpdate: false,
             updateCommand: "npm install -g @openai/codex@latest",
             reason: `当前运行的 Codex 位于全局 npm 目录（${resolvedPath}），该目录无写权限，请在终端手动更新。`,
+            reasonCode: "npm_global_not_writable",
+            reasonParams: { path: resolvedPath },
             exec: null,
           };
         }
@@ -493,6 +543,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: null,
         reason: `当前运行的 Codex 位于 ${resolvedPath}，请使用安装它的应用或工具更新。`,
+        reasonCode: "external_tool",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -545,6 +597,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: foreign.command,
           reason: `当前运行的 Codex 由 ${foreign.name} 管理（${resolvedPath}），请在该项目中使用 ${foreign.name} 更新。`,
+          reasonCode: "managed_project",
+          reasonParams: { path: resolvedPath, manager: foreign.name },
           exec: null,
         };
       }
@@ -560,6 +614,8 @@ export async function inspectCliInstall(
           canUpdate: false,
           updateCommand: `npm install --prefix ${shellQuote(projectDir)} @openai/codex@latest`,
           reason: `当前运行的 Codex 为项目启动脚本（${resolvedPath}），请在终端手动更新。`,
+          reasonCode: "project_launcher_script",
+          reasonParams: { path: resolvedPath },
           exec: null,
         };
       }
@@ -573,6 +629,8 @@ export async function inspectCliInstall(
         canUpdate: false,
         updateCommand: null,
         reason: `当前运行的 Codex 不是独立二进制文件（${resolvedPath}），请使用安装它的应用或工具更新。`,
+        reasonCode: "not_standalone_binary",
+        reasonParams: { path: resolvedPath },
         exec: null,
       };
     }
@@ -592,6 +650,8 @@ export async function inspectCliInstall(
       canUpdate: false,
       updateCommand: null,
       reason: `当前运行的 Codex 位于 ${resolvedPath}，无写权限，请使用安装它的应用或工具更新。`,
+      reasonCode: "not_writable_tool",
+      reasonParams: { path: resolvedPath },
       exec: null,
     };
   }
@@ -602,6 +662,8 @@ export async function inspectCliInstall(
     canUpdate: false,
     updateCommand: null,
     reason: `当前运行路径为 ${resolvedPath}，暂不支持在 Suco 内自动更新。`,
+    reasonCode: "unsupported_path",
+    reasonParams: { path: resolvedPath },
     exec: null,
   };
 }
@@ -692,6 +754,12 @@ export function createProviderCliUpdater(options: {
         executable ? inspectCliInstall(provider, executable, pathEnv, fsDeps) : Promise.resolve(null),
       ]);
       const checkedAt = now();
+      const reasonFields = install?.reasonCode
+        ? {
+            reasonCode: install.reasonCode,
+            ...(install.reasonParams ? { reasonParams: install.reasonParams } : {}),
+          }
+        : {};
       if (upstream.error) {
         return {
           latestVersion: null,
@@ -700,8 +768,15 @@ export function createProviderCliUpdater(options: {
           ...(install ? { installKind: install.installKind } : {}),
           updateCommand: install?.updateCommand ?? null,
           reason: install?.reason ?? null,
+          ...reasonFields,
           checkedAt,
           error: upstream.error,
+          ...(upstream.errorCode
+            ? {
+                errorCode: upstream.errorCode,
+                ...(upstream.errorParams ? { errorParams: upstream.errorParams } : {}),
+              }
+            : {}),
         };
       }
       const hasUpdate = isNewerVersion(currentVersion, upstream.latestVersion);
@@ -712,13 +787,28 @@ export function createProviderCliUpdater(options: {
         ...(install ? { installKind: install.installKind } : {}),
         updateCommand: install?.updateCommand ?? null,
         reason: install?.reason ?? null,
+        ...reasonFields,
         checkedAt,
         error: null,
       };
     },
     async runUpdate(provider, plan) {
       if (!plan.canUpdate || !plan.exec) {
-        throw new Error(plan.reason || `${provider} 当前安装方式不支持在 Suco 内直接更新`);
+        if (plan.reasonCode) {
+          throw new StructuredHostError(
+            `provider_update_${plan.reasonCode}`,
+            plan.reason || `${provider} 当前安装方式不支持在 Suco 内直接更新`,
+            { name: provider, ...plan.reasonParams },
+          );
+        }
+        if (plan.reason && plan.reason.trim()) {
+          throw new Error(plan.reason);
+        }
+        throw new StructuredHostError(
+          "provider_update_unsupported_install",
+          `${provider} 当前安装方式不支持在 Suco 内直接更新`,
+          { name: provider },
+        );
       }
       const pathEnv = await options.shellPath();
       const res = await options.processes.run({
@@ -729,7 +819,8 @@ export function createProviderCliUpdater(options: {
         timeoutMs: CLI_UPDATE_TIMEOUT_MS,
       });
       if (res.timedOut) {
-        throw new Error(`更新超时（超过 ${Math.round(CLI_UPDATE_TIMEOUT_MS / 1000)} 秒）`);
+        const seconds = Math.round(CLI_UPDATE_TIMEOUT_MS / 1000);
+        throw new StructuredHostError("provider_update_timeout", `更新超时（超过 ${seconds} 秒）`, { seconds });
       }
       if (res.code !== 0) {
         const detail = res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`;

@@ -41,10 +41,12 @@ import type {
 import {
   TurnCapture,
   cutText,
-  DEFAULT_SETTINGS,
+  DEFAULT_KNOWN_PROVIDERS,
   FILE_CONFLICT_SHOW_MS,
   FILE_TOUCHED_BY_MAX,
-  Settings,
+  parseStoredSettings,
+  type Settings,
+  type StoredSettingsInspection,
   SideAnchor,
   TASK_WAVE_TITLE_MAX_LENGTH,
   TurnChecklist as TurnChecklistSchema,
@@ -158,6 +160,7 @@ interface ThreadRow {
   parent_summary_through: number | null;
   parent_summary_after: number | null;
   group_id: string | null;
+  promoted_from_side_id: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -177,6 +180,7 @@ interface TurnRow {
   task_id: string | null;
   generation: number | null;
   guest: string | null;
+  expected_permission_mode: string | null;
   model: string;
   native_turn_id: string | null;
   interrupt_requested_at: number | null;
@@ -211,6 +215,7 @@ interface QueueRow {
   generation: number | null;
   message_references: string;
   guest: string | null;
+  expected_permission_mode: string | null;
   created_at: number;
 }
 
@@ -278,6 +283,7 @@ const toThread = (r: ThreadRow): Thread => ({
   parentSummaryThrough: r.parent_summary_through,
   parentSummaryAfter: r.parent_summary_after,
   groupId: r.group_id,
+  ...(r.promoted_from_side_id ? { promotedFromSideId: r.promoted_from_side_id } : {}),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -328,6 +334,7 @@ const toTurn = (r: TurnRow): Turn => ({
   taskId: r.task_id,
   generation: r.generation,
   guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
+  ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
   nativeTurnId: r.native_turn_id,
   interruptRequestedAt: r.interrupt_requested_at,
   error: r.error,
@@ -361,6 +368,7 @@ const toQueueEntry = (r: QueueRow): QueueEntry => ({
   generation: r.generation,
   references: JSON.parse(r.message_references) as string[],
   guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
+  ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
   createdAt: r.created_at,
 });
 
@@ -456,9 +464,11 @@ const workspaceColumns = `SELECT checkout_id AS checkoutId, managed, delivery_st
 /** Reads the projections. Synchronous: inside a dispatch it sees the transaction's own writes. */
 export class ReadModel {
   readonly #db: Database;
+  readonly #knownProviders: readonly ProviderId[];
 
-  constructor(db: Database) {
+  constructor(db: Database, options: { knownProviders?: readonly ProviderId[] } = {}) {
     this.#db = db;
+    this.#knownProviders = options.knownProviders ?? DEFAULT_KNOWN_PROVIDERS;
   }
 
   workspace(id: string): Workspace | undefined {
@@ -522,6 +532,23 @@ export class ReadModel {
 
   artifactHeads(threadId: string) {
     return this.#db.prepare("SELECT id,head_revision_id FROM artifacts WHERE thread_id=? ORDER BY id").all(threadId);
+  }
+
+  /** All provider-native thread IDs ever bound or recorded for `threadId` (for redacting shared diagnostics). */
+  knownNativeThreadIds(threadId: string): string[] {
+    const ids = new Set<string>();
+    for (const row of this.#db
+      .prepare(
+        `SELECT native_thread_id AS id FROM provider_threads WHERE thread_id = ?1
+         UNION SELECT native_thread_id AS id FROM guest_threads WHERE thread_id = ?1
+         UNION SELECT DISTINCT conversation AS id FROM turns WHERE thread_id = ?1 AND conversation IS NOT NULL`,
+      )
+      .all(threadId) as { id: string | null }[]) {
+      if (row.id) ids.add(row.id);
+    }
+    const anchor = this.sideAnchor(threadId);
+    if (anchor?.mainNativeId) ids.add(anchor.mainNativeId);
+    return [...ids];
   }
 
   /** Where the side chat `threadId` branched off its main conversation; `null` for any other thread. */
@@ -1610,12 +1637,19 @@ export class ReadModel {
     };
   }
 
-  /** The settings as saved, with defaults for what is missing; defaults alone when none were saved or they do not read. */
-  settings(): Settings {
+  /** Inspects the persisted settings row, distinguishing missing, valid, field-partial, corrupt, and unsupported versions. */
+  inspectSettings(): StoredSettingsInspection {
     const row = this.#db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string } | undefined;
-    if (!row) return DEFAULT_SETTINGS;
-    const parsed = Settings.safeParse(JSON.parse(row.value));
-    return parsed.success ? parsed.data : DEFAULT_SETTINGS;
+    return parseStoredSettings(row?.value ?? null, this.#knownProviders);
+  }
+
+  /**
+   * Effective Host settings with field-level isolation. For `corrupt` or `unsupported_version` rows, returns
+   * conservative fail-safe defaults so the Host can still boot, serve snapshots, and allow explicit `data.clear`;
+   * mutation paths (`settings.update`) must use `inspectSettings()` to reject silent overwrites.
+   */
+  settings(): Settings {
+    return this.inspectSettings().settings;
   }
 
   /**

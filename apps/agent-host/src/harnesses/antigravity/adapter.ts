@@ -2,19 +2,22 @@
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { readRegular } from "../../resources/files.ts";
-import type {
-  Effort,
-  McpLoginStart,
-  McpServer,
-  ModelInfo,
-  ModelSelection,
-  NativeCommand,
-  PermissionMode,
-  ProviderStatus,
-  Quota,
-  RuleFile,
-  RuntimeAnswer,
+import {
+  formatHostTurnError,
+  HOST_TURN_ERROR_CODES,
+  type Effort,
+  type McpLoginStart,
+  type McpServer,
+  type ModelInfo,
+  type ModelSelection,
+  type NativeCommand,
+  type PermissionMode,
+  type ProviderStatus,
+  type Quota,
+  type RuleFile,
+  type RuntimeAnswer,
 } from "@suco/protocol";
+import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
@@ -177,12 +180,16 @@ export class AntigravityAdapter implements HarnessAdapter {
     accent: "foreground",
     mcpStatus: false,
     mcpStatusHint: "暂不支持实时查询，可在终端运行 agy 后使用 /mcp 查看",
+    mcpStatusHintCode: "antigravity_acp_unsupported",
     nativeModes: {
       plan: "plan",
       ask: "default",
       auto: "accept-edits",
       review: "auto",
       full: "default (会话内自动批准)",
+    },
+    nativeModeDescriptors: {
+      full: { mode: "default", noteCode: "session_auto_approve" },
     },
   };
 
@@ -1275,15 +1282,15 @@ export class AntigravitySession implements SessionRuntime {
   }
 
   async mcpServers(): Promise<McpServer[]> {
-    throw new Error(MCP_STATUS_UNSUPPORTED);
+    throw new StructuredHostError("antigravity_mcp_status_unsupported", MCP_STATUS_UNSUPPORTED);
   }
 
   async mcpLogin(_server: string): Promise<McpLoginStart> {
-    throw new Error(MCP_LOGIN_HINT);
+    throw new StructuredHostError("antigravity_mcp_login_unsupported", MCP_LOGIN_HINT);
   }
 
   async mcpSubmitCallback(_server: string, _callbackUrl: string): Promise<void> {
-    throw new Error(MCP_LOGIN_HINT);
+    throw new StructuredHostError("antigravity_mcp_login_unsupported", MCP_LOGIN_HINT);
   }
 
   abandon(): void {
@@ -1641,7 +1648,7 @@ export class AntigravitySession implements SessionRuntime {
             status === "interrupted"
               ? null
               : error instanceof AcpRpcError && isAuthError(error.code, error.rpcMessage)
-                ? `Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（${error.rpcMessage}）`
+                ? formatHostTurnError(HOST_TURN_ERROR_CODES.antigravityAuthExpired, error.rpcMessage)
                 : errorMessage(error);
           for (const event of this.#mapper.finishTurn(status, formattedError, turn.accumulatedUsage)) {
             this.#emit(event);

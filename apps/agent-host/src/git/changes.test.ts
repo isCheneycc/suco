@@ -1,3 +1,4 @@
+import { fileKeys, resolveCheckout, tryFileKeys } from "../workspaces/checkoutIdentity.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -17,6 +18,7 @@ import {
   parsePorcelain,
 } from "./changes.ts";
 
+const checkout = (path: string) => resolveCheckout({ path, kind: "local", environmentId: "test" });
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const done of cleanup.splice(0)) done();
@@ -71,7 +73,7 @@ describe("git changes (改动 Tab)", () => {
     git(dir, "add", "staged new.ts");
     unlinkSync(join(dir, "gone.txt"));
     git(dir, "mv", "old name.txt", "new name.txt");
-    const result = await reader().changes(dir, nobody);
+    const result = await reader().changes(checkout(dir), nobody);
     assert.equal(result.state, "ready");
     if (result.state !== "ready") return;
     assert.equal(result.branch, "main");
@@ -115,7 +117,7 @@ describe("git changes (改动 Tab)", () => {
   test("a project in a subfolder sees its own files only, relative to it, with who changed them", async () => {
     const dir = repo();
     write(dir, { "sub/inner.txt": "changed\n", "edit.txt": "outside\n" });
-    const result = await reader().changes(join(dir, "sub"), (paths) => ({
+    const result = await reader().changes(checkout(join(dir, "sub")), (paths) => ({
       touchedBy: new Map(paths.map((p) => [p, [{ threadId: "t1", touchedAt: 5 }]])),
       mine: new Set(paths),
     }));
@@ -128,15 +130,111 @@ describe("git changes (改动 Tab)", () => {
   });
 
   test("a clean repository, one before its first commit, and a folder in no repository", async () => {
-    const clean = await reader().changes(repo(), nobody);
+    const clean = await reader().changes(checkout(repo()), nobody);
     assert.deepEqual(clean.state === "ready" && [clean.files, clean.total], [[], 0]);
     const fresh = temp();
     git(fresh, "init", "-q", "-b", "main");
     write(fresh, { "a.txt": "a\n" });
-    const first = await reader().changes(fresh, nobody);
+    const first = await reader().changes(checkout(fresh), nobody);
     assert.equal(first.state === "ready" && first.head, null);
     assert.deepEqual(first.state === "ready" && first.files.map((f) => f.status), ["untracked"]);
-    assert.deepEqual(await reader().changes(temp(), nobody), { state: "notRepo" });
+    assert.deepEqual(await reader().changes(checkout(temp()), nobody), { state: "notRepo" });
+  });
+
+  test("the summary and exact lookup include unlisted changes, including ownership, before truncation", async () => {
+    const dir = repo();
+    write(
+      dir,
+      Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`f${String(i).padStart(3, "0")}`, "one\ntwo"])),
+    );
+    unlinkSync(join(dir, "gone.txt"));
+    const target = "f500";
+    const owners = (paths: string[]) => ({ touchedBy: new Map(), mine: new Set(paths.filter((p) => p === target)) });
+    const r = reader();
+    const result = await r.changes(checkout(dir), owners);
+    assert.equal(result.state, "ready");
+    if (result.state !== "ready") return;
+    assert.deepEqual(result.summary, { total: 502, mine: 1, added: 1002, removed: 1 });
+    assert.equal(result.truncated, true);
+    assert.equal(result.files.length, 500);
+    assert.ok(!result.files.some((f) => f.mine));
+    const last = await r.fileChange(checkout(dir), "f500", owners);
+    assert.equal(last?.added, 2);
+    assert.equal(last?.mine, true);
+    assert.match((await r.fileDiff(checkout(dir), "f500")).patch, /[+]two/);
+    assert.equal(await r.fileChange(checkout(dir), "keep.txt", owners), null);
+    assert.equal(await r.fileChange(checkout(dir), "sub", owners), null);
+    await assert.rejects(r.fileChange(checkout(dir), "../outside", owners), OutsideFolder);
+    git(dir, "mv", "old name.txt", "new name.txt");
+    assert.equal((await r.fileChange(checkout(dir), "new name.txt", owners))?.oldPath, "old name.txt");
+    assert.match((await r.fileDiff(checkout(dir), "new name.txt")).patch, /rename from old name/);
+    await assert.rejects(r.fileDiff(checkout(dir), "new name.txt", "gone.txt"), OutsideFolder);
+  });
+
+  test("a separate Git directory and shell metacharacters stay literal in checkout reads", async () => {
+    const parent = temp();
+    const dir = join(parent, "repo ' $HOME");
+    const metadata = join(parent, "metadata $HOME");
+    git(parent, "init", "-q", "--separate-git-dir", metadata, dir);
+    const path = "a ' \" $(false) * .txt";
+    write(dir, { [path]: "inside\n", "other.txt": "unrelated\n" });
+    git(dir, "add", ".");
+    const result = await reader().fileDiff(checkout(dir), path);
+    assert.match(result.patch, /[+]inside/);
+    assert.doesNotMatch(result.patch, /unrelated/);
+  });
+
+  test("a copy does not include an independent edit of its source", async () => {
+    const dir = repo();
+    git(dir, "config", "status.renames", "copies");
+    write(dir, { "edit.txt": "new independent source\n", "copy.txt": "one\ntwo\nthree\n" });
+    git(dir, "add", ".");
+    const r = reader();
+    const metadata = await r.fileChange(checkout(dir), "copy.txt", nobody);
+    assert.equal(metadata?.status, "copied");
+    assert.equal(metadata.oldPath, "edit.txt");
+    const { patch } = await r.fileDiff(checkout(dir), "copy.txt", metadata.oldPath);
+    assert.match(patch, /[+]three/);
+    assert.doesNotMatch(patch, /independent source|edit\.txt/);
+  });
+
+  test("file-to-directory replacements do not put descendants in a deletion or rename patch", async () => {
+    const dir = repo();
+    git(dir, "mv", "old name.txt", "new.txt");
+    unlinkSync(join(dir, "gone.txt"));
+    write(dir, { "old name.txt/c": "unrelated child", "gone.txt/c": "unrelated child" });
+    git(dir, "add", ".");
+    const r = reader();
+    const moved = await r.fileDiff(checkout(dir), "new.txt");
+    assert.match(moved.patch, /rename from old name/);
+    assert.doesNotMatch(moved.patch, /unrelated child|old name.txt\/c/);
+    const gone = await r.fileDiff(checkout(dir), "gone.txt");
+    assert.match(gone.patch, /deleted file/);
+    assert.doesNotMatch(gone.patch, /unrelated child|gone.txt\/c/);
+  });
+
+  test("the destination of a rename can itself be under the old path", async () => {
+    const dir = repo();
+    git(dir, "mv", "old name.txt", "temp");
+    mkdirSync(join(dir, "old name.txt"));
+    git(dir, "mv", "temp", "old name.txt/nested");
+    write(dir, { "old name.txt/sibling": "unrelated" });
+    git(dir, "add", ".");
+    const patch = (await reader().fileDiff(checkout(dir), "old name.txt/nested")).patch;
+    assert.match(patch, /rename to old name.txt\/nested/);
+    assert.doesNotMatch(patch, /unrelated/);
+  });
+
+  test("a rewritten staged rename includes the old side even when HEAD numstat splits it", async () => {
+    const dir = repo();
+    git(dir, "mv", "old name.txt", "new.txt");
+    write(dir, { "new.txt": "completely different\n" });
+    const r = reader();
+    const list = await r.changes(checkout(dir), nobody);
+    assert.ok(list.state === "ready");
+    assert.deepEqual(list.summary, { total: 1, mine: 0, added: 1, removed: 2 });
+    const file = await r.fileChange(checkout(dir), "new.txt", nobody);
+    assert.deepEqual([file?.oldPath, file?.added, file?.removed], ["old name.txt", 1, 2]);
   });
 
   test("one file's diff: tracked, renamed, untracked text and binary, unchanged", async () => {
@@ -144,19 +242,19 @@ describe("git changes (改动 Tab)", () => {
     write(dir, { "edit.txt": "one\n2\nthree\n", "new.md": "hello\nworld\n", "blob.bin": Buffer.from([0, 1, 2]) });
     git(dir, "mv", "old name.txt", "new name.txt");
     const r = reader();
-    const edit = await r.fileDiff(dir, "edit.txt");
+    const edit = await r.fileDiff(checkout(dir), "edit.txt");
     assert.match(edit.patch, /^diff --git a\/edit\.txt b\/edit\.txt/);
     assert.match(edit.patch, /^-two$/m);
     assert.match(edit.patch, /^\+2$/m);
     assert.deepEqual([edit.binary, edit.truncated], [false, false]);
-    const renamed = await r.fileDiff(dir, "new name.txt", "old name.txt");
+    const renamed = await r.fileDiff(checkout(dir), "new name.txt", "old name.txt");
     assert.match(renamed.patch, /rename from old name\.txt/);
-    const fresh = await r.fileDiff(dir, "new.md");
+    const fresh = await r.fileDiff(checkout(dir), "new.md");
     assert.match(fresh.patch, /^new file mode 100644$/m);
     assert.match(fresh.patch, /^@@ -0,0 \+1,2 @@\n\+hello\n\+world\n$/m);
-    const blob = await r.fileDiff(dir, "blob.bin");
+    const blob = await r.fileDiff(checkout(dir), "blob.bin");
     assert.equal(blob.binary, true);
-    assert.deepEqual(await r.fileDiff(dir, "keep.txt"), {
+    assert.deepEqual(await r.fileDiff(checkout(dir), "keep.txt"), {
       path: "keep.txt",
       patch: "",
       binary: false,
@@ -172,13 +270,13 @@ describe("git changes (改动 Tab)", () => {
     git(dir, "commit", "-qm", "big");
     write(dir, { "big.txt": `${lines.map((l, i) => (i % 10 === 0 ? `${l} changed` : l)).join("\n")}\n` });
     const r = reader();
-    const big = await r.fileDiff(dir, "big.txt");
+    const big = await r.fileDiff(checkout(dir), "big.txt");
     assert.equal(big.truncated, true);
     assert.ok(Buffer.byteLength(big.patch) <= GIT_FILE_DIFF_MAX_BYTES);
     assert.match(big.patch, /\n$/);
     assert.doesNotMatch(big.patch.slice(big.patch.lastIndexOf("\n@@ ") + 1), /^@@ [^\n]*$/, "never a header alone");
     write(dir, { "huge new.txt": `${lines.join("\n")}\n` });
-    const fresh = await r.fileDiff(dir, "huge new.txt");
+    const fresh = await r.fileDiff(checkout(dir), "huge new.txt");
     assert.equal(fresh.truncated, true);
     const count = Number(/^@@ -0,0 \+1,(\d+) @@$/m.exec(fresh.patch)?.[1]);
     assert.equal(fresh.patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).length, count);
@@ -190,8 +288,9 @@ describe("git changes (改动 Tab)", () => {
     write(outside, { "secret.txt": "nope\n" });
     symlinkSync(outside, join(dir, "linked"));
     const r = reader();
-    await assert.rejects(r.fileDiff(dir, "linked/secret.txt"), OutsideFolder);
-    await assert.rejects(r.fileDiff(temp(), "a.txt"), NotRepository);
+    await assert.rejects(r.fileDiff(checkout(dir), "linked/secret.txt"), OutsideFolder);
+    await assert.rejects(r.fileChange(checkout(dir), "linked/secret.txt", nobody), OutsideFolder);
+    await assert.rejects(r.fileDiff(checkout(temp()), "a.txt"), NotRepository);
   });
 
   test("an untracked link shows its target's name, never what it points to; an unreadable file fails, not empty", async () => {
@@ -203,18 +302,18 @@ describe("git changes (改动 Tab)", () => {
     chmodSync(join(dir, "locked.txt"), 0o000);
     cleanup.unshift(() => chmodSync(join(dir, "locked.txt"), 0o644));
     const r = reader();
-    const link = await r.fileDiff(dir, "peek.txt");
+    const link = await r.fileDiff(checkout(dir), "peek.txt");
     assert.match(link.patch, /^new file mode 120000$/m);
     assert.doesNotMatch(link.patch, /top secret/);
     assert.match(link.patch, /secret\.txt/);
-    await assert.rejects(r.fileDiff(dir, "locked.txt"), /EACCES|permission/i);
+    await assert.rejects(r.fileDiff(checkout(dir), "locked.txt"), /EACCES|permission/i);
     // A new file in a folder git can no longer read: a failure, not "no change".
     write(dir, { "shut/inner.txt": "x\n" });
     chmodSync(join(dir, "shut"), 0o000);
     cleanup.unshift(() => chmodSync(join(dir, "shut"), 0o755));
-    await assert.rejects(r.fileDiff(dir, "shut/inner.txt"), /EACCES|permission/i);
+    await assert.rejects(r.fileDiff(checkout(dir), "shut/inner.txt"), /EACCES|permission/i);
     chmodSync(join(dir, "shut"), 0o755);
-    const listed = await r.changes(dir, nobody);
+    const listed = await r.changes(checkout(dir), nobody);
     assert.equal(listed.state === "ready" && listed.files.find((f) => f.path === "peek.txt")?.added, 1);
   });
 });
@@ -285,5 +384,70 @@ describe("git output parsing", () => {
     assert.deepEqual([cut.patch, cut.truncated], [head + hunk(1), true]);
     assert.deepEqual(cutPatch("f", patch, 20), { path: "f", patch: "", binary: false, truncated: true });
     assert.deepEqual(cutPatch("f", patch, 10_000), { path: "f", patch, binary: false, truncated: false });
+  });
+
+  test("P2-06: short-circuits untracked line counting on budget exhaustion and >500 files with unknown total while keeping ownership accurate", async () => {
+    const dir = repo();
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) {
+      files[`bulk/${String(i).padStart(3, "0")}.txt`] = "a".repeat(2047) + "\n"; // 2 KiB each
+    }
+    write(dir, files);
+    const id = checkout(dir);
+
+    // 1. Controlled budget exhaustion: 5 KiB budget reads first 2 files (4 KiB), hits budgetExhausted on 3rd, skips remaining 17.
+    const openedSmall: string[] = [];
+    const rSmall = new GitChangesReader({
+      supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}),
+      countBudgetBytes: 5 * 1024,
+      onCountOpen: (p) => openedSmall.push(p),
+    });
+    const smallRes = await rSmall.changes(id, (paths) => ({
+      touchedBy: new Map(),
+      mine: new Set(paths.filter((p) => p.endsWith("019.txt") || p.endsWith("000.txt"))),
+    }));
+    assert.equal(smallRes.state, "ready");
+    if (smallRes.state !== "ready") return;
+    assert.equal(openedSmall.length, 3, "stops opening files immediately after budget exhaustion");
+    assert.equal(smallRes.summary.total, 20);
+    assert.equal(smallRes.summary.mine, 2, "ownership across all 20 files stays accurate");
+    assert.equal(smallRes.summary.added, null);
+
+    // 2. >500 files with first file > 1 MiB (totalAdded = null): skips counting entries beyond GIT_CHANGES_MAX_FILES (500).
+    const dir2 = repo();
+    const many: Record<string, string> = { "bulk/0000-over1m.txt": "x\n".repeat(550_000) };
+    for (let i = 1; i < 520; i++) {
+      many[`bulk/${String(i).padStart(4, "0")}.txt`] = "ok\n";
+    }
+    write(dir2, many);
+    // Add a cyclic symlink (ELOOP) to verify batch tryFileKeys isolates it without breaking other ownership entries.
+    symlinkSync("loop-b", join(dir2, "bulk/loop-a"));
+    symlinkSync("loop-a", join(dir2, "bulk/loop-b"));
+    const id2 = checkout(dir2);
+
+    const openedMany: string[] = [];
+    const rMany = new GitChangesReader({
+      supervisor: new ProcessSupervisor(openDatabase(":memory:"), () => {}),
+      onCountOpen: (p) => openedMany.push(p),
+    });
+    const manyRes = await rMany.changes(id2, (paths) => ({
+      touchedBy: new Map(),
+      mine: new Set(paths.filter((p) => p.endsWith("0519.txt") || p.endsWith("0001.txt"))),
+    }));
+    assert.equal(manyRes.state, "ready");
+    if (manyRes.state !== "ready") return;
+    assert.equal(openedMany.length, 500, "never opens untracked files past 500 when totalAdded is already null");
+    assert.equal(manyRes.files.length, 500);
+    assert.equal(manyRes.truncated, true);
+    assert.equal(manyRes.summary.total, 522);
+    assert.equal(manyRes.summary.mine, 2);
+    assert.equal(manyRes.summary.added, null);
+
+    // 3. Batch tryFileKeys matches fileKeys on valid paths and returns null for ELOOP.
+    const batch = tryFileKeys(id2, ["bulk/0001.txt", "bulk/loop-a", "sub/inner.txt"]);
+    const single = fileKeys(id2, ["bulk/0001.txt", "sub/inner.txt"]);
+    assert.deepEqual(batch[0], single[0]);
+    assert.equal(batch[1], null);
+    assert.deepEqual(batch[2], single[1]);
   });
 });

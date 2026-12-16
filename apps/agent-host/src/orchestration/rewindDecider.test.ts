@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Command, NativeCut } from "@suco/protocol";
-import { FORK_TITLE_SUFFIX } from "@suco/shared";
+import { FORK_TITLE_SUFFIX, FORK_TITLE_SUFFIX_EN } from "@suco/shared";
 import { openDatabase, transaction } from "../storage/db.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { forkedId, project } from "./projector.ts";
+import { ReadModel } from "./readModel.ts";
 import { conversationPlans, rollbackScope } from "./rewindDecider.ts";
 import { CommandRejected } from "./types.ts";
 
@@ -211,7 +212,7 @@ describe("rollback (PRD §7.2 D)", () => {
         );
       }
     });
-    assert.equal(new Orchestrator(fresh).readModel.lastTaskNumber("t1"), 1);
+    assert.equal(new ReadModel(fresh).lastTaskNumber("t1"), 1);
   });
 
   test("rolling back to the first turn after /clear makes the clear pending again", () => {
@@ -367,7 +368,7 @@ describe("fork (PRD §7.2 E)", () => {
     transaction(fresh, () => {
       for (const event of h.orchestrator.events.readAfter(0, 1000)) project(fresh, event);
     });
-    const rebuilt = new Orchestrator(fresh).readModel;
+    const rebuilt = new ReadModel(fresh);
     for (const id of ["t1", "f1"]) {
       const { sequence: _a, ...was } = h.read.history(id, null, 100);
       const { sequence: _b, ...now } = rebuilt.history(id, null, 100);
@@ -379,5 +380,65 @@ describe("fork (PRD §7.2 E)", () => {
       );
     }
     assert.deepEqual(rebuilt.threads(), h.read.threads());
+  });
+
+  test("fork generates default title suffix by creation locale while preserving manual and historical titles", () => {
+    const h = setup();
+    h.run({ type: "thread.rename", threadId: "t1", title: "Release checklist" });
+    const first = h.turn("m1");
+
+    // English fork generates " (Fork)" without modifying the source thread's historical title.
+    h.run({
+      type: "thread.fork",
+      threadId: "f-en",
+      sourceThreadId: "t1",
+      throughTurnId: first.id,
+      title: "",
+      locale: "en",
+      asChild: false,
+      conversations: [],
+    });
+    assert.equal(h.read.thread("f-en")?.title, `Release checklist${FORK_TITLE_SUFFIX_EN}`);
+    assert.equal(h.read.thread("t1")?.title, "Release checklist");
+
+    // Manual custom title stays verbatim even when locale is "en".
+    h.run({
+      type: "thread.fork",
+      threadId: "f-manual",
+      sourceThreadId: "t1",
+      throughTurnId: first.id,
+      title: "手工标题（分叉）",
+      locale: "en",
+      asChild: false,
+      conversations: [],
+    });
+    assert.equal(h.read.thread("f-manual")?.title, "手工标题（分叉）");
+
+    // Forking an existing English fork in zh-CN replaces trailing suffix instead of stacking.
+    const enForkTurn = h.read.turnsFrom("f-en")[0]!;
+    h.run({
+      type: "thread.fork",
+      threadId: "f-zh",
+      sourceThreadId: "f-en",
+      throughTurnId: enForkTurn.id,
+      title: "",
+      locale: "zh-CN",
+      asChild: false,
+      conversations: [],
+    });
+    assert.equal(h.read.thread("f-zh")?.title, `Release checklist${FORK_TITLE_SUFFIX}`);
+    assert.equal(h.read.thread("f-en")?.title, `Release checklist${FORK_TITLE_SUFFIX_EN}`);
+
+    // Omitted locale stays backward-compatible with Chinese suffix.
+    h.run({
+      type: "thread.fork",
+      threadId: "f-default",
+      sourceThreadId: "t1",
+      throughTurnId: first.id,
+      title: "",
+      asChild: false,
+      conversations: [],
+    });
+    assert.equal(h.read.thread("f-default")?.title, `Release checklist${FORK_TITLE_SUFFIX}`);
   });
 });

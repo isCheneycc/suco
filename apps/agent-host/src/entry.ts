@@ -5,6 +5,7 @@ import {
   type HostMode,
   type HostReady,
   LAUNCH_PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
   SUPPORTED_PROTOCOLS,
 } from "@suco/protocol";
 import { AntigravityAdapter } from "./harnesses/antigravity/adapter.ts";
@@ -13,9 +14,15 @@ import { completeUserEnvironment, loginShellPath } from "./harnesses/environment
 import { startHost } from "./host.ts";
 import { createLog } from "./log.ts";
 import { reapTemporaryRuns } from "./temp.ts";
+import {
+  detectProductEnvironment,
+  formatHostStartupSummary,
+  PRODUCT_BUILD,
+  PRODUCT_VERSION,
+  SCHEMA_VERSION,
+} from "./version.ts";
 
 const { log, setFile } = createLog();
-const HOST_VERSION = "0.1.0-dev";
 
 /** Process policy only. Both entry points run the same locked execution core. */
 export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "launchProtocolVersion">) {
@@ -46,8 +53,8 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
       if (process.env.SUCO_DISABLE_PROVIDERS === "1") return [];
       // ClaudeAdapter stays frozen in harnesses/claude/ and is not registered by default.
       return [
-        new CodexAdapter({ processes, log, path: shellPath, clientVersion: HOST_VERSION }),
-        new AntigravityAdapter({ processes, log, path: shellPath, clientVersion: HOST_VERSION }),
+        new CodexAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
+        new AntigravityAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
       ];
     },
   });
@@ -64,6 +71,18 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
     node: process.version,
   };
   process.stdout.write(`${JSON.stringify(ready)}\n`);
+  log(
+    formatHostStartupSummary({
+      version: PRODUCT_VERSION,
+      build: PRODUCT_BUILD,
+      productEnv: detectProductEnvironment(bootstrap.dataDir),
+      hostMode: mode,
+      protocolVersion: PROTOCOL_VERSION,
+      schemaVersion: SCHEMA_VERSION,
+      nodeVersion: process.version,
+      arch: process.arch,
+    }),
+  );
   log(`listening on 127.0.0.1:${host.port}, data in ${bootstrap.dataDir}`);
 
   // State is committed transactionally, so this is a courtesy: NSH SIGKILLs the Host on app quit anyway.

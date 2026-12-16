@@ -1,10 +1,12 @@
+import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
 import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
 import { bridgeAction } from "../resources/previewBridge.ts";
+import type { PreviewFile } from "../resources/previewFile.ts";
 import type { PreviewServer } from "./previewServer.ts";
 import type { ResourceStore } from "../resources/store.ts";
 import { taskChanges } from "../checkpoints/taskChanges.ts";
 import type { Worktrees } from "../workspaces/worktree.ts";
-import { resolveCheckout } from "../workspaces/checkoutIdentity.ts";
+import { fileVersion } from "../workspaces/checkoutIdentity.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -20,11 +22,13 @@ import {
   RpcMethods,
   type RpcMethod,
   type Scope,
+  type StructuredTextParams,
   type RpcParams,
   type RpcResult,
   type SideAnchor,
   type Thread,
 } from "@suco/protocol";
+import { StructuredHostError } from "../errors.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
@@ -35,7 +39,7 @@ import {
   type Envelope,
   type Orchestrator,
 } from "../orchestration/orchestrator.ts";
-import { buildRestoredQueue } from "../orchestration/conversationDecider.ts";
+import { buildRestoredQueue, nextResumedTurnProvider } from "../orchestration/conversationDecider.ts";
 import {
   checkConfirmed,
   type DeleteCommand,
@@ -81,10 +85,13 @@ import { cutConversations } from "../sessions/nativeCuts.ts";
 export class InvalidRequest extends Error {
   /** Why, for the client to act on (`RpcError.reason`). */
   readonly reason: string | undefined;
+  /** Optional interpolation parameters paired with `reason` (`RpcError.reasonParams`). */
+  readonly reasonParams: StructuredTextParams | undefined;
 
-  constructor(message: string, reason?: string) {
+  constructor(message: string, reason?: string, reasonParams?: StructuredTextParams) {
     super(message);
     this.reason = reason;
+    this.reasonParams = reasonParams;
   }
 }
 
@@ -141,6 +148,12 @@ async function dispatchClear(
 export async function finishClear(orchestrator: Orchestrator, resources: ResourceStore | undefined): Promise<void> {
   const listed = orchestrator.events.meta(CLEAR_REMOVALS);
   if (listed === null || !resources) return;
+  if (listed.trim() === "") {
+    throw new Error("clear_resource_removals marker in host_meta is empty; refusing to clear resources");
+  }
+  if (orchestrator.events.meta("environment_id") !== orchestrator.environmentId) {
+    throw new Error("host_meta.environment_id does not match running environment; refusing to finish clear");
+  }
   await resources.remove();
   if (orchestrator.events.meta(CLEAR_REMOVALS) === listed) orchestrator.events.setMeta(CLEAR_REMOVALS, null);
 }
@@ -153,6 +166,7 @@ const rollbackCommandId = (threadId: string, operationId: string) =>
 const HISTORY_PAGE_BYTES = MAX_FRAME_BYTES / 2;
 
 export interface RpcCallContext {
+  setGitWatch?: (threadId: string, subscribe?: (notify: (top: string) => void) => () => void) => void;
   localDesktop?: boolean;
   connectionId: string;
   /** Bound by the gateway. Direct in-process unit tests do not have a device. */
@@ -182,6 +196,7 @@ export function createRpcHandlers(
     worktrees?: Worktrees;
     auth?: LocalAuth;
     previews?: PreviewServer;
+    pickPreviewFile?: (title?: string) => Promise<PreviewFile | null>;
     files?: FileIndex;
 
     checkpoints?: Checkpoints;
@@ -193,6 +208,94 @@ export function createRpcHandlers(
 ): RpcHandlers {
   const { resources } = orchestrator;
   const { files, checkpoints, git, changes: gitChanges } = extras;
+  const { workspaceFiles } = resources;
+  async function readWorkspace<T>(
+    threadId: string,
+    ctx: RpcCallContext | undefined,
+    read: (files: ReturnType<WorkspaceFileAccess["bind"]>) => T,
+  ) {
+    const model = orchestrator.readModel;
+    const thread = model.thread(threadId);
+    if (!thread) throw new InvalidRequest("conversation not found");
+    try {
+      const workspace = model.requireWorkspace(thread.workspaceId);
+      if (
+        workspace.environmentId !== resources.environmentId ||
+        workspace.projectId !== thread.projectId ||
+        workspace.deliveryState === "removed"
+      )
+        throw new InvalidRequest("workspace unavailable");
+      if (workspace.kind === "scratch") await sessions.workingDirectory(thread);
+      ctx?.authorize?.();
+      const current = model.thread(threadId);
+      if (
+        !current ||
+        current.createdAt !== thread.createdAt ||
+        current.workspaceId !== thread.workspaceId ||
+        sessions.workingPath(current) !== workspace.path
+      )
+        throw new InvalidRequest("workspace binding changed");
+      return read(workspaceFiles.bind(model.requireWorkspace(thread.workspaceId)));
+    } catch (error) {
+      if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? ""))
+        throw new Forbidden((error as Error).message, { cause: error });
+      throw error;
+    }
+  }
+  function gitWorkspace(threadId: string, workspaceId: string, paths: readonly string[] = []) {
+    const read = orchestrator.readModel;
+    const thread = read.thread(threadId);
+    if (!thread || thread.projectId === null || thread.workspaceId !== workspaceId)
+      throw new InvalidRequest("the conversation is not bound to this project workspace");
+    const workspace = read.requireWorkspace(workspaceId);
+    if (
+      workspace.projectId !== thread.projectId ||
+      workspace.kind === "scratch" ||
+      workspace.deliveryState === "removed"
+    )
+      throw new InvalidRequest("workspace is unavailable");
+    // workingPath also verifies managed worktree identity and branch.
+    sessions.workingPath(thread);
+    try {
+      const bound = workspaceFiles.bind(workspace);
+      if (paths.some((path) => !bound.allowed(path))) throw new InvalidRequest("outside workspace checkout");
+      return bound.checkout;
+    } catch (error) {
+      throw new InvalidRequest(
+        "workspace checkout changed: " + (error instanceof Error ? error.message : String(error)),
+      );
+    }
+  }
+
+  async function readGit<T>(
+    threadId: string,
+    workspaceId: string,
+    read: (checkout: ReturnType<typeof gitWorkspace>) => Promise<T>,
+    paths: readonly string[] = [],
+  ) {
+    return readCheckout(() => gitWorkspace(threadId, workspaceId, paths), read);
+  }
+  async function readCheckout<T>(
+    resolve: () => ReturnType<typeof gitWorkspace>,
+    read: (checkout: ReturnType<typeof gitWorkspace>) => Promise<T>,
+  ) {
+    const before = resolve();
+    // A root moved aside and restored while a subprocess ran has the same inode.
+    // Its directory change time still invalidates that read, including untracked files.
+    const roots = [...new Set([before.root.realpath, before.workspaceRoot.realpath])];
+    const versions = roots.map(fileVersion);
+    const value = await read(before);
+    const after = resolve();
+    if (
+      roots.some((path, i) => fileVersion(path) !== versions[i]) ||
+      before.checkoutId !== after.checkoutId ||
+      before.workspaceRoot.dev !== after.workspaceRoot.dev ||
+      before.workspaceRoot.ino !== after.workspaceRoot.ino ||
+      before.workspaceRoot.realpath !== after.workspaceRoot.realpath
+    )
+      throw new InvalidRequest("workspace checkout changed during Git read");
+    return value;
+  }
   function actor(ctx?: RpcCallContext): string {
     if (!ctx?.view) return "host";
     if (!extras.auth) throw new Forbidden("missing device grant");
@@ -413,6 +516,7 @@ export function createRpcHandlers(
       const key = rollbackScopeKey(read, threadId, scope.turns);
       let filePlan = null;
       let filesUnavailable: string | null = null;
+      let filesUnavailableReason: string | null = null;
       if (scope.thread.projectId !== null) {
         try {
           if (!safety) throw new RestoreRefused("restore_snapshot");
@@ -436,6 +540,7 @@ export function createRpcHandlers(
           if (!(error instanceof RestoreRefused)) throw error;
           if (error.cause) log("file restore preview unavailable", error);
           filesUnavailable = error.message;
+          filesUnavailableReason = error.reason;
         }
       }
       const frozenRestore = journal.frozen(read.requireWorkspace(scope.thread.workspaceId), (owner) =>
@@ -447,6 +552,11 @@ export function createRpcHandlers(
         messages,
         files: frozenRestore ? null : filePlan,
         filesUnavailable: frozenRestore ? new RestoreRefused("restore_frozen").message : filesUnavailable,
+        ...(frozenRestore
+          ? { filesUnavailableReason: "restore_frozen" }
+          : filesUnavailableReason
+            ? { filesUnavailableReason }
+            : {}),
         frozenRestore,
       };
     },
@@ -537,7 +647,7 @@ export function createRpcHandlers(
       }),
     "thread.fork": write(
       "thread.fork",
-      async ({ commandId, threadId, sourceThreadId, throughTurnId, title, asChild }, ctx, identity) => {
+      async ({ commandId, threadId, sourceThreadId, throughTurnId, title, asChild, locale }, ctx, identity) => {
         const read = orchestrator.readModel;
         const source = read.thread(sourceThreadId);
         if (!source) throw new CommandRejected("thread_not_found", `thread ${sourceThreadId} not found`);
@@ -565,6 +675,7 @@ export function createRpcHandlers(
             throughTurnId: through.id,
             title: title.trim(),
             asChild,
+            ...(locale ? { locale } : {}),
             conversations,
           },
         });
@@ -656,7 +767,7 @@ export function createRpcHandlers(
       await sessions.handOffPromoted(threadId, ctx?.authorize);
       return { threadId };
     }),
-    "export.markdown": async ({ directory }, ctx) => {
+    "export.markdown": async ({ directory, locale }, ctx) => {
       if (!isAbsolute(directory)) throw new InvalidRequest("the folder must be an absolute path");
       try {
         const providerNames = new Map(providers.snapshots().map((s) => [s.provider, s.displayName]));
@@ -667,6 +778,7 @@ export function createRpcHandlers(
           providerNames,
           ctx?.authorize,
           resources,
+          locale,
         );
       } catch (error) {
         throw new InvalidRequest(`could not export to ${directory}: ${error instanceof Error ? error.message : error}`);
@@ -682,15 +794,75 @@ export function createRpcHandlers(
       if (child.projectId === null) throw new InvalidRequest("a conversation without a project has no checkpoints");
       return taskChanges(read, checkpoints, task).catch(unavailable);
     },
+    "git.branchInfo": async (params, ctx) => {
+      if (!git) throw new InvalidRequest("git status is not available on this Host");
+      const model = orchestrator.readModel;
+      const projectId = params.projectId;
+      const id = model.project(projectId)?.defaultWorkspaceId;
+      if (!id) throw new InvalidRequest("unknown project");
+      return readCheckout(
+        () => {
+          ctx?.authorize?.();
+          const w = model.requireWorkspace(id);
+          if (
+            model.project(projectId)?.defaultWorkspaceId !== id ||
+            w.environmentId !== orchestrator.environmentId ||
+            w.projectId !== projectId ||
+            w.kind !== "local" ||
+            w.deliveryState === "removed"
+          )
+            throw new InvalidRequest("invalid default project workspace");
+          return workspaceFiles.bind(w).checkout;
+        },
+        (identity) => git.branchInfo(identity),
+      );
+    },
     "git.status": async ({ threadId }) => {
       if (!git) throw new InvalidRequest("git status is not available on this Host");
       const thread = orchestrator.readModel.thread(threadId);
       if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
       if (thread.projectId === null) return null;
       try {
-        return await git.status(await sessions.workingDirectory(thread));
+        return await readGit(threadId, thread.workspaceId, (identity) => git.status(identity));
       } catch (error) {
         throw new InvalidRequest(`cannot read git status: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    "git.watchChanges": async ({ threadId, workspaceId, enabled }, ctx) => {
+      if (!git || !ctx?.setGitWatch) throw new InvalidRequest("Git subscriptions are unavailable");
+      if (!enabled) {
+        ctx.setGitWatch(threadId);
+        return { top: null };
+      }
+      const identity = gitWorkspace(threadId, workspaceId);
+      if (identity.kind !== "git") {
+        ctx.setGitWatch(threadId);
+        return { top: null };
+      }
+      const top = identity.root.realpath;
+      ctx.setGitWatch(threadId, (notify) =>
+        git.watchChanges(identity, () => {
+          files?.invalidate(identity.root.realpath);
+          files?.invalidate(identity.workspaceRoot.realpath);
+          notify(top);
+        }),
+      );
+      return { top };
+    },
+    "git.fileChange": async ({ threadId, workspaceId, path }) => {
+      if (!gitChanges) throw new InvalidRequest("git changes are not available on this Host");
+      try {
+        return await readGit(
+          threadId,
+          workspaceId,
+          (identity) =>
+            gitChanges.fileChange(identity, path, (paths, keys) =>
+              orchestrator.readModel.changeOwners(threadId, paths, keys),
+            ),
+          [path],
+        );
+      } catch (error) {
+        throw new InvalidRequest(`cannot read file change: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
     "git.changes": async ({ threadId }) => {
@@ -701,23 +873,22 @@ export function createRpcHandlers(
       const projectId = thread.projectId;
       if (projectId === null) return { state: "noProject" };
       try {
-        const workspace = read.requireWorkspace(thread.workspaceId);
-        return await gitChanges.changes(
-          await sessions.workingDirectory(thread),
-          (paths, keys) => read.changeOwners(threadId, paths, keys),
-          resolveCheckout(workspace),
+        return await readGit(threadId, thread.workspaceId, (identity) =>
+          gitChanges.changes(identity, (paths, keys) => read.changeOwners(threadId, paths, keys)),
         );
       } catch (error) {
         throw new InvalidRequest(`cannot read git changes: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
-    "git.fileDiff": async ({ threadId, path, oldPath }) => {
+    "git.fileDiff": async ({ threadId, workspaceId, path, oldPath }) => {
       if (!gitChanges) throw new InvalidRequest("git changes are not available on this Host");
-      const thread = orchestrator.readModel.thread(threadId);
-      if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
-      if (thread.projectId === null) throw new InvalidRequest("a conversation without a project has no git changes");
       try {
-        return await gitChanges.fileDiff(await sessions.workingDirectory(thread), path, oldPath ?? null);
+        return await readGit(
+          threadId,
+          workspaceId,
+          (identity) => gitChanges.fileDiff(identity, path, oldPath ?? null),
+          oldPath ? [path, oldPath] : [path],
+        );
       } catch (error) {
         if (error instanceof NotRepository || error instanceof OutsideFolder) throw new InvalidRequest(error.message);
         throw new InvalidRequest(`cannot read the diff: ${error instanceof Error ? error.message : String(error)}`);
@@ -764,6 +935,49 @@ export function createRpcHandlers(
         return {};
       },
     ),
+    "preview.openFile": async ({ threadId, source }, ctx) => {
+      const { previews, view, auth, connectionId } = preview(ctx);
+      auth.authorize(view, ["read"]);
+      const thread = orchestrator.readModel.thread(threadId);
+      if (!thread) throw new Forbidden("unknown preview owner");
+      if (source.kind === "resource") {
+        const file = resources.previewFile(threadId, source.resource);
+        if (!file) throw new Forbidden("uncommitted or unrelated preview resource");
+        return previews.openFile(file, threadId, view, connectionId);
+      }
+      if (source.kind === "workspace") {
+        if (thread.workspaceId !== source.workspaceId) throw new Forbidden("wrong preview workspace");
+        const file = await readWorkspace(threadId, ctx, (bound) => bound.preview(source.path, source.revision));
+        const valid = () => {
+          const current = orchestrator.readModel.thread(threadId);
+          const workspace = orchestrator.readModel.workspace(source.workspaceId);
+          return (
+            current?.workspaceId === source.workspaceId &&
+            current.createdAt === thread.createdAt &&
+            !!workspace &&
+            workspace.deliveryState !== "removed"
+          );
+        };
+        return previews.openFile({ ...file, valid }, threadId, view, connectionId);
+      }
+      if (!ctx?.localDesktop || !auth.isBootstrap(view) || !extras.pickPreviewFile)
+        throw new Forbidden("local desktop required");
+      if (source.kind === "external")
+        return previews.reopenExternal(source.previewSessionId, threadId, view, connectionId);
+      const selected = await extras.pickPreviewFile(source.title);
+      if (!selected) return null;
+      ctx.authorize?.();
+      return previews.openFile(
+        {
+          ...selected,
+          valid: () => orchestrator.readModel.thread(threadId)?.createdAt === thread.createdAt && selected.valid(),
+        },
+        threadId,
+        view,
+        connectionId,
+        true,
+      );
+    },
     "preview.createSession": async (params, ctx) => {
       const { previews, view, connectionId } = preview(ctx);
       return previews.create(params, view, connectionId);
@@ -797,24 +1011,67 @@ export function createRpcHandlers(
         throw new InvalidRequest(`cannot attach ${path}: ${error instanceof Error ? error.message : String(error)}`);
       }
     },
-    "files.search": async ({ threadId, projectId, query, limit }) => {
+    "files.context": async ({ threadId }, ctx) => readWorkspace(threadId, ctx, (f) => f.context()),
+    "files.listDir": async ({ threadId, dir, cursor, limit }, ctx) =>
+      readWorkspace(threadId, ctx, (f) => f.listDir(dir, cursor, limit)),
+    "files.stat": async ({ threadId, path }, ctx) => readWorkspace(threadId, ctx, (f) => f.stat(path)),
+    "files.read": async ({ threadId, path, ifRevision }, ctx) =>
+      readWorkspace(threadId, ctx, (f) => f.read(path, ifRevision)),
+    "files.search": async ({ threadId, projectId, query, limit, fresh }, ctx) => {
       if (!files) throw new InvalidRequest("file search is not available on this Host");
-      let dir: string;
-      let scratch = false;
-      if (threadId !== null) {
-        const thread = orchestrator.readModel.thread(threadId);
-        if (!thread) throw new InvalidRequest(`thread ${threadId} not found`);
-        scratch = orchestrator.readModel.requireWorkspace(thread.workspaceId).kind === "scratch";
-        dir = await sessions.workingDirectory(thread);
-      } else if (projectId !== null) {
-        const project = orchestrator.readModel.project(projectId);
-        if (!project) throw new InvalidRequest(`project ${projectId} not found`);
-        dir = orchestrator.readModel.requireWorkspace(project.defaultWorkspaceId).path;
-      } else {
-        // A new conversation without a project gets its scratch folder when it is created: nothing there yet.
-        return { paths: [], truncated: false };
+      if (threadId === null && projectId === null) return { paths: [], truncated: false };
+      const model = orchestrator.readModel;
+      const get = () => {
+        const thread = threadId !== null ? model.thread(threadId) : undefined;
+        const id =
+          threadId !== null
+            ? thread?.workspaceId
+            : projectId !== null
+              ? model.project(projectId)?.defaultWorkspaceId
+              : undefined;
+        if (!id) throw new InvalidRequest("unknown conversation or project");
+        const workspace = model.requireWorkspace(id);
+        if (
+          workspace.environmentId !== resources.environmentId ||
+          workspace.projectId !== (thread ? thread.projectId : projectId)
+        )
+          throw new InvalidRequest("workspace binding changed");
+        if (thread) sessions.workingPath(thread);
+        return workspace;
+      };
+      const workspace = get();
+      if (threadId !== null && workspace.kind === "scratch") await sessions.workingDirectory(model.thread(threadId)!);
+      ctx?.authorize?.();
+      const before = workspaceFiles.bind(workspace);
+      const initialRoot = fileVersion(workspace.path);
+      const deadline = Date.now() + 500;
+      for (let attempt = 0; ; attempt++) {
+        const version = before.searchVersion();
+        const result = await files.search(
+          workspace.path,
+          query,
+          limit,
+          workspace.kind === "scratch",
+          version,
+          Boolean(fresh) || attempt > 0,
+        );
+        ctx?.authorize?.();
+        const current = get();
+        const after = workspaceFiles.bind(current);
+        if (version === after.searchVersion())
+          return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
+        // Sibling churn can change an ancestor. Discard that listing and use a
+        // fresh cache key. Never retry against a different binding or checkout.
+        if (
+          current.id !== workspace.id ||
+          current.version !== workspace.version ||
+          before.checkout.checkoutId !== after.checkout.checkoutId ||
+          fileVersion(workspace.path) !== initialRoot ||
+          attempt >= 4 ||
+          Date.now() >= deadline
+        )
+          throw new InvalidRequest("workspace checkout changed during file search");
       }
-      return files.search(dir, query, limit, scratch);
     },
     "providers.list": async () => providers.snapshots(),
     "providers.refresh": async ({ provider }) => {
@@ -845,6 +1102,9 @@ export function createRpcHandlers(
           closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
         });
       } catch (error) {
+        if (error instanceof StructuredHostError) {
+          throw new InvalidRequest(error.message, error.reason, error.reasonParams);
+        }
         throw new InvalidRequest(error instanceof Error ? error.message : String(error));
       }
     },
@@ -1003,9 +1263,10 @@ export function createRpcHandlers(
     "thread.history": async ({ threadId, beforeOrdinal, limit }) => {
       const read = orchestrator.readModel;
       if (!read.thread(threadId)) throw new InvalidRequest(`thread ${threadId} not found`);
+      const nativeIds = read.knownNativeThreadIds(threadId);
       for (let items = limit; ; items = Math.ceil(items / 2)) {
         const { sequence: _sequence, ...page } = read.history(threadId, beforeOrdinal, items);
-        page.turns = page.turns.map(viewTurn);
+        page.turns = page.turns.map((turn) => viewTurn(turn, nativeIds));
         // One item always fits: its text is capped at ITEM_TEXT_MAX_LENGTH (≤ 3 MB of UTF-8), tool data far less.
         if (items === 1 || Buffer.byteLength(JSON.stringify(page)) <= HISTORY_PAGE_BYTES) {
           resources.validate(page.items);
@@ -1022,10 +1283,10 @@ export function createRpcHandlers(
       assertProviderAvailable(providers, orchestrator.readModel.thread(id)!.model.provider);
       return { goal: await sessions.getGoal(id) };
     },
-    "thread.goal.clear": async ({ threadId }) => {
+    "thread.goal.clear": async ({ threadId }, ctx) => {
       const id = requireThread(orchestrator, threadId);
       assertProviderAvailable(providers, orchestrator.readModel.thread(id)!.model.provider);
-      await sessions.clearGoal(id);
+      await sessions.clearGoal(id, ctx?.authorize);
       return {};
     },
     "mcp.login": async ({ threadId, server }, ctx) =>
@@ -1081,8 +1342,16 @@ function requireThread(orchestrator: Orchestrator, threadId: string): string {
 }
 
 function assertProviderAvailable(providers: ProviderRegistry, provider: string): void {
-  if (providers.isDisabled(provider)) throw new InvalidRequest(providers.disabledError(provider));
-  if (providers.isUpdating(provider)) throw new InvalidRequest(providers.updatingError(provider));
+  if (providers.isDisabled(provider)) {
+    throw new InvalidRequest(providers.disabledError(provider), "provider_disabled", {
+      name: providers.providerName(provider),
+    });
+  }
+  if (providers.isUpdating(provider)) {
+    throw new InvalidRequest(providers.updatingError(provider), "provider_updating", {
+      name: providers.providerName(provider),
+    });
+  }
 }
 
 /**
@@ -1114,8 +1383,7 @@ function assertCommandProvidersAvailable(
     return;
   }
   if (command.type === "queue.resume") {
-    const first = read.queue(command.threadId)[0];
-    const provider = first?.guest?.model.provider ?? read.thread(command.threadId)?.model.provider;
+    const provider = nextResumedTurnProvider(command, read);
     if (provider) assertProviderAvailable(providers, provider);
     return;
   }
