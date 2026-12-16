@@ -28,6 +28,7 @@ import { spawnSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -37,7 +38,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { notarizeAndStaple, signIdentity } from "./macos-distribution.ts";
+import { notarizeAndStaple, releaseArch, releaseZipName, signIdentity } from "./macos-distribution.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const client = join(root, "apps/client");
@@ -202,7 +203,9 @@ copyFileSync(node, join(hostDir, "node"));
 chmodSync(join(hostDir, "node"), 0o755);
 must("codesign", ["--remove-signature", join(hostDir, "node")]);
 if (process.env.SUCO_STRIP_NODE !== "0") must("strip", ["-x", join(hostDir, "node")]);
+cpSync(join(root, "apps/agent-host/dist/pdf"), join(hostDir, "pdf"), { recursive: true });
 copyFileSync(join(root, "apps/agent-host/dist/host.mjs"), join(hostDir, "host.mjs"));
+copyFileSync(join(root, "apps/agent-host/dist/host-meta.json"), join(hostDir, "host-meta.json"));
 process.stderr.write(`node: ${node}\n`);
 
 copyFileSync(join(iconOut, "Assets.car"), join(built, "Contents/Resources/Assets.car"));
@@ -274,8 +277,8 @@ rmSync(staging, { recursive: true, force: true });
 if (process.env.SUCO_ZIP === "1") {
   step("Archive");
   // The updater's platform names (NSH 0.8.1): an Apple Silicon client looks for `macos-aarch64`.
-  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
-  const zip = join(out, `${config.name}-${config.version}-macos-${arch}.zip`);
+  const arch = releaseArch();
+  const zip = join(out, releaseZipName(config.name, config.version, arch));
   rmSync(zip, { force: true });
   // NSH's zip extractor would keep AppleDouble (._*) entries as ordinary files, breaking the app's signature.
   must("ditto", ["-c", "-k", "--keepParent", "--norsrc", "--noextattr", app, zip]);

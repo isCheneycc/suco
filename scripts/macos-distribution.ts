@@ -3,6 +3,36 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
+export type ReleaseArch = "aarch64" | "x86_64";
+
+/** Maps Node's `process.arch` (or an already-normalized release arch) to NSH's macOS updater architecture name. */
+export function releaseArch(arch: string = process.arch): ReleaseArch {
+  if (arch === "arm64" || arch === "aarch64") return "aarch64";
+  if (arch === "x64" || arch === "x86_64") return "x86_64";
+  throw new Error(`Unsupported macOS release architecture: ${arch}`);
+}
+
+export function releasePlatformKey(arch: ReleaseArch): string {
+  return `macos-${arch}`;
+}
+
+export function releaseZipName(name: string, version: string, arch: ReleaseArch): string {
+  return `${name}-${version}-${releasePlatformKey(arch)}.zip`;
+}
+
+export function releaseDmgName(zipName: string): string {
+  const base = basename(zipName);
+  return base.endsWith(".zip") ? `${base.slice(0, -4)}.dmg` : `${base}.dmg`;
+}
+
+export function releaseTag(version: string): string {
+  return `v${version}`;
+}
+
+export function releaseBaseUrl(repo: string, tag: string): string {
+  return `https://github.com/${repo}/releases/download/${tag}`;
+}
+
 export function signIdentity(): string {
   if (process.env.SUCO_SIGN_ID) return process.env.SUCO_SIGN_ID;
   const listed = spawnSync("security", ["find-identity", "-v", "-p", "codesigning"], { encoding: "utf8" }).stdout ?? "";
@@ -49,7 +79,7 @@ export function notarizeAndStaple({
 /** Build the installer from the updater archive so both always deliver the same signed app. */
 export function createReleaseDmg({ zip, name, profile }: { zip: string; name: string; profile: string }): string {
   const dir = dirname(zip);
-  const filename = `${basename(zip, ".zip")}.dmg`;
+  const filename = releaseDmgName(zip);
   const work = mkdtempSync(join(dir, ".dmg-"));
   try {
     const contents = join(work, "contents");

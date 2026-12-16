@@ -5,7 +5,16 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import config from "../apps/client/nsh.json" with { type: "json" };
-import { createReleaseDmg } from "./macos-distribution.ts";
+import { createReleaseDmg, releaseArch, releaseBaseUrl, releaseTag, releaseZipName } from "./macos-distribution.ts";
+import {
+  formatPublishCommand,
+  formatVerificationIssues,
+  formatVerificationSummary,
+  validateReleaseManifest,
+  verifyPostbuildGitState,
+  verifyPrebuildGitAndRemote,
+  verifyReleaseArtifacts,
+} from "./verify-release.ts";
 
 const [notesPath, ...extraArgs] = process.argv.slice(2);
 if (!notesPath || extraArgs.length) throw new Error("Usage: pnpm release:macos <release-notes.md>");
@@ -15,10 +24,38 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const client = join(root, "apps/client");
 const out = join(client, ".nsh/dist.noindex");
 const key = resolve(process.env.SUCO_UPDATER_KEY ?? join(homedir(), ".config/suco/updater.secret"));
-const repo = config.updater.github;
 const profile = process.env.SUCO_NOTARY_PROFILE?.trim();
 if (!profile) throw new Error("Set SUCO_NOTARY_PROFILE to your notarytool keychain profile");
-const tag = `v${config.version}`;
+
+// 1a. Pre-build offline manifest field check (defer tag/version ordering to authoritative remote check in 1b).
+const manifestCheck = validateReleaseManifest(config, { cwd: root, skipLocalTagCheck: true });
+if (!manifestCheck.ok || !manifestCheck.manifest) {
+  for (const warning of manifestCheck.warnings) {
+    process.stderr.write(`! ${warning}\n`);
+  }
+  process.stderr.write(
+    `发版前清单检查失败，已中止构建且不输出发布命令：\n${formatVerificationIssues(manifestCheck.issues)}\n`,
+  );
+  process.exit(1);
+}
+
+const manifest = manifestCheck.manifest;
+const repo = manifest.updater.github;
+const tag = releaseTag(manifest.version);
+const arch = releaseArch();
+
+// 1b. Pre-build Git state, origin/main sync, and remote tag/Release conflict check (read-only).
+const prebuildCheck = verifyPrebuildGitAndRemote({ cwd: root, manifest });
+for (const warning of prebuildCheck.warnings) {
+  process.stderr.write(`! ${warning}\n`);
+}
+if (!prebuildCheck.ok || !prebuildCheck.targetCommitSha) {
+  process.stderr.write(
+    `发版前 Git 与远端冲突检查失败（状态：${prebuildCheck.remoteStatus}），已中止构建且不输出发布命令：\n${formatVerificationIssues(prebuildCheck.issues)}\n`,
+  );
+  process.exit(1);
+}
+const targetCommitSha = prebuildCheck.targetCommitSha;
 
 execFileSync(process.execPath, [join(root, "scripts/package-macos.ts")], {
   stdio: "inherit",
@@ -31,10 +68,11 @@ execFileSync(process.execPath, [join(root, "scripts/package-macos.ts")], {
 });
 
 const dir = mkdtempSync(join(out, `release-${tag}-`));
-const zip = `${config.name}-${config.version}-macos-${process.arch === "arm64" ? "aarch64" : "x86_64"}.zip`;
+const zip = releaseZipName(manifest.name, manifest.version, arch);
 copyFileSync(join(out, zip), join(dir, zip));
-const dmg = createReleaseDmg({ zip: join(dir, zip), name: config.name, profile });
-writeFileSync(join(dir, "release-notes.md"), notes);
+const dmg = createReleaseDmg({ zip: join(dir, zip), name: manifest.name, profile });
+const notesFile = "release-notes.md";
+writeFileSync(join(dir, notesFile), notes);
 execFileSync(
   "nsh",
   [
@@ -45,30 +83,57 @@ execFileSync(
     "--key",
     key,
     "--notes",
-    "release-notes.md",
+    notesFile,
     "--base-url",
-    `https://github.com/${repo}/releases/download/${tag}`,
+    releaseBaseUrl(repo, tag),
   ],
   { cwd: dir, stdio: "inherit" },
 );
 
-const args = [
-  "gh",
-  "release",
-  "create",
+// 2a. Post-build Git integrity check: ensure HEAD === targetCommitSha and worktree remained clean during build.
+const postbuildGit = verifyPostbuildGitState({ cwd: root, expectedCommitSha: targetCommitSha });
+if (!postbuildGit.ok) {
+  process.stderr.write(
+    `\n构建期间本地 Git 状态发生变化，已拦截发布命令（未修改任何产物）：\n${formatVerificationIssues(postbuildGit.issues)}\n`,
+  );
+  process.exit(1);
+}
+
+// 2b. Post-build read-only consistency & Ed25519 signature check over this exact release directory.
+const verification = verifyReleaseArtifacts({
+  releaseDir: dir,
+  zipName: zip,
+  dmgName: basename(dmg),
   tag,
-  "--repo",
+  title: tag,
+  manifest,
+  arch,
+  notesFile,
+});
+
+if (!verification.ok) {
+  process.stderr.write(
+    `\n发版产物一致性检查失败，已拦截发布命令（未修改任何产物）：\n${formatVerificationIssues(verification.issues)}\n`,
+  );
+  process.exit(1);
+}
+
+const publishCommand = formatPublishCommand({
+  dir,
+  tag,
   repo,
-  "--title",
-  tag,
-  "--notes-file",
-  "release-notes.md",
-  basename(dmg),
-  zip,
-  "latest.json",
-  "latest.json.sig",
-];
-const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+  targetCommitSha,
+  title: tag,
+  notesFile,
+  dmgName: basename(dmg),
+  zipName: zip,
+  verification,
+});
+if (!publishCommand) {
+  process.stderr.write("\n发版产物或提交目标校验未通过，拒绝输出发布命令。\n");
+  process.exit(1);
+}
+
 process.stdout.write(
-  `\n${readFileSync(join(dir, "latest.json"), "utf8")}\n\n核对清单后发布：\ncd ${quote(dir)} && ${args.map(quote).join(" ")}\n`,
+  `\n${formatVerificationSummary(verification)}\n  目标提交: ${targetCommitSha}\n\n${readFileSync(join(dir, "latest.json"), "utf8")}\n\n核对清单后发布：\n${publishCommand}\n`,
 );

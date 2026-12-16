@@ -10,9 +10,11 @@
     "lint": "oxlint",
     "fmt": "oxfmt",
     "fmt:check": "oxfmt --check",
+    "i18n:check": "node scripts/check-locales.ts",
     "typecheck": "tsc -p tsconfig.json && pnpm -r typecheck",
-    "test": "pnpm -r test",
-    "check": "pnpm lint && pnpm fmt:check && pnpm typecheck && pnpm test && pnpm build"
+    "test:scripts": "node --test \"scripts/**/*.test.ts\"",
+    "test": "pnpm test:scripts && pnpm -r test",
+    "check": "pnpm lint && pnpm fmt:check && pnpm i18n:check && pnpm typecheck && pnpm test && pnpm build"
   },
   "dependencies": {
     "@suco/protocol": "workspace:*"
