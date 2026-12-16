@@ -53,31 +53,43 @@
 
 ### 环境要求
 
-- Node.js `^24.11.0 || >=26.0.0`（打包 `.app` 时需提供官方签名的 Node 24 二进制）
+**日常开发：**
+
+- Node.js `^24.11.0 || >=26.0.0`
 - pnpm `12.26` · NSH `0.9.0`（与 `apps/client/nsh.json` 锁定版本一致）
 - Rust 工具链（`cargo`，用于编译原生扩展 `apps/client/ext/suco-native`）
-- 打包 macOS 应用另需 NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+
 
-### 常用命令
+**按需打包 `.app` 额外条件：**
+
+- 官方签名的 Node 24 二进制（通过 `SUCO_NODE_BIN` 指定）
+- NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+
+
+### 贡献者默认流程
 
 ```bash
-# 安装依赖
+# 1. 安装依赖
 pnpm install
 
-# 启动开发环境（运行 NSH 客户端并自动拉起本地 Agent Host）
+# 2. 启动开发环境（运行 NSH 客户端并自动拉起本地 Agent Host，开发数据隔离在 .suco-dev/）
 pnpm dev
 
-# 运行全量检查（lint、格式检查、类型检查、测试、构建）
+# 3. 运行全量检查（lint、格式检查、国际化检查、类型检查、测试、构建）
 pnpm check
 
-# 构建 macOS 应用包（apps/client/.nsh/dist.noindex/Suco.app）
-SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos
+# 4.（按需）打包隔离验证版（输出到 apps/client/.nsh/dist-verify.noindex/Suco Verify.app，数据隔离在 ~/.suco-verify/）
+SUCO_VERIFY=1 SUCO_SIGN_ID=- SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos
 ```
 
-<details>
-<summary>打包环境变量与项目目录结构</summary>
+> **数据目录提示**：不带 `SUCO_VERIFY=1` 的普通正式构建会读写 `~/.suco/`（与日常正式安装的 `Suco.app` 共用数据目录）。本地开发和验证请优先使用 `pnpm dev`（`.suco-dev/`）或带 `SUCO_VERIFY=1` 的隔离验证包（`~/.suco-verify/`）。
 
-常用打包环境变量包括 `SUCO_NODE_BIN`、`SUCO_SIGN_ID`、`SUCO_NOTARY_PROFILE`、`SUCO_ZIP=1` 与 `SUCO_VERIFY=1`，详见 [`scripts/package-macos.ts`](scripts/package-macos.ts) 顶部注释。
+<details>
+<summary>维护者发布流程与项目目录结构</summary>
+
+正式应用打包、签名、公证与发布属于维护者流程，详见 [`scripts/package-macos.ts`](scripts/package-macos.ts) 与 [`scripts/release-macos.ts`](scripts/release-macos.ts)：
+
+- **正式打包**：`SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos`（输出到 `apps/client/.nsh/dist.noindex/Suco.app`，读写 `~/.suco/`）
+- **签名与公证变量**：`SUCO_SIGN_ID`（签名证书身份，`-` 为 ad hoc）、`SUCO_NOTARY_PROFILE`（`notarytool` 公证 profile）、`SUCO_ZIP=1`（生成更新用 zip 归档）
+- **正式发版**：`pnpm release:macos <release-notes.md>`（生成已签名并公证的更新 zip、安装用 DMG 与更新清单）
 
 ```text
 apps/
