@@ -13,6 +13,7 @@ import { currentLocale, tr } from "./i18n.ts";
 
 export type ProviderCapabilities = ProviderSnapshot["capabilities"];
 export type ProviderSkillPrefix = ProviderCapabilities["skillPrefix"];
+export type ProviderSkillPosition = NonNullable<ProviderCapabilities["skillPosition"]>;
 export type ProviderAccent = ProviderCapabilities["accent"];
 
 const DEFAULT_CAPABILITIES: ProviderCapabilities = {
@@ -22,6 +23,7 @@ const DEFAULT_CAPABILITIES: ProviderCapabilities = {
   promptSuggestions: false,
   ultracode: false,
   skillPrefix: "/",
+  skillPosition: "anywhere",
   directGoalClear: false,
   accent: "foreground",
   mcpStatus: true,
@@ -63,6 +65,22 @@ export function providerSkillPrefix(
   snapshots?: readonly ProviderSnapshot[] | null,
 ): ProviderSkillPrefix {
   return providerCapabilities(provider, snapshots).skillPrefix;
+}
+
+/** Where native skills (`kind: "skill"`) trigger reliably (`"anywhere"` or `"leading"`). */
+export function providerSkillPosition(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): ProviderSkillPosition {
+  return providerCapabilities(provider, snapshots).skillPosition ?? "anywhere";
+}
+
+/** Whether the provider uses project-relative `@.agents/skills/<name>/SKILL.md` file references (declared by adapter). */
+export function providerSupportsSkillFileReferences(
+  provider: ProviderId | null | undefined,
+  snapshots?: readonly ProviderSnapshot[] | null,
+): boolean {
+  return providerCapabilities(provider, snapshots).skillFileReferences === true;
 }
 
 /** Brand text accent for model mentions and delegation headers (`primary` or `foreground`). */

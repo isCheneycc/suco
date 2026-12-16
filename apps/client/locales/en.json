@@ -1621,7 +1621,11 @@
     "switchModeA11y": "Switch mode: %{mode}",
     "searchingFiles": "Searching files…",
     "loadingCommands": "Loading commands…",
+    "loadingSkills": "Loading skills…",
+    "emptySkills": "No skills available",
+    "commandsUnauthorized": "Sign in to load commands and skills: %{error}",
     "commandsLoadFailed": "Failed to load commands: %{error}",
+    "leadingOnlyHint": "Start only",
     "fileSearchFailed": "File search failed: %{error}",
     "truncatedHint": "Showing partial results; keep typing to narrow down",
     "tabSwitchMode": "Tab to switch mode",
@@ -1774,6 +1778,15 @@
     "heldPermissionChanged": {
       "one": "Permission changed; %{count} queued message paused pending confirmation",
       "other": "Permission changed; %{count} queued messages paused pending confirmation"
+    },
+    "pausedSkillProviderChanged": "Paused · Model switched",
+    "heldSkillProviderChanged": {
+      "one": "Model switched; %{count} queued message with skills paused — switch back or edit to re-select",
+      "other": "Model switched; %{count} queued messages with skills paused — switch back or edit to re-select"
+    },
+    "heldSkillProviderChangedNamed": {
+      "one": "Model switched; %{count} queued message with %{provider} skills paused — switch back to %{provider} or edit to re-select",
+      "other": "Model switched; %{count} queued messages with %{provider} skills paused — switch back to %{provider} or edit to re-select"
     },
     "resumeSending": "Resume",
     "clear": "Clear"
@@ -1957,7 +1970,23 @@
     "placeholderIdle": "Describe what you want to do",
     "addAttachment": "Attach files",
     "mentionFile": "Mention file",
-    "mentionModelOrFile": "Mention model or file"
+    "mentionModelOrFile": "Mention model or file",
+    "skillLoading": "Checking available skills for the current model…",
+    "skillLoadFailed": "Could not load skills for the current model: %{error}",
+    "skillUnauthorized": "Sign in to the current model to verify selected skills: %{error}",
+    "skillUnavailable": "The current model is unavailable to verify selected skills: %{error}",
+    "skillMissing": "Skill \"%{name}\" is not available for the current model. Re-select or remove it.",
+    "skillAmbiguous": "Could not confirm whether skill \"%{name}\" matches the current model. Re-select or remove it.",
+    "skillLeadingOnly": "The current model only triggers skill \"%{name}\" at the start of the message. Move it to the start or remove it.",
+    "skillMoveToStart": "Move to start",
+    "skillReselect": "Re-select",
+    "skillReselectFilter": "Filter skills…",
+    "skillRemove": "Remove",
+    "skillIssueCount": " (%{count} issues)",
+    "skillLimitReached": "Up to %{max} skills per message",
+    "skillTooMany": "%{count} skills referenced (limit %{max}); remove extras before sending",
+    "skillSendBlocked": "Resolve the skill notice in the composer before sending",
+    "skillLeadingOnlyToast": "This model only triggers this skill at the start of a regular paragraph"
   },
   "messageList": {
     "sideEmptyHint": "Based on this session's history; read-only by default",
@@ -1995,6 +2024,7 @@
     "collapseReasoning": "Collapse reasoning: %{preview}",
     "expandReasoning": "Expand reasoning: %{preview}",
     "toolCallA11y": "Tool call: %{summary}",
+    "skillA11y": "Skill: %{name}",
     "copyFailed": "Copy failed",
     "copied": "Copied",
     "modelSawSteer": "Seen by %{model}",

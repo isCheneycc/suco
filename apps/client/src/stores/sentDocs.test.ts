@@ -29,3 +29,11 @@ test("a sent document comes back while the message is still what was sent; the o
     "remembered again: the newest",
   );
 });
+
+test("recalledDoc invalidates cache when skills metadata changed even if text matches", () => {
+  const skill = [{ start: 0, end: 7, name: "deploy", invocation: { kind: "skill" as const, source: "repo" } }];
+  const list = rememberDoc([], { id: "m1", doc: { ok: true }, text: "$deploy", references: [], skills: skill }, 4);
+  assert.deepEqual(recalledDoc(list, "m1", "$deploy", [], skill), { ok: true });
+  assert.equal(recalledDoc(list, "m1", "$deploy", [], []), null, "dropped skills must miss cache");
+  assert.equal(recalledDoc(list, "m1", "$deploy", [], undefined), null, "undefined skills must miss cache");
+});

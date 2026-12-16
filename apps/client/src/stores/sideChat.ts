@@ -7,8 +7,21 @@ import { untitledSession } from "./sidebarModel.ts";
 
 /** `/side 问题` or `/btw 问题` (the whole message): the question, `""` for the command alone; `null`: not one. */
 export function parseSideCommand(text: string): string | null {
-  const match = /^\/(?:side|btw)(?:\s+([\s\S]*))?$/.exec(text.trim());
-  return match ? (match[1] ?? "").trim() : null;
+  return parseSideCommandParts(text)?.question ?? null;
+}
+
+/**
+ * Parses `/side <question>` or `/btw <question>` together with the exact UTF-16 start offset of `question` inside
+ * `text`, so explicit skill spans can be shifted deterministically without common-prefix `/` ambiguity.
+ */
+export function parseSideCommandParts(text: string): { question: string; offset: number } | null {
+  const match = /^(\s*\/(?:side|btw))(?:\s+([\s\S]*?))?\s*$/i.exec(text);
+  if (!match) return null;
+  const question = match[2] ?? "";
+  if (question === "") return { question: "", offset: text.length };
+  const afterCmd = match[1]!.length;
+  const leadingWs = /^\s+/.exec(text.slice(afterCmd))?.[0].length ?? 0;
+  return { question, offset: afterCmd + leadingWs };
 }
 
 export type SideAutoSendPlan =

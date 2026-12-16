@@ -5,9 +5,10 @@ import { Button as BaseButton } from "nsh/base";
 import type { QueueEntry } from "@suco/protocol";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
-import type { QueuedStatus } from "../../stores/conversation.ts";
-import { orchestration } from "../../stores/host.ts";
+import { classifyHeldQueue, isQueueEntrySkillMismatch, type QueuedStatus } from "../../stores/conversation.ts";
+import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
+import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
 import { editQueuedInComposer } from "./Composer.tsx";
@@ -91,11 +92,27 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   const mine = () => entry().origin === "user";
   const archived = () => (orchestration().threads.get(entry().threadId)?.archivedAt ?? null) !== null;
   const model = () => workingModel(entry().threadId);
+  const threadProvider = () => orchestration().threads.get(entry().threadId)?.model.provider;
+  const activeTurn = () => orchestration().activeTurns.get(entry().threadId);
+  const skillMismatch = () => isQueueEntrySkillMismatch(entry(), threadProvider());
+  const canSteerActiveTurn = () => {
+    const turn = activeTurn();
+    if (!turn) return false;
+    const guest = entry().guest;
+    if (turn.guest === null || guest === null) {
+      if (turn.guest !== null || guest !== null) return false;
+    } else if (turn.guest.model.provider !== guest.model.provider || turn.guest.model.model !== guest.model.model) {
+      return false;
+    }
+    return !isQueueEntrySkillMismatch(entry(), turn.model.provider);
+  };
   const steering = () => props.status === "steering";
   const status = () =>
     props.status === "steering"
       ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
-      : statusText(props.status);
+      : props.status === "paused" && skillMismatch()
+        ? t("queued.pausedSkillProviderChanged")
+        : statusText(props.status);
   return (
     <View class="group w-full min-w-0 gap-2">
       <UserMessage
@@ -105,13 +122,18 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
         fromParent={entry().origin === "agent"}
         references={mine() ? entry().references : []}
         resources={entry().resources}
-        provider={guestModel()?.provider ?? orchestration().threads.get(entry().threadId)?.model.provider}
+        skills={mine() ? entry().skills : undefined}
+        provider={guestModel()?.provider ?? threadProvider()}
         waiting
       />
       <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
         <If when={mine() && !steering() && !archived()}>
           <View
-            class={`shrink-0 flex-row gap-1.5 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
+            class={`shrink-0 flex-row gap-1.5 ${
+              props.status === "paused" && skillMismatch()
+                ? "opacity-100"
+                : `opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`
+            }`}
             focusWithinStyle={{ opacity: 1 }}
           >
             <IconButton
@@ -146,7 +168,13 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
           <Icon name={steering() ? "steer" : "clock"} size={12} class="text-faint" />
           <Text class={`min-w-0 shrink ${uiText(12.5)} text-faint`}>{status()}</Text>
         </View>
-        <If when={mine() && !steering() && !archived() && !isSlashCommand(entry().text) ? model() : null}>
+        <If
+          when={
+            mine() && !steering() && !archived() && canSteerActiveTurn() && !isSlashCommand(entry().text)
+              ? model()
+              : null
+          }
+        >
           {(name) => (
             <BaseButton
               accessibilityLabel={t("queued.steerModel", { model: name() })}
@@ -164,12 +192,16 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
 }
 
 /**
- * The queue held after a stop or a Host restart: go on, or clear the held messages the user queued (undoable:
- * they come back held). A held task message stays; stopping its task withdraws it.
+ * The queue held after a stop, a Host restart, or a skill-provider switch: go on when resumable entries exist,
+ * guide the user to switch back or edit when entries are blocked by `skill_provider_changed`, or clear the held
+ * messages the user queued (undoable: they come back held). A held task message stays; stopping its task withdraws it.
  */
 export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[] }) {
-  const archived = () => (orchestration().threads.get(props.threadId)?.archivedAt ?? null) !== null;
+  const thread = () => orchestration().threads.get(props.threadId);
+  const archived = () => (thread()?.archivedAt ?? null) !== null;
   const clearable = () => props.held.filter((e) => e.origin === "user");
+  const heldInfo = () => classifyHeldQueue(props.held, thread()?.model.provider, thread()?.permissionMode);
+  const firstBlockedUserEntry = () => heldInfo().skillBlocked.find((e) => e.origin === "user") ?? null;
   const clear = async () => {
     const removed: QueueEntry[] = [];
     for (const e of clearable()) if (await removeQueued(props.threadId, e.id)) removed.push(e);
@@ -179,26 +211,66 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
     });
   };
   const heldText = () => {
-    const threadMode = orchestration().threads.get(props.threadId)?.permissionMode;
-    return props.held.some(
-      (e) =>
-        e.pauseReason === "permission_changed" ||
-        (e.expectedPermissionMode != null && threadMode != null && e.expectedPermissionMode !== threadMode),
-    )
-      ? tp("queued.heldPermissionChanged.one", "queued.heldPermissionChanged.other", props.held.length)
-      : tp("queued.heldCount.one", "queued.heldCount.other", props.held.length);
+    const info = heldInfo();
+    if (info.skillBlocked.length > 0 && info.resumable.length === 0) {
+      if (info.blockedProvider) {
+        return tp(
+          "queued.heldSkillProviderChangedNamed.one",
+          "queued.heldSkillProviderChangedNamed.other",
+          info.skillBlocked.length,
+          { provider: providerDisplayName(info.blockedProvider, providers()) },
+        );
+      }
+      return tp(
+        "queued.heldSkillProviderChanged.one",
+        "queued.heldSkillProviderChanged.other",
+        info.skillBlocked.length,
+      );
+    }
+    if (info.permissionChanged) {
+      return tp("queued.heldPermissionChanged.one", "queued.heldPermissionChanged.other", props.held.length);
+    }
+    if (info.skillBlocked.length > 0) {
+      if (info.blockedProvider) {
+        return tp(
+          "queued.heldSkillProviderChangedNamed.one",
+          "queued.heldSkillProviderChangedNamed.other",
+          info.skillBlocked.length,
+          { provider: providerDisplayName(info.blockedProvider, providers()) },
+        );
+      }
+      return tp(
+        "queued.heldSkillProviderChanged.one",
+        "queued.heldSkillProviderChanged.other",
+        info.skillBlocked.length,
+      );
+    }
+    return tp("queued.heldCount.one", "queued.heldCount.other", props.held.length);
   };
   return (
     <View class="flex-row flex-wrap items-center justify-center gap-1 py-1">
       <Text class={`${uiText("xs")} text-faint`}>{heldText()}</Text>
       <If when={!archived()}>
-        <BaseButton
-          accessibilityLabel={t("queued.resumeSending")}
-          onPress={() => void resumeQueue(props.threadId)}
-          class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
-        >
-          <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.resumeSending")}</Text>
-        </BaseButton>
+        <If when={heldInfo().resumable.length > 0}>
+          <BaseButton
+            accessibilityLabel={t("queued.resumeSending")}
+            onPress={() => void resumeQueue(props.threadId)}
+            class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+          >
+            <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.resumeSending")}</Text>
+          </BaseButton>
+        </If>
+        <If when={heldInfo().resumable.length === 0 ? firstBlockedUserEntry() : null}>
+          {(blocked) => (
+            <BaseButton
+              accessibilityLabel={t("queued.edit")}
+              onPress={() => void editQueuedInComposer(blocked())}
+              class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+            >
+              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.edit")}</Text>
+            </BaseButton>
+          )}
+        </If>
         <If when={clearable().length > 0}>
           <BaseButton
             accessibilityLabel={t("queued.clear")}

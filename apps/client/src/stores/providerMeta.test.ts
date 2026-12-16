@@ -20,6 +20,7 @@ import {
   providerNativeModeLabel,
   providerPermissionOverride,
   providerSkillPrefix,
+  providerSupportsSkillFileReferences,
   providerUpdateButtonLabel,
   updatableProviders,
 } from "./providerMeta.ts";
@@ -458,4 +459,26 @@ test("formatProviderUpdateReason and formatProviderUpdateError translate all str
     ),
     "HTTP 503 (https://registry.npmjs.org)",
   );
+});
+
+test("V4: providerSupportsSkillFileReferences returns true only when declared by adapter capability (excludes Claude Code)", () => {
+  const withAgy: ProviderSnapshot[] = [
+    ...SNAPSHOTS,
+    {
+      ...SNAPSHOTS[2]!,
+      provider: "antigravity",
+      displayName: "Antigravity",
+      capabilities: {
+        ...SNAPSHOTS[2]!.capabilities,
+        skillPrefix: "/",
+        skillPosition: "leading",
+        skillFileReferences: true,
+      },
+    },
+  ];
+  assert.equal(providerSupportsSkillFileReferences("antigravity", withAgy), true);
+  assert.equal(providerSupportsSkillFileReferences("claude", withAgy), false);
+  assert.equal(providerSupportsSkillFileReferences("codex", withAgy), false);
+  assert.equal(providerSupportsSkillFileReferences("unknown", withAgy), false);
+  assert.equal(providerSupportsSkillFileReferences("antigravity", null), false);
 });

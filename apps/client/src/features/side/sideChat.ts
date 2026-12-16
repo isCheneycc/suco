@@ -4,7 +4,7 @@
 // brought back to its owner conversation as the user's message, or the whole side chat turned into a child
 // conversation in the sidebar.
 import { randomUUID } from "crypto";
-import type { ResourceRef } from "@suco/protocol";
+import type { MessageSkillMention, ResourceRef } from "@suco/protocol";
 import { untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -42,7 +42,7 @@ async function shown(threadId: string): Promise<boolean> {
  */
 export async function openSideChat(
   ownerThreadId: string,
-  options: { question?: string; resources?: ResourceRef[] } = {},
+  options: { question?: string; resources?: ResourceRef[]; skills?: readonly MessageSkillMention[] } = {},
 ): Promise<{ opened: false; sent: false } | { opened: true; sent: boolean; sideThreadId: string }> {
   // The panel belongs to the conversation in the main view (a delegation's child in the panel may open its own).
   const failed = { opened: false, sent: false } as const;
@@ -73,6 +73,11 @@ export async function openSideChat(
   showWorkbenchTab({ kind: "side", sourceThreadId: ownerThreadId, targetThreadId: sideThreadId });
   const question = options.question?.trim() ?? "";
   const resources = options.resources ?? [];
+  const skills = options.skills ?? [];
+  if (skills.some((s) => s.invocation.provider && s.invocation.provider !== sideThread.model.provider)) {
+    showToast(t("composer.skillSendBlocked"), { tone: "error" });
+    return { opened: true, sent: false, sideThreadId };
+  }
   const plan = sideAutoSendPlan(question, resources.length, sideThread.permissionMode);
   if (plan.kind === "none") return { opened: true, sent: true, sideThreadId };
   if (plan.kind === "send") {
@@ -88,6 +93,7 @@ export async function openSideChat(
         false,
         null,
         plan.expectedPermissionMode,
+        skills,
       ),
     };
   }
@@ -121,6 +127,13 @@ export async function openSideChat(
     return { opened: true, sent: false, sideThreadId };
   }
   if (decision.kind !== "send") return { opened: true, sent: false, sideThreadId };
+  if (
+    currentSide &&
+    skills.some((s) => s.invocation.provider && s.invocation.provider !== currentSide.model.provider)
+  ) {
+    showToast(t("composer.skillSendBlocked"), { tone: "error" });
+    return { opened: true, sent: false, sideThreadId };
+  }
   return {
     opened: true,
     sideThreadId,
@@ -133,6 +146,7 @@ export async function openSideChat(
       false,
       null,
       decision.expectedPermissionMode,
+      skills,
     ),
   };
 }
@@ -165,6 +179,7 @@ export async function bringBackToMain(sideThreadId: string, reply: string, expec
       text: bringBackText(reply),
       resources: [],
       references: [],
+      skills: [],
     });
     showToast(target.isMain ? t("side.bringBackSuccess") : t("side.bringBackSuccessTarget", { target: target.label }));
   } catch (error) {

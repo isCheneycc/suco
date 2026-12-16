@@ -4,6 +4,7 @@ import { AlertDialog } from "nsh/base";
 import type {
   ResourceRef,
   ClientCommand,
+  MessageSkillMention,
   ModelSelection,
   PermissionMode,
   ProviderId,
@@ -118,9 +119,12 @@ export async function sendMessage(
   modelOverride: ModelSelection | null = null,
   /** Optional atomic guard: Host rejects if the thread's permissionMode changed. */
   expectedPermissionMode?: PermissionMode,
+  /** Explicitly selected skill mentions (`[]` for none; distinguishes new messages from legacy records). */
+  skills: readonly MessageSkillMention[] = [],
 ): Promise<boolean> {
   const current = deviceCache.capture();
   const messageId = newId();
+  const skillList = [...skills];
   const sent = await run(
     {
       type: "thread.sendMessage",
@@ -129,13 +133,14 @@ export async function sendMessage(
       text,
       resources,
       references,
+      skills: skillList,
       ...(steer ? { steer } : {}),
       ...(modelOverride ? { modelOverride } : {}),
       ...(expectedPermissionMode !== undefined ? { expectedPermissionMode } : {}),
     },
     t("session.sendFailed"),
   );
-  if (current() && sent && doc !== undefined) rememberSentDoc(messageId, doc, text, references);
+  if (current() && sent && doc !== undefined) rememberSentDoc(messageId, doc, text, references, skillList);
   return sent;
 }
 
@@ -174,6 +179,7 @@ export async function startConversation(
   /** Another model that answers the first message alone (a single `@` locked to reply in place). */
   modelOverride: ModelSelection | null = null,
   isolation: ReturnType<typeof createWorktreeIntent> | null = null,
+  skills: readonly MessageSkillMention[] = [],
 ): Promise<string | null> {
   const current = deviceCache.capture();
   let binding: { workspaceId: string } | undefined;
@@ -258,6 +264,7 @@ export async function startConversation(
     false,
     modelOverride,
     isolation ? permissionMode : undefined,
+    skills,
   ))
     ? threadId
     : null;

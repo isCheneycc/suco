@@ -2,7 +2,9 @@
 // it: the editor keeps picked entries as inline tags, and a message is its text with each tag written out the way
 // the provider understands it.
 import {
+  isSafeRelativeSkillPath,
   type MentionMode,
+  type MessageSkillMention,
   type ModelInfo,
   modelMention,
   MODEL_MENTION_PATTERN,
@@ -11,7 +13,9 @@ import {
   type NativeCommand,
   PICKED_MODEL_PATTERN,
   type ProviderId,
+  SKILL_DESCRIPTION_MAX_LENGTH,
   threadReference,
+  validateMessageSkillMentions,
 } from "@suco/protocol";
 import { fuzzyFilter } from "@suco/shared";
 import type { ProviderSkillPrefix } from "../../stores/providerMeta.ts";
@@ -26,9 +30,9 @@ export interface ComposerTag {
   kind: "command" | "skill" | "file" | "model" | "thread";
   /** What the message says for it (`/review`, `$deploy`, `@src/host.ts`). */
   text: string;
-  /** What the tag shows. */
+  /** What the tag shows. For `skill`: canonical name without `$`/`/` prefix or path. */
   label: string;
-  /** Shown over the tag: a file's full path, a command's description (a tag can be looked at). */
+  /** Shown over the tag: a file's full path, a command/skill's description (a tag can be looked at). */
   detail: string;
   /** `thread` tags: the conversation named. */
   threadId?: string;
@@ -38,6 +42,18 @@ export interface ComposerTag {
    * the lock again.
    */
   restored?: boolean;
+  /** `skill` tags: canonical skill name (without prefix/path). */
+  skillName?: string;
+  /** `skill` tags: invocation kind (`"skill"` vs project-relative `"skillFile"`). */
+  skillKind?: "skill" | "skillFile";
+  /** `skill` tags: provider-reported source (`"repo"`, `"project"`, `"user"`, pluginId…). */
+  skillSource?: string | null;
+  /** `skill` tags: project-relative path when `skillKind === "skillFile"`. */
+  skillPath?: string | null;
+  /** `skill` tags: Host-computed opaque file identity (in-memory/draft only, never persisted on messages). */
+  skillIdentity?: string | null;
+  /** `skill` tags: provider active when this tag was picked or last resolved. */
+  skillProvider?: ProviderId | null;
 }
 
 /** What one of Suco's own commands does; picked from the menu, it acts at once and sends nothing. */
@@ -233,12 +249,15 @@ export function skillText(skillPrefix: ProviderSkillPrefix, name: string): strin
   return `${skillPrefix}${name}`;
 }
 
-function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): MenuEntry {
+function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand, provider?: ProviderId): MenuEntry {
   const text = skillText(skillPrefix, command.name);
   const baseDetail = command.description || tr("composerMenu.skillFallback");
   return {
     kind: "tag",
-    key: `skill:${command.name}`,
+    key:
+      command.kind === "skillFile"
+        ? `skillFile:${command.name}:${command.path}`
+        : `skill:${command.name}:${command.source ?? ""}`,
     label: command.argumentHint ? `${text} ${command.argumentHint}` : text,
     detail: command.source
       ? tr("composerMenu.skillSource", { detail: baseDetail, source: command.source })
@@ -246,18 +265,28 @@ function skillEntry(skillPrefix: ProviderSkillPrefix, command: NativeCommand): M
     tag: {
       kind: "skill",
       text: command.kind === "skillFile" ? `@${command.path}` : text,
-      label: text,
+      label: command.name,
       detail: command.description,
+      skillName: command.name,
+      skillKind: command.kind === "skillFile" ? "skillFile" : "skill",
+      skillSource: command.source,
+      skillPath: command.kind === "skillFile" ? command.path : null,
+      skillIdentity: command.identity ?? null,
+      skillProvider: provider ?? null,
     },
   };
 }
 
 /** Only the provider's skills, prefixed with `skillPrefix` (used when typing `$` on `$`-prefixed providers). */
-export function skillEntries(skillPrefix: ProviderSkillPrefix, commands: readonly NativeCommand[] | null): MenuEntry[] {
+export function skillEntries(
+  skillPrefix: ProviderSkillPrefix,
+  commands: readonly NativeCommand[] | null,
+  provider?: ProviderId,
+): MenuEntry[] {
   const entries: MenuEntry[] = [];
   for (const command of commands ?? []) {
     if (command.kind === "skill" || (command.kind === "skillFile" && skillPrefix === "/"))
-      entries.push(skillEntry(skillPrefix, command));
+      entries.push(skillEntry(skillPrefix, command, provider));
   }
   return entries;
 }
@@ -290,11 +319,11 @@ function nativeCommandEntries(commands: readonly NativeCommand[] | null): MenuEn
 export function slashEntries(
   skillPrefix: ProviderSkillPrefix,
   commands: readonly NativeCommand[] | null,
-  options: { atStart: boolean; suco: readonly MenuEntry[] },
+  options: { atStart: boolean; suco: readonly MenuEntry[]; provider?: ProviderId },
 ): MenuEntry[] {
   const entries: MenuEntry[] = options.suco.filter((e) => options.atStart || !(e.kind === "suco" && e.atStart));
   if (options.atStart) entries.push(...nativeCommandEntries(commands));
-  entries.push(...skillEntries(skillPrefix, commands));
+  entries.push(...skillEntries(skillPrefix, commands, options.provider));
   return entries;
 }
 
@@ -536,11 +565,396 @@ export function hasTags(doc: DocNode): boolean {
   return doc.type === TAG_NODE || (doc.content ?? []).some(hasTags);
 }
 
+/** Whether a document contains at least one inline skill tag. */
+export function hasSkillTags(doc: DocNode): boolean {
+  return (doc.type === TAG_NODE && doc.attrs?.kind === "skill") || (doc.content ?? []).some(hasSkillTags);
+}
+
+const isLeadingCommandTag = (node: DocNode): boolean =>
+  node.type === TAG_NODE &&
+  (node.attrs?.kind === "command" || (node.attrs?.kind === "skill" && node.attrs.skillKind !== "skillFile"));
+
+/**
+ * Suco side-chat routing prefix (`/side ` or `/btw ` with Unicode horizontal whitespace, matching `parseSideCommandParts`'s
+ * `\s` whitespace class while staying on a single line) that stays ahead of the question's leading command zone.
+ */
+const SIDE_ROUTING_PREFIX = /^[^\S\r\n]*\/(?:side|btw)[^\S\r\n]+/i;
+/** Standalone `/side` or `/btw` line with optional horizontal whitespace (or followed immediately by CR/LF in the same node). */
+const STANDALONE_SIDE_ONLY = /^[^\S\r\n]*\/(?:side|btw)[^\S\r\n]*$/i;
+const STANDALONE_SIDE_WITH_NEWLINE = /^[^\S\r\n]*\/(?:side|btw)[^\S\r\n]*[\r\n]/i;
+
+function sideRoutingPrefixLength(children: readonly DocNode[]): number {
+  const firstChild = children[0];
+  if (firstChild?.type !== "text" || typeof firstChild.text !== "string") return 0;
+  const withSpace = SIDE_ROUTING_PREFIX.exec(firstChild.text)?.[0].length ?? 0;
+  if (withSpace > 0) return withSpace;
+  // R2-3: `/side` or `/btw` directly followed by an explicit skill tag (e.g. user deleted the space after `/side`)
+  // still serializes with a separating space via `fillHoles`, so treat the bare `/side` text node as the routing prefix.
+  if (
+    STANDALONE_SIDE_ONLY.test(firstChild.text) &&
+    children[1]?.type === TAG_NODE &&
+    children[1].attrs?.kind === "skill"
+  ) {
+    return firstChild.text.length;
+  }
+  return 0;
+}
+
+function isStandaloneSideChildren(children: readonly DocNode[]): boolean {
+  if (children.length === 0) return false;
+  let leadingText = "";
+  let nextIdx = 0;
+  while (nextIdx < children.length) {
+    const cur = children[nextIdx]!;
+    if (cur.type !== "text" || typeof cur.text !== "string") break;
+    leadingText += cur.text;
+    nextIdx += 1;
+  }
+  if (leadingText === "") return false;
+  if (STANDALONE_SIDE_WITH_NEWLINE.test(leadingText)) return true;
+  if (!STANDALONE_SIDE_ONLY.test(leadingText)) return false;
+  return nextIdx >= children.length || children[nextIdx]?.type === "hardBreak";
+}
+
+/** Matches blank paragraphs that `sendableText` actually strips (`/^(?:[ \t]*\r?\n)+/`). */
+function isAsciiBlankParagraph(block: DocNode | undefined): boolean {
+  if (!block || block.type !== "paragraph") return false;
+  for (const child of block.content ?? []) {
+    if (child.type === "hardBreak") continue;
+    if (child.type !== "text" || typeof child.text !== "string" || !/^[ \t]*$/.test(child.text)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function blankParagraphDocSize(block: DocNode): number {
+  let size = 2; // paragraph opening + closing tokens
+  for (const child of block.content ?? []) {
+    if (child.type === "hardBreak") size += 1;
+    else if (child.type === "text" && typeof child.text === "string") size += child.text.length;
+  }
+  return size;
+}
+
+/**
+ * Mirrors `sendableText`'s exact ASCII leading-blank-line stripping (`/^(?:[ \t]*\r?\n)+/`) across empty/ASCII-blank
+ * paragraphs and leading `hardBreak` runs, returning the first effective line's block index, child start index, and
+ * ProseMirror document offset. Returns `null` if:
+ * - a non-paragraph block precedes content;
+ * - the first effective text node begins with a raw embedded CR/LF; or
+ * - Unicode-only whitespace (not stripped by `sendableText`, e.g. `\u3000\n`) precedes a `/side` or `/btw` command
+ *   (which `parseSideCommandParts` still treats as side-chat routing, so inserting ahead of it would change the recipient).
+ */
+function firstEffectiveLine(
+  doc: DocNode,
+): { block: DocNode; blockIndex: number; childStart: number; contentStart: number } | null {
+  const blocks = doc.content ?? [];
+  let offset = 0;
+  let found: { block: DocNode; blockIndex: number; childStart: number; contentStart: number } | null = null;
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const block = blocks[idx]!;
+    if (block.type !== "paragraph") return null;
+    if (!isAsciiBlankParagraph(block)) {
+      const children = block.content ?? [];
+      let childStart = 0;
+      let innerOffset = 0;
+      while (childStart < children.length) {
+        const cur = children[childStart]!;
+        if (cur.type === "hardBreak") {
+          childStart += 1;
+          innerOffset += 1;
+          continue;
+        }
+        if (
+          cur.type === "text" &&
+          typeof cur.text === "string" &&
+          /^[ \t]*$/.test(cur.text) &&
+          children[childStart + 1]?.type === "hardBreak"
+        ) {
+          innerOffset += cur.text.length + 1;
+          childStart += 2;
+          continue;
+        }
+        if (cur.type === "text" && typeof cur.text === "string" && /^[^\S\r\n]*[\r\n]/.test(cur.text)) {
+          return null;
+        }
+        break;
+      }
+      found = { block, blockIndex: idx, childStart, contentStart: offset + 1 + innerOffset };
+      break;
+    }
+    offset += blankParagraphDocSize(block);
+  }
+  if (!found) {
+    const first = blocks[0];
+    if (!first || first.type !== "paragraph") return null;
+    found = { block: first, blockIndex: 0, childStart: 0, contentStart: 1 };
+  }
+  const effectiveChildren = (found.block.content ?? []).slice(found.childStart);
+  if (
+    sideRoutingPrefixLength(effectiveChildren) === 0 &&
+    !isStandaloneSideChildren(effectiveChildren) &&
+    /^\s*\/(?:side|btw)(?:\s|$)/i.test(messageText(doc))
+  ) {
+    return null;
+  }
+  return found;
+}
+
+/**
+ * Computes the ProseMirror insertion position at the end of the leading command chain of the first effective line
+ * (used when a provider declares `skillPosition: "leading"` and the user picks a native slash skill mid-sentence).
+ * Preserves a leading `/side ` or `/btw ` Suco routing prefix (even after leading blank lines) so native skills enter
+ * the start of the side question rather than ahead of `/side`. Returns `null` when the first block is not a paragraph
+ * or the first effective line is a standalone `/side` / `/btw` line before a line break.
+ */
+export function leadingCommandZone(
+  doc: DocNode,
+): { insertPos: number; needsLeadingSpace: boolean; hasFollowingBody: boolean } | null {
+  const effective = firstEffectiveLine(doc);
+  if (!effective) return null;
+  const children = (effective.block.content ?? []).slice(effective.childStart);
+  if (isStandaloneSideChildren(children)) return null;
+  const routeLen = sideRoutingPrefixLength(children);
+  const zoneStart = effective.contentStart + routeLen;
+  let pos = effective.contentStart;
+  let lastTagEnd = zoneStart;
+  let lastWasTag = false;
+  let sawLeadingTag = false;
+  let i = 0;
+  if (routeLen > 0) {
+    const firstText = children[0]!.text!;
+    pos += routeLen;
+    if (firstText.length > routeLen) {
+      // Body text starts immediately after `/side ` inside the same text node.
+      return { insertPos: zoneStart, needsLeadingSpace: false, hasFollowingBody: true };
+    }
+    i = 1;
+  }
+  for (; i < children.length; i++) {
+    const child = children[i]!;
+    if (isLeadingCommandTag(child)) {
+      pos += 1;
+      lastTagEnd = pos;
+      lastWasTag = true;
+      sawLeadingTag = true;
+      continue;
+    }
+    if (child.type === "text" && typeof child.text === "string") {
+      if (sawLeadingTag && /^[ \t]+$/.test(child.text)) {
+        pos += child.text.length;
+        lastWasTag = false;
+        continue;
+      }
+      const leadingWs = /^[ \t]+/.exec(child.text)?.[0].length ?? 0;
+      if (sawLeadingTag && leadingWs > 0) {
+        return { insertPos: pos + leadingWs, needsLeadingSpace: false, hasFollowingBody: true };
+      }
+      break;
+    }
+    break;
+  }
+  const hasTrailingBlocks = (doc.content?.length ?? 0) > effective.blockIndex + 1;
+  if (!sawLeadingTag) {
+    const hasBody = i < children.length || hasTrailingBlocks;
+    return { insertPos: zoneStart, needsLeadingSpace: false, hasFollowingBody: hasBody };
+  }
+  const hasMore = i < children.length || hasTrailingBlocks;
+  return {
+    insertPos: lastWasTag ? lastTagEnd : pos,
+    needsLeadingSpace: lastWasTag,
+    hasFollowingBody: hasMore,
+  };
+}
+
+/**
+ * Returns the 0-based indices (among all skill tags in `doc`) of skill tags that sit inside the leading command
+ * chain of the first effective line (starting strictly at column 0, or directly after a single-line `/side ` / `/btw `
+ * routing prefix). Leading spaces before the first native tag disqualify it (R2-1) so Antigravity never sends
+ * an indented non-command string.
+ */
+export function leadingSkillTagIndices(doc: DocNode): ReadonlySet<number> {
+  const result = new Set<number>();
+  const effective = firstEffectiveLine(doc);
+  if (!effective) return result;
+  const children = (effective.block.content ?? []).slice(effective.childStart);
+  if (isStandaloneSideChildren(children)) return result;
+  const routeLen = sideRoutingPrefixLength(children);
+  let i = 0;
+  if (routeLen > 0) {
+    if (children[0]!.text!.length > routeLen) return result;
+    i = 1;
+  }
+  let skillIdx = 0;
+  let sawLeadingTag = false;
+  for (; i < children.length; i++) {
+    const child = children[i]!;
+    if (child.type === TAG_NODE && child.attrs?.kind === "skill") {
+      if (child.attrs.skillKind === "skillFile") break;
+      result.add(skillIdx++);
+      sawLeadingTag = true;
+      continue;
+    }
+    if (child.type === TAG_NODE && child.attrs?.kind === "command") {
+      sawLeadingTag = true;
+      continue;
+    }
+    if (sawLeadingTag && child.type === "text" && typeof child.text === "string" && /^[ \t]+$/.test(child.text)) {
+      continue;
+    }
+    break;
+  }
+  return result;
+}
+
+/**
+ * Moves the selected skill tags (by 0-based skill-tag index) to the end of the leading command chain of the first
+ * effective line (preserving any leading `/side ` or `/btw ` routing prefix and preserving independent body text
+ * indentation such as 4-space Markdown code), keeping their relative order and all other content. Returns `null` if
+ * the first effective block is not a paragraph or is a standalone `/side` / `/btw` line.
+ */
+export function moveSkillTagsToLeading(doc: DocNode, indices: ReadonlySet<number>): DocNode | null {
+  if (indices.size === 0) return doc;
+  const effective = firstEffectiveLine(doc);
+  if (!effective) return null;
+  const effectiveChildren = (effective.block.content ?? []).slice(effective.childStart);
+  if (isStandaloneSideChildren(effectiveChildren)) return null;
+  const extracted: DocNode[] = [];
+  let skillIdx = 0;
+  const stripContainer = (nodes: readonly DocNode[], startAt: number, routePrefixLen: number): DocNode[] => {
+    const out: DocNode[] = nodes.slice(0, startAt);
+    let i = startAt;
+    if (routePrefixLen > 0 && i < nodes.length && nodes[i]?.type === "text" && typeof nodes[i]?.text === "string") {
+      const first = nodes[i]!;
+      out.push({ ...first, text: first.text!.slice(0, routePrefixLen) });
+      const tail = first.text!.slice(routePrefixLen);
+      const restNodes = tail ? [{ ...first, text: tail }, ...nodes.slice(i + 1)] : nodes.slice(i + 1);
+      return [...out, ...stripInline(restNodes)];
+    }
+    return [...out, ...stripInline(nodes.slice(i))];
+  };
+  const stripInline = (nodes: readonly DocNode[]): DocNode[] => {
+    const out: DocNode[] = [];
+    let trimNextSeparatorSpace = false;
+    for (const child of nodes) {
+      if (child.type === TAG_NODE && child.attrs?.kind === "skill") {
+        const idx = skillIdx++;
+        if (indices.has(idx)) {
+          extracted.push(child);
+          // Drop only an orphaned pure-whitespace prefix sitting right at line start before this stripped tag
+          // (e.g. ` [foo] hello`), never touching independent body text indentation (e.g. `    code [foo]`).
+          while (
+            out.length > 0 &&
+            out.every((n) => n.type === "text" && typeof n.text === "string" && /^[^\S\r\n]+$/.test(n.text))
+          ) {
+            out.pop();
+          }
+          const prev = out.at(-1);
+          const prevEndsWithSpace = prev?.type === "text" && typeof prev.text === "string" && /[ \t]$/.test(prev.text);
+          trimNextSeparatorSpace = out.length === 0 || prevEndsWithSpace;
+          continue;
+        }
+        trimNextSeparatorSpace = false;
+        out.push(child);
+        continue;
+      }
+      if (
+        trimNextSeparatorSpace &&
+        child.type === "text" &&
+        typeof child.text === "string" &&
+        child.text.startsWith(" ")
+      ) {
+        trimNextSeparatorSpace = false;
+        const rest = child.text.slice(1);
+        if (rest !== "") out.push({ ...child, text: rest });
+        continue;
+      }
+      trimNextSeparatorSpace = false;
+      out.push(child.content ? { ...child, content: stripContainer(child.content, 0, 0) } : child);
+    }
+    return out;
+  };
+  const origRouteLen = sideRoutingPrefixLength(effectiveChildren);
+  const strippedBlocks = (doc.content ?? []).map((block, idx) => {
+    if (!block.content) return block;
+    if (idx === effective.blockIndex) {
+      return { ...block, content: stripContainer(block.content, effective.childStart, origRouteLen) };
+    }
+    return { ...block, content: stripContainer(block.content, 0, 0) };
+  });
+  if (extracted.length === 0) return doc;
+  const targetPara = strippedBlocks[effective.blockIndex];
+  if (!targetPara || targetPara.type !== "paragraph") return null;
+  const allChildren = [...(targetPara.content ?? [])];
+  const leadingBlanks = allChildren.slice(0, effective.childStart);
+  const children = allChildren.slice(effective.childStart);
+  // Preserve ONLY a routing prefix that already existed before stripping (R3-2: never promote body `/side` after stripping).
+  const routePrefix: DocNode[] = [];
+  if (origRouteLen > 0 && children[0]?.type === "text" && typeof children[0].text === "string") {
+    const firstNode = children[0]!;
+    const full = firstNode.text!;
+    routePrefix.push({ ...firstNode, text: full.slice(0, origRouteLen) });
+    if (full.length > origRouteLen) {
+      children[0] = { ...firstNode, text: full.slice(origRouteLen) };
+    } else {
+      children.shift();
+    }
+  }
+  // Find end of existing leading command chain in targetPara (after optional routePrefix, no leading spaces before first tag)
+  let insertAt = 0;
+  let sawLeadingTag = false;
+  let lastWasTag = false;
+  while (insertAt < children.length) {
+    const child = children[insertAt]!;
+    if (isLeadingCommandTag(child)) {
+      sawLeadingTag = true;
+      lastWasTag = true;
+      insertAt++;
+      continue;
+    }
+    if (sawLeadingTag && child.type === "text" && typeof child.text === "string" && /^[ \t]+$/.test(child.text)) {
+      lastWasTag = false;
+      insertAt++;
+      continue;
+    }
+    break;
+  }
+  const before = sawLeadingTag ? children.slice(0, insertAt) : [];
+  const after = sawLeadingTag ? children.slice(insertAt) : children;
+  const afterStartsWithSingleSeparator =
+    sawLeadingTag &&
+    lastWasTag &&
+    after[0]?.type === "text" &&
+    typeof after[0].text === "string" &&
+    /^ [^ \t]/.test(after[0].text);
+  const prefixNodes: DocNode[] = [];
+  if (sawLeadingTag && lastWasTag) prefixNodes.push({ type: "text", text: " " });
+  extracted.forEach((tag, idx) => {
+    prefixNodes.push(tag);
+    if (idx < extracted.length - 1 || !afterStartsWithSingleSeparator) {
+      prefixNodes.push({ type: "text", text: " " });
+    }
+  });
+  strippedBlocks[effective.blockIndex] = {
+    ...targetPara,
+    content: [...leadingBlanks, ...routePrefix, ...before, ...prefixNodes, ...after],
+  };
+  return { ...doc, content: strippedBlocks };
+}
+
 /** Whether a document holds any visible text or inline tag (excludes pure whitespace and empty block containers). */
 export function hasVisibleContent(doc: DocNode): boolean {
   if (doc.type === TAG_NODE) return typeof doc.attrs?.text === "string" && doc.attrs.text.trim() !== "";
   if (doc.type === "text") return (doc.text ?? "").trim() !== "";
   return (doc.content ?? []).some(hasVisibleContent);
+}
+
+/** A ProseMirror/NSH pasted slice shape (structurally compatible with `RichSliceJSON`). */
+export interface DocSlice {
+  content?: DocNode[];
+  openStart?: number;
+  openEnd?: number;
 }
 
 /** The editor JSON for a tag. */
@@ -604,6 +1018,8 @@ export function messageHoles(
   references: readonly string[],
   providerName: (provider: ProviderId) => string,
   threadTitle: (threadId: string) => string | undefined = () => undefined,
+  skills?: readonly MessageSkillMention[],
+  originProvider?: ProviderId,
 ): Holes {
   type Found = { start: number; end: number; tag: ComposerTag };
   const threads: Found[] = [];
@@ -624,20 +1040,44 @@ export function messageHoles(
       });
     }
   }
-  const overlaps = (start: number, end: number) => threads.some((t) => start < t.end && t.start < end);
+  const overlapsThreads = (start: number, end: number) => threads.some((t) => start < t.end && t.start < end);
   const models: Found[] = [];
   for (const m of message.matchAll(PICKED_MODEL_PATTERN)) {
     const end = m.index + m[0].length;
-    if (overlaps(m.index, end)) continue;
+    if (overlapsThreads(m.index, end)) continue;
     const name = providerName(m[2] as ProviderId);
     const label = withoutProvider(m[1]!.trim() || m[3]!, name);
     models.push({ start: m.index, end, tag: { kind: "model", text: m[0], label, detail: name, restored: true } });
+  }
+  const overlapsTaken = (start: number, end: number) =>
+    overlapsThreads(start, end) || models.some((m) => start < m.end && m.start < end);
+  const skillTags: Found[] = [];
+  if (skills && skills.length > 0 && validateMessageSkillMentions(message, skills) === null) {
+    for (const s of skills) {
+      if (overlapsTaken(s.start, s.end)) continue;
+      skillTags.push({
+        start: s.start,
+        end: s.end,
+        tag: {
+          kind: "skill",
+          text: message.slice(s.start, s.end),
+          label: s.name,
+          detail: s.display?.description ?? "",
+          skillName: s.name,
+          skillKind: s.invocation.kind,
+          skillSource: s.invocation.source ?? null,
+          skillPath: s.invocation.kind === "skillFile" ? s.invocation.path : null,
+          skillIdentity: s.invocation.identity ?? null,
+          skillProvider: s.invocation.provider ?? originProvider ?? null,
+        },
+      });
+    }
   }
   const key = freshKey(message);
   const tags: DocNode[] = [];
   let text = "";
   let last = 0;
-  for (const { start, end, tag } of [...threads, ...models].toSorted((a, b) => a.start - b.start)) {
+  for (const { start, end, tag } of [...threads, ...models, ...skillTags].toSorted((a, b) => a.start - b.start)) {
     if (start < last) continue; // inside one already taken
     text += message.slice(last, start) + hole(key, tags.push(tagNode(tag)) - 1);
     last = end;
@@ -660,12 +1100,191 @@ export function holes(doc: DocNode, codec?: MarkdownCodec): Holes {
   return { text, tags, key };
 }
 
-/** The text with each placeholder written out as its tag says. */
-export function filled({ text, tags, key }: Holes): string {
-  return text.replace(holePattern(key), (found, i: string) => {
-    const tag = tags[Number(i)];
-    return typeof tag?.attrs?.text === "string" ? tag.attrs.text : tag ? "" : found;
-  });
+const SKILL_LEFT_BOUNDARY_DOLLAR = /[\s，。、：；！？（“‘([]$/;
+const SKILL_RIGHT_BOUNDARY_DOLLAR = /^[\s,.;:!?)\]}>，。！？；：、）】》」』]/;
+
+function needsSpaceBeforeSkill(out: string, replacement: string, prevWasTag: boolean): boolean {
+  if (out.length === 0) return false;
+  if (prevWasTag) return !/\s$/.test(out);
+  if (replacement.startsWith("/") || replacement.startsWith("@")) return !/\s$/.test(out);
+  if (replacement.startsWith("$")) return !SKILL_LEFT_BOUNDARY_DOLLAR.test(out);
+  return false;
+}
+
+function needsSpaceAfterSkill(nextChar: string, nextIsHole: boolean, replacement: string): boolean {
+  if (nextIsHole) return true;
+  if (nextChar === "") return false;
+  if (replacement.startsWith("/") || replacement.startsWith("@")) return !/\s/.test(nextChar);
+  if (replacement.startsWith("$")) return !SKILL_RIGHT_BOUNDARY_DOLLAR.test(nextChar);
+  return false;
+}
+
+function fillHoles({ text, tags, key }: Holes): {
+  text: string;
+  rawMentions: MessageSkillMention[];
+  skillTagCount: number;
+} {
+  const matches = [...text.matchAll(holePattern(key))];
+  if (matches.length === 0) return { text, rawMentions: [], skillTagCount: 0 };
+  let out = "";
+  let last = 0;
+  let prevWasTag = false;
+  let skillTagCount = 0;
+  const rawMentions: MessageSkillMention[] = [];
+  for (let idx = 0; idx < matches.length; idx++) {
+    const m = matches[idx]!;
+    if (m.index > last) {
+      out += text.slice(last, m.index);
+      prevWasTag = false;
+    }
+    const tag = tags[Number(m[1])];
+    const replacement = typeof tag?.attrs?.text === "string" ? tag.attrs.text : tag ? "" : m[0];
+    const isSkill = tag?.attrs?.kind === "skill";
+    if (isSkill) {
+      skillTagCount += 1;
+      if (needsSpaceBeforeSkill(out, replacement, prevWasTag)) {
+        out += " ";
+      }
+    }
+    const start = out.length;
+    out += replacement;
+    const end = out.length;
+    if (tag && isSkill) {
+      const mention = skillMentionFromTag(tag, start, end, replacement);
+      if (mention) rawMentions.push(mention);
+      const afterIdx = m.index + m[0].length;
+      const nextMatch = matches[idx + 1];
+      const nextIsHole = nextMatch !== undefined && nextMatch.index === afterIdx;
+      const nextChar = afterIdx < text.length ? text[afterIdx]! : "";
+      if (needsSpaceAfterSkill(nextChar, nextIsHole, replacement)) {
+        out += " ";
+      }
+    }
+    prevWasTag = tag !== undefined;
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out += text.slice(last);
+  return { text: out, rawMentions, skillTagCount };
+}
+
+/** Counts explicit inline `skill` tags anywhere in `doc`. */
+export function countSkillTags(doc: DocNode): number {
+  if (doc.type === TAG_NODE) return doc.attrs?.kind === "skill" ? 1 : 0;
+  let count = 0;
+  for (const child of doc.content ?? []) count += countSkillTags(child);
+  return count;
+}
+
+/** The text with each placeholder written out as its tag says, keeping explicit skill token boundaries intact. */
+export function filled(h: Holes): string {
+  return fillHoles(h).text;
+}
+
+const OPAQUE_IDENTITY_RE = /^[a-z0-9]+:[a-f0-9]{16,64}$/;
+
+function skillMentionFromTag(tag: DocNode, start: number, end: number, raw: string): MessageSkillMention | null {
+  const attrs = tag.attrs;
+  if (attrs?.kind !== "skill") return null;
+  const rawName =
+    typeof attrs.skillName === "string" && attrs.skillName.length > 0
+      ? attrs.skillName
+      : typeof attrs.label === "string"
+        ? attrs.label.replace(/^[$/]/, "")
+        : "";
+  if (!rawName) return null;
+  const source = typeof attrs.skillSource === "string" && attrs.skillSource.length > 0 ? attrs.skillSource : undefined;
+  const provider =
+    typeof attrs.skillProvider === "string" && attrs.skillProvider.length > 0
+      ? (attrs.skillProvider as ProviderId)
+      : undefined;
+  const identity =
+    typeof attrs.skillIdentity === "string" && OPAQUE_IDENTITY_RE.test(attrs.skillIdentity)
+      ? attrs.skillIdentity
+      : undefined;
+  const description =
+    typeof attrs.detail === "string" && attrs.detail.length > 0
+      ? attrs.detail.slice(0, SKILL_DESCRIPTION_MAX_LENGTH)
+      : undefined;
+  const isFile = attrs.skillKind === "skillFile" || (raw.startsWith("@") && typeof attrs.skillPath === "string");
+  if (isFile) {
+    const path = typeof attrs.skillPath === "string" ? attrs.skillPath : raw.slice(1);
+    if (!isSafeRelativeSkillPath(path) || raw !== `@${path}`) return null;
+    return {
+      start,
+      end,
+      name: rawName,
+      ...(description ? { display: { description } } : {}),
+      invocation: {
+        kind: "skillFile",
+        path,
+        ...(source ? { source } : {}),
+        ...(provider ? { provider } : {}),
+        ...(identity ? { identity } : {}),
+      },
+    };
+  }
+  if (raw !== `/${rawName}` && raw !== `$${rawName}`) return null;
+  return {
+    start,
+    end,
+    name: rawName,
+    ...(description ? { display: { description } } : {}),
+    invocation: {
+      kind: "skill",
+      ...(source ? { source } : {}),
+      ...(provider ? { provider } : {}),
+      ...(identity ? { identity } : {}),
+    },
+  };
+}
+
+/**
+ * Shifts explicit skill mentions when slicing a known prefix of length `offset` from a message (e.g. stripping
+ * `/side ` or `/btw ` into `question`). Avoids generic prefix/suffix diff ambiguity when both strings begin with `/`.
+ */
+export function sliceSkillMentions(
+  question: string,
+  mentions: readonly MessageSkillMention[],
+  offset: number,
+): MessageSkillMention[] {
+  if (mentions.length === 0 || question.length === 0) return [];
+  const endLimit = offset + question.length;
+  const out: MessageSkillMention[] = [];
+  for (const m of mentions) {
+    if (m.start < offset || m.end > endLimit) continue;
+    const shifted: MessageSkillMention = { ...m, start: m.start - offset, end: m.end - offset };
+    if (validateMessageSkillMentions(question, [...out, shifted]) === null) {
+      out.push(shifted);
+    }
+  }
+  return out;
+}
+
+/**
+ * Serializes `doc` into the final sendable message text (`sendableText`) together with exact UTF-16
+ * `[start, end)` spans for explicitly picked `skill` tags. Preserves necessary token boundaries around
+ * explicit skill tags (so adjacent tags or tag+text never merge into a broken command) while leaving
+ * hand-typed plain text completely untouched.
+ */
+export function serializeMessage(
+  doc: DocNode,
+  codec?: MarkdownCodec,
+): { text: string; skills: MessageSkillMention[]; skillTagCount: number } {
+  const { text: out, rawMentions, skillTagCount } = fillHoles(holes(doc, codec));
+  const leadingTrim = /^(?:[ \t]*\r?\n)+/.exec(out)?.[0].length ?? 0;
+  const trimmed = out.slice(leadingTrim).trimEnd();
+  const skills: MessageSkillMention[] = [];
+  for (const mention of rawMentions) {
+    const shifted: MessageSkillMention = {
+      ...mention,
+      start: mention.start - leadingTrim,
+      end: mention.end - leadingTrim,
+    };
+    if (validateMessageSkillMentions(trimmed, [...skills, shifted]) === null) {
+      skills.push(shifted);
+    }
+  }
+  return { text: trimmed, skills, skillTagCount };
 }
 
 /** A source composer's text: its paragraphs as lines, as typed. */

@@ -11,6 +11,7 @@ import {
 import {
   browseHistory,
   carrySelection,
+  countSkillTags,
   type DocNode,
   entryGroup,
   fileEntries,
@@ -20,6 +21,8 @@ import {
   hasVisibleContent,
   holes,
   isSlashCommand,
+  leadingCommandZone,
+  leadingSkillTagIndices,
   type MarkdownCodec,
   mentionedModelOf,
   mentionModeOf,
@@ -27,9 +30,12 @@ import {
   messageText,
   modelEntries,
   modelTagTexts,
+  moveSkillTagsToLeading,
   oneTurnModel,
   sendableText,
+  serializeMessage,
   shouldTriggerAt,
+  sliceSkillMentions,
   slashEntries,
   sourceDoc,
   sucoEntries,
@@ -550,10 +556,501 @@ test("an unadvertised skill link serializes as an explicit project file, never a
   assert.ok(entry?.kind === "tag");
   const [ordinary] = slashEntries("/", [native("publish", "skill", "project")], { atStart: true, suco: [] });
   assert.ok(ordinary?.kind === "tag");
-  assert.deepEqual({ ...entry, tag: { ...entry.tag, text: ordinary.tag.text } }, ordinary);
+  assert.equal(entry.label, ordinary.label);
+  assert.equal(entry.detail, ordinary.detail);
+  assert.equal(entry.tag.label, "publish");
+  assert.equal(ordinary.tag.label, "publish");
+  assert.equal(entry.tag.skillKind, "skillFile");
+  assert.equal(entry.tag.skillPath, ".agents/skills/publish/SKILL.md");
+  assert.notEqual(entry.key, ordinary.key);
   assert.equal(
     messageText({ type: "doc", content: [{ type: "paragraph", content: [tagNode(entry.tag)] }] }),
     "@.agents/skills/publish/SKILL.md",
   );
   assert.deepEqual(slashEntries("$", [command], { atStart: true, suco: [] }), []);
+});
+
+test("serializeMessage tracks exact UTF-16 skill spans with emoji, leading blank lines, and ignores hand-typed $name", () => {
+  const skillTag = tagNode({
+    kind: "skill",
+    text: "$deploy",
+    label: "deploy",
+    detail: "Deploy app",
+    skillName: "deploy",
+    skillKind: "skill",
+    skillSource: "repo",
+    skillProvider: "codex",
+  });
+  const fileTag = tagNode({
+    kind: "skill",
+    text: "@.agents/skills/link/SKILL.md",
+    label: "link",
+    detail: "Linked skill",
+    skillName: "link",
+    skillKind: "skillFile",
+    skillSource: "project",
+    skillPath: ".agents/skills/link/SKILL.md",
+    skillProvider: "codex",
+  });
+  const doc: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph" },
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "🚀 " },
+          skillTag,
+          { type: "text", text: " vs $handtyped and " },
+          fileTag,
+          { type: "text", text: "   " },
+        ],
+      },
+    ],
+  };
+  const { text, skills } = serializeMessage(doc);
+  assert.equal(text, "🚀 $deploy vs $handtyped and @.agents/skills/link/SKILL.md");
+  assert.equal(skills.length, 2, "hand-typed $handtyped must not produce a skill mention");
+  assert.equal(text.slice(skills[0]!.start, skills[0]!.end), "$deploy");
+  assert.equal(skills[0]!.name, "deploy");
+  assert.equal(skills[0]!.display?.description, "Deploy app");
+  assert.equal(text.slice(skills[1]!.start, skills[1]!.end), "@.agents/skills/link/SKILL.md");
+  assert.deepEqual(skills[1]!.invocation, {
+    kind: "skillFile",
+    path: ".agents/skills/link/SKILL.md",
+    source: "project",
+    provider: "codex",
+  });
+
+  // messageHoles restores persisted skills as skill tags
+  const restored = sourceDoc(
+    messageHoles(
+      text,
+      [],
+      () => "Codex",
+      () => undefined,
+      skills,
+      "codex",
+    ),
+  );
+  const reserialized = serializeMessage(restored);
+  assert.deepEqual(reserialized, { text, skills, skillTagCount: 2 });
+});
+
+test("leadingCommandZone and moveSkillTagsToLeading place mid-sentence native skills into the leading chain cleanly", () => {
+  const a = tagNode({ kind: "skill", text: "/a", label: "a", detail: "", skillName: "a", skillKind: "skill" });
+  const b = tagNode({ kind: "skill", text: "/b", label: "b", detail: "", skillName: "b", skillKind: "skill" });
+  const ext = tagNode({
+    kind: "skill",
+    text: "@.agents/skills/ext/SKILL.md",
+    label: "ext",
+    detail: "",
+    skillName: "ext",
+    skillKind: "skillFile",
+    skillPath: ".agents/skills/ext/SKILL.md",
+  });
+
+  // Non-paragraph first block returns null
+  const headingDoc: DocNode = { type: "doc", content: [{ type: "heading", content: [{ type: "text", text: "Hi" }] }] };
+  assert.equal(leadingCommandZone(headingDoc), null);
+  assert.equal(moveSkillTagsToLeading(headingDoc, new Set([0])), null);
+
+  // Mid-sentence skill moves before body while preserving existing leading chain order
+  const midDoc: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [a, { type: "text", text: " please " }, b, { type: "text", text: " and " }, ext] },
+    ],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(midDoc)], [0]);
+  const zone = leadingCommandZone(midDoc);
+  assert.deepEqual(zone, { insertPos: 3, needsLeadingSpace: false, hasFollowingBody: true });
+
+  const moved = moveSkillTagsToLeading(midDoc, new Set([1]));
+  assert.ok(moved);
+  assert.deepEqual([...leadingSkillTagIndices(moved)], [0, 1]);
+  assert.equal(messageText(moved), "/a /b please and @.agents/skills/ext/SKILL.md");
+});
+
+test("R1-1 & R1-3: serializeMessage keeps identity/provider, leadingCommandZone preserves /side prefix, and sliceSkillMentions shifts /side /foo cleanly", async () => {
+  const { parseSideCommandParts } = await import("../../stores/sideChat.ts");
+  const id = `file:${"a".repeat(32)}`;
+  const foo = tagNode({
+    kind: "skill",
+    text: "/foo",
+    label: "foo",
+    detail: "Foo",
+    skillName: "foo",
+    skillKind: "skill",
+    skillSource: "project",
+    skillProvider: "antigravity",
+    skillIdentity: id,
+  });
+
+  // 1. /side /fo -> insertPos stays after `/side `, never at position 1
+  const typingSide: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "/side /fo" }] }],
+  };
+  assert.deepEqual(leadingCommandZone(typingSide), {
+    insertPos: 7,
+    needsLeadingSpace: false,
+    hasFollowingBody: true,
+  });
+
+  // 2. /side /foo hi -> foo is recognized in leading command zone and keeps identity + provider
+  const sideLeading: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "/side " }, foo, { type: "text", text: " hi" }] }],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(sideLeading)], [0]);
+  const serialized = serializeMessage(sideLeading);
+  assert.equal(serialized.text, "/side /foo hi");
+  assert.equal(serialized.skills[0]?.invocation.identity, id);
+  assert.equal(serialized.skills[0]?.invocation.provider, "antigravity");
+
+  // 3. Exact offset shifting preserves leading `/foo` (no common-prefix `/` collision!)
+  const parts = parseSideCommandParts(serialized.text);
+  assert.deepEqual(parts, { question: "/foo hi", offset: 6 });
+  const shifted = sliceSkillMentions(parts!.question, serialized.skills, parts!.offset);
+  assert.equal(shifted.length, 1);
+  assert.equal(shifted[0]?.start, 0);
+  assert.equal(shifted[0]?.end, 4);
+  assert.equal(parts!.question.slice(shifted[0]!.start, shifted[0]!.end), "/foo");
+
+  // 4. moveSkillTagsToLeading preserves `/btw ` prefix ahead of moved native skill
+  const btwMid: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "/btw please " }, foo] }],
+  };
+  const moved = moveSkillTagsToLeading(btwMid, new Set([0]));
+  assert.ok(moved);
+  assert.equal(messageText(moved), "/btw /foo please ");
+  assert.deepEqual([...leadingSkillTagIndices(moved)], [0]);
+
+  // R1-3: standalone `/side` line (even after leading blank paragraphs or hardBreaks) returns null
+  const multilineSide: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "/side" }] },
+      { type: "paragraph", content: [{ type: "text", text: "/fo" }] },
+    ],
+  };
+  assert.equal(leadingCommandZone(multilineSide), null);
+  assert.equal(moveSkillTagsToLeading(multilineSide, new Set([0])), null);
+
+  const blankThenMultilineSide: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph" },
+      { type: "paragraph", content: [{ type: "text", text: "/side" }] },
+      { type: "paragraph", content: [{ type: "text", text: "/fo" }] },
+    ],
+  };
+  assert.equal(leadingCommandZone(blankThenMultilineSide), null);
+  assert.equal(moveSkillTagsToLeading(blankThenMultilineSide, new Set([0])), null);
+
+  const blankThenInlineSide: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph" }, { type: "paragraph", content: [{ type: "text", text: "/side hello /fo" }] }],
+  };
+  // Blank paragraph size is 2, second paragraph opens at 2 -> contentStart=3, "/side " len=6 -> insertPos=9
+  assert.deepEqual(leadingCommandZone(blankThenInlineSide), {
+    insertPos: 9,
+    needsLeadingSpace: false,
+    hasFollowingBody: true,
+  });
+
+  const hardBreakThenStandaloneSide: DocNode = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "hardBreak" },
+          { type: "text", text: "/side" },
+          { type: "hardBreak" },
+          { type: "text", text: "/fo" },
+        ],
+      },
+    ],
+  };
+  assert.equal(leadingCommandZone(hardBreakThenStandaloneSide), null);
+
+  // R2-1: leading space before `/foo` disqualifies it from leadingSkillTagIndices, and moveSkillTagsToLeading strips orphaned space to column 0
+  const spacedLeading: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: " " }, foo, { type: "text", text: " hello" }] }],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(spacedLeading)], []);
+  const fixed = moveSkillTagsToLeading(spacedLeading, new Set([0]));
+  assert.ok(fixed);
+  assert.equal(messageText(fixed), "/foo hello");
+  assert.deepEqual([...leadingSkillTagIndices(fixed)], [0]);
+
+  // R3-1: moveSkillTagsToLeading preserves independent body indentation (e.g. 4-space indented Markdown code)
+  const indentedCodeWithTrailingSkill: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "    code " }, foo] }],
+  };
+  const movedIndented = moveSkillTagsToLeading(indentedCodeWithTrailingSkill, new Set([0]));
+  assert.ok(movedIndented);
+  assert.equal(messageText(movedIndented), "/foo     code ");
+  assert.deepEqual([...leadingSkillTagIndices(movedIndented)], [0]);
+
+  // Multiline indented code followed by trailing skill on paragraph 2 preserves all 4 leading spaces
+  const multilineIndented: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "    code" }] },
+      { type: "paragraph", content: [foo] },
+    ],
+  };
+  const movedMultiline = moveSkillTagsToLeading(multilineIndented, new Set([0]));
+  assert.ok(movedMultiline);
+  assert.equal(messageText(movedMultiline), "/foo     code\n");
+
+  // Moving a tag adjacent to text without a preceding space does not glue words together
+  const noLeadingSpaceTag: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "hello" }, foo, { type: "text", text: " world" }] }],
+  };
+  const movedAdjacent = moveSkillTagsToLeading(noLeadingSpaceTag, new Set([0]));
+  assert.ok(movedAdjacent);
+  assert.equal(messageText(movedAdjacent), "/foo hello world");
+
+  // R1-3: full-width space and CRLF after `/side` stay rejected (never moved ahead of `/side`)
+  const fullWidthSide: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "/side\u3000" }] },
+      { type: "paragraph", content: [foo] },
+    ],
+  };
+  assert.equal(leadingCommandZone(fullWidthSide), null);
+  assert.equal(moveSkillTagsToLeading(fullWidthSide, new Set([0])), null);
+
+  const crlfSide: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "/side\r\n" }, foo] }],
+  };
+  assert.equal(leadingCommandZone(crlfSide), null);
+  assert.equal(moveSkillTagsToLeading(crlfSide, new Set([0])), null);
+
+  const leadingCrlfSide: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "\r\n/side hello " }, foo] }],
+  };
+  assert.equal(leadingCommandZone(leadingCrlfSide), null);
+  assert.equal(moveSkillTagsToLeading(leadingCrlfSide, new Set([0])), null);
+
+  // R3-2: moving a leading-space skill ahead of body `/side` must NOT promote body `/side` into side-chat routing
+  const bodySideAfterSpacedSkill: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: " " }, foo, { type: "text", text: " /side hello" }] },
+    ],
+  };
+  assert.equal(parseSideCommandParts(messageText(bodySideAfterSpacedSkill)), null);
+  const movedBodySide = moveSkillTagsToLeading(bodySideAfterSpacedSkill, new Set([0]));
+  assert.ok(movedBodySide);
+  assert.equal(messageText(movedBodySide), "/foo /side hello");
+  assert.equal(parseSideCommandParts(messageText(movedBodySide)), null);
+
+  // R4-1: full-width space first paragraph is NOT stripped by serializeMessage, so paragraph 2 `/foo` must NOT pass
+  // leadingSkillTagIndices; moving `/foo` places it at column 0 of the sent text; Unicode-blank before `/side` stays null.
+  const fullWidthBlankThenSkill: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "\u3000" }] },
+      { type: "paragraph", content: [foo] },
+    ],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(fullWidthBlankThenSkill)], []);
+  const movedFromFullWidth = moveSkillTagsToLeading(fullWidthBlankThenSkill, new Set([0]));
+  assert.ok(movedFromFullWidth);
+  assert.deepEqual([...leadingSkillTagIndices(movedFromFullWidth)], [0]);
+  const serializedMoved = serializeMessage(movedFromFullWidth);
+  assert.equal(serializedMoved.text, "/foo");
+  assert.equal(serializedMoved.skills[0]?.start, 0);
+  assert.equal(serializedMoved.skills[0]?.end, 4);
+
+  const fullWidthBlankThenSide: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "\u3000" }] },
+      { type: "paragraph", content: [{ type: "text", text: "/side hello " }, foo] },
+    ],
+  };
+  assert.equal(leadingCommandZone(fullWidthBlankThenSide), null);
+  assert.equal(moveSkillTagsToLeading(fullWidthBlankThenSide, new Set([0])), null);
+});
+
+test("V1 & R1-11: serializeMessage preserves token boundaries around adjacent skill tags/text and reports skillTagCount", () => {
+  const quickNote = tagNode({
+    kind: "skill",
+    text: "/quick-note",
+    label: "quick-note",
+    detail: "Demo",
+    skillName: "quick-note",
+    skillKind: "skill",
+    skillProvider: "antigravity",
+  });
+  const localDemo = tagNode({
+    kind: "skill",
+    text: "/local-demo",
+    label: "local-demo",
+    detail: "Demo",
+    skillName: "local-demo",
+    skillKind: "skill",
+    skillProvider: "antigravity",
+  });
+  const aaa = tagNode({
+    kind: "skill",
+    text: "/aaa",
+    label: "aaa",
+    detail: "",
+    skillName: "aaa",
+    skillKind: "skill",
+    skillProvider: "antigravity",
+  });
+  const ext = tagNode({
+    kind: "skill",
+    text: "@.agents/skills/yunxiao-publish/SKILL.md",
+    label: "yunxiao-publish",
+    detail: "",
+    skillName: "yunxiao-publish",
+    skillKind: "skillFile",
+    skillPath: ".agents/skills/yunxiao-publish/SKILL.md",
+    skillProvider: "antigravity",
+  });
+  const codexA = tagNode({
+    kind: "skill",
+    text: "$emil-design-eng",
+    label: "emil-design-eng",
+    detail: "",
+    skillName: "emil-design-eng",
+    skillKind: "skill",
+    skillProvider: "codex",
+  });
+
+  // 1. Two adjacent Antigravity native skill tags (separator deleted in editor) serialize with a clean space
+  const adjacentNative: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [quickNote, localDemo, { type: "text", text: " 检查" }] }],
+  };
+  const s1 = serializeMessage(adjacentNative);
+  assert.equal(s1.text, "/quick-note /local-demo 检查");
+  assert.equal(messageText(adjacentNative), "/quick-note /local-demo 检查");
+  assert.equal(s1.skillTagCount, 2);
+  assert.deepEqual(
+    s1.skills.map((m) => [m.start, m.end, s1.text.slice(m.start, m.end)]),
+    [
+      [0, 11, "/quick-note"],
+      [12, 23, "/local-demo"],
+    ],
+  );
+
+  // 2. Native skill tag directly adjacent to plain text never merges into `/aaaabc`
+  const gluedText: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [aaa, { type: "text", text: "abc" }] }],
+  };
+  const s2 = serializeMessage(gluedText);
+  assert.equal(s2.text, "/aaa abc");
+  assert.equal(s2.skills[0]?.start, 0);
+  assert.equal(s2.skills[0]?.end, 4);
+
+  // 3. External skillFile tag adjacent to text separates cleanly on both sides
+  const gluedFile: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "检查" }, ext, { type: "text", text: "步骤" }] }],
+  };
+  const s3 = serializeMessage(gluedFile);
+  assert.equal(s3.text, "检查 @.agents/skills/yunxiao-publish/SKILL.md 步骤");
+  assert.equal(s3.text.slice(s3.skills[0]!.start, s3.skills[0]!.end), "@.agents/skills/yunxiao-publish/SKILL.md");
+
+  // 4. Codex `$name` adjacent to another tag or word separates, while keeping natural CJK sentence punctuation
+  const adjacentCodex: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [codexA, codexA, { type: "text", text: "。" }] }],
+  };
+  const s4 = serializeMessage(adjacentCodex);
+  assert.equal(s4.text, "$emil-design-eng $emil-design-eng。");
+  assert.equal(s4.skills.length, 2);
+  assert.equal(s4.text.slice(s4.skills[1]!.start, s4.skills[1]!.end), "$emil-design-eng");
+
+  // 5. Hand-typed plain text (no explicit skill tags) stays 100% untouched
+  const handTyped: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "/quick-note/local-demo /aaaabc" }] }],
+  };
+  const s5 = serializeMessage(handTyped);
+  assert.equal(s5.text, "/quick-note/local-demo /aaaabc");
+  assert.deepEqual(s5.skills, []);
+  assert.equal(s5.skillTagCount, 0);
+
+  // 6. R1-11: 65 skill tags report skillTagCount = 65 so callers can block instead of silently truncating
+  const manyDoc: DocNode = {
+    type: "doc",
+    content: [{ type: "paragraph", content: Array.from({ length: 65 }, () => codexA) }],
+  };
+  assert.equal(countSkillTags(manyDoc), 65);
+  const s6 = serializeMessage(manyDoc);
+  assert.equal(s6.skillTagCount, 65);
+  assert.equal(s6.skills.length, 64);
+
+  // 7. R2-3: `/side` and `/btw` directly adjacent to an explicit skill tag (separator deleted in editor)
+  // still recognize the routing prefix, leading command zone, serialization, and shifted side-chat spans.
+  const adjacentSide: DocNode = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "/side" }, quickNote, { type: "text", text: " 正文" }] },
+    ],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(adjacentSide)], [0]);
+  assert.deepEqual(leadingCommandZone(adjacentSide), {
+    insertPos: 8,
+    needsLeadingSpace: false,
+    hasFollowingBody: true,
+  });
+  const sSide = serializeMessage(adjacentSide);
+  assert.equal(sSide.text, "/side /quick-note 正文");
+  assert.equal(sSide.skills[0]?.start, 6);
+  assert.equal(sSide.skills[0]?.end, 17);
+
+  const adjacentBtw: DocNode = {
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [{ type: "text", text: "/btw" }, quickNote, localDemo, { type: "text", text: "检查" }],
+      },
+    ],
+  };
+  assert.deepEqual([...leadingSkillTagIndices(adjacentBtw)], [0, 1]);
+  const sBtw = serializeMessage(adjacentBtw);
+  assert.equal(sBtw.text, "/btw /quick-note /local-demo 检查");
+  assert.deepEqual(
+    sBtw.skills.map((m) => [m.start, m.end, sBtw.text.slice(m.start, m.end)]),
+    [
+      [5, 16, "/quick-note"],
+      [17, 28, "/local-demo"],
+    ],
+  );
+  const movedAdjacentSide = moveSkillTagsToLeading(
+    {
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "/side" }, quickNote, { type: "text", text: " 检查 " }, localDemo],
+        },
+      ],
+    },
+    new Set([1]),
+  );
+  assert.ok(movedAdjacentSide);
+  assert.equal(serializeMessage(movedAdjacentSide).text, "/side /quick-note /local-demo 检查");
+  assert.deepEqual([...leadingSkillTagIndices(movedAdjacentSide)], [0, 1]);
 });

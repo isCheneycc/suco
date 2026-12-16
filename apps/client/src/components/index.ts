@@ -33,6 +33,7 @@ export {
   SubmenuRow,
 } from "./Menu.tsx";
 export { ErrorState, Hint } from "./StateView.tsx";
+export { SkillChip } from "./SkillChip.tsx";
 export { Tag, type TagTone } from "./Tag.tsx";
 export { Toggle } from "./Toggle.tsx";
 export { ToastHost } from "./ToastHost.tsx";

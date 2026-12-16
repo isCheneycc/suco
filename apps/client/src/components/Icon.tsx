@@ -135,6 +135,8 @@ import sidebarIn12 from "../../assets/icons/ui/12/sidebar-in.svg";
 import sidebarIn16 from "../../assets/icons/ui/16/sidebar-in.svg";
 import sidebarOut12 from "../../assets/icons/ui/12/sidebar-out.svg";
 import sidebarOut16 from "../../assets/icons/ui/16/sidebar-out.svg";
+import skill12 from "../../assets/icons/ui/12/skill.svg";
+import skill16 from "../../assets/icons/ui/16/skill.svg";
 import star12 from "../../assets/icons/ui/12/star.svg";
 import star16 from "../../assets/icons/ui/16/star.svg";
 import starFilled12 from "../../assets/icons/ui/12/star-filled.svg";
@@ -228,6 +230,7 @@ const ICONS_12 = {
   sidebar: sidebar12,
   sidebarIn: sidebarIn12,
   sidebarOut: sidebarOut12,
+  skill: skill12,
   star: star12,
   starFilled: starFilled12,
   steer: steer12,
@@ -310,6 +313,7 @@ const ICONS_16 = {
   sidebar: sidebar16,
   sidebarIn: sidebarIn16,
   sidebarOut: sidebarOut16,
+  skill: skill16,
   star: star16,
   starFilled: starFilled16,
   steer: steer16,

@@ -313,12 +313,11 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
       return updateQueue(
         state,
         event.payload.threadId,
-        patchEntries(
-          [event.payload.entryId],
-          event.payload.references
-            ? { text: event.payload.text, references: event.payload.references }
-            : { text: event.payload.text },
-        ),
+        patchEntries([event.payload.entryId], {
+          text: event.payload.text,
+          ...(event.payload.references ? { references: event.payload.references } : {}),
+          ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
+        }),
       );
     case "queue.removed":
       return updateQueue(state, event.payload.threadId, removeEntry(event.payload.entryId));

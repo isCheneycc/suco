@@ -1621,7 +1621,11 @@
     "switchModeA11y": "切换模式：%{mode}",
     "searchingFiles": "正在搜索文件…",
     "loadingCommands": "正在加载命令…",
+    "loadingSkills": "正在加载 Skill…",
+    "emptySkills": "当前没有可用 Skill",
+    "commandsUnauthorized": "尚未登录，无法读取命令与 Skill：%{error}",
     "commandsLoadFailed": "命令列表加载失败：%{error}",
+    "leadingOnlyHint": "仅支持开头",
     "fileSearchFailed": "文件搜索失败：%{error}",
     "truncatedHint": "只显示部分结果，继续输入可以缩小范围",
     "tabSwitchMode": "Tab 切换模式",
@@ -1774,6 +1778,15 @@
     "heldPermissionChanged": {
       "one": "权限已变更，%{count} 条待发消息已暂停，请确认后继续",
       "other": "权限已变更，%{count} 条待发消息已暂停，请确认后继续"
+    },
+    "pausedSkillProviderChanged": "已暂停 · 模型已切换",
+    "heldSkillProviderChanged": {
+      "one": "模型已切换，%{count} 条含 Skill 的待发消息已暂停，请切回原模型或编辑重选",
+      "other": "模型已切换，%{count} 条含 Skill 的待发消息已暂停，请切回原模型或编辑重选"
+    },
+    "heldSkillProviderChangedNamed": {
+      "one": "模型已切换，%{count} 条含 %{provider} Skill 的待发消息已暂停，请切回 %{provider} 或编辑重选",
+      "other": "模型已切换，%{count} 条含 %{provider} Skill 的待发消息已暂停，请切回 %{provider} 或编辑重选"
     },
     "resumeSending": "继续发送",
     "clear": "清空"
@@ -1957,7 +1970,23 @@
     "placeholderIdle": "直接说想做什么",
     "addAttachment": "添加附件",
     "mentionFile": "提及文件",
-    "mentionModelOrFile": "提及模型或文件"
+    "mentionModelOrFile": "提及模型或文件",
+    "skillLoading": "正在核对当前模型的可用 Skill…",
+    "skillLoadFailed": "无法读取当前模型的 Skill 列表：%{error}",
+    "skillUnauthorized": "当前模型尚未登录，无法核对已选 Skill：%{error}",
+    "skillUnavailable": "当前模型不可用，无法核对已选 Skill：%{error}",
+    "skillMissing": "当前模型未找到 Skill「%{name}」（可能不可用或已停用），请重新选择或移除",
+    "skillAmbiguous": "Skill「%{name}」无法确认是否与当前模型一致，请重新选择或移除",
+    "skillLeadingOnly": "当前模型仅支持在消息开头调用 Skill「%{name}」，请移到开头或移除",
+    "skillMoveToStart": "移到开头",
+    "skillReselect": "重新选择",
+    "skillReselectFilter": "筛选 Skill…",
+    "skillRemove": "移除",
+    "skillIssueCount": "（共 %{count} 项）",
+    "skillLimitReached": "每条消息最多引用 %{max} 个 Skill",
+    "skillTooMany": "当前已引用 %{count} 个 Skill（上限 %{max} 个），请先移除多余项后再发送",
+    "skillSendBlocked": "请先处理输入框中的 Skill 提示后再发送",
+    "skillLeadingOnlyToast": "当前模型仅支持在消息开头调用该 Skill，请先切回普通段落开头"
   },
   "messageList": {
     "sideEmptyHint": "基于当前对话前文，默认不修改文件",
@@ -1995,6 +2024,7 @@
     "collapseReasoning": "收起思考过程：%{preview}",
     "expandReasoning": "展开思考过程：%{preview}",
     "toolCallA11y": "工具调用：%{summary}",
+    "skillA11y": "Skill：%{name}",
     "copyFailed": "复制失败",
     "copied": "已复制",
     "modelSawSteer": "%{model} 已看到",

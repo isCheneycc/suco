@@ -5,12 +5,18 @@ import {
   commandIn,
   copyContent,
   documentSelectionSegments,
+  hydrateSkillNodes,
+  legacySkillMentions,
+  markdownCopyText,
   messageExtensions,
   messageMarkdown,
   type MessageSegment,
   messageSegments,
   pastedSegments,
+  persistedSkillMentions,
+  prepareSkillMarkdown,
   selectionSegments,
+  SKILL_NODE,
 } from "./mentions.ts";
 import { type MarkdownDocument, transformDocument } from "./fileLinks.ts";
 
@@ -610,4 +616,86 @@ test("documentSelectionSegments matches NSH single-column table breaks and prefi
     "hand-written o3 after table with empty rows",
   );
   assert.deepEqual(kinds(documentSelectionSegments(emptyRowTable, { text: "o3", start: 11 }, short)), ["<codex/o3>"]);
+});
+
+test("legacySkillMentions handles CJK/punctuation boundaries and excludes paths, URLs, currency, env vars, and unknown words", () => {
+  const skills = [
+    { name: "emil-design-eng", description: "Design" },
+    { name: "deploy", description: "Deploy" },
+    { name: "deploy-prod", description: "Prod" },
+    { name: "review", description: "Review" },
+  ];
+
+  // Codex `$name` with adjacent CJK and punctuation, excluding `$100`, `$HOME`, URLs, and paths
+  const codexText =
+    "请用 $emil-design-eng这个skill，还有 $deploy-prod. 价格 $100 和 $HOME 以及 https://a.com/$deploy 和 foo/$deploy";
+  const codexFound = legacySkillMentions(codexText, { skillPrefix: "$", skills, allowSkillFilePath: false });
+  assert.deepEqual(
+    codexFound.map((m) => [m.name, codexText.slice(m.start, m.end)]),
+    [
+      ["emil-design-eng", "$emil-design-eng"],
+      ["deploy-prod", "$deploy-prod"],
+    ],
+  );
+
+  // Antigravity strict `@.agents/skills/<name>/SKILL.md` + `/review`, excluding `/review/notes.md`, `/review-工具`, `/review工具/notes.md`, `/tmp`
+  const agyText =
+    "使用 @.agents/skills/my-skill/SKILL.md帮我看，加上 /review！但不是 /review/notes.md 或 /review-工具 或 /review工具/notes.md 或 /tmp 或 @.agents/skills/bad/README.md";
+  const agyFound = legacySkillMentions(agyText, {
+    skillPrefix: "/",
+    skills: [...skills, { name: "my-skill", description: "My skill" }],
+    allowSkillFilePath: true,
+  });
+  assert.deepEqual(
+    agyFound.map((m) => [m.name, agyText.slice(m.start, m.end), m.description]),
+    [
+      ["my-skill", "@.agents/skills/my-skill/SKILL.md", "My skill"],
+      ["review", "/review", "Review"],
+    ],
+  );
+});
+
+test("prepareSkillMarkdown + hydrateSkillNodes preserve raw copyText, revert sentinels inside code, and keep selection offsets exact", () => {
+  const raw = "请用 $deploy 和 @Codex o3{suco-model:codex:o3} 看下 `$deploy`";
+  const persisted = persistedSkillMentions(raw, [
+    { start: 3, end: 10, name: "deploy", display: { description: "Deploy app" }, invocation: { kind: "skill" } },
+  ]);
+  const prepared = prepareSkillMarkdown(raw, [], persisted);
+  assert.ok(prepared.key);
+  const sentinel = `sucoskill${prepared.key}x0x`;
+  assert.ok(prepared.markdown.includes(sentinel));
+  assert.ok(messageExtensions(new Set(), prepared.key).some((e) => e.name === SKILL_NODE));
+
+  const parsed: MarkdownDocument = {
+    blocks: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "请用 " },
+          { type: "custom", name: SKILL_NODE, text: sentinel, attributes: { "1": "0" } },
+          { type: "text", text: " 和 " },
+          modelCustom("Codex o3", "codex", "o3"),
+          { type: "text", text: " 看下 " },
+          { type: "code", code: sentinel },
+        ],
+      },
+      { type: "codeBlock", code: `echo ${sentinel}` },
+    ],
+  };
+
+  const hydrated = hydrateSkillNodes(parsed, prepared.items, prepared.key);
+  const para = hydrated.blocks[0];
+  assert.ok(para?.type === "paragraph");
+  const skillNode = para.content[1];
+  assert.ok(skillNode?.type === "custom" && skillNode.name === SKILL_NODE);
+  assert.equal(skillNode.text, "$deploy", "raw copyText preserved for selection offsets");
+  assert.deepEqual(skillNode.attributes, { name: "deploy", description: "Deploy app" });
+  const codeInline = para.content[5];
+  assert.ok(codeInline?.type === "code" && codeInline.code === "$deploy", "code span sentinel reverted");
+  const codeBlk = hydrated.blocks[1];
+  assert.ok(codeBlk?.type === "codeBlock" && codeBlk.code === "echo $deploy", "code block sentinel reverted");
+
+  assert.equal(markdownCopyText(hydrated).startsWith("请用 $deploy 和 Codex o3 看下 $deploy"), true);
+  const sel = documentSelectionSegments(hydrated, { text: "请用 $deploy 和 o3", start: 0 }, short);
+  assert.deepEqual(kinds(sel), ["请用 $deploy 和 ", "<codex/o3>"]);
 });

@@ -32,6 +32,7 @@ import {
   HOST_STOP_REASONS,
   type Item,
   type LiveItem,
+  type MessageSkillMention,
   type ProviderId,
   type RuntimeRequestRecord,
   shownText,
@@ -46,6 +47,7 @@ import {
   type IconName,
   ProviderIcon,
   ShimmerText,
+  SkillChip,
   ThinkingOrb,
   TooltipText,
 } from "../../components/index.ts";
@@ -57,18 +59,23 @@ import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
-import { deviceCache, orchestration, providers, sessionCommands } from "../../stores/host.ts";
+import { deviceCache, orchestration, providers } from "../../stores/host.ts";
 import {
   CODE_CHUNK_LINES,
   commandIn,
   copyContent,
   documentSelectionSegments,
+  hydrateSkillNodes,
+  legacySkillMentions,
   messageExtensions,
-  messageMarkdown,
   type MessageSegment,
   messageSegments,
+  persistedSkillMentions,
+  prepareSkillMarkdown,
+  SKILL_NODE,
   withoutProvider,
 } from "./mentions.ts";
+import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "./composerText.ts";
 import { showToast } from "../../stores/toast.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
@@ -94,7 +101,12 @@ import { modelName, taskModelLabel } from "./DelegationBlock.tsx";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
 import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
-import { providerAccent, providerDisplayName, providerSkillPrefix } from "../../stores/providerMeta.ts";
+import {
+  providerAccent,
+  providerDisplayName,
+  providerSkillPrefix,
+  providerSupportsSkillFileReferences,
+} from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
 
@@ -353,19 +365,48 @@ export function markdownClasses() {
   };
 }
 
-/** The commands and skills a provider has, as a message writes them (`/review`, `$deploy`). */
-function commandNames(provider: ProviderId | undefined, threadId: string): ReadonlySet<string> {
+/** Plain non-skill provider commands (`/review`, `/compact`), as a message writes them. */
+function plainCommandNames(provider: ProviderId | undefined, threadId: string): ReadonlySet<string> {
   const snapshots = providers();
   const snapshot = snapshots?.find((p) => p.provider === provider);
-  if (snapshot?.capabilities.commandScope === "session") {
-    const reported = sessionCommands().get(threadId);
-    // Only names in the sent-message grammar may enter its regex.
-    const names = reported?.provider === snapshot.provider ? reported.names : [];
-    return new Set(names.filter((n) => /^[\p{L}\p{N}_:./-]+$/u.test(n)).map((n) => "/" + n));
-  }
-  const commands = snapshot?.commands ?? [];
-  const skillPrefix = providerSkillPrefix(provider, snapshots);
-  return new Set(commands.map((c) => `${c.kind === "skill" ? skillPrefix : "/"}${c.name}`));
+  if (!snapshot) return new Set();
+  const thread = orchestration().threads.get(threadId);
+  const target = commandTargetFor(
+    provider,
+    snapshots,
+    { threadId, projectId: thread?.projectId ?? null },
+    orchestration().settings.disabledProviders,
+  );
+  const catalog = getCommandCatalog(provider, target, {
+    disabledProviders: orchestration().settings.disabledProviders,
+  });
+  const list = catalog?.commands ?? snapshot.commands;
+  if (!list) return new Set();
+  return new Set(list.filter((c) => c.kind === "command").map((c) => `/${c.name}`));
+}
+
+/** Known skills for read-only legacy message rendering (only consulted when `message.skills === undefined`). */
+function legacyKnownSkills(
+  provider: ProviderId | undefined,
+  threadId: string,
+): { name: string; description?: string }[] {
+  const snapshots = providers();
+  const snapshot = snapshots?.find((p) => p.provider === provider);
+  if (!snapshot) return [];
+  const thread = orchestration().threads.get(threadId);
+  const target = commandTargetFor(
+    provider,
+    snapshots,
+    { threadId, projectId: thread?.projectId ?? null },
+    orchestration().settings.disabledProviders,
+  );
+  const catalog = getCommandCatalog(provider, target, {
+    disabledProviders: orchestration().settings.disabledProviders,
+  });
+  const list = catalog?.commands ?? snapshot.commands ?? [];
+  return list
+    .filter((c) => c.kind === "skill" || c.kind === "skillFile")
+    .map((c) => ({ name: c.name, ...(c.description ? { description: c.description } : {}) }));
 }
 
 /** A picked model in a sent message: its provider's mark and its name. */
@@ -388,9 +429,9 @@ function ModelPiece(props: { provider: ProviderId; label: string }) {
   );
 }
 
-const SKILL_TAG = "rounded-[5px] bg-primary/10 px-1 font-mono text-[13px] text-primary";
+const COMMAND_TAG = "rounded-[5px] bg-primary/10 px-1 font-mono text-[13px] text-primary";
 
-/** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, picked model, or command. */
+/** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, picked model, skill, or command. */
 function MessagePiece(props: { node: TextViewCustomNode; commands: ReadonlySet<string> }) {
   if (props.node.name === EXT_ICON_NODE) {
     return (
@@ -404,13 +445,20 @@ function MessagePiece(props: { node: TextViewCustomNode; commands: ReadonlySet<s
     const provider = attr("2") as ProviderId;
     return <ModelPiece provider={provider} label={attr("1").trim() || attr("3")} />;
   }
-  const found = commandIn(attr("2"), props.commands);
   const raw = props.node.text ?? "";
+  if (props.node.name === SKILL_NODE) {
+    const name = props.node.attributes?.name ?? "";
+    if (!name) return <Text copyText={raw}>{raw}</Text>;
+    return (
+      <SkillChip name={name} description={props.node.attributes?.description || undefined} copyText={raw} inMessage />
+    );
+  }
+  const found = commandIn(attr("2"), props.commands);
   if (!found) return <Text copyText={raw}>{raw}</Text>;
   return (
     <Text copyText={raw}>
       {attr("1")}
-      <Text class={SKILL_TAG}>{found.command}</Text>
+      <Text class={COMMAND_TAG}>{found.command}</Text>
       {found.rest}
     </Text>
   );
@@ -459,17 +507,53 @@ export function UserMessage(props: {
   text: string;
   references: readonly string[];
   resources: readonly ResourceRef[];
+  /** Explicit persisted skill selections (`undefined` on legacy records written before skill tracking). */
+  skills?: readonly MessageSkillMention[];
   provider: ProviderId | undefined;
   /** Queued, not sent yet: dimmed. */
   waiting?: boolean;
   fromParent?: boolean;
 }) {
-  const commands = () => commandNames(props.provider, props.threadId);
+  // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
+  effect(() => {
+    if (props.skills !== undefined || !props.provider) return;
+    const allowFilePath = providerSupportsSkillFileReferences(props.provider, providers());
+    if (!props.text.includes("$") && !props.text.includes("/") && (!allowFilePath || !props.text.includes("@.agent"))) {
+      return;
+    }
+    const thread = orchestration().threads.get(props.threadId);
+    const target = commandTargetFor(
+      props.provider,
+      providers(),
+      { threadId: props.threadId, projectId: thread?.projectId ?? null },
+      orchestration().settings.disabledProviders,
+    );
+    if (target) {
+      ensureWorkspaceCommands(target, { disabledProviders: orchestration().settings.disabledProviders });
+    }
+  });
+  const commands = () => plainCommandNames(props.provider, props.threadId);
+  const displaySkills = () => {
+    if (props.skills !== undefined) return persistedSkillMentions(props.text, props.skills);
+    if (!props.provider) return [];
+    const skillPrefix = providerSkillPrefix(props.provider, providers());
+    return legacySkillMentions(props.text, {
+      skillPrefix,
+      skills: legacyKnownSkills(props.provider, props.threadId),
+      allowSkillFilePath: providerSupportsSkillFileReferences(props.provider, providers()),
+    });
+  };
   const doc = computed<TextViewDocument>(() => {
     if (shownText(props.text, props.references) === "") return { blocks: [] };
-    const md = displayMarkdown(messageMarkdown(props.text, props.references));
-    const parsed = TextView.parse(md, { html: false, math: false, images: false }, messageExtensions(commands()));
-    return transformDocument(parsed as MarkdownDocument, { files: false }) as TextViewDocument;
+    const prepared = prepareSkillMarkdown(props.text, props.references, displaySkills());
+    const md = displayMarkdown(prepared.markdown);
+    const parsed = TextView.parse(
+      md,
+      { html: false, math: false, images: false },
+      messageExtensions(commands(), prepared.key),
+    );
+    const hydrated = hydrateSkillNodes(parsed as MarkdownDocument, prepared.items, prepared.key);
+    return transformDocument(hydrated, { files: false }) as TextViewDocument;
   });
   /** What is selected in the bubble, as a copy gives it, and where it starts. */
   const selection = signal<{ text: string; start?: number }>({ text: "" });
@@ -870,6 +954,7 @@ export function ItemRow(props: {
                 text={m().text}
                 references={m().references}
                 resources={m().resources}
+                skills={m().skills}
                 provider={turnProvider(m().threadId, m().turnId)}
               />
               <If when={props.steeredInto}>

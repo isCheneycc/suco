@@ -4,14 +4,31 @@
 import {
   type MentionMode,
   MENTION_MODES,
+  type MessageSkillMention,
   modelMentionsIn,
   PICKED_MODEL_PATTERN,
   ProviderId,
   shownText,
   THREAD_REFERENCE_PATTERN,
+  validateMessageSkillMentions,
 } from "@suco/protocol";
 import { type DocBlock, type DocInline, EXT_ICON_NODE, type MarkdownDocument } from "./fileLinks.ts";
 import { tr } from "../../stores/i18n.ts";
+
+export const SKILL_NODE = "skill";
+
+export interface DisplaySkillMention {
+  start: number;
+  end: number;
+  name: string;
+  description?: string;
+}
+
+export interface PreparedSkillItem {
+  raw: string;
+  name: string;
+  description: string;
+}
 
 export type MessageSegment =
   | { kind: "text"; text: string }
@@ -88,16 +105,276 @@ export function messageMarkdown(message: string, references: readonly string[]):
 
 /**
  * The bubble's Markdown syntax for what `messageSegments` shows as tags (Rust `regex` patterns, matched outside code
- * and links): `model` a picked model (groups 1–3: its name, provider and id), `command` a run as `COMMAND` takes it
- * that starts with one of `commands` (group 1 what comes before it, 2 the run: `commandIn` tells whether it is one).
+ * and links): `model` a picked model (groups 1–3: its name, provider and id), `skill` an explicit or legacy skill
+ * sentinel, `command` a run as `COMMAND` takes it that starts with one of `commands` (group 1 what comes before it,
+ * 2 the run: `commandIn` tells whether it is one).
  */
-export function messageExtensions(commands: ReadonlySet<string>): { name: string; pattern: string }[] {
-  const model = { name: "model", pattern: PICKED_MODEL_PATTERN.source.replaceAll("\\/", "/") };
-  if (commands.size === 0) return [model];
+export function messageExtensions(
+  commands: ReadonlySet<string>,
+  skillKey?: string | null,
+): { name: string; pattern: string }[] {
+  const out: { name: string; pattern: string }[] = [
+    { name: "model", pattern: PICKED_MODEL_PATTERN.source.replaceAll("\\/", "/") },
+  ];
+  if (skillKey) {
+    out.push({ name: SKILL_NODE, pattern: `sucoskill${skillKey}x(\\d+)x` });
+  }
+  if (commands.size === 0) return out;
   const names = [...commands].map((c) => c.replace(/[.$]/g, (ch) => `\\${ch}`)).join("|");
   // `COMMAND` in Rust's syntax (where a `[` in a class opens a class of its own), its run starting with a name.
   const before = COMMAND.source.slice(0, COMMAND.source.indexOf(")(") + 1).replace("([]", "(\\[]");
-  return [model, { name: "command", pattern: `${before}((?:${names})[\\p{L}\\p{N}_:./-]*)` }];
+  out.push({ name: "command", pattern: `${before}((?:${names})[\\p{L}\\p{N}_:./-]*)` });
+  return out;
+}
+
+/** Validated persisted skill mentions mapped to read-only display spans. */
+export function persistedSkillMentions(
+  message: string,
+  skills: readonly MessageSkillMention[] | undefined,
+): DisplaySkillMention[] {
+  if (!skills || skills.length === 0) return [];
+  if (validateMessageSkillMentions(message, skills) !== null) return [];
+  return skills.map((s) => ({
+    start: s.start,
+    end: s.end,
+    name: s.name,
+    ...(s.display?.description ? { description: s.display.description } : {}),
+  }));
+}
+
+const LEGACY_PREFIX_CHAR = /[\s，。、：；！？（“‘([]/u;
+const LEGACY_URL = /\b(?:https?|file|mailto):\/\/\S+|\bmailto:\S+/gi;
+const LEGACY_SKILL_FILE = /@\.agents?\/skills\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,159})\/SKILL\.md/g;
+const LEGACY_ASCII_CONT = /[a-zA-Z0-9_\\/-]/;
+const LEGACY_PUNCT_CONT = /[a-zA-Z0-9_/-]/;
+
+function hasLegacyBoundaryBefore(text: string, index: number): boolean {
+  if (index === 0) return true;
+  return LEGACY_PREFIX_CHAR.test(text[index - 1]!);
+}
+
+function hasLegacyBoundaryAfter(text: string, end: number): boolean {
+  if (end >= text.length) return true;
+  const next = text[end]!;
+  if (LEGACY_ASCII_CONT.test(next)) return false;
+  if ((next === "." || next === ":") && end + 1 < text.length && LEGACY_PUNCT_CONT.test(text[end + 1]!)) {
+    return false;
+  }
+  // Reject path-like continuations such as `/review工具/notes.md` where `/` follows later in the same non-space run.
+  let cursor = end;
+  while (cursor < text.length && !/\s/.test(text[cursor]!)) {
+    if (text[cursor] === "/" || text[cursor] === "\\") return false;
+    cursor++;
+  }
+  return true;
+}
+
+function overlapsRange(list: readonly { start: number; end: number }[], start: number, end: number): boolean {
+  return list.some((r) => start < r.end && r.start < end);
+}
+
+/**
+ * Read-only legacy skill recognition for historical user messages stored before `skills` existed (`skills === undefined`).
+ * Matches only:
+ * 1) Strict `@.agents/skills/<name>/SKILL.md` (or `.agent`) paths when `allowSkillFilePath` is true;
+ * 2) Exact known skill names prefixed by `skillPrefix` (`$` or `/`) from the original turn's provider & workspace.
+ * Never matches inside picked model markers, thread references, URLs, paths, or unknown tokens; Markdown code spans
+ * and code blocks are automatically reverted during `hydrateSkillNodes`.
+ */
+export function legacySkillMentions(
+  message: string,
+  options: {
+    skillPrefix: "/" | "$";
+    skills: readonly { name: string; description?: string }[];
+    allowSkillFilePath?: boolean;
+  },
+): DisplaySkillMention[] {
+  const excluded: { start: number; end: number }[] = [];
+  for (const m of message.matchAll(PICKED_MODEL_PATTERN)) {
+    excluded.push({ start: m.index, end: m.index + m[0].length });
+  }
+  for (const m of message.matchAll(THREAD_REFERENCE_PATTERN)) {
+    excluded.push({ start: m.index, end: m.index + m[0].length });
+  }
+  for (const m of message.matchAll(LEGACY_URL)) {
+    excluded.push({ start: m.index, end: m.index + m[0].length });
+  }
+
+  const byName = new Map<string, string | undefined>();
+  for (const s of options.skills) {
+    if (s.name && !byName.has(s.name)) byName.set(s.name, s.description);
+  }
+
+  const found: DisplaySkillMention[] = [];
+
+  if (options.allowSkillFilePath) {
+    for (const m of message.matchAll(LEGACY_SKILL_FILE)) {
+      const start = m.index;
+      const end = start + m[0].length;
+      const name = m[1]!;
+      if (!hasLegacyBoundaryBefore(message, start) || !hasLegacyBoundaryAfter(message, end)) continue;
+      if (overlapsRange(excluded, start, end) || overlapsRange(found, start, end)) continue;
+      const description = byName.get(name);
+      found.push({ start, end, name, ...(description ? { description } : {}) });
+    }
+  }
+
+  const known = [...byName.entries()]
+    .filter(([name]) => name.length > 0 && !/^\d+$/.test(name))
+    .toSorted((a, b) => b[0].length - a[0].length);
+
+  if (known.length > 0) {
+    const prefix = options.skillPrefix;
+    for (let pos = message.indexOf(prefix); pos !== -1; pos = message.indexOf(prefix, pos + 1)) {
+      if (!hasLegacyBoundaryBefore(message, pos)) continue;
+      if (overlapsRange(excluded, pos, pos + 1) || overlapsRange(found, pos, pos + 1)) continue;
+      for (const [name, description] of known) {
+        const end = pos + 1 + name.length;
+        if (!message.startsWith(name, pos + 1)) continue;
+        if (!hasLegacyBoundaryAfter(message, end)) continue;
+        if (overlapsRange(excluded, pos, end) || overlapsRange(found, pos, end)) continue;
+        found.push({ start: pos, end, name, ...(description ? { description } : {}) });
+        break;
+      }
+    }
+  }
+
+  return found.toSorted((a, b) => a.start - b.start);
+}
+
+function freshSkillKey(within: string): string {
+  for (;;) {
+    const key = Math.random().toString(36).slice(2, 8);
+    if (!within.includes(`sucoskill${key}x`)) return key;
+  }
+}
+
+/**
+ * Prepares user message Markdown with alphanumeric sentinels for validated persisted or legacy skill mentions
+ * before stripping thread reference markers, preserving exact UTF-16 offsets into `message`.
+ */
+export function prepareSkillMarkdown(
+  message: string,
+  references: readonly string[],
+  skills: readonly DisplaySkillMention[],
+): { markdown: string; key: string | null; items: PreparedSkillItem[] } {
+  if (skills.length === 0) {
+    return { markdown: messageMarkdown(message, references), key: null, items: [] };
+  }
+  const key = freshSkillKey(message);
+  const items: PreparedSkillItem[] = [];
+  const sorted = skills.toSorted((a, b) => a.start - b.start);
+  let out = "";
+  let last = 0;
+  for (const s of sorted) {
+    if (s.start < last || s.end <= s.start || s.end > message.length) continue;
+    if (s.start > last) out += messageMarkdown(message.slice(last, s.start), references);
+    const raw = message.slice(s.start, s.end);
+    const idx = items.push({ raw, name: s.name, description: s.description ?? "" }) - 1;
+    out += `sucoskill${key}x${idx}x`;
+    last = s.end;
+  }
+  if (last < message.length) out += messageMarkdown(message.slice(last), references);
+  return { markdown: out, key: items.length > 0 ? key : null, items };
+}
+
+/**
+ * Hydrates `skill` custom nodes in a parsed `MarkdownDocument` with their canonical name, description, and raw
+ * text (for exact selection/copy offsets), and reverts any sentinel that landed inside code spans, code blocks,
+ * math, links, or unparsed text back to its original raw slice.
+ */
+export function hydrateSkillNodes(
+  doc: MarkdownDocument,
+  items: readonly PreparedSkillItem[],
+  skillKey: string | null,
+): MarkdownDocument {
+  if (!skillKey || items.length === 0) return doc;
+  const pattern = new RegExp(`sucoskill${skillKey}x(\\d+)x`, "g");
+  const revert = (value: string): string =>
+    value.includes(`sucoskill${skillKey}x`)
+      ? value.replace(pattern, (found, i: string) => items[Number(i)]?.raw ?? found)
+      : value;
+
+  const walkInline = (inline: DocInline): DocInline => {
+    switch (inline.type) {
+      case "text":
+      case "keyboard":
+        return { ...inline, text: revert(inline.text) };
+      case "code":
+        return { ...inline, code: revert(inline.code) };
+      case "math":
+        return { ...inline, tex: revert(inline.tex) };
+      case "link":
+        return { ...inline, url: revert(inline.url), content: inline.content.map(walkInline) };
+      case "strong":
+      case "emphasis":
+      case "strikethrough":
+      case "underline":
+      case "superscript":
+      case "subscript":
+      case "small":
+      case "highlight":
+      case "textStyle":
+        return { ...inline, content: inline.content.map(walkInline) };
+      case "custom": {
+        if (inline.name === SKILL_NODE) {
+          const idxStr = inline.attributes?.["1"];
+          const item = idxStr !== undefined ? items[Number(idxStr)] : undefined;
+          if (item) {
+            return {
+              ...inline,
+              text: item.raw,
+              attributes: {
+                name: item.name,
+                description: item.description,
+              },
+            };
+          }
+        }
+        return inline.text !== undefined ? { ...inline, text: revert(inline.text) } : inline;
+      }
+      default:
+        return inline;
+    }
+  };
+
+  const walkBlock = (block: DocBlock): DocBlock => {
+    switch (block.type) {
+      case "paragraph":
+      case "heading":
+        return { ...block, content: block.content.map(walkInline) };
+      case "blockquote":
+        return { ...block, children: block.children.map(walkBlock) };
+      case "list":
+        return { ...block, items: block.items.map((item) => ({ ...item, children: item.children.map(walkBlock) })) };
+      case "codeBlock":
+        return { ...block, code: revert(block.code) };
+      case "math":
+        return { ...block, tex: revert(block.tex) };
+      case "table":
+        return {
+          ...block,
+          head: block.head.map((cell) => ({ ...cell, content: cell.content.map(walkInline) })),
+          ...(block.rows
+            ? {
+                rows: block.rows.map((row) => row.map((cell) => ({ ...cell, content: cell.content.map(walkInline) }))),
+              }
+            : {}),
+        };
+      case "details":
+        return {
+          ...block,
+          summary: block.summary.map(walkInline),
+          children: block.children.map(walkBlock),
+        };
+      case "custom":
+        return block.text !== undefined ? { ...block, text: revert(block.text) } : block;
+      default:
+        return block;
+    }
+  };
+
+  return { ...doc, blocks: doc.blocks.map(walkBlock) };
 }
 
 /** The command a run (`COMMAND`'s second group) is, and what follows it in the run (a closing `.` or `:`); else `null`. */

@@ -14,12 +14,14 @@ import {
 import {
   applyConversationEvent,
   attachEnds,
+  classifyHeldQueue,
   CODE_FOLD_LINES,
   codeBlockKey,
   type ConversationRow,
   conversationRows,
   findRows,
   fromHistory,
+  isQueueEntrySkillMismatch,
   prependHistory,
   queueRestoreBatches,
   queueRows,
@@ -1479,5 +1481,83 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       ),
       { entryIds: ["C", "D"], expectedPermissionMode: "ask" },
     );
+  });
+
+  test("V3: classifyHeldQueue separates skill-provider-blocked entries from resumable ones and detects switch-back", () => {
+    const agySkillEntry: QueueEntry = {
+      id: "q-agy",
+      threadId: "t1",
+      text: "/quick-note 待发送",
+      resources: [],
+      references: [],
+      skills: [{ start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } }],
+      position: 1,
+      steering: false,
+      pausedAt: 10,
+      pauseReason: "skill_provider_changed",
+      origin: "user",
+      taskId: null,
+      generation: null,
+      guest: null,
+      createdAt: 1,
+    };
+    const plainPaused: QueueEntry = {
+      ...agySkillEntry,
+      id: "q-plain",
+      text: "hello",
+      skills: [],
+      position: 2,
+      pauseReason: "stopped",
+    };
+
+    // Thread switched to Codex -> agySkillEntry is blocked (resumable empty -> hide dead Resume button)
+    assert.equal(isQueueEntrySkillMismatch(agySkillEntry, "codex"), true);
+    const blockedOnly = classifyHeldQueue([agySkillEntry], "codex", "ask");
+    assert.equal(blockedOnly.resumable.length, 0);
+    assert.deepEqual(
+      blockedOnly.skillBlocked.map((e) => e.id),
+      ["q-agy"],
+    );
+    assert.equal(blockedOnly.blockedProvider, "antigravity");
+
+    // Mixed queue on Codex -> plainPaused is resumable, agySkillEntry remains blocked
+    const mixed = classifyHeldQueue([agySkillEntry, plainPaused], "codex", "ask");
+    assert.deepEqual(
+      mixed.resumable.map((e) => e.id),
+      ["q-plain"],
+    );
+    assert.deepEqual(
+      mixed.skillBlocked.map((e) => e.id),
+      ["q-agy"],
+    );
+
+    // Thread switched back to Antigravity -> agySkillEntry becomes resumable again
+    assert.equal(isQueueEntrySkillMismatch(agySkillEntry, "antigravity"), false);
+    const switchedBack = classifyHeldQueue([agySkillEntry], "antigravity", "ask");
+    assert.deepEqual(
+      switchedBack.resumable.map((e) => e.id),
+      ["q-agy"],
+    );
+    assert.equal(switchedBack.skillBlocked.length, 0);
+
+    // R2-2: mixed queue resumeQueuePlan includes ONLY resumable entryIds and omits expectedPermissionMode
+    // from skill-blocked protected entries so a concurrent switch-back can never rebind their permissions.
+    const protectedBlocked: QueueEntry = {
+      ...agySkillEntry,
+      id: "q-agy-protected",
+      expectedPermissionMode: "plan",
+    };
+    const codexThread = {
+      id: "t1",
+      model: { provider: "codex", model: "gpt-6-luna", effort: null, speed: null, ultracode: false },
+      permissionMode: "ask",
+    } as never;
+    const threads = new Map([["t1", codexThread]]);
+    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [protectedBlocked, plainPaused]]]) }, "t1"), {
+      entryIds: ["q-plain"],
+    });
+    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [protectedBlocked]]]) }, "t1"), {
+      entryIds: [],
+    });
   });
 });

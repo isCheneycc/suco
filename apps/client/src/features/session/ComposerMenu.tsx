@@ -1,25 +1,35 @@
 // The composer's `/` and `@` menus and inline tags: typing a trigger opens a list above the box that
 // filters as the user types, ↑↓ choose, Enter or Tab pick, Esc closes. A picked entry becomes an inline tag that
 // deletes as one; Suco's own commands act at once instead.
+import { randomUUID } from "crypto";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, effect, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
+  chain,
   defineExtension,
   exitSuggestion,
+  insertContentAt,
   replaceSuggestion,
   type RichEditorSession,
   type RichNodeViewProps,
   setSuggestionOpen,
+  setTextSelection,
   suggestion,
 } from "nsh/base";
-import { Button, Icon, MenuRow, PopupMenu, ProviderIcon } from "../../components/index.ts";
+import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, SkillChip } from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
-import type { ProviderSkillPrefix } from "../../stores/providerMeta.ts";
+import type { ProviderSkillPosition, ProviderSkillPrefix } from "../../stores/providerMeta.ts";
+import { showToast } from "../../stores/toast.ts";
+import { ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
+import { createTagClipboard } from "./composerClipboard.ts";
 import {
+  countSkillTags,
+  type DocNode,
   entryGroup,
   fileEntries,
   filterEntries,
+  leadingCommandZone,
   MENU_LIMIT,
   type MenuEntry,
   type MenuTrigger,
@@ -34,8 +44,7 @@ import {
   tagNode,
   withMentionMode,
 } from "./composerText.ts";
-import type { MentionMode, NativeCommand, ProviderId, RpcParams } from "@suco/protocol";
-import { connection, describeFailure } from "../../services/host.ts";
+import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams } from "@suco/protocol";
 import { t } from "../../platform/i18n.ts";
 
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };
@@ -82,24 +91,28 @@ function TagTooltip(props: { text: string }) {
 }
 
 function TagChip(props: RichNodeViewProps) {
+  const kind = () => String(props.node.attrs.kind ?? "file");
   const detail = () => String(props.node.attrs.detail ?? "");
   const text = () => String(props.node.attrs.text ?? "");
   /** A model tag's model, from the marker its text carries (`modelMention`). */
-  const model = () => (props.node.attrs.kind === "model" ? mentionedModelOf(text()) : null);
+  const model = () => (kind() === "model" ? mentionedModelOf(text()) : null);
   const label = () => String(props.node.attrs.label ?? "");
-  const chip = () => (
-    <View
-      class={`flex-row items-center gap-1 rounded px-1 ${props.selected ? "bg-primary/25" : "bg-primary/10"}`}
-      // A model's logo says its provider; its own menu would sit under the tooltip.
-      tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
-    >
-      <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
-      <Text class="text-[14px] text-primary">{label()}</Text>
-      <If when={model() ? mentionModeOf(text()) : null}>
-        {(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}
-      </If>
-    </View>
-  );
+  const chip = () =>
+    kind() === "skill" ? (
+      <SkillChip name={label()} description={detail() || undefined} selected={props.selected} />
+    ) : (
+      <View
+        class={`flex-row items-center gap-1 rounded px-1 ${props.selected ? "bg-primary/25" : "bg-primary/10"}`}
+        // A model's logo says its provider; its own menu would sit under the tooltip.
+        tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
+      >
+        <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
+        <Text class="text-[14px] text-primary">{label()}</Text>
+        <If when={model() ? mentionModeOf(text()) : null}>
+          {(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}
+        </If>
+      </View>
+    );
   return (
     <If when={model()} else={chip()}>
       {/* A picked model: pressing it locks how the message involves it. */}
@@ -123,10 +136,13 @@ function TagChip(props: RichNodeViewProps) {
               checked={(mentionModeOf(text()) ?? "auto") === mode()}
               onSelect={() =>
                 // Set here: the user's own pick again, also for a tag made from a message's text.
-                props.updateAttributes({
-                  text: withMentionMode(text(), mode() === "auto" ? null : (mode() as MentionMode)),
-                  restored: false,
-                })
+                props.updateAttributes(
+                  tagClipboard.bindAttrs({
+                    ...props.node.attrs,
+                    text: withMentionMode(text(), mode() === "auto" ? null : (mode() as MentionMode)),
+                    restored: false,
+                  }),
+                )
               }
             />
           )}
@@ -136,7 +152,16 @@ function TagChip(props: RichNodeViewProps) {
   );
 }
 
-/** Inline tags: atoms, so Backspace takes one whole. */
+export const tagClipboard = createTagClipboard(randomUUID);
+
+// NSH also serializes attributes under their own names unless explicitly disabled.
+const privateAttr = (value: unknown = null) => ({
+  default: value,
+  rendered: false,
+  renderHTML: false,
+  parseHTML: false,
+});
+
 export const TagExtension = defineExtension({
   name: TAG_NODE,
   node: {
@@ -144,15 +169,40 @@ export const TagExtension = defineExtension({
     inline: true,
     atom: true,
     selectable: false,
-    // Every attribute a tag carries must be declared: the editor drops the rest (a conversation tag's id).
     attrs: {
-      kind: { default: "file" },
-      text: { default: "" },
-      label: { default: "" },
-      detail: { default: "" },
-      threadId: { default: null },
-      restored: { default: false },
+      kind: { default: "", renderHTML: "data-kind", parseHTML: "data-kind" },
+      text: { default: "", renderHTML: "data-text", parseHTML: "data-text" },
+      label: { default: "", renderHTML: "data-label", parseHTML: "data-label" },
+      clipboardRef: { default: null, renderHTML: "data-suco-ref", parseHTML: "data-suco-ref" },
+      detail: privateAttr(""),
+      threadId: privateAttr(),
+      restored: privateAttr(false),
+      skillName: privateAttr(),
+      skillKind: privateAttr(),
+      skillSource: privateAttr(),
+      skillPath: privateAttr(),
+      skillIdentity: privateAttr(),
+      skillProvider: privateAttr(),
+      skillWorkspace: privateAttr(),
+      pastedSkill: privateAttr(false),
     },
+    renderText: "{text}",
+    toDOM: [
+      "span",
+      {
+        "data-suco-tag": "1",
+        "data-suco-ref": { attr: "clipboardRef" },
+        "data-kind": { attr: "kind" },
+        "data-text": { attr: "text" },
+        "data-label": { attr: "label" },
+      },
+    ],
+    parseDOM: [
+      {
+        tag: "span[data-suco-tag]",
+        getAttrs: { clipboardRef: "data-suco-ref", kind: "data-kind", text: "data-text", label: "data-label" },
+      },
+    ],
   },
   addNodeView: () => TagChip,
 });
@@ -176,18 +226,18 @@ export const MenuTriggers = defineExtension({
 });
 
 export interface MenuContext {
+  workspaceKey: () => string;
   provider: () => ProviderId | null;
   skillPrefix: () => ProviderSkillPrefix;
-  commands: () => readonly NativeCommand[] | null;
+  skillPosition: () => ProviderSkillPosition;
   commandTarget: () => RpcParams<"providers.workspaceCommands"> | null;
+  disabledProviders: () => readonly ProviderId[];
   /** Suco's own commands for the current model (`sucoEntries`). */
   suco: () => readonly MenuEntry[];
   searchFiles: (query: string) => Promise<{ paths: string[]; truncated: boolean }>;
   /** `@model` entries (`modelEntries`): listed above the files. */
   models: () => readonly MenuEntry[];
   act: (action: SucoAction) => void;
-  /** Why `commands()` is `null`: still being read, or the provider's raw error. */
-  commandsError: () => string | null;
   /** Reads the provider's commands again after they failed. */
   retryCommands: () => void;
 }
@@ -205,8 +255,11 @@ interface MenuState {
   loading: boolean;
   error: string | null;
   truncated: boolean;
-  /** `/`: the provider's commands are not known yet (`loading`) or could not be read (`error`). */
-  commands: "known" | "loading" | "error";
+  /** `/` / `$`: catalog state (`ready` | `loading` | `unauthorized` | `error`). */
+  commands: "ready" | "loading" | "unauthorized" | "error";
+  commandsError: string | null;
+  /** True when the first block cannot accept inline leading-command insertion (show "Start only" hint before pick). */
+  leadingBlocked: boolean;
 }
 
 const isModelEntry = (entry: MenuEntry | undefined): boolean => entry?.kind === "tag" && entry.tag.kind === "model";
@@ -221,7 +274,13 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   const open = (state: MenuState | null) => {
     menu.set(state);
     if (state) {
-      const shows = state.entries.length > 0 || state.loading || state.error !== null || state.commands !== "known";
+      const shows =
+        state.entries.length > 0 ||
+        state.loading ||
+        state.error !== null ||
+        state.commands !== "ready" ||
+        state.commandsError !== null ||
+        state.trigger === "skill";
       editor.run(setSuggestionOpen(shows, state.trigger));
     }
   };
@@ -267,7 +326,48 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         entry.tag.kind === "model" && state.modelMode !== "auto"
           ? { ...entry.tag, text: withMentionMode(entry.tag.text, state.modelMode as MentionMode) }
           : entry.tag;
-      editor.run(replaceSuggestion([tagNode(tag), { type: "text", text: " " }], state.trigger));
+      if (tag.kind === "skill" && countSkillTags(editor.getJSON() as DocNode) >= MESSAGE_SKILLS_MAX) {
+        showToast(t("composer.skillLimitReached", { max: MESSAGE_SKILLS_MAX }), { tone: "error" });
+        dismissMenu();
+        editor.focus();
+        return;
+      }
+      const needsLeading =
+        tag.kind === "skill" && tag.skillKind !== "skillFile" && context.skillPosition() === "leading";
+      if (needsLeading) {
+        const doc = editor.getJSON() as DocNode;
+        const zone = leadingCommandZone(doc);
+        const activeSuggestion = editor.suggestion(state.trigger);
+        if (!zone) {
+          showToast(t("composer.skillLeadingOnlyToast"));
+          editor.focus();
+          return;
+        }
+        if (activeSuggestion && activeSuggestion.range.from > zone.insertPos) {
+          const inserted = [
+            ...(zone.needsLeadingSpace ? [{ type: "text", text: " " }] : []),
+            tagClipboard.bind(tagNode(tag), context.workspaceKey()),
+            { type: "text", text: " " },
+          ];
+          const insertedWidth = (zone.needsLeadingSpace ? 1 : 0) + 2;
+          editor.run(
+            chain([
+              replaceSuggestion("", state.trigger),
+              insertContentAt(zone.insertPos, inserted, { updateSelection: false }),
+              setTextSelection(activeSuggestion.range.from + insertedWidth),
+            ]),
+          );
+          menu.set(null);
+          editor.focus();
+          return;
+        }
+      }
+      editor.run(
+        replaceSuggestion(
+          [tagClipboard.bind(tagNode(tag), context.workspaceKey()), { type: "text", text: " " }],
+          state.trigger,
+        ),
+      );
     }
     menu.set(null);
     editor.focus();
@@ -284,7 +384,8 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           const nextEntries = [...atEntries(current.query), ...fileEntries(result.paths)];
           open({
             ...current,
-            commands: "known",
+            commands: "ready",
+            commandsError: null,
             entries: nextEntries,
             index: current.index < nextEntries.length ? current.index : 0,
             loading: false,
@@ -322,61 +423,62 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     });
   };
 
-  // Resolve the provider catalog once per open menu and directory. Query edits only filter it locally.
-  const scoped = signal<{ commands: NativeCommand[] | null; error: string | null } | null>(null);
-  let activeTarget: string | null = null;
-  let request = 0;
-  const loadCommands = (retry = false) => {
+  // Resolve the provider catalog via the shared reactive workspace-commands cache.
+  // Reopening `/` or `$` refreshes the workspace catalog once in the background (stale-while-revalidate)
+  // while query edits only filter locally; late responses are discarded inside `workspaceCommands.ts`.
+  let refreshedMenuSessionKey: string | null = null;
+  effect(() => {
     const trigger = menu()?.trigger;
-    const target = trigger === "slash" || trigger === "skill" ? context.commandTarget() : null;
-    const key = target && JSON.stringify(target);
-    if (!retry && activeTarget === key) return;
-    activeTarget = key;
-    const id = ++request;
-    if (!target) {
-      scoped.set(null);
+    if (trigger !== "slash" && trigger !== "skill") {
+      refreshedMenuSessionKey = null;
       return;
     }
-    scoped.set({ commands: null, error: null });
-    void connection.request("providers.workspaceCommands", target).then(
-      (result) => {
-        if (id === request) scoped.set(result);
-      },
-      (error: unknown) => {
-        if (id === request) scoped.set({ commands: null, error: describeFailure(error) });
-      },
-    );
-  };
-  effect(() => loadCommands());
-  cleanup(() => {
-    request++;
+    const target = context.commandTarget();
+    if (!target) {
+      refreshedMenuSessionKey = null;
+      return;
+    }
+    const sessionKey = JSON.stringify(target);
+    const shouldRefresh = refreshedMenuSessionKey !== sessionKey;
+    refreshedMenuSessionKey = sessionKey;
+    void ensureWorkspaceCommands(target, {
+      refresh: shouldRefresh,
+      disabledProviders: context.disabledProviders(),
+    });
   });
-  const commands = () => {
-    const catalog = scoped();
-    return catalog ? catalog.commands : context.commands();
-  };
-  const commandsError = () => {
-    const catalog = scoped();
-    return catalog ? catalog.error : context.commandsError();
-  };
+
+  const catalog = () =>
+    getCommandCatalog(context.provider(), context.commandTarget(), {
+      disabledProviders: context.disabledProviders(),
+    });
 
   const entriesFor = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuEntry[] => {
     const provider = context.provider();
     if (!provider) return [];
     const prefix = context.skillPrefix();
+    const list = catalog()?.commands ?? null;
     if (trigger === "skill") {
       if (prefix !== "$") return [];
-      return filterEntries(skillEntries("$", commands()), query);
+      return filterEntries(skillEntries("$", list, provider), query);
     }
     // `/model <name>` for every model would fill the list: they show once something is typed.
     const suco = query ? context.suco() : context.suco().filter((e) => e.kind !== "suco" || e.action.type !== "model");
-    return filterEntries(slashEntries(prefix, commands(), { atStart, suco }), query);
+    return filterEntries(slashEntries(prefix, list, { atStart, suco, provider }), query);
   };
 
   /** The `/` or `$` list for `query`, with whether the provider's commands are known. */
-  const commandState = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuState => {
-    const known = commands() !== null;
-    const status = scoped()?.error ? "error" : known ? "known" : commandsError() !== null ? "error" : "loading";
+  const commandState = (trigger: "slash" | "skill", query: string, from: number): MenuState => {
+    const cat = catalog();
+    const status: MenuState["commands"] =
+      !cat || cat.status === "loading"
+        ? "loading"
+        : cat.status === "unauthorized"
+          ? "unauthorized"
+          : cat.status === "error" || cat.status === "unavailable"
+            ? "error"
+            : "ready";
+    const zone = leadingCommandZone(editor.getJSON() as DocNode);
+    const atStart = from <= 1;
     const entries = entriesFor(trigger, query, atStart);
     return {
       trigger,
@@ -388,14 +490,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       error: null,
       truncated: false,
       commands: status,
+      commandsError: cat?.error ?? null,
+      leadingBlocked: context.skillPosition() === "leading" && zone === null,
     };
   };
 
   // Commands that arrive (or fail) while a `/` or `$` list shows update it.
   effect(() => {
-    commands();
-    commandsError();
+    catalog();
     context.skillPrefix();
+    context.skillPosition();
     const current = untracked(menu);
     if (!current || current.trigger === "at") return;
     const trigger = current.trigger;
@@ -409,7 +513,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     const s = editor.suggestion(trigger);
     if (!s?.active) return;
     untracked(() => {
-      const next = commandState(trigger, current.query, s.range.from <= 1);
+      const next = commandState(trigger, current.query, s.range.from);
       if (current.navigated) {
         const key = current.entries[current.index]?.key;
         const index = next.entries.findIndex((entry) => entry.key === key);
@@ -436,9 +540,16 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     const s = editor.suggestion(trigger)!;
     const query = s.query ?? "";
     if (trigger === "at") {
-      // Check the 1-unit slot directly before `@` first so a preceding inline TagChip atom (`""`) is never skipped
-      // over into earlier text; when non-empty, read 2 units to keep surrogate pairs intact as one Unicode character.
-      const one = s.range.from > 1 ? editor.textBetween(s.range.from - 1, s.range.from, "\n") : "";
+      // Check the 1-unit slot directly before `@` first so a preceding inline TagChip atom is never skipped
+      // over into earlier text (or read via `renderText` as identifier characters); when non-empty, read 2 units
+      // to keep surrogate pairs intact as one Unicode character.
+      const prevNode = s.range.from > 1 ? editor.nodeAt(s.range.from - 1) : null;
+      const one =
+        prevNode?.type === TAG_NODE
+          ? ""
+          : s.range.from > 1
+            ? editor.textBetween(s.range.from - 1, s.range.from, "\n")
+            : "";
       const prevChar =
         one === "" ? "" : ([...editor.textBetween(Math.max(0, s.range.from - 2), s.range.from, "\n")].at(-1) ?? "");
       if (!shouldTriggerAt(prevChar, query)) {
@@ -463,12 +574,14 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           loading: true,
           error: null,
           truncated: false,
-          commands: "known",
+          commands: "ready",
+          commandsError: null,
+          leadingBlocked: false,
         };
         searchFiles(query);
       } else {
         // A provider command only works at the very start of the message (position 1, inside the first paragraph).
-        current = commandState(trigger, query, s.range.from <= 1);
+        current = commandState(trigger, query, s.range.from);
       }
       open(current);
       seen[trigger] = s.keyCount;
@@ -492,7 +605,12 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     const state = menu();
     if (
       !state ||
-      (state.entries.length === 0 && !state.loading && state.error === null && state.commands === "known")
+      (state.entries.length === 0 &&
+        !state.loading &&
+        state.error === null &&
+        state.commands === "ready" &&
+        state.commandsError === null &&
+        state.trigger !== "skill")
     ) {
       return undefined;
     }
@@ -541,6 +659,18 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                         {entry().label}
                       </Text>
                       <Text class={`line-clamp-1 flex-1 ${uiText("xs")} text-faint`}>{entry().detail}</Text>
+                      <If
+                        when={
+                          state.leadingBlocked &&
+                          entry().kind === "tag" &&
+                          (entry() as Extract<MenuEntry, { kind: "tag" }>).tag.kind === "skill" &&
+                          (entry() as Extract<MenuEntry, { kind: "tag" }>).tag.skillKind !== "skillFile"
+                        }
+                      >
+                        <Text class={`shrink-0 rounded bg-secondary px-1.5 py-0.5 ${uiText(11)} text-muted-foreground`}>
+                          {t("composerMenu.leadingOnlyHint")}
+                        </Text>
+                      </If>
                     </BaseButton>
                   }
                 >
@@ -591,10 +721,35 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         <If when={state.loading && state.entries.length === 0}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.searchingFiles")}</Text>
         </If>
-        <If when={state.commands === "loading" && state.entries.length === 0}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.loadingCommands")}</Text>
+        <If when={state.commands === "loading"}>
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>
+            {state.trigger === "skill" ? t("composerMenu.loadingSkills") : t("composerMenu.loadingCommands")}
+          </Text>
         </If>
-        <If when={state.commands === "error" ? commandsError() : null}>
+        <If
+          when={
+            state.trigger === "skill" &&
+            state.commands === "ready" &&
+            state.commandsError === null &&
+            state.entries.length === 0
+          }
+        >
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.emptySkills")}</Text>
+        </If>
+        <If when={state.commands === "unauthorized" ? state.commandsError : null}>
+          {(error) => (
+            <Text class={`px-2 py-1 ${uiText("xs")} text-destructive`}>
+              {t("composerMenu.commandsUnauthorized", { error: error() })}
+            </Text>
+          )}
+        </If>
+        <If
+          when={
+            state.commands === "error" || (state.commands === "ready" && state.commandsError !== null)
+              ? state.commandsError
+              : null
+          }
+        >
           {(error) => (
             <View class="flex-row items-center gap-2 px-2 py-0.5">
               <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
@@ -605,8 +760,15 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                 variant="ghost"
                 class="min-h-6"
                 onPress={() => {
-                  if (scoped()) loadCommands(true);
-                  else context.retryCommands();
+                  const target = context.commandTarget();
+                  if (target) {
+                    void ensureWorkspaceCommands(target, {
+                      force: true,
+                      disabledProviders: context.disabledProviders(),
+                    });
+                  } else {
+                    context.retryCommands();
+                  }
                   editor.focus();
                 }}
               />

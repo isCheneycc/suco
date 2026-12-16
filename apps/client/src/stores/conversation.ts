@@ -10,6 +10,7 @@ import {
   type ModelSelection,
   type OrchestrationEvent,
   type PermissionMode,
+  type ProviderId,
   type QueueEntry,
   QUEUE_RESTORE_MAX,
   type QueueRestoreEntry,
@@ -374,18 +375,21 @@ export interface ResumeQueuePlan {
 }
 
 /**
- * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact held entries
- * shown in the banner (`!steering && pausedAt !== null`). Sending `entryIds` ensures entries that pause while the
- * command is in flight cannot piggyback on another entry's permission confirmation.
+ * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact resumable
+ * held entries shown in the banner (excluding entries currently blocked by `skill_provider_changed`). Sending only
+ * resumable `entryIds` guarantees entries blocked by a provider mismatch (or paused while in flight) cannot
+ * piggyback on another entry's permission confirmation if the thread switches back concurrently.
  */
 export function resumeQueuePlan(
   state: Pick<OrchestrationState, "threads" | "queues">,
   threadId: string,
 ): ResumeQueuePlan {
+  const thread = state.threads.get(threadId);
   const held = (state.queues.get(threadId) ?? []).filter(isHeldQueueEntry).toSorted((a, b) => a.position - b.position);
-  const entryIds = held.map((e) => e.id);
-  const expectedPermissionMode = held.some((e) => e.expectedPermissionMode != null)
-    ? state.threads.get(threadId)?.permissionMode
+  const { resumable } = classifyHeldQueue(held, thread?.model?.provider, thread?.permissionMode);
+  const entryIds = resumable.map((e) => e.id);
+  const expectedPermissionMode = resumable.some((e) => e.expectedPermissionMode != null)
+    ? thread?.permissionMode
     : undefined;
   return expectedPermissionMode !== undefined ? { entryIds, expectedPermissionMode } : { entryIds };
 }
@@ -416,6 +420,7 @@ export function queueRestoreBatches(entries: readonly QueueEntry[]): QueueRestor
       text: e.text,
       resources: [...e.resources],
       references: [...e.references],
+      ...(e.skills !== undefined ? { skills: [...e.skills] } : {}),
       position: e.position,
       pauseReason: e.pauseReason,
       // Sent to another model for one turn: back to that model, never to the conversation's own.
@@ -1176,4 +1181,63 @@ export function findRows(rows: readonly ConversationRow[], query: string, visibi
     if (rowText(row, visibility).toLowerCase().includes(q)) found.push(i);
   });
   return found;
+}
+
+/**
+ * Mirrors Host `hasSkillProviderMismatch`: true when a queued entry's explicit skill selections are unbound
+ * or bound to a different provider than its effective target provider (`entry.guest?.model.provider ?? threadProvider`).
+ */
+export function isQueueEntrySkillMismatch(
+  entry: Pick<QueueEntry, "guest" | "skills">,
+  threadProvider: ProviderId | undefined,
+): boolean {
+  if (!threadProvider || !entry.skills || entry.skills.length === 0) return false;
+  const effectiveProvider = entry.guest?.model.provider ?? threadProvider;
+  return entry.skills.some((s) => s.invocation.provider !== effectiveProvider);
+}
+
+export interface QueueHeldPresentation {
+  /** Held entries that `queue.resume` can actually resume right now. */
+  resumable: QueueEntry[];
+  /** Held entries currently blocked by a skill-provider mismatch (switch back or edit to re-select). */
+  skillBlocked: QueueEntry[];
+  /** Unique bound provider shared by all `skillBlocked` entries, or `null` when mixed or unknown. */
+  blockedProvider: ProviderId | null;
+  /** Whether any resumable entry requires permission-change confirmation. */
+  permissionChanged: boolean;
+}
+
+/**
+ * Classifies held queue entries into resumable vs skill-provider-blocked so the UI never displays a dead
+ * "Resume" action when every held entry is blocked by `skill_provider_changed`, and surfaces clear recovery guidance.
+ */
+export function classifyHeldQueue(
+  held: readonly QueueEntry[],
+  threadProvider: ProviderId | undefined,
+  threadPermissionMode: PermissionMode | undefined,
+): QueueHeldPresentation {
+  const resumable: QueueEntry[] = [];
+  const skillBlocked: QueueEntry[] = [];
+  const blockedProviders = new Set<ProviderId>();
+  let hasUnbound = false;
+  for (const entry of held) {
+    if (isQueueEntrySkillMismatch(entry, threadProvider)) {
+      skillBlocked.push(entry);
+      for (const s of entry.skills ?? []) {
+        if (s.invocation.provider) blockedProviders.add(s.invocation.provider);
+        else hasUnbound = true;
+      }
+    } else {
+      resumable.push(entry);
+    }
+  }
+  const blockedProvider = !hasUnbound && blockedProviders.size === 1 ? [...blockedProviders][0]! : null;
+  const permissionChanged = resumable.some(
+    (e) =>
+      e.pauseReason === "permission_changed" ||
+      (e.expectedPermissionMode != null &&
+        threadPermissionMode != null &&
+        e.expectedPermissionMode !== threadPermissionMode),
+  );
+  return { resumable, skillBlocked, blockedProvider, permissionChanged };
 }
