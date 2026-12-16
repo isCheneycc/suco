@@ -199,7 +199,7 @@ test("atomic batch sync prevents one-switch lag in reactive consumers translatin
     override = "en";
     controller.sync();
 
-    assert.deepEqual(observed, ["Worked for 6s", "工作了 6 秒", "Worked for 6s"]);
+    assert.deepEqual(observed, ["Worked for 6s", "用时 6 秒", "Worked for 6s"]);
   } finally {
     registerI18nRuntime(null);
   }

@@ -1341,7 +1341,7 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       episodeId: "e1",
       live: false,
       spinning: false,
-      summary: "工作了 3 秒 · 完成 1 步",
+      summary: "用时 3 秒 · 完成 1 步",
       outcomes: [],
       steps: [],
       images: [],

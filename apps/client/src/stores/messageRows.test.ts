@@ -296,7 +296,7 @@ describe("message rows memo locale awareness", () => {
     assert.equal(built, 1);
     const zhEpisode = zhRows.find((r) => r.kind === "episode");
     assert.ok(zhEpisode && zhEpisode.kind === "episode");
-    assert.equal(zhEpisode.summary, "工作了 15 秒");
+    assert.equal(zhEpisode.summary, "用时 15 秒");
 
     // Same locale streaming update still hits the patch fast path (no full rebuild).
     streaming.text += "lo";

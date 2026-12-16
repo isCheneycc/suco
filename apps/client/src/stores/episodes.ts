@@ -3,7 +3,7 @@
 // visible outside in normal body typography, while tool/reasoning/completed-delegation steps collapse into a single
 // in-place abstract activity line at the work frontier (keeping pending requests, active delegations, image-bearing
 // tools, and errors visible outside). Once the full answer settles (`settled`), everything before the final reply
-// folds chronologically into a `工作了 <时长>` header (falling back to a short summary when duration is unavailable).
+// folds chronologically into a `用时 <时长>` header (falling back to a short summary when duration is unavailable).
 // Pure (no NSH imports) so node:test can cover every path.
 import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn } from "@suco/protocol";
 import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
@@ -47,7 +47,7 @@ export function formatElapsed(ms: number): string {
   return tr("conversation.durationMinutesSeconds", { minutes: m, seconds: String(rem).padStart(2, "0") });
 }
 
-/** Formats settled episode duration as `工作了 <时长>` without ever producing `60 秒` or `1 分 60 秒`. */
+/** Formats settled episode duration as `用时 <时长>` without ever producing `60 秒` or `1 分 60 秒`. */
 export function formatWorkedLabel(ms: number): string {
   const safe = Math.max(0, ms);
   if (safe < 1_000) return tr("conversation.workedUnderSecond");
@@ -781,7 +781,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   // Active (in-progress) episode: show process commentary directly outside first, followed by a single in-place
   // activity line at the work frontier (when there are steps or active work), then any live interactive items and
-  // any streaming/final reply. Everything folds into `工作了 <时长>` only once the complete reply settles.
+  // any streaming/final reply. Everything folds into `用时 <时长>` only once the complete reply settles.
   const header = activeEpisodeHeader(steps, {
     hasActivelyRunningTurn,
     runningTaskCount,

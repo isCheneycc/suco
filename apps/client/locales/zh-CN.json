@@ -984,21 +984,21 @@
     "thinking": "正在思考",
     "thinkingWithLine": "思考：%{line}",
     "reasoningProcess": "思考过程",
-    "workedUnderSecond": "工作了不到 1 秒",
+    "workedUnderSecond": "用时不到 1 秒",
     "workedSeconds": {
-      "one": "工作了 %{count} 秒",
-      "other": "工作了 %{count} 秒"
+      "one": "用时 %{count} 秒",
+      "other": "用时 %{count} 秒"
     },
     "workedMinutes": {
-      "one": "工作了 %{count} 分",
-      "other": "工作了 %{count} 分"
+      "one": "用时 %{count} 分",
+      "other": "用时 %{count} 分"
     },
-    "workedMinutesSeconds": "工作了 %{minutes} 分 %{seconds} 秒",
+    "workedMinutesSeconds": "用时 %{minutes} 分 %{seconds} 秒",
     "workedHours": {
-      "one": "工作了 %{count} 小时",
-      "other": "工作了 %{count} 小时"
+      "one": "用时 %{count} 小时",
+      "other": "用时 %{count} 小时"
     },
-    "workedHoursMinutes": "工作了 %{hours} 小时 %{minutes} 分",
+    "workedHoursMinutes": "用时 %{hours} 小时 %{minutes} 分",
     "durationSeconds": "%{seconds} 秒",
     "durationMinutesSeconds": "%{minutes} 分 %{seconds} 秒",
     "waitingDelegation": "等待委派",

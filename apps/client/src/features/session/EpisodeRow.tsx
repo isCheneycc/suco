@@ -1,7 +1,7 @@
 // Request episode row (Scheme A + Batch 2b/2c):
 // - While working (`live: true`): single-line in-place abstract activity bar (`ThinkingOrb` + `ShimmerText` + light
 //   chevron) that never stacks rows, expandable on click to the strictly 1-level flat timeline of steps so far.
-// - Once settled (`live: false`): `工作了 <时长>` header (falling back to a short summary when duration is
+// - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
 //   unavailable) above the final reply, expandable to the same borderless 1-level timeline, with commentary in normal
 //   body foreground typography and borderless single-line completed Agent rows (single click opens the right panel).
 import { uiText } from "../../platform/fonts.ts";
@@ -67,7 +67,7 @@ export function EpisodeRow(props: {
         onPress={() => {
           if (canExpand()) setEpisodeOpen(props.episodeId, !open());
         }}
-        class="group h-7 max-w-full flex-row items-center gap-2 self-start"
+        class={`group h-7 max-w-full flex-row items-center gap-2 self-start ${canExpand() ? "cursor-pointer" : ""}`}
       >
         <If when={props.spinning}>
           <View class="w-4 shrink-0 items-center justify-center">

@@ -201,26 +201,26 @@ describe("formatDuration", () => {
 
 describe("formatWorkedLabel", () => {
   test("formats settled episode durations across sub-second, second, minute, and hour boundaries without rollover bugs", () => {
-    assert.equal(formatWorkedLabel(-100), "工作了不到 1 秒");
-    assert.equal(formatWorkedLabel(0), "工作了不到 1 秒");
-    assert.equal(formatWorkedLabel(500), "工作了不到 1 秒");
-    assert.equal(formatWorkedLabel(999), "工作了不到 1 秒");
-    assert.equal(formatWorkedLabel(1_000), "工作了 1 秒");
-    assert.equal(formatWorkedLabel(1_499), "工作了 1 秒");
-    assert.equal(formatWorkedLabel(1_500), "工作了 2 秒");
-    assert.equal(formatWorkedLabel(19_000), "工作了 19 秒");
-    assert.equal(formatWorkedLabel(59_499), "工作了 59 秒");
-    assert.equal(formatWorkedLabel(59_500), "工作了 1 分");
-    assert.equal(formatWorkedLabel(60_000), "工作了 1 分");
-    assert.equal(formatWorkedLabel(61_000), "工作了 1 分 1 秒");
-    assert.equal(formatWorkedLabel(119_800), "工作了 2 分");
-    assert.equal(formatWorkedLabel(148_000), "工作了 2 分 28 秒");
-    assert.equal(formatWorkedLabel(3_599_499), "工作了 59 分 59 秒");
-    assert.equal(formatWorkedLabel(3_599_500), "工作了 1 小时");
-    assert.equal(formatWorkedLabel(3_600_000), "工作了 1 小时");
-    assert.equal(formatWorkedLabel(3_659_000), "工作了 1 小时");
-    assert.equal(formatWorkedLabel(3_660_000), "工作了 1 小时 1 分");
-    assert.equal(formatWorkedLabel(5_400_000), "工作了 1 小时 30 分");
+    assert.equal(formatWorkedLabel(-100), "用时不到 1 秒");
+    assert.equal(formatWorkedLabel(0), "用时不到 1 秒");
+    assert.equal(formatWorkedLabel(500), "用时不到 1 秒");
+    assert.equal(formatWorkedLabel(999), "用时不到 1 秒");
+    assert.equal(formatWorkedLabel(1_000), "用时 1 秒");
+    assert.equal(formatWorkedLabel(1_499), "用时 1 秒");
+    assert.equal(formatWorkedLabel(1_500), "用时 2 秒");
+    assert.equal(formatWorkedLabel(19_000), "用时 19 秒");
+    assert.equal(formatWorkedLabel(59_499), "用时 59 秒");
+    assert.equal(formatWorkedLabel(59_500), "用时 1 分");
+    assert.equal(formatWorkedLabel(60_000), "用时 1 分");
+    assert.equal(formatWorkedLabel(61_000), "用时 1 分 1 秒");
+    assert.equal(formatWorkedLabel(119_800), "用时 2 分");
+    assert.equal(formatWorkedLabel(148_000), "用时 2 分 28 秒");
+    assert.equal(formatWorkedLabel(3_599_499), "用时 59 分 59 秒");
+    assert.equal(formatWorkedLabel(3_599_500), "用时 1 小时");
+    assert.equal(formatWorkedLabel(3_600_000), "用时 1 小时");
+    assert.equal(formatWorkedLabel(3_659_000), "用时 1 小时");
+    assert.equal(formatWorkedLabel(3_660_000), "用时 1 小时 1 分");
+    assert.equal(formatWorkedLabel(5_400_000), "用时 1 小时 30 分");
   });
 });
 
@@ -275,7 +275,7 @@ describe("foldEpisodes", () => {
     );
     const ep = rows[1]!;
     assert.ok(ep.kind === "episode" && ep.live === false);
-    assert.equal(ep.summary, "工作了 19 秒");
+    assert.equal(ep.summary, "用时 19 秒");
     assert.deepEqual(
       ep.steps.map((s) => s.kind),
       ["reasoning", "tool"],
@@ -289,7 +289,7 @@ describe("foldEpisodes", () => {
     );
     const timedEp = timedRows[1]!;
     assert.ok(timedEp.kind === "episode");
-    assert.equal(timedEp.summary, "工作了不到 1 秒");
+    assert.equal(timedEp.summary, "用时不到 1 秒");
 
     const untimedRows = build(
       [turn("t1", 1, { completedAt: null })],
@@ -331,7 +331,7 @@ describe("foldEpisodes", () => {
     );
     const ep = rows[1]!;
     assert.ok(ep.kind === "episode" && ep.live === false);
-    assert.equal(ep.summary, "工作了 24 秒");
+    assert.equal(ep.summary, "用时 24 秒");
     assert.deepEqual(ep.outcomes, [{ status: "failed", n: 1 }]);
     assert.deepEqual(
       ep.steps.map((s) => s.kind),
@@ -414,7 +414,7 @@ describe("foldEpisodes", () => {
     const ep = settledRows[1]!;
     assert.ok(ep.kind === "episode" && ep.live === false);
     // 171_000 - 10_000 = 161_000ms = 2 分 41 秒 wall clock across wake-up turn
-    assert.equal(ep.summary, "工作了 2 分 41 秒");
+    assert.equal(ep.summary, "用时 2 分 41 秒");
     // Same-episode WakeNotice is superseded by the compact Agent row; clean suco.capabilities and suco.task_status
     // housekeeping calls are silently merged out of both steps and summary.
     assert.deepEqual(
@@ -543,7 +543,7 @@ describe("foldEpisodes", () => {
     // R2-1: expanded task step in u1 must be marked superseded so it does not show gen 2's live running state/workMs.
     const ep1TaskLive = ep1Live.steps.find((s) => s.kind === "task" && s.task.id === "k1");
     assert.ok(ep1TaskLive?.kind === "task" && ep1TaskLive.superseded === true);
-    assert.equal(ep1Live.summary, "工作了 14 秒", "earlier episode duration stays frozen at 14s while gen 2 runs");
+    assert.equal(ep1Live.summary, "用时 14 秒", "earlier episode duration stays frozen at 14s while gen 2 runs");
     const ep2Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "u2");
     assert.ok(
       ep2Live?.kind === "episode" &&
@@ -589,12 +589,12 @@ describe("foldEpisodes", () => {
     assert.ok(ep1Done?.kind === "episode" && ep1Done.live === false);
     assert.equal(
       ep1Done.summary,
-      "工作了 14 秒",
+      "用时 14 秒",
       "old request wall-clock duration stays frozen at 14s after gen 2 finishes",
     );
     const ep2 = afterDone.find((r) => r.kind === "episode" && r.episodeId === "u2");
     assert.ok(ep2?.kind === "episode" && ep2.live === false);
-    assert.equal(ep2.summary, "工作了 58 秒", "follow-up request wall-clock duration spans t3 -> t4 (58s)");
+    assert.equal(ep2.summary, "用时 58 秒", "follow-up request wall-clock duration spans t3 -> t4 (58s)");
     assert.equal(
       ep2.steps.some((s) => s.key === "ts2"),
       false,
@@ -929,7 +929,7 @@ describe("foldEpisodes", () => {
     assert.deepEqual(findRows(rows, "check auth"), []);
     assert.deepEqual(findRows(rows, "secret-needle"), []);
     assert.deepEqual(findRows(rows, "审查导出模块"), []);
-    assert.deepEqual(findRows(rows, "工作了"), [1]);
+    assert.deepEqual(findRows(rows, "用时"), [1]);
 
     // Episode expanded, inner tool still collapsed: commentary, visible tool label, and task title match;
     // hidden tool output and unrendered task.summary remain excluded.
@@ -999,7 +999,7 @@ describe("foldEpisodes", () => {
     );
     const capEp = standalone[1]!;
     assert.ok(capEp.kind === "episode");
-    assert.equal(capEp.summary, "工作了 10 秒");
+    assert.equal(capEp.summary, "用时 10 秒");
     assert.deepEqual(
       capEp.steps.map((s) => s.key),
       ["capOk"],
@@ -1029,8 +1029,8 @@ describe("foldEpisodes", () => {
     const ep2 = rows.find((r) => r.kind === "episode" && r.episodeId === "u2");
     assert.ok(ep1?.kind === "episode" && ep1.live === false);
     assert.ok(ep2?.kind === "episode" && ep2.live === false);
-    assert.equal(ep1.summary, "工作了 50 秒", "pre-steer episode caps at steer createdAt (60s - 10s = 50s)");
-    assert.equal(ep2.summary, "工作了 10 秒", "steered episode starts at steer createdAt (70s - 60s = 10s)");
+    assert.equal(ep1.summary, "用时 50 秒", "pre-steer episode caps at steer createdAt (60s - 10s = 50s)");
+    assert.equal(ep2.summary, "用时 10 秒", "steered episode starts at steer createdAt (70s - 60s = 10s)");
   });
 
   test("R1-2: paginated page starting at a wake-up message uses short fallback until older page loads full request", () => {
@@ -1086,7 +1086,7 @@ describe("foldEpisodes", () => {
     );
     const fullEp = fullRows.find((r) => r.kind === "episode" && r.episodeId === "u1");
     assert.ok(fullEp?.kind === "episode" && fullEp.live === false);
-    assert.equal(fullEp.summary, "工作了 1 分 35 秒");
+    assert.equal(fullEp.summary, "用时 1 分 35 秒");
 
     // Genuine late wake-up AFTER a visible user request on a `hasMore: true` page still reports its own 6s duration.
     const lateWakeHistory: ThreadHistory = {
@@ -1117,7 +1117,7 @@ describe("foldEpisodes", () => {
     );
     const lateEp = lateRows.find((r) => r.kind === "episode" && r.episodeId === "w1");
     assert.ok(lateEp?.kind === "episode" && lateEp.live === false);
-    assert.equal(lateEp.summary, "工作了 6 秒");
+    assert.equal(lateEp.summary, "用时 6 秒");
   });
 
   test("commentary stays visible throughout live work and streaming final reply, folding only once settled", () => {
@@ -1211,7 +1211,7 @@ describe("foldEpisodes", () => {
         duringFinal[2].summary === "读取文件",
     );
 
-    // 4) Final reply completes and turn settles -> commentary + tools fold chronologically into `工作了 <时长>`.
+    // 4) Final reply completes and turn settles -> commentary + tools fold chronologically into `用时 <时长>`.
     const doneTurn = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 22_000 });
     const afterSettled = build(
       [doneTurn],
@@ -1232,7 +1232,7 @@ describe("foldEpisodes", () => {
       ["u1", "episode:u1", "f1", "thinking"],
     );
     const settledEp = afterSettled[1]!;
-    assert.ok(settledEp.kind === "episode" && !settledEp.live && settledEp.summary === "工作了 12 秒");
+    assert.ok(settledEp.kind === "episode" && !settledEp.live && settledEp.summary === "用时 12 秒");
     assert.deepEqual(
       settledEp.steps.map((s) => s.key),
       ["cm1", "c1"],
@@ -1543,7 +1543,7 @@ describe("foldEpisodes", () => {
         withWorkStreaming[1].summary === "读取文件",
     );
 
-    // 7) Once the turn completes, header immediately switches from calm summary to `工作了 <时长>`
+    // 7) Once the turn completes, header immediately switches from calm summary to `用时 <时长>`
     const settledTurn = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 29_000 });
     const settledAfterStream = build(
       [settledTurn],
@@ -1557,7 +1557,7 @@ describe("foldEpisodes", () => {
       settledAfterStream[1]?.kind === "episode" &&
         !settledAfterStream[1].live &&
         !settledAfterStream[1].spinning &&
-        settledAfterStream[1].summary === "工作了 19 秒",
+        settledAfterStream[1].summary === "用时 19 秒",
     );
 
     // 8) Steered message during a running turn: only post-steer segment spins, never pre-steer segment
@@ -1707,7 +1707,7 @@ describe("foldEpisodes", () => {
     assert.ok(ep && ep.kind === "episode", "checklist-only settled episode must emit an EpisodeRow");
     assert.equal(ep.steps.length, 0);
     assert.deepEqual(ep.checklists, [checklist]);
-    assert.equal(ep.summary, "工作了 4 秒，完成 2 步");
+    assert.equal(ep.summary, "用时 4 秒，完成 2 步");
     assert.equal(ep.checklistFailed, undefined);
   });
 
@@ -1732,7 +1732,7 @@ describe("foldEpisodes", () => {
     );
     const ep = rows.find((r) => r.kind === "episode");
     assert.ok(ep && ep.kind === "episode");
-    assert.equal(ep.summary, "工作了 4 秒，步骤 1/3，跳过 1");
+    assert.equal(ep.summary, "用时 4 秒，步骤 1/3，跳过 1");
     assert.equal(ep.checklistFailed, 1);
   });
 

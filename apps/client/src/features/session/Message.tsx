@@ -229,7 +229,7 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
         copyText={displayLabel}
         accessibilityLabel={copyPath}
         tooltip={copyPath}
-        class="flex-row items-center rounded-[4px] px-[2px] hover:bg-file/10"
+        class="group cursor-pointer flex-row items-center px-[2px]"
         onPress={open}
         onContextMenu={(e) => {
           void DesktopMenu.popup(
@@ -252,7 +252,7 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
         </View>
         <Text
           style={{ userSelect: "none" }}
-          class={`text-file ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`}
+          class={`cursor-pointer text-file group-hover:text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`}
         >
           {base}
           <If when={lineSuffix !== ""}>
@@ -349,7 +349,7 @@ export function markdownClasses() {
     listItemContent: replyText(),
     listMarker: "tabular-nums",
     code: `rounded-[5px] bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "text-link no-underline hover:opacity-75",
+    link: "cursor-pointer text-link no-underline hover:text-foreground",
   };
 }
 

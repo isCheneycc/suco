@@ -304,7 +304,7 @@ export type ConversationRow =
   /**
    * A request episode's work section (`foldEpisodes`, stores/episodes.ts):
    * - `live: true`: single-line in-place abstract activity indicator while working (expandable to flat 1-level steps)
-   * - `live: false`: settled `工作了 <时长>` header (falling back to a short activity summary when duration is
+   * - `live: false`: settled `用时 <时长>` header (falling back to a short activity summary when duration is
    *   unavailable) right above the final reply, expandable to flat 1-level steps
    */
   | {
