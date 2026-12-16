@@ -9,7 +9,7 @@ const wide = (s: typeof open) => workbenchLayout(s, 1280, 260, true);
 const narrow = (s: typeof open) => workbenchLayout(s, 920, 260, true);
 
 test("wide: overview, workbench, collapse, restore, maximize, last close", () => {
-  assert.equal(wide(empty).width, 360);
+  assert.equal(wide(empty).width, 480);
   assert.ok(wide(empty).dockedOverview);
   assert.equal(workbenchLayout(empty, 1280, 260, false).docked, false);
   assert.equal(wide(open).width, 480);
@@ -29,9 +29,11 @@ test("narrow: the overview floats and only the expanded workbench gets a drawer"
   assert.deepEqual(narrow(closeTab(max, max.activeTabId!)), narrow(empty));
 });
 test("400pt main minimum never overwrites the drag preference", () => {
-  const resized = { ...open, width: 600 };
-  assert.equal(workbenchLayout(resized, 1100, 260, true).width, 440);
-  assert.equal(wide(resized).width, 600);
+  for (const state of [null, empty, open, closeTab(open, open.activeTabId!)]) {
+    assert.equal(workbenchLayout(state, 1100, 260, true, 600).width, 440);
+    assert.equal(workbenchLayout(state, 1440, 260, true, 600).width, 600);
+    assert.equal(workbenchLayout(state, 1440, 260, true, 417).width, 417);
+  }
 });
 test("overflow reserves the trigger only once, including gaps", () => {
   assert.equal(railOverflow([88, 88, 88], 270, 40), 0);
@@ -66,7 +68,7 @@ describe("the floating overview's conversation", () => {
   });
 });
 
-test("only the visible file tree borrows width, respecting an explicit drag", () => {
+test("opening the file tree leaves the dock and conversation widths unchanged", () => {
   const file = openTab(empty, {
     kind: "file",
     sourceThreadId: "m",
@@ -86,8 +88,8 @@ test("only the visible file tree borrows width, respecting an explicit drag", ()
     },
   });
   const tree = { ...file, treeOpen: true };
-  assert.equal(wide(tree).width, 620);
-  assert.equal(wide({ ...tree, width: 460 }).width, 460);
+  assert.equal(wide(tree).width, 480);
+  assert.equal(workbenchLayout(tree, 1280, 260, true, 460).width, 460);
   assert.equal(wide(openTab(tree, { kind: "changes", sourceThreadId: "m" })).width, 480);
   assert.equal(workbenchLayout(tree, 1100, 260, true).width, 440);
 });

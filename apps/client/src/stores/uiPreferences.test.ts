@@ -66,11 +66,19 @@ test("ordinary device state saves only the touched layout fields and no product 
   const restored = parseUiState(json, next);
   assert.deepEqual(restored.runtime, state);
   assert.deepEqual(restored.preferences, next);
-  assert.deepEqual(resolveLayout(restored.runtime.layout, { ...DEFAULT_LAYOUT, sideWidth: 530 }), {
+  assert.deepEqual(resolveLayout(restored.runtime.layout, { ...DEFAULT_LAYOUT, rightWidth: 530 }), {
     ...DEFAULT_LAYOUT,
     sidebarOpen,
-    sideWidth: 530,
+    rightWidth: 530,
   });
+});
+
+test("the right dock saves one width, accepting a legacy workbench drag as a fallback", () => {
+  const legacy = parseUiState({ layout: { sideWidth: 417 } }).runtime.layout;
+  const both = parseUiState({ layout: { rightWidth: 510, sideWidth: 417 } }).runtime.layout;
+  assert.deepEqual(legacy, { rightWidth: 417 });
+  assert.deepEqual(both, { rightWidth: 510 });
+  assert.deepEqual(changeLayout(legacy, { rightWidth: 580 }), { rightWidth: 580 });
 });
 
 test("an explicit operating system or fixed appearance survives a product default change", () => {
@@ -236,7 +244,7 @@ test("invalid fields never become explicit defaults on the next save", () => {
   assert.deepEqual(JSON.parse(serializeUiState(state.overrides, state.runtime)), {
     schemaVersion: 1,
     typography: { code: { size: 12 } },
-    layout: { sidebarWidth: 240, sideWidth: 640 },
+    layout: { sidebarWidth: 240, rightWidth: 640 },
     collapsedGroups: ["g"],
   });
 });

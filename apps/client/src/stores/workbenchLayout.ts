@@ -2,15 +2,14 @@ import type { Workbench } from "./workbench.ts";
 
 export const MAIN_MIN = 400;
 export const WORKBENCH = { size: 480, min: 360, max: 640 } as const;
-export const OVERVIEW = { size: 360, min: 260, max: 560 } as const;
+export const FLOATING_OVERVIEW_WIDTH = 360;
 export const DRAWER_BELOW = 1100;
 
 export function workbenchLayout(
-  s: Pick<Workbench, "tabs" | "open" | "maximized" | "width" | "treeOpen" | "activeTabId"> | null,
+  s: Pick<Workbench, "tabs" | "open" | "maximized"> | null,
   windowWidth: number,
   sidebarWidth: number,
   overviewOpen: boolean,
-  overviewWidth = Number(OVERVIEW.size),
   preferredWidth = Number(WORKBENCH.size),
 ) {
   const hasTabs = !!s?.tabs.length;
@@ -19,12 +18,9 @@ export function workbenchLayout(
   const compact = windowWidth < DRAWER_BELOW;
   const dockedOverview = !hasTabs && !compact && overviewOpen;
   const drawer = expanded && compact && !maximized;
-  const bounds = hasTabs ? WORKBENCH : OVERVIEW;
+  const bounds = WORKBENCH;
   const available = windowWidth - sidebarWidth - MAIN_MIN;
-  const tree = expanded && s.treeOpen && s.tabs.some((t) => t.id === s.activeTabId && t.kind === "file");
-  const preferred = hasTabs
-    ? (s.width ?? (tree && !compact ? Math.max(620, preferredWidth) : preferredWidth))
-    : overviewWidth;
+  // The dock owns its width. Tabs (including the file tree) adapt to that space.
   return {
     hasTabs,
     expanded,
@@ -36,12 +32,12 @@ export function workbenchLayout(
     docked: dockedOverview || (expanded && !drawer),
     overviewFloats: compact || hasTabs,
     allowPopover: (compact || hasTabs) && !drawer && !maximized,
-    width: Math.max(bounds.min, Math.min(bounds.max, preferred, available)),
+    width: Math.max(bounds.min, Math.min(bounds.max, preferredWidth, available)),
     bounds,
   };
 }
 
-// A folder has no file area to measure yet. Use the destination panel after it borrows width;
+// A folder has no file area to measure yet. Use the shared dock width;
 // the outer Drawer always uses WORKBENCH.size or less, regardless of the saved dock width.
 export function fileTreePlacement(
   panel: Pick<ReturnType<typeof workbenchLayout>, "width" | "drawer" | "maximized">,

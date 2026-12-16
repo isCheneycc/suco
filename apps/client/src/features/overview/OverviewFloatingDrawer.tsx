@@ -5,8 +5,7 @@ import { visibleConversation } from "../../stores/workbenchState.ts";
 import { cleanup, createMotion, effect, type MotionSpec, signal, untracked, View, windowSize } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { orchestration } from "../../stores/host.ts";
-import { floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
-import { RIGHT_PANEL } from "../../stores/ui.ts";
+import { FLOATING_OVERVIEW_WIDTH, floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
 import { overviewFloatingShown, overviewPinnedThreadId, overviewPopoverOpen } from "../../layouts/panels.ts";
 import { OverviewPanel } from "./OverviewPanel.tsx";
 import { t } from "../../platform/i18n.ts";
@@ -98,7 +97,7 @@ function FloatingCard(props: { thread: Thread; leaving: boolean; onGone: () => v
       style={{
         right: INSET,
         top: INSET,
-        width: Math.min(RIGHT_PANEL.size, windowSize().width - 2 * INSET),
+        width: Math.min(FLOATING_OVERVIEW_WIDTH, windowSize().width - 2 * INSET),
         ...motion.style,
         pointerEvents: props.leaving ? "none" : "auto",
       }}

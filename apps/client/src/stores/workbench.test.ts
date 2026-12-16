@@ -307,13 +307,14 @@ test("selecting a file reveals its parents before mount, without undoing later i
   assert.equal(revealActiveFile(pinned, closeTab(pinned, pinned.activeTabId!)).activeTabId, next.activeTabId);
 });
 
-test("first file uses its destination width, including the fixed outer drawer and the temporary wide split", () => {
+test("first file uses its destination width, including the fixed outer drawer and a manually widened split", () => {
   const folder = openTab(start, { kind: "folder", workspaceId: "w", sourceThreadId: "c1", name: "project" });
   const opened = openTab(folder, file("README.md"), true);
   const layout = (s: typeof start, width: number) => workbenchLayout(s, width, 260, true);
   assert.equal(layout(folder, 1440).width, 480);
-  assert.equal(fileTreePlacement(layout(opened, 1440)), "split");
-  assert.equal(fileTreePlacement(workbenchLayout({ ...opened, width: 620 }, 1055, 0, true)), "drawer");
+  assert.equal(fileTreePlacement(layout(opened, 1440)), "drawer");
+  assert.equal(fileTreePlacement(workbenchLayout(opened, 1440, 260, true, 620)), "split");
+  assert.equal(fileTreePlacement(workbenchLayout(opened, 1055, 0, true, 620)), "drawer");
   assert.equal(fileTreePlacement(layout(opened, 860)), "drawer");
   assert.equal(fileTreePlacement(layout(opened, 1440), 519), "drawer");
   assert.equal(fileTreePlacement(layout(opened, 1440), 520), "split");
@@ -325,7 +326,7 @@ test("directory selection dismisses overlays including a pinned open or a resele
   const folder = openTab(start, { kind: "folder", workspaceId: "w", sourceThreadId: "c1", name: "project" });
   const opened = openTab(folder, file("README.md"), true);
   const narrow = workbenchLayout(opened, 1055, 260, true);
-  const wide = workbenchLayout(opened, 1440, 260, true);
+  const wide = workbenchLayout(opened, 1440, 260, true, 620);
   assert.equal(afterTreeSelection(opened, "folder", narrow).treeOpen, false);
   assert.equal(afterTreeSelection(opened, "folder", wide).treeOpen, true);
   assert.equal(afterTreeSelection(opened, "split", wide), opened);

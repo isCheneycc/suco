@@ -16,7 +16,7 @@ import {
   type Typography,
   type TypographyOverrides,
 } from "./typography.ts";
-import { OVERVIEW, WORKBENCH } from "./workbenchLayout.ts";
+import { WORKBENCH } from "./workbenchLayout.ts";
 
 export const UI_STORAGE_KEY = CLIENT_STORAGE.ui.key;
 export type Appearance = "system" | "light" | "dark";
@@ -33,7 +33,6 @@ export interface Layout {
   rightOpen: boolean;
   sidebarWidth: number;
   rightWidth: number;
-  sideWidth: number;
 }
 
 export const SIDEBAR = { size: 260, min: 240, max: 400 } as const;
@@ -41,8 +40,7 @@ export const DEFAULT_LAYOUT: Layout = {
   sidebarOpen: true,
   rightOpen: true,
   sidebarWidth: SIDEBAR.size,
-  rightWidth: OVERVIEW.size,
-  sideWidth: WORKBENCH.size,
+  rightWidth: WORKBENCH.size,
 };
 
 export interface UiPreferences {
@@ -207,9 +205,10 @@ function parseLayout(value: unknown): Partial<Layout> {
   const layout: Partial<Layout> = {};
   if (typeof saved.sidebarOpen === "boolean") layout.sidebarOpen = saved.sidebarOpen;
   if (typeof saved.rightOpen === "boolean") layout.rightOpen = saved.rightOpen;
-  const limits = { sidebarWidth: SIDEBAR, rightWidth: OVERVIEW, sideWidth: WORKBENCH };
-  for (const key of ["sidebarWidth", "rightWidth", "sideWidth"] as const) {
-    const width = saved[key];
+  const limits = { sidebarWidth: SIDEBAR, rightWidth: WORKBENCH };
+  for (const key of ["sidebarWidth", "rightWidth"] as const) {
+    // Older builds stored a separate workbench width. Prefer the overview drag when both exist.
+    const width = key === "rightWidth" && !Number.isFinite(saved.rightWidth) ? saved.sideWidth : saved[key];
     if (typeof width === "number" && Number.isFinite(width)) {
       layout[key] = Math.min(limits[key].max, Math.max(limits[key].min, width));
     }

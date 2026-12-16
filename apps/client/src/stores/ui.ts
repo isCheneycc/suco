@@ -1,4 +1,4 @@
-import { OVERVIEW as RIGHT_PANEL, WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
+import { WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
 import { deviceCache } from "./host.ts";
 // Interface state: what the main view shows, panel layout, the session list's folds and the favorite models.
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
@@ -53,7 +53,7 @@ export interface ListFolds {
   expandedThreads: ReadonlySet<string>;
 }
 
-export { RIGHT_PANEL, SIDE_PANEL };
+export { SIDE_PANEL };
 export const SIDEBAR_DRAWER_BELOW = 720;
 
 export const mainView = signal<MainView>({ kind: "home" });

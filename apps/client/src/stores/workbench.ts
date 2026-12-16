@@ -44,7 +44,6 @@ export interface Workbench {
   nextId: number;
   open: boolean;
   maximized: boolean;
-  width: number | null;
   treeOpen: boolean;
   trees: ReadonlyMap<string, TreeView>;
   // The quick opener can return to a running side chat of a child even after its tab closed.
@@ -63,7 +62,6 @@ export function createWorkbench(ownerThreadId: string): Workbench {
     nextId: 1,
     open: false,
     maximized: false,
-    width: null,
     treeOpen: false,
     trees: new Map(),
     lastSide: null,

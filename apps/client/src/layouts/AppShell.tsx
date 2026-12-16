@@ -25,7 +25,7 @@ import { connection } from "../services/host.ts";
 import { showToast } from "../stores/toast.ts";
 import { drawers, layout, mainView, openHome, SIDE_PANEL, SIDEBAR, updateLayout } from "../stores/ui.ts";
 import { WorkbenchPanel } from "../features/workbench/WorkbenchPanel.tsx";
-import { updateWorkbench, visibleConversation } from "../stores/workbenchState.ts";
+import { visibleConversation } from "../stores/workbenchState.ts";
 import { MAIN_MIN } from "../stores/workbenchLayout.ts";
 import { watchWorkbench } from "../features/side/side.ts";
 import { activePane, bindPaneKeys, dispatchPaneKey } from "../features/session/panes.ts";
@@ -214,10 +214,7 @@ export function AppShell() {
                 visible={rightDocked()}
                 onResize={({ size }) => {
                   if (sideFills() || !rightDocked()) return;
-                  if (panel().hasTabs) {
-                    updateWorkbench((s) => ({ ...s, width: size }));
-                    updateLayout({ sideWidth: size });
-                  } else updateLayout({ rightWidth: size });
+                  updateLayout({ rightWidth: size });
                 }}
               >
                 <If when={rightDocked() && panel().expanded}>

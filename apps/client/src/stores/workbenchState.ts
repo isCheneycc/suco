@@ -33,7 +33,6 @@ export const panel = computed(() => {
     l.sidebarOpen && windowSize().width >= SIDEBAR_DRAWER_BELOW ? l.sidebarWidth : 0,
     l.rightOpen,
     l.rightWidth,
-    l.sideWidth,
   );
 });
 
