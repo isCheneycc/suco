@@ -2,12 +2,14 @@ import type {
   AssistantMessagePhase,
   ChecklistStep,
   Effort,
+  EffortSource,
   McpLoginStart,
   McpServer,
   MessageSkillMention,
   ModelInfo,
   ModelSelection,
   NativeCommand,
+  PauseReason,
   PermissionMode,
   Plugin,
   ProviderId,
@@ -24,6 +26,7 @@ import type {
   ToolStatus,
 } from "@suco/protocol";
 import { TOOL_IMAGES_MAX } from "@suco/protocol";
+import type { InputPart, SkillDiscovery } from "../skills/contract.ts";
 
 // The harness adapter contract. Orchestration reads capabilities, never provider names.
 
@@ -105,6 +108,8 @@ export interface HarnessAdapter {
     cwd: string | null,
     nativeThreadId?: string,
   ): Promise<{ commands: NativeCommand[]; error: string | null }>;
+  /** Optional SPI port consumed by Host's `SkillCatalog` and `SkillResolver`. */
+  readonly skillDiscovery?: SkillDiscovery<unknown>;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
   /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */
@@ -181,6 +186,10 @@ export interface OpenSessionInput {
   readOnly?: boolean;
   authorizeNative?: () => void;
   selection: ModelSelection;
+  /** Origin of `selection.effort` when resolved by the Host before opening the session. */
+  effortSource?: EffortSource;
+  /** Current user effort overrides, allowing adapters that refresh catalogs atomically (Codex) to re-resolve auto defaults. */
+  effortOverrides?: Readonly<Record<string, Effort>>;
   permissionMode: PermissionMode;
   /**
    * Suco's own MCP server for this thread: its URL, the bearer token naming the thread, and
@@ -243,13 +252,20 @@ export interface AppliedPermissionMode {
 export interface TurnInput {
   /** Suco's id for this input (message), echoed in events so the Host can match queue items. */
   inputId: string;
-  /** May be empty when there are attachments. */
+  /** Raw user message text (canonical `$name` syntax on v38); may be empty when there are attachments. */
   text: string;
   /** Who authored the input: only explicit user actions carry user authorization for goal mutations. */
   origin?: "user" | "agent" | "system";
   /** Explicitly user-selected skill mentions (UTF-16 offsets into `text`); never inferred from plain text. */
   skills?: readonly MessageSkillMention[];
+  /** Optional Host-resolved ordered input parts (`text` + verified `skill` descriptors) for native compilation. */
+  parts?: readonly InputPart<unknown>[];
   attachments: TurnAttachment[];
+  /**
+   * Optional parallel-edit conflict reminder kept in the context envelope rather than concatenated into `text`,
+   * so native input compilers place it cleanly without recomputing UTF-16 mention offsets.
+   */
+  conflictReminder?: string | null;
   /**
    * What the conversation has not seen of the thread yet (another provider's turns), given to
    * the model before `text` as history, not as part of the request. Only on `startTurn`, for a provider without
@@ -333,11 +349,15 @@ export function withFileAttachments(text: string, attachments: readonly TurnAtta
   return `${text}${text ? "\n\n" : ""}Attached files (read them from these paths):\n${list}`;
 }
 
-/** Thrown by `steerTurn` when there is no turn to steer (it just ended): the Host queues the input instead. */
+/** Thrown by `steerTurn` when there is no turn to steer (or pre-dispatch skill verification fails). */
 export class SteerRejected extends Error {
-  constructor(message = "no active turn to steer") {
+  /** Optional pause reason when the steer should stay paused in queue instead of auto-dispatching. */
+  readonly pauseReason: PauseReason | undefined;
+
+  constructor(message = "no active turn to steer", pauseReason?: PauseReason) {
     super(message);
     this.name = "SteerRejected";
+    this.pauseReason = pauseReason;
   }
 }
 
@@ -426,7 +446,20 @@ export interface SessionRuntime {
    * Throws when nothing could be applied.
    */
   setPermissionMode(mode: PermissionMode): Promise<AppliedPermissionMode>;
-  setModel(selection: ModelSelection): Promise<void>;
+  setModel(
+    selection: ModelSelection,
+    options?: { effortSource?: EffortSource; effortOverrides?: Readonly<Record<string, Effort>> },
+  ): Promise<void>;
+  /**
+   * True when the open session can safely clear a previously set non-null effort back to `null` in place
+   * (e.g. Codex sends `effort` per turn). Absent or `false`: the Host resets the underlying session on `non-null -> null`.
+   */
+  readonly canClearEffort?: boolean;
+  /**
+   * Optional provider-confirmed execution effort for the current/latest configured turn (e.g. after Codex
+   * epoch-atomic catalog resolution or Antigravity ignoring an unsupported automatic `thought_level`).
+   */
+  resolvedEffort?(): { effort: Effort | null; source: EffortSource } | null;
   /**
    * Present when the provider ends a goal outside a message (Codex, `thread/goal/clear`): it may stop
    * a running goal at once. Resolves once the provider took it; its end comes as `goal.updated`.

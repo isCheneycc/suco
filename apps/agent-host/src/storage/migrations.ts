@@ -743,6 +743,17 @@ export const MIGRATIONS: readonly Migration[] = [
   `
   ALTER TABLE queue_entries ADD COLUMN skill_mentions TEXT;
   `,
+  // 40: Persist applied reasoning effort and its source on turns (NULL on legacy rows).
+  `
+  ALTER TABLE turns ADD COLUMN applied_effort TEXT;
+  ALTER TABLE turns ADD COLUMN effort_source TEXT;
+  `,
+  // 41: Support async front-of-queue skill preparation and migrate legacy skill_provider_changed pause reasons.
+  `
+  ALTER TABLE queue_entries ADD COLUMN preparing INTEGER NOT NULL DEFAULT 0 CHECK(preparing IN (0, 1));
+  ALTER TABLE queue_entries ADD COLUMN prepare_id TEXT;
+  UPDATE queue_entries SET pause_reason = 'skill_unavailable' WHERE pause_reason = 'skill_provider_changed';
+  `,
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

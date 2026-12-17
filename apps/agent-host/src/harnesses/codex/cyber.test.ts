@@ -607,3 +607,57 @@ rl.on("line", (line) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("resolveCodexSelection applies effortOverrides priority, skips unsupported overrides, and preserves explicit error contract", () => {
+  const models = parseCodexModels(
+    {
+      data: [
+        {
+          id: "gpt-6.3-astra",
+          displayName: "GPT-6.3 Astra",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "low" },
+            { reasoningEffort: "medium" },
+            { reasoningEffort: "high" },
+          ],
+          defaultReasoningEffort: "medium",
+          serviceTiers: [],
+          isDefault: true,
+        },
+      ],
+    },
+    new Map(),
+  );
+  const autoSelection: ModelSelection = {
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    effort: null,
+    speed: null,
+    ultracode: false,
+  };
+
+  assert.deepEqual(
+    {
+      effort: resolveCodexSelection(autoSelection, models, {
+        overrides: { codex: "low", "codex/gpt-6.3-astra": "high" },
+      }).effort,
+      source: resolveCodexSelection(autoSelection, models, {
+        overrides: { codex: "low", "codex/gpt-6.3-astra": "high" },
+      }).effortSource,
+    },
+    { effort: "high", source: "override_model" },
+  );
+
+  // Unsupported model override falls through to provider override, then provider default.
+  const fallback = resolveCodexSelection(autoSelection, models, {
+    overrides: { "codex/gpt-6.3-astra": "ultra", codex: "xhigh" },
+  });
+  assert.equal(fallback.effort, "medium");
+  assert.equal(fallback.effortSource, "provider_default");
+
+  // Explicit unsupported effort throws instead of silently downgrading.
+  assert.throws(
+    () => resolveCodexSelection({ ...autoSelection, effort: "ultra" }, models, { overrides: { codex: "high" } }),
+    /gpt-6\.3-astra has no effort ultra/,
+  );
+});

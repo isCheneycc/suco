@@ -6,6 +6,7 @@ import type {
   Item,
   ModelSelection,
   MessageOrigin,
+  MessageSkillMention,
   PermissionMode,
   ProviderId,
   QueueEntry,
@@ -19,7 +20,6 @@ import { isDeepStrictEqual } from "node:util";
 import {
   ACTIVE_TASK_STATUSES,
   MAX_GUEST_CHAIN,
-  type MessageSkillMention,
   rebaseSkillMentions,
   shownText,
   threadReference,
@@ -59,31 +59,27 @@ export const HOST_RESTARTED = "The Host restarted before this turn finished";
 
 export { takeOrdinal };
 
-/** True when any explicit skill mention in `entry` is unbound or bound to a different provider than `targetProvider`. */
-function hasSkillProviderMismatch(
-  entry: { guest?: GuestTurn | null; skills?: readonly MessageSkillMention[] },
-  targetProvider: ProviderId,
-): boolean {
-  if (!entry.skills || entry.skills.length === 0) return false;
-  const effectiveProvider = entry.guest?.model.provider ?? targetProvider;
-  return entry.skills.some((s) => s.invocation.provider !== effectiveProvider);
+/** True when `entry` carries user-selected explicit skills that require async Host resolution before dequeue. */
+function needsSkillPreparation(entry: Pick<QueueEntry, "origin" | "skills">): boolean {
+  return entry.origin === "user" && (entry.skills?.length ?? 0) > 0;
 }
 
-/** Stamps the effective target provider onto explicit skill mentions and rejects cross-provider mismatches. */
-function bindSkillProviders(
-  skills: readonly MessageSkillMention[] | undefined,
-  effectiveProvider: ProviderId,
-): MessageSkillMention[] | undefined {
-  if (skills === undefined) return undefined;
-  return skills.map((s) => {
-    if (s.invocation.provider !== undefined && s.invocation.provider !== effectiveProvider) {
-      throw new CommandRejected(
-        "invalid_skill_mentions",
-        `skill "${s.name}" targets ${s.invocation.provider}, not ${effectiveProvider}`,
-      );
-    }
-    return { ...s, invocation: { ...s.invocation, provider: effectiveProvider } };
-  });
+function requestPrepare(ctx: DecideContext, thread: Thread, entry: QueueEntry): EventDraft[] {
+  const workspace = ctx.readModel.requireWorkspace(thread.workspaceId);
+  const targetProvider = (entry.guest?.model ?? thread.model).provider;
+  return [
+    {
+      type: "queue.prepareRequested",
+      payload: {
+        threadId: thread.id,
+        entryId: entry.id,
+        prepareId: ctx.newId(),
+        targetProvider,
+        workspaceId: thread.workspaceId,
+        workspaceVersion: workspace.version,
+      },
+    },
+  ];
 }
 
 export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContext): EventDraft[] {
@@ -113,14 +109,12 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     title === "" ? [] : [{ type: "thread.renamed", payload: { threadId: thread.id, title, updatedAt: now } }];
   const queue = readModel.queue(thread.id);
   const guest = userGuest(thread, command.modelOverride ?? null);
-  const effectiveProvider = (guest?.model ?? thread.model).provider;
-  const boundSkills = bindSkillProviders(command.skills, effectiveProvider);
   const message = {
     id: command.messageId,
     text: command.text,
     resources,
     references: command.references ?? [],
-    ...(boundSkills !== undefined ? { skills: boundSkills } : {}),
+    ...(command.skills !== undefined ? { skills: command.skills } : {}),
     guest,
     ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
   };
@@ -132,6 +126,7 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     threadId: thread.id,
     position: (queue.at(-1)?.position ?? 0) + 1,
     steering: false,
+    preparing: false,
     pausedAt: null,
     pauseReason: null,
     origin: "user",
@@ -146,8 +141,7 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     command.steer &&
     busy(ctx, thread.id, queue) &&
     !command.text.trimStart().startsWith("/") &&
-    steersInto(activeTurn, guest) &&
-    (!activeTurn || !hasSkillProviderMismatch(entry, activeTurn.model.provider))
+    steersInto(activeTurn, guest)
   ) {
     events.push({ type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id } });
     return events;
@@ -189,40 +183,25 @@ export function markUndone(command: Of<"turn.markUndone">, { readModel, now }: D
   return [{ type: "turn.undone", payload: { threadId: turn.threadId, turnId: turn.id, undoneAt: now } }];
 }
 
-export function editQueued(command: Of<"queue.edit">, { readModel }: DecideContext): EventDraft[] {
+export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): EventDraft[] {
+  const { readModel } = ctx;
   const entry = requireUserQueued(readModel, command.threadId, command.messageId);
   const thread = requireLiveThread(readModel, command.threadId);
-  // Only inherit an existing provider binding when every existing skill is bound to the same unique provider;
-  // unbound or mixed-provider entries stay unconfirmed until skills are explicitly re-selected or cleared.
-  const existingProviders = new Set(
-    (entry.skills ?? []).map((s) => s.invocation.provider).filter((p): p is ProviderId => p !== undefined),
-  );
-  const entryHadUnboundSkills = entry.skills?.some((s) => s.invocation.provider === undefined) ?? false;
-  const hasMixedProviders = existingProviders.size > 1;
-  const existingBoundProvider =
-    !entryHadUnboundSkills && existingProviders.size === 1 ? [...existingProviders][0] : undefined;
-  const boundProvider =
-    existingBoundProvider ??
-    (entryHadUnboundSkills || hasMixedProviders || entry.pauseReason === "skill_provider_changed"
-      ? undefined
-      : (entry.guest?.model ?? thread.model).provider);
   if (command.skills !== undefined) {
-    const skillError = validateMessageSkillMentions(command.text, command.skills);
+    const skillError = validateMessageSkillMentions(command.text, command.skills, { allowLegacySyntax: true });
     if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
   }
   const nextSkills =
     command.skills !== undefined
-      ? boundProvider !== undefined
-        ? bindSkillProviders(command.skills, boundProvider)
-        : command.skills
+      ? command.skills
       : entry.skills !== undefined
-        ? rebaseSkillMentions(entry.text, command.text, entry.skills)
+        ? rebaseSkillMentions(entry.text, command.text, entry.skills, { allowLegacySyntax: true })
         : undefined;
   if (entry.text === command.text && isDeepStrictEqual(entry.skills, nextSkills)) return [];
   requireBody(command.text, entry.resources);
   // Editing is plain text: a referenced conversation whose marker is gone is no longer referenced; none is added.
   const references = entry.references.filter((id) => command.text.includes(threadReference(id)));
-  return [
+  const events: EventDraft[] = [
     {
       type: "queue.edited",
       payload: {
@@ -234,11 +213,35 @@ export function editQueued(command: Of<"queue.edit">, { readModel }: DecideConte
       },
     },
   ];
+  if (entry.preparing) {
+    const nextQueue = readModel.queue(thread.id).map((e) =>
+      e.id === entry.id
+        ? {
+            ...e,
+            text: command.text,
+            references,
+            ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
+            preparing: false,
+          }
+        : e,
+    );
+    events.push(...startNext(ctx, thread, nextQueue));
+  }
+  return events;
 }
 
-export function removeQueued(command: Of<"queue.remove">, { readModel }: DecideContext): EventDraft[] {
+export function removeQueued(command: Of<"queue.remove">, ctx: DecideContext): EventDraft[] {
+  const { readModel } = ctx;
   const entry = requireUserQueued(readModel, command.threadId, command.messageId);
-  return [{ type: "queue.removed", payload: { threadId: entry.threadId, entryId: entry.id } }];
+  const events: EventDraft[] = [{ type: "queue.removed", payload: { threadId: entry.threadId, entryId: entry.id } }];
+  if (entry.preparing) {
+    const thread = readModel.thread(entry.threadId);
+    if (thread && thread.archivedAt === null) {
+      const rest = readModel.queue(thread.id).filter((e) => e.id !== entry.id);
+      events.push(...startNext(ctx, thread, rest));
+    }
+  }
+  return events;
 }
 
 export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): EventDraft[] {
@@ -248,7 +251,7 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
   if (!entry || entry.threadId !== thread.id) {
     throw new CommandRejected("message_not_found", `no queued message ${command.messageId} in ${thread.id}`);
   }
-  if (entry.steering) return [];
+  if (entry.steering || entry.preparing) return [];
   requireUserEntry(entry);
   if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) {
     throw new CommandRejected(
@@ -257,11 +260,13 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
     );
   }
   if (!busy(ctx, thread.id, readModel.queue(thread.id))) {
-    if (hasSkillProviderMismatch(entry, thread.model.provider)) {
-      throw new CommandRejected(
-        "invalid_skill_mentions",
-        `queued message ${entry.id} has skills selected for another provider; edit it before sending`,
-      );
+    if (needsSkillPreparation(entry)) {
+      const events: EventDraft[] = [];
+      if (entry.pausedAt !== null) {
+        events.push({ type: "queue.resumed", payload: { threadId: thread.id, entryIds: [entry.id] } });
+      }
+      events.push(...requestPrepare(ctx, thread, entry));
+      return events;
     }
     return requestTurn(ctx, thread, entry, "user");
   }
@@ -269,7 +274,7 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
     throw new CommandRejected("steer_unsupported", "slash commands wait for the turn to end (PRD §4.2)");
   }
   const active = readModel.activeTurn(thread.id);
-  if (!steersInto(active, entry.guest) || (active && hasSkillProviderMismatch(entry, active.model.provider))) {
+  if (!steersInto(active, entry.guest)) {
     throw new CommandRejected(
       "steer_unsupported",
       "a message for another model than the one running waits for its turn to end",
@@ -298,9 +303,7 @@ function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): Res
     );
   }
   const queue = readModel.queue(thread.id);
-  const heldEntries = queue.filter(
-    (e) => !e.steering && e.pausedAt !== null && !hasSkillProviderMismatch(e, thread.model.provider),
-  );
+  const heldEntries = queue.filter((e) => !e.steering && !e.preparing && e.pausedAt !== null);
   let pausedEntries: QueueEntry[];
   if (command.entryIds !== undefined) {
     const allowed = new Set(command.entryIds);
@@ -416,9 +419,7 @@ export function buildRestoredQueue(
     const guest = userGuest(thread, e.modelOverride ?? null);
     const expected = e.expectedPermissionMode ?? null;
     const permissionMismatch = expected !== null && expected !== thread.permissionMode;
-    const skillMismatch = hasSkillProviderMismatch({ guest, skills: e.skills }, thread.model.provider);
-    const pauseReason =
-      e.pauseReason ?? (permissionMismatch ? "permission_changed" : skillMismatch ? "skill_provider_changed" : null);
+    const pauseReason = e.pauseReason ?? (permissionMismatch ? "permission_changed" : null);
     return {
       id: e.messageId,
       threadId: thread.id,
@@ -428,6 +429,7 @@ export function buildRestoredQueue(
       ...(e.skills !== undefined ? { skills: e.skills } : {}),
       position: keepPlaces ? e.position : ++last,
       steering: false,
+      preparing: false,
       pausedAt: pauseReason ? now : null,
       pauseReason,
       origin: "user",
@@ -450,7 +452,7 @@ export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext):
   for (const e of entries) {
     requireBody(e.text, e.resources);
     if (e.skills !== undefined) {
-      const skillError = validateMessageSkillMentions(e.text, e.skills);
+      const skillError = validateMessageSkillMentions(e.text, e.skills, { allowLegacySyntax: true });
       if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
     }
   }
@@ -694,6 +696,7 @@ export function invite(command: Of<"thread.invite">, ctx: DecideContext): EventD
     references: [],
     position: (queue.at(-1)?.position ?? 0) + 1,
     steering: false,
+    preparing: false,
     pausedAt: null,
     pauseReason: null,
     origin: "agent",
@@ -717,6 +720,8 @@ export function markStarted(command: Of<"turn.markStarted">, { readModel, now }:
         nativeTurnId: command.nativeTurnId,
         startedAt: now,
         conversation: command.conversation,
+        ...(command.appliedEffort !== undefined ? { appliedEffort: command.appliedEffort } : {}),
+        ...(command.effortSource !== undefined ? { effortSource: command.effortSource } : {}),
       },
     },
   ];
@@ -789,6 +794,8 @@ export function adopt(command: Of<"turn.adopt">, ctx: DecideContext): EventDraft
         nativeTurnId: command.nativeTurnId,
         startedAt: now,
         conversation: command.conversation,
+        ...(command.appliedEffort !== undefined ? { appliedEffort: command.appliedEffort } : {}),
+        ...(command.effortSource !== undefined ? { effortSource: command.effortSource } : {}),
       },
     });
     turnId = command.turnId;
@@ -852,12 +859,7 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
   if (thread && thread.archivedAt === null) {
     const permissionMismatch =
       entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode;
-    const skillMismatch = !permissionMismatch && hasSkillProviderMismatch(entry, thread.model.provider);
-    const pauseReason = permissionMismatch
-      ? ("permission_changed" as const)
-      : skillMismatch
-        ? ("skill_provider_changed" as const)
-        : null;
+    const pauseReason = permissionMismatch ? ("permission_changed" as const) : (command.pauseReason ?? null);
     if (pauseReason) {
       events.push({
         type: "queue.paused",
@@ -869,6 +871,7 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
         ? {
             ...e,
             steering: false,
+            preparing: false,
             position,
             ...(pauseReason ? { pausedAt: now, pauseReason } : {}),
           }
@@ -909,51 +912,128 @@ export function pauseQueueForArchive(readModel: ReadModel, threadId: string, now
 }
 
 /**
- * Pauses unpaused, non-steering queued messages whose `expectedPermissionMode` no longer matches `nextMode`
- * so a permission escalation never runs them silently (R1-4).
+ * Pauses unpaused, non-steering queued messages whose `expectedPermissionMode` no longer matches `nextThread.permissionMode`
+ * so a permission escalation never runs them silently (R1-4). If pausing cancels an in-flight front-of-queue
+ * `preparing` entry, advances the queue so subsequent runnable messages continue without stalling.
  */
-export function pauseQueueForPermissionChange(
-  readModel: ReadModel,
-  threadId: string,
-  nextMode: PermissionMode,
-  now: number,
-): EventDraft[] {
-  const toPause = readModel
-    .queue(threadId)
-    .filter(
-      (e) =>
-        e.pausedAt === null && !e.steering && e.expectedPermissionMode != null && e.expectedPermissionMode !== nextMode,
-    )
-    .map((e) => e.id);
+export function pauseQueueForPermissionChange(ctx: DecideContext, nextThread: Thread): EventDraft[] {
+  const queue = ctx.readModel.queue(nextThread.id);
+  const toPause = queue.filter(
+    (e) =>
+      e.pausedAt === null &&
+      !e.steering &&
+      e.expectedPermissionMode != null &&
+      e.expectedPermissionMode !== nextThread.permissionMode,
+  );
   if (toPause.length === 0) return [];
-  return [
+  const pauseIds = new Set(toPause.map((e) => e.id));
+  const cancelledPreparing = toPause.filter((e) => e.preparing);
+  const events: EventDraft[] = [
+    ...cancelledPreparing.map((e): EventDraft => ({
+      type: "queue.prepareCancelled",
+      payload: { threadId: nextThread.id, entryId: e.id },
+    })),
     {
       type: "queue.paused",
-      payload: { threadId, entryIds: toPause, pausedAt: now, reason: "permission_changed" },
+      payload: {
+        threadId: nextThread.id,
+        entryIds: [...pauseIds],
+        pausedAt: ctx.now,
+        reason: "permission_changed",
+      },
     },
+  ];
+  if (cancelledPreparing.length > 0 && nextThread.archivedAt === null) {
+    const nextQueue = queue.map((e) =>
+      pauseIds.has(e.id)
+        ? { ...e, preparing: false, pausedAt: ctx.now, pauseReason: "permission_changed" as const }
+        : e,
+    );
+    events.push(...startNext(ctx, nextThread, nextQueue));
+  }
+  return events;
+}
+
+/**
+ * If a front-of-queue entry targeting the thread's own model is currently `preparing` when the thread's
+ * model changes, cancel its in-flight preparation and immediately re-prepare against the new target provider.
+ */
+export function reprepareQueueForModelChange(ctx: DecideContext, nextThread: Thread): EventDraft[] {
+  if (nextThread.archivedAt !== null) return [];
+  const queue = ctx.readModel.queue(nextThread.id);
+  const preparing = queue.find((e) => e.preparing && e.guest === null);
+  if (!preparing) return [];
+  const nextQueue = queue.map((e) => (e.id === preparing.id ? { ...e, preparing: false } : e));
+  return [
+    { type: "queue.prepareCancelled", payload: { threadId: nextThread.id, entryId: preparing.id } },
+    ...startNext(ctx, nextThread, nextQueue),
   ];
 }
 
 /**
- * Pauses unpaused, non-steering queued messages carrying explicit skill selections bound to another provider
- * when the thread switches provider (R1-2), keeping their original text intact for editing or switching back.
+ * Commits the result of an asynchronous `queue.prepare` verification with full anti-staleness guards:
+ * verifies `entry.preparing`, unique non-reused `prepareId`, live thread, idle turn, effective `targetProvider`,
+ * `workspaceId`, and `workspaceVersion`. Stale targets re-trigger preparation against the latest state;
+ * unavailable skills pause with `skill_unavailable` and transient check/provider failures pause with
+ * `skill_check_failed` without creating a failed turn.
  */
-export function pauseQueueForModelChange(
-  readModel: ReadModel,
-  threadId: string,
-  nextProvider: ProviderId,
-  now: number,
-): EventDraft[] {
-  const toPause = readModel
-    .queue(threadId)
-    .filter((e) => e.pausedAt === null && !e.steering && hasSkillProviderMismatch(e, nextProvider))
-    .map((e) => e.id);
-  if (toPause.length === 0) return [];
+export function resolveQueuePrepare(command: Of<"queue.prepareResolved">, ctx: DecideContext): EventDraft[] {
+  const { readModel, now } = ctx;
+  const thread = readModel.thread(command.threadId);
+  if (!thread || thread.archivedAt !== null) return [];
+  const entry = readModel.queueEntry(command.entryId);
+  if (!entry || entry.threadId !== thread.id || !entry.preparing || entry.pausedAt !== null || entry.steering) {
+    return [];
+  }
+  if (readModel.queuePrepareId(entry.id) !== command.prepareId) return [];
+  if (readModel.activeTurn(thread.id) !== undefined) return [];
+
+  const queue = readModel.queue(thread.id);
+  const workspace = readModel.requireWorkspace(thread.workspaceId);
+  const effectiveProvider = (entry.guest?.model ?? thread.model).provider;
+
+  // Model or workspace moved while verification was in flight: cancel and re-prepare against the new target.
+  if (
+    effectiveProvider !== command.targetProvider ||
+    thread.workspaceId !== command.workspaceId ||
+    workspace.version !== command.workspaceVersion
+  ) {
+    const nextQueue = queue.map((e) => (e.id === entry.id ? { ...e, preparing: false } : e));
+    return [
+      { type: "queue.prepareCancelled", payload: { threadId: thread.id, entryId: entry.id } },
+      ...startNext(ctx, thread, nextQueue),
+    ];
+  }
+
+  // Permission mode changed while preparing: pause with `permission_changed` instead of escalating silently.
+  if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) {
+    const nextQueue = queue.map((e) =>
+      e.id === entry.id ? { ...e, preparing: false, pausedAt: now, pauseReason: "permission_changed" as const } : e,
+    );
+    return [
+      { type: "queue.prepareCancelled", payload: { threadId: thread.id, entryId: entry.id } },
+      {
+        type: "queue.paused",
+        payload: { threadId: thread.id, entryIds: [entry.id], pausedAt: now, reason: "permission_changed" },
+      },
+      ...startNext(ctx, thread, nextQueue),
+    ];
+  }
+
+  if (command.outcome === "ready") {
+    return requestTurn(ctx, thread, entry, "user");
+  }
+
+  const pauseReason =
+    command.outcome === "check_failed" ? ("skill_check_failed" as const) : ("skill_unavailable" as const);
+  const nextQueue = queue.map((e) => (e.id === entry.id ? { ...e, preparing: false, pausedAt: now, pauseReason } : e));
   return [
+    { type: "queue.prepareCancelled", payload: { threadId: thread.id, entryId: entry.id } },
     {
       type: "queue.paused",
-      payload: { threadId, entryIds: toPause, pausedAt: now, reason: "skill_provider_changed" },
+      payload: { threadId: thread.id, entryIds: [entry.id], pausedAt: now, reason: pauseReason },
     },
+    ...startNext(ctx, thread, nextQueue),
   ];
 }
 
@@ -1071,24 +1151,28 @@ export function markRequestDelivery(command: Of<"request.markDelivery">, { readM
 
 // ---------- helpers ----------
 
-/** First queued entry that may start a turn: not paused, not being steered. */
+/** First queued entry that may start a turn: not paused, not being steered, not already preparing. */
 function firstRunnable(queue: readonly QueueEntry[]): QueueEntry | undefined {
-  return queue.find((e) => e.pausedAt === null && !e.steering);
+  return queue.find((e) => e.pausedAt === null && !e.steering && !e.preparing);
 }
 
 /**
- * Whether the thread must not start a turn now: one is pending or running, or a "send now" is still unresolved
- * (the provider may start a turn with it on its own, a Claude steer that lands just after the turn ended).
+ * Whether the thread must not start a turn now: one is pending or running, a "send now" steer is still unresolved,
+ * or the front-of-queue entry is asynchronously verifying its skills (`preparing`).
  * `queue` is the thread's queue as it will be after the current command; `ending` a turn the command ends.
  */
 function busy(ctx: DecideContext, threadId: string, queue: readonly QueueEntry[], ending?: string): boolean {
   const active = ctx.readModel.activeTurn(threadId);
-  return (active !== undefined && active.id !== ending) || turnStaged(ctx, threadId) || queue.some((e) => e.steering);
+  return (
+    (active !== undefined && active.id !== ending) ||
+    turnStaged(ctx, threadId) ||
+    queue.some((e) => e.steering || e.preparing)
+  );
 }
 
 /**
- * Selects the next entry of `queue` (in run order) that `startNext` would pass to `requestTurn`, collecting
- * any cleanup or hold events for skipped entries. Returns `next: undefined` when busy or nothing is startable.
+ * Selects the next entry of `queue` (in run order) that `startNext` would pass to `requestTurn` or `requestPrepare`,
+ * collecting any cleanup or hold events for skipped entries. Returns `next: undefined` when busy or nothing is startable.
  */
 function selectNextTurn(
   ctx: DecideContext,
@@ -1130,20 +1214,14 @@ function selectNextTurn(
       rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
-    // A queued message with explicit skills bound to a different provider pauses instead of dispatching to the wrong provider.
-    if (hasSkillProviderMismatch(next, thread.model.provider)) {
-      events.push({
-        type: "queue.paused",
-        payload: { threadId: thread.id, entryIds: [next.id], pausedAt: ctx.now, reason: "skill_provider_changed" },
-      });
-      rest = rest.filter((e) => e.id !== next.id);
-      continue;
-    }
     return { events, next };
   }
 }
 
-/** Starts a turn with the first runnable entry of `queue` (in run order), if the thread is not busy. */
+/**
+ * Starts a turn (or async skill `preparing` phase for entries carrying explicit skills) with the first runnable
+ * entry of `queue` (in run order), if the thread is not busy.
+ */
 export function startNext(
   ctx: DecideContext,
   thread: Thread,
@@ -1152,6 +1230,9 @@ export function startNext(
 ): EventDraft[] {
   const { events, next } = selectNextTurn(ctx, thread, queue, ending);
   if (!next) return events;
+  if (needsSkillPreparation(next)) {
+    return [...events, ...requestPrepare(ctx, thread, next)];
+  }
   return [...events, ...requestTurn(ctx, thread, next, "user")];
 }
 

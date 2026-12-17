@@ -258,22 +258,24 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
     case "thread.setModel": {
       const thread = requireThread(readModel, command.threadId);
       if (isDeepStrictEqual(thread.model, command.model)) return [];
+      const nextThread = { ...thread, model: command.model, updatedAt: now };
       return [
         { type: "thread.modelSet", payload: { threadId: thread.id, model: command.model, updatedAt: now } },
         ...(command.model.provider !== thread.model.provider
-          ? conversation.pauseQueueForModelChange(readModel, thread.id, command.model.provider, now)
+          ? conversation.reprepareQueueForModelChange(ctx, nextThread)
           : []),
       ];
     }
     case "thread.setPermissionMode": {
       const thread = requireThread(readModel, command.threadId);
       if (thread.permissionMode === command.permissionMode) return [];
+      const nextThread = { ...thread, permissionMode: command.permissionMode, updatedAt: now };
       return [
         {
           type: "thread.permissionModeSet",
           payload: { threadId: thread.id, permissionMode: command.permissionMode, updatedAt: now },
         },
-        ...conversation.pauseQueueForPermissionChange(readModel, thread.id, command.permissionMode, now),
+        ...conversation.pauseQueueForPermissionChange(ctx, nextThread),
       ];
     }
     case "thread.sendMessage":
@@ -316,10 +318,24 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         typeof inspected.raw.providerPermissionModes === "object" &&
         inspected.raw.providerPermissionModes !== null &&
         !Array.isArray(inspected.raw.providerPermissionModes);
+      const rawEffortOverridesIsObject =
+        inspected.raw !== null &&
+        Object.hasOwn(inspected.raw, "effortOverrides") &&
+        typeof inspected.raw.effortOverrides === "object" &&
+        inspected.raw.effortOverrides !== null &&
+        !Array.isArray(inspected.raw.effortOverrides);
+      const mergedEffortOverrides = { ...current.effortOverrides };
+      if (command.patch.effortOverrides !== undefined) {
+        for (const [key, value] of Object.entries(command.patch.effortOverrides)) {
+          if (value === null) delete mergedEffortOverrides[key];
+          else if (value !== undefined) mergedEffortOverrides[key] = value;
+        }
+      }
       const parsed = Settings.parse({
         ...current,
         ...command.patch,
         providerPermissionModes: { ...current.providerPermissionModes, ...command.patch.providerPermissionModes },
+        effortOverrides: mergedEffortOverrides,
       });
       const next: Settings = {
         ...parsed,
@@ -348,6 +364,14 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         !rawProviderModesIsObject
       ) {
         normalizedPatch.providerPermissionModes = next.providerPermissionModes;
+      }
+      if (
+        normalizedPatch.effortOverrides !== undefined &&
+        inspected.raw !== null &&
+        Object.hasOwn(inspected.raw, "effortOverrides") &&
+        !rawEffortOverridesIsObject
+      ) {
+        normalizedPatch.effortOverrides = next.effortOverrides;
       }
       return [{ type: "settings.changed", payload: { settings: next, patch: normalizedPatch } }];
     }
@@ -434,6 +458,8 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       return conversation.markSteerFailed(command, ctx);
     case "queue.markSteerUncertain":
       return conversation.markSteerUncertain(command, ctx);
+    case "queue.prepareResolved":
+      return conversation.resolveQueuePrepare(command, ctx);
     case "item.record":
       return conversation.recordItem(command, ctx);
     case "request.record":

@@ -1,5 +1,7 @@
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
+  Effort,
+  EffortSource,
   ResourceRef,
   FileConflict,
   FileIdentity,
@@ -9,7 +11,6 @@ import type {
   Item,
   ItemContent,
   MessageOrigin,
-  MessageSkillMention,
   ModelSelection,
   OrchestrationSnapshot,
   OrchestrationEvent,
@@ -45,6 +46,7 @@ import {
   DEFAULT_KNOWN_PROVIDERS,
   FILE_CONFLICT_SHOW_MS,
   FILE_TOUCHED_BY_MAX,
+  normalizePersistedSkillMentions,
   parseStoredSettings,
   type Settings,
   type StoredSettingsInspection,
@@ -182,6 +184,8 @@ interface TurnRow {
   generation: number | null;
   guest: string | null;
   expected_permission_mode: string | null;
+  applied_effort: string | null;
+  effort_source: string | null;
   model: string;
   native_turn_id: string | null;
   interrupt_requested_at: number | null;
@@ -209,6 +213,8 @@ interface QueueRow {
   resources: string;
   position: number;
   steering: number;
+  preparing: number;
+  prepare_id: string | null;
   paused_at: number | null;
   pause_reason: string | null;
   origin: string;
@@ -337,6 +343,11 @@ const toTurn = (r: TurnRow): Turn => ({
   generation: r.generation,
   guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
   ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
+  ...(r.effort_source !== null
+    ? { appliedEffort: (r.applied_effort as Effort | null) ?? null, effortSource: r.effort_source as EffortSource }
+    : r.applied_effort !== null
+      ? { appliedEffort: r.applied_effort as Effort }
+      : {}),
   nativeTurnId: r.native_turn_id,
   interruptRequestedAt: r.interrupt_requested_at,
   error: r.error,
@@ -346,34 +357,47 @@ const toTurn = (r: TurnRow): Turn => ({
   completedAt: r.completed_at,
 });
 
-const toItem = (r: ItemRow): Item => ({
-  id: r.id,
-  threadId: r.thread_id,
-  turnId: r.turn_id,
-  ordinal: r.ordinal,
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-  ...(JSON.parse(r.content) as ItemContent),
-});
+const toItem = (r: ItemRow): Item => {
+  const parsed = JSON.parse(r.content) as ItemContent;
+  const content: ItemContent =
+    parsed.kind === "user_message" && "skills" in parsed && parsed.skills !== undefined
+      ? { ...parsed, skills: normalizePersistedSkillMentions(parsed.skills) }
+      : parsed;
+  return {
+    id: r.id,
+    threadId: r.thread_id,
+    turnId: r.turn_id,
+    ordinal: r.ordinal,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    ...content,
+  };
+};
 
-const toQueueEntry = (r: QueueRow): QueueEntry => ({
-  id: r.id,
-  threadId: r.thread_id,
-  text: r.text,
-  resources: JSON.parse(r.resources) as ResourceRef[],
-  position: r.position,
-  steering: r.steering === 1,
-  pausedAt: r.paused_at,
-  pauseReason: r.pause_reason as PauseReason | null,
-  origin: r.origin as MessageOrigin,
-  taskId: r.task_id,
-  generation: r.generation,
-  references: JSON.parse(r.message_references) as string[],
-  ...(r.skill_mentions !== null ? { skills: JSON.parse(r.skill_mentions) as MessageSkillMention[] } : {}),
-  guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
-  ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
-  createdAt: r.created_at,
-});
+const toQueueEntry = (r: QueueRow): QueueEntry => {
+  const pauseReason =
+    r.pause_reason === "skill_provider_changed" ? "skill_unavailable" : (r.pause_reason as PauseReason | null);
+  const skills = r.skill_mentions !== null ? normalizePersistedSkillMentions(JSON.parse(r.skill_mentions)) : undefined;
+  return {
+    id: r.id,
+    threadId: r.thread_id,
+    text: r.text,
+    resources: JSON.parse(r.resources) as ResourceRef[],
+    position: r.position,
+    steering: r.steering === 1,
+    preparing: r.preparing === 1,
+    pausedAt: r.paused_at,
+    pauseReason,
+    origin: r.origin as MessageOrigin,
+    taskId: r.task_id,
+    generation: r.generation,
+    references: JSON.parse(r.message_references) as string[],
+    ...(skills !== undefined ? { skills } : {}),
+    guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
+    ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
+    createdAt: r.created_at,
+  };
+};
 
 interface TaskRow {
   worktree_id: string | null;
@@ -407,42 +431,66 @@ interface TaskRow {
   wave_id: string | null;
   wave_title: string | null;
   wave_started_at: number | null;
+  result_turn_model?: string | null;
+  result_applied_effort?: string | null;
+  result_effort_source?: string | null;
 }
 
-const toTask = (r: TaskRow): Task => ({
-  ...(r.worktree_id ? { workspaceMode: "worktree", workspaceId: r.worktree_id } : {}),
-  id: r.id,
-  requesterThreadId: r.requester_thread_id,
-  childThreadId: r.child_thread_id,
-  title: r.title,
-  task: r.task,
-  context: r.context,
-  projectId: r.project_id,
-  target: JSON.parse(r.target) as ModelSelection,
-  contextMode: r.context_mode as TaskContextMode,
-  permissionMode: r.permission_mode as PermissionMode,
-  writeScope: r.write_scope === null ? null : (JSON.parse(r.write_scope) as string[]),
-  scopeCheck: r.scope_check === null ? null : (JSON.parse(r.scope_check) as ScopeCheck),
-  source: r.source as TaskSource,
-  generation: r.generation,
-  status: r.status as TaskStatus,
-  summary: r.summary,
-  error: r.error,
-  outerTaskId: r.outer_task_id,
-  outerGeneration: r.outer_generation,
-  startedAt: r.started_at,
-  workMs: r.work_ms,
-  resultTurnId: r.result_turn_id,
-  ordinal: r.ordinal,
-  number: r.number,
-  // Written with every task since migration 15, which filled them in for the ones before.
-  waveId: r.wave_id ?? r.id,
-  waveTitle: r.wave_title ?? cutText(r.title, TASK_WAVE_TITLE_MAX_LENGTH, "…"),
-  waveStartedAt: r.wave_started_at ?? r.created_at,
-  createdAt: r.created_at,
-  updatedAt: r.updated_at,
-  completedAt: r.completed_at,
-});
+const TASK_SELECT = `SELECT tasks.*, result_turn.model AS result_turn_model, result_turn.applied_effort AS result_applied_effort, result_turn.effort_source AS result_effort_source
+  FROM tasks LEFT JOIN turns result_turn ON result_turn.id = tasks.result_turn_id`;
+
+const toTask = (r: TaskRow): Task => {
+  const target = JSON.parse(r.target) as ModelSelection;
+  const resultModel =
+    r.result_turn_model !== undefined && r.result_turn_model !== null
+      ? (JSON.parse(r.result_turn_model) as ModelSelection)
+      : undefined;
+  const hasResultEffort = r.result_effort_source !== undefined && r.result_effort_source !== null;
+  const includeResultModel =
+    resultModel !== undefined &&
+    (hasResultEffort || resultModel.provider !== target.provider || resultModel.model !== target.model);
+  return {
+    ...(r.worktree_id ? { workspaceMode: "worktree", workspaceId: r.worktree_id } : {}),
+    id: r.id,
+    requesterThreadId: r.requester_thread_id,
+    childThreadId: r.child_thread_id,
+    title: r.title,
+    task: r.task,
+    context: r.context,
+    projectId: r.project_id,
+    target,
+    contextMode: r.context_mode as TaskContextMode,
+    permissionMode: r.permission_mode as PermissionMode,
+    writeScope: r.write_scope === null ? null : (JSON.parse(r.write_scope) as string[]),
+    scopeCheck: r.scope_check === null ? null : (JSON.parse(r.scope_check) as ScopeCheck),
+    source: r.source as TaskSource,
+    generation: r.generation,
+    status: r.status as TaskStatus,
+    summary: r.summary,
+    error: r.error,
+    outerTaskId: r.outer_task_id,
+    outerGeneration: r.outer_generation,
+    startedAt: r.started_at,
+    workMs: r.work_ms,
+    resultTurnId: r.result_turn_id,
+    ...(includeResultModel ? { resultModel } : {}),
+    ...(hasResultEffort
+      ? {
+          resultAppliedEffort: (r.result_applied_effort ?? null) as Effort | null,
+          resultEffortSource: r.result_effort_source as EffortSource,
+        }
+      : {}),
+    ordinal: r.ordinal,
+    number: r.number,
+    // Written with every task since migration 15, which filled them in for the ones before.
+    waveId: r.wave_id ?? r.id,
+    waveTitle: r.wave_title ?? cutText(r.title, TASK_WAVE_TITLE_MAX_LENGTH, "…"),
+    waveStartedAt: r.wave_started_at ?? r.created_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    completedAt: r.completed_at,
+  };
+};
 
 const toRequest = (r: RequestRow): RuntimeRequestRecord => ({
   runtimeInstanceId: r.runtime_instance_id,
@@ -802,6 +850,14 @@ export class ReadModel {
   queueEntry(id: string): QueueEntry | undefined {
     const row = this.#db.prepare("SELECT * FROM queue_entries WHERE id = ?").get(id) as QueueRow | undefined;
     return row && toQueueEntry(row);
+  }
+
+  /** Unique non-reused token for `queue.prepareRequested` / `queue.prepareResolved` staleness guards. */
+  queuePrepareId(id: string): string | null {
+    const row = this.#db.prepare("SELECT prepare_id FROM queue_entries WHERE id = ?").get(id) as
+      | { prepare_id: string | null }
+      | undefined;
+    return row?.prepare_id ?? null;
   }
 
   /** The thread's queue in run order. */
@@ -1360,19 +1416,21 @@ export class ReadModel {
   }
 
   task(id: string): Task | undefined {
-    const row = this.#db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | undefined;
+    const row = this.#db.prepare(`${TASK_SELECT} WHERE tasks.id = ?`).get(id) as TaskRow | undefined;
     return row && toTask(row);
   }
 
   tasks(): Task[] {
-    return (this.#db.prepare("SELECT * FROM tasks ORDER BY created_at, id").all() as unknown as TaskRow[]).map(toTask);
+    return (this.#db.prepare(`${TASK_SELECT} ORDER BY tasks.created_at, tasks.id`).all() as unknown as TaskRow[]).map(
+      toTask,
+    );
   }
 
   /** Tasks the thread delegated. */
   tasksRequestedBy(threadId: string): Task[] {
     return (
       this.#db
-        .prepare("SELECT * FROM tasks WHERE requester_thread_id = ? ORDER BY created_at, id")
+        .prepare(`${TASK_SELECT} WHERE tasks.requester_thread_id = ? ORDER BY tasks.created_at, tasks.id`)
         .all(threadId) as unknown as TaskRow[]
     ).map(toTask);
   }
@@ -1387,7 +1445,7 @@ export class ReadModel {
 
   /** The task the thread runs as a child (one per child thread). */
   taskOfChild(threadId: string): Task | undefined {
-    const row = this.#db.prepare("SELECT * FROM tasks WHERE child_thread_id = ? LIMIT 1").get(threadId) as
+    const row = this.#db.prepare(`${TASK_SELECT} WHERE tasks.child_thread_id = ? LIMIT 1`).get(threadId) as
       | TaskRow
       | undefined;
     return row && toTask(row);

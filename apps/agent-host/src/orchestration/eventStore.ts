@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { cutText, OrchestrationEvent, TASK_WAVE_TITLE_MAX_LENGTH } from "@suco/protocol";
+import {
+  cutText,
+  normalizePersistedSkillMentions,
+  OrchestrationEvent,
+  TASK_WAVE_TITLE_MAX_LENGTH,
+} from "@suco/protocol";
 import { legacyWorkspaceId, localId } from "../workspaces/binding.ts";
 import type { Database } from "../storage/db.ts";
 import { legacyTaskWorkMsAt } from "../storage/taskWorkMs.ts";
@@ -25,6 +30,24 @@ type TaskNumbering = (
   taskId: string,
 ) => { number: number; waveId: string; waveTitle: string; waveStartedAt: number } | undefined;
 
+function upcastPauseReason(reason: unknown): unknown {
+  return reason === "skill_provider_changed" ? "skill_unavailable" : reason;
+}
+
+function upcastMessageLike(record: Record<string, unknown>): Record<string, unknown> {
+  if (!("skills" in record) || record.skills === undefined) return record;
+  return { ...record, skills: normalizePersistedSkillMentions(record.skills) };
+}
+
+function upcastQueueEntry(entry: Record<string, unknown>): Record<string, unknown> {
+  let next = upcastMessageLike(entry);
+  if (!("preparing" in next)) next = { ...next, preparing: false };
+  if (next.pauseReason === "skill_provider_changed") {
+    next = { ...next, pauseReason: "skill_unavailable" };
+  }
+  return next;
+}
+
 /** Brings payloads logged by older Hosts up to the current schema (the log is append-only, never rewritten). */
 function upcast(
   type: string,
@@ -34,6 +57,28 @@ function upcast(
   workMsAt: (taskId: string, sequence: number) => number,
 ): unknown {
   if (payload && typeof payload === "object") {
+    const obj = payload as Record<string, unknown>;
+    if (type === "queue.paused" && obj.reason === "skill_provider_changed") {
+      return { ...obj, reason: upcastPauseReason(obj.reason) };
+    }
+    if (type === "queue.added" && obj.entry && typeof obj.entry === "object") {
+      return { ...obj, entry: upcastQueueEntry(obj.entry as Record<string, unknown>) };
+    }
+    if (type === "queue.edited" && "skills" in obj && obj.skills !== undefined) {
+      return { ...obj, skills: normalizePersistedSkillMentions(obj.skills) };
+    }
+    if ((type === "turn.requested" || type === "turn.steered") && obj.message && typeof obj.message === "object") {
+      const msg = obj.message as Record<string, unknown>;
+      if (msg.kind === "user_message" && "skills" in msg && msg.skills !== undefined) {
+        return { ...obj, message: upcastMessageLike(msg) };
+      }
+    }
+    if (type === "item.recorded" && obj.item && typeof obj.item === "object") {
+      const item = obj.item as Record<string, unknown>;
+      if (item.kind === "user_message" && "skills" in item && item.skills !== undefined) {
+        return { ...obj, item: upcastMessageLike(item) };
+      }
+    }
     if (
       (type === "workspace.created" || type === "workspace.updated") &&
       "workspace" in payload &&

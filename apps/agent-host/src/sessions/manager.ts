@@ -7,9 +7,12 @@ import { fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutId
 import { isDeepStrictEqual } from "node:util";
 import {
   type AssistantMessagePhase,
+  type Effort,
+  type EffortSource,
   HOST_STOP_REASONS,
   type ResourceRef,
   type ArtifactRef,
+  resolveExecutionEffort,
   resourceName,
   type Command,
   FILE_TOUCHES_MAX,
@@ -61,6 +64,7 @@ import { endCheckpoint } from "../checkpoints/checkpoints.ts";
 import { atLeastAsStrict } from "../harnesses/permissions.ts";
 import { extractCauseNativeIds, redactNativeIds } from "../harnesses/redact.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
+import type { InputPart } from "../skills/contract.ts";
 import type { Log } from "../log.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import { sideAnchorMoved } from "../orchestration/sideDecider.ts";
@@ -283,6 +287,10 @@ interface ThreadState {
    */
   guestModel: string | null;
   selection: ModelSelection | null;
+  /** Resolved model selection (including effective execution effort) currently applied on `runtime`. */
+  appliedSelection: ModelSelection | null;
+  appliedEffortSource: EffortSource | null;
+  appliedEffortOverrides: Readonly<Record<string, Effort>> | null;
   appliedMode: PermissionMode | null;
   /** Why the last permission change failed, for the turn it blocks. */
   modeError: string | null;
@@ -292,7 +300,7 @@ interface ThreadState {
   modeFor: PermissionMode | null;
   opening: boolean;
   /** Suco turn we called startTurn for and whose `turn.started` has not arrived yet. */
-  expecting: { turnId: string; messageId: string } | null;
+  expecting: { turnId: string; messageId: string; appliedEffort: Effort | null; effortSource: EffortSource } | null;
   /** The Suco turn the provider is running. */
   current: string | null;
   turnsByNative: Map<string, string>;
@@ -625,6 +633,66 @@ export class SessionManager {
   commandSessionId(threadId: string, provider: ProviderId): string | undefined {
     const state = this.#threads.get(threadId);
     return state?.provider === provider && state.guestModel === null ? state.runtime?.nativeThreadId : undefined;
+  }
+
+  /** Re-verifies that a queued entry's device authorization grant is still valid before dequeueing. */
+  verifyQueueGrant(threadId: string, entryId: string): void {
+    this.#threads.get(threadId)?.queueGrants.get(entryId)?.();
+  }
+
+  /**
+   * Ensures the target provider session is open inside the thread's serialized execution chain before queue skill
+   * preparation reads a live session overlay (e.g. Antigravity ACP `available_commands_update`), while enforcing
+   * the queued entry's device authorization grant and active `prepareId` across every async boundary.
+   */
+  async prepareCommandSession(
+    threadId: string,
+    selection: ModelSelection,
+    options: { guest: boolean; entryId: string; prepareId: string },
+  ): Promise<string | undefined> {
+    if (this.#stopped) throw new Error("the Host is shutting down");
+    const state = this.#state(threadId);
+    return new Promise((resolve, reject) => {
+      this.#enqueue(state, async () => {
+        try {
+          const verifyPrepare = (): void => {
+            if (this.#stopped || this.#threads.get(threadId) !== state) {
+              throw new Error("the session was closed while preparing");
+            }
+            const currentThread = this.#orchestrator.readModel.thread(threadId);
+            if (!currentThread || currentThread.archivedAt !== null) {
+              throw new Error("thread is no longer available");
+            }
+            if (this.#orchestrator.readModel.activeTurn(threadId) !== undefined) {
+              throw new Error("a turn is already active");
+            }
+            const currentEntry = this.#orchestrator.readModel.queueEntry(options.entryId);
+            if (
+              !currentEntry ||
+              currentEntry.threadId !== threadId ||
+              !currentEntry.preparing ||
+              currentEntry.pausedAt !== null ||
+              currentEntry.steering ||
+              this.#orchestrator.readModel.queuePrepareId(currentEntry.id) !== options.prepareId
+            ) {
+              throw new Error("queue preparation was superseded");
+            }
+            state.queueGrants.get(options.entryId)?.();
+          };
+          verifyPrepare();
+          const currentThread = this.#orchestrator.readModel.thread(threadId)!;
+          const runtime = await this.#ensureSession(state, currentThread, selection, {
+            guest: options.guest,
+            authorize: verifyPrepare,
+          });
+          verifyPrepare();
+          if (!this.#orchestrator.readModel.activeTurn(threadId)) this.#armIdle(state);
+          resolve(runtime.nativeThreadId);
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+    });
   }
 
   /** Number of active (pending/running) turns currently running on `provider`. */
@@ -1153,12 +1221,13 @@ export class SessionManager {
       authorize?.();
       // Decided before the session opens: whether the conversation to resume can take the package at all.
       const carries = this.#providers.adapter(turn.model.provider)?.acceptsHandoff?.(text) !== false;
-      const runtime = await this.#ensureSession(state, thread, turn.model, {
+      const fresh = carries && this.#outgrowsContext(state, thread, turn, message.ordinal, text, cwd);
+      let runtime = await this.#ensureSession(state, thread, turn.model, {
         authorize,
         guest,
-        fresh: carries && this.#outgrowsContext(state, thread, turn, message.ordinal, text, cwd),
+        fresh,
       });
-      const generation = state.generation;
+      let generation = state.generation;
       authorize?.();
       // Before the provider can change anything. A checkpoint that cannot be saved does not hold the turn back:
       // undoing it is then unavailable (and says why).
@@ -1177,13 +1246,34 @@ export class SessionManager {
       // the conversation has not seen.
       // The thread's own records then take half the turn's budget at most, the summary the rest.
       // A side chat's session is handed what it lacks of the main conversation instead (`sideContext`), once.
-      const sideDue = thread.origin === "side" ? state.sideContext : null;
-      const due = carries ? (thread.origin === "side" ? sideDue : this.#summaryDue(thread)) : null;
-      const budget = handoffBudget(text, guest ? GUEST_HANDOFF_BUDGET_TOKENS : HANDOFF_BUDGET_TOKENS);
-      const own = carries
-        ? this.#selectHandoff(thread.id, runtime.nativeThreadId, message.ordinal, text, cwd, due ? budget / 2 : budget)
-        : null;
-      const handoff = due ? this.#withParentSummary(due, own, budget) : own;
+      // Recomputed whenever the start loop reopens the runtime (e.g. clearing an effort override mid-start)
+      // so the handoff package and target conversation always match the live native session.
+      const computeHandoff = (activeRuntime: SessionRuntime) => {
+        const latestThread = read.thread(thread.id) ?? thread;
+        const nextSideDue = latestThread.origin === "side" ? state.sideContext : null;
+        const nextDue = carries
+          ? latestThread.origin === "side"
+            ? nextSideDue
+            : this.#summaryDue(latestThread)
+          : null;
+        const budget = handoffBudget(text, guest ? GUEST_HANDOFF_BUDGET_TOKENS : HANDOFF_BUDGET_TOKENS);
+        const own = carries
+          ? this.#selectHandoff(
+              latestThread.id,
+              activeRuntime.nativeThreadId,
+              message.ordinal,
+              text,
+              cwd,
+              nextDue ? budget / 2 : budget,
+            )
+          : null;
+        return {
+          sideDue: nextSideDue,
+          handoff: nextDue ? this.#withParentSummary(nextDue, own, budget) : own,
+          conversation: activeRuntime.nativeThreadId,
+        };
+      };
+      let { sideDue, handoff, conversation: handoffConversation } = computeHandoff(runtime);
       const markHandoff = (step: "pending" | "confirmed" | "cleared"): boolean => {
         if (!handoff) return true;
         const { mode, included: records, omitted, tokens, after, through, fromParent } = handoff;
@@ -1191,7 +1281,7 @@ export class SessionManager {
           type: "turn.markHandoff",
           threadId: thread.id,
           turnId,
-          conversation: runtime.nativeThreadId,
+          conversation: handoffConversation,
           handoff:
             step === "cleared"
               ? null
@@ -1199,15 +1289,49 @@ export class SessionManager {
         });
       };
       let handedOver = false;
-      // Configure until a pass needs no await: the model, then the permission mode (it may change while the model
-      // is being set, and must hold when the message goes), then a handoff the provider takes ahead of the turn.
-      // The last pass checks everything synchronously.
+      let resolved = this.#resolveSelection(turn.model);
+      let resetForClearEffort = false;
+      const rawUserSkills =
+        message.origin === "user" && message.skills?.length && text === message.text ? message.skills : undefined;
+      let resolvedParts: InputPart<unknown>[] | undefined;
+      let resolvedSkillKey: string | null = null;
+      // Configure until a pass needs no await: the model (with current effort overrides), then the permission mode
+      // (it may change while the model is being set, and must hold when the message goes), then a handoff the
+      // provider takes ahead of the turn, and finally skill resolution (so any stop, permission change, or runtime
+      // swap during async skill lookup is re-verified synchronously before setting `expecting` or delivering).
       for (;;) {
         if (!stillWanted(generation) || state.runtime !== runtime) return;
         authorize?.();
-        if (!isDeepStrictEqual(state.selection, turn.model)) {
-          await runtime.setModel(turn.model);
-          state.selection = turn.model;
+        resolved = this.#resolveSelection(turn.model);
+        if (
+          !resetForClearEffort &&
+          state.appliedSelection !== null &&
+          state.appliedSelection.effort !== null &&
+          resolved.effort === null &&
+          runtime.canClearEffort !== true
+        ) {
+          resetForClearEffort = true;
+          runtime = await this.#ensureSession(state, thread, turn.model, { authorize, guest, fresh });
+          generation = state.generation;
+          handedOver = false;
+          resolvedSkillKey = null;
+          ({ sideDue, handoff, conversation: handoffConversation } = computeHandoff(runtime));
+          continue;
+        }
+        const selectionChanged =
+          !isDeepStrictEqual(state.appliedSelection, resolved.applied) ||
+          state.appliedEffortSource !== resolved.source ||
+          (resolved.applied.provider === "codex" &&
+            !isDeepStrictEqual(state.appliedEffortOverrides, resolved.overrides));
+        if (selectionChanged) {
+          await runtime.setModel(resolved.applied, {
+            effortSource: resolved.source,
+            effortOverrides: resolved.overrides,
+          });
+          state.selection = resolved.requested;
+          state.appliedSelection = resolved.applied;
+          state.appliedEffortSource = resolved.source;
+          state.appliedEffortOverrides = resolved.overrides;
           continue;
         }
         checkExpectedPermission();
@@ -1241,6 +1365,21 @@ export class SessionManager {
           }
           continue;
         }
+        if (rawUserSkills && this.#providers.skills.has(turn.model.provider)) {
+          const skillKey = `${turn.model.provider}\0${cwd}\0${runtime.nativeThreadId}`;
+          if (resolvedSkillKey !== skillKey) {
+            const skillResolution = await this.#providers.skillResolver.resolveMentions(
+              turn.model.provider,
+              { cwd, nativeThreadId: runtime.nativeThreadId, fresh: true },
+              text,
+              rawUserSkills,
+            );
+            if (!skillResolution.ok) throw new Error(skillResolution.error);
+            resolvedParts = skillResolution.parts;
+            resolvedSkillKey = skillKey;
+            continue;
+          }
+        }
         break;
       }
       // Parallel edits its agent has not been told of go before the message, this once; the thread's
@@ -1248,8 +1387,14 @@ export class SessionManager {
       const reminder = this.#conflictReminder(thread.id, turnId, message.text);
       // The turn runs under what the provider said the next turn gets.
       state.appliedMode = state.nextMode;
-      state.expecting = { turnId, messageId: message.id };
-      const inline = handoff !== null && !handedOver;
+      state.expecting = {
+        turnId,
+        messageId: message.id,
+        appliedEffort: resolved.effort,
+        effortSource: resolved.source,
+      };
+      const inlineHandoff = !handedOver ? handoff : null;
+      const inline = inlineHandoff !== null;
       // Same steps for a package that goes with the message; no await between this and the hand-over.
       if (inline && !markHandoff("pending"))
         throw new Error("could not record the handoff package before handing it over");
@@ -1265,29 +1410,16 @@ export class SessionManager {
           threadCwd(read, thread);
         };
         checkDelivery();
-        const adapter = this.#providers.adapter(turn.model.provider);
-        const keepLeadingSlash =
-          reminder !== null && adapter?.capabilities.skillPosition === "leading" && text.trimStart().startsWith("/");
-        const turnText =
-          reminder === null ? text : keepLeadingSlash ? `${text}\n\n${reminder}` : `${reminder}\n\n${text}`;
-        const turnSkills =
-          message.origin === "user" && message.skills?.length && text === message.text
-            ? reminder === null || keepLeadingSlash
-              ? message.skills
-              : message.skills.map((s) => ({
-                  ...s,
-                  start: s.start + reminder.length + 2,
-                  end: s.end + reminder.length + 2,
-                }))
-            : undefined;
         await runtime.startTurn(
           {
             inputId: message.id,
-            text: turnText,
+            text,
             origin: message.origin,
-            ...(turnSkills ? { skills: turnSkills } : {}),
+            ...(rawUserSkills ? { skills: rawUserSkills } : {}),
+            ...(resolvedParts ? { parts: resolvedParts } : {}),
+            ...(reminder !== null ? { conflictReminder: reminder } : {}),
             attachments: this.#turnAttachments(message.resources),
-            ...(inline ? { handoff: handoff.package } : {}),
+            ...(inlineHandoff ? { handoff: inlineHandoff.package } : {}),
           },
           checkDelivery,
         );
@@ -1465,6 +1597,35 @@ export class SessionManager {
     return outgrows;
   }
 
+  #resolveSelection(selection: ModelSelection): {
+    requested: ModelSelection;
+    applied: ModelSelection;
+    effort: Effort | null;
+    source: EffortSource;
+    overrides: Readonly<Record<string, Effort>>;
+  } {
+    const overrides = this.#orchestrator.readModel.settings().effortOverrides;
+    const modelInfo = this.#providers.snapshot(selection.provider)?.models?.find((m) => m.id === selection.model);
+    const { effort, source } = resolveExecutionEffort({
+      explicit: selection.effort,
+      modelKnown: modelInfo !== undefined,
+      provider: selection.provider,
+      model: selection.model,
+      resolvedModel: modelInfo?.resolvedModel,
+      efforts: modelInfo?.efforts ?? [],
+      defaultEffort: modelInfo?.defaultEffort ?? null,
+      defaultEffortSource: modelInfo?.defaultEffortSource ?? null,
+      overrides,
+    });
+    return {
+      requested: selection,
+      applied: { ...selection, effort },
+      effort,
+      source,
+      overrides,
+    };
+  }
+
   async #ensureSession(
     state: ThreadState,
     thread: Thread,
@@ -1472,6 +1633,7 @@ export class SessionManager {
     options: { fresh?: boolean; guest?: boolean; authorize?: () => void; readOnly?: boolean } = {},
   ): Promise<SessionRuntime> {
     this.#assertProviderAvailable(selection.provider);
+    const initialResolved = this.#resolveSelection(selection);
     // A guest's conversation is its own per model; the thread's own is one per provider, whatever model it runs.
     const guestModel = options.guest === true ? selection.model : null;
     // A conversation that may hold a package twice is never used again, whichever way it would be.
@@ -1480,10 +1642,18 @@ export class SessionManager {
     if (readOnlyCodex && fresh) throw new Error("cannot inspect MCP status after an unconfirmed Codex handoff");
     if (state.runtime && state.provider === selection.provider && state.guestModel === guestModel) {
       const avoid = this.#orchestrator.readModel.handoffUncertain(thread.id, state.runtime.nativeThreadId);
-      if (!fresh && !avoid) return state.runtime;
+      const mustResetToClearEffort =
+        !options.readOnly &&
+        state.appliedSelection !== null &&
+        state.appliedSelection.effort !== null &&
+        initialResolved.effort === null &&
+        state.runtime.canClearEffort !== true;
+      if (!fresh && !avoid && !mustResetToClearEffort) return state.runtime;
     }
     // A different provider or conversation (the thread's own or a guest's), or a new one: the open session goes.
+    options.authorize?.();
     if (state.runtime) await this.#drop(state);
+    options.authorize?.();
     const adapter = this.#providers.adapter(selection.provider);
     if (!adapter) throw new Error(`provider ${selection.provider} is not configured on this Host`);
     // Bound before any await: deleting the thread (or dropping its session) meanwhile cancels this open.
@@ -1495,6 +1665,9 @@ export class SessionManager {
       throw new Error(`${selection.provider} is not ready: ${describeStatus(snapshot.status)}`);
     }
     if (cancelled()) throw new Error("the session was closed while opening");
+    options.authorize?.();
+    // Re-resolve after any catalog refresh above so `openSession` receives freshly discovered defaults.
+    const resolved = this.#resolveSelection(selection);
     const generation = ++state.generation;
     // A side chat is never resumed: each session is a temporary fork (or a new temporary conversation).
     const side = thread.origin === "side" ? this.#sideSession(thread, selection, state.sideFork === "failed") : null;
@@ -1536,7 +1709,9 @@ export class SessionManager {
             if (this.#stopped || state.generation !== generation || this.#threads.get(thread.id) !== state)
               throw new Error("the session was closed while opening");
           },
-          selection,
+          selection: resolved.applied,
+          effortSource: resolved.source,
+          effortOverrides: resolved.overrides,
           permissionMode: thread.permissionMode,
           // A side chat delegates nothing: no Suco server.
           suco: side ? null : (this.#sucoServer?.(thread, guestModel === null ? null : selection) ?? null),
@@ -1598,8 +1773,21 @@ export class SessionManager {
         this.#assertProviderAvailable(selection.provider);
         throw new Error("the session was closed while opening");
       }
+      if (options.authorize) {
+        try {
+          options.authorize();
+        } catch (error) {
+          await runtime
+            .close()
+            .catch((closeErr: unknown) => this.#log("closing an unauthorized session failed", closeErr));
+          throw error;
+        }
+      }
       state.runtime = runtime;
-      state.selection = selection;
+      state.selection = resolved.requested;
+      state.appliedSelection = resolved.applied;
+      state.appliedEffortSource = resolved.source;
+      state.appliedEffortOverrides = resolved.overrides;
       state.appliedMode = thread.permissionMode;
       state.nextMode = thread.permissionMode;
       state.modeFor = thread.permissionMode;
@@ -2023,6 +2211,26 @@ export class SessionManager {
         }
       };
       checkDelivery();
+      let resolvedSteerParts = undefined;
+      if (entry.origin === "user" && entry.skills?.length && this.#providers.skills.has(active.model.provider)) {
+        const cwd = threadCwd(read, active);
+        let resolved;
+        try {
+          resolved = await this.#providers.skillResolver.resolveMentions(
+            active.model.provider,
+            { cwd, nativeThreadId: runtime.nativeThreadId, fresh: true },
+            entry.text,
+            entry.skills,
+          );
+        } catch (error) {
+          throw new SteerRejected(this.#redactError(state, errorText(error), error) ?? undefined, "skill_check_failed");
+        }
+        if (!resolved.ok) {
+          throw new SteerRejected(resolved.error, resolved.failureKind);
+        }
+        resolvedSteerParts = resolved.parts;
+        checkDelivery();
+      }
       state.steersSent.add(entry.id);
       state.steerTurns.set(entry.id, active.id);
       await runtime.steerTurn(
@@ -2031,6 +2239,7 @@ export class SessionManager {
           text: entry.text,
           origin: entry.origin,
           ...(entry.origin === "user" && entry.skills?.length ? { skills: entry.skills } : {}),
+          ...(resolvedSteerParts ? { parts: resolvedSteerParts } : {}),
           attachments: this.#turnAttachments(entry.resources),
         },
         checkDelivery,
@@ -2039,7 +2248,12 @@ export class SessionManager {
       state.steersSent.delete(entry.id);
       state.steerTurns.delete(entry.id);
       if (error instanceof SteerRejected) {
-        this.#dispatch({ type: "queue.markSteerFailed", threadId: entry.threadId, messageId });
+        this.#dispatch({
+          type: "queue.markSteerFailed",
+          threadId: entry.threadId,
+          messageId,
+          ...(error.pauseReason ? { pauseReason: error.pauseReason } : {}),
+        });
       } else {
         // A timeout or a broken session: the provider may have taken it. Sending it again could repeat it.
         this.#log(`steering with ${messageId} failed`, error);
@@ -2220,12 +2434,17 @@ export class SessionManager {
           state.expecting = null;
           state.current = expected.turnId;
           state.turnsByNative.set(event.turnId, expected.turnId);
+          const confirmed = state.runtime?.resolvedEffort?.();
+          const appliedEffort = confirmed ? confirmed.effort : expected.appliedEffort;
+          const effortSource = confirmed ? confirmed.source : expected.effortSource;
           this.#dispatch({
             type: "turn.markStarted",
             threadId,
             turnId: expected.turnId,
             nativeTurnId: event.turnId,
             conversation: state.runtime?.nativeThreadId ?? null,
+            appliedEffort,
+            effortSource,
           });
           // A stop that came before the provider had a turn id (Codex) could not reach it: deliver it now.
           if (this.#orchestrator.readModel.turn(expected.turnId)?.interruptRequestedAt != null) {
@@ -2246,6 +2465,11 @@ export class SessionManager {
         }
         const model = state.selection ?? this.#orchestrator.readModel.thread(threadId)?.model;
         if (event.inputIds.length > 0 && model) {
+          const adoptedEffort =
+            state.runtime?.resolvedEffort?.() ??
+            (state.appliedEffortSource !== null
+              ? { effort: state.appliedSelection?.effort ?? null, source: state.appliedEffortSource }
+              : null);
           this.#dispatch({
             type: "turn.adopt",
             threadId,
@@ -2254,6 +2478,7 @@ export class SessionManager {
             messageIds: event.inputIds,
             model,
             conversation: state.runtime?.nativeThreadId ?? null,
+            ...(adoptedEffort ? { appliedEffort: adoptedEffort.effort, effortSource: adoptedEffort.source } : {}),
           });
         }
         const active = this.#orchestrator.readModel.activeTurn(threadId);
@@ -2808,6 +3033,9 @@ export class SessionManager {
         provider: null,
         guestModel: null,
         selection: null,
+        appliedSelection: null,
+        appliedEffortSource: null,
+        appliedEffortOverrides: null,
         appliedMode: null,
         opening: false,
         expecting: null,
@@ -2895,6 +3123,9 @@ export class SessionManager {
     const wasGuest = state.guestModel !== null;
     state.guestModel = null;
     state.selection = null;
+    state.appliedSelection = null;
+    state.appliedEffortSource = null;
+    state.appliedEffortOverrides = null;
     state.appliedMode = null;
     state.nextMode = null;
     state.modeFor = null;

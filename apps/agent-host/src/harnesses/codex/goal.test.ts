@@ -457,3 +457,43 @@ test("a device grant revoked while resolving the model blocks ordinary Codex tur
   );
   assert.deepEqual(requests, []);
 });
+
+test("R1-5: /compact, read-only /goal, and /goal clear report unspecified effort instead of leaking the previous turn's effort", async () => {
+  const { session, adapter } = fakeSession({
+    "thread/compact/start": () => ({}),
+    "thread/goal/get": () => ({ goal: null }),
+    "thread/goal/clear": () => ({}),
+  });
+  Object.assign(adapter, {
+    resolveSelection: () => ({
+      model: "gpt-6-luna",
+      effort: "high",
+      effortSource: "explicit",
+      serviceTier: "default",
+      cyberAccessProgram: null,
+    }),
+  });
+
+  // 1. First turn is `/compact`: explicitly returns `{ effort: null, source: "unspecified" }` (never null/fallback).
+  await session.startTurn({ inputId: "c0", text: "/compact", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: null, source: "unspecified" });
+
+  // 2. Ordinary turn records explicit high.
+  await session.startTurn({ inputId: "u1", text: "regular turn", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: "high", source: "explicit" });
+
+  // 3. Subsequent `/compact` clears previous turn's effort to `{ effort: null, source: "unspecified" }`.
+  await session.startTurn({ inputId: "c1", text: "/compact", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: null, source: "unspecified" });
+
+  // 4. Read-only `/goal` and `/goal clear` synthetic turns also record `{ effort: null, source: "unspecified" }`.
+  await session.startTurn({ inputId: "u2", text: "another regular turn", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: "high", source: "explicit" });
+  await session.startTurn({ inputId: "g1", text: "/goal", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: null, source: "unspecified" });
+
+  await session.startTurn({ inputId: "u3", text: "third regular turn", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: "high", source: "explicit" });
+  await session.startTurn({ inputId: "g2", text: "/goal clear", attachments: [] });
+  assert.deepEqual(session.resolvedEffort(), { effort: null, source: "unspecified" });
+});

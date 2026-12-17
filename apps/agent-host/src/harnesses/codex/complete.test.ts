@@ -107,14 +107,14 @@ rl.on("line", (line) => {
     case "skills/list": {
       const cwd = msg.params.cwds[0] ?? "/launch";
       if (readMode() === "late_skills") {
-        finishPending = () => reply({ data: [{ cwd, skills: [{ name: "stale", scope: "user" }] }] });
+        finishPending = () => reply({ data: [{ cwd, skills: [{ name: "stale", scope: "user", path: "/fake/user/stale/SKILL.md" }] }] });
         return;
       }
       const skills = [
-        { name: "shared", scope: "user" },
-        { name: "disabled", scope: "repo", enabled: false },
-        { name: "local", scope: "repo", description: cwd },
-        { name: "local", scope: "user" },
+        { name: "shared", scope: "user", path: "/fake/user/shared/SKILL.md" },
+        { name: "disabled", scope: "repo", enabled: false, path: cwd + "/.agents/skills/disabled/SKILL.md" },
+        { name: "local", scope: "repo", description: cwd, path: cwd + "/.agents/skills/local/SKILL.md" },
+        { name: "local", scope: "user", path: "/fake/user/local/SKILL.md" },
       ];
       return reply({ data: [{ cwd, skills, errors: cwd === "/b" ? [{ path: "bad/SKILL.md", message: "missing name" }] : [] }] });
     }
@@ -316,8 +316,9 @@ test("Codex scopes repository skills to a directory without changing global disc
   assert.deepEqual(
     a.commands.map((c) => [c.name, c.source, c.description]),
     [
-      ["shared", "user", ""],
       ["local", "repo", "/a"],
+      ["shared", "user", ""],
+      ["local", "user", ""],
     ],
   );
   assert.equal(b.commands.find((c) => c.name === "local")?.description, "/b");

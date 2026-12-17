@@ -219,7 +219,6 @@ export class ClaudeAdapter implements HarnessAdapter {
     contextBreakdown: true,
     promptSuggestions: true,
     ultracode: true,
-    skillPrefix: "/",
     directGoalClear: false,
     accent: "primary",
     mcpStatus: true,
@@ -926,7 +925,8 @@ function realPath(path: string): string | null {
 }
 
 function userMessage(input: TurnInput, priority?: "next"): SDKUserMessage {
-  const text = withHandoff(withFileAttachments(input.text, input.attachments), input.handoff);
+  const withReminder = input.conflictReminder ? `${input.conflictReminder}\n\n${input.text}` : input.text;
+  const text = withHandoff(withFileAttachments(withReminder, input.attachments), input.handoff);
   const images = numberedImages(input.attachments);
   // Images go as image blocks (read here, the CLI gets them inline), each after its number and name; everything
   // else as text.

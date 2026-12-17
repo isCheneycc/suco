@@ -1,21 +1,27 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import type {
-  Effort,
-  McpLoginStart,
-  McpServer,
-  MessageSkillMention,
-  ModelInfo,
-  ModelSelection,
-  NativeCommand,
-  PermissionMode,
-  Plugin,
-  ProviderStatus,
-  Quota,
-  RuleFile,
-  RuntimeAnswer,
+import {
+  parseGoalCommand,
+  resolveEffectiveDefaultEffort,
+  resolveExecutionEffort,
+  type Effort,
+  type EffortSource,
+  type McpLoginStart,
+  type McpServer,
+  type MessageSkillMention,
+  type ModelInfo,
+  type ModelSelection,
+  type NativeCommand,
+  type PermissionMode,
+  type Plugin,
+  type ProviderStatus,
+  type Quota,
+  type RuleFile,
+  type RuntimeAnswer,
 } from "@suco/protocol";
-import { skillFileIdentity } from "../skillIdentity.ts";
+import { type InputPart, toNativeCommand } from "../../skills/contract.ts";
+import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
+import { CodexInputCompiler, CodexSkillDiscovery, type CodexSkillHandle, parseCodexSkillsList } from "./skills.ts";
 import { makeTempDir } from "../../temp.ts";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
@@ -36,16 +42,13 @@ import {
   type ForkConversationInput,
   HandoffDeliveryUnknown,
   type HandoffPackage,
-  numberedImages,
   ResumeUnavailable,
   type RuleFileInput,
   type SessionRuntime,
   SteerRejected,
   TurnDeliveryUnknown,
   type TurnInput,
-  withFileAttachments,
   type SideSessionInput,
-  withSidePreface,
 } from "../contract.ts";
 import { findExecutable } from "../environment.ts";
 import { codexPermissionOverrides } from "../permissions.ts";
@@ -60,7 +63,6 @@ import {
   type ArchiveOwnership,
 } from "./archive.ts";
 import { CODEX_SERVER_REQUEST_HANDLED, CodexAppServer, RpcError } from "./appServer.ts";
-import { parseGoalCommand } from "@suco/protocol";
 import { agentMessagePhaseOf, CODEX_NON_BLOCKING_TIMEOUT_MS, codexGoal, CodexThreadMapper } from "./mapping.ts";
 import { INVALID_REQUEST, type Notification, type ServerRequest, type UserInput } from "./protocol.ts";
 
@@ -68,43 +70,6 @@ type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const arr = (v: unknown): Obj[] => (Array.isArray(v) ? v.map(obj) : []);
-
-interface CodexSkillRecord {
-  command: NativeCommand;
-  path: string | null;
-}
-
-async function codexSkillsDetailed(skills: Obj[]): Promise<CodexSkillRecord[]> {
-  const byName = new Map<string, { raw: Obj; name: string; source: string | null; path: string | null }>();
-  for (const skill of skills) {
-    const name = str(skill.name);
-    if (!name || skill.enabled === false) continue;
-    if (byName.has(name) && skill.scope !== "repo") continue;
-    const path = str(skill.path);
-    byName.set(name, {
-      raw: skill,
-      name,
-      source: str(skill.pluginId) ?? str(skill.scope),
-      path: path && path.length > 0 ? path : null,
-    });
-  }
-  const records: CodexSkillRecord[] = [];
-  for (const entry of byName.values()) {
-    const identity = entry.path ? await skillFileIdentity(entry.path) : undefined;
-    records.push({
-      path: entry.path,
-      command: {
-        name: entry.name,
-        description: str(entry.raw.description) ?? "",
-        argumentHint: null,
-        kind: "skill",
-        source: entry.source,
-        ...(identity ? { identity } : {}),
-      },
-    });
-  }
-  return records;
-}
 
 /** The account feature flag behind each Codex service tier (`experimentalFeature/list`). */
 const TIER_FEATURES: Record<string, string> = { priority: "fast_mode", ultrafast: "ultrafast_mode" };
@@ -214,9 +179,6 @@ export class CodexAdapter implements HarnessAdapter {
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
-    skillPrefix: "$",
-    skillPosition: "anywhere",
-    commandScope: "project",
     directGoalClear: true,
     accent: "foreground",
     mcpStatus: true,
@@ -228,6 +190,8 @@ export class CodexAdapter implements HarnessAdapter {
       full: "danger-full-access + never",
     },
   };
+  readonly skillDiscovery: CodexSkillDiscovery;
+  readonly inputCompiler = new CodexInputCompiler();
   readonly #options: CodexAdapterOptions;
   readonly #now: () => number;
   readonly #completeTimeoutMs: number;
@@ -266,6 +230,10 @@ export class CodexAdapter implements HarnessAdapter {
     this.#options = options;
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
+    this.skillDiscovery = new CodexSkillDiscovery(async (cwd) => {
+      const server = await this.#ensureServer();
+      return server.request("skills/list", { cwds: [cwd], forceReload: true });
+    });
   }
 
   ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
@@ -365,76 +333,28 @@ export class CodexAdapter implements HarnessAdapter {
     return () => this.#commandListeners.delete(listener);
   }
 
-  async #listSkillsForCwd(cwd: string): Promise<{ records: CodexSkillRecord[]; error: string | null }> {
-    const server = await this.#ensureServer();
-    const result = obj(await server.request("skills/list", { cwds: [cwd], forceReload: true }));
-    const entry = arr(result.data).find((item) => item.cwd === cwd);
-    if (!entry || !Array.isArray(entry.skills)) throw new Error(`Codex skills/list returned no skills list for ${cwd}`);
-    // A malformed SKILL.md does not invalidate the other entries in the same response.
-    const errors = arr(entry.errors).map((e) => `${e.path ?? cwd}: ${e.message ?? JSON.stringify(e)}`);
-    const records = await codexSkillsDetailed(arr(entry.skills));
-    return { records, error: errors.length ? errors.join("\n") : null };
-  }
-
   async commandsForDirectory(cwd: string | null) {
-    if (cwd === null) throw new Error("Codex workspace required");
-    const { records, error } = await this.#listSkillsForCwd(cwd);
-    return { commands: records.map((r) => r.command), error };
+    const result = await this.skillDiscovery.discoverWorkspace({ cwd, fresh: true });
+    return { commands: result.skills.map(toNativeCommand), error: result.error };
   }
 
   /**
-   * Verifies every explicitly user-selected skill mention against Codex's own `skills/list` for `cwd`.
-   * Paths come exclusively from the Host-verified catalog (never from client data); any missing, disabled,
-   * source-mismatched, identity-mismatched, wrong-provider, or text-mismatched explicit mention fails
-   * pre-dispatch instead of silently sending unverified text or a substituted skill.
+   * Resolves explicitly selected skill mentions against Codex's own `skills/list` for `cwd` into
+   * ordered `InputPart<CodexSkillHandle>[]` for `CodexInputCompiler`.
    */
-  async verifyTurnSkills(
+  async resolveTurnParts(
     cwd: string,
     text: string,
     mentions: readonly MessageSkillMention[] | undefined,
-  ): Promise<UserInput[]> {
-    if (!mentions || mentions.length === 0) return [];
-    const { records } = await this.#listSkillsForCwd(cwd);
-    const byName = new Map(records.map((r) => [r.command.name, r] as const));
-    const seen = new Set<string>();
-    const verified: UserInput[] = [];
-    for (const mention of mentions) {
-      if (mention.invocation.kind !== "skill") {
-        throw new Error(`Skill "${mention.name}" is not a native Codex skill`);
-      }
-      if (mention.invocation.provider && mention.invocation.provider !== "codex") {
-        throw new Error(`Skill "${mention.name}" was selected for ${mention.invocation.provider}, not codex`);
-      }
-      if (
-        mention.start < 0 ||
-        mention.end > text.length ||
-        text.slice(mention.start, mention.end) !== `$${mention.name}`
-      ) {
-        throw new Error(`Skill "${mention.name}" span does not match message text`);
-      }
-      const leftOk = mention.start === 0 || /[\s，。、：；！？（“‘([]/.test(text[mention.start - 1]!);
-      const rightOk = mention.end === text.length || /[\s,.;:!?)\]}>，。！？；：、）】》」』]/.test(text[mention.end]!);
-      if (!leftOk || !rightOk) {
-        throw new Error(`Skill "${mention.name}" must be cleanly separated from adjacent tokens`);
-      }
-      const record = byName.get(mention.name);
-      if (!record?.path) {
-        throw new Error(`Skill "${mention.name}" is unavailable or disabled in the active workspace`);
-      }
-      if (mention.invocation.source && record.command.source !== mention.invocation.source) {
-        throw new Error(
-          `Skill "${mention.name}" source changed (expected ${mention.invocation.source}, found ${record.command.source ?? "unknown"})`,
-        );
-      }
-      if (mention.invocation.identity && record.command.identity !== mention.invocation.identity) {
-        throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
-      }
-      const key = `${mention.name}\0${record.path}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      verified.push({ type: "skill", name: mention.name, path: record.path });
-    }
-    return verified;
+  ): Promise<InputPart<CodexSkillHandle>[]> {
+    const resolved = await resolveMentionsWithDiscovery<CodexSkillHandle>(
+      this.skillDiscovery,
+      { cwd, fresh: true },
+      text,
+      mentions,
+    );
+    if (!resolved.ok) throw new SkillResolutionError(resolved.error, resolved.failureKind);
+    return resolved.parts;
   }
 
   discover(): Promise<ProviderDiscovery> {
@@ -450,10 +370,10 @@ export class CodexAdapter implements HarnessAdapter {
             // Even with cwds: [] the server may include its launch repository. Only publish
             // global entries, without waiting for model and marketplace discovery.
             const globalSkills = (
-              await codexSkillsDetailed(
+              await parseCodexSkillsList(
                 arr(obj(skillList).data).flatMap((entry) => arr(entry.skills).filter((s) => s.scope !== "repo")),
               )
-            ).map((r) => r.command);
+            ).map(toNativeCommand);
             // Another request may have failed first, allowing a retry in the same epoch.
             if (this.#discoverPromise?.promise === promise) {
               for (const listener of this.#commandListeners) listener(globalSkills);
@@ -501,27 +421,33 @@ export class CodexAdapter implements HarnessAdapter {
    */
   async resolveSelectionFresh(
     selection: ModelSelection,
-    options: { requireCyber?: boolean } = {},
+    options: {
+      requireCyber?: boolean;
+      effortSource?: EffortSource;
+      overrides?: Readonly<Record<string, Effort>>;
+    } = {},
   ): Promise<CodexResolvedSelection> {
     const requireCyber = options.requireCyber !== false;
-    const needsCatalog =
-      (requireCyber && selection.cyber != null) || selection.effort === null || selection.speed !== null;
-    if (!needsCatalog) return resolveCodexSelection(selection, this.#models);
+    const isAutoEffort =
+      selection.effort === null || (options.effortSource !== undefined && options.effortSource !== "explicit");
+    const needsCatalog = (requireCyber && selection.cyber != null) || isAutoEffort || selection.speed !== null;
+    const resolveOpts = { effortSource: options.effortSource, overrides: options.overrides };
+    if (!needsCatalog) return resolveCodexSelection(selection, this.#models, resolveOpts);
     const cached = this.#models;
-    if (cached !== null) return resolveCodexSelection(selection, cached);
+    if (cached !== null) return resolveCodexSelection(selection, cached, resolveOpts);
     for (let attempt = 0; attempt < 4; attempt++) {
       if (this.#detecting) {
         await this.#detecting;
         const afterDetect = this.#models;
-        if (afterDetect !== null) return resolveCodexSelection(selection, afterDetect);
+        if (afterDetect !== null) return resolveCodexSelection(selection, afterDetect, resolveOpts);
       }
       const startEpoch = this.#catalogEpoch;
       const discovered = await this.discover();
       if (this.#catalogEpoch === startEpoch) {
-        return resolveCodexSelection(selection, discovered.models);
+        return resolveCodexSelection(selection, discovered.models, resolveOpts);
       }
       const latest = this.#models;
-      if (latest !== null) return resolveCodexSelection(selection, latest);
+      if (latest !== null) return resolveCodexSelection(selection, latest, resolveOpts);
     }
     throw new Error("codex model catalog is unavailable for the current account");
   }
@@ -607,7 +533,11 @@ export class CodexAdapter implements HarnessAdapter {
   async #open(input: OpenSessionInput): Promise<SessionRuntime> {
     input.authorizeNative?.();
     const server = await this.#ensureServer();
-    const settings = await this.resolveSelectionFresh(input.selection, { requireCyber: false });
+    const settings = await this.resolveSelectionFresh(input.selection, {
+      requireCyber: false,
+      effortSource: input.effortSource,
+      overrides: input.effortOverrides,
+    });
     const common = codexThreadParams(input, settings);
     if (input.side) return this.#openSide(server, input, common);
     let resumed: unknown;
@@ -985,8 +915,11 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   /** Model, effort, tier and optional Cyber program to send. Validates speed tier and Cyber against the catalog. */
-  resolveSelection(selection: ModelSelection): CodexResolvedSelection {
-    return resolveCodexSelection(selection, this.#models);
+  resolveSelection(
+    selection: ModelSelection,
+    options?: { effortSource?: EffortSource; overrides?: Readonly<Record<string, Effort>> },
+  ): CodexResolvedSelection {
+    return resolveCodexSelection(selection, this.#models, options);
   }
 
   log(...parts: unknown[]): void {
@@ -1210,6 +1143,10 @@ export class CodexSession implements SessionRuntime {
   #preface: string | null;
   readonly #nonBlockingTimeoutMs: number;
   readonly #now: () => number;
+  readonly canClearEffort = true;
+  #effortSource: EffortSource | undefined;
+  #effortOverrides: Readonly<Record<string, Effort>> | undefined;
+  #lastResolvedEffort: { effort: Effort | null; source: EffortSource } | null = null;
 
   constructor(
     adapter: CodexAdapter,
@@ -1230,7 +1167,13 @@ export class CodexSession implements SessionRuntime {
     this.#cwd = input.cwd;
     this.#emit = input.onEvent;
     this.#selection = input.selection;
+    this.#effortSource = input.effortSource;
+    this.#effortOverrides = input.effortOverrides;
     this.#mode = input.permissionMode;
+  }
+
+  resolvedEffort(): { effort: Effort | null; source: EffortSource } | null {
+    return this.#lastResolvedEffort;
   }
 
   get server(): CodexAppServer {
@@ -1761,31 +1704,37 @@ export class CodexSession implements SessionRuntime {
     const selection = this.#selection;
     const goal = input.attachments.length === 0 ? parseGoalCommand(input.text) : null;
     const isCompact = !goal && input.text.trim() === "/compact" && input.attachments.length === 0;
+    const isNoEffortCommand = isCompact || (goal !== null && goal.kind !== "set");
     // `/compact` only needs `threadId`; regular turns and `/goal` resolve from an atomic catalog snapshot.
+    const resolveOpts = { effortSource: this.#effortSource, overrides: this.#effortOverrides };
     const settings = isCompact
       ? null
       : this.#adapter.resolveSelectionFresh
-        ? await this.#adapter.resolveSelectionFresh(selection, { requireCyber: !goal })
-        : this.#adapter.resolveSelection(selection);
+        ? await this.#adapter.resolveSelectionFresh(selection, { requireCyber: !goal, ...resolveOpts })
+        : this.#adapter.resolveSelection(selection, resolveOpts);
     if (this.#closed || this.#turnEpoch !== epoch) {
       throw new Error("turn stopped before dispatch");
     }
     // Selection can refresh the model catalog asynchronously, including before /goal settings.
-    let verifiedSkills: UserInput[] = [];
-    if ((input.origin ?? "user") === "user" && input.skills?.length) {
-      if (goal) {
-        throw new Error(
-          "Codex /goal cannot invoke explicitly selected skills; remove the skill tag or send a regular message",
-        );
-      }
-      if (!isCompact) {
-        verifiedSkills = await this.#adapter.verifyTurnSkills(this.#cwd, input.text, input.skills);
-      }
+    const hasExplicitSkills =
+      (input.origin ?? "user") === "user" &&
+      Boolean(input.parts?.some((p) => p.kind === "skill") || input.skills?.length);
+    if (hasExplicitSkills && goal) {
+      throw new Error(
+        "Codex /goal cannot invoke explicitly selected skills; remove the skill tag or send a regular message",
+      );
     }
+    const parts: readonly InputPart<CodexSkillHandle>[] = isCompact ? [] : await this.#resolveParts(input);
+    const compiledInput = isCompact || goal ? [] : this.#compileInput(input, parts, { includePreface: true });
     if (this.#closed || this.#turnEpoch !== epoch) {
       throw new Error("turn stopped before dispatch");
     }
     authorize?.();
+    this.#lastResolvedEffort = isNoEffortCommand
+      ? { effort: null, source: "unspecified" }
+      : settings && settings.effortSource !== undefined
+        ? { effort: settings.effort, source: settings.effortSource }
+        : null;
     this.#mapper.expectTurn(input.inputId);
     this.#turnMode = this.#mode;
     this.#goalStopped = false;
@@ -1815,10 +1764,7 @@ export class CodexSession implements SessionRuntime {
       const preface = this.#preface;
       const result = await this.#server.request("turn/start", {
         threadId: this.nativeThreadId,
-        input: this.#input(
-          preface === null ? input : { ...input, text: withSidePreface(input.text, [preface]) },
-          verifiedSkills,
-        ),
+        input: compiledInput,
         model: settings!.model,
         effort: settings!.effort,
         summary: CODEX_REASONING_SUMMARY,
@@ -1842,13 +1788,15 @@ export class CodexSession implements SessionRuntime {
   async steerTurn(input: TurnInput, authorize?: () => void): Promise<void> {
     const turnId = this.#mapper.turnId;
     if (!turnId) throw new SteerRejected();
-    let verifiedSkills: UserInput[] = [];
-    if ((input.origin ?? "user") === "user" && input.skills?.length) {
-      try {
-        verifiedSkills = await this.#adapter.verifyTurnSkills(this.#cwd, input.text, input.skills);
-      } catch (error) {
-        throw new SteerRejected(message(error));
-      }
+    let compiledInput: UserInput[];
+    try {
+      const parts = await this.#resolveParts(input);
+      compiledInput = this.#compileInput(input, parts, { includePreface: false });
+    } catch (error) {
+      throw new SteerRejected(
+        message(error),
+        error instanceof SkillResolutionError ? error.failureKind : "skill_check_failed",
+      );
     }
     if (this.#closed || this.#mapper.turnId !== turnId) throw new SteerRejected();
     authorize?.();
@@ -1857,7 +1805,7 @@ export class CodexSession implements SessionRuntime {
       await this.#server.request("turn/steer", {
         threadId: this.nativeThreadId,
         expectedTurnId: turnId,
-        input: this.#input(input, verifiedSkills),
+        input: compiledInput,
       });
     } catch (error) {
       this.#mapper.cancelSteer(input.inputId);
@@ -1981,9 +1929,17 @@ export class CodexSession implements SessionRuntime {
     return { current: this.#turnMode ?? mode, next: mode };
   }
 
-  async setModel(selection: ModelSelection): Promise<void> {
-    this.#adapter.resolveSelection(selection); // validates before anything changes
+  async setModel(
+    selection: ModelSelection,
+    options?: { effortSource?: EffortSource; effortOverrides?: Readonly<Record<string, Effort>> },
+  ): Promise<void> {
+    this.#adapter.resolveSelection(selection, {
+      effortSource: options?.effortSource,
+      overrides: options?.effortOverrides,
+    }); // validates before anything changes
     this.#selection = selection;
+    this.#effortSource = options?.effortSource;
+    this.#effortOverrides = options?.effortOverrides;
   }
 
   async mcpServers(): Promise<McpServer[]> {
@@ -2115,21 +2071,33 @@ export class CodexSession implements SessionRuntime {
     await bounded(this.#server.request("thread/unsubscribe", { threadId: this.nativeThreadId }));
   }
 
-  #text(text: string): UserInput {
-    return { type: "text", text, text_elements: [] };
+  async #resolveParts(input: TurnInput): Promise<readonly InputPart<CodexSkillHandle>[]> {
+    if ((input.origin ?? "user") === "user" && input.parts) {
+      return input.parts as readonly InputPart<CodexSkillHandle>[];
+    }
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      return this.#adapter.resolveTurnParts(this.#cwd, input.text, input.skills);
+    }
+    return input.text.length > 0 ? [{ kind: "text", text: input.text }] : [];
   }
 
-  /**
-   * The user's text (with the paths of file attachments), then verified skill items, then the images as local
-   * files Codex reads itself, each after its number and name.
-   */
-  #input(input: TurnInput, verifiedSkills: readonly UserInput[] = []): UserInput[] {
-    const text = withFileAttachments(input.text, input.attachments);
-    const images = numberedImages(input.attachments).flatMap(({ label, image }): UserInput[] => [
-      this.#text(label),
-      { type: "localImage", path: image.path },
-    ]);
-    return [...(text ? [this.#text(text)] : []), ...verifiedSkills, ...images];
+  #compileInput(
+    input: TurnInput,
+    parts: readonly InputPart<CodexSkillHandle>[],
+    options: { includePreface: boolean },
+  ): UserInput[] {
+    const preface = options.includePreface ? this.#preface : null;
+    const compiler = this.#adapter.inputCompiler ?? new CodexInputCompiler();
+    return compiler.compile({
+      userText: input.text,
+      parts,
+      envelope: {
+        handoff: input.handoff,
+        sidePreface: preface !== null ? [preface] : undefined,
+        conflictReminder: input.conflictReminder,
+        attachments: input.attachments,
+      },
+    });
   }
 }
 
@@ -2182,7 +2150,8 @@ export function parseCodexModels(modelList: unknown, featureEnabled: ReadonlyMap
 
 export interface CodexResolvedSelection {
   model: string;
-  effort: string | null;
+  effort: Effort | null;
+  effortSource: EffortSource;
   serviceTier: string;
   cyberAccessProgram: string | null;
 }
@@ -2191,6 +2160,7 @@ export interface CodexResolvedSelection {
 export function resolveCodexSelection(
   selection: ModelSelection,
   models: readonly ModelInfo[] | null,
+  options: { effortSource?: EffortSource; overrides?: Readonly<Record<string, Effort>> } = {},
 ): CodexResolvedSelection {
   const model = models?.find((m) => m.id === selection.model);
   const tier = selection.speed === null ? undefined : model?.speeds.find((s) => s.id === selection.speed);
@@ -2202,12 +2172,52 @@ export function resolveCodexSelection(
     throw new Error(`speed tier "${tier.id}" is not available on this account (${tier.disabledReason})`);
   }
   // An explicit effort keeps config.toml's model_reasoning_effort out of Suco's threads.
-  const effort = selection.effort ?? model?.defaultEffort ?? null;
+  const isAutoEffort = options.effortSource !== undefined && options.effortSource !== "explicit";
+  const resolvedEffort = isAutoEffort
+    ? options.overrides !== undefined
+      ? resolveEffectiveDefaultEffort({
+          provider: "codex",
+          model: selection.model,
+          resolvedModel: model?.resolvedModel,
+          modelKnown: model !== undefined,
+          efforts: model?.efforts ?? [],
+          defaultEffort: model?.defaultEffort ?? null,
+          defaultEffortSource: model?.defaultEffortSource ?? (model?.defaultEffort ? "provider_default" : null),
+          overrides: options.overrides,
+        })
+      : selection.effort !== null && (!model || model.efforts.includes(selection.effort))
+        ? { effort: selection.effort, source: options.effortSource! }
+        : resolveEffectiveDefaultEffort({
+            provider: "codex",
+            model: selection.model,
+            resolvedModel: model?.resolvedModel,
+            modelKnown: model !== undefined,
+            efforts: model?.efforts ?? [],
+            defaultEffort: model?.defaultEffort ?? null,
+            defaultEffortSource: model?.defaultEffortSource ?? (model?.defaultEffort ? "provider_default" : null),
+          })
+    : resolveExecutionEffort({
+        explicit: selection.effort,
+        modelKnown: model !== undefined,
+        provider: "codex",
+        model: selection.model,
+        resolvedModel: model?.resolvedModel,
+        efforts: model?.efforts ?? [],
+        defaultEffort: model?.defaultEffort ?? null,
+        defaultEffortSource: model?.defaultEffortSource ?? (model?.defaultEffort ? "provider_default" : null),
+        overrides: options.overrides,
+      });
   // Forward Cyber when explicitly selected (including `"standard"`) and advertised for this model/account.
   // Omitted (`undefined` / `null`) preserves Codex's automatic behavior.
   const rawCyber = selection.cyber ?? null;
   const cyberAccessProgram = rawCyber !== null && model?.cyberPrograms?.includes(rawCyber) ? rawCyber : null;
-  return { model: selection.model, effort, serviceTier: selection.speed ?? "default", cyberAccessProgram };
+  return {
+    model: selection.model,
+    effort: resolvedEffort.effort,
+    effortSource: resolvedEffort.source,
+    serviceTier: selection.speed ?? "default",
+    cyberAccessProgram,
+  };
 }
 
 /**

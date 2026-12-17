@@ -56,21 +56,21 @@ describe("antigravity CLI output parsers", () => {
           id: "gemini-4-neon",
           label: "Gemini 4 Neon",
           efforts: ["low", "medium", "high", "xhigh"],
-          defaultEffort: "high",
+          defaultEffort: null,
           isDefault: true,
         },
         {
           id: "gemini-4-carbon",
           label: "Gemini 4 Carbon",
           efforts: ["low", "medium", "high"],
-          defaultEffort: "high",
+          defaultEffort: null,
           isDefault: false,
         },
         {
           id: "gemini-4-hydrogen",
           label: "Gemini 4 Hydrogen",
           efforts: ["low", "medium", "high", "xhigh"],
-          defaultEffort: "high",
+          defaultEffort: null,
           isDefault: false,
         },
         {
@@ -99,13 +99,13 @@ describe("antigravity CLI output parsers", () => {
     assert.ok(models.every((m) => m.id.startsWith("gemini-")));
   });
 
-  test("parseModelsOutput falls back to first effort when high is absent", () => {
+  test("parseModelsOutput returns defaultEffort null honestly when CLI reports no default", () => {
     const models = parseModelsOutput(
       "gemini-4-mini-low   Gemini 4 Mini (Low)\ngemini-4-mini-medium   Gemini 4 Mini (Medium)\n",
     );
     assert.equal(models.length, 1);
     assert.deepEqual(models[0]?.efforts, ["low", "medium"]);
-    assert.equal(models[0]?.defaultEffort, "low");
+    assert.equal(models[0]?.defaultEffort, null);
     assert.equal(models[0]?.isDefault, true);
   });
 

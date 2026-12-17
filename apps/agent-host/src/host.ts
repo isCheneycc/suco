@@ -26,6 +26,7 @@ import { WsGateway } from "./api/ws.ts";
 import { createProviderCliUpdater, type ProviderCliUpdater } from "./harnesses/cliUpdates.ts";
 import type { HarnessAdapter } from "./harnesses/contract.ts";
 import { loginShellPath } from "./harnesses/environment.ts";
+import { KNOWN_MODEL_DEFAULT_EFFORTS } from "./harnesses/knownModelDefaults.ts";
 import { ProviderRegistry } from "./harnesses/registry.ts";
 import type { Log } from "./log.ts";
 import { type EffectHandler, EffectWorker } from "./orchestration/effects.ts";
@@ -40,6 +41,7 @@ import { GitChangesReader } from "./git/changes.ts";
 import { TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, toolTouchesHandler, touchesReactor } from "./git/touches.ts";
 import { finishClear } from "./api/rpc.ts";
 import { TITLE_EFFECT, titleHandler, titleReactor } from "./sessions/titles.ts";
+import { QUEUE_PREPARE_EFFECT, queuePrepareHandler, queuePrepareReactor } from "./sessions/queuePrepare.ts";
 import { SCOPE_CHECK_EFFECT, scopeCheckHandler, scopeCheckReactor, type TurnChanges } from "./delegation/writeScope.ts";
 import { FileIndex } from "./files/fileIndex.ts";
 import { ProcessSupervisor } from "./processes/supervisor.ts";
@@ -227,6 +229,7 @@ async function wire(
       ...(options.titles ? titleReactor(event) : []),
       ...scopeCheckReactor(event),
       ...touchesReactor(event),
+      ...queuePrepareReactor(event),
     ],
     onListenerError: (error) => log("commit listener failed", error),
   });
@@ -253,6 +256,7 @@ async function wire(
     updateCheckIntervalMs: options.updateCheckIntervalMs,
     disabledProviders: inspectedSettings.settings.disabledProviders,
     updater,
+    knownModelDefaults: KNOWN_MODEL_DEFAULT_EFFORTS,
   });
   const checkpoints = new Checkpoints({ supervisor: processes, log, environmentId: identity.environmentId });
   await reconcileRestorePlans(orchestrator, checkpoints);
@@ -278,10 +282,12 @@ async function wire(
   handlers[CODEX_ARCHIVE] ??= codexArchiveHandler(orchestrator.codexArchives, providers, (threadId, id) =>
     sessions.releaseIdleCodex(threadId, id),
   );
+  handlers[QUEUE_PREPARE_EFFECT] ??= (payload, context) =>
+    queuePrepareHandler(orchestrator, providers, sessions)(payload, context);
   const effects = new EffectWorker(db, orchestrator, {
     handlers,
     log,
-    localKinds: [TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, SCOPE_CHECK_EFFECT],
+    localKinds: [TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, SCOPE_CHECK_EFFECT, QUEUE_PREPARE_EFFECT],
   });
   orchestrator.codexArchives.setOnWake(() => effects.wake());
   const { resources } = orchestrator;
@@ -429,6 +435,7 @@ async function wire(
   });
   const unsubscribeProviders = providers.onChange((snapshot) => {
     effects.wakeDeferred(TITLE_EFFECT);
+    effects.wakeDeferred(QUEUE_PREPARE_EFFECT);
     if (snapshot.provider === "codex" && snapshot.status.state === "ready") effects.wakeDeferred(CODEX_ARCHIVE);
   });
   effects.start();

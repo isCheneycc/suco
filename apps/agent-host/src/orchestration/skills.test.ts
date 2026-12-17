@@ -8,9 +8,17 @@ import { makeTempDir } from "../temp.ts";
 import { Orchestrator } from "./orchestrator.ts";
 import { CommandRejected } from "./types.ts";
 
-const MODEL: ModelSelection = {
+const CODEX_MODEL: ModelSelection = {
   provider: "codex",
   model: "gpt-6-luna",
+  effort: null,
+  speed: null,
+  ultracode: false,
+};
+
+const AGY_MODEL: ModelSelection = {
+  provider: "antigravity",
+  model: "gemini-4-hydrogen",
   effort: null,
   speed: null,
   ultracode: false,
@@ -25,7 +33,7 @@ function createOrchestrator(dbPath: string) {
   return { db, orchestrator, readModel: orchestrator.readModel, run };
 }
 
-test("persists explicit skills across restart, distinguishes legacy undefined vs [], rebases queue.edit, and preserves through restore and fork", (t) => {
+test("persists explicit skills across restart, distinguishes legacy undefined vs [], rebases queue.edit, and resolves queue preparing", (t) => {
   const dir = makeTempDir("suco-orch-skills-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "state.sqlite");
@@ -34,8 +42,9 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
     start: 4,
     end: 11,
     name: "deploy",
-    display: { description: "Deploy app" },
-    invocation: { kind: "skill", source: "repo", provider: "codex" },
+    identity: `file:${"a".repeat(32)}`,
+    source: "repo",
+    description: "Deploy app",
   };
 
   {
@@ -45,7 +54,7 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
       threadId: "t1",
       projectId: null,
       title: "Skills",
-      model: MODEL,
+      model: CODEX_MODEL,
       permissionMode: "ask",
     });
 
@@ -57,12 +66,12 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
           threadId: "t1",
           messageId: "m-bad",
           text: "run $deploy",
-          skills: [{ start: 0, end: 99, name: "deploy", invocation: { kind: "skill" } }],
+          skills: [{ start: 0, end: 99, name: "deploy" }],
         }),
       (err: unknown) => err instanceof CommandRejected && err.code === "invalid_skill_mentions",
     );
 
-    // 1. Send message with explicit skill -> starts turn 1 and records item with skills
+    // 1. Send message with explicit skill while idle -> starts turn 1 and records item with skills
     run({
       type: "thread.sendMessage",
       threadId: "t1",
@@ -118,7 +127,7 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
     });
     assert.deepEqual(readModel.queue("t1")[0]?.skills, entryToRestore.skills);
 
-    // Complete turn 1 -> drains queued entry 2 into turn 2
+    // Complete turn 1 -> front-of-queue skill entry enters `preparing` instead of creating a turn immediately
     run({
       type: "turn.markCompleted",
       threadId: "t1",
@@ -127,7 +136,27 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
       error: null,
       usage: null,
     });
+    assert.equal(readModel.activeTurn("t1"), undefined, "skill entry must enter preparing before turn.requested");
+    const prepEntry = readModel.queueEntry("m-2")!;
+    assert.equal(prepEntry.preparing, true);
+    const prepareId = readModel.queuePrepareId("m-2")!;
+    assert.ok(prepareId);
+    const thread = readModel.thread("t1")!;
+    const workspace = readModel.requireWorkspace(thread.workspaceId);
+
+    // Resolve preparing as ready -> atomically requests turn 2
+    run({
+      type: "queue.prepareResolved",
+      threadId: "t1",
+      entryId: "m-2",
+      prepareId,
+      targetProvider: "codex",
+      workspaceId: workspace.id,
+      workspaceVersion: workspace.version,
+      outcome: "ready",
+    });
     const turn2 = readModel.activeTurn("t1")!;
+    assert.equal(readModel.turnInput(turn2.id)?.id, "m-2");
     run({
       type: "turn.markCompleted",
       threadId: "t1",
@@ -155,7 +184,7 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
       usage: null,
     });
 
-    // Send a legacy-shaped message without the `skills` field (simulating old client/event)
+    // Send a legacy-shaped message without the `skills` field
     run({
       type: "thread.sendMessage",
       threadId: "t1",
@@ -195,268 +224,353 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
     assert.ok(userMsgs.every((m) => m && m.kind === "user_message"));
     assert.deepEqual(userMsgs[0]!.kind === "user_message" ? userMsgs[0]!.skills : null, [skill]);
     assert.equal(userMsgs[1]!.kind === "user_message" ? userMsgs[1]!.skills?.[0]?.start : null, 11);
-    assert.deepEqual(
-      userMsgs[2]!.kind === "user_message" ? userMsgs[2]!.skills : null,
-      [],
-      "explicit empty skills[] preserved",
-    );
-    assert.equal(
-      userMsgs[3]!.kind === "user_message" ? userMsgs[3]!.skills : null,
-      undefined,
-      "legacy missing skills stays undefined",
-    );
+    assert.deepEqual(userMsgs[2]!.kind === "user_message" ? userMsgs[2]!.skills : null, []);
+    assert.equal(userMsgs[3]!.kind === "user_message" ? userMsgs[3]!.skills : null, undefined);
 
     const forkedTurns = readModel.turnsFrom("t1-fork");
     assert.equal(forkedTurns.length, 1);
     const forkedMsg = readModel.turnInput(forkedTurns[0]!.id);
     assert.ok(forkedMsg && forkedMsg.kind === "user_message");
-    assert.deepEqual(forkedMsg.skills, [{ ...skill, invocation: { ...skill.invocation, provider: "codex" } }]);
+    assert.deepEqual(forkedMsg.skills, [skill]);
     db.close();
   }
 });
 
-test("R1-2: switching thread provider pauses queued skill entries and blocks dequeue, resume, sendNow, and restore from crossing providers", (t) => {
-  const dir = makeTempDir("suco-orch-skills-switch-");
+test("queue preparing supports cross-model pass-through, pauses unavailable skills without failing turns, and rejects stale revisions", (t) => {
+  const dir = makeTempDir("suco-orch-skills-prepare-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { db, readModel, run } = createOrchestrator(join(dir, "state.sqlite"));
   t.after(() => db.close());
 
-  const AGY_MODEL: ModelSelection = {
-    provider: "antigravity",
-    model: "gemini-4-hydrogen",
-    effort: null,
-    speed: null,
-    ultracode: false,
-  };
-  const codexSkill: MessageSkillMention = {
+  const sharedSkill: MessageSkillMention = {
     start: 0,
     end: 7,
     name: "deploy",
-    invocation: { kind: "skill", source: "repo", provider: "codex" },
+    identity: `file:${"b".repeat(32)}`,
+    source: "repo",
   };
 
   run({
     type: "thread.create",
-    threadId: "t-switch",
+    threadId: "t-prep",
     projectId: null,
-    title: "Switch",
-    model: MODEL,
+    title: "Prepare",
+    model: CODEX_MODEL,
     permissionMode: "ask",
   });
   // Start turn 1 on Codex
-  run({ type: "thread.sendMessage", threadId: "t-switch", messageId: "m-1", text: "first", skills: [] });
-  const turn1 = readModel.activeTurn("t-switch")!;
+  run({ type: "thread.sendMessage", threadId: "t-prep", messageId: "m-1", text: "first", skills: [] });
+  const turn1 = readModel.activeTurn("t-prep")!;
 
-  // Queue message with Codex skill and another plain message
+  // Queue skill entry + plain entry
   run({
     type: "thread.sendMessage",
-    threadId: "t-switch",
+    threadId: "t-prep",
     messageId: "m-skill",
     text: "$deploy now",
-    skills: [codexSkill],
+    skills: [sharedSkill],
   });
-  run({ type: "thread.sendMessage", threadId: "t-switch", messageId: "m-plain", text: "plain follow-up", skills: [] });
+  run({ type: "thread.sendMessage", threadId: "t-prep", messageId: "m-plain", text: "plain follow-up", skills: [] });
 
-  // Switch thread model to Antigravity while turn 1 runs -> skill entry immediately pauses, plain entry stays runnable
-  run({ type: "thread.setModel", threadId: "t-switch", model: AGY_MODEL });
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_provider_changed");
-  assert.equal(readModel.queueEntry("m-plain")?.pauseReason, null);
+  // Switch thread model to Antigravity while turn 1 runs -> NO static pause! Stays runnable for async preparing.
+  run({ type: "thread.setModel", threadId: "t-prep", model: AGY_MODEL });
+  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, null);
+  assert.equal(readModel.queueEntry("m-skill")?.pausedAt, null);
 
-  // Completing turn 1 runs m-plain on Antigravity and leaves m-skill paused (never dispatches Codex skill to Antigravity!)
+  // Completing turn 1 moves m-skill into `preparing` for Antigravity
   run({
     type: "turn.markCompleted",
-    threadId: "t-switch",
+    threadId: "t-prep",
     turnId: turn1.id,
     status: "completed",
     error: null,
     usage: null,
   });
-  const turn2 = readModel.activeTurn("t-switch")!;
-  assert.equal(readModel.turnInput(turn2.id)?.id, "m-plain");
-  assert.equal(turn2.model.provider, "antigravity");
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_provider_changed");
+  assert.equal(readModel.activeTurn("t-prep"), undefined);
+  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
+  const prepId1 = readModel.queuePrepareId("m-skill")!;
+  assert.ok(prepId1);
+  const thread = readModel.thread("t-prep")!;
+  const workspace = readModel.requireWorkspace(thread.workspaceId);
 
-  // Complete turn 2 -> thread is now idle on Antigravity
+  // Switching model mid-prepare cancels prepId1 and starts a fresh preparing id for Codex
+  run({ type: "thread.setModel", threadId: "t-prep", model: CODEX_MODEL });
+  const prepId2 = readModel.queuePrepareId("m-skill")!;
+  assert.ok(prepId2 && prepId2 !== prepId1, "model switch must generate a new prepareId");
+  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
+
+  // Stale prepId1 resolution for Antigravity MUST be ignored (no-op)
+  run({
+    type: "queue.prepareResolved",
+    threadId: "t-prep",
+    entryId: "m-skill",
+    prepareId: prepId1,
+    targetProvider: "antigravity",
+    workspaceId: workspace.id,
+    workspaceVersion: workspace.version,
+    outcome: "ready",
+  });
+  assert.equal(readModel.activeTurn("t-prep"), undefined, "stale prepareId must not start a turn");
+  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
+
+  // Unavailable outcome on current prepareId pauses m-skill with `skill_unavailable` and advances m-plain
+  run({
+    type: "queue.prepareResolved",
+    threadId: "t-prep",
+    entryId: "m-skill",
+    prepareId: prepId2,
+    targetProvider: "codex",
+    workspaceId: workspace.id,
+    workspaceVersion: workspace.version,
+    outcome: "unavailable",
+  });
+  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_unavailable");
+  assert.equal(readModel.queueEntry("m-skill")?.preparing, false);
+  const turn2 = readModel.activeTurn("t-prep")!;
+  assert.equal(readModel.turnInput(turn2.id)?.id, "m-plain");
+
+  // Complete turn 2, then resume m-skill -> re-enters preparing, then resolves ready -> starts turn 3
   run({
     type: "turn.markCompleted",
-    threadId: "t-switch",
+    threadId: "t-prep",
     turnId: turn2.id,
     status: "completed",
     error: null,
     usage: null,
   });
-
-  // queue.resume and queue.sendNow must NOT send m-skill to Antigravity
-  run({ type: "queue.resume", threadId: "t-switch" });
-  assert.equal(readModel.activeTurn("t-switch"), undefined);
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_provider_changed");
-  assert.throws(
-    () => run({ type: "queue.sendNow", threadId: "t-switch", messageId: "m-skill" }),
-    (err: unknown) => err instanceof CommandRejected && err.code === "invalid_skill_mentions",
-  );
-
-  // Withdraw and restore on Antigravity -> stays paused as skill_provider_changed
-  const saved = readModel.queueEntry("m-skill")!;
-  run({ type: "queue.remove", threadId: "t-switch", messageId: "m-skill" });
+  run({ type: "queue.resume", threadId: "t-prep" });
+  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
+  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, null);
+  const prepId3 = readModel.queuePrepareId("m-skill")!;
+  assert.ok(prepId3 && prepId3 !== prepId2);
   run({
-    type: "queue.restore",
-    threadId: "t-switch",
-    entries: [
-      {
-        messageId: saved.id,
-        text: saved.text,
-        resources: [],
-        references: [],
-        skills: saved.skills,
-        position: saved.position,
-        pauseReason: null,
-      },
-    ],
+    type: "queue.prepareResolved",
+    threadId: "t-prep",
+    entryId: "m-skill",
+    prepareId: prepId3,
+    targetProvider: "codex",
+    workspaceId: workspace.id,
+    workspaceVersion: workspace.version,
+    outcome: "ready",
   });
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_provider_changed");
-
-  // Switching back to Codex allows resuming and running m-skill on Codex
-  run({ type: "thread.setModel", threadId: "t-switch", model: MODEL });
-  run({ type: "queue.resume", threadId: "t-switch" });
-  const turn3 = readModel.activeTurn("t-switch");
-  assert.ok(turn3);
-  assert.equal(turn3.model.provider, "codex");
+  const turn3 = readModel.activeTurn("t-prep")!;
   assert.equal(readModel.turnInput(turn3.id)?.id, "m-skill");
 });
 
-test("R1-2: queue.edit and queue.restore preserve provider binding and pause unbound skills on switch", (t) => {
-  const dir = makeTempDir("suco-orch-skills-edit-");
+test("R1-6 & R1-7: permission change cancelling preparing advances next entry, and withdraw+restore never reuses prepareId", (t) => {
+  const dir = makeTempDir("suco-orch-r1-6-7-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { db, readModel, run } = createOrchestrator(join(dir, "state.sqlite"));
   t.after(() => db.close());
 
-  const AGY_MODEL: ModelSelection = {
-    provider: "antigravity",
-    model: "gemini-4-hydrogen",
-    effort: null,
-    speed: null,
-    ultracode: false,
-  };
-
   run({
     type: "thread.create",
-    threadId: "t-edit",
+    threadId: "t-r1",
     projectId: null,
-    title: "Edit",
-    model: MODEL,
+    title: "R1-6/7",
+    model: CODEX_MODEL,
     permissionMode: "ask",
   });
-  run({ type: "thread.sendMessage", threadId: "t-edit", messageId: "m-1", text: "busy", skills: [] });
+  run({ type: "thread.sendMessage", threadId: "t-r1", messageId: "m-1", text: "first", skills: [] });
+  const turn1 = readModel.activeTurn("t-r1")!;
+  const skill = { start: 0, end: 6, name: "first", identity: `file:${"a".repeat(32)}` };
   run({
     type: "thread.sendMessage",
-    threadId: "t-edit",
-    messageId: "m-q",
-    text: "$deploy",
-    skills: [{ start: 0, end: 7, name: "deploy", invocation: { kind: "skill" } }],
+    threadId: "t-r1",
+    messageId: "m-protected",
+    text: "$first protected",
+    skills: [skill],
+    expectedPermissionMode: "ask",
   });
+  run({ type: "thread.sendMessage", threadId: "t-r1", messageId: "m-next", text: "plain next", skills: [] });
 
-  // queue.edit supplying skills without `provider` must preserve the bound Codex provider
-  run({
-    type: "queue.edit",
-    threadId: "t-edit",
-    messageId: "m-q",
-    text: "run $deploy",
-    skills: [{ start: 4, end: 11, name: "deploy", invocation: { kind: "skill" } }],
-  });
-  assert.equal(readModel.queueEntry("m-q")?.skills?.[0]?.invocation.provider, "codex");
-
-  // Switching to Antigravity MUST pause m-q
-  run({ type: "thread.setModel", threadId: "t-edit", model: AGY_MODEL });
-  assert.equal(readModel.queueEntry("m-q")?.pauseReason, "skill_provider_changed");
-
-  // queue.restore supplying skills without `provider` MUST restore paused as skill_provider_changed
-  run({ type: "queue.remove", threadId: "t-edit", messageId: "m-q" });
-  run({
-    type: "queue.restore",
-    threadId: "t-edit",
-    entries: [
-      {
-        messageId: "m-q-restored",
-        text: "/deploy",
-        resources: [],
-        references: [],
-        skills: [{ start: 0, end: 7, name: "deploy", invocation: { kind: "skill" } }],
-        position: 1,
-        pauseReason: null,
-      },
-    ],
-  });
-  assert.equal(readModel.queueEntry("m-q-restored")?.pauseReason, "skill_provider_changed");
-
-  // R1-2 combo: switching to Claude and calling queue.edit with omitted `provider` must NOT auto-bind to Claude
-  const CLAUDE_MODEL: ModelSelection = {
-    provider: "claude",
-    model: "claude-sonnet-4-6",
-    effort: null,
-    speed: null,
-    ultracode: false,
-  };
-  run({ type: "thread.setModel", threadId: "t-edit", model: CLAUDE_MODEL });
-  run({
-    type: "queue.edit",
-    threadId: "t-edit",
-    messageId: "m-q-restored",
-    text: "run /deploy",
-    skills: [{ start: 4, end: 11, name: "deploy", invocation: { kind: "skill" } }],
-  });
-  assert.equal(readModel.queueEntry("m-q-restored")?.skills?.[0]?.invocation.provider, undefined);
-
-  // Complete active turn so queue could dispatch if unpaused; queue.resume must keep m-q-restored paused
-  const active = readModel.activeTurn("t-edit")!;
   run({
     type: "turn.markCompleted",
-    threadId: "t-edit",
-    turnId: active.id,
+    threadId: "t-r1",
+    turnId: turn1.id,
     status: "completed",
     error: null,
     usage: null,
   });
-  run({ type: "queue.resume", threadId: "t-edit" });
-  assert.equal(readModel.activeTurn("t-edit"), undefined);
-  assert.equal(readModel.queueEntry("m-q-restored")?.pauseReason, "skill_provider_changed");
+  assert.equal(readModel.queueEntry("m-protected")?.preparing, true);
 
-  // R1-2 mixed-provider combo: restoring two skills bound to different providers (claude + antigravity),
-  // switching to claude, and editing with omitted providers must NOT silently rebind both to claude.
-  run({ type: "queue.remove", threadId: "t-edit", messageId: "m-q-restored" });
-  run({ type: "thread.setModel", threadId: "t-edit", model: MODEL });
+  // R1-6: Changing permissionMode pauses `m-protected` and immediately starts `m-next` instead of leaving thread idle.
+  run({ type: "thread.setPermissionMode", threadId: "t-r1", permissionMode: "plan" });
+  assert.equal(readModel.queueEntry("m-protected")?.pauseReason, "permission_changed");
+  assert.equal(readModel.queueEntry("m-protected")?.preparing, false);
+  const turn2 = readModel.activeTurn("t-r1")!;
+  assert.equal(readModel.turnInput(turn2.id)?.id, "m-next", "subsequent runnable queue entry must start immediately");
+
+  // Complete turn 2, queue & withdraw a preparing entry, then restore with the EXACT same entryId (R1-7).
+  run({
+    type: "thread.sendMessage",
+    threadId: "t-r1",
+    messageId: "m-reused",
+    text: "$first original",
+    skills: [skill],
+  });
+  run({
+    type: "turn.markCompleted",
+    threadId: "t-r1",
+    turnId: turn2.id,
+    status: "completed",
+    error: null,
+    usage: null,
+  });
+  const oldPrepId = readModel.queuePrepareId("m-reused")!;
+  assert.ok(oldPrepId);
+  run({ type: "queue.remove", threadId: "t-r1", messageId: "m-reused" });
+  const otherSkill = { start: 0, end: 6, name: "other", identity: `file:${"b".repeat(32)}` };
   run({
     type: "queue.restore",
-    threadId: "t-edit",
+    threadId: "t-r1",
     entries: [
       {
-        messageId: "m-q-mixed",
-        text: "/a /b",
+        messageId: "m-reused",
+        text: "$other restored",
         resources: [],
         references: [],
-        skills: [
-          { start: 0, end: 2, name: "a", invocation: { kind: "skill", provider: "claude" } },
-          { start: 3, end: 5, name: "b", invocation: { kind: "skill", provider: "antigravity" } },
-        ],
+        skills: [otherSkill],
         position: 1,
         pauseReason: null,
       },
     ],
   });
-  assert.equal(readModel.queueEntry("m-q-mixed")?.pauseReason, "skill_provider_changed");
-  run({ type: "thread.setModel", threadId: "t-edit", model: CLAUDE_MODEL });
+  const newPrepId = readModel.queuePrepareId("m-reused")!;
+  assert.ok(newPrepId && newPrepId !== oldPrepId, "restored entry with same id must receive a unique prepareId");
+  const ws = readModel.requireWorkspace(readModel.thread("t-r1")!.workspaceId);
+  // Old prepareId resolution MUST be ignored and NEVER dispatch the restored entry!
   run({
-    type: "queue.edit",
-    threadId: "t-edit",
-    messageId: "m-q-mixed",
-    text: "run /a /b",
-    skills: [
-      { start: 4, end: 6, name: "a", invocation: { kind: "skill" } },
-      { start: 7, end: 9, name: "b", invocation: { kind: "skill" } },
-    ],
+    type: "queue.prepareResolved",
+    threadId: "t-r1",
+    entryId: "m-reused",
+    prepareId: oldPrepId,
+    targetProvider: "codex",
+    workspaceId: ws.id,
+    workspaceVersion: ws.version,
+    outcome: "ready",
   });
-  assert.equal(readModel.queueEntry("m-q-mixed")?.skills?.[0]?.invocation.provider, undefined);
-  assert.equal(readModel.queueEntry("m-q-mixed")?.skills?.[1]?.invocation.provider, undefined);
-  run({ type: "queue.resume", threadId: "t-edit" });
-  assert.equal(readModel.activeTurn("t-edit"), undefined);
-  assert.equal(readModel.queueEntry("m-q-mixed")?.pauseReason, "skill_provider_changed");
+  assert.equal(
+    readModel.activeTurn("t-r1"),
+    undefined,
+    "stale prepareId from withdrawn entry must not start restored entry",
+  );
+  assert.equal(readModel.queueEntry("m-reused")?.preparing, true);
+
+  // R1-15: check_failed pauses with `skill_check_failed` (distinct from `skill_unavailable`)
+  run({
+    type: "queue.prepareResolved",
+    threadId: "t-r1",
+    entryId: "m-reused",
+    prepareId: newPrepId,
+    targetProvider: "codex",
+    workspaceId: ws.id,
+    workspaceVersion: ws.version,
+    outcome: "check_failed",
+  });
+  assert.equal(readModel.queueEntry("m-reused")?.pauseReason, "skill_check_failed");
+});
+
+test("queue.markSteerFailed with pauseReason skill_unavailable pauses entry instead of looping auto-dispatch", (t) => {
+  const dir = makeTempDir("suco-orch-steer-skill-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { db, readModel, run } = createOrchestrator(join(dir, "state.sqlite"));
+  t.after(() => db.close());
+
+  run({
+    type: "thread.create",
+    threadId: "t-steer",
+    projectId: null,
+    title: "Steer",
+    model: CODEX_MODEL,
+    permissionMode: "ask",
+  });
+  run({ type: "thread.sendMessage", threadId: "t-steer", messageId: "m-1", text: "running", skills: [] });
+  run({
+    type: "thread.sendMessage",
+    threadId: "t-steer",
+    messageId: "m-steer",
+    text: "$deploy now",
+    skills: [{ start: 0, end: 7, name: "deploy" }],
+    steer: true,
+  });
+  assert.equal(readModel.queueEntry("m-steer")?.steering, true);
+
+  run({
+    type: "queue.markSteerFailed",
+    threadId: "t-steer",
+    messageId: "m-steer",
+    pauseReason: "skill_unavailable",
+  });
+  const after = readModel.queueEntry("m-steer")!;
+  assert.equal(after.steering, false);
+  assert.equal(after.preparing, false);
+  assert.equal(after.pauseReason, "skill_unavailable");
+});
+
+test("reads legacy v37 persisted SQLite skill mentions and skill_provider_changed rows cleanly", (t) => {
+  const dir = makeTempDir("suco-orch-legacy-v37-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbPath = join(dir, "state.sqlite");
+  const { db, readModel, run } = createOrchestrator(dbPath);
+  t.after(() => db.close());
+
+  run({
+    type: "thread.create",
+    threadId: "t-leg",
+    projectId: null,
+    title: "Legacy",
+    model: CODEX_MODEL,
+    permissionMode: "ask",
+  });
+  run({ type: "thread.sendMessage", threadId: "t-leg", messageId: "m-1", text: "running", skills: [] });
+  const turn1 = readModel.activeTurn("t-leg")!;
+
+  const fileId = `file:${"c".repeat(32)}`;
+  // Inject a legacy v37 item content directly into SQLite
+  db.prepare("UPDATE items SET content = ? WHERE id = ?").run(
+    JSON.stringify({
+      kind: "user_message",
+      text: "/deploy check",
+      resources: [],
+      origin: "user",
+      taskId: null,
+      references: [],
+      skills: [
+        {
+          start: 0,
+          end: 7,
+          name: "deploy",
+          display: { description: "Old desc" },
+          invocation: { kind: "skill", source: "project", provider: "antigravity", identity: fileId },
+        },
+      ],
+    }),
+    readModel.turnInput(turn1.id)!.id,
+  );
+  // Inject a legacy v37 queue_entries row with skill_provider_changed
+  db.prepare(
+    `INSERT INTO queue_entries
+       (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin, task_id, generation, message_references, skill_mentions)
+     VALUES ('q-leg', 't-leg', '@.agents/skills/ext/SKILL.md go', '[]', 1, 0, 0, NULL, 100, 'skill_provider_changed', 100, 'user', NULL, NULL, '[]', ?)`,
+  ).run(
+    JSON.stringify([
+      {
+        start: 0,
+        end: 28,
+        name: "ext",
+        invocation: { kind: "skillFile", path: ".agents/skills/ext/SKILL.md", source: "project", identity: fileId },
+      },
+    ]),
+  );
+
+  const msg = readModel.turnInput(turn1.id)!;
+  assert.ok(msg.kind === "user_message");
+  assert.deepEqual(msg.skills, [
+    { start: 0, end: 7, name: "deploy", identity: fileId, source: "project", description: "Old desc" },
+  ]);
+
+  const queued = readModel.queueEntry("q-leg")!;
+  assert.equal(queued.pauseReason, "skill_unavailable");
+  assert.deepEqual(queued.skills, [{ start: 0, end: 28, name: "ext", identity: fileId, source: "project" }]);
 });

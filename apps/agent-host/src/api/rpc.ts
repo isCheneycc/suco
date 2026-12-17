@@ -33,6 +33,7 @@ import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
+import { resolveDraftAgainstCommands } from "../skills/index.ts";
 import {
   assertSameCommand,
   type CommandIdentity,
@@ -247,13 +248,16 @@ export function createRpcHandlers(
       if (version === after.searchVersion()) return { result, after };
       // Sibling churn can change an ancestor. Discard that listing and use a
       // fresh cache key. Never retry against a different binding or checkout.
+      // A slow provider can consume the entire retry window on the first read.
+      // Allow one fresh skill lookup in that case without extending the deadline.
+      const firstSkillRead = operation === "skill discovery" && attempt === 0;
       if (
         current.id !== workspace.id ||
         current.version !== workspace.version ||
         before.checkout.checkoutId !== after.checkout.checkoutId ||
         fileVersion(workspace.path) !== initialRoot ||
         attempt >= 4 ||
-        Date.now() >= deadline
+        (!firstSkillRead && Date.now() >= deadline)
       )
         throw new InvalidRequest(`workspace checkout changed during ${operation}`);
     }
@@ -1087,13 +1091,62 @@ export function createRpcHandlers(
           throw new InvalidRequest(`${provider} commands are unavailable`);
       };
       check();
-      const adapter = providers.adapter(provider);
-      const scope = adapter?.capabilities.commandScope;
-      if (!scope || !adapter?.commandsForDirectory) throw new InvalidRequest(`${provider} commands are unavailable`);
-      const discover = adapter.commandsForDirectory.bind(adapter);
+      const discovery = providers.skills.discovery(provider);
+      if (!discovery) {
+        const snap = providers.snapshot(provider);
+        return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
+      }
       if ("projectId" in target && target.projectId === null) {
-        if (scope !== "session") throw new InvalidRequest("project required for command discovery");
-        const result = await discover(null);
+        if (discovery.requiresWorkspace) {
+          throw new InvalidRequest("project required for command discovery", "project_required");
+        }
+        const { commands, error } = await providers.skills.list(provider, { cwd: null });
+        ctx?.authorize?.();
+        check();
+        return { commands, error };
+      }
+      const get = () => {
+        check();
+        return "threadId" in target
+          ? composerWorkspace(target.threadId, null)
+          : composerWorkspace(null, target.projectId);
+      };
+      const workspace = get();
+      if (workspace.kind === "scratch" && "threadId" in target) {
+        if (discovery.requiresWorkspace) {
+          throw new InvalidRequest("project required for command discovery", "project_required");
+        }
+        await sessions.workingDirectory(orchestrator.readModel.thread(target.threadId)!);
+        ctx?.authorize?.();
+        check();
+      }
+      const nativeId = () => ("threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined);
+      const sessionId = nativeId();
+      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", (_version, retry) =>
+        providers.skills.list(provider, { cwd: workspace.path, nativeThreadId: sessionId, fresh: retry }),
+      );
+      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during command discovery");
+      return { commands: result.commands, error: result.error };
+    },
+    "skills.resolveDraft": async (target, ctx) => {
+      const { provider, mentions } = target;
+      const check = () => {
+        assertProviderAvailable(providers, provider);
+        if (providers.snapshot(provider)?.status.state !== "ready")
+          throw new InvalidRequest(`${provider} skills are unavailable`);
+      };
+      check();
+      if (mentions.length === 0) return { results: [], error: null };
+      const discovery = providers.skills.discovery(provider);
+      if (!discovery) {
+        const snap = providers.snapshot(provider);
+        return resolveDraftAgainstCommands(provider, snap?.commands ?? [], mentions, snap?.discoveryError ?? null);
+      }
+      if ("projectId" in target && target.projectId === null) {
+        if (discovery.requiresWorkspace) {
+          throw new InvalidRequest("project required for skill resolution", "project_required");
+        }
+        const result = await providers.skillResolver.resolveDraft(provider, { cwd: null }, mentions);
         ctx?.authorize?.();
         check();
         return result;
@@ -1106,18 +1159,23 @@ export function createRpcHandlers(
       };
       const workspace = get();
       if (workspace.kind === "scratch" && "threadId" in target) {
-        if (scope !== "session") throw new InvalidRequest("project required for command discovery");
+        if (discovery.requiresWorkspace) {
+          throw new InvalidRequest("project required for skill resolution", "project_required");
+        }
         await sessions.workingDirectory(orchestrator.readModel.thread(target.threadId)!);
         ctx?.authorize?.();
         check();
       }
-      const nativeId = () =>
-        scope === "session" && "threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined;
+      const nativeId = () => ("threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined);
       const sessionId = nativeId();
-      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", () =>
-        discover(workspace.path, sessionId),
+      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", (_version, retry) =>
+        providers.skillResolver.resolveDraft(
+          provider,
+          { cwd: workspace.path, nativeThreadId: sessionId, fresh: retry },
+          mentions,
+        ),
       );
-      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during command discovery");
+      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during skill resolution");
       return result;
     },
     "providers.list": async () => providers.snapshots(),

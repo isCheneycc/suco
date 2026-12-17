@@ -2612,4 +2612,262 @@ describe("report_to_parent (DESIGN §3)", () => {
     );
     db.close();
   });
+
+  test("capabilities, delegate_task, invite_reply, task_followup, and task_status report accurate effort and effortSource without mutating ModelSelection.effort", async () => {
+    const db = openDatabase(":memory:");
+    const scratchRoot = makeTempDir("suco-delegation-effort-");
+    const orchestrator = new Orchestrator(db, { scratchRoot });
+    const claude = new FakeAdapter({
+      provider: "claude",
+      discovery: {
+        models: [
+          {
+            id: "default",
+            label: "Opus 5.5",
+            efforts: ["low", "medium", "high", "max"],
+            defaultEffort: null,
+            speeds: [],
+            isDefault: true,
+            resolvedModel: "claude-opus-5-5",
+          },
+        ],
+        commands: [],
+        plugins: null,
+      },
+    });
+    const antigravity = new FakeAdapter({
+      provider: "antigravity",
+      discovery: {
+        models: [
+          {
+            id: "gemini-4-hydrogen",
+            label: "Gemini 4 Hydrogen",
+            efforts: ["low", "medium", "high", "xhigh"],
+            defaultEffort: null,
+            speeds: [],
+            isDefault: true,
+          },
+          {
+            id: "gemini-4-neon",
+            label: "Gemini 4 Neon",
+            efforts: ["low", "medium", "high", "xhigh"],
+            defaultEffort: null,
+            speeds: [],
+            isDefault: false,
+          },
+        ],
+        commands: [],
+        plugins: null,
+      },
+    });
+    const providers = new ProviderRegistry([claude, antigravity], { log: () => {}, quotaIntervalMs: 0 });
+    await providers.refresh("claude");
+    await providers.refresh("antigravity");
+    let n = 0;
+    const tools = new SucoTools({
+      orchestrator,
+      providers,
+      log: () => {},
+      newId: () => `ef${++n}`,
+      cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
+    });
+    const sessions = new SessionManager({
+      orchestrator,
+      providers,
+      log: () => {},
+      sucoServer: (thread, guest) => ({
+        url: "http://suco",
+        token: tools.tokenFor(thread.id),
+        instructions: tools.instructions(thread, guest),
+      }),
+    });
+    sessions.start();
+    cleanups.push(async () => {
+      await sessions.stop();
+      db.close();
+      rmSync(scratchRoot, { recursive: true, force: true });
+    });
+    let c = 0;
+    const run = (command: Command) => orchestrator.dispatch({ commandId: `c${++c}`, command });
+    run({
+      type: "thread.create",
+      threadId: "p",
+      projectId: null,
+      title: "",
+      model: { provider: "claude", model: "default", effort: null, speed: null, ultracode: false },
+      permissionMode: "auto",
+    });
+
+    // 1. capabilities reflects known_default before overrides and override_provider after override.
+    const caps1 = (await tools.call("p", "capabilities", {})) as {
+      providers: Array<{
+        provider: string;
+        models: Array<{
+          id: string;
+          defaultEffort: string | null;
+          defaultEffortSource: string | null;
+          effectiveEffort: string | null;
+          effectiveEffortSource: string;
+        }>;
+      }>;
+    };
+    const agCaps1 = caps1.providers.find((p) => p.provider === "antigravity")!.models[0]!;
+    assert.deepEqual(
+      {
+        defaultEffort: agCaps1.defaultEffort,
+        defaultEffortSource: agCaps1.defaultEffortSource,
+        effectiveEffort: agCaps1.effectiveEffort,
+        effectiveEffortSource: agCaps1.effectiveEffortSource,
+      },
+      {
+        defaultEffort: "medium",
+        defaultEffortSource: "known_default",
+        effectiveEffort: "medium",
+        effectiveEffortSource: "known_default",
+      },
+    );
+
+    run({ type: "settings.update", patch: { effortOverrides: { antigravity: "high" } } });
+    const caps2 = (await tools.call("p", "capabilities", {})) as typeof caps1;
+    const agCaps2 = caps2.providers.find((p) => p.provider === "antigravity")!.models[0]!;
+    assert.equal(agCaps2.defaultEffort, "medium");
+    assert.equal(agCaps2.defaultEffortSource, "known_default");
+    assert.equal(agCaps2.effectiveEffort, "high");
+    assert.equal(agCaps2.effectiveEffortSource, "override_provider");
+
+    // 2. delegate_task omits effort -> ModelSelection.effort stays null, while runtime applies override_provider "high".
+    run({ type: "thread.sendMessage", threadId: "p", messageId: "m1", text: "delegate it" });
+    await sessions.idle();
+    const created = (await tools.call("p", "delegate_task", {
+      task: "Inspect files",
+      target: { provider: "antigravity", model: "gemini-4-hydrogen" },
+    })) as { taskId: string; childThreadId: string; effort: string | null; effortSource: string };
+    await sessions.idle();
+    assert.equal(created.effort, "high");
+    assert.equal(created.effortSource, "override_provider");
+    assert.equal(orchestrator.readModel.task(created.taskId)?.target.effort, null, "keeps request semantics");
+    assert.equal(orchestrator.readModel.thread(created.childThreadId)?.model.effort, null);
+
+    // Running status reads matching active turn's model and appliedEffort.
+    const runningStatus = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+    };
+    assert.equal(runningStatus.model, "antigravity/gemini-4-hydrogen");
+    assert.equal(runningStatus.effort, "high");
+    assert.equal(runningStatus.effortSource, "override_provider");
+
+    // Complete generation 1, grab its reply item id, then change child model to explicit "low" and follow up.
+    const childSession = antigravity.sessions.find((s) => s.input.threadId === created.childThreadId)!;
+    assert.equal(childSession.selection.effort, "high");
+    childSession.reply("gen1 findings");
+    await sessions.idle();
+    const settledTask = orchestrator.readModel.task(created.taskId)!;
+    const gen1TurnId = settledTask.resultTurnId!;
+    assert.equal(settledTask.resultAppliedEffort, "high", "R1-6: settled task projects resultAppliedEffort");
+    assert.equal(settledTask.resultEffortSource, "override_provider", "R1-6: settled task projects resultEffortSource");
+    const gen1ReplyId = orchestrator.readModel.turnAssistantReplies(gen1TurnId).at(-1)!.id;
+
+    // Even after settings change, finished gen 1 status still reports what actually ran ("high", "override_provider").
+    run({ type: "settings.update", patch: { effortOverrides: { antigravity: null } } });
+    const doneStatus = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+    };
+    assert.equal(doneStatus.model, "antigravity/gemini-4-hydrogen");
+    assert.equal(doneStatus.effort, "high");
+    assert.equal(doneStatus.effortSource, "override_provider");
+
+    // R1-6: A legacy completed turn without effortSource is NEVER rewritten retroactively by later effortOverrides.
+    db.prepare("UPDATE turns SET applied_effort = NULL, effort_source = NULL WHERE id = ?").run(gen1TurnId);
+    run({ type: "settings.update", patch: { effortOverrides: { antigravity: "low" } } });
+    const legacyDoneStatus = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+    };
+    assert.equal(legacyDoneStatus.model, "antigravity/gemini-4-hydrogen");
+    assert.equal(legacyDoneStatus.effort, null);
+    assert.equal(legacyDoneStatus.effortSource, "unspecified");
+    // Restore recorded columns so subsequent historical replyId check verifies gen1's recorded effort.
+    db.prepare("UPDATE turns SET applied_effort = 'high', effort_source = 'override_provider' WHERE id = ?").run(
+      gen1TurnId,
+    );
+    run({ type: "settings.update", patch: { effortOverrides: { antigravity: null } } });
+
+    // Child switches to Neon with explicit low: settled gen1 status keeps Hydrogen before follow-up, follow-up reports
+    // Neon + explicit low while running and after completion, and historical replyId still reports gen1's Hydrogen + high.
+    run({
+      type: "thread.setModel",
+      threadId: created.childThreadId,
+      model: { provider: "antigravity", model: "gemini-4-neon", effort: "low", speed: null, ultracode: false },
+    });
+    const preFollowupStatus = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+    };
+    assert.equal(preFollowupStatus.model, "antigravity/gemini-4-hydrogen");
+    assert.equal(preFollowupStatus.effort, "high");
+    assert.equal(preFollowupStatus.effortSource, "override_provider");
+
+    const followup = (await tools.call("p", "task_followup", {
+      taskId: created.taskId,
+      message: "Double check",
+    })) as { effort: string | null; effortSource: string };
+    await sessions.idle();
+    assert.equal(followup.effort, "low");
+    assert.equal(followup.effortSource, "explicit");
+
+    const runningGen2Status = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+    };
+    assert.equal(runningGen2Status.model, "antigravity/gemini-4-neon");
+    assert.equal(runningGen2Status.effort, "low");
+    assert.equal(runningGen2Status.effortSource, "explicit");
+
+    // Complete generation 2 on Neon ("low"): task projects resultModel="gemini-4-neon" alongside resultAppliedEffort="low" (R1-7).
+    const gen2Session = antigravity.sessions.findLast((s) => s.input.threadId === created.childThreadId)!;
+    gen2Session.reply("gen2 neon findings");
+    await sessions.idle();
+    const settledGen2 = orchestrator.readModel.task(created.taskId)!;
+    assert.equal(settledGen2.target.model, "gemini-4-hydrogen");
+    assert.equal(settledGen2.target.effort, null);
+    assert.equal(settledGen2.resultModel?.model, "gemini-4-neon");
+    assert.equal(settledGen2.resultAppliedEffort, "low");
+    assert.equal(settledGen2.resultEffortSource, "explicit");
+
+    const doneGen2Status = (await tools.call("p", "task_status", { taskId: created.taskId })) as {
+      model: string;
+      effort: string | null;
+      effortSource: string;
+      result: string;
+    };
+    assert.equal(doneGen2Status.result, "gen2 neon findings");
+    assert.equal(doneGen2Status.model, "antigravity/gemini-4-neon");
+    assert.equal(doneGen2Status.effort, "low");
+    assert.equal(doneGen2Status.effortSource, "explicit");
+
+    const historicalStatus = (await tools.call("p", "task_status", {
+      taskId: created.taskId,
+      replyId: gen1ReplyId,
+    })) as { model: string; effort: string | null; effortSource: string; result: string };
+    assert.equal(historicalStatus.result, "gen1 findings");
+    assert.equal(historicalStatus.model, "antigravity/gemini-4-hydrogen");
+    assert.equal(historicalStatus.effort, "high");
+    assert.equal(historicalStatus.effortSource, "override_provider");
+
+    // 3. invite_reply echoes expected effort for queued guest turn.
+    const invited = (await tools.call("p", "invite_reply", {
+      target: { provider: "antigravity", model: "gemini-4-neon" },
+      message: "Quick opinion?",
+    })) as { effort: string | null; effortSource: string; status: string };
+    assert.equal(invited.status, "queued");
+    assert.equal(invited.effort, "medium");
+    assert.equal(invited.effortSource, "known_default");
+  });
 });

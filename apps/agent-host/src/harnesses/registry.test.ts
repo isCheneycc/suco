@@ -91,7 +91,6 @@ test("pluggable third-party adapter exposes displayName, setup, capabilities, re
       upgrade: "npm i -g @google/gemini-cli@latest",
     },
     capabilities: {
-      skillPrefix: "/",
       directGoalClear: true,
       accent: "foreground",
       nativeModes: { plan: "readonly", ask: "confirm", auto: "edit", review: "review", full: "yolo" },
@@ -1764,4 +1763,123 @@ test("R1-2: when a superseded standalone read finishes before the replacing full
     assert.equal(settled.quota.windows[0]?.usedPercent, 30);
   }
   await registry.stop();
+});
+
+test("ProviderRegistry enriches discovered models via injected knownModelDefaults without adapter coupling", async () => {
+  const antigravity = new FakeAdapter({
+    provider: "antigravity",
+    discovery: {
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: true,
+        },
+        {
+          id: "gemini-4-carbon",
+          label: "Gemini 4 Carbon",
+          efforts: ["low", "medium", "high"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: false,
+        },
+        {
+          id: "gemini-4-hydrogen",
+          label: "Gemini 4 Hydrogen",
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: false,
+        },
+        {
+          id: "gemini-pro-orchestrator",
+          label: "Orchestrator",
+          efforts: [],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: false,
+        },
+      ],
+      commands: [],
+      plugins: null,
+    },
+  });
+  const codex = new FakeAdapter({
+    provider: "codex",
+    discovery: {
+      models: [
+        {
+          id: "gpt-6.3-astra",
+          label: "GPT-6.3 Astra",
+          efforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+          speeds: [],
+          isDefault: true,
+        },
+      ],
+      commands: [],
+      plugins: null,
+    },
+  });
+  const claude = new FakeAdapter({
+    provider: "claude",
+    discovery: {
+      models: [
+        {
+          id: "default",
+          label: "Opus 5.5",
+          efforts: ["low", "medium", "high", "max"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: true,
+          resolvedModel: "claude-opus-5-5",
+        },
+      ],
+      commands: [],
+      plugins: null,
+    },
+  });
+
+  const registry = new ProviderRegistry([antigravity, codex, claude], { log: quiet, quotaIntervalMs: 0 });
+  const [agSnap, codexSnap, claudeSnap] = await Promise.all([
+    registry.refresh("antigravity"),
+    registry.refresh("codex"),
+    registry.refresh("claude"),
+  ]);
+
+  assert.deepEqual(
+    agSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
+    [
+      ["gemini-4-neon", "medium", "known_default"],
+      ["gemini-4-carbon", "medium", "known_default"],
+      ["gemini-4-hydrogen", "medium", "known_default"],
+      ["gemini-pro-orchestrator", null, null],
+    ],
+  );
+  assert.deepEqual(
+    codexSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
+    [["gpt-6.3-astra", "medium", "provider_default"]],
+  );
+  assert.deepEqual(
+    claudeSnap.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
+    [["default", null, null]],
+  );
+  await registry.stop();
+
+  // Custom empty table injection proves defaults come solely from DI, not hardcoded inside adapters.
+  const isolated = new ProviderRegistry([antigravity], { log: quiet, quotaIntervalMs: 0, knownModelDefaults: {} });
+  const snapEmpty = await isolated.refresh("antigravity");
+  assert.deepEqual(
+    snapEmpty.models?.map((m) => [m.id, m.defaultEffort, m.defaultEffortSource]),
+    [
+      ["gemini-4-neon", null, null],
+      ["gemini-4-carbon", null, null],
+      ["gemini-4-hydrogen", null, null],
+      ["gemini-pro-orchestrator", null, null],
+    ],
+  );
+  await isolated.stop();
 });

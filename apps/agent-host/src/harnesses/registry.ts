@@ -1,10 +1,25 @@
 import { homedir } from "node:os";
-import type { NativeCommand, ProviderId, ProviderSnapshot, ProviderUpdateInfo, Quota, RuleFile } from "@suco/protocol";
+import {
+  resolveInherentDefaultEffort,
+  type Effort,
+  type ModelInfo,
+  type NativeCommand,
+  type ProviderId,
+  type ProviderSnapshot,
+  type ProviderUpdateInfo,
+  type Quota,
+  type RuleFile,
+} from "@suco/protocol";
 import { StructuredHostError } from "../errors.ts";
 import type { Log } from "../log.ts";
 import { mergeRuleFiles } from "../rules/files.ts";
+import { SkillCatalog } from "../skills/catalog.ts";
+import type { SkillDescriptor, SkillDiscovery } from "../skills/contract.ts";
+import { hashNativeSkillIdentity } from "../skills/identity.ts";
+import { SkillResolver } from "../skills/resolver.ts";
 import { isNewerVersion, type ProviderCliUpdater } from "./cliUpdates.ts";
 import type { HarnessAdapter } from "./contract.ts";
+import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
 
 export interface ProviderRegistryOptions {
   log: Log;
@@ -19,6 +34,10 @@ export interface ProviderRegistryOptions {
   disabledProviders?: readonly ProviderId[];
   /** Checks upstream CLI versions and executes safe in-place CLI updates. */
   updater?: ProviderCliUpdater;
+  /** Static table of official default reasoning efforts injected for models whose provider API omits them. */
+  knownModelDefaults?: Readonly<Record<string, Effort>>;
+  /** Short TTL (ms) for `SkillCatalog` workspace baselines (defaults to 5_000). */
+  skillCacheTtlMs?: number;
 }
 
 export interface ProviderUpdateGuard {
@@ -58,8 +77,7 @@ function sameCommands(a: readonly NativeCommand[] | null, b: readonly NativeComm
       left.argumentHint !== right.argumentHint ||
       left.kind !== right.kind ||
       left.source !== right.source ||
-      left.identity !== right.identity ||
-      (left.kind === "skillFile" && right.kind === "skillFile" && left.path !== right.path)
+      left.identity !== right.identity
     ) {
       return false;
     }
@@ -105,12 +123,15 @@ export class ProviderRegistry {
   readonly #autoChecked = new Set<ProviderId>();
   readonly #listeners = new Set<(snapshot: ProviderSnapshot) => void>();
   readonly #unsubscribe: (() => void)[] = [];
+  readonly skills: SkillCatalog;
+  readonly skillResolver: SkillResolver;
   readonly #log: Log;
   readonly #now: () => number;
   readonly #quotaIntervalMs: number;
   readonly #autoCheckUpdates: boolean;
   readonly #updateCheckIntervalMs: number;
   readonly #updater: ProviderCliUpdater | null;
+  readonly #knownModelDefaults: Readonly<Record<string, Effort>>;
   #timer: NodeJS.Timeout | null = null;
   #updateTimer: NodeJS.Timeout | null = null;
   #started = false;
@@ -139,6 +160,18 @@ export class ProviderRegistry {
     }
   }
 
+  #enrichModels(provider: ProviderId, models: readonly ModelInfo[]): ModelInfo[] {
+    return models.map((model) => {
+      const known = lookupKnownModelDefault(this.#knownModelDefaults, provider, model.id, model.resolvedModel);
+      const { effort, source } = resolveInherentDefaultEffort(model.efforts, model.defaultEffort, known);
+      return {
+        ...model,
+        defaultEffort: effort,
+        defaultEffortSource: source,
+      };
+    });
+  }
+
   #bumpEpoch(provider: ProviderId): number {
     const next = this.#epoch(provider) + 1;
     this.#epochs.set(provider, next);
@@ -162,9 +195,35 @@ export class ProviderRegistry {
     this.#autoCheckUpdates = options.autoCheckUpdates === true;
     this.#updateCheckIntervalMs = options.updateCheckIntervalMs ?? DEFAULT_UPDATE_CHECK_INTERVAL_MS;
     this.#updater = options.updater ?? null;
+    this.#knownModelDefaults = options.knownModelDefaults ?? KNOWN_MODEL_DEFAULT_EFFORTS;
+    this.skills = new SkillCatalog({ ttlMs: options.skillCacheTtlMs, now: this.#now });
+    this.skillResolver = new SkillResolver(this.skills);
     for (const id of options.disabledProviders ?? []) this.#disabled.add(id);
     for (const adapter of adapters) {
       this.#adapters.set(adapter.provider, adapter);
+      if (adapter.skillDiscovery) {
+        this.skills.register(adapter.skillDiscovery);
+      } else if (adapter.commandsForDirectory) {
+        const discover = adapter.commandsForDirectory.bind(adapter);
+        const fallbackDiscovery: SkillDiscovery<null> = {
+          provider: adapter.provider,
+          requiresWorkspace: false,
+          async discoverWorkspace(ctx) {
+            const res = await discover(ctx.cwd, ctx.nativeThreadId);
+            const skills: SkillDescriptor<null>[] = res.commands.map((cmd) => ({
+              name: cmd.name,
+              description: cmd.description,
+              argumentHint: cmd.argumentHint,
+              kind: cmd.kind,
+              source: cmd.source,
+              identity: cmd.identity ?? hashNativeSkillIdentity(adapter.provider, cmd.source, cmd.name),
+              handle: null,
+            }));
+            return { skills, error: res.error };
+          },
+        };
+        this.skills.register(fallbackDiscovery);
+      }
       this.#snapshots.set(adapter.provider, {
         provider: adapter.provider,
         displayName: adapter.displayName,
@@ -233,6 +292,7 @@ export class ProviderRegistry {
     }
     for (const unsubscribe of this.#unsubscribe) unsubscribe();
     this.#unsubscribe.length = 0;
+    this.skills.close();
     for (const provider of this.#adapters.keys()) {
       this.#bumpEpoch(provider);
       this.#bumpUpdateEpoch(provider);
@@ -410,6 +470,7 @@ export class ProviderRegistry {
       return Promise.resolve(this.#snapshots.get(provider)!);
     }
     const epoch = this.#bumpEpoch(provider);
+    this.skills.invalidate(provider);
     const stillCurrent = () =>
       this.#epoch(provider) === epoch &&
       !this.#disabled.has(provider) &&
@@ -495,7 +556,7 @@ export class ProviderRegistry {
             if (!stillCurrent()) return;
             const pushedDuringRefresh = (this.#commandEpochs.get(provider) ?? 0) !== commandsEpochBefore;
             this.#update(provider, {
-              models: value.models,
+              models: this.#enrichModels(provider, value.models),
               ...(pushedDuringRefresh ? {} : { commands: value.commands }),
               plugins: value.plugins,
               discoveryError: null,

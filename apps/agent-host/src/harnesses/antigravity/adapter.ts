@@ -1,12 +1,19 @@
 // Antigravity harness adapter over one shared `agy acp` process.
-import { antigravityCommands } from "./skills.ts";
+import {
+  antigravityCommands,
+  AntigravityInputCompiler,
+  AntigravitySkillDiscovery,
+  type AntigravitySkillHandle,
+} from "./skills.ts";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import { readRegular } from "../../resources/files.ts";
+import type { InputPart } from "../../skills/contract.ts";
+import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
 import {
+  Effort,
+  type EffortSource,
   formatHostTurnError,
   HOST_TURN_ERROR_CODES,
-  type Effort,
   type McpLoginStart,
   type McpServer,
   type MessageSkillMention,
@@ -18,6 +25,7 @@ import {
   type Quota,
   type RuleFile,
   type RuntimeAnswer,
+  UnsupportedEffortError,
 } from "@suco/protocol";
 import { StructuredHostError } from "../../errors.ts";
 import { makeTempDir } from "../../temp.ts";
@@ -33,19 +41,14 @@ import {
   type HarnessCapabilities,
   type HarnessEvent,
   lowestEffort,
-  numberedImages,
   type OpenSessionInput,
   pickLightweightModel,
   type ProviderDiscovery,
-  renderHandoff,
   ResumeUnavailable,
   type RuleFileInput,
   type SessionRuntime,
   SteerRejected,
   type TurnInput,
-  withFileAttachments,
-  withHandoff,
-  withSidePreface,
 } from "../contract.ts";
 import { atLeastAsStrict } from "../permissions.ts";
 import {
@@ -161,10 +164,6 @@ export class AntigravityAdapter implements HarnessAdapter {
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
-    skillPrefix: "/",
-    skillPosition: "leading",
-    skillFileReferences: true,
-    commandScope: "session",
     directGoalClear: false,
     accent: "foreground",
     mcpStatus: false,
@@ -181,6 +180,8 @@ export class AntigravityAdapter implements HarnessAdapter {
       full: { mode: "default", noteCode: "session_auto_approve" },
     },
   };
+  readonly skillDiscovery: AntigravitySkillDiscovery;
+  readonly inputCompiler = new AntigravityInputCompiler();
 
   readonly #options: AntigravityAdapterOptions;
   readonly #now: () => number;
@@ -206,6 +207,21 @@ export class AntigravityAdapter implements HarnessAdapter {
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
     this.#executable = options.executableOverride ?? null;
+    this.skillDiscovery = new AntigravitySkillDiscovery({
+      home: options.home,
+      readSessionCommands: (cwd, nativeThreadId) => {
+        const session = this.#sessions.get(nativeThreadId);
+        return session && session.cwd === cwd ? session.commands : null;
+      },
+      waitSessionCommands: (cwd, nativeThreadId, timeoutMs) => {
+        const session = this.#sessions.get(nativeThreadId);
+        return session && session.cwd === cwd ? session.waitForAvailableCommands(timeoutMs) : Promise.resolve(false);
+      },
+    });
+  }
+
+  notifySessionCommandsChanged(cwd: string, nativeThreadId: string): void {
+    this.skillDiscovery.notifyInvalidated({ cwd, nativeThreadId });
   }
 
   ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
@@ -288,68 +304,23 @@ export class AntigravityAdapter implements HarnessAdapter {
   }
 
   /**
-   * Re-verifies explicitly user-selected skill mentions right before dispatching an Antigravity ACP prompt:
-   * checks external `skillFile` links against fresh disk path + opaque identity and checks native slash
-   * skills against the active session/workspace command list and column-0 leading placement.
+   * Resolves explicitly selected skill mentions against Antigravity's live workspace + ACP session catalog
+   * into ordered `InputPart<AntigravitySkillHandle>[]` for `AntigravityInputCompiler`.
    */
-  async verifyTurnSkills(
+  async resolveTurnParts(
     cwd: string,
     nativeThreadId: string,
     text: string,
     mentions: readonly MessageSkillMention[] | undefined,
-  ): Promise<void> {
-    if (!mentions || mentions.length === 0) return;
-    const { commands } = await this.commandsForDirectory(cwd, nativeThreadId);
-    for (const mention of mentions) {
-      if (mention.invocation.provider && mention.invocation.provider !== "antigravity") {
-        throw new Error(`Skill "${mention.name}" was selected for ${mention.invocation.provider}, not antigravity`);
-      }
-      if (mention.invocation.kind === "skillFile") {
-        const expectedPath = mention.invocation.path;
-        const expected = `@${expectedPath}`;
-        if (mention.start < 0 || mention.end > text.length || text.slice(mention.start, mention.end) !== expected) {
-          throw new Error(`Skill "${mention.name}" span does not match message text`);
-        }
-        const leftOk = mention.start === 0 || /\s/.test(text[mention.start - 1]!);
-        const rightOk = mention.end === text.length || /\s/.test(text[mention.end]!);
-        if (!leftOk || !rightOk) {
-          throw new Error(`Skill "${mention.name}" must be separated from adjacent tokens by whitespace`);
-        }
-        const matched = commands.find((c) => c.kind === "skillFile" && c.path === expectedPath);
-        if (!matched) {
-          throw new Error(`Skill "${mention.name}" is no longer available at ${expectedPath}`);
-        }
-        if (!matched.identity || !mention.invocation.identity) {
-          throw new Error(`Skill "${mention.name}" identity cannot be verified; re-select it before sending`);
-        }
-        if (matched.identity !== mention.invocation.identity) {
-          throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
-        }
-        continue;
-      }
-      if (
-        mention.start < 0 ||
-        mention.end > text.length ||
-        text.slice(mention.start, mention.end) !== `/${mention.name}`
-      ) {
-        throw new Error(`Skill "${mention.name}" span does not match message text`);
-      }
-      const prefix = text.slice(0, mention.start);
-      const inLeadingChain = text.startsWith("/") && (prefix === "" || /^(?:\/[^\s/\\]+[ \t]+)+$/.test(prefix));
-      const rightBoundaryOk = mention.end === text.length || /\s/.test(text[mention.end]!);
-      if (!inLeadingChain || !rightBoundaryOk) {
-        throw new Error(
-          `Antigravity native skill "${mention.name}" must be a whitespace-separated command at the start of the message`,
-        );
-      }
-      const matched = commands.find((c) => c.name === mention.name && c.kind !== "skillFile");
-      if (!matched) {
-        throw new Error(`Skill "${mention.name}" is unavailable in the active Antigravity session`);
-      }
-      if (mention.invocation.identity && matched.identity && matched.identity !== mention.invocation.identity) {
-        throw new Error(`Skill "${mention.name}" changed on disk since selection; re-select it before sending`);
-      }
-    }
+  ): Promise<InputPart<AntigravitySkillHandle>[]> {
+    const resolved = await resolveMentionsWithDiscovery<AntigravitySkillHandle>(
+      this.skillDiscovery,
+      { cwd, nativeThreadId, home: this.#options.home, fresh: true },
+      text,
+      mentions,
+    );
+    if (!resolved.ok) throw new SkillResolutionError(resolved.error, resolved.failureKind);
+    return resolved.parts;
   }
 
   async readQuota(): Promise<Quota> {
@@ -381,8 +352,10 @@ export class AntigravityAdapter implements HarnessAdapter {
     if (input.resume) await this.#closing.get(input.resume);
     if (input.side?.mainNativeId) await this.#closing.get(input.side.mainNativeId);
     await this.#restarting?.catch(() => {});
+    input.authorizeNative?.();
 
     const client = await this.#ensureClient();
+    input.authorizeNative?.();
     const mcpServers: AcpMcpServerHttp[] = input.suco
       ? [
           {
@@ -457,7 +430,12 @@ export class AntigravityAdapter implements HarnessAdapter {
       for (const notification of early) session.handleNotification(notification);
     }
     try {
-      await session.initializeSettings(input.selection, input.permissionMode);
+      await session.initializeSettings(
+        input.selection,
+        input.permissionMode,
+        input.effortSource,
+        input.authorizeNative,
+      );
     } catch (error) {
       this.#sessions.delete(sessionId);
       await bounded(client.request("session/close", { sessionId }));
@@ -875,6 +853,7 @@ interface ActiveTurnState {
 
 export class AntigravitySession implements SessionRuntime {
   readonly nativeThreadId: string;
+  readonly canClearEffort = false;
   readonly #adapter: AntigravityAdapter;
   readonly #client: AntigravityAcpClient;
   readonly #mapper: AntigravitySessionMapper;
@@ -888,7 +867,9 @@ export class AntigravitySession implements SessionRuntime {
   #closed = false;
   #supportsThoughtLevel: boolean | null = null;
   #appliedModel: string | null = null;
-  #appliedEffort: string | null = null;
+  #appliedEffort: Effort | null = null;
+  #lastResolvedEffort: { effort: Effort | null; source: EffortSource } | null = null;
+  readonly #commandsWaiters = new Set<(ready: boolean) => void>();
 
   constructor(
     adapter: AntigravityAdapter,
@@ -913,13 +894,51 @@ export class AntigravitySession implements SessionRuntime {
     return this.#mapper.availableCommands;
   }
 
+  /** Resolves `true` once ACP delivers `available_commands_update` (including empty `[]`), or `false` on close/timeout. */
+  waitForAvailableCommands(timeoutMs: number): Promise<boolean> {
+    if (this.#mapper.availableCommands !== null) return Promise.resolve(true);
+    if (this.#closed) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = (ready: boolean) => {
+        clearTimeout(timer);
+        this.#commandsWaiters.delete(done);
+        resolve(ready);
+      };
+      const timer = setTimeout(() => done(false), Math.max(0, timeoutMs));
+      timer.unref?.();
+      this.#commandsWaiters.add(done);
+    });
+  }
+
+  #resolveCommandsWaiters(ready: boolean): void {
+    for (const waiter of this.#commandsWaiters) {
+      waiter(ready);
+    }
+    this.#commandsWaiters.clear();
+  }
+
   get client(): AntigravityAcpClient {
     return this.#client;
   }
 
-  async initializeSettings(selection: ModelSelection, mode: PermissionMode): Promise<void> {
-    await this.setModel(selection);
+  resolvedEffort(): { effort: Effort | null; source: EffortSource } | null {
+    return this.#lastResolvedEffort;
+  }
+
+  async initializeSettings(
+    selection: ModelSelection,
+    mode: PermissionMode,
+    effortSource?: EffortSource,
+    authorizeNative?: () => void,
+  ): Promise<void> {
+    authorizeNative?.();
+    await this.setModel(selection, {
+      ...(effortSource ? { effortSource } : {}),
+      ...(authorizeNative ? { authorizeNative } : {}),
+    });
+    authorizeNative?.();
     await this.setPermissionMode(mode);
+    authorizeNative?.();
   }
 
   handleNotification(n: AcpNotification): void {
@@ -934,6 +953,12 @@ export class AntigravitySession implements SessionRuntime {
     this.#confirmSteerFromUpdate(update);
     for (const event of this.#mapper.mapUpdate(update)) {
       this.#emit(event);
+    }
+    if (update?.sessionUpdate === "available_commands_update") {
+      if (this.#mapper.availableCommands !== null) {
+        this.#resolveCommandsWaiters(true);
+      }
+      this.#adapter.notifySessionCommandsChanged(this.cwd, this.nativeThreadId);
     }
   }
 
@@ -1064,10 +1089,8 @@ export class AntigravitySession implements SessionRuntime {
       throw new Error("antigravity session already has an active turn");
     }
 
-    if ((input.origin ?? "user") === "user" && input.skills?.length) {
-      await this.#adapter.verifyTurnSkills(this.cwd, this.nativeThreadId, input.text, input.skills);
-    }
-    const blocks = await this.#buildPromptBlocks(input, { includePreface: true });
+    const parts = await this.#resolveParts(input);
+    const blocks = this.#buildPromptBlocks(input, parts, { includePreface: true });
     if (this.#closed) throw new Error("antigravity session was closed before starting turn");
     if (!this.#client.writable) throw new Error("agy acp process is not running");
 
@@ -1105,14 +1128,16 @@ export class AntigravitySession implements SessionRuntime {
     if (this.#closed || !turn || turn.settled) throw new SteerRejected();
     if (!this.#client.writable) throw new Error("agy acp process is not running");
 
-    if ((input.origin ?? "user") === "user" && input.skills?.length) {
-      try {
-        await this.#adapter.verifyTurnSkills(this.cwd, this.nativeThreadId, input.text, input.skills);
-      } catch (error) {
-        throw new SteerRejected(error instanceof Error ? error.message : String(error));
-      }
+    let parts: readonly InputPart<AntigravitySkillHandle>[];
+    try {
+      parts = await this.#resolveParts(input);
+    } catch (error) {
+      throw new SteerRejected(
+        error instanceof Error ? error.message : String(error),
+        error instanceof SkillResolutionError ? error.failureKind : "skill_check_failed",
+      );
     }
-    const blocks = await this.#buildPromptBlocks(input, { includePreface: false });
+    const blocks = this.#buildPromptBlocks(input, parts, { includePreface: false });
     if (this.#closed || this.#activeTurn !== turn || turn.settled) throw new SteerRejected();
     if (!this.#client.writable) throw new Error("agy acp process is not running");
 
@@ -1300,9 +1325,15 @@ export class AntigravitySession implements SessionRuntime {
     return { current: this.#mode, next: this.#mode };
   }
 
-  async setModel(selection: ModelSelection): Promise<void> {
+  async setModel(
+    selection: ModelSelection,
+    options?: { effortSource?: EffortSource; authorizeNative?: () => void },
+  ): Promise<void> {
     const prevModel = this.#appliedModel;
     const prevEffort = this.#appliedEffort;
+    const prevSupportsThoughtLevel = this.#supportsThoughtLevel;
+    const prevResolved = this.#lastResolvedEffort;
+    options?.authorizeNative?.();
     const modelRes = await this.#client.request<{ configOptions?: SessionOpenResult["configOptions"] }>(
       "session/set_config_option",
       {
@@ -1311,19 +1342,48 @@ export class AntigravitySession implements SessionRuntime {
         value: selection.model,
       },
     );
-    if (Array.isArray(modelRes?.configOptions)) {
-      this.#syncConfigOptions(modelRes.configOptions);
-    }
-    this.#appliedModel = selection.model;
+    options?.authorizeNative?.();
     const modelChanged = prevModel !== selection.model;
+    const confirmedEffort = this.#syncModelSwitchConfigOptions(selection.model, modelRes?.configOptions, modelChanged);
+    this.#appliedModel = selection.model;
 
     const catalogModel = this.#adapter.modelInfo(selection.model);
     const isOrchestrator =
       selection.model.startsWith("gemini-pro-orchestrator") ||
       (catalogModel ? catalogModel.efforts.length === 0 : false);
-    const effort = isOrchestrator ? null : (selection.effort ?? catalogModel?.defaultEffort ?? null);
+    const effectiveSource: EffortSource =
+      options?.effortSource ?? (selection.effort !== null ? "explicit" : "unspecified");
+    const isAuto = effectiveSource !== "explicit";
+    const thoughtLevelUnavailable = isOrchestrator || this.#supportsThoughtLevel === false;
 
-    if (effort !== null && this.#supportsThoughtLevel !== false) {
+    const rollbackOrRestore = async () => {
+      if (modelChanged) {
+        const rolledBack = await this.#rollbackModel(prevModel, prevEffort, prevSupportsThoughtLevel, prevResolved);
+        if (!rolledBack) {
+          this.fail(`antigravity model switch to ${selection.model} partially failed; session invalidated`);
+        }
+      } else {
+        this.#appliedEffort = prevEffort;
+        this.#supportsThoughtLevel = prevSupportsThoughtLevel;
+        this.#lastResolvedEffort = prevResolved;
+      }
+    };
+
+    if (selection.effort !== null && thoughtLevelUnavailable) {
+      if (!isAuto) {
+        await rollbackOrRestore();
+        throw new UnsupportedEffortError(selection.model, selection.effort, catalogModel?.efforts ?? []);
+      }
+      this.#appliedEffort = confirmedEffort;
+      this.#lastResolvedEffort = {
+        effort: confirmedEffort,
+        source: confirmedEffort !== null ? "provider_default" : "unspecified",
+      };
+      return;
+    }
+
+    const effort = thoughtLevelUnavailable ? null : selection.effort;
+    if (effort !== null) {
       try {
         await this.#client.request("session/set_config_option", {
           sessionId: this.nativeThreadId,
@@ -1331,27 +1391,29 @@ export class AntigravitySession implements SessionRuntime {
           value: effort,
         });
         this.#appliedEffort = effort;
+        this.#lastResolvedEffort = { effort, source: effectiveSource };
       } catch (error) {
-        // Models without thought levels may reject thought_level even if not listed in catalog yet.
-        if (
-          selection.effort === null &&
-          error instanceof AcpRpcError &&
-          error.code === ACP_ERROR_CODES.INVALID_PARAMS
-        ) {
-          this.#adapter.log(`antigravity: ignoring unsupported default thought_level for ${selection.model}`);
-          this.#appliedEffort = null;
+        // Models without thought levels may reject automatic thought_level even if not listed in catalog yet.
+        // Explicit effort selections never swallow INVALID_PARAMS.
+        if (isAuto && error instanceof AcpRpcError && error.code === ACP_ERROR_CODES.INVALID_PARAMS) {
+          this.#adapter.log(`antigravity: ignoring unsupported auto thought_level for ${selection.model}`);
+          this.#appliedEffort = confirmedEffort;
+          this.#lastResolvedEffort = {
+            effort: confirmedEffort,
+            source: confirmedEffort !== null ? "provider_default" : "unspecified",
+          };
           return;
         }
-        if (modelChanged) {
-          const rolledBack = await this.#rollbackModel(prevModel, prevEffort);
-          if (!rolledBack) {
-            this.fail(`antigravity model switch to ${selection.model} partially failed; session invalidated`);
-          }
-        }
+        await rollbackOrRestore();
         throw error;
       }
     } else {
-      this.#appliedEffort = null;
+      // Effort omitted: skip sending thought_level and keep only what this response confirmed for this model.
+      this.#appliedEffort = confirmedEffort;
+      this.#lastResolvedEffort = {
+        effort: confirmedEffort,
+        source: confirmedEffort !== null ? "provider_default" : "unspecified",
+      };
     }
   }
 
@@ -1389,12 +1451,14 @@ export class AntigravitySession implements SessionRuntime {
     }
     this.#emit({ type: "session.failed", message: reason });
     this.#closed = true;
+    this.#resolveCommandsWaiters(false);
     this.#adapter.forget(this.nativeThreadId);
   }
 
   close(): Promise<void> {
     if (this.#closed) return Promise.resolve();
     this.#closed = true;
+    this.#resolveCommandsWaiters(false);
     this.#adapter.forget(this.nativeThreadId);
     const done = this.#stop();
     this.#adapter.closing(this.nativeThreadId, done);
@@ -1471,7 +1535,12 @@ export class AntigravitySession implements SessionRuntime {
     }
   }
 
-  async #rollbackModel(prevModel: string | null, prevEffort: string | null): Promise<boolean> {
+  async #rollbackModel(
+    prevModel: string | null,
+    prevEffort: Effort | null,
+    prevSupportsThoughtLevel: boolean | null,
+    prevResolved: { effort: Effort | null; source: EffortSource } | null,
+  ): Promise<boolean> {
     if (!prevModel || this.#closed || !this.#client.writable) return false;
     try {
       const res = await within(
@@ -1483,7 +1552,11 @@ export class AntigravitySession implements SessionRuntime {
         CLOSE_CALL_TIMEOUT_MS,
         "rollback model",
       );
-      if (Array.isArray(res?.configOptions)) this.#syncConfigOptions(res.configOptions);
+      if (Array.isArray(res?.configOptions)) {
+        this.#syncModelSwitchConfigOptions(prevModel, res.configOptions, true);
+      } else {
+        this.#supportsThoughtLevel = prevSupportsThoughtLevel;
+      }
       if (prevEffort !== null && this.#supportsThoughtLevel !== false) {
         await within(
           this.#client.request("session/set_config_option", {
@@ -1497,6 +1570,7 @@ export class AntigravitySession implements SessionRuntime {
       }
       this.#appliedModel = prevModel;
       this.#appliedEffort = prevEffort;
+      this.#lastResolvedEffort = prevResolved;
       return true;
     } catch (error) {
       this.#adapter.log(
@@ -1506,11 +1580,41 @@ export class AntigravitySession implements SessionRuntime {
     }
   }
 
+  /**
+   * Parses `configOptions` returned by a `model` switch and returns the `thought_level.currentValue`
+   * ONLY when the response explicitly matches `targetModel`. Never leaks a previous model's confirmed effort.
+   */
+  #syncModelSwitchConfigOptions(
+    targetModel: string,
+    configOptions: SessionOpenResult["configOptions"] | undefined,
+    modelChanged: boolean,
+  ): Effort | null {
+    if (!Array.isArray(configOptions)) {
+      if (modelChanged) this.#supportsThoughtLevel = null;
+      return null;
+    }
+    const model = configOptions.find((opt) => opt.id === "model" || opt.category === "model");
+    if (typeof model?.currentValue === "string" && model.currentValue && model.currentValue !== targetModel) {
+      if (modelChanged) this.#supportsThoughtLevel = null;
+      return null;
+    }
+    const thought = configOptions.find((opt) => opt.id === "thought_level" || opt.category === "thought_level");
+    if (!thought) {
+      this.#supportsThoughtLevel = false;
+      return null;
+    }
+    this.#supportsThoughtLevel = !Array.isArray(thought.options) || thought.options.length > 0;
+    if (!this.#supportsThoughtLevel) return null;
+    const parsed = Effort.safeParse(thought.currentValue);
+    return parsed.success ? parsed.data : null;
+  }
+
   #syncConfigOptions(configOptions: SessionOpenResult["configOptions"]): void {
     if (!Array.isArray(configOptions)) return;
     const model = configOptions.find((opt) => opt.id === "model" || opt.category === "model");
-    if (typeof model?.currentValue === "string" && model.currentValue) {
-      this.#appliedModel = model.currentValue;
+    const reportedModel = typeof model?.currentValue === "string" && model.currentValue ? model.currentValue : null;
+    if (reportedModel !== null) {
+      this.#appliedModel = reportedModel;
     }
     const thought = configOptions.find((opt) => opt.id === "thought_level" || opt.category === "thought_level");
     if (!thought) {
@@ -1519,8 +1623,13 @@ export class AntigravitySession implements SessionRuntime {
       return;
     }
     this.#supportsThoughtLevel = !Array.isArray(thought.options) || thought.options.length > 0;
-    if (typeof thought.currentValue === "string" && thought.currentValue) {
-      this.#appliedEffort = thought.currentValue;
+    if (!this.#supportsThoughtLevel) {
+      this.#appliedEffort = null;
+      return;
+    }
+    const parsed = Effort.safeParse(thought.currentValue);
+    if (parsed.success) {
+      this.#appliedEffort = parsed.data;
     }
   }
 
@@ -1589,44 +1698,32 @@ export class AntigravitySession implements SessionRuntime {
     }
   }
 
-  async #buildPromptBlocks(input: TurnInput, options: { includePreface: boolean }): Promise<AcpPromptContentBlock[]> {
+  async #resolveParts(input: TurnInput): Promise<readonly InputPart<AntigravitySkillHandle>[]> {
+    if ((input.origin ?? "user") === "user" && input.parts) {
+      return input.parts as readonly InputPart<AntigravitySkillHandle>[];
+    }
+    if ((input.origin ?? "user") === "user" && input.skills?.length) {
+      return this.#adapter.resolveTurnParts(this.cwd, this.nativeThreadId, input.text, input.skills);
+    }
+    return input.text.length > 0 ? [{ kind: "text", text: input.text }] : [];
+  }
+
+  #buildPromptBlocks(
+    input: TurnInput,
+    parts: readonly InputPart<AntigravitySkillHandle>[],
+    options: { includePreface: boolean },
+  ): AcpPromptContentBlock[] {
     const preface = options.includePreface ? this.#preface : null;
-    const blocks: AcpPromptContentBlock[] = [];
-
-    // Antigravity's ACP slash parser only triggers leading `/command` chains at column 0 of block 0.
-    // Check `input.text.startsWith("/")` without trimming so indented text (e.g. 4-space Markdown code
-    // `    /foo`) is never rewritten into a slash command. Keep the exact leading command text in block 0,
-    // and deliver side-chat constraints, handoff history, and file attachments in trailing text blocks.
-    if (input.text.startsWith("/")) {
-      blocks.push({ type: "text", text: input.text });
-      const contextParts: string[] = [];
-      if (preface !== null) contextParts.push(preface);
-      if (input.handoff) contextParts.push(renderHandoff(input.handoff));
-      if (contextParts.length > 0) {
-        blocks.push({
-          type: "text",
-          text: `=== Suco context (applies to the request above) ===\n${contextParts.join("\n\n")}`,
-        });
-      }
-      const filesText = withFileAttachments("", input.attachments);
-      if (filesText) blocks.push({ type: "text", text: filesText });
-    } else {
-      let text = input.text;
-      if (preface !== null) {
-        text = withSidePreface(text, [preface]);
-      }
-      text = withHandoff(text, input.handoff);
-      text = withFileAttachments(text, input.attachments);
-      if (text) blocks.push({ type: "text", text });
-    }
-
-    for (const { label, image } of numberedImages(input.attachments)) {
-      const data = readRegular(image.path, image.expected).toString("base64");
-      blocks.push({ type: "text", text: label });
-      blocks.push({ type: "image", data, mimeType: image.mime });
-    }
-
-    return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
+    return this.#adapter.inputCompiler.compile({
+      userText: input.text,
+      parts,
+      envelope: {
+        handoff: input.handoff,
+        sidePreface: preface !== null ? [preface] : undefined,
+        conflictReminder: input.conflictReminder,
+        attachments: input.attachments,
+      },
+    });
   }
 
   #dispatchPrompt(turn: ActiveTurnState, seq: number, prompt: AcpPromptContentBlock[]): void {

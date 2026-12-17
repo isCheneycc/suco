@@ -65,17 +65,28 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
     { provider: "antigravity", projectId: "a", cwd: "/tmp" },
   ])
     assert.equal(target.safeParse(invalid).success, false);
-  const adapter = Object.assign(
-    new FakeAdapter({ provider: "codex", displayName: "Codex", capabilities: { commandScope: "project" } }),
-    {
-      async commandsForDirectory(cwd: string) {
+  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+    skillDiscovery: {
+      provider: "codex" as const,
+      requiresWorkspace: true,
+      async discoverWorkspace(ctx: { cwd: string | null }) {
         return {
-          commands: [{ name: "publish", description: cwd, kind: "skill" as const, source: "repo", argumentHint: null }],
+          skills: [
+            {
+              name: "publish",
+              description: ctx.cwd ?? "",
+              kind: "skill" as const,
+              source: "repo",
+              argumentHint: null,
+              identity: `file:${"a".repeat(32)}`,
+              handle: null,
+            },
+          ],
           error: null,
         };
       },
     },
-  );
+  });
   const h = setup([adapter]);
   t.after(async () => {
     await h.providers.stop();
@@ -105,26 +116,84 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
   await assert.rejects(lookup({ provider: "codex", projectId: "a" }));
 });
 
-test("workspace commands select the requested provider and reject unauthorized or unavailable results", async (t) => {
-  const adapter = Object.assign(
-    new FakeAdapter({ provider: "example-acp", displayName: "Example ACP", capabilities: { commandScope: "session" } }),
-    {
-      async commandsForDirectory(cwd: string | null) {
+test("slow skill discovery discards a stale listing and retries after sibling churn", async (t) => {
+  const root = realpathSync(mkdtempSync(join(scratch, "skills-slow-")));
+  let reads = 0;
+  let continuousChurn = false;
+  const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
+    skillDiscovery: {
+      provider: "codex" as const,
+      requiresWorkspace: true,
+      async discoverWorkspace() {
+        reads++;
+        if (reads === 1 || continuousChurn) {
+          t.mock.timers.tick(600);
+          mkdirSync(root + "-sibling-" + reads);
+        }
+        const name = reads === 1 ? "stale" : "current";
         return {
-          commands: [
+          skills: [
             {
-              name: "native",
-              description: cwd ?? "home",
-              kind: "command" as const,
-              source: "example-acp",
+              name,
+              description: "",
+              kind: "skill" as const,
+              source: "repo",
               argumentHint: null,
+              identity: `file:${"b".repeat(32)}`,
+              handle: null,
             },
           ],
           error: null,
         };
       },
     },
+  });
+  const h = setup([adapter]);
+  t.after(async () => {
+    await h.providers.stop();
+    h.db.close();
+  });
+  await h.providers.refresh("codex");
+  h.run({ type: "project.create", projectId: "p", name: "p", path: root });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const lookup = () => h.handlers["providers.workspaceCommands"]({ provider: "codex", projectId: "p" });
+  const result = await lookup();
+  assert.deepEqual(
+    result.commands.map((command) => command.name),
+    ["current"],
   );
+  assert.equal(reads, 2);
+
+  h.providers.skills.invalidate("codex");
+  continuousChurn = true;
+  await assert.rejects(lookup(), /workspace checkout changed during skill discovery/);
+  assert.equal(reads, 4, "continued churn must not extend the expired retry window");
+});
+
+test("workspace commands and skills.resolveDraft select the requested provider and reject unauthorized or unavailable results", async (t) => {
+  const nativeId = `file:${"c".repeat(32)}`;
+  const adapter = Object.assign(new FakeAdapter({ provider: "example-acp", displayName: "Example ACP" }), {
+    skillDiscovery: {
+      provider: "example-acp" as const,
+      requiresWorkspace: false,
+      async discoverWorkspace(ctx: { cwd: string | null }) {
+        return {
+          skills: [
+            {
+              name: "native",
+              description: ctx.cwd ?? "home",
+              kind: "skill" as const,
+              source: "example-acp",
+              argumentHint: null,
+              identity: nativeId,
+              handle: null,
+            },
+          ],
+          error: null,
+        };
+      },
+    },
+  });
   const h = setup([adapter]);
   t.after(async () => {
     await h.providers.stop();
@@ -138,6 +207,16 @@ test("workspace commands select the requested provider and reject unauthorized o
   const provider = "example-acp";
   assert.equal((await lookup({ provider, projectId: null })).commands[0]?.description, "home");
   assert.equal((await lookup({ provider, threadId: "thread" })).commands[0]?.description, cwd);
+  const draftRes = await h.handlers["skills.resolveDraft"]({
+    provider,
+    threadId: "thread",
+    mentions: [{ name: "native", identity: nativeId }, { name: "missing-skill" }],
+  });
+  assert.deepEqual(
+    draftRes.results.map((r) => r.status),
+    ["resolved", "missing"],
+  );
+  assert.equal(draftRes.results[0]?.command?.name, "native");
   await assert.rejects(lookup({ provider: "codex", threadId: "thread" }), InvalidRequest);
   await assert.rejects(
     lookup(

@@ -75,7 +75,23 @@ async function setup(options: FakeAdapterOptions & { codex?: FakeAdapterOptions 
   };
   const texts = (threadId: string) =>
     read.history(threadId, null, 100).items.map((i: Item) => ("text" in i ? i.text : i.kind));
-  return { db, orchestrator, read, claude, codex, sessions, rpc, logs, run, send, reply, exchange, open, texts };
+  return {
+    db,
+    orchestrator,
+    providers,
+    read,
+    claude,
+    codex,
+    sessions,
+    rpc,
+    logs,
+    run,
+    send,
+    reply,
+    exchange,
+    open,
+    texts,
+  };
 }
 
 /** The package a session's turn went with (inline) or was handed ahead of (injected), as one text. */
@@ -87,12 +103,14 @@ const rejected = (code: string) => (error: unknown) => error instanceof CommandR
 
 describe("side chats (旁聊)", () => {
   test("workspace commands use the live side conversation, which has no persistent binding", async () => {
-    const h = await setup({ codex: { capabilities: { commandScope: "session" } } });
+    const h = await setup();
     const seen: (string | undefined)[] = [];
-    Object.assign(h.codex, {
-      async commandsForDirectory(_cwd: string, nativeId?: string) {
-        seen.push(nativeId);
-        return { commands: [], error: null };
+    h.providers.skills.register({
+      provider: CODEX.provider,
+      requiresWorkspace: false,
+      async discoverWorkspace(ctx) {
+        seen.push(ctx.nativeThreadId);
+        return { skills: [], error: null };
       },
     });
     h.run({ type: "thread.setModel", threadId: "t1", model: CODEX });

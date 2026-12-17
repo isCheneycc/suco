@@ -31,6 +31,7 @@ interface FakeAcpState {
 }
 
 interface FakeAcpBehavior {
+  onInitialize?: () => void;
   onResume?: (params: Record<string, unknown>) => { error?: { code: number; message: string }; result?: unknown };
   onFork?: (params: Record<string, unknown>) => { error?: { code: number; message: string }; result?: unknown };
   onSetConfigOption?: (params: Record<string, unknown>) => {
@@ -156,6 +157,7 @@ function createFakeAcp(behavior: FakeAcpBehavior = {}): {
       switch (method) {
         case "initialize":
           state.initParams = params;
+          behavior.onInitialize?.();
           reply({
             protocolVersion: 1,
             agentInfo: { name: "Antigravity ACP Server", version: "1.5.28" },
@@ -287,7 +289,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function createAdapter(behavior: FakeAcpBehavior = {}, options: { completeTimeoutMs?: number } = {}) {
+function createAdapter(behavior: FakeAcpBehavior = {}, options: { completeTimeoutMs?: number; home?: string } = {}) {
   const dir = makeTempDir("suco-agy-test-");
   dirs.push(dir);
   const db = openDatabase(join(dir, "state.sqlite"));
@@ -300,7 +302,7 @@ function createAdapter(behavior: FakeAcpBehavior = {}, options: { completeTimeou
     clientVersion: "0.2.0-test",
     transportFactory: fake.factory,
     executableOverride: "/usr/local/bin/agy",
-    home: dir,
+    home: options.home ?? dir,
     ...(options.completeTimeoutMs !== undefined ? { completeTimeoutMs: options.completeTimeoutMs } : {}),
   });
   cleanups.push(async () => {
@@ -2337,7 +2339,6 @@ test("leading slash skill chains stay in block 0 while side preface, handoff, an
       ctx.reply({ stopReason: "end_turn" });
     },
   });
-  assert.equal(adapter.capabilities.skillPosition, "leading");
   assert.equal(adapter.acceptsHandoff("/plan do x"), true);
 
   const events: HarnessEvent[] = [];
@@ -2423,16 +2424,19 @@ test("R1-4: Antigravity outbound dispatch rejects retargeted external skill syml
   symlinkSync(join(root, "hub-a"), join(linkDir, "ext"));
 
   const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter } = createAdapter({
-    onPrompt(params, ctx) {
-      seenPrompts.push(params);
-      ctx.reply({ stopReason: "end_turn" });
+  const { adapter } = createAdapter(
+    {
+      onPrompt(params, ctx) {
+        seenPrompts.push(params);
+        ctx.reply({ stopReason: "end_turn" });
+      },
     },
-  });
+    { home: root },
+  );
 
   const initial = await adapter.commandsForDirectory(workspace);
-  const extCmd = initial.commands.find((c) => c.kind === "skillFile" && c.name === "ext");
-  assert.ok(extCmd?.kind === "skillFile" && extCmd.identity);
+  const extCmd = initial.commands.find((c) => c.kind === "skill" && c.name === "ext");
+  assert.ok(extCmd && extCmd.identity);
 
   const session = await adapter.openSession({
     threadId: "t-agy-verify",
@@ -2448,7 +2452,7 @@ test("R1-4: Antigravity outbound dispatch rejects retargeted external skill syml
   unlinkSync(join(linkDir, "ext"));
   symlinkSync(join(root, "hub-b"), join(linkDir, "ext"));
 
-  const text = `@${extCmd.path} run this`;
+  const text = "$ext run this";
   await assert.rejects(
     () =>
       session.startTurn({
@@ -2457,19 +2461,19 @@ test("R1-4: Antigravity outbound dispatch rejects retargeted external skill syml
         skills: [
           {
             start: 0,
-            end: `@${extCmd.path}`.length,
+            end: 4,
             name: "ext",
-            invocation: { kind: "skillFile", path: extCmd.path, provider: "antigravity", identity: extCmd.identity },
+            identity: extCmd.identity,
           },
         ],
         attachments: [],
       }),
-    /changed on disk/,
+    /source does not match/,
   );
   assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt after symlink retarget");
 });
 
-test("R1-4: nested checkout symlink retarget or missing skillFile identity rejects before session/prompt", async (t) => {
+test("R1-4: nested checkout symlink retarget rejects before session/prompt", async (t) => {
   const { mkdirSync, symlinkSync, unlinkSync } = await import("node:fs");
   const root = makeTempDir("suco-agy-nested-retarget-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -2488,16 +2492,19 @@ test("R1-4: nested checkout symlink retarget or missing skillFile identity rejec
   symlinkSync(join(nestedA, "demo"), join(linkDir, "demo"));
 
   const seenPrompts: Array<Record<string, unknown>> = [];
-  const { adapter } = createAdapter({
-    onPrompt(params, ctx) {
-      seenPrompts.push(params);
-      ctx.reply({ stopReason: "end_turn" });
+  const { adapter } = createAdapter(
+    {
+      onPrompt(params, ctx) {
+        seenPrompts.push(params);
+        ctx.reply({ stopReason: "end_turn" });
+      },
     },
-  });
+    { home: root },
+  );
 
   const initial = await adapter.commandsForDirectory(workspace);
-  const demoCmd = initial.commands.find((c) => c.kind === "skillFile" && c.name === "demo");
-  assert.ok(demoCmd?.kind === "skillFile" && demoCmd.identity);
+  const demoCmd = initial.commands.find((c) => c.kind === "skill" && c.name === "demo");
+  assert.ok(demoCmd && demoCmd.identity);
   assert.equal(demoCmd.description, "");
 
   const session = await adapter.openSession({
@@ -2510,27 +2517,8 @@ test("R1-4: nested checkout symlink retarget or missing skillFile identity rejec
     onEvent: () => {},
   });
 
-  // 1. Missing identity on skillFile mention is rejected before dispatch
-  const text = `@${demoCmd.path} run`;
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-missing-id",
-        text,
-        skills: [
-          {
-            start: 0,
-            end: `@${demoCmd.path}`.length,
-            name: "demo",
-            invocation: { kind: "skillFile", path: demoCmd.path, provider: "antigravity" },
-          },
-        ],
-        attachments: [],
-      }),
-    /identity cannot be verified/,
-  );
-
-  // 2. Retargeting nested checkout symlink from sub-a to sub-b is rejected before dispatch
+  // Retargeting nested checkout symlink from sub-a to sub-b is rejected before dispatch
+  const text = "$demo run";
   unlinkSync(join(linkDir, "demo"));
   symlinkSync(join(nestedB, "demo"), join(linkDir, "demo"));
   await assert.rejects(
@@ -2541,21 +2529,21 @@ test("R1-4: nested checkout symlink retarget or missing skillFile identity rejec
         skills: [
           {
             start: 0,
-            end: `@${demoCmd.path}`.length,
+            end: 5,
             name: "demo",
-            invocation: { kind: "skillFile", path: demoCmd.path, provider: "antigravity", identity: demoCmd.identity },
+            identity: demoCmd.identity,
           },
         ],
         attachments: [],
       }),
-    /changed on disk/,
+    /source does not match/,
   );
-  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt for unverified or retargeted nested symlink");
+  assert.equal(seenPrompts.length, 0, "must not dispatch session/prompt for retargeted nested symlink");
 });
 
-test("V1: Antigravity verifyTurnSkills rejects glued native commands, mid-sentence native commands, and glued skillFile tokens", async (t) => {
+test("Antigravity compiles leading and mid-sentence canonical $name skills natively without leading_only blocking", async (t) => {
   const { mkdirSync } = await import("node:fs");
-  const root = makeTempDir("suco-agy-v1-bounds-");
+  const root = makeTempDir("suco-agy-v38-compile-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const workspace = join(root, "repo");
   mkdirSync(join(workspace, ".agents/skills/quick-note"), { recursive: true });
@@ -2571,7 +2559,7 @@ test("V1: Antigravity verifyTurnSkills rejects glued native commands, mid-senten
     },
   });
   const session = await adapter.openSession({
-    threadId: "t-agy-bounds",
+    threadId: "t-agy-compile",
     cwd: workspace,
     resume: null,
     selection: HYDROGEN_LOW,
@@ -2594,59 +2582,432 @@ test("V1: Antigravity verifyTurnSkills rejects glued native commands, mid-senten
     return listed.commands.some((c) => c.name === "quick-note") && listed.commands.some((c) => c.name === "local-demo");
   });
 
-  // 1. Glued `/quick-note/local-demo 检查` MUST be rejected before dispatch
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-glued-chain",
-        text: "/quick-note/local-demo 检查",
-        skills: [
-          { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
-          { start: 11, end: 22, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
-        ],
-        attachments: [],
-      }),
-    /whitespace-separated command/,
-  );
-
-  // 2. Glued `/quick-noteabc` MUST be rejected before dispatch
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-glued-text",
-        text: "/quick-noteabc",
-        skills: [{ start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } }],
-        attachments: [],
-      }),
-    /whitespace-separated command/,
-  );
-
-  // 3. Second native command after body text (`/quick-note 检查 /local-demo`) MUST be rejected
-  await assert.rejects(
-    () =>
-      session.startTurn({
-        inputId: "m-mid-body",
-        text: "/quick-note 检查 /local-demo",
-        skills: [
-          { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
-          { start: 15, end: 26, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
-        ],
-        attachments: [],
-      }),
-    /whitespace-separated command/,
-  );
-  assert.equal(seenPrompts.length, 0);
-
-  // 4. Properly whitespace-separated `/quick-note /local-demo 检查` succeeds and dispatches intact
+  // 1. Leading canonical `$quick-note $local-demo 检查` -> single block `/quick-note /local-demo 检查`
   await session.startTurn({
-    inputId: "m-clean-chain",
-    text: "/quick-note /local-demo 检查",
+    inputId: "m-leading",
+    text: "$quick-note $local-demo 检查",
     skills: [
-      { start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } },
-      { start: 12, end: 23, name: "local-demo", invocation: { kind: "skill", provider: "antigravity" } },
+      { start: 0, end: 11, name: "quick-note" },
+      { start: 12, end: 23, name: "local-demo" },
     ],
     attachments: [],
   });
   await waitFor(() => seenPrompts.length === 1);
   assert.deepEqual(seenPrompts[0]!.prompt, [{ type: "text", text: "/quick-note /local-demo 检查" }]);
+
+  // 2. Mid-sentence canonical `请使用 $quick-note 和 $local-demo 检查` -> multi-block native expansion
+  await session.startTurn({
+    inputId: "m-mid",
+    text: "请使用 $quick-note 和 $local-demo 检查",
+    skills: [
+      { start: 4, end: 15, name: "quick-note" },
+      { start: 18, end: 29, name: "local-demo" },
+    ],
+    attachments: [],
+  });
+  await waitFor(() => seenPrompts.length === 2);
+  assert.deepEqual(seenPrompts[1]!.prompt, [
+    { type: "text", text: "/quick-note /local-demo" },
+    { type: "text", text: "请使用 $quick-note 和 $local-demo 检查" },
+  ]);
+});
+
+test("setModel skips thought_level when effort is null, ignores INVALID_PARAMS only for auto sources, and keeps rollback state clean", async () => {
+  const { adapter, fake } = createAdapter({
+    onSetConfigOption(params) {
+      if (params.configId === "model" && params.value === "gemini-4-neon") {
+        return {
+          result: {
+            configOptions: [
+              { id: "model", category: "model", currentValue: "gemini-4-neon" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                currentValue: "medium",
+                options: ["low", "medium", "high"],
+              },
+            ],
+          },
+        };
+      }
+      if (params.configId === "model" && params.value === "gemini-4-stale") {
+        // Mismatched model in configOptions must NOT leak previous model's thought_level.
+        return {
+          result: {
+            configOptions: [
+              { id: "model", category: "model", currentValue: "gemini-4-neon" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                currentValue: "high",
+                options: ["low", "medium", "high"],
+              },
+            ],
+          },
+        };
+      }
+      if (params.configId === "thought_level" && params.value === "xhigh") {
+        return { error: { code: -32602, message: "unsupported thought_level xhigh" } };
+      }
+      return { result: {} };
+    },
+  });
+
+  const events: HarnessEvent[] = [];
+  const session = await adapter.openSession({
+    threadId: "t-effort-modes",
+    cwd: "/tmp",
+    resume: null,
+    selection: { provider: "antigravity", model: "gemini-4-neon", effort: null, speed: null, ultracode: false },
+    effortSource: "unspecified",
+    permissionMode: "ask",
+    suco: null,
+    onEvent: (e) => events.push(e),
+  });
+
+  const acp = fake.instances[0]!;
+  // effort === null skips sending thought_level, and records matching confirmed effort from modelRes.configOptions.
+  const initCalls = acp.calls.filter((c) => c.method === "session/set_config_option");
+  assert.deepEqual(
+    initCalls.map((c) => [c.params.configId, c.params.value]),
+    [["model", "gemini-4-neon"]],
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "medium", source: "provider_default" });
+
+  // Automatic source (`override_provider`) ignores INVALID_PARAMS and falls back to confirmed effort.
+  await session.setModel(
+    { provider: "antigravity", model: "gemini-4-neon", effort: "xhigh", speed: null, ultracode: false },
+    { effortSource: "override_provider" },
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "medium", source: "provider_default" });
+
+  // Mismatched model in configOptions never leaks another model's thought_level.
+  await session.setModel(
+    { provider: "antigravity", model: "gemini-4-stale", effort: null, speed: null, ultracode: false },
+    { effortSource: "unspecified" },
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: null, source: "unspecified" });
+
+  // Explicit source NEVER ignores INVALID_PARAMS, rolls back to previous model cleanly, and emits zero intermediate events.
+  await session.setModel(
+    { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+    { effortSource: "explicit" },
+  );
+  const eventsBeforeRollback = events.length;
+  await assert.rejects(
+    () =>
+      session.setModel(
+        { provider: "antigravity", model: "gemini-4-carbon", effort: "xhigh", speed: null, ultracode: false },
+        { effortSource: "explicit" },
+      ),
+    /unsupported thought_level xhigh/,
+  );
+  assert.equal(events.length, eventsBeforeRollback, "rollback emits no intermediate HarnessEvents");
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
+  const rollbackCalls = acp.calls.filter((c) => c.method === "session/set_config_option").slice(-2);
+  assert.deepEqual(
+    rollbackCalls.map((c) => [c.params.configId, c.params.value]),
+    [
+      ["model", "gemini-4-neon"],
+      ["thought_level", "high"],
+    ],
+  );
+});
+
+test("R1-3: setModel rejects explicit effort and rolls back when ACP lacks thought_level or model has empty efforts, while auto skips cleanly", async () => {
+  const { adapter, fake } = createAdapter({
+    onSetConfigOption(params) {
+      if (params.configId === "model" && params.value === "gemini-4-neon") {
+        return {
+          result: {
+            configOptions: [
+              { id: "model", category: "model", currentValue: "gemini-4-neon" },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                currentValue: "medium",
+                options: ["low", "medium", "high"],
+              },
+            ],
+          },
+        };
+      }
+      if (params.configId === "model" && params.value === "gemini-no-thought") {
+        // ACP advertises no thought_level option at all -> #supportsThoughtLevel becomes false.
+        return {
+          result: {
+            configOptions: [{ id: "model", category: "model", currentValue: "gemini-no-thought" }],
+          },
+        };
+      }
+      if (params.configId === "model" && params.value === "gemini-empty-thought") {
+        // ACP advertises thought_level with empty options -> #supportsThoughtLevel becomes false.
+        return {
+          result: {
+            configOptions: [
+              { id: "model", category: "model", currentValue: "gemini-empty-thought" },
+              { id: "thought_level", category: "thought_level", options: [] },
+            ],
+          },
+        };
+      }
+      if (params.configId === "model" && params.value === "gemini-pro-orchestrator") {
+        return {
+          result: {
+            configOptions: [{ id: "model", category: "model", currentValue: "gemini-pro-orchestrator" }],
+          },
+        };
+      }
+      return { result: {} };
+    },
+  });
+
+  const session = await adapter.openSession({
+    threadId: "t-r1-3",
+    cwd: "/tmp",
+    resume: null,
+    selection: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+    effortSource: "explicit",
+    permissionMode: "ask",
+    suco: null,
+    onEvent: () => {},
+  });
+  const acp = fake.instances[0]!;
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
+
+  // 1. Explicit effort rejected and rolled back when ACP configOptions omits thought_level (even if catalog unknown).
+  await assert.rejects(
+    () =>
+      session.setModel(
+        { provider: "antigravity", model: "gemini-no-thought", effort: "high", speed: null, ultracode: false },
+        { effortSource: "explicit" },
+      ),
+    /gemini-no-thought has no effort high/,
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
+  assert.deepEqual(
+    acp.calls
+      .filter((c) => c.method === "session/set_config_option")
+      .slice(-2)
+      .map((c) => [c.params.configId, c.params.value]),
+    [
+      ["model", "gemini-4-neon"],
+      ["thought_level", "high"],
+    ],
+  );
+
+  // 2. Explicit effort rejected and rolled back when ACP configOptions reports empty thought_level options.
+  await assert.rejects(
+    () =>
+      session.setModel(
+        { provider: "antigravity", model: "gemini-empty-thought", effort: "low", speed: null, ultracode: false },
+        { effortSource: "explicit" },
+      ),
+    /gemini-empty-thought has no effort low/,
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
+
+  // 3. Explicit effort rejected and rolled back on orchestrator model.
+  await assert.rejects(
+    () =>
+      session.setModel(
+        { provider: "antigravity", model: "gemini-pro-orchestrator", effort: "medium", speed: null, ultracode: false },
+        { effortSource: "explicit" },
+      ),
+    /gemini-pro-orchestrator has no effort medium/,
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: "high", source: "explicit" });
+
+  // 4. Automatic source (`override_provider`) skips cleanly without sending thought_level or throwing.
+  const callsBeforeAuto = acp.calls.length;
+  await session.setModel(
+    { provider: "antigravity", model: "gemini-no-thought", effort: "high", speed: null, ultracode: false },
+    { effortSource: "override_provider" },
+  );
+  assert.deepEqual(
+    acp.calls.slice(callsBeforeAuto).map((c) => [c.params.configId, c.params.value]),
+    [["model", "gemini-no-thought"]],
+  );
+  assert.deepEqual(session.resolvedEffort?.(), { effort: null, source: "unspecified" });
+});
+
+test("R2-1: AntigravityAdapter.openSession checks authorizeNative before session/new and initializeSettings", async () => {
+  let revoked = false;
+  let authChecks = 0;
+  const { adapter, fake } = createAdapter({
+    onInitialize() {
+      revoked = true;
+    },
+  });
+  await assert.rejects(
+    () =>
+      adapter.openSession({
+        threadId: "t-auth",
+        cwd: "/tmp",
+        resume: null,
+        selection: { provider: "antigravity", model: "gemini-4-hydrogen", effort: null, speed: null, ultracode: false },
+        permissionMode: "ask",
+        suco: null,
+        authorizeNative: () => {
+          authChecks++;
+          if (revoked) throw new Error("device revoked during initialize");
+        },
+        onEvent: () => {},
+      }),
+    /device revoked during initialize/,
+  );
+  assert.ok(authChecks >= 2, "authorizeNative must be checked before and after ACP initialize");
+  const methods = fake.instances[0]!.calls.map((c) => c.method);
+  assert.deepEqual(
+    methods.filter((m) => m !== "initialize"),
+    [],
+    "no session/new, session/set_config_option, or session/set_mode may be sent after revocation",
+  );
+
+  // Also cover revocation during `session/set_config_option("model")`: must NOT send `thought_level` or `session/set_mode`.
+  let revokedOnModel = false;
+  const { adapter: adapter2, fake: fake2 } = createAdapter({
+    onSetConfigOption(params) {
+      if (params.configId === "model") revokedOnModel = true;
+      return {
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: String(params.value ?? "") },
+            {
+              id: "thought_level",
+              category: "thought_level",
+              currentValue: "medium",
+              options: ["low", "medium", "high"],
+            },
+          ],
+        },
+      };
+    },
+  });
+  await assert.rejects(
+    () =>
+      adapter2.openSession({
+        threadId: "t-auth-model",
+        cwd: "/tmp",
+        resume: null,
+        selection: {
+          provider: "antigravity",
+          model: "gemini-4-hydrogen",
+          effort: "high",
+          speed: null,
+          ultracode: false,
+        },
+        permissionMode: "ask",
+        suco: null,
+        authorizeNative: () => {
+          if (revokedOnModel) throw new Error("device revoked during model set");
+        },
+        onEvent: () => {},
+      }),
+    /device revoked during model set/,
+  );
+  const calls2 = fake2.instances[0]!.calls;
+  assert.deepEqual(
+    calls2.map((c) => (c.method === "session/set_config_option" ? `config:${String(c.params.configId)}` : c.method)),
+    ["initialize", "session/new", "config:model", "session/close"],
+    "revocation during model set must block thought_level and session/set_mode and clean up via session/close",
+  );
+});
+
+test("AntigravitySession main turn and steer turn share AntigravityInputCompiler boundary rules", async () => {
+  const prompts: unknown[] = [];
+  let firstReply!: (r: unknown) => void;
+  let promptCount = 0;
+  let resolveFirstDispatched!: () => void;
+  const firstDispatched = new Promise<void>((resolve) => {
+    resolveFirstDispatched = resolve;
+  });
+  let resolveSecondDispatched!: () => void;
+  const secondDispatched = new Promise<void>((resolve) => {
+    resolveSecondDispatched = resolve;
+  });
+
+  const { adapter } = createAdapter({
+    onPrompt(params, ctx) {
+      promptCount++;
+      prompts.push(params.prompt);
+      if (promptCount === 1) {
+        firstReply = ctx.reply;
+        resolveFirstDispatched();
+      } else {
+        resolveSecondDispatched();
+        firstReply({ stopReason: "end_turn" });
+        ctx.notify(String(params.sessionId), {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "m-steer",
+          content: { type: "text", text: "OK" },
+        });
+        ctx.reply({ stopReason: "end_turn" });
+      }
+    },
+  });
+
+  const events: HarnessEvent[] = [];
+  const session = await adapter.openSession({
+    threadId: "t-skill-steer",
+    cwd: "/tmp",
+    resume: null,
+    selection: HYDROGEN_LOW,
+    permissionMode: "auto",
+    suco: null,
+    onEvent: (e) => events.push(e),
+  });
+
+  const nativeCheck = {
+    name: "check",
+    description: "Check",
+    argumentHint: null,
+    kind: "skill" as const,
+    source: "project",
+    identity: `file:${"a".repeat(32)}`,
+    handle: { kind: "native", disableModelInvocation: false },
+  };
+  const externalReview = {
+    name: "review",
+    description: "Review",
+    argumentHint: null,
+    kind: "skill" as const,
+    source: "project",
+    identity: `file:${"b".repeat(32)}`,
+    handle: { kind: "external_link", relativePath: ".agents/skills/review/SKILL.md", realPath: "/hub/review/SKILL.md" },
+  };
+
+  await session.startTurn({
+    inputId: "m1",
+    text: "$check.all run",
+    parts: [
+      { kind: "skill", mention: { start: 0, end: 6, name: "check" }, descriptor: nativeCheck },
+      { kind: "text", text: ".all run" },
+    ],
+    attachments: [],
+  });
+  await firstDispatched;
+
+  await session.steerTurn!({
+    inputId: "m2",
+    text: "Use $review.",
+    parts: [
+      { kind: "text", text: "Use " },
+      { kind: "skill", mention: { start: 4, end: 11, name: "review" }, descriptor: externalReview },
+      { kind: "text", text: "." },
+    ],
+    attachments: [],
+  });
+  await secondDispatched;
+  await waitFor(() => events.find((e) => e.type === "turn.completed"));
+
+  assert.deepEqual(prompts, [
+    [
+      { type: "text", text: "/check" },
+      { type: "text", text: "$check.all run" },
+    ],
+    [{ type: "text", text: "Use @.agents/skills/review/SKILL.md ." }],
+  ]);
+
+  await session.close();
 });

@@ -2396,12 +2396,14 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
     h.run({ type: "files.recordTouches", threadId: "pb", turnId: null, source: "tool", paths: ["src/auth.ts"] });
     await h.send("m1", "/compact", "pb");
     assert.equal(h.session().turns[0]?.text, "/compact", "a slash command stays the message's first word");
+    assert.equal(h.session().turns[0]?.conflictReminder, undefined);
     h.session().reply("done");
     await h.sessions.idle();
     await h.send("m2", "carry on", "pb");
+    assert.equal(h.session().turns[1]?.text, "carry on");
     assert.equal(
-      h.session().turns[1]?.text,
-      '[Suco: file src/auth.ts was recently modified by conversation "Fix login"]\n\ncarry on',
+      h.session().turns[1]?.conflictReminder,
+      '[Suco: file src/auth.ts was recently modified by conversation "Fix login"]',
     );
     assert.deepEqual(h.read.dueFileConflicts("pb"), []);
     assert.equal(h.read.dueFileConflicts("pa").length, 1, "the other side is told in its own next turn");
@@ -2409,6 +2411,7 @@ describe("parallel edits in the next message (PRD §4.9)", () => {
     await h.sessions.idle();
     await h.send("m3", "and again", "pb");
     assert.equal(h.session().turns[2]?.text, "and again", "told once");
+    assert.equal(h.session().turns[2]?.conflictReminder, undefined, "told once");
     const said = h
       .items("pb")
       .filter((i) => i.kind === "user_message")
@@ -3337,4 +3340,187 @@ test("SessionManager routes checklist.updated via turnsByNative (including /goal
     explanation: null,
   });
   assert.deepEqual(h.read.turn(sucoTurn1.id)?.checklist, staleBefore);
+});
+
+test("SessionManager resolves effortOverrides per turn, records appliedEffort/effortSource on turn.started, and resets non-clearable sessions on non-null -> null", async () => {
+  const h = await setup({
+    discovery: {
+      models: [
+        {
+          id: TEST_MODEL.model,
+          label: "Opus 5.5",
+          efforts: ["low", "medium", "high", "max"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: true,
+        },
+      ],
+      commands: [],
+      plugins: null,
+    },
+  });
+
+  // 1. No override: Claude model has unspecified default effort.
+  await h.send("m1", "turn 1");
+  assert.equal(h.session(0).selection.effort, null);
+  const t1 = h.read.activeTurn("t1")!;
+  assert.equal(t1.model.effort, null);
+  assert.equal(t1.appliedEffort, null);
+  assert.equal(t1.effortSource, "unspecified");
+  h.session(0).reply("ok 1");
+  await h.sessions.idle();
+
+  // 2. Setting a provider override applies on the next turn even though thread.model.effort stays null.
+  h.run({ type: "settings.update", patch: { effortOverrides: { claude: "high" } } });
+  await h.send("m2", "turn 2");
+  assert.equal(h.adapter.sessions.length, 1, "null -> non-null updates in place via setModel");
+  assert.equal(h.session(0).selection.effort, "high");
+  const t2 = h.read.activeTurn("t1")!;
+  assert.equal(t2.model.effort, null, "requested ModelSelection.effort remains null");
+  assert.equal(t2.appliedEffort, "high");
+  assert.equal(t2.effortSource, "override_provider");
+  h.session(0).reply("ok 2");
+  await h.sessions.idle();
+
+  // 3. Model-level override supersedes provider override.
+  h.run({
+    type: "settings.update",
+    patch: { effortOverrides: { [`claude/${TEST_MODEL.model}`]: "max" } },
+  });
+  await h.send("m3", "turn 3");
+  assert.equal(h.adapter.sessions.length, 1);
+  assert.equal(h.session(0).selection.effort, "max");
+  const t3 = h.read.activeTurn("t1")!;
+  assert.equal(t3.appliedEffort, "max");
+  assert.equal(t3.effortSource, "override_model");
+  h.session(0).reply("ok 3");
+  await h.sessions.idle();
+
+  // 4. Revoking both overrides returns effort to null: session cannot clear effort in place, so underlying session resets cleanly.
+  h.run({
+    type: "settings.update",
+    patch: { effortOverrides: { claude: null, [`claude/${TEST_MODEL.model}`]: null } },
+  });
+  await h.send("m4", "turn 4");
+  assert.equal(h.adapter.sessions.length, 2, "non-null -> null resets underlying session when canClearEffort is false");
+  assert.equal(h.session(0).closed, true);
+  assert.equal(h.session(1).input.resume, h.session(0).nativeThreadId, "re-opened session resumes native conversation");
+  assert.equal(h.session(1).selection.effort, null);
+  const t4 = h.read.activeTurn("t1")!;
+  assert.equal(t4.appliedEffort, null);
+  assert.equal(t4.effortSource, "unspecified");
+  h.session(1).reply("ok 4");
+  await h.sessions.idle();
+});
+
+test("R1-4: revoking effortOverrides during checkpoint save reopens side chat runtime and recomputes handoff for the new native session", async () => {
+  let resolveEntered!: () => void;
+  const checkpointEntered = new Promise<void>((resolve) => {
+    resolveEntered = resolve;
+  });
+  let releaseCheckpoint!: () => void;
+  const checkpointGate = new Promise<void>((resolve) => {
+    releaseCheckpoint = resolve;
+  });
+  let blockNextCheckpoint = false;
+  const projectDir = makeTempDir("suco-r1-4-");
+  cleanups.push(() => rmSync(projectDir, { recursive: true, force: true }));
+
+  const h = await setup({
+    discovery: {
+      models: [
+        {
+          id: TEST_MODEL.model,
+          label: "Opus 5.5",
+          efforts: ["low", "medium", "high"],
+          defaultEffort: null,
+          speeds: [],
+          isDefault: true,
+        },
+      ],
+      commands: [],
+      plugins: null,
+    },
+    checkpoints: {
+      save: async () => {
+        if (blockNextCheckpoint) {
+          blockNextCheckpoint = false;
+          resolveEntered();
+          await checkpointGate;
+        }
+        return true;
+      },
+    },
+  });
+
+  // Create a project-bound main thread with one completed turn so the side chat has main context to carry.
+  h.run({ type: "project.create", projectId: "p-r1-4", name: "Proj", path: projectDir });
+  h.run({ type: "thread.create", threadId: "main-1", projectId: "p-r1-4", title: "Main", ...THREAD_DEFAULTS });
+  await h.send("u1", "main context fact", "main-1");
+  const mainSession = h.session(0);
+  mainSession.reply("main reply fact");
+  await h.sessions.idle();
+  const mainTurns = h.read.turnsFrom("main-1");
+  const lastMainTurn = mainTurns.at(-1)!;
+  const lastMainItem = h.read.history("main-1", null, 100).items.at(-1)!;
+
+  // Enable a non-null provider effort override and open a side chat on main-1.
+  h.run({ type: "settings.update", patch: { effortOverrides: { claude: "high" } } });
+  h.run({
+    type: "side.open",
+    threadId: "side-1",
+    ownerThreadId: "main-1",
+    anchor: {
+      mainProvider: "claude",
+      mainNativeId: mainSession.nativeThreadId,
+      throughTurnId: lastMainTurn.id,
+      claudeMessageUuid: null,
+      codexLastTurnId: null,
+      throughOrdinal: lastMainItem.ordinal,
+      mainTurnRunning: false,
+      mainRunningPrompt: null,
+      runningTurnId: null,
+      mainRunningPartial: null,
+      contextAfter: null,
+    },
+  });
+
+  // Side chat turn 1 runs with override "high".
+  await h.send("s1", "side question 1", "side-1");
+  const sideSession1 = h.adapter.sessions.find((s) => s.input.threadId === "side-1")!;
+  assert.equal(sideSession1.selection.effort, "high");
+  sideSession1.reply("side answer 1");
+  await h.sessions.idle();
+
+  // Side chat turn 2 blocks inside checkpoints.save: revoke the override while checkpoint is in flight!
+  blockNextCheckpoint = true;
+  h.run({ type: "thread.sendMessage", threadId: "side-1", messageId: "s2", text: "side question 2" });
+  await checkpointEntered;
+
+  h.run({ type: "settings.update", patch: { effortOverrides: { claude: null } } });
+  releaseCheckpoint();
+  await h.sessions.idle();
+
+  // Runtime was reopened for the side chat with effort=null AND received freshly recomputed handoff bound to the NEW native session.
+  const sideSessions = h.adapter.sessions.filter((s) => s.input.threadId === "side-1");
+  assert.equal(sideSessions.length, 2, "side chat runtime reopened to clear non-null effort");
+  const sideSession2 = sideSessions[1]!;
+  assert.equal(sideSession1.closed, true);
+  assert.equal(sideSession2.selection.effort, null);
+  assert.notEqual(sideSession2.nativeThreadId, sideSession1.nativeThreadId);
+  assert.equal(sideSession2.turns.length, 1);
+  assert.ok(
+    sideSession2.turns[0]!.handoff,
+    "reopened side chat runtime must receive freshly recomputed handoff containing prior turns",
+  );
+  assert.match(
+    sideSession2.turns[0]!.handoff!.records.map((r) => r.text).join("\n"),
+    /side question 1/,
+    "recomputed handoff carries side chat turn 1 into the new native session",
+  );
+  const turn2 = h.read.activeTurn("side-1")!;
+  assert.equal(turn2.appliedEffort, null);
+  assert.equal(turn2.effortSource, "unspecified");
+  sideSession2.reply("side answer 2");
+  await h.sessions.idle();
 });

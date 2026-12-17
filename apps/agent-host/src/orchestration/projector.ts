@@ -255,8 +255,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       const insertTurn = db.prepare(
         `INSERT INTO turns (workspace_id, workspace_version, id, thread_id, ordinal, status, requested_by, model, native_turn_id, interrupt_requested_at,
            error, usage, created_at, started_at, completed_at, fresh_context, undone_at, conversation, handoff,
-           checklist, task_id, generation, guest, native_anchor)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+           checklist, task_id, generation, guest, native_anchor, applied_effort, effort_source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
       );
       for (const r of turns) {
         insertTurn.run(
@@ -282,6 +282,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
           r.checklist as string | null,
           r.guest as string | null,
           r.native_anchor as string | null,
+          (r.applied_effort as string | null) ?? null,
+          (r.effort_source as string | null) ?? null,
         );
       }
       const copied = turns.map((r) => r.id as string);
@@ -420,6 +422,23 @@ export function project(db: Database, event: OrchestrationEvent): void {
                       ? (merged.providerPermissionModes as Record<string, unknown>)
                       : {};
                   merged.providerPermissionModes = { ...baseModes, ...(value as Record<string, unknown>) };
+                } else if (
+                  key === "effortOverrides" &&
+                  value !== null &&
+                  typeof value === "object" &&
+                  !Array.isArray(value)
+                ) {
+                  const baseOverrides =
+                    merged.effortOverrides !== null &&
+                    typeof merged.effortOverrides === "object" &&
+                    !Array.isArray(merged.effortOverrides)
+                      ? { ...(merged.effortOverrides as Record<string, unknown>) }
+                      : {};
+                  for (const [overrideKey, overrideValue] of Object.entries(value as Record<string, unknown>)) {
+                    if (overrideValue === null) delete baseOverrides[overrideKey];
+                    else if (overrideValue !== undefined) baseOverrides[overrideKey] = overrideValue;
+                  }
+                  merged.effortOverrides = baseOverrides;
                 } else {
                   merged[key] = value;
                 }
@@ -534,9 +553,9 @@ export function project(db: Database, event: OrchestrationEvent): void {
       releaseEditPins(db, e.threadId, e.resources);
       db.prepare(
         `INSERT INTO queue_entries
-           (id, thread_id, text, resources, position, steering, paused_at, pause_reason, created_at, origin,
+           (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
             task_id, generation, message_references, guest, expected_permission_mode, skill_mentions)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
@@ -544,6 +563,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         JSON.stringify(e.resources),
         e.position,
         e.steering ? 1 : 0,
+        e.preparing ? 1 : 0,
         e.pausedAt,
         e.pauseReason,
         e.createdAt,
@@ -558,7 +578,10 @@ export function project(db: Database, event: OrchestrationEvent): void {
       return;
     }
     case "queue.edited":
-      db.prepare("UPDATE queue_entries SET text = ? WHERE id = ?").run(event.payload.text, event.payload.entryId);
+      db.prepare("UPDATE queue_entries SET text = ?, preparing = 0, prepare_id = NULL WHERE id = ?").run(
+        event.payload.text,
+        event.payload.entryId,
+      );
       if (event.payload.references) {
         db.prepare("UPDATE queue_entries SET message_references = ? WHERE id = ?").run(
           JSON.stringify(event.payload.references),
@@ -584,8 +607,21 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare("DELETE FROM queue_entries WHERE id = ?").run(event.payload.entryId);
       return;
     case "queue.steerRequested":
-      db.prepare("UPDATE queue_entries SET steering = 1, paused_at = NULL, pause_reason = NULL WHERE id = ?").run(
+      db.prepare(
+        "UPDATE queue_entries SET steering = 1, preparing = 0, prepare_id = NULL, paused_at = NULL, pause_reason = NULL WHERE id = ?",
+      ).run(event.payload.entryId);
+      return;
+    case "queue.prepareRequested":
+      db.prepare("UPDATE queue_entries SET preparing = 1, prepare_id = ? WHERE id = ? AND thread_id = ?").run(
+        event.payload.prepareId,
         event.payload.entryId,
+        event.payload.threadId,
+      );
+      return;
+    case "queue.prepareCancelled":
+      db.prepare("UPDATE queue_entries SET preparing = 0, prepare_id = NULL WHERE id = ? AND thread_id = ?").run(
+        event.payload.entryId,
+        event.payload.threadId,
       );
       return;
     case "queue.steerFailed":
@@ -596,11 +632,9 @@ export function project(db: Database, event: OrchestrationEvent): void {
       return;
     case "queue.paused":
       for (const id of event.payload.entryIds) {
-        db.prepare("UPDATE queue_entries SET paused_at = ?, pause_reason = ? WHERE id = ?").run(
-          event.payload.pausedAt,
-          event.payload.reason,
-          id,
-        );
+        db.prepare(
+          "UPDATE queue_entries SET paused_at = ?, pause_reason = ?, preparing = 0, prepare_id = NULL WHERE id = ?",
+        ).run(event.payload.pausedAt, event.payload.reason, id);
       }
       return;
     case "queue.resumed":
@@ -623,8 +657,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO turns (workspace_id, workspace_version, id, thread_id, ordinal, status, requested_by, model, fresh_context, native_turn_id,
            interrupt_requested_at, error, usage, created_at, started_at, completed_at, checklist, task_id, generation,
-           guest, expected_permission_mode)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           guest, expected_permission_mode, applied_effort, effort_source)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         t.workspaceId,
         t.workspaceVersion,
@@ -647,6 +681,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         t.generation,
         t.guest === null ? null : JSON.stringify(t.guest),
         t.expectedPermissionMode ?? null,
+        t.appliedEffort ?? null,
+        t.effortSource ?? null,
       );
       db.prepare("DELETE FROM queue_entries WHERE id = ?").run(event.payload.message.id);
       upsertItem(db, event.payload.message);
@@ -655,15 +691,34 @@ export function project(db: Database, event: OrchestrationEvent): void {
       if (t.freshContext) db.prepare("UPDATE threads SET context_clear_pending = 0 WHERE id = ?").run(t.threadId);
       return;
     }
-    case "turn.started":
+    case "turn.started": {
       // Events from before conversations were recorded: the one bound to the turn's provider at that point.
-      db.prepare(
-        `UPDATE turns SET status = 'running', native_turn_id = ?, started_at = ?,
-           conversation = coalesce(?, conversation, (SELECT p.native_thread_id FROM provider_threads p
-             WHERE p.thread_id = turns.thread_id AND p.provider = json_extract(turns.model, '$.provider')))
-         WHERE id = ?`,
-      ).run(event.payload.nativeTurnId, event.payload.startedAt, event.payload.conversation, event.payload.turnId);
+      const hasEffortRecord = event.payload.effortSource !== undefined || event.payload.appliedEffort !== undefined;
+      if (hasEffortRecord) {
+        db.prepare(
+          `UPDATE turns SET status = 'running', native_turn_id = ?, started_at = ?,
+             conversation = coalesce(?, conversation, (SELECT p.native_thread_id FROM provider_threads p
+               WHERE p.thread_id = turns.thread_id AND p.provider = json_extract(turns.model, '$.provider'))),
+             applied_effort = ?, effort_source = ?
+           WHERE id = ?`,
+        ).run(
+          event.payload.nativeTurnId,
+          event.payload.startedAt,
+          event.payload.conversation,
+          event.payload.appliedEffort ?? null,
+          event.payload.effortSource ?? null,
+          event.payload.turnId,
+        );
+      } else {
+        db.prepare(
+          `UPDATE turns SET status = 'running', native_turn_id = ?, started_at = ?,
+             conversation = coalesce(?, conversation, (SELECT p.native_thread_id FROM provider_threads p
+               WHERE p.thread_id = turns.thread_id AND p.provider = json_extract(turns.model, '$.provider')))
+           WHERE id = ?`,
+        ).run(event.payload.nativeTurnId, event.payload.startedAt, event.payload.conversation, event.payload.turnId);
+      }
       return;
+    }
     case "turn.handoffDelivered":
       db.prepare("UPDATE turns SET handoff = ?, conversation = coalesce(conversation, ?) WHERE id = ?").run(
         event.payload.handoff === null ? null : JSON.stringify(event.payload.handoff),
@@ -906,8 +961,8 @@ function copyRunningTurn(
   db.prepare(
     `INSERT INTO turns (workspace_id, workspace_version, id, thread_id, ordinal, status, requested_by, model, native_turn_id, interrupt_requested_at,
        error, usage, created_at, started_at, completed_at, fresh_context, undone_at, conversation, handoff, checklist,
-       task_id, generation, guest, native_anchor)
-     VALUES (?, ?, ?, ?, ?, 'interrupted', ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL)`,
+       task_id, generation, guest, native_anchor, applied_effort, effort_source)
+     VALUES (?, ?, ?, ?, ?, 'interrupted', ?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?, ?)`,
   ).run(
     turn.workspace_id as string,
     turn.workspace_version as number,
@@ -921,6 +976,8 @@ function copyRunningTurn(
     running.openedAt,
     turn.fresh_context as number,
     turn.guest as string | null,
+    (turn.applied_effort as string | null) ?? null,
+    (turn.effort_source as string | null) ?? null,
   );
   const insert = db.prepare(
     `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)

@@ -2,18 +2,23 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import {
   cutText,
   Effort,
+  type EffortSource,
   MAX_DELEGATION_DEPTH,
   MAX_GUEST_CHAIN,
   type ModelSelection,
   PermissionMode,
   ProviderId,
   type ProviderSnapshot,
+  resolveEffectiveDefaultEffort,
+  resolveExecutionEffort,
   TASK_MAX_LENGTH,
   type Task,
   TaskContextMode,
   OUTSIDE_LISTED_MAX,
   PARENT_REPORT_SUMMARY_MAX_LENGTH,
   type Thread,
+  type Turn,
+  UnsupportedEffortError,
   WRITE_SCOPE_MAX,
   WorkspaceMode,
 } from "@suco/protocol";
@@ -556,11 +561,14 @@ export class SucoTools {
   }
 
   #created(task: Task) {
+    const { effort, effortSource } = this.#taskExecution(task);
     return {
       taskId: task.id,
       childThreadId: task.childThreadId,
       status: task.status,
       generation: task.generation,
+      effort,
+      effortSource,
       next:
         task.status === "pending_approval"
           ? "Waiting for the user to approve the looser permission mode. End your turn now; Suco messages you when they decide."
@@ -603,9 +611,13 @@ export class SucoTools {
     const item = entry ? undefined : read.item(messageId);
     const guest = entry?.guest ?? (item?.kind === "user_message" ? item.guest : undefined);
     if (!guest) throw new ToolError(`the reply ${messageId} was withdrawn`);
+    const turn = item ? read.turn(item.turnId) : undefined;
+    const { effort, effortSource } = entry ? this.#expectedEffort(guest.model) : this.#effortForTurn(turn, guest.model);
     return {
       messageId,
       model: `${guest.model.provider}/${guest.model.model}`,
+      effort,
+      effortSource,
       status: entry ? "queued" : "started",
       inARow: guest.chain,
       next: "End your turn now. It replies here in this conversation once your turn ends and anything queued before it has run; do not repeat or summarize its reply.",
@@ -668,8 +680,21 @@ export class SucoTools {
     // An id the provider does not list may still be one it takes (Claude lists aliases, takes full ids): the
     // provider decides, and a refusal fails the child's turn with its own error, which the requester is told.
     if (!id) throw new ToolError(`name a model for ${target.provider}; models: ${models.map((m) => m.id).join(", ")}`);
-    if (target.effort && model && !model.efforts.includes(target.effort)) {
-      throw new ToolError(`${id} has no effort ${target.effort}; efforts: ${model.efforts.join(", ") || "none"}`);
+    try {
+      resolveExecutionEffort({
+        explicit: target.effort ?? null,
+        modelKnown: model !== undefined,
+        provider: target.provider,
+        model: id,
+        resolvedModel: model?.resolvedModel,
+        efforts: model?.efforts ?? [],
+        defaultEffort: model?.defaultEffort ?? null,
+        defaultEffortSource: model?.defaultEffortSource ?? null,
+        overrides: this.#orchestrator.readModel.settings().effortOverrides,
+      });
+    } catch (error) {
+      if (error instanceof UnsupportedEffortError) throw new ToolError(error.message);
+      throw error;
     }
     return { provider: target.provider, model: id, effort: target.effort ?? null, speed: null, ultracode: false };
   }
@@ -700,19 +725,24 @@ export class SucoTools {
     // The reply that settled this generation, not whatever was said there since; or the one a sync from before
     // reports replaced it named (still queued when Suco was updated).
     let reply = task.resultTurnId ? read.lastReply(task.childThreadId, task.resultTurnId) : null;
+    let replyTurnId: string | undefined;
     if (args.replyId) {
       const item = read.item(args.replyId);
       if (item?.threadId !== task.childThreadId || item.kind !== "assistant_message") {
         throw new ToolError(`reply ${args.replyId} is not one of task ${task.id}'s conversation`);
       }
       reply = item.text;
+      replyTurnId = item.turnId;
     }
+    const { model, effort, effortSource } = this.#taskExecution(task, replyTurnId);
     return {
       taskId: task.id,
       title: task.title,
       status: task.status,
       generation: task.generation,
-      model: `${task.target.provider}/${task.target.model}`,
+      model,
+      effort,
+      effortSource,
       childThreadId: task.childThreadId,
       result: reply === null ? null : cutText(reply, RESULT_MAX_CHARS, "…"),
       error: task.error,
@@ -832,7 +862,107 @@ export class SucoTools {
     };
   }
 
+  #expectedEffort(selection: ModelSelection): { effort: Effort | null; effortSource: EffortSource } {
+    const model = this.#providers.snapshot(selection.provider)?.models?.find((m) => m.id === selection.model);
+    const overrides = this.#orchestrator.readModel.settings().effortOverrides;
+    if (selection.effort !== null) {
+      return { effort: selection.effort, effortSource: "explicit" };
+    }
+    const resolved = resolveEffectiveDefaultEffort({
+      provider: selection.provider,
+      model: selection.model,
+      resolvedModel: model?.resolvedModel,
+      modelKnown: model !== undefined,
+      efforts: model?.efforts ?? [],
+      defaultEffort: model?.defaultEffort ?? null,
+      defaultEffortSource: model?.defaultEffortSource ?? null,
+      overrides,
+    });
+    return { effort: resolved.effort, effortSource: resolved.source };
+  }
+
+  #historicalEffort(selection: ModelSelection): { effort: Effort | null; effortSource: EffortSource } {
+    return selection.effort !== null
+      ? { effort: selection.effort, effortSource: "explicit" }
+      : { effort: null, effortSource: "unspecified" };
+  }
+
+  #effortForTurn(
+    turn: Turn | undefined,
+    fallbackSelection: ModelSelection,
+    allowExpected = true,
+  ): { effort: Effort | null; effortSource: EffortSource } {
+    if (turn && turn.effortSource !== undefined) {
+      return { effort: turn.appliedEffort ?? null, effortSource: turn.effortSource };
+    }
+    if (turn && turn.status !== "pending") {
+      // Already started or completed legacy turn without recorded effortSource: never rewrite history with current settings.
+      return this.#historicalEffort(turn.model);
+    }
+    return allowExpected
+      ? this.#expectedEffort(turn?.model ?? fallbackSelection)
+      : this.#historicalEffort(turn?.model ?? fallbackSelection);
+  }
+
+  #formatModel(selection: ModelSelection): string {
+    return `${selection.provider}/${selection.model}`;
+  }
+
+  #executionForTurn(
+    turn: Turn | undefined,
+    fallbackSelection: ModelSelection,
+    allowExpected = true,
+  ): { model: string; effort: Effort | null; effortSource: EffortSource } {
+    const selection = turn?.model ?? fallbackSelection;
+    return {
+      model: this.#formatModel(selection),
+      ...this.#effortForTurn(turn, fallbackSelection, allowExpected),
+    };
+  }
+
+  #taskExecution(
+    task: Task,
+    replyTurnId?: string,
+  ): { model: string; effort: Effort | null; effortSource: EffortSource } {
+    const read = this.#orchestrator.readModel;
+    if (replyTurnId !== undefined) {
+      const replyTurn = read.turn(replyTurnId);
+      return this.#executionForTurn(replyTurn, task.target, false);
+    }
+    if (task.status === "pending_approval") {
+      return { model: this.#formatModel(task.target), ...this.#expectedEffort(task.target) };
+    }
+    if (task.status === "denied") {
+      return { model: this.#formatModel(task.target), ...this.#historicalEffort(task.target) };
+    }
+    const child = read.thread(task.childThreadId);
+    const fallbackSelection = child?.model ?? task.target;
+    if (task.status === "running") {
+      const active = read.activeTurn(task.childThreadId);
+      if (active && active.taskId === task.id && active.generation === task.generation) {
+        return this.#executionForTurn(active, active.model, true);
+      }
+      const matching = read
+        .turnsFrom(task.childThreadId)
+        .filter((t) => t.taskId === task.id && t.generation === task.generation)
+        .at(-1);
+      if (matching) return this.#executionForTurn(matching, matching.model, true);
+      return { model: this.#formatModel(fallbackSelection), ...this.#expectedEffort(fallbackSelection) };
+    }
+    if (task.resultTurnId !== null) {
+      const resultTurn = read.turn(task.resultTurnId);
+      return this.#executionForTurn(resultTurn, task.resultModel ?? fallbackSelection, false);
+    }
+    const matching = read
+      .turnsFrom(task.childThreadId)
+      .filter((t) => t.taskId === task.id && t.generation === task.generation)
+      .at(-1);
+    if (matching) return this.#executionForTurn(matching, matching.model, false);
+    return { model: this.#formatModel(task.target), ...this.#historicalEffort(task.target) };
+  }
+
   #capabilities(thread: Thread) {
+    const overrides = this.#orchestrator.readModel.settings().effortOverrides;
     return {
       depth: thread.depth,
       maxDepth: MAX_DELEGATION_DEPTH,
@@ -844,7 +974,27 @@ export class SucoTools {
         .map((p) => ({
           provider: p.provider,
           state: p.status.state,
-          models: (p.models ?? []).map((m) => ({ id: m.id, label: m.label, efforts: m.efforts, default: m.isDefault })),
+          models: (p.models ?? []).map((m) => {
+            const effective = resolveEffectiveDefaultEffort({
+              provider: p.provider,
+              model: m.id,
+              resolvedModel: m.resolvedModel,
+              efforts: m.efforts,
+              defaultEffort: m.defaultEffort,
+              defaultEffortSource: m.defaultEffortSource ?? null,
+              overrides,
+            });
+            return {
+              id: m.id,
+              label: m.label,
+              efforts: m.efforts,
+              default: m.isDefault,
+              defaultEffort: m.defaultEffort,
+              defaultEffortSource: m.defaultEffortSource ?? null,
+              effectiveEffort: effective.effort,
+              effectiveEffortSource: effective.source,
+            };
+          }),
         })),
     };
   }

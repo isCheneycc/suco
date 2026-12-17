@@ -129,7 +129,6 @@ export class FakeAdapter implements HarnessAdapter {
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
-      skillPrefix: this.provider === "codex" ? "$" : "/",
       directGoalClear: this.provider === "codex",
       accent: this.provider === "claude" ? "primary" : "foreground",
       mcpStatus: true,

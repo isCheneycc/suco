@@ -475,4 +475,61 @@ describe("A-02: Host settings field isolation, conservative fallbacks, and versi
     assert.equal(inspected.settings.retention, "30");
     assert.equal(inspected.settings.onboarded, true);
   });
+
+  test("effortOverrides merges by key, deletes on null without leaving tombstones, isolates bad entries, and survives restart", () => {
+    const db = openDatabase(":memory:");
+    const o1 = new Orchestrator(db, { now: () => 1_000 });
+    o1.dispatch({
+      commandId: "e1",
+      command: { type: "settings.update", patch: { effortOverrides: { codex: "high" } } },
+    });
+    o1.dispatch({
+      commandId: "e2",
+      command: { type: "settings.update", patch: { effortOverrides: { "antigravity/gemini-4-neon": "xhigh" } } },
+    });
+    assert.deepEqual(o1.readModel.settings().effortOverrides, {
+      codex: "high",
+      "antigravity/gemini-4-neon": "xhigh",
+    });
+
+    // Null deletes the key cleanly with no `: null` tombstone left in the persisted JSON row.
+    o1.dispatch({
+      commandId: "e3",
+      command: { type: "settings.update", patch: { effortOverrides: { codex: null } } },
+    });
+    assert.deepEqual(o1.readModel.settings().effortOverrides, {
+      "antigravity/gemini-4-neon": "xhigh",
+    });
+    const stored = JSON.parse(
+      String((db.prepare("SELECT value FROM settings WHERE id = 1").get() as { value: string }).value),
+    ) as { effortOverrides: Record<string, unknown> };
+    assert.equal(Object.hasOwn(stored.effortOverrides, "codex"), false);
+    assert.deepEqual(stored.effortOverrides, { "antigravity/gemini-4-neon": "xhigh" });
+
+    // Restart recovery preserves effortOverrides.
+    const o2 = new Orchestrator(db, { now: () => 2_000 });
+    assert.deepEqual(o2.readModel.settings().effortOverrides, {
+      "antigravity/gemini-4-neon": "xhigh",
+    });
+
+    // Corrupt entry inside effortOverrides is isolated without tightening permissions or disabling providers.
+    db.prepare("UPDATE settings SET value = ? WHERE id = 1").run(
+      JSON.stringify({
+        schemaVersion: SETTINGS_SCHEMA_VERSION,
+        defaultPermissionMode: "auto",
+        disabledProviders: [],
+        effortOverrides: {
+          "antigravity/gemini-4-neon": "xhigh",
+          "codex/bad": "not-an-effort",
+        },
+      }),
+    );
+    const o3 = new Orchestrator(db, { now: () => 3_000 });
+    const inspected = o3.readModel.inspectSettings();
+    assert.equal(inspected.status, "partial");
+    assert.deepEqual(inspected.invalidFields, ["effortOverrides"]);
+    assert.deepEqual(inspected.settings.effortOverrides, { "antigravity/gemini-4-neon": "xhigh" });
+    assert.equal(inspected.settings.defaultPermissionMode, "auto");
+    assert.deepEqual(inspected.settings.disabledProviders, []);
+  });
 });

@@ -6,6 +6,10 @@ export interface EffectContext {
   /** Outbox row id; stable across retries, useful as an idempotency key towards external systems. */
   effectId: number;
   attempt: number;
+  maxAttempts?: number;
+  now?: number;
+  /** Timestamp when this outbox row first threw `EffectDeferred` in the current worker run, or `null`. */
+  firstDeferredAt?: number | null;
 }
 
 /**
@@ -193,7 +197,14 @@ export class EffectWorker {
     const handler = this.#handlers[row.kind];
     try {
       if (!handler) throw new Error(`no handler for effect kind "${row.kind}"`);
-      const commands = (await handler(JSON.parse(row.payload), { effectId: row.id, attempt })) ?? [];
+      const commands =
+        (await handler(JSON.parse(row.payload), {
+          effectId: row.id,
+          attempt,
+          maxAttempts: this.#maxAttempts,
+          now: this.#now(),
+          firstDeferredAt: this.#deferred.get(row.id) ?? null,
+        })) ?? [];
       // Clearing an environment or inline compensation may have already finalized or discarded this row.
       // A handler already in flight must not reintroduce old data or overwrite a terminal state.
       if (!this.#db.prepare("SELECT 1 FROM outbox WHERE id=? AND status='pending'").get(row.id)) {

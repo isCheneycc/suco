@@ -171,12 +171,12 @@ export function parseModelsOutput(stdout: string): ModelInfo[] {
 
   return ordered.map((item) => {
     const efforts = EFFORT_ORDER.filter((e) => item.efforts.has(e));
-    const defaultEffort: Effort | null = efforts.includes("high") ? "high" : (efforts[0] ?? null);
+    // `agy models` does not report a model's default effort; return null honestly and let the registry/middle layer enrich it.
     return {
       id: item.id,
       label: item.label,
       efforts,
-      defaultEffort,
+      defaultEffort: null,
       speeds: [],
       isDefault: item.id === defaultId,
     };

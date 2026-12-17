@@ -344,8 +344,14 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
       `task ${task.id} belongs to task ${bound.id}, still in progress: follow it up from that task's work`,
     );
   }
+  const {
+    resultModel: _prevModel,
+    resultAppliedEffort: _prevEffort,
+    resultEffortSource: _prevSource,
+    ...taskBase
+  } = task;
   const next: Task = {
-    ...task,
+    ...taskBase,
     generation: task.generation + 1,
     outerTaskId: turn?.taskId ?? null,
     outerGeneration: turn?.taskId ? turn.generation : null,
@@ -392,6 +398,7 @@ function queueFollowup(
     resources: [],
     position: (queueNow(ctx, child.id).at(-1)?.position ?? 0) + 1,
     steering: false,
+    preparing: false,
     pausedAt: null,
     pauseReason: null,
     origin: "agent",
@@ -618,6 +625,7 @@ export function reportToParent(command: Of<"thread.reportToParent">, ctx: Decide
     resources: [],
     position: (queue[0]?.position ?? 1) - 1,
     steering: false,
+    preparing: false,
     pausedAt: held ? now : null,
     pauseReason: held?.pauseReason ?? null,
     origin: "system",
@@ -704,13 +712,32 @@ function settle(
 ): EventDraft[] {
   const { readModel, now } = ctx;
   const reply = turnId === null ? null : readModel.lastReply(task.childThreadId, turnId);
+  const resultTurn = turnId === null ? undefined : readModel.turn(turnId);
+  const {
+    resultModel: _prevModel,
+    resultAppliedEffort: _prevEffort,
+    resultEffortSource: _prevSource,
+    ...taskBase
+  } = task;
+  const includeResultModel =
+    resultTurn !== undefined &&
+    (resultTurn.effortSource !== undefined ||
+      resultTurn.model.provider !== task.target.provider ||
+      resultTurn.model.model !== task.target.model);
   const done: Task = {
-    ...task,
+    ...taskBase,
     status,
     summary: reply === null ? null : summarize(reply),
     error: status === "failed" ? error : null,
     workMs: accumulatedWorkMs(task, workEndAt),
     resultTurnId: turnId,
+    ...(includeResultModel ? { resultModel: resultTurn.model } : {}),
+    ...(resultTurn?.effortSource !== undefined
+      ? {
+          resultAppliedEffort: resultTurn.appliedEffort ?? null,
+          resultEffortSource: resultTurn.effortSource,
+        }
+      : {}),
     updatedAt: now,
     completedAt: now,
   };
@@ -809,6 +836,7 @@ function wake(ctx: DecideContext, task: Task, why: WakeReason, hold = false): Ev
     resources: [],
     position: (queueNow(ctx, requester.id)[0]?.position ?? 1) - 1,
     steering: false,
+    preparing: false,
     pausedAt: hold ? now : null,
     pauseReason: hold ? "host_restarted" : null,
     origin: "system",
