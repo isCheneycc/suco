@@ -62,3 +62,7 @@ export interface Notification {
 
 /** JSON-RPC error code for "no active turn to steer" and other invalid requests. */
 export const INVALID_REQUEST = -32600;
+/** JSON-RPC error code when the server does not implement a method (e.g. older Codex without `plugin/installed`). */
+export const METHOD_NOT_FOUND = -32601;
+/** JSON-RPC error code when method parameters are rejected (e.g. unsupported `marketplaceKinds` filter). */
+export const INVALID_PARAMS = -32602;

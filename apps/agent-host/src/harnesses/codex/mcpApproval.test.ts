@@ -211,6 +211,7 @@ rl.on("line", (line) => {
       });
     case "skills/list":
       return reply({ data: [] });
+    case "plugin/installed":
     case "plugin/list":
       return reply({ marketplaces: [] });
     case "experimentalFeature/list":

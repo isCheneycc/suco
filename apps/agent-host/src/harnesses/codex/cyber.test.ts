@@ -248,7 +248,7 @@ rl.on("line", (line) => {
     });
   }
   if (msg.method === "skills/list") return reply({ data: [] });
-  if (msg.method === "plugin/list") return reply({ marketplaces: [] });
+  if (msg.method === "plugin/installed" || msg.method === "plugin/list") return reply({ marketplaces: [] });
   if (msg.method === "experimentalFeature/list") return reply({ data: [] });
   if (msg.method === "thread/start") return reply({ thread: { id: "th-account-switch" } });
   if (msg.method === "turn/start") {
@@ -487,7 +487,7 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "skills/list") return reply({ data: [] });
-  if (msg.method === "plugin/list") return reply({ marketplaces: [] });
+  if (msg.method === "plugin/installed" || msg.method === "plugin/list") return reply({ marketplaces: [] });
   if (msg.method === "experimentalFeature/list") return reply({ data: [{ name: "fast_mode", enabled: true }] });
   if (msg.method === "thread/start") return reply({ thread: { id: "th-race" } });
   if (msg.method === "turn/start") {

@@ -118,6 +118,7 @@ rl.on("line", (line) => {
       ];
       return reply({ data: [{ cwd, skills, errors: cwd === "/b" ? [{ path: "bad/SKILL.md", message: "missing name" }] : [] }] });
     }
+    case "plugin/installed":
     case "plugin/list":
       if (readMode() === "late_skills") return send({ id: msg.id, error: { code: -1, message: "plugins unavailable" } });
       if (readMode() === "hold_plugins") {

@@ -31,6 +31,8 @@ export interface AppServerOptions {
   processes: ProcessSupervisor;
   log: Log;
   clientVersion: string;
+  /** Invoked whenever the number of in-flight RPCs (outbound requests + inbound server requests) changes. */
+  onRpcChange?: (inFlightCount: number) => void;
 }
 
 interface Pending {
@@ -46,11 +48,13 @@ export class CodexAppServer {
   readonly #process: ManagedProcess;
   readonly #processes: ProcessSupervisor;
   readonly #log: Log;
+  readonly #onRpcChange: ((inFlightCount: number) => void) | undefined;
   readonly #pending = new Map<number, Pending>();
   readonly #listeners = new Set<(n: Notification) => void>();
   readonly #exitListeners = new Set<(reason: string) => void>();
   readonly #stderr: string[] = [];
   #nextId = 1;
+  #inFlightServerRequests = 0;
   #requestHandler: ServerRequestHandler | null = null;
   #exited = false;
 
@@ -58,6 +62,7 @@ export class CodexAppServer {
     this.#process = process;
     this.#processes = options.processes;
     this.#log = options.log;
+    this.#onRpcChange = options.onRpcChange;
     const { child } = process;
     createInterface({ input: child.stdout! }).on("line", (line) => this.#onLine(line));
     createInterface({ input: child.stderr! }).on("line", (line) => {
@@ -67,11 +72,13 @@ export class CodexAppServer {
     void process.exited.then(({ code, signal }) => {
       this.#exited = true;
       const reason = `codex app-server exited (${signal ?? `code ${code}`})${this.#stderrTail()}`;
+      const hadPending = this.#pending.size > 0;
       for (const p of this.#pending.values()) {
         clearTimeout(p.timer);
         p.reject(new Error(`${reason} before answering ${p.method}`));
       }
       this.#pending.clear();
+      if (hadPending) this.#notifyRpcChange();
       for (const listener of this.#exitListeners) listener(reason);
     });
   }
@@ -102,15 +109,26 @@ export class CodexAppServer {
     return !this.#exited;
   }
 
+  /** Number of unresolved outbound JSON-RPC requests plus active inbound server requests. */
+  get inFlightCount(): number {
+    return this.#pending.size + this.#inFlightServerRequests;
+  }
+
+  #notifyRpcChange(): void {
+    this.#onRpcChange?.(this.inFlightCount);
+  }
+
   request<T = unknown>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
     if (this.#exited) return Promise.reject(new Error(`codex app-server is not running (${method})`));
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
+        this.#notifyRpcChange();
         reject(new Error(`${method} timed out after ${timeoutMs} ms`));
       }, timeoutMs);
       this.#pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject, timer });
+      this.#notifyRpcChange();
       this.#send({ id, method, params });
     });
   }
@@ -228,6 +246,7 @@ export class CodexAppServer {
       if (!pending) return;
       this.#pending.delete(frame.id as number);
       clearTimeout(pending.timer);
+      this.#notifyRpcChange();
       if (frame.error)
         pending.reject(new RpcError(pending.method, frame.error.code ?? 0, frame.error.message ?? "error"));
       else pending.resolve(frame.result);
@@ -253,6 +272,8 @@ export class CodexAppServer {
       this.#send({ id: request.id, error: { code: -32601, message: "no handler" } });
       return;
     }
+    this.#inFlightServerRequests++;
+    this.#notifyRpcChange();
     try {
       const result = await this.#requestHandler(request);
       if (result === CODEX_SERVER_REQUEST_HANDLED) return;
@@ -262,6 +283,9 @@ export class CodexAppServer {
         id: request.id,
         error: { code: -32000, message: error instanceof Error ? error.message : String(error) },
       });
+    } finally {
+      this.#inFlightServerRequests--;
+      this.#notifyRpcChange();
     }
   }
 

@@ -66,7 +66,14 @@ import {
 } from "./archive.ts";
 import { CODEX_SERVER_REQUEST_HANDLED, CodexAppServer, RpcError } from "./appServer.ts";
 import { agentMessagePhaseOf, CODEX_NON_BLOCKING_TIMEOUT_MS, codexGoal, CodexThreadMapper } from "./mapping.ts";
-import { INVALID_REQUEST, type Notification, type ServerRequest, type UserInput } from "./protocol.ts";
+import {
+  INVALID_PARAMS,
+  INVALID_REQUEST,
+  METHOD_NOT_FOUND,
+  type Notification,
+  type ServerRequest,
+  type UserInput,
+} from "./protocol.ts";
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
@@ -79,6 +86,8 @@ const TIER_FEATURES: Record<string, string> = { priority: "fast_mode", ultrafast
 const CLOSE_CALL_TIMEOUT_MS = 5000;
 /** Default bound for one-off lightweight completion turns (conversation titles). */
 const COMPLETE_TIMEOUT_MS = 30_000;
+/** Default idle timeout before stopping the shared `codex app-server` when no work is active. */
+const DEFAULT_IDLE_SERVER_MS = 60_000;
 const COMPLETE_INSTRUCTIONS = "Reply with plain text only. Do not run any tools.";
 async function bounded(call: Promise<unknown>): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
@@ -143,6 +152,8 @@ export interface CodexAdapterOptions {
   completeTimeoutMs?: number;
   /** Optional timeout override for non-blocking `user_input` auto-resolve (defaults to 120_000 ms). */
   nonBlockingTimeoutMs?: number;
+  /** Idle timeout (ms) before closing the shared `codex app-server` when no work is active; 0 disables (defaults to 60_000 ms). */
+  idleServerMs?: number;
 }
 
 interface CompleteMessageBuffer {
@@ -197,6 +208,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #options: CodexAdapterOptions;
   readonly #now: () => number;
   readonly #completeTimeoutMs: number;
+  readonly #idleServerMs: number;
   readonly #sessions = new Map<string, CodexSession>();
   readonly #completes = new Map<string, PendingCodexComplete>();
   /** Last known goal per native thread, so idle close / reopen preserves the round count (`iterations`). */
@@ -213,6 +225,13 @@ export class CodexAdapter implements HarnessAdapter {
   // Queued native work and completions still opening must not outlive close().
   #lifetime = new AbortController();
   #server: Promise<CodexAppServer> | null = null;
+  #liveServer: CodexAppServer | null = null;
+  #idleTimer: NodeJS.Timeout | null = null;
+  /** An intentional idle close in progress: `#ensureServer()`, `restart()`, and `close()` wait for it. */
+  #idleClosing: Promise<void> | null = null;
+  #closingAdapter = false;
+  #activeOps = 0;
+  readonly #intentionalExits = new WeakSet<CodexAppServer>();
   /** A restart in progress: new sessions wait for it, other callers share it. */
   #restarting: Promise<void> | null = null;
   /** App-servers a restart set out to end and has not confirmed gone yet. */
@@ -228,14 +247,85 @@ export class CodexAdapter implements HarnessAdapter {
     this.#discoverPromise = null;
   }
 
+  #cancelIdleTimer(): void {
+    if (this.#idleTimer) {
+      clearTimeout(this.#idleTimer);
+      this.#idleTimer = null;
+    }
+  }
+
+  #isIdle(server: CodexAppServer): boolean {
+    return (
+      this.#idleServerMs > 0 &&
+      !this.#closingAdapter &&
+      this.#idleClosing === null &&
+      this.#restarting === null &&
+      this.#sessions.size === 0 &&
+      this.#completes.size === 0 &&
+      this.#nativeWork.size === 0 &&
+      this.#closing.size === 0 &&
+      this.#detecting === null &&
+      this.#discoverPromise === null &&
+      this.#activeOps === 0 &&
+      this.#dying.size === 0 &&
+      server.alive &&
+      server.inFlightCount === 0
+    );
+  }
+
+  #scheduleIdleCloseIfReady(): void {
+    const expectedServer = this.#server;
+    const server = this.#liveServer;
+    if (!expectedServer || !server || !this.#isIdle(server)) return;
+    if (this.#idleTimer) return;
+    const timer = setTimeout(() => {
+      if (this.#idleTimer === timer) this.#idleTimer = null;
+      this.#closeIdleServer(server, expectedServer);
+    }, this.#idleServerMs);
+    timer.unref();
+    this.#idleTimer = timer;
+  }
+
+  #closeIdleServer(server: CodexAppServer, expectedServer: Promise<CodexAppServer>): void {
+    if (this.#server !== expectedServer || this.#liveServer !== server || !this.#isIdle(server)) return;
+    this.#cancelIdleTimer();
+    this.#server = null;
+    this.#liveServer = null;
+    this.#intentionalExits.add(server);
+    const closing = (async () => {
+      try {
+        await server.close();
+      } catch (error) {
+        this.#options.log("codex: idle app-server close failed", error);
+      }
+    })().finally(() => {
+      if (this.#idleClosing === closing) this.#idleClosing = null;
+    });
+    this.#idleClosing = closing;
+  }
+
+  async #withServerOp<T>(work: () => Promise<T>): Promise<T> {
+    this.#activeOps++;
+    this.#cancelIdleTimer();
+    try {
+      return await work();
+    } finally {
+      this.#activeOps--;
+      this.#scheduleIdleCloseIfReady();
+    }
+  }
+
   constructor(options: CodexAdapterOptions) {
     this.#options = options;
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
-    this.skillDiscovery = new CodexSkillDiscovery(async (cwd) => {
-      const server = await this.#ensureServer();
-      return server.request("skills/list", { cwds: [cwd], forceReload: true });
-    });
+    this.#idleServerMs = options.idleServerMs ?? DEFAULT_IDLE_SERVER_MS;
+    this.skillDiscovery = new CodexSkillDiscovery((cwd) =>
+      this.#withServerOp(async () => {
+        const server = await this.#ensureServer();
+        return server.request("skills/list", { cwds: [cwd], forceReload: true });
+      }),
+    );
   }
 
   ruleFiles(input: RuleFileInput): Promise<RuleFile[]> {
@@ -270,6 +360,8 @@ export class CodexAdapter implements HarnessAdapter {
     // Always invalidate the cached model catalog on re-detection: a workspace switch or server-side entitlement
     // change can occur even when `account/read` reports the same type/email/planType.
     this.#invalidateCatalog();
+    this.#activeOps++;
+    this.#cancelIdleTimer();
     const work = (async (): Promise<DetectionResult> => {
       let checkingAccount = false;
       try {
@@ -330,6 +422,8 @@ export class CodexAdapter implements HarnessAdapter {
     this.#detecting = tracked;
     void tracked.finally(() => {
       if (this.#detecting === tracked) this.#detecting = null;
+      this.#activeOps--;
+      this.#scheduleIdleCloseIfReady();
     });
     return work;
   }
@@ -363,11 +457,35 @@ export class CodexAdapter implements HarnessAdapter {
     return resolved.parts;
   }
 
+  /**
+   * Lists installed plugins via `plugin/installed` to avoid pulling the entire remote marketplace catalog
+   * (~120+ MB via unfiltered `plugin/list`). Falls back to local-only `plugin/list` only when the server
+   * reports `-32601` (Method not found), and never calls unfiltered `plugin/list`.
+   */
+  async #listInstalledPlugins(server: CodexAppServer): Promise<unknown> {
+    try {
+      return await server.request("plugin/installed", { cwds: [] });
+    } catch (error) {
+      if (!(error instanceof RpcError) || error.code !== METHOD_NOT_FOUND) throw error;
+      try {
+        return await server.request("plugin/list", { cwds: [], marketplaceKinds: ["local"] });
+      } catch (fallbackError) {
+        if (fallbackError instanceof RpcError && fallbackError.code === INVALID_PARAMS) {
+          this.#options.log("codex plugin/list local fallback unsupported", fallbackError);
+          return { marketplaces: [] };
+        }
+        throw fallbackError;
+      }
+    }
+  }
+
   discover(): Promise<ProviderDiscovery> {
     const epoch = this.#catalogEpoch;
     if (this.#discoverPromise && this.#discoverPromise.epoch === epoch) {
       return this.#discoverPromise.promise;
     }
+    this.#activeOps++;
+    this.#cancelIdleTimer();
     const promise = (async (): Promise<ProviderDiscovery> => {
       try {
         const server = await this.#ensureServer();
@@ -387,7 +505,7 @@ export class CodexAdapter implements HarnessAdapter {
             return globalSkills;
           }),
           server.request("model/list", { includeHidden: false }),
-          server.request("plugin/list", { cwds: [] }),
+          this.#listInstalledPlugins(server),
           // Whether the account may use each speed tier; without it a tier's availability stays unknown.
           server.request("experimentalFeature/list", { limit: 500 }).catch((error: unknown) => {
             this.#options.log("codex experimentalFeature/list failed", error);
@@ -414,6 +532,8 @@ export class CodexAdapter implements HarnessAdapter {
       }
     })().finally(() => {
       if (this.#discoverPromise?.promise === promise) this.#discoverPromise = null;
+      this.#activeOps--;
+      this.#scheduleIdleCloseIfReady();
     });
     this.#discoverPromise = { epoch, promise };
     return promise;
@@ -460,9 +580,11 @@ export class CodexAdapter implements HarnessAdapter {
 
   async readQuota(): Promise<Quota> {
     try {
-      const server = await this.#ensureServer();
-      const result = obj(await server.request("account/rateLimits/read", null));
-      return codexQuota(result.rateLimits, this.#now());
+      return await this.#withServerOp(async () => {
+        const server = await this.#ensureServer();
+        const result = obj(await server.request("account/rateLimits/read", null));
+        return codexQuota(result.rateLimits, this.#now());
+      });
     } catch (error) {
       return { state: "unavailable", message: message(error), updatedAt: this.#now() };
     }
@@ -475,6 +597,7 @@ export class CodexAdapter implements HarnessAdapter {
 
   /** Serialize by source id, including side forks. A failed operation never poisons later requests. */
   async #serial<T>(id: string, work: () => Promise<T>): Promise<T> {
+    this.#cancelIdleTimer();
     const previous = this.#nativeWork.get(id);
     const lifetime = this.#lifetime.signal;
     const result = (async () => {
@@ -494,6 +617,7 @@ export class CodexAdapter implements HarnessAdapter {
       return await result;
     } finally {
       if (this.#nativeWork.get(id) === tail) this.#nativeWork.delete(id);
+      this.#scheduleIdleCloseIfReady();
     }
   }
 
@@ -537,46 +661,48 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async #open(input: OpenSessionInput): Promise<SessionRuntime> {
-    input.authorizeNative?.();
-    const server = await this.#ensureServer();
-    const settings = await this.resolveSelectionFresh(input.selection, {
-      requireCyber: false,
-      effortSource: input.effortSource,
-      overrides: input.effortOverrides,
-    });
-    const common = codexThreadParams(input, settings);
-    if (input.side) return this.#openSide(server, input, common);
-    let resumed: unknown;
-    if (input.resume) {
-      resumed = await useConversation(
+    return this.#withServerOp(async () => {
+      input.authorizeNative?.();
+      const server = await this.#ensureServer();
+      const settings = await this.resolveSelectionFresh(input.selection, {
+        requireCyber: false,
+        effortSource: input.effortSource,
+        overrides: input.effortOverrides,
+      });
+      const common = codexThreadParams(input, settings);
+      if (input.side) return this.#openSide(server, input, common);
+      let resumed: unknown;
+      if (input.resume) {
+        resumed = await useConversation(
+          server,
+          input.resume,
+          "thread/resume",
+          { threadId: input.resume, ...common, excludeTurns: true },
+          this.archiveOwnership,
+          input,
+        );
+      }
+      const result = obj(input.resume ? resumed : await server.request("thread/start", common));
+      const threadId = str(obj(result.thread).id);
+      if (input.resume && threadId !== input.resume) throw new Error("Codex did not resume the requested thread");
+      if (!threadId) throw new Error("codex did not return a thread id");
+      const session = new CodexSession(
+        this,
         server,
-        input.resume,
-        "thread/resume",
-        { threadId: input.resume, ...common, excludeTurns: true },
-        this.archiveOwnership,
+        threadId,
         input,
+        resumed ? (this.#goalRounds.get(threadId) ?? null) : null,
+        null,
+        {
+          nonBlockingTimeoutMs: this.#options.nonBlockingTimeoutMs,
+          now: this.#now,
+        },
       );
-    }
-    const result = obj(input.resume ? resumed : await server.request("thread/start", common));
-    const threadId = str(obj(result.thread).id);
-    if (input.resume && threadId !== input.resume) throw new Error("Codex did not resume the requested thread");
-    if (!threadId) throw new Error("codex did not return a thread id");
-    const session = new CodexSession(
-      this,
-      server,
-      threadId,
-      input,
-      resumed ? (this.#goalRounds.get(threadId) ?? null) : null,
-      null,
-      {
-        nonBlockingTimeoutMs: this.#options.nonBlockingTimeoutMs,
-        now: this.#now,
-      },
-    );
-    this.#sessions.set(threadId, session);
-    // Codex keeps a goal with the conversation: one set before is still there.
-    if (resumed) void session.loadGoal();
-    return session;
+      this.#sessions.set(threadId, session);
+      // Codex keeps a goal with the conversation: one set before is still there.
+      if (resumed) void session.loadGoal();
+      return session;
+    });
   }
 
   /**
@@ -689,102 +815,104 @@ export class CodexAdapter implements HarnessAdapter {
    * disabled at the provider execution layer. Picks the lightest discovered model and lowest effort when omitted.
    */
   async complete(prompt: string, options?: CompleteOptions): Promise<string> {
-    const { signal } = this.#lifetime;
-    await this.#restarting?.catch(() => {});
-    signal.throwIfAborted();
-    const server = await this.#ensureServer();
-    signal.throwIfAborted();
-    const { model, effort, serviceTier } = await this.#resolveCompleteOptions(options);
-    signal.throwIfAborted();
-    const timeoutMs = this.#completeTimeoutMs;
-    const cwd = this.#ensureCompleteCwd();
-    const config = await this.#completeThreadConfig(server, cwd, effort, timeoutMs);
-    signal.throwIfAborted();
-    const started = obj(
-      await server.request(
-        "thread/start",
-        {
-          ephemeral: true,
-          cwd,
-          model,
-          serviceTier,
-          approvalPolicy: "untrusted",
-          approvalsReviewer: "user",
-          sandbox: "read-only",
-          environments: [],
-          config,
-          developerInstructions: COMPLETE_INSTRUCTIONS,
-        },
-        timeoutMs,
-      ),
-    );
-    signal.throwIfAborted();
-    const threadId = str(obj(started.thread).id);
-    if (!threadId) throw new Error("codex did not return a thread id for completion");
-
-    let entry!: PendingCodexComplete;
-    const done = new Promise<string>((resolve, reject) => {
-      entry = {
-        server,
-        threadId,
-        turnId: null,
-        messages: new Map(),
-        aborted: false,
-        settled: false,
-        resolve: (text) => {
-          if (entry.settled) return;
-          entry.settled = true;
-          resolve(text);
-        },
-        reject: (error) => {
-          if (entry.settled) return;
-          entry.settled = true;
-          reject(error);
-        },
-      };
-    });
-    // Prevent unhandled rejection if `done` settles before we await it (e.g. server exit during turn/start).
-    done.catch(() => {});
-    this.#completes.set(threadId, entry);
-
-    let timedOut = false;
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      timer = setTimeout(() => {
-        timedOut = true;
-        entry.reject(new Error(`codex completion timed out after ${timeoutMs} ms`));
-      }, timeoutMs);
-      timer.unref();
-      const turnRes = obj(
+    return this.#withServerOp(async () => {
+      const { signal } = this.#lifetime;
+      await this.#restarting?.catch(() => {});
+      signal.throwIfAborted();
+      const server = await this.#ensureServer();
+      signal.throwIfAborted();
+      const { model, effort, serviceTier } = await this.#resolveCompleteOptions(options);
+      signal.throwIfAborted();
+      const timeoutMs = this.#completeTimeoutMs;
+      const cwd = this.#ensureCompleteCwd();
+      const config = await this.#completeThreadConfig(server, cwd, effort, timeoutMs);
+      signal.throwIfAborted();
+      const started = obj(
         await server.request(
-          "turn/start",
+          "thread/start",
           {
-            threadId,
-            input: [{ type: "text", text: prompt, text_elements: [] }],
+            ephemeral: true,
+            cwd,
             model,
-            effort,
-            summary: "none",
             serviceTier,
             approvalPolicy: "untrusted",
             approvalsReviewer: "user",
-            sandboxPolicy: { type: "readOnly", networkAccess: false },
+            sandbox: "read-only",
             environments: [],
+            config,
+            developerInstructions: COMPLETE_INSTRUCTIONS,
           },
           timeoutMs,
         ),
       );
-      entry.turnId ??= str(obj(turnRes.turn).id);
-      return await done;
-    } finally {
-      clearTimeout(timer);
-      this.#completes.delete(threadId);
-      if ((timedOut || entry.aborted) && entry.turnId && server.alive) {
-        await bounded(server.request("turn/interrupt", { threadId, turnId: entry.turnId }));
+      signal.throwIfAborted();
+      const threadId = str(obj(started.thread).id);
+      if (!threadId) throw new Error("codex did not return a thread id for completion");
+
+      let entry!: PendingCodexComplete;
+      const done = new Promise<string>((resolve, reject) => {
+        entry = {
+          server,
+          threadId,
+          turnId: null,
+          messages: new Map(),
+          aborted: false,
+          settled: false,
+          resolve: (text) => {
+            if (entry.settled) return;
+            entry.settled = true;
+            resolve(text);
+          },
+          reject: (error) => {
+            if (entry.settled) return;
+            entry.settled = true;
+            reject(error);
+          },
+        };
+      });
+      // Prevent unhandled rejection if `done` settles before we await it (e.g. server exit during turn/start).
+      done.catch(() => {});
+      this.#completes.set(threadId, entry);
+
+      let timedOut = false;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        timer = setTimeout(() => {
+          timedOut = true;
+          entry.reject(new Error(`codex completion timed out after ${timeoutMs} ms`));
+        }, timeoutMs);
+        timer.unref();
+        const turnRes = obj(
+          await server.request(
+            "turn/start",
+            {
+              threadId,
+              input: [{ type: "text", text: prompt, text_elements: [] }],
+              model,
+              effort,
+              summary: "none",
+              serviceTier,
+              approvalPolicy: "untrusted",
+              approvalsReviewer: "user",
+              sandboxPolicy: { type: "readOnly", networkAccess: false },
+              environments: [],
+            },
+            timeoutMs,
+          ),
+        );
+        entry.turnId ??= str(obj(turnRes.turn).id);
+        return await done;
+      } finally {
+        clearTimeout(timer);
+        this.#completes.delete(threadId);
+        if ((timedOut || entry.aborted) && entry.turnId && server.alive) {
+          await bounded(server.request("turn/interrupt", { threadId, turnId: entry.turnId }));
+        }
+        if (server.alive) {
+          await bounded(server.request("thread/unsubscribe", { threadId }));
+        }
       }
-      if (server.alive) {
-        await bounded(server.request("thread/unsubscribe", { threadId }));
-      }
-    }
+    });
   }
 
   #ensureCompleteCwd(): string {
@@ -876,6 +1004,7 @@ export class CodexAdapter implements HarnessAdapter {
    * sessions are dropped without a word: the Host has already detached them. The next session starts a new one.
    */
   restart(): Promise<void> {
+    this.#cancelIdleTimer();
     // One at a time: a second caller shares the first one's outcome instead of finding nothing left to end.
     this.#restarting ??= this.#restart().finally(() => {
       this.#restarting = null;
@@ -884,6 +1013,7 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async #restart(): Promise<void> {
+    this.#cancelIdleTimer();
     this.#invalidateCatalog();
     for (const session of this.#sessions.values()) session.abandon();
     this.#sessions.clear();
@@ -891,9 +1021,12 @@ export class CodexAdapter implements HarnessAdapter {
       this.#completes.delete(threadId);
       complete.reject(new Error("codex app-server restarted"));
     }
-    const server = await this.#server?.catch(() => null);
+    const pendingServer = this.#server;
     this.#server = null;
+    this.#liveServer = null;
+    const server = await pendingServer?.catch(() => null);
     if (server) this.#dying.add(server);
+    await this.#idleClosing;
     // An app-server a failed attempt could not end is tried again, until it is gone.
     for (const dying of this.#dying) {
       if (!(await dying.kill())) throw new Error("the codex app-server or a command it ran is still running");
@@ -902,6 +1035,8 @@ export class CodexAdapter implements HarnessAdapter {
   }
 
   async close(): Promise<void> {
+    this.#closingAdapter = true;
+    this.#cancelIdleTimer();
     const reason = new Error("codex adapter closed");
     this.#lifetime.abort(reason);
     this.#invalidateCatalog();
@@ -911,10 +1046,17 @@ export class CodexAdapter implements HarnessAdapter {
     }
     try {
       for (const session of this.#sessions.values()) await session.close();
-      const server = await this.#server?.catch(() => null);
+      const pendingServer = this.#server;
       this.#server = null;
-      await server?.close();
+      this.#liveServer = null;
+      const server = await pendingServer?.catch(() => null);
+      if (server) {
+        this.#intentionalExits.add(server);
+        await server.close();
+      }
+      await this.#idleClosing;
     } finally {
+      this.#closingAdapter = false;
       this.#removeCompleteCwd();
       this.#lifetime = new AbortController();
     }
@@ -934,38 +1076,73 @@ export class CodexAdapter implements HarnessAdapter {
 
   forget(threadId: string): void {
     this.#sessions.delete(threadId);
+    this.#scheduleIdleCloseIfReady();
   }
 
   /** Tracks a closing session until it is done (see `#closing`). */
   closing(threadId: string, done: Promise<void>): void {
+    this.#cancelIdleTimer();
     const tracked = done.finally(() => {
       if (this.#closing.get(threadId) === tracked) this.#closing.delete(threadId);
+      this.#scheduleIdleCloseIfReady();
     });
     this.#closing.set(threadId, tracked);
   }
 
   #ensureServer(): Promise<CodexAppServer> {
+    this.#cancelIdleTimer();
+    const lifetime = this.#lifetime.signal;
+    if (lifetime.aborted) {
+      return Promise.reject(lifetime.reason instanceof Error ? lifetime.reason : new Error("codex adapter closed"));
+    }
     if (this.#server) return this.#server;
     const executable = this.#executable;
     if (!executable) return Promise.reject(new Error("codex is not available (run detect first)"));
-    const starting = (async () => {
+    const waitIdleClose = this.#idleClosing;
+    let starting!: Promise<CodexAppServer>;
+    starting = (async () => {
+      if (waitIdleClose) {
+        await waitIdleClose;
+        lifetime.throwIfAborted();
+        if (this.#server !== starting) throw new Error("codex app-server startup cancelled");
+      }
+      const currentExec = this.#executable;
+      if (!currentExec) throw new Error("codex is not available (run detect first)");
       const path = await this.#options.path();
+      lifetime.throwIfAborted();
       const server = await CodexAppServer.start({
-        executable,
+        executable: currentExec,
         env: { ...process.env, PATH: path },
         processes: this.#options.processes,
         log: this.#options.log,
         clientVersion: this.#options.clientVersion,
+        onRpcChange: (inFlight) => {
+          if (inFlight > 0) this.#cancelIdleTimer();
+          else this.#scheduleIdleCloseIfReady();
+        },
       });
+      if (lifetime.aborted || this.#server !== starting) {
+        this.#intentionalExits.add(server);
+        await server.close();
+        lifetime.throwIfAborted();
+        throw new Error("codex app-server startup superseded");
+      }
+      this.#liveServer = server;
       // Everything is tied to this app-server: an old one still exiting must not touch a newer one's sessions.
       server.onNotification((n) => this.#route(n, server));
       server.setServerRequestHandler((request) => this.#routeRequest(request, server));
       server.onExit((reason) => {
-        this.#options.log(reason);
+        const intentional = this.#intentionalExits.has(server);
+        if (!intentional) this.#options.log(reason);
         if (this.#server === starting) {
           this.#server = null;
-          this.#invalidateCatalog();
+          if (this.#liveServer === server) this.#liveServer = null;
+          this.#cancelIdleTimer();
+          if (!intentional) this.#invalidateCatalog();
+        } else if (this.#liveServer === server) {
+          this.#liveServer = null;
         }
+        if (intentional) return;
         for (const session of this.#sessions.values()) {
           if (session.server === server) session.fail(reason); // fail() deletes; Map iteration allows that
         }
@@ -975,6 +1152,7 @@ export class CodexAdapter implements HarnessAdapter {
           complete.reject(new Error(reason));
         }
       });
+      this.#scheduleIdleCloseIfReady();
       return server;
     })();
     this.#server = starting;

@@ -1,5 +1,6 @@
 // NSH bridge. Selection follows the main view synchronously, including before effects run on an owner change.
 import { computed, signal, untracked, windowSize } from "nsh";
+import { addProtectedConversations } from "./conversations.ts";
 import { deviceCache } from "./host.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
 import { layout, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
@@ -71,4 +72,22 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
   }
   if (changed) stacks.set(next);
 }
+
+// Protect the main view conversation and any open side chat / delegation conversation tabs from LRU eviction.
+addProtectedConversations(() => {
+  const ids: string[] = [];
+  const main = untracked(ownerId);
+  if (main !== null) ids.push(main);
+  const visible = untracked(visibleConversation);
+  if (visible) ids.push(visible.threadId);
+  const current = untracked(workbench);
+  if (current?.open) {
+    for (const tab of current.tabs) {
+      const id = conversationId(tab);
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
+});
+
 deviceCache.onClear(() => stacks.set(new Map()));

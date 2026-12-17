@@ -3,11 +3,12 @@
 // that arrive while a page loads are held and applied on top of it. A snapshot reset reloads the threads that
 // were loaded and still exist. A failed load stays failed until the user retries.
 import { signal, untracked } from "nsh";
+import { CONVERSATION_CACHE_LIMIT, ProtectedLruOrder } from "./boundedCache.ts";
 import { createHistoryLoader } from "./historyLoader.ts";
 import { RequestError } from "../services/connection.ts";
 import { connection } from "../services/host.ts";
 import { applyConversationEvent, type ConversationState, prependHistory } from "./conversation.ts";
-import { onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
+import { deviceCache, liveSessions, onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
 
 const PAGE = 100;
 
@@ -20,6 +21,48 @@ export type ConversationLoad =
 /** By thread id. */
 export const conversations = signal<ReadonlyMap<string, ConversationLoad>>(new Map());
 
+const cacheOrder = new ProtectedLruOrder();
+const protectedSources = new Set<() => Iterable<string>>();
+
+/** Registers a provider of thread IDs currently visible in UI views (main view, side chat, workbench) that must never be evicted. */
+export function addProtectedConversations(source: () => Iterable<string>): () => void {
+  protectedSources.add(source);
+  return () => protectedSources.delete(source);
+}
+
+function collectProtectedIds(extraId?: string): Set<string> {
+  const ids = new Set<string>();
+  if (extraId) ids.add(extraId);
+  for (const source of protectedSources) {
+    for (const id of source()) ids.add(id);
+  }
+  for (const [id, session] of untracked(liveSessions)) {
+    if (session.state !== "closed" || session.stop !== null || session.goal?.status === "active") ids.add(id);
+  }
+  const state = untracked(orchestration);
+  for (const id of state.activeTurns.keys()) ids.add(id);
+  for (const [id, requests] of state.pendingRequests) {
+    if (requests.length > 0) ids.add(id);
+  }
+  for (const [id, entries] of state.queues) {
+    if (entries.length > 0) ids.add(id);
+  }
+  return ids;
+}
+
+function isProtectedLoad(id: string, load: ConversationLoad, protectedIds: ReadonlySet<string>): boolean {
+  return protectedIds.has(id) || load.status === "loading" || (load.status === "ready" && load.loadingOlder);
+}
+
+function pruneMap(
+  entries: ReadonlyMap<string, ConversationLoad>,
+  extraProtectedId?: string,
+): ReadonlyMap<string, ConversationLoad> {
+  const protectedIds = collectProtectedIds(extraProtectedId);
+  return cacheOrder.prune(entries, (id, value) => isProtectedLoad(id, value, protectedIds), CONVERSATION_CACHE_LIMIT)
+    .next;
+}
+
 const history = createHistoryLoader(
   (threadId) => connection.request("thread.history", { threadId, beforeOrdinal: null, limit: PAGE }),
   {
@@ -30,20 +73,36 @@ const history = createHistoryLoader(
   },
 );
 
-function set(threadId: string, value: ConversationLoad | null) {
+function set(threadId: string, value: ConversationLoad | null, touch = true) {
   const next = new Map(untracked(conversations));
-  if (value) next.set(threadId, value);
-  else next.delete(threadId);
-  conversations.set(next);
+  if (value) {
+    if (touch) cacheOrder.touch(threadId);
+    next.set(threadId, value);
+    conversations.set(pruneMap(next, threadId));
+  } else {
+    cacheOrder.delete(threadId);
+    next.delete(threadId);
+    conversations.set(next);
+  }
 }
 
 /** Loads the thread's latest page the first time it is opened. A failed load waits for `retryConversation`. */
 export function openConversation(threadId: string): void {
-  if (!untracked(conversations).has(threadId)) void history.load(threadId);
+  cacheOrder.touch(threadId);
+  const current = untracked(conversations);
+  if (!current.has(threadId)) {
+    void history.load(threadId);
+    return;
+  }
+  const pruned = pruneMap(current, threadId);
+  if (pruned !== current) conversations.set(pruned);
 }
 
 export function retryConversation(threadId: string): void {
-  if (conversations().get(threadId)?.status === "failed") void history.load(threadId);
+  if (conversations().get(threadId)?.status === "failed") {
+    cacheOrder.touch(threadId);
+    void history.load(threadId);
+  }
 }
 
 export function prefetchConversation(threadId: string): void {
@@ -80,15 +139,22 @@ onOrchestrationEvent((event) => {
     changed ??= new Map(untracked(conversations));
     changed.set(threadId, { ...value, state });
   }
-  if (changed) conversations.set(changed);
+  if (changed) conversations.set(pruneMap(changed));
 });
 
 // Events may have been skipped: what is loaded can no longer be trusted. Threads the snapshot still has reload;
 // the others are gone.
 onOrchestrationReset(() => {
-  const loaded = [...conversations().keys()];
+  const loaded = [...untracked(conversations).keys()];
+  cacheOrder.clear();
   conversations.set(new Map());
   history.reset();
-  const threads = orchestration().threads;
+  const threads = untracked(orchestration).threads;
   for (const threadId of loaded) if (threads.has(threadId)) void history.load(threadId);
+});
+
+deviceCache.onClear(() => {
+  cacheOrder.clear();
+  conversations.set(new Map());
+  history.reset();
 });

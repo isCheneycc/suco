@@ -59,6 +59,12 @@ import { childNoticeText } from "../../stores/childNotice.ts";
 import { displayCommand, toolIconKind, toolIsMono, toolLabel } from "../../stores/toolDisplay.ts";
 import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
+import {
+  CharBudgetLruCache,
+  DOCUMENT_CACHE_MAX_CHARS,
+  DOCUMENT_CACHE_MAX_ENTRIES,
+  DOCUMENT_CACHE_MAX_ITEM_CHARS,
+} from "../../stores/boundedCache.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
@@ -176,9 +182,12 @@ export function markdownStyles(): TextViewStyles {
   return MARKDOWN_STYLES;
 }
 
-/** Bounded memo cache of parsed + transformed `TextViewDocument` instances to avoid re-parsing on virtual list recycle or theme change. */
-const DOCUMENT_CACHE_MAX = 256;
-const documentCache = new Map<string, TextViewDocument>();
+/** Bounded memo cache of parsed + transformed `TextViewDocument` instances constrained by entry count and total character budget. */
+const documentCache = new CharBudgetLruCache<TextViewDocument>({
+  maxEntries: DOCUMENT_CACHE_MAX_ENTRIES,
+  maxChars: DOCUMENT_CACHE_MAX_CHARS,
+  maxItemChars: DOCUMENT_CACHE_MAX_ITEM_CHARS,
+});
 
 export function cachedMarkdownDocument(text: string, files: boolean): TextViewDocument {
   const key = `${files ? "1" : "0"}\0${text}`;
@@ -186,20 +195,7 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
 }
 
 function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDocument {
-  const cached = documentCache.get(key);
-  if (cached) {
-    // Refresh recency for simple LRU eviction.
-    documentCache.delete(key);
-    documentCache.set(key, cached);
-    return cached;
-  }
-  const transformed = parse();
-  if (documentCache.size >= DOCUMENT_CACHE_MAX) {
-    const oldest = documentCache.keys().next().value;
-    if (oldest !== undefined) documentCache.delete(oldest);
-  }
-  documentCache.set(key, transformed);
-  return transformed;
+  return documentCache.getOrCreate(key, key.length, parse);
 }
 
 /** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */

@@ -4,6 +4,7 @@ import type { GitChanges, Thread } from "@suco/protocol";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { createWorkspaceWatches } from "../../stores/workspaceWatches.ts";
+import { CHANGES_CACHE_LIMIT, ProtectedLruOrder } from "../../stores/boundedCache.ts";
 import { LatestRequests, touchAffectsThread } from "../../stores/changes.ts";
 import { forgetNotes, type NoteState } from "../../stores/diffNotes.ts";
 import { changeBindings, createDiffData } from "../../stores/diffData.ts";
@@ -30,7 +31,12 @@ export type ChangesLoad =
 
 const changesLoads = signal<ReadonlyMap<string, ChangesLoad>>(new Map());
 const latest = new LatestRequests();
-export const changesOf = (threadId: string) => changesLoads().get(threadId);
+const cacheOrder = new ProtectedLruOrder();
+export const changesOf = (threadId: string) => {
+  const load = changesLoads().get(threadId);
+  if (load) cacheOrder.touch(threadId);
+  return load;
+};
 export const diffData = createDiffData({
   change: ({ threadId, workspaceId, path }) => connection.request("git.fileChange", { threadId, workspaceId, path }),
   diff: ({ threadId, workspaceId, path, oldPath }) =>
@@ -45,8 +51,33 @@ export function fileQuery(thread: Thread, path: string) {
     : null;
 }
 
+function isProtectedLoad(threadId: string, load: ChangesLoad): boolean {
+  return subscriptions.has(threadId) || load.status === "loading" || (load.status === "ready" && load.refreshing);
+}
+
+function pruneChangesLoads(extraProtectedId?: string): void {
+  const current = untracked(changesLoads);
+  const { next, evicted } = cacheOrder.prune(
+    current,
+    (id, load) => id === extraProtectedId || isProtectedLoad(id, load),
+    CHANGES_CACHE_LIMIT,
+  );
+  if (evicted.length === 0) return;
+  for (const id of evicted) latest.forget(id);
+  changesLoads.set(next);
+}
+
 function setLoad(threadId: string, load: ChangesLoad) {
-  changesLoads.set(new Map(untracked(changesLoads)).set(threadId, load));
+  cacheOrder.touch(threadId);
+  const base = new Map(untracked(changesLoads));
+  base.set(threadId, load);
+  const { next, evicted } = cacheOrder.prune(
+    base,
+    (id, entry) => id === threadId || isProtectedLoad(id, entry),
+    CHANGES_CACHE_LIMIT,
+  );
+  for (const id of evicted) latest.forget(id);
+  changesLoads.set(next);
 }
 
 export function readFailure(error: unknown): ReadFailure {
@@ -148,6 +179,7 @@ export function watchChanges(thread: () => Thread): void {
     const t = untracked(thread);
     if (!untracked(orchestration).threads.has(t.id)) return;
     bindings.track(t);
+    cacheOrder.touch(t.id);
     const lease = subscriptions.get(t.id) ?? { count: 0, stop: untracked(() => subscribe(t)) };
     lease.count++;
     subscriptions.set(t.id, lease);
@@ -155,6 +187,7 @@ export function watchChanges(thread: () => Thread): void {
       if (--lease.count > 0) return;
       subscriptions.delete(t.id);
       untracked(lease.stop);
+      untracked(() => pruneChangesLoads());
     });
   });
 }
@@ -166,6 +199,7 @@ export const noteState = signal<NoteState>({ drafts: new Map(), editors: new Map
 const bindings = changeBindings((id) => {
   watches.forget(id);
   latest.forget(id);
+  cacheOrder.delete(id);
   const next = new Map(untracked(changesLoads));
   next.delete(id);
   changesLoads.set(next);
@@ -182,6 +216,7 @@ deviceCache.onClear(() => {
   watches.clear();
   bindings.clear();
   latest.clear();
+  cacheOrder.clear();
   diffData.clear();
   changesLoads.set(new Map());
   noteState.set({ drafts: new Map(), editors: new Map() });

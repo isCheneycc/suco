@@ -1,0 +1,455 @@
+import assert from "node:assert/strict";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "node:test";
+import { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { openDatabase } from "../../storage/db.ts";
+import { makeTempDir } from "../../temp.ts";
+import { CodexAdapter } from "./adapter.ts";
+
+interface FakeCodexConfig {
+  pluginMode?: "installed" | "fallback_local" | "fallback_invalid_params" | "installed_error";
+  quotaDelayMs?: number;
+  exitDelayMs?: number;
+}
+
+interface RecordedEvent {
+  type: "start" | "eof" | "exit" | "rpc";
+  pid: number;
+  at: number;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()!();
+  }
+});
+
+function setupFakeCodex(initial: FakeCodexConfig, options: { idleServerMs?: number } = {}) {
+  const dir = makeTempDir("suco-codex-lifecycle-test-");
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+  const configFile = join(dir, "config.json");
+  const eventsFile = join(dir, "events.jsonl");
+  const binPath = join(dir, "codex");
+  writeFileSync(configFile, JSON.stringify(initial));
+
+  const script = `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+
+const configFile = ${JSON.stringify(configFile)};
+const eventsFile = ${JSON.stringify(eventsFile)};
+
+if (process.argv[2] === "--version") {
+  console.log("codex-cli 0.177.1");
+  process.exit(0);
+}
+if (process.argv[2] !== "app-server") {
+  process.exit(1);
+}
+
+const readConfig = () => JSON.parse(fs.readFileSync(configFile, "utf8"));
+const record = (entry) => fs.appendFileSync(eventsFile, JSON.stringify({ pid: process.pid, at: Date.now(), ...entry }) + "\\n");
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+
+record({ type: "start" });
+
+let threadSeq = 0;
+let exiting = false;
+
+const beginExit = (trigger) => {
+  if (exiting) return;
+  exiting = true;
+  record({ type: "eof", method: trigger });
+  const delay = readConfig().exitDelayMs ?? 0;
+  if (delay > 0) {
+    setTimeout(() => {
+      record({ type: "exit" });
+      process.exit(0);
+    }, delay);
+  } else {
+    record({ type: "exit" });
+    process.exit(0);
+  }
+};
+
+process.on("SIGTERM", () => beginExit("SIGTERM"));
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  record({ type: "rpc", method: msg.method, params: msg.params });
+
+  const reply = (result) => send({ id: msg.id, result });
+  const fail = (code, message) => send({ id: msg.id, error: { code, message } });
+  const cfg = readConfig();
+
+  switch (msg.method) {
+    case "initialize":
+      return reply({ userAgent: "fake-codex" });
+    case "account/read":
+      return reply({ account: { type: "chatgpt", email: "dev@example.com", planType: "pro" } });
+    case "skills/list":
+      return reply({ data: [] });
+    case "model/list":
+      return reply({
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            displayName: "GPT-6.2 Sol",
+            supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+            defaultReasoningEffort: "high",
+            serviceTiers: [{ id: "priority", name: "Fast" }],
+            isDefault: true,
+          },
+        ],
+      });
+    case "experimentalFeature/list":
+      return reply({ data: [{ name: "fast_mode", enabled: true }] });
+    case "plugin/installed": {
+      const mode = cfg.pluginMode ?? "installed";
+      if (mode === "fallback_local" || mode === "fallback_invalid_params") {
+        return fail(-32601, "Method not found");
+      }
+      if (mode === "installed_error") {
+        return fail(-32000, "plugin store failed");
+      }
+      return reply({
+        marketplaces: [
+          {
+            name: "openai-primary-runtime",
+            plugins: [
+              {
+                id: "documents@openai-primary-runtime",
+                name: "documents",
+                version: null,
+                localVersion: "1.2.3",
+                installed: true,
+                enabled: true,
+                interface: { displayName: "Documents" },
+              },
+              {
+                id: "disabled@openai-primary-runtime",
+                name: "disabled",
+                version: "1.0.0",
+                installed: true,
+                enabled: false,
+                interface: { displayName: "Disabled" },
+              },
+              {
+                id: "uninstalled@openai-primary-runtime",
+                name: "uninstalled",
+                version: "1.0.0",
+                installed: false,
+                enabled: true,
+                interface: { displayName: "Uninstalled" },
+              },
+            ],
+          },
+        ],
+      });
+    }
+    case "plugin/list": {
+      const mode = cfg.pluginMode ?? "installed";
+      if (mode === "fallback_invalid_params") {
+        return fail(-32602, "unknown field marketplaceKinds");
+      }
+      return reply({
+        marketplaces: [
+          {
+            name: "local-marketplace",
+            plugins: [
+              {
+                id: "local-doc@local",
+                name: "local-doc",
+                version: "2.0.0",
+                installed: true,
+                enabled: true,
+                interface: { displayName: "Local Doc" },
+              },
+            ],
+          },
+        ],
+      });
+    }
+    case "account/rateLimits/read": {
+      const delay = cfg.quotaDelayMs ?? 0;
+      const answer = () =>
+        reply({
+          rateLimits: {
+            primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+          },
+        });
+      if (delay > 0) setTimeout(answer, delay);
+      else answer();
+      return;
+    }
+    case "thread/start":
+      return reply({ thread: { id: "thread-" + process.pid + "-" + (++threadSeq) } });
+    case "thread/unsubscribe":
+      return reply({});
+    default:
+      return reply({});
+  }
+});
+
+rl.on("close", () => beginExit("eof"));
+`;
+
+  writeFileSync(binPath, script);
+  chmodSync(binPath, 0o755);
+
+  const logs: unknown[][] = [];
+  const db = openDatabase(":memory:");
+  const processes = new ProcessSupervisor(db, () => {});
+  const adapter = new CodexAdapter({
+    processes,
+    log: (...parts) => logs.push(parts),
+    path: async () => `${dir}:${process.env.PATH ?? ""}`,
+    clientVersion: "0.1.0",
+    ...(options.idleServerMs !== undefined ? { idleServerMs: options.idleServerMs } : {}),
+  });
+
+  cleanups.push(async () => {
+    await adapter.close();
+    await processes.stopAll();
+    db.close();
+  });
+
+  const readEvents = (): RecordedEvent[] => {
+    try {
+      return readFileSync(eventsFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as RecordedEvent);
+    } catch {
+      return [];
+    }
+  };
+
+  const setConfig = (next: FakeCodexConfig) => writeFileSync(configFile, JSON.stringify(next));
+
+  return { adapter, processes, logs, readEvents, setConfig };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 3000, intervalMs = 15): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  assert.fail(`condition was not met within ${timeoutMs} ms`);
+}
+
+describe("CodexAdapter plugin discovery (P0)", () => {
+  test("uses plugin/installed and never calls plugin/list on supported Codex", async () => {
+    const { adapter, readEvents } = setupFakeCodex({ pluginMode: "installed" }, { idleServerMs: 0 });
+    assert.equal((await adapter.detect()).state, "ready");
+    const discovery = await adapter.discover();
+
+    assert.deepEqual(discovery.plugins, [
+      { id: "documents@openai-primary-runtime", name: "Documents", version: "1.2.3" },
+    ]);
+    const rpcs = readEvents().filter((e) => e.type === "rpc");
+    assert.ok(rpcs.some((e) => e.method === "plugin/installed" && Array.isArray(e.params?.cwds)));
+    assert.equal(
+      rpcs.some((e) => e.method === "plugin/list"),
+      false,
+    );
+  });
+
+  test("falls back to local-only plugin/list when plugin/installed returns -32601", async () => {
+    const { adapter, readEvents } = setupFakeCodex({ pluginMode: "fallback_local" }, { idleServerMs: 0 });
+    assert.equal((await adapter.detect()).state, "ready");
+    const discovery = await adapter.discover();
+
+    assert.deepEqual(discovery.plugins, [{ id: "local-doc@local", name: "Local Doc", version: "2.0.0" }]);
+    const pluginLists = readEvents().filter((e) => e.type === "rpc" && e.method === "plugin/list");
+    assert.equal(pluginLists.length, 1);
+    assert.deepEqual(pluginLists[0]!.params, { cwds: [], marketplaceKinds: ["local"] });
+  });
+
+  test("returns empty plugins and never calls unfiltered plugin/list when local fallback returns -32602", async () => {
+    const { adapter, logs, readEvents } = setupFakeCodex(
+      { pluginMode: "fallback_invalid_params" },
+      { idleServerMs: 0 },
+    );
+    assert.equal((await adapter.detect()).state, "ready");
+    const discovery = await adapter.discover();
+
+    assert.deepEqual(discovery.plugins, []);
+    assert.equal(discovery.models.length, 1);
+    const pluginLists = readEvents().filter((e) => e.type === "rpc" && e.method === "plugin/list");
+    assert.equal(pluginLists.length, 1);
+    assert.deepEqual(pluginLists[0]!.params, { cwds: [], marketplaceKinds: ["local"] });
+    assert.ok(logs.some((entry) => String(entry[0]).includes("local fallback unsupported")));
+  });
+
+  test("propagates non -32601 plugin/installed errors without falling back to plugin/list", async () => {
+    const { adapter, readEvents } = setupFakeCodex({ pluginMode: "installed_error" }, { idleServerMs: 0 });
+    assert.equal((await adapter.detect()).state, "ready");
+    await assert.rejects(adapter.discover(), /plugin store failed/);
+    assert.equal(
+      readEvents().some((e) => e.type === "rpc" && e.method === "plugin/list"),
+      false,
+    );
+  });
+});
+
+describe("CodexAdapter idle app-server recycling (P2)", () => {
+  test("closes idle server after timeout, logs no crash, and preserves cached model catalog on reopen", async () => {
+    const { adapter, processes, logs, readEvents } = setupFakeCodex({}, { idleServerMs: 80 });
+    assert.equal((await adapter.detect()).state, "ready");
+    const discovery = await adapter.discover();
+    assert.equal(discovery.models.length, 1);
+    assert.equal(processes.runningCount, 1);
+
+    const firstStart = readEvents().find((e) => e.type === "start");
+    assert.ok(firstStart);
+
+    await waitFor(
+      () => processes.runningCount === 0 && readEvents().some((e) => e.type === "exit" && e.pid === firstStart.pid),
+    );
+    assert.equal(
+      logs.some((entry) => String(entry[0]).includes("codex app-server exited")),
+      false,
+    );
+
+    const modelListBeforeReopen = readEvents().filter((e) => e.type === "rpc" && e.method === "model/list").length;
+    const session = await adapter.openSession({
+      threadId: "suco-reopen",
+      cwd: "/tmp",
+      resume: null,
+      selection: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: "priority", ultracode: false },
+      permissionMode: "auto",
+      suco: null,
+      onEvent: () => {},
+    });
+    assert.equal(processes.runningCount, 1);
+    const starts = readEvents().filter((e) => e.type === "start");
+    assert.equal(starts.length, 2);
+    assert.notEqual(starts[1]!.pid, firstStart.pid);
+    // Reopening used the preserved `#models` catalog without triggering another `discover()`.
+    assert.equal(
+      readEvents().filter((e) => e.type === "rpc" && e.method === "model/list").length,
+      modelListBeforeReopen,
+    );
+
+    await session.close();
+    await waitFor(
+      () => processes.runningCount === 0 && readEvents().some((e) => e.type === "exit" && e.pid === starts[1]!.pid),
+    );
+  });
+
+  test("active sessions prevent idle close and closing the last session re-arms the idle timer", async () => {
+    const { adapter, processes, readEvents } = setupFakeCodex({}, { idleServerMs: 80 });
+    assert.equal((await adapter.detect()).state, "ready");
+    await adapter.discover();
+
+    const s1 = await adapter.openSession({
+      threadId: "suco-s1",
+      cwd: "/tmp",
+      resume: null,
+      selection: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
+      permissionMode: "auto",
+      suco: null,
+      onEvent: () => {},
+    });
+    const s2 = await adapter.openSession({
+      threadId: "suco-s2",
+      cwd: "/tmp",
+      resume: null,
+      selection: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
+      permissionMode: "auto",
+      suco: null,
+      onEvent: () => {},
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(processes.runningCount, 1);
+    assert.equal(readEvents().filter((e) => e.type === "exit").length, 0);
+
+    await s1.close();
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    assert.equal(processes.runningCount, 1);
+    assert.equal(readEvents().filter((e) => e.type === "exit").length, 0);
+
+    await s2.close();
+    await waitFor(() => processes.runningCount === 0 && readEvents().filter((e) => e.type === "exit").length === 1);
+  });
+
+  test("in-flight RPC prevents idle close and recycles once RPC completes", async () => {
+    const { adapter, processes, readEvents } = setupFakeCodex({ quotaDelayMs: 220 }, { idleServerMs: 70 });
+    assert.equal((await adapter.detect()).state, "ready");
+
+    const quota = await adapter.readQuota();
+    assert.equal(quota.state, "ok");
+    assert.equal(processes.runningCount, 1);
+    assert.equal(readEvents().filter((e) => e.type === "start").length, 1);
+    assert.equal(readEvents().filter((e) => e.type === "exit").length, 0);
+
+    await waitFor(() => processes.runningCount === 0 && readEvents().filter((e) => e.type === "exit").length === 1);
+  });
+
+  test("concurrent requests arriving during idle close wait for shutdown and share one rebuilt server", async () => {
+    const { adapter, processes, readEvents } = setupFakeCodex({ exitDelayMs: 150 }, { idleServerMs: 60 });
+    assert.equal((await adapter.detect()).state, "ready");
+    await adapter.discover();
+
+    const firstPid = readEvents().find((e) => e.type === "start")!.pid;
+    // Wait until the idle close has initiated shutdown on the old server, while it is still exiting.
+    await waitFor(() => readEvents().some((e) => e.type === "eof" && e.pid === firstPid));
+    assert.equal(
+      readEvents().some((e) => e.type === "exit" && e.pid === firstPid),
+      false,
+    );
+
+    const [quota, session] = await Promise.all([
+      adapter.readQuota(),
+      adapter.openSession({
+        threadId: "suco-concurrent",
+        cwd: "/tmp",
+        resume: null,
+        selection: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
+        permissionMode: "auto",
+        suco: null,
+        onEvent: () => {},
+      }),
+    ]);
+
+    assert.equal(quota.state, "ok");
+    assert.equal(processes.runningCount, 1);
+    const events = readEvents();
+    const starts = events.filter((e) => e.type === "start");
+    assert.equal(starts.length, 2);
+    const secondPid = starts[1]!.pid;
+    assert.notEqual(secondPid, firstPid);
+
+    const firstExitIndex = events.findIndex((e) => e.type === "exit" && e.pid === firstPid);
+    const secondStartIndex = events.findIndex((e) => e.type === "start" && e.pid === secondPid);
+    assert.ok(firstExitIndex >= 0 && secondStartIndex > firstExitIndex);
+
+    // Neither concurrent request was sent to the shutting-down server after shutdown began.
+    const firstEofIndex = events.findIndex((e) => e.type === "eof" && e.pid === firstPid);
+    const lateOldRpcs = events.slice(firstEofIndex + 1).filter((e) => e.type === "rpc" && e.pid === firstPid);
+    assert.deepEqual(lateOldRpcs, []);
+    assert.ok(session.nativeThreadId.startsWith(`thread-${secondPid}-`));
+
+    await session.close();
+  });
+
+  test("idleServerMs: 0 disables automatic idle close", async () => {
+    const { adapter, processes, readEvents } = setupFakeCodex({}, { idleServerMs: 0 });
+    assert.equal((await adapter.detect()).state, "ready");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(processes.runningCount, 1);
+    assert.equal(readEvents().filter((e) => e.type === "exit").length, 0);
+  });
+});
