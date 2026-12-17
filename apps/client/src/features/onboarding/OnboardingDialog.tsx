@@ -48,6 +48,7 @@ import {
 } from "../../stores/onboarding.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
+import { antigravitySetup, runAntigravitySetup, settingUpAntigravity } from "../settings/antigravitySetup.ts";
 import { updateSettings } from "../settings/actions.ts";
 import { fileFocus } from "../workbench/openFile.ts";
 import { activeOnboardingMode, closeOnboardingReplay, firstLaunchDismissed, onboardingOpen } from "./actions.ts";
@@ -212,7 +213,8 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
       providersLoaded: summary.loaded,
       providers: summary.items,
       hasReady: summary.hasReady,
-      checkingAny: summary.checkingAny,
+      agySetup: antigravitySetup(),
+      checkingAny: summary.checkingAny || settingUpAntigravity(),
       canRecheck: summary.loaded && summary.refreshableIds.length > 0 && connection.status().phase === "ready",
       providersError: globalError() ?? offlineError(),
       recheckNotice: recheckNotice(),
@@ -227,7 +229,7 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
     targetIds: readonly ProviderId[],
     options: { showNoChangeNotice: boolean; showErrorToast: boolean },
   ) => {
-    if (rechecking) return;
+    if (rechecking || settingUpAntigravity()) return;
     if (connection.status().phase !== "ready") {
       if (options.showNoChangeNotice) {
         globalError.set(t("onboarding.providersOffline"));
@@ -454,6 +456,11 @@ function OnboardingSession(props: { mode: OnboardingMode }) {
       case "recheckProvider":
         recheckSingle(message.provider);
         break;
+      case "agySetup":
+        if (untracked(currentStep) === 2 && untracked(webReady) && !untracked(webviewError) && !rechecking) {
+          void runAntigravitySetup(message.action);
+        }
+        break;
       case "copySetup":
         copyProviderSetup(message.provider, () => {
           if (
@@ -655,7 +662,25 @@ function OnboardingFallback(props: {
                         </View>
                       )}
                     </If>
-                    <If when={row().setupCommand}>
+                    <If when={row().id === "antigravity" ? props.state.agySetup : null}>
+                      {(setup) => (
+                        <View class="gap-1">
+                          <If when={setup().message}>
+                            <Text class={`${uiText("xs")} text-muted-foreground`}>{setup().message}</Text>
+                          </If>
+                          <Button
+                            label={setup().label}
+                            disabled={setup().disabled}
+                            onPress={() => void runAntigravitySetup(setup().action)}
+                          />
+                        </View>
+                      )}
+                    </If>
+                    <If
+                      when={
+                        !(row().id === "antigravity" && props.state.agySetup?.action === "cancel") && row().setupCommand
+                      }
+                    >
                       {(cmd) => (
                         <View class="gap-1.5">
                           <If when={row().setupHint}>

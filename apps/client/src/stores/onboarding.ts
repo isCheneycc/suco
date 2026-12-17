@@ -136,7 +136,6 @@ export interface OnboardingStrings {
   checkingInstallTemplate: string;
   checkingLoginTemplate: string;
   checkingGenericTemplate: string;
-  installCmdPromptTemplate: string;
   loginCmdPrompt: string;
   upgradeCmdPromptTemplate: string;
   copyCommand: string;
@@ -179,6 +178,13 @@ export interface OnboardingWebState {
   summaryKind: OnboardingSummaryKind;
   summaryTitle: string;
   summarySubtitle: string;
+  agySetup?: {
+    action: "install" | "login" | "cancel";
+    label: string;
+    message: string;
+    manual: string;
+    disabled: boolean;
+  } | null;
   strings: OnboardingStrings;
 }
 
@@ -195,6 +201,7 @@ const OnboardingWebMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ nonce: NonceSchema, type: z.literal("later") }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("close") }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("recheck") }),
+  z.strictObject({ nonce: NonceSchema, type: z.literal("agySetup"), action: z.enum(["install", "login", "cancel"]) }),
   z.strictObject({ nonce: NonceSchema, type: z.literal("recheckProvider"), provider: ProviderId }),
   z.strictObject({
     nonce: NonceSchema,
@@ -580,7 +587,11 @@ export function deriveOnboardingProviders(
           statusLabel: tr("onboarding.statusNotInstalled"),
           meta: null,
           detail: s.message.trim() || null,
-          setupHint: command ? tr("onboarding.installHint") : null,
+          setupHint: command
+            ? id === "antigravity"
+              ? tr("onboarding.agyInstallHint")
+              : tr("onboarding.installCmdPrompt", { name })
+            : null,
           setupCommand: command,
         });
         break;
@@ -736,7 +747,6 @@ export function buildOnboardingStrings(): OnboardingStrings {
     checkingInstallTemplate: tr("onboarding.checkingInstall", { name: "__NAME__" }),
     checkingLoginTemplate: tr("onboarding.checkingLogin", { name: "__NAME__" }),
     checkingGenericTemplate: tr("onboarding.checkingGeneric", { name: "__NAME__" }),
-    installCmdPromptTemplate: tr("onboarding.installCmdPrompt", { name: "__NAME__" }),
     loginCmdPrompt: tr("onboarding.loginCmdPrompt"),
     upgradeCmdPromptTemplate: tr("onboarding.upgradeCmdPrompt", { name: "__NAME__" }),
     copyCommand: tr("onboarding.copyCommand"),

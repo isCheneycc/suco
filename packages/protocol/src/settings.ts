@@ -31,6 +31,12 @@ const StoredTitleModel = z
   .union([TitleModel, z.literal("auto")])
   .transform((value): TitleModel => (value === "auto" ? null : value));
 
+/** Local executable only. A path is passed to the process supervisor as one filename, never a shell command. */
+export const AntigravityCliPath = z
+  .string()
+  .max(4096)
+  .regex(/^\/(?:[^/\p{Cc}]+\/)*(?:agy|antigravity)$/u);
+
 const ProviderPermissionModes = z.record(ProviderId, PermissionMode.nullable());
 
 export const Settings = z.object({
@@ -52,6 +58,7 @@ export const Settings = z.object({
   onboarded: z.boolean().default(false),
   /** Providers disabled by the user in Settings › 提供方; their CLIs are not started and models are hidden. */
   disabledProviders: z.array(ProviderId).default([]),
+  antigravityCliPath: AntigravityCliPath.nullable().default(null),
   /** How conversation titles are generated after the first turn: `null` (fixed default lightweight model), `"off"`, or an explicit `ModelSelection`. */
   titleModel: StoredTitleModel.default(null),
   /** User-configured default reasoning effort overrides, keyed by `provider` or `provider/model`. */
@@ -242,6 +249,7 @@ export function parseStoredSettings(
   const retention = readField("retention", Retention, DEFAULT_SETTINGS.retention, "forever");
   const editor = readField("editor", Editor, DEFAULT_SETTINGS.editor, DEFAULT_SETTINGS.editor);
   const onboarded = readField("onboarded", z.boolean(), DEFAULT_SETTINGS.onboarded, DEFAULT_SETTINGS.onboarded);
+  const antigravityCliPath = readField("antigravityCliPath", AntigravityCliPath.nullable(), null, null);
   const titleModel = readField("titleModel", StoredTitleModel, DEFAULT_SETTINGS.titleModel, "off");
 
   let providerPermissionModes: Settings["providerPermissionModes"] = {};
@@ -326,6 +334,7 @@ export function parseStoredSettings(
     editor,
     onboarded,
     disabledProviders,
+    antigravityCliPath,
     titleModel,
     effortOverrides,
   };
@@ -359,6 +368,7 @@ export const SettingsPatch = z
     editor: Editor,
     onboarded: z.boolean(),
     disabledProviders: z.array(ProviderId),
+    antigravityCliPath: AntigravityCliPath.nullable(),
     titleModel: TitleModel,
     /** By `provider` or `provider/model`; `null` removes the override, omitted keys stay. */
     effortOverrides: EffortOverridesPatch,

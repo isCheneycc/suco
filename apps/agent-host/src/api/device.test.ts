@@ -32,6 +32,7 @@ import {
   SessionResponse,
   SUPPORTED_PROTOCOLS,
 } from "@suco/protocol";
+import { AntigravityAdapter } from "../harnesses/antigravity/adapter.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { type RunningHost, startHost } from "../host.ts";
 import { makeTempDir } from "../temp.ts";
@@ -1099,4 +1100,106 @@ test("resolveLocal distinguishes a filesystem error from changed bytes", async (
   } finally {
     s.materialize = original;
   }
+});
+
+test("only a local bootstrap desktop may configure the Antigravity executable", async (t) => {
+  const { admin, host, secret, now, pair } = await setup(t);
+  const command = { type: "settings.update", patch: { antigravityCliPath: "/custom/bin/agy" } };
+  const remote = await desktop(host, (await pair(["read", "admin"])).sessionToken, false);
+  const login = { provider: "antigravity", action: "login", requestId: randomUUID() };
+  forbidden(await remote.request("providers.setup", login));
+  forbidden(await admin.request("providers.setup", login));
+  forbidden(await dispatch(remote, command));
+  forbidden(await dispatch(admin, command));
+  assert.equal(host.orchestrator.readModel.settings().antigravityCliPath, null);
+  const client = await desktop(host, await openSession(host.port, secret, now()));
+  assert.equal((await dispatch(client, command)).type, "response");
+  assert.equal(host.orchestrator.readModel.settings().antigravityCliPath, "/custom/bin/agy");
+});
+
+test("refresh reloads PATH, a manual path is exclusive and cannot be updated, and clearing restores detection", async (t) => {
+  const dir = makeTempDir("suco-agy-refresh-");
+  const secret = newSecret();
+  let path = "";
+  let reads = 0;
+  const host = await startHost({
+    secret,
+    databasePath: ":memory:",
+    mode: "daemon",
+    portBase: 0,
+    quotaIntervalMs: 0,
+    log: () => {},
+    shellPath: async () => {
+      reads++;
+      return path;
+    },
+    adapters: (processes, get) => [
+      new AntigravityAdapter({ processes, log: () => {}, path: get, clientVersion: "test" }),
+    ],
+  });
+  t.after(async () => {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const client = await desktop(host, await openSession(host.port, secret));
+  const provider = "antigravity";
+  const refresh = () => host.providers.refresh(provider);
+  assert.equal((await refresh()).status.state, "not_installed");
+  assert.equal(reads, 1);
+  path = dir;
+  const auto = join(dir, "agy");
+  const specialDir = join(dir, "my cli's");
+  mkdirSync(specialDir);
+  const manual = join(specialDir, "antigravity");
+  for (const file of [auto, manual]) {
+    writeFileSync(
+      file,
+      `#!/bin/sh
+case "$*" in
+  --version) echo '1.5.32';;
+  'acp --help') echo 'Usage: agy acp [flags]';;
+  'login --status') echo 'Not signed in.';;
+  login) echo 'private output'; echo login > "$0.called";;
+  *) exit 2;;
+esac
+`,
+      { mode: 0o755 },
+    );
+  }
+  assert.equal((await refresh()).status.state, "not_installed");
+  assert.equal((await client.request("providers.refresh", { provider })).type, "response");
+  assert.equal(host.providers.snapshot(provider)?.executable, auto);
+  assert.equal(reads, 2);
+  const configure = async (antigravityCliPath: string | null) => {
+    const result = await dispatch(client, { type: "settings.update", patch: { antigravityCliPath } });
+    assert.equal(result.type, "response");
+    return refresh();
+  };
+  const selected = await configure(manual);
+  assert.equal(selected.executable, manual);
+  assert.equal(selected.setup?.login, `'${dir}/my cli'\\''s/antigravity' login`);
+  assert.equal(selected.setup?.upgrade, `'${dir}/my cli'\\''s/antigravity' update`);
+  const login = await client.request("providers.setup", { provider, action: "login", requestId: randomUUID() });
+  assert.ok(login.type === "response");
+  assert.equal(
+    RpcMethods["providers.setup"].result.parse(login.result).outcome,
+    "failed",
+    "exit zero alone cannot prove login",
+  );
+  assert.equal(JSON.stringify(login).includes("private output"), false);
+  assert.ok(existsSync(manual + ".called"));
+  assert.ok(!existsSync(auto + ".called"));
+  assert.equal((await host.providers.adapter(provider)?.probeVersion?.())?.state, "ok");
+  const denied = await client.request("providers.update", { provider });
+  assert.equal(denied.type === "responseError" && denied.error.reason, "provider_update_unavailable");
+  const invalid = await configure(join(dir, "missing", "agy"));
+  assert.equal(invalid.status.state, "error");
+  assert.equal(invalid.executable, null);
+  assert.equal(invalid.setup?.login, "");
+  const restored = await configure(null);
+  assert.equal(restored.executable, auto);
+  assert.equal(restored.setup?.login, auto + " login");
+  path = "";
+  await client.request("providers.refreshQuota", { provider });
+  assert.equal(host.providers.snapshot(provider)?.status.state, "not_installed");
 });

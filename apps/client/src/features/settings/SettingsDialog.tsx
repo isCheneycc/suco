@@ -1,6 +1,8 @@
 // Settings. A dialog over the window: its title bar, the sections on the left (with icons), the
 // chosen one's settings on the right as rows (a label, what it does under it, the control at the right), in groups
 // with a heading where a section has more than one.
+import { settingUpAntigravity } from "./antigravitySetup.ts";
+import { AntigravityCliSettings } from "./AntigravityCliSettings.tsx";
 import { ModalMark } from "../../platform/modals.ts";
 import {
   cleanup,
@@ -1245,6 +1247,9 @@ function Providers(props: {
                         if (s.state === "error") return { text: s.message, error: true };
                         if (s.state === "version_too_old")
                           return { text: t("settings.providers.minimumVersion", { minimum: s.minimum }), error: false };
+                        if (s.state === "not_logged_in" && p() === "antigravity") return null;
+                        if (s.state === "not_installed" && p() === "antigravity")
+                          return { text: t("settings.providers.agyMissing"), error: false };
                         if (s.state === "not_logged_in" || s.state === "not_installed")
                           return { text: s.message, error: false };
                         return null;
@@ -1315,10 +1320,14 @@ function Providers(props: {
                             <Toggle
                               label={t("settings.providers.enableLabel", { name: name() })}
                               checked={!disabled()}
-                              disabled={isUpdating()}
+                              disabled={isUpdating() || (p() === "antigravity" && settingUpAntigravity())}
                               onChange={(checked) => toggleProvider(p(), checked)}
                             />
                           </View>
+
+                          <If when={p() === "antigravity" && !disabled()}>
+                            <AntigravityCliSettings snapshot={snapshot()} updating={isUpdating()} />
+                          </If>
 
                           <If when={formatProviderUpdateError(update(), name())}>
                             {(err) => (

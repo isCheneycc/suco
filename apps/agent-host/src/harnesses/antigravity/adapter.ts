@@ -7,6 +7,7 @@ import {
 } from "./skills.ts";
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import type { InputPart } from "../../skills/contract.ts";
 import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
 import {
@@ -37,6 +38,7 @@ import {
   type CliVersionProbe,
   type CompleteOptions,
   type ForceStopResult,
+  type CliDetectionOptions,
   type HarnessAdapter,
   type HarnessCapabilities,
   type HarnessEvent,
@@ -50,6 +52,7 @@ import {
   SteerRejected,
   type TurnInput,
 } from "../contract.ts";
+import { antigravityCommand } from "../cliUpdates.ts";
 import { atLeastAsStrict } from "../permissions.ts";
 import {
   ACP_SERVER_REQUEST_HANDLED,
@@ -153,11 +156,11 @@ interface PendingAcpComplete {
 export class AntigravityAdapter implements HarnessAdapter {
   readonly provider = "antigravity" as const;
   readonly displayName = "Antigravity";
-  readonly setup = {
+  setup = {
     install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    login: "agy login",
-    upgrade: "agy update",
-  } as const;
+    login: "",
+    upgrade: "",
+  };
   readonly capabilities: HarnessCapabilities = {
     steer: true,
     planMode: true,
@@ -195,6 +198,9 @@ export class AntigravityAdapter implements HarnessAdapter {
   private readonly commandListeners = new Set<(commands: NativeCommand[]) => void>();
   readonly #dying = new Set<AntigravityAcpClient>();
   #executable: string | null;
+  #configuredPath: string | null = null;
+  #version: string | null = null;
+  #ready = false;
   #completeCwd: string | null = null;
   // Completions that are still opening have no session id in #completes yet.
   #openingCompletions = new AbortController();
@@ -207,6 +213,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
     this.#executable = options.executableOverride ?? null;
+    this.#ready = Boolean(options.executableOverride || options.transportFactory);
     this.skillDiscovery = new AntigravitySkillDiscovery({
       home: options.home,
       readSessionCommands: (cwd, nativeThreadId) => {
@@ -243,21 +250,47 @@ export class AntigravityAdapter implements HarnessAdapter {
   }
 
   probeVersion(): Promise<CliVersionProbe> {
-    return probeAntigravityVersion({
-      processes: this.#options.processes,
-      log: this.#options.log,
-      path: this.#options.path,
-      now: this.#now,
-    });
+    return probeAntigravityVersion(
+      {
+        processes: this.#options.processes,
+        log: this.#options.log,
+        path: this.#options.path,
+        now: this.#now,
+      },
+      this.#configuredPath,
+    );
   }
 
-  async detect(): Promise<ProviderStatus> {
-    const { status, executable } = await detectAntigravity({
-      processes: this.#options.processes,
-      log: this.#options.log,
-      path: this.#options.path,
-      now: this.#now,
-    });
+  async detect(options?: CliDetectionOptions): Promise<ProviderStatus> {
+    const { status, executable } = await detectAntigravity(
+      {
+        processes: this.#options.processes,
+        log: this.#options.log,
+        path: this.#options.path,
+        now: this.#now,
+      },
+      options?.configuredPath,
+    );
+    const resolved = executable ? await realpath(executable).catch(() => executable) : null;
+    const version = "version" in status ? status.version : null;
+    this.discoverEpoch++;
+    this.#models = null;
+    if (this.#client && (executable !== this.#executable || (version && version !== this.#version))) {
+      try {
+        await options?.beforeSwitch?.();
+      } catch (error) {
+        this.#ready = false;
+        return { state: "error", message: String(error), at: this.#now() };
+      }
+    }
+    this.setup = {
+      install: this.setup.install,
+      login: executable ? (antigravityCommand(executable, "login") ?? "") : "",
+      upgrade: executable && resolved ? (antigravityCommand(executable, "update", resolved) ?? "") : "",
+    };
+    this.#version = version;
+    this.#ready = status.state === "ready";
+    this.#configuredPath = options?.configuredPath ?? null;
     this.#executable = executable;
     return status;
   }
@@ -287,7 +320,7 @@ export class AntigravityAdapter implements HarnessAdapter {
       ),
       passivePromise,
     ]);
-    this.#models = discovery.models;
+    if (this.discoverEpoch === epoch) this.#models = discovery.models;
     return { ...discovery, commands: passiveCommands };
   }
 
@@ -704,6 +737,7 @@ export class AntigravityAdapter implements HarnessAdapter {
   }
 
   #ensureClient(): Promise<AntigravityAcpClient> {
+    if (!this.#ready) return Promise.reject(new Error("antigravity is not ready (run detect first)"));
     if (this.#client) return this.#client;
     const executable = this.#executable;
     if (!executable && !this.#options.transportFactory) {

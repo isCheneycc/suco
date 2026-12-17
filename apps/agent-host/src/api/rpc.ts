@@ -1182,7 +1182,7 @@ export function createRpcHandlers(
     "providers.refresh": async ({ provider }) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
       assertProviderAvailable(providers, provider);
-      return providers.refresh(provider);
+      return providers.refresh(provider, { reloadPath: true });
     },
     "providers.refreshQuota": async ({ provider }) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
@@ -1196,6 +1196,16 @@ export function createRpcHandlers(
         throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
       }
       return providers.checkUpdates(provider);
+    },
+    "providers.setup": async (input, ctx) => {
+      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view)) {
+        throw new Forbidden("local desktop required");
+      }
+      if (!providers.adapter(input.provider)) throw new InvalidRequest("Antigravity is not configured on this Host");
+      return providers.setup(input, ctx.connectionId, {
+        authorize: () => ctx.authorize?.(["read", "admin"]),
+        activeTurns: () => sessions.activeTurnsForProvider(input.provider),
+      });
     },
     "providers.update": async ({ provider }, ctx) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
@@ -1283,6 +1293,26 @@ export function createRpcHandlers(
           try {
             // Synchronous provider availability check right at the commit boundary (zero awaits before dispatch) (R1-2).
             assertCommandProvidersAvailable(prepared.command, orchestrator, providers);
+            if (
+              prepared.command.type === "settings.update" &&
+              prepared.command.patch.antigravityCliPath !== undefined
+            ) {
+              if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view)) {
+                throw new Forbidden("local desktop required");
+              }
+              const name = providers.providerName("antigravity");
+              if (providers.isUpdating("antigravity")) {
+                throw new InvalidRequest(providers.updatingError("antigravity"), "provider_updating", { name });
+              }
+              const count = sessions.activeTurnsForProvider("antigravity");
+              if (count > 0) {
+                throw new InvalidRequest(
+                  "Cannot change the Antigravity CLI during an active turn",
+                  "provider_update_active_sessions",
+                  { name, count },
+                );
+              }
+            }
             if (prepared.command.type === "request.respond") {
               const cmd = prepared.command;
               if (hasClientRedactedFlag(cmd.answer)) {

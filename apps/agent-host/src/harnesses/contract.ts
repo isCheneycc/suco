@@ -86,6 +86,12 @@ export function lowestEffort(model: ModelInfo | undefined): Effort | null {
   return model.efforts[0] ?? null;
 }
 
+export interface CliDetectionOptions {
+  configuredPath?: string | null;
+  /** Close idle sessions and the shared process before changing executables. */
+  beforeSwitch?: () => Promise<void>;
+}
+
 export interface HarnessAdapter {
   readonly provider: ProviderId;
   /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Claude"`). */
@@ -95,12 +101,12 @@ export interface HarnessAdapter {
   readonly capabilities: HarnessCapabilities;
   /** Executable path discovered during `detect()`, when known (even if outdated or not logged in). */
   executable?(): string | null;
-  /** Lightweight local CLI version probe (`--version` only; skips login check, server startup, discovery, and quota). */
+  /** Lightweight local CLI version probe (skips login check, server startup, discovery, and quota). */
   probeVersion?(): Promise<CliVersionProbe>;
   /** Instruction files this provider reads for the given working folder and user home. */
   ruleFiles?(input: RuleFileInput): Promise<RuleFile[]>;
   /** Installed? Version? Logged in? Passive: starts no MCP servers or hooks. Never throws. */
-  detect(): Promise<ProviderStatus>;
+  detect(options?: CliDetectionOptions): Promise<ProviderStatus>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
   /** Passive command and skill list, scoped to this workspace and the bound native session. */

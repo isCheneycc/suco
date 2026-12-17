@@ -10,7 +10,7 @@ import {
 } from "@suco/protocol";
 import { AntigravityAdapter } from "./harnesses/antigravity/adapter.ts";
 import { CodexAdapter } from "./harnesses/codex/adapter.ts";
-import { completeUserEnvironment, loginShellPath } from "./harnesses/environment.ts";
+import { completeUserEnvironment } from "./harnesses/environment.ts";
 import { startHost } from "./host.ts";
 import { createLog } from "./log.ts";
 import { reapTemporaryRuns } from "./temp.ts";
@@ -31,13 +31,6 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
   setFile(join(bootstrap.dataDir, "host.log"));
   reapTemporaryRuns(log);
 
-  let cachedShellPath: Promise<string> | null = null;
-  let hostProcesses: Parameters<NonNullable<Parameters<typeof startHost>[0]["adapters"]>>[0] | null = null;
-  const shellPath = () => {
-    if (!hostProcesses) throw new Error("ProcessSupervisor not initialized");
-    return (cachedShellPath ??= loginShellPath(hostProcesses));
-  };
-
   const host = await startHost({
     mode,
     secret: bootstrap.secret,
@@ -46,9 +39,7 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
     log,
     titles: true,
     autoCheckProviderUpdates: true,
-    shellPath,
-    adapters: (processes) => {
-      hostProcesses = processes;
+    adapters: (processes, shellPath) => {
       // Tests that spawn the real entry point must not reach the user's CLIs (AGENTS.md).
       if (process.env.SUCO_DISABLE_PROVIDERS === "1") return [];
       // ClaudeAdapter stays frozen in harnesses/claude/ and is not registered by default.

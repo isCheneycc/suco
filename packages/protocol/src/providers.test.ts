@@ -511,3 +511,22 @@ test("Host i18n structured protocol extensions are optional and backward compati
   assert.equal(RpcMethods["thread.fork"].params.parse({ ...forkBase, locale: "zh-CN" }).locale, "zh-CN");
   assert.equal(RpcMethods["thread.fork"].params.safeParse({ ...forkBase, locale: "fr" }).success, false);
 });
+
+test("CLI setup accepts only fixed local actions and a cancellable operation id", () => {
+  const setup = RpcMethods["providers.setup"];
+  assert.deepEqual(setup.scope, ["read", "admin"]);
+  const request = { provider: "antigravity", action: "install", requestId: crypto.randomUUID() };
+  for (const action of ["install", "login", "cancel"]) {
+    assert.ok(setup.params.safeParse({ ...request, action }).success);
+  }
+  for (const extra of [
+    { provider: "codex" },
+    { action: "update" },
+    { requestId: "" },
+    { executable: "/tmp/agy" },
+    { args: ["--no-browser"] },
+    { url: "https://example.invalid/install.sh" },
+  ]) {
+    assert.equal(setup.params.safeParse({ ...request, ...extra }).success, false);
+  }
+});

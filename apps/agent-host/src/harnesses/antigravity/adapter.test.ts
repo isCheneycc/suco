@@ -1510,6 +1510,7 @@ describe("AntigravityAdapter integration with mock ACP", () => {
       fakeBin,
       `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "1.5.28"; exit 0; fi
+if [ "$1" = "acp" ]; then echo "Usage: agy acp [flags]"; exit 0; fi
 if [ "$1" = "login" ]; then echo "Error: backend service unavailable" >&2; exit 1; fi
 exit 0
 `,
@@ -1520,7 +1521,7 @@ exit 0
     const adapter = new AntigravityAdapter({
       processes,
       log: () => {},
-      path: async () => `${dir}:${process.env.PATH ?? ""}`,
+      path: async () => dir,
       clientVersion: "0.2.0-test",
     });
     cleanups.push(async () => {

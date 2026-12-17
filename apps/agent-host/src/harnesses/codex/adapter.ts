@@ -30,6 +30,7 @@ import {
   type AppliedPermissionMode,
   type CliVersionProbe,
   type CompleteOptions,
+  type CliDetectionOptions,
   type HarnessAdapter,
   type HarnessCapabilities,
   type HarnessEvent,
@@ -264,7 +265,7 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(options?: CliDetectionOptions): Promise<ProviderStatus> {
     // Always invalidate the cached model catalog on re-detection: a workspace switch or server-side entitlement
     // change can occur even when `account/read` reports the same type/email/planType.
     this.#invalidateCatalog();
@@ -272,6 +273,7 @@ export class CodexAdapter implements HarnessAdapter {
       try {
         const path = await this.#options.path();
         const executable = findExecutable("codex", path);
+        if (this.#server && executable !== this.#executable) await options?.beforeSwitch?.();
         if (!executable) {
           this.#executable = null;
           return { state: "not_installed", message: "codex was not found on the login shell's PATH" };

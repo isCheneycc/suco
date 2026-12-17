@@ -23,9 +23,10 @@ import { createRpcHandlers } from "./api/rpc.ts";
 import { registerSucoMcp, SUCO_MCP_PATH } from "./api/sucoMcp.ts";
 import { SucoTools } from "./delegation/tools.ts";
 import { WsGateway } from "./api/ws.ts";
+import { createAntigravitySetup } from "./harnesses/antigravity/setup.ts";
 import { createProviderCliUpdater, type ProviderCliUpdater } from "./harnesses/cliUpdates.ts";
 import type { HarnessAdapter } from "./harnesses/contract.ts";
-import { loginShellPath } from "./harnesses/environment.ts";
+import { createShellPath, loginShellPath } from "./harnesses/environment.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS } from "./harnesses/knownModelDefaults.ts";
 import { ProviderRegistry } from "./harnesses/registry.ts";
 import type { Log } from "./log.ts";
@@ -76,7 +77,7 @@ export interface HostOptions {
   /** Clock for sessions and tickets (tests). */
   now?: () => number;
   /** Harness adapters (real ones from main.ts, fakes in tests); none by default. */
-  adapters?: (processes: ProcessSupervisor) => HarnessAdapter[];
+  adapters?: (processes: ProcessSupervisor, shellPath: () => Promise<string>) => HarnessAdapter[];
   /** Shared login shell PATH resolver (optional; lazily resolved when needed). */
   shellPath?: () => Promise<string>;
   /** Custom CLI updater (tests). */
@@ -217,7 +218,8 @@ async function wire(
   const reaped = processes.reapOrphans();
   if (reaped > 0) log(`reaped ${reaped} orphaned process group(s)`);
 
-  const adapters = options.adapters?.(processes) ?? [];
+  const shellPath = createShellPath(options.shellPath ?? (() => loginShellPath(processes, log)));
+  const adapters = options.adapters?.(processes, shellPath.get) ?? [];
   const knownProviders = [...new Set([...DEFAULT_KNOWN_PROVIDERS, ...adapters.map((a) => a.provider)])];
   const reactor = options.reactor;
   const orchestrator = new Orchestrator(db, {
@@ -239,9 +241,8 @@ async function wire(
     commandId: `${INTERNAL_COMMAND_ID_PREFIX}recover:${randomUUID()}`,
     command: { type: "host.recover" },
   });
-  let cachedShellPath: Promise<string> | null = null;
-  const shellPath = options.shellPath ?? (() => (cachedShellPath ??= loginShellPath(processes)));
-  const updater = options.updater ?? createProviderCliUpdater({ processes, shellPath, now: options.now });
+  const updater =
+    options.updater ?? createProviderCliUpdater({ processes, shellPath: shellPath.get, now: options.now });
   const inspectedSettings = orchestrator.readModel.inspectSettings();
   if (inspectedSettings.status === "corrupt" || inspectedSettings.status === "unsupported_version") {
     log(
@@ -255,6 +256,16 @@ async function wire(
     autoCheckUpdates: options.autoCheckProviderUpdates,
     updateCheckIntervalMs: options.updateCheckIntervalMs,
     disabledProviders: inspectedSettings.settings.disabledProviders,
+    antigravityCliPath: inspectedSettings.settings.antigravityCliPath,
+    setupAntigravity: createAntigravitySetup(processes, { shellPath: shellPath.get, log }),
+    invalidateShellPath: shellPath.invalidate,
+    beforeCliSwitch: async (provider) => {
+      if (sessions.activeTurnsForProvider(provider) > 0)
+        throw new Error(`${provider}: cannot switch CLI during a turn`);
+      await sessions.closeIdleProviderSessions(provider);
+      if (sessions.activeTurnsForProvider(provider) > 0)
+        throw new Error(`${provider}: cannot switch CLI during a turn`);
+    },
     updater,
     knownModelDefaults: KNOWN_MODEL_DEFAULT_EFFORTS,
   });
@@ -422,6 +433,7 @@ async function wire(
       const nextDisabled = event.payload.settings.disabledProviders;
       void providers
         .setDisabledProviders(nextDisabled, {
+          antigravityCliPath: event.payload.settings.antigravityCliPath,
           beforeCloseAdapter: (p) => sessions.closeIdleProviderSessions(p),
           canCloseAdapter: (p) => sessions.activeTurnsForProvider(p) === 0,
         })

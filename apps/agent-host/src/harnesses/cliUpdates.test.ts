@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  antigravityCommand,
   antigravityManifestTarget,
   compareSemver,
   createProviderCliUpdater,
@@ -221,6 +222,13 @@ describe("install source detection", () => {
     );
     assert.equal(ro.installKind, "external");
     assert.equal(ro.canUpdate, false);
+    assert.equal(ro.updateCommand, "/usr/local/bin/agy update");
+    assert.equal(antigravityCommand("/path/with\nnewline/agy", "login"), null);
+    assert.equal(antigravityCommand("/path/with\rreturn/agy", "update"), null);
+    assert.equal(
+      antigravityCommand("/custom/agy", "update", "/opt/homebrew/Caskroom/antigravity/bin/agy"),
+      "brew upgrade --cask antigravity",
+    );
   });
 
   test("refuses in-place update for Yarn projects, missing npm lockfile, app bundles, and shell shims (R1-1)", async () => {

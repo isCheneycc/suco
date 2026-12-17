@@ -213,6 +213,20 @@ function isHomebrewPath(path: string): boolean {
   return path.includes("/Cellar/") || path.includes("/Caskroom/") || path.includes("/homebrew/Cellar/");
 }
 
+/** Copyable terminal commands must select the same binary as the adapter and stay on one line. */
+export function antigravityCommand(
+  executable: string,
+  action: "login" | "update",
+  resolvedPath = executable,
+): string | null {
+  if (action === "update" && (isHomebrewPath(resolvedPath) || isHomebrewPath(executable))) {
+    const cask = resolvedPath.includes("/Caskroom/") || executable.includes("/Caskroom/");
+    return cask ? "brew upgrade --cask antigravity" : "brew upgrade antigravity";
+  }
+  if (!executable.startsWith("/") || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(executable)) return null;
+  return `${shellQuote(executable)} ${action}`;
+}
+
 function isExternalBundleOrShimPath(path: string): boolean {
   return (
     path.includes(".app/Contents/") ||
@@ -286,8 +300,7 @@ export async function inspectCliInstall(
 
   if (provider === "antigravity") {
     if (isHomebrewPath(resolvedPath) || isHomebrewPath(executable)) {
-      const cask = resolvedPath.includes("/Caskroom/") || executable.includes("/Caskroom/");
-      const cmd = cask ? "brew upgrade --cask antigravity" : "brew upgrade antigravity";
+      const cmd = antigravityCommand(executable, "update", resolvedPath);
       return {
         resolvedPath,
         installKind: "homebrew",
@@ -328,7 +341,7 @@ export async function inspectCliInstall(
         resolvedPath,
         installKind: "standalone",
         canUpdate: true,
-        updateCommand: "agy update",
+        updateCommand: antigravityCommand(executable, "update"),
         reason: null,
         exec: { command: executable, args: ["update"] },
       };
@@ -337,7 +350,7 @@ export async function inspectCliInstall(
       resolvedPath,
       installKind: "external",
       canUpdate: false,
-      updateCommand: "agy update",
+      updateCommand: antigravityCommand(executable, "update"),
       reason: `当前运行的 Antigravity（${resolvedPath}）无写权限，请在终端手动更新。`,
       reasonCode: "not_writable_manual",
       reasonParams: { path: resolvedPath },

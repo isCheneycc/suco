@@ -248,6 +248,9 @@ section.agent{width:min(100%,442px);position:relative;margin:auto}
 .agent.opened h2{font-size:23px}
 .agent.opened .primary{height:37px;font-size:13px}
 .agent .instructions{padding:0 17px 15px;animation:appear .3s var(--ease);font-size:12px;color:#d0c8c1;text-align:left}
+.agent .provider .tiny{padding:7px 0;flex-shrink:0}
+.agent .provider .cta:hover:not(:disabled){background:#ff903a35}
+.agent .provider button.cta{margin-left:0}
 .agent .inst-detail{margin-top:6px;font-size:11.5px;line-height:1.45;color:#ada4a0;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
 .agent .error-detail{padding:0 18px 13px 50px;font-size:11.5px;line-height:1.45;color:#ffb296;text-align:left;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
 .agent .terminal{display:flex;align-items:center;background:#0e0d0fc9;box-shadow:inset 0 0 0 1px #ffffff14;border-radius:9px;gap:8px;margin:9px 0 10px;padding:8px 10px;min-height:41px}
@@ -1427,7 +1430,9 @@ function syncStep3Transitions(isPageEntry){
   state.providers.forEach(function(item){
     byId.set(item.id, item);
     const prevSettled = lastNonCheckingState.get(item.id);
-    if(prevSettled === "not_installed" && item.state === "not_logged_in"){
+    if(item.id === "antigravity" && state.agySetup && (state.agySetup.action === "cancel" || prevSettled !== item.state)){
+      openedId = openedId === item.id ? null : openedId;
+    } else if(prevSettled === "not_installed" && item.state === "not_logged_in"){
       openedId = item.id;
     }
     if(item.state !== "checking"){
@@ -1464,6 +1469,7 @@ function providerStructureKey(s, list, notice){
     summaryKind: s.summaryKind,
     summaryTitle: s.summaryTitle,
     summarySubtitle: s.summarySubtitle,
+    agySetup: s.agySetup,
     notice: notice,
     openedId: openedId,
     rows: list.map(function(p){
@@ -1491,12 +1497,20 @@ function startProviderLoop(){
   providerRaf = requestAnimationFrame(step);
 }
 
-function providerItemHtml(item, allItems){
+function providerItemHtml(item){
   const s = state.strings;
   const sym = providerSymbol(item.icon);
   const pending = item.state === "checking";
   const expanded = openedId === item.id && !pending && isExpandableState(item.state);
   const prevSettled = lastNonCheckingState.get(item.id);
+
+  const setup = item.id === "antigravity" ? state.agySetup : null;
+  if(setup && setup.action === "cancel"){
+    return '<div class="list-item"><div class="provider"><span class="key">' + ico(sym, 22) +
+      '<span class="who"><span class="provider-name">' + esc(item.name) + '</span></span></span>' +
+      '<i class="wait"></i>' + btn("agySetup", esc(setup.label), "cta", 'data-action="cancel"' + (setup.disabled ? " disabled" : "")) +
+      '</div><div role="status" class="instructions">' + esc(setup.message) + '</div></div>';
+  }
 
   if(item.state === "ready"){
     // R2-5: Under reduced motion, render ready row as non-interactive static status (no button, tab stop, or replay hint).
@@ -1524,7 +1538,6 @@ function providerItemHtml(item, allItems){
       '</div></div>';
   }
 
-  const anyOtherNotInstall = allItems.some(function(x){ return x.state !== "not_installed"; });
   const mini = pending
     ? ""
     : item.state === "error"
@@ -1533,7 +1546,7 @@ function providerItemHtml(item, allItems){
         ? s.statusNotLoggedInMini
         : item.state === "version_too_old"
           ? s.statusVersionTooOldShort
-          : item.state === "not_installed" && anyOtherNotInstall
+          : item.state === "not_installed"
             ? s.statusNotInstalled
             : "";
 
@@ -1579,7 +1592,7 @@ function providerItemHtml(item, allItems){
       ? s.loginCmdPrompt
       : isUpgrade
         ? s.upgradeCmdPromptTemplate.replace("__NAME__", item.name)
-        : s.installCmdPromptTemplate.replace("__NAME__", item.name);
+        : (item.setupHint || "");
     const guideLabel = isLogin ? s.loginGuideBtn : isUpgrade ? s.upgradeGuideBtn : s.installGuideBtn;
     const detailLine = (isUpgrade || isLogin) && item.detail
       ? '<div class="inst-detail">' + esc(item.detail) + '</div>'
@@ -1597,6 +1610,14 @@ function providerItemHtml(item, allItems){
       '</div>';
   }
 
+  if(setup && (isLogin ? setup.action === "login" : item.state === "not_installed" && setup.action === "install")){
+    const disabled = state.checkingAny || setup.disabled ? " disabled" : "";
+    const toggle = item.setupCommand ? btn("toggleRow", esc(expanded ? s.collapseAction : setup.manual), "tiny",
+      'data-provider="antigravity" aria-expanded="' + String(expanded) + '"' + disabled) : "";
+    const primary = btn("agySetup", esc(setup.label), "cta auth", 'data-action="' + setup.action + '"' + disabled);
+    const feedback = setup.message ? '<div role="status" class="instructions">' + esc(setup.message) + '</div>' : "";
+    return '<div class="list-item"><div class="provider">' + logo + '<div class="actions">' + toggle + primary + '</div></div>' + feedback + more + '</div>';
+  }
   return '<div class="list-item' + (expanded ? " open" : "") + '">' +
     '<button type="button" class="provider" data-act="toggleRow" data-provider="' + esc(item.id) + '"' + (state.checkingAny ? " disabled" : "") + ' aria-expanded="' + String(expanded) + '">' +
     logo + '<span class="' + ctaClass + '">' + ctaBody + '</span>' +
@@ -1641,7 +1662,7 @@ function renderProviders(isPageEntry){
   } else if(!list.length){
     insetInner = banner + '<div class="provider-empty">' + esc(s.noProviders) + '</div>';
   } else {
-    insetInner = banner + list.map(function(item){ return providerItemHtml(item, list); }).join("");
+    insetInner = banner + list.map(providerItemHtml).join("");
   }
 
   const primaryAction = r ? primaryBtn("begin", s.start, 'id="begin"' + (state.checkingAny ? " disabled" : "")) : "";
@@ -1951,6 +1972,11 @@ document.querySelector("main").addEventListener("click", function(e){
     if(pid){
       hideNoticeLocally = false;
       post("recheckProvider", { provider: pid });
+    }
+  }
+  else if(a === "agySetup"){
+    if(e.isTrusted && page === 2 && state.agySetup && b.dataset.action === state.agySetup.action){
+      post("agySetup", { action: b.dataset.action });
     }
   }
   else if(a === "toggleRow"){

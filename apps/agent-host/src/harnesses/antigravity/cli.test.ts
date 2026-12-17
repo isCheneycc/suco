@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { openDatabase } from "../../storage/db.ts";
+import { makeTempDir } from "../../temp.ts";
+import { detectAntigravity, probeAntigravityVersion } from "./cli.ts";
+
+const calls = (file: string) =>
+  readFileSync(file + ".calls", "utf8")
+    .trim()
+    .split("\n");
+
+function fixture(t: TestContext) {
+  const root = makeTempDir("suco-agy-path-");
+  const db = openDatabase(":memory:");
+  t.after(() => {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const dirs: string[] = [];
+  const messages: unknown[][] = [];
+  const ctx = {
+    processes: new ProcessSupervisor(db, () => {}),
+    log: (...args: unknown[]) => messages.push(args),
+    path: async () => dirs.join(":"),
+    now: () => 42,
+  };
+  const candidate = (name: string) => {
+    const dir = join(root, name);
+    mkdirSync(dir);
+    dirs.push(dir);
+    return join(dir, "agy");
+  };
+  const install = (name: string, version: string, login = "Signed in as example (Google OAuth).", acp = true) => {
+    const file = candidate(name);
+    writeFileSync(
+      file,
+      `#!/bin/sh
+echo "$*" >> "$0.calls"
+case "$*" in
+  --version) echo "${version}";;
+  "acp --help") echo "${acp ? "Usage: agy acp [flags]" : "Usage: agy [flags]"}" >&2;;
+  "login --status") echo "${login}";;
+  *) exit 2;;
+esac
+`,
+      { mode: 0o755 },
+    );
+    return file;
+  };
+  return { ctx, candidate, install, messages };
+}
+
+test("detect and version probe agree on the first compatible agy, regardless of login state", async (t) => {
+  const { ctx, candidate, install, messages } = fixture(t);
+  symlinkSync("/missing/target", candidate("broken"));
+  mkdirSync(candidate("directory"));
+  writeFileSync(candidate("not executable"), "");
+  const old = install("obsolete", "1.5.25");
+  symlinkSync(old, candidate("alias"));
+  install("wrong", "not a version");
+  const noAcp = install("no acp", "1.5.32", "", false);
+  const signedOut = install("signed out", "1.5.30", "Not signed in.");
+  const signedIn = install("signed in", "1.5.32");
+
+  assert.deepEqual(await probeAntigravityVersion(ctx), { state: "ok", version: "1.5.30", executable: signedOut });
+  const result = await detectAntigravity(ctx);
+  assert.equal(result.status.state, "not_logged_in");
+  assert.equal(result.executable, signedOut);
+  assert.deepEqual(calls(old), ["--version", "--version"]);
+  assert.ok(!calls(noAcp).includes("login --status"));
+  assert.deepEqual(calls(signedOut), ["--version", "acp --help", "--version", "acp --help", "login --status"]);
+  assert.throws(() => calls(signedIn), { code: "ENOENT" });
+  assert.match(JSON.stringify(messages), /not a version/);
+
+  const selected = await detectAntigravity(ctx, signedIn);
+  assert.equal(selected.status.state, "ready");
+  assert.equal(selected.executable, signedIn);
+  assert.equal((await detectAntigravity(ctx, old)).status.state, "version_too_old");
+});
+
+test("missing, broken and outdated installs are distinct and a bad override never falls back", async (t) => {
+  const { ctx, candidate, install } = fixture(t);
+  const missing = candidate("missing");
+  assert.equal((await detectAntigravity(ctx)).status.state, "not_installed");
+  const bad = install("incompatible", "1.5.30", "", false);
+  const incompatible = await detectAntigravity(ctx);
+  assert.equal(incompatible.status.state, "error");
+  assert.match(incompatible.status.message, /agy acp --help/);
+  assert.ok(incompatible.status.message.includes(bad));
+  const old = install("old", "1.4.0");
+  const outdated = await detectAntigravity(ctx);
+  assert.equal(outdated.status.state, "version_too_old");
+  assert.equal(outdated.executable, old);
+  install("good", "1.5.32");
+  const invalid = await detectAntigravity(ctx, missing);
+  assert.equal(invalid.status.state, "error");
+  assert.ok(invalid.status.message.includes(missing));
+  assert.equal(invalid.executable, null);
+});
+
+test("login diagnostics classify stdout and stderr without redistributing sign-in URLs or credentials", async (t) => {
+  const { ctx, install, messages } = fixture(t);
+  const sensitive = "https://login.invalid/?token=private-marker";
+  for (const [name, line, exit, state] of [
+    ["out", "Not signed in.", 1, "not_logged_in"],
+    ["failure", "unknown", 7, "error"],
+    ["unknown", "unknown", 0, "error"],
+    ["ok", "Signed in as account@example.test (Google OAuth).", 0, "ready"],
+  ] as const) {
+    const executable = install(name, "1.5.32");
+    writeFileSync(
+      executable,
+      `#!/bin/sh
+case "$*" in
+  --version) echo 1.5.32;;
+  "acp --help") echo 'Usage: agy acp [flags]';;
+  "login --status") echo "${line}"; echo "${sensitive}"; echo "private-marker" >&2; exit ${exit};;
+  *) exit 2;;
+esac
+`,
+    );
+    const { status } = await detectAntigravity(ctx, executable);
+    assert.equal(status.state, state);
+    assert.doesNotMatch(JSON.stringify({ status, messages }), /private-marker|login\.invalid/);
+    if (status.state === "ready") assert.equal(status.account.label, "account@example.test");
+    else if ("message" in status) assert.match(status.message, new RegExp(`exit ${exit}`));
+  }
+});

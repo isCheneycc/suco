@@ -67,3 +67,27 @@ describe("settings effortOverrides schema and parseStoredSettings", () => {
     assert.deepEqual(inspected.settings.disabledProviders, []);
   });
 });
+
+describe("Antigravity CLI path", () => {
+  test("keeps automatic discovery for old settings and distinguishes reset from no change", () => {
+    assert.equal(parseStoredSettings("{}").settings.antigravityCliPath, null);
+    assert.deepEqual(SettingsPatch.parse({}), {});
+    assert.deepEqual(SettingsPatch.parse({ antigravityCliPath: null }), { antigravityCliPath: null });
+    for (const path of ["/Users/Example Person/bin/agy", "/opt/cli/antigravity"]) {
+      const patch = SettingsPatch.parse({ antigravityCliPath: path });
+      assert.equal(patch.antigravityCliPath, path);
+      assert.equal(parseStoredSettings(JSON.stringify(patch)).settings.antigravityCliPath, path);
+    }
+  });
+
+  test("rejects commands and malformed paths and isolates a bad persisted field", () => {
+    for (const path of ["", "agy", "bin/agy", "~/bin/agy", "/tmp/agy --flag", "/bin/sh", "/x\0/agy", "/x\n/agy"]) {
+      assert.equal(SettingsPatch.safeParse({ antigravityCliPath: path }).success, false, path);
+    }
+    const result = parseStoredSettings(JSON.stringify({ antigravityCliPath: "/bin/sh", editor: "zed" }));
+    assert.equal(result.status, "partial");
+    assert.deepEqual(result.invalidFields, ["antigravityCliPath"]);
+    assert.equal(result.settings.antigravityCliPath, null);
+    assert.equal(result.settings.editor, "zed");
+  });
+});

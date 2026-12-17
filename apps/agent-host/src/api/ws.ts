@@ -181,6 +181,7 @@ export class WsGateway {
       clearTimeout(connection.expiryTimer);
       this.#stopGit(connection);
       this.#connections.delete(connection);
+      this.#options.providers.disconnectSetup(connection.id);
       this.#options.sessions.onClientDisconnected(connection.id);
     });
     ws.on("error", (error) => this.#options.log("ws error", error));
@@ -564,6 +565,7 @@ export class WsGateway {
   }
 
   #expire(connection: Connection, revoked = false): void {
+    this.#options.providers.disconnectSetup(connection.id);
     this.#stopGit(connection);
     connection.watchesProviders = false;
     connection.watchesLive = false;
