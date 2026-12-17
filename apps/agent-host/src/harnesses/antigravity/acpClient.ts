@@ -7,7 +7,7 @@ import type { Log } from "../../log.ts";
 import { processTempRoot } from "../../temp.ts";
 import { type GroupRef, type ManagedProcess, mergeGroups, type ProcessSupervisor } from "../../processes/supervisor.ts";
 import { RequestDeliveryError } from "../contract.ts";
-import type { AcpNotification, AcpServerRequest, InitializeResult, JsonRpcId } from "./protocol.ts";
+import type { AcpNotification, AcpServerRequest, JsonRpcId } from "./protocol.ts";
 
 /** Sentinel returned by an `AcpRequestHandler` when it already wrote the JSON-RPC reply via `reply()`. */
 export const ACP_SERVER_REQUEST_HANDLED = Symbol("acp.serverRequestHandled");
@@ -122,8 +122,6 @@ export class AntigravityAcpClient {
   readonly #log: Log;
   readonly #pending = new Map<JsonRpcId, PendingRequest>();
   readonly #listeners = new Set<(notification: AcpNotification) => void>();
-  readonly #sessionListeners = new Map<string, Set<(notification: AcpNotification) => void>>();
-  readonly #sessionRequestHandlers = new Map<string, AcpRequestHandler>();
   readonly #exitListeners = new Set<(reason: string) => void>();
   readonly #stderr: string[] = [];
   #nextId = 1;
@@ -131,7 +129,6 @@ export class AntigravityAcpClient {
   #exited = false;
   #exitNotified = false;
   #brokenReason: string | null = null;
-  #initResult: InitializeResult | null = null;
 
   private constructor(transport: AcpTransport, log: Log) {
     this.#transport = transport;
@@ -169,7 +166,7 @@ export class AntigravityAcpClient {
     const transport = options.transportFactory ? options.transportFactory(options) : createProcessTransport(options);
     const client = new AntigravityAcpClient(transport, options.log);
     try {
-      client.#initResult = await client.request<InitializeResult>("initialize", {
+      await client.request("initialize", {
         protocolVersion: 1,
         clientCapabilities: {
           fs: { readTextFile: false, writeTextFile: false },
@@ -194,10 +191,6 @@ export class AntigravityAcpClient {
 
   get writable(): boolean {
     return !this.#exited && !this.#transport.stdin.writableEnded && !this.#transport.stdin.destroyed;
-  }
-
-  get initializeResult(): InitializeResult | null {
-    return this.#initResult;
   }
 
   /**
@@ -292,31 +285,8 @@ export class AntigravityAcpClient {
     return () => this.#listeners.delete(listener);
   }
 
-  onSessionNotification(sessionId: string, listener: (notification: AcpNotification) => void): () => void {
-    let set = this.#sessionListeners.get(sessionId);
-    if (!set) {
-      set = new Set();
-      this.#sessionListeners.set(sessionId, set);
-    }
-    set.add(listener);
-    return () => {
-      set.delete(listener);
-      if (set.size === 0) this.#sessionListeners.delete(sessionId);
-    };
-  }
-
   setServerRequestHandler(handler: AcpRequestHandler | null): void {
     this.#requestHandler = handler;
-  }
-
-  setSessionRequestHandler(sessionId: string, handler: AcpRequestHandler | null): () => void {
-    if (handler) this.#sessionRequestHandlers.set(sessionId, handler);
-    else this.#sessionRequestHandlers.delete(sessionId);
-    return () => {
-      if (this.#sessionRequestHandlers.get(sessionId) === handler) {
-        this.#sessionRequestHandlers.delete(sessionId);
-      }
-    };
   }
 
   onExit(listener: (reason: string) => void): () => void {
@@ -397,19 +367,6 @@ export class AntigravityAcpClient {
     }
     if (frame.method === undefined) return;
     const notification: AcpNotification = { method: frame.method, params };
-    const sessionId = typeof params.sessionId === "string" ? params.sessionId : null;
-    if (sessionId) {
-      const listeners = this.#sessionListeners.get(sessionId);
-      if (listeners) {
-        for (const listener of listeners) {
-          try {
-            listener(notification);
-          } catch (error) {
-            this.#log(`agy session notification listener failed on ${frame.method}`, error);
-          }
-        }
-      }
-    }
     for (const listener of this.#listeners) {
       try {
         listener(notification);
@@ -428,8 +385,7 @@ export class AntigravityAcpClient {
         this.#log(`agy acp failed to reply to server request ${request.method}`, error);
       }
     };
-    const sessionId = typeof request.params.sessionId === "string" ? request.params.sessionId : null;
-    const handler = (sessionId ? this.#sessionRequestHandlers.get(sessionId) : undefined) ?? this.#requestHandler;
+    const handler = this.#requestHandler;
     if (!handler) {
       sendReply({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "no handler" } });
       return;

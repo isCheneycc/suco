@@ -495,58 +495,6 @@ export function pastedSegments(
   return out;
 }
 
-/**
- * The pieces of a selection in a sent message, as its bubble shows it: text as it is, each model as a space and its
- * name (`shortName`; the logo before it copies as nothing). `selection.start` is where it begins in the bubble's text,
- * where each logo may or may not count as a character: both readings are tried, and when both fit but select
- * differently the selection is taken as text. A model selected whole comes back as the model (without the bubble's
- * space before it), one in part as the text selected. `null` when the selection does not fit the message, or holds no
- * whole model.
- */
-export function selectionSegments(
-  segments: readonly MessageSegment[],
-  selection: { text: string; start?: number },
-  shortName: (model: ModelSegment) => string,
-): MessageSegment[] | null {
-  const start = selection.start;
-  if (start === undefined || selection.text === "") return null;
-  let shown = "";
-  let models = 0;
-  const logoOffsets: number[] = [];
-  const pieces: { from: number; name: number; to: number; segment: MessageSegment }[] = [];
-  for (const s of segments) {
-    const piece = s.kind === "model" ? ` ${shortName(s)}` : s.text;
-    // Where its logo would be if logos count: after the logos before it.
-    if (s.kind === "model") logoOffsets.push(shown.length + models++);
-    pieces.push({ from: shown.length, name: shown.length + 1, to: shown.length + piece.length, segment: s });
-    shown += piece;
-  }
-  const read = (a: number): MessageSegment[] | undefined => {
-    const b = a + selection.text.length;
-    if (a < 0 || shown.slice(a, b) !== selection.text) return undefined;
-    const out: MessageSegment[] = [];
-    const text = (t: string) => {
-      const prev = out.at(-1);
-      if (prev?.kind === "text") out[out.length - 1] = { kind: "text", text: prev.text + t };
-      else out.push({ kind: "text", text: t });
-    };
-    for (const p of pieces) {
-      const [lo, hi] = [Math.max(a, p.from), Math.min(b, p.to)];
-      if (lo >= hi) continue;
-      // The space before a model's name is the bubble's, not the message's: it goes with the model.
-      if (p.segment.kind === "model" && lo <= p.name && hi === p.to) out.push(p.segment);
-      else text(shown.slice(lo, hi));
-    }
-    return out;
-  };
-  const logos = logoOffsets.filter((pos) => pos < start).length;
-  const readings = [read(start), logos > 0 ? read(start - logos) : undefined].filter((r) => r !== undefined);
-  if (readings.length === 0) return null;
-  if (readings.length === 2 && JSON.stringify(readings[0]) !== JSON.stringify(readings[1])) return null;
-  const result = readings[0]!;
-  return result.some((s) => s.kind === "model") ? result : null;
-}
-
 const listBullet = (depth: number) => (depth === 0 ? "•" : depth === 1 ? "◦" : "▪");
 
 /** Lines per `Text` chunk rendered by `CodeBlock` (`Message.tsx`). */

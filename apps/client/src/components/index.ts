@@ -8,7 +8,7 @@ export { IconButton, type IconButtonSize } from "./IconButton.tsx";
 export { DotMatrix, ShimmerText, ThinkingOrb } from "./Running.tsx";
 export { TooltipText } from "./Tooltip.tsx";
 export { SucoLogo, SucoMark } from "./SucoMark.tsx";
-export { ProviderIcon, type ProviderLogo } from "./ProviderIcon.tsx";
+export { ProviderIcon } from "./ProviderIcon.tsx";
 export {
   HOVER_REVEAL,
   POPUP_ENDING,
@@ -18,6 +18,7 @@ export {
   POPUP_STARTING,
   popupOriginFor,
   SHARED_IMAGE_TRANSITION,
+  useSkeletonPulse,
 } from "./motion.ts";
 export {
   IconMenuButton,

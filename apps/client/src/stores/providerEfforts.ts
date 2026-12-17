@@ -190,39 +190,6 @@ export function nearestSupportedEffort(
   return best;
 }
 
-/**
- * Resolves the reasoning effort to display or apply when moving to `targetModel` under `targetProvider`:
- * - Model-level override (or cross-provider provider-level override): returns `null` so the Settings override applies.
- * - Same provider: keeps `fromEffort` unchanged (clamped to the nearest supported tier if needed).
- * - Different provider: restores `remembered[targetProvider]` when previously chosen, else inherits `fromEffort`
- *   (clamped to the nearest supported tier).
- */
-export function resolveEffortForModel(args: {
-  fromProvider: ProviderId;
-  fromEffort: Effort | null;
-  targetProvider: ProviderId;
-  targetModel: SwitchTargetModel | undefined;
-  remembered: ProviderEfforts;
-  overrides?: Readonly<Record<string, Effort>> | null;
-}): Effort | null {
-  const { fromProvider, fromEffort, targetProvider, targetModel, remembered, overrides } = args;
-  if (!targetModel || targetModel.efforts.length === 0) return null;
-  const effectiveDefault = resolveEffectiveDefaultEffort({
-    provider: targetProvider,
-    model: targetModel.id ?? "",
-    resolvedModel: targetModel.resolvedModel,
-    efforts: targetModel.efforts,
-    defaultEffort: targetModel.defaultEffort,
-    defaultEffortSource: targetModel.defaultEffortSource ?? null,
-    overrides: overrides ?? undefined,
-  });
-  if (effectiveDefault.source === "override_model") return null;
-  if (targetProvider !== fromProvider && effectiveDefault.source === "override_provider") return null;
-  const desired = targetProvider === fromProvider ? fromEffort : (remembered[targetProvider] ?? fromEffort);
-  if (desired === null) return null;
-  return nearestSupportedEffort(desired, targetModel.efforts, effectiveDefault.effort);
-}
-
 /** Picks a representative model for previewing another provider's effort slider and capabilities before selection. */
 export function referenceModelForProvider(models: readonly ModelInfo[] | null): ModelInfo | null {
   if (!models || models.length === 0) return null;

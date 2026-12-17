@@ -126,7 +126,7 @@ test("an explicit operating system or fixed appearance survives a product defaul
     const choice = changePreference({}, { type: "appearance", value });
     assert.deepEqual(saved(choice), { schemaVersion: 1, appearance: value });
     assert.equal(parseUiState(saved(choice), next).preferences.appearance, value);
-    const reset = changePreference(choice, { type: "resetAppearance" });
+    const reset = changePreference(choice, { type: "resetAppearancePreference" });
     assert.deepEqual(saved(reset), { schemaVersion: 1 });
     assert.equal(resolveUiPreferences(reset, next).appearance, "dark");
   }
@@ -198,7 +198,6 @@ test("booleans and sidebar mode remain explicit until reset and typography reset
     ...mode,
     accent: DEFAULT_ACCENT,
   });
-  assert.deepEqual(changePreference(restored.overrides, { type: "resetAppearance" }), mode);
 });
 
 test("width and density default actions remove only the selected field", () => {
@@ -342,7 +341,7 @@ test("language preference persists sparsely, survives appearance resets, and res
   assert.equal(restarted.overrides.language, "en");
   assert.equal(restarted.preferences.language, "en");
 
-  // Resetting appearance keeps explicit language untouched.
+  // Resetting appearance sub-sections keeps explicit language untouched.
   const withAppearance: UiOverrides = {
     language: "en",
     appearance: "dark",
@@ -352,9 +351,17 @@ test("language preference persists sparsely, survives appearance resets, and res
     density: { sidebar: "compact" },
     fontAntialiased: false,
   };
-  const afterAppearanceReset = changePreference(withAppearance, { type: "resetAppearance" });
+  const afterAppearanceReset = changePreference(
+    changePreference(changePreference(withAppearance, { type: "resetAppearancePreference" }), { type: "resetAccent" }),
+    { type: "resetTypography" },
+  );
   assert.equal(afterAppearanceReset.language, "en");
-  assert.deepEqual(saved(afterAppearanceReset), { schemaVersion: 1, language: "en" });
+  assert.deepEqual(saved(afterAppearanceReset), {
+    schemaVersion: 1,
+    language: "en",
+    conversationWidth: "wide",
+    density: { sidebar: "compact" },
+  });
 
   // Switching language back to "system" removes `language` without losing font, accent, or layout prefs.
   const runtimeWithWidth = { ...empty, layout: changeLayout(empty.layout, { sidebarWidth: 280 }) };

@@ -6,7 +6,6 @@ import { t } from "./i18n.ts";
 
 export { HOME_DRAFT_KEY, threadDraftKey };
 
-const clearListeners = new Set<() => void>();
 const ERROR_TOAST_COOLDOWN_MS = 15_000;
 let lastSaveToastAt = 0;
 
@@ -30,15 +29,6 @@ export const draftStore = createDraftPersistence({
   },
 });
 
-export function onDraftsCleared(listener: () => void): () => void {
-  clearListeners.add(listener);
-  return () => clearListeners.delete(listener);
-}
-
 export const loadDrafts = () => draftStore.load();
 export const flushDrafts = () => draftStore.flush();
 export const pruneDrafts = (validThreadIds: ReadonlySet<string>) => draftStore.prune(validThreadIds);
-export async function clearDrafts(): Promise<void> {
-  await draftStore.clearAll();
-  for (const listener of clearListeners) listener();
-}

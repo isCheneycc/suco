@@ -111,15 +111,6 @@ export function threadConflicts(state: OrchestrationState, threadId: string, now
   return [...groups.values()].toSorted((a, b) => b.latest - a.latest || a.path.localeCompare(b.path));
 }
 
-/** The other conversations of a set of parallel edits, each once, the latest first. */
-export function conflictThreads(groups: readonly ConflictGroup[]): string[] {
-  const latest = new Map<string, number>();
-  for (const g of groups) {
-    for (const o of g.others) latest.set(o.threadId, Math.max(latest.get(o.threadId) ?? 0, o.touchedAt));
-  }
-  return [...latest].toSorted((a, b) => b[1] - a[1]).map(([id]) => id);
-}
-
 /**
  * Numbers requests so that only the answer to the latest one per key is taken (a refresh while one is under way, a
  * file folded and opened again): `next` before asking, `isLatest` with the answer.

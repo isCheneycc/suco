@@ -150,29 +150,7 @@ export function createNotificationPrefsStorageController(storage: WritableStorag
     return next;
   }
 
-  async function reset(): Promise<NotificationPrefs> {
-    if (guard.kind === "unsupported_version") throw new Error(guard.message);
-    const wasReadError = guard.kind === "read_error";
-    if (wasReadError) {
-      const reprobed = await probe();
-      if (reprobed.status === "read_error") {
-        guard = { kind: "read_error", message: reprobed.message };
-        throw new Error(reprobed.message);
-      }
-      if (reprobed.status === "unsupported_version") {
-        guard = { kind: "unsupported_version", message: reprobed.message };
-        throw new Error(reprobed.message);
-      }
-    }
-    await storage.setItem(
-      CLIENT_STORAGE.notifications.key,
-      serializeNotificationPrefsStorage(DEFAULT_NOTIFICATION_PREFS),
-    );
-    if (wasReadError) guard = { kind: "none" };
-    return DEFAULT_NOTIFICATION_PREFS;
-  }
-
-  return { load, savePatch, reset };
+  return { load, savePatch };
 }
 
 /** Whether a notification of `kind` shows now. */

@@ -435,11 +435,6 @@ export async function forceStop(threadId: string, turnId: string): Promise<void>
   }
 }
 
-/** Every provider snapshot by id. */
-export function providerOf(provider: ProviderId): ProviderSnapshot | undefined {
-  return providers()?.find((p) => p.provider === provider);
-}
-
 /** Stops a delegated task with everything below it. */
 export function cancelTask(taskId: string, generation: number): Promise<boolean> {
   return run({ type: "task.cancel", taskId, generation }, t("session.stopTaskFailed"));

@@ -94,8 +94,6 @@ export const parseAccentOverride = (value: unknown): AccentId | undefined => {
   return ACCENTS.find((a) => a.id === id)?.id;
 };
 
-export const parseAccent = (value: unknown): AccentId => parseAccentOverride(value) ?? DEFAULT_ACCENT;
-
 // Only filled actions need the deeper light-mode shades. Keep swatches, rings and indicators intact.
 function schemeVars(s: Accent["light"], scheme: Scheme) {
   const action = s.action ?? s.color;

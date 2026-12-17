@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { type ChangedFile, FILE_CONFLICT_SHOW_MS, type FileConflict } from "@suco/protocol";
 import {
-  conflictThreads,
   diffRows,
   LatestRequests,
   otherTouchers,
@@ -96,7 +95,6 @@ describe("changes Tab", () => {
         ["x.ts", ["c", "b"]],
       ],
     );
-    assert.deepEqual(conflictThreads(groups), ["c", "b"]);
     const archivedC = state([conflict("a", "c", "x.ts", now)], ["c"]);
     assert.deepEqual(threadConflicts(archivedC, "a", now), [], "an archived other conversation is not shown");
   });

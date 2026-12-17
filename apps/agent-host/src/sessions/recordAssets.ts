@@ -1,6 +1,6 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { formatAssetUri, parseAssetLocator, type ResourceRef } from "@suco/protocol";
-import type { AssetResolutionPort } from "../resources/assets.ts";
+import type { AssetResolutionPipeline } from "../resources/assets.ts";
 
 type Destination = { url: string; start: number; end: number };
 // The summary can outlive the child. Keep the original reply unchanged, and
@@ -73,7 +73,7 @@ export function markdownTargets(text: string, onDestination?: (target: Destinati
   visit(root, true);
   return urls;
 }
-export function recordAssets(port: AssetResolutionPort, threadId: string, turnId: string, text: string) {
+export function recordAssets(port: AssetResolutionPipeline, threadId: string, turnId: string, text: string) {
   const resources: ResourceRef[] = [];
   const assetTargets: string[] = [];
   const embeddedAssets: number[] = [];

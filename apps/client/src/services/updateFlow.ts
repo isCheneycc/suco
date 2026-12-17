@@ -57,11 +57,6 @@ export function parseUpdatePrefsStorage(raw: string | null): UpdatePrefsStorageR
   };
 }
 
-/** Reads saved prefs; anything missing, legacy, unsupported, or unreadable falls back to defaults. */
-export function parseUpdatePrefs(raw: string | null): UpdatePrefs {
-  return parseUpdatePrefsStorage(raw).prefs;
-}
-
 export function serializeUpdatePrefs(prefs: UpdatePrefs): string {
   return serializeVersionedPayload(CLIENT_STORAGE.updates.version, {
     skipped: prefs.skipped,
@@ -459,5 +454,3 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     setAuto: (auto: boolean): void => applyPrefsPatch({ auto }),
   };
 }
-
-export type UpdateFlow<U extends UpdateInfo> = ReturnType<typeof updateFlow<U>>;

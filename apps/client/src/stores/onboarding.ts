@@ -286,23 +286,6 @@ export function decideFocusRecheck(input: {
   return { action: "run_now", delayMs: 0 };
 }
 
-export type OnboardingGuideKind = "not_installed" | "not_logged_in" | "version_too_old";
-
-/**
- * True when an open setup guide sheet has gone stale after a provider snapshot update.
- * Keeps the guide open during transient `checking` probes; closes once the provider settles into a different state.
- */
-export function shouldCloseGuide(
-  guide: { providerId: ProviderId; state: OnboardingGuideKind } | null,
-  rows: readonly Pick<OnboardingProviderRow, "id" | "state">[],
-): boolean {
-  if (!guide) return false;
-  const current = rows.find((item) => item.id === guide.providerId);
-  if (!current) return true;
-  if (current.state === "checking") return false;
-  return current.state !== guide.state;
-}
-
 /**
  * True on the Home (new session) view when provider snapshots have settled and zero onboarding providers are ready.
  * Avoids flashing the connect banner while initial checks are still in progress or before snapshots load.

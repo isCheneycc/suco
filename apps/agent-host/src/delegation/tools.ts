@@ -1,5 +1,5 @@
 import { deliverableOf, parseAssetLocator } from "@suco/protocol";
-import { VisualDelivery, type VisualDeliveryPort } from "../harnesses/visualDelivery.ts";
+import { VisualDelivery } from "../harnesses/visualDelivery.ts";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   cutText,
@@ -346,7 +346,7 @@ export interface SucoToolsOptions {
 }
 
 export class SucoTools {
-  readonly #visual: VisualDeliveryPort;
+  readonly #visual: VisualDelivery;
   readonly #worktrees?: Worktrees;
   readonly #orchestrator: Orchestrator;
   readonly #providers: ProviderRegistry;

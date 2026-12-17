@@ -15,7 +15,6 @@ import {
   pastedSegments,
   persistedSkillMentions,
   prepareSkillMarkdown,
-  selectionSegments,
   SKILL_NODE,
 } from "./mentions.ts";
 import { type MarkdownDocument, transformDocument } from "./fileLinks.ts";
@@ -85,8 +84,6 @@ const kinds = (out: MessageSegment[] | null) =>
 /** A copy mark naming one Claude model over the first ten characters. */
 const mark = (model: string, label: string) =>
   `<span data-suco-copy="${encodeURIComponent(JSON.stringify({ models: [{ from: 0, to: 10, provider: "claude", model, label }] }))}">x</span>`;
-/** A Claude model picked with `@`, as the message text holds it. */
-const tag = (label: string, id: string) => `@Claude ${label}${modelMention("claude", id)}`;
 
 const NAMES: Record<string, string> = { "claude/sonnet": "Sonnet 5.5", "codex/sol": "GPT-6.2-Sol", "claude/o3": "o3" };
 const PROVIDERS: Record<string, string> = { claude: "Claude", codex: "Codex" };
@@ -136,56 +133,6 @@ test("a mark naming one model over another's name is not trusted, and the catalo
   // Another label in the mark: the tag shows the catalog's.
   assert.deepEqual(pastedSegments("Sonnet 5.5", mark("sonnet", "Claude Something Else"), resolve), [
     { kind: "model", provider: "claude", model: "sonnet", label: "Claude Sonnet 5.5" },
-  ]);
-});
-
-test("a selection in a bubble: models selected whole come back, one selected in part stays text", () => {
-  const segments = messageSegments(MIXED, [], new Set());
-  // The bubble shows: "先让 " + " Sonnet 5.5" + " 说你好，再让 " + " GPT-6.2-Sol" + " 说我在".
-  const shown = "先让  Sonnet 5.5 说你好，再让  GPT-6.2-Sol 说我在";
-  assert.deepEqual(kinds(selectionSegments(segments, { text: shown, start: 0 }, short)), [
-    "先让 ",
-    "<claude/sonnet>",
-    " 说你好，再让 ",
-    "<codex/sol>",
-    " 说我在",
-  ]);
-  const at = shown.indexOf("GPT-6.2-Sol");
-  assert.deepEqual(kinds(selectionSegments(segments, { text: "GPT-6.2-Sol 说", start: at }, short)), [
-    "<codex/sol>",
-    " 说",
-  ]);
-  // Logos counted as characters before the selection.
-  assert.deepEqual(kinds(selectionSegments(segments, { text: "GPT-6.2-Sol", start: at + 2 }, short)), ["<codex/sol>"]);
-  assert.equal(selectionSegments(segments, { text: "6.2-Sol 说", start: at + 4 }, short), null, "part of a name");
-  assert.equal(selectionSegments(segments, { text: "GPT-6.2-Sol" }, short), null, "start unknown");
-  assert.equal(selectionSegments(segments, { text: "GPT-6.2-Sol", start: 0 }, short), null, "not there");
-});
-
-test("when both readings of the logos fit but select different words, the selection is text", () => {
-  // Three models, a hand-written "o3", then "o3" picked as a model right after it.
-  const sonnet = tag("Sonnet 5.5", "sonnet");
-  const segments = messageSegments(`${sonnet}${sonnet}${sonnet} o3${tag("o3", "o3")}`, [], new Set());
-  const shown = " Sonnet 5.5 Sonnet 5.5 Sonnet 5.5 o3 o3";
-  const written = shown.indexOf("o3");
-  // The hand-written "o3" with the three logos counted before it: without them that start is the picked "o3".
-  assert.equal(shown.slice(written + 3, written + 5), "o3");
-  assert.equal(selectionSegments(segments, { text: "o3", start: written + 3 }, short), null);
-  // Logos not counted: the hand-written one alone fits, which is text.
-  assert.equal(selectionSegments(segments, { text: "o3", start: written }, short), null);
-});
-
-test("the same words written by hand and picked as a model: the selection's place tells which", () => {
-  const segments = messageSegments(
-    `Sonnet 5.5 很好，让 @Claude Sonnet 5.5${modelMention("claude", "sonnet")} 来`,
-    [],
-    new Set(),
-  );
-  const shown = "Sonnet 5.5 很好，让  Sonnet 5.5 来";
-  assert.equal(selectionSegments(segments, { text: "Sonnet 5.5", start: 0 }, short), null, "the hand-written one");
-  const picked = shown.lastIndexOf("Sonnet 5.5");
-  assert.deepEqual(kinds(selectionSegments(segments, { text: "Sonnet 5.5", start: picked }, short)), [
-    "<claude/sonnet>",
   ]);
 });
 

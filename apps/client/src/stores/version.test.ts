@@ -6,8 +6,6 @@ import {
   formatDiagnosticVersionInfo,
   NSH_JSON_BUILD,
   NSH_JSON_VERSION,
-  resolveAppBuild,
-  resolveAppVersion,
   resolveInstalledMetadata,
   resolveManifestBuild,
   resolveManifestVersion,
@@ -21,17 +19,26 @@ describe("client version, build, and diagnostic formatting", () => {
     };
     assert.equal(NSH_JSON_VERSION, manifest.version);
     assert.equal(NSH_JSON_BUILD, manifest.build);
-    assert.equal(resolveAppVersion(null), manifest.version);
-    assert.equal(resolveAppVersion(undefined), manifest.version);
-    assert.equal(resolveAppVersion(""), manifest.version);
-    assert.equal(resolveAppVersion("9.8.7"), "9.8.7");
-
-    assert.equal(resolveAppBuild(null), manifest.build);
-    assert.equal(resolveAppBuild(undefined), manifest.build);
-    assert.equal(resolveAppBuild(0), manifest.build);
-    assert.equal(resolveAppBuild(-2), manifest.build);
-    assert.equal(resolveAppBuild(1.5), manifest.build);
-    assert.equal(resolveAppBuild(7), 7);
+    assert.deepEqual(resolveInstalledMetadata({}), {
+      version: manifest.version,
+      build: manifest.build,
+      nshVersion: null,
+    });
+    assert.deepEqual(resolveInstalledMetadata({ appVersion: "", appBuild: -2 }), {
+      version: manifest.version,
+      build: manifest.build,
+      nshVersion: null,
+    });
+    assert.deepEqual(resolveInstalledMetadata({ appVersion: "9.8.7", appBuild: 1.5 }), {
+      version: "9.8.7",
+      build: manifest.build,
+      nshVersion: null,
+    });
+    assert.deepEqual(resolveInstalledMetadata({ appVersion: "9.8.7", appBuild: 7 }), {
+      version: "9.8.7",
+      build: 7,
+      nshVersion: null,
+    });
 
     assert.equal(resolveManifestVersion({ version: "2.4.0" }), "2.4.0");
     assert.throws(() => resolveManifestVersion({ version: "" }), /non-empty string version/);

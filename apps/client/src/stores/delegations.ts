@@ -32,10 +32,6 @@ export function taskSummaryBinding(state: OrchestrationState, task: Task) {
   };
 }
 
-export function taskSummaryFolder(state: OrchestrationState, task: Task): string | null {
-  return taskSummaryBinding(state, task).folder;
-}
-
 export type DelegationSort = "newest" | "oldest";
 export type DelegationGrouping = "wave" | "model";
 export type DelegationFilter = "all" | "running" | "failed" | "chatted";

@@ -215,20 +215,6 @@ export async function readModelNamesStorage(
 
 // ---------- suco.claudeFastConfirmed ----------
 
-export type ClaudeFastConfirmedParseResult =
-  | { status: "missing" }
-  | { status: "ok"; confirmed: boolean }
-  | { status: "invalid_format"; reason: StorageInvalidReason | "invalid_confirmed"; message?: string }
-  | { status: "unsupported_version"; found: number; supported: number };
-
-export function parseClaudeFastConfirmedStorage(raw: string | null): ClaudeFastConfirmedParseResult {
-  const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.claudeFastConfirmed.version);
-  if (envelope.status !== "ok") return envelope;
-  const confirmed = envelope.payload.confirmed;
-  if (typeof confirmed !== "boolean") return { status: "invalid_format", reason: "invalid_confirmed" };
-  return { status: "ok", confirmed };
-}
-
 export function serializeClaudeFastConfirmed(): string {
   return serializeVersionedPayload(CLIENT_STORAGE.claudeFastConfirmed.version, { confirmed: true });
 }

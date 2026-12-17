@@ -234,19 +234,15 @@ describe("file touches and parallel edits (PRD §4.9)", () => {
     );
   });
 
-  test("who changed each file, latest first; a deleted conversation or project takes its rows", () => {
+  test("a deleted conversation or project removes its file_touches and file_conflicts rows", () => {
     const o = setup();
     o.touch("a", ["x.ts"]);
     o.tick(MINUTE);
     o.touch("b", ["x.ts", "y.ts"]);
-    assert.deepEqual(
-      [...o.read.fileTouchers("p1", ["x.ts", "y.ts", "z.ts"])].map(([path, by]) => [path, by.map((t) => t.threadId)]),
-      [
-        ["x.ts", ["b", "a"]],
-        ["y.ts", ["b"]],
-      ],
-    );
-    assert.deepEqual([...o.read.fileTouchedBy("a", ["x.ts", "y.ts"])], ["x.ts"], "what a itself changed");
+    assert.ok(o.read.fileTouch("a", "x.ts"));
+    assert.ok(o.read.fileTouch("b", "x.ts"));
+    assert.ok(o.read.fileTouch("b", "y.ts"));
+    assert.equal(o.count("file_touches"), 3);
     assert.equal(o.count("file_conflicts"), 2);
     o.run({
       type: "thread.delete",
@@ -254,7 +250,10 @@ describe("file touches and parallel edits (PRD §4.9)", () => {
       confirmed: confirmCurrent(o.read, { type: "thread.delete", threadId: "b" }),
     });
     assert.equal(o.count("file_conflicts"), 0, "both sides go with the conversation");
-    assert.deepEqual([...o.read.fileTouchers("p1", ["x.ts", "y.ts"]).keys()], ["x.ts"]);
+    assert.ok(o.read.fileTouch("a", "x.ts"));
+    assert.equal(o.read.fileTouch("b", "x.ts"), undefined);
+    assert.equal(o.read.fileTouch("b", "y.ts"), undefined);
+    assert.equal(o.count("file_touches"), 1);
     o.run({
       type: "project.delete",
       projectId: "p1",

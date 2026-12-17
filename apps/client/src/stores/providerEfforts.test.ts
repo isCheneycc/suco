@@ -6,7 +6,6 @@ import {
   nearestSupportedEffort,
   parseProviderEfforts,
   referenceModelForProvider,
-  resolveEffortForModel,
   resolveModelSwitchEffort,
   setProviderEffort,
   titleDefaultEffort,
@@ -84,106 +83,6 @@ describe("providerEfforts", () => {
     assert.equal(nearestSupportedEffort("xhigh", ["low", "high", "max"], "max"), "max");
     assert.equal(nearestSupportedEffort("xhigh", ["low", "high", "max"], "low"), "high");
     assert.equal(nearestSupportedEffort("high", []), null);
-  });
-
-  test("same-provider model switch keeps current effort unchanged (or clamps nearest when unsupported)", () => {
-    const remembered = { codex: "ultra" as const };
-    // Even if remembered has "ultra", switching within Codex from current "medium" keeps "medium".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "medium",
-        targetProvider: "codex",
-        targetModel: CODEX_LUNA,
-        remembered,
-      }),
-      "medium",
-    );
-    // Switching within Codex from "xhigh" to a model capped at "high" clamps to "high".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "xhigh",
-        targetProvider: "codex",
-        targetModel: CODEX_LUNA,
-        remembered,
-      }),
-      "high",
-    );
-  });
-
-  test("first cross-provider switch inherits current effort (clamped), and returning restores remembered effort", () => {
-    // 1. Codex ("ultra") -> Antigravity (never remembered before): inherits "ultra" clamped to "xhigh" (not reset to low).
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "ultra",
-        targetProvider: "antigravity",
-        targetModel: AG_NEON,
-        remembered: { codex: "ultra" },
-      }),
-      "xhigh",
-    );
-
-    // 2. Codex ("low") -> Antigravity (never remembered before): inherits "low".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "low",
-        targetProvider: "antigravity",
-        targetModel: AG_NEON,
-        remembered: { codex: "low" },
-      }),
-      "low",
-    );
-
-    // 3. Antigravity previously remembered as "high" -> switching from Codex ("low") restores "high".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "low",
-        targetProvider: "antigravity",
-        targetModel: AG_NEON,
-        remembered: { codex: "low", antigravity: "high" },
-      }),
-      "high",
-    );
-
-    // 4. Returning from Antigravity ("high") back to Codex (remembered "ultra") restores "ultra".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "antigravity",
-        fromEffort: "high",
-        targetProvider: "codex",
-        targetModel: CODEX_SOL,
-        remembered: { codex: "ultra", antigravity: "high" },
-      }),
-      "ultra",
-    );
-
-    // 5. Remembered "xhigh" on Antigravity targeting a model capped at "high" clamps cleanly to "high".
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "low",
-        targetProvider: "antigravity",
-        targetModel: AG_CARBON,
-        remembered: { antigravity: "xhigh" },
-      }),
-      "high",
-    );
-
-    // 6. Models without efforts always yield null.
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "codex",
-        fromEffort: "high",
-        targetProvider: "antigravity",
-        targetModel: NO_EFFORT_MODEL,
-        remembered: { antigravity: "high" },
-      }),
-      null,
-    );
   });
 
   test("resolveModelSwitchEffort isolates Settings vs Threads, survives restarts, preserves legacy explicit effort, and never promotes inherited effort (R4-1, R5-1, R7-1, R7-2)", () => {
@@ -397,30 +296,6 @@ describe("providerEfforts", () => {
       overrides: { codex: "ultra" },
     });
     assert.equal(unsupportedOverride.effort, "medium");
-
-    // 6. resolveEffortForModel mirrors override_model and cross-provider override_provider rules.
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "antigravity",
-        fromEffort: "xhigh",
-        targetProvider: "antigravity",
-        targetModel: AG_CARBON,
-        remembered: { antigravity: "xhigh" },
-        overrides,
-      }),
-      null,
-    );
-    assert.equal(
-      resolveEffortForModel({
-        fromProvider: "antigravity",
-        fromEffort: "low",
-        targetProvider: "codex",
-        targetModel: CODEX_SOL,
-        remembered: { codex: "ultra" },
-        overrides,
-      }),
-      null,
-    );
   });
 
   test("R1-1: commitPreviewEffort preserves explicit cross-provider preview choice ahead of settings overrides", () => {

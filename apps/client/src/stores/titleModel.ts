@@ -3,8 +3,6 @@ import type { Effort, ModelInfo, ModelSelection, ProviderId, ProviderSnapshot, T
 import { tr } from "./i18n.ts";
 import { enabledProviders, isProviderDisabled } from "./providerMeta.ts";
 
-export const TITLE_MODEL_DISABLED_HINT = "所选提供方已停用，自动生成标题暂不生效";
-
 const LIGHTWEIGHT_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite", "haiku"]);
 const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 

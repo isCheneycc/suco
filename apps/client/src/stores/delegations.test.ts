@@ -12,7 +12,6 @@ import {
   matchesQuery,
   taskElapsedMs,
   taskErrorProvider,
-  taskSummaryFolder,
   taskSummaryBinding,
 } from "./delegations.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
@@ -344,8 +343,8 @@ test("deleted child summaries keep the actual inherited, isolated or cross-proje
   };
   const shared = task(1, "parent", "wave", { projectId: "p" });
   const explicit = { ...shared, workspaceMode: "worktree" as const, workspaceId: isolated.id };
-  assert.equal(taskSummaryFolder(current, shared), "/inherited");
-  assert.equal(taskSummaryFolder(current, explicit), "/isolated");
+  assert.equal(taskSummaryBinding(current, shared).folder, "/inherited");
+  assert.equal(taskSummaryBinding(current, explicit).folder, "/isolated");
   assert.deepEqual(taskSummaryBinding(current, explicit), {
     threadId: undefined,
     folder: "/isolated",
@@ -365,9 +364,9 @@ test("deleted child summaries keep the actual inherited, isolated or cross-proje
     recordedOnly: true,
   });
   workspaces.delete(isolated.id);
-  assert.equal(taskSummaryFolder(current, explicit), null);
+  assert.equal(taskSummaryBinding(current, explicit).folder, null);
   const cross = { ...current, threads: new Map([[parent.id, { ...parent, projectId: "elsewhere" }]]) };
-  assert.equal(taskSummaryFolder(cross, shared), "/p");
+  assert.equal(taskSummaryBinding(cross, shared).folder, "/p");
 });
 
 test("taskErrorProvider prefers failed result turn provider, then live child thread provider, then initial target", () => {

@@ -7,16 +7,6 @@ export function parseDensity(value: unknown): Density {
   return value === "compact" ? "compact" : "default";
 }
 
-export function parseDensitySettings(value: unknown): DensitySettings {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return { sidebar: "default" };
-  const saved = value as Record<string, unknown>;
-  const result: DensitySettings = { sidebar: parseDensity(saved.sidebar) };
-  for (const surface of ["menu", "tree", "list"] as const) {
-    if (Object.hasOwn(saved, surface)) result[surface] = parseDensity(saved[surface]);
-  }
-  return result;
-}
-
 export function resolveSurfaceDensity(settings: DensitySettings, surface: DensitySurface): Density {
   return settings[surface] ?? "default";
 }

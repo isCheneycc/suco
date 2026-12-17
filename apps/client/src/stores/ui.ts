@@ -215,17 +215,6 @@ export async function readThemeFile(): Promise<
   return { ok: true, text };
 }
 
-/** Re-reads `${dataDir}/theme.json` after an external edit and applies it if valid. */
-export async function reloadThemeFile(): Promise<
-  { ok: true; text: string } | { ok: false; error: string; detail: ThemeError }
-> {
-  const read = await readThemeFile();
-  if (!read.ok) return read;
-  const applied = applyCustomTheme(read.text, false);
-  if (!applied.ok) return applied;
-  return { ok: true, text: read.text };
-}
-
 /** Load choices before applying the theme. A missing file leaves the selected palette intact. */
 export async function loadUiState(onPreferencesLoaded?: () => void): Promise<void> {
   // Eagerly probe `suco.lastThread` regardless of `launchView` so higher-version or unreadable data is never overwritten (R1-7).
@@ -424,20 +413,6 @@ export function resetTypography(): Promise<void> {
   return saveNow();
 }
 
-/** Full reset, including theme.json. The individual accent and font resets leave it untouched. */
-export async function resetAppearance(): Promise<void> {
-  const next = changePreference(overrides(), { type: "resetAppearance" });
-  const defaults = resolveUiPreferences(next);
-  const error = applyTheme(defaults.accent, {});
-  if (error !== null) throw new Error(error);
-  setColorScheme(defaults.appearance);
-  overrides.set(next);
-  customTheme.set({ text: "", theme: {} });
-  savedThemeErrorState.set(null);
-  await writeThemeFile("");
-  await saveNow();
-}
-
 export function setComposerSource(value: boolean): Promise<void> {
   overrides.set(changePreference(overrides(), { type: "composerSource", value }));
   return saveNow();
@@ -470,12 +445,6 @@ export function rememberProviderEffort(provider: ProviderId, effort: Effort) {
 export function rememberProviderEffortIfMissing(provider: ProviderId, effort: Effort) {
   if (providerEfforts()[provider] !== undefined) return;
   rememberProviderEffort(provider, effort);
-}
-
-/** Clears remembered per-provider reasoning efforts (called on clear local data). */
-export function resetProviderEfforts(): Promise<void> {
-  providerEfforts.set({});
-  return saveNow();
 }
 
 export function updateLayout(patch: Partial<Layout>) {

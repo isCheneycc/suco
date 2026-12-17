@@ -11,14 +11,10 @@ export class SucoMcpToolOutput {
   }
 }
 type Context = { threadId: string; nativeThreadId: string; images?: boolean };
-export interface VisualDeliveryPort {
-  attachment(ref: ResourceRef): TurnAttachment;
-  view(asset: AuthorizedAsset, ctx: Context): SucoMcpToolOutput | { uri: string; status: string; localPath?: string };
-}
 function inline(mime: string, size: number) {
   return ["image/png", "image/gif", "image/jpeg", "image/webp"].includes(mime) && size <= IMAGE_MAX_BYTES;
 }
-export class VisualDelivery implements VisualDeliveryPort {
+export class VisualDelivery {
   readonly #store: ResourceStore;
   readonly #sent = new Set<string>();
   constructor(store: ResourceStore) {

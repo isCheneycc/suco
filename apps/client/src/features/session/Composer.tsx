@@ -157,7 +157,7 @@ import { openSettings } from "../settings/actions.ts";
 import { toggleRightPanel } from "../../layouts/panels.ts";
 import { codeFont, codeText, composerText, readingFont, uiText } from "../../platform/fonts.ts";
 import type { StoredDraft } from "../../stores/drafts.ts";
-import { draftStore, flushDrafts, HOME_DRAFT_KEY, onDraftsCleared, threadDraftKey } from "../../platform/drafts.ts";
+import { draftStore, flushDrafts, HOME_DRAFT_KEY, threadDraftKey } from "../../platform/drafts.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { modalOpen } from "../../platform/modals.ts";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
@@ -2019,18 +2019,9 @@ function ComposerBox(props: {
       }
     },
   });
-  const unsubClear = onDraftsCleared(() => {
-    recalledDrafts.delete(key);
-    setBrowsing(null);
-    if (!editor.isEmpty) {
-      editor.setContent("");
-      syncStored();
-    }
-  });
   cleanup(() => {
     disposed = true;
     draftResolveSeq++;
-    unsubClear();
     if (editors.get(key)?.editor !== editor) return;
     captureEdit();
     editors.delete(key);

@@ -9,7 +9,6 @@ import {
   createUpdatePrefsPersistence,
   DEFAULT_UPDATE_PREFS,
   loadUpdatePrefs,
-  parseUpdatePrefs,
   parseUpdatePrefsStorage,
   serializeUpdatePrefs,
   showsUpdateButton,
@@ -69,14 +68,14 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 test("prefs: versioned suco.updates round-trips and rejects missing, legacy, malformed, or unsupported envelopes", () => {
   assert.equal(CLIENT_STORAGE.updates.key, "suco.updates");
   assert.deepEqual(parseUpdatePrefsStorage(null), { status: "missing", prefs: DEFAULT_UPDATE_PREFS });
-  assert.deepEqual(parseUpdatePrefs(null), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseUpdatePrefs("{"), DEFAULT_UPDATE_PREFS);
-  assert.deepEqual(parseUpdatePrefs("[1]"), DEFAULT_UPDATE_PREFS);
+  assert.deepEqual(parseUpdatePrefsStorage("{").prefs, DEFAULT_UPDATE_PREFS);
+  assert.deepEqual(parseUpdatePrefsStorage("[1]").prefs, DEFAULT_UPDATE_PREFS);
   // Legacy unversioned payload is rejected instead of migrated.
-  assert.equal(parseUpdatePrefsStorage('{"skipped":"0.2.0","auto":true}').status, "invalid_format");
-  assert.deepEqual(parseUpdatePrefs('{"skipped":"0.2.0","auto":true}'), DEFAULT_UPDATE_PREFS);
+  const legacy = parseUpdatePrefsStorage('{"skipped":"0.2.0","auto":true}');
+  assert.equal(legacy.status, "invalid_format");
+  assert.deepEqual(legacy.prefs, DEFAULT_UPDATE_PREFS);
   assert.deepEqual(
-    parseUpdatePrefs(JSON.stringify({ schemaVersion: 1, skipped: 3, auto: "yes" })),
+    parseUpdatePrefsStorage(JSON.stringify({ schemaVersion: 1, skipped: 3, auto: "yes" })).prefs,
     DEFAULT_UPDATE_PREFS,
   );
 

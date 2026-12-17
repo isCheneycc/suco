@@ -397,18 +397,6 @@ export function resumeQueuePlan(
 }
 
 /**
- * Permission mode to confirm when resuming a thread's queue: when any held (paused, non-steering) entry carries a
- * permission guard (`expectedPermissionMode`), returns the thread's current permission mode so the Host verifies it
- * atomically and keeps protecting those entries under the confirmed mode.
- */
-export function resumeExpectedPermissionMode(
-  state: Pick<OrchestrationState, "threads" | "queues">,
-  threadId: string,
-): PermissionMode | undefined {
-  return resumeQueuePlan(state, threadId).expectedPermissionMode;
-}
-
-/**
  * Withdrawn or cleared queued messages as `queue.restore` takes them, in batches that fit a command and a frame
  * the client may send (UTF-8 at most three bytes a UTF-16 unit), in their order.
  */
@@ -718,12 +706,6 @@ function conversationOf(turn: Turn): string {
 /** Same provider and model; effort and speed changes are not a switch. */
 export function sameModel(a: ModelSelection, b: ModelSelection): boolean {
   return a.provider === b.provider && a.model === b.model;
-}
-
-/** Wall time of a finished turn in ms, from its start (or request) to its end. */
-export function turnDuration(turn: Turn): number | null {
-  if (turn.completedAt === null) return null;
-  return Math.max(0, turn.completedAt - (turn.startedAt ?? turn.createdAt));
 }
 
 /** Strips leading Markdown headings/lists/quotes and inline bold/italic/code markers from a single reasoning line. */

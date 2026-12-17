@@ -15,9 +15,6 @@ const openedSeq = signal(0);
 /** A dialog shows. */
 export const modalOpen = () => open().length > 0;
 
-/** Monotonic epoch incremented each time a modal opens (unchanged on close). */
-export const modalOpenedSeq = () => openedSeq();
-
 /**
  * Dismisses a native floating popup (NSPanel: Popover, Menu, ContextMenu, Select, RichEditor bubbleMenu) when a newer
  * modal opens after the popup became open, while leaving popups opened inside an already-open modal intact.

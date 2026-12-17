@@ -508,11 +508,6 @@ export function parseAvailableCommands(raw: unknown): NativeCommand[] | null {
   return out.length > 0 ? out : null;
 }
 
-/** Maps ACP `available_commands_update` items to Suco `NativeCommand[]` (with `/` prefix semantics). */
-export function mapAvailableCommands(raw: unknown): NativeCommand[] {
-  return parseAvailableCommands(raw) ?? [];
-}
-
 function stripToolSummary(input: Obj): Obj {
   const out: Obj = {};
   for (const [k, v] of Object.entries(input)) {

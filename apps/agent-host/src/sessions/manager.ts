@@ -1,4 +1,4 @@
-import { VisualDelivery, type VisualDeliveryPort } from "../harnesses/visualDelivery.ts";
+import { VisualDelivery } from "../harnesses/visualDelivery.ts";
 import { recordAssets } from "./recordAssets.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
@@ -350,7 +350,7 @@ interface ThreadState {
 }
 
 export class SessionManager {
-  readonly #visual: VisualDeliveryPort;
+  readonly #visual: VisualDelivery;
   readonly restoreGate = new RestoreGate();
   readonly secretVault: SecretAnswerVault;
   readonly #orchestrator: Orchestrator;
@@ -1929,14 +1929,6 @@ export class SessionManager {
       fallback,
       forked: true,
     };
-  }
-
-  /** What the running turn `turnId` of `threadId` has replied so far, still being written (not recorded yet). */
-  liveReply(threadId: string, turnId: string): string {
-    return [...(this.#threads.get(threadId)?.live.values() ?? [])]
-      .filter((item) => item.turnId === turnId && item.kind === "assistant_message")
-      .map((item) => item.text)
-      .join("\n");
   }
 
   /**

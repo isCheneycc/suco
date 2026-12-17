@@ -7,7 +7,6 @@ import {
   isResumeUnavailableError,
   isSucoMcpToolCall,
   mapAcpToolCall,
-  mapAvailableCommands,
   mergeAcpUsage,
   parseAntigravityElicitation,
   parseAvailableCommands,
@@ -270,8 +269,8 @@ describe("antigravity permissions, MCP detection, and errors", () => {
     assert.equal(isAuthError(-32000, "Authentication required"), true);
   });
 
-  test("mapAvailableCommands strips leading slash and maps hints", () => {
-    const commands = mapAvailableCommands([
+  test("parseAvailableCommands strips leading slash and maps hints", () => {
+    const commands = parseAvailableCommands([
       { name: "goal", description: "Run goal", input: { hint: "<condition>" } },
       { name: "/compact", description: "Compact" },
     ]);

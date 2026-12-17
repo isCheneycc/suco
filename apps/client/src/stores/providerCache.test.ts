@@ -7,7 +7,6 @@ import {
   EMPTY_PROVIDER_CACHE,
   isProviderRejectedByLive,
   mergeLiveIntoProviderCache,
-  parseProviderCache,
   parseProviderCacheStorage,
   PROVIDER_CACHE_STORAGE_KEY,
   resolveHomeDefaultModel,
@@ -88,9 +87,12 @@ const READY_STATUS: ProviderSnapshot["status"] = {
 describe("providerCache SWR store", () => {
   test("round-trips valid cache and tolerates corrupted or partially invalid JSON", () => {
     assert.equal(PROVIDER_CACHE_STORAGE_KEY, "suco.providerCache");
-    assert.deepEqual(parseProviderCache(null), EMPTY_PROVIDER_CACHE);
-    assert.deepEqual(parseProviderCache("{bad"), EMPTY_PROVIDER_CACHE);
-    assert.deepEqual(parseProviderCache(JSON.stringify({ schemaVersion: 3, providers: [] })), EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCacheStorage(null).data, EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCacheStorage("{bad").data, EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(
+      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [] })).data,
+      EMPTY_PROVIDER_CACHE,
+    );
 
     const live = [
       snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
@@ -101,7 +103,7 @@ describe("providerCache SWR store", () => {
     const decoded = JSON.parse(raw) as Record<string, unknown>;
     assert.equal(decoded.schemaVersion, 2);
     assert.equal("version" in decoded, false);
-    const parsed = parseProviderCache(raw);
+    const parsed = parseProviderCacheStorage(raw).data;
     assert.deepEqual(parsed, merged);
     assert.equal(parsed.defaultModel?.provider, "codex");
     assert.equal(parsed.defaultModel?.model, "gpt-6.2-sol");
@@ -115,7 +117,7 @@ describe("providerCache SWR store", () => {
       ],
       defaultModel: { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
     });
-    const recovered = parseProviderCache(corrupted);
+    const recovered = parseProviderCacheStorage(corrupted).data;
     assert.deepEqual(
       recovered.providers.map((p) => p.provider),
       ["codex"],
@@ -374,7 +376,7 @@ describe("providerCache SWR store", () => {
       ...merged,
       defaultModel: { ...merged.defaultModel!, cyber: "daybreakBlue" },
     };
-    const parsed = parseProviderCache(serializeProviderCache(withDefaultCyber));
+    const parsed = parseProviderCacheStorage(serializeProviderCache(withDefaultCyber)).data;
     assert.deepEqual(parsed.providers[0]?.models[0]?.cyberPrograms, ["standard", "daybreakBlue", "daybreakRed"]);
     assert.equal(parsed.providers[0]?.models[1]?.cyberPrograms, undefined);
     assert.equal(parsed.defaultModel?.cyber, "daybreakBlue");

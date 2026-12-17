@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo, ProviderId, ProviderSnapshot, ProviderStatus } from "@suco/protocol";
+import { tr } from "./i18n.ts";
 import {
   isExplicitTitleModel,
   isTitleGenerationEnabled,
@@ -9,7 +10,6 @@ import {
   resolveTitleModelAvailability,
   resolveTitleModelOnEnable,
   sanitizeTitleModelSelection,
-  TITLE_MODEL_DISABLED_HINT,
   titleModelDisabledHint,
 } from "./titleModel.ts";
 
@@ -186,7 +186,7 @@ describe("titleModel helpers", () => {
     assert.equal(titleModelDisabledHint("off", ["codex"]), undefined);
     assert.equal(titleModelDisabledHint(custom, []), undefined);
     assert.equal(titleModelDisabledHint(custom, ["antigravity"]), undefined);
-    assert.equal(titleModelDisabledHint(custom, ["codex"]), TITLE_MODEL_DISABLED_HINT);
+    assert.equal(titleModelDisabledHint(custom, ["codex"]), tr("provider.titleModelDisabledHint"));
   });
 
   test("resolveDisplayedTitleModel shows explicit model (even if disabled), fixed default for null, and null when off", () => {

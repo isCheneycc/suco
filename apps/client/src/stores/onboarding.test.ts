@@ -13,7 +13,6 @@ import {
   onboardingDismissEffect,
   parseOnboardingWebMessage,
   resolveSetupCommand,
-  shouldCloseGuide,
   type OnboardingWebState,
 } from "./onboarding.ts";
 
@@ -417,20 +416,6 @@ describe("decideFocusRecheck (R2-3)", () => {
       }),
       { action: "skip", delayMs: 0 },
     );
-  });
-});
-
-describe("shouldCloseGuide (R2-4)", () => {
-  test("keeps guide open during transient checking, closes once provider settles into another state or disappears", () => {
-    const installGuide = { providerId: "codex" as const, state: "not_installed" as const };
-    assert.equal(shouldCloseGuide(null, [{ id: "codex", state: "ready" }]), false);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "not_installed" }]), false);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "checking" }]), false);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "not_logged_in" }]), true);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "ready" }]), true);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "error" }]), true);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "codex", state: "disabled" }]), true);
-    assert.equal(shouldCloseGuide(installGuide, [{ id: "antigravity", state: "not_installed" }]), true);
   });
 });
 

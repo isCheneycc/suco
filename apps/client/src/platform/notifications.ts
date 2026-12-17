@@ -42,12 +42,6 @@ export async function setNotificationPrefs(patch: Partial<NotificationPrefs>): P
   notificationPrefs.set(persisted);
 }
 
-/** Every setting back to its default (local data cleared). */
-export async function resetNotificationPrefs(): Promise<void> {
-  const persisted = await controller.reset();
-  notificationPrefs.set(persisted);
-}
-
 /** Reads the permission again, without asking (settings opens). */
 export async function refreshNotificationPermission(): Promise<void> {
   try {

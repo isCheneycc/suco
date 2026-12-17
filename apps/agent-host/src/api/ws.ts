@@ -104,10 +104,6 @@ export class WsGateway {
     this.#unsubscribeLive = options.sessions.onLive((message) => this.#broadcastLive(message));
   }
 
-  get connectionCount(): number {
-    return this.#connections.size;
-  }
-
   close(): void {
     clearInterval(this.#checkpointTimer);
     this.#unsubscribeAuth();

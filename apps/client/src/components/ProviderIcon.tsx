@@ -8,8 +8,6 @@ import codex from "../../assets/icons/providers/codex.svg";
 import terminal12 from "../../assets/icons/ui/12/terminal.svg";
 import terminal16 from "../../assets/icons/ui/16/terminal.svg";
 
-export type ProviderLogo = ProviderId;
-
 const BRAND_LOGOS: Record<string, { src: typeof claude; tint?: boolean }> = {
   antigravity: { src: antigravity },
   claude: { src: claude },

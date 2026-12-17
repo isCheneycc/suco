@@ -1638,39 +1638,6 @@ export class ReadModel {
     return { mine, touchedBy };
   }
 
-  /** Which of `paths` in the project `threadId` changed. */
-  fileTouchedBy(threadId: string, paths: readonly string[]): Set<string> {
-    const out = new Set<string>();
-    for (let i = 0; i < paths.length; i += 500) {
-      const slice = paths.slice(i, i + 500);
-      const rows = this.#db
-        .prepare(`SELECT path FROM file_touches WHERE thread_id = ? AND path IN (${placeholders(slice)})`)
-        .all(threadId, ...slice) as unknown as { path: string }[];
-      for (const row of rows) out.add(row.path);
-    }
-    return out;
-  }
-
-  /** The conversations that changed each of `paths` in the project, latest first (`FILE_TOUCHED_BY_MAX` each). */
-  fileTouchers(projectId: string, paths: readonly string[], identities?: FileIdentity[]): Map<string, FileToucher[]> {
-    const out = new Map<string, FileToucher[]>();
-    const rows = this.#db
-      .prepare(`SELECT t.thread_id, t.touched_at, json_extract(input.value,'$.path') AS path
-      FROM json_each(?) input JOIN file_touches t ON t.file_key=json_extract(input.value,'$.fileKey')
-      OR t.physical_key=json_extract(input.value,'$.physicalKey')
-      OR (t.file_key IS NULL AND t.project_id=? AND t.path=json_extract(input.value,'$.path'))
-      ORDER BY t.touched_at DESC,t.thread_id`)
-      .all(JSON.stringify(paths.map((path, i) => ({ path, ...identities?.[i] }))), projectId);
-    for (const row of rows) {
-      const path = String(row.path);
-      const list = out.get(path) ?? [];
-      if (list.length < FILE_TOUCHED_BY_MAX && !list.some((t) => t.threadId === row.thread_id))
-        list.push({ threadId: String(row.thread_id), touchedAt: Number(row.touched_at) });
-      out.set(path, list);
-    }
-    return out;
-  }
-
   fileConflict(threadId: string, otherThreadId: string, path: string): FileConflict | undefined {
     const row = this.#db
       .prepare("SELECT * FROM file_conflicts WHERE thread_id = ? AND other_thread_id = ? AND path = ?")

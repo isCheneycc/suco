@@ -207,14 +207,6 @@ export function parseDraftsStorage(
   return { status: "ok", entries: result };
 }
 
-/** Parses persisted drafts JSON; skips any malformed, empty, or oversized entries without throwing. */
-export function parseDrafts(
-  raw: string | null,
-  options: { maxEntries?: number; maxBytes?: number } = {},
-): Map<string, StoredDraft> {
-  return parseDraftsStorage(raw, options).entries;
-}
-
 export function serializeDrafts(
   entries: ReadonlyMap<string, StoredDraft>,
   options: { maxEntries?: number; maxBytes?: number; maxTotalBytes?: number } = {},
@@ -323,7 +315,6 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
   let nextRev = 0;
   let stateVersion = 0;
   let loaded = false;
-  let clearedBeforeLoad = false;
   let storageBlocked = false;
   let blockedReason: StorageBlockedReason | null = null;
   let blockedNotified = false;
@@ -345,7 +336,6 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       await options.storage.removeItem(storageKey);
       return;
     }
-    const budgets = [maxTotalBytes];
     const primaryRaw = serializeDrafts(entries, { maxEntries, maxBytes, maxTotalBytes });
     try {
       await options.storage.setItem(storageKey, primaryRaw);
@@ -356,7 +346,6 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       const fallbackBudgets = [Math.floor(primaryBytes / 2), Math.floor(primaryBytes / 4), 16 * 1024].filter(
         (b, idx, arr) => b >= 512 && b < primaryBytes && arr.indexOf(b) === idx,
       );
-      budgets.push(...fallbackBudgets);
       let lastError: unknown = firstError;
       for (const budget of fallbackBudgets) {
         const smaller = serializeDrafts(entries, { maxEntries, maxBytes, maxTotalBytes: budget });
@@ -430,7 +419,6 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
         version: CLIENT_STORAGE.drafts.version,
       });
       loaded = true;
-      if (clearedBeforeLoad) return;
       if (read.status === "read_error") {
         storageBlocked = true;
         blockedReason = { kind: "read_error", error: read.message };
@@ -540,19 +528,6 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
 
     flush(): Promise<void> {
       return persistNow();
-    },
-
-    async clearAll(): Promise<void> {
-      cancelTimer();
-      entries.clear();
-      if (!loaded) clearedBeforeLoad = true;
-      stateVersion++;
-      dirty = false;
-      writeAgain = false;
-      if (writing) await writing.catch(() => {});
-      if (!storageBlocked) {
-        await options.storage.removeItem(storageKey);
-      }
     },
   };
 }

@@ -109,7 +109,7 @@ type PreferenceChange =
   | { type: "text"; role: TextRole; field: keyof TextStyle; value: number | null }
   | { type: "fontAntialiased" | "composerSource"; value: boolean }
   | { type: "sidebarMode"; value: SidebarMode }
-  | { type: "resetAppearancePreference" | "resetAccent" | "resetTypography" | "resetAppearance" };
+  | { type: "resetAppearancePreference" | "resetAccent" | "resetTypography" };
 
 /** Only an explicit default action removes a choice. Never compare stored values to today's defaults. */
 export function changePreference(current: UiOverrides, change: PreferenceChange): UiOverrides {
@@ -126,14 +126,6 @@ export function changePreference(current: UiOverrides, change: PreferenceChange)
       delete next.accent;
       break;
     case "resetTypography":
-      delete next.typography;
-      delete next.fontAntialiased;
-      break;
-    case "resetAppearance":
-      delete next.appearance;
-      delete next.accent;
-      delete next.conversationWidth;
-      delete next.density;
       delete next.typography;
       delete next.fontAntialiased;
       break;

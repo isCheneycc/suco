@@ -12,7 +12,7 @@ import {
   DEFAULT_ACCENT,
   extractThemeTypography,
   formatThemeError,
-  parseAccent,
+  parseAccentOverride,
   parseCustomTheme,
   themeFileSeed,
 } from "./theme.ts";
@@ -134,18 +134,18 @@ test("partial primary overrides keep the original companion color and hover feed
 });
 
 test("palette ids and historic names are independent of the current default", () => {
-  assert.equal(parseAccent("orange"), "orange");
-  assert.equal(parseAccent("blue"), "blue");
-  assert.equal(parseAccent("teal"), "teal");
-  assert.equal(parseAccent("purple"), "purple");
-  assert.equal(parseAccent("lime"), "lime");
-  assert.equal(parseAccent("red"), "red");
-  assert.equal(parseAccent("terracotta"), "orange");
-  assert.equal(parseAccent("plum"), "purple");
-  assert.equal(parseAccent("amber"), "lime");
-  assert.equal(parseAccent("neon"), DEFAULT_ACCENT);
-  assert.equal(parseAccent("toString"), DEFAULT_ACCENT);
-  assert.equal(parseAccent(undefined), DEFAULT_ACCENT);
+  assert.equal(parseAccentOverride("orange"), "orange");
+  assert.equal(parseAccentOverride("blue"), "blue");
+  assert.equal(parseAccentOverride("teal"), "teal");
+  assert.equal(parseAccentOverride("purple"), "purple");
+  assert.equal(parseAccentOverride("lime"), "lime");
+  assert.equal(parseAccentOverride("red"), "red");
+  assert.equal(parseAccentOverride("terracotta"), "orange");
+  assert.equal(parseAccentOverride("plum"), "purple");
+  assert.equal(parseAccentOverride("amber"), "lime");
+  assert.equal(parseAccentOverride("neon"), undefined);
+  assert.equal(parseAccentOverride("toString"), undefined);
+  assert.equal(parseAccentOverride(undefined), undefined);
 });
 
 test("the theme is built in order: the built one, the accent over it, the user's variables over both", () => {

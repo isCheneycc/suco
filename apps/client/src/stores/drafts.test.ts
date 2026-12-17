@@ -11,7 +11,6 @@ import {
   type DraftStorage,
   fitDraftToLimit,
   HOME_DRAFT_KEY,
-  parseDrafts,
   parseDraftsStorage,
   pruneDraftEntries,
   serializeDrafts,
@@ -84,16 +83,16 @@ describe("draft serialization and validation", () => {
       [HOME_DRAFT_KEY, { doc: { source: true, json: paragraph("新对话草稿") }, text: "新对话草稿", updatedAt: 200 }],
     ]);
     const raw = serializeDrafts(entries);
-    const parsed = parseDrafts(raw);
+    const parsed = parseDraftsStorage(raw).entries;
     assert.deepEqual(parsed.get(t1), entries.get(t1));
     assert.deepEqual(parsed.get(HOME_DRAFT_KEY), entries.get(HOME_DRAFT_KEY));
   });
 
   test("skips empty docs and tolerates corrupted JSON or individual malformed entries", () => {
     assert.equal(DRAFTS_STORAGE_KEY, "suco.drafts");
-    assert.equal(parseDrafts(null).size, 0);
-    assert.equal(parseDrafts("{bad json").size, 0);
-    assert.equal(parseDrafts(JSON.stringify({ schemaVersion: 2, entries: {} })).size, 0);
+    assert.equal(parseDraftsStorage(null).entries.size, 0);
+    assert.equal(parseDraftsStorage("{bad json").entries.size, 0);
+    assert.equal(parseDraftsStorage(JSON.stringify({ schemaVersion: 2, entries: {} })).entries.size, 0);
     // Legacy `version: 1` envelope without `schemaVersion` is rejected cleanly.
     assert.deepEqual(parseDraftsStorage(JSON.stringify({ version: 1, entries: {} })).status, "invalid_format");
 
@@ -111,7 +110,7 @@ describe("draft serialization and validation", () => {
         [threadDraftKey("badTime")]: { doc: { source: false, json: paragraph("hi") }, text: "hi", updatedAt: "soon" },
       },
     });
-    const parsed = parseDrafts(mixed);
+    const parsed = parseDraftsStorage(mixed).entries;
     assert.deepEqual([...parsed.keys()], [threadDraftKey("good")]);
   });
 
@@ -125,7 +124,7 @@ describe("draft serialization and validation", () => {
       });
     }
     const raw = serializeDrafts(entries, { maxEntries: 3 });
-    const parsed = parseDrafts(raw, { maxEntries: 3 });
+    const parsed = parseDraftsStorage(raw, { maxEntries: 3 }).entries;
     assert.deepEqual([...parsed.keys()].toSorted(), [threadDraftKey("t3"), threadDraftKey("t4"), threadDraftKey("t5")]);
 
     // Total payload byte budget evicts oldest entries first while keeping newest intact.
@@ -140,7 +139,7 @@ describe("draft serialization and validation", () => {
     }
     const cappedRaw = serializeDrafts(bulky, { maxEntries: 100, maxBytes: 4096, maxTotalBytes: 4000 });
     assert.ok(new TextEncoder().encode(cappedRaw).length <= 4000);
-    const cappedParsed = parseDrafts(cappedRaw);
+    const cappedParsed = parseDraftsStorage(cappedRaw).entries;
     assert.ok(cappedParsed.has(threadDraftKey("b10")));
     assert.equal(cappedParsed.has(threadDraftKey("b1")), false);
 
@@ -182,7 +181,7 @@ describe("draft serialization and validation", () => {
 });
 
 describe("draft persistence controller", () => {
-  test("debounces typing, flushes immediately on demand, reloads across restarts, and clears by rev or clearAll", async () => {
+  test("debounces typing, flushes immediately on demand, reloads across restarts, and clears by rev", async () => {
     const timers: { fn: () => void; cleared: boolean }[] = [];
     const mem = memoryStorage();
     let clock = 100;
@@ -204,7 +203,6 @@ describe("draft persistence controller", () => {
 
     const t1 = threadDraftKey("t1");
     const t2 = threadDraftKey("t2");
-    const t3 = threadDraftKey("t3");
 
     // Debounced writes coalesce and do not hit Storage before timer fires or flush().
     await p1.set(t1, { source: false, json: paragraph("hello") }, "hello");
@@ -235,14 +233,9 @@ describe("draft persistence controller", () => {
     await p2.delete(t2, { expectedRev: homeRev, immediate: true });
     assert.equal(p2.get(t2), undefined);
 
-    // Prune orphan threads.
+    // Prune orphan threads removes empty storage entry.
     await p2.prune(new Set(["other"]));
     assert.equal(p2.get(t1), undefined);
-
-    // Clear all removes key from storage.
-    await p2.set(t3, { source: false, json: paragraph("temp") }, "temp", { immediate: true });
-    assert.ok(mem.store.has(DRAFTS_STORAGE_KEY));
-    await p2.clearAll();
     assert.equal(p2.size(), 0);
     assert.equal(mem.store.has(DRAFTS_STORAGE_KEY), false);
   });
@@ -309,7 +302,7 @@ describe("draft persistence controller", () => {
     await p.flush();
     assert.equal(errors.length, 0, "quota shrink fallback should succeed without losing newest drafts");
     assert.equal(p.isDirty(), false);
-    const persisted = parseDrafts(savedValues.at(-1) ?? null);
+    const persisted = parseDraftsStorage(savedValues.at(-1) ?? null).entries;
     assert.ok(persisted.has(threadDraftKey("q6")), "newest draft kept on disk");
     assert.equal(persisted.has(threadDraftKey("q1")), false, "oldest draft evicted on quota fallback");
 
@@ -325,7 +318,7 @@ describe("draft persistence controller", () => {
     limit = 64 * 1024;
     await p.flush();
     assert.equal(p.isDirty(), false);
-    assert.ok(parseDrafts(savedValues.at(-1) ?? null).has(threadDraftKey("q7")));
+    assert.ok(parseDraftsStorage(savedValues.at(-1) ?? null).entries.has(threadDraftKey("q7")));
   });
 
   test("P2-01: move supports overwrite:false, persists immediately, and survives reload and prune", async () => {
@@ -415,7 +408,7 @@ describe("draft persistence controller", () => {
       assert.equal(p.isStorageBlocked(), true, c.name);
       assert.deepEqual(errors, ["load"], c.name);
 
-      // In-memory edits, move, prune, flush, and clearAll must never clobber or delete disk data.
+      // In-memory edits, move, prune, and flush must never clobber or delete disk data.
       await p.set(threadDraftKey("t1"), { source: true, json: paragraph("in-memory") }, "in-memory", {
         immediate: true,
       });
@@ -424,7 +417,6 @@ describe("draft persistence controller", () => {
       assert.equal(p.get(threadDraftKey("t2"))?.text, "in-memory");
       await p.prune(new Set());
       await p.flush();
-      await p.clearAll();
 
       assert.equal(sets, 0, `${c.name}: must not write to Storage`);
       assert.equal(removes, 0, `${c.name}: must not remove Storage entry`);
@@ -459,7 +451,7 @@ describe("draft persistence controller", () => {
       });
     }
     const raw100 = serializeDrafts(over100);
-    const parsed100 = parseDrafts(raw100);
+    const parsed100 = parseDraftsStorage(raw100).entries;
     assert.equal(parsed100.size, DRAFTS_MAX_ENTRIES);
     assert.equal(parsed100.has(threadDraftKey("c1")), false);
     assert.equal(parsed100.has(threadDraftKey("c105")), true);
@@ -476,14 +468,14 @@ describe("draft persistence controller", () => {
     }
     const rawHeavy = serializeDrafts(heavy);
     assert.ok(encoder.encode(rawHeavy).length <= DRAFTS_MAX_TOTAL_BYTES);
-    const parsedHeavy = parseDrafts(rawHeavy);
+    const parsedHeavy = parseDraftsStorage(rawHeavy).entries;
     assert.equal(parsedHeavy.has(threadDraftKey("h40")), true);
     assert.equal(parsedHeavy.has(threadDraftKey("h1")), false);
     assert.equal(isWellFormedText(parsedHeavy.get(threadDraftKey("h40"))!.text), true);
   });
 
   test("R1-10: write-protected drafts stay silent on load/prune/flush, notify once on first user edit, preserve disk & memory, and never false-alarm on normal saves", async () => {
-    // 1. Unsupported version: read-only startup is silent on save, prune/flush/clearAll stay silent,
+    // 1. Unsupported version: read-only startup is silent on save, prune/flush stay silent,
     // first user edit notifies once with localized reason, subsequent edits do not spam, disk is untouched.
     {
       const futureRaw = JSON.stringify({ schemaVersion: 2, entries: { home: { text: "future" } } });
@@ -502,8 +494,7 @@ describe("draft persistence controller", () => {
       // Lifecycle paths must not trigger save notice
       await p.prune(new Set(["t1"]));
       await p.flush();
-      await p.clearAll();
-      assert.equal(events.filter((e) => e.what === "save").length, 0, "lifecycle prune/flush/clearAll stay silent");
+      assert.equal(events.filter((e) => e.what === "save").length, 0, "lifecycle prune/flush stay silent");
       assert.equal(mem.store.get(DRAFTS_STORAGE_KEY), futureRaw, "disk data untouched");
 
       // First actual user edit triggers exactly one save notice, while keeping draft in memory

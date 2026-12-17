@@ -5,14 +5,12 @@ import {
   confirmExtraBillingWithStorage,
   createLastThreadStorageController,
   formatStorageBlockedReason,
-  parseClaudeFastConfirmedStorage,
   parseLastThreadStorage,
   parseModelNamesStorage,
   parseStorageEnvelope,
   readLastThreadStorage,
   readModelNamesStorage,
   readStorageEnvelope,
-  serializeClaudeFastConfirmed,
   serializeLastThread,
   serializeModelNames,
   serializeVersionedPayload,
@@ -258,17 +256,6 @@ describe("suco.modelNames storage", () => {
 
 describe("suco.claudeFastConfirmed storage", () => {
   test("skips prompt only for schemaVersion 1 with confirmed:true; re-prompts on legacy/invalid/newer/read_error without downgrading", async () => {
-    assert.deepEqual(parseClaudeFastConfirmedStorage(null), { status: "missing" });
-    assert.deepEqual(parseClaudeFastConfirmedStorage(serializeClaudeFastConfirmed()), {
-      status: "ok",
-      confirmed: true,
-    });
-    assert.equal(parseClaudeFastConfirmedStorage("1").status, "invalid_format");
-    assert.equal(
-      parseClaudeFastConfirmedStorage(JSON.stringify({ schemaVersion: 1, confirmed: "yes" })).status,
-      "invalid_format",
-    );
-
     // 1. Missing + user cancels -> does not persist
     {
       const m = mockStorage();

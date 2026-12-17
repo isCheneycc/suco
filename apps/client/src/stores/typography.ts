@@ -79,19 +79,6 @@ export function resolveTypography(overrides: TypographyOverrides = {}, defaults 
   return result;
 }
 
-export function parseTypography(saved: unknown): Typography {
-  return resolveTypography(parseTypographyOverrides(saved));
-}
-
-/** Whether `typography` is the default throughout. */
-export function isDefaultTypography(typography: Typography): boolean {
-  return ROLES.every(
-    (role) =>
-      typography[role].size === DEFAULT_TYPOGRAPHY[role].size &&
-      typography[role].weight === DEFAULT_TYPOGRAPHY[role].weight,
-  );
-}
-
 /** A line's height for text of `size`, `ratio` times it on whole points. */
 export const lineHeight = (size: number, ratio: number) => Math.round(size * ratio);
 

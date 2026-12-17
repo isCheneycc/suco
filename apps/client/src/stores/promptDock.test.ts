@@ -15,7 +15,6 @@ import {
   EMPTY_QUESTION_DRAFT,
   finishPauseRequest,
   formatSettledQuestionAnswer,
-  hasBlockingDockPrompt,
   isAutoResolvePaused,
   nextAutoAdvanceStep,
   nonBlockingCountdownSeconds,
@@ -209,9 +208,18 @@ describe("promptDock Layer 2 pure logic", () => {
       queue.map((item) => item.id),
       ["r-tool", "r-del", "r-plan", "r-b1", "r-b2", "r-eli", "r-nb"],
     );
-    assert.equal(hasBlockingDockPrompt([nonBlockingEarly]), false);
-    assert.equal(hasBlockingDockPrompt([nonBlockingEarly, toolApproval]), true);
-    assert.equal(hasBlockingDockPrompt([nonBlockingEarly, blockingLate]), true);
+    assert.equal(
+      selectPromptDockQueue([nonBlockingEarly]).some((item) => item.blocking),
+      false,
+    );
+    assert.equal(
+      selectPromptDockQueue([nonBlockingEarly, toolApproval]).some((item) => item.blocking),
+      true,
+    );
+    assert.equal(
+      selectPromptDockQueue([nonBlockingEarly, blockingLate]).some((item) => item.blocking),
+      true,
+    );
   });
 
   test("single-choice preserves otherText while switching back to preset and never leaks otherText into submitted answer", () => {

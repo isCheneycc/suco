@@ -128,11 +128,6 @@ export function classifyProviderCacheLoad(parsed: ProviderCacheStorageResult): P
   };
 }
 
-/** Parses persisted provider cache JSON; tolerates corruption and skips invalid individual providers. */
-export function parseProviderCache(raw: string | null): ProviderCacheData {
-  return parseProviderCacheStorage(raw).data;
-}
-
 export function serializeProviderCache(data: ProviderCacheData): string {
   return serializeVersionedPayload(CLIENT_STORAGE.providerCache.version, {
     providers: data.providers,

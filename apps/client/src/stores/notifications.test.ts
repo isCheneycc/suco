@@ -379,7 +379,7 @@ test("S-01: suco.notifications envelope round-trips prefs and defaults, rejects 
 });
 
 test("R1-8: notification prefs controller blocks overwrites on read_error, re-probes safely, and preserves recovered v1 prefs", async () => {
-  // 1. Persistent read_error blocks both savePatch and reset without touching storage.
+  // 1. Persistent read_error blocks savePatch without touching storage.
   {
     let sets = 0;
     const ctrl = createNotificationPrefsStorageController({
@@ -392,11 +392,10 @@ test("R1-8: notification prefs controller blocks overwrites on read_error, re-pr
     });
     assert.equal((await ctrl.load()).status, "read_error");
     await assert.rejects(ctrl.savePatch({ sound: false }, DEFAULT_NOTIFICATION_PREFS), /EIO/);
-    await assert.rejects(ctrl.reset(), /EIO/);
     assert.equal(sets, 0);
   }
 
-  // 2. Transient read_error recovering to schemaVersion:2 refuses both savePatch and reset.
+  // 2. Transient read_error recovering to schemaVersion:2 refuses savePatch.
   {
     const v2Raw = JSON.stringify({ schemaVersion: 2, ...DEFAULT_NOTIFICATION_PREFS, sound: false });
     let failRead = true;
@@ -418,7 +417,6 @@ test("R1-8: notification prefs controller blocks overwrites on read_error, re-pr
       ctrl.savePatch({ quota: false }, DEFAULT_NOTIFICATION_PREFS),
       /unsupported notifications schemaVersion 2/,
     );
-    await assert.rejects(ctrl.reset(), /unsupported notifications schemaVersion 2/);
     assert.equal(sets, 0);
     assert.equal(stored, v2Raw);
   }

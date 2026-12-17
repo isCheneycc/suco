@@ -1,4 +1,13 @@
-import { type LayoutAnimationAnimation, signal, untracked } from "nsh";
+import {
+  Animated,
+  AnimatedValue,
+  cleanup,
+  effect,
+  type LayoutAnimationAnimation,
+  reduceMotion,
+  signal,
+  untracked,
+} from "nsh";
 import type { PopupSide } from "./popupLayout.ts";
 
 // How Suco's controls move. Restrained and functional: motion says where something came from (a popup grows out of
@@ -79,4 +88,38 @@ export function popupOriginFor(placement: PopupSide, align?: PopupAlign, open?: 
     },
     style: () => ({ transformOrigin: popupOrigin(side(), align) }),
   };
+}
+
+const SKELETON_PULSE_HALF_MS = 900;
+const SKELETON_MIN_OPACITY = 0.45;
+const SKELETON_MAX_OPACITY = 0.85;
+const SKELETON_STATIC_OPACITY = 0.65;
+
+/** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
+export function useSkeletonPulse(): AnimatedValue {
+  const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
+  effect(() => {
+    if (reduceMotion()) {
+      opacity.set(SKELETON_STATIC_OPACITY);
+      return;
+    }
+    opacity.set(SKELETON_MIN_OPACITY);
+    const pulse = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, {
+          toValue: SKELETON_MAX_OPACITY,
+          duration: SKELETON_PULSE_HALF_MS,
+          easing: "easeInOut",
+        }),
+        Animated.timing(opacity, {
+          toValue: SKELETON_MIN_OPACITY,
+          duration: SKELETON_PULSE_HALF_MS,
+          easing: "easeInOut",
+        }),
+      ]),
+    );
+    void pulse.start();
+    cleanup(() => pulse.stop());
+  });
+  return opacity;
 }

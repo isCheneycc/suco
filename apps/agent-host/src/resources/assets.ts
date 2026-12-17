@@ -19,10 +19,6 @@ type Resolved = Extract<ResolvedAssetItem, { kind: "resolved" }>;
 const authorized = Symbol("authorized");
 export type AuthorizedAsset = Resolved & { readonly [authorized]: true };
 type Context = { threadId: string; turnId?: string; record?: boolean };
-export interface AssetResolutionPort {
-  resolve(raw: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved>;
-  authorize(ref: ResourceRef): AuthorizedAsset;
-}
 export function imageTarget(asset: AuthorizedAsset): ContentTarget {
   const { ref, revision, filePath } = asset;
   return {
@@ -33,7 +29,7 @@ export function imageTarget(asset: AuthorizedAsset): ContentTarget {
   };
 }
 const refused = { kind: "error", reason: "outside_scope" } as const;
-export class AssetResolutionPipeline implements AssetResolutionPort {
+export class AssetResolutionPipeline {
   readonly #store: ResourceStore;
   readonly #model: ReadModel;
   readonly #db: Database;
@@ -110,7 +106,7 @@ export class AssetResolutionPipeline implements AssetResolutionPort {
     }
     return refused;
   }
-  resolve(raw: string, ctx: Context): ReturnType<AssetResolutionPort["resolve"]> {
+  resolve(raw: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const store = this.#store;
     const thread = this.#model.thread(ctx.threadId);
     const turn = ctx.turnId ? this.#model.turn(ctx.turnId) : undefined;

@@ -1,4 +1,4 @@
-import { AssetResolutionPipeline, type AssetResolutionPort } from "./assets.ts";
+import { AssetResolutionPipeline } from "./assets.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { basename, extname, join } from "node:path";
@@ -66,7 +66,7 @@ type Owner = { threadId: string; turnId: string };
 const bare = ({ purpose: _purpose, ...ref }: ResourceRef) => ref;
 
 export class ResourceStore extends ResourceCatalog {
-  readonly assets: AssetResolutionPort;
+  readonly assets: AssetResolutionPipeline;
   readonly root: string;
   readonly workspaceFiles: WorkspaceFileAccess;
   readonly #host: Orchestrator;

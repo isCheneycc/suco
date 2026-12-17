@@ -103,11 +103,6 @@ export function selectThreadAndDelegatedPrompts(
   return own.concat(selectPromptDockQueue(delegated).map((item) => ({ ...item, delegatedBy: sources.get(item.id) })));
 }
 
-/** True when the thread has at least one pending blocking dock-surface prompt (drives ComposerBox soft yield & ChecklistDock auto-collapse). */
-export function hasBlockingDockPrompt(pendingRequests: readonly RuntimeRequestRecord[]): boolean {
-  return selectPromptDockQueue(pendingRequests).some((item) => item.blocking);
-}
-
 /** Resolves the currently displayed dock item & index for a queue and optional manually selected item id. */
 export function resolveActiveDockItem(
   queue: readonly PromptDockItem[],

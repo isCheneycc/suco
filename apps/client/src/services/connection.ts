@@ -249,19 +249,6 @@ export class HostConnection {
     this.#settleWaiters(connectionRequestError("connection_lost", { kind: "closed" }));
   }
 
-  /** Drop this device's view only, keeping the Host and grant. Rebuild from a fresh authorized snapshot. */
-  clearDeviceCache(environmentId: string): void {
-    if (environmentId !== this.environmentId) throw new RequestError("forbidden", "environment_mismatch");
-    const ready = this.status().phase === "ready";
-    if (ready) {
-      this.#closeSocket(1000, "device cache cleared");
-      this.#failPending("connection_lost", { kind: "replaced" });
-      this.status.set({ phase: "reconnecting", error: null, errorDetail: null, retryAt: null });
-    }
-    clearUnavailable(this.#handlers);
-    if (ready) this.retryNow();
-  }
-
   /** Skips the backoff wait and tries again now. */
   retryNow(): void {
     if (this.#stopped || this.status().phase === "ready" || this.status().phase === "incompatible") return;

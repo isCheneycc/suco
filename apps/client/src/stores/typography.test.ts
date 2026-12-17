@@ -7,14 +7,16 @@ import {
   DEFAULT_TYPOGRAPHY,
   UI_DESIGN_BASE,
   TEXT_WEIGHTS,
-  isDefaultTypography,
   lineHeight,
-  parseTypography,
+  parseTypographyOverrides,
+  resolveTypography,
   TEXT_SIZES,
   textChoices,
   uiTextClass,
   uiWeight,
 } from "./typography.ts";
+
+const parseTypography = (saved: unknown) => resolveTypography(parseTypographyOverrides(saved));
 
 test("nothing saved, or something unreadable, is the default", () => {
   assert.deepEqual(parseTypography(undefined), DEFAULT_TYPOGRAPHY);
@@ -34,8 +36,6 @@ test("keeps what was picked, and only sizes and weights still offered", () => {
     composer: { size: DEFAULT_TYPOGRAPHY.composer.size, weight: 600 },
     code: { size: 12, weight: DEFAULT_TYPOGRAPHY.code.weight },
   });
-  assert.equal(isDefaultTypography({ ...read, ui: { ...read.ui, size: read.ui.size + 1 } }), false);
-  assert.equal(isDefaultTypography(parseTypography({})), true);
 });
 
 test("each default is selectable and line heights round to whole points", () => {
@@ -47,7 +47,7 @@ test("each default is selectable and line heights round to whole points", () => 
   assert.equal(lineHeight(14, 20 / 13), 22);
 });
 
-test("UI choices round-trip independently and a UI-only change enables reset", () => {
+test("UI choices round-trip independently", () => {
   assert.deepEqual(TEXT_SIZES.ui, [12, 13, 14, 15, 16]);
   for (const ui of [
     { size: 16, weight: 400 },
@@ -57,10 +57,6 @@ test("UI choices round-trip independently and a UI-only change enables reset", (
     const saved = { ...DEFAULT_TYPOGRAPHY, ui };
     const restored = parseTypography(JSON.parse(JSON.stringify(saved)));
     assert.deepEqual(restored, saved);
-    assert.equal(
-      isDefaultTypography(restored),
-      ui.size === DEFAULT_TYPOGRAPHY.ui.size && ui.weight === DEFAULT_TYPOGRAPHY.ui.weight,
-    );
   }
   assert.deepEqual(parseTypography({ ui: { size: 17, weight: 450 } }), DEFAULT_TYPOGRAPHY);
 });

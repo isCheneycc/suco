@@ -1,25 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseDensity, parseDensitySettings, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
+import { parseDensity, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
 
-test("old or malformed preferences default safely, discarding unknown fields", () => {
-  for (const value of [undefined, null, true, 1, "compact", [], {}, { sidebar: "dense", foo: 1 }]) {
-    assert.deepEqual(parseDensitySettings(value), { sidebar: "default" });
-  }
-  for (const value of [false, "default", "COMPACT", ["compact"], { compact: true }]) {
+test("old or malformed density values default safely", () => {
+  for (const value of [undefined, null, true, 1, false, "default", "COMPACT", ["compact"], { compact: true }]) {
     assert.equal(parseDensity(value), "default");
   }
-});
-
-test("saved sidebar density round trips without changing other surfaces", () => {
-  const settings = parseDensitySettings(JSON.parse(JSON.stringify({ sidebar: "compact" })));
-  assert.deepEqual(settings, { sidebar: "compact" });
+  assert.equal(parseDensity("compact"), "compact");
   for (const surface of ["menu", "tree", "list"] as const) {
-    assert.equal(resolveSurfaceDensity(settings, surface), "default");
+    assert.equal(resolveSurfaceDensity({ sidebar: "compact" }, surface), "default");
   }
-  const independent = parseDensitySettings({ sidebar: null, menu: "compact", tree: true, list: "compact" });
-  assert.deepEqual(independent, { sidebar: "default", menu: "compact", tree: "default", list: "compact" });
-  assert.equal(resolveSurfaceDensity(independent, "menu"), "compact");
+  assert.equal(resolveSurfaceDensity({ sidebar: "default", menu: "compact" }, "menu"), "compact");
 });
 
 test("adjacent rows keep at least 4pt (compact 2pt) between fills, including virtual cells", () => {

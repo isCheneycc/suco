@@ -41,6 +41,7 @@ import {
   PopupMenu,
   PopupPanel,
   ProviderIcon,
+  useSkeletonPulse,
 } from "../../components/index.ts";
 import { openSettings } from "../settings/actions.ts";
 import { providerCache } from "../../platform/providerCache.ts";
@@ -357,40 +358,6 @@ function unavailableReason(snapshot: ProviderSnapshot): { text: string; detail?:
     case "error":
       return { text: t("picker.checkFailed"), detail: snapshot.status.message };
   }
-}
-
-const SKELETON_PULSE_HALF_MS = 900;
-const SKELETON_MIN_OPACITY = 0.45;
-const SKELETON_MAX_OPACITY = 0.85;
-const SKELETON_STATIC_OPACITY = 0.65;
-
-/** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
-function useSkeletonPulse(): AnimatedValue {
-  const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
-  effect(() => {
-    if (reduceMotion()) {
-      opacity.set(SKELETON_STATIC_OPACITY);
-      return;
-    }
-    opacity.set(SKELETON_MIN_OPACITY);
-    const pulse = Animated.loop(
-      Animated.sequence([
-        Animated.timing(opacity, {
-          toValue: SKELETON_MAX_OPACITY,
-          duration: SKELETON_PULSE_HALF_MS,
-          easing: "easeInOut",
-        }),
-        Animated.timing(opacity, {
-          toValue: SKELETON_MIN_OPACITY,
-          duration: SKELETON_PULSE_HALF_MS,
-          easing: "easeInOut",
-        }),
-      ]),
-    );
-    void pulse.start();
-    cleanup(() => pulse.stop());
-  });
-  return opacity;
 }
 
 /** Compact placeholder bars inside `PickerTrigger` while a known selection's catalog name is still loading. */

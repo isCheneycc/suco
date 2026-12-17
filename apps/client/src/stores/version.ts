@@ -30,16 +30,6 @@ function validPositiveInt(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
 }
 
-/** Installed app version takes precedence (an updated app reports its installed version); falls back to nsh.json. */
-export function resolveAppVersion(installed: string | null | undefined, fallback: string = NSH_JSON_VERSION): string {
-  return validNonEmptyString(installed) ?? fallback;
-}
-
-/** Installed app build number takes precedence when valid (>= 1 positive integer); falls back to nsh.json. */
-export function resolveAppBuild(installed: number | null | undefined, fallback: number = NSH_JSON_BUILD): number {
-  return validPositiveInt(installed) ?? fallback;
-}
-
 export interface InstalledMetadataSources {
   shellVersion?: string | null;
   shellBuild?: number | null;

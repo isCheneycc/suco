@@ -3,7 +3,7 @@
 // ⌘U (or the key set for it) opens it (AppShell).
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
-import { Animated, AnimatedValue, cleanup, computed, effect, reduceMotion, signal, Text, View } from "nsh";
+import { cleanup, computed, reduceMotion, signal, Text, View } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
 import type { ProviderId, ProviderSnapshot } from "@suco/protocol";
 import {
@@ -15,6 +15,7 @@ import {
   popupOriginFor,
   ProviderIcon,
   TooltipText,
+  useSkeletonPulse,
 } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -40,11 +41,6 @@ export const quotaOpen = signal(false);
 const LEVEL_TEXT = { normal: "text-foreground", warning: "text-warning", danger: "text-destructive" } as const;
 const LEVEL_BAR = { normal: "bg-foreground/60", warning: "bg-warning", danger: "bg-destructive" } as const;
 
-const SKELETON_PULSE_HALF_MS = 900;
-const SKELETON_MIN_OPACITY = 0.45;
-const SKELETON_MAX_OPACITY = 0.85;
-const SKELETON_STATIC_OPACITY = 0.65;
-
 const activeProviders = () => enabledProviders(providers(), orchestration().settings.disabledProviders);
 
 const label = () => {
@@ -54,35 +50,6 @@ const label = () => {
     "quota",
   );
 };
-
-/** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
-function useSkeletonPulse(): AnimatedValue {
-  const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
-  effect(() => {
-    if (reduceMotion()) {
-      opacity.set(SKELETON_STATIC_OPACITY);
-      return;
-    }
-    opacity.set(SKELETON_MIN_OPACITY);
-    const pulse = Animated.loop(
-      Animated.sequence([
-        Animated.timing(opacity, {
-          toValue: SKELETON_MAX_OPACITY,
-          duration: SKELETON_PULSE_HALF_MS,
-          easing: "easeInOut",
-        }),
-        Animated.timing(opacity, {
-          toValue: SKELETON_MIN_OPACITY,
-          duration: SKELETON_PULSE_HALF_MS,
-          easing: "easeInOut",
-        }),
-      ]),
-    );
-    void pulse.start();
-    cleanup(() => pulse.stop());
-  });
-  return opacity;
-}
 
 /** Small square refresh icon button matching `IconButton size="sm"` with spin feedback while refreshing. */
 function QuotaRefreshButton(props: {
