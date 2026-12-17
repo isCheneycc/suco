@@ -1,3 +1,4 @@
+import { ResolvedAssetItem } from "./assets.ts";
 import { z } from "zod";
 import { EnvironmentId, HostCapabilities, HostIdentity, ProtocolRange, validRange } from "./host.ts";
 import { DeviceSession, PairingOptions, type Scope, Scopes } from "./auth.ts";
@@ -645,6 +646,16 @@ export const RpcMethods = {
     scope: "read",
     params: z.strictObject({ ref: ResourceRef, intent: ResourceActionIntent }),
     result: LocalResourceResolution,
+  },
+  "assets.resolve": {
+    scope: "read",
+    params: z.strictObject({
+      threadId: Id,
+      turnId: Id.optional(),
+      targets: z.array(z.string().min(1).max(8192)).min(1).max(32),
+      includeImageTicket: z.boolean().optional(),
+    }),
+    result: z.array(ResolvedAssetItem).max(32),
   },
   "resources.grantRead": {
     scope: "read",

@@ -134,6 +134,10 @@ export const ArtifactRef = z.strictObject({
   revisionId: z.uuid(),
   manifestId: z.uuid(),
   entryPath: ResourcePath,
+  // The revision (and its GC pin) covers the whole manifest. An optional member
+  // selects a different file for reads, actions, and presentation metadata.
+  memberPath: ResourcePath.optional(),
+  blobDigest: Digest.optional(),
   title: Name,
   artifactKind: ArtifactKind,
 });
@@ -220,11 +224,20 @@ export const ContentTarget = z
     ref: ResourceRef,
     purpose: z.enum(["image", "download"]),
     filePath: ResourcePath.optional(),
-    live: z.strictObject({ threadId: Id, revision: Digest }).optional(),
+    live: z
+      .union([
+        z.strictObject({ threadId: Id, revision: Digest }),
+        z.strictObject({ workspaceId: Id, revision: Digest }),
+      ])
+      .optional(),
   })
   .refine(({ ref, filePath }) => filePath === undefined || ref.kind === "artifact_revision")
   .refine(
-    ({ ref, purpose, live }) => !live || (purpose === "download" && ref.kind === "workspace_file" && !ref.digest),
+    ({ ref, purpose, live }) =>
+      !live ||
+      (ref.kind === "workspace_file" &&
+        !ref.digest &&
+        ("workspaceId" in live ? live.workspaceId === ref.workspaceId : purpose === "download")),
   );
 export type ContentTarget = z.infer<typeof ContentTarget>;
 export const AnnotationInput = Annotation.pick({ filePath: true, body: true })

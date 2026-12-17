@@ -470,6 +470,9 @@ export const AssistantMessagePhase = z.enum(["commentary", "final"]);
 export type AssistantMessagePhase = z.infer<typeof AssistantMessagePhase>;
 
 const AssistantMessageContent = z.object({
+  resources: z.array(ResourceRef).max(32).optional(),
+  embeddedAssets: z.array(z.int().min(0).max(31)).max(32).optional(),
+  assetTargets: z.array(text().max(8192)).max(32).optional(),
   kind: z.literal("assistant_message"),
   text: text(),
   phase: AssistantMessagePhase.optional(),

@@ -1,3 +1,4 @@
+import { ResourceRef } from "./resources.ts";
 import { z } from "zod";
 import { Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, type ProviderId } from "./providers.ts";
@@ -81,6 +82,7 @@ export type TaskSource = z.infer<typeof TaskSource>;
 
 export const WorkspaceMode = z.enum(["shared", "worktree"]);
 export const Task = z.object({
+  resources: z.array(ResourceRef).max(16).optional(),
   workspaceMode: WorkspaceMode.optional(),
   workspaceId: Id.optional(),
   id: Id,

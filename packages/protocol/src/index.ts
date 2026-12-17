@@ -1,5 +1,6 @@
 // Contracts shared by the Agent Host and the NSH client: types plus zod schemas.
 // Must run without eval / new Function (QuickJS release builds disable both; zod falls back to jitless).
+export * from "./assets.ts";
 export * from "./auth.ts";
 export * from "./changes.ts";
 export * from "./conversation.ts";
