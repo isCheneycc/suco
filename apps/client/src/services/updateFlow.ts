@@ -295,32 +295,36 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
   };
 
   let looking: Promise<void> | null = null;
-  /** Whether the user asked for the look under way (the button, "Check for updates…"): its outcome shows. */
-  let asked = false;
+  type CheckIntent = "quiet" | "dialog" | "download";
+  let intent: CheckIntent = "quiet";
 
   const settle = (found: { update: U | null } | { error: unknown }) => {
-    const byUser = asked;
-    asked = false;
+    // NSH has released the check lock. Only now can we download its latest result.
+    looking = null;
+    const action = intent;
+    intent = "quiet";
     const dialogChecking = state.dialog?.kind === "checking";
+    const showOutcome = dialogChecking || action === "download";
     if ("error" in found) {
       deps.failed("check", found.error);
       // What the last look found stays (the button too).
-      if (byUser && dialogChecking) set({ dialog: { kind: "checkFailed", error: message(found.error) } });
+      if (showOutcome) set({ dialog: { kind: "checkFailed", error: message(found.error) } });
       return;
     }
     const update = found.update;
     if (!canLook(state.stage)) return;
     if (update === null) {
       // Up to date, or the version found before was withdrawn.
-      set({ stage: { kind: "none" }, dialog: byUser && dialogChecking ? { kind: "upToDate" } : closeUpdate() });
+      set({ stage: { kind: "none" }, dialog: showOutcome ? { kind: "upToDate" } : closeUpdate() });
       return;
     }
     const same = state.stage.kind !== "none" && state.stage.update.version === update.version;
     // A failed download of this version keeps its error until the user tries again; a newer version replaces it.
     const stage: UpdateStage<U> =
       same && state.stage.kind === "downloadFailed" ? { ...state.stage, update } : { kind: "available", update };
-    if (byUser) {
+    if (action !== "quiet") {
       set({ stage, dialog: dialogChecking ? { kind: "update" } : state.dialog });
+      if (action === "download") return install(false);
       return;
     }
     set({ stage });
@@ -331,18 +335,13 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
   /** The dialog, unless it showed the newer version that is no longer there. */
   const closeUpdate = () => (state.dialog?.kind === "update" ? null : state.dialog);
 
-  /** One look at a time: asked for while one runs, it is that one. */
-  const look = (byUser: boolean): Promise<void> => {
-    if (byUser) asked = true;
-    looking ??= deps
-      .check()
-      .then(
-        (update) => settle({ update }),
-        (error: unknown) => settle({ error }),
-      )
-      .finally(() => {
-        looking = null;
-      });
+  /** Share a running check. A sidebar click requests one download even if a timer or Settings joins it. */
+  const look = (request: CheckIntent): Promise<void> => {
+    if (intent === "quiet" || request === "download") intent = request;
+    looking ??= deps.check().then(
+      (update) => settle({ update }),
+      (error: unknown) => settle({ error }),
+    );
     return looking;
   };
 
@@ -350,6 +349,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
   const install = async (quietly: boolean): Promise<void> => {
     const s = state.stage;
     if (s.kind !== "available" && s.kind !== "downloadFailed") return;
+    if (looking) return look("download");
     const update = s.update;
     if (!update.canInstall) {
       deps.openUrl(update.url);
@@ -358,8 +358,6 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     }
     if (state.prefs.skipped === update.version) applyPrefsPatch({ skipped: null });
     set({ stage: { kind: "downloading", update, received: 0, total: null } });
-    // NSH downloads what the last check found and fails while a check holds its lock.
-    await looking;
     try {
       await deps.download((received, total) => {
         if (state.stage.kind === "downloading" && state.stage.update === update)
@@ -407,10 +405,10 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
       const merged: UpdatePrefs = { ...prefs, ...pendingPatch };
       pendingPatch = {};
       set({ prefs: merged });
-      return look(false);
+      return look("quiet");
     },
     /** Now and then: a quiet look (the button follows it), unless the dialog is open or a download has started. */
-    tick: (): Promise<void> => (state.dialog !== null || !canLook(state.stage) ? Promise.resolve() : look(false)),
+    tick: (): Promise<void> => (state.dialog !== null || !canLook(state.stage) ? Promise.resolve() : look("quiet")),
     /** "Check for updates…" in Settings › About: the dialog, with a look first unless a download has started. */
     checkNow: (): Promise<void> => {
       if (state.dialog !== null) return looking ?? Promise.resolve();
@@ -419,17 +417,17 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
         return Promise.resolve();
       }
       set({ dialog: { kind: "checking" } });
-      return look(true);
+      return look("dialog");
     },
     /**
      * Sidebar update icon click:
-     * - `available`: starts downloading in background directly (or opens download page when `!canInstall`)
+     * - `available`: rechecks silently, then downloads the current release or opens its download page
      * - `downloading` / `downloadFailed` / `downloaded` / `queued` / `installing`: opens the update dialog
      */
     downloadNow: (): Promise<void> => {
       const s = state.stage;
       if (s.kind === "none") return Promise.resolve();
-      if (s.kind === "available") return install(false);
+      if (s.kind === "available") return look("download");
       set({ dialog: { kind: "update" } });
       return Promise.resolve();
     },

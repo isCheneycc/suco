@@ -371,7 +371,47 @@ test("the automatic-updates choice is kept", () => {
   assert.equal(h.state().prefs.auto, true);
 });
 
-test("downloadNow starts background download on available, opens dialog on downloading/failed/downloaded, and opens url when !canInstall", async () => {
+test("downloadNow shares a running check and downloads the superseding release only once", async () => {
+  const h = harness();
+  const started = h.flow.start(DEFAULT_UPDATE_PREFS);
+  h.checks[0]!.resolve(v("0.2.0"));
+  await started;
+
+  const tick = h.flow.tick();
+  const first = h.flow.downloadNow();
+  const second = h.flow.downloadNow();
+  assert.deepEqual(h.log, ["check", "check"]);
+  h.checks[1]!.resolve(v("0.2.1"));
+  await settle();
+  assert.deepEqual(h.log, ["check", "check", "download"]);
+  assert.equal(h.state().dialog, null);
+  assert.equal(showsUpdateButton(h.state())?.version, "0.2.1");
+  h.downloads[0]!.resolve();
+  await Promise.all([tick, first, second]);
+  assert.deepEqual(h.state().stage, { kind: "downloaded", update: v("0.2.1"), error: null });
+});
+
+test("downloadNow never uses a stale release after a check failure or withdrawal", async () => {
+  const h = harness();
+  const started = h.flow.start(DEFAULT_UPDATE_PREFS);
+  h.checks[0]!.resolve(v("0.2.0"));
+  await started;
+
+  const failed = h.flow.downloadNow();
+  h.checks[1]!.reject(new Error("offline"));
+  await failed;
+  assert.deepEqual(h.state().dialog, { kind: "checkFailed", error: "offline" });
+  assert.equal(h.state().stage.kind, "available");
+  h.flow.close();
+  const retried = h.flow.downloadNow();
+  h.checks[2]!.resolve(null);
+  await retried;
+  assert.deepEqual(h.state().dialog, { kind: "upToDate" });
+  assert.equal(h.state().stage.kind, "none");
+  assert.deepEqual(h.log, ["check", "check", "failed:check", "check"]);
+});
+
+test("downloadNow rechecks before background download and keeps an active download pinned", async () => {
   const h = harness();
   const quiet = h.flow.tick();
   h.checks[0]!.resolve(v("0.2.0"));
@@ -379,8 +419,11 @@ test("downloadNow starts background download on available, opens dialog on downl
   assert.equal(h.state().dialog, null);
   assert.equal(h.state().stage.kind, "available");
 
-  // Click on available: begins downloading in background without opening dialog.
+  // A fresh check returning the same version still starts a background download.
   const dl = h.flow.downloadNow();
+  assert.deepEqual(h.log, ["check", "check"]);
+  assert.equal(h.state().dialog, null);
+  h.checks[1]!.resolve(v("0.2.0"));
   await settle();
   assert.equal(h.state().dialog, null);
   assert.equal(h.state().stage.kind, "downloading");
@@ -421,13 +464,15 @@ test("downloadNow starts background download on available, opens dialog on downl
   await h.flow.downloadNow();
   assert.deepEqual(h.state().dialog, { kind: "update" });
 
-  // When !canInstall: downloadNow opens the release URL directly.
+  // A new release requiring manual installation must use its own URL.
   const external = harness();
   const extTick = external.flow.tick();
-  external.checks[0]!.resolve(v("0.3.0", false));
+  external.checks[0]!.resolve(v("0.2.0"));
   await extTick;
-  await external.flow.downloadNow();
-  assert.deepEqual(external.log, ["check", "open:https://x/0.3.0"]);
+  const open = external.flow.downloadNow();
+  external.checks[1]!.resolve(v("0.3.0", false));
+  await open;
+  assert.deepEqual(external.log, ["check", "check", "open:https://x/0.3.0"]);
   assert.equal(external.state().dialog, null);
 });
 

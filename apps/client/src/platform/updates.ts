@@ -24,7 +24,7 @@ import { resolveUpdateLocale } from "../stores/locale.ts";
 import { activeLocale, t } from "./i18n.ts";
 
 /** How often a running app looks for a newer version. */
-const CHECK_EVERY_MS = 3 * 60 * 60 * 1000;
+const CHECK_EVERY_MS = 60 * 60 * 1000;
 
 /** Where the newer version is and what the dialog shows (services/updateFlow.ts). */
 export const updates = signal<UpdateState<AppUpdate>>({
@@ -204,7 +204,7 @@ export const updateActions = updateFlow<AppUpdate>({
 
 /**
  * At launch: a quiet look (a newer version the user did not skip reveals the sidebar button, or downloads and installs
- * as the app quits once the user chose that), then one every 3 hours while the dialog is closed.
+ * as the app quits once the user chose that), then one every hour while the dialog is closed.
  */
 export function startUpdates(): void {
   if (!updatesConfigured()) return;
