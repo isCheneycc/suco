@@ -53,7 +53,6 @@ test("ProviderSnapshot and ModelSelection fill safe defaults for backward compat
   });
   assert.equal(snapshot.displayName, "");
   assert.equal(snapshot.setup, undefined);
-  assert.equal(snapshot.capabilities.skillPrefix, "/");
   assert.equal(snapshot.capabilities.directGoalClear, false);
   assert.equal(snapshot.capabilities.accent, "foreground");
   assert.equal(snapshot.capabilities.mcpStatus, true);

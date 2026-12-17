@@ -21,7 +21,7 @@ import { TurnCapture, FILE_TOUCHES_MAX, FileConflict, FileTouchSource, RelativeF
 import { RequestTarget, RuntimeInstanceId } from "./runtime.ts";
 import { EnvironmentId } from "./host.ts";
 import { ClientCommandId, Id, Timestamp } from "./ids.ts";
-import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
+import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage } from "./runtime.ts";
 import { DEFAULT_SETTINGS, Settings, SettingsPatch, UiLocale } from "./settings.ts";
 import {
@@ -530,6 +530,8 @@ const internalCommandSchemas = [
     turnId: Id,
     nativeTurnId: text(),
     conversation: text().nullable().default(null),
+    appliedEffort: Effort.nullable().optional(),
+    effortSource: EffortSource.optional(),
   }),
   /**
    * The package for this turn and the provider conversation `conversation`. Recorded `uncertain`
@@ -609,6 +611,8 @@ const internalCommandSchemas = [
     /** The model the provider session that runs it has (the thread may already point the next turn elsewhere). */
     model: ModelSelection,
     conversation: text().nullable().default(null),
+    appliedEffort: Effort.nullable().optional(),
+    effortSource: EffortSource.optional(),
   }),
   z.object({ type: z.literal("turn.markSteered"), threadId: Id, turnId: Id, messageId: Id }),
   z.object({
@@ -621,8 +625,24 @@ const internalCommandSchemas = [
     /** The provider's id of the last entry the turn left in its conversation, to cut it there (Claude). */
     nativeAnchor: text().min(1).max(200).nullable().optional(),
   }),
-  /** The steer was refused: the message goes back to the front of the queue. */
-  z.object({ type: z.literal("queue.markSteerFailed"), threadId: Id, messageId: Id }),
+  /** The steer was refused: the message goes back to the front of the queue (optionally paused on skill failure). */
+  z.object({
+    type: z.literal("queue.markSteerFailed"),
+    threadId: Id,
+    messageId: Id,
+    pauseReason: PauseReason.optional(),
+  }),
+  /** Outcome of asynchronous front-of-queue skill preparation (`queue.prepareRequested`). */
+  z.object({
+    type: z.literal("queue.prepareResolved"),
+    threadId: Id,
+    entryId: Id,
+    prepareId: Id,
+    targetProvider: ProviderId,
+    workspaceId: Id,
+    workspaceVersion: z.number().int().positive(),
+    outcome: z.enum(["ready", "unavailable", "check_failed"]),
+  }),
   /** Whether the steer reached the provider is unknown (its session failed first): the message waits, paused. */
   z.object({ type: z.literal("queue.markSteerUncertain"), threadId: Id, messageId: Id }),
   /** Creates or replaces an item the provider reported. */
@@ -1017,6 +1037,20 @@ const eventSchemas = [
   ),
   event("queue.removed", z.object({ threadId: Id, entryId: Id })),
   event("queue.steerRequested", z.object({ threadId: Id, entryId: Id })),
+  /** Front-of-queue entry entered async skill verification before starting a turn. */
+  event(
+    "queue.prepareRequested",
+    z.object({
+      threadId: Id,
+      entryId: Id,
+      prepareId: Id,
+      targetProvider: ProviderId,
+      workspaceId: Id,
+      workspaceVersion: z.number().int().positive(),
+    }),
+  ),
+  /** In-flight queue skill preparation was cancelled before creating a turn (edited, paused, superseded). */
+  event("queue.prepareCancelled", z.object({ threadId: Id, entryId: Id })),
   /** Back to the front of the queue, no longer steering (a pause set meanwhile stays). */
   event("queue.steerFailed", z.object({ threadId: Id, entryId: Id, position: z.number().int() })),
   event("queue.paused", z.object({ threadId: Id, entryIds: z.array(Id), pausedAt: Timestamp, reason: PauseReason })),
@@ -1043,6 +1077,8 @@ const eventSchemas = [
       startedAt: Timestamp,
       /** The provider conversation it runs in (`null` in events from before handoffs were tracked). */
       conversation: z.string().nullable().default(null),
+      appliedEffort: Effort.nullable().optional(),
+      effortSource: EffortSource.optional(),
     }),
   ),
   /** This turn's package for the provider conversation `conversation`: pending, confirmed, or cleared (`null`). */

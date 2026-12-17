@@ -35,6 +35,12 @@ import {
   UserInputRef,
 } from "./resources.ts";
 import { McpServer, NativeCommand, ProviderId, ProviderSnapshot, StructuredTextParams } from "./providers.ts";
+import {
+  MESSAGE_SKILLS_MAX,
+  OpaqueSkillIdentity,
+  SKILL_NAME_MAX_LENGTH,
+  SKILL_SOURCE_MAX_LENGTH,
+} from "./conversation.ts";
 import { UiLocale } from "./settings.ts";
 import { isWellFormedText, text } from "./text.ts";
 
@@ -764,6 +770,47 @@ export const RpcMethods = {
       z.strictObject({ provider: ProviderId, projectId: Id.nullable() }),
     ]),
     result: z.object({ commands: z.array(NativeCommand), error: z.string().nullable() }),
+  },
+  /** Batch-resolve draft skill selections against a target provider/workspace without leaking host paths. */
+  "skills.resolveDraft": {
+    scope: "read",
+    params: z.union([
+      z.strictObject({
+        provider: ProviderId,
+        threadId: Id,
+        mentions: z
+          .array(
+            z.strictObject({
+              name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
+              identity: OpaqueSkillIdentity.optional(),
+              source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+            }),
+          )
+          .max(MESSAGE_SKILLS_MAX),
+      }),
+      z.strictObject({
+        provider: ProviderId,
+        projectId: Id.nullable(),
+        mentions: z
+          .array(
+            z.strictObject({
+              name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
+              identity: OpaqueSkillIdentity.optional(),
+              source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+            }),
+          )
+          .max(MESSAGE_SKILLS_MAX),
+      }),
+    ]),
+    result: z.object({
+      results: z.array(
+        z.object({
+          status: z.enum(["resolved", "missing", "ambiguous"]),
+          command: NativeCommand.optional(),
+        }),
+      ),
+      error: z.string().nullable(),
+    }),
   },
   "providers.list": { scope: "read", params: z.object({}), result: z.array(ProviderSnapshot) },
   /** Re-detects the provider (install, version, login), then rediscovers models and commands and re-reads quota. */

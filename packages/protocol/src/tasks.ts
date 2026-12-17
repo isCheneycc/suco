@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Id, Timestamp } from "./ids.ts";
-import { ModelSelection, PermissionMode, type ProviderId } from "./providers.ts";
+import { Effort, EffortSource, ModelSelection, PermissionMode, type ProviderId } from "./providers.ts";
 import { text } from "./text.ts";
 
 // Delegated tasks: a thread's agent hands work to a child thread, which runs on its own;
@@ -121,6 +121,12 @@ export const Task = z.object({
   workMs: z.number().int().nonnegative().default(0),
   /** The child's turn whose reply is the current result: the one that settled the generation. */
   resultTurnId: Id.nullable(),
+  /** Actual model selection executed by `resultTurnId`, when recorded or differing from `target`. */
+  resultModel: ModelSelection.optional(),
+  /** Actual reasoning effort applied to `resultTurnId`, when recorded. */
+  resultAppliedEffort: Effort.nullable().optional(),
+  /** How `resultAppliedEffort` was resolved for `resultTurnId`, when recorded. */
+  resultEffortSource: EffortSource.optional(),
   /** Position in the requester's thread (the item/request sequence): where the delegation block shows. */
   ordinal: z.number().int().positive(),
   /**

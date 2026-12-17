@@ -2,7 +2,7 @@ import { ResourceRef, ArtifactRef } from "./resources.ts";
 import { z } from "zod";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
-import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
+import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus } from "./runtime.ts";
 import { isWellFormedText, text } from "./text.ts";
 
@@ -190,6 +190,10 @@ export const Turn = z.object({
   requestedBy: TurnRequester,
   /** The model the turn was requested with. */
   model: ModelSelection,
+  /** Reasoning effort actually applied when this turn started (`null`: unspecified / model has no effort tiers). */
+  appliedEffort: Effort.nullable().optional(),
+  /** How `appliedEffort` was chosen (`explicit`, `override_model`, `override_provider`, `provider_default`, `known_default`, `unspecified`). */
+  effortSource: EffortSource.optional(),
   /** The first turn after `/clear`: a new provider conversation, shown after a divider. */
   freshContext: z.boolean().default(false),
   /** Its file changes were undone from its checkpoint. */
@@ -239,88 +243,86 @@ export const MessageReferences = z.array(Id).max(MESSAGE_REFERENCES_MAX);
 export const MESSAGE_SKILLS_MAX = 64;
 export const SKILL_NAME_MAX_LENGTH = 160;
 export const SKILL_SOURCE_MAX_LENGTH = 160;
-export const SKILL_PATH_MAX_LENGTH = 512;
 export const SKILL_DESCRIPTION_MAX_LENGTH = 1024;
 
-const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
-
-function hasControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-/** True when `value` is a safe, project-relative POSIX `SKILL.md` path (no traversal, absolute root, backslash, or drive). */
-export function isSafeRelativeSkillPath(value: string): boolean {
-  if (value.length === 0 || value.length > SKILL_PATH_MAX_LENGTH) return false;
-  if (!isWellFormedText(value) || hasControlChar(value)) return false;
-  if (value.startsWith("/") || value.startsWith("~") || value.includes("\\") || WINDOWS_DRIVE_RE.test(value)) {
-    return false;
-  }
-  const segments = value.split("/");
-  return (
-    segments.length >= 2 &&
-    segments.at(-1) === "SKILL.md" &&
-    segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..")
-  );
-}
-
-const SafeRelativeSkillPath = text()
-  .min(1)
-  .max(SKILL_PATH_MAX_LENGTH)
-  .refine(isSafeRelativeSkillPath, "must be a safe project-relative path");
-
-const OpaqueSkillIdentity = text()
+export const OpaqueSkillIdentity = text()
   .min(1)
   .max(128)
-  .regex(/^[a-z0-9]+:[a-f0-9]{16,64}$/, "must be an opaque Host-issued skill identity");
-
-/** Invocation metadata for a selected skill, separated from display-only fields. */
-export const SkillMentionInvocation = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("skill"),
-    source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
-    /** Target provider bound when this skill was selected (prevents cross-provider dispatch after switching). */
-    provider: ProviderId.optional(),
-    /** Opaque Host-computed identity token (never a raw machine path) for outbound re-verification. */
-    identity: OpaqueSkillIdentity.optional(),
-  }),
-  z.object({
-    kind: z.literal("skillFile"),
-    path: SafeRelativeSkillPath,
-    source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
-    /** Target provider bound when this skill was selected. */
-    provider: ProviderId.optional(),
-    /** Opaque Host-computed identity token (never a raw machine path) for outbound re-verification. */
-    identity: OpaqueSkillIdentity.optional(),
-  }),
-]);
-export type SkillMentionInvocation = z.infer<typeof SkillMentionInvocation>;
-
-/** Display-only metadata captured at selection time; never used to build provider invocations. */
-export const SkillMentionDisplay = z.object({
-  description: text().max(SKILL_DESCRIPTION_MAX_LENGTH).optional(),
-});
-export type SkillMentionDisplay = z.infer<typeof SkillMentionDisplay>;
+  .regex(/^(?:file|native|session):[a-f0-9]{16,64}$/, "must be an opaque Host-issued skill identity");
+export type OpaqueSkillIdentity = z.infer<typeof OpaqueSkillIdentity>;
 
 /**
  * One explicit skill selection inside a user message. `start` and `end` are UTF-16 code-unit offsets
- * (`[start, end)`) into the final persisted message `text`.
+ * (`[start, end)`) into the final persisted message `text` (canonical v38 form: `$name`).
+ * Provider-private invocation handles and host paths never appear here.
  */
 export const MessageSkillMention = z
   .object({
     start: z.number().int().nonnegative(),
     end: z.number().int().positive(),
     name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
-    display: SkillMentionDisplay.optional(),
-    invocation: SkillMentionInvocation,
+    /** Host-issued opaque identity (`file:` / `native:` / `session:`) for cross-provider resolution. */
+    identity: OpaqueSkillIdentity.optional(),
+    /** Optional display/disambiguation source label (e.g. `repo`, `project`, `user`, `plugin:figma`). */
+    source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+    /** Display-only description captured at selection time; never used for invocation. */
+    description: text().max(SKILL_DESCRIPTION_MAX_LENGTH).optional(),
   })
   .refine((m) => m.start < m.end, "skill mention end must exceed start");
 export type MessageSkillMention = z.infer<typeof MessageSkillMention>;
 
 export const MessageSkillMentions = z.array(MessageSkillMention).max(MESSAGE_SKILLS_MAX);
+
+/** Legacy v37 persisted mention shape kept read-only for SQLite row and event-log upcasting. */
+const LegacyPersistedSkillMention = z
+  .object({
+    start: z.number().int().nonnegative(),
+    end: z.number().int().positive(),
+    name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
+    display: z.object({ description: text().max(SKILL_DESCRIPTION_MAX_LENGTH).optional() }).optional(),
+    invocation: z.object({
+      kind: z.enum(["skill", "skillFile"]),
+      path: text().min(1).max(512).optional(),
+      source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
+      provider: ProviderId.optional(),
+      identity: OpaqueSkillIdentity.optional(),
+    }),
+  })
+  .refine((m) => m.start < m.end, "skill mention end must exceed start");
+
+export const PersistedSkillMention = z.union([MessageSkillMention, LegacyPersistedSkillMention]);
+export type PersistedSkillMention = z.infer<typeof PersistedSkillMention>;
+
+/**
+ * Normalizes a persisted v37 or v38 skill mention list into canonical v38 `MessageSkillMention[]`,
+ * strictly preserving `undefined` (pre-skill legacy records) vs `[]` (explicitly empty).
+ */
+export function normalizePersistedSkillMentions(raw: unknown): MessageSkillMention[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) return undefined;
+  const out: MessageSkillMention[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const v38 = MessageSkillMention.safeParse(item);
+    if (v38.success && !("invocation" in item)) {
+      out.push(v38.data);
+      continue;
+    }
+    const legacy = LegacyPersistedSkillMention.safeParse(item);
+    if (legacy.success) {
+      const m = legacy.data;
+      out.push({
+        start: m.start,
+        end: m.end,
+        name: m.name,
+        ...(m.invocation.identity !== undefined ? { identity: m.invocation.identity } : {}),
+        ...(m.invocation.source !== undefined ? { source: m.invocation.source } : {}),
+        ...(m.display?.description !== undefined ? { description: m.display.description } : {}),
+      });
+    }
+  }
+  return out;
+}
 
 const isHighSurrogateCode = (code: number) => code >= 0xd800 && code <= 0xdbff;
 const isLowSurrogateCode = (code: number) => code >= 0xdc00 && code <= 0xdfff;
@@ -334,12 +336,34 @@ function splitsSurrogate(body: string, offset: number): boolean {
   );
 }
 
+function isLegacyAtSkillSlice(slice: string): boolean {
+  if (!slice.startsWith("@") || !slice.endsWith("/SKILL.md")) return false;
+  const rel = slice.slice(1);
+  if (rel.startsWith("/") || rel.startsWith("~") || rel.includes("\\")) return false;
+  for (let i = 0; i < rel.length; i++) {
+    const code = rel.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return false;
+  }
+  const segments = rel.split("/");
+  return segments.length >= 2 && segments.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+export interface ValidateSkillMentionsOptions {
+  /** Allow historical v37 `/name` and `@<relative>/SKILL.md` slices on read/restore/edit paths. */
+  allowLegacySyntax?: boolean;
+}
+
 /**
  * Validates that `mentions` are ordered, non-overlapping, within bounds of `body` (UTF-16 code units),
- * respect surrogate boundaries, and match the exact slice of `body` for their invocation form.
+ * respect surrogate boundaries, and match the exact slice of `body` (`$name`, or legacy `/name`/`@.../SKILL.md`
+ * when `allowLegacySyntax` is enabled).
  * Returns a diagnostic reason string when invalid, or `null` when valid.
  */
-export function validateMessageSkillMentions(body: string, mentions: readonly MessageSkillMention[]): string | null {
+export function validateMessageSkillMentions(
+  body: string,
+  mentions: readonly MessageSkillMention[],
+  options: ValidateSkillMentionsOptions = {},
+): string | null {
   if (mentions.length > MESSAGE_SKILLS_MAX) {
     return `too many skill mentions (${mentions.length} > ${MESSAGE_SKILLS_MAX})`;
   }
@@ -359,17 +383,10 @@ export function validateMessageSkillMentions(body: string, mentions: readonly Me
       return `skill mention #${i} splits a UTF-16 surrogate pair`;
     }
     const slice = body.slice(m.start, m.end);
-    if (m.invocation.kind === "skill") {
-      if (slice !== `/${m.name}` && slice !== `$${m.name}`) {
-        return `skill mention #${i} slice ${JSON.stringify(slice)} does not match skill ${JSON.stringify(m.name)}`;
-      }
-    } else {
-      if (!isSafeRelativeSkillPath(m.invocation.path)) {
-        return `skill mention #${i} has unsafe path ${JSON.stringify(m.invocation.path)}`;
-      }
-      if (slice !== `@${m.invocation.path}`) {
-        return `skill mention #${i} slice ${JSON.stringify(slice)} does not match @${m.invocation.path}`;
-      }
+    const matchesCanonical = slice === `$${m.name}`;
+    const matchesLegacy = options.allowLegacySyntax === true && (slice === `/${m.name}` || isLegacyAtSkillSlice(slice));
+    if (!matchesCanonical && !matchesLegacy) {
+      return `skill mention #${i} slice ${JSON.stringify(slice)} does not match skill ${JSON.stringify(m.name)}`;
     }
     prevEnd = m.end;
   }
@@ -385,10 +402,11 @@ export function rebaseSkillMentions(
   prevText: string,
   nextText: string,
   mentions: readonly MessageSkillMention[],
+  options: ValidateSkillMentionsOptions = { allowLegacySyntax: true },
 ): MessageSkillMention[] {
   if (mentions.length === 0) return [];
   if (prevText === nextText) {
-    return validateMessageSkillMentions(nextText, mentions) === null ? [...mentions] : [];
+    return validateMessageSkillMentions(nextText, mentions, options) === null ? [...mentions] : [];
   }
   const maxPrefix = Math.min(prevText.length, nextText.length);
   let prefix = 0;
@@ -416,7 +434,7 @@ export function rebaseSkillMentions(
     } else if (m.start >= prevTailStart) {
       nextMention = { ...m, start: m.start + delta, end: m.end + delta };
     }
-    if (nextMention && validateMessageSkillMentions(nextText, [...rebased, nextMention]) === null) {
+    if (nextMention && validateMessageSkillMentions(nextText, [...rebased, nextMention], options) === null) {
       rebased.push(nextMention);
     }
   }
@@ -508,7 +526,8 @@ export const PauseReason = z.enum([
   "steer_uncertain",
   "archived",
   "permission_changed",
-  "skill_provider_changed",
+  "skill_unavailable",
+  "skill_check_failed",
 ]);
 export type PauseReason = z.infer<typeof PauseReason>;
 
@@ -523,6 +542,8 @@ export const QueueEntry = z.object({
   position: z.number().int(),
   /** "Send now" is being injected into the running turn; skipped when picking the next turn. */
   steering: z.boolean(),
+  /** Front-of-queue entry whose explicit skills are being asynchronously verified before turn creation. */
+  preparing: z.boolean().default(false),
   /** Set by stop or a Host restart: skipped until the user resumes the queue. */
   pausedAt: Timestamp.nullable(),
   pauseReason: PauseReason.nullable(),

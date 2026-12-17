@@ -1,6 +1,7 @@
 import { z } from "zod";
+import { EffortOverrides, EffortOverridesPatch, parseEffortOverrideKey } from "./effort.ts";
 import { Id } from "./ids.ts";
-import { ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
+import { Effort, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 
 // Settings (general, permissions, data in v0.1). Kept by the Host, which applies some of them itself
 // (delegation permissions, retention); the client applies the rest. Every field has a default, so settings saved
@@ -53,6 +54,8 @@ export const Settings = z.object({
   disabledProviders: z.array(ProviderId).default([]),
   /** How conversation titles are generated after the first turn: `null` (fixed default lightweight model), `"off"`, or an explicit `ModelSelection`. */
   titleModel: StoredTitleModel.default(null),
+  /** User-configured default reasoning effort overrides, keyed by `provider` or `provider/model`. */
+  effortOverrides: EffortOverrides.default({}),
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -110,6 +113,7 @@ export function failSafeSettings(knownProviders: readonly ProviderId[] = DEFAULT
     retention: "forever",
     titleModel: "off",
     disabledProviders: [...known],
+    effortOverrides: {},
   };
 }
 
@@ -135,6 +139,7 @@ export function parseStoredSettings(
         ...DEFAULT_SETTINGS,
         providerPermissionModes: { ...DEFAULT_SETTINGS.providerPermissionModes },
         disabledProviders: [...DEFAULT_SETTINGS.disabledProviders],
+        effortOverrides: { ...DEFAULT_SETTINGS.effortOverrides },
       },
       raw: null,
       schemaVersion: null,
@@ -288,6 +293,26 @@ export function parseStoredSettings(
     }
   }
 
+  let effortOverrides: Settings["effortOverrides"] = {};
+  if (Object.hasOwn(parsedJson, "effortOverrides")) {
+    const rawOverrides = parsedJson.effortOverrides;
+    if (!isPlainObject(rawOverrides)) {
+      invalidFields.push("effortOverrides");
+    } else {
+      let hasInvalidEntry = false;
+      for (const [rawKey, rawEffort] of Object.entries(rawOverrides)) {
+        const parsedKey = parseEffortOverrideKey(rawKey);
+        const parsedEffort = Effort.safeParse(rawEffort);
+        if (parsedKey !== null && parsedEffort.success) {
+          effortOverrides[rawKey] = parsedEffort.data;
+        } else {
+          hasInvalidEntry = true;
+        }
+      }
+      if (hasInvalidEntry) invalidFields.push("effortOverrides");
+    }
+  }
+
   const settings: Settings = {
     launchView,
     defaultModel,
@@ -302,6 +327,7 @@ export function parseStoredSettings(
     onboarded,
     disabledProviders,
     titleModel,
+    effortOverrides,
   };
 
   return {
@@ -334,6 +360,8 @@ export const SettingsPatch = z
     onboarded: z.boolean(),
     disabledProviders: z.array(ProviderId),
     titleModel: TitleModel,
+    /** By `provider` or `provider/model`; `null` removes the override, omitted keys stay. */
+    effortOverrides: EffortOverridesPatch,
   })
   .partial();
 export type SettingsPatch = z.infer<typeof SettingsPatch>;

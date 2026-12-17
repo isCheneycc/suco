@@ -17,6 +17,21 @@ export type PermissionMode = z.infer<typeof PermissionMode>;
 export const Effort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]);
 export type Effort = z.infer<typeof Effort>;
 
+/** Where a model's inherent default effort came from (before any user override). */
+export const InherentEffortSource = z.enum(["provider_default", "known_default"]);
+export type InherentEffortSource = z.infer<typeof InherentEffortSource>;
+
+/** Where the reasoning effort applied to a turn or default preview came from. */
+export const EffortSource = z.enum([
+  "explicit",
+  "override_model",
+  "override_provider",
+  "provider_default",
+  "known_default",
+  "unspecified",
+]);
+export type EffortSource = z.infer<typeof EffortSource>;
+
 export const ModelSelection = z.object({
   provider: ProviderId,
   model: z.string().min(1).max(200),
@@ -72,6 +87,8 @@ export const ModelInfo = z.object({
   label: z.string(),
   efforts: z.array(Effort),
   defaultEffort: Effort.nullable(),
+  /** Where `defaultEffort` came from (`provider_default`, `known_default`, or `null` when unspecified). */
+  defaultEffortSource: InherentEffortSource.nullable().optional(),
   /** Tiers besides standard; empty when the model has none. */
   speeds: z.array(SpeedTier),
   isDefault: z.boolean(),
@@ -85,23 +102,19 @@ export const ModelInfo = z.object({
 });
 export type ModelInfo = z.infer<typeof ModelInfo>;
 
-const CommandInfo = z.object({
+export const NativeCommand = z.object({
   name: z.string(),
   description: z.string(),
   argumentHint: z.string().nullable(),
+  kind: z.enum(["command", "skill"]),
   /** Where it comes from, as the provider reports it (user, project, plugin name, system…). */
   source: z.string().nullable(),
   /**
-   * Host-computed opaque file identity (never a raw machine path) used to verify whether two catalogs
-   * refer to the same underlying skill across provider or workspace switches.
+   * Host-computed opaque identity (`file:` / `native:` / `session:`, never a raw machine path) used to verify
+   * whether two catalogs refer to the same underlying skill across provider or workspace switches.
    */
   identity: z.string().min(1).max(128).optional(),
 });
-export const NativeCommand = z.discriminatedUnion("kind", [
-  CommandInfo.extend({ kind: z.enum(["command", "skill"]) }),
-  // Project-relative file reference, never a native slash command.
-  CommandInfo.extend({ kind: z.literal("skillFile"), path: z.string().min(1) }),
-]);
 export type NativeCommand = z.infer<typeof NativeCommand>;
 
 export const McpServerState = z.enum(["connected", "starting", "failed", "needs_auth", "disabled", "unknown"]);
@@ -168,14 +181,6 @@ export const ProviderCapabilities = z.object({
   contextBreakdown: z.boolean(),
   promptSuggestions: z.boolean(),
   ultracode: z.boolean(),
-  /** Prefix used when invoking native skills in message text (`/` or `$`). */
-  skillPrefix: z.enum(["/", "$"]).default("/"),
-  /** Where native skills (`kind: "skill"`) trigger reliably: `"leading"` (leading command chain) or `"anywhere"` (omitted). */
-  skillPosition: z.enum(["anywhere", "leading"]).optional(),
-  /** Whether the provider supports project-relative `@.agents/skills/<name>/SKILL.md` file references. */
-  skillFileReferences: z.boolean().optional(),
-  /** Omitted uses the provider snapshot. Project lookups require a project. Session lookups also support scratch and home. */
-  commandScope: z.enum(["project", "session"]).optional(),
   /** Provider supports clearing a persisted goal directly via RPC without sending a `/goal clear` message. */
   directGoalClear: z.boolean().default(false),
   /** Brand text accent for mentions and delegation headers. */
