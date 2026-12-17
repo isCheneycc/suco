@@ -1,3 +1,4 @@
+import { actionsFor, executeResourceAction } from "../resources/executor.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
 import { deviceCache } from "../../stores/host.ts";
@@ -8,7 +9,7 @@ import { uiFont, uiText } from "../../platform/fonts.ts";
 import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
 import { type Signal, batch, cleanup, effect, Image, keymap, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
-import { type ResourceRef, resourceKey, resourceName } from "@suco/protocol";
+import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol";
 import {
   PressSurface,
   ToastHost,
@@ -26,10 +27,12 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import {
   estimatedPreviewRoom,
+  inlineImageSize,
   matchesPreviewRoom,
   type PreviewDrawn,
   previewDrawnSize,
   type Size,
+  thumbImageSize,
 } from "./imagePreviewLayout.ts";
 import { t } from "../../platform/i18n.ts";
 
@@ -37,9 +40,12 @@ import { t } from "../../platform/i18n.ts";
 export type PreviewImage =
   | {
       attachment: ResourceRef;
+      live?: ContentTarget["live"];
+      filePath?: string;
       tool?: boolean;
       threadId?: string;
       localUrl?: string;
+      ticketUrl?: string;
       /** Takes it out of the composer (an image not sent yet). */
       remove?: () => void;
     }
@@ -51,7 +57,7 @@ const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp
 /** Whether an attachment shows as an image: one the models take as an image, or one too large for them. */
 export const showsAsImage = (attachment: ResourceRef) => IMAGE_TYPES.has(attachment.mime);
 
-const keyOf = (image: PreviewImage) => ("attachment" in image ? resourceKey(image.attachment) : image.src);
+const keyOf = (image: PreviewImage) => ("attachment" in image ? assetIdentityOf(image.attachment) : image.src);
 const nameOf = (image: PreviewImage) => ("attachment" in image ? resourceName(image.attachment) : image.name);
 
 /** Loads asked again by attachment: each a URL of its own, so that no failure the image cache kept answers it. */
@@ -77,7 +83,11 @@ function imageSource(current: () => PreviewImage) {
       return;
     }
     const ref = image.attachment;
-    const attempt = attemptFor(resourceKey(ref))();
+    const attempt = attemptFor(assetIdentityOf(ref))();
+    if (image.ticketUrl && !attempt) {
+      url.set(image.ticketUrl);
+      return;
+    }
     if (image.localUrl) {
       if (!attempt) {
         url.set(image.localUrl);
@@ -115,7 +125,7 @@ function imageSource(current: () => PreviewImage) {
       active = false;
     });
     const valid = deviceCache.capture();
-    void connection.contentUrl(ref, endpoint, "image").then(
+    void connection.contentUrl(ref, endpoint, "image", image.live, image.filePath).then(
       (value) => {
         if (active && valid()) url.set(value);
       },
@@ -192,7 +202,7 @@ const failureOf = (url: string | null) => (url === null ? null : (failures().get
 function retry(image: PreviewImage, failedUrl: string | null) {
   failures.set(clearImageFailure(failures(), failedUrl));
   if ("attachment" in image) {
-    const id = resourceKey(image.attachment);
+    const id = assetIdentityOf(image.attachment);
     const attempt = attemptFor(id);
     attempt.set(attempt() + 1);
   }
@@ -208,14 +218,20 @@ let nextThumbFlight = 0;
 const newFlightKey = () => `suco-image-thumb-${++nextThumbFlight}`;
 
 /**
- * An image as a thumbnail that opens the preview: `height` tall and as wide as the image (at most 200), or a
- * `square` of `height`, the image filling it, cropped and never stretched. `label` names what pressing it does. Until
- * it loads, an empty tile; one that did not load says so (the preview says why, and loads it again).
+ * An image thumbnail or inline reply image that opens the preview:
+ * - `square`: a fixed `height × height` tile with `cover`.
+ * - `full`: fits natural pixels proportionally inside `(460, height)` without upscaling or gray letterbox bars.
+ * - default: fits proportionally inside `(maxW, height)` so wide thumbnails shrink height instead of cropping edges.
+ * `label` names what pressing it does. Until it loads, a compact placeholder tile; one that did not load says so.
  */
 export function ImageThumb(props: {
   attachment: ResourceRef;
   localUrl?: string;
+  ticketUrl?: string;
   height: number;
+  full?: boolean;
+  live?: ContentTarget["live"];
+  filePath?: string;
   square?: boolean;
   dim?: boolean;
   label: string;
@@ -223,8 +239,14 @@ export function ImageThumb(props: {
   onPin?: () => void;
 }) {
   const valid = deviceCache.capture();
-  const key = () => resourceKey(props.attachment);
-  const { url, failure } = imageSource(() => ({ attachment: props.attachment, localUrl: props.localUrl }));
+  const key = () => assetIdentityOf(props.attachment);
+  const { url, failure } = imageSource(() => ({
+    attachment: props.attachment,
+    localUrl: props.localUrl,
+    ticketUrl: props.ticketUrl,
+    live: props.live,
+    filePath: props.filePath,
+  }));
   // Unique one-shot marker key for this mounted thumbnail instance: when the preview Dialog finishes receiving the
   // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
   // `sharedElement` key, keeping the thumbnail Image mounted while preventing any reverse pairing on close or page.
@@ -233,14 +255,19 @@ export function ImageThumb(props: {
   cleanup(() => {
     mounted = false;
   });
-  const width = () => {
-    if (props.square) return props.height;
-    const size = sizeOf(key());
-    return size ? Math.min(200, Math.max(24, Math.round((props.height * size.width) / size.height))) : props.height;
-  };
+  const natural = () => sizeOf(key());
+  const box = () =>
+    props.full
+      ? inlineImageSize(natural(), { maxHeight: props.height })
+      : thumbImageSize(natural(), props.height, { square: props.square });
+  const showBg = () => !props.full || natural() === null || failure() !== null;
   const press = () => {
     const src = url();
-    const ready = src !== null && failureOf(src) === null && sizeOf(key()) !== null;
+    if (failure() !== null) {
+      retry({ attachment: props.attachment }, src);
+      return;
+    }
+    const ready = src !== null && failureOf(src) === null && natural() !== null;
     if (!ready) {
       props.onPress();
       return;
@@ -257,13 +284,34 @@ export function ImageThumb(props: {
   };
   return (
     <View
-      style={{ width: width(), height: props.height }}
+      class={props.full ? "self-start" : undefined}
+      style={{ width: box().width, height: box().height, userSelect: "none" }}
+      // A selectable TextView can consume Shift+press for selection. The mouse
+      // release still reaches the embedded view; leave keyboard activation onPress.
+      onMouseUp={
+        props.full && props.onPin
+          ? (e) => {
+              if (e.button === "left" && e.modifiers.shift) props.onPin?.();
+            }
+          : undefined
+      }
       tooltip={failure() === null ? undefined : failureText(failure()!)}
       onContextMenu={
         props.onPin
           ? (e) => {
               void DesktopMenu.popup(
-                [{ label: t("images.pinToRight"), onSelect: () => props.onPin?.() }],
+                [
+                  { label: t("images.pinToRight"), onSelect: () => props.onPin?.() },
+                  ...actionsFor({ ref: props.attachment, surface: "tool_image", live: props.live }).map((action) => ({
+                    label: action.label,
+                    disabled: !action.enabled,
+                    onSelect: () =>
+                      void executeResourceAction(
+                        { ref: props.attachment, surface: "tool_image", live: props.live },
+                        action.id,
+                      ),
+                  })),
+                ],
                 e.pagePosition,
               );
             }
@@ -272,14 +320,19 @@ export function ImageThumb(props: {
     >
       <PressSurface
         accessibilityLabel={props.label}
-        onPress={(e) => (e.modifiers.shift && props.onPin ? props.onPin() : press())}
-        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 bg-secondary ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
+        onPress={(e) => {
+          if (!e.modifiers.shift || !props.onPin) press();
+          else if (!props.full || !e.clickCount) props.onPin();
+        }}
+        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 ${showBg() ? "bg-secondary" : "hover:bg-transparent"} ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
       >
         <If
           when={failure() === null ? url() : null}
           else={
             <If when={failure() !== null}>
-              <FailedMark />
+              <If when={props.full} else={<FailedMark />}>
+                <Text>{t("common.retry")}</Text>
+              </If>
             </If>
           }
         >
@@ -293,7 +346,17 @@ export function ImageThumb(props: {
               onError={({ message }) => {
                 if (valid()) rememberFailure(src(), message);
               }}
-              style={{ width: "100%", height: "100%", objectFit: "cover", opacity: props.dim ? 0.6 : 1 }}
+              style={(() => {
+                const b = box();
+                const nat = natural();
+                const keepNatural = props.full && nat !== null && nat.width < b.width && nat.height < b.height;
+                return {
+                  width: keepNatural ? nat.width : "100%",
+                  height: keepNatural ? nat.height : "100%",
+                  objectFit: keepNatural ? "contain" : b.fit,
+                  opacity: props.dim ? 0.6 : 1,
+                };
+              })()}
             />
           )}
         </If>
@@ -334,7 +397,7 @@ export function MessageImages(props: {
       <View
         class={`max-w-[78%] flex-row flex-wrap gap-1.5 ${props.align === "start" ? "justify-start" : "justify-end"} ${props.class ?? ""}`}
       >
-        <Each of={props.images} key={resourceKey}>
+        <Each of={props.images} key={assetIdentityOf}>
           {(image, index) => (
             <ImageThumb
               attachment={image()}
@@ -635,6 +698,7 @@ function PreviewBody(props: {
             {(image) => (
               <ResourceActionMenu
                 resource={image().attachment}
+                live={image().live}
                 surface={image().tool ? "tool_image" : "image_preview"}
               />
             )}

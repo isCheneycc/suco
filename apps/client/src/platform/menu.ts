@@ -1,4 +1,4 @@
-// The native macOS application menu: Settings under the app menu, conversation/project/group actions
+// The native macOS application menu: Check for Updates and Settings under the app menu, conversation/project/group actions
 // under File, and the standard Edit and Window roles so custom menus do not drop platform editing or window keys.
 import { effect, untracked } from "nsh";
 import { Menu, Window } from "nsh/desktop";
@@ -10,6 +10,7 @@ import { openNewGroup } from "../features/threads/actions.ts";
 import { openHome, windowOpen } from "../stores/ui.ts";
 import { t } from "./i18n.ts";
 import { recordingShortcut, shortcuts } from "./shortcuts.ts";
+import { checkForUpdatesNow, updatesConfigured } from "./updates.ts";
 
 /** Brings the main window forward (reopening it when closed to the menu bar) and runs `action` once it is open. */
 export function revealWindow(action?: () => void): void {
@@ -46,6 +47,15 @@ export function startApplicationMenu(): void {
         label: "Suco",
         submenu: [
           { role: "about" },
+          ...(updatesConfigured()
+            ? [
+                {
+                  label: t("menu.checkUpdates"),
+                  disabled: onboarding,
+                  onSelect: runWhenReady(checkForUpdatesNow),
+                },
+              ]
+            : []),
           { type: "separator" },
           {
             label: t("menu.settings"),

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   asFileTarget,
+  ASSET_CARD_NODE,
+  ASSET_CHIP_NODE,
   type DocBlock,
   type DocInline,
   EXT_ICON_NODE,
@@ -9,6 +11,7 @@ import {
   FILE_LINK_SCHEME,
   FILE_REF_NODE,
   fileCategory,
+  fileFormatLabel,
   formatFileTargetPath,
   isExternalWebUrl,
   isPathLikeLabel,
@@ -16,6 +19,7 @@ import {
   linkTarget,
   type MarkdownDocument,
   markdownSummary,
+  resourceMetaPath,
   splitLineSuffix,
   transformDocument,
 } from "./fileLinks.ts";
@@ -93,7 +97,12 @@ test("pressed links: files open in the editor, the rest as URLs", () => {
 });
 
 describe("fileCategory, line suffix splitting, and label heuristics", () => {
-  test("classifies all 9 file categories including special basenames and trailing-slash folders", () => {
+  test("classifies all 10 file categories including pdf, MIME fallbacks, special basenames, and trailing-slash folders", () => {
+    assert.equal(fileCategory("reports/summary.pdf"), "pdf");
+    assert.equal(fileCategory("REPORT.PDF"), "pdf");
+    assert.equal(fileCategory("blob-without-ext", "application/pdf"), "pdf");
+    assert.equal(fileCategory("blob-without-ext", "image/png"), "media");
+    assert.equal(fileCategory("blob-without-ext", "text/csv; charset=utf-8"), "data");
     assert.equal(fileCategory("apps/client/App.tsx:42"), "code");
     assert.equal(fileCategory("main.rs"), "code");
     assert.equal(fileCategory("docs/PRD.md#L10"), "text");
@@ -114,8 +123,69 @@ describe("fileCategory, line suffix splitting, and label heuristics", () => {
     assert.equal(fileCategory("unknown.xyz"), "file");
     assert.equal(fileCategory("bin/mytool"), "file");
 
-    // Every category has an icon and tint class.
-    assert.equal(Object.keys(FILE_CATEGORY_META).length, 9);
+    // Every category has an icon, tint class, and soft badge fill.
+    assert.equal(Object.keys(FILE_CATEGORY_META).length, 10);
+    assert.deepEqual(FILE_CATEGORY_META.pdf, {
+      icon: "fileText",
+      color: "text-destructive",
+      badgeBg: "bg-destructive/15",
+    });
+    for (const meta of Object.values(FILE_CATEGORY_META)) {
+      assert.ok(meta.icon && meta.color && meta.badgeBg);
+    }
+  });
+
+  test("fileFormatLabel derives uppercase format labels from extension or MIME", () => {
+    assert.equal(fileFormatLabel("reports/summary.pdf"), "PDF");
+    assert.equal(fileFormatLabel("data/users.csv"), "CSV");
+    assert.equal(fileFormatLabel("docs/index.html#L10"), "HTML");
+    assert.equal(fileFormatLabel("archive.7z"), "7Z");
+    assert.equal(fileFormatLabel("noext", "application/pdf"), "PDF");
+    assert.equal(fileFormatLabel("报告 v2.0", "application/pdf"), "PDF");
+    assert.equal(fileFormatLabel("报告 v2.0"), "");
+    assert.equal(fileFormatLabel("noext", "image/webp"), "WEBP");
+    assert.equal(fileFormatLabel("noext", "application/octet-stream"), "");
+    assert.equal(fileFormatLabel("Makefile"), "");
+    // R1-5: `#` and `?` inside directory segments must not truncate the path before extracting basename.
+    assert.equal(fileFormatLabel("reports.md#1/final.pdf", "application/pdf"), "PDF");
+    assert.equal(fileFormatLabel("reports.md?v=1/final.pdf", "application/pdf"), "PDF");
+    assert.equal(fileCategory("reports.md#1/final.pdf", "application/pdf"), "pdf");
+  });
+
+  test("R1-1: resourceMetaPath uses actual artifact entry/member/filePath instead of customizable display title", () => {
+    const pdfVersionedTitle = {
+      kind: "artifact_revision" as const,
+      entryPath: "reports/final.pdf",
+      title: "报告 v2.0",
+    };
+    const path1 = resourceMetaPath(pdfVersionedTitle);
+    assert.equal(path1, "reports/final.pdf");
+    assert.equal(fileCategory(path1, "application/pdf"), "pdf");
+    assert.equal(fileFormatLabel(path1, "application/pdf"), "PDF");
+
+    const pdfMdTitle = {
+      kind: "artifact_revision" as const,
+      entryPath: "reports/final.pdf",
+      title: "报告.md",
+    };
+    const path2 = resourceMetaPath(pdfMdTitle);
+    assert.equal(path2, "reports/final.pdf");
+    assert.equal(fileCategory(path2, "application/pdf"), "pdf");
+    assert.equal(fileFormatLabel(path2, "application/pdf"), "PDF");
+
+    const bundleMember = {
+      kind: "artifact_revision" as const,
+      entryPath: "index.html",
+      memberPath: "charts/data.csv",
+      title: "Dashboard v1.0",
+    };
+    assert.equal(resourceMetaPath(bundleMember), "charts/data.csv");
+    assert.equal(resourceMetaPath(bundleMember, "assets/cover.png"), "assets/cover.png");
+    assert.equal(
+      resourceMetaPath({ kind: "workspace_file", repoPath: "docs/spec.pdf", name: "spec.pdf" }),
+      "docs/spec.pdf",
+    );
+    assert.equal(resourceMetaPath({ kind: "user_input", name: "报告 v2.0" }), "报告 v2.0");
   });
 
   test("splitLineSuffix and formatFileTargetPath", () => {
@@ -344,4 +414,134 @@ test("collapsed Markdown reads nested headings, emphasis, lists and links withou
     ],
   });
   assert.equal(summary, "发布计划\n预览\nC#\na * b");
+});
+
+const link = (url: string): DocInline => ({ type: "link", url, content: [{ type: "text", text: "file" }] });
+const transform = (...content: DocInline[]) =>
+  transformDocument<MarkdownDocument>({ blocks: [{ type: "paragraph", content }] }).blocks[0];
+test("standalone deliveries become cards, inline assets stay compact and source paths stay file refs", () => {
+  for (const url of ["suco://input/id", "docs/foo.pdf", "index.html"]) {
+    assert.equal((transform(link(url)) as { name?: string }).name, ASSET_CARD_NODE);
+    const mixed = transform({ type: "text", text: "See " }, link(url));
+    assert.ok(
+      mixed?.type === "paragraph" && mixed.content[1]?.type === "custom" && mixed.content[1].name === ASSET_CHIP_NODE,
+    );
+  }
+  const source = transform(link("foo.ts"));
+  assert.ok(
+    source?.type === "paragraph" && source.content[0]?.type === "custom" && source.content[0].name === FILE_REF_NODE,
+  );
+});
+
+test("inlineFileLinks mode (UserMessage) converts handwritten images and local file links into inline chips without block cards or code-span rewriting", () => {
+  const doc: MarkdownDocument = {
+    blocks: [
+      // Standalone PDF link and standalone suco:// link stay inline chips (never promoted to block asset-card).
+      {
+        type: "paragraph",
+        content: [{ type: "link", url: "report.pdf", content: [{ type: "text", text: "报告" }] }],
+      },
+      {
+        type: "paragraph",
+        content: [{ type: "link", url: "suco://input/abc", content: [{ type: "text", text: "输入" }] }],
+      },
+      {
+        type: "paragraph",
+        content: [
+          { type: "image", src: "app.png", alt: "应用" },
+          { type: "text", text: " " },
+          { type: "image", src: "docs/shot.png", alt: "" },
+          { type: "text", text: " " },
+          { type: "image", src: "preview-asset", alt: "图" },
+          { type: "text", text: " " },
+          { type: "image", src: "https://example.com/logo.png", alt: "外图" },
+          { type: "text", text: " " },
+          { type: "link", url: "large.png", content: [{ type: "image", src: "small.png", alt: "大图" }] },
+          { type: "text", text: " " },
+          { type: "link", url: "https://example.com", content: [{ type: "image", src: "small.png", alt: "外链图" }] },
+          { type: "text", text: " " },
+          { type: "code", code: "src/app.ts:12" },
+        ],
+      },
+    ],
+  };
+
+  const out = transformDocument(doc, { files: false, inlineFileLinks: true });
+
+  // Standalone report.pdf stays an inline file-ref with category "pdf" inside paragraph
+  const b0 = out.blocks[0];
+  assert.equal(b0?.type, "paragraph");
+  if (b0?.type === "paragraph") {
+    const n = b0.content[0];
+    assert.equal(n?.type, "custom");
+    if (n?.type === "custom") {
+      assert.equal(n.name, FILE_REF_NODE);
+      assert.equal(n.text, "报告");
+      assert.equal(n.attributes?.category, "pdf");
+      assert.equal(n.attributes?.path, "report.pdf");
+      assert.equal(n.attributes?.mono, "0");
+    }
+  }
+
+  // Standalone suco:// stays asset-chip inside paragraph (not asset-card)
+  const b1 = out.blocks[1];
+  assert.equal(b1?.type, "paragraph");
+  if (b1?.type === "paragraph") {
+    const n = b1.content[0];
+    assert.equal(n?.type, "custom");
+    if (n?.type === "custom") {
+      assert.equal(n.name, ASSET_CHIP_NODE);
+      assert.equal(n.text, "输入");
+      assert.equal(n.attributes?.rawUrl, "suco://input/abc");
+    }
+  }
+
+  // Mixed inline images, linked images, external image, and code span
+  const b2 = out.blocks[2];
+  assert.equal(b2?.type, "paragraph");
+  if (b2?.type === "paragraph") {
+    const [imgLocal, , imgNoAlt, , imgNoExt, , imgExt, , linkedLocal, , linkedExt, , codeSpan] = b2.content;
+    assert.equal(imgLocal?.type, "custom");
+    if (imgLocal?.type === "custom") {
+      assert.equal(imgLocal.name, FILE_REF_NODE);
+      assert.equal(imgLocal.text, "应用");
+      assert.equal(imgLocal.attributes?.category, "media");
+      assert.equal(imgLocal.attributes?.path, "app.png");
+    }
+    assert.equal(imgNoAlt?.type, "custom");
+    if (imgNoAlt?.type === "custom") {
+      assert.equal(imgNoAlt.name, FILE_REF_NODE);
+      assert.equal(imgNoAlt.text, "shot.png");
+      assert.equal(imgNoAlt.attributes?.category, "media");
+    }
+    assert.equal(imgNoExt?.type, "custom");
+    if (imgNoExt?.type === "custom") {
+      assert.equal(imgNoExt.name, FILE_REF_NODE);
+      assert.equal(imgNoExt.attributes?.category, "media");
+    }
+    assert.equal(imgExt?.type, "link");
+    if (imgExt?.type === "link") {
+      assert.equal(imgExt.url, "https://example.com/logo.png");
+      assert.deepEqual(imgExt.content, [
+        { type: "text", text: "外图" },
+        { type: "custom", name: EXT_ICON_NODE, text: "" },
+      ]);
+    }
+    assert.equal(linkedLocal?.type, "custom");
+    if (linkedLocal?.type === "custom") {
+      assert.equal(linkedLocal.name, FILE_REF_NODE);
+      assert.equal(linkedLocal.text, "大图");
+      assert.equal(linkedLocal.attributes?.path, "large.png");
+      assert.equal(linkedLocal.attributes?.category, "media");
+    }
+    assert.equal(linkedExt?.type, "link");
+    if (linkedExt?.type === "link") {
+      assert.equal(linkedExt.url, "https://example.com");
+      assert.deepEqual(linkedExt.content, [
+        { type: "text", text: "外链图" },
+        { type: "custom", name: EXT_ICON_NODE, text: "" },
+      ]);
+    }
+    assert.deepEqual(codeSpan, { type: "code", code: "src/app.ts:12" });
+  }
 });

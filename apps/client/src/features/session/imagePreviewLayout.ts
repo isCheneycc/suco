@@ -1,9 +1,15 @@
-// Pure layout math for the full-window image preview (no NSH imports, covered by node:test).
+// Pure layout math for inline images, thumbnails, and the full-window image preview (no NSH imports, covered by node:test).
 
 /** Horizontal chrome around the picture: left + right navigation columns (`w-[60px]` each). */
 export const PREVIEW_INSET_X = 120;
 /** Vertical chrome around the picture: top bar (`min-h-[52px]`) + middle row top padding (`pt-3` = 12) + bottom bar (`min-h-[60px]`). */
 export const PREVIEW_INSET_Y = 124;
+
+/** Maximum bounding box and placeholder dimensions for inline Markdown images in replies. */
+export const INLINE_IMAGE_MAX_WIDTH = 460;
+export const INLINE_IMAGE_MAX_HEIGHT = 280;
+export const INLINE_IMAGE_MIN_SIDE = 48;
+export const INLINE_IMAGE_PLACEHOLDER: Size = { width: 220, height: 140 };
 
 export interface Size {
   width: number;
@@ -12,6 +18,92 @@ export interface Size {
 
 export interface PreviewDrawn extends Size {
   fit: "cover" | "contain";
+}
+
+function isValidSize(size: Size | null | undefined): size is Size {
+  return (
+    size != null && Number.isFinite(size.width) && Number.isFinite(size.height) && size.width > 0 && size.height > 0
+  );
+}
+
+/**
+ * Computes the uncropped container box for a conversation thumbnail inside `(maxWidth, height)`.
+ * - `square: true` keeps a fixed `height × height` tile with `cover`.
+ * - Otherwise scales proportionally to fit `(maxWidth, height)` (default `maxWidth = round(height * 10 / 3)`, i.e.
+ *   280 at height 84 and 200 at height 60): wide images shrink in height down to `minHeight` instead of cropping
+ *   horizontal edges; only extreme aspect ratios that hit `minWidth`/`minHeight` fall back to `contain`.
+ */
+export function thumbImageSize(
+  natural: Size | null,
+  height: number,
+  options: { square?: boolean; maxWidth?: number; minWidth?: number; minHeight?: number } = {},
+): PreviewDrawn {
+  const maxHeight = Number.isFinite(height) && height > 0 ? height : 84;
+  if (options.square || !isValidSize(natural)) {
+    return { width: maxHeight, height: maxHeight, fit: "cover" };
+  }
+  const maxWidth =
+    options.maxWidth !== undefined && Number.isFinite(options.maxWidth) && options.maxWidth > 0
+      ? options.maxWidth
+      : Math.round((maxHeight * 10) / 3);
+  const minWidth = Math.min(options.minWidth ?? 24, maxWidth);
+  const minHeight = Math.min(options.minHeight ?? 36, maxHeight);
+  const scaledWidth = (maxHeight * natural.width) / natural.height;
+  if (scaledWidth <= maxWidth) {
+    const clamped = scaledWidth < minWidth;
+    return {
+      width: Math.max(minWidth, Math.round(scaledWidth)),
+      height: maxHeight,
+      fit: clamped ? "contain" : "cover",
+    };
+  }
+  const scaledHeight = (maxWidth * natural.height) / natural.width;
+  const clamped = scaledHeight < minHeight;
+  return {
+    width: maxWidth,
+    height: Math.max(minHeight, Math.round(scaledHeight)),
+    fit: clamped ? "contain" : "cover",
+  };
+}
+
+/**
+ * Computes the natural-aspect-ratio container box for an inline reply image:
+ * - Before pixels load (`natural === null`), returns a compact placeholder (`220 × 140`, clamped to bounds).
+ * - Never upscales above 1x natural pixels; scales down proportionally into `(maxWidth, maxHeight)`.
+ * - Enforces a minimum side (`minSide`, default 48pt) for tiny or extreme-aspect images, switching to `contain`
+ *   whenever clamping breaks the exact aspect ratio.
+ */
+export function inlineImageSize(
+  natural: Size | null,
+  options: { maxWidth?: number; maxHeight?: number; minSide?: number } = {},
+): PreviewDrawn {
+  const maxWidth =
+    options.maxWidth !== undefined && Number.isFinite(options.maxWidth) && options.maxWidth > 0
+      ? options.maxWidth
+      : INLINE_IMAGE_MAX_WIDTH;
+  const maxHeight =
+    options.maxHeight !== undefined && Number.isFinite(options.maxHeight) && options.maxHeight > 0
+      ? options.maxHeight
+      : INLINE_IMAGE_MAX_HEIGHT;
+  if (!isValidSize(natural)) {
+    return {
+      width: Math.min(INLINE_IMAGE_PLACEHOLDER.width, maxWidth),
+      height: Math.min(INLINE_IMAGE_PLACEHOLDER.height, maxHeight),
+      fit: "contain",
+    };
+  }
+  const minSide = options.minSide ?? INLINE_IMAGE_MIN_SIDE;
+  const minW = Math.min(minSide, maxWidth);
+  const minH = Math.min(minSide, maxHeight);
+  const scale = Math.min(1, maxWidth / natural.width, maxHeight / natural.height);
+  const rawWidth = natural.width * scale;
+  const rawHeight = natural.height * scale;
+  const clamped = rawWidth < minW || rawHeight < minH;
+  return {
+    width: Math.min(maxWidth, Math.max(minW, Math.round(rawWidth))),
+    height: Math.min(maxHeight, Math.max(minH, Math.round(rawHeight))),
+    fit: clamped ? "contain" : "cover",
+  };
 }
 
 /** Synchronously estimates the picture container's box from the window size for the preview's first frame. */

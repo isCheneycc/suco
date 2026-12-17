@@ -16,7 +16,8 @@ import {
   threadReference,
   validateMessageSkillMentions,
 } from "@suco/protocol";
-import { fuzzyFilter } from "@suco/shared";
+import { fuzzyFilter, fuzzyScore } from "@suco/shared";
+import type { FavoriteModel } from "../../stores/favoriteModels.ts";
 import { tr } from "../../stores/i18n.ts";
 import { withoutProvider } from "./mentions.ts";
 
@@ -110,6 +111,9 @@ export function entryGroup(entry: MenuEntry): string {
 export type MenuTrigger = "slash" | "skill" | "at";
 
 export const MENU_LIMIT = 50;
+
+/** Models of each provider the `@` list shows before anything is typed, so files still show below them. */
+export const MODELS_UNFILTERED = 3;
 
 /** Characters that may sit right before `@`: whitespace, non-quote opening/sentence punctuation, or CJK text. */
 const AT_PREFIX = /^[\s，。、：；！？（([]$/u;
@@ -463,6 +467,70 @@ export function threadTags(doc: DocNode): string[] {
   };
   walk(doc);
   return [...found];
+}
+
+/**
+ * `@` menu models for `query`, putting available `favorites` (in the user's favorite order) first:
+ * - Empty `query`: all available favorites first, then non-favorite models topping each provider up to `perProvider`
+ *   (counting favorites already shown for that provider), capped at `MENU_LIMIT`.
+ * - Non-empty `query`: fuzzy-matched across every model (never omitting non-favorites), ranking higher match relevance
+ *   first and prioritizing favorites (in favorite order) at equal relevance.
+ */
+export function atModelEntries(
+  entries: readonly MenuEntry[],
+  favorites: readonly FavoriteModel[],
+  query: string,
+  perProvider = MODELS_UNFILTERED,
+): MenuEntry[] {
+  const byKey = new Map<string, MenuEntry>();
+  for (const entry of entries) {
+    if (!byKey.has(entry.key)) byKey.set(entry.key, entry);
+  }
+  const favEntries: MenuEntry[] = [];
+  const favKeys = new Set<string>();
+  for (const fav of favorites) {
+    const key = `model:${fav.provider}:${fav.model}`;
+    if (favKeys.has(key)) continue;
+    const entry = byKey.get(key);
+    if (!entry) continue;
+    favKeys.add(key);
+    favEntries.push(entry);
+  }
+  const otherEntries = entries.filter((entry) => !favKeys.has(entry.key));
+  if (query === "") {
+    const shown: Record<string, number> = {};
+    const result: MenuEntry[] = [];
+    for (const entry of favEntries) {
+      const provider = entry.kind === "tag" ? (entry.provider ?? "") : "";
+      shown[provider] = (shown[provider] ?? 0) + 1;
+      result.push(entry);
+    }
+    for (const entry of otherEntries) {
+      const provider = entry.kind === "tag" ? (entry.provider ?? "") : "";
+      if ((shown[provider] ?? 0) >= perProvider) continue;
+      shown[provider] = (shown[provider] ?? 0) + 1;
+      result.push(entry);
+    }
+    return result.slice(0, MENU_LIMIT);
+  }
+  const ordered = [...favEntries, ...otherEntries];
+  const scored: { entry: MenuEntry; base: number; score: number; favorite: boolean; index: number }[] = [];
+  ordered.forEach((entry, index) => {
+    const text = (entry.kind === "tag" && entry.search) || entry.label;
+    const score = fuzzyScore(text, query);
+    if (score === null) return;
+    // `fuzzyScore` subtracts `text.length / 1000` only as a length tiebreaker on top of integer match relevance.
+    // Recover the base relevance so favorites win ties among equally good matches regardless of name length.
+    const base = Math.round(score + text.length / 1000);
+    scored.push({ entry, base, score, favorite: index < favEntries.length, index });
+  });
+  scored.sort(
+    (a, b) =>
+      b.base - a.base ||
+      Number(b.favorite) - Number(a.favorite) ||
+      (a.favorite ? a.index - b.index : b.score - a.score || a.index - b.index),
+  );
+  return scored.slice(0, MENU_LIMIT).map((s) => s.entry);
 }
 
 /**

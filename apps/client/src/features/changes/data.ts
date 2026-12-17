@@ -3,6 +3,7 @@ import { cleanup, computed, effect, signal, untracked } from "nsh";
 import type { GitChanges, Thread } from "@suco/protocol";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
+import { createWorkspaceWatches } from "../../stores/workspaceWatches.ts";
 import { LatestRequests, touchAffectsThread } from "../../stores/changes.ts";
 import { forgetNotes, type NoteState } from "../../stores/diffNotes.ts";
 import { changeBindings, createDiffData } from "../../stores/diffData.ts";
@@ -70,16 +71,26 @@ export async function loadChanges(threadId: string, quiet = false): Promise<void
   }
 }
 
+const watches = createWorkspaceWatches(
+  () => {
+    const status = untracked(connection.status);
+    return status.phase === "ready" ? status : null;
+  },
+  (params) => connection.request("git.watchChanges", params),
+  (error) => showToast(describeFailure(error), { tone: "error" }),
+);
 const subscriptions = new Map<string, { count: number; stop: () => void }>();
 
 function subscribe(thread: Thread) {
   const { id, workspaceId, projectId } = thread;
   let active = true;
-  let top: string | null = null;
+  let frame: number | undefined;
   let pending = false;
   let dirty = false;
   // Coalesce bursts without starving a slow inventory while a tool is writing many files.
   const refresh = async () => {
+    cancelAnimationFrame(frame);
+    frame = undefined;
     if (pending) {
       dirty = true;
       return;
@@ -92,17 +103,15 @@ function subscribe(thread: Thread) {
     } while (dirty);
     pending = false;
   };
-  if (projectId !== null) {
-    void connection.request("git.watchChanges", { threadId: id, workspaceId, enabled: true }).then(
-      (result) => {
-        top = result.top;
-      },
-      (error: unknown) => {
-        if (active) showToast(describeFailure(error), { tone: "error" });
-      },
-    );
-  }
-  void refresh();
+  const watch =
+    projectId === null
+      ? undefined
+      : watches.acquire(id, workspaceId, orchestration().workspaces.get(workspaceId)?.version);
+  if (changesOf(id)?.status === "ready") {
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => void refresh());
+    });
+  } else void refresh();
   const events = onOrchestrationEvent((event) => {
     if (
       (event.type === "turn.completed" && event.payload.threadId === id) ||
@@ -112,7 +121,7 @@ function subscribe(thread: Thread) {
       void refresh();
   });
   const git = onGitChanged((changed) => {
-    if (changed === top) void refresh();
+    if (changed === watch?.top()) void refresh();
   });
   const reset = onOrchestrationReset(() => {
     if (untracked(orchestration).threads.has(id)) void refresh();
@@ -123,12 +132,8 @@ function subscribe(thread: Thread) {
     git();
     reset();
     latest.forget(id);
-    if (projectId !== null && connection.status().phase === "ready")
-      void connection
-        .request("git.watchChanges", { threadId: id, workspaceId, enabled: false })
-        .catch((error: unknown) => {
-          if (connection.status().phase === "ready") showToast(describeFailure(error), { tone: "error" });
-        });
+    cancelAnimationFrame(frame);
+    watch?.release();
   };
 }
 
@@ -159,6 +164,7 @@ export const noteState = signal<NoteState>({ drafts: new Map(), editors: new Map
 // The deleted thread may have no open view. Invalidate outside the per-view subscriptions,
 // including when reconnect replaces the entire projection and skips the deletion event.
 const bindings = changeBindings((id) => {
+  watches.forget(id);
   latest.forget(id);
   const next = new Map(untracked(changesLoads));
   next.delete(id);
@@ -173,6 +179,7 @@ onOrchestrationEvent((event) => {
 onOrchestrationReset(() => bindings.reconcile(untracked(orchestration).threads));
 
 deviceCache.onClear(() => {
+  watches.clear();
   bindings.clear();
   latest.clear();
   diffData.clear();

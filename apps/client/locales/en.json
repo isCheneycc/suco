@@ -30,6 +30,7 @@
     "clearEllipsis": "Clear…"
   },
   "menu": {
+    "checkUpdates": "Check for Updates…",
     "settings": "Settings…",
     "file": "File",
     "newSession": "New Session",
@@ -607,6 +608,9 @@
       "subtitle": "Enable or disable connected agents and check for CLI updates",
       "checkingUpdates": "Checking…",
       "checkUpdates": "Check for Updates",
+      "refreshTooltip": "Re-check %{name}",
+      "refreshingTooltip": "Checking %{name}…",
+      "refreshFailed": "Failed to check %{name}: %{error}",
       "checkUpdatesFailed": "Update check failed: %{error}",
       "empty": "No configured providers",
       "statusDisabled": "Disabled",
@@ -636,6 +640,19 @@
       "defaultEffortGroup": "Default Reasoning Effort",
       "defaultEffortSubtitle": "Applies when a new session, @ mention, or delegation doesn't specify an effort; falls back to the model's default if unsupported.",
       "followModelDefault": "Model default",
+      "modelOverridesToggle": "Per-model settings",
+      "modelCount": {
+        "one": "%{count} model",
+        "other": "%{count} models"
+      },
+      "resetModelEffortTooltip": "Reset to inherited default",
+      "resetModelEffortA11y": "Reset %{name} to inherited default",
+      "savedEffortProviderOnly": "Saved default: %{effort}",
+      "savedEffortBoth": {
+        "one": "Saved default: %{effort}, plus %{count} model override",
+        "other": "Saved default: %{effort}, plus %{count} model overrides"
+      },
+      "orphanProviderHint": "Removed provider",
       "modelOverrideSummary": {
         "one": "%{count} model override",
         "other": "%{count} model overrides"
@@ -1755,7 +1772,6 @@
     "selectModel": "Select Model",
     "isolatedWorktree": "Isolated Worktree",
     "permissionMode": "Permissions",
-    "permissionApplied": "%{mode} (applied: %{applied})",
     "sessionPermissionsHeader": "Session Permissions",
     "defaultAndProviderPermissions": "Default Mode & Provider Settings"
   },
@@ -2085,7 +2101,9 @@
     "rollbackToHere": "Roll back to here"
   },
   "resources": {
+    "openExternalImage": "Open external image",
     "reasons": {
+      "outside_scope": "Outside accessible scope",
       "remote_environment": "Remote files cannot be opened in local Finder",
       "resource_missing": "File no longer exists or was removed",
       "resource_tampered": "File is corrupted or does not match history",

@@ -81,28 +81,39 @@ export function WorktreeSection(props: { projectId: string; workspaceId: string;
     conflicts.set(null);
   };
   let disposed = false;
+  let frame: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancelRefresh = () => {
+    cancelAnimationFrame(frame);
+    frame = undefined;
     clearTimeout(timer);
     timer = undefined;
   };
   const refresh = () => {
     cancelRefresh();
-    if (!disposed) void list.load(projectId, access());
+    if (!disposed && known()) void list.load(projectId, access());
   };
   const schedule = () => {
+    if (!known() || frame !== undefined) return;
     // A fixed coalescing window also makes progress during sustained activity.
     timer ??= setTimeout(() => {
       timer = undefined;
-      if (!disposed) void list.load(projectId, access(), true);
+      if (!disposed && known()) void list.load(projectId, access(), true);
     }, 350);
   };
   const permission = computed(access);
   effect(() => {
     const grant = permission();
+    const visible = known();
     untracked(() => {
-      if (grant === "forbidden" || grant === "read") close();
-      refresh();
+      cancelRefresh();
+      list.reset();
+      if (!visible || grant === "forbidden" || grant === "read") close();
+      if (!visible) return;
+      if (grant === "forbidden" || grant === "unknown") return refresh();
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(refresh);
+      });
     });
   });
   let inputs = worktreeInputs(untracked(orchestration), projectId);

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo } from "@suco/protocol";
+import { withFallbackLocale } from "./i18n.ts";
 import {
   clearProviderOverridesPatch,
   describeModelInheritedDefault,
@@ -8,6 +9,7 @@ import {
   orphanOverrideProviders,
   providerOverrideKeys,
   providerSupportedEfforts,
+  savedEffortSummary,
   unlistedModelOverrides,
 } from "./effortOverrides.ts";
 
@@ -52,6 +54,27 @@ const CLAUDE_OPUS: ModelInfo = {
 };
 
 describe("effortOverrides settings helpers", () => {
+  test("saved effort summaries distinguish defaults, model overrides and absent settings", () => {
+    const saved = { codex: "high", "legacy/old": "low" } as const;
+    withFallbackLocale("en", () => {
+      assert.equal(savedEffortSummary(saved, "claude"), null);
+      assert.equal(savedEffortSummary(saved, "codex"), "Saved default: High");
+      assert.equal(savedEffortSummary(saved, "legacy"), "1 model override");
+      const combined = { ...saved, "codex/old": "low" } as const;
+      assert.equal(savedEffortSummary(combined, "codex"), "Saved default: High, plus 1 model override");
+      assert.equal(
+        savedEffortSummary({ ...combined, "codex/new": "high" }, "codex"),
+        "Saved default: High, plus 2 model overrides",
+      );
+    });
+    withFallbackLocale("zh-CN", () => {
+      assert.equal(
+        savedEffortSummary({ ...saved, "codex/old": "low" }, "codex"),
+        "已保存默认强度：高，及 1 个模型覆盖",
+      );
+    });
+  });
+
   test("providerSupportedEfforts returns canonical sorted union plus optional extra tier", () => {
     assert.deepEqual(providerSupportedEfforts([ORCHESTRATOR, HYDROGEN, NEON]), ["low", "medium", "high", "xhigh"]);
     assert.deepEqual(providerSupportedEfforts([HYDROGEN], "ultra"), ["low", "medium", "high", "ultra"]);

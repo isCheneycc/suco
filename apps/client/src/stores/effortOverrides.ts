@@ -8,6 +8,21 @@ import {
   type ProviderId,
 } from "@suco/protocol";
 import { EFFORT_ORDER } from "./providerEfforts.ts";
+import { tr, trPlural } from "./i18n.ts";
+
+export function savedEffortSummary(overrides: Readonly<Record<string, Effort>>, provider: ProviderId): string | null {
+  const saved = overrides[effortOverrideKey(provider)];
+  const count = modelOverridesForProvider(overrides, provider).length;
+  if (!saved) {
+    return count
+      ? trPlural("settings.providers.modelOverrideSummary.one", "settings.providers.modelOverrideSummary.other", count)
+      : null;
+  }
+  const effort = tr(`picker.effort.${saved}`);
+  return count
+    ? trPlural("settings.providers.savedEffortBoth.one", "settings.providers.savedEffortBoth.other", count, { effort })
+    : tr("settings.providers.savedEffortProviderOnly", { effort });
+}
 
 export interface ModelOverrideEntry {
   key: string;

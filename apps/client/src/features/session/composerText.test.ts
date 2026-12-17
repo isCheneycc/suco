@@ -9,6 +9,7 @@ import {
   threadReference,
 } from "@suco/protocol";
 import {
+  atModelEntries,
   browseHistory,
   carrySelection,
   countSkillTags,
@@ -803,4 +804,176 @@ test("R1-8: historical v37 @.../a..b/SKILL.md message restores into a Skill chip
   const partialSerialized = serializeMessage(sourceDoc(partialRestored));
   assert.equal(partialSerialized.skills.length, 1);
   assert.equal(firstUnrecoveredRecalledSkill(overlapSkills, partialSerialized.skills, { sameProvider: true }), "ab");
+});
+
+const makeModel = (id: string, label: string): ModelInfo => ({
+  id,
+  label,
+  efforts: [],
+  defaultEffort: null,
+  speeds: [],
+  isDefault: false,
+});
+
+const MULTI_PROVIDER_MODELS = modelEntries([
+  {
+    provider: "claude",
+    name: "Claude",
+    models: [
+      makeModel("claude-1", "Opus 4.6"),
+      makeModel("claude-2", "Sonnet 4.6"),
+      makeModel("claude-3", "Haiku 4.5"),
+      makeModel("claude-4", "Opus 4.6 (1M)"),
+    ],
+  },
+  {
+    provider: "codex",
+    name: "Codex",
+    models: [
+      makeModel("gpt-1", "GPT-6.1-Sol"),
+      makeModel("gpt-2", "GPT-6.1-Luna"),
+      makeModel("gpt-3", "GPT-6.1-Nova"),
+      makeModel("gpt-4", "GPT-6.1 Terra"),
+      makeModel("gpt-5", "GPT-6.2-Apex"),
+    ],
+  },
+  {
+    provider: "antigravity",
+    name: "Antigravity",
+    models: [
+      makeModel("gemini-1", "Gemini 4 Neon"),
+      makeModel("gemini-2", "Gemini 4 Carbon"),
+      makeModel("gemini-3", "Gemini 4 Argon"),
+      makeModel("gemini-4", "Gemini 4 Hydrogen"),
+    ],
+  },
+]);
+
+test("atModelEntries prioritizes available favorites in order without duplicates and tops each provider up to 3", () => {
+  const favorites = [
+    { provider: "codex" as const, model: "gpt-4" }, // 4th codex model — would be truncated without favorite priority
+    { provider: "antigravity" as const, model: "gemini-4" }, // 4th antigravity model
+    { provider: "codex" as const, model: "gpt-1" }, // 1st codex model
+  ];
+  const entries = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "");
+  assert.deepEqual(
+    entries.map((e) => e.key),
+    [
+      // Favorites first in exact favorite order
+      "model:codex:gpt-4",
+      "model:antigravity:gemini-4",
+      "model:codex:gpt-1",
+      // Non-favorites top each provider up to 3 (counting favorites already shown)
+      "model:claude:claude-1",
+      "model:claude:claude-2",
+      "model:claude:claude-3",
+      "model:codex:gpt-2", // codex already has 2 favorites -> only 1 non-favorite added
+      "model:antigravity:gemini-1", // antigravity has 1 favorite -> 2 non-favorites added
+      "model:antigravity:gemini-2",
+    ],
+  );
+  // Every entry is unique
+  assert.equal(new Set(entries.map((e) => e.key)).size, entries.length);
+});
+
+test("atModelEntries keeps all favorites even when one provider has more than 3 favorites", () => {
+  const favorites = [
+    { provider: "codex" as const, model: "gpt-5" },
+    { provider: "codex" as const, model: "gpt-4" },
+    { provider: "codex" as const, model: "gpt-3" },
+    { provider: "codex" as const, model: "gpt-2" },
+  ];
+  const entries = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "");
+  const codexKeys = entries.filter((e) => e.key.startsWith("model:codex:")).map((e) => e.key);
+  assert.deepEqual(codexKeys, ["model:codex:gpt-5", "model:codex:gpt-4", "model:codex:gpt-3", "model:codex:gpt-2"]);
+  assert.deepEqual(
+    entries.slice(0, 4).map((e) => e.key),
+    codexKeys,
+  );
+});
+
+test("atModelEntries skips unavailable/missing/duplicate favorites without consuming provider quota", () => {
+  const onlyClaudeAndCodex = modelEntries([
+    {
+      provider: "codex",
+      name: "Codex",
+      models: [
+        makeModel("gpt-1", "GPT-6.1-Sol"),
+        makeModel("gpt-2", "GPT-6.1-Luna"),
+        makeModel("gpt-3", "GPT-6.1-Nova"),
+        makeModel("gpt-4", "GPT-6.1 Terra"),
+      ],
+    },
+  ]);
+  const favorites = [
+    { provider: "antigravity" as const, model: "gemini-4" }, // unavailable provider
+    { provider: "codex" as const, model: "gpt-retired" }, // missing model id
+    { provider: "codex" as const, model: "gpt-4" },
+    { provider: "codex" as const, model: "gpt-4" }, // duplicate favorite
+  ];
+  const entries = atModelEntries(onlyClaudeAndCodex, favorites, "");
+  assert.deepEqual(
+    entries.map((e) => e.key),
+    ["model:codex:gpt-4", "model:codex:gpt-1", "model:codex:gpt-2"],
+  );
+});
+
+test("atModelEntries falls back to first 3 per provider when there are no favorites", () => {
+  const entries = atModelEntries(MULTI_PROVIDER_MODELS, [], "");
+  assert.deepEqual(
+    entries.map((e) => e.key),
+    [
+      "model:claude:claude-1",
+      "model:claude:claude-2",
+      "model:claude:claude-3",
+      "model:codex:gpt-1",
+      "model:codex:gpt-2",
+      "model:codex:gpt-3",
+      "model:antigravity:gemini-1",
+      "model:antigravity:gemini-2",
+      "model:antigravity:gemini-3",
+    ],
+  );
+});
+
+test("atModelEntries ranks favorites ahead at equal search relevance while keeping every non-favorite searchable", () => {
+  const favorites = [
+    { provider: "codex" as const, model: "gpt-4" }, // "Codex GPT-6.1 Terra" (longer than "Codex GPT-6.1-Sol")
+    { provider: "codex" as const, model: "gpt-1" }, // "Codex GPT-6.1-Sol"
+    { provider: "antigravity" as const, model: "gemini-4" }, // "Antigravity Gemini 4 Hydrogen"
+  ];
+  // Searching "gpt-6.1" matches all four GPT-6.1 models with equal base relevance:
+  // favorites appear first in favorite order even though "GPT-6.1 Terra" is longer than "GPT-6.1-Sol".
+  const gptMatches = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "gpt-6.1");
+  assert.deepEqual(
+    gptMatches.map((e) => e.key),
+    ["model:codex:gpt-4", "model:codex:gpt-1", "model:codex:gpt-2", "model:codex:gpt-3"],
+  );
+
+  // Non-favorite models past the unfiltered top-3 cap remain searchable.
+  const apexMatches = atModelEntries(MULTI_PROVIDER_MODELS, favorites, "apex");
+  assert.deepEqual(
+    apexMatches.map((e) => e.key),
+    ["model:codex:gpt-5"],
+  );
+
+  // A strictly better match relevance still beats a lower-relevance favorite.
+  const relevanceModels = modelEntries([
+    {
+      provider: "antigravity",
+      name: "Antigravity",
+      models: [makeModel("pro", "Pro")],
+    },
+    {
+      provider: "codex",
+      name: "Codex",
+      models: [makeModel("gpt", "GPT")],
+    },
+  ]);
+  // Query "gp": "Codex GPT" matches consecutively at word start (higher relevance) than "Antigravity Pro" (g...P).
+  const relevance = atModelEntries(relevanceModels, [{ provider: "antigravity", model: "pro" }], "gp");
+  assert.deepEqual(
+    relevance.map((e) => e.key),
+    ["model:codex:gpt", "model:antigravity:pro"],
+  );
 });

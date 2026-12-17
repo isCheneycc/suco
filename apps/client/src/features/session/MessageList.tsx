@@ -32,13 +32,18 @@ import {
   type ConversationRow,
   findRows,
   type FindVisibility,
-  orderedEntries,
   rowContainsKey,
   sameModel,
 } from "../../stores/conversation.ts";
-import { createRowMemo, endMark, newMessageSince } from "../../stores/messageRows.ts";
+import { createMessageRowCache, endMark, newMessageSince } from "../../stores/messageRows.ts";
 import { conversations, loadOlder, openConversation, retryConversation } from "../../stores/conversations.ts";
-import { liveItems, liveVersionOf, orchestration } from "../../stores/host.ts";
+import {
+  onOrchestrationEvent,
+  onOrchestrationReset,
+  liveItems,
+  liveVersionOf,
+  orchestration,
+} from "../../stores/host.ts";
 import { locateStep } from "../../stores/delegations.ts";
 import { savePosition } from "../../stores/workbench.ts";
 import { shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
@@ -134,7 +139,7 @@ function RowContent(props: { threadId: string; row: ConversationRow; found: bool
   const empty = () => {
     const r = row();
     if (r.kind === "thinking") return r.turn === null;
-    if (r.kind === "switch") return switchNoticeSegments(r.turn, r.from, r.otherConversation).length === 0;
+    if (r.kind === "switch") return switchNoticeContent(r.turn, r.from, r.otherConversation) === null;
     return false;
   };
   const nonAssistantItem = () => {
@@ -264,11 +269,17 @@ function Divider() {
   );
 }
 
-/** Where the switch notice's logo goes among its words. */
-const LOGO = "\u0000logo";
+interface SwitchNoticeContent {
+  moved: boolean;
+  rest: string;
+}
 
-/** Segments for `SwitchNotice`: model switch label (with logo placeholder) and any non-routine handoff note. */
-function switchNoticeSegments(turn: Turn, from: ModelSelection | null, otherConversation: boolean): string[] {
+/** Content for `SwitchNotice`: whether the model changed, plus any non-routine handoff note. */
+function switchNoticeContent(
+  turn: Turn,
+  from: ModelSelection | null,
+  otherConversation: boolean,
+): SwitchNoticeContent | null {
   const moved = from !== null && !sameModel(from, turn.model);
   const handoff = turn.handoff;
   let rest = "";
@@ -283,32 +294,38 @@ function switchNoticeSegments(turn: Turn, from: ModelSelection | null, otherConv
     // a model speaking as a guest (or back from one) in a conversation of its own: that one is just new.
     rest = t("messageList.contextRebuilt", { model: modelLabel(turn.model) });
   }
-  if (moved) {
-    return [
-      t("messageList.switchedToPrefix"),
-      LOGO,
-      ` ${modelLabel(turn.model)}${rest ? `${t("checklist.listJoiner")}${rest}` : ""}`,
-    ];
-  }
-  if (rest !== "") return [rest];
-  return [];
+  if (!moved && rest === "") return null;
+  return { moved, rest };
 }
 
 /** A model switch, and any non-routine handoff note. */
 function SwitchNotice(props: { turn: Turn; from: ModelSelection | null; otherConversation: boolean }) {
-  const segments = () => switchNoticeSegments(props.turn, props.from, props.otherConversation);
+  const content = () => switchNoticeContent(props.turn, props.from, props.otherConversation);
   return (
-    <If when={segments().length > 0}>
-      <View class="flex-row items-center gap-3 py-2">
-        <View class="h-px flex-1 bg-border" />
-        {/* The model switched to with its provider's logo: the logo says which provider, the name which model. */}
-        <Text class={`shrink ${uiText("xs")} text-faint`}>
-          <Each of={segments()}>
-            {(s) => (s() === LOGO ? <ProviderIcon provider={props.turn.model.provider} size={12} /> : s())}
-          </Each>
-        </Text>
-        <View class="h-px flex-1 bg-border" />
-      </View>
+    <If when={content()}>
+      {(notice) => (
+        <View class="flex-row items-center gap-3 py-2">
+          <View class="h-px flex-1 bg-border" />
+          {/* The model switched to with its provider's logo: sibling flex nodes keep icon, text, and lines centered. */}
+          <View class="min-w-0 shrink flex-row flex-wrap items-center justify-center gap-x-1 gap-y-0.5">
+            <If when={notice().moved}>
+              <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("messageList.switchedToPrefix").trim()}</Text>
+              <View class="min-w-0 shrink flex-row items-center gap-1">
+                <View class="shrink-0">
+                  <ProviderIcon provider={props.turn.model.provider} size={12} />
+                </View>
+                <Text class={`min-w-0 shrink ${uiText("xs")} text-faint`}>
+                  {`${modelLabel(props.turn.model)}${notice().rest ? t("checklist.listJoiner").trimEnd() : ""}`}
+                </Text>
+              </View>
+            </If>
+            <If when={notice().rest !== ""}>
+              <Text class={`min-w-0 shrink text-center ${uiText("xs")} text-faint`}>{notice().rest}</Text>
+            </If>
+          </View>
+          <View class="h-px flex-1 bg-border" />
+        </View>
+      )}
     </If>
   );
 }
@@ -347,6 +364,12 @@ function GuestHeader(props: { turn: Turn }) {
   );
 }
 
+const rowCache = createMessageRowCache();
+onOrchestrationReset(rowCache.clear);
+onOrchestrationEvent((event) => {
+  if (event.type === "thread.deleted") rowCache.forget(event.payload.threadId);
+});
+
 /** `pane`: where it shows (the main view, or the side panel); its find bar and keys are its own. */
 export function MessageList(props: { threadId: string; pane: Pane }) {
   // Tracks the thread id only: a failed load must not retry by itself when it writes its state.
@@ -363,30 +386,25 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const current = load();
     return current?.status === "ready" ? current.state : null;
   });
-  // Ordered once per change of the history, not on every streamed frame.
-  const entries = computed(() => {
-    const current = state();
-    return current ? orderedEntries(current) : [];
-  });
-  // Built anew when the history or the orchestration state changes, patched while only streamed text does.
-  const memo = createRowMemo();
   const rows = computed(() => {
     const current = state();
     if (!current) return [];
     liveVersionOf(props.threadId);
     const o = orchestration();
-    const ordered = entries();
-    const locale = activeLocale();
+    const { entries, memo } = rowCache.get(current);
+    const pending = o.pendingRequests.get(props.threadId);
+    const queue = o.queues.get(props.threadId);
+    const clearPending = o.threads.get(props.threadId)?.contextClearPending === true;
     return memo(
-      [current, ordered, o, locale],
+      [current, o.tasks, pending, queue, clearPending, activeLocale()],
       current,
       () => ({
         state: current,
-        entries: ordered,
+        entries,
         tasks: [...o.tasks.values()].filter((task) => task.requesterThreadId === props.threadId),
-        pending: o.pendingRequests.get(props.threadId) ?? [],
-        clearPending: o.threads.get(props.threadId)?.contextClearPending === true,
-        queue: o.queues.get(props.threadId) ?? [],
+        pending: pending ?? [],
+        clearPending,
+        queue: queue ?? [],
       }),
       [...liveItems.values()],
     );

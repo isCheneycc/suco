@@ -56,19 +56,20 @@ export function ComposerDock(props: {
 
   // Auto-collapse the active checklist drawer when a blocking overlay (`alert` or blocking `prompt`) activates.
   // The user remains free to manually expand it again while the overlay stays visible.
-  let wasBlocking = false;
+  let blockingThread: string | undefined;
   effect(() => {
     const current = slots();
     const isBlocking = current.hasBlockingOverlay;
     const key = current.progress ? checklistDockKey(props.pane, current.progress.turnId) : null;
-    if (isBlocking && !wasBlocking && key) {
+    const id = props.thread?.id;
+    if (isBlocking && blockingThread !== id && key) {
       untracked(() => {
         const prev = expandedChecklists();
         const next = applyBlockingOverlayTransition(prev, key, false, true);
         if (next !== prev) expandedChecklists.set(next);
       });
     }
-    wasBlocking = isBlocking;
+    blockingThread = isBlocking ? id : undefined;
   });
 
   const hasOtherDockLayers = () => {
@@ -77,7 +78,7 @@ export function ComposerDock(props: {
   };
 
   return (
-    <If when={slots().hasAny ? props.thread : null}>
+    <Each of={slots().hasAny && props.thread ? [props.thread] : []} key={(thread) => thread.id}>
       {(thread) => (
         <View class="gap-1">
           <If when={slots().ambient}>{(goal) => <GoalBar thread={thread()} goal={goal()} />}</If>
@@ -107,6 +108,6 @@ export function ComposerDock(props: {
           </If>
         </View>
       )}
-    </If>
+    </Each>
   );
 }

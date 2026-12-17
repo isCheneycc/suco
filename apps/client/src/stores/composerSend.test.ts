@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ComposerSend } from "./composerSend.ts";
+import { ComposerSend, createDraftRevision } from "./composerSend.ts";
 
 test("an accepted send clears an unchanged draft even after remount or moving Home to a thread", () => {
   const draft = new ComposerSend(31);
@@ -18,4 +18,33 @@ test("an edit recorded by a replacement editor survives even a second remount wi
   assert.equal(pending.get("child")!.canClear(null), false);
   assert.ok(pending.get("main")!.canClear(null));
   assert.equal(pending.get("main")!.canClear(1), false);
+});
+
+test("native changes captured before the next revision callback keep an accepted send from clearing new input", () => {
+  const send = new ComposerSend(31);
+  let native = 1;
+  let saved: number | undefined = 31;
+  const guard = createDraftRevision(
+    () => native,
+    () => saved,
+  );
+  guard.markSaved();
+  const capture = () =>
+    guard.capture(() => {
+      send.onEdit();
+      saved = (saved ?? 0) + 1;
+      guard.markSaved();
+    });
+  capture();
+  assert.ok(send.canClear(saved));
+  native++;
+  capture();
+  assert.equal(send.canClear(saved), false);
+  capture();
+  assert.equal(saved, 32);
+  // The source of a promotion was already moved, or the user cleared all drafts.
+  native++;
+  saved = undefined;
+  capture();
+  assert.equal(saved, undefined);
 });

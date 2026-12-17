@@ -15,7 +15,7 @@ function resourceIdentity(key: ResourceKey) {
   const scope = [key.environmentId, key.workspaceId, key.checkoutId, r.environmentId, r.kind];
   switch (r.kind) {
     case "artifact_revision":
-      return JSON.stringify([...scope, r.artifactId, r.revisionId, r.manifestId, r.entryPath]);
+      return JSON.stringify([...scope, r.artifactId, r.revisionId, r.manifestId, r.memberPath ?? r.entryPath]);
     case "user_input":
       return JSON.stringify([...scope, r.inputId, r.blobDigest]);
     case "workspace_file":
@@ -32,7 +32,15 @@ type Destination =
   | { kind: "side"; targetThreadId: string }
   | { kind: "changes" }
   | { kind: "folder"; workspaceId: string; name: string }
-  | { kind: ResourceKind; key: ResourceKey; line?: number; mode?: FileMode; manualMode?: FileMode; tool?: boolean };
+  | {
+      kind: ResourceKind;
+      key: ResourceKey;
+      liveRevision?: string;
+      line?: number;
+      mode?: FileMode;
+      manualMode?: FileMode;
+      tool?: boolean;
+    };
 
 export type TabRequest = Destination & { sourceThreadId: string };
 export type Tab = TabRequest & { id: number };

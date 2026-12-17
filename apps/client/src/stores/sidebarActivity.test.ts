@@ -345,3 +345,14 @@ describe("sidebarActivity", () => {
     assert.equal(act.unreadCompleted.has("main-1"), false);
   });
 });
+
+test("advancing only a read cursor preserves sidebar unread dependencies", () => {
+  const initial = { ...EMPTY_SIDEBAR_ACTIVITY, unreadCompleted: new Set(["other"]) };
+  const viewed = markThreadsViewed(initial, ["a"], 12);
+  assert.equal(viewed.readSeq.get("a"), 12);
+  assert.equal(viewed.unreadCompleted, initial.unreadCompleted);
+  assert.equal(viewed.unreadFailed, initial.unreadFailed);
+  const cleared = markThreadsViewed(viewed, ["other"], 12);
+  assert.notEqual(cleared.unreadCompleted, initial.unreadCompleted);
+  assert.equal(cleared.unreadCompleted.size, 0);
+});

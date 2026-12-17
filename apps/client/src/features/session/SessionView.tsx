@@ -151,10 +151,7 @@ export function SessionBody(props: { thread: Thread; pane?: Pane }) {
       <Each of={[props.thread.id]} key={(id) => id}>
         {(id) => <MessageList threadId={id()} pane={pane()} />}
       </Each>
-      {/* Keyed by thread: each conversation gets its own editor and draft. */}
-      <Each of={[props.thread.id]} key={(id) => id}>
-        {() => <Composer thread={props.thread} pane={pane()} />}
-      </Each>
+      <Composer thread={props.thread} pane={pane()} />
     </View>
   );
 }

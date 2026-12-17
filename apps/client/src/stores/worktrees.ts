@@ -363,6 +363,7 @@ export function createWorktreeList(
       } while (request.again);
       if (pending === request) pending = undefined;
     },
+    reset,
     dispose() {
       pending = undefined;
       unsubscribe();

@@ -147,7 +147,7 @@ import {
   getCommandCatalog,
   getCommandCatalogRevision,
 } from "../../stores/workspaceCommands.ts";
-import { composerSource, conversationWidthClass, openHome } from "../../stores/ui.ts";
+import { composerSource, conversationWidthClass, favoriteModels, openHome } from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
 import { homeIsolation, useComposerBranch, WorkspaceContext } from "./WorkspaceContext.tsx";
@@ -161,7 +161,7 @@ import { draftStore, flushDrafts, HOME_DRAFT_KEY, onDraftsCleared, threadDraftKe
 import { providerCache } from "../../platform/providerCache.ts";
 import { modalOpen } from "../../platform/modals.ts";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
-import { ComposerSend } from "../../stores/composerSend.ts";
+import { ComposerSend, createDraftRevision } from "../../stores/composerSend.ts";
 import {
   createPromoteTransferDeduper,
   mergeDraftDocs,
@@ -358,7 +358,9 @@ function textInView(text: string, source: boolean, codec: MarkdownCodec): DocNod
 }
 
 /** The editor and the key plugins whose `capturing` the composer turns on and off. */
-function makeEditor(on: EditorKeys, source: boolean) {
+function prepareEditor(source: boolean) {
+  // An unmounted editor receives no input. Bind its keys exactly once, before mounting.
+  let on: EditorKeys;
   // The send key: Enter, or ⌘Enter with Enter left to the editor (a new line). ⌘Enter always sends.
   const send = new RichEditorPlugin("send").captureKeys(["Enter"], () => {
     if (editor.composing) return; // the input method's Enter commits its text
@@ -431,7 +433,10 @@ function makeEditor(on: EditorKeys, source: boolean) {
       keys,
     ],
   });
-  return { editor, history, accept, send, cycle, codec: markdownCodec(editor) };
+  return (handlers: EditorKeys) => {
+    on = handlers;
+    return { editor, history, accept, send, cycle, codec: markdownCodec(editor) };
+  };
 }
 
 /**
@@ -482,7 +487,9 @@ const editors = new Map<
   ComposerKey,
   {
     editor: RichEditorSession;
-    sync: () => void;
+    syncStored: () => void;
+    captureEdit: () => void;
+    recordEdit: () => void;
     saveDraft: () => void;
     applyDraft: (entry: StoredDraft, force?: boolean) => void;
     clearDraft: () => void;
@@ -653,7 +660,7 @@ export function insertModelTag(threadId: string | null, tag: ComposerTag): boole
   if (!shown) return false;
   shown.editor.focus();
   const inserted = shown.editor.insertContent([tagClipboard.bind(tagNode(tag)), { type: "text", text: " " }]);
-  if (inserted) shown.sync();
+  if (inserted) shown.recordEdit();
   return inserted;
 }
 
@@ -687,14 +694,16 @@ function finishSend(key: ComposerKey, token: ComposerSend) {
 
 function clearSent(key: ComposerKey, token: ComposerSend) {
   const storageKey = draftKey(key);
-  const current = draftStore.get(storageKey);
-  if (untracked(pendingSends).get(key) !== token || !token.canClear(current?.rev ?? null)) return;
+  if (untracked(pendingSends).get(key) !== token) return;
   const shown = editors.get(key);
+  shown?.captureEdit();
+  const current = draftStore.get(storageKey);
+  if (!token.canClear(current?.rev ?? null)) return;
   if (current) void draftStore.delete(storageKey, { immediate: true, expectedRev: current.rev });
   recalledDrafts.delete(key);
   if (shown) {
     shown.editor.setContent("");
-    shown.sync();
+    shown.syncStored();
   }
 }
 
@@ -916,23 +925,60 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
 /** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   const home: HomeChoices = { model: signal(null), mode: signal(null) };
-  // A change of view (settings › general) makes the box anew, the draft converted (`inView`); the notice above stays.
-  // What waits to run shows at the end of the conversation (`Queued.tsx`).
+  // setContent is undoable in NSH. Never reuse a dirty editor for another thread.
+  // Keep one unused editor ready per pane, outside the switching path. A burst
+  // of switches falls back to synchronous creation and only schedules one refill.
+  let spare: { source: boolean; bind: ReturnType<typeof prepareEditor> } | undefined;
+  let refill: ReturnType<typeof setTimeout> | undefined;
+  const takeEditor = (source: boolean) => {
+    const bind = spare?.source === source ? spare.bind : prepareEditor(source);
+    spare = undefined;
+    if (props.thread) {
+      clearTimeout(refill);
+      refill = setTimeout(() => {
+        spare = { source, bind: prepareEditor(source) };
+      }, 100);
+    }
+    return bind;
+  };
+  cleanup(() => {
+    clearTimeout(refill);
+    void flushDrafts();
+  });
   return (
     <View class={`mx-auto w-full ${conversationWidthClass()} gap-1.5 px-6 pb-4`}>
       <ComposerDock thread={props.thread} pane={props.pane ?? "main"} />
-      <If
-        when={composerSource()}
-        else={<ComposerBox thread={props.thread} pane={props.pane ?? "main"} source={false} home={home} />}
-      >
-        <ComposerBox thread={props.thread} pane={props.pane ?? "main"} source home={home} />
-      </If>
+      {/* Scope native listeners, transient menus, pickers and async callbacks to one draft. */}
+      <Each of={[props.thread]} key={(thread) => thread?.id ?? HOME}>
+        {(thread) => (
+          <If
+            when={composerSource()}
+            else={
+              <ComposerBox
+                thread={thread()}
+                pane={props.pane ?? "main"}
+                source={false}
+                home={home}
+                takeEditor={takeEditor}
+              />
+            }
+          >
+            <ComposerBox thread={thread()} pane={props.pane ?? "main"} source home={home} takeEditor={takeEditor} />
+          </If>
+        )}
+      </Each>
     </View>
   );
 }
 
 /** The composer's box in one view: formatted Markdown, or its source (`source`). */
-function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean; home: HomeChoices }) {
+function ComposerBox(props: {
+  thread: Thread | null;
+  pane: Pane;
+  source: boolean;
+  home: HomeChoices;
+  takeEditor: (source: boolean) => ReturnType<typeof prepareEditor>;
+}) {
   const key: ComposerKey = props.thread?.id ?? HOME;
   const pane = untracked(() => props.pane);
   const source = untracked(() => props.source);
@@ -965,7 +1011,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     const provider = selection()?.provider;
     return homeMode() ?? providerPermissionOverride(providerPermissionModes, provider) ?? defaultPermissionMode;
   };
-  const applied = () => (props.thread ? (liveSessions().get(props.thread.id)?.appliedPermissionMode ?? null) : null);
   const sending = () => pendingSends().has(key);
   const branch = useComposerBranch(props.thread, sending);
 
@@ -980,10 +1025,12 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
 
   /** Guards against rapid double-Enter while awaiting fresh workspace skill verification before `startSend`. */
   let verifyingSkills = false;
+  let disposed = false;
 
   /** `steer`: into the running turn; ignored when no turn runs here. */
   const submit = async (steer = false) => {
-    if (sending() || verifyingSkills) return;
+    if (disposed || sending() || verifyingSkills) return;
+    captureEdit();
     let doc = editor.getJSON() as DocNode;
     const submittedRev = draftStore.get(draftKey(key))?.rev ?? null;
     if (hasSkillTags(doc)) {
@@ -1000,11 +1047,15 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
             refresh: true,
             disabledProviders: orchestration().settings.disabledProviders,
           });
+          if (disposed) return;
+          captureEdit();
           if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
           await resolveDraftNow(editor.getJSON() as DocNode, target);
         } finally {
           verifyingSkills = false;
         }
+        if (disposed) return;
+        captureEdit();
         if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
         doc = editor.getJSON() as DocNode;
       }
@@ -1241,15 +1292,16 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
                 editors.has(id))
             )
               return false;
+            const home = editors.get(HOME);
+            home?.captureEdit();
             if (token.canClear(draftStore.get(HOME_DRAFT_KEY)?.rev ?? null)) {
               // move() updates the cache synchronously, before its asynchronous persistence flush.
               void draftStore.move(HOME_DRAFT_KEY, threadDraftKey(id), { overwrite: false });
               if (draftStore.get(HOME_DRAFT_KEY)) return false;
               draftMoved = true;
               recalledDrafts.delete(HOME);
-              const home = editors.get(HOME);
               home?.editor.setContent("");
-              home?.sync();
+              home?.syncStored();
             }
             if (homeIsolation() === isolation) homeIsolation.set(null);
             created = id;
@@ -1384,60 +1436,57 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     send: sendKey,
     cycle: cycleKey,
     codec,
-  } = makeEditor(
-    {
-      send: () => void submit(),
-      // While a turn runs, the send key with ⌘ (with ⇧ when ⌘Enter sends) steers it.
-      modSend: (shift) => {
-        const enterSends = orchestration().settings.sendKey === "enter";
-        void submit(running() && (enterSends || shift));
-      },
-      // Through the pane router: its find bar first, then this conversation's turn (never the other pane's).
-      // While a blocking prompt (approval / form / question) is docked above the composer, Esc blurs the editor
-      // instead of interrupting the turn and withdrawing the pending request.
-      escape: () => {
-        if (menus.active()) return;
-        if (
-          !untracked(modalOpen) &&
-          !paneFindOpen(pane) &&
-          props.thread &&
-          hasBlockingPromptForThread(props.thread.id, pane)
-        ) {
-          editor.blur();
-          return;
-        }
-        dispatchPaneKey(pane, "escape");
-      },
-      cycleMode: () => dispatchPaneKey(pane, "permission"),
-      // ↑ in an empty composer takes the last queued message back to edit, before the messages sent.
-      browse: (direction) => {
-        if (direction === "up" && browsing === null && props.thread && empty()) {
-          const mine = (orchestration().queues.get(props.thread.id) ?? []).filter(
-            (e) => e.origin === "user" && !e.steering,
-          );
-          const last = mine.at(-1);
-          if (last) return void editQueuedInComposer(last);
-        }
-        browse(direction);
-      },
-      accept,
-      pasteAsFile: (text) => addPastedText(key, text),
-      pastedMentions: (text, html) => {
-        // Each marked name must be a model Suco knows, written as a copy writes it (its name, or `@` and the provider's
-        // name before it, as the `@` menu names it); the tag takes the catalog's name, not the mark's.
-        const segments = pastedSegments(text, html, ({ provider, model, shown }) => {
-          const info = providers()
-            ?.find((p) => p.provider === provider)
-            ?.models?.find((m) => m.id === model);
-          if (!info) return null;
-          const full = `${providerDisplayName(provider, providers())} ${info.label}`;
-          return shown === info.label || shown === `@${full}` ? full : null;
-        });
-        return segments === null || segments === "text" ? segments : mentionNodes(segments, source ? null : pasteCodec);
-      },
+  } = props.takeEditor(source)({
+    send: () => void submit(),
+    // While a turn runs, the send key with ⌘ (with ⇧ when ⌘Enter sends) steers it.
+    modSend: (shift) => {
+      const enterSends = orchestration().settings.sendKey === "enter";
+      void submit(running() && (enterSends || shift));
     },
-    source,
-  );
+    // Through the pane router: its find bar first, then this conversation's turn (never the other pane's).
+    // While a blocking prompt (approval / form / question) is docked above the composer, Esc blurs the editor
+    // instead of interrupting the turn and withdrawing the pending request.
+    escape: () => {
+      if (menus.active()) return;
+      if (
+        !untracked(modalOpen) &&
+        !paneFindOpen(pane) &&
+        props.thread &&
+        hasBlockingPromptForThread(props.thread.id, pane)
+      ) {
+        editor.blur();
+        return;
+      }
+      dispatchPaneKey(pane, "escape");
+    },
+    cycleMode: () => dispatchPaneKey(pane, "permission"),
+    // ↑ in an empty composer takes the last queued message back to edit, before the messages sent.
+    browse: (direction) => {
+      if (direction === "up" && browsing === null && props.thread && empty()) {
+        const mine = (orchestration().queues.get(props.thread.id) ?? []).filter(
+          (e) => e.origin === "user" && !e.steering,
+        );
+        const last = mine.at(-1);
+        if (last) return void editQueuedInComposer(last);
+      }
+      browse(direction);
+    },
+    accept,
+    pasteAsFile: (text) => addPastedText(key, text),
+    pastedMentions: (text, html) => {
+      // Each marked name must be a model Suco knows, written as a copy writes it (its name, or `@` and the provider's
+      // name before it, as the `@` menu names it); the tag takes the catalog's name, not the mark's.
+      const segments = pastedSegments(text, html, ({ provider, model, shown }) => {
+        const info = providers()
+          ?.find((p) => p.provider === provider)
+          ?.models?.find((m) => m.id === model);
+        if (!info) return null;
+        const full = `${providerDisplayName(provider, providers())} ${info.label}`;
+        return shown === info.label || shown === `@${full}` ? full : null;
+      });
+      return segments === null || segments === "text" ? segments : mentionNodes(segments, source ? null : pasteCodec);
+    },
+  });
   /** The message a document of this composer says. */
   const textOf = (doc: DocNode) => messageText(doc, source ? undefined : codec);
 
@@ -1659,7 +1708,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
       action.type === "model"
         ? withModel(current, current.provider, action.model)
         : await withSpeed(() => untracked(selection), action.speed);
-    if (next) void changeModel(next);
+    if (!disposed && next) void changeModel(next);
   };
   const menus = attachMenus(editor, {
     workspaceKey: skillWorkspaceKey,
@@ -1686,6 +1735,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     searchFiles: (query) => searchFiles(props.thread?.id ?? null, untracked(homeProjectId), query, MENU_LIMIT),
     // Naming a model is for delegating: not in a conversation at the nesting limit.
     models: () => (canNameModels(props.thread) ? modelEntries(mentionableProviders()) : []),
+    favorites: () => favoriteModels(),
     retryCommands: () => {
       const provider = effectiveProvider();
       if (provider) void refreshProvider(provider);
@@ -1693,8 +1743,15 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     act: (action) => void act(action),
   });
 
-  const syncEditorState = (doc?: DocNode) => {
+  const revision = createDraftRevision(
+    () => editor.revision,
+    () => draftStore.get(draftKey(key))?.rev,
+  );
+  // Only after restoring from storage or writing the current document to it.
+  const syncStored = (doc?: DocNode) => {
+    revision.markSaved();
     const isEmpty = editor.isEmpty;
+    history.capturing = isEmpty || browsing !== null;
     empty.set(isEmpty);
     docVersion.set(untracked(docVersion) + 1);
     if (isEmpty) {
@@ -1719,14 +1776,14 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     if (editor.isEmpty) {
       void draftStore.delete(draftKey(key));
       recalledDrafts.delete(key);
-      syncEditorState();
+      syncStored();
     } else {
       const json = editor.getJSON() as DocNode;
       const text = textOf(json);
       void draftStore.set(draftKey(key), { source, json }, text);
       if (browsing) recalledDrafts.set(key, browsing);
       else recalledDrafts.delete(key);
-      syncEditorState(json);
+      syncStored(json);
     }
   }
   // A queued message taken back to edit (`editQueuedInComposer`), before what is typed: that is read first, as the
@@ -1759,17 +1816,20 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   if (saved) setTaggedContent(inView(saved.doc, source, codec));
   // The draft was saved as the recalled message, unchanged: what the editor shows now is that message.
   if (browsing) setBrowsing({ ...browsing, doc: JSON.stringify(editor.getJSON()) });
-  syncEditorState();
-  history.capturing = editor.isEmpty || browsing !== null;
-  editor.on("revision", () => {
+  syncStored();
+  const recordEdit = () => {
     untracked(pendingSends).get(key)?.onEdit();
     if (browsing && JSON.stringify(editor.getJSON()) !== browsing.doc) setBrowsing(null);
-    history.capturing = editor.isEmpty || browsing !== null;
     if (!editor.isEmpty) {
       const s = untracked(suggestion);
       if (s) dismissed.set(s.turnId);
     }
     saveDraft();
+  };
+  const captureEdit = () => revision.capture(recordEdit);
+  editor.on("revision", () => {
+    // An explicit edit still saves if the previous draft aged out of storage.
+    if (revision.changed()) recordEdit();
   });
 
   // Load the effective target's workspace commands and batch-resolve draft skills whenever the draft holds skill tags.
@@ -1941,19 +2001,21 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   };
   editors.set(key, {
     editor,
-    sync: () => syncEditorState(),
+    syncStored,
+    captureEdit,
+    recordEdit,
     saveDraft: () => saveDraft(),
     applyDraft: (entry, force = false) => {
       if (!force && !editor.isEmpty) return;
       setTaggedContent(inView(entry.doc, source, codec));
       setBrowsing(null);
-      syncEditorState(entry.doc.json);
+      syncStored(entry.doc.json);
     },
     clearDraft: () => {
       setBrowsing(null);
       if (!editor.isEmpty) {
         editor.setContent("");
-        syncEditorState();
+        syncStored();
       }
     },
   });
@@ -1962,13 +2024,16 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     setBrowsing(null);
     if (!editor.isEmpty) {
       editor.setContent("");
-      syncEditorState();
+      syncStored();
     }
   });
   cleanup(() => {
+    disposed = true;
+    draftResolveSeq++;
     unsubClear();
-    void flushDrafts();
-    if (editors.get(key)?.editor === editor) editors.delete(key);
+    if (editors.get(key)?.editor !== editor) return;
+    captureEdit();
+    editors.delete(key);
   });
 
   const changeModel = (next: ModelSelection): void | Promise<boolean> => {
@@ -2364,12 +2429,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
       </View>
       <View class="min-w-0 flex-row items-center gap-1 px-1">
         <WorkspaceContext control={branch} />
-        <PermissionPicker
-          mode={mode()}
-          applied={applied()}
-          placement={props.thread ? "top" : "bottom"}
-          onChange={changeMode}
-        />
+        <PermissionPicker mode={mode()} placement={props.thread ? "top" : "bottom"} onChange={changeMode} />
       </View>
     </View>
   );

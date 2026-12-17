@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { ROW_DENSITY } from "./density.ts";
 import { toggleFavorite } from "./favoriteModels.ts";
 import { withFallbackLocale } from "./i18n.ts";
+import { FAVORITES_TAB, resolveModelPickerTab } from "./modelPickerTab.ts";
 import { setProviderEffort } from "./providerEfforts.ts";
 import { accentVars, BUILT_THEME, composeTheme, DEFAULT_ACCENT, extractThemeTypography } from "./theme.ts";
 import { bodyTextClass, themedTextStyle, uiTextClass, uiWeight } from "./typography.ts";
@@ -71,6 +72,44 @@ test("ordinary device state saves only the touched layout fields and no product 
     sidebarOpen,
     rightWidth: 530,
   });
+});
+
+test("model picker remembers only well-formed choices in version 1 device state", () => {
+  for (const tab of [FAVORITES_TAB, "codex", "third-party"]) {
+    const raw = serializeUiState({}, { ...empty, modelPickerTab: tab });
+    assert.deepEqual(JSON.parse(raw), { schemaVersion: 1, modelPickerTab: tab });
+    assert.equal(parseUiStorage(raw).runtime.modelPickerTab, tab);
+  }
+  for (const tab of [undefined, null, "", "__unknown__", "too long".repeat(10), 1, ["codex"]]) {
+    const state = parseUiStorage(JSON.stringify({ schemaVersion: 1, modelPickerTab: tab, language: "en" }));
+    assert.equal(state.status, "ok");
+    assert.equal(state.runtime.modelPickerTab, null);
+    assert.deepEqual(JSON.parse(serializeUiState(state.overrides, state.runtime)), {
+      schemaVersion: 1,
+      language: "en",
+    });
+  }
+  const newer = parseUiStorage(JSON.stringify({ schemaVersion: 2, modelPickerTab: "codex" }));
+  assert.equal(newer.status, "error");
+  assert.equal(newer.runtime.modelPickerTab, null);
+});
+
+test("model picker honors explicit tabs across sessions, falling back only while the tab is absent", () => {
+  const checking = { provider: "codex", ready: false };
+  const claude = { provider: "claude", ready: true };
+  const other = { provider: "third-party", ready: true };
+  const resolve = (tab: string | null, list = [checking, claude, other], current = "third-party") =>
+    resolveModelPickerTab(tab, list, current, (p) => p.ready);
+
+  assert.equal(resolve(FAVORITES_TAB), FAVORITES_TAB);
+  assert.equal(resolve(FAVORITES_TAB, []), FAVORITES_TAB);
+  assert.equal(resolve("codex"), "codex");
+  assert.equal(resolve("codex", [claude, other]), "third-party");
+  assert.equal(resolve("claude", [checking, claude, other], "codex"), "claude");
+  assert.equal(resolve(null), "third-party");
+  assert.equal(resolve("unknown", [checking, claude], "codex"), "claude");
+  assert.equal(resolve(null, [checking]), "codex");
+  assert.equal(resolve("codex", []), null);
 });
 
 test("the right dock saves one width, accepting a legacy workbench drag as a fallback", () => {

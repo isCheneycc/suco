@@ -9,7 +9,14 @@ import {
   orderedEntries,
   rowContainsKey,
 } from "./conversation.ts";
-import { formatDuration, formatElapsed, formatWorkedLabel, liveReasoningLabel, reasoningPreview } from "./episodes.ts";
+import {
+  foldEpisodes,
+  formatDuration,
+  formatElapsed,
+  formatWorkedLabel,
+  liveReasoningLabel,
+  reasoningPreview,
+} from "./episodes.ts";
 import { buildRows, type RowInputs } from "./messageRows.ts";
 
 const CODEX = { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false } as const;
@@ -359,12 +366,12 @@ describe("foldEpisodes", () => {
     );
     const liveEp = liveRows.find((r) => r.kind === "episode" && r.episodeId === "u1");
     assert.ok(liveEp?.kind === "episode" && liveEp.live === true && liveEp.spinning === true);
-    assert.equal(liveEp.summary, "等待委派");
-    // While working, process commentary stays visible directly outside BEFORE the single-line activity bar;
-    // tool steps stay collapsed in the activity bar.
+    assert.equal(liveEp.summary, "等待委派回复");
+    // While working, process commentary and active delegation cards stay visible directly outside BEFORE the
+    // single-line activity bar; tool steps stay collapsed in the activity bar.
     assert.deepEqual(
       liveRows.map((r) => r.key),
-      ["u1", "m1", "episode:u1", "task:k1", "thinking"],
+      ["u1", "m1", "task:k1", "episode:u1", "thinking"],
     );
     const liveCommentaryRow = liveRows[1]!;
     assert.ok(
@@ -378,7 +385,7 @@ describe("foldEpisodes", () => {
     assert.equal(
       liveRows.some((r) => r.kind === "waiting"),
       false,
-      "no duplicate waiting tail row when live episode already shows 等待委派",
+      "no duplicate waiting tail row when live episode already shows 等待委派回复",
     );
 
     // Now the delegation finishes, wakes the parent (t2), parent checks status and writes final reply.
@@ -549,7 +556,7 @@ describe("foldEpisodes", () => {
       ep2Live?.kind === "episode" &&
         ep2Live.live === true &&
         ep2Live.spinning === true &&
-        ep2Live.summary === "等待委派",
+        ep2Live.summary === "等待委派回复",
       "u2 stays in live waiting state (not settled) while its followed-up task runs",
     );
     assert.equal(
@@ -807,7 +814,7 @@ describe("foldEpisodes", () => {
     );
     const partialEp = rows.find((r) => r.kind === "episode");
     assert.ok(
-      partialEp?.kind === "episode" && partialEp.live === true && partialEp.summary === "等待委派",
+      partialEp?.kind === "episode" && partialEp.live === true && partialEp.summary === "等待委派回复",
       "partial paginated episode with an unloaded running delegation stays live waiting instead of settling",
     );
     assert.equal(
@@ -921,6 +928,55 @@ describe("foldEpisodes", () => {
     const ep = rows[1]!;
     assert.ok(ep.kind === "episode");
     assert.deepEqual(ep.images, [shot], "tool images are preserved on collapsed episode");
+    const other = { ...shot, revisionId: "second" };
+    const answer = assistant("answer", "t1", 4, "![a](shot.png)", "final");
+    assert.ok(answer.kind === "assistant_message");
+    const folded = build(
+      [turn("t1", 1)],
+      [
+        userMsg("ask", "t1", 1),
+        toolCall("image", "t1", 2, { kind: "command", command: "capture", cwd: null }, { resources: [shot] }),
+        { ...answer, resources: [shot], assetTargets: ["shot.png"], embeddedAssets: [0] },
+      ],
+      { tasks: [{ ...doneTask, resources: [shot, other] }] },
+    ).find((row) => row.kind === "episode");
+    assert.deepEqual(folded?.images, [other]);
+    const linked = build(
+      [turn("t1", 1)],
+      [
+        userMsg("ask", "t1", 1),
+        toolCall("image", "t1", 2, { kind: "command", command: "capture", cwd: null }, { resources: [shot] }),
+        { ...answer, text: "见 [截图](shot.png)", resources: [shot], assetTargets: ["shot.png"], embeddedAssets: [] },
+      ],
+    ).find((row) => row.kind === "episode");
+    assert.deepEqual(linked?.images, [shot]);
+    const digest = "a".repeat(64);
+    const snapshot = {
+      kind: "workspace_file" as const,
+      workspaceId: "w",
+      environmentId: "env",
+      repoPath: "shot.png",
+      name: "shot.png",
+      digest,
+      mime: "image/png",
+      size: 128,
+    };
+    const tool = { ...shot, blobDigest: digest };
+    const changed = { ...other, blobDigest: "b".repeat(64) };
+    for (const inline of [true, false]) {
+      const result: Extract<ReturnType<typeof build>[number], { kind: "episode" }> | undefined = build(
+        [turn("t1", 1)],
+        [
+          userMsg("ask", "t1", 1),
+          toolCall("image", "t1", 2, { kind: "command", command: "capture", cwd: null }, { resources: [tool] }),
+          inline
+            ? { ...answer, resources: [snapshot], embeddedAssets: [0] }
+            : assistant("answer", "t1", 4, "done", "final"),
+        ],
+        { tasks: [{ ...doneTask, resources: [snapshot, tool, changed] }] },
+      ).find((row) => row.kind === "episode");
+      assert.deepEqual(result?.images, inline ? [changed] : [tool, changed]);
+    }
     const nativeStep = ep.steps.find((s) => s.kind === "tool" && s.nativeAgent);
     assert.ok(nativeStep, "native sub-agent stays a first-class step");
 
@@ -1465,14 +1521,14 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       withExclusions.map((r) => r.key),
-      ["u1", "episode:u1", "task:kRun", "cShot", "thinking"],
+      ["u1", "task:kRun", "episode:u1", "cShot", "thinking"],
     );
-    const liveWithExcl = withExclusions[1]!;
+    const liveWithExcl = withExclusions[2]!;
     assert.ok(liveWithExcl.kind === "episode" && liveWithExcl.live);
     assert.deepEqual(
       liveWithExcl.steps.map((s) => s.key),
       ["cRead", "task:kDone", "cCmd"],
-      "completed earlier delegation joins live steps while running task and image tool stay outside and pending dock approval does not duplicate",
+      "completed earlier delegation joins live steps while running task stays above live episode, image tool stays below, and pending dock approval does not duplicate",
     );
 
     // 4b) Pending dock approval without running delegations pauses episode spinning while awaiting user decision.
@@ -1497,17 +1553,21 @@ describe("foldEpisodes", () => {
     const pausedEp = pausedByApproval.find((r) => r.kind === "episode");
     assert.ok(pausedEp && pausedEp.kind === "episode" && pausedEp.live && pausedEp.spinning === false);
 
-    // 5) Two active delegations while main turn is idle -> `等待 2 个委派`
+    // 5) Two active delegations while main turn is idle -> active delegation cards ABOVE `等待 2 条委派回复`
     const idleTurn = turn("t1", 1, { status: "completed" });
     const activeTask2 = makeTask("kRun2", 5, { status: "running", completedAt: null, workMs: 0 });
     const waitingTwo = build([idleTurn], [userMsg("u1", "t1", 1), reasoning("th1", "t1", 2, "拆成两个任务")], {
       tasks: [activeTask, activeTask2],
     });
+    assert.deepEqual(
+      waitingTwo.map((r) => r.key),
+      ["u1", "task:kRun", "task:kRun2", "episode:u1", "thinking"],
+    );
     assert.ok(
-      waitingTwo[1]?.kind === "episode" &&
-        waitingTwo[1].live &&
-        waitingTwo[1].spinning &&
-        waitingTwo[1].summary === "等待 2 个委派",
+      waitingTwo[3]?.kind === "episode" &&
+        waitingTwo[3].live &&
+        waitingTwo[3].spinning &&
+        waitingTwo[3].summary === "等待 2 条委派回复",
     );
 
     // 6) Streaming final reply renders right below calm summary (no empty bar for pure text reply)
@@ -1918,6 +1978,114 @@ describe("foldEpisodes", () => {
     assert.equal(
       settledEp.steps.some((s) => s.kind === "request" && s.request.id === "req-answered"),
       true,
+    );
+  });
+
+  test("active episode places active delegation cards ABOVE live status row, keeps pending request cards BELOW it, and folds delegation once settled", () => {
+    const runningTurn = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const runningTask = makeTask("kRun", 3, { status: "running", startedAt: 12_000, completedAt: null, workMs: 0 });
+    const pendingTask = makeTask("kPend", 4, {
+      status: "pending_approval",
+      startedAt: null,
+      completedAt: null,
+      workMs: 0,
+    });
+    const pendingApproval: RuntimeRequestRecord = {
+      runtimeInstanceId: null,
+      pendingVersion: 1,
+      id: "req-inline",
+      threadId: "t1",
+      turnId: "t1",
+      ordinal: 5,
+      request: {
+        kind: "plan_approval",
+        plan: "Confirm step",
+      },
+      status: "pending",
+      answer: null,
+      createdAt: 13_000,
+      closedAt: null,
+    };
+
+    // 1) Active turn with running & pending_approval delegations: delegation cards appear ABOVE `正在思考`.
+    const whileParentThinking = build(
+      [runningTurn],
+      [userMsg("u1", "t1", 1), reasoning("th1", "t1", 2, "先派两个委派")],
+      { tasks: [runningTask, pendingTask] },
+    );
+    assert.deepEqual(
+      whileParentThinking.map((r) => r.key),
+      ["u1", "task:kRun", "task:kPend", "episode:u1", "thinking"],
+    );
+    const thinkingEp = whileParentThinking[3]!;
+    assert.ok(thinkingEp.kind === "episode" && thinkingEp.live === true && thinkingEp.summary === "正在思考");
+
+    // 2) Direct foldEpisodes check with an inline pending request row:
+    //    active delegation card ABOVE live episode row, pending request card BELOW live episode row.
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [runningTurn],
+      items: [userMsg("u1", "t1", 1), reasoning("th1", "t1", 2, "先派一个委派")],
+      requests: [pendingApproval],
+      hasMore: false,
+    });
+    const folded = foldEpisodes(
+      [
+        { kind: "item", key: "u1", item: userMsg("u1", "t1", 1), turn: runningTurn, liveOutput: null },
+        {
+          kind: "item",
+          key: "th1",
+          item: reasoning("th1", "t1", 2, "先派一个委派"),
+          turn: runningTurn,
+          liveOutput: null,
+        },
+        { kind: "task", key: "task:kRun", task: runningTask },
+        { kind: "request", key: "req-inline", request: pendingApproval },
+      ],
+      state,
+      [runningTask],
+      [pendingApproval],
+    );
+    assert.deepEqual(
+      folded.map((r) => r.key),
+      ["u1", "task:kRun", "episode:u1", "req-inline"],
+    );
+    assert.ok(folded[2]?.kind === "episode" && folded[2].live === true);
+
+    // 3) Once delegation finishes and the episode settles with a final reply, delegation folds into `用时 xx 秒` above final reply.
+    const doneTurn1 = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 15_000 });
+    const doneTurn2 = turn("t2", 2, {
+      requestedBy: "system",
+      status: "completed",
+      startedAt: 25_000,
+      completedAt: 29_000,
+    });
+    const doneTask = makeTask("kRun", 3, {
+      status: "completed",
+      startedAt: 12_000,
+      completedAt: 25_000,
+      workMs: 13_000,
+    });
+    const settledRows = build(
+      [doneTurn1, doneTurn2],
+      [
+        userMsg("u1", "t1", 1),
+        reasoning("th1", "t1", 2, "先派一个委派"),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "kRun" }),
+        assistant("rFinal", "t2", 5, "委派已完成并汇总。", "final"),
+      ],
+      { tasks: [doneTask] },
+    );
+    assert.deepEqual(
+      settledRows.map((r) => r.key),
+      ["u1", "episode:u1", "rFinal", "thinking"],
+    );
+    const settledEpRow = settledRows[1]!;
+    assert.ok(settledEpRow.kind === "episode" && settledEpRow.live === false && settledEpRow.summary === "用时 19 秒");
+    assert.deepEqual(
+      settledEpRow.steps.map((s) => s.key),
+      ["th1", "task:kRun"],
     );
   });
 });

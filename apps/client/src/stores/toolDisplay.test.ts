@@ -274,12 +274,12 @@ describe("toolActivity", () => {
     });
     assert.deepEqual(toolActivity(suco("delegate_task", { title: "a" })), {
       kind: "delegate",
-      liveLabel: "等待委派",
+      liveLabel: "等待委派回复",
       settledLabel: "1 个委派",
     });
     assert.deepEqual(toolActivity({ kind: "other", name: "custom_agent", input: {}, category: "agent" }), {
       kind: "delegate",
-      liveLabel: "等待委派",
+      liveLabel: "等待委派回复",
       settledLabel: "1 个委派",
     });
     assert.deepEqual(toolActivity({ kind: "mcp", server: "suco-verify", tool: "verify_choice", input: {} }), {

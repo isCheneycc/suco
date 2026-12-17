@@ -1,4 +1,4 @@
-import { resourceKey, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
+import { assetIdentityOf, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
 import { tr } from "../../stores/i18n.ts";
 import type {
   ContentTarget,
@@ -87,7 +87,7 @@ export interface LocalFailures {
 }
 
 export function localFailure(state: LocalFailures | null, identity: object | undefined, ref: ResourceRef) {
-  return state && state.identity === identity ? state.failures.get(resourceKey(ref)) : undefined;
+  return state && state.identity === identity ? state.failures.get(assetIdentityOf(ref)) : undefined;
 }
 
 export function updateLocalFailures(
@@ -97,8 +97,8 @@ export function updateLocalFailures(
   reason: LocalResourceFailure | null,
 ): LocalFailures {
   const failures = new Map(state?.identity === identity ? state.failures : undefined);
-  if (reason) failures.set(resourceKey(ref), reason);
-  else failures.delete(resourceKey(ref));
+  if (reason) failures.set(assetIdentityOf(ref), reason);
+  else failures.delete(assetIdentityOf(ref));
   return { identity, failures };
 }
 

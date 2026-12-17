@@ -17,9 +17,11 @@ import {
 import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, SkillChip } from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { showToast } from "../../stores/toast.ts";
+import type { FavoriteModel } from "../../stores/favoriteModels.ts";
 import { ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { createTagClipboard } from "./composerClipboard.ts";
 import {
+  atModelEntries,
   countSkillTags,
   type DocNode,
   entryGroup,
@@ -43,8 +45,6 @@ import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams }
 import { t } from "../../platform/i18n.ts";
 
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };
-/** Models of each provider the `@` list shows before anything is typed, so files still show below them. */
-const MODELS_UNFILTERED = 3;
 const KINDS = Object.keys(TRIGGERS) as MenuTrigger[];
 const VISIBLE = 8;
 /** How long typing pauses before the Host is asked for files. */
@@ -227,6 +227,8 @@ export interface MenuContext {
   searchFiles: (query: string) => Promise<{ paths: string[]; truncated: boolean }>;
   /** `@model` entries (`modelEntries`): listed above the files. */
   models: () => readonly MenuEntry[];
+  /** User-starred models prioritized at the top of the `@` list. */
+  favorites: () => readonly FavoriteModel[];
   act: (action: SucoAction) => void;
   /** Reads the provider's commands again after they failed. */
   retryCommands: () => void;
@@ -370,16 +372,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   };
 
   /** What `@` lists before the Host's files: the models (`@` a conversation is not offered for now). */
-  const atEntries = (query: string): MenuEntry[] => {
-    const models = filterEntries(context.models(), query);
-    if (query) return models;
-    const shown: Record<string, number> = {};
-    return models.filter((e) => {
-      const provider = e.kind === "tag" ? (e.provider ?? "") : "";
-      shown[provider] = (shown[provider] ?? 0) + 1;
-      return shown[provider] <= MODELS_UNFILTERED;
-    });
-  };
+  const atEntries = (query: string): MenuEntry[] => atModelEntries(context.models(), context.favorites(), query);
 
   // Resolve the provider catalog via the shared reactive workspace-commands cache.
   // Reopening `/` or `$` refreshes the workspace catalog once in the background (stale-while-revalidate)
@@ -625,9 +618,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                           cycleModelMode();
                           editor.focus();
                         }}
-                        class={`mr-1.5 shrink-0 flex-row items-center gap-1 rounded px-1.5 py-0.5 ${
-                          locked() ? "bg-primary/15" : "bg-foreground/10"
-                        }`}
+                        class="mr-1.5 shrink-0 flex-row items-center gap-1 rounded px-1.5 py-0.5"
                       >
                         <If when={locked()}>
                           <Icon name={TAG_MODE_ICONS[state.modelMode]} size={12} class="text-primary" />

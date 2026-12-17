@@ -695,3 +695,62 @@ test("prepareSkillMarkdown + hydrateSkillNodes preserve raw copyText, revert sen
   const sel = documentSelectionSegments(hydrated, { text: "请用 $deploy 和 o3", start: 0 }, short);
   assert.deepEqual(kinds(sel), ["请用 $deploy 和 ", "<codex/o3>"]);
 });
+
+test("UserMessage inline image/file chips keep skill hydration, image sentinel reversion, and documentSelectionSegments offsets exact", () => {
+  const raw =
+    "看 ![应用](app.png) 和 [报告](report.pdf) 用 $deploy 给 @Codex o3{suco-model:codex:o3}，图 `![$deploy]($deploy.png)`";
+  const deployStart = raw.indexOf("$deploy");
+  const persisted = persistedSkillMentions(raw, [
+    { start: deployStart, end: deployStart + "$deploy".length, name: "deploy", description: "Deploy app" },
+  ]);
+  const prepared = prepareSkillMarkdown(raw, [], persisted);
+  assert.ok(prepared.key);
+  const sentinel = `sucoskill${prepared.key}x0x`;
+
+  const parsed: MarkdownDocument = {
+    blocks: [
+      {
+        type: "paragraph",
+        content: [
+          { type: "text", text: "看 " },
+          { type: "image", src: "app.png", alt: "应用" },
+          { type: "text", text: " 和 " },
+          { type: "link", url: "report.pdf", content: [{ type: "text", text: "报告" }] },
+          { type: "text", text: " 用 " },
+          { type: "custom", name: SKILL_NODE, text: sentinel, attributes: { "1": "0" } },
+          { type: "text", text: " 给 " },
+          modelCustom("Codex o3", "codex", "o3"),
+          { type: "text", text: " " },
+          { type: "image", src: `${sentinel}.png`, alt: sentinel },
+        ],
+      },
+    ],
+  };
+
+  const hydrated = hydrateSkillNodes(parsed, prepared.items, prepared.key);
+  const doc = transformDocument(hydrated, { files: false, inlineFileLinks: true });
+  const para = doc.blocks[0];
+  assert.equal(para?.type, "paragraph");
+  if (para?.type === "paragraph") {
+    const revertedImg = para.content[9];
+    assert.equal(revertedImg?.type, "custom");
+    if (revertedImg?.type === "custom") {
+      assert.equal(revertedImg.text, "$deploy");
+      assert.equal(revertedImg.attributes?.path, "$deploy.png");
+      assert.equal(revertedImg.attributes?.category, "media");
+    }
+  }
+
+  const shown = "看 应用 和 报告 用 $deploy 给 o3 $deploy";
+  const picked = documentSelectionSegments(doc, { text: shown, start: 0 }, short);
+  assert.ok(picked);
+  assert.deepEqual(kinds(picked), ["看 应用 和 报告 用 $deploy 给 ", "<codex/o3>", " $deploy"]);
+  const copied = copyContent(picked, short)!;
+  assert.equal(copied.text, shown);
+  const restored = pastedSegments(copied.text, copied.html, ({ shown: s }) => `Codex ${s}`);
+  assert.deepEqual(restored, [
+    { kind: "text", text: "看 应用 和 报告 用 $deploy 给 " },
+    { kind: "model", provider: "codex", model: "o3", label: "Codex o3" },
+    { kind: "text", text: " $deploy" },
+  ]);
+});

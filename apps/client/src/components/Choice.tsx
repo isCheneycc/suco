@@ -24,6 +24,8 @@ export function Choice(props: {
   disabled?: boolean;
   flat?: boolean;
   class?: string;
+  /** Override the popup list height when a short, fixed set of options should fit in full. */
+  listClass?: string;
 }) {
   const localOpen = signal(false);
   dismissOnNewModal(localOpen, () => localOpen.set(false));
@@ -53,7 +55,7 @@ export function Choice(props: {
       // Opens below its trigger (flipping above where there is no room), fading cleanly without direction mismatch.
       popupStartingClass={POPUP_FADE_STARTING}
       popupEndingClass={POPUP_FADE_ENDING}
-      listClass="max-h-40"
+      listClass={props.listClass ?? "max-h-40"}
       itemStyle={{ minHeight: menu().choiceHeight, marginVertical: menu().inset }}
       itemClass="group flex-row items-center rounded-md px-2.5 focus:bg-accent"
       // One line a row, a long title cut short (a project's name): a row is as tall as the others.

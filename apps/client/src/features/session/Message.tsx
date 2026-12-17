@@ -1,3 +1,5 @@
+import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
+import { ASSET_CARD_NODE, ASSET_CHIP_NODE } from "./fileLinks.ts";
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
 // end. Code blocks use Suco's own renderer (the built-in highlighting costs a native node per token).
 import { openFile } from "../workbench/openFile.ts";
@@ -180,6 +182,10 @@ const documentCache = new Map<string, TextViewDocument>();
 
 export function cachedMarkdownDocument(text: string, files: boolean): TextViewDocument {
   const key = `${files ? "1" : "0"}\0${text}`;
+  return cachedDocument(key, () => transformDocument(TextView.parse(text), { files }));
+}
+
+function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDocument {
   const cached = documentCache.get(key);
   if (cached) {
     // Refresh recency for simple LRU eviction.
@@ -187,8 +193,7 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
     documentCache.set(key, cached);
     return cached;
   }
-  const parsed = TextView.parse(text);
-  const transformed = transformDocument(parsed, { files });
+  const transformed = parse();
   if (documentCache.size >= DOCUMENT_CACHE_MAX) {
     const oldest = documentCache.keys().next().value;
     if (oldest !== undefined) documentCache.delete(oldest);
@@ -198,7 +203,13 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
 }
 
 /** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */
-export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: string | null; threadId?: string }) {
+export function MarkdownCustomNode(props: {
+  node: TextViewCustomNode;
+  folder: string | null;
+  threadId?: string;
+  /** Compact bordered chip styling used inside user message bubbles. */
+  inBubble?: boolean;
+}) {
   if (props.node.name === EXT_ICON_NODE) {
     return (
       <View class="pl-[2px] align-middle" style={{ verticalAlign: "middle" }}>
@@ -220,12 +231,12 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
     const rawUrl = attrs.rawUrl;
     const displayLabel = `${base}${lineSuffix}`;
     const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
-    const open = (event?: PressEvent) => {
+    const open = (event?: PressEvent, pinned = false) => {
       if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
         openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
         return;
       }
-      if (props.threadId && openFile(props.threadId, path, event, line)) return;
+      if (props.threadId && openFile(props.threadId, path, event, line, false, pinned)) return;
       if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
       else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     };
@@ -236,8 +247,18 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
         copyText={displayLabel}
         accessibilityLabel={copyPath}
         tooltip={copyPath}
-        class="group cursor-pointer flex-row items-center px-[2px]"
-        onPress={open}
+        class={
+          props.inBubble
+            ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+            : "group cursor-pointer flex-row items-center px-[2px]"
+        }
+        style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
+        onMouseUp={(e) => {
+          if (e.button === "left" && e.modifiers.shift) open(undefined, true);
+        }}
+        onPress={(e) => {
+          if (!e.modifiers.shift || !e.clickCount) open(e);
+        }}
         onContextMenu={(e) => {
           void DesktopMenu.popup(
             [
@@ -254,12 +275,19 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
           );
         }}
       >
-        <View class="pr-[3px] align-middle" style={{ verticalAlign: "middle" }}>
+        <View
+          class={props.inBubble ? "shrink-0 align-middle" : "pr-[3px] align-middle"}
+          style={{ verticalAlign: "middle" }}
+        >
           <Icon name={meta.icon} size={12} class={meta.color} />
         </View>
         <Text
           style={{ userSelect: "none" }}
-          class={`cursor-pointer text-file group-hover:text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`}
+          class={`cursor-pointer ${
+            props.inBubble
+              ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
+              : `text-file group-hover:text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
+          }`}
         >
           {base}
           <If when={lineSuffix !== ""}>
@@ -278,6 +306,7 @@ export function MarkdownCustomNode(props: { node: TextViewCustomNode; folder: st
  * from `folder` (the project the text was written in); anything else opens as a URL.
  */
 export function pressLink(url: string, folder: string | null, threadId?: string): void {
+  if (/^suco:/i.test(url)) return;
   const file = linkTarget(url);
   if (file) {
     if (threadId && openFile(threadId, file.path, undefined, file.line)) return;
@@ -299,14 +328,31 @@ export function pressLink(url: string, folder: string | null, threadId?: string)
 /** The file name at the end of a URL's path, to name an image by. */
 const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
 
-export function Markdown(props: {
-  text: string;
-  streaming?: boolean;
-  inCard?: boolean;
-  threadId?: string;
-  owner?: string;
-}) {
-  const folder = () => (props.threadId === undefined ? null : threadFolder(props.threadId));
+const external = (url: string) => pressLink(url, null);
+export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boolean; folder?: string | null }) {
+  const folder = () =>
+    props.folder !== undefined ? props.folder : props.threadId === undefined ? null : threadFolder(props.threadId);
+  const context = computed(() => {
+    const load = props.threadId && props.owner ? conversations().get(props.threadId) : null;
+    const item = load?.status === "ready" && props.owner ? load.state.items.get(props.owner) : undefined;
+    const message = item?.kind === "assistant_message" ? item : undefined;
+    const turnId = props.turnId ?? message?.turnId;
+    const workspaceId = turnId && load?.status === "ready" ? load.state.turns.get(turnId)?.workspaceId : undefined;
+    return {
+      threadId: props.threadId ?? props.previewThreadId,
+      turnId,
+      assetWorkspaceId: props.assetWorkspaceId,
+      previewThreadId: props.previewThreadId,
+      workspacePath:
+        props.workspacePath ?? (workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder()),
+      recordedOnly: props.recordedOnly,
+      text: props.text,
+      streaming: props.streaming,
+      resources: props.resources ?? message?.resources,
+      assetTargets: props.assetTargets ?? message?.assetTargets,
+    };
+  });
+
   const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
   return (
     <TextView
@@ -322,12 +368,22 @@ export function Markdown(props: {
           ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
           : pressLink(url, folder(), props.threadId)
       }
-      onImagePress={({ image }) =>
-        previewable(image.src)
-          ? openPreview([{ src: image.src, name: image.alt || image.title || fileNameOf(image.src) }], 0)
-          : pressLink(image.src, folder())
+      renderImage={(image) => (
+        <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
+      )}
+      renderCustom={(node) =>
+        node.name === ASSET_CARD_NODE || node.name === ASSET_CHIP_NODE ? (
+          <MarkdownAsset
+            raw={node.attributes?.rawUrl ?? ""}
+            label={node.text}
+            chip={node.name === ASSET_CHIP_NODE}
+            context={context()}
+            external={external}
+          />
+        ) : (
+          <MarkdownCustomNode node={node} folder={folder()} threadId={props.threadId} />
+        )
       }
-      renderCustom={(node) => <MarkdownCustomNode node={node} folder={folder()} threadId={props.threadId} />}
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard={props.inCard} />}
       class={`text-foreground ${readingFont()}`}
@@ -426,13 +482,34 @@ function ModelPiece(props: { provider: ProviderId; label: string }) {
 
 const COMMAND_TAG = "rounded-[5px] bg-primary/10 px-1 font-mono text-[13px] text-primary";
 
-/** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, picked model, skill, or command. */
-function MessagePiece(props: { node: TextViewCustomNode; commands: ReadonlySet<string> }) {
+/** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, inline file/asset chip, picked model, skill, or command. */
+function MessagePiece(props: {
+  node: TextViewCustomNode;
+  commands: ReadonlySet<string>;
+  threadId: string;
+  folder: string | null;
+  context: MarkdownContext;
+}) {
   if (props.node.name === EXT_ICON_NODE) {
     return (
       <View class="pl-[2px] align-middle" style={{ verticalAlign: "middle" }}>
         <Icon name="externalLink" size={12} class="text-link opacity-75" />
       </View>
+    );
+  }
+  if (props.node.name === FILE_REF_NODE) {
+    return <MarkdownCustomNode node={props.node} folder={props.folder} threadId={props.threadId} inBubble />;
+  }
+  if (props.node.name === ASSET_CHIP_NODE) {
+    return (
+      <MarkdownAsset
+        raw={props.node.attributes?.rawUrl ?? ""}
+        label={props.node.text}
+        chip
+        inBubble
+        context={props.context}
+        external={external}
+      />
     );
   }
   const attr = (i: string) => props.node.attributes?.[i] ?? "";
@@ -460,8 +537,10 @@ function MessagePiece(props: { node: TextViewCustomNode; commands: ReadonlySet<s
 }
 
 /**
- * A sent message, as Markdown: picked models as their mark and name, skills and commands as tags, external HTTP(S) links with trailing `↗` (`files: false` keeps local file paths untouched so `@model`
- * selection offsets remain exact). Its HTML shows as text and `$` as itself (a skill, a price), not a formula.
+ * A sent message, as Markdown: picked models as their mark and name, skills and commands as tags, handwritten
+ * Markdown images and local file links as compact inline chips, external HTTP(S) links with trailing `↗`
+ * (inline code spans stay untouched so `@model` selection offsets remain exact). Its HTML shows as text and `$`
+ * as itself (a skill, a price), not a formula.
  */
 function MessageText(props: {
   /** The message (or queue entry) it shows: its code blocks keep their state by it. */
@@ -469,15 +548,29 @@ function MessageText(props: {
   document: TextViewDocument;
   commands: ReadonlySet<string>;
   threadId: string;
+  context: MarkdownContext;
 }) {
+  const folder = () => threadFolder(props.threadId);
   return (
     <TextView
       document={props.document}
-      options={{ html: false, math: false, images: false }}
-      renderCustom={(node) => <MessagePiece node={node} commands={props.commands} />}
+      options={{ html: false, math: false, images: true }}
+      renderCustom={(node) => (
+        <MessagePiece
+          node={node}
+          commands={props.commands}
+          threadId={props.threadId}
+          folder={folder()}
+          context={props.context}
+        />
+      )}
       links="report"
       contextMenu={webLinkContextMenu()}
-      onLinkPress={({ url }) => pressLink(url, threadFolder(props.threadId), props.threadId)}
+      onLinkPress={({ url }) =>
+        isImageUrl(url) && previewable(url)
+          ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
+          : pressLink(url, folder(), props.threadId)
+      }
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard />}
       class={`text-foreground ${readingFont()}`}
@@ -536,15 +629,20 @@ export function UserMessage(props: {
   };
   const doc = computed<TextViewDocument>(() => {
     if (shownText(props.text, props.references) === "") return { blocks: [] };
-    const prepared = prepareSkillMarkdown(props.text, props.references, displaySkills());
-    const md = displayMarkdown(prepared.markdown);
-    const parsed = TextView.parse(
-      md,
-      { html: false, math: false, images: false },
-      messageExtensions(commands(), prepared.key),
-    );
-    const hydrated = hydrateSkillNodes(parsed as MarkdownDocument, prepared.items, prepared.key);
-    return transformDocument(hydrated, { files: false }) as TextViewDocument;
+    const names = commands();
+    const skills = displaySkills();
+    const key = JSON.stringify([props.text, props.references, skills, [...names]]);
+    return cachedDocument(key, () => {
+      const prepared = prepareSkillMarkdown(props.text, props.references, skills);
+      const md = displayMarkdown(prepared.markdown);
+      const parsed = TextView.parse(
+        md,
+        { html: false, math: false, images: true },
+        messageExtensions(names, prepared.key),
+      );
+      const hydrated = hydrateSkillNodes(parsed as MarkdownDocument, prepared.items, prepared.key);
+      return transformDocument(hydrated, { files: false, inlineFileLinks: true }) as TextViewDocument;
+    });
   });
   /** What is selected in the bubble, as a copy gives it, and where it starts. */
   const selection = signal<{ text: string; start?: number }>({ text: "" });
@@ -562,6 +660,12 @@ export function UserMessage(props: {
     });
     cleanup(unbind);
   });
+  const assetContext = computed<MarkdownContext>(() => ({
+    threadId: props.threadId,
+    workspacePath: threadFolder(props.threadId),
+    text: props.text,
+    resources: props.resources,
+  }));
   const hasText = () => shownText(props.text, props.references) !== "";
   const signedAttachments = () => props.fromParent && !hasText();
   return (
@@ -604,7 +708,13 @@ export function UserMessage(props: {
               onSelectionChange={({ text, start }) => selection.set({ text, start })}
               class={props.waiting ? "opacity-60" : ""}
             >
-              <MessageText owner={props.id} document={doc()} commands={commands()} threadId={props.threadId} />
+              <MessageText
+                owner={props.id}
+                document={doc()}
+                commands={commands()}
+                threadId={props.threadId}
+                context={assetContext()}
+              />
             </View>
           </If>
         </View>

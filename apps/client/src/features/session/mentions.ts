@@ -308,6 +308,12 @@ export function hydrateSkillNodes(
         return { ...inline, tex: revert(inline.tex) };
       case "link":
         return { ...inline, url: revert(inline.url), content: inline.content.map(walkInline) };
+      case "image":
+        return {
+          ...inline,
+          src: revert(inline.src),
+          ...(inline.alt !== undefined ? { alt: revert(inline.alt) } : {}),
+        };
       case "strong":
       case "emphasis":
       case "strikethrough":

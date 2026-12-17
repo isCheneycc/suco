@@ -3,7 +3,14 @@ import { describe, test } from "node:test";
 import type { Item, LiveItem, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
 import { withFallbackLocale } from "./i18n.ts";
-import { buildRows, createRowMemo, endMark, newMessageSince, type RowInputs } from "./messageRows.ts";
+import {
+  buildRows,
+  createMessageRowCache,
+  createRowMemo,
+  endMark,
+  newMessageSince,
+  type RowInputs,
+} from "./messageRows.ts";
 
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
 
@@ -327,4 +334,27 @@ describe("message rows memo locale awareness", () => {
       enEpisode,
     );
   });
+});
+
+test("reopening reuses ordered history and rows until the state changes, eviction or deletion", () => {
+  const cache = createMessageRowCache(2);
+  const a = fromHistory(history());
+  const b = fromHistory({ ...history(), threadId: "b" });
+  const c = fromHistory({ ...history(), threadId: "c" });
+  const first = cache.get(a);
+  const rows = first.memo([a], a, () => inputsOf(a), []);
+  const second = cache.get(b);
+  const again = cache.get(a);
+  assert.equal(again.entries, first.entries);
+  assert.equal(
+    again.memo([a], a, () => assert.fail("unexpected rebuild"), []),
+    rows,
+  );
+  cache.get(c);
+  assert.notEqual(cache.get(b), second);
+  const changed = fromHistory({ ...history(), items: [] });
+  assert.deepEqual(cache.get(changed).entries, []);
+  const beforeDelete = cache.get(changed);
+  cache.forget(changed.threadId);
+  assert.notEqual(cache.get(changed), beforeDelete);
 });

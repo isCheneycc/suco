@@ -3,7 +3,7 @@
 // with a heading where a section has more than one.
 import { settingUpAntigravity } from "./antigravitySetup.ts";
 import { AntigravityCliSettings } from "./AntigravityCliSettings.tsx";
-import { ModalMark } from "../../platform/modals.ts";
+import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
 import {
   cleanup,
   Clipboard,
@@ -20,13 +20,14 @@ import {
   type JSX,
   type ViewRef,
 } from "nsh";
-import { Button as BaseButton, Dialog, Input } from "nsh/base";
+import { Button as BaseButton, Dialog, Input, Select } from "nsh/base";
 import { Application } from "nsh/desktop";
 import {
   effortOverrideKey,
   PROTOCOL_VERSION,
   type Editor,
   type Effort,
+  type ModelInfo,
   type ModelSelection,
   type PermissionMode,
   type ProviderId,
@@ -45,7 +46,7 @@ import {
   Toggle,
   TooltipText,
 } from "../../components/index.ts";
-import { PRESS } from "../../components/motion.ts";
+import { POPUP_FADE_ENDING, POPUP_FADE_STARTING, POPUP_MOTION, PRESS } from "../../components/motion.ts";
 import { editorName, openWithSystem } from "../../platform/editor.ts";
 import { codeFamily, uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
@@ -139,6 +140,7 @@ import {
   setTextStyle,
   sidebarDensityChoice,
   themeFilePath,
+  typography,
   typographyCustomized,
   typographyOverrides,
   uiStorageError,
@@ -156,7 +158,7 @@ import {
   describeModelInheritedDefault,
   modelOverridesForProvider,
   orphanOverrideProviders,
-  providerOverrideKeys,
+  savedEffortSummary,
   providerSupportedEfforts,
   unlistedModelOverrides,
 } from "../../stores/effortOverrides.ts";
@@ -236,6 +238,8 @@ export function SettingsDialog() {
         const providerCheckError = signal<unknown>(null);
         const providerUpdateErrors = signal<ReadonlyMap<ProviderId, unknown>>(new Map());
         const providersChecking = signal(false);
+        const providersRefreshing = signal<ReadonlySet<ProviderId>>(new Set());
+        const savingPath = signal(false);
         const providersUpdating = signal<ReadonlySet<ProviderId>>(new Set());
         const dialogAlive = { current: true };
         cleanup(() => {
@@ -324,6 +328,8 @@ export function SettingsDialog() {
                       checking={providersChecking}
                       checkError={providerCheckError}
                       updating={providersUpdating}
+                      refreshing={providersRefreshing}
+                      savingPath={savingPath}
                       updateErrors={providerUpdateErrors}
                     />
                   </If>
@@ -441,6 +447,8 @@ function Segmented<T extends string>(props: {
   value: T;
   options: readonly { value: T; label: string }[];
   allowReselect?: boolean;
+  compact?: boolean;
+  disabled?: boolean;
   onChange: (value: T) => void;
 }) {
   return (
@@ -451,8 +459,9 @@ function Segmented<T extends string>(props: {
             accessibilityLabel={o().label}
             role="radio"
             selected={props.value === o().value}
+            disabled={props.disabled}
             onPress={() => (props.allowReselect || props.value !== o().value) && props.onChange(o().value)}
-            class="min-h-7 justify-center rounded-md px-3 selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a]"
+            class={`min-h-7 justify-center rounded-md ${props.compact ? "items-center min-w-9 px-2" : "px-3"} selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a] disabled:opacity-50`}
           >
             <Text class={`${uiText(12)} ${props.value === o().value ? "text-foreground" : "text-muted-foreground"}`}>
               {o().label}
@@ -1022,21 +1031,23 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
   );
 }
 
-function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean): { text: string; tone: string } {
-  if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint" };
-  switch (snapshot.status.state) {
+const stackProviderRows = () => windowSize().width < 660;
+
+function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean, refreshing: boolean) {
+  if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint", dot: "bg-faint" };
+  switch (refreshing ? "checking" : snapshot.status.state) {
     case "ready":
-      return { text: t("settings.providers.statusReady"), tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusReady"), tone: "text-success", dot: "bg-success" };
     case "not_logged_in":
-      return { text: t("settings.providers.statusNotLoggedIn"), tone: "text-warning" };
+      return { text: t("settings.providers.statusNotLoggedIn"), tone: "text-muted-foreground", dot: "bg-warning" };
     case "not_installed":
-      return { text: t("settings.providers.statusNotInstalled"), tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusNotInstalled"), tone: "text-muted-foreground", dot: "bg-warning" };
     case "version_too_old":
-      return { text: t("settings.providers.statusVersionTooOld"), tone: "text-warning" };
+      return { text: t("settings.providers.statusVersionTooOld"), tone: "text-muted-foreground", dot: "bg-warning" };
     case "checking":
-      return { text: t("settings.providers.statusChecking"), tone: "text-muted-foreground" };
+      return { text: t("settings.providers.statusChecking"), tone: "text-muted-foreground", dot: "bg-faint" };
     case "error":
-      return { text: t("settings.providers.statusError"), tone: "text-destructive" };
+      return { text: t("settings.providers.statusError"), tone: "text-destructive", dot: "bg-destructive" };
   }
 }
 
@@ -1052,9 +1063,11 @@ function Providers(props: {
   checking: Signal<boolean>;
   checkError: Signal<unknown>;
   updating: Signal<ReadonlySet<ProviderId>>;
+  refreshing: Signal<ReadonlySet<ProviderId>>;
+  savingPath: Signal<boolean>;
   updateErrors: Signal<ReadonlyMap<ProviderId, unknown>>;
 }) {
-  const { checking, checkError, updating, updateErrors, dialogAlive } = props;
+  const { checking, checkError, updating, refreshing, savingPath, updateErrors, dialogAlive } = props;
   /** Pending toggle intents (`true` = enabled, `false` = disabled) serialized so rapid clicks never clobber each other. */
   const desiredToggles = signal<ReadonlyMap<ProviderId, boolean>>(new Map());
   const toggleQueue = new Map<ProviderId, boolean>();
@@ -1098,8 +1111,17 @@ function Providers(props: {
     updateErrors.set(next);
   };
 
+  const checkLocked = () =>
+    checking() ||
+    updating().size > 0 ||
+    refreshing().size > 0 ||
+    savingPath() ||
+    settingUpAntigravity() ||
+    desiredToggles().size > 0 ||
+    enabledProviders(providers(), effectiveDisabled()).length === 0;
+
   const checkAll = async () => {
-    if (checking()) return;
+    if (checkLocked()) return;
     checking.set(true);
     checkError.set(null);
     try {
@@ -1174,193 +1196,260 @@ function Providers(props: {
       );
     } catch (error) {
       if (dialogAlive.current) setUpdateError(provider, error);
-      showToast(
-        t("settings.providers.updateFailed", {
-          name: providerDisplayName(provider, providers()),
-          error: describeFailure(error),
-        }),
-        {
-          tone: "error",
-        },
-      );
+      if (!alive)
+        showToast(
+          t("settings.providers.updateFailed", {
+            name: providerDisplayName(provider, providers()),
+            error: describeFailure(error),
+          }),
+          {
+            tone: "error",
+          },
+        );
     } finally {
       if (dialogAlive.current) setUpdating(provider, false);
     }
   };
 
   return (
-    <>
-      <View class="gap-3">
-        <View class="flex-row items-center justify-between gap-4">
-          <View class="flex-1 gap-0.5">
-            <Text class={`${uiText("sm", 600)} text-foreground`}>{t("settings.providers.title")}</Text>
-            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.providers.subtitle")}</Text>
-          </View>
-          <Button
-            label={checking() ? t("settings.providers.checkingUpdates") : t("settings.providers.checkUpdates")}
-            busy={checking()}
-            disabled={checking() || enabledProviders(providers(), effectiveDisabled()).length === 0}
-            onPress={() => void checkAll()}
-          />
+    <View class="gap-3">
+      <View class={stackProviderRows() ? "items-start gap-2" : "flex-row items-center justify-between gap-4"}>
+        <View class={stackProviderRows() ? "self-stretch gap-0.5" : "flex-1 gap-0.5"}>
+          <Text class={`${uiText("sm", 600)} text-foreground`}>{t("settings.providers.title")}</Text>
+          <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.providers.subtitle")}</Text>
         </View>
-
-        <If when={checkError()}>
-          {(error) => (
-            <View selectable class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
-              <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
-                {t("settings.providers.checkUpdatesFailed", { error: describeFailure(error()) })}
-              </Text>
-            </View>
-          )}
-        </If>
-
-        <If
-          when={providers()}
-          else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
-        >
-          {(list) => (
-            <If
-              when={list().length > 0}
-              else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.empty")}</Text>}
-            >
-              <View class="overflow-hidden">
-                <View class="-mt-px">
-                  <Each of={list()} key={(s) => s.provider}>
-                    {(snapshot) => {
-                      const p = () => snapshot().provider;
-                      const name = () => providerDisplayName(p(), [snapshot()]);
-                      const disabled = () => isProviderDisabled(p(), effectiveDisabled());
-                      const status = () => providerStatusText(snapshot(), disabled());
-                      const version = () => (disabled() ? null : providerCurrentVersion(snapshot()));
-                      const update = () => (disabled() ? null : (snapshot().update ?? null));
-                      const isUpdating = () => updating().has(p());
-                      const updateErr = () => updateErrors().get(p()) ?? null;
-                      const inlineAction = () =>
-                        disabled() || isUpdating() ? null : providerInlineUpdateAction(update(), name());
-                      const upToDateVersion = () => {
-                        const info = update();
-                        return isProviderUpToDate(version(), info) ? info!.latestVersion : null;
-                      };
-                      const statusDetail = () => {
-                        if (disabled()) return null;
-                        const s = snapshot().status;
-                        if (s.state === "error") return { text: s.message, error: true };
-                        if (s.state === "version_too_old")
-                          return { text: t("settings.providers.minimumVersion", { minimum: s.minimum }), error: false };
-                        if (s.state === "not_logged_in" && p() === "antigravity") return null;
-                        if (s.state === "not_installed" && p() === "antigravity")
-                          return { text: t("settings.providers.agyMissing"), error: false };
-                        if (s.state === "not_logged_in" || s.state === "not_installed")
-                          return { text: s.message, error: false };
-                        return null;
-                      };
-                      return (
-                        <View class="gap-1.5 border-t border-border py-3.5">
-                          <View class="flex-row items-center gap-3">
-                            <ProviderIcon provider={p()} size={18} dim={disabled()} />
-                            <View class="min-w-0 flex-1 gap-0.5">
-                              <View class="flex-row items-center gap-2">
-                                <Text
-                                  class={`${uiText("sm", 500)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
-                                >
-                                  {name()}
-                                </Text>
-                                <If when={version()}>
-                                  {(v) => <Text class={`font-mono ${uiText("xs")} text-faint`}>{`v${v()}`}</Text>}
-                                </If>
-                                <If when={!disabled() && isUpdating()}>
-                                  <View
-                                    tooltip={t("settings.providers.updatingTooltip", { name: name() })}
-                                    class="h-5 w-5 items-center justify-center"
-                                  >
-                                    <DotMatrix size={12} />
-                                  </View>
-                                </If>
-                                <If when={inlineAction()}>
-                                  {(action) => (
-                                    <BaseButton
-                                      accessibilityLabel={action().label}
-                                      tooltip={action().tooltip}
-                                      onPress={() => {
-                                        const a = action();
-                                        if (a.kind === "update") void runUpdate(snapshot());
-                                        else if (a.command) copyUpdateCommand(a.command);
-                                        else if (a.reason) showToast(a.reason);
-                                      }}
-                                      class="h-5 w-5 items-center justify-center rounded-full bg-primary/10 hover:bg-primary/15"
-                                    >
-                                      <Icon name="update" size={12} class="text-primary" />
-                                    </BaseButton>
-                                  )}
-                                </If>
-                                <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
-                                <If when={upToDateVersion()}>
-                                  {(latest) => (
-                                    <Text
-                                      tooltip={t("settings.providers.upToDateTooltip", { version: latest() })}
-                                      class={`${uiText("xs")} text-faint`}
-                                    >
-                                      {t("settings.providers.upToDate")}
-                                    </Text>
-                                  )}
-                                </If>
-                              </View>
-                              <If when={statusDetail()}>
-                                {(d) => (
-                                  <View selectable>
-                                    <Text
-                                      class={`${uiText("xs", 400, 18)} ${d().error ? "text-destructive" : "text-muted-foreground"}`}
-                                    >
-                                      {d().text}
-                                    </Text>
-                                  </View>
-                                )}
-                              </If>
-                            </View>
-                            <Toggle
-                              label={t("settings.providers.enableLabel", { name: name() })}
-                              checked={!disabled()}
-                              disabled={isUpdating() || (p() === "antigravity" && settingUpAntigravity())}
-                              onChange={(checked) => toggleProvider(p(), checked)}
-                            />
-                          </View>
-
-                          <If when={p() === "antigravity" && !disabled()}>
-                            <AntigravityCliSettings snapshot={snapshot()} updating={isUpdating()} />
-                          </If>
-
-                          <If when={formatProviderUpdateError(update(), name())}>
-                            {(err) => (
-                              <View selectable class="pl-[30px]">
-                                <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
-                                  {t("settings.providers.checkUpdatesFailed", { error: err() })}
-                                </Text>
-                              </View>
-                            )}
-                          </If>
-
-                          <If when={updateErr()}>
-                            {(err) => (
-                              <View selectable class="pl-[30px]">
-                                <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
-                                  {t("settings.providers.updateErrorRow", { error: describeFailure(err()) })}
-                                </Text>
-                              </View>
-                            )}
-                          </If>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </View>
-            </If>
-          )}
-        </If>
+        <Button
+          label={checking() ? t("settings.providers.checkingUpdates") : t("settings.providers.checkUpdates")}
+          busy={checking()}
+          disabled={checkLocked()}
+          onPress={() => void checkAll()}
+        />
       </View>
 
-      <DefaultEffortGroup effectiveDisabled={effectiveDisabled} />
-    </>
+      <If when={checkError()}>
+        {(error) => (
+          <View selectable class="py-1">
+            <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
+              {t("settings.providers.checkUpdatesFailed", { error: describeFailure(error()) })}
+            </Text>
+          </View>
+        )}
+      </If>
+
+      <If
+        when={providers()}
+        else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
+      >
+        {(list) => (
+          <>
+            <If when={list().length === 0}>
+              <Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.empty")}</Text>
+            </If>
+            <View>
+              <Each of={list()} key={(s) => s.provider}>
+                {(snapshot) => {
+                  const p = () => snapshot().provider;
+                  const name = () => providerDisplayName(p(), [snapshot()]);
+                  const disabled = () => isProviderDisabled(p(), effectiveDisabled());
+                  const status = () => providerStatusText(snapshot(), disabled(), isRefreshing());
+                  const version = () => (disabled() ? null : providerCurrentVersion(snapshot()));
+                  const update = () => (disabled() ? null : (snapshot().update ?? null));
+                  const isUpdating = () => updating().has(p());
+                  const isRefreshing = () => refreshing().has(p());
+                  const detecting = () => !disabled() && (isRefreshing() || snapshot().status.state === "checking");
+                  const changingCli = () => p() === "antigravity" && (savingPath() || settingUpAntigravity());
+                  const locked = () => checking() || detecting() || isUpdating() || changingCli();
+                  const actionLocked = () => locked() || desiredToggles().has(p());
+                  const refresh = async () => {
+                    if (disabled() || actionLocked()) return;
+                    const provider = p();
+                    refreshing.set(new Set(refreshing()).add(provider));
+                    try {
+                      await connection.request("providers.refresh", { provider });
+                    } catch (error) {
+                      showToast(
+                        t("settings.providers.refreshFailed", {
+                          name: providerDisplayName(provider, providers()),
+                          error: describeFailure(error),
+                        }),
+                        { tone: "error" },
+                      );
+                    } finally {
+                      if (dialogAlive.current) {
+                        const next = new Set(refreshing());
+                        next.delete(provider);
+                        refreshing.set(next);
+                      }
+                    }
+                  };
+                  const updateErr = () => updateErrors().get(p()) ?? null;
+                  const inlineAction = () =>
+                    disabled() || isUpdating() ? null : providerInlineUpdateAction(update(), name());
+                  const upToDateVersion = () => {
+                    const info = update();
+                    return isProviderUpToDate(version(), info) ? info!.latestVersion : null;
+                  };
+                  const statusDetail = () => {
+                    if (disabled() || detecting()) return null;
+                    const s = snapshot().status;
+                    if (s.state === "error") return { text: s.message, error: true };
+                    if (s.state === "version_too_old")
+                      return { text: t("settings.providers.minimumVersion", { minimum: s.minimum }), error: false };
+                    if (s.state === "not_logged_in" && p() === "antigravity") return null;
+                    if (s.state === "not_installed" && p() === "antigravity")
+                      return { text: t("settings.providers.agyMissing"), error: false };
+                    if (s.state === "not_logged_in" || s.state === "not_installed")
+                      return { text: s.message, error: false };
+                    return null;
+                  };
+                  return (
+                    <View class="gap-1 border-t border-border py-3.5">
+                      <View class={stackProviderRows() ? "gap-1" : "flex-row items-center gap-2"}>
+                        <View class={`flex-row items-center gap-3 ${stackProviderRows() ? "" : "min-w-0 flex-1"}`}>
+                          <ProviderIcon provider={p()} size={18} dim={disabled()} />
+                          <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <Text
+                              class={`${uiText("sm", 500)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
+                            >
+                              {name()}
+                            </Text>
+                            <If when={version()}>
+                              {(v) => <Text class={`font-mono ${uiText("xs")} text-faint`}>{`v${v()}`}</Text>}
+                            </If>
+                            <If when={upToDateVersion()}>
+                              {(latest) => (
+                                <Text
+                                  tooltip={t("settings.providers.upToDateTooltip", { version: latest() })}
+                                  class={`${uiText("xs")} text-faint`}
+                                >
+                                  {t("settings.providers.upToDate")}
+                                </Text>
+                              )}
+                            </If>
+                          </View>
+                        </View>
+                        <View class="flex-row items-center justify-end gap-2">
+                          <If when={!disabled() && isUpdating()}>
+                            <View
+                              tooltip={t("settings.providers.updatingTooltip", { name: name() })}
+                              class="h-5 w-5 items-center justify-center"
+                            >
+                              <DotMatrix size={12} />
+                            </View>
+                          </If>
+                          <If when={inlineAction()}>
+                            {(action) => (
+                              <BaseButton
+                                accessibilityLabel={action().label}
+                                disabled={actionLocked()}
+                                tooltip={action().tooltip}
+                                onPress={() => {
+                                  if (actionLocked()) return;
+                                  const a = action();
+                                  if (a.kind === "update") void runUpdate(snapshot());
+                                  else if (a.command) copyUpdateCommand(a.command);
+                                  else if (a.reason) showToast(a.reason);
+                                }}
+                                class="h-5 w-5 items-center justify-center rounded-full bg-primary/10 hover:bg-primary/15"
+                              >
+                                <Icon name="update" size={12} class="text-primary" />
+                              </BaseButton>
+                            )}
+                          </If>
+
+                          <View class="mr-1 flex-row items-center gap-1.5">
+                            <View class={`size-1.5 rounded-full ${status().dot}`} />
+                            <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
+                          </View>
+                          <View class="h-6 w-6 shrink-0">
+                            <If when={!disabled()}>
+                              <If
+                                when={detecting()}
+                                else={
+                                  <IconButton
+                                    size="xs"
+                                    icon="refresh"
+                                    label={t("settings.providers.refreshTooltip", { name: name() })}
+                                    tooltip
+                                    disabled={actionLocked()}
+                                    onPress={() => void refresh()}
+                                  />
+                                }
+                              >
+                                <View
+                                  class="h-6 w-6 shrink-0 items-center justify-center"
+                                  tooltip={t("settings.providers.refreshingTooltip", { name: name() })}
+                                  accessibilityLabel={t("settings.providers.refreshingTooltip", { name: name() })}
+                                >
+                                  <DotMatrix size={12} />
+                                </View>
+                              </If>
+                            </If>
+                          </View>
+                          <Toggle
+                            label={t("settings.providers.enableLabel", { name: name() })}
+                            checked={!disabled()}
+                            disabled={locked()}
+                            onChange={(checked) => toggleProvider(p(), checked)}
+                          />
+                        </View>
+                      </View>
+                      <If when={statusDetail()}>
+                        {(d) => (
+                          <View selectable class="pl-[30px]">
+                            <Text
+                              class={`${uiText("xs", 400, 18)} ${d().error ? "font-mono" : ""} text-muted-foreground`}
+                            >
+                              {d().text}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+                      <If when={formatProviderUpdateError(update(), name())}>
+                        {(err) => (
+                          <View selectable class="pl-[30px]">
+                            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
+                              {t("settings.providers.checkUpdatesFailed", { error: err() })}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+
+                      <If when={updateErr()}>
+                        {(err) => (
+                          <View selectable class="pl-[30px]">
+                            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
+                              {t("settings.providers.updateErrorRow", { error: describeFailure(err()) })}
+                            </Text>
+                          </View>
+                        )}
+                      </If>
+
+                      <If when={p() === "antigravity" && !disabled()}>
+                        <AntigravityCliSettings
+                          snapshot={snapshot()}
+                          saving={savingPath}
+                          updating={checking() || isUpdating() || detecting() || desiredToggles().has(p())}
+                        />
+                      </If>
+                      <ProviderEffort snapshot={snapshot()} disabled={disabled()} locked={actionLocked()} />
+                    </View>
+                  );
+                }}
+              </Each>
+              <Each of={readOrphanOverrideProviders()} key={(id) => id}>
+                {(orphan) => <SavedEffort provider={orphan()} orphan />}
+              </Each>
+              <If when={enabledProviders(list(), effectiveDisabled()).some((s) => s.status.state === "ready")}>
+                <Text class={`pt-2 ${uiText("xs", 400, 18)} text-muted-foreground`}>
+                  {t("settings.providers.defaultEffortSubtitle")}
+                </Text>
+              </If>
+            </View>
+          </>
+        )}
+      </If>
+    </View>
   );
 }
 
@@ -1380,256 +1469,253 @@ const readOrphanOverrideProviders = () =>
     (providers() ?? []).map((s) => s.provider),
   );
 
-function DefaultEffortGroup(props: { effectiveDisabled: () => readonly ProviderId[] }) {
-  const expanded = signal<ReadonlySet<ProviderId>>(new Set());
-  const toggleExpanded = (provider: ProviderId) => {
-    const next = new Set(untracked(expanded));
-    if (next.has(provider)) next.delete(provider);
-    else next.add(provider);
-    expanded.set(next);
+function SavedEffort(props: { provider: ProviderId; orphan?: boolean; locked?: boolean }) {
+  return (
+    <If when={savedEffortSummary(readEffortOverrides(), props.provider)}>
+      {(summary) => (
+        <View
+          class={`${props.orphan ? "border-t border-border py-3" : "min-h-8"} pl-[30px] ${stackProviderRows() ? "items-start gap-1" : "flex-row items-center gap-3"}`}
+        >
+          <View class={`gap-0.5 ${stackProviderRows() ? "self-stretch" : "min-w-0 flex-1"}`}>
+            <If when={props.orphan}>
+              <Text class={`font-mono ${uiText("sm")} text-foreground`}>{props.provider}</Text>
+              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("settings.providers.orphanProviderHint")}</Text>
+            </If>
+            <Text class={`${uiText("xs")} text-muted-foreground`}>{summary()}</Text>
+          </View>
+          <Button
+            size="sm"
+            label={t("settings.providers.clearOverrides")}
+            variant="ghost-destructive"
+            disabled={props.locked}
+            onPress={() => clearProviderEffortOverrides(props.provider)}
+          />
+        </View>
+      )}
+    </If>
+  );
+}
+
+function ProviderEffort(props: { snapshot: ProviderSnapshot; disabled: boolean; locked: boolean }) {
+  const expanded = signal(false);
+  const provider = () => props.snapshot.provider;
+  const name = () => providerDisplayName(provider(), [props.snapshot]);
+  const key = () => effortOverrideKey(provider());
+  const current = () => readEffortOverrides()[key()] ?? null;
+  const count = () => modelOverridesForProvider(readEffortOverrides(), provider()).length;
+  const ready = () => !props.disabled && props.snapshot.status.state === "ready";
+  const loading = () => ready() && props.snapshot.models === null && props.snapshot.discoveryError === null;
+  const loaded = () => ready() && props.snapshot.models !== null && props.snapshot.discoveryError === null;
+  const models = () => (props.snapshot.models ?? []).filter((m) => m.efforts.length > 0);
+  const efforts = () => providerSupportedEfforts(models(), current());
+  const items = () => [
+    { value: "", title: t("settings.providers.followModelDefault") },
+    ...efforts().map((e) => ({ value: e, title: EFFORT_LABELS[e] })),
+  ];
+  const label = () => t("settings.providers.effortProviderLabel", { name: name() });
+  const change = (value: string) => {
+    if (!props.locked) setEffortOverride(key(), value);
   };
+  const summary = () =>
+    count() > 0
+      ? tp("settings.providers.modelOverrideSummary.one", "settings.providers.modelOverrideSummary.other", count())
+      : tp("settings.providers.modelCount.one", "settings.providers.modelCount.other", models().length);
+  return (
+    <>
+      <If when={ready() && props.snapshot.discoveryError !== null}>
+        <View selectable class="pl-[30px]">
+          <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{props.snapshot.discoveryError}</Text>
+        </View>
+      </If>
+      <If when={loading()}>
+        <Text class={`pl-[30px] ${uiText("xs")} text-muted-foreground`}>{t("settings.providers.loadingModels")}</Text>
+      </If>
+      <If
+        when={
+          !loading() &&
+          (props.disabled || props.snapshot.status.state !== "checking") &&
+          (!loaded() || (models().length === 0 && current() !== null))
+        }
+      >
+        <SavedEffort provider={provider()} locked={props.locked} />
+      </If>
+      <If when={loaded() && (models().length > 0 || count() > 0)}>
+        <View class="pl-[30px] pt-1">
+          <If when={models().length > 0}>
+            <View
+              class={`min-h-10 gap-2 ${stackProviderRows() ? "items-start" : "flex-row items-center justify-between"}`}
+            >
+              <Text class={`${uiText("sm")} text-foreground`}>{t("settings.providers.defaultEffortGroup")}</Text>
+              <If
+                when={!narrowSettings() && efforts().length <= 4 && typography().ui.size <= 14}
+                else={
+                  <Choice
+                    label={label()}
+                    listClass="max-h-64"
+                    items={items()}
+                    value={current() ?? ""}
+                    disabled={props.locked}
+                    onChange={change}
+                  />
+                }
+              >
+                <Segmented
+                  compact
+                  label={label()}
+                  options={items().map(({ value, title }) => ({ value, label: title }))}
+                  value={current() ?? ""}
+                  disabled={props.locked}
+                  onChange={change}
+                />
+              </If>
+            </View>
+          </If>
+          <BaseButton
+            accessibilityLabel={t("settings.providers.toggleModelOverridesA11y", { name: name() })}
+            expanded={expanded()}
+            class="group -ml-[18px] min-h-9 cursor-pointer flex-row items-center gap-1.5"
+            onPress={() => expanded.set(!expanded())}
+          >
+            <Chevron open={expanded()} size={12} tint="text-faint group-hover:text-foreground" />
+            <View
+              class={`min-w-0 flex-1 ${stackProviderRows() ? "gap-0.5 py-1" : "flex-row items-center justify-between gap-2"}`}
+            >
+              <Text class={`${uiText("sm")} text-foreground/80 group-hover:text-foreground`}>
+                {t("settings.providers.modelOverridesToggle")}
+              </Text>
+              <Text
+                class={`${uiText("xs", count() ? 500 : 400)} ${count() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"}`}
+              >
+                {summary()}
+              </Text>
+            </View>
+          </BaseButton>
+          <If when={expanded()}>
+            <View class={stackProviderRows() ? "" : "pl-4"}>
+              <Each of={models()} key={(m) => m.id}>
+                {(model) => <ModelEffort provider={provider()} model={model()} locked={props.locked} />}
+              </Each>
+              <Each
+                of={unlistedModelOverrides(readEffortOverrides(), provider(), props.snapshot.models)}
+                key={(entry) => entry.key}
+              >
+                {(entry) => (
+                  <View
+                    class={`min-h-10 border-t border-border/60 py-1.5 ${stackProviderRows() ? "gap-1" : "flex-row items-center gap-2"}`}
+                  >
+                    <View class={`gap-0.5 ${stackProviderRows() ? "" : "min-w-0 flex-1"}`}>
+                      <Text class={`font-mono ${uiText("xs")} text-foreground`}>{entry().model}</Text>
+                      <Text class={`${uiText("xs")} text-muted-foreground`}>
+                        {t("settings.providers.unlistedModelHint")}
+                      </Text>
+                    </View>
+                    <View class="flex-row items-center justify-end gap-2">
+                      <Text class={`${uiText("xs")} text-muted-foreground`}>{EFFORT_LABELS[entry().effort]}</Text>
+                      <Button
+                        size="sm"
+                        label={t("settings.providers.clearOverrides")}
+                        variant="ghost-destructive"
+                        disabled={props.locked}
+                        onPress={() => setEffortOverride(entry().key, "")}
+                      />
+                    </View>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+        </View>
+      </If>
+    </>
+  );
+}
+
+const effortMenu = () => rowDensity("menu");
+
+function ModelEffort(props: { provider: ProviderId; model: ModelInfo; locked: boolean }) {
+  const key = () => effortOverrideKey(props.provider, props.model.id);
+  const current = () => readEffortOverrides()[key()] ?? null;
+  const open = signal(false);
+  dismissOnNewModal(open, () => open.set(false));
+  const inherited = () =>
+    describeModelInheritedDefault({
+      provider: props.provider,
+      model: props.model,
+      overrides: readEffortOverrides(),
+    });
+  const defaultTitle = () => {
+    const inh = inherited();
+    if (inh.kind === "provider" && inh.effort) {
+      return t("settings.providers.followProviderEffort", {
+        effort: EFFORT_LABELS[inh.effort],
+      });
+    }
+    if (inh.kind === "model" && inh.effort) {
+      return t("settings.providers.followDefaultEffort", {
+        effort: EFFORT_LABELS[inh.effort],
+      });
+    }
+    return t("settings.providers.followDefault");
+  };
+  const items = () => [
+    { value: "", title: defaultTitle() },
+    ...providerSupportedEfforts([props.model], current()).map((e) => ({
+      value: e,
+      title: EFFORT_LABELS[e],
+    })),
+  ];
 
   return (
-    <Group title={t("settings.providers.defaultEffortGroup")} subtitle={t("settings.providers.defaultEffortSubtitle")}>
-      <If
-        when={providers()}
-        else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.loadingModels")}</Text>}
-      >
-        {(list) => (
-          <>
-            <Each of={list()} key={(s) => s.provider}>
-              {(snapshot) => {
-                const p = () => snapshot().provider;
-                const name = () => providerDisplayName(p(), [snapshot()]);
-                const disabled = () => isProviderDisabled(p(), props.effectiveDisabled());
-                const providerKey = () => effortOverrideKey(p());
-                const providerOverride = () => readEffortOverrides()[providerKey()] ?? null;
-                const providerModelOverrides = () => modelOverridesForProvider(readEffortOverrides(), p());
-                const overrideCount = () => providerModelOverrides().length;
-                const hasAnyOverride = () => providerOverrideKeys(readEffortOverrides(), p()).length > 0;
-                const loading = () =>
-                  !disabled() &&
-                  (snapshot().status.state === "checking" ||
-                    (snapshot().status.state === "ready" &&
-                      snapshot().models === null &&
-                      snapshot().discoveryError === null));
-                const ready = () =>
-                  !disabled() &&
-                  snapshot().status.state === "ready" &&
-                  snapshot().models !== null &&
-                  snapshot().discoveryError === null;
-                const effortModels = () =>
-                  ready() ? (snapshot().models ?? []).filter((m) => m.efforts.length > 0) : [];
-                const unlisted = () =>
-                  ready() ? unlistedModelOverrides(readEffortOverrides(), p(), snapshot().models) : [];
-                const canExpand = () => ready() && (effortModels().length > 0 || unlisted().length > 0);
-                const isExpanded = () => canExpand() && expanded().has(p());
-                const supportedEfforts = () => providerSupportedEfforts(snapshot().models, providerOverride());
-                const statusHint = (): { text: string; error: boolean } | null => {
-                  if (disabled()) return { text: t("settings.providers.statusDisabled"), error: false };
-                  if (loading()) return { text: t("settings.providers.loadingModels"), error: false };
-                  if (snapshot().discoveryError !== null) {
-                    return { text: snapshot().discoveryError!, error: true };
-                  }
-                  if (snapshot().status.state !== "ready") {
-                    const st = providerStatusText(snapshot(), false);
-                    return { text: st.text, error: snapshot().status.state === "error" };
-                  }
-                  return null;
-                };
-                const providerChoiceItems = () => [
-                  { value: "", title: t("settings.providers.followModelDefault") },
-                  ...supportedEfforts().map((e) => ({ value: e, title: EFFORT_LABELS[e] })),
-                ];
-
-                return (
-                  <View class="border-t border-border py-3">
-                    <View
-                      class={`${narrowSettings() ? "items-start gap-2" : "flex-row items-center justify-between gap-4"}`}
-                    >
-                      <If
-                        when={canExpand()}
-                        else={
-                          <View class="min-w-0 flex-1 flex-row items-center gap-2.5 pl-[20px]">
-                            <ProviderIcon provider={p()} size={16} dim={disabled()} />
-                            <View class="min-w-0 flex-1 gap-0.5">
-                              <Text
-                                class={`${uiText("sm", 500)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
-                              >
-                                {name()}
-                              </Text>
-                              <If when={statusHint()}>
-                                {(hint) => (
-                                  <Text
-                                    class={`line-clamp-2 ${uiText("xs", 400, 18)} ${hint().error ? "text-destructive" : "text-muted-foreground"}`}
-                                  >
-                                    {hint().text}
-                                  </Text>
-                                )}
-                              </If>
-                            </View>
-                          </View>
-                        }
-                      >
-                        <BaseButton
-                          accessibilityLabel={t("settings.providers.toggleModelOverridesA11y", { name: name() })}
-                          expanded={isExpanded()}
-                          onPress={() => toggleExpanded(p())}
-                          class="-ml-1.5 min-w-0 flex-1 flex-row items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent"
-                        >
-                          <Chevron open={isExpanded()} size={12} />
-                          <ProviderIcon provider={p()} size={16} />
-                          <View class="min-w-0 flex-1 gap-0.5">
-                            <Text class={`${uiText("sm", 500)} text-foreground`}>{name()}</Text>
-                            <If when={overrideCount() > 0}>
-                              <Text class={`${uiText("xs")} text-muted-foreground`}>
-                                {tp(
-                                  "settings.providers.modelOverrideSummary.one",
-                                  "settings.providers.modelOverrideSummary.other",
-                                  overrideCount(),
-                                )}
-                              </Text>
-                            </If>
-                          </View>
-                        </BaseButton>
-                      </If>
-
-                      <If
-                        when={disabled()}
-                        else={
-                          <If
-                            when={ready() && supportedEfforts().length > 0}
-                            else={
-                              <If when={hasAnyOverride()}>
-                                <Button
-                                  label={t("settings.providers.clearOverrides")}
-                                  variant="ghost"
-                                  onPress={() => clearProviderEffortOverrides(p())}
-                                />
-                              </If>
-                            }
-                          >
-                            <Choice
-                              label={t("settings.providers.effortProviderLabel", { name: name() })}
-                              items={providerChoiceItems()}
-                              value={providerOverride() ?? ""}
-                              onChange={(value) => setEffortOverride(providerKey(), value)}
-                            />
-                          </If>
-                        }
-                      >
-                        <If when={hasAnyOverride()}>
-                          <Button
-                            label={t("settings.providers.clearOverrides")}
-                            variant="ghost"
-                            onPress={() => clearProviderEffortOverrides(p())}
-                          />
-                        </If>
-                      </If>
-                    </View>
-
-                    <If when={isExpanded()}>
-                      <View class="mt-2 gap-1 border-t border-border/60 pl-7 pt-2">
-                        <Each of={effortModels()} key={(m) => m.id}>
-                          {(model) => {
-                            const key = () => effortOverrideKey(p(), model().id);
-                            const current = () => readEffortOverrides()[key()] ?? null;
-                            const inherited = () =>
-                              describeModelInheritedDefault({
-                                provider: p(),
-                                model: model(),
-                                overrides: readEffortOverrides(),
-                              });
-                            const defaultTitle = () => {
-                              const inh = inherited();
-                              if (inh.kind === "provider" && inh.effort) {
-                                return t("settings.providers.followProviderEffort", {
-                                  effort: EFFORT_LABELS[inh.effort],
-                                });
-                              }
-                              if (inh.kind === "model" && inh.effort) {
-                                return t("settings.providers.followDefaultEffort", {
-                                  effort: EFFORT_LABELS[inh.effort],
-                                });
-                              }
-                              return t("settings.providers.followDefault");
-                            };
-                            const items = () => [
-                              { value: "", title: defaultTitle() },
-                              ...providerSupportedEfforts([model()], current()).map((e) => ({
-                                value: e,
-                                title: EFFORT_LABELS[e],
-                              })),
-                            ];
-                            return (
-                              <View
-                                class={`min-h-10 py-1 ${narrowSettings() ? "items-start gap-1.5" : "flex-row items-center justify-between gap-4"}`}
-                              >
-                                <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("sm")} text-foreground`}>
-                                  {model().label}
-                                </Text>
-                                <Choice
-                                  label={t("settings.providers.effortModelLabel", { name: model().label })}
-                                  items={items()}
-                                  value={current() ?? ""}
-                                  onChange={(value) => setEffortOverride(key(), value)}
-                                />
-                              </View>
-                            );
-                          }}
-                        </Each>
-
-                        <Each of={unlisted()} key={(entry) => entry.key}>
-                          {(entry) => (
-                            <View
-                              class={`min-h-10 py-1 ${narrowSettings() ? "items-start gap-1.5" : "flex-row items-center justify-between gap-4"}`}
-                            >
-                              <View class="min-w-0 flex-1 gap-0.5">
-                                <Text class={`line-clamp-1 font-mono ${uiText("xs")} text-muted-foreground`}>
-                                  {entry().model}
-                                </Text>
-                                <Text class={`${uiText("xs")} text-faint`}>
-                                  {t("settings.providers.unlistedModelHint")}
-                                </Text>
-                              </View>
-                              <Choice
-                                label={t("settings.providers.effortModelLabel", { name: entry().model })}
-                                items={[
-                                  { value: "", title: t("settings.providers.followDefault") },
-                                  { value: entry().effort, title: EFFORT_LABELS[entry().effort] },
-                                ]}
-                                value={entry().effort}
-                                onChange={(value) => setEffortOverride(entry().key, value)}
-                              />
-                            </View>
-                          )}
-                        </Each>
-                      </View>
-                    </If>
-                  </View>
-                );
-              }}
-            </Each>
-
-            <Each of={readOrphanOverrideProviders()} key={(id) => id}>
-              {(orphan) => (
-                <View class="flex-row items-center justify-between gap-4 border-t border-border py-3">
-                  <View class="min-w-0 flex-1 gap-0.5 pl-[20px]">
-                    <Text class={`font-mono ${uiText("sm")} text-muted-foreground`}>{orphan()}</Text>
-                    <Text class={`${uiText("xs")} text-faint`}>{t("settings.providers.unlistedModelHint")}</Text>
-                  </View>
-                  <Button
-                    label={t("settings.providers.clearOverrides")}
-                    variant="ghost"
-                    onPress={() => clearProviderEffortOverrides(orphan())}
-                  />
-                </View>
-              )}
-            </Each>
-          </>
-        )}
-      </If>
-    </Group>
+    <View
+      class={`min-h-[42px] border-t border-border/60 py-1 ${stackProviderRows() ? "gap-0.5" : "flex-row items-center gap-2"}`}
+    >
+      <Text class={`${stackProviderRows() ? "" : "min-w-0 flex-1"} ${uiText("sm")} text-foreground`}>
+        {props.model.label}
+      </Text>
+      <View class="flex-row items-center justify-end gap-1">
+        <If when={current()}>
+          <IconButton
+            icon="undo"
+            size="sm"
+            disabled={props.locked}
+            label={t("settings.providers.resetModelEffortA11y", { name: props.model.label })}
+            tooltip={t("settings.providers.resetModelEffortTooltip")}
+            onPress={() => setEffortOverride(key(), "")}
+          />
+        </If>
+        <Select
+          accessibilityLabel={t("settings.providers.effortModelLabel", { name: props.model.label })}
+          open={open()}
+          onOpenChange={({ open: next }) => open.set(next)}
+          items={items()}
+          value={current() ?? ""}
+          disabled={props.locked}
+          onChange={({ value }) => {
+            if (!props.locked && value !== null && value !== (current() ?? "")) setEffortOverride(key(), value);
+          }}
+          cover={false}
+          align="end"
+          offset={6}
+          margin={8}
+          popupClass={`rounded-lg border border-border bg-popover px-1 py-[${4 - effortMenu().inset}px] shadow-lg ${POPUP_MOTION} ${uiFont()}`}
+          popupStartingClass={POPUP_FADE_STARTING}
+          popupEndingClass={POPUP_FADE_ENDING}
+          listClass="max-h-64"
+          itemStyle={{ minHeight: effortMenu().choiceHeight, marginVertical: effortMenu().inset }}
+          itemClass={`justify-center rounded-md px-2.5 focus:bg-accent ${uiText("sm")} text-popover-foreground selected:${uiEmphasis()}`}
+          trigger={
+            <View class="group min-h-8 cursor-pointer flex-row items-center justify-end gap-1.5 disabled:cursor-default disabled:opacity-50">
+              <Text
+                class={`${uiText("xs", current() ? 600 : 400)} ${current() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"}`}
+              >
+                {current() ? EFFORT_LABELS[current()!] : defaultTitle()}
+              </Text>
+              <Icon name="chevronDown" size={12} class="text-muted-foreground group-hover:text-foreground" />
+            </View>
+          }
+        />
+      </View>
+    </View>
   );
 }
 

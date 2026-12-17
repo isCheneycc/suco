@@ -1,9 +1,10 @@
 import { WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
+import { openConversation } from "./conversations.ts";
 import { deviceCache } from "./host.ts";
 // Interface state: what the main view shows, panel layout, the session list's folds and the favorite models.
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { computed, setColorScheme, setTheme, signal, Storage } from "nsh";
+import { batch, untracked, computed, setColorScheme, setTheme, signal, Storage } from "nsh";
 import type { Effort, ProviderId } from "@suco/protocol";
 import { resolveHostCommand } from "../services/hostCommand.ts";
 import { createLastThreadStorageController } from "./clientStorage.ts";
@@ -11,6 +12,7 @@ import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY }
 import { type FavoriteModel, toggleFavorite } from "./favoriteModels.ts";
 import { tr } from "./i18n.ts";
 import type { AppLocale, LanguagePreference } from "./locale.ts";
+import type { ModelPickerTab } from "./modelPickerTab.ts";
 import { type ProviderEfforts, setProviderEffort } from "./providerEfforts.ts";
 import type { SidebarMode } from "./sidebarModel.ts";
 import {
@@ -68,6 +70,7 @@ export const sidebarMode = computed(() => temporarySidebarMode() ?? preferences(
 /** Drawers are transient: closed whenever the window is wide enough to dock the panel. */
 export const drawers = signal({ sidebar: false });
 export const favoriteModels = signal<readonly FavoriteModel[]>([]);
+export const modelPickerTab = signal<ModelPickerTab | null>(null);
 export const providerEfforts = signal<ProviderEfforts>({});
 export const appearance = computed(() => preferences().appearance);
 export const appearanceCustomized = computed(() => overrides().appearance !== undefined);
@@ -252,6 +255,7 @@ export async function loadUiState(onPreferencesLoaded?: () => void): Promise<voi
     expandedThreads: new Set(runtime.expandedThreads),
   });
   favoriteModels.set(runtime.favoriteModels);
+  modelPickerTab.set(runtime.modelPickerTab);
   providerEfforts.set(runtime.providerEfforts);
   overrides.set(state.overrides);
   onPreferencesLoaded?.();
@@ -388,6 +392,7 @@ function saveNow(): Promise<void> {
     collapsedGroups: [...f.collapsedGroups],
     expandedThreads: [...f.expandedThreads],
     favoriteModels: favoriteModels(),
+    modelPickerTab: modelPickerTab(),
     providerEfforts: providerEfforts(),
     customTheme: themeFilePath() ? undefined : customTheme().text,
   });
@@ -442,6 +447,15 @@ export function setComposerSource(value: boolean): Promise<void> {
 export function toggleFavoriteModel(provider: ProviderId, model: string) {
   favoriteModels.set(toggleFavorite(favoriteModels(), provider, model));
   save();
+}
+
+/** Only explicit tab presses update this device preference, never a temporary provider fallback. */
+export function rememberModelPickerTab(tab: ModelPickerTab) {
+  if (modelPickerTab() === tab) return;
+  modelPickerTab.set(tab);
+  saveNow().catch((error: unknown) => {
+    console.log("[client] could not save the model picker tab:", error);
+  });
 }
 
 /** Remembers the latest reasoning effort explicitly chosen for `provider` (per device). */
@@ -512,9 +526,18 @@ export function expandThreadChildren(threadId: string) {
 const lastThreadStore = createLastThreadStorageController(Storage);
 
 export function openThread(threadId: string) {
-  mainView.set({ kind: "thread", threadId });
-  drawers.set({ ...drawers(), sidebar: false });
-  void lastThreadStore.write(threadId);
+  const current = untracked(mainView);
+  const changed = current.kind !== "thread" || current.threadId !== threadId;
+  const open = untracked(drawers);
+  if (!changed && !open.sidebar) return;
+  batch(() => {
+    if (changed) {
+      openConversation(threadId);
+      mainView.set({ kind: "thread", threadId });
+      void lastThreadStore.write(threadId);
+    }
+    if (open.sidebar) drawers.set({ ...open, sidebar: false });
+  });
 }
 
 /** The conversation open when the app was last used ("open the last conversation at launch"). */

@@ -10,6 +10,19 @@ export const FILE_LINK_SCHEME = "suco-file:";
 
 /** Custom node names produced by `transformDocument` and rendered by `MarkdownCustomNode`. */
 export const FILE_REF_NODE = "file-ref";
+export const ASSET_CARD_NODE = "asset-card";
+export const ASSET_CHIP_NODE = "asset-chip";
+function assetLink(url: string) {
+  if (url.startsWith("suco://")) return true;
+  const target = linkTarget(url);
+  return (
+    !!target &&
+    !target.line &&
+    /\.(pdf|html?|csv|tsv|zip|tar|gz|7z|docx?|xlsx?|pptx?|odt|ods|png|jpe?g|gif|webp|mp4|mov|mp3|wav)$/i.test(
+      target.path,
+    )
+  );
+}
 export const EXT_ICON_NODE = "ext-icon";
 
 /** Extensions a bare name (no folder) must have to count as a file: `process.env` and `e.g.` are not files. */
@@ -45,8 +58,18 @@ export function splitLineSuffix(label: string): { base: string; lineSuffix: stri
 /** True for external web URLs (`http:` / `https:`); excludes anchors (`#...`), `mailto:`, and local paths. */
 export const isExternalWebUrl = (url: string): boolean => /^https?:\/\//i.test(url);
 
-/** The 9 file categories mapped to distinct 12/16pt icons and semantic light tints. */
-export type FileCategory = "code" | "text" | "config" | "data" | "media" | "shell" | "archive" | "folder" | "file";
+/** The 10 file categories mapped to distinct 12/16pt icons, semantic tints, and soft badge fills. */
+export type FileCategory =
+  | "pdf"
+  | "code"
+  | "text"
+  | "config"
+  | "data"
+  | "media"
+  | "shell"
+  | "archive"
+  | "folder"
+  | "file";
 
 export interface FileCategoryMeta {
   readonly icon:
@@ -60,18 +83,20 @@ export interface FileCategoryMeta {
     | "folder"
     | "file";
   readonly color: string;
+  readonly badgeBg: string;
 }
 
 export const FILE_CATEGORY_META: Record<FileCategory, FileCategoryMeta> = {
-  code: { icon: "fileCode", color: "text-chart-3" },
-  text: { icon: "fileText", color: "text-link" },
-  config: { icon: "fileConfig", color: "text-warning" },
-  data: { icon: "fileData", color: "text-success" },
-  media: { icon: "fileMedia", color: "text-chart-4" },
-  shell: { icon: "terminal", color: "text-muted-foreground" },
-  archive: { icon: "archive", color: "text-warning" },
-  folder: { icon: "folder", color: "text-file" },
-  file: { icon: "file", color: "text-file" },
+  pdf: { icon: "fileText", color: "text-destructive", badgeBg: "bg-destructive/15" },
+  code: { icon: "fileCode", color: "text-chart-3", badgeBg: "bg-chart-3/15" },
+  text: { icon: "fileText", color: "text-link", badgeBg: "bg-link/15" },
+  config: { icon: "fileConfig", color: "text-warning", badgeBg: "bg-warning/15" },
+  data: { icon: "fileData", color: "text-success", badgeBg: "bg-success/15" },
+  media: { icon: "fileMedia", color: "text-chart-4", badgeBg: "bg-chart-4/15" },
+  shell: { icon: "terminal", color: "text-muted-foreground", badgeBg: "bg-foreground/10" },
+  archive: { icon: "archive", color: "text-warning", badgeBg: "bg-warning/15" },
+  folder: { icon: "folder", color: "text-file", badgeBg: "bg-file/15" },
+  file: { icon: "file", color: "text-file", badgeBg: "bg-file/15" },
 };
 
 const CODE_EXTS = new Set(
@@ -80,7 +105,7 @@ const CODE_EXTS = new Set(
     "vue svelte astro dart scala ex exs erl hs ml r lua zig nim v clj cljs lisp scm css scss sass less html htm wasm proto"
   ).split(" "),
 );
-const TEXT_EXTS = new Set("md mdx txt rst org adoc tex rtf doc docx pdf log".split(" "));
+const TEXT_EXTS = new Set("md mdx txt rst org adoc tex rtf doc docx log".split(" "));
 const CONFIG_EXTS = new Set(
   (
     "json jsonc json5 yml yaml toml ini cfg conf env properties plist gradle lock " +
@@ -129,18 +154,64 @@ const CONFIG_BASENAMES = new Set([
   ".eslintrc",
 ]);
 
-/** Classifies a file path or filename into one of 9 visual categories (pure, case-insensitive). */
-export function fileCategory(path: string): FileCategory {
+function categoryFromMime(mime?: string): FileCategory | null {
+  if (!mime) return null;
+  const normalized = mime.toLowerCase().split(";")[0]!.trim();
+  if (!normalized) return null;
+  if (normalized === "application/pdf") return "pdf";
+  if (normalized.startsWith("image/") || normalized.startsWith("video/") || normalized.startsWith("audio/")) {
+    return "media";
+  }
+  if (
+    normalized === "text/csv" ||
+    normalized === "text/tab-separated-values" ||
+    normalized.includes("spreadsheet") ||
+    normalized.includes("excel")
+  ) {
+    return "data";
+  }
+  if (
+    normalized === "text/html" ||
+    normalized === "text/css" ||
+    normalized === "text/javascript" ||
+    normalized === "application/javascript"
+  ) {
+    return "code";
+  }
+  if (normalized === "application/json" || normalized === "application/yaml" || normalized === "text/yaml") {
+    return "config";
+  }
+  if (
+    normalized === "application/zip" ||
+    normalized === "application/gzip" ||
+    normalized === "application/x-tar" ||
+    normalized === "application/x-7z-compressed"
+  ) {
+    return "archive";
+  }
+  if (
+    normalized.startsWith("text/") ||
+    normalized.includes("wordprocessingml") ||
+    normalized === "application/msword"
+  ) {
+    return "text";
+  }
+  return null;
+}
+
+/** Classifies a file path or filename (with optional MIME fallback) into one of 10 visual categories (pure, case-insensitive). */
+export function fileCategory(path: string, mime?: string): FileCategory {
   const clean = path.trim().replace(LINE_SUFFIX_RE, "");
   if (clean.endsWith("/") || clean.endsWith("\\")) return "folder";
   const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
   const base = (slash >= 0 ? clean.slice(slash + 1) : clean).toLowerCase();
-  if (base === "") return "file";
+  if (base === "") return categoryFromMime(mime) ?? "file";
   if (CONFIG_BASENAMES.has(base) || base.startsWith(".env.")) return "config";
   if (TEXT_BASENAMES.has(base)) return "text";
   const dot = base.lastIndexOf(".");
-  if (dot <= 0 || dot === base.length - 1) return "file";
+  if (dot <= 0 || dot === base.length - 1) return categoryFromMime(mime) ?? "file";
   const ext = base.slice(dot + 1);
+  if (ext === "pdf") return "pdf";
   if (CODE_EXTS.has(ext)) return "code";
   if (TEXT_EXTS.has(ext)) return "text";
   if (CONFIG_EXTS.has(ext)) return "config";
@@ -148,7 +219,59 @@ export function fileCategory(path: string): FileCategory {
   if (MEDIA_EXTS.has(ext)) return "media";
   if (SHELL_EXTS.has(ext)) return "shell";
   if (ARCHIVE_EXTS.has(ext)) return "archive";
-  return "file";
+  return categoryFromMime(mime) ?? "file";
+}
+
+const MIME_FORMAT_LABELS: Record<string, string> = {
+  "application/pdf": "PDF",
+  "text/html": "HTML",
+  "text/csv": "CSV",
+  "text/tab-separated-values": "TSV",
+  "text/plain": "TXT",
+  "text/markdown": "MD",
+  "application/json": "JSON",
+  "application/zip": "ZIP",
+  "application/gzip": "GZ",
+  "application/x-tar": "TAR",
+  "application/x-7z-compressed": "7Z",
+};
+
+/**
+ * Resolves the underlying file path used to infer icon category and format label for a resource reference:
+ * prefers explicit `filePath`, then artifact `memberPath ?? entryPath` (ignoring customizable display `title`),
+ * then workspace `repoPath` or input `name`.
+ */
+export function resourceMetaPath(
+  ref:
+    | { kind: "artifact_revision"; entryPath: string; memberPath?: string }
+    | { kind: "workspace_file"; repoPath: string; name: string }
+    | { kind: "user_input"; name: string },
+  filePath?: string,
+): string {
+  if (filePath) return filePath;
+  if (ref.kind === "artifact_revision") return ref.memberPath ?? ref.entryPath;
+  if (ref.kind === "workspace_file") return ref.repoPath || ref.name;
+  return ref.name;
+}
+
+/** Short uppercase format label for an attachment card subtitle (e.g. `PDF`, `CSV`, `HTML`), or `""` when unknown. */
+export function fileFormatLabel(path: string, mime?: string): string {
+  const clean = path.trim().replace(LINE_SUFFIX_RE, "");
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const base = slash >= 0 ? clean.slice(slash + 1) : clean;
+  const dot = base.lastIndexOf(".");
+  if (dot > 0 && dot < base.length - 1) {
+    const ext = base.slice(dot + 1);
+    if (/[A-Za-z]/.test(ext) && /^[A-Za-z0-9]{1,8}$/.test(ext)) return ext.toUpperCase();
+  }
+  if (!mime) return "";
+  const normalized = mime.toLowerCase().split(";")[0]!.trim();
+  if (Object.hasOwn(MIME_FORMAT_LABELS, normalized)) return MIME_FORMAT_LABELS[normalized]!;
+  if (normalized.startsWith("image/")) {
+    const sub = normalized.slice("image/".length).replace(/^x-/, "").split("+")[0]!;
+    if (/[a-z]/.test(sub) && /^[a-z0-9]{1,8}$/.test(sub)) return sub.toUpperCase();
+  }
+  return "";
 }
 
 /** A path with an optional line (`:12`, `:12:3`, `#L12`), or `null` when the text does not read as a file. */
@@ -332,8 +455,14 @@ export interface MarkdownDocument {
 }
 
 export interface TransformDocumentOptions {
-  /** Convert local file links and file-path inline code spans into `file-ref` custom nodes (default `true`). */
+  /** Convert local file links and file-path inline code spans into `file-ref` / `asset-*` nodes (default `true`). */
   files?: boolean;
+  /**
+   * Compact inline-chip mode for user message bubbles: converts Markdown images (`![alt](target)`) and local
+   * file/asset links (`[label](report.pdf)`, `[a](src/a.ts)`) into inline chips (`file-ref` or `asset-chip` for
+   * `suco://` URIs) without promoting them to block cards or rewriting inline code spans.
+   */
+  inlineFileLinks?: boolean;
 }
 
 /** True when inline content consists solely of image(s) (matching NSH's `only_images` exemption). */
@@ -403,9 +532,10 @@ function makeFileRefNode(
   target: FileTarget,
   mono: boolean,
   rawUrl?: string,
+  categoryOverride?: FileCategory,
 ): Extract<DocInline, { type: "custom" }> {
   const { base, lineSuffix } = splitLineSuffix(label);
-  const category = fileCategory(target.path);
+  const category = categoryOverride ?? fileCategory(target.path);
   return {
     type: "custom",
     name: FILE_REF_NODE,
@@ -426,7 +556,67 @@ function makeExtIconNode(): Extract<DocInline, { type: "custom" }> {
   return { type: "custom", name: EXT_ICON_NODE, text: "" };
 }
 
-function transformInlines(inlines: readonly DocInline[], files: boolean): DocInline[] {
+function fileNameFromUrl(url: string): string {
+  const clean = url.split(/[?#]/)[0]!;
+  const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  const tail = slash >= 0 ? clean.slice(slash + 1) : clean;
+  try {
+    return decodeURIComponent(tail) || url;
+  } catch {
+    return tail || url;
+  }
+}
+
+/** Plain text of an inline subtree including image alt/filename fallbacks (used for user-bubble inline chips). */
+function plainInlineTextWithImages(content: readonly DocInline[]): string {
+  let out = "";
+  for (const node of content) {
+    if (node.type === "image") {
+      out += node.alt?.trim() || fileNameFromUrl(node.src);
+    } else if ("content" in node && Array.isArray(node.content)) {
+      out += plainInlineTextWithImages(node.content);
+    } else {
+      out += plainInlineText([node]);
+    }
+  }
+  return out;
+}
+
+function makeUserMediaOrLinkChip(url: string, label: string, preferMedia: boolean, codeOnly = false): DocInline {
+  const text = label.trim() || fileNameFromUrl(url) || url;
+  if (url.startsWith("suco://")) {
+    return {
+      type: "custom",
+      name: ASSET_CHIP_NODE,
+      text,
+      attributes: { rawUrl: url },
+    };
+  }
+  const target = linkTarget(url);
+  if (target) {
+    const inferred = fileCategory(target.path);
+    const category: FileCategory = preferMedia && inferred === "file" ? "media" : inferred;
+    return makeFileRefNode(text, target, isPathLikeLabel(text, codeOnly), url, category);
+  }
+  if (isExternalWebUrl(url)) {
+    return { type: "link", url, content: [{ type: "text", text }, makeExtIconNode()] };
+  }
+  return { type: "text", text };
+}
+
+function flattenImagesToText(inlines: readonly DocInline[]): DocInline[] {
+  return inlines.map((node): DocInline => {
+    if (node.type === "image") {
+      return { type: "text", text: node.alt?.trim() || fileNameFromUrl(node.src) };
+    }
+    if ("content" in node && Array.isArray(node.content)) {
+      return { ...node, content: flattenImagesToText(node.content) } as DocInline;
+    }
+    return node;
+  });
+}
+
+function transformInlines(inlines: readonly DocInline[], files: boolean, inlineFileLinks: boolean): DocInline[] {
   return inlines.map((node): DocInline => {
     switch (node.type) {
       case "code": {
@@ -436,11 +626,27 @@ function transformInlines(inlines: readonly DocInline[], files: boolean): DocInl
         if (!target) return node;
         return makeFileRefNode(trimmed, target, true);
       }
+      case "image": {
+        if (!inlineFileLinks) return node;
+        return makeUserMediaOrLinkChip(node.src, node.alt ?? "", true);
+      }
       case "link": {
-        // Pure image links (`[![shot](a.png)](b.png)` or `[![shot](a.png)](https://...)`) stay untouched.
-        if (isImageOnlyContent(node.content)) return node;
+        // Pure image links (`[![shot](a.png)](b.png)` or `[![shot](a.png)](https://...)`):
+        // replies keep them untouched; user bubbles render them as compact inline chips or external links.
+        if (isImageOnlyContent(node.content)) {
+          if (!inlineFileLinks) return node;
+          const label = plainInlineTextWithImages(node.content);
+          return makeUserMediaOrLinkChip(node.url, label, true);
+        }
 
         if (files && !containsImage(node.content)) {
+          if (assetLink(node.url))
+            return {
+              type: "custom",
+              name: ASSET_CHIP_NODE,
+              text: plainInlineText(node.content),
+              attributes: { rawUrl: node.url },
+            };
           const target = linkTarget(node.url);
           if (target) {
             const label = plainInlineText(node.content) || formatFileTargetPath(target);
@@ -449,14 +655,39 @@ function transformInlines(inlines: readonly DocInline[], files: boolean): DocInl
           }
         }
 
+        if (!files && inlineFileLinks) {
+          const label = containsImage(node.content)
+            ? plainInlineTextWithImages(node.content)
+            : plainInlineText(node.content);
+          if (node.url.startsWith("suco://")) {
+            return {
+              type: "custom",
+              name: ASSET_CHIP_NODE,
+              text: label.trim() || fileNameFromUrl(node.url),
+              attributes: { rawUrl: node.url },
+            };
+          }
+          const target = linkTarget(node.url);
+          if (target) {
+            const resolvedLabel = label || formatFileTargetPath(target);
+            const codeOnly = node.content.length === 1 && node.content[0]!.type === "code";
+            return makeFileRefNode(resolvedLabel, target, isPathLikeLabel(resolvedLabel, codeOnly), node.url);
+          }
+        }
+
         // External HTTP(S) web link: append trailing `↗` icon custom node (zero copyText, not in ⌘C).
         // Do not convert code spans inside a web link into clickable file-refs.
         if (isExternalWebUrl(node.url) && node.content.length > 0) {
+          const baseContent =
+            inlineFileLinks && containsImage(node.content) ? flattenImagesToText(node.content) : node.content;
           const alreadyTagged =
-            node.content.at(-1)?.type === "custom" &&
-            (node.content.at(-1) as Extract<DocInline, { type: "custom" }>).name === EXT_ICON_NODE;
-          if (alreadyTagged) return node;
-          return { ...node, content: [...node.content, makeExtIconNode()] };
+            baseContent.at(-1)?.type === "custom" &&
+            (baseContent.at(-1) as Extract<DocInline, { type: "custom" }>).name === EXT_ICON_NODE;
+          if (alreadyTagged) return baseContent === node.content ? node : { ...node, content: baseContent };
+          return { ...node, content: [...baseContent, makeExtIconNode()] };
+        }
+        if (inlineFileLinks && containsImage(node.content)) {
+          return { ...node, content: flattenImagesToText(node.content) };
         }
         return node;
       }
@@ -469,35 +700,49 @@ function transformInlines(inlines: readonly DocInline[], files: boolean): DocInl
       case "small":
       case "highlight":
       case "textStyle":
-        return { ...node, content: transformInlines(node.content, files) };
+        return { ...node, content: transformInlines(node.content, files, inlineFileLinks) };
       default:
         return node;
     }
   });
 }
 
-function transformBlocks(blocks: readonly DocBlock[], files: boolean): DocBlock[] {
+function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFileLinks: boolean): DocBlock[] {
   return blocks.map((block): DocBlock => {
     switch (block.type) {
-      case "paragraph":
-        return { ...block, content: transformInlines(block.content, files) };
+      case "paragraph": {
+        const content = transformInlines(block.content, files, inlineFileLinks);
+        if (files) {
+          const nodes = content.filter((n) => n.type !== "text" || n.text.trim());
+          const only = nodes[0];
+          if (nodes.length === 1 && only?.type === "custom" && only.name === ASSET_CHIP_NODE)
+            return { ...only, name: ASSET_CARD_NODE };
+        }
+        return { ...block, content };
+      }
       case "heading":
-        return { ...block, content: transformInlines(block.content, files) };
+        return { ...block, content: transformInlines(block.content, files, inlineFileLinks) };
       case "blockquote":
-        return { ...block, children: transformBlocks(block.children, files) };
+        return { ...block, children: transformBlocks(block.children, files, inlineFileLinks) };
       case "list":
         return {
           ...block,
-          items: block.items.map((item) => ({ ...item, children: transformBlocks(item.children, files) })),
+          items: block.items.map((item) => ({
+            ...item,
+            children: transformBlocks(item.children, files, inlineFileLinks),
+          })),
         };
       case "table":
         return {
           ...block,
-          head: block.head.map((cell) => ({ ...cell, content: transformInlines(cell.content, files) })),
+          head: block.head.map((cell) => ({
+            ...cell,
+            content: transformInlines(cell.content, files, inlineFileLinks),
+          })),
           ...(block.rows
             ? {
                 rows: block.rows.map((row) =>
-                  row.map((cell) => ({ ...cell, content: transformInlines(cell.content, files) })),
+                  row.map((cell) => ({ ...cell, content: transformInlines(cell.content, files, inlineFileLinks) })),
                 ),
               }
             : {}),
@@ -505,14 +750,14 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean): DocBlock[
       case "details":
         return {
           ...block,
-          summary: transformInlines(block.summary, files),
-          children: transformBlocks(block.children, files),
+          summary: transformInlines(block.summary, files, inlineFileLinks),
+          children: transformBlocks(block.children, files, inlineFileLinks),
         };
       case "custom":
         return {
           ...block,
-          ...(block.content ? { content: transformInlines(block.content, files) } : {}),
-          ...(block.children ? { children: transformBlocks(block.children, files) } : {}),
+          ...(block.content ? { content: transformInlines(block.content, files, inlineFileLinks) } : {}),
+          ...(block.children ? { children: transformBlocks(block.children, files, inlineFileLinks) } : {}),
         };
       case "codeBlock":
       case "math":
@@ -524,18 +769,24 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean): DocBlock[
 
 /**
  * Recursively transforms a parsed `TextViewDocument`:
- * - When `files` is true (default), converts local file links and file-path inline code spans into `file-ref` nodes.
- * - Appends a trailing `ext-icon` (`↗`) node to external `http:`/`https:` web links (exempting pure-image links and `#anchor`).
+ * - When `files` is true (default), converts local file links and file-path inline code spans into `file-ref` / `asset-*` nodes.
+ * - When `files` is false and `inlineFileLinks` is true (user message bubbles), converts images and local file/asset links
+ *   into compact inline chips without promoting block cards or converting inline code spans.
+ * - Appends a trailing `ext-icon` (`↗`) node to external `http:`/`https:` web links (exempting pure-image links in reply mode and `#anchor`).
  * - Leaves `codeBlock`, `math`, `rule`, and ordinary inline code untouched.
  */
 export function transformDocument<D extends MarkdownDocument>(doc: D, options: TransformDocumentOptions = {}): D {
   const files = options.files ?? true;
+  const inlineFileLinks = options.inlineFileLinks ?? false;
   return {
     ...doc,
-    blocks: transformBlocks(doc.blocks, files),
+    blocks: transformBlocks(doc.blocks, files, inlineFileLinks),
     ...(doc.footnotes
       ? {
-          footnotes: doc.footnotes.map((fn) => ({ ...fn, children: transformBlocks(fn.children, files) })),
+          footnotes: doc.footnotes.map((fn) => ({
+            ...fn,
+            children: transformBlocks(fn.children, files, inlineFileLinks),
+          })),
         }
       : {}),
   };

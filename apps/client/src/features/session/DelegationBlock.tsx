@@ -1,7 +1,7 @@
-// A delegation block: who works on what, its state, and the result once it is back. The header and the
-// title open the child thread in the side panel, in place; a running task can be stopped from here.
+// A delegation block: who works on what, its state, and the result once it is back. The top header band
+// opens the child thread in the side panel, in place; a running task can be stopped from here.
 import { cleanup, computed, signal, Text, View } from "nsh";
-import { Button as BaseButton, DiffView, TextView } from "nsh/base";
+import { Button as BaseButton, DiffView } from "nsh/base";
 import type { ModelSelection, RpcResult, Task } from "@suco/protocol";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -16,7 +16,7 @@ import {
   ThinkingOrb,
 } from "../../components/index.ts";
 import { conversations } from "../../stores/conversations.ts";
-import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryFolder } from "../../stores/delegations.ts";
+import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryBinding } from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -25,14 +25,7 @@ import { providerAccent, providerDisplayName } from "../../stores/providerMeta.t
 import { fontSmoothingClass } from "../../stores/ui.ts";
 import { openDelegation } from "../side/side.ts";
 import { cancelTask } from "./actions.ts";
-import {
-  cachedMarkdownDocument,
-  markdownClasses,
-  MarkdownCustomNode,
-  markdownStyles,
-  pressLink,
-  webLinkContextMenu,
-} from "./Message.tsx";
+import { Markdown } from "./Message.tsx";
 import { isDelegationExpanded, setToggled } from "./expanded.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
@@ -99,13 +92,23 @@ export function taskModelLabel(task: Task): string {
 
 export function DelegationBlock(props: { task: Task }) {
   const task = () => props.task;
-  const summaryFolder = () => taskSummaryFolder(orchestration(), task());
+  const binding = computed(() => taskSummaryBinding(orchestration(), task()));
   const active = () => task().status === "running" || task().status === "pending_approval";
   const childExists = () => orchestration().threads.has(task().childThreadId);
   // Open unless the user folds it so the result stays in view. Kept by task,
   // so it stays folded while the list recycles its row.
   const hasChanges = () => task().projectId !== null && childExists();
   const folded = () => !isDelegationExpanded(task().id);
+  const hasBody = () =>
+    Boolean(
+      task().summary ||
+      task().writeScope ||
+      task().error ||
+      (!childExists() && childWasMade(task())) ||
+      hasChanges() ||
+      active(),
+    );
+  const showBody = () => !folded() && hasBody();
   // Ticks while it actively runs, for the timer in the header.
   const now = signal(Date.now());
   const timer = setInterval(() => {
@@ -120,82 +123,84 @@ export function DelegationBlock(props: { task: Task }) {
   const status = () => TASK_STATUS[task().status];
   // "提到侧边栏" is in the side panel's "⋯", the delegations Tab and the child's own top bar, not on the block.
   return (
-    <View class="rounded-xl border border-border px-3.5 pb-3 pt-2.5">
-      <View class="flex-row items-center gap-2">
-        <ProviderIcon provider={task().target.provider} size={16} />
+    <View class="overflow-hidden rounded-xl border border-border">
+      <View class="relative">
         <PressSurface
           accessibilityLabel={t("session.openChildSession", { title: task().title })}
           disabled={!childExists()}
           onPress={(event) => openDelegation(task(), event.modifiers.shift)}
-          class="group min-w-0 flex-1 flex-row items-center gap-2 rounded-md"
+          class={`w-full gap-1 pl-3.5 pr-[46px] pt-2.5 focus-visible:-outline-offset-2 ${
+            showBody() ? "rounded-t-xl pb-2.5" : "rounded-xl pb-3"
+          } ${
+            childExists()
+              ? "hover:bg-accent/60 active:bg-accent"
+              : "cursor-default hover:bg-transparent active:bg-transparent"
+          }`}
         >
-          <Text
-            class={`line-clamp-1 ${uiText("sm", 500)} group-hover:underline ${providerAccent(task().target.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
-          >
-            {modelLabelOf(task().target)}
-          </Text>
-          <Text class={`line-clamp-1 ${uiText(13)} text-faint`}>
-            {task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent")}
-          </Text>
-        </PressSurface>
-        {/* Its stable number in the task tree (the delegations Tab's `#N`), ahead of its state so the icon lines up
-            with the title and the text under it; 0: from before numbers, deleted since. */}
-        <If when={task().number > 0}>
-          <Text class={`${uiText(13)} tabular-nums text-faint`}>{`#${task().number}`}</Text>
-        </If>
-        <If
-          when={task().status === "running"}
-          else={
-            <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
-              <Icon name="check" size={16} class="text-success" />
+          <View class="min-h-6 flex-row items-center gap-2">
+            <ProviderIcon provider={task().target.provider} size={16} />
+            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+              <Text
+                class={`line-clamp-1 ${uiText("sm", 500)} ${providerAccent(task().target.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
+              >
+                {modelLabelOf(task().target)}
+              </Text>
+              <Text class={`line-clamp-1 ${uiText(13)} text-faint`}>
+                {task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent")}
+              </Text>
+            </View>
+            {/* Its stable number in the task tree (the delegations Tab's `#N`), ahead of its state so the icon lines up
+                with the title and the text under it; 0: from before numbers, deleted since. */}
+            <If when={task().number > 0}>
+              <Text class={`shrink-0 ${uiText(13)} tabular-nums text-faint`}>{`#${task().number}`}</Text>
             </If>
-          }
-        >
-          <ThinkingOrb size={16} />
-        </If>
-        <If when={time()}>
-          {(duration) => (
-            <Text class={`${uiText(13)} tabular-nums ${task().status === "completed" ? "text-success" : "text-faint"}`}>
-              {duration()}
-            </Text>
-          )}
-        </If>
+            <If
+              when={task().status === "running"}
+              else={
+                <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
+                  <Icon name="check" size={16} class="text-success" />
+                </If>
+              }
+            >
+              <ThinkingOrb size={16} />
+            </If>
+            <If when={time()}>
+              {(duration) => (
+                <Text
+                  class={`shrink-0 ${uiText(13)} tabular-nums ${task().status === "completed" ? "text-success" : "text-faint"}`}
+                >
+                  {duration()}
+                </Text>
+              )}
+            </If>
+          </View>
+          <Text class={`line-clamp-2 ${uiText("sm", 500)} text-foreground`}>{task().title}</Text>
+        </PressSurface>
         <BaseButton
           accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
           expanded={!folded()}
           onPress={() => setToggled(`delegation:${task().id}`, !folded())}
-          class="group h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
+          class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
         >
           <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />
         </BaseButton>
       </View>
-      <PressSurface
-        accessibilityLabel={t("session.openChildSession", { title: task().title })}
-        disabled={!childExists()}
-        onPress={(event) => openDelegation(task(), event.modifiers.shift)}
-        class={`group self-start rounded-md ${folded() ? "mt-1" : "mb-1.5 mt-1"}`}
-      >
-        <Text class={`line-clamp-2 ${uiText("sm", 500)} text-foreground group-hover:underline`}>{task().title}</Text>
-      </PressSurface>
-      <If when={!folded()}>
-        <View class="gap-1.5">
+      <If when={showBody()}>
+        <View class="gap-1.5 px-3.5 pb-3">
           <If when={task().summary}>
             {(summary) => (
               <View class="max-h-60 overflow-hidden">
-                <TextView
-                  document={cachedMarkdownDocument(summary(), true)}
-                  selectable
-                  links="report"
-                  contextMenu={webLinkContextMenu()}
-                  renderCustom={(node) => <MarkdownCustomNode node={node} folder={summaryFolder()} />}
-                  onLinkPress={({ url }) => pressLink(url, summaryFolder())}
-                  class={`text-muted-foreground ${fontSmoothingClass()}`}
-                  styles={markdownStyles()}
-                  classes={{
-                    ...markdownClasses(),
-                    paragraph: uiText("sm", 400, 24),
-                    listItemContent: uiText("sm", 400, 24),
-                  }}
+                <Markdown
+                  text={summary()}
+                  threadId={binding().threadId}
+                  turnId={binding().threadId ? (task().resultTurnId ?? undefined) : undefined}
+                  previewThreadId={task().requesterThreadId}
+                  recordedOnly={binding().recordedOnly}
+                  assetWorkspaceId={binding().assetWorkspaceId}
+                  workspacePath={binding().workspacePath}
+                  folder={binding().folder}
+                  resources={task().resources}
+                  inCard
                 />
               </View>
             )}

@@ -1,10 +1,11 @@
 // Request episodes (Batch 2, Scheme A + Batch 2b/2c): aggregates a user request and its follow-up delegation wake-up
-// turns into one logical work section. While working (`!settled`), the agent's process commentary stays directly
-// visible outside in normal body typography, while tool/reasoning/completed-delegation steps collapse into a single
-// in-place abstract activity line at the work frontier (keeping pending requests, active delegations, image-bearing
-// tools, and errors visible outside). Once the full answer settles (`settled`), everything before the final reply
-// folds chronologically into a `用时 <时长>` header (falling back to a short summary when duration is unavailable).
+// turns into one logical work section. While working (`!settled`), the agent's process commentary and active
+// delegations stay directly visible above the single in-place abstract activity line at the work frontier (keeping
+// pending requests and image-bearing tools visible below). Once the full answer settles (`settled`), everything before
+// the final reply folds chronologically into a `用时 <时长>` header (falling back to a short summary when duration is
+// unavailable).
 // Pure (no NSH imports) so node:test can cover every path.
+import { imageIdentityOf } from "@suco/protocol";
 import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn } from "@suco/protocol";
 import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
 import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedTaskId } from "./requestSpecs.ts";
@@ -604,15 +605,15 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const allCalls: ToolRow[] = [];
   const images: ResourceRef[] = [];
   const innerKeys: string[] = [];
-  const visibleCommentary: ConversationRow[] = [];
+  const outsideBefore: ConversationRow[] = [];
   let hasStreamingCommentary = false;
-  const outsideInteractive: ConversationRow[] = [];
+  const outsideAfter: ConversationRow[] = [];
 
   const appendToolRow = (toolRow: ToolRow) => {
     if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) return;
     // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
     if (!settled && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
-      outsideInteractive.push(toolRow);
+      outsideAfter.push(toolRow);
       return;
     }
     allCalls.push(toolRow);
@@ -638,8 +639,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           steps.push({ kind: "live_reasoning", key: row.key, live: row.live });
           innerKeys.push(row.key);
         } else if (row.live.kind === "assistant_message") {
-          // While working, process commentary streams visibly outside; only folds once the full reply settles.
-          visibleCommentary.push(row);
+          // While working, process commentary streams visibly above the live activity line; folds once settled.
+          outsideBefore.push(row);
           hasStreamingCommentary = true;
         }
         continue;
@@ -658,8 +659,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             steps.push({ kind: "commentary", key: row.key, item });
             innerKeys.push(row.key);
           } else {
-            // While working, keep recorded commentary visible outside (normal body Markdown, no TurnEnd/actions).
-            visibleCommentary.push({ ...row, commentary: true, end: undefined });
+            // While working, keep recorded commentary visible above the live activity line (normal body Markdown, no TurnEnd/actions).
+            outsideBefore.push({ ...row, commentary: true, end: undefined });
           }
           continue;
         }
@@ -687,9 +688,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         continue;
       }
       case "task": {
-        // Active (running / pending_approval) delegations stay outside as live DelegationBlock cards.
+        // Active (running / pending_approval) delegations stay visible above the live activity line as DelegationBlock cards.
         if (!settled && ACTIVE_TASK_SET.has(row.task.status)) {
-          outsideInteractive.push(row);
+          outsideBefore.push(row);
           continue;
         }
         // When a later episode followed up this task, live status/workMs belong to that later generation.
@@ -703,12 +704,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       case "request": {
         // Pending user requests (approvals, plan confirmation, elicitation) ALWAYS stay outside below EpisodeRow.
         if (!settled && row.request.status === "pending") {
-          outsideInteractive.push(row);
+          outsideAfter.push(row);
           continue;
         }
         // Settled `user_input` stays visible ABOVE the active EpisodeRow for immediate confirmation, then folds on settle.
         if (!settled && requestActiveSettledPlacement(row.request) === "visible_outside") {
-          visibleCommentary.push(row);
+          outsideBefore.push(row);
           continue;
         }
         steps.push({ kind: "request", key: row.key, request: row.request });
@@ -742,6 +743,22 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const outcomes = aggregateOutcomes(allCalls, [...ownedTaskMap.values()]);
 
   if (settled) {
+    for (const task of ownedTaskMap.values())
+      for (const ref of task.resources ?? []) if (ref.mime.startsWith("image/")) images.push(ref);
+    const embedded = new Set<string>();
+    for (const row of trailingRows) {
+      if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
+      const item = row.item;
+      for (const [index, ref] of (item.resources ?? []).entries()) {
+        if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
+      }
+    }
+    const remaining = images.filter((ref) => {
+      const key = imageIdentityOf(ref);
+      if (embedded.has(key)) return false;
+      embedded.add(key);
+      return true;
+    });
     const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
     // Pure text reply with no work and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
     if (steps.length === 0 && settledChecklists.length === 0) {
@@ -766,7 +783,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       summary,
       outcomes,
       steps,
-      images,
+      images: remaining,
       innerKeys,
       ...(settledChecklists.length > 0
         ? {
@@ -779,9 +796,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     return;
   }
 
-  // Active (in-progress) episode: show process commentary directly outside first, followed by a single in-place
-  // activity line at the work frontier (when there are steps or active work), then any live interactive items and
-  // any streaming/final reply. Everything folds into `用时 <时长>` only once the complete reply settles.
+  // Active (in-progress) episode: show process commentary, settled visible requests, and active delegation cards
+  // chronologically above the single in-place activity line at the work frontier (when there are steps or active
+  // work), followed by pending requests / image-bearing tools and any streaming/final reply. Everything folds into
+  // `用时 <时长>` only once the complete reply settles.
   const header = activeEpisodeHeader(steps, {
     hasActivelyRunningTurn,
     runningTaskCount,
@@ -791,7 +809,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     hasPendingRequest: hasPending,
   });
 
-  for (const row of visibleCommentary) out.push(row);
+  for (const row of outsideBefore) out.push(row);
 
   if (steps.length > 0 || header.spinning) {
     out.push({
@@ -808,7 +826,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     });
   }
 
-  for (const row of outsideInteractive) out.push(row);
+  for (const row of outsideAfter) out.push(row);
   for (const row of trailingRows) {
     if (row.kind === "turnEnd") continue;
     out.push(row);

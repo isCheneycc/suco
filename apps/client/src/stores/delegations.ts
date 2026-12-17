@@ -7,7 +7,7 @@ import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts
 
 /** Mirror bindWorkspace even after the child thread is deleted. A removed explicit
  * Worktree must never redirect a relative path into the project's default checkout. */
-export function taskSummaryFolder(state: OrchestrationState, task: Task): string | null {
+export function taskSummaryBinding(state: OrchestrationState, task: Task) {
   const child = state.threads.get(task.childThreadId);
   const requester = state.threads.get(task.requesterThreadId);
   const id =
@@ -21,9 +21,19 @@ export function taskSummaryFolder(state: OrchestrationState, task: Task): string
           ? undefined
           : state.projects.get(task.projectId)?.defaultWorkspaceId);
   const workspace = id ? state.workspaces.get(id) : undefined;
-  return workspace && workspace.projectId === task.projectId && workspace.deliveryState !== "removed"
-    ? workspace.path
-    : null;
+  const source = workspace?.projectId === task.projectId ? workspace : undefined;
+  const available = !!source && source.deliveryState !== "removed";
+  return {
+    threadId: available ? child?.id : undefined,
+    folder: available ? source.path : null,
+    workspacePath: source?.path,
+    assetWorkspaceId: source?.id,
+    recordedOnly: !available,
+  };
+}
+
+export function taskSummaryFolder(state: OrchestrationState, task: Task): string | null {
+  return taskSummaryBinding(state, task).folder;
 }
 
 export type DelegationSort = "newest" | "oldest";

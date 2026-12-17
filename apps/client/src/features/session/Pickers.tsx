@@ -48,6 +48,7 @@ import { availableFavorites, isFavorite } from "../../stores/favoriteModels.ts";
 import { confirmExtraBillingWithStorage } from "../../stores/clientStorage.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
+import { FAVORITES_TAB, resolveModelPickerTab } from "../../stores/modelPickerTab.ts";
 import { effectiveModelProviders } from "../../stores/providerCache.ts";
 import {
   enabledProviders,
@@ -63,7 +64,9 @@ import {
 } from "../../stores/providerEfforts.ts";
 import {
   favoriteModels,
+  modelPickerTab,
   providerEfforts,
+  rememberModelPickerTab,
   rememberProviderEffort,
   rememberProviderEffortIfMissing,
   toggleFavoriteModel,
@@ -912,9 +915,6 @@ function ModelList(props: { scrollPanel: boolean; children: JSX.Element }) {
   );
 }
 
-const FAVORITES_TAB = "__favorites__" as const;
-type PickerTab = typeof FAVORITES_TAB | ProviderId;
-
 const newPickerSession = () => ({
   previewEfforts: signal<Readonly<Record<string, Effort>>>({}),
   previewSpeeds: signal<Readonly<Record<string, string | null>>>({}),
@@ -950,7 +950,6 @@ export function ModelPicker(props: {
   const pickerFavorites = () => availableFavorites(favoriteModels(), pickerCatalog);
   const open = signal(false);
   const scrollPanel = signal(false);
-  const activeTab = signal<PickerTab | null>(null);
   // Shortcuts already target the new request while NSH may still be drawing the old
   // panel. Swap the rendered session only after the new trigger has been measured.
   let requestedSession = newPickerSession();
@@ -991,24 +990,14 @@ export function ModelPicker(props: {
     return work;
   };
   const info = () => modelInfo(props.selection, liveOnly());
-  const defaultActiveTab = (): PickerTab | null => {
-    const list = untracked(pickerProviders);
-    if (list.length === 0) return null;
-    const shown = props.selection;
-    const currentAvailable = list.find((s) => s.provider === shown.provider && unavailableReason(s) === null);
-    if (currentAvailable) return currentAvailable.provider;
-    return list.find((s) => unavailableReason(s) === null)?.provider ?? list[0]!.provider;
-  };
-  const resolvedTab = (): PickerTab | null => {
-    const list = pickerProviders();
-    if (list.length === 0) return null;
-    const chosen = activeTab();
-    if (chosen === FAVORITES_TAB) return FAVORITES_TAB;
-    if (chosen && list.some((s) => s.provider === chosen)) return chosen;
-    const currentAvailable = list.find((s) => s.provider === props.selection.provider && unavailableReason(s) === null);
-    if (currentAvailable) return currentAvailable.provider;
-    return list.find((s) => unavailableReason(s) === null)?.provider ?? list[0]!.provider;
-  };
+  const resolvedTab = computed(() =>
+    resolveModelPickerTab(
+      modelPickerTab(),
+      pickerProviders(),
+      props.selection.provider,
+      (s) => unavailableReason(s) === null,
+    ),
+  );
   const selectedSnapshot = (): ProviderSnapshot | null => {
     const tab = resolvedTab();
     if (!tab || tab === FAVORITES_TAB) return null;
@@ -1147,7 +1136,7 @@ export function ModelPicker(props: {
     | { kind: "preview"; provider: ProviderId; model: ModelInfo }
     | null => {
     const tab = resolvedTab();
-    if (!tab) return null;
+    if (!tab || pickerProviders().length === 0) return null;
     if (tab === FAVORITES_TAB || tab === props.selection.provider) {
       const current = info();
       return current ? { kind: "current", provider: props.selection.provider, model: current } : null;
@@ -1206,7 +1195,6 @@ export function ModelPicker(props: {
   };
   const showSession = () => {
     displayed.set(requestedSession);
-    activeTab.set(defaultActiveTab());
     scrollPanel.set(false);
   };
   const resetTransientState = () => {
@@ -1216,16 +1204,7 @@ export function ModelPicker(props: {
   };
 
   effect(() => {
-    const request = props.request;
-    if (!request) return;
-    untracked(() => {
-      if (!open()) {
-        setOpen(true);
-        return;
-      }
-      if (requestedSession !== displayed()) return;
-      activeTab.set(defaultActiveTab());
-    });
+    if (props.request) setOpen(true);
   });
 
   // 1–9 pick a favorite while the menu is open.
@@ -1249,26 +1228,25 @@ export function ModelPicker(props: {
     cleanup(unbind);
   });
 
+  const noProviders = () => (
+    <View class="gap-2 px-3 py-3">
+      <Text class="text-xs leading-5 text-muted-foreground">{t("picker.noAvailableProviders")}</Text>
+      <Button
+        accessibilityLabel={t("picker.openProviderSettingsA11y")}
+        onPress={() => {
+          setOpen(false);
+          openSettings("providers");
+        }}
+        class="h-7 self-start justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent"
+      >
+        <Text class="text-xs text-foreground">{t("picker.goToProviderSettings")}</Text>
+      </Button>
+    </View>
+  );
+
   function content() {
     return (
-      <If
-        when={pickerProviders().length > 0}
-        else={
-          <View class="gap-2 px-3 py-3">
-            <Text class="text-xs leading-5 text-muted-foreground">{t("picker.noAvailableProviders")}</Text>
-            <Button
-              accessibilityLabel={t("picker.openProviderSettingsA11y")}
-              onPress={() => {
-                setOpen(false);
-                openSettings("providers");
-              }}
-              class="h-7 self-start justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent"
-            >
-              <Text class="text-xs text-foreground">{t("picker.goToProviderSettings")}</Text>
-            </Button>
-          </View>
-        }
-      >
+      <If when={resolvedTab() !== null} else={noProviders()}>
         {/* Zone 1: Provider tabs, favorites first. */}
         <View class="flex-row items-center gap-1 px-1 py-0.5">
           <Button
@@ -1276,7 +1254,7 @@ export function ModelPicker(props: {
             tooltip={t("picker.favorites")}
             role="tab"
             selected={resolvedTab() === FAVORITES_TAB}
-            onPress={() => activeTab.set(FAVORITES_TAB)}
+            onPress={() => rememberModelPickerTab(FAVORITES_TAB)}
             class={`h-7 w-7 items-center justify-center rounded-lg ${
               resolvedTab() === FAVORITES_TAB ? "bg-foreground/10" : "hover:bg-accent"
             }`}
@@ -1298,7 +1276,7 @@ export function ModelPicker(props: {
                   tooltip={name()}
                   role="tab"
                   selected={selected()}
-                  onPress={() => activeTab.set(snapshot().provider)}
+                  onPress={() => rememberModelPickerTab(snapshot().provider)}
                   class={`h-7 w-7 items-center justify-center rounded-lg ${
                     selected() ? "bg-foreground/10" : "hover:bg-accent"
                   }`}
@@ -1320,6 +1298,7 @@ export function ModelPicker(props: {
               <View class="grow items-center justify-center gap-1.5 px-3 py-6">
                 <Icon name="star" size={16} class="text-faint opacity-60" />
                 <Text class="text-xs text-muted-foreground">{t("picker.favoritesEmpty")}</Text>
+                <If when={pickerProviders().length === 0}>{noProviders()}</If>
               </View>
             }
           >
@@ -1581,19 +1560,10 @@ export const PERMISSION_HINTS: Record<PermissionMode, string> = {
 
 export function PermissionPicker(props: {
   mode: PermissionMode;
-  /** What the provider actually applies, when stricter; `null`: as chosen or not known. */
-  applied: PermissionMode | null;
   /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
   placement?: "top" | "bottom";
   onChange: (mode: PermissionMode) => void;
 }) {
-  const shown = () =>
-    props.applied && props.applied !== props.mode
-      ? t("picker.permissionApplied", {
-          mode: PERMISSION_LABELS[props.mode],
-          applied: PERMISSION_LABELS[props.applied],
-        })
-      : PERMISSION_LABELS[props.mode];
   return (
     <PopupMenu
       label={t("picker.permissionMode")}
@@ -1603,10 +1573,10 @@ export function PermissionPicker(props: {
       trigger={(bind) => (
         <PickerTrigger
           triggerRef={bind}
-          text={shown()}
+          text={PERMISSION_LABELS[props.mode]}
           icon="lock"
           warning={props.mode === "full"}
-          noShrink={!props.applied || props.applied === props.mode}
+          noShrink
         />
       )}
     >

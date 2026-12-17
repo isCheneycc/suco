@@ -383,3 +383,16 @@ test("activity bursts share one trailing refresh and keep loaded rows until a re
   assert.equal(reads.length, 4);
   assert.deepEqual(states.at(-1), { status: "forbidden" });
 });
+
+test("losing the last known worktree invalidates a deferred result before the next tree appears", async () => {
+  const { list, reads, states } = setup();
+  const old = list.load("p", "write");
+  list.reset();
+  reads[0]!.resolve([row]);
+  await old;
+  assert.deepEqual(states.at(-1), { status: "loading" });
+  const fresh = list.load("p", "read");
+  reads[1]!.resolve([]);
+  await fresh;
+  assert.deepEqual(states.at(-1), { status: "ready", rows: [] });
+});

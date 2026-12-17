@@ -9,6 +9,7 @@ import {
   type ConversationRow,
   type ConversationState,
   conversationRows,
+  orderedEntries,
   queueRows,
   rowContainsKey,
   thinkingTurn,
@@ -163,6 +164,7 @@ export function createRowMemo() {
     const shape = liveShape(state, live);
     const locale = currentLocale();
     if (last && last.shape === shape && last.locale === locale && sameDeps(last.deps, deps)) {
+      if (!shape) return last.rows;
       const rows = patch(last.rows, last.where, live, state.threadId);
       last = { ...last, rows };
       return rows;
@@ -170,6 +172,27 @@ export function createRowMemo() {
     const rows = buildRows(inputs(), live);
     last = { deps, shape, locale, rows, where: slots(rows) };
     return rows;
+  };
+}
+
+/** Keep only recent conversations between native List mounts. History snapshots are immutable. */
+export function createMessageRowCache(capacity = 6) {
+  const recent = new Map<
+    string,
+    { state: ConversationState; entries: ConversationEntry[]; memo: ReturnType<typeof createRowMemo> }
+  >();
+  return {
+    get(state: ConversationState) {
+      const id = state.threadId;
+      let entry = recent.get(id);
+      if (entry?.state !== state) entry = { state, entries: orderedEntries(state), memo: createRowMemo() };
+      recent.delete(id);
+      recent.set(id, entry);
+      if (recent.size > capacity) recent.delete(recent.keys().next().value!);
+      return entry;
+    },
+    forget: (id: string) => recent.delete(id),
+    clear: () => recent.clear(),
   };
 }
 

@@ -30,6 +30,7 @@
     "clearEllipsis": "清除…"
   },
   "menu": {
+    "checkUpdates": "检查更新…",
     "settings": "设置…",
     "file": "文件",
     "newSession": "新对话",
@@ -607,6 +608,9 @@
       "subtitle": "开启或停用已接入的 Agent，并检查 CLI 更新",
       "checkingUpdates": "正在检查…",
       "checkUpdates": "检查更新",
+      "refreshTooltip": "重新检测 %{name}",
+      "refreshingTooltip": "正在检测 %{name}…",
+      "refreshFailed": "检测 %{name} 失败：%{error}",
       "checkUpdatesFailed": "检查更新失败：%{error}",
       "empty": "暂无已配置的提供方",
       "statusDisabled": "已停用",
@@ -636,6 +640,19 @@
       "defaultEffortGroup": "默认推理强度",
       "defaultEffortSubtitle": "新对话、@ 提及与委派未指定强度时生效；模型不支持所选档位时回退模型自身默认",
       "followModelDefault": "跟随模型默认",
+      "modelOverridesToggle": "按模型单独设置",
+      "modelCount": {
+        "one": "%{count} 个模型",
+        "other": "%{count} 个模型"
+      },
+      "resetModelEffortTooltip": "恢复继承默认",
+      "resetModelEffortA11y": "恢复 %{name} 为继承默认",
+      "savedEffortProviderOnly": "已保存默认强度：%{effort}",
+      "savedEffortBoth": {
+        "one": "已保存默认强度：%{effort}，及 %{count} 个模型覆盖",
+        "other": "已保存默认强度：%{effort}，及 %{count} 个模型覆盖"
+      },
+      "orphanProviderHint": "提供方已移除",
       "modelOverrideSummary": {
         "one": "已单独配置 %{count} 个模型",
         "other": "已单独配置 %{count} 个模型"
@@ -1038,10 +1055,10 @@
     "workedHoursMinutes": "用时 %{hours} 小时 %{minutes} 分",
     "durationSeconds": "%{seconds} 秒",
     "durationMinutesSeconds": "%{minutes} 分 %{seconds} 秒",
-    "waitingDelegation": "等待委派",
+    "waitingDelegation": "等待委派回复",
     "waitingDelegations": {
-      "one": "等待 %{count} 个委派",
-      "other": "等待 %{count} 个委派"
+      "one": "等待 %{count} 条委派回复",
+      "other": "等待 %{count} 条委派回复"
     }
   },
   "overview": {
@@ -1338,7 +1355,7 @@
       "imageView": "查看图片",
       "imageGen": "生成图片",
       "skill": "加载技能",
-      "delegateLive": "等待委派",
+      "delegateLive": "等待委派回复",
       "delegateSettled": "1 个委派",
       "tool": "调用工具"
     },
@@ -1755,7 +1772,6 @@
     "selectModel": "选择模型",
     "isolatedWorktree": "独立 Worktree",
     "permissionMode": "权限模式",
-    "permissionApplied": "%{mode}（实际：%{applied}）",
     "sessionPermissionsHeader": "本对话的权限",
     "defaultAndProviderPermissions": "默认模式与各 Provider 的设置"
   },
@@ -2085,7 +2101,9 @@
     "rollbackToHere": "回滚到此处"
   },
   "resources": {
+    "openExternalImage": "打开外部图片",
     "reasons": {
+      "outside_scope": "超出可访问范围",
       "remote_environment": "远程环境无法在本地访达中打开",
       "resource_missing": "文件已不存在或已被移除",
       "resource_tampered": "文件内容已损坏或与历史记录不一致",

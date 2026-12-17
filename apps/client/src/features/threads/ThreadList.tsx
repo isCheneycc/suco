@@ -1,7 +1,20 @@
 // Virtualized sidebar. Each cell owns the spacing around its card, with the tree line spanning the whole cell.
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
-import { cleanup, computed, effect, keymap, List, type ListRef, signal, Text, untracked, View, type JSX } from "nsh";
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  keymap,
+  List,
+  type ListRef,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+} from "nsh";
 import { Button, Input, Tooltip } from "nsh/base";
 import type { Project, Thread, ThreadGroup } from "@suco/protocol";
 import {
@@ -19,6 +32,7 @@ import {
   TooltipText,
 } from "../../components/index.ts";
 import { TOOLTIP_ENDING, TOOLTIP_MOTION, TOOLTIP_STARTING } from "../../components/motion.ts";
+import { prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
 import { SEEN_SINCE, seenFailures } from "../../stores/liveStripState.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
@@ -432,21 +446,15 @@ function SidebarEdgeTooltip(props: { text: string }) {
 }
 
 /** Inline rename input replacing only line 1 in place so 2-line height and the left tree track stay unbroken. */
-function RenameLineInput(props: {
-  threadId: string;
-  initialTitle: string;
-  compact?: boolean;
-  onBlurExit?: () => void;
-}) {
+function RenameLineInput(props: { threadId: string; initialTitle: string; compact?: boolean }) {
   const targetId = untracked(() => props.threadId);
   const initialTitle = untracked(() => props.initialTitle);
   let draft = initialTitle;
   let unbindEscape: (() => void) | null = null;
   let settled = false;
-  const finish = (commit: boolean, fromBlur = false) => {
+  const finish = (commit: boolean) => {
     if (settled) return;
     settled = true;
-    if (fromBlur) props.onBlurExit?.();
     unbindEscape?.();
     unbindEscape = null;
     if (untracked(renaming) !== targetId) return;
@@ -477,7 +485,7 @@ function RenameLineInput(props: {
           unbindEscape?.();
           unbindEscape = keymap.bind("escape", () => finish(false), { when: "always", overFocused: true });
         }}
-        onBlur={() => finish(true, true)}
+        onBlur={() => finish(true)}
         class={`${props.compact ? "min-h-[22px]" : "min-h-6"} ${uiText(props.compact ? 13 : "sm")} flex-1 rounded-md border border-ring bg-card px-1.5 text-foreground`}
       />
     </View>
@@ -568,33 +576,25 @@ function TitleLabel(props: {
   );
 }
 
-/** Model line (Scheme B): 12pt ProviderIcon + `modelDisplayName(thread.model)` guarded by `modelNamePending`. */
-function ModelLine(props: { thread: Thread; parentArchived: boolean; onPress: () => void }) {
+function ModelLine(props: { thread: Thread; parentArchived: boolean }) {
   return (
-    <View class="min-h-4 min-w-0 flex-row items-center">
-      <View
-        class={`min-h-4 min-w-0 ${props.parentArchived ? "shrink" : "flex-1"} flex-row items-center gap-1.5`}
-        onPress={props.onPress}
-      >
-        <View class="h-3 w-3 shrink-0 items-center justify-center">
-          <ProviderIcon provider={props.thread.model.provider} size={12} />
-        </View>
-        <If when={!modelNamePending(props.thread.model)}>
-          <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
-            {modelDisplayName(props.thread.model)}
-          </Text>
-        </If>
+    <View class="mt-0.5 min-h-4 min-w-0 flex-row items-center gap-1.5">
+      <View class="h-3 w-3 shrink-0 items-center justify-center">
+        <ProviderIcon provider={props.thread.model.provider} size={12} />
       </View>
+      <If when={!modelNamePending(props.thread.model)}>
+        <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
+          {modelDisplayName(props.thread.model)}
+        </Text>
+      </If>
       <If when={props.parentArchived}>
         <View
-          class="ml-1.5 h-4 w-3 shrink-0 items-center justify-center"
+          class="h-4 w-3 shrink-0 items-center justify-center"
           accessibilityLabel={t("sidebar.parentArchived")}
           tooltip={<TooltipText text={t("sidebar.parentArchived")} placement="right" />}
-          onPress={props.onPress}
         >
           <Icon name="archive" size={12} class="text-faint" />
         </View>
-        <View class="h-4 flex-1" accessibilityElementsHidden onPress={props.onPress} />
       </If>
     </View>
   );
@@ -619,190 +619,41 @@ function RowHoverActions(props: {
   thread: Thread;
   title: string;
   topRow: boolean;
-  isEditing: boolean;
+  twoLines: boolean;
   moreOpen: boolean;
   onMoreOpenChange: (open: boolean) => void;
 }) {
-  return (
-    <If when={!props.isEditing}>
-      <View
-        class={`absolute -right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
-      >
-        <If when={props.thread.pinnedAt !== null}>
-          <IconButton
-            label={t("sidebar.unpinSession", { title: props.title })}
-            icon="pinOff"
-            size="xs"
-            iconSize={16}
-            tooltip={props.moreOpen ? undefined : t("sidebar.unpin")}
-            tooltipPlacement="bottom"
-            onPress={() => setPinned(props.thread, false)}
-            class="hover:bg-foreground/10 hover:text-muted-foreground"
-          />
-        </If>
-        <MoreButton
-          label={t("sidebar.sessionMoreActions", { title: props.title })}
-          open={props.moreOpen}
-          onOpenChange={props.onMoreOpenChange}
-        >
-          <ThreadMenuItems thread={props.thread} topRow={props.topRow} />
-        </MoreButton>
-      </View>
-    </If>
-  );
-}
-
-function ThreadLine1(props: {
-  row: ThreadSidebarRow;
-  compact: boolean;
-  parent: boolean;
-  child: boolean;
-  selected: boolean;
-  bright: boolean;
-  isEditing: boolean;
-  hovered: boolean;
-  moreOpen: boolean;
-  onMoreOpenChange: (open: boolean) => void;
-  onPrimaryPress: () => void;
-  onRenameBlurExit?: () => void;
-}) {
-  const thread = () => props.row.thread;
-  const title = () => thread().title || untitledSession();
-  const primaryLabel = () =>
-    [title(), props.row.status.badge, props.parent ? foldButtonLabel(props.row) : null]
-      .filter(Boolean)
-      .join(activeLocale() === "en" ? ", " : "，");
-
   return (
     <View
-      class="relative flex-row items-center gap-1.5"
-      style={{ minHeight: props.compact ? 20 : props.parent ? (props.isEditing ? 24 : 22) : sidebar().minHeight }}
+      // Center on the title, excluding the second line (16pt) and its gap (2pt).
+      style={{ pointerEvents: "box-none", bottom: props.twoLines ? 18 : 0 }}
+      class={`absolute right-1 top-0 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
     >
-      <If
-        when={props.isEditing}
-        else={
-          <>
-            <Button
-              accessibilityLabel={primaryLabel()}
-              selected={props.selected}
-              expanded={props.parent ? props.row.expanded : undefined}
-              onPress={props.onPrimaryPress}
-              class="min-w-0 flex-1 flex-row items-center gap-1.5"
-            >
-              <TitleLabel
-                title={title()}
-                projectName={props.row.projectName}
-                child={props.child}
-                parentHeader={props.parent}
-                bright={props.bright}
-              />
-              <StatusSlot
-                status={props.row.status}
-                pinned={thread().pinnedAt !== null}
-                hovered={props.hovered}
-                moreOpen={props.moreOpen}
-              />
-            </Button>
-          </>
-        }
-      >
-        <RenameLineInput
-          threadId={thread().id}
-          initialTitle={thread().title}
-          compact={props.compact}
-          onBlurExit={props.onRenameBlurExit}
+      <If when={props.thread.pinnedAt !== null}>
+        <IconButton
+          label={t("sidebar.unpinSession", { title: props.title })}
+          icon="pinOff"
+          size="xs"
+          iconSize={16}
+          tooltip={props.moreOpen ? undefined : t("sidebar.unpin")}
+          tooltipPlacement="bottom"
+          onPress={() => setPinned(props.thread, false)}
+          class="hover:bg-foreground/10 hover:text-muted-foreground"
         />
       </If>
-      <RowHoverActions
-        thread={thread()}
-        title={title()}
-        topRow={props.row.level === 0}
-        isEditing={props.isEditing}
-        moreOpen={props.moreOpen}
-        onMoreOpenChange={props.onMoreOpenChange}
-      />
+      <MoreButton
+        label={t("sidebar.sessionMoreActions", { title: props.title })}
+        open={props.moreOpen}
+        onOpenChange={props.onMoreOpenChange}
+      >
+        <ThreadMenuItems thread={props.thread} topRow={props.topRow} />
+      </MoreButton>
     </View>
   );
 }
 
-interface ThreadVariantProps {
-  row: ThreadSidebarRow;
-  hovered: boolean;
-  onHoveredChange: (next: boolean) => void;
-  moreOpen: boolean;
-  onMoreOpenChange: (open: boolean) => void;
-}
-
-/** Expanded child: indent the card only, leaving the track in the cell gutter. */
-function ChildThreadRow(props: ThreadVariantProps) {
+function ParentSummaryLine(props: { row: ThreadSidebarRow; isEditing: boolean }) {
   const thread = () => props.row.thread;
-  const selected = () => isRowSelected(thread().id);
-  const isEditing = () => renaming() === thread().id;
-  const bright = () => isTitleBright(props.row, selected(), props.moreOpen);
-
-  return (
-    <View
-      style={{ minHeight: sidebar().childHeight }}
-      class={`group ml-[24px] justify-center rounded-lg px-2 hover:bg-sidebar-accent ${
-        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-      }`}
-      onMouseEnter={() => props.onHoveredChange(true)}
-      onMouseLeave={() => props.onHoveredChange(false)}
-    >
-      <View
-        class="absolute inset-0"
-        accessibilityElementsHidden
-        onPress={() => !isEditing() && openThread(thread().id)}
-      />
-      <ThreadLine1
-        row={props.row}
-        compact
-        parent={false}
-        child
-        selected={selected()}
-        bright={bright()}
-        isEditing={isEditing()}
-        hovered={props.hovered}
-        moreOpen={props.moreOpen}
-        onMoreOpenChange={props.onMoreOpenChange}
-        onPrimaryPress={() => openThread(thread().id)}
-      />
-      <View class="mt-0.5">
-        <ModelLine
-          thread={thread()}
-          parentArchived={props.row.parentArchived}
-          onPress={() => openThread(thread().id)}
-        />
-      </View>
-    </View>
-  );
-}
-
-function ParentThreadRow(props: ThreadVariantProps) {
-  const thread = () => props.row.thread;
-  const selected = () => isRowSelected(thread().id);
-  const isEditing = () => renaming() === thread().id;
-  const bright = () => isTitleBright(props.row, selected(), props.moreOpen);
-  // Suppresses the mouseUp `onParentPress` from the same click that blurred `RenameLineInput` on this card.
-  let suppressParentPress = false;
-
-  /** Unified whole-row click for a parent card: open+expand if unselected & collapsed, toggle if already selected, keep expanded when switching back. */
-  const onParentPress = () => {
-    if (isEditing()) return;
-    if (suppressParentPress) {
-      suppressParentPress = false;
-      return;
-    }
-    const wasSelected = selected();
-    const id = thread().id;
-    openThread(id);
-    if (wasSelected) {
-      toggleThreadChildren(id);
-    } else if (!props.row.expanded) {
-      expandThreadChildren(id);
-    }
-  };
-
   const collapsedRunning = () => (!props.row.expanded ? props.row.childSummary.running : 0);
   const collapsedFailed = () =>
     !props.row.expanded && props.row.status.kind !== "failed" ? props.row.childSummary.failed : 0;
@@ -818,184 +669,187 @@ function ParentThreadRow(props: ThreadVariantProps) {
 
   return (
     <View
-      class={`group relative justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
-        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-      }`}
-      style={{ paddingLeft: ROW_START, minHeight: sidebar().parentHeight }}
-      onMouseEnter={() => props.onHoveredChange(true)}
-      onMouseLeave={() => {
-        props.onHoveredChange(false);
-        suppressParentPress = false;
-      }}
+      class="relative mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2"
+      accessibilityLabel={foldLabel()}
+      tooltip={props.isEditing ? undefined : <SidebarEdgeTooltip text={foldLabel()} />}
     >
-      {/* Full-card hit layer underneath line1/line2 so card padding and inter-line gap trigger onParentPress without swallowing sibling controls or AX nodes. */}
-      <View class="absolute inset-0 rounded-lg" accessibilityElementsHidden onPress={onParentPress} />
-      <ThreadLine1
-        row={props.row}
-        compact={false}
-        parent
-        child={false}
-        selected={selected()}
-        bright={bright()}
-        isEditing={isEditing()}
-        hovered={props.hovered}
-        moreOpen={props.moreOpen}
-        onMoreOpenChange={props.onMoreOpenChange}
-        onPrimaryPress={onParentPress}
-        onRenameBlurExit={() => {
-          if (props.hovered) suppressParentPress = true;
-        }}
-      />
-      {/* Second wrapped line inside the unified parent card: chevron center aligns with 16px tree line, right badges align with line-1 StatusSlot, whole line triggers onParentPress with tooltip outside sidebar right edge. */}
-      <View
-        class="relative mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2"
-        accessibilityLabel={foldLabel()}
-        tooltip={isEditing() ? undefined : <SidebarEdgeTooltip text={foldLabel()} />}
-        onPress={onParentPress}
-      >
-        <View class="min-w-0 flex-1 flex-row items-center gap-1">
-          <Chevron
-            open={props.row.expanded}
-            size={12}
-            tint="text-faint group-hover:text-muted-foreground"
-            class="shrink-0"
-          />
-          <View class="shrink-0 flex-row items-center gap-0.5">
-            <Icon name="subThread" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
-            <Text class={`shrink-0 ${uiText(11.5, 400, 16)} tabular-nums text-faint group-hover:text-muted-foreground`}>
-              {String(props.row.childCount)}
-            </Text>
-          </View>
-          <If when={props.row.showModelLine}>
-            <View class="ml-1.5 min-w-0 flex-1 flex-row items-center gap-1">
-              <View class="h-3 w-3 shrink-0 items-center justify-center">
-                <ProviderIcon provider={thread().model.provider} size={12} />
-              </View>
-              <If when={!modelNamePending(thread().model)}>
-                <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
-                  {modelDisplayName(thread().model)}
-                </Text>
-              </If>
-              <If when={props.row.parentArchived}>
-                <Icon name="archive" size={12} class="shrink-0 text-faint" />
-              </If>
-            </View>
-          </If>
+      <View class="min-w-0 flex-1 flex-row items-center gap-1">
+        <Chevron
+          open={props.row.expanded}
+          size={12}
+          tint="text-faint group-hover:text-muted-foreground"
+          class="shrink-0"
+        />
+        <View class="shrink-0 flex-row items-center gap-0.5">
+          <Icon name="subThread" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
+          <Text class={`shrink-0 ${uiText(11.5, 400, 16)} tabular-nums text-faint group-hover:text-muted-foreground`}>
+            {String(props.row.childCount)}
+          </Text>
         </View>
-        <If when={hasCollapsedBadges()}>
-          <View class="min-w-[14px] shrink-0 flex-row items-center justify-center gap-1.5">
-            <If when={collapsedRunning() > 0}>
-              <View class="flex-row items-center gap-0.5">
-                <Icon name="inProgress" size={12} class="text-primary" />
-                <If when={collapsedRunning() >= 2}>
-                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-primary`}>{String(collapsedRunning())}</Text>
-                </If>
-              </View>
+        <If when={props.row.showModelLine}>
+          <View class="ml-1.5 min-w-0 flex-1 flex-row items-center gap-1">
+            <View class="h-3 w-3 shrink-0 items-center justify-center">
+              <ProviderIcon provider={thread().model.provider} size={12} />
+            </View>
+            <If when={!modelNamePending(thread().model)}>
+              <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11.5, 400, 16)} text-faint`}>
+                {modelDisplayName(thread().model)}
+              </Text>
             </If>
-            <If when={collapsedFailed() > 0}>
-              <View class="flex-row items-center gap-0.5">
-                <Icon name="warning" size={12} class="text-destructive" />
-                <If when={collapsedFailed() >= 2}>
-                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-destructive`}>
-                    {String(collapsedFailed())}
-                  </Text>
-                </If>
-              </View>
-            </If>
-            <If when={collapsedUnread() > 0}>
-              <View class="flex-row items-center gap-0.5">
-                <Icon name="check" size={12} class="text-success" />
-                <If when={collapsedUnread() >= 2}>
-                  <Text class={`${uiText(11, 500, 16)} tabular-nums text-success`}>{String(collapsedUnread())}</Text>
-                </If>
-              </View>
+            <If when={props.row.parentArchived}>
+              <Icon name="archive" size={12} class="shrink-0 text-faint" />
             </If>
           </View>
         </If>
       </View>
+      <If when={hasCollapsedBadges()}>
+        <View class="min-w-[14px] shrink-0 flex-row items-center justify-center gap-1.5">
+          <If when={collapsedRunning() > 0}>
+            <View class="flex-row items-center gap-0.5">
+              <Icon name="inProgress" size={12} class="text-primary" />
+              <If when={collapsedRunning() >= 2}>
+                <Text class={`${uiText(11, 500, 16)} tabular-nums text-primary`}>{String(collapsedRunning())}</Text>
+              </If>
+            </View>
+          </If>
+          <If when={collapsedFailed() > 0}>
+            <View class="flex-row items-center gap-0.5">
+              <Icon name="warning" size={12} class="text-destructive" />
+              <If when={collapsedFailed() >= 2}>
+                <Text class={`${uiText(11, 500, 16)} tabular-nums text-destructive`}>{String(collapsedFailed())}</Text>
+              </If>
+            </View>
+          </If>
+          <If when={collapsedUnread() > 0}>
+            <View class="flex-row items-center gap-0.5">
+              <Icon name="check" size={12} class="text-success" />
+              <If when={collapsedUnread() >= 2}>
+                <Text class={`${uiText(11, 500, 16)} tabular-nums text-success`}>{String(collapsedUnread())}</Text>
+              </If>
+            </View>
+          </If>
+        </View>
+      </If>
     </View>
   );
 }
 
-/** Pinned or parent-archived child thread without visible descendants. */
-function StandaloneModelRow(props: ThreadVariantProps) {
+/** The card is the only navigation button. Its sibling actions never dispatch a press to it. */
+function ThreadCard(props: {
+  row: ThreadSidebarRow;
+  variant: ThreadRowVariant;
+  hovered: boolean;
+  onHoveredChange: (next: boolean) => void;
+  moreOpen: boolean;
+  onMoreOpenChange: (open: boolean) => void;
+}) {
   const thread = () => props.row.thread;
+  const title = () => thread().title || untitledSession();
   const selected = () => isRowSelected(thread().id);
-  const isEditing = () => renaming() === thread().id;
-  const bright = () => isTitleBright(props.row, selected(), props.moreOpen);
+  const parent = () => props.variant === "parent";
+  const child = () => props.variant === "child";
+  const compact = () => child() || props.variant === "standaloneModel";
+  const primaryLabel = () =>
+    [title(), props.row.status.badge, parent() ? foldButtonLabel(props.row) : null]
+      .filter(Boolean)
+      .join(activeLocale() === "en" ? ", " : "，");
+  const cardClass = () =>
+    `justify-center rounded-lg pr-2 ${selected() || props.moreOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+  const cardStyle = () => {
+    const density = sidebar();
+    const heights = {
+      child: density.childHeight,
+      parent: density.parentHeight,
+      standaloneModel: density.modelHeight,
+      leaf: density.minHeight,
+    };
+    return { paddingLeft: child() ? 8 : ROW_START, minHeight: heights[props.variant] };
+  };
 
-  return (
-    <View
-      class={`group justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
-        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-      }`}
-      style={{ paddingLeft: ROW_START, minHeight: sidebar().modelHeight }}
-      onMouseEnter={() => props.onHoveredChange(true)}
-      onMouseLeave={() => props.onHoveredChange(false)}
+  const activate = () => {
+    const id = thread().id;
+    if (!parent()) return openThread(id);
+    const wasSelected = selected();
+    batch(() => {
+      openThread(id);
+      if (wasSelected) toggleThreadChildren(id);
+      else if (!props.row.expanded) expandThreadChildren(id);
+    });
+  };
+
+  const secondLine = (editing: boolean) => (
+    <If
+      when={parent()}
+      else={
+        <If when={compact()}>
+          <ModelLine thread={thread()} parentArchived={props.row.parentArchived} />
+        </If>
+      }
     >
-      <View
-        class="absolute inset-0"
-        accessibilityElementsHidden
-        onPress={() => !isEditing() && openThread(thread().id)}
-      />
-      <ThreadLine1
-        row={props.row}
-        compact
-        parent={false}
-        child={false}
-        selected={selected()}
-        bright={bright()}
-        isEditing={isEditing()}
-        hovered={props.hovered}
-        moreOpen={props.moreOpen}
-        onMoreOpenChange={props.onMoreOpenChange}
-        onPrimaryPress={() => openThread(thread().id)}
-      />
-      <View class="mt-0.5">
-        <ModelLine
-          thread={thread()}
-          parentArchived={props.row.parentArchived}
-          onPress={() => openThread(thread().id)}
-        />
-      </View>
-    </View>
+      <ParentSummaryLine row={props.row} isEditing={editing} />
+    </If>
   );
-}
-
-/** Ordinary single-line top-level thread. */
-function LeafThreadRow(props: ThreadVariantProps) {
-  const thread = () => props.row.thread;
-  const selected = () => isRowSelected(thread().id);
-  const isEditing = () => renaming() === thread().id;
-  const bright = () => isTitleBright(props.row, selected(), props.moreOpen);
 
   return (
     <View
-      class={`group justify-center rounded-lg pr-2 hover:bg-sidebar-accent ${
-        selected() || props.moreOpen ? "bg-sidebar-accent" : ""
-      }`}
-      style={{ paddingLeft: ROW_START, minHeight: sidebar().minHeight }}
+      class={`group relative ${child() ? "ml-[24px]" : ""}`}
       onMouseEnter={() => props.onHoveredChange(true)}
       onMouseLeave={() => props.onHoveredChange(false)}
     >
-      <View
-        class="absolute inset-0"
-        accessibilityElementsHidden
-        onPress={() => !isEditing() && openThread(thread().id)}
-      />
-      <ThreadLine1
-        row={props.row}
-        compact={false}
-        parent={false}
-        child={false}
-        selected={selected()}
-        bright={bright()}
-        isEditing={isEditing()}
-        hovered={props.hovered}
-        moreOpen={props.moreOpen}
-        onMoreOpenChange={props.onMoreOpenChange}
-        onPrimaryPress={() => openThread(thread().id)}
-      />
+      {/* Remove the navigation target while editing so the click that blurs the input cannot also fold the row. */}
+      <If
+        when={renaming() === thread().id}
+        else={
+          <>
+            <Button
+              accessibilityLabel={primaryLabel()}
+              selected={selected()}
+              expanded={parent() ? props.row.expanded : undefined}
+              onPress={activate}
+              class={`${cardClass()} active:bg-sidebar-foreground/10`}
+              style={cardStyle()}
+            >
+              <View
+                class="min-w-0 flex-row items-center gap-1.5"
+                style={{ minHeight: compact() ? 20 : parent() ? 22 : sidebar().minHeight }}
+              >
+                <TitleLabel
+                  title={title()}
+                  projectName={props.row.projectName}
+                  child={child()}
+                  parentHeader={parent()}
+                  bright={isTitleBright(props.row, selected(), props.moreOpen)}
+                />
+                <StatusSlot
+                  status={props.row.status}
+                  pinned={thread().pinnedAt !== null}
+                  hovered={props.hovered}
+                  moreOpen={props.moreOpen}
+                />
+              </View>
+              {secondLine(false)}
+            </Button>
+            <RowHoverActions
+              thread={thread()}
+              title={title()}
+              topRow={props.row.level === 0}
+              twoLines={props.variant !== "leaf"}
+              moreOpen={props.moreOpen}
+              onMoreOpenChange={props.onMoreOpenChange}
+            />
+          </>
+        }
+      >
+        <View class={cardClass()} style={cardStyle()}>
+          <View
+            class="flex-row items-center"
+            style={{ minHeight: compact() ? 20 : parent() ? 24 : sidebar().minHeight }}
+          >
+            <RenameLineInput threadId={thread().id} initialTitle={thread().title} compact={compact()} />
+          </View>
+          {secondLine(true)}
+        </View>
+      </If>
     </View>
   );
 }
@@ -1003,8 +857,6 @@ function LeafThreadRow(props: ThreadVariantProps) {
 function ThreadRow(props: { row: ThreadSidebarRow }) {
   const thread = () => props.row.thread;
   const isEditing = () => renaming() === thread().id;
-  // Mount each structural variant once and update its props in place so clicking, selecting, hovering, or folding
-  // never tears down and recreates the native view subtree.
   const variant = computed<ThreadRowVariant>(() => {
     if (props.row.level > 0) return "child";
     if (props.row.childCount > 0) return "parent";
@@ -1017,55 +869,18 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   effect(() => {
     if (renaming() === thread().id) moreOpen.set(false);
   });
-  effect(() => {
-    variant();
-    untracked(() => hovered.set(false));
-  });
 
-  const renderVariant = () => {
-    switch (variant()) {
-      case "child":
-        return (
-          <ChildThreadRow
-            row={props.row}
-            hovered={hovered()}
-            onHoveredChange={hovered.set}
-            moreOpen={moreOpen()}
-            onMoreOpenChange={moreOpen.set}
-          />
-        );
-      case "parent":
-        return (
-          <ParentThreadRow
-            row={props.row}
-            hovered={hovered()}
-            onHoveredChange={hovered.set}
-            moreOpen={moreOpen()}
-            onMoreOpenChange={moreOpen.set}
-          />
-        );
-      case "standaloneModel":
-        return (
-          <StandaloneModelRow
-            row={props.row}
-            hovered={hovered()}
-            onHoveredChange={hovered.set}
-            moreOpen={moreOpen()}
-            onMoreOpenChange={moreOpen.set}
-          />
-        );
-      case "leaf":
-        return (
-          <LeafThreadRow
-            row={props.row}
-            hovered={hovered()}
-            onHoveredChange={hovered.set}
-            moreOpen={moreOpen()}
-            onMoreOpenChange={moreOpen.set}
-          />
-        );
-    }
-  };
+  // NSH Button's onPressDown has no button or modifiers. Leave navigation on
+  // the confirmed press so cancelled and context-menu clicks never switch.
+  const hoverTarget = computed(() =>
+    hovered() && !isEditing() && !moreOpen() && !isRowSelected(thread().id) ? thread().id : null,
+  );
+  effect(() => {
+    const id = hoverTarget();
+    if (!id) return;
+    const timer = setTimeout(() => prefetchConversation(id), 75);
+    cleanup(() => clearTimeout(timer));
+  });
 
   return (
     <RowContextMenu
@@ -1078,7 +893,14 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
             paddingBottom: sidebar().inset + (variant() === "child" && props.row.isLastChild ? 6 : 0),
           }}
         >
-          {renderVariant()}
+          <ThreadCard
+            row={props.row}
+            variant={variant()}
+            hovered={hovered()}
+            onHoveredChange={hovered.set}
+            moreOpen={moreOpen()}
+            onMoreOpenChange={moreOpen.set}
+          />
           <If when={variant() === "parent" && props.row.expanded}>
             <View
               class="absolute bottom-0 left-[16px] w-px bg-sidebar-border"
@@ -1179,13 +1001,15 @@ function Row(props: { row: SidebarRow; first: boolean }) {
 }
 
 export function ThreadList() {
+  // A read cursor advance keeps both collections by reference.
+  const completed = computed(() => sidebarActivity().unreadCompleted);
+  const failed = computed(() => sidebarActivity().unreadFailed);
   const rows = computed(() => {
-    const act = sidebarActivity();
-    const unreadFailed = act.unreadFailed.size > 0 ? new Set(act.unreadFailed.keys()) : undefined;
+    const unreadFailed = failed().size > 0 ? new Set(failed().keys()) : undefined;
     return buildSidebar(orchestration(), {
       ...folds(),
       mode: sidebarMode(),
-      unreadCompleted: act.unreadCompleted,
+      unreadCompleted: completed(),
       unreadFailed,
       seenFailures: seenFailures(),
       seenSince: SEEN_SINCE,

@@ -130,6 +130,19 @@ function useChange(thread: () => Thread, path: string) {
 export function renderFileArea({ tab }: ViewContext) {
   if (tab.kind === "external")
     return <MediaViewer standalone tab={tab} source={{ kind: "external", previewSessionId: tab.previewSessionId }} />;
+  if ("key" in tab && tab.liveRevision && tab.key.resource.kind === "workspace_file" && !tab.key.resource.digest)
+    return (
+      <MediaViewer
+        standalone
+        tab={tab}
+        source={{
+          kind: "workspace",
+          path: tab.key.resource.repoPath,
+          workspaceId: tab.key.resource.workspaceId,
+          revision: tab.liveRevision,
+        }}
+      />
+    );
   if ("key" in tab && (tab.key.resource.kind !== "workspace_file" || tab.key.resource.digest))
     return <MediaViewer standalone tab={tab} source={{ kind: "resource", resource: tab.key.resource }} />;
   return (

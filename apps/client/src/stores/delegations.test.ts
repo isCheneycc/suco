@@ -13,6 +13,7 @@ import {
   taskElapsedMs,
   taskErrorProvider,
   taskSummaryFolder,
+  taskSummaryBinding,
 } from "./delegations.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
@@ -345,6 +346,24 @@ test("deleted child summaries keep the actual inherited, isolated or cross-proje
   const explicit = { ...shared, workspaceMode: "worktree" as const, workspaceId: isolated.id };
   assert.equal(taskSummaryFolder(current, shared), "/inherited");
   assert.equal(taskSummaryFolder(current, explicit), "/isolated");
+  assert.deepEqual(taskSummaryBinding(current, explicit), {
+    threadId: undefined,
+    folder: "/isolated",
+    workspacePath: "/isolated",
+    assetWorkspaceId: "isolated",
+    recordedOnly: false,
+  });
+  const removed = {
+    ...current,
+    workspaces: new Map([[isolated.id, { ...isolated, deliveryState: "removed" as const }]]),
+  };
+  assert.deepEqual(taskSummaryBinding(removed, explicit), {
+    threadId: undefined,
+    folder: null,
+    workspacePath: "/isolated",
+    assetWorkspaceId: "isolated",
+    recordedOnly: true,
+  });
   workspaces.delete(isolated.id);
   assert.equal(taskSummaryFolder(current, explicit), null);
   const cross = { ...current, threads: new Map([[parent.id, { ...parent, projectId: "elsewhere" }]]) };

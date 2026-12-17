@@ -4,6 +4,7 @@ import type { Density, DensitySettings, DensitySurface } from "./density.ts";
 import { type FavoriteModel, parseFavorites } from "./favoriteModels.ts";
 import { tr } from "./i18n.ts";
 import { type AppLocale, DEFAULT_LANGUAGE, type LanguagePreference, parseLanguageOverride } from "./locale.ts";
+import { type ModelPickerTab, parseModelPickerTab } from "./modelPickerTab.ts";
 import { parseProviderEfforts, type ProviderEfforts } from "./providerEfforts.ts";
 import type { SidebarMode } from "./sidebarModel.ts";
 import { type AccentId, DEFAULT_ACCENT, parseAccentOverride } from "./theme.ts";
@@ -84,6 +85,7 @@ export interface UiRuntime {
   collapsedGroups: readonly string[];
   expandedThreads: readonly string[];
   favoriteModels: readonly FavoriteModel[];
+  modelPickerTab: ModelPickerTab | null;
   providerEfforts: ProviderEfforts;
   /** Only for environments without a data directory. Otherwise theme.json is independent. */
   customTheme?: string;
@@ -245,6 +247,7 @@ export function parseUiState(value: unknown, defaults = UI_DEFAULTS) {
     collapsedGroups: strings(saved.collapsedGroups),
     expandedThreads: strings(saved.expandedThreads),
     favoriteModels: parseFavorites(saved.favoriteModels),
+    modelPickerTab: parseModelPickerTab(saved.modelPickerTab),
     providerEfforts: parseProviderEfforts(saved.providerEfforts),
   };
   if (typeof saved.customTheme === "string" && saved.customTheme) runtime.customTheme = saved.customTheme;
@@ -309,6 +312,7 @@ export function serializeUiState(overrides: UiOverrides, runtime: UiRuntime): st
     collapsedGroups: collapsedGroups.length ? collapsedGroups : undefined,
     expandedThreads: expandedThreads.length ? expandedThreads : undefined,
     favoriteModels: favoriteModels.length ? favoriteModels : undefined,
+    modelPickerTab: runtime.modelPickerTab ?? undefined,
     providerEfforts: Object.keys(providerEfforts).length ? providerEfforts : undefined,
     customTheme: customTheme || undefined,
   });

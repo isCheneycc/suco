@@ -51,7 +51,14 @@ export function pinSecondPress(event: PressEvent) {
   return true;
 }
 
-export function openFile(sourceThreadId: string, path: string, event?: PressEvent, line?: number, diff = false) {
+export function openFile(
+  sourceThreadId: string,
+  path: string,
+  event?: PressEvent,
+  line?: number,
+  diff = false,
+  pinned = false,
+) {
   const w = binding(sourceThreadId);
   const owner = ownerId();
   const resource = w && workspaceTarget(w, path.replace(/^\.\//, "").normalize("NFC"));
@@ -64,7 +71,7 @@ export function openFile(sourceThreadId: string, path: string, event?: PressEven
   const press = event?.clickCount
     ? { key: JSON.stringify([owner, w.id, resource.repoPath]), pagePosition: event.pagePosition, time: Date.now() }
     : null;
-  const pin = event?.modifiers.shift || (press && doublePress(previous, press));
+  const pin = pinned || event?.modifiers.shift || (press && doublePress(previous, press));
   showWorkbenchTab(
     { kind: "file", sourceThreadId, key, ...(line ? { line } : {}), ...(diff ? { mode: "diff" } : {}) },
     !pin,
@@ -74,14 +81,20 @@ export function openFile(sourceThreadId: string, path: string, event?: PressEven
   return true;
 }
 
-export function openAttachment(sourceThreadId: string, resource: ResourceRef, pinned = false, tool = false) {
+export function openAttachment(
+  sourceThreadId: string,
+  resource: ResourceRef,
+  pinned = false,
+  tool = false,
+  liveRevision?: string,
+) {
   const w = binding(sourceThreadId);
   if (!w || !ownerId() || w.environmentId !== resource.environmentId) {
     showToast(t("workbench.noAccessFile"), { tone: "error" });
     return false;
   }
   const key = { environmentId: w.environmentId, workspaceId: w.id, checkoutId: w.checkoutId, resource };
-  showWorkbenchTab({ kind: "file", sourceThreadId, key, tool }, !pinned);
+  showWorkbenchTab({ kind: "file", sourceThreadId, key, tool, ...(liveRevision ? { liveRevision } : {}) }, !pinned);
   return true;
 }
 
