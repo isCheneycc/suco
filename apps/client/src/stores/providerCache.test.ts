@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo, ProviderSnapshot } from "@suco/protocol";
 import {
+  classifyProviderCacheLoad,
   effectiveModelProviders,
   EMPTY_PROVIDER_CACHE,
   isProviderRejectedByLive,
@@ -20,7 +21,6 @@ const CAPS: ProviderSnapshot["capabilities"] = {
   contextBreakdown: false,
   promptSuggestions: false,
   ultracode: false,
-  skillPrefix: "$",
   directGoalClear: true,
   accent: "foreground",
   mcpStatus: true,
@@ -90,7 +90,7 @@ describe("providerCache SWR store", () => {
     assert.equal(PROVIDER_CACHE_STORAGE_KEY, "suco.providerCache");
     assert.deepEqual(parseProviderCache(null), EMPTY_PROVIDER_CACHE);
     assert.deepEqual(parseProviderCache("{bad"), EMPTY_PROVIDER_CACHE);
-    assert.deepEqual(parseProviderCache(JSON.stringify({ schemaVersion: 2, providers: [] })), EMPTY_PROVIDER_CACHE);
+    assert.deepEqual(parseProviderCache(JSON.stringify({ schemaVersion: 3, providers: [] })), EMPTY_PROVIDER_CACHE);
 
     const live = [
       snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS),
@@ -99,7 +99,7 @@ describe("providerCache SWR store", () => {
     const merged = mergeLiveIntoProviderCache(EMPTY_PROVIDER_CACHE, live, []);
     const raw = serializeProviderCache(merged);
     const decoded = JSON.parse(raw) as Record<string, unknown>;
-    assert.equal(decoded.schemaVersion, 1);
+    assert.equal(decoded.schemaVersion, 2);
     assert.equal("version" in decoded, false);
     const parsed = parseProviderCache(raw);
     assert.deepEqual(parsed, merged);
@@ -108,7 +108,7 @@ describe("providerCache SWR store", () => {
 
     // Partial corruption: invalid entry skipped, valid entry preserved.
     const corrupted = JSON.stringify({
-      schemaVersion: 1,
+      schemaVersion: 2,
       providers: [
         { provider: "codex", displayName: "Codex", capabilities: CAPS, models: CODEX_MODELS },
         { provider: "broken", displayName: 123, models: [] },
@@ -133,16 +133,95 @@ describe("providerCache SWR store", () => {
     const badJson = parseProviderCacheStorage("{bad");
     assert.equal(badJson.status, "invalid_format");
 
-    const badProviders = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 1, providers: "none" }));
+    const badProviders = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 2, providers: "none" }));
     assert.equal(badProviders.status, "invalid_format");
 
-    const newer = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 2, providers: [], defaultModel: null }));
-    assert.deepEqual(newer, {
+    const older = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 1, providers: [], defaultModel: null }));
+    assert.deepEqual(older, {
       status: "unsupported_version",
-      found: 2,
-      supported: 1,
+      found: 1,
+      supported: 2,
       data: EMPTY_PROVIDER_CACHE,
     });
+
+    const newer = parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [], defaultModel: null }));
+    assert.deepEqual(newer, {
+      status: "unsupported_version",
+      found: 3,
+      supported: 2,
+      data: EMPTY_PROVIDER_CACHE,
+    });
+  });
+
+  test("classifyProviderCacheLoad rebuilds stale v1 cache without blocking writes, and blocks writes on newer v3 cache", () => {
+    const staleV1 = classifyProviderCacheLoad(
+      parseProviderCacheStorage(
+        JSON.stringify({
+          schemaVersion: 1,
+          providers: [{ provider: "antigravity", displayName: "Antigravity", capabilities: CAPS, models: AG_MODELS }],
+          defaultModel: null,
+        }),
+      ),
+    );
+    assert.deepEqual(staleV1, {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: false,
+      awaitingRebuild: true,
+      loadedSerialized: "",
+    });
+
+    const futureV3 = classifyProviderCacheLoad(
+      parseProviderCacheStorage(JSON.stringify({ schemaVersion: 3, providers: [], defaultModel: null })),
+    );
+    assert.deepEqual(futureV3, {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: true,
+      awaitingRebuild: false,
+      loadedSerialized: "",
+    });
+
+    const invalid = classifyProviderCacheLoad(parseProviderCacheStorage("{bad"));
+    assert.deepEqual(invalid, {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: false,
+      awaitingRebuild: true,
+      loadedSerialized: "",
+    });
+
+    const missing = classifyProviderCacheLoad(parseProviderCacheStorage(null));
+    assert.deepEqual(missing, {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: false,
+      awaitingRebuild: false,
+      loadedSerialized: "",
+    });
+  });
+
+  test("resolveHomeDefaultModel normalizes legacy effort on settings.defaultModel to null", () => {
+    const legacySettingsDefault = {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      effort: "high" as const,
+      effortInherited: true,
+      speed: null,
+      ultracode: false,
+    };
+    const checking = [snapshot("antigravity", "Antigravity", { state: "checking" }, null)];
+    assert.deepEqual(
+      resolveHomeDefaultModel({
+        settingsDefault: legacySettingsDefault,
+        live: checking,
+        cache: EMPTY_PROVIDER_CACHE,
+        disabledProviders: [],
+      }),
+      {
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        effort: null,
+        speed: null,
+        ultracode: false,
+      },
+    );
   });
 
   test("serves cached models while connecting or checking, and immediately withdraws on live failure or disable", () => {

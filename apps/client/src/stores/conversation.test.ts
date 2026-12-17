@@ -21,7 +21,6 @@ import {
   conversationRows,
   findRows,
   fromHistory,
-  isQueueEntrySkillMismatch,
   prependHistory,
   queueRestoreBatches,
   queueRows,
@@ -380,8 +379,17 @@ describe("conversation", () => {
     );
     state = applyConversationEvent(
       state,
-      event("turn.started", { threadId: "t1", turnId: "a", nativeTurnId: "n", startedAt: 150 }),
+      event("turn.started", {
+        threadId: "t1",
+        turnId: "a",
+        nativeTurnId: "n",
+        startedAt: 150,
+        appliedEffort: "medium",
+        effortSource: "known_default",
+      }),
     );
+    assert.equal(state.turns.get("a")!.appliedEffort, "medium");
+    assert.equal(state.turns.get("a")!.effortSource, "known_default");
     state = applyConversationEvent(state, event("request.opened", { request: request("r", "a", 2) }));
     state = applyConversationEvent(
       state,
@@ -941,6 +949,7 @@ const queued = (id: string, position: number, patch: Partial<QueueEntry> = {}): 
   resources: [],
   position,
   steering: false,
+  preparing: false,
   pausedAt: null,
   pauseReason: null,
   origin: "user",
@@ -1377,6 +1386,7 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       references: [],
       position: 1,
       steering: false,
+      preparing: false,
       pausedAt: null,
       pauseReason: null,
       origin: "user",
@@ -1483,18 +1493,30 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     );
   });
 
-  test("V3: classifyHeldQueue separates skill-provider-blocked entries from resumable ones and detects switch-back", () => {
-    const agySkillEntry: QueueEntry = {
-      id: "q-agy",
+  test("classifyHeldQueue and queueRows surface preparing and skill_unavailable entries cleanly", () => {
+    const preparingEntry: QueueEntry = queued("q-prep", 1, { preparing: true });
+    const waitingEntry: QueueEntry = queued("q-wait", 2);
+    const prepRows = queueRows([waitingEntry, preparingEntry]);
+    assert.deepEqual(
+      prepRows.map((r) => (r.kind === "queued" ? [r.entry.id, r.status] : [r.kind])),
+      [
+        ["q-prep", "preparing"],
+        ["q-wait", "next"],
+      ],
+    );
+
+    const skillUnavailableEntry: QueueEntry = {
+      id: "q-unavail",
       threadId: "t1",
-      text: "/quick-note 待发送",
+      text: "$quick-note 待发送",
       resources: [],
       references: [],
-      skills: [{ start: 0, end: 11, name: "quick-note", invocation: { kind: "skill", provider: "antigravity" } }],
+      skills: [{ start: 0, end: 11, name: "quick-note", identity: `file:${"a".repeat(32)}` }],
       position: 1,
       steering: false,
+      preparing: false,
       pausedAt: 10,
-      pauseReason: "skill_provider_changed",
+      pauseReason: "skill_unavailable",
       origin: "user",
       taskId: null,
       generation: null,
@@ -1502,7 +1524,7 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       createdAt: 1,
     };
     const plainPaused: QueueEntry = {
-      ...agySkillEntry,
+      ...skillUnavailableEntry,
       id: "q-plain",
       text: "hello",
       skills: [],
@@ -1510,41 +1532,29 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       pauseReason: "stopped",
     };
 
-    // Thread switched to Codex -> agySkillEntry is blocked (resumable empty -> hide dead Resume button)
-    assert.equal(isQueueEntrySkillMismatch(agySkillEntry, "codex"), true);
-    const blockedOnly = classifyHeldQueue([agySkillEntry], "codex", "ask");
-    assert.equal(blockedOnly.resumable.length, 0);
+    const heldOnly = classifyHeldQueue([skillUnavailableEntry], "ask");
     assert.deepEqual(
-      blockedOnly.skillBlocked.map((e) => e.id),
-      ["q-agy"],
+      heldOnly.resumable.map((e) => e.id),
+      ["q-unavail"],
     );
-    assert.equal(blockedOnly.blockedProvider, "antigravity");
+    assert.deepEqual(
+      heldOnly.skillUnavailable.map((e) => e.id),
+      ["q-unavail"],
+    );
 
-    // Mixed queue on Codex -> plainPaused is resumable, agySkillEntry remains blocked
-    const mixed = classifyHeldQueue([agySkillEntry, plainPaused], "codex", "ask");
+    const mixed = classifyHeldQueue([skillUnavailableEntry, plainPaused], "ask");
     assert.deepEqual(
       mixed.resumable.map((e) => e.id),
-      ["q-plain"],
+      ["q-unavail", "q-plain"],
     );
     assert.deepEqual(
-      mixed.skillBlocked.map((e) => e.id),
-      ["q-agy"],
+      mixed.skillUnavailable.map((e) => e.id),
+      ["q-unavail"],
     );
 
-    // Thread switched back to Antigravity -> agySkillEntry becomes resumable again
-    assert.equal(isQueueEntrySkillMismatch(agySkillEntry, "antigravity"), false);
-    const switchedBack = classifyHeldQueue([agySkillEntry], "antigravity", "ask");
-    assert.deepEqual(
-      switchedBack.resumable.map((e) => e.id),
-      ["q-agy"],
-    );
-    assert.equal(switchedBack.skillBlocked.length, 0);
-
-    // R2-2: mixed queue resumeQueuePlan includes ONLY resumable entryIds and omits expectedPermissionMode
-    // from skill-blocked protected entries so a concurrent switch-back can never rebind their permissions.
-    const protectedBlocked: QueueEntry = {
-      ...agySkillEntry,
-      id: "q-agy-protected",
+    const protectedUnavailable: QueueEntry = {
+      ...skillUnavailableEntry,
+      id: "q-unavail-protected",
       expectedPermissionMode: "plan",
     };
     const codexThread = {
@@ -1553,11 +1563,12 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       permissionMode: "ask",
     } as never;
     const threads = new Map([["t1", codexThread]]);
-    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [protectedBlocked, plainPaused]]]) }, "t1"), {
-      entryIds: ["q-plain"],
-    });
-    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [protectedBlocked]]]) }, "t1"), {
-      entryIds: [],
-    });
+    assert.deepEqual(
+      resumeQueuePlan({ threads, queues: new Map([["t1", [protectedUnavailable, plainPaused]]]) }, "t1"),
+      {
+        entryIds: ["q-unavail-protected", "q-plain"],
+        expectedPermissionMode: "ask",
+      },
+    );
   });
 });

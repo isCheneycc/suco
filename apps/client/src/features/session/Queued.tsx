@@ -5,10 +5,9 @@ import { Button as BaseButton } from "nsh/base";
 import type { QueueEntry } from "@suco/protocol";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
-import { classifyHeldQueue, isQueueEntrySkillMismatch, type QueuedStatus } from "../../stores/conversation.ts";
-import { orchestration, providers } from "../../stores/host.ts";
+import { classifyHeldQueue, type QueuedStatus } from "../../stores/conversation.ts";
+import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
-import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
 import { editQueuedInComposer } from "./Composer.tsx";
@@ -94,7 +93,8 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   const model = () => workingModel(entry().threadId);
   const threadProvider = () => orchestration().threads.get(entry().threadId)?.model.provider;
   const activeTurn = () => orchestration().activeTurns.get(entry().threadId);
-  const skillMismatch = () => isQueueEntrySkillMismatch(entry(), threadProvider());
+  const skillUnavailable = () => entry().pauseReason === "skill_unavailable";
+  const skillCheckFailed = () => entry().pauseReason === "skill_check_failed";
   const canSteerActiveTurn = () => {
     const turn = activeTurn();
     if (!turn) return false;
@@ -104,15 +104,18 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
     } else if (turn.guest.model.provider !== guest.model.provider || turn.guest.model.model !== guest.model.model) {
       return false;
     }
-    return !isQueueEntrySkillMismatch(entry(), turn.model.provider);
+    return true;
   };
   const steering = () => props.status === "steering";
+  const preparing = () => props.status === "preparing";
   const status = () =>
     props.status === "steering"
       ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
-      : props.status === "paused" && skillMismatch()
-        ? t("queued.pausedSkillProviderChanged")
-        : statusText(props.status);
+      : props.status === "paused" && skillUnavailable()
+        ? t("queued.pausedSkillUnavailable")
+        : props.status === "paused" && skillCheckFailed()
+          ? t("queued.pausedSkillCheckFailed")
+          : statusText(props.status);
   return (
     <View class="group w-full min-w-0 gap-2">
       <UserMessage
@@ -127,10 +130,10 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
         waiting
       />
       <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
-        <If when={mine() && !steering() && !archived()}>
+        <If when={mine() && !steering() && !preparing() && !archived()}>
           <View
             class={`shrink-0 flex-row gap-1.5 ${
-              props.status === "paused" && skillMismatch()
+              props.status === "paused" && skillUnavailable()
                 ? "opacity-100"
                 : `opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`
             }`}
@@ -170,7 +173,12 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
         </View>
         <If
           when={
-            mine() && !steering() && !archived() && canSteerActiveTurn() && !isSlashCommand(entry().text)
+            mine() &&
+            !steering() &&
+            !preparing() &&
+            !archived() &&
+            canSteerActiveTurn() &&
+            !isSlashCommand(entry().text)
               ? model()
               : null
           }
@@ -192,16 +200,16 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
 }
 
 /**
- * The queue held after a stop, a Host restart, or a skill-provider switch: go on when resumable entries exist,
- * guide the user to switch back or edit when entries are blocked by `skill_provider_changed`, or clear the held
+ * The queue held after a stop, a Host restart, or an unavailable skill: go on when resumable entries exist,
+ * guide the user to edit or switch models when entries paused for `skill_unavailable`, or clear the held
  * messages the user queued (undoable: they come back held). A held task message stays; stopping its task withdraws it.
  */
 export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[] }) {
   const thread = () => orchestration().threads.get(props.threadId);
   const archived = () => (thread()?.archivedAt ?? null) !== null;
   const clearable = () => props.held.filter((e) => e.origin === "user");
-  const heldInfo = () => classifyHeldQueue(props.held, thread()?.model.provider, thread()?.permissionMode);
-  const firstBlockedUserEntry = () => heldInfo().skillBlocked.find((e) => e.origin === "user") ?? null;
+  const heldInfo = () => classifyHeldQueue(props.held, thread()?.permissionMode);
+  const firstSkillUnavailableUserEntry = () => heldInfo().skillUnavailable.find((e) => e.origin === "user") ?? null;
   const clear = async () => {
     const removed: QueueEntry[] = [];
     for (const e of clearable()) if (await removeQueued(props.threadId, e.id)) removed.push(e);
@@ -212,38 +220,14 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
   };
   const heldText = () => {
     const info = heldInfo();
-    if (info.skillBlocked.length > 0 && info.resumable.length === 0) {
-      if (info.blockedProvider) {
-        return tp(
-          "queued.heldSkillProviderChangedNamed.one",
-          "queued.heldSkillProviderChangedNamed.other",
-          info.skillBlocked.length,
-          { provider: providerDisplayName(info.blockedProvider, providers()) },
-        );
-      }
-      return tp(
-        "queued.heldSkillProviderChanged.one",
-        "queued.heldSkillProviderChanged.other",
-        info.skillBlocked.length,
-      );
-    }
     if (info.permissionChanged) {
       return tp("queued.heldPermissionChanged.one", "queued.heldPermissionChanged.other", props.held.length);
     }
-    if (info.skillBlocked.length > 0) {
-      if (info.blockedProvider) {
-        return tp(
-          "queued.heldSkillProviderChangedNamed.one",
-          "queued.heldSkillProviderChangedNamed.other",
-          info.skillBlocked.length,
-          { provider: providerDisplayName(info.blockedProvider, providers()) },
-        );
-      }
-      return tp(
-        "queued.heldSkillProviderChanged.one",
-        "queued.heldSkillProviderChanged.other",
-        info.skillBlocked.length,
-      );
+    if (info.skillUnavailable.length > 0) {
+      return tp("queued.heldSkillUnavailable.one", "queued.heldSkillUnavailable.other", info.skillUnavailable.length);
+    }
+    if (info.skillCheckFailed.length > 0) {
+      return tp("queued.heldSkillCheckFailed.one", "queued.heldSkillCheckFailed.other", info.skillCheckFailed.length);
     }
     return tp("queued.heldCount.one", "queued.heldCount.other", props.held.length);
   };
@@ -260,7 +244,7 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
             <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.resumeSending")}</Text>
           </BaseButton>
         </If>
-        <If when={heldInfo().resumable.length === 0 ? firstBlockedUserEntry() : null}>
+        <If when={firstSkillUnavailableUserEntry()}>
           {(blocked) => (
             <BaseButton
               accessibilityLabel={t("queued.edit")}

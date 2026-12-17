@@ -611,7 +611,23 @@
       "updateDone": "%{name} 更新完成",
       "updateFailed": "更新 %{name} 失败：%{error}",
       "updateErrorRow": "更新失败：%{error}",
-      "copiedUpdateCommand": "已复制更新命令"
+      "copiedUpdateCommand": "已复制更新命令",
+      "defaultEffortGroup": "默认推理强度",
+      "defaultEffortSubtitle": "新对话、@ 提及与委派未指定强度时生效；模型不支持所选档位时回退模型自身默认",
+      "followModelDefault": "跟随模型默认",
+      "modelOverrideSummary": {
+        "one": "已单独配置 %{count} 个模型",
+        "other": "已单独配置 %{count} 个模型"
+      },
+      "followProviderEffort": "跟随提供方（%{effort}）",
+      "followDefaultEffort": "跟随默认（%{effort}）",
+      "followDefault": "跟随默认",
+      "loadingModels": "正在读取模型…",
+      "clearOverrides": "清除覆盖",
+      "unlistedModelHint": "当前模型列表中未发现",
+      "effortProviderLabel": "%{name} 的默认推理强度",
+      "effortModelLabel": "%{name} 的默认推理强度",
+      "toggleModelOverridesA11y": "展开或折叠 %{name} 的模型默认推理强度"
     },
     "permissions": {
       "followDefault": "跟随默认",
@@ -1086,6 +1102,8 @@
     "modelParticipated": "参与过",
     "modelA11y": "%{name}，%{state}",
     "modelEffort": "推理强度 %{effort}",
+    "modelEffortMultiple": "多个强度",
+    "modelEffortDefault": "默认",
     "contextGroup": {
       "conversation": "对话",
       "tools": "工具与 Skills",
@@ -1625,7 +1643,6 @@
     "emptySkills": "当前没有可用 Skill",
     "commandsUnauthorized": "尚未登录，无法读取命令与 Skill：%{error}",
     "commandsLoadFailed": "命令列表加载失败：%{error}",
-    "leadingOnlyHint": "仅支持开头",
     "fileSearchFailed": "文件搜索失败：%{error}",
     "truncatedHint": "只显示部分结果，继续输入可以缩小范围",
     "tabSwitchMode": "Tab 切换模式",
@@ -1705,6 +1722,7 @@
     "reasoningEffort": "推理强度",
     "effortSliderA11y": "推理强度，当前为%{current}",
     "effortDefaultOption": "%{label}（默认）",
+    "effortCustomDefaultOption": "%{label}（自定义默认）",
     "speedOptionWithReason": "%{label}：%{reason}",
     "noAvailableProviders": "没有可用的提供方，请到设置 › 提供方开启",
     "openProviderSettingsA11y": "打开提供方设置",
@@ -1756,6 +1774,7 @@
     "undo": "撤销",
     "status": {
       "next": "这一轮结束后发送",
+      "preparing": "正在核对 Skill…",
       "waiting": "排队中",
       "paused": "已暂停"
     },
@@ -1779,14 +1798,15 @@
       "one": "权限已变更，%{count} 条待发消息已暂停，请确认后继续",
       "other": "权限已变更，%{count} 条待发消息已暂停，请确认后继续"
     },
-    "pausedSkillProviderChanged": "已暂停 · 模型已切换",
-    "heldSkillProviderChanged": {
-      "one": "模型已切换，%{count} 条含 Skill 的待发消息已暂停，请切回原模型或编辑重选",
-      "other": "模型已切换，%{count} 条含 Skill 的待发消息已暂停，请切回原模型或编辑重选"
+    "pausedSkillUnavailable": "已暂停 · Skill 不可用",
+    "heldSkillUnavailable": {
+      "one": "%{count} 条含 Skill 的待发消息已暂停，请编辑重选、切回原模型后继续，或清空",
+      "other": "%{count} 条含 Skill 的待发消息已暂停，请编辑重选、切回原模型后继续，或清空"
     },
-    "heldSkillProviderChangedNamed": {
-      "one": "模型已切换，%{count} 条含 %{provider} Skill 的待发消息已暂停，请切回 %{provider} 或编辑重选",
-      "other": "模型已切换，%{count} 条含 %{provider} Skill 的待发消息已暂停，请切回 %{provider} 或编辑重选"
+    "pausedSkillCheckFailed": "已暂停 · Skill 核对失败",
+    "heldSkillCheckFailed": {
+      "one": "%{count} 条待发消息未能核对 Skill，请检查模型或工作区状态后继续发送，或清空",
+      "other": "%{count} 条待发消息未能核对 Skill，请检查模型或工作区状态后继续发送，或清空"
     },
     "resumeSending": "继续发送",
     "clear": "清空"
@@ -1977,16 +1997,13 @@
     "skillUnavailable": "当前模型不可用，无法核对已选 Skill：%{error}",
     "skillMissing": "当前模型未找到 Skill「%{name}」（可能不可用或已停用），请重新选择或移除",
     "skillAmbiguous": "Skill「%{name}」无法确认是否与当前模型一致，请重新选择或移除",
-    "skillLeadingOnly": "当前模型仅支持在消息开头调用 Skill「%{name}」，请移到开头或移除",
-    "skillMoveToStart": "移到开头",
     "skillReselect": "重新选择",
     "skillReselectFilter": "筛选 Skill…",
     "skillRemove": "移除",
     "skillIssueCount": "（共 %{count} 项）",
     "skillLimitReached": "每条消息最多引用 %{max} 个 Skill",
     "skillTooMany": "当前已引用 %{count} 个 Skill（上限 %{max} 个），请先移除多余项后再发送",
-    "skillSendBlocked": "请先处理输入框中的 Skill 提示后再发送",
-    "skillLeadingOnlyToast": "当前模型仅支持在消息开头调用该 Skill，请先切回普通段落开头"
+    "skillSendBlocked": "请先处理输入框中的 Skill 提示后再发送"
   },
   "messageList": {
     "sideEmptyHint": "基于当前对话前文，默认不修改文件",

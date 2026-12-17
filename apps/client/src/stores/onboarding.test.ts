@@ -23,7 +23,6 @@ const DEFAULT_CAPABILITIES: ProviderSnapshot["capabilities"] = {
   contextBreakdown: false,
   promptSuggestions: false,
   ultracode: false,
-  skillPrefix: "/",
   directGoalClear: false,
   accent: "foreground",
   mcpStatus: true,

@@ -34,11 +34,8 @@ function sameSkills(
       x.start !== y.start ||
       x.end !== y.end ||
       x.name !== y.name ||
-      x.invocation.kind !== y.invocation.kind ||
-      (x.invocation.source ?? null) !== (y.invocation.source ?? null) ||
-      (x.invocation.kind === "skillFile" &&
-        y.invocation.kind === "skillFile" &&
-        x.invocation.path !== y.invocation.path)
+      (x.identity ?? null) !== (y.identity ?? null) ||
+      (x.source ?? null) !== (y.source ?? null)
     ) {
       return false;
     }

@@ -20,7 +20,16 @@ import {
   type ViewRef,
 } from "nsh";
 import { AlertDialog, Button, Slider } from "nsh/base";
-import type { Effort, ModelInfo, ModelSelection, PermissionMode, ProviderId, ProviderSnapshot } from "@suco/protocol";
+import {
+  resolveEffectiveDefaultEffort,
+  type EffectiveDefaultEffortSource,
+  type Effort,
+  type ModelInfo,
+  type ModelSelection,
+  type PermissionMode,
+  type ProviderId,
+  type ProviderSnapshot,
+} from "@suco/protocol";
 import {
   Icon,
   type IconName,
@@ -47,9 +56,10 @@ import {
   providerDisplayName,
 } from "../../stores/providerMeta.ts";
 import {
+  commitPreviewEffort,
   referenceModelForProvider,
-  resolveEffortForModel,
   resolveModelSwitchEffort,
+  titleDefaultEffort,
 } from "../../stores/providerEfforts.ts";
 import {
   favoriteModels,
@@ -150,17 +160,49 @@ function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | und
  * `ultrafast` two. Other tiers keep their label in the detail. */
 const SPEED_ICONS: Record<string, IconName> = { fast: "bolt", priority: "bolt", ultrafast: "bolts" };
 
+function effectiveDefaultFor(
+  provider: ProviderId,
+  info: ModelInfo | undefined,
+  modelId: string,
+  overrides: Readonly<Record<string, Effort>> = orchestration().settings.effortOverrides,
+  independentEffort = false,
+): { effort: Effort | null; source: EffectiveDefaultEffortSource } {
+  if (independentEffort) {
+    const effort = titleDefaultEffort(provider, info);
+    return { effort, source: effort !== null ? "provider_default" : "unspecified" };
+  }
+  return resolveEffectiveDefaultEffort({
+    provider,
+    model: info?.id ?? modelId,
+    resolvedModel: info?.resolvedModel,
+    modelKnown: info !== undefined,
+    efforts: info?.efforts ?? [],
+    defaultEffort: info?.defaultEffort ?? null,
+    defaultEffortSource: info?.defaultEffortSource ?? null,
+    overrides,
+  });
+}
+
 /** A model's name, and its effort and speed tier when set. */
 export function modelLabelParts(
   selection: ModelSelection,
   liveOnly = false,
+  independentEffort = false,
 ): {
   name: string;
   detail: string;
   speedIcon: IconName | null;
 } {
   const info = modelInfo(selection, liveOnly);
-  const effort = selection.effort ?? info?.defaultEffort ?? null;
+  const effort =
+    selection.effort ??
+    effectiveDefaultFor(
+      selection.provider,
+      info,
+      selection.model,
+      independentEffort ? {} : orchestration().settings.effortOverrides,
+      independentEffort,
+    ).effort;
   const speedIcon = selection.speed ? (SPEED_ICONS[selection.speed] ?? null) : null;
   const speed =
     selection.speed && !speedIcon
@@ -199,31 +241,57 @@ async function confirmExtraBilling(label: string): Promise<boolean> {
   });
 }
 
-/** Another model of a provider: effort follows per-provider memory and cross-provider inheritance; speed/cyber fit target. */
+/** Another model of a provider: effort follows settings overrides, per-provider memory and cross-provider inheritance; speed/cyber fit target. */
 export function withModel(
   s: ModelSelection,
   provider: ProviderId,
   model: string,
   liveOnly = false,
   preview?: { effort?: Effort; speed?: string | null; cyber?: string | null },
+  options?: { hideEffort?: boolean; independentEffort?: boolean },
 ): ModelSelection | null {
   const snapshots = liveOnly ? liveActiveProviders() : activeProviders();
   const next = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
   if (!next) return null;
+  const independentEffort = Boolean(options?.independentEffort);
   const currentInfo = modelInfo(s, liveOnly);
-  const currentEffort = s.effort ?? currentInfo?.defaultEffort ?? null;
+  const overrides = independentEffort ? undefined : untracked(() => orchestration().settings.effortOverrides);
+  const currentEffort =
+    s.effort ?? effectiveDefaultFor(s.provider, currentInfo, s.model, overrides ?? {}, independentEffort).effort;
   const carried = carrySelection(s, provider, model, next, providerCapabilities(provider, snapshots).ultracode);
+  if (options?.hideEffort) {
+    let speed = carried.speed;
+    if (
+      preview?.speed !== undefined &&
+      (preview.speed === null || next.speeds.some((x) => x.id === preview.speed && x.available !== false))
+    ) {
+      speed = preview.speed;
+    }
+    let cyber = carried.cyber;
+    if (preview?.cyber !== undefined) {
+      const allowed = visibleCyberPrograms(next.cyberPrograms);
+      if (preview.cyber !== null && allowed.includes(preview.cyber)) cyber = preview.cyber;
+    }
+    return {
+      ...carried,
+      effort: null,
+      speed,
+      ...(cyber !== undefined ? { cyber } : {}),
+    };
+  }
+  const targetDefault = effectiveDefaultFor(provider, next, model, overrides ?? {}, independentEffort).effort;
   const switched = resolveModelSwitchEffort({
     fromProvider: s.provider,
+    fromModel: s.model,
     fromExplicitEffort: s.effort,
     fromEffectiveEffort: currentEffort,
     fromEffortInherited: Boolean(s.effortInherited),
     targetProvider: provider,
     targetModel: next,
-    remembered: untracked(providerEfforts),
+    remembered: independentEffort ? {} : untracked(providerEfforts),
+    overrides,
   });
-  const previewEffort =
-    preview?.effort !== undefined && next.efforts.includes(preview.effort) ? preview.effort : undefined;
+  const previewEffort = commitPreviewEffort(preview?.effort, next, targetDefault);
   const effort = previewEffort ?? switched.effort;
   const effortInherited = previewEffort !== undefined ? false : switched.effortInherited;
   let speed = carried.speed;
@@ -411,6 +479,8 @@ function EffortSlider(props: {
   model: ModelInfo;
   modelKey: string;
   effort: Effort | null;
+  defaultEffort: Effort | null;
+  defaultEffortSource: EffectiveDefaultEffortSource;
   onChoose: (effort: Effort) => Promise<CommitStatus>;
 }) {
   const dragEffort = signal<Effort | null>(null);
@@ -445,12 +515,12 @@ function EffortSlider(props: {
     if (pending && pending.modelKey === props.modelKey && props.model.efforts.includes(pending.effort)) {
       return pending.effort;
     }
-    return resolvedEffortForDisplay(props.model.efforts, props.effort, props.model.defaultEffort);
+    return resolvedEffortForDisplay(props.model.efforts, props.effort, props.defaultEffort);
   };
 
   const activeIdx = () => {
     const shown = shownEffort();
-    return shown === null ? 0 : effortIndex(props.model.efforts, shown, props.model.defaultEffort);
+    return shown === null ? 0 : effortIndex(props.model.efforts, shown, props.defaultEffort);
   };
   const progress = () => effortProgress(activeIdx(), props.model.efforts.length);
   const tone = () => {
@@ -682,11 +752,20 @@ function EffortSlider(props: {
         <Each of={props.model.efforts}>
           {(e) => {
             const selected = () => shownEffort() === e();
+            const isDefault = () => props.defaultEffort !== null && e() === props.defaultEffort;
             return (
               <Button
                 accessibilityLabel={
-                  e() === props.model.defaultEffort
-                    ? t("picker.effortDefaultOption", { label: EFFORT_LABELS[e()] })
+                  isDefault()
+                    ? t(
+                        props.defaultEffortSource === "override_model" ||
+                          props.defaultEffortSource === "override_provider"
+                          ? "picker.effortCustomDefaultOption"
+                          : "picker.effortDefaultOption",
+                        {
+                          label: EFFORT_LABELS[e()],
+                        },
+                      )
                     : EFFORT_LABELS[e()]
                 }
                 role="radio"
@@ -704,6 +783,13 @@ function EffortSlider(props: {
                 >
                   {EFFORT_LABELS[e()]}
                 </Text>
+                {/* Fixed 3.5px dot slot under every step label so height never shifts between models with/without defaults. */}
+                <View
+                  class={`mt-[2px] h-[3.5px] w-[3.5px] rounded-full ${
+                    isDefault() ? (selected() && tone() ? "" : "bg-muted-foreground/45") : "bg-transparent"
+                  }`}
+                  style={isDefault() && selected() && tone() ? { backgroundColor: tone()!.label } : undefined}
+                />
               </Button>
             );
           }}
@@ -853,6 +939,8 @@ export function ModelPicker(props: {
   liveOnly?: boolean;
   /** Hide session-only capabilities (`cyber`, `ultracode`) that do not apply to one-off completions (e.g. titles). */
   hideExtendedCapabilities?: boolean;
+  /** Hide the reasoning effort slider and keep saved `effort: null` (used by Settings › 对话 › 默认模型). */
+  hideEffort?: boolean;
   /** Keep effort changes isolated from global per-provider conversation effort memory. */
   independentEffort?: boolean;
 }) {
@@ -944,19 +1032,29 @@ export function ModelPicker(props: {
         : undefined;
     let backfill: { provider: ProviderId; effort: Effort } | null = null;
     void enqueue((current) => {
-      const next = withModel(current, provider, model, liveOnly(), preview);
+      const next = withModel(current, provider, model, liveOnly(), preview, {
+        hideEffort: props.hideEffort,
+        independentEffort: props.independentEffort,
+      });
       if (next) {
-        const snapshots = liveOnly() ? liveActiveProviders() : activeProviders();
-        const entry = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
-        backfill = resolveModelSwitchEffort({
-          fromProvider: current.provider,
-          fromExplicitEffort: current.effort,
-          fromEffectiveEffort: current.effort ?? modelInfo(current, liveOnly())?.defaultEffort ?? null,
-          fromEffortInherited: Boolean(current.effortInherited),
-          targetProvider: provider,
-          targetModel: entry,
-          remembered: untracked(providerEfforts),
-        }).backfill;
+        if (!props.hideEffort && !props.independentEffort) {
+          const snapshots = liveOnly() ? liveActiveProviders() : activeProviders();
+          const entry = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
+          const overrides = untracked(() => orchestration().settings.effortOverrides);
+          const currentInfo = modelInfo(current, liveOnly());
+          backfill = resolveModelSwitchEffort({
+            fromProvider: current.provider,
+            fromModel: current.model,
+            fromExplicitEffort: current.effort,
+            fromEffectiveEffort:
+              current.effort ?? effectiveDefaultFor(current.provider, currentInfo, current.model, overrides).effort,
+            fromEffortInherited: Boolean(current.effortInherited),
+            targetProvider: provider,
+            targetModel: entry,
+            remembered: untracked(providerEfforts),
+            overrides,
+          }).backfill;
+        }
         if (props.hideExtendedCapabilities) {
           const { cyber: _cyber, ...rest } = next;
           return { ...rest, ultracode: false };
@@ -964,12 +1062,20 @@ export function ModelPicker(props: {
       }
       return next;
     }).then((status) => {
-      if (status === "applied" && backfill && !props.independentEffort) {
+      if (status === "applied" && backfill && !props.independentEffort && !props.hideEffort) {
         rememberProviderEffortIfMissing(backfill.provider, backfill.effort);
       }
     });
   };
-  const effort = () => props.selection.effort ?? info()?.defaultEffort ?? null;
+  const currentDefault = () =>
+    effectiveDefaultFor(
+      props.selection.provider,
+      info(),
+      props.selection.model,
+      props.independentEffort ? {} : orchestration().settings.effortOverrides,
+      Boolean(props.independentEffort),
+    );
+  const effort = () => props.selection.effort ?? currentDefault().effort;
   const chooseEffort = (e: Effort): Promise<CommitStatus> => {
     const started = props.selection;
     let matched = false;
@@ -978,8 +1084,8 @@ export function ModelPicker(props: {
       const currentInfo = modelInfo(current, liveOnly());
       if (currentInfo && !currentInfo.efforts.includes(e)) return null;
       matched = true;
-      const currentEffort = current.effort ?? currentInfo?.defaultEffort ?? null;
-      if (e === currentEffort && !current.effortInherited) return null;
+      // When `current.effort === null`, clicking the tier that matches the effective default still solidifies it as explicit.
+      if (current.effort !== null && e === current.effort && !current.effortInherited) return null;
       const { effortInherited: _, ...rest } = current;
       return { ...rest, effort: e };
     }).then((status) => {
@@ -1051,24 +1157,39 @@ export function ModelPicker(props: {
     const ref = referenceModelForProvider(snap.models);
     return ref ? { kind: "preview", provider: snap.provider, model: ref } : null;
   };
+  const targetDefault = () => {
+    const target = panelTarget();
+    if (!target) return { effort: null, source: "unspecified" as EffectiveDefaultEffortSource };
+    return effectiveDefaultFor(
+      target.provider,
+      target.model,
+      target.model.id,
+      props.independentEffort ? {} : orchestration().settings.effortOverrides,
+      Boolean(props.independentEffort),
+    );
+  };
   const targetEffort = (): Effort | null => {
     const target = panelTarget();
     if (!target) return null;
     if (target.kind === "current") return effort();
     const previewed = displayed().previewEfforts()[target.provider];
     if (previewed && target.model.efforts.includes(previewed)) return previewed;
-    return (
-      resolveEffortForModel({
-        fromProvider: props.selection.provider,
-        fromEffort: effort(),
-        targetProvider: target.provider,
-        targetModel: target.model,
-        remembered: providerEfforts(),
-      }) ?? target.model.defaultEffort
-    );
+    const overrides = props.independentEffort ? undefined : orchestration().settings.effortOverrides;
+    const switched = resolveModelSwitchEffort({
+      fromProvider: props.selection.provider,
+      fromModel: props.selection.model,
+      fromExplicitEffort: props.selection.effort,
+      fromEffectiveEffort: effort(),
+      fromEffortInherited: Boolean(props.selection.effortInherited),
+      targetProvider: target.provider,
+      targetModel: target.model,
+      remembered: props.independentEffort ? {} : providerEfforts(),
+      overrides,
+    });
+    return switched.effort ?? targetDefault().effort;
   };
   const targetCyberPrograms = () => visibleCyberPrograms(panelTarget()?.model.cyberPrograms);
-  const hasEffort = () => (panelTarget()?.model.efforts.length ?? 0) > 0;
+  const hasEffort = () => !props.hideEffort && (panelTarget()?.model.efforts.length ?? 0) > 0;
   const hasSpeeds = () => (panelTarget()?.model.speeds.length ?? 0) > 0;
   const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
   const hasUltracode = () => {
@@ -1316,14 +1437,15 @@ export function ModelPicker(props: {
                     : `preview:${target().provider}:${target().model.id}`
                 }
                 effort={targetEffort()}
+                defaultEffort={targetDefault().effort}
+                defaultEffortSource={targetDefault().source}
                 onChoose={(e) => {
                   const currentTarget = panelTarget();
                   if (!currentTarget) return Promise.resolve("noop");
                   if (currentTarget.kind === "preview") {
-                    if (props.independentEffort) {
-                      const { previewEfforts } = untracked(displayed);
-                      previewEfforts.set({ ...untracked(previewEfforts), [currentTarget.provider]: e });
-                    } else {
+                    const { previewEfforts } = untracked(displayed);
+                    previewEfforts.set({ ...untracked(previewEfforts), [currentTarget.provider]: e });
+                    if (!props.independentEffort) {
                       rememberProviderEffort(currentTarget.provider, e);
                     }
                     return Promise.resolve("applied");
@@ -1419,9 +1541,9 @@ export function ModelPicker(props: {
         <PickerTrigger
           triggerRef={bind}
           open={open()}
-          text={modelLabelParts(props.selection, liveOnly()).name}
-          detail={modelLabelParts(props.selection, liveOnly()).detail}
-          badge={modelLabelParts(props.selection, liveOnly()).speedIcon}
+          text={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).name}
+          detail={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).detail}
+          badge={modelLabelParts(props.selection, liveOnly(), Boolean(props.independentEffort)).speedIcon}
           provider={props.selection.provider}
           loading={!liveOnly() && modelNamePending(props.selection)}
         />

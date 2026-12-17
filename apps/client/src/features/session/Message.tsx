@@ -101,12 +101,7 @@ import { modelName, taskModelLabel } from "./DelegationBlock.tsx";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
 import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
-import {
-  providerAccent,
-  providerDisplayName,
-  providerSkillPrefix,
-  providerSupportsSkillFileReferences,
-} from "../../stores/providerMeta.ts";
+import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
 
@@ -405,7 +400,7 @@ function legacyKnownSkills(
   });
   const list = catalog?.commands ?? snapshot.commands ?? [];
   return list
-    .filter((c) => c.kind === "skill" || c.kind === "skillFile")
+    .filter((c) => c.kind === "skill")
     .map((c) => ({ name: c.name, ...(c.description ? { description: c.description } : {}) }));
 }
 
@@ -517,8 +512,7 @@ export function UserMessage(props: {
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
   effect(() => {
     if (props.skills !== undefined || !props.provider) return;
-    const allowFilePath = providerSupportsSkillFileReferences(props.provider, providers());
-    if (!props.text.includes("$") && !props.text.includes("/") && (!allowFilePath || !props.text.includes("@.agent"))) {
+    if (!props.text.includes("$") && !props.text.includes("/") && !props.text.includes("@.agent")) {
       return;
     }
     const thread = orchestration().threads.get(props.threadId);
@@ -536,11 +530,8 @@ export function UserMessage(props: {
   const displaySkills = () => {
     if (props.skills !== undefined) return persistedSkillMentions(props.text, props.skills);
     if (!props.provider) return [];
-    const skillPrefix = providerSkillPrefix(props.provider, providers());
     return legacySkillMentions(props.text, {
-      skillPrefix,
       skills: legacyKnownSkills(props.provider, props.threadId),
-      allowSkillFilePath: providerSupportsSkillFileReferences(props.provider, providers()),
     });
   };
   const doc = computed<TextViewDocument>(() => {

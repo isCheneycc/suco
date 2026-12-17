@@ -41,10 +41,13 @@ import {
   shownText,
   parseGoalCommand,
   type Thread,
+  validateMessageSkillMentions,
 } from "@suco/protocol";
 import { orderedEntries } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { Button, Icon, IconButton, PanelRow, PopupPanel, ProviderIcon } from "../../components/index.ts";
+import { RequestError } from "../../services/connection.ts";
+import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, liveSessions, orchestration, providers } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -89,6 +92,7 @@ import {
   type DocNode,
   type DocSlice,
   filterEntries,
+  firstUnrecoveredRecalledSkill,
   formattedDoc,
   hasSkillTags,
   hasTags,
@@ -103,7 +107,6 @@ import {
   messageText,
   modelEntries,
   modelTagTexts,
-  moveSkillTagsToLeading,
   oneTurnModel,
   sendableText,
   serializeMessage,
@@ -120,6 +123,8 @@ import {
 import { inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
 import { type MessageSegment, pastedSegments, withoutProvider } from "./mentions.ts";
 import {
+  type DraftResolutionItem,
+  extractDraftSkillQueries,
   reconcileDraftSkills,
   removeSkillTags,
   replaceSkillTag,
@@ -135,10 +140,13 @@ import {
   providerDirectGoalClear,
   providerDisplayName,
   providerPermissionOverride,
-  providerSkillPosition,
-  providerSkillPrefix,
 } from "../../stores/providerMeta.ts";
-import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
+import {
+  commandTargetFor,
+  ensureWorkspaceCommands,
+  getCommandCatalog,
+  getCommandCatalogRevision,
+} from "../../stores/workspaceCommands.ts";
 import { composerSource, conversationWidthClass, openHome } from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
@@ -748,26 +756,21 @@ interface HomeChoices {
  * A queued message as the composer showing `source` holds it: as it was written when remembered, else from its text
  * with the models and conversations it picked as tags again, so that sent unchanged it says what it said.
  */
-function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec, originProvider?: ProviderId): DocNode {
+function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec): DocNode {
   const remembered = sentDoc(entry.id, entry.text, entry.references, entry.skills);
   if (isComposerDoc(remembered)) return inView(remembered, source, codec);
-  const provider =
-    originProvider ??
-    (entry.guest?.invitedBy === "user" ? entry.guest.model.provider : undefined) ??
-    orchestration().threads.get(entry.threadId)?.model.provider;
   const from = messageHoles(
     entry.text,
     entry.references,
     (p) => providerDisplayName(p, providers()),
     (id) => orchestration().threads.get(id)?.title,
     entry.skills,
-    provider,
   );
   return source ? sourceDoc(from) : formattedDoc(from, codec);
 }
 
 /** The composer of each conversation shown now, for "edit" on its queued messages (`editQueuedInComposer`). */
-const queueTakers = new Map<string, (entry: QueueEntry, originProvider?: ProviderId) => void>();
+const queueTakers = new Map<string, (entry: QueueEntry) => void>();
 /** The composer of each conversation shown now, for Markdown put in from elsewhere (`insertInComposer`). */
 const textTakers = new Map<string, (text: string) => void>();
 
@@ -816,17 +819,17 @@ export async function editQueuedInComposer(entry: QueueEntry): Promise<void> {
  * and the model it went to for one turn ("本轮 → X" again); into the conversation's draft when its composer is not
  * shown.
  */
-function putBack(entry: QueueEntry, sentTo: ModelSelection | null, originProvider?: ProviderId): void {
+function putBack(entry: QueueEntry, sentTo: ModelSelection | null): void {
   const key = entry.threadId;
   restoreAttachments(key, entry.resources);
   if (sentTo) setTurnOverride(key, sentTo);
   const take = queueTakers.get(key);
-  if (take) return take(entry, originProvider);
+  if (take) return take(entry);
   // Read apart from any editor, in the view the draft was left in.
   const storageKey = threadDraftKey(key);
   const draft = draftStore.get(storageKey);
   const source = draft?.doc.source ?? composerSource();
-  const queued = queuedDoc(entry, source, pasteCodec, originProvider);
+  const queued = queuedDoc(entry, source, pasteCodec);
   const json: DocNode = { type: "doc", content: [...(queued.content ?? []), ...(draft?.doc.json.content ?? [])] };
   recalledDrafts.delete(key);
   void draftStore.set(storageKey, { source, json }, messageText(json, source ? undefined : pasteCodec), {
@@ -849,6 +852,7 @@ export function putBackSentInComposer(
       ...(message.skills !== undefined ? { skills: message.skills } : {}),
       position: 0,
       steering: false,
+      preparing: false,
       pausedAt: null,
       pauseReason: null,
       origin: "user",
@@ -858,11 +862,6 @@ export function putBackSentInComposer(
       createdAt: message.createdAt,
     },
     sentTo,
-    sentTo?.provider ??
-      (() => {
-        const load = conversations().get(message.threadId);
-        return load?.status === "ready" ? load.state.turns.get(message.turnId)?.model.provider : undefined;
-      })(),
   );
 }
 
@@ -1001,6 +1000,8 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
             refresh: true,
             disabledProviders: orchestration().settings.disabledProviders,
           });
+          if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
+          await resolveDraftNow(editor.getJSON() as DocNode, target);
         } finally {
           verifyingSkills = false;
         }
@@ -1034,13 +1035,30 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     }
     const shown = serialized.text;
     // A message brought back with ↑ and sent unchanged goes as it went the first time: its text, references, and
-    // skills (provided any skill tags still target the same provider).
+    // skills — provided it already satisfies v38 canonical `$name` syntax and targets the same provider.
+    // Legacy v37 `/name` or `@.../SKILL.md` messages re-send using normalized canonical `$name` (`serialized`).
+    // If an unchanged recalled message carried explicit skills that could not be recovered into valid tags, block
+    // sending with an actionable error instead of dropping explicit skill semantics or sending invalid legacy syntax.
     const recalled = browsing;
     const targetInfo = untracked(() => resolveTargetFor(doc, shown));
+    const recalledSkills = recalled?.message?.skills;
+    const recalledHasSkills = (recalledSkills?.length ?? 0) > 0;
+    const recalledSameProvider = recalled?.message?.originProvider === targetInfo.model?.provider;
+    const recalledValidV38 =
+      !recalledHasSkills || validateMessageSkillMentions(recalled!.message!.text, recalledSkills!) === null;
     const again =
-      recalled?.message && (!hasSkillTags(doc) || recalled.message.originProvider === targetInfo.model?.provider)
+      recalled?.message && recalledValidV38 && (!recalledHasSkills || recalledSameProvider)
         ? recalled.message
         : undefined;
+    if (recalledHasSkills && !again) {
+      const missingSkill = firstUnrecoveredRecalledSkill(recalledSkills!, serialized.skills, {
+        sameProvider: recalledSameProvider,
+      });
+      if (missingSkill !== null) {
+        showToast(t("composer.skillAmbiguous", { name: missingSkill }), { tone: "error" });
+        return;
+      }
+    }
     const references = again ? [...again.references] : threadTags(doc);
     // Remembered for ↑ only when it has tags: plain text comes back from the text itself.
     const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
@@ -1320,7 +1338,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
         (p) => providerDisplayName(p, providers()),
         (id) => orchestration().threads.get(id)?.title,
         message.skills,
-        message.originProvider,
       );
       setTaggedContent(source ? sourceDoc(from) : formattedDoc(from, codec));
     }
@@ -1490,6 +1507,67 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     );
   };
 
+  type DraftResolutionState =
+    | { kind: "loading" }
+    | { kind: "ready"; results: DraftResolutionItem[]; error: string | null }
+    | { kind: "fallback" }
+    | { kind: "error"; error: string };
+  const draftResolution = signal<{ key: string; state: DraftResolutionState } | null>(null);
+  let draftResolveSeq = 0;
+
+  const draftResolutionKeyFor = (
+    doc: DocNode,
+    target: ReturnType<typeof effectiveCommandTarget>,
+    catalogRevision: string,
+  ): string => {
+    const queries = extractDraftSkillQueries(doc);
+    const targetStr = target
+      ? "threadId" in target
+        ? `${target.provider}:t:${target.threadId}`
+        : `${target.provider}:p:${target.projectId ?? ""}`
+      : "none";
+    return `${targetStr}|${skillWorkspaceKey()}|${catalogRevision}|${JSON.stringify(queries)}`;
+  };
+
+  const resolveDraftNow = async (
+    doc: DocNode,
+    target: NonNullable<ReturnType<typeof effectiveCommandTarget>>,
+  ): Promise<void> => {
+    const queries = extractDraftSkillQueries(doc);
+    if (queries.length === 0) {
+      draftResolveSeq++;
+      draftResolution.set(null);
+      return;
+    }
+    const disabled = untracked(() => orchestration().settings.disabledProviders);
+    const catRev = untracked(() => getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled }));
+    const resKey = untracked(() => draftResolutionKeyFor(doc, target, catRev));
+    const seq = ++draftResolveSeq;
+    const epoch = deviceCache.capture();
+    draftResolution.set({ key: resKey, state: { kind: "loading" } });
+    try {
+      const result = await connection.request("skills.resolveDraft", {
+        ...target,
+        mentions: queries,
+      });
+      if (seq !== draftResolveSeq || !epoch()) return;
+      draftResolution.set({
+        key: resKey,
+        state: { kind: "ready", results: result.results, error: result.error },
+      });
+    } catch (error: unknown) {
+      if (seq !== draftResolveSeq || !epoch()) return;
+      if (error instanceof RequestError && error.reason === "project_required") {
+        draftResolution.set({ key: resKey, state: { kind: "fallback" } });
+        return;
+      }
+      draftResolution.set({
+        key: resKey,
+        state: { kind: "error", error: describeFailure(error) },
+      });
+    }
+  };
+
   type DraftSkillStatus =
     | { kind: "loading" }
     | { kind: "unauthorized"; error: string }
@@ -1513,13 +1591,29 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     if (catalog.status === "unavailable") return { kind: "unavailable", error: catalog.error };
     if (catalog.status === "error") return { kind: "error", error: catalog.error };
     const doc = editor.getJSON() as DocNode;
+    if (target) {
+      const catRev = getCommandCatalogRevision(provider, target, { disabledProviders: disabled });
+      const expectedKey = draftResolutionKeyFor(doc, target, catRev);
+      const res = draftResolution();
+      if (!res || res.key !== expectedKey || res.state.kind === "loading") {
+        return { kind: "loading" };
+      }
+      if (res.state.kind === "error") {
+        return { kind: "error", error: res.state.error };
+      }
+      const result = reconcileDraftSkills(doc, {
+        provider,
+        sameWorkspace: draftWorkspaceKey === effectiveWorkspaceKey(),
+        workspaceKey: skillWorkspaceKey(),
+        resolutions: res.state.kind === "ready" ? res.state.results : null,
+        commands: catalog.commands,
+      });
+      return { kind: "checked", result, catalogError: res.state.kind === "ready" ? res.state.error : catalog.error };
+    }
     const result = reconcileDraftSkills(doc, {
       provider,
-      skillPrefix: providerSkillPrefix(provider, providers()),
-      skillPosition: providerSkillPosition(provider, providers()),
       sameWorkspace: draftWorkspaceKey === effectiveWorkspaceKey(),
       workspaceKey: skillWorkspaceKey(),
-      commandScope: providerCapabilities(provider, providers()).commandScope,
       commands: catalog.commands,
     });
     return { kind: "checked", result, catalogError: catalog.error };
@@ -1570,8 +1664,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   const menus = attachMenus(editor, {
     workspaceKey: skillWorkspaceKey,
     provider: effectiveProvider,
-    skillPrefix: () => providerSkillPrefix(effectiveProvider(), providers()),
-    skillPosition: () => providerSkillPosition(effectiveProvider(), providers()),
     commandTarget: effectiveCommandTarget,
     disabledProviders: () => orchestration().settings.disabledProviders,
     suco: () => {
@@ -1640,9 +1732,9 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   // A queued message taken back to edit (`editQueuedInComposer`), before what is typed: that is read first, as the
   // editor reads Markdown by holding it.
   if (typeof key === "string") {
-    const take = (entry: QueueEntry, originProvider?: ProviderId) => {
+    const take = (entry: QueueEntry) => {
       const typed = editor.isEmpty ? [] : ((editor.getJSON() as DocNode).content ?? []);
-      const queued = queuedDoc(entry, source, codec, originProvider);
+      const queued = queuedDoc(entry, source, codec);
       setTaggedContent({ type: "doc", content: [...(queued.content ?? []), ...typed] });
       setBrowsing(null);
       saveDraft();
@@ -1680,14 +1772,31 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
     saveDraft();
   });
 
-  // Load the effective target's workspace commands whenever the draft holds skill tags.
+  // Load the effective target's workspace commands and batch-resolve draft skills whenever the draft holds skill tags.
   effect(() => {
-    if (!draftHasSkills()) return;
+    docVersion();
+    browsingVersion();
+    if (!draftHasSkills()) {
+      draftResolveSeq++;
+      if (untracked(draftResolution) !== null) draftResolution.set(null);
+      return;
+    }
     const target = effectiveCommandTarget();
-    if (!target) return;
-    void ensureWorkspaceCommands(target, {
-      disabledProviders: orchestration().settings.disabledProviders,
-    });
+    if (!target) {
+      draftResolveSeq++;
+      if (untracked(draftResolution) !== null) draftResolution.set(null);
+      return;
+    }
+    const disabled = orchestration().settings.disabledProviders;
+    void ensureWorkspaceCommands(target, { disabledProviders: disabled });
+    const catalog = getCommandCatalog(target.provider, target, { disabledProviders: disabled });
+    if (!catalog || catalog.status !== "ready") return;
+    const catRev = getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled });
+    const doc = editor.getJSON() as DocNode;
+    const resKey = draftResolutionKeyFor(doc, target, catRev);
+    if (untracked(draftResolution)?.key !== resKey) {
+      void resolveDraftNow(doc, target);
+    }
   });
 
   // Automatically convert confirmed identical skills when the effective turn target or workspace changes.
@@ -1704,8 +1813,10 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
           const nextText = textOf(status.result.updatedDoc!);
           const prevRecalled = browsing;
           setTaggedContent(status.result.updatedDoc!);
-          // Keep unchanged `↑` recall intact when reconciliation only refreshed tag metadata (same text & target provider).
-          if (prevRecalled && prevText === nextText && prevRecalled.message.originProvider === effectiveProvider()) {
+          // Keep unchanged `↑` recall intact whenever automatic reconciliation only refreshed tag metadata
+          // (same text, including across provider switches) so pre-send recalled-skill integrity checks stay active
+          // until the user actually edits the text, removes a skill, or re-selects a skill.
+          if (prevRecalled && prevText === nextText) {
             setBrowsing({ ...prevRecalled, doc: JSON.stringify(editor.getJSON()) });
           } else {
             setBrowsing(null);
@@ -1722,6 +1833,8 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   });
 
   const retrySkillCatalog = () => {
+    draftResolveSeq++;
+    draftResolution.set(null);
     const target = untracked(effectiveCommandTarget);
     if (target) {
       void ensureWorkspaceCommands(target, {
@@ -1733,20 +1846,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
       if (provider) void refreshProvider(provider);
     }
     if (!untracked(reselectOpen)) editor.focus();
-  };
-
-  const moveProblemSkillsToStart = (issues: readonly SkillDraftIssue[]) => {
-    const indices = new Set(issues.filter((i) => i.kind === "leading_only").map((i) => i.index));
-    const moved = moveSkillTagsToLeading(editor.getJSON() as DocNode, indices);
-    if (!moved) {
-      showToast(t("composer.skillLeadingOnlyToast"));
-      editor.focus();
-      return;
-    }
-    setBrowsing(null);
-    editor.setContent(moved as RichNodeJSON);
-    saveDraft();
-    editor.focus();
   };
 
   const removeProblemSkills = (issues: readonly SkillDraftIssue[]) => {
@@ -1808,8 +1907,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   };
 
   const replaceProblemSkill = (target: { index: number; name: string }, nextTag: ComposerTag) => {
-    const pos = providerSkillPosition(untracked(effectiveProvider), providers());
-    const replaced = replaceSkillTag(editor.getJSON() as DocNode, target.index, nextTag, pos, target.name);
+    const replaced = replaceSkillTag(editor.getJSON() as DocNode, target.index, nextTag, target.name);
     reselectTarget.set(null);
     reselectQuery.set("");
     if (!replaced) {
@@ -1836,9 +1934,8 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
   const reselectEntries = (): Extract<MenuEntry, { kind: "tag" }>[] => {
     const provider = effectiveProvider();
     if (!provider) return [];
-    const prefix = providerSkillPrefix(provider, providers());
     const list = reselectCatalog()?.commands ?? null;
-    return filterEntries(skillEntries(prefix, list, provider), reselectQuery()).filter(
+    return filterEntries(skillEntries(list), reselectQuery()).filter(
       (entry): entry is Extract<MenuEntry, { kind: "tag" }> => entry.kind === "tag",
     );
   };
@@ -2035,9 +2132,7 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
               const base =
                 issue.kind === "missing"
                   ? t("composer.skillMissing", { name: issue.name })
-                  : issue.kind === "ambiguous_source"
-                    ? t("composer.skillAmbiguous", { name: issue.name })
-                    : t("composer.skillLeadingOnly", { name: issue.name });
+                  : t("composer.skillAmbiguous", { name: issue.name });
               const total = allIssues().length;
               return total > 1 ? `${base}${t("composer.skillIssueCount", { count: total })}` : base;
             };
@@ -2058,14 +2153,6 @@ function ComposerBox(props: { thread: Thread | null; pane: Pane; source: boolean
                 </If>
                 <If when={firstIssue() || reselectOpen()}>
                   <View class="flex-row items-center gap-1">
-                    <If when={firstIssue()?.kind === "leading_only"}>
-                      <Button
-                        label={t("composer.skillMoveToStart")}
-                        variant="ghost"
-                        class="min-h-6"
-                        onPress={() => moveProblemSkillsToStart(allIssues())}
-                      />
-                    </If>
                     <If when={activeReselectTarget()}>
                       {(target) => (
                         <PopupPanel

@@ -53,6 +53,7 @@ const entry = (id: string, threadId: string, position: number): QueueEntry => ({
   resources: [],
   position,
   steering: false,
+  preparing: false,
   pausedAt: null,
   pauseReason: null,
   origin: "user",
@@ -161,9 +162,19 @@ describe("orchestration state", () => {
     );
     s = apply(s, {
       type: "turn.started",
-      payload: { threadId: "a", turnId: "t1", nativeTurnId: "n", startedAt: 2, conversation: null },
+      payload: {
+        threadId: "a",
+        turnId: "t1",
+        nativeTurnId: "n",
+        startedAt: 2,
+        conversation: null,
+        appliedEffort: "high",
+        effortSource: "override_provider",
+      },
     });
     assert.equal(s.activeTurns.get("a")!.status, "running");
+    assert.equal(s.activeTurns.get("a")!.appliedEffort, "high");
+    assert.equal(s.activeTurns.get("a")!.effortSource, "override_provider");
     // A late event for another turn leaves the active one alone.
     s = apply(s, {
       type: "turn.completed",

@@ -74,6 +74,60 @@ export function parseProviderCacheStorage(raw: string | null): ProviderCacheStor
   };
 }
 
+export interface ProviderCacheLoadDecision {
+  data: ProviderCacheData;
+  storageBlocked: boolean;
+  awaitingRebuild: boolean;
+  loadedSerialized: string;
+}
+
+/**
+ * Classifies a parsed provider cache envelope on startup:
+ * - Older schema (`found < supported`): drop stale entries and rebuild to the current schema once live snapshots arrive (`storageBlocked = false`).
+ * - Newer schema (`found > supported`): block writes to avoid clobbering future client data (`storageBlocked = true`).
+ * - Invalid format: drop entries and wait for live rebuild (`storageBlocked = false`, `awaitingRebuild = true`).
+ */
+export function classifyProviderCacheLoad(parsed: ProviderCacheStorageResult): ProviderCacheLoadDecision {
+  if (parsed.status === "ok") {
+    return {
+      data: parsed.data,
+      storageBlocked: false,
+      awaitingRebuild: false,
+      loadedSerialized: serializeProviderCache(parsed.data),
+    };
+  }
+  if (parsed.status === "unsupported_version") {
+    if (parsed.found < parsed.supported) {
+      return {
+        data: EMPTY_PROVIDER_CACHE,
+        storageBlocked: false,
+        awaitingRebuild: true,
+        loadedSerialized: "",
+      };
+    }
+    return {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: true,
+      awaitingRebuild: false,
+      loadedSerialized: "",
+    };
+  }
+  if (parsed.status === "invalid_format") {
+    return {
+      data: EMPTY_PROVIDER_CACHE,
+      storageBlocked: false,
+      awaitingRebuild: true,
+      loadedSerialized: "",
+    };
+  }
+  return {
+    data: EMPTY_PROVIDER_CACHE,
+    storageBlocked: false,
+    awaitingRebuild: false,
+    loadedSerialized: "",
+  };
+}
+
 /** Parses persisted provider cache JSON; tolerates corruption and skips invalid individual providers. */
 export function parseProviderCache(raw: string | null): ProviderCacheData {
   return parseProviderCacheStorage(raw).data;
@@ -254,7 +308,8 @@ export function resolveHomeDefaultModel(args: {
 }): ModelSelection | null {
   const { settingsDefault, live, cache, disabledProviders } = args;
   if (settingsDefault && !isProviderRejectedByLive(settingsDefault.provider, live, disabledProviders)) {
-    return settingsDefault;
+    const { effortInherited: _inherited, ...rest } = settingsDefault;
+    return { ...rest, effort: null };
   }
   const effective = effectiveModelProviders(live, cache, disabledProviders);
   const fromEffective = defaultModelFromReady(effective, disabledProviders);

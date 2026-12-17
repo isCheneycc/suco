@@ -315,17 +315,22 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
         event.payload.threadId,
         patchEntries([event.payload.entryId], {
           text: event.payload.text,
+          preparing: false,
           ...(event.payload.references ? { references: event.payload.references } : {}),
           ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
         }),
       );
     case "queue.removed":
       return updateQueue(state, event.payload.threadId, removeEntry(event.payload.entryId));
+    case "queue.prepareRequested":
+      return updateQueue(state, event.payload.threadId, patchEntries([event.payload.entryId], { preparing: true }));
+    case "queue.prepareCancelled":
+      return updateQueue(state, event.payload.threadId, patchEntries([event.payload.entryId], { preparing: false }));
     case "queue.steerRequested":
       return updateQueue(
         state,
         event.payload.threadId,
-        patchEntries([event.payload.entryId], { steering: true, pausedAt: null, pauseReason: null }),
+        patchEntries([event.payload.entryId], { steering: true, preparing: false, pausedAt: null, pauseReason: null }),
       );
     case "queue.steerFailed":
       return updateQueue(state, event.payload.threadId, (entries) =>
@@ -337,7 +342,11 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
       return updateQueue(
         state,
         event.payload.threadId,
-        patchEntries(event.payload.entryIds, { pausedAt: event.payload.pausedAt, pauseReason: event.payload.reason }),
+        patchEntries(event.payload.entryIds, {
+          preparing: false,
+          pausedAt: event.payload.pausedAt,
+          pauseReason: event.payload.reason,
+        }),
       );
     case "queue.resumed": {
       const ids = new Set(event.payload.entryIds);
@@ -368,6 +377,8 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
         status: "running",
         nativeTurnId: event.payload.nativeTurnId,
         startedAt: event.payload.startedAt,
+        ...(event.payload.appliedEffort !== undefined ? { appliedEffort: event.payload.appliedEffort } : {}),
+        ...(event.payload.effortSource !== undefined ? { effortSource: event.payload.effortSource } : {}),
       });
     case "turn.interruptRequested":
       return updateTurn(state, event.payload.threadId, event.payload.turnId, {

@@ -96,7 +96,6 @@ export function devProviderUpdatePreviewSnapshots(
         contextBreakdown: false,
         promptSuggestions: false,
         ultracode: false,
-        skillPrefix: "/",
         directGoalClear: false,
         accent: "foreground",
         mcpStatus: true,

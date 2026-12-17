@@ -133,12 +133,12 @@ export function persistedSkillMentions(
   skills: readonly MessageSkillMention[] | undefined,
 ): DisplaySkillMention[] {
   if (!skills || skills.length === 0) return [];
-  if (validateMessageSkillMentions(message, skills) !== null) return [];
+  if (validateMessageSkillMentions(message, skills, { allowLegacySyntax: true }) !== null) return [];
   return skills.map((s) => ({
     start: s.start,
     end: s.end,
     name: s.name,
-    ...(s.display?.description ? { description: s.display.description } : {}),
+    ...(s.description ? { description: s.description } : {}),
   }));
 }
 
@@ -176,15 +176,15 @@ function overlapsRange(list: readonly { start: number; end: number }[], start: n
 /**
  * Read-only legacy skill recognition for historical user messages stored before `skills` existed (`skills === undefined`).
  * Matches only:
- * 1) Strict `@.agents/skills/<name>/SKILL.md` (or `.agent`) paths when `allowSkillFilePath` is true;
- * 2) Exact known skill names prefixed by `skillPrefix` (`$` or `/`) from the original turn's provider & workspace.
+ * 1) Strict `@.agents/skills/<name>/SKILL.md` (or `.agent`) paths when `allowSkillFilePath` is true (default `true`);
+ * 2) Exact known skill names prefixed by `$` or `/` from the original turn's provider & workspace.
  * Never matches inside picked model markers, thread references, URLs, paths, or unknown tokens; Markdown code spans
  * and code blocks are automatically reverted during `hydrateSkillNodes`.
  */
 export function legacySkillMentions(
   message: string,
   options: {
-    skillPrefix: "/" | "$";
+    prefixes?: readonly ("/" | "$")[];
     skills: readonly { name: string; description?: string }[];
     allowSkillFilePath?: boolean;
   },
@@ -207,7 +207,7 @@ export function legacySkillMentions(
 
   const found: DisplaySkillMention[] = [];
 
-  if (options.allowSkillFilePath) {
+  if (options.allowSkillFilePath ?? true) {
     for (const m of message.matchAll(LEGACY_SKILL_FILE)) {
       const start = m.index;
       const end = start + m[0].length;
@@ -224,17 +224,19 @@ export function legacySkillMentions(
     .toSorted((a, b) => b[0].length - a[0].length);
 
   if (known.length > 0) {
-    const prefix = options.skillPrefix;
-    for (let pos = message.indexOf(prefix); pos !== -1; pos = message.indexOf(prefix, pos + 1)) {
-      if (!hasLegacyBoundaryBefore(message, pos)) continue;
-      if (overlapsRange(excluded, pos, pos + 1) || overlapsRange(found, pos, pos + 1)) continue;
-      for (const [name, description] of known) {
-        const end = pos + 1 + name.length;
-        if (!message.startsWith(name, pos + 1)) continue;
-        if (!hasLegacyBoundaryAfter(message, end)) continue;
-        if (overlapsRange(excluded, pos, end) || overlapsRange(found, pos, end)) continue;
-        found.push({ start: pos, end, name, ...(description ? { description } : {}) });
-        break;
+    const prefixes = options.prefixes ?? ["$", "/"];
+    for (const prefix of prefixes) {
+      for (let pos = message.indexOf(prefix); pos !== -1; pos = message.indexOf(prefix, pos + 1)) {
+        if (!hasLegacyBoundaryBefore(message, pos)) continue;
+        if (overlapsRange(excluded, pos, pos + 1) || overlapsRange(found, pos, pos + 1)) continue;
+        for (const [name, description] of known) {
+          const end = pos + 1 + name.length;
+          if (!message.startsWith(name, pos + 1)) continue;
+          if (!hasLegacyBoundaryAfter(message, end)) continue;
+          if (overlapsRange(excluded, pos, end) || overlapsRange(found, pos, end)) continue;
+          found.push({ start: pos, end, name, ...(description ? { description } : {}) });
+          break;
+        }
       }
     }
   }

@@ -6,20 +6,16 @@ import { uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, effect, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
-  chain,
   defineExtension,
   exitSuggestion,
-  insertContentAt,
   replaceSuggestion,
   type RichEditorSession,
   type RichNodeViewProps,
   setSuggestionOpen,
-  setTextSelection,
   suggestion,
 } from "nsh/base";
 import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, SkillChip } from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
-import type { ProviderSkillPosition, ProviderSkillPrefix } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { createTagClipboard } from "./composerClipboard.ts";
@@ -29,7 +25,6 @@ import {
   entryGroup,
   fileEntries,
   filterEntries,
-  leadingCommandZone,
   MENU_LIMIT,
   type MenuEntry,
   type MenuTrigger,
@@ -178,11 +173,8 @@ export const TagExtension = defineExtension({
       threadId: privateAttr(),
       restored: privateAttr(false),
       skillName: privateAttr(),
-      skillKind: privateAttr(),
       skillSource: privateAttr(),
-      skillPath: privateAttr(),
       skillIdentity: privateAttr(),
-      skillProvider: privateAttr(),
       skillWorkspace: privateAttr(),
       pastedSkill: privateAttr(false),
     },
@@ -228,8 +220,6 @@ export const MenuTriggers = defineExtension({
 export interface MenuContext {
   workspaceKey: () => string;
   provider: () => ProviderId | null;
-  skillPrefix: () => ProviderSkillPrefix;
-  skillPosition: () => ProviderSkillPosition;
   commandTarget: () => RpcParams<"providers.workspaceCommands"> | null;
   disabledProviders: () => readonly ProviderId[];
   /** Suco's own commands for the current model (`sucoEntries`). */
@@ -258,8 +248,6 @@ interface MenuState {
   /** `/` / `$`: catalog state (`ready` | `loading` | `unauthorized` | `error`). */
   commands: "ready" | "loading" | "unauthorized" | "error";
   commandsError: string | null;
-  /** True when the first block cannot accept inline leading-command insertion (show "Start only" hint before pick). */
-  leadingBlocked: boolean;
 }
 
 const isModelEntry = (entry: MenuEntry | undefined): boolean => entry?.kind === "tag" && entry.tag.kind === "model";
@@ -331,36 +319,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         dismissMenu();
         editor.focus();
         return;
-      }
-      const needsLeading =
-        tag.kind === "skill" && tag.skillKind !== "skillFile" && context.skillPosition() === "leading";
-      if (needsLeading) {
-        const doc = editor.getJSON() as DocNode;
-        const zone = leadingCommandZone(doc);
-        const activeSuggestion = editor.suggestion(state.trigger);
-        if (!zone) {
-          showToast(t("composer.skillLeadingOnlyToast"));
-          editor.focus();
-          return;
-        }
-        if (activeSuggestion && activeSuggestion.range.from > zone.insertPos) {
-          const inserted = [
-            ...(zone.needsLeadingSpace ? [{ type: "text", text: " " }] : []),
-            tagClipboard.bind(tagNode(tag), context.workspaceKey()),
-            { type: "text", text: " " },
-          ];
-          const insertedWidth = (zone.needsLeadingSpace ? 1 : 0) + 2;
-          editor.run(
-            chain([
-              replaceSuggestion("", state.trigger),
-              insertContentAt(zone.insertPos, inserted, { updateSelection: false }),
-              setTextSelection(activeSuggestion.range.from + insertedWidth),
-            ]),
-          );
-          menu.set(null);
-          editor.focus();
-          return;
-        }
       }
       editor.run(
         replaceSuggestion(
@@ -455,15 +413,13 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   const entriesFor = (trigger: "slash" | "skill", query: string, atStart: boolean): MenuEntry[] => {
     const provider = context.provider();
     if (!provider) return [];
-    const prefix = context.skillPrefix();
     const list = catalog()?.commands ?? null;
     if (trigger === "skill") {
-      if (prefix !== "$") return [];
-      return filterEntries(skillEntries("$", list, provider), query);
+      return filterEntries(skillEntries(list), query);
     }
     // `/model <name>` for every model would fill the list: they show once something is typed.
     const suco = query ? context.suco() : context.suco().filter((e) => e.kind !== "suco" || e.action.type !== "model");
-    return filterEntries(slashEntries(prefix, list, { atStart, suco, provider }), query);
+    return filterEntries(slashEntries(list, { atStart, suco }), query);
   };
 
   /** The `/` or `$` list for `query`, with whether the provider's commands are known. */
@@ -477,7 +433,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           : cat.status === "error" || cat.status === "unavailable"
             ? "error"
             : "ready";
-    const zone = leadingCommandZone(editor.getJSON() as DocNode);
     const atStart = from <= 1;
     const entries = entriesFor(trigger, query, atStart);
     return {
@@ -491,25 +446,15 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       truncated: false,
       commands: status,
       commandsError: cat?.error ?? null,
-      leadingBlocked: context.skillPosition() === "leading" && zone === null,
     };
   };
 
   // Commands that arrive (or fail) while a `/` or `$` list shows update it.
   effect(() => {
     catalog();
-    context.skillPrefix();
-    context.skillPosition();
     const current = untracked(menu);
     if (!current || current.trigger === "at") return;
     const trigger = current.trigger;
-    if (trigger === "skill" && context.skillPrefix() !== "$") {
-      untracked(() => {
-        editor.run(setSuggestionOpen(false, "skill"));
-        menu.set(null);
-      });
-      return;
-    }
     const s = editor.suggestion(trigger);
     if (!s?.active) return;
     untracked(() => {
@@ -527,11 +472,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   });
 
   editor.on("revision", () => {
-    const skillEnabled = context.skillPrefix() === "$";
-    if (!skillEnabled && editor.suggestion("skill")?.active) {
-      editor.run(setSuggestionOpen(false, "skill"));
-    }
-    const trigger = KINDS.find((k) => (k !== "skill" || skillEnabled) && editor.suggestion(k)?.active) ?? null;
+    const trigger = KINDS.find((k) => editor.suggestion(k)?.active) ?? null;
     if (!trigger) {
       if (menu()) menu.set(null);
       fileRequest++;
@@ -576,7 +517,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           truncated: false,
           commands: "ready",
           commandsError: null,
-          leadingBlocked: false,
         };
         searchFiles(query);
       } else {
@@ -659,18 +599,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                         {entry().label}
                       </Text>
                       <Text class={`line-clamp-1 flex-1 ${uiText("xs")} text-faint`}>{entry().detail}</Text>
-                      <If
-                        when={
-                          state.leadingBlocked &&
-                          entry().kind === "tag" &&
-                          (entry() as Extract<MenuEntry, { kind: "tag" }>).tag.kind === "skill" &&
-                          (entry() as Extract<MenuEntry, { kind: "tag" }>).tag.skillKind !== "skillFile"
-                        }
-                      >
-                        <Text class={`shrink-0 rounded bg-secondary px-1.5 py-0.5 ${uiText(11)} text-muted-foreground`}>
-                          {t("composerMenu.leadingOnlyHint")}
-                        </Text>
-                      </If>
                     </BaseButton>
                   }
                 >

@@ -629,7 +629,7 @@ test("legacySkillMentions handles CJK/punctuation boundaries and excludes paths,
   // Codex `$name` with adjacent CJK and punctuation, excluding `$100`, `$HOME`, URLs, and paths
   const codexText =
     "请用 $emil-design-eng这个skill，还有 $deploy-prod. 价格 $100 和 $HOME 以及 https://a.com/$deploy 和 foo/$deploy";
-  const codexFound = legacySkillMentions(codexText, { skillPrefix: "$", skills, allowSkillFilePath: false });
+  const codexFound = legacySkillMentions(codexText, { prefixes: ["$"], skills, allowSkillFilePath: false });
   assert.deepEqual(
     codexFound.map((m) => [m.name, codexText.slice(m.start, m.end)]),
     [
@@ -642,9 +642,7 @@ test("legacySkillMentions handles CJK/punctuation boundaries and excludes paths,
   const agyText =
     "使用 @.agents/skills/my-skill/SKILL.md帮我看，加上 /review！但不是 /review/notes.md 或 /review-工具 或 /review工具/notes.md 或 /tmp 或 @.agents/skills/bad/README.md";
   const agyFound = legacySkillMentions(agyText, {
-    skillPrefix: "/",
     skills: [...skills, { name: "my-skill", description: "My skill" }],
-    allowSkillFilePath: true,
   });
   assert.deepEqual(
     agyFound.map((m) => [m.name, agyText.slice(m.start, m.end), m.description]),
@@ -657,9 +655,7 @@ test("legacySkillMentions handles CJK/punctuation boundaries and excludes paths,
 
 test("prepareSkillMarkdown + hydrateSkillNodes preserve raw copyText, revert sentinels inside code, and keep selection offsets exact", () => {
   const raw = "请用 $deploy 和 @Codex o3{suco-model:codex:o3} 看下 `$deploy`";
-  const persisted = persistedSkillMentions(raw, [
-    { start: 3, end: 10, name: "deploy", display: { description: "Deploy app" }, invocation: { kind: "skill" } },
-  ]);
+  const persisted = persistedSkillMentions(raw, [{ start: 3, end: 10, name: "deploy", description: "Deploy app" }]);
   const prepared = prepareSkillMarkdown(raw, [], persisted);
   assert.ok(prepared.key);
   const sentinel = `sucoskill${prepared.key}x0x`;

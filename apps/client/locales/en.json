@@ -611,7 +611,23 @@
       "updateDone": "%{name} updated",
       "updateFailed": "Failed to update %{name}: %{error}",
       "updateErrorRow": "Update failed: %{error}",
-      "copiedUpdateCommand": "Copied update command"
+      "copiedUpdateCommand": "Copied update command",
+      "defaultEffortGroup": "Default Reasoning Effort",
+      "defaultEffortSubtitle": "Applies when a new session, @ mention, or delegation doesn't specify an effort; falls back to the model's default if unsupported.",
+      "followModelDefault": "Model default",
+      "modelOverrideSummary": {
+        "one": "%{count} model override",
+        "other": "%{count} model overrides"
+      },
+      "followProviderEffort": "Provider default (%{effort})",
+      "followDefaultEffort": "Default (%{effort})",
+      "followDefault": "Default",
+      "loadingModels": "Loading models…",
+      "clearOverrides": "Clear overrides",
+      "unlistedModelHint": "Not in current model list",
+      "effortProviderLabel": "Default reasoning effort for %{name}",
+      "effortModelLabel": "Default reasoning effort for %{name}",
+      "toggleModelOverridesA11y": "Expand or collapse model default reasoning efforts for %{name}"
     },
     "permissions": {
       "followDefault": "Follow Default",
@@ -1086,6 +1102,8 @@
     "modelParticipated": "Participated",
     "modelA11y": "%{name}, %{state}",
     "modelEffort": "Reasoning Effort %{effort}",
+    "modelEffortMultiple": "Multiple efforts",
+    "modelEffortDefault": "Default",
     "contextGroup": {
       "conversation": "Conversation",
       "tools": "Tools & Skills",
@@ -1625,7 +1643,6 @@
     "emptySkills": "No skills available",
     "commandsUnauthorized": "Sign in to load commands and skills: %{error}",
     "commandsLoadFailed": "Failed to load commands: %{error}",
-    "leadingOnlyHint": "Start only",
     "fileSearchFailed": "File search failed: %{error}",
     "truncatedHint": "Showing partial results; keep typing to narrow down",
     "tabSwitchMode": "Tab to switch mode",
@@ -1705,6 +1722,7 @@
     "reasoningEffort": "Reasoning Effort",
     "effortSliderA11y": "Reasoning effort, currently %{current}",
     "effortDefaultOption": "%{label} (Default)",
+    "effortCustomDefaultOption": "%{label} (Custom default)",
     "speedOptionWithReason": "%{label}: %{reason}",
     "noAvailableProviders": "No available providers. Enable one in Settings › Providers.",
     "openProviderSettingsA11y": "Open provider settings",
@@ -1756,6 +1774,7 @@
     "undo": "Undo",
     "status": {
       "next": "Sends after this turn",
+      "preparing": "Verifying skills…",
       "waiting": "Queued",
       "paused": "Paused"
     },
@@ -1779,14 +1798,15 @@
       "one": "Permission changed; %{count} queued message paused pending confirmation",
       "other": "Permission changed; %{count} queued messages paused pending confirmation"
     },
-    "pausedSkillProviderChanged": "Paused · Model switched",
-    "heldSkillProviderChanged": {
-      "one": "Model switched; %{count} queued message with skills paused — switch back or edit to re-select",
-      "other": "Model switched; %{count} queued messages with skills paused — switch back or edit to re-select"
+    "pausedSkillUnavailable": "Paused · Skill unavailable",
+    "heldSkillUnavailable": {
+      "one": "%{count} queued message with unavailable skills paused — edit to re-select, switch back to resume, or clear",
+      "other": "%{count} queued messages with unavailable skills paused — edit to re-select, switch back to resume, or clear"
     },
-    "heldSkillProviderChangedNamed": {
-      "one": "Model switched; %{count} queued message with %{provider} skills paused — switch back to %{provider} or edit to re-select",
-      "other": "Model switched; %{count} queued messages with %{provider} skills paused — switch back to %{provider} or edit to re-select"
+    "pausedSkillCheckFailed": "Paused · Could not verify skills",
+    "heldSkillCheckFailed": {
+      "one": "Could not verify skills for %{count} queued message — check the model or workspace and resume, or clear",
+      "other": "Could not verify skills for %{count} queued messages — check the model or workspace and resume, or clear"
     },
     "resumeSending": "Resume",
     "clear": "Clear"
@@ -1977,16 +1997,13 @@
     "skillUnavailable": "The current model is unavailable to verify selected skills: %{error}",
     "skillMissing": "Skill \"%{name}\" is not available for the current model. Re-select or remove it.",
     "skillAmbiguous": "Could not confirm whether skill \"%{name}\" matches the current model. Re-select or remove it.",
-    "skillLeadingOnly": "The current model only triggers skill \"%{name}\" at the start of the message. Move it to the start or remove it.",
-    "skillMoveToStart": "Move to start",
     "skillReselect": "Re-select",
     "skillReselectFilter": "Filter skills…",
     "skillRemove": "Remove",
     "skillIssueCount": " (%{count} issues)",
     "skillLimitReached": "Up to %{max} skills per message",
     "skillTooMany": "%{count} skills referenced (limit %{max}); remove extras before sending",
-    "skillSendBlocked": "Resolve the skill notice in the composer before sending",
-    "skillLeadingOnlyToast": "This model only triggers this skill at the start of a regular paragraph"
+    "skillSendBlocked": "Resolve the skill notice in the composer before sending"
   },
   "messageList": {
     "sideEmptyHint": "Based on this session's history; read-only by default",

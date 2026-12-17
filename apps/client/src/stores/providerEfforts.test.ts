@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo } from "@suco/protocol";
 import {
+  commitPreviewEffort,
   nearestSupportedEffort,
   parseProviderEfforts,
   referenceModelForProvider,
   resolveEffortForModel,
   resolveModelSwitchEffort,
   setProviderEffort,
+  titleDefaultEffort,
 } from "./providerEfforts.ts";
 
 const CODEX_SOL: ModelInfo = {
@@ -271,5 +273,183 @@ describe("providerEfforts", () => {
       "gemini-4-carbon",
     );
     assert.equal(referenceModelForProvider([NO_EFFORT_MODEL])?.id, "orchestrator");
+  });
+
+  test("untouched slider (fromExplicitEffort === null) never promotes the previous model's default into an explicit choice", () => {
+    // Same-provider switch when user never touched effort slider keeps effort: null
+    const sameProvider = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromExplicitEffort: null,
+      fromEffectiveEffort: "medium",
+      fromEffortInherited: false,
+      targetProvider: "antigravity",
+      targetModel: AG_CARBON,
+      remembered: {},
+    });
+    assert.deepEqual(sameProvider, { effort: null, effortInherited: false, backfill: null });
+
+    // Cross-provider switch with no remembered effort and no override also stays effort: null
+    const crossProvider = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromExplicitEffort: null,
+      fromEffectiveEffort: "medium",
+      fromEffortInherited: false,
+      targetProvider: "codex",
+      targetModel: CODEX_SOL,
+      remembered: {},
+    });
+    assert.deepEqual(crossProvider, { effort: null, effortInherited: false, backfill: null });
+  });
+
+  test("settings effortOverrides take precedence over device memory and previous explicit effort", () => {
+    const overrides = {
+      codex: "high" as const,
+      "antigravity/gemini-4-carbon": "low" as const,
+      "claude/claude-opus-5-5": "high" as const,
+    };
+
+    // 1. Model-level override resets effort to null on both same-provider and cross-provider switches.
+    const sameProviderModelOverride = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromExplicitEffort: "xhigh",
+      fromEffectiveEffort: "xhigh",
+      fromEffortInherited: false,
+      targetProvider: "antigravity",
+      targetModel: AG_CARBON,
+      remembered: { antigravity: "xhigh" },
+      overrides,
+    });
+    assert.deepEqual(sameProviderModelOverride, { effort: null, effortInherited: false, backfill: null });
+
+    const crossProviderModelOverride = resolveModelSwitchEffort({
+      fromProvider: "codex",
+      fromExplicitEffort: "ultra",
+      fromEffectiveEffort: "ultra",
+      fromEffortInherited: false,
+      targetProvider: "antigravity",
+      targetModel: AG_CARBON,
+      remembered: { antigravity: "high" },
+      overrides,
+    });
+    assert.equal(crossProviderModelOverride.effort, null);
+    assert.equal(crossProviderModelOverride.effortInherited, false);
+    assert.deepEqual(crossProviderModelOverride.backfill, { provider: "codex", effort: "ultra" });
+
+    // 2. Claude alias matching via resolvedModel hits model-level override.
+    const claudeOpusAlias: ModelInfo = {
+      id: "opus",
+      label: "Opus 5.5",
+      resolvedModel: "claude-opus-5-5",
+      efforts: ["low", "medium", "high"],
+      defaultEffort: null,
+      speeds: [],
+      isDefault: false,
+    };
+    const toClaudeOpus = resolveModelSwitchEffort({
+      fromProvider: "codex",
+      fromExplicitEffort: "low",
+      fromEffectiveEffort: "low",
+      fromEffortInherited: false,
+      targetProvider: "claude",
+      targetModel: claudeOpusAlias,
+      remembered: { claude: "low" },
+      overrides,
+    });
+    assert.equal(toClaudeOpus.effort, null);
+    assert.equal(toClaudeOpus.effortInherited, false);
+
+    // 3. Cross-provider switch hitting provider-level override resets effort to null instead of restoring old memory.
+    const crossProviderOverride = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromExplicitEffort: "low",
+      fromEffectiveEffort: "low",
+      fromEffortInherited: false,
+      targetProvider: "codex",
+      targetModel: CODEX_SOL,
+      remembered: { codex: "ultra" },
+      overrides,
+    });
+    assert.equal(crossProviderOverride.effort, null);
+    assert.equal(crossProviderOverride.effortInherited, false);
+
+    // 4. Same-provider switch with only a provider-level override preserves explicit slider value in the current session.
+    const sameProviderWithProviderOverride = resolveModelSwitchEffort({
+      fromProvider: "codex",
+      fromExplicitEffort: "low",
+      fromEffectiveEffort: "low",
+      fromEffortInherited: false,
+      targetProvider: "codex",
+      targetModel: CODEX_LUNA,
+      remembered: { codex: "low" },
+      overrides,
+    });
+    assert.equal(sameProviderWithProviderOverride.effort, "low");
+
+    // 5. Unsupported provider-level override falls through to remembered effort instead of blocking it.
+    const unsupportedOverride = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromExplicitEffort: "low",
+      fromEffectiveEffort: "low",
+      fromEffortInherited: false,
+      targetProvider: "codex",
+      targetModel: CODEX_LUNA,
+      remembered: { codex: "medium" },
+      overrides: { codex: "ultra" },
+    });
+    assert.equal(unsupportedOverride.effort, "medium");
+
+    // 6. resolveEffortForModel mirrors override_model and cross-provider override_provider rules.
+    assert.equal(
+      resolveEffortForModel({
+        fromProvider: "antigravity",
+        fromEffort: "xhigh",
+        targetProvider: "antigravity",
+        targetModel: AG_CARBON,
+        remembered: { antigravity: "xhigh" },
+        overrides,
+      }),
+      null,
+    );
+    assert.equal(
+      resolveEffortForModel({
+        fromProvider: "antigravity",
+        fromEffort: "low",
+        targetProvider: "codex",
+        targetModel: CODEX_SOL,
+        remembered: { codex: "ultra" },
+        overrides,
+      }),
+      null,
+    );
+  });
+
+  test("R1-1: commitPreviewEffort preserves explicit cross-provider preview choice ahead of settings overrides", () => {
+    assert.equal(commitPreviewEffort("high", AG_NEON, "medium"), "high");
+    // Previewed `xhigh` on reference model Neon clamps cleanly to `high` when picking Carbon (capped at `high`).
+    assert.equal(commitPreviewEffort("xhigh", AG_CARBON, "medium"), "high");
+    assert.equal(commitPreviewEffort(undefined, AG_NEON, "medium"), undefined);
+    assert.equal(commitPreviewEffort("high", NO_EFFORT_MODEL, null), undefined);
+  });
+
+  test("R1-2: re-selecting the same (provider, model) keeps explicit effort even when a model override exists", () => {
+    const res = resolveModelSwitchEffort({
+      fromProvider: "antigravity",
+      fromModel: "gemini-4-neon",
+      fromExplicitEffort: "high",
+      fromEffectiveEffort: "high",
+      fromEffortInherited: false,
+      targetProvider: "antigravity",
+      targetModel: AG_NEON,
+      remembered: {},
+      overrides: { "antigravity/gemini-4-neon": "medium" },
+    });
+    assert.deepEqual(res, { effort: "high", effortInherited: false, backfill: null });
+  });
+
+  test("R1-8: titleDefaultEffort mirrors adapter.complete() low-cost strategy isolated from session overrides", () => {
+    assert.equal(titleDefaultEffort("antigravity", AG_NEON), "low");
+    assert.equal(titleDefaultEffort("codex", CODEX_LUNA), "low");
+    assert.equal(titleDefaultEffort("claude", { efforts: ["low", "medium", "high"], defaultEffort: null }), null);
+    assert.equal(titleDefaultEffort("antigravity", NO_EFFORT_MODEL), null);
   });
 });

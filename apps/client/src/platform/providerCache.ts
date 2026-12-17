@@ -1,9 +1,10 @@
-// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache"`, `schemaVersion: 1`).
+// Device-local SWR persistence of provider model catalogs over NSH `Storage` (key `"suco.providerCache"`, `schemaVersion: 2`).
 // Speeds up initial Home model picker rendering; live snapshots always take precedence and Settings/Quota/Onboarding
 // read live `providers()` directly so real status is never obscured.
 import { effect, signal, Storage, untracked } from "nsh";
 import { deviceCache, orchestration, providers } from "../stores/host.ts";
 import {
+  classifyProviderCacheLoad,
   EMPTY_PROVIDER_CACHE,
   mergeLiveIntoProviderCache,
   parseProviderCacheStorage,
@@ -27,17 +28,24 @@ export async function loadProviderCache(): Promise<void> {
     const raw = await Storage.getItem(PROVIDER_CACHE_STORAGE_KEY);
     if (!valid()) return;
     const parsed = parseProviderCacheStorage(raw);
+    const decision = classifyProviderCacheLoad(parsed);
+    storageBlocked = decision.storageBlocked;
+    awaitingRebuild = decision.awaitingRebuild;
     if (parsed.status === "unsupported_version") {
-      storageBlocked = true;
-      console.warn(
-        `[client] ignoring provider cache with unsupported schemaVersion ${parsed.found} (expected ${parsed.supported})`,
-      );
+      if (parsed.found < parsed.supported) {
+        console.warn(
+          `[client] rebuilding stale provider cache from schemaVersion ${parsed.found} to ${parsed.supported}`,
+        );
+      } else {
+        console.warn(
+          `[client] ignoring provider cache with unsupported schemaVersion ${parsed.found} (expected ${parsed.supported})`,
+        );
+      }
     } else if (parsed.status === "invalid_format") {
-      awaitingRebuild = true;
       console.warn(`[client] ignoring invalid provider cache (${parsed.reason})`);
     } else if (parsed.status === "ok") {
-      providerCache.set(parsed.data);
-      lastSerialized = serializeProviderCache(parsed.data);
+      providerCache.set(decision.data);
+      lastSerialized = decision.loadedSerialized;
     }
   } catch (error) {
     storageBlocked = true;

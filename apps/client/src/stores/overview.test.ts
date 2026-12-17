@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { Item, ModelSelection, TokenUsage, Turn } from "@suco/protocol";
+import type { Item, ModelSelection, Task, TokenUsage, Turn } from "@suco/protocol";
 import type { ConversationState } from "./conversation.ts";
 import {
   catalogNameOf,
   contextParts,
   contextUsage,
+  formatParticipatingEffort,
   mergeSameModels,
   sameModelKey,
   nativeAgents,
   participatingModels,
+  withDelegatedModels,
   writableScope,
 } from "./overview.ts";
 import { thread } from "./testFixtures.ts";
@@ -421,5 +423,241 @@ describe("the same model under several ids (R2-1)", () => {
     assert.equal(sameModelKey("haiku", CATALOG), sameModelKey("claude-haiku-5-5", CATALOG));
     assert.notEqual(sameModelKey("default", CATALOG), sameModelKey("opus", CATALOG));
     assert.equal(sameModelKey("x", []), "id:x");
+  });
+});
+
+const overviewTaskStub = (id: string, childThreadId: string, target: ModelSelection): Task =>
+  ({
+    id,
+    requesterThreadId: "t1",
+    childThreadId,
+    target,
+    status: "completed",
+  }) as Task;
+
+describe("applied effort aggregation across turns and delegations", () => {
+  const HYDROGEN: ModelSelection = {
+    provider: "antigravity",
+    model: "gemini-4-hydrogen",
+    effort: null,
+    speed: null,
+    ultracode: false,
+  };
+
+  test("participatingModels aggregates appliedEffort & unspecified turns and merges across aliases", () => {
+    const s = state([
+      turn("t-a", 1, { model: HAIKU, appliedEffort: "medium", effortSource: "override_provider" }),
+      turn("t-b", 2, { model: HAIKU_ID, appliedEffort: "high", effortSource: "explicit" }),
+      turn("t-c", 3, { model: CODEX, appliedEffort: null, effortSource: "unspecified" }),
+    ]);
+    const raw = participatingModels(s, thread("t1", { model: HAIKU }));
+    assert.deepEqual(raw[0]?.efforts, ["medium"]);
+    assert.deepEqual(raw[1]?.efforts, ["high"]);
+    assert.equal(raw[2]?.hasUnspecifiedEffort, true);
+
+    const merged = mergeSameModels(raw, name, HAIKU);
+    assert.deepEqual(merged[0]?.efforts, ["medium", "high"]);
+    assert.equal(merged[1]?.hasUnspecifiedEffort, true);
+  });
+
+  test("withDelegatedModels gathers applied efforts from child turns and falls back when child turns are unloaded", () => {
+    const base = participatingModels(
+      state([turn("m1", 1, { model: HYDROGEN, appliedEffort: "medium", effortSource: "known_default" })]),
+      thread("t1", { model: HYDROGEN }),
+    );
+    const t1 = overviewTaskStub("k1", "c1", HYDROGEN);
+    const t2: Task = {
+      ...overviewTaskStub("k2", "c2", { ...HYDROGEN, model: "gemini-4-neon" }),
+      status: "running",
+    };
+    const withDel = withDelegatedModels({
+      models: base,
+      threadId: "t1",
+      tasks: [t1, t2],
+      hasThread: () => true,
+      childTurns: (cid) =>
+        cid === "c1"
+          ? [
+              turn("ct1", 1, {
+                threadId: "c1",
+                taskId: "k1",
+                model: HYDROGEN,
+                appliedEffort: "high",
+                effortSource: "override_model",
+              }),
+            ]
+          : [],
+      resolveFallback: (sel) => (sel.model === "gemini-4-neon" ? "medium" : null),
+    });
+
+    assert.deepEqual(withDel[0]?.efforts, ["medium", "high"]);
+    assert.deepEqual(withDel[1]?.efforts, ["medium"]);
+    assert.equal(withDel[1]?.delegated, true);
+  });
+
+  test("formatParticipatingEffort covers single, multiple, mixed unspecified, unknown default, and effort-less models", () => {
+    const labels: Record<string, string> = { low: "低", medium: "中", high: "高" };
+    const fmt = (
+      model: Parameters<typeof formatParticipatingEffort>[0]["model"],
+      supportsEfforts = true,
+      fallbackEffort: Parameters<typeof formatParticipatingEffort>[0]["fallbackEffort"] = null,
+    ) =>
+      formatParticipatingEffort({
+        model,
+        supportsEfforts,
+        fallbackEffort,
+        effortLabel: (e) => labels[e] ?? e,
+        formatSingle: (label) => `推理强度 ${label}`,
+        multipleLabel: "多个强度",
+        defaultLabel: "默认",
+      });
+
+    assert.equal(fmt({ selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false }, false), null);
+    assert.equal(
+      fmt({ selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false, efforts: ["medium"] }),
+      "推理强度 中",
+    );
+    assert.equal(
+      fmt({ selection: HYDROGEN, turns: 2, tokens: 0, running: false, current: false, efforts: ["medium", "high"] }),
+      "多个强度",
+    );
+    assert.equal(
+      fmt({
+        selection: HYDROGEN,
+        turns: 2,
+        tokens: 0,
+        running: false,
+        current: false,
+        efforts: ["high"],
+        hasUnspecifiedEffort: true,
+      }),
+      "多个强度",
+    );
+    assert.equal(
+      fmt({ selection: HYDROGEN, turns: 0, tokens: 0, running: false, current: false, delegated: true }, true, "high"),
+      "推理强度 高",
+    );
+    assert.equal(
+      fmt(
+        { selection: HYDROGEN, turns: 1, tokens: 0, running: false, current: false, hasUnspecifiedEffort: true },
+        true,
+        null,
+      ),
+      "推理强度 默认",
+    );
+  });
+
+  test("R1-6: historical unspecified turns and unloaded completed delegations never retroactively rewrite with current settings", () => {
+    const labels: Record<string, string> = { low: "低", medium: "中", high: "高" };
+    const fmt = (
+      model: Parameters<typeof formatParticipatingEffort>[0]["model"],
+      fallbackEffort: Parameters<typeof formatParticipatingEffort>[0]["fallbackEffort"],
+    ) =>
+      formatParticipatingEffort({
+        model,
+        supportsEfforts: true,
+        fallbackEffort,
+        effortLabel: (e) => labels[e] ?? e,
+        formatSingle: (label) => `推理强度 ${label}`,
+        multipleLabel: "多个强度",
+        defaultLabel: "默认",
+      });
+
+    // 1. Historical Claude turn recorded as unspecified stays "默认" even if fallbackEffort or current selection is now "high".
+    const unspecifiedModel = participatingModels(
+      state([turn("c-hist", 1, { model: CLAUDE, appliedEffort: null, effortSource: "unspecified" })]),
+      thread("t1", { model: { ...CLAUDE, effort: "high" } }),
+    )[0]!;
+    assert.equal(fmt(unspecifiedModel, "high"), "推理强度 默认");
+
+    // 2. Legacy historical turn with no effortSource and model.effort=null also stays "默认" (not rewritten to "high").
+    const legacyModel = participatingModels(
+      state([turn("c-legacy", 1, { model: CLAUDE })]),
+      thread("t1", { model: { ...CLAUDE, effort: "high" } }),
+    )[0]!;
+    assert.equal(fmt(legacyModel, "high"), "推理强度 默认");
+
+    // 3. Unloaded completed delegation carries persisted resultAppliedEffort ("high"), immune to current fallback ("medium").
+    const completedWithRecorded: Task = {
+      ...overviewTaskStub("k-done", "c-done", HYDROGEN),
+      resultAppliedEffort: "high",
+      resultEffortSource: "override_model",
+    };
+    const completedLegacy: Task = {
+      ...overviewTaskStub("k-leg", "c-leg", { ...HYDROGEN, model: "gemini-4-neon" }),
+    };
+    const pendingTask: Task = {
+      ...overviewTaskStub("k-pend", "c-pend", { ...HYDROGEN, model: "gemini-4-carbon" }),
+      status: "pending_approval",
+    };
+    const withDel = withDelegatedModels({
+      models: [],
+      threadId: "t1",
+      tasks: [completedWithRecorded, completedLegacy, pendingTask],
+      hasThread: () => true,
+      childTurns: () => [],
+      resolveFallback: () => "medium",
+    });
+    assert.deepEqual(withDel[0]?.efforts, ["high"], "completed task preserves recorded resultAppliedEffort");
+    assert.equal(
+      withDel[1]?.efforts,
+      undefined,
+      "legacy completed task without record never consults current settings",
+    );
+    assert.equal(withDel[1]?.hasUnspecifiedEffort, true);
+    assert.deepEqual(withDel[2]?.efforts, ["medium"], "pending_approval task still shows expected fallback");
+  });
+
+  test("R1-7: delegated child switching models across follow-ups attributes each turn's effort to its own model", () => {
+    const NEON: ModelSelection = { ...HYDROGEN, model: "gemini-4-neon" };
+    const t1 = overviewTaskStub("k-multi", "c-multi", HYDROGEN);
+    const withDel = withDelegatedModels({
+      models: [],
+      threadId: "t1",
+      tasks: [t1],
+      hasThread: () => true,
+      childTurns: () => [
+        turn("ct1", 1, {
+          threadId: "c-multi",
+          taskId: "k-multi",
+          model: HYDROGEN,
+          appliedEffort: "high",
+          effortSource: "override_provider",
+        }),
+        turn("ct2", 2, {
+          threadId: "c-multi",
+          taskId: "k-multi",
+          model: NEON,
+          appliedEffort: "low",
+          effortSource: "explicit",
+        }),
+      ],
+    });
+    assert.deepEqual(
+      withDel.map((m) => ({ model: m.selection.model, efforts: m.efforts, delegated: m.delegated })),
+      [
+        { model: "gemini-4-hydrogen", efforts: ["high"], delegated: true },
+        { model: "gemini-4-neon", efforts: ["low"], delegated: true },
+      ],
+    );
+
+    // Unloaded child session after restart: resultModel ("gemini-4-neon") owns resultAppliedEffort ("low"), NOT original target Hydrogen.
+    const unloadedFollowup: Task = {
+      ...overviewTaskStub("k-unloaded-switch", "c-unloaded-switch", HYDROGEN),
+      resultModel: { ...NEON, effort: "low" },
+      resultAppliedEffort: "low",
+      resultEffortSource: "explicit",
+    };
+    const unloadedDel = withDelegatedModels({
+      models: [],
+      threadId: "t1",
+      tasks: [unloadedFollowup],
+      hasThread: () => true,
+      childTurns: () => [],
+    });
+    assert.deepEqual(
+      unloadedDel.map((m) => ({ model: m.selection.model, efforts: m.efforts, delegated: m.delegated })),
+      [{ model: "gemini-4-neon", efforts: ["low"], delegated: true }],
+    );
   });
 });

@@ -19,8 +19,6 @@ import {
   providerMcpStatusCapability,
   providerNativeModeLabel,
   providerPermissionOverride,
-  providerSkillPrefix,
-  providerSupportsSkillFileReferences,
   providerUpdateButtonLabel,
   updatableProviders,
 } from "./providerMeta.ts";
@@ -42,7 +40,6 @@ const SNAPSHOTS: ProviderSnapshot[] = [
       contextBreakdown: true,
       promptSuggestions: true,
       ultracode: true,
-      skillPrefix: "/",
       directGoalClear: false,
       accent: "primary",
       mcpStatus: true,
@@ -66,7 +63,6 @@ const SNAPSHOTS: ProviderSnapshot[] = [
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
-      skillPrefix: "$",
       directGoalClear: true,
       accent: "foreground",
       mcpStatus: true,
@@ -96,7 +92,6 @@ const SNAPSHOTS: ProviderSnapshot[] = [
       contextBreakdown: false,
       promptSuggestions: false,
       ultracode: false,
-      skillPrefix: "/",
       directGoalClear: false,
       accent: "foreground",
       mcpStatus: false,
@@ -115,10 +110,6 @@ test("providerDisplayName reads snapshot displayName and falls back to capitaliz
 });
 
 test("capability accessors return declared values and safe defaults for unknown providers", () => {
-  assert.equal(providerSkillPrefix("codex", SNAPSHOTS), "$");
-  assert.equal(providerSkillPrefix("claude", SNAPSHOTS), "/");
-  assert.equal(providerSkillPrefix("unknown", SNAPSHOTS), "/");
-
   assert.equal(providerAccent("claude", SNAPSHOTS), "primary");
   assert.equal(providerAccent("codex", SNAPSHOTS), "foreground");
   assert.equal(providerAccent("unknown", SNAPSHOTS), "foreground");
@@ -459,26 +450,4 @@ test("formatProviderUpdateReason and formatProviderUpdateError translate all str
     ),
     "HTTP 503 (https://registry.npmjs.org)",
   );
-});
-
-test("V4: providerSupportsSkillFileReferences returns true only when declared by adapter capability (excludes Claude Code)", () => {
-  const withAgy: ProviderSnapshot[] = [
-    ...SNAPSHOTS,
-    {
-      ...SNAPSHOTS[2]!,
-      provider: "antigravity",
-      displayName: "Antigravity",
-      capabilities: {
-        ...SNAPSHOTS[2]!.capabilities,
-        skillPrefix: "/",
-        skillPosition: "leading",
-        skillFileReferences: true,
-      },
-    },
-  ];
-  assert.equal(providerSupportsSkillFileReferences("antigravity", withAgy), true);
-  assert.equal(providerSupportsSkillFileReferences("claude", withAgy), false);
-  assert.equal(providerSupportsSkillFileReferences("codex", withAgy), false);
-  assert.equal(providerSupportsSkillFileReferences("unknown", withAgy), false);
-  assert.equal(providerSupportsSkillFileReferences("antigravity", null), false);
 });

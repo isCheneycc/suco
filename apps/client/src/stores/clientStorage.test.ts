@@ -57,8 +57,8 @@ describe("CLIENT_STORAGE registry and envelope helpers", () => {
       "suco.claudeFastConfirmed",
     ]);
     assert.equal(new Set(keys).size, 10);
-    for (const [, spec] of entries) {
-      assert.equal(spec.version, 1);
+    for (const [name, spec] of entries) {
+      assert.equal(spec.version, name === "providerCache" ? 2 : 1);
       assert.doesNotMatch(spec.key, /\.v\d+$/);
     }
   });

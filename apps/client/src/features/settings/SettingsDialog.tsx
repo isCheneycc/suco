@@ -21,8 +21,10 @@ import {
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import { Application } from "nsh/desktop";
 import {
+  effortOverrideKey,
   PROTOCOL_VERSION,
   type Editor,
+  type Effort,
   type ModelSelection,
   type PermissionMode,
   type ProviderId,
@@ -31,6 +33,7 @@ import {
 import { Folders } from "suco-native";
 import {
   Button,
+  Chevron,
   Choice,
   DotMatrix,
   Icon,
@@ -43,7 +46,7 @@ import {
 import { PRESS } from "../../components/motion.ts";
 import { editorName, openWithSystem } from "../../platform/editor.ts";
 import { codeFamily, uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
-import { t } from "../../platform/i18n.ts";
+import { t, tp } from "../../platform/i18n.ts";
 import {
   notificationPermission,
   notificationPrefs,
@@ -139,7 +142,22 @@ import {
   uiStorageError,
 } from "../../stores/ui.ts";
 import { defaultModel } from "../session/actions.ts";
-import { ModelPicker, PERMISSION_HINTS, PERMISSION_LABELS, PERMISSION_ORDER } from "../session/Pickers.tsx";
+import {
+  EFFORT_LABELS,
+  ModelPicker,
+  PERMISSION_HINTS,
+  PERMISSION_LABELS,
+  PERMISSION_ORDER,
+} from "../session/Pickers.tsx";
+import {
+  clearProviderOverridesPatch,
+  describeModelInheritedDefault,
+  modelOverridesForProvider,
+  orphanOverrideProviders,
+  providerOverrideKeys,
+  providerSupportedEfforts,
+  unlistedModelOverrides,
+} from "../../stores/effortOverrides.ts";
 import {
   applyDisabledProviderOverrides,
   enabledProviders,
@@ -333,11 +351,18 @@ export function SettingsDialog() {
 }
 
 /** Settings that go together: a heading (where the section has more than one group), rows with a line between. */
-function Group(props: { title?: string; children: JSX.Element }) {
+function Group(props: { title?: string; subtitle?: string; children: JSX.Element }) {
   return (
     <View>
       <If when={props.title}>
-        {(title) => <Text class={`pb-1 ${uiText("sm", 600)} text-foreground`}>{title()}</Text>}
+        {(title) => (
+          <View class={props.subtitle ? "gap-0.5 pb-2" : "pb-1"}>
+            <Text class={`${uiText("sm", 600)} text-foreground`}>{title()}</Text>
+            <If when={props.subtitle}>
+              {(sub) => <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{sub()}</Text>}
+            </If>
+          </View>
+        )}
       </If>
       {/* Each row has a line above it; the first one's is cut off. */}
       <View class="overflow-hidden">
@@ -859,7 +884,8 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
       !isProviderDisabled(chosen.provider, disabled) &&
       (!list || list.some((p) => p.provider === chosen.provider))
     ) {
-      return chosen;
+      const { effortInherited: _inherited, ...rest } = chosen;
+      return { ...rest, effort: null };
     }
     return defaultModel(list, disabled);
   };
@@ -884,10 +910,14 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
             {(m) => (
               <ModelPicker
                 liveOnly
+                hideEffort
                 selection={m()}
                 placement="bottom"
                 align="end"
-                onChange={(selection) => updateSettings({ defaultModel: selection })}
+                onChange={(selection) => {
+                  const { effortInherited: _inherited, ...rest } = selection;
+                  return updateSettings({ defaultModel: { ...rest, effort: null } });
+                }}
               />
             )}
           </If>
@@ -1319,7 +1349,278 @@ function Providers(props: {
           )}
         </If>
       </View>
+
+      <DefaultEffortGroup effectiveDisabled={effectiveDisabled} />
     </>
+  );
+}
+
+const readEffortOverrides = () => settings().effortOverrides;
+const setEffortOverride = (key: string, value: string) => {
+  void updateSettings({ effortOverrides: { [key]: value ? (value as Effort) : null } });
+};
+
+const clearProviderEffortOverrides = (provider: ProviderId) => {
+  const patch = clearProviderOverridesPatch(untracked(readEffortOverrides), provider);
+  if (Object.keys(patch).length > 0) void updateSettings({ effortOverrides: patch });
+};
+
+const readOrphanOverrideProviders = () =>
+  orphanOverrideProviders(
+    readEffortOverrides(),
+    (providers() ?? []).map((s) => s.provider),
+  );
+
+function DefaultEffortGroup(props: { effectiveDisabled: () => readonly ProviderId[] }) {
+  const expanded = signal<ReadonlySet<ProviderId>>(new Set());
+  const toggleExpanded = (provider: ProviderId) => {
+    const next = new Set(untracked(expanded));
+    if (next.has(provider)) next.delete(provider);
+    else next.add(provider);
+    expanded.set(next);
+  };
+
+  return (
+    <Group title={t("settings.providers.defaultEffortGroup")} subtitle={t("settings.providers.defaultEffortSubtitle")}>
+      <If
+        when={providers()}
+        else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.loadingModels")}</Text>}
+      >
+        {(list) => (
+          <>
+            <Each of={list()} key={(s) => s.provider}>
+              {(snapshot) => {
+                const p = () => snapshot().provider;
+                const name = () => providerDisplayName(p(), [snapshot()]);
+                const disabled = () => isProviderDisabled(p(), props.effectiveDisabled());
+                const providerKey = () => effortOverrideKey(p());
+                const providerOverride = () => readEffortOverrides()[providerKey()] ?? null;
+                const providerModelOverrides = () => modelOverridesForProvider(readEffortOverrides(), p());
+                const overrideCount = () => providerModelOverrides().length;
+                const hasAnyOverride = () => providerOverrideKeys(readEffortOverrides(), p()).length > 0;
+                const loading = () =>
+                  !disabled() &&
+                  (snapshot().status.state === "checking" ||
+                    (snapshot().status.state === "ready" &&
+                      snapshot().models === null &&
+                      snapshot().discoveryError === null));
+                const ready = () =>
+                  !disabled() &&
+                  snapshot().status.state === "ready" &&
+                  snapshot().models !== null &&
+                  snapshot().discoveryError === null;
+                const effortModels = () =>
+                  ready() ? (snapshot().models ?? []).filter((m) => m.efforts.length > 0) : [];
+                const unlisted = () =>
+                  ready() ? unlistedModelOverrides(readEffortOverrides(), p(), snapshot().models) : [];
+                const canExpand = () => ready() && (effortModels().length > 0 || unlisted().length > 0);
+                const isExpanded = () => canExpand() && expanded().has(p());
+                const supportedEfforts = () => providerSupportedEfforts(snapshot().models, providerOverride());
+                const statusHint = (): { text: string; error: boolean } | null => {
+                  if (disabled()) return { text: t("settings.providers.statusDisabled"), error: false };
+                  if (loading()) return { text: t("settings.providers.loadingModels"), error: false };
+                  if (snapshot().discoveryError !== null) {
+                    return { text: snapshot().discoveryError!, error: true };
+                  }
+                  if (snapshot().status.state !== "ready") {
+                    const st = providerStatusText(snapshot(), false);
+                    return { text: st.text, error: snapshot().status.state === "error" };
+                  }
+                  return null;
+                };
+                const providerChoiceItems = () => [
+                  { value: "", title: t("settings.providers.followModelDefault") },
+                  ...supportedEfforts().map((e) => ({ value: e, title: EFFORT_LABELS[e] })),
+                ];
+
+                return (
+                  <View class="border-t border-border py-3">
+                    <View
+                      class={`${narrowSettings() ? "items-start gap-2" : "flex-row items-center justify-between gap-4"}`}
+                    >
+                      <If
+                        when={canExpand()}
+                        else={
+                          <View class="min-w-0 flex-1 flex-row items-center gap-2.5 pl-[20px]">
+                            <ProviderIcon provider={p()} size={16} dim={disabled()} />
+                            <View class="min-w-0 flex-1 gap-0.5">
+                              <Text
+                                class={`${uiText("sm", 500)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
+                              >
+                                {name()}
+                              </Text>
+                              <If when={statusHint()}>
+                                {(hint) => (
+                                  <Text
+                                    class={`line-clamp-2 ${uiText("xs", 400, 18)} ${hint().error ? "text-destructive" : "text-muted-foreground"}`}
+                                  >
+                                    {hint().text}
+                                  </Text>
+                                )}
+                              </If>
+                            </View>
+                          </View>
+                        }
+                      >
+                        <BaseButton
+                          accessibilityLabel={t("settings.providers.toggleModelOverridesA11y", { name: name() })}
+                          expanded={isExpanded()}
+                          onPress={() => toggleExpanded(p())}
+                          class="-ml-1.5 min-w-0 flex-1 flex-row items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent"
+                        >
+                          <Chevron open={isExpanded()} size={12} />
+                          <ProviderIcon provider={p()} size={16} />
+                          <View class="min-w-0 flex-1 gap-0.5">
+                            <Text class={`${uiText("sm", 500)} text-foreground`}>{name()}</Text>
+                            <If when={overrideCount() > 0}>
+                              <Text class={`${uiText("xs")} text-muted-foreground`}>
+                                {tp(
+                                  "settings.providers.modelOverrideSummary.one",
+                                  "settings.providers.modelOverrideSummary.other",
+                                  overrideCount(),
+                                )}
+                              </Text>
+                            </If>
+                          </View>
+                        </BaseButton>
+                      </If>
+
+                      <If
+                        when={disabled()}
+                        else={
+                          <If
+                            when={ready() && supportedEfforts().length > 0}
+                            else={
+                              <If when={hasAnyOverride()}>
+                                <Button
+                                  label={t("settings.providers.clearOverrides")}
+                                  variant="ghost"
+                                  onPress={() => clearProviderEffortOverrides(p())}
+                                />
+                              </If>
+                            }
+                          >
+                            <Choice
+                              label={t("settings.providers.effortProviderLabel", { name: name() })}
+                              items={providerChoiceItems()}
+                              value={providerOverride() ?? ""}
+                              onChange={(value) => setEffortOverride(providerKey(), value)}
+                            />
+                          </If>
+                        }
+                      >
+                        <If when={hasAnyOverride()}>
+                          <Button
+                            label={t("settings.providers.clearOverrides")}
+                            variant="ghost"
+                            onPress={() => clearProviderEffortOverrides(p())}
+                          />
+                        </If>
+                      </If>
+                    </View>
+
+                    <If when={isExpanded()}>
+                      <View class="mt-2 gap-1 border-t border-border/60 pl-7 pt-2">
+                        <Each of={effortModels()} key={(m) => m.id}>
+                          {(model) => {
+                            const key = () => effortOverrideKey(p(), model().id);
+                            const current = () => readEffortOverrides()[key()] ?? null;
+                            const inherited = () =>
+                              describeModelInheritedDefault({
+                                provider: p(),
+                                model: model(),
+                                overrides: readEffortOverrides(),
+                              });
+                            const defaultTitle = () => {
+                              const inh = inherited();
+                              if (inh.kind === "provider" && inh.effort) {
+                                return t("settings.providers.followProviderEffort", {
+                                  effort: EFFORT_LABELS[inh.effort],
+                                });
+                              }
+                              if (inh.kind === "model" && inh.effort) {
+                                return t("settings.providers.followDefaultEffort", {
+                                  effort: EFFORT_LABELS[inh.effort],
+                                });
+                              }
+                              return t("settings.providers.followDefault");
+                            };
+                            const items = () => [
+                              { value: "", title: defaultTitle() },
+                              ...providerSupportedEfforts([model()], current()).map((e) => ({
+                                value: e,
+                                title: EFFORT_LABELS[e],
+                              })),
+                            ];
+                            return (
+                              <View
+                                class={`min-h-10 py-1 ${narrowSettings() ? "items-start gap-1.5" : "flex-row items-center justify-between gap-4"}`}
+                              >
+                                <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("sm")} text-foreground`}>
+                                  {model().label}
+                                </Text>
+                                <Choice
+                                  label={t("settings.providers.effortModelLabel", { name: model().label })}
+                                  items={items()}
+                                  value={current() ?? ""}
+                                  onChange={(value) => setEffortOverride(key(), value)}
+                                />
+                              </View>
+                            );
+                          }}
+                        </Each>
+
+                        <Each of={unlisted()} key={(entry) => entry.key}>
+                          {(entry) => (
+                            <View
+                              class={`min-h-10 py-1 ${narrowSettings() ? "items-start gap-1.5" : "flex-row items-center justify-between gap-4"}`}
+                            >
+                              <View class="min-w-0 flex-1 gap-0.5">
+                                <Text class={`line-clamp-1 font-mono ${uiText("xs")} text-muted-foreground`}>
+                                  {entry().model}
+                                </Text>
+                                <Text class={`${uiText("xs")} text-faint`}>
+                                  {t("settings.providers.unlistedModelHint")}
+                                </Text>
+                              </View>
+                              <Choice
+                                label={t("settings.providers.effortModelLabel", { name: entry().model })}
+                                items={[
+                                  { value: "", title: t("settings.providers.followDefault") },
+                                  { value: entry().effort, title: EFFORT_LABELS[entry().effort] },
+                                ]}
+                                value={entry().effort}
+                                onChange={(value) => setEffortOverride(entry().key, value)}
+                              />
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+
+            <Each of={readOrphanOverrideProviders()} key={(id) => id}>
+              {(orphan) => (
+                <View class="flex-row items-center justify-between gap-4 border-t border-border py-3">
+                  <View class="min-w-0 flex-1 gap-0.5 pl-[20px]">
+                    <Text class={`font-mono ${uiText("sm")} text-muted-foreground`}>{orphan()}</Text>
+                    <Text class={`${uiText("xs")} text-faint`}>{t("settings.providers.unlistedModelHint")}</Text>
+                  </View>
+                  <Button
+                    label={t("settings.providers.clearOverrides")}
+                    variant="ghost"
+                    onPress={() => clearProviderEffortOverrides(orphan())}
+                  />
+                </View>
+              )}
+            </Each>
+          </>
+        )}
+      </If>
+    </Group>
   );
 }
 

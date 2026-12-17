@@ -13,7 +13,7 @@ export const CLIENT_STORAGE = {
   lastThread: { key: "suco.lastThread", version: 1 },
   drafts: { key: "suco.drafts", version: 1 },
   hostedEnvironment: { key: "suco.hostedEnvironment", version: 1 },
-  providerCache: { key: "suco.providerCache", version: 1 },
+  providerCache: { key: "suco.providerCache", version: 2 },
   shortcuts: { key: "suco.shortcuts", version: 1 },
   notifications: { key: "suco.notifications", version: 1 },
   updates: { key: "suco.updates", version: 1 },

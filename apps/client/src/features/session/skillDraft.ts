@@ -1,20 +1,18 @@
 // Pure draft skill resolution & repair when switching models, per-turn targets, or workspaces.
-// No NSH imports so node:test covers every cross-provider, cross-workspace, and position edge case.
+// No NSH imports so node:test covers every cross-provider and cross-workspace edge case.
 import {
   MESSAGE_SKILLS_MAX,
   type ModelInfo,
   type ModelSelection,
   type NativeCommand,
   type ProviderId,
+  type RpcResult,
   type Thread,
 } from "@suco/protocol";
-import type { ProviderCapabilities, ProviderSkillPosition, ProviderSkillPrefix } from "../../stores/providerMeta.ts";
 import { parseSideCommand } from "../../stores/sideChat.ts";
 import {
   type ComposerTag,
   type DocNode,
-  leadingSkillTagIndices,
-  moveSkillTagsToLeading,
   oneTurnModel,
   skillText,
   TAG_NODE,
@@ -81,7 +79,7 @@ export function resolveEffectiveTurnTarget(input: EffectiveTurnTargetInput): {
 
 type SkillSession = Pick<Thread, "id" | "workspaceId" | "projectId">;
 
-/** Keep the command catalog and the scope of identity-less selections on the same receiving session. */
+/** Keep the command catalog and the scope of weak/pasted selections on the same receiving session. */
 export function skillSessionTarget(main: SkillSession, routedToSide: boolean, side?: SkillSession) {
   const thread = routedToSide && side ? side : main;
   return {
@@ -91,7 +89,7 @@ export function skillSessionTarget(main: SkillSession, routedToSide: boolean, si
   };
 }
 
-export type SkillDraftIssueKind = "missing" | "ambiguous_source" | "leading_only" | "too_many";
+export type SkillDraftIssueKind = "missing" | "ambiguous_source" | "too_many";
 
 export interface SkillDraftIssue {
   /** 0-based index among skill tags in document order. */
@@ -100,22 +98,30 @@ export interface SkillDraftIssue {
   kind: SkillDraftIssueKind;
 }
 
+export interface DraftSkillQuery {
+  name: string;
+  identity?: string;
+  source?: string | null;
+}
+
+export type DraftResolutionItem = RpcResult<"skills.resolveDraft">["results"][number];
+
 export interface SkillResolutionTarget {
   provider: ProviderId;
-  skillPrefix: ProviderSkillPrefix;
-  skillPosition: ProviderSkillPosition;
   /** True when the draft's workspace is the same workspace where the skill tag was selected. */
   sameWorkspace: boolean;
   /** Individual pasted selections can originate outside the containing draft. */
   workspaceKey?: string;
-  commandScope?: ProviderCapabilities["commandScope"];
+  /** Optional batch resolution returned by Host `skills.resolveDraft` (index-aligned with skill tags in `doc`). */
+  resolutions?: readonly DraftResolutionItem[] | null;
+  /** Fallback catalog commands (used when `resolutions` is omitted, e.g. offline/project_required fallback or tests). */
   commands: readonly NativeCommand[];
 }
 
 export interface SkillReconcileResult {
-  /** Updated document when one or more confirmed skill tags switched syntax; `null` when unchanged. */
+  /** Updated document when one or more confirmed skill tags refreshed metadata; `null` when unchanged. */
   updatedDoc: DocNode | null;
-  /** Unresolved or position-constrained skill tags that block sending until fixed or removed. */
+  /** Unresolved skill tags that block sending until re-selected or removed. */
   issues: SkillDraftIssue[];
 }
 
@@ -125,38 +131,103 @@ function skillTagName(attrs: Record<string, unknown>): string {
   return "";
 }
 
-function isEligibleSkill(command: NativeCommand, skillPrefix: ProviderSkillPrefix): boolean {
-  return command.kind === "skill" || (command.kind === "skillFile" && skillPrefix === "/");
-}
-
 function sameAttrs(a: Record<string, unknown>, b: Record<string, unknown>): boolean {
-  const keys = [
-    "kind",
-    "text",
-    "label",
-    "detail",
-    "skillName",
-    "skillKind",
-    "skillSource",
-    "skillPath",
-    "skillIdentity",
-    "skillProvider",
-  ];
+  const keys = ["kind", "text", "label", "detail", "skillName", "skillSource", "skillIdentity"];
   return keys.every((k) => (a[k] ?? null) === (b[k] ?? null));
 }
 
+/** Extracts ordered draft skill queries matching `skills.resolveDraft` RPC params (capped at `MESSAGE_SKILLS_MAX`). */
+export function extractDraftSkillQueries(doc: DocNode): DraftSkillQuery[] {
+  const queries: DraftSkillQuery[] = [];
+  const walk = (node: DocNode) => {
+    if (queries.length >= MESSAGE_SKILLS_MAX) return;
+    if (node.type === TAG_NODE && node.attrs?.kind === "skill") {
+      const attrs = node.attrs;
+      const name = skillTagName(attrs);
+      const identity =
+        typeof attrs.skillIdentity === "string" && attrs.skillIdentity.length > 0 ? attrs.skillIdentity : undefined;
+      const source =
+        typeof attrs.skillSource === "string" && attrs.skillSource.length > 0 ? attrs.skillSource : undefined;
+      queries.push({
+        name,
+        ...(identity ? { identity } : {}),
+        ...(source ? { source } : {}),
+      });
+      return;
+    }
+    for (const child of node.content ?? []) walk(child);
+  };
+  walk(doc);
+  return queries;
+}
+
+function isPastedWeakCrossWorkspace(
+  attrs: Record<string, unknown>,
+  identity: string | null,
+  workspaceKey: string | undefined,
+): boolean {
+  if (attrs.pastedSkill !== true) return false;
+  if (identity !== null && identity.startsWith("file:")) return false;
+  return !workspaceKey || attrs.skillWorkspace !== workspaceKey;
+}
+
+function matchLocally(
+  attrs: Record<string, unknown>,
+  name: string,
+  identity: string | null,
+  originSource: string | null,
+  target: SkillResolutionTarget,
+  eligible: readonly NativeCommand[],
+): { status: "resolved"; command: NativeCommand } | { status: "missing" | "ambiguous_source" } {
+  const byName = eligible.filter((c) => c.name === name);
+  if (byName.length === 0) return { status: "missing" };
+
+  if (identity !== null) {
+    const exact = byName.find((c) => c.identity === identity);
+    if (exact) return { status: "resolved", command: exact };
+    // Never silently downgrade or swap a file-backed identity.
+    if (identity.startsWith("file:")) return { status: "ambiguous_source" };
+    // Weak native/session identity: only allow same-workspace, non-pasted (or same-workspace pasted) exact source match.
+    if (
+      !isPastedWeakCrossWorkspace(attrs, identity, target.workspaceKey) &&
+      target.sameWorkspace &&
+      (attrs.skillWorkspace == null || attrs.skillWorkspace === target.workspaceKey)
+    ) {
+      const sameSource = originSource ? byName.filter((c) => c.source === originSource) : byName;
+      if (sameSource.length === 1 && (!sameSource[0]!.identity || !sameSource[0]!.identity.startsWith("file:"))) {
+        return { status: "resolved", command: sameSource[0]! };
+      }
+    }
+    return { status: "ambiguous_source" };
+  }
+
+  // Identity-less selection (e.g. recalled legacy message or untyped test fixture).
+  if (attrs.pastedSkill === true) {
+    if (target.workspaceKey && attrs.skillWorkspace === target.workspaceKey) {
+      const same = byName.find((c) => (originSource === null || c.source === originSource) && !c.identity);
+      if (same) return { status: "resolved", command: same };
+    }
+    return { status: "ambiguous_source" };
+  }
+
+  if (target.sameWorkspace && (attrs.skillWorkspace == null || attrs.skillWorkspace === target.workspaceKey)) {
+    const candidates = originSource ? byName.filter((c) => c.source === originSource) : byName;
+    if (candidates.length === 1) return { status: "resolved", command: candidates[0]! };
+  }
+  return { status: "ambiguous_source" };
+}
+
 /**
- * Reconciles every inline `skill` tag in `doc` against the effective turn target's catalog:
- * - Only converts a tag automatically when the target catalog confirms it is the exact same skill
- *   (matching Host-computed `identity`, or same provider + same workspace + same kind/source/path without
- *   contradicting identity).
+ * Reconciles every inline `skill` tag in `doc` against the effective turn target without changing text syntax
+ * (always canonical `$name`) or moving tags:
+ * - Prefers Host `skills.resolveDraft` batch results (`target.resolutions`) when available, falling back to
+ *   local `target.commands` matching.
  * - Flags missing/disabled skills (`"missing"`), same-name skills whose identity/source cannot be confirmed
- *   (`"ambiguous_source"`), and native skills sitting mid-sentence when `skillPosition === "leading"` (`"leading_only"`).
+ *   (`"ambiguous_source"`), and counts above `MESSAGE_SKILLS_MAX` (`"too_many"`).
  * - Never silently rewrites ambiguous/missing skills and never rearranges hand-typed text.
  */
 export function reconcileDraftSkills(doc: DocNode, target: SkillResolutionTarget): SkillReconcileResult {
-  const leadingIndices = leadingSkillTagIndices(doc);
-  const eligible = target.commands.filter((c) => isEligibleSkill(c, target.skillPrefix));
+  const eligible = target.commands.filter((c) => c.kind === "skill");
   const issues: SkillDraftIssue[] = [];
   let changed = false;
   let skillIndex = 0;
@@ -172,76 +243,54 @@ export function reconcileDraftSkills(doc: DocNode, target: SkillResolutionTarget
       }
       const identity =
         typeof attrs.skillIdentity === "string" && attrs.skillIdentity.length > 0 ? attrs.skillIdentity : null;
-      const originProvider =
-        typeof attrs.skillProvider === "string" && attrs.skillProvider.length > 0
-          ? (attrs.skillProvider as ProviderId)
-          : null;
-      const originKind = attrs.skillKind === "skillFile" ? "skillFile" : "skill";
       const originSource =
         typeof attrs.skillSource === "string" && attrs.skillSource.length > 0 ? attrs.skillSource : null;
-      const originPath = typeof attrs.skillPath === "string" && attrs.skillPath.length > 0 ? attrs.skillPath : null;
 
-      const byName = eligible.filter((c) => c.name === name);
-      if (byName.length === 0) {
-        issues.push({ index: idx, name, kind: "missing" });
-        return node;
-      }
-
-      // 1. Cross-provider or cross-workspace confirmation via exact Host-computed file identity.
-      let matched = identity !== null ? byName.find((c) => c.identity === identity) : undefined;
-      // A pasted file always needs affirmative file identity. Identity-less native commands
-      // (e.g. ACP) can only travel within their original session, never to/from a disk entry.
-      if (!matched && attrs.pastedSkill === true) {
-        if (
-          identity === null &&
-          originKind === "skill" &&
-          originProvider === target.provider &&
-          target.commandScope !== "project" &&
-          target.workspaceKey &&
-          attrs.skillWorkspace === target.workspaceKey
-        ) {
-          matched = byName.find((c) => c.kind === "skill" && c.source === originSource && !c.identity);
+      let matched: NativeCommand | undefined;
+      if (target.resolutions && idx < target.resolutions.length) {
+        const res = target.resolutions[idx]!;
+        if (res.status === "missing") {
+          issues.push({ index: idx, name, kind: "missing" });
+          return node;
         }
-      } else if (
-        !matched &&
-        originProvider === target.provider &&
-        target.sameWorkspace &&
-        (attrs.skillWorkspace == null || attrs.skillWorkspace === target.workspaceKey)
-      ) {
-        matched = byName.find(
-          (c) =>
-            c.kind === originKind &&
-            (originSource === null || c.source === originSource) &&
-            (originKind !== "skillFile" || (c.kind === "skillFile" && c.path === originPath && identity !== null)) &&
-            !(identity !== null && c.identity && c.identity !== identity),
-        );
+        if (res.status === "ambiguous" || !res.command) {
+          issues.push({ index: idx, name, kind: "ambiguous_source" });
+          return node;
+        }
+        // Enforce weak-identity cross-workspace protection uniformly across Host batch resolution and local fallback:
+        // only strong `file:` identities can auto-confirm across workspaces/pastes.
+        const isStrongFileIdentity = identity !== null && identity.startsWith("file:");
+        if (!isStrongFileIdentity) {
+          if (
+            isPastedWeakCrossWorkspace(attrs, identity, target.workspaceKey) ||
+            !target.sameWorkspace ||
+            (attrs.skillWorkspace != null && attrs.skillWorkspace !== target.workspaceKey) ||
+            (attrs.pastedSkill === true && identity === null && Boolean(res.command.identity))
+          ) {
+            issues.push({ index: idx, name, kind: "ambiguous_source" });
+            return node;
+          }
+        }
+        matched = res.command;
+      } else {
+        const local = matchLocally(attrs, name, identity, originSource, target, eligible);
+        if (local.status !== "resolved") {
+          issues.push({ index: idx, name, kind: local.status });
+          return node;
+        }
+        matched = local.command;
       }
 
-      if (!matched) {
-        issues.push({ index: idx, name, kind: "ambiguous_source" });
-        return node;
-      }
-
-      const nextKind = matched.kind === "skillFile" ? "skillFile" : "skill";
-      if (target.skillPosition === "leading" && nextKind === "skill" && !leadingIndices.has(idx)) {
-        issues.push({ index: idx, name, kind: "leading_only" });
-        return node;
-      }
-
-      const nextText = matched.kind === "skillFile" ? `@${matched.path}` : skillText(target.skillPrefix, matched.name);
       const nextAttrs: Record<string, unknown> = {
         ...attrs,
         kind: "skill",
-        text: nextText,
+        text: skillText(matched.name),
         label: matched.name,
         detail: matched.description || String(attrs.detail ?? ""),
         skillName: matched.name,
-        skillKind: nextKind,
         skillSource: matched.source,
-        skillPath: matched.kind === "skillFile" ? matched.path : null,
-        // Never mint a disk-scanned file identity onto an originally identity-less ACP selection (R1-6).
+        // Never forge a file identity onto an originally identity-less selection (R1-6).
         skillIdentity: identity !== null ? (matched.identity ?? identity) : null,
-        skillProvider: target.provider,
       };
       if (!sameAttrs(attrs, nextAttrs)) {
         changed = true;
@@ -287,14 +336,11 @@ export function removeSkillTags(doc: DocNode, indices: ReadonlySet<number>): Doc
  * Replaces the single inline `skill` tag at 0-based `skillIndex` in place with `nextTag`, preserving all other
  * tags and surrounding text. Returns `null` if `skillIndex` is not found in `doc` or if `expectedName` is
  * provided and the tag at `skillIndex` no longer matches that skill name (guarding against async index shifts).
- * When `skillPosition === "leading"` and the replacement is a native slash skill sitting outside the leading
- * command chain, moves only that replaced skill tag to the leading command zone if lossless.
  */
 export function replaceSkillTag(
   doc: DocNode,
   skillIndex: number,
   nextTag: ComposerTag,
-  skillPosition: ProviderSkillPosition = "anywhere",
   expectedName?: string,
 ): DocNode | null {
   let idx = 0;
@@ -321,13 +367,5 @@ export function replaceSkillTag(
     return changed ? { ...node, content: nextContent } : node;
   };
   const nextDoc = walk(doc);
-  if (!replaced) return null;
-  if (skillPosition === "leading" && nextTag.skillKind !== "skillFile") {
-    const leading = leadingSkillTagIndices(nextDoc);
-    if (!leading.has(skillIndex)) {
-      const moved = moveSkillTagsToLeading(nextDoc, new Set([skillIndex]));
-      if (moved) return moved;
-    }
-  }
-  return nextDoc;
+  return replaced ? nextDoc : null;
 }

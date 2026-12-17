@@ -4,7 +4,14 @@
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, computed, effect, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, Button as BaseButton } from "nsh/base";
-import type { McpServer, ModelSelection, Thread } from "@suco/protocol";
+import {
+  resolveEffectiveDefaultEffort,
+  type Effort,
+  type McpServer,
+  type ModelSelection,
+  type Thread,
+  type Turn,
+} from "@suco/protocol";
 import { Chevron, Icon, ProviderIcon, Tag } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
@@ -16,12 +23,14 @@ import {
   type ContextGroup,
   type ContextUsage,
   contextUsage,
+  formatParticipatingEffort,
   type NativeAgent,
   nativeAgents,
   type ParticipatingModel,
   mergeSameModels,
   sameModelKey,
   participatingModels,
+  withDelegatedModels,
   writableScope,
 } from "../../stores/overview.ts";
 import { browseFiles } from "../workbench/openFile.ts";
@@ -78,9 +87,18 @@ export function OverviewPanel(props: {
   const partial = () => state()?.hasMore === true;
   const running = () =>
     [...(state()?.turns.values() ?? [])].some((turn) => turn.status === "pending" || turn.status === "running");
-  const models = computed(() =>
-    mergeSameModels(withDelegated(participatingModels(state(), thread()), thread().id), sameModelName, thread().model),
-  );
+  const models = computed(() => {
+    const base = participatingModels(state(), thread());
+    const withDel = withDelegatedModels({
+      models: base,
+      threadId: thread().id,
+      tasks: orchestration().tasks.values(),
+      hasThread: (id) => orchestration().threads.has(id),
+      childTurns: childTurnsOf,
+      resolveFallback: resolveOverviewEffort,
+    });
+    return mergeSameModels(withDel, sameModelName, thread().model);
+  });
   const context = computed(() => contextUsage(state(), thread()));
   const agents = computed(() => nativeAgents(state()));
   const mode = () => liveSessions().get(thread().id)?.appliedPermissionMode ?? thread().permissionMode;
@@ -556,23 +574,36 @@ function AgentRow(props: { agent: NativeAgent }) {
   );
 }
 
-/** The models of the tasks this conversation delegated, after the ones that worked in it. */
-function withDelegated(models: ParticipatingModel[], threadId: string): ParticipatingModel[] {
-  const out = models.map((m) => ({ ...m }));
-  for (const task of orchestration().tasks.values()) {
-    // The child conversation is made when the task first runs (at once, or once allowed) and stays through
-    // follow-ups: a task never run (waiting for approval, turned down or stopped before) has none and is no
-    // participant, one that ran stays one whatever follows (a follow-up waiting for approval, or turned down).
-    // `startedAt` cannot tell: a follow-up waiting for approval clears it.
-    if (task.requesterThreadId !== threadId || !orchestration().threads.has(task.childThreadId)) continue;
-    const running = task.status === "running";
-    const known = out.find(
-      (m) => m.selection.provider === task.target.provider && m.selection.model === task.target.model,
-    );
-    if (known) known.running ||= running;
-    else out.push({ selection: task.target, turns: 0, tokens: 0, running, current: false, delegated: true });
+function catalogModelFor(selection: ModelSelection) {
+  return providers()
+    ?.find((p) => p.provider === selection.provider)
+    ?.models?.find((m) => m.id === selection.model);
+}
+
+function resolveOverviewEffort(selection: ModelSelection): Effort | null {
+  if (selection.effort !== null) return selection.effort;
+  const info = catalogModelFor(selection);
+  return resolveEffectiveDefaultEffort({
+    provider: selection.provider,
+    model: info?.id ?? selection.model,
+    resolvedModel: info?.resolvedModel,
+    modelKnown: info !== undefined,
+    efforts: info?.efforts ?? [],
+    defaultEffort: info?.defaultEffort ?? null,
+    defaultEffortSource: info?.defaultEffortSource ?? null,
+    overrides: orchestration().settings.effortOverrides,
+  }).effort;
+}
+
+function childTurnsOf(childThreadId: string): Turn[] {
+  const byId = new Map<string, Turn>();
+  const load = conversations().get(childThreadId);
+  if (load?.status === "ready") {
+    for (const turn of load.state.turns.values()) byId.set(turn.id, turn);
   }
-  return out;
+  const active = orchestration().activeTurns.get(childThreadId);
+  if (active) byId.set(active.id, active);
+  return [...byId.values()].toSorted((a, b) => a.ordinal - b.ordinal);
 }
 
 /**
@@ -598,6 +629,21 @@ function ModelAvatar(props: { model: ParticipatingModel }) {
         : m().delegated
           ? t("overview.modelDelegated")
           : t("overview.modelParticipated");
+  const effortText = () => {
+    const info = catalogModelFor(m().selection);
+    const supportsEfforts = info
+      ? info.efforts.length > 0
+      : (m().efforts?.length ?? 0) > 0 || m().selection.effort !== null;
+    return formatParticipatingEffort({
+      model: m(),
+      supportsEfforts,
+      fallbackEffort: null,
+      effortLabel: (e) => EFFORT_LABELS[e],
+      formatSingle: (effort) => t("overview.modelEffort", { effort }),
+      multipleLabel: t("overview.modelEffortMultiple"),
+      defaultLabel: t("overview.modelEffortDefault"),
+    });
+  };
   return (
     <View
       accessibilityLabel={t("overview.modelA11y", { name: avatarName(m().selection), state: state() })}
@@ -605,11 +651,7 @@ function ModelAvatar(props: { model: ParticipatingModel }) {
         <View class={`gap-0.5 rounded-lg bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
           <Text class={`${uiText("xs", 500)} text-background`}>{avatarName(m().selection)}</Text>
           <Text class={`${uiText("xs")} text-background/70`}>
-            {[
-              m().selection.effort ? t("overview.modelEffort", { effort: EFFORT_LABELS[m().selection.effort!] }) : null,
-              state(),
-              m().turns > 0 ? `${tokens(m().tokens)} tokens` : null,
-            ]
+            {[effortText(), state(), m().turns > 0 ? `${tokens(m().tokens)} tokens` : null]
               .filter(Boolean)
               .join(t("checklist.listJoiner"))}
           </Text>

@@ -49,7 +49,6 @@ const snap = (provider: ProviderId, models: ModelInfo[] | null, status: Provider
     contextBreakdown: false,
     promptSuggestions: false,
     ultracode: false,
-    skillPrefix: "/",
     directGoalClear: false,
     accent: "foreground",
     mcpStatus: true,

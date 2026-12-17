@@ -10,7 +10,6 @@ import {
   type ModelSelection,
   type OrchestrationEvent,
   type PermissionMode,
-  type ProviderId,
   type QueueEntry,
   QUEUE_RESTORE_MAX,
   type QueueRestoreEntry,
@@ -123,6 +122,8 @@ export function applyConversationEvent(
           status: "running",
           nativeTurnId: event.payload.nativeTurnId,
           startedAt: event.payload.startedAt,
+          ...(event.payload.appliedEffort !== undefined ? { appliedEffort: event.payload.appliedEffort } : {}),
+          ...(event.payload.effortSource !== undefined ? { effortSource: event.payload.effortSource } : {}),
         }),
       };
     }
@@ -338,14 +339,14 @@ export type ConversationRow =
 export type ToolOutcome = { status: "failed" | "declined" | "interrupted"; n: number };
 
 /**
- * `steering`: going into the running turn. `paused`: held until the user goes on. `next`: runs once the turn
- * ends. `waiting`: after another.
+ * `steering`: going into the running turn. `preparing`: verifying selected skills before dispatching the turn.
+ * `paused`: held until the user goes on. `next`: runs once the turn ends. `waiting`: after another.
  */
-export type QueuedStatus = "steering" | "paused" | "next" | "waiting";
+export type QueuedStatus = "steering" | "preparing" | "paused" | "next" | "waiting";
 
-/** Whether a queued entry is held back (not in-flight steering) and shown in the held banner / resume scope. */
+/** Whether a queued entry is held back (not in-flight steering or preparing) and shown in the held banner / resume scope. */
 function isHeldQueueEntry(entry: QueueEntry): boolean {
-  return !entry.steering && entry.pausedAt !== null;
+  return !entry.steering && !entry.preparing && entry.pausedAt !== null;
 }
 
 /** Queued message rows: each message where it will run, then the held line. */
@@ -356,6 +357,7 @@ export function queueRows(entries: readonly QueueEntry[]): ConversationRow[] {
   for (const entry of sorted) {
     let status: QueuedStatus;
     if (entry.steering) status = "steering";
+    else if (entry.preparing) status = "preparing";
     else if (entry.pausedAt !== null) status = "paused";
     else {
       status = first ? "next" : "waiting";
@@ -375,10 +377,10 @@ export interface ResumeQueuePlan {
 }
 
 /**
- * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact resumable
- * held entries shown in the banner (excluding entries currently blocked by `skill_provider_changed`). Sending only
- * resumable `entryIds` guarantees entries blocked by a provider mismatch (or paused while in flight) cannot
- * piggyback on another entry's permission confirmation if the thread switches back concurrently.
+ * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact held entries
+ * shown in the banner. Resuming entries paused with `skill_unavailable` re-triggers Host-side `preparing` so they
+ * pass through automatically once the user switches back or restores the skill, or pause cleanly again if still
+ * unavailable.
  */
 export function resumeQueuePlan(
   state: Pick<OrchestrationState, "threads" | "queues">,
@@ -386,7 +388,7 @@ export function resumeQueuePlan(
 ): ResumeQueuePlan {
   const thread = state.threads.get(threadId);
   const held = (state.queues.get(threadId) ?? []).filter(isHeldQueueEntry).toSorted((a, b) => a.position - b.position);
-  const { resumable } = classifyHeldQueue(held, thread?.model?.provider, thread?.permissionMode);
+  const { resumable } = classifyHeldQueue(held, thread?.permissionMode);
   const entryIds = resumable.map((e) => e.id);
   const expectedPermissionMode = resumable.some((e) => e.expectedPermissionMode != null)
     ? thread?.permissionMode
@@ -1183,55 +1185,28 @@ export function findRows(rows: readonly ConversationRow[], query: string, visibi
   return found;
 }
 
-/**
- * Mirrors Host `hasSkillProviderMismatch`: true when a queued entry's explicit skill selections are unbound
- * or bound to a different provider than its effective target provider (`entry.guest?.model.provider ?? threadProvider`).
- */
-export function isQueueEntrySkillMismatch(
-  entry: Pick<QueueEntry, "guest" | "skills">,
-  threadProvider: ProviderId | undefined,
-): boolean {
-  if (!threadProvider || !entry.skills || entry.skills.length === 0) return false;
-  const effectiveProvider = entry.guest?.model.provider ?? threadProvider;
-  return entry.skills.some((s) => s.invocation.provider !== effectiveProvider);
-}
-
 export interface QueueHeldPresentation {
-  /** Held entries that `queue.resume` can actually resume right now. */
+  /** Held entries that `queue.resume` can resume right now. */
   resumable: QueueEntry[];
-  /** Held entries currently blocked by a skill-provider mismatch (switch back or edit to re-select). */
-  skillBlocked: QueueEntry[];
-  /** Unique bound provider shared by all `skillBlocked` entries, or `null` when mixed or unknown. */
-  blockedProvider: ProviderId | null;
+  /** Held entries paused because a selected skill was unavailable or ambiguous for the target model/workspace. */
+  skillUnavailable: QueueEntry[];
+  /** Held entries paused because skill verification failed transiently (e.g. provider checking timeout / discovery error). */
+  skillCheckFailed: QueueEntry[];
   /** Whether any resumable entry requires permission-change confirmation. */
   permissionChanged: boolean;
 }
 
 /**
- * Classifies held queue entries into resumable vs skill-provider-blocked so the UI never displays a dead
- * "Resume" action when every held entry is blocked by `skill_provider_changed`, and surfaces clear recovery guidance.
+ * Classifies held queue entries so the banner surfaces permission-change, skill-unavailability, or transient
+ * skill-check-failure guidance alongside Resume / Edit / Clear actions.
  */
 export function classifyHeldQueue(
   held: readonly QueueEntry[],
-  threadProvider: ProviderId | undefined,
   threadPermissionMode: PermissionMode | undefined,
 ): QueueHeldPresentation {
-  const resumable: QueueEntry[] = [];
-  const skillBlocked: QueueEntry[] = [];
-  const blockedProviders = new Set<ProviderId>();
-  let hasUnbound = false;
-  for (const entry of held) {
-    if (isQueueEntrySkillMismatch(entry, threadProvider)) {
-      skillBlocked.push(entry);
-      for (const s of entry.skills ?? []) {
-        if (s.invocation.provider) blockedProviders.add(s.invocation.provider);
-        else hasUnbound = true;
-      }
-    } else {
-      resumable.push(entry);
-    }
-  }
-  const blockedProvider = !hasUnbound && blockedProviders.size === 1 ? [...blockedProviders][0]! : null;
+  const resumable = [...held];
+  const skillUnavailable = held.filter((entry) => entry.pauseReason === "skill_unavailable");
+  const skillCheckFailed = held.filter((entry) => entry.pauseReason === "skill_check_failed");
   const permissionChanged = resumable.some(
     (e) =>
       e.pauseReason === "permission_changed" ||
@@ -1239,5 +1214,5 @@ export function classifyHeldQueue(
         threadPermissionMode != null &&
         e.expectedPermissionMode !== threadPermissionMode),
   );
-  return { resumable, skillBlocked, blockedProvider, permissionChanged };
+  return { resumable, skillUnavailable, skillCheckFailed, permissionChanged };
 }

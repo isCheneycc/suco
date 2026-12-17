@@ -12,7 +12,6 @@ import {
 
 const fileA = `file:${"a".repeat(32)}`;
 const fileB = `file:${"b".repeat(32)}`;
-const path = ".agents/skills/deploy/SKILL.md";
 const html = '<span data-suco-tag="1"></span>';
 const deploy = tagNode({
   kind: "skill",
@@ -21,31 +20,24 @@ const deploy = tagNode({
   detail: "Demo A",
   skillName: "deploy",
   skillSource: "repo",
-  skillKind: "skill",
-  skillProvider: "codex",
   skillIdentity: fileA,
 });
 const link = tagNode({
   kind: "skill",
   label: "deploy",
-  text: `@${path}`,
+  text: "$deploy",
   detail: "Link A",
   skillName: "deploy",
   skillSource: "project",
-  skillKind: "skillFile",
-  skillPath: path,
-  skillProvider: "antigravity",
   skillIdentity: fileA,
 });
 const acp = tagNode({
   kind: "skill",
   label: "quick-note",
-  text: "/quick-note",
+  text: "$quick-note",
   detail: "Quick note",
   skillName: "quick-note",
   skillSource: "project",
-  skillKind: "skill",
-  skillProvider: "antigravity",
   skillIdentity: null,
 });
 const paragraph = (...content: DocNode[]) => ({ type: "paragraph", content });
@@ -56,9 +48,6 @@ const parsed = (node: DocNode, extra: Record<string, unknown> = {}) => {
 };
 const target: SkillResolutionTarget = {
   provider: "codex",
-  skillPrefix: "$",
-  skillPosition: "anywhere",
-  commandScope: "project",
   sameWorkspace: true, // destination draft was already in B
   workspaceKey: "B",
   commands: [],
@@ -67,9 +56,6 @@ const command = { name: "deploy", kind: "skill", source: "repo", description: "D
 const session: SkillResolutionTarget = {
   ...target,
   provider: "antigravity",
-  skillPrefix: "/",
-  commandScope: "session",
-  skillPosition: "leading",
 };
 
 test("a cold paste retains the source file and workspace until a catalog can confirm it", () => {
@@ -84,11 +70,8 @@ test("a cold paste retains the source file and workspace until a catalog can con
         parsed(copied, {
           detail: "Demo B",
           skillIdentity: fileB,
-          skillProvider: "antigravity",
           skillWorkspace: "B",
           skillName: "other",
-          skillKind: "skillFile",
-          skillPath: path,
           skillSource: "project",
         }),
         textNode(" Review the layout."),
@@ -98,8 +81,8 @@ test("a cold paste retains the source file and workspace until a catalog can con
   const doc = { type: "doc", content: pasted.content };
   const message = serializeMessage(doc);
   assert.equal(message.text, "请用 $deploy Review the layout.");
-  assert.equal(message.skills[0]?.invocation.identity, fileA);
-  assert.equal(message.skills[0]?.display?.description, "Demo A");
+  assert.equal(message.skills[0]?.identity, fileA);
+  assert.equal(message.skills[0]?.description, "Demo A");
   assert.equal(pasted.content?.[0]?.content?.[1]?.attrs?.skillWorkspace, "A");
   assert.equal(plainTagFallback(pasted, { html, text: message.text }), null);
   assert.equal(reconcileDraftSkills(doc, target).issues[0]?.kind, "missing");
@@ -111,14 +94,14 @@ test("a cold paste retains the source file and workspace until a catalog can con
   const same = reconcileDraftSkills(doc, { ...target, commands: [{ ...command, identity: fileA }] });
   assert.deepEqual(same.issues, []);
   assert.equal(same.updatedDoc?.content?.[0]?.content?.[1]?.attrs?.detail, "Demo B");
-  assert.equal(serializeMessage(same.updatedDoc!).skills[0]?.invocation.identity, fileA);
+  assert.equal(serializeMessage(same.updatedDoc!).skills[0]?.identity, fileA);
 });
 
-test("same relative path cannot authorize a retargeted external link, including within one workspace", () => {
+test("retargeted file identity cannot silently substitute, including within one workspace", () => {
   const clipboard = createTagClipboard(randomUUID);
   const pasted = clipboard.restore({ content: [paragraph(parsed(clipboard.bind(link, "A")))] });
   const doc = { type: "doc", content: pasted.content };
-  const external = { ...command, kind: "skillFile", source: "project", path } as const;
+  const external = { ...command, source: "project" } as const;
   for (const workspaceKey of ["A", "B"]) {
     for (const candidate of [{ ...external, identity: fileB }, external]) {
       const result = reconcileDraftSkills(doc, { ...session, workspaceKey, commands: [candidate] });
@@ -140,9 +123,9 @@ test("identity-less ACP selections stay local through repeated copies and never 
     ],
   });
   const message = serializeMessage({ type: "doc", content: pasted.content });
-  assert.equal(message.text, `/quick-note @${path} 检查`);
-  assert.equal(message.skills[0]?.invocation.identity, undefined);
-  assert.equal(message.skills[1]?.invocation.identity, fileA);
+  assert.equal(message.text, "$quick-note $deploy 检查");
+  assert.equal(message.skills[0]?.identity, undefined);
+  assert.equal(message.skills[1]?.identity, fileA);
   const quick = { ...command, name: "quick-note", source: "project" };
   const first = pasted.content![0]!.content![0]!;
   const second = clipboard.restore({ content: [parsed(clipboard.bind(first, "B"))] }).content![0]!;
@@ -240,7 +223,7 @@ test("the clipboard's original text must agree in full, including suffixes, body
   assert.equal(plainTagFallback(rich, { html, text: edited }), edited);
 });
 
-test("/side and /btw keep same-name ACP skills scoped to the actual recipient, including after edits", () => {
+test("/side and /btw keep same-name identity-less skills scoped to the actual recipient", () => {
   const clipboard = createTagClipboard(randomUUID);
   const main = { id: "main", projectId: "p", workspaceId: "w" };
   const side = { ...main, id: "side" };
@@ -256,7 +239,7 @@ test("/side and /btw keep same-name ACP skills scoped to the actual recipient, i
       existingSideModel: model,
       explicitOverride: null,
       isRecalledUnchanged: false,
-      text: prefix + "/quick-note",
+      text: prefix + "$quick-note",
       modelTags: [],
       catalogEntry: () => undefined,
       supportsUltracode: () => false,
@@ -286,12 +269,12 @@ test("/side and /btw keep same-name ACP skills scoped to the actual recipient, i
   }
 });
 
-test("a closed single-paragraph skill copy joins a side-routing prefix without changing standalone routes", () => {
+test("a closed single-paragraph skill copy joins a side-routing prefix cleanly", () => {
   const clipboard = createTagClipboard(randomUUID);
   const picked = clipboard.bind(acp, "A");
   const body = { ...textNode(" Check"), marks: [{ type: "bold" }] };
   const slice = clipboard.restore({ openStart: 0, openEnd: 0, content: [paragraph(parsed(picked), body)] });
-  assert.equal(plainTagFallback(slice, { html, text: "/quick-note Check" }), null);
+  assert.equal(plainTagFallback(slice, { html, text: "$quick-note Check" }), null);
   const inline = inlineSkillPaste(slice);
   assert.ok(inline);
   assert.deepEqual(inline[1], body);
@@ -302,10 +285,11 @@ test("a closed single-paragraph skill copy joins a side-routing prefix without c
   };
   for (const prefix of ["/btw ", "/side "]) {
     const joined: DocNode = { type: "doc", content: [paragraph(textNode(prefix), ...inline)] };
-    assert.equal(serializeMessage(joined).text, prefix + "/quick-note Check");
+    assert.equal(serializeMessage(joined).text, prefix + "$quick-note Check");
     assert.deepEqual(reconcileDraftSkills(joined, sideTarget).issues, []);
+    // Mid-sentence or multi-paragraph skills are valid everywhere now (no leading_only blocking).
     const standalone: DocNode = { type: "doc", content: [paragraph(textNode(prefix)), paragraph(...inline)] };
-    assert.equal(reconcileDraftSkills(standalone, sideTarget).issues[0]?.kind, "leading_only");
+    assert.deepEqual(reconcileDraftSkills(standalone, sideTarget).issues, []);
   }
   assert.equal(inlineSkillPaste({ ...slice, openStart: 1, openEnd: 1 }), null);
   assert.equal(inlineSkillPaste({ content: [paragraph(...inline), paragraph(textNode("More"))] }), null);

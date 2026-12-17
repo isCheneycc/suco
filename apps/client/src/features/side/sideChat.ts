@@ -4,9 +4,10 @@
 // brought back to its owner conversation as the user's message, or the whole side chat turned into a child
 // conversation in the sidebar.
 import { randomUUID } from "crypto";
-import type { MessageSkillMention, ResourceRef } from "@suco/protocol";
+import type { MessageSkillMention, ProviderId, ResourceRef } from "@suco/protocol";
 import { untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
+import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -32,6 +33,33 @@ async function shown(threadId: string): Promise<boolean> {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return orchestration().threads.has(threadId);
+}
+
+async function sideSkillsResolved(
+  provider: ProviderId,
+  sideThreadId: string,
+  skills: readonly MessageSkillMention[],
+): Promise<{ ok: true } | { ok: false; error?: string }> {
+  if (skills.length === 0) return { ok: true };
+  try {
+    const res = await connection.request("skills.resolveDraft", {
+      provider,
+      threadId: sideThreadId,
+      mentions: skills.map((s) => ({
+        name: s.name,
+        ...(s.identity ? { identity: s.identity } : {}),
+        ...(s.source ? { source: s.source } : {}),
+      })),
+    });
+    return res.results.every((r) => r.status === "resolved") ? { ok: true } : { ok: false };
+  } catch (error: unknown) {
+    // Only the explicit `project_required` fallback (e.g. scratch Codex side chat) defers to Host turn resolution;
+    // all other failures surface their sanitized diagnostic and block auto-sending.
+    if (error instanceof RequestError && error.reason === "project_required") {
+      return { ok: true };
+    }
+    return { ok: false, error: describeFailure(error) };
+  }
 }
 
 /**
@@ -74,11 +102,29 @@ export async function openSideChat(
   const question = options.question?.trim() ?? "";
   const resources = options.resources ?? [];
   const skills = options.skills ?? [];
-  if (skills.some((s) => s.invocation.provider && s.invocation.provider !== sideThread.model.provider)) {
-    showToast(t("composer.skillSendBlocked"), { tone: "error" });
+  const initialSkillCheck = await sideSkillsResolved(sideThread.model.provider, sideThreadId, skills);
+  if (!initialSkillCheck.ok) {
+    showToast(
+      initialSkillCheck.error
+        ? t("composer.skillLoadFailed", { error: initialSkillCheck.error })
+        : t("composer.skillSendBlocked"),
+      { tone: "error" },
+    );
     return { opened: true, sent: false, sideThreadId };
   }
-  const plan = sideAutoSendPlan(question, resources.length, sideThread.permissionMode);
+  // Re-verify ownership, view, model, and permission mode after the async skill resolution.
+  const postInitialView = untracked(mainView);
+  const postInitialState = untracked(orchestration);
+  const latestSide = postInitialState.threads.get(sideThreadId);
+  if (
+    (postInitialView.kind === "thread" ? postInitialView.threadId : null) !== initialMainThreadId ||
+    !matchesSide(ownerThreadId, sideThreadId, latestSide) ||
+    !latestSide ||
+    latestSide.model.provider !== sideThread.model.provider
+  ) {
+    return { opened: true, sent: false, sideThreadId };
+  }
+  const plan = sideAutoSendPlan(question, resources.length, latestSide.permissionMode);
   if (plan.kind === "none") return { opened: true, sent: true, sideThreadId };
   if (plan.kind === "send") {
     return {
@@ -127,12 +173,35 @@ export async function openSideChat(
     return { opened: true, sent: false, sideThreadId };
   }
   if (decision.kind !== "send") return { opened: true, sent: false, sideThreadId };
-  if (
-    currentSide &&
-    skills.some((s) => s.invocation.provider && s.invocation.provider !== currentSide.model.provider)
-  ) {
-    showToast(t("composer.skillSendBlocked"), { tone: "error" });
-    return { opened: true, sent: false, sideThreadId };
+  if (currentSide) {
+    const confirmSkillCheck = await sideSkillsResolved(currentSide.model.provider, sideThreadId, skills);
+    if (!confirmSkillCheck.ok) {
+      showToast(
+        confirmSkillCheck.error
+          ? t("composer.skillLoadFailed", { error: confirmSkillCheck.error })
+          : t("composer.skillSendBlocked"),
+        { tone: "error" },
+      );
+      return { opened: true, sent: false, sideThreadId };
+    }
+    const postCheckView = untracked(mainView);
+    const postCheckSide = untracked(orchestration).threads.get(sideThreadId);
+    const postDecision = sidePostConfirmDecision({
+      initialMainThreadId,
+      currentMainThreadId: postCheckView.kind === "thread" ? postCheckView.threadId : null,
+      sideMatchesOwner: matchesSide(ownerThreadId, sideThreadId, postCheckSide),
+      initialMode,
+      currentMode: postCheckSide?.permissionMode ?? null,
+    });
+    if (postDecision.kind === "aborted_permission_changed") {
+      showToast(t("side.permissionChangedAbort", { mode: PERMISSION_LABELS[postDecision.currentMode] }), {
+        tone: "error",
+      });
+      return { opened: true, sent: false, sideThreadId };
+    }
+    if (postDecision.kind !== "send" || postCheckSide?.model.provider !== currentSide.model.provider) {
+      return { opened: true, sent: false, sideThreadId };
+    }
   }
   return {
     opened: true,
