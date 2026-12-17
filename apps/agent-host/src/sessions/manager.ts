@@ -1,4 +1,5 @@
-import { IMAGE_MAX_BYTES } from "../resources/files.ts";
+import { VisualDelivery, type VisualDeliveryPort } from "../harnesses/visualDelivery.ts";
+import { recordAssets } from "./recordAssets.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -13,7 +14,6 @@ import {
   type ResourceRef,
   type ArtifactRef,
   resolveExecutionEffort,
-  resourceName,
   type Command,
   FILE_TOUCHES_MAX,
   type FileConflict,
@@ -350,6 +350,7 @@ interface ThreadState {
 }
 
 export class SessionManager {
+  readonly #visual: VisualDeliveryPort;
   readonly restoreGate = new RestoreGate();
   readonly secretVault: SecretAnswerVault;
   readonly #orchestrator: Orchestrator;
@@ -395,6 +396,7 @@ export class SessionManager {
   constructor(options: SessionManagerOptions) {
     this.secretVault = options.secretVault ?? new SecretAnswerVault();
     this.#orchestrator = options.orchestrator;
+    this.#visual = new VisualDelivery(options.orchestrator.resources);
     this.#providers = options.providers;
     this.#log = options.log;
     this.#keepToolImage = options.keepToolImage ?? null;
@@ -1713,6 +1715,12 @@ export class SessionManager {
           effortSource: resolved.source,
           effortOverrides: resolved.overrides,
           permissionMode: thread.permissionMode,
+          currentPermissionMode: () => {
+            if (this.#stopped || state.generation !== generation || state.runtimeInstanceId !== binding) return null;
+            const latest = this.#orchestrator.readModel.thread(thread.id);
+            if (!latest) return null;
+            return this.#modeFor(thread.id, state.current ?? state.expecting?.turnId ?? null, latest.permissionMode);
+          },
           // A side chat delegates nothing: no Suco server.
           suco: side ? null : (this.#sucoServer?.(thread, guestModel === null ? null : selection) ?? null),
           ...(sideInput ? { side: sideInput } : {}),
@@ -2019,17 +2027,7 @@ export class SessionManager {
   }
 
   #turnAttachments(resources: readonly ResourceRef[]): TurnAttachment[] {
-    return resources.map((a) => ({
-      kind:
-        a.kind === "user_input"
-          ? a.mediaKind
-          : ["image/png", "image/gif", "image/jpeg", "image/webp"].includes(a.mime) && a.size <= IMAGE_MAX_BYTES
-            ? "image"
-            : "file",
-      name: resourceName(a),
-      mime: a.mime,
-      ...this.#orchestrator.resources.materialize(a),
-    }));
+    return resources.map((ref) => this.#visual.attachment(ref));
   }
 
   /** Runs `work` in the thread's chain, so no turn of the thread starts meanwhile (undoing a turn's files). */
@@ -2562,7 +2560,7 @@ export class SessionManager {
           output: null,
         });
       case "tool.completed": {
-        const keep = this.#keepToolImage;
+        const keep = event.tool.kind === "mcp" && event.tool.server === "suco" ? null : this.#keepToolImage;
         const turnId = this.#turnOf(state, event.turnId);
         const images =
           keep && turnId
@@ -3008,6 +3006,22 @@ export class SessionManager {
 
   /** Commits an internal command; returns whether it was accepted. A refusal is logged, never thrown. */
   #dispatch(command: Command): boolean {
+    if (command.type === "item.record" && command.content.kind === "assistant_message") {
+      try {
+        const previous = this.#orchestrator.readModel.item(command.itemId);
+        const assets =
+          previous?.kind === "assistant_message" && previous.text === command.content.text && previous.resources
+            ? {
+                resources: previous.resources,
+                assetTargets: previous.assetTargets,
+                embeddedAssets: previous.embeddedAssets,
+              }
+            : recordAssets(this.#orchestrator.resources.assets, command.threadId, command.turnId, command.content.text);
+        command = { ...command, content: { ...command.content, ...assets } };
+      } catch (error) {
+        this.#log("recording message assets failed", error);
+      }
+    }
     try {
       this.#orchestrator.dispatch({
         commandId: `${INTERNAL_COMMAND_ID_PREFIX}session:${this.#newId()}`,

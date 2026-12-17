@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { homedir } from "node:os";
 import {
   resolveInherentDefaultEffort,
@@ -21,12 +22,15 @@ import { hashNativeSkillIdentity } from "../skills/identity.ts";
 import { SkillResolver } from "../skills/resolver.ts";
 import { setupDiagnostic, type AntigravitySetup } from "./antigravity/setup.ts";
 import { isNewerVersion, type ProviderCliUpdater } from "./cliUpdates.ts";
+import { publicStatus } from "./detection.ts";
+import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRecovery.ts";
 import type { HarnessAdapter } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
 
 export interface ProviderRegistryOptions {
   log: Log;
   now?: () => number;
+  detectionRecovery?: DetectionRecoveryOptions;
   /** How often quota is re-read in the background; 0 disables. */
   quotaIntervalMs?: number;
   /** Automatically check upstream CLI versions in the background after detection and periodically. */
@@ -53,6 +57,12 @@ export interface ProviderUpdateGuard {
   authorize?: () => void;
   activeTurns: () => number;
   closeIdleSessions: () => Promise<void>;
+}
+
+interface RefreshOptions {
+  allowWhileUpdating?: boolean;
+  skipAutoUpdateCheck?: boolean;
+  reloadPath?: boolean;
 }
 
 interface InFlightUpdateCheck {
@@ -114,6 +124,7 @@ function statusExecutable(status: ProviderSnapshot["status"], adapter?: HarnessA
  * background and the snapshot says "checking" meanwhile.
  */
 export class ProviderRegistry {
+  readonly #recovery: DetectionRecovery;
   readonly #adapters = new Map<ProviderId, HarnessAdapter>();
   readonly #snapshots = new Map<ProviderId, ProviderSnapshot>();
   readonly #disabled = new Set<ProviderId>();
@@ -213,6 +224,9 @@ export class ProviderRegistry {
 
   constructor(adapters: readonly HarnessAdapter[], options: ProviderRegistryOptions) {
     this.#log = options.log;
+    this.#recovery = new DetectionRecovery((provider) => {
+      void this.#refresh(provider, {}, true);
+    }, options.detectionRecovery);
     this.#now = options.now ?? Date.now;
     this.#quotaIntervalMs = options.quotaIntervalMs ?? DEFAULT_QUOTA_INTERVAL_MS;
     this.#autoCheckUpdates = options.autoCheckUpdates === true;
@@ -322,6 +336,7 @@ export class ProviderRegistry {
     this.#unsubscribe.length = 0;
     this.skills.close();
     for (const provider of this.#adapters.keys()) {
+      this.#recovery.reset(provider);
       this.#bumpEpoch(provider);
       this.#bumpUpdateEpoch(provider);
       this.#supersedeQuotaInFlight(provider);
@@ -438,6 +453,7 @@ export class ProviderRegistry {
       this.#autoChecked.delete(provider);
     }
     for (const provider of [...newlyDisabled, ...newlyEnabled]) {
+      this.#recovery.reset(provider);
       this.#bumpEpoch(provider);
       this.#bumpUpdateEpoch(provider);
       this.#supersedeQuotaInFlight(provider);
@@ -514,16 +530,19 @@ export class ProviderRegistry {
    * Discovery and quota push independently as soon as each settles so a slow quota call never delays models.
    * Concurrent calls share one run.
    */
-  refresh(
-    provider: ProviderId,
-    options: { allowWhileUpdating?: boolean; skipAutoUpdateCheck?: boolean; reloadPath?: boolean } = {},
-  ): Promise<ProviderSnapshot> {
+  refresh(provider: ProviderId, options: RefreshOptions = {}): Promise<ProviderSnapshot> {
+    return this.#refresh(provider, options, false);
+  }
+
+  #refresh(provider: ProviderId, options: RefreshOptions, silent: boolean): Promise<ProviderSnapshot> {
     const running = this.#inFlight.get(provider);
+    if (this.#stopped && this.#snapshots.has(provider)) return Promise.resolve(this.#snapshots.get(provider)!);
     if (running) {
       if (options.reloadPath && this.#invalidateShellPath && !this.#reloadingPath.has(provider)) {
         // A background run may already have captured the old PATH. Queue one fresh run behind it.
         return running.then((snapshot) => (this.#stopped ? snapshot : this.refresh(provider, options)));
       }
+      if (!silent) this.#recovery.restartInFlight(provider);
       return running;
     }
     const adapter = this.#adapters.get(provider);
@@ -532,6 +551,7 @@ export class ProviderRegistry {
     if (!options.allowWhileUpdating && this.#updating.has(provider)) {
       return Promise.resolve(this.#snapshots.get(provider)!);
     }
+    if (!silent) this.#recovery.reset(provider);
     if (options.reloadPath) {
       this.#reloadingPath.add(provider);
       this.#invalidateShellPath?.();
@@ -561,12 +581,14 @@ export class ProviderRegistry {
         const prevExecutable = before.executable ?? statusExecutable(before.status, adapter);
         // The last discovery's failure (or empty catalog) is not this run's: clear both so callers see discovery
         // in flight (`models === null && discoveryError === null`) instead of a stale empty list.
-        this.#update(provider, {
-          status: { state: "checking" },
-          discoveryError: null,
-          ...(before.models?.length === 0 ? { models: null } : {}),
-        });
-        const status = await adapter.detect({
+        if (!silent) {
+          this.#update(provider, {
+            status: { state: "checking" },
+            discoveryError: null,
+            ...(before.models?.length === 0 ? { models: null } : {}),
+          });
+        }
+        const result = await adapter.detect({
           configuredPath: this.#configuredPath(provider),
           beforeSwitch: async () => {
             if (!stillCurrent()) throw new Error("CLI detection superseded");
@@ -581,6 +603,7 @@ export class ProviderRegistry {
             }
           },
         });
+        const status = publicStatus(result);
         const executable = statusExecutable(status, adapter);
         if (!stillCurrent()) {
           const current = this.#snapshots.get(provider)!;
@@ -588,6 +611,22 @@ export class ProviderRegistry {
           return current;
         }
         if (provider === "antigravity") this.#changingAntigravityPath = false;
+        if (result.state === "error" && result.transient) {
+          this.#recovery.failed(provider, this.#updating.has(provider));
+        } else {
+          this.#recovery.reset(provider);
+        }
+        // A repeated failure with only a new timestamp shouldn't repaint the row or
+        // invalidate an independent manual update check.
+        if (
+          silent &&
+          status.state === "error" &&
+          before.status.state === "error" &&
+          status.message === before.status.message &&
+          executable === before.executable &&
+          isDeepStrictEqual(before.setup, adapter.setup ?? null)
+        )
+          return this.#snapshots.get(provider)!;
         const detectedVersion = statusVersion(status);
         const installChanged = detectedVersion !== prevVersion || executable !== prevExecutable;
         // Same executable path + partial upgrade that is still older than the last confirmed upstream release:
@@ -703,10 +742,9 @@ export class ProviderRegistry {
     if (this.#stopped || this.#disabled.has(provider)) return snapshot;
     const probeLocal = options.probeLocal !== false;
     const baselineVersion = statusVersion(snapshot.status);
-    // Installed states with a version always qualify; a transient `error` state (e.g. `agy login --status` timed out
-    // during a probe-triggered refresh) can recover on a later periodic probe via `adapter.probeVersion()` (R3-2).
-    const canRecoverFromError = snapshot.status.state === "error" && probeLocal && Boolean(adapter.probeVersion);
-    if (!baselineVersion && !canRecoverFromError) return snapshot;
+    // Only classified transient failures may re-run detection. Periodic version
+    // checks must not bypass recovery backoff or retry permanent account errors.
+    if (!baselineVersion) return snapshot;
     const baselineExec = snapshot.executable ?? statusExecutable(snapshot.status, adapter);
     try {
       return await this.#runUpdateCheck(provider, {
@@ -802,6 +840,14 @@ export class ProviderRegistry {
           const hadInFlightRefresh = this.#inFlight.has(provider);
           let refreshed = await this.refresh(provider, { skipAutoUpdateCheck: true });
           if (this.#stopped || this.#disabled.has(provider) || this.#updating.has(provider)) {
+            return this.#snapshots.get(provider);
+          }
+          // A concurrent detection owns its failure and any retry delay. A stale
+          // version probe must not turn that failure into an immediate second check.
+          if (
+            hadInFlightRefresh &&
+            (this.#updateEpoch(provider) !== params.updateEpoch || !statusVersion(refreshed.status))
+          ) {
             return this.#snapshots.get(provider);
           }
           const refreshedExec = refreshed.executable ?? statusExecutable(refreshed.status, adapter);
@@ -931,6 +977,7 @@ export class ProviderRegistry {
     if (!setup || this.#disabled.has(provider) || this.#stopped) return result("failed");
     if (this.isUpdating(provider) || guard.activeTurns()) return result("busy");
     this.#updating.add(provider);
+    this.#recovery.pause(provider);
     this.#bumpUpdateEpoch(provider);
     const abort = new AbortController();
     const { signal } = abort;
@@ -986,6 +1033,7 @@ export class ProviderRegistry {
         clearTimeout(timer);
         this.#setup = null;
         this.#updating.delete(provider);
+        this.#recovery.resume(provider);
         if (!this.#stopped && !this.#disabled.has(provider) && this.snapshot(provider)?.status.state === "checking") {
           void this.refresh(provider);
         }
@@ -1026,6 +1074,7 @@ export class ProviderRegistry {
 
     // Hold the per-provider update lock synchronously before any await so no new turn can open during drain/update.
     this.#updating.add(provider);
+    this.#recovery.pause(provider);
     this.#bumpEpoch(provider);
     this.#bumpUpdateEpoch(provider);
     this.#supersedeQuotaInFlight(provider);
@@ -1098,6 +1147,7 @@ export class ProviderRegistry {
       return { snapshot: finalSnapshot, previousVersion, currentVersion };
     } finally {
       this.#updating.delete(provider);
+      this.#recovery.resume(provider);
       this.#bumpEpoch(provider);
       this.#bumpUpdateEpoch(provider);
       // If an earlier `checking` refresh was invalidated and this update aborted before re-detecting, recover cleanly.

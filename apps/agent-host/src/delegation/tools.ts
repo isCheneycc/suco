@@ -1,3 +1,5 @@
+import { deliverableOf, parseAssetLocator } from "@suco/protocol";
+import { VisualDelivery, type VisualDeliveryPort } from "../harnesses/visualDelivery.ts";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   cutText,
@@ -205,6 +207,23 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
       },
     },
     {
+      name: "turn_assets",
+      description:
+        "List this turn's images and files, including screenshots from tools. Embed an image using ![alt](suco://...) or link a file using [label](suco://...).",
+      inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    },
+    {
+      name: "view_resource",
+      description:
+        "See an immutable Suco image only when you need its pixels. Use the URI directly to show it to the user.",
+      inputSchema: {
+        type: "object",
+        properties: { uri: { type: "string" } },
+        required: ["uri"],
+        additionalProperties: false,
+      },
+    },
+    {
       name: "task_status",
       description: `The state and, once finished, the full result of a task you delegated; with replyId (an older Suco message may name one), that reply of its child conversation. Example: ${STATIC_EXAMPLES.task_status}`,
       inputSchema: {
@@ -327,6 +346,7 @@ export interface SucoToolsOptions {
 }
 
 export class SucoTools {
+  readonly #visual: VisualDeliveryPort;
   readonly #worktrees?: Worktrees;
   readonly #orchestrator: Orchestrator;
   readonly #providers: ProviderRegistry;
@@ -340,6 +360,7 @@ export class SucoTools {
   constructor(options: SucoToolsOptions) {
     this.#worktrees = options.worktrees;
     this.#orchestrator = options.orchestrator;
+    this.#visual = new VisualDelivery(options.orchestrator.resources);
     this.#providers = options.providers;
     this.log = options.log;
     this.#newId = options.newId ?? randomUUID;
@@ -405,6 +426,7 @@ export class SucoTools {
     const lines = [
       "You are running inside Suco, a desktop app that runs multiple coding agent conversations side by side.",
       'Suco gives you MCP tools (server "suco").',
+      "Use turn_assets to get URIs for screenshots and other tool images. Show images with ![description](suco://...) and files with [name](suco://...) on their own lines, using the exact URIs in deliverables. Use view_resource only to inspect pixels.",
     ];
     if (guest) {
       lines.push(
@@ -458,6 +480,30 @@ export class SucoTools {
           return await this.#delegate(thread, parse(DelegateArgs, args, name, snapshots));
         case "task_followup":
           return this.#followup(thread, parse(FollowupArgs, args, name, snapshots));
+        case "turn_assets": {
+          parse(NoArgs, args ?? {}, name, snapshots);
+          const turn = read.activeTurn(threadId) ?? read.latestTurn(threadId);
+          return {
+            deliverables: turn ? read.outputResources(threadId, { turnId: turn.id }, 32).map(deliverableOf) : [],
+          };
+        }
+        case "view_resource": {
+          const { uri } = parse(z.strictObject({ uri: z.string().max(8192) }), args, name, snapshots);
+          const loc = parseAssetLocator(uri);
+          if (
+            loc.kind !== "suco_artifact" &&
+            loc.kind !== "suco_input" &&
+            !(loc.kind === "suco_workspace" && loc.digest)
+          )
+            throw new ToolError("Expected immutable Suco URI");
+          const asset = this.#orchestrator.resources.assets.resolve(uri, { threadId });
+          if (asset.kind !== "resolved") throw new ToolError("Image unavailable");
+          const turn = read.activeTurn(threadId);
+          const model = turn?.model ?? thread.model;
+          const nativeThreadId =
+            read.nativeThreadId(threadId, model.provider, turn?.guest ? model.model : null) ?? turn?.id ?? threadId;
+          return this.#visual.view(asset, { threadId, nativeThreadId });
+        }
         case "task_status":
           return this.#status(thread, parse(StatusArgs, args, name, snapshots));
         case "task_cancel":
@@ -744,6 +790,10 @@ export class SucoTools {
       effort,
       effortSource,
       childThreadId: task.childThreadId,
+      deliverables: (replyTurnId
+        ? read.outputResources(task.childThreadId, { turnId: replyTurnId })
+        : (task.resources ?? [])
+      ).map(deliverableOf),
       result: reply === null ? null : cutText(reply, RESULT_MAX_CHARS, "…"),
       error: task.error,
       ...(task.writeScope ? { writeScope: task.writeScope } : {}),

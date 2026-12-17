@@ -1,3 +1,4 @@
+import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -14,10 +15,10 @@ import {
   type NativeCommand,
   type PermissionMode,
   type Plugin,
-  type ProviderStatus,
   type Quota,
   type RuleFile,
   type RuntimeAnswer,
+  type RuntimeRequest,
 } from "@suco/protocol";
 import { type InputPart, toNativeCommand } from "../../skills/contract.ts";
 import { resolveMentionsWithDiscovery, SkillResolutionError } from "../../skills/resolver.ts";
@@ -265,11 +266,12 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async detect(options?: CliDetectionOptions): Promise<ProviderStatus> {
+  async detect(options?: CliDetectionOptions): Promise<DetectionResult> {
     // Always invalidate the cached model catalog on re-detection: a workspace switch or server-side entitlement
     // change can occur even when `account/read` reports the same type/email/planType.
     this.#invalidateCatalog();
-    const work = (async (): Promise<ProviderStatus> => {
+    const work = (async (): Promise<DetectionResult> => {
+      let checkingAccount = false;
       try {
         const path = await this.#options.path();
         const executable = findExecutable("codex", path);
@@ -298,6 +300,7 @@ export class CodexAdapter implements HarnessAdapter {
         if (compareVersions(version, MINIMUM_VERSIONS.codex) < 0) {
           return { state: "version_too_old", version, minimum: MINIMUM_VERSIONS.codex, executable };
         }
+        checkingAccount = true;
         const server = await this.#ensureServer();
         const account = obj(obj(await server.request("account/read", { refreshToken: false })).account);
         if (!account.type) {
@@ -316,6 +319,7 @@ export class CodexAdapter implements HarnessAdapter {
           },
         };
       } catch (error) {
+        if (checkingAccount) return accountCheckError(message(error), this.#now());
         return { state: "error", message: message(error), at: this.#now() };
       }
     })();
@@ -1120,6 +1124,10 @@ export class CodexSession implements SessionRuntime {
   #mode: PermissionMode;
   /** The mode of the turn handed over and not yet completed; `null` when none is. */
   #turnMode: PermissionMode | null = null;
+  /** Optional live Host projection read so queued permission tightenings block auto-approval immediately. */
+  readonly #currentPermissionMode: (() => PermissionMode | null) | undefined;
+  /** True while this session was opened only for read-only inspection (e.g. MCP status) and has not started a turn. */
+  #readOnlyOpen: boolean;
   /** The native turn the Host asked to stop: its end is reported once its commands are gone too. */
   #stopping: string | null = null;
   #closed = false;
@@ -1172,6 +1180,8 @@ export class CodexSession implements SessionRuntime {
     this.#effortSource = input.effortSource;
     this.#effortOverrides = input.effortOverrides;
     this.#mode = input.permissionMode;
+    this.#currentPermissionMode = input.currentPermissionMode;
+    this.#readOnlyOpen = input.readOnly === true;
   }
 
   resolvedEffort(): { effort: Effort | null; source: EffortSource } | null {
@@ -1581,6 +1591,9 @@ export class CodexSession implements SessionRuntime {
     const runtime = this.#mapper.request(request, now, this.#nonBlockingTimeoutMs);
     // Request kinds Suco does not show yet (or invalid/stale user_input) are refused rather than left hanging.
     if (!runtime) return Promise.reject(new Error(`Suco does not support ${request.method} yet`));
+    if (this.#shouldAutoApproveMcpToolCall(request, runtime)) {
+      return Promise.resolve(codexAnswer(request, { kind: "approve", scope: "once" }));
+    }
     const requestId = this.#mapper.requestId(request.id);
     const nonBlocking = runtime.kind === "user_input" && !runtime.blocking;
     const deadline = nonBlocking ? (runtime.autoResolveAt ?? now + this.#nonBlockingTimeoutMs) : null;
@@ -1603,6 +1616,37 @@ export class CodexSession implements SessionRuntime {
       this.#pending.set(requestId, pending);
       this.#emit({ type: "request.opened", turnId: this.#mapper.turnId, requestId, request: runtime });
     });
+  }
+
+  /**
+   * Auto-accepts Codex MCP tool-call approval elicitations (`codex_approval_kind === "mcp_tool_call"`) only when
+   * `full` access is actively in effect. Plain form/URL elicitations and `user_input` always remain interactive.
+   */
+  #shouldAutoApproveMcpToolCall(request: ServerRequest, runtime: RuntimeRequest): boolean {
+    if (request.method !== "mcpServer/elicitation/request" || runtime.kind !== "tool_approval") return false;
+    if (
+      this.#closed ||
+      this.#readOnlyOpen ||
+      this.#stopping !== null ||
+      this.#goalStopping ||
+      this.#goalStopped ||
+      this.#goalEnd !== null
+    ) {
+      return false;
+    }
+    // Require an active turn started in `full`, current session mode `full`, and live Host projection `full`:
+    // - tightening mid-turn (`full` -> stricter) stops auto-approving immediately even while queued behind steer/RPC;
+    // - loosening mid-turn (stricter -> `full`) keeps the running turn stricter until the next turn starts;
+    // - idle gaps between turns (`#turnMode === null`) never auto-approve late requests from older turns.
+    if (this.#mode !== "full" || this.#turnMode !== "full") return false;
+    if (this.#currentPermissionMode && this.#currentPermissionMode() !== "full") return false;
+    const activeTurnId = this.#mapper.turnId ?? this.#handedOver?.turnId ?? null;
+    if (activeTurnId === null) return false;
+    if (request.params.turnId !== undefined && request.params.turnId !== null) {
+      const requestTurnId = str(request.params.turnId);
+      if (!requestTurnId || requestTurnId !== activeTurnId) return false;
+    }
+    return true;
   }
 
   /** Pauses a non-blocking `user_input` request's Host auto-resolve timer (idempotent). */
@@ -1738,6 +1782,7 @@ export class CodexSession implements SessionRuntime {
         ? { effort: settings.effort, source: settings.effortSource }
         : null;
     this.#mapper.expectTurn(input.inputId);
+    this.#readOnlyOpen = false;
     this.#turnMode = this.#mode;
     this.#goalStopped = false;
     this.#goalStopping = false;

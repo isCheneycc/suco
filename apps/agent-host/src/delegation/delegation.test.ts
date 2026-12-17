@@ -66,6 +66,10 @@ async function setup(
     providers,
     log: () => {},
     checkpoints,
+    keepToolImage: (image, index, owner) =>
+      image.kind === "bytes"
+        ? orchestrator.resources.saveImageSync(owner, "shot-" + index, Buffer.from(image.base64, "base64"))
+        : null,
     sucoServer: (thread, guest) => ({
       url: "http://suco",
       token: tools.tokenFor(thread.id),
@@ -102,6 +106,59 @@ async function setup(
 }
 
 describe("delegation", () => {
+  test("delegated MCP screenshots reach wake, task_status and image blocks once per native context", async () => {
+    const h = await setup();
+    await h.send("screenshot");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "capture", target: CODEX });
+    const parent = h.sessionOf("p");
+    parent.reply("Delegated.");
+    await h.sessions.idle();
+    const child = h.sessionOf(childThreadId);
+    const base64 = "iVBORw0KGgo=";
+    const emit = (session: FakeSession, server: string) =>
+      session.emit({
+        type: "tool.completed",
+        turnId: session.turnId!,
+        itemId: "capture",
+        status: "completed",
+        tool: { kind: "mcp", server, tool: server === "suco" ? "view_resource" : "screenshot", input: {} },
+        output: null,
+        images: [{ kind: "bytes", base64 }],
+      });
+    emit(child, "browser");
+    await h.sessions.idle();
+    const listed = (await h.tools.call(childThreadId, "turn_assets", {})) as { deliverables: { uri: string }[] };
+    const uri = listed.deliverables[0]!.uri;
+    assert.match(uri, /^suco:\/\/artifact\//);
+    const path = h.orchestrator.resources.pathOf(
+      h.read.outputResources(childThreadId, { turnId: h.read.activeTurn(childThreadId)!.id })[0]!,
+    );
+    child.reply("![shot](" + path + ")\n\n`![code](" + path + ")`");
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.summary, "![shot](" + uri + ")\n\n`![code](" + path + ")`");
+    assert.ok(h.sessionOf("p").turns.at(-1)!.text.includes(uri));
+    const status = (await h.tools.call("p", "task_status", { taskId })) as typeof listed;
+    assert.deepEqual(status.deliverables, listed.deliverables);
+    const app = createHostServer(new LocalAuth("secret"), () => 80);
+    registerSucoMcp(app, h.tools);
+    cleanups.push(() => app.close());
+    const response = await app.inject({
+      method: "POST",
+      url: SUCO_MCP_PATH,
+      headers: { host: "127.0.0.1:80", authorization: "Bearer " + h.tools.tokenFor("p") },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "view_resource", arguments: { uri } } },
+    });
+    assert.deepEqual(response.json().result.content, [{ type: "image", data: base64, mimeType: "image/png" }]);
+    assert.deepEqual(await h.tools.call("p", "view_resource", { uri }), { uri, status: "already_in_context" });
+    emit(h.sessionOf("p"), "suco");
+    h.sessionOf("p").reply("![desktop](" + uri + ")");
+    await h.sessions.idle();
+    assert.equal(h.orchestrator.resources.list("p").length, 0);
+    assert.equal(
+      h.db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='item' AND thread_id='p'").get()?.n,
+      1,
+    );
+  });
   test("a delegated task runs in a child thread, and its end wakes the requester with the result", async () => {
     const h = await setup();
     await h.send("please get codex to do it");
@@ -377,7 +434,14 @@ describe("delegation", () => {
     const second = await h.delegate(first.childThreadId, { task: "b", target: CODEX });
     assert.equal(h.read.thread(second.childThreadId)?.depth, 2);
     const names = h.tools.list(second.childThreadId).map((t) => t.name);
-    assert.deepEqual(names.toSorted(), ["capabilities", "invite_reply", "report_to_parent", "thread_read"]);
+    assert.deepEqual(names.toSorted(), [
+      "capabilities",
+      "invite_reply",
+      "report_to_parent",
+      "thread_read",
+      "turn_assets",
+      "view_resource",
+    ]);
     await assert.rejects(
       h.tools.call(second.childThreadId, "delegate_task", { task: "c", target: CODEX }),
       (error: unknown) => error instanceof ToolError && /cannot delegate/.test(error.message),

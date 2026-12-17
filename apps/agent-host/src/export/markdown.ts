@@ -1,6 +1,7 @@
 import {
   HOST_TURN_ERROR_CODES,
   parseHostTurnError,
+  formatAssetUri,
   resourceName,
   resourceVersion,
   type ExportLocale,
@@ -237,7 +238,11 @@ export function renderConversation(r: ConversationRecord): string {
         break;
       }
       case "assistant_message":
-        if (item.text.trim()) entries.push({ ordinal: item.ordinal, text: `## ${model}\n\n${item.text}` });
+        if (item.text.trim())
+          entries.push({
+            ordinal: item.ordinal,
+            text: [`## ${model}\n\n${item.text}`, ...(item.resources ?? []).map(formatAssetUri)].join("\n\n"),
+          });
         break;
       case "tool_call": {
         const tool = item.tool;
@@ -278,6 +283,7 @@ export function renderConversation(r: ConversationRecord): string {
         task.target.model,
         s.taskStatus[task.status] ?? task.status,
       ),
+      ...(task.resources ?? []).map((ref) => "> " + formatAssetUri(ref)),
       ...(task.summary ? task.summary.split("\n").map((l) => `> ${l}`) : []),
       ...(task.error
         ? formatExportTaskError(task.error, errorProvider, s)
@@ -431,14 +437,14 @@ export async function exportConversations(
   const byId = new Map(threads.map((t) => [t.id, t]));
   for (const thread of threads) {
     const { items, requests, turns } = allItems(read, thread.id);
-    const refs = items.flatMap((item) =>
-      item.kind === "user_message" || item.kind === "tool_call" ? (item.resources ?? []) : [],
-    );
+    const refs = items.flatMap((item) => ("resources" in item ? (item.resources ?? []) : []));
+    const tasks = read.tasksRequestedBy(thread.id);
+    refs.push(...tasks.flatMap((task) => task.resources ?? []));
     if (refs.length && !resources) throw new Error("resource store unavailable for export");
     const release = resources?.lease(refs);
     try {
       resources?.validate(items);
-      const tasks = read.tasksRequestedBy(thread.id);
+      for (const task of tasks) for (const ref of task.resources ?? []) resources?.read(ref);
       const taskErrorProviders = new Map<string, ProviderId>();
       for (const task of tasks) {
         if (!task.error) continue;

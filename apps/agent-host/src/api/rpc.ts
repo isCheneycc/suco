@@ -1,3 +1,4 @@
+import { imageTarget } from "../resources/assets.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
 import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
 import { bridgeAction } from "../resources/previewBridge.ts";
@@ -964,6 +965,23 @@ export function createRpcHandlers(
       auth.authorize(ctx.view, ["read"]);
       return result;
     },
+    "assets.resolve": async ({ threadId, turnId, targets, includeImageTicket }, ctx) => {
+      if (!ctx?.view || !extras.auth) throw new Forbidden("missing device grant");
+      const { view } = ctx;
+      const { auth } = extras;
+      auth.authorize(view, ["read"]);
+      return targets.map((raw) => {
+        const result = resources.assets.resolve(raw, { threadId, turnId });
+        if (result.kind !== "resolved" || !includeImageTicket || !result.mime.startsWith("image/")) return result;
+        const target = imageTarget(result);
+        try {
+          resources.content(target);
+        } catch {
+          return { kind: "error" as const, reason: "resource_io_error" as const };
+        }
+        return { ...result, grant: auth.grantRead(view, target) };
+      });
+    },
     "resources.grantRead": async (target, ctx) => {
       if (!ctx?.view || !extras.auth) throw new Forbidden("missing device grant");
       extras.auth.authorize(ctx.view, ["read"]);
@@ -999,15 +1017,15 @@ export function createRpcHandlers(
         return previews.openFile(file, threadId, view, connectionId);
       }
       if (source.kind === "workspace") {
-        if (thread.workspaceId !== source.workspaceId) throw new Forbidden("wrong preview workspace");
-        const file = await readWorkspace(threadId, ctx, (bound) => bound.preview(source.path, source.revision));
+        const boundWorkspace = orchestrator.readModel.requireWorkspace(source.workspaceId);
+        if (boundWorkspace.environmentId !== resources.environmentId) throw new Forbidden("wrong preview workspace");
+        const file = workspaceFiles.bind(boundWorkspace).preview(source.path, source.revision);
         const valid = () => {
           const current = orchestrator.readModel.thread(threadId);
           const workspace = orchestrator.readModel.workspace(source.workspaceId);
           return (
-            current?.workspaceId === source.workspaceId &&
-            current.createdAt === thread.createdAt &&
-            !!workspace &&
+            current?.createdAt === thread.createdAt &&
+            workspace?.version === boundWorkspace.version &&
             workspace.deliveryState !== "removed"
           );
         };

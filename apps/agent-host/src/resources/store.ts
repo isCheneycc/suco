@@ -1,3 +1,4 @@
+import { AssetResolutionPipeline, type AssetResolutionPort } from "./assets.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { basename, extname, join } from "node:path";
@@ -65,6 +66,7 @@ type Owner = { threadId: string; turnId: string };
 const bare = ({ purpose: _purpose, ...ref }: ResourceRef) => ref;
 
 export class ResourceStore extends ResourceCatalog {
+  readonly assets: AssetResolutionPort;
   readonly root: string;
   readonly workspaceFiles: WorkspaceFileAccess;
   readonly #host: Orchestrator;
@@ -73,6 +75,7 @@ export class ResourceStore extends ResourceCatalog {
   constructor(root: string, host: Orchestrator, db: Database) {
     super(db, host.environmentId);
     this.root = root;
+    this.assets = new AssetResolutionPipeline(this, host.readModel, db);
     this.workspaceFiles = new WorkspaceFileAccess(root);
     this.#host = host;
     for (const w of host.readModel.workspaces()) this.workspaceFiles.observe(w);
@@ -264,11 +267,14 @@ export class ResourceStore extends ResourceCatalog {
     const a = this.artifact(ref.artifactId);
     const r = this.revision(a.id, ref.revisionId);
     const manifest = this.manifest(r.manifestId);
-    if (!isDeepStrictEqual(reference(a, r, manifest), bare(ref))) invalid("artifact reference mismatch");
+    const expected = reference(a, r, manifest, ref.memberPath);
+    // References recorded before image fingerprints were added identify the same immutable entry.
+    if (ref.blobDigest === undefined) delete expected.blobDigest;
+    if (!isDeepStrictEqual(expected, bare(ref))) invalid("artifact reference mismatch");
     let entry: Buffer | undefined;
     for (const e of manifest.entries) {
       const bytes = this.#bytes(e.blobDigest, e.size);
-      if (e.path === ref.entryPath) entry = bytes;
+      if (e.path === (ref.memberPath ?? ref.entryPath)) entry = bytes;
     }
     return entry ?? invalid("missing artifact entry");
   }
@@ -282,72 +288,29 @@ export class ResourceStore extends ResourceCatalog {
     return { bytes: this.#bytes(entry.blobDigest, entry.size), mime: entry.mime, name: basename(entry.path) };
   }
   previewFile(threadId: string, resource: ResourceRef) {
-    const ref = ResourceRef.parse(resource);
+    const { ref } = this.assets.authorize(resource);
     const thread = this.#host.readModel.thread(threadId);
-    if (!thread || ref.environmentId !== this.environmentId) return null;
-    const expected = bare(ref);
-    const key =
-      ref.kind === "user_input" ? ref.inputId : ref.kind === "artifact_revision" ? ref.revisionId : ref.digest;
-    let holder: { table: "items" | "queue_entries"; id: string } | null = null;
-    const matchesRef = (raw: string) => isDeepStrictEqual(bare(ResourceRef.parse(JSON.parse(raw))), expected);
-    const checkHolder = (current: { table: "items" | "queue_entries"; id: string }): boolean => {
-      const sql =
-        current.table === "items"
-          ? `SELECT j.value ref FROM items i, json_each(i.content,'$.resources') j
-             WHERE i.id=?1 AND i.thread_id=?2
-               AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?3`
-          : `SELECT j.value ref FROM queue_entries q, json_each(q.resources) j
-             WHERE q.id=?1 AND q.thread_id=?2
-               AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?3`;
-      for (const row of this.db.prepare(sql).iterate(current.id, threadId, key!)) {
-        if (matchesRef(String(row.ref))) return true;
-      }
-      return false;
-    };
+    if (!thread) return null;
     const valid = () => {
       if (this.#host.readModel.thread(threadId)?.createdAt !== thread.createdAt) return false;
-      if (
-        ref.kind === "artifact_revision" &&
-        this.db
-          .prepare(
-            "SELECT 1 FROM artifacts a JOIN artifact_revisions r ON r.artifact_id=a.id WHERE a.thread_id=? AND a.id=? AND r.id=? AND a.environment_id=?",
-          )
-          .get(threadId, ref.artifactId, ref.revisionId, this.environmentId)
-      )
-        return true;
-      if (
-        ref.kind === "user_input" &&
-        !this.db
+      if (ref.kind === "artifact_revision")
+        return !!this.db
+          .prepare("SELECT 1 FROM artifact_revisions WHERE id=? AND environment_id=?")
+          .get(ref.revisionId, this.environmentId);
+      if (ref.kind === "user_input")
+        return !!this.db
           .prepare("SELECT 1 FROM user_inputs WHERE id=? AND environment_id=? AND state='committed'")
-          .get(ref.inputId, this.environmentId)
-      )
-        return false;
-      // Forked messages may legitimately carry another conversation's immutable revision.
-      if (!key) return false;
-      if (holder !== null) {
-        if (checkHolder(holder)) return true;
-        holder = null;
-      }
-      const matches = this.db
-        .prepare(`
-        SELECT 'items' src, i.id id, j.value ref FROM items i, json_each(i.content,'$.resources') j WHERE i.thread_id=?1
-          AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?2
-        UNION ALL SELECT 'queue_entries' src, q.id id, j.value ref FROM queue_entries q, json_each(q.resources) j WHERE q.thread_id=?1
-          AND coalesce(j.value->>'inputId', j.value->>'revisionId', j.value->>'digest')=?2
-      `)
-        .iterate(threadId, key);
-      for (const row of matches) {
-        if (matchesRef(String(row.ref))) {
-          holder = { table: row.src === "items" ? "items" : "queue_entries", id: String(row.id) };
-          return true;
-        }
-      }
-      return false;
+          .get(ref.inputId, this.environmentId);
+      return !!this.db
+        .prepare(
+          "SELECT 1 FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
+        )
+        .get(this.environmentId, ref.workspaceId, ref.repoPath, ref.digest ?? null);
     };
     if (!valid()) return null;
     const bytes = this.read(ref);
     return {
-      name: ref.kind === "artifact_revision" ? basename(ref.entryPath) : ref.name,
+      name: ref.kind === "artifact_revision" ? basename(ref.memberPath ?? ref.entryPath) : ref.name,
       size: bytes.length,
       mime: ref.mime,
       valid,
@@ -356,30 +319,37 @@ export class ResourceStore extends ResourceCatalog {
   }
   content({ ref, filePath, purpose, live }: ContentTarget) {
     if (live) {
-      const thread = this.#host.readModel.thread(live.threadId);
+      const workspaceId =
+        "workspaceId" in live ? live.workspaceId : this.#host.readModel.thread(live.threadId)?.workspaceId;
       if (
-        purpose !== "download" ||
-        !thread ||
+        !workspaceId ||
         ref.kind !== "workspace_file" ||
         ref.digest ||
-        ref.workspaceId !== thread.workspaceId ||
+        ref.workspaceId !== workspaceId ||
         ref.environmentId !== this.environmentId ||
         ref.name !== basename(ref.repoPath)
       )
         invalid("invalid workspace download");
-      const workspace = this.#host.readModel.requireWorkspace(thread.workspaceId);
-      if (workspace.projectId !== thread.projectId || workspace.environmentId !== this.environmentId)
-        invalid("workspace changed");
+      const workspace = this.#host.readModel.requireWorkspace(workspaceId);
+      if (workspace.environmentId !== this.environmentId) invalid("workspace changed");
       if (workspace.kind === "worktree") assertManagedCheckout(workspace);
       const bytes = this.workspaceFiles.bind(workspace).download(ref.repoPath, live.revision);
+      if (purpose === "image") {
+        if (imageMime(bytes) !== ref.mime) invalid("not an image");
+        return { bytes, name: ref.name, mime: ref.mime };
+      }
       return { bytes, name: ref.name, mime: "application/octet-stream" };
     }
     // Validate the complete immutable reference, including ownership and all manifest members.
     const bytes = this.read(ref);
     const file =
-      ref.kind === "artifact_revision" && filePath !== undefined && filePath !== ref.entryPath
+      ref.kind === "artifact_revision" && filePath !== undefined && filePath !== (ref.memberPath ?? ref.entryPath)
         ? this.revisionFile(ref.artifactId, ref.revisionId, filePath)
-        : { bytes, mime: ref.mime, name: ref.kind === "artifact_revision" ? basename(ref.entryPath) : ref.name };
+        : {
+            bytes,
+            mime: ref.mime,
+            name: ref.kind === "artifact_revision" ? basename(ref.memberPath ?? ref.entryPath) : ref.name,
+          };
     if (purpose === "image" && imageMime(file.bytes) !== file.mime) invalid("not an image");
     return file;
   }
@@ -462,28 +432,36 @@ export class ResourceStore extends ResourceCatalog {
       }
       const bytes = this.#workspace(ref, workspaceId);
       if (bytes.byteLength !== ref.size) invalid("workspace size mismatch");
-      const digest = digestOf(bytes);
-      const mime = contentType(bytes, ref.mime);
-      publish(this.#blob(digest), bytes, digest);
-      insertBlob(this.db, this.environmentId, digest, ref.size, Date.now());
-      this.db
-        .prepare("INSERT OR IGNORE INTO workspace_snapshots VALUES(?,?,?,?,?,?,?,?)")
-        .run(this.environmentId, workspaceId, ref.repoPath, digest, ref.size, mime, ref.mode ?? null, Date.now());
-      // The path and digest identify one immutable snapshot. A later sender's hints
-      // cannot change the metadata already used by historical messages.
-      const stored = this.db
-        .prepare(
-          "SELECT mime, mode FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
-        )
-        .get(this.environmentId, workspaceId, ref.repoPath, digest);
-      if (!stored) invalid("unknown workspace snapshot");
-      const pinned: WorkspaceFileRef = { ...ref, digest, mime: String(stored.mime) };
-      if (stored.mode === null) delete pinned.mode;
-      else pinned.mode = Number(stored.mode);
-      this.read(pinned);
-      return pinned;
+      return this.#pin(ref, bytes);
     } else this.read(ref);
     return ref;
+  }
+  pinImage(ref: WorkspaceFileRef, bytes: Buffer) {
+    if (ref.environmentId !== this.environmentId || bytes.length !== ref.size || imageMime(bytes) !== ref.mime)
+      invalid("invalid snapshot");
+    return transaction(this.db, () => this.#pin(ref, bytes));
+  }
+  #pin(ref: WorkspaceFileRef, bytes: Buffer) {
+    const digest = digestOf(bytes);
+    const mime = contentType(bytes, ref.mime);
+    publish(this.#blob(digest), bytes, digest);
+    insertBlob(this.db, this.environmentId, digest, ref.size, Date.now());
+    this.db
+      .prepare("INSERT OR IGNORE INTO workspace_snapshots VALUES(?,?,?,?,?,?,?,?)")
+      .run(this.environmentId, ref.workspaceId, ref.repoPath, digest, ref.size, mime, ref.mode ?? null, Date.now());
+    // The path and digest identify one immutable snapshot. A later sender's hints
+    // cannot change the metadata already used by historical messages.
+    const stored = this.db
+      .prepare(
+        "SELECT mime, mode FROM workspace_snapshots WHERE environment_id=? AND workspace_id=? AND repo_path=? AND digest=?",
+      )
+      .get(this.environmentId, ref.workspaceId, ref.repoPath, digest);
+    if (!stored) invalid("unknown workspace snapshot");
+    const pinned: WorkspaceFileRef = { ...ref, digest, mime: String(stored.mime) };
+    if (stored.mode === null) delete pinned.mode;
+    else pinned.mode = Number(stored.mode);
+    this.read(pinned);
+    return pinned;
   }
   // Providers see a checked, separate file, never the content-addressed store itself.
   materialize(ref: ResourceRef, evidence?: LocalResourceFile[]) {
@@ -491,7 +469,10 @@ export class ResourceStore extends ResourceCatalog {
     if (ref.kind === "artifact_revision") {
       const dir = managed(this.root, "artifacts", ref.artifactId, ref.revisionId);
       verifyTree(dir, this.manifest(ref.manifestId).entries, evidence);
-      return { path: join(dir, ref.entryPath), expected: { size: bytes.length, digest: digestOf(bytes) } };
+      return {
+        path: join(dir, ref.memberPath ?? ref.entryPath),
+        expected: { size: bytes.length, digest: digestOf(bytes) },
+      };
     }
     const path = managed(
       this.root,
@@ -581,9 +562,7 @@ export class ResourceStore extends ResourceCatalog {
     return this.materialize(ref).path;
   }
   validate(items: readonly Item[]) {
-    for (const item of items)
-      if (item.kind === "user_message" || item.kind === "tool_call")
-        for (const ref of item.resources ?? []) this.read(ref);
+    for (const item of items) if ("resources" in item) for (const ref of item.resources ?? []) this.read(ref);
   }
   // Mirror the running prefix copied by copyRunningTurn, plus everything moved from the side chat.
   validatePromotion(side: string, running: { turnId: string; throughOrdinal: number } | null) {

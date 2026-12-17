@@ -129,3 +129,38 @@ esac
     else if ("message" in status) assert.match(status.message, new RegExp(`exit ${exit}`));
   }
 });
+
+test("only transport failures in agy login --status are transient, with private diagnostics", async (t) => {
+  const { ctx, install, candidate, messages } = fixture(t);
+  const executable = install("working", "1.5.32");
+  const nonExecutable = candidate("not executable");
+  writeFileSync(nonExecutable, "");
+  const original = ctx.processes.run.bind(ctx.processes);
+  let diagnostic = "";
+  let timedOut = false;
+  let code = 1;
+  let failAt = "login --status";
+  ctx.processes.run = async (request) => {
+    if (request.args?.join(" ") !== failAt) return original(request);
+    return { stdout: "", stderr: "private-marker " + diagnostic, timedOut, code, signal: null };
+  };
+  const check = async (expected: boolean, path = executable) => {
+    const { status } = await detectAntigravity(ctx, path);
+    assert.equal(status.state, "error");
+    assert.equal(status.transient === true, expected, diagnostic);
+    if (failAt === "login --status") assert.doesNotMatch(JSON.stringify({ status, messages }), /private-marker/);
+  };
+  for (diagnostic of ["context deadline exceeded", "connection refused", "no such host", "i/o timeout"])
+    await check(true);
+  diagnostic = "invalid_grant: revoked, connection refused";
+  await check(false);
+  diagnostic = "unknown";
+  await check(false);
+  code = 0;
+  await check(false);
+  timedOut = true;
+  await check(true);
+  await check(false, nonExecutable);
+  await check(false, candidate("missing"));
+  for (failAt of ["acp --help", "--version"]) await check(false);
+});

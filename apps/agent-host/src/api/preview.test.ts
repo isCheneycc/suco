@@ -758,7 +758,7 @@ test("immutable file preview is revision-specific, cannot use bridge writes or a
     commandId: randomUUID(),
     command: { type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS },
   });
-  await assert.rejects(rpc(admin, "preview.openFile", { ...params, threadId: "other" }), /forbidden/);
+  assert.equal((await rpc(admin, "preview.openFile", { ...params, threadId: "other" }))?.text, "first");
   const reader = await pair(["read"]);
   await assert.rejects(
     rpc(reader.socket, "preview.openFile", { threadId: "t", source: { kind: "pick" } }),
@@ -805,4 +805,36 @@ test("a selected file cannot be reopened on a different connection, elevated to 
   previews.revoke(root.id, owner);
   await inactive(url);
   assert.throws(() => previews.reopenExternal(root.id, "t", owner, "connection"));
+});
+
+test("asset batch signs local images, rejects raw paths and staged inputs and never loads remote URLs", async (t) => {
+  const { admin, host, control } = await setup(t);
+  const store = host.resources;
+  const sample = Buffer.from("89504e470d0a1a0a", "hex");
+  const input = await store.save("draft.png", "image/png", sample);
+  const workspace = host.orchestrator.readModel.requireWorkspace(host.orchestrator.readModel.thread("t")!.workspaceId);
+  mkdirSync(workspace.path, { recursive: true });
+  writeFileSync(join(workspace.path, "shot.png"), sample);
+  const results = await rpc(admin, "assets.resolve", {
+    threadId: "t",
+    targets: [
+      "shot.png",
+      "/etc/passwd",
+      "~/.ssh/id_rsa",
+      store.stagingPath(input),
+      "suco://input/" + input.inputId,
+      "https://example.invalid/test",
+    ],
+    includeImageTicket: true,
+  });
+  const live = results[0];
+  assert.ok(live?.kind === "resolved" && live.grant);
+  assert.deepEqual(
+    Buffer.from(await (await fetch(control + resourceContentPath(live.grant.ticket))).arrayBuffer()),
+    sample,
+  );
+  assert.deepEqual(
+    results.slice(1).map((r) => r.kind),
+    ["error", "error", "error", "error", "external_url"],
+  );
 });

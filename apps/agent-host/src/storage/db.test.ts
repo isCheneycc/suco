@@ -1391,3 +1391,31 @@ test("A-05: real file databases with historical data upgrade cleanly from v35, v
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("migration 42 indexes existing queue and item resources and follows removal", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 41));
+    const ref = { kind: "user_input", environmentId: "env", inputId: "file" };
+    db.prepare(
+      "INSERT INTO queue_entries (id,thread_id,text,position,created_at,resources) VALUES ('q','t','message',0,1,?)",
+    ).run(JSON.stringify([ref]));
+    db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i','t','u',1,'user_message',?,1,1)",
+    ).run(JSON.stringify({ resources: [ref] }));
+    migrate(db, MIGRATIONS);
+    assert.deepEqual(
+      db
+        .prepare("SELECT owner_kind FROM resource_pins ORDER BY owner_kind")
+        .all()
+        .map((r) => r.owner_kind),
+      ["item", "queue"],
+    );
+    db.exec("DELETE FROM queue_entries; UPDATE items SET thread_id='promoted';");
+    assert.equal(db.prepare("SELECT thread_id FROM resource_pins").get()?.thread_id, "promoted");
+    db.exec("DELETE FROM items");
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins").get()?.n, 0);
+  } finally {
+    db.close();
+  }
+});

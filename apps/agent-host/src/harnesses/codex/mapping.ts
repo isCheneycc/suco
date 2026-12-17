@@ -31,6 +31,42 @@ const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 const FILE_CHANGE_KINDS = new Set(["add", "modify", "delete", "rename"]);
+const EMPTY_APPROVAL_SCHEMA_KEYS = new Set([
+  "$schema",
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  "title",
+  "description",
+]);
+
+function isEmptyApprovalSchema(schema: unknown): boolean {
+  if (schema === undefined || schema === null) return true;
+  if (typeof schema !== "object" || Array.isArray(schema)) return false;
+  const s = schema as Obj;
+  for (const key of Object.keys(s)) {
+    if (!EMPTY_APPROVAL_SCHEMA_KEYS.has(key)) return false;
+  }
+  if (s.type !== undefined && s.type !== "object") return false;
+  if (s.properties !== undefined) {
+    if (!s.properties || typeof s.properties !== "object" || Array.isArray(s.properties)) return false;
+    if (Object.keys(s.properties).length > 0) return false;
+  }
+  if (s.required !== undefined) {
+    if (!Array.isArray(s.required) || s.required.length > 0) return false;
+  }
+  if (s.additionalProperties !== undefined && s.additionalProperties !== false) return false;
+  return true;
+}
+
+function isPlainMcpToolApproval(p: Obj): boolean {
+  if (obj(p._meta).codex_approval_kind !== "mcp_tool_call") return false;
+  // Never treat URL / non-form modes, explicit URLs, or schemas requesting user input as a plain tool approval.
+  if (p.mode !== undefined && p.mode !== null && p.mode !== "form") return false;
+  if (p.url !== undefined && p.url !== null && p.url !== "") return false;
+  return isEmptyApprovalSchema(p.requestedSchema);
+}
 
 /**
  * Codex agent calls are stored with their agents' states, which the overview reads, under the stored input's limit
@@ -441,7 +477,7 @@ export class CodexThreadMapper {
       case "mcpServer/elicitation/request": {
         const meta = obj(p._meta);
         const server = str(p.serverName) ?? "";
-        if (meta.codex_approval_kind === "mcp_tool_call") {
+        if (isPlainMcpToolApproval(p)) {
           // Remembering the approval for the session is not verified for MCP tools: offer "once" only.
           return {
             kind: "tool_approval",

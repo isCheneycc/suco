@@ -1,4 +1,4 @@
-import { resourceName, resourceVersion } from "@suco/protocol";
+import { resourceName, formatAssetUri } from "@suco/protocol";
 // Cross-provider handoff: no LLM summary. Records are picked from the thread's own history
 // under a token budget, in a fixed priority order, and rendered oldest first. The package is what the provider
 // gets; Suco's history keeps only what the user wrote, so the next handoff never packs an old package again.
@@ -166,7 +166,7 @@ export function handoffRecords(
     const authored = { provider: w?.provider ?? null, model: w?.model ?? null } as const;
     switch (item.kind) {
       case "user_message": {
-        const files = item.resources.map((a) => `${resourceName(a)} @${resourceVersion(a)}`);
+        const files = item.resources.map((a) => `${resourceName(a)} ${formatAssetUri(a)}`);
         const text =
           files.length > 0 ? `${item.text}${item.text ? "\n" : ""}[attached: ${files.join(", ")}]` : item.text;
         const guest = item.guest;
@@ -208,7 +208,7 @@ export function handoffRecords(
           authorRole: "assistant",
           ...authored,
           content: "message",
-          text: item.text,
+          text: [item.text, ...(item.resources ?? []).map(formatAssetUri)].join("\n"),
           label: `${kind} (${by(w)})`,
         });
         break;
@@ -222,7 +222,7 @@ export function handoffRecords(
           authorRole: "assistant",
           ...authored,
           content: rendered.content,
-          text: [rendered.text, ...(item.resources ?? []).map((a) => `${a.title} @${a.revisionId}`)].join("\n"),
+          text: [rendered.text, ...(item.resources ?? []).map((a) => `${a.title} ${formatAssetUri(a)}`)].join("\n"),
           label: `${rendered.label} (${by(w)})`,
           // A command keeps its line and the end of its output (the last 2000 characters).
           ...(rendered.kind === "command"

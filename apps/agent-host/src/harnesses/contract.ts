@@ -1,3 +1,4 @@
+import type { DetectionResult } from "./detection.ts";
 import type {
   AssistantMessagePhase,
   ChecklistStep,
@@ -15,7 +16,6 @@ import type {
   ProviderId,
   ProviderSetup,
   ProviderSnapshot,
-  ProviderStatus,
   Quota,
   RuleFile,
   RuntimeAnswer,
@@ -106,7 +106,7 @@ export interface HarnessAdapter {
   /** Instruction files this provider reads for the given working folder and user home. */
   ruleFiles?(input: RuleFileInput): Promise<RuleFile[]>;
   /** Installed? Version? Logged in? Passive: starts no MCP servers or hooks. Never throws. */
-  detect(options?: CliDetectionOptions): Promise<ProviderStatus>;
+  detect(options?: CliDetectionOptions): Promise<DetectionResult>;
   /** Models, commands, skills and plugins. Passive. Only called once `detect()` reported `ready`. */
   discover(): Promise<ProviderDiscovery>;
   /** Passive command and skill list, scoped to this workspace and the bound native session. */
@@ -197,6 +197,11 @@ export interface OpenSessionInput {
   /** Current user effort overrides, allowing adapters that refresh catalogs atomically (Codex) to re-resolve auto defaults. */
   effortOverrides?: Readonly<Record<string, Effort>>;
   permissionMode: PermissionMode;
+  /**
+   * Optional synchronous read of the thread's current effective permission mode from Host projections.
+   * Used to enforce mid-turn permission tightening immediately before queued `setPermissionMode` calls drain.
+   */
+  currentPermissionMode?: () => PermissionMode | null;
   /**
    * Suco's own MCP server for this thread: its URL, the bearer token naming the thread, and
    * what the agent is told about it. Its tools are pre-approved: Suco checks every call itself.

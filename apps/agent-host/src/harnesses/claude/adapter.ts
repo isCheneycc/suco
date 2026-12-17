@@ -1,3 +1,4 @@
+import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { randomUUID } from "node:crypto";
 import { readRegular } from "../../resources/files.ts";
 import { realpathSync } from "node:fs";
@@ -25,7 +26,6 @@ import type {
   ModelInfo,
   ModelSelection,
   PermissionMode,
-  ProviderStatus,
   Quota,
   RuleFile,
   RuntimeAnswer,
@@ -61,7 +61,7 @@ import {
 import { findExecutable } from "../environment.ts";
 import { CLAUDE_PERMISSION_MODES, STRICTER } from "../permissions.ts";
 import { claudeQuotaFromRateLimitEvent, claudeQuotaFromUsage } from "../quota.ts";
-import { compareVersions, MINIMUM_VERSIONS, parseVersion } from "../versions.ts";
+import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
 import { claudeCommands, claudePlugins } from "./commands.ts";
 import { contextCategories } from "./context.ts";
 import { settleFastMode } from "./fastMode.ts";
@@ -245,7 +245,8 @@ export class ClaudeAdapter implements HarnessAdapter {
     return claudeRuleFiles(input);
   }
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(): Promise<DetectionResult> {
+    let checkingAccount = false;
     try {
       const path = await this.#options.path();
       const executable = findExecutable("claude", path);
@@ -256,6 +257,7 @@ export class ClaudeAdapter implements HarnessAdapter {
       if (compareVersions(version.value, MINIMUM_VERSIONS.claude) < 0) {
         return { state: "version_too_old", version: version.value, minimum: MINIMUM_VERSIONS.claude, executable };
       }
+      checkingAccount = true;
       const auth = await this.#options.processes.run({
         command: executable,
         args: ["auth", "status", "--json"],
@@ -263,15 +265,17 @@ export class ClaudeAdapter implements HarnessAdapter {
         env,
         timeoutMs: 15_000,
       });
+      const diagnostic = () => `${auth.stderr}\n${auth.stdout}`;
+      if (auth.timedOut) return accountCheckError("claude auth status timed out", this.#now(), diagnostic(), true);
       let status: Obj;
       try {
         status = obj(JSON.parse(auth.stdout));
       } catch {
-        return {
-          state: "error",
-          message: `claude auth status: ${auth.stderr || auth.stdout || `exit ${auth.code}`}`,
-          at: this.#now(),
-        };
+        return accountCheckError(
+          `claude auth status failed (${auth.code === null ? `signal ${auth.signal}` : `exit ${auth.code}`})`,
+          this.#now(),
+          auth.code === 0 ? "" : diagnostic(),
+        );
       }
       if (status.loggedIn !== true) {
         return {
@@ -301,6 +305,7 @@ export class ClaudeAdapter implements HarnessAdapter {
         },
       };
     } catch (error) {
+      if (checkingAccount) return accountCheckError(message(error), this.#now());
       return { state: "error", message: message(error), at: this.#now() };
     }
   }
@@ -598,10 +603,8 @@ export class ClaudeAdapter implements HarnessAdapter {
       env,
       timeoutMs: 15_000,
     });
-    const value = parseVersion(result.stdout) ?? parseVersion(result.stderr);
-    return value
-      ? { ok: true, value }
-      : { ok: false, message: `claude --version: ${result.stderr || result.stdout || `exit ${result.code}`}` };
+    const parsed = readVersionOutput("claude --version", result);
+    return "error" in parsed ? { ok: false, message: parsed.error } : { ok: true, value: parsed.version };
   }
 
   #requireExecutable(): string {

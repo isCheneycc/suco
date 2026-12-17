@@ -2,10 +2,11 @@
 // executed via `ProcessSupervisor` without starting MCP servers, hooks, or calling any model.
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import type { Plugin, ProviderStatus, Quota } from "@suco/protocol";
+import type { Plugin, Quota } from "@suco/protocol";
 import type { Log } from "../../log.ts";
 import type { ProcessSupervisor } from "../../processes/supervisor.ts";
 import type { CliVersionProbe, ProviderDiscovery } from "../contract.ts";
+import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { checkExecutable } from "../environment.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
 import { cleanAntigravityEnv } from "./acpClient.ts";
@@ -88,7 +89,7 @@ export async function probeAntigravityVersion(
 export async function detectAntigravity(
   ctx: AntigravityCliContext,
   configuredPath?: string | null,
-): Promise<{ status: ProviderStatus; executable: string | null }> {
+): Promise<{ status: DetectionResult; executable: string | null }> {
   const probe = await probeAntigravityVersion(ctx, configuredPath);
   if (probe.state === "not_installed") {
     return {
@@ -114,12 +115,6 @@ export async function detectAntigravity(
       env: cleanAntigravityEnv(await ctx.path()),
       timeoutMs: CLI_TIMEOUT_MS,
     });
-    if (loginResult.timedOut) {
-      return {
-        status: { state: "error", message: "agy login --status timed out", at: ctx.now() },
-        executable,
-      };
-    }
     // Login output may contain authorization links or credentials. Only expose parsed account fields and exit status.
     const login = parseLoginStatus(loginResult.stdout, loginResult.stderr);
     const exit = loginResult.code === null ? `signal ${loginResult.signal}` : `exit ${loginResult.code}`;
@@ -133,13 +128,10 @@ export async function detectAntigravity(
         executable,
       };
     }
-    if (loginResult.code !== 0) {
+    if (loginResult.timedOut || loginResult.code !== 0) {
+      const message = loginResult.timedOut ? "agy login --status timed out" : `agy login --status failed (${exit})`;
       return {
-        status: {
-          state: "error",
-          message: `agy login --status failed (${exit})`,
-          at: ctx.now(),
-        },
+        status: accountCheckError(message, ctx.now(), login.rawMessage, loginResult.timedOut),
         executable,
       };
     }
@@ -168,7 +160,7 @@ export async function detectAntigravity(
     };
   } catch (error) {
     return {
-      status: { state: "error", message: errorMessage(error), at: ctx.now() },
+      status: accountCheckError("agy login --status failed", ctx.now(), errorMessage(error)),
       executable,
     };
   }

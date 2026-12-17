@@ -8,6 +8,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -723,23 +724,23 @@ test("3C R1-6: plain directories allow subfolders but reject nested checkout sna
   );
 });
 
-test("a preview requires the committed input, exact metadata and a message in this conversation", async (t) => {
+test("a preview requires the committed input, exact metadata and an existing owner in this environment", async (t) => {
   const { s, send, run, complete, drop } = setup(t);
   const file = await s.save("notes.md", "text/markdown", Buffer.from("你好"));
-  assert.equal(s.previewFile("t", file), null);
+  assert.throws(() => s.previewFile("t", file), /uncommitted/);
   send([file]);
   complete();
   const source = s.previewFile("t", file);
   assert.ok(source);
   assert.equal(source.read(0, source.size).toString(), "你好");
   run({ type: "thread.create", threadId: "other", projectId: null, title: "", ...THREAD_DEFAULTS });
-  assert.equal(s.previewFile("other", file), null);
-  assert.equal(s.previewFile("t", { ...file, name: "other.md" }), null);
+  assert.ok(s.previewFile("other", file));
+  assert.throws(() => s.previewFile("t", { ...file, name: "other.md" }), /mismatched/);
   drop();
   assert.equal(source.valid(), false);
 });
 
-test("preview ownership follows the last queue or message reference even while the bytes remain committed", async (t) => {
+test("preview stays valid after rollback until the committed input is collected", async (t) => {
   const { s, send, run, complete } = setup(t);
   const shared = await s.save("shared.md", "", Buffer.from("shared"));
   const queued = await s.save("queued.md", "", Buffer.from("queued"));
@@ -749,18 +750,16 @@ test("preview ownership follows the last queue or message reference even while t
   const b = s.previewFile("t", queued);
   assert.ok(a && b);
   run({ type: "queue.remove", threadId: "t", messageId: "q" });
-  assert.equal(b.valid(), false);
-  assert.equal(s.previewFile("t", queued), null);
-  assert.equal(a.valid(), true);
-  assert.ok(s.previewFile("t", shared));
+  assert.ok(b.valid() && a.valid());
   const fromTurnId = complete();
   run({ type: "thread.rollBack", threadId: "t", fromTurnId, scope: null, conversations: [] });
-  assert.equal(a.valid(), false);
-  assert.equal(s.previewFile("t", shared), null);
+  assert.ok(a.valid());
   assert.equal(s.read(shared).toString(), "shared");
+  s.sweep(Date.now() + 2 * STAGE_TTL);
+  assert.ok(!a.valid() && !b.valid());
 });
 
-test("P2-05: previewFile caches holder by primary key and re-resolves across queue->item transition, rollback, fork, and delete", async (t) => {
+test("preview validity never scans message history and remains independent across forks", async (t) => {
   const { db, o, s, send, run, complete, drop } = setup(t);
   const file = await s.save("large.bin", "application/octet-stream", Buffer.from("payload"));
   // Start turn 1 without the file, then queue a message carrying the file.
@@ -778,23 +777,11 @@ test("P2-05: previewFile caches holder by primary key and re-resolves across que
     return origPrepare(sql);
   }) as typeof db.prepare;
 
-  // 1. Initial lookup resolves to queue_entries; repeated valid() calls use primary key without full rescans.
   const preview = s.previewFile("t", file);
   assert.ok(preview);
-  assert.equal(fullScans, 1);
-  for (let i = 0; i < 10; i++) assert.equal(preview.valid(), true);
-  assert.equal(fullScans, 1, "repeated valid() checks must not rescan history");
-  assert.equal(queuePrimaryChecks, 10);
-
-  // 2. Completing turn 1 dequeues m2-queued into items -> one fallback rescan re-binds holder to items.
   complete();
-  assert.equal(preview.valid(), true);
-  assert.equal(fullScans, 2, "queue->item transition triggers exactly one fallback re-resolution");
-  for (let i = 0; i < 10; i++) assert.equal(preview.valid(), true);
-  assert.equal(fullScans, 2, "subsequent valid() checks hit items primary key");
-  assert.equal(itemPrimaryChecks, 10);
-
-  // 3. Shared reference in a forked conversation keeps working independently via its own holder.
+  assert.ok(preview.valid());
+  assert.deepEqual([fullScans, itemPrimaryChecks, queuePrimaryChecks], [0, 0, 0]);
   const turn2 = complete();
   run({
     type: "thread.fork",
@@ -1553,4 +1540,118 @@ test("R1-5 (A-01): sweep aborts before any deletion when artifact head, parent c
     assert.equal(db.prepare("SELECT count(*) n FROM manifests").get()?.n, 2);
     assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 2);
   }
+});
+
+test("recording pins snapshot bytes, ignores CommonMark code and maps materialized images back to their revision", async (t) => {
+  const { recordAssets } = await import("../sessions/recordAssets.ts");
+  const { s, o, run, complete, drop, db } = setup(t);
+  const w = o.readModel.requireWorkspace(o.readModel.thread("t")!.workspaceId);
+  mkdirSync(w.path, { recursive: true });
+  writeFileSync(join(w.path, "shot.png"), PNG);
+  writeFileSync(join(w.path, "ignore.png"), PNG);
+  run({ type: "thread.sendMessage", threadId: "t", messageId: "m", text: "show" });
+  const turnId = o.readModel.activeTurn("t")!.id;
+  const ref = s.saveImageSync({ threadId: "t", turnId }, "shot", PNG)!;
+  assert.equal(ref.blobDigest, s.manifest(ref.manifestId).entries[0]!.blobDigest);
+  const { blobDigest: _digest, ...legacy } = ref;
+  assert.deepEqual(s.read(legacy), PNG);
+  assert.throws(() => s.read({ ...ref, blobDigest: "f".repeat(64) }));
+  const path = s.pathOf(ref);
+  const text = [
+    "`![skip](ignore.png)`",
+    "~~~",
+    "![skip](ignore.png)",
+    "~~~",
+    "![shot](shot.png)",
+    "![tool](" + path + ")",
+  ].join("\n");
+  const content = recordAssets(s.assets, "t", turnId, text);
+  assert.equal(content.resources?.length, 2);
+  assert.deepEqual(content.resources?.[1], ref);
+  assert.equal(s.assets.resolve(path, { threadId: "t" }).kind, "error");
+  run({
+    type: "item.record",
+    threadId: "t",
+    turnId,
+    itemId: "answer",
+    content: { kind: "assistant_message", text, ...content },
+  });
+  complete();
+  rmSync(join(w.path, "shot.png"));
+  run({
+    type: "thread.fork",
+    threadId: "fork",
+    sourceThreadId: "t",
+    throughTurnId: turnId,
+    title: "fork",
+    asChild: false,
+    conversations: [],
+  });
+  drop();
+  s.sweep(Date.now() + 2 * STAGE_TTL);
+  assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE thread_id='fork'").get()?.n, 2);
+  assert.deepEqual(s.read(content.resources![0]!), PNG);
+  assert.ok(s.previewFile("fork", ref));
+  assert.equal(s.ids().length, 1);
+});
+
+test("large images use a verified read-only local file instead of MCP pixels", async (t) => {
+  const { VisualDelivery } = await import("../harnesses/visualDelivery.ts");
+  const { s, send } = setup(t);
+  const bytes = Buffer.alloc(IMAGE_MAX_BYTES + 1);
+  PNG.copy(bytes);
+  const input = await s.save("large.png", "image/png", bytes);
+  send([input]);
+  const delivery = new VisualDelivery(s);
+  const result = delivery.view(s.assets.authorize(input), { threadId: "t", nativeThreadId: "session" });
+  assert.ok("localPath" in result && result.localPath);
+  assert.equal(result.localPath, s.pathOf(input));
+  assert.deepEqual(readFileSync(result.localPath), bytes);
+});
+
+test("manifest members stay distinct for preview, local access, download and delivery", async (t) => {
+  const { s, run, o, rpc, part } = setup(t);
+  const { formatAssetUri, assetIdentityOf } = await import("@suco/protocol");
+  const { recordAssets } = await import("../sessions/recordAssets.ts");
+  run({ type: "thread.sendMessage", threadId: "t", messageId: "m", text: "show" });
+  const turnId = o.readModel.activeTurn("t")!.id;
+  const root = await rpc["artifacts.create"]({
+    threadId: "t",
+    commandId: randomUUID(),
+    kind: "html",
+    title: "page",
+    draft: {
+      entryPath: "index.html",
+      entries: [
+        part("index.html", "entry"),
+        { path: "img/shot.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" },
+      ],
+    },
+  });
+  const uri = formatAssetUri(root) + "/img/shot.png";
+  const path = join(s.root, "artifacts", root.artifactId, root.revisionId, "img/shot.png");
+  const text = "[page](" + formatAssetUri(root) + ")\n\n![shot](" + uri + ")\n\n![shot](" + path + ")";
+  const content = recordAssets(s.assets, "t", turnId, text);
+  assert.deepEqual(content.embeddedAssets, [1, 2]);
+  assert.deepEqual(recordAssets(s.assets, "t", turnId, "see [linked](" + uri + ")").embeddedAssets, []);
+  assert.deepEqual(recordAssets(s.assets, "t", turnId, "[linked](" + uri + ")").embeddedAssets, [0]);
+  const shot = content.resources![1]!;
+  assert.equal(shot.mime, "image/png");
+  assert.equal(shot.size, PNG.byteLength);
+  assert.equal(formatAssetUri(shot), uri);
+  assert.notEqual(assetIdentityOf(root), assetIdentityOf(shot));
+  assert.deepEqual(content.resources![2], shot);
+  assert.deepEqual(s.content({ ref: shot, purpose: "download" }).bytes, PNG);
+  assert.deepEqual(s.previewFile("t", shot)?.read(0, 100), PNG);
+  const local = s.resolveLocal(shot, () => {});
+  assert.equal(local.ok && local.path, realpathSync.native(path));
+  run({
+    type: "item.record",
+    threadId: "t",
+    turnId,
+    itemId: "a",
+    content: { kind: "assistant_message", text, ...content },
+  });
+  assert.deepEqual(o.readModel.outputResources("t", { turnId }).map(formatAssetUri), [formatAssetUri(root), uri]);
+  assert.throws(() => s.read({ ...shot, memberPath: "index.html" } as ResourceRef));
 });

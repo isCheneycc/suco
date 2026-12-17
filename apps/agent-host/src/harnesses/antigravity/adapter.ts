@@ -1,4 +1,5 @@
 // Antigravity harness adapter over one shared `agy acp` process.
+import type { DetectionResult } from "../detection.ts";
 import {
   antigravityCommands,
   AntigravityInputCompiler,
@@ -22,7 +23,6 @@ import {
   type ModelSelection,
   type NativeCommand,
   type PermissionMode,
-  type ProviderStatus,
   type Quota,
   type RuleFile,
   type RuntimeAnswer,
@@ -261,7 +261,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     );
   }
 
-  async detect(options?: CliDetectionOptions): Promise<ProviderStatus> {
+  async detect(options?: CliDetectionOptions): Promise<DetectionResult> {
     const { status, executable } = await detectAntigravity(
       {
         processes: this.#options.processes,

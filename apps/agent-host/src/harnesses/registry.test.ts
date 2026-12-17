@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { chmodSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import type { ProviderSnapshot } from "@suco/protocol";
+import { deferred } from "../testing/fixtures.ts";
 import { makeTempDir } from "../temp.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import { detectAntigravity, probeAntigravityVersion } from "./antigravity/cli.ts";
 import { CodexAdapter } from "./codex/adapter.ts";
-import { FakeAdapter } from "./fake/adapter.ts";
+import { FAKE_READY, FakeAdapter } from "./fake/adapter.ts";
 import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, ProviderRegistry } from "./registry.ts";
 
 const quiet = () => {};
@@ -1359,7 +1361,7 @@ test("R1-2: unchanged refresh (quota refresh) during an in-flight quiet update c
   await registry.stop();
 });
 
-test("R3-2: transient error during probe-triggered full refresh recovers on a later periodic check once detect succeeds", async () => {
+test("R3-2: transient error during probe-triggered full refresh recovers via backoff and checks upstream", async (t) => {
   let localVersion = "1.8.0";
   let loginTimedOut = false;
   let upstreamChecks = 0;
@@ -1367,7 +1369,7 @@ test("R3-2: transient error during probe-triggered full refresh recovers on a la
   const agy = new FakeAdapter({ provider: "antigravity", displayName: "Antigravity" });
   agy.detect = async () => {
     if (loginTimedOut) {
-      return { state: "error", message: "agy login --status timed out", at: 2 };
+      return { state: "error", message: "agy login --status timed out", at: 2, transient: true };
     }
     return {
       state: "ready",
@@ -1412,6 +1414,7 @@ test("R3-2: transient error during probe-triggered full refresh recovers on a la
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
 
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   // User upgrades to 1.9.0, probe succeeds, but login probe times out during full refresh -> transient error state.
   localVersion = "1.9.0";
   loginTimedOut = true;
@@ -1421,9 +1424,12 @@ test("R3-2: transient error during probe-triggered full refresh recovers on a la
   assert.equal(registry.snapshot("antigravity")?.update, null);
   assert.equal(upstreamChecks, checksBeforeError, "does not call upstream with null version while in error state");
 
-  // Later periodic check: login has recovered -> probe succeeds, triggers refresh, recovers ready + update info.
+  // Periodic checks cannot race the recovery timer or trigger another login probe.
   loginTimedOut = false;
   await registry.checkUpdateQuiet("antigravity");
+  assert.equal(registry.snapshot("antigravity")?.status.state, "error");
+  t.mock.timers.tick(3_000);
+  await setImmediate();
   assert.equal(registry.snapshot("antigravity")?.status.state, "ready");
   assert.equal(registry.snapshot("antigravity")?.update?.hasUpdate, true);
   assert.equal(registry.snapshot("antigravity")?.update?.latestVersion, "1.10.0");
@@ -1882,4 +1888,171 @@ test("ProviderRegistry enriches discovered models via injected knownModelDefault
     ],
   );
   await isolated.stop();
+});
+
+const transient = { state: "error", at: 42, message: "login failed", transient: true } as const;
+
+test("detection recovery is serial and silent, then publishes ready, discovery and quota", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter({ status: transient });
+  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+  const seen: string[] = [];
+  registry.onChange((s) => seen.push(s.status.state));
+  registry.start();
+  await setImmediate();
+  const first = registry.snapshot("claude")!;
+  assert.deepEqual(first.status, { state: "error", at: 42, message: "login failed" });
+  const gate = deferred();
+  adapter.detectGate = gate.promise;
+  t.mock.timers.tick(3_000);
+  t.mock.timers.tick(300_000);
+  assert.equal(adapter.detectCalls, 2);
+  assert.equal(registry.snapshot("claude"), first);
+  adapter.options.status = { ...transient, at: 50 };
+  gate.resolve();
+  await setImmediate();
+  assert.equal(registry.snapshot("claude"), first);
+  t.mock.timers.tick(4_999);
+  assert.equal(adapter.detectCalls, 2);
+  adapter.options.status = FAKE_READY;
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(seen, ["checking", "error", "ready", "ready", "ready"]);
+  assert.deepEqual(registry.snapshot("claude")?.models, []);
+  assert.equal(registry.snapshot("claude")?.quota?.state, "ok");
+  t.mock.timers.tick(600_000);
+  assert.equal(adapter.detectCalls, 3);
+  await registry.stop();
+});
+
+test("ordinary errors (even with timeout text) and signed-out results terminate recovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter({ status: transient });
+  const registry = new ProviderRegistry([adapter], { log: quiet });
+  for (const status of [
+    { state: "error", message: "agy --version timed out", at: 50 },
+    { state: "not_logged_in", message: "sign in", version: "1" },
+    { state: "not_installed", message: "missing" },
+    { state: "version_too_old", version: "1", minimum: "2", executable: "/cli" },
+  ] as const) {
+    adapter.options.status = transient;
+    await registry.refresh("claude");
+    const count = adapter.detectCalls;
+    adapter.options.status = status;
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.deepEqual(registry.snapshot("claude")?.status, status);
+    t.mock.timers.tick(600_000);
+    assert.equal(adapter.detectCalls, count + 1);
+  }
+  await registry.stop();
+});
+
+test("manual refresh and checkUpdates replace pending timers and restart the sequence", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter({ status: transient });
+  const registry = new ProviderRegistry([adapter], { log: quiet });
+  await registry.refresh("claude");
+  t.mock.timers.tick(3_000);
+  await setImmediate();
+  for (const check of [() => registry.refresh("claude"), () => registry.checkUpdates()]) {
+    t.mock.timers.tick(4_000);
+    const count = adapter.detectCalls;
+    await check();
+    t.mock.timers.tick(2_999);
+    assert.equal(adapter.detectCalls, count + 1);
+    t.mock.timers.tick(1);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, count + 2);
+  }
+  await registry.stop();
+});
+
+test("manual refresh joins an active retry, and disabling during the next retry drops its result", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter({ status: transient });
+  const registry = new ProviderRegistry([adapter], { log: quiet });
+  await registry.refresh("claude");
+  const gate = deferred();
+  adapter.detectGate = gate.promise;
+  t.mock.timers.tick(3_000);
+  const manual = registry.refresh("claude");
+  assert.equal(adapter.detectCalls, 2);
+  gate.resolve();
+  await manual;
+  t.mock.timers.tick(3_000);
+  assert.equal(adapter.detectCalls, 3);
+  await registry.setDisabledProviders(["claude"]);
+  t.mock.timers.tick(600_000);
+  assert.equal(adapter.detectCalls, 3);
+  await registry.stop();
+});
+
+test("disable, CLI switch, upgrade and stop cancel pending timers and reject stale callbacks", async () => {
+  for (const action of ["disable", "switch", "upgrade", "stop"]) {
+    const adapter = new FakeAdapter({ provider: "antigravity", status: transient });
+    let fire!: () => void;
+    let cancelled = 0;
+    const registry = new ProviderRegistry([adapter], {
+      log: quiet,
+      detectionRecovery: {
+        schedule: (_, callback) => {
+          fire = callback;
+          return () => cancelled++;
+        },
+      },
+      updater: {
+        check: async () => assert.fail("no upstream check"),
+        inspect: async () => assert.fail("no install"),
+        runUpdate: async () => assert.fail("no install"),
+      },
+    });
+    await registry.refresh("antigravity");
+    const stale = fire;
+    adapter.options.status = { state: "not_installed", message: "missing" };
+    if (action === "disable") await registry.setDisabledProviders(["antigravity"]);
+    if (action === "switch") await registry.setDisabledProviders([], { antigravityCliPath: "/new/agy" });
+    if (action === "stop") await registry.stop();
+    if (action === "upgrade") {
+      const update = registry.updateProvider("antigravity", {
+        activeTurns: () => 0,
+        closeIdleSessions: async () => {},
+      });
+      assert.equal(cancelled, 1);
+      await assert.rejects(update, /尚未安装/);
+    }
+    assert.equal(cancelled, 1, action);
+    const count = adapter.detectCalls;
+    stale();
+    await setImmediate();
+    assert.equal(adapter.detectCalls, count, action);
+    if (action !== "stop") await registry.stop();
+  }
+});
+
+test("an older version probe cannot retry a concurrent failed manual detection", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const adapter = new FakeAdapter();
+  adapter.probeVersion = async () => ({ state: "ok", version: "10.0.0", executable: "/new/cli" });
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    updater: {
+      check: async () => assert.fail("no upstream check"),
+      inspect: async () => assert.fail("no upgrade"),
+      runUpdate: async () => assert.fail("no upgrade"),
+    },
+  });
+  for (const failure of [{ state: "error", at: 1, message: "invalid credentials" }, transient] as const) {
+    adapter.options.status = FAKE_READY;
+    await registry.refresh("claude");
+    const count = adapter.detectCalls;
+    adapter.options.status = failure;
+    const probe = registry.checkUpdateQuiet("claude");
+    await Promise.all([probe, registry.refresh("claude")]);
+    assert.equal(adapter.detectCalls, count + 1);
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+    assert.equal(adapter.detectCalls, count + (failure === transient ? 2 : 1));
+  }
+  await registry.stop();
 });

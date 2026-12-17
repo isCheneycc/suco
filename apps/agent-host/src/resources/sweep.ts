@@ -244,9 +244,7 @@ export function assertResourceEnvironment(db: Database, root: string, environmen
 
 function readActiveReferences(db: Database): ResourceRef[] {
   return db
-    .prepare(`SELECT r.value ref FROM items i,json_each(i.content,'$.resources') r
-   UNION ALL SELECT r.value FROM queue_entries q,json_each(q.resources) r
-   UNION ALL SELECT ref FROM resource_edit_pins`)
+    .prepare("SELECT ref_json ref FROM resource_pins WHERE owner_kind!='turn_origin'")
     .all()
     .map((row) => ResourceRef.parse(JSON.parse(String(row.ref))));
 }
@@ -343,7 +341,11 @@ export function assertActiveReferencesIntact(
         ref.manifestId,
         `active artifact_revision reference ${ref.artifactId}/${ref.revisionId}`,
       );
-      if (manifest.entryPath !== ref.entryPath) {
+      if (
+        manifest.entryPath !== ref.entryPath ||
+        (ref.memberPath &&
+          !manifest.entries.some((e) => e.path === ref.memberPath && e.mime === ref.mime && e.size === ref.size))
+      ) {
         throw new EnvironmentIntegrityError(
           `active artifact_revision reference ${ref.artifactId}/${ref.revisionId} entryPath ${ref.entryPath} does not match manifest ${manifest.entryPath}; refusing to sweep or prune`,
         );
@@ -513,8 +515,7 @@ export function collectDetails(
     }
   }
   const orphaned = db
-    .prepare(`SELECT id FROM artifacts a WHERE NOT EXISTS
-  (SELECT 1 FROM threads t WHERE t.id=a.thread_id AND (a.turn_id IS NULL OR EXISTS(SELECT 1 FROM turns WHERE id=a.turn_id AND thread_id=t.id)))
+    .prepare(`SELECT id FROM artifacts a WHERE NOT EXISTS(SELECT 1 FROM resource_pins WHERE artifact_id=a.id)
   AND NOT EXISTS(SELECT 1 FROM annotations WHERE artifact_id=a.id)
   AND NOT EXISTS(SELECT 1 FROM preview_sessions WHERE artifact_id=a.id AND revoked_at IS NULL)`)
     .all();

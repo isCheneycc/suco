@@ -1,6 +1,8 @@
+import { summaryWithAssetUris } from "../sessions/recordAssets.ts";
 import { bindWorkspace } from "./workspaceDecider.ts";
 import { createHash } from "node:crypto";
 import {
+  deliverableOf,
   ACTIVE_TASK_STATUSES,
   type Command,
   cutText,
@@ -345,6 +347,7 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     );
   }
   const {
+    resources: _prevResources,
     resultModel: _prevModel,
     resultAppliedEffort: _prevEffort,
     resultEffortSource: _prevSource,
@@ -711,7 +714,7 @@ function settle(
   workEndAt = ctx.now,
 ): EventDraft[] {
   const { readModel, now } = ctx;
-  const reply = turnId === null ? null : readModel.lastReply(task.childThreadId, turnId);
+  const reply = turnId === null ? null : readModel.lastReplyMessage(task.childThreadId, turnId);
   const resultTurn = turnId === null ? undefined : readModel.turn(turnId);
   const {
     resultModel: _prevModel,
@@ -724,10 +727,12 @@ function settle(
     (resultTurn.effortSource !== undefined ||
       resultTurn.model.provider !== task.target.provider ||
       resultTurn.model.model !== task.target.model);
+  const resources = readModel.outputResources(task.childThreadId, { taskId: task.id, generation: task.generation });
   const done: Task = {
     ...taskBase,
+    ...(resources.length ? { resources } : {}),
     status,
-    summary: reply === null ? null : summarize(reply),
+    summary: reply === null ? null : summarize(summaryWithAssetUris(reply)),
     error: status === "failed" ? error : null,
     workMs: accumulatedWorkMs(task, workEndAt),
     resultTurnId: turnId,
@@ -866,7 +871,7 @@ export function wakeText(task: Task, why: WakeReason): string {
       const head = `[Suco] ${name[0]!.toUpperCase()}${name.slice(1)} ${task.status} (generation ${task.generation}).`;
       const summary = task.summary ? `\nResult summary: ${cutText(task.summary, 500, "…")}` : "";
       const error = task.error ? `\nError: ${cutText(task.error, 500, "…")}` : "";
-      return `${head}${summary}${error}\nCall task_status with taskId "${task.id}" to read the full result, then continue: report the result to the user, or act on it.`;
+      return `${head}${summary}${error}\ndeliverables: ${JSON.stringify((task.resources ?? []).map(deliverableOf))}\nCall task_status with taskId "${task.id}" to read the full result, then continue: report the result to the user, or act on it.`;
     }
   }
 }

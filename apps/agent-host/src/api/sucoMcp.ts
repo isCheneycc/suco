@@ -1,3 +1,4 @@
+import { SucoMcpToolOutput } from "../harnesses/visualDelivery.ts";
 import type { FastifyInstance } from "fastify";
 import { type SucoTools, ToolError } from "../delegation/tools.ts";
 import { PRODUCT_VERSION } from "../version.ts";
@@ -50,12 +51,18 @@ async function handle(tools: SucoTools, threadId: string, message: JsonRpcMessag
     case "ping":
       return ok({});
     case "tools/list":
-      return ok({ tools: tools.list(threadId).map((t) => ({ ...t, annotations: ANNOTATIONS })) });
+      return ok({
+        tools: tools.list(threadId).map((t) => ({
+          ...t,
+          annotations: { ...ANNOTATIONS, readOnlyHint: t.name === "turn_assets" || t.name === "view_resource" },
+        })),
+      });
     case "tools/call": {
       const name = message.params?.name;
       if (typeof name !== "string") return rpcError(message.id, -32602, "tools/call needs a tool name");
       try {
         const value = await tools.call(threadId, name, message.params?.arguments);
+        if (value instanceof SucoMcpToolOutput) return ok({ content: value.content });
         return ok({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
       } catch (error) {
         if (!(error instanceof ToolError)) tools.log(`suco tool ${name} failed`, error);

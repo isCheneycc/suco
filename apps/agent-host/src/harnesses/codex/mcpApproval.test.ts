@@ -1,0 +1,977 @@
+import assert from "node:assert/strict";
+import { chmodSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "node:test";
+import type { ModelSelection, PermissionMode } from "@suco/protocol";
+import { ProcessSupervisor } from "../../processes/supervisor.ts";
+import { Orchestrator } from "../../orchestration/orchestrator.ts";
+import { SessionManager } from "../../sessions/manager.ts";
+import { openDatabase } from "../../storage/db.ts";
+import { makeTempDir } from "../../temp.ts";
+import type { HarnessEvent, OpenSessionInput } from "../contract.ts";
+import { ProviderRegistry } from "../registry.ts";
+import { CodexAdapter, CodexSession } from "./adapter.ts";
+import { CodexThreadMapper } from "./mapping.ts";
+import type { ServerRequest } from "./protocol.ts";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+const TEST_SELECTION: ModelSelection = {
+  provider: "codex",
+  model: "gpt-6.2-sol",
+  effort: "high",
+  speed: null,
+  ultracode: false,
+};
+
+function mcpToolCallRequest(id: number | string, turnId?: string): ServerRequest {
+  return {
+    id,
+    method: "mcpServer/elicitation/request",
+    params: {
+      threadId: "codex-thread-1",
+      ...(turnId !== undefined ? { turnId } : {}),
+      serverName: "cua_repl",
+      message: 'Allow Computer Use to use "Finder"?',
+      mode: "form",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: {
+        codex_approval_kind: "mcp_tool_call",
+        tool_name: "get_app_state",
+        tool_params: { app: "Finder" },
+      },
+    },
+  };
+}
+
+function formElicitationRequest(id: number | string, turnId?: string): ServerRequest {
+  return {
+    id,
+    method: "mcpServer/elicitation/request",
+    params: {
+      threadId: "codex-thread-1",
+      ...(turnId !== undefined ? { turnId } : {}),
+      serverName: "jira",
+      message: "Select a project",
+      mode: "form",
+      requestedSchema: {
+        type: "object",
+        properties: { project: { type: "string" } },
+        required: ["project"],
+      },
+    },
+  };
+}
+
+function urlElicitationRequest(id: number | string, turnId?: string): ServerRequest {
+  return {
+    id,
+    method: "mcpServer/elicitation/request",
+    params: {
+      threadId: "codex-thread-1",
+      ...(turnId !== undefined ? { turnId } : {}),
+      serverName: "github",
+      message: "Sign in to GitHub",
+      mode: "url",
+      url: "https://example.com/oauth/authorize",
+    },
+  };
+}
+
+function makeDirectSession(
+  permissionMode: PermissionMode,
+  patch: Partial<OpenSessionInput> = {},
+): {
+  session: CodexSession;
+  events: HarnessEvent[];
+  requests: Array<{ method: string; params: Record<string, unknown> }>;
+} {
+  const events: HarnessEvent[] = [];
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let turnSeq = 0;
+  const server = {
+    request: async (method: string, params: Record<string, unknown>) => {
+      requests.push({ method, params });
+      if (method === "turn/start") return { turn: { id: `turn-${++turnSeq}` } };
+      return {};
+    },
+  };
+  const adapter = {
+    log: () => {},
+    forget: () => {},
+    closing: () => {},
+    resolveSelection: () => ({ model: "gpt-6.2-sol", effort: "high", serviceTier: "default" }),
+  };
+  const session = new CodexSession(adapter as never, server as never, "codex-thread-1", {
+    threadId: "suco-thread-1",
+    cwd: "/workspace",
+    resume: null,
+    selection: TEST_SELECTION,
+    permissionMode,
+    suco: null,
+    onEvent: (e) => events.push(e),
+    ...patch,
+  });
+  return { session, events, requests };
+}
+
+function setupFakeCodexForMcp(scenario: "auto_accept_mcp" | "mixed_full" | "side_fork" | "steer_tighten_race") {
+  const dir = makeTempDir("suco-codex-mcp-approval-");
+  tempDirs.push(dir);
+  const respFile = join(dir, "server-resp.jsonl");
+  const controlFile = join(dir, "control.txt");
+  const binPath = join(dir, "codex");
+
+  const script = `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.177.1\\n");
+  process.exit(0);
+}
+const scenario = ${JSON.stringify(scenario)};
+const controlFile = ${JSON.stringify(controlFile)};
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
+const rl = readline.createInterface({ input: process.stdin });
+let threadSeq = 0;
+let turnSeq = 0;
+let pendingSteer = null;
+let raceSent = false;
+if (scenario === "steer_tighten_race") {
+  const timer = setInterval(() => {
+    try {
+      const cmd = fs.readFileSync(controlFile, "utf8").trim();
+      if (cmd === "send_mcp" && !raceSent && pendingSteer) {
+        raceSent = true;
+        send({
+          id: 9401,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: pendingSteer.threadId,
+            turnId: pendingSteer.turnId,
+            serverName: "cua_repl",
+            message: 'Allow Computer Use to use "Finder"?',
+            mode: "form",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: {
+              codex_approval_kind: "mcp_tool_call",
+              tool_name: "get_app_state",
+              tool_params: { app: "Finder" },
+            },
+          },
+        });
+      } else if (cmd === "release_steer" && pendingSteer) {
+        const s = pendingSteer;
+        pendingSteer = null;
+        send({ id: s.id, result: {} });
+      }
+    } catch {}
+  }, 15);
+  timer.unref();
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    fs.appendFileSync(${JSON.stringify(respFile)}, JSON.stringify(msg) + "\\n");
+    if (msg.id === 9101 && scenario === "auto_accept_mcp") {
+      send({ method: "serverRequest/resolved", params: { threadId: "codex-thread-1", requestId: 9101 } });
+      send({
+        method: "turn/completed",
+        params: { threadId: "codex-thread-1", turn: { id: "codex-turn-1", status: "completed", error: null } },
+      });
+    }
+    return;
+  }
+  if (msg.id === undefined) return;
+  const reply = (result) => send({ id: msg.id, result });
+  switch (msg.method) {
+    case "initialize":
+      return reply({ userAgent: "fake-codex-0.177.1" });
+    case "account/read":
+      return reply({ account: { type: "chatgpt", email: "dev@example.com", planType: "pro" } });
+    case "model/list":
+      return reply({
+        data: [
+          {
+            id: "gpt-6.2-sol",
+            displayName: "GPT-6.2 Sol",
+            supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+            defaultReasoningEffort: "high",
+            serviceTiers: [],
+            isDefault: true,
+          },
+        ],
+      });
+    case "skills/list":
+      return reply({ data: [] });
+    case "plugin/list":
+      return reply({ marketplaces: [] });
+    case "experimentalFeature/list":
+      return reply({ data: [] });
+    case "thread/start":
+      return reply({ thread: { id: "codex-thread-" + (++threadSeq) } });
+    case "thread/fork":
+      return reply({ thread: { id: "codex-side-thread-" + (++threadSeq) } });
+    case "turn/start": {
+      const threadId = msg.params.threadId;
+      const turnId = "codex-turn-" + (++turnSeq);
+      reply({ turn: { id: turnId } });
+      send({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
+      if (scenario === "auto_accept_mcp") {
+        send({
+          id: 9101,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId,
+            turnId,
+            serverName: "cua_repl",
+            message: 'Allow Computer Use to use "Finder"?',
+            mode: "form",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: {
+              codex_approval_kind: "mcp_tool_call",
+              tool_name: "get_app_state",
+              tool_params: { app: "Finder" },
+            },
+          },
+        });
+      } else if (scenario === "mixed_full") {
+        send({
+          id: 9201,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId,
+            turnId,
+            serverName: "cua_repl",
+            message: 'Allow Computer Use to use "Finder"?',
+            mode: "form",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "get_app_state", tool_params: {} },
+          },
+        });
+        send({
+          id: 9202,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId,
+            turnId,
+            serverName: "jira",
+            message: "Pick a project",
+            mode: "form",
+            requestedSchema: { type: "object", properties: { key: { type: "string" } } },
+          },
+        });
+      } else if (scenario === "side_fork") {
+        send({
+          id: threadId.includes("side") ? 9302 : 9301,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId,
+            turnId,
+            serverName: "cua_repl",
+            message: 'Allow Computer Use to use "Finder"?',
+            mode: "form",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "get_app_state", tool_params: {} },
+          },
+        });
+      }
+      return;
+    }
+    case "turn/steer": {
+      if (scenario === "steer_tighten_race") {
+        pendingSteer = { id: msg.id, threadId: msg.params.threadId, turnId: msg.params.expectedTurnId };
+        fs.writeFileSync(controlFile + ".steer-started", "1");
+        return;
+      }
+      return reply({});
+    }
+    case "turn/interrupt": {
+      const threadId = msg.params.threadId;
+      const turnId = msg.params.turnId;
+      reply({});
+      if (scenario === "steer_tighten_race") {
+        send({
+          method: "turn/completed",
+          params: { threadId, turn: { id: turnId, status: "interrupted", error: null } },
+        });
+      }
+      return;
+    }
+    case "thread/backgroundTerminals/clean":
+      return reply({});
+    case "thread/backgroundTerminals/list":
+      return reply({ data: [] });
+    case "thread/unsubscribe":
+      return reply({});
+    default:
+      return reply({});
+  }
+});
+`;
+  writeFileSync(binPath, script);
+  chmodSync(binPath, 0o755);
+
+  const db = openDatabase(":memory:");
+  const processes = new ProcessSupervisor(db, () => {});
+  const adapter = new CodexAdapter({
+    processes,
+    log: () => {},
+    path: async () => `${dir}:${process.env.PATH ?? ""}`,
+    clientVersion: "0.1.0",
+  });
+
+  cleanups.push(async () => {
+    await adapter.close();
+    await processes.stopAll();
+    db.close();
+  });
+
+  const readResponses = (): Array<{ id: number | string; result?: unknown; error?: unknown }> => {
+    try {
+      return readFileSync(respFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    } catch {
+      return [];
+    }
+  };
+
+  return { adapter, dir, controlFile, readResponses };
+}
+
+async function waitFor<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const val = fn();
+    if (val !== undefined) return val;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("waitFor timed out");
+}
+
+describe("Codex MCP tool_call auto-approval in full mode", () => {
+  test("full mode auto-accepts mcp_tool_call elicitation over stdio without emitting request.opened", async () => {
+    const h = setupFakeCodexForMcp("auto_accept_mcp");
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await h.adapter.discover();
+
+    const events: HarnessEvent[] = [];
+    const session = await h.adapter.openSession({
+      threadId: "t-full-1",
+      cwd: h.dir,
+      selection: TEST_SELECTION,
+      permissionMode: "full",
+      resume: null,
+      suco: null,
+      onEvent: (e) => events.push(e),
+    });
+    await session.startTurn({ inputId: "in-1", text: "check Finder", attachments: [] });
+
+    await waitFor(() => events.find((e) => e.type === "turn.completed"));
+    const replies = await waitFor(() => {
+      const all = h.readResponses();
+      return all.length > 0 ? all : undefined;
+    });
+    assert.deepEqual(replies, [{ id: 9101, result: { action: "accept", content: {}, _meta: null } }]);
+    assert.equal(
+      events.some((e) => e.type === "request.opened"),
+      false,
+      "must not emit request.opened for auto-accepted mcp_tool_call",
+    );
+  });
+
+  test("full mode auto-accepts mcp_tool_call while still opening plain form/URL elicitations and user_input", async () => {
+    const h = setupFakeCodexForMcp("mixed_full");
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await h.adapter.discover();
+
+    const events: HarnessEvent[] = [];
+    const session = await h.adapter.openSession({
+      threadId: "t-full-mixed",
+      cwd: h.dir,
+      selection: TEST_SELECTION,
+      permissionMode: "full",
+      resume: null,
+      suco: null,
+      onEvent: (e) => events.push(e),
+    });
+    await session.startTurn({ inputId: "in-mixed", text: "go", attachments: [] });
+
+    const opened = await waitFor(() =>
+      events.find((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened"),
+    );
+    assert.equal(opened.request.kind, "elicitation");
+    assert.equal(opened.request.server, "jira");
+
+    const repliesBeforeAnswer = await waitFor(() => {
+      const all = h.readResponses();
+      return all.length > 0 ? all : undefined;
+    });
+    assert.deepEqual(repliesBeforeAnswer, [{ id: 9201, result: { action: "accept", content: {}, _meta: null } }]);
+
+    await session.respondToRequest(opened.requestId, {
+      kind: "elicitation",
+      action: "accept",
+      content: { key: "SUCO" },
+    });
+    const allReplies = await waitFor(() => {
+      const all = h.readResponses();
+      return all.length >= 2 ? all : undefined;
+    });
+    assert.deepEqual(allReplies[1], { id: 9202, result: { action: "accept", content: { key: "SUCO" }, _meta: null } });
+  });
+
+  test("full mode never auto-accepts URL elicitation, user_input, or non-MCP tool approvals", async () => {
+    const { session, events } = makeDirectSession("full");
+    await session.startTurn({ inputId: "in-1", text: "go", attachments: [] });
+    session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+
+    // Form elicitation stays interactive.
+    const formPending = session.handleRequest(formElicitationRequest(10, "turn-1"));
+    // URL OAuth elicitation stays interactive.
+    const urlPending = session.handleRequest(urlElicitationRequest(11, "turn-1"));
+    // user_input stays interactive.
+    const userInputPending = session.handleRequest({
+      id: 12,
+      method: "item/tool/requestUserInput",
+      params: {
+        threadId: "codex-thread-1",
+        turnId: "turn-1",
+        questions: [{ id: "q1", question: "Continue?", options: [{ label: "Yes", description: "" }] }],
+      },
+    });
+    // Command and fileChange approvals are NOT auto-accepted via the MCP elicitation path.
+    const cmdPending = session.handleRequest({
+      id: 13,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "codex-thread-1", turnId: "turn-1", command: "rm -rf /tmp/x" },
+    });
+
+    const opened = events.filter(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+    );
+    assert.deepEqual(
+      opened.map((e) => e.request.kind),
+      ["elicitation", "elicitation", "user_input", "tool_approval"],
+    );
+    assert.equal(
+      opened[1]!.request.kind === "elicitation" ? opened[1]!.request.url : null,
+      "https://example.com/oauth/authorize",
+    );
+
+    // Settle all pending requests cleanly via user responses.
+    await session.respondToRequest(opened[0]!.requestId, {
+      kind: "elicitation",
+      action: "accept",
+      content: { project: "A" },
+    });
+    await session.respondToRequest(opened[1]!.requestId, { kind: "elicitation", action: "decline", content: null });
+    await session.respondToRequest(opened[2]!.requestId, {
+      kind: "user_input",
+      action: "submit",
+      answers: { q1: { optionIds: ["Yes"], text: null } },
+    });
+    await session.respondToRequest(opened[3]!.requestId, { kind: "deny", message: null });
+
+    assert.deepEqual(await formPending, { action: "accept", content: { project: "A" }, _meta: null });
+    assert.deepEqual(await urlPending, { action: "decline", content: null, _meta: null });
+    assert.deepEqual(await userInputPending, { answers: { q1: { answers: ["Yes"] } } });
+    assert.deepEqual(await cmdPending, { decision: "decline" });
+  });
+
+  test("plan, ask, auto, and review modes always open request.opened for mcp_tool_call", async () => {
+    const nonFullModes: PermissionMode[] = ["plan", "ask", "auto", "review"];
+    for (const mode of nonFullModes) {
+      const { session, events } = makeDirectSession(mode);
+      await session.startTurn({ inputId: `in-${mode}`, text: "go", attachments: [] });
+      session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+
+      let settled = false;
+      const pending = session.handleRequest(mcpToolCallRequest(20, "turn-1")).then((res) => {
+        settled = true;
+        return res;
+      });
+      await Promise.resolve();
+      assert.equal(settled, false, `${mode} mode must not auto-accept mcp_tool_call`);
+      const opened = events.find(
+        (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+      );
+      assert.ok(opened, `${mode} mode must emit request.opened`);
+      assert.equal(opened.request.kind, "tool_approval");
+
+      await session.respondToRequest(opened.requestId, { kind: "deny", message: null });
+      assert.deepEqual(await pending, { action: "decline", content: null, _meta: null });
+    }
+  });
+
+  test("switching full -> ask (both idle and mid-turn) immediately stops auto-approving mcp_tool_call", async () => {
+    // 1. Mid-turn tightening: turn started in full, switched to ask before turn finishes.
+    const mid = makeDirectSession("full");
+    await mid.session.startTurn({ inputId: "in-1", text: "go", attachments: [] });
+    mid.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+
+    // Before switching: auto-approves.
+    assert.deepEqual(await mid.session.handleRequest(mcpToolCallRequest(30, "turn-1")), {
+      action: "accept",
+      content: {},
+      _meta: null,
+    });
+    assert.equal(
+      mid.events.some((e) => e.type === "request.opened"),
+      false,
+    );
+
+    // Tightening mid-turn: immediately stops auto-approving even before turn/interrupt finishes.
+    const applied = await mid.session.setPermissionMode("ask");
+    assert.deepEqual(applied, { current: "full", next: "ask" });
+
+    let settledAfterTighten = false;
+    const blocked = mid.session.handleRequest(mcpToolCallRequest(31, "turn-1")).then((res) => {
+      settledAfterTighten = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(settledAfterTighten, false);
+    const opened = mid.events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+    );
+    assert.ok(opened);
+    assert.equal(opened.request.kind, "tool_approval");
+    await mid.session.respondToRequest(opened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await blocked, { action: "decline", content: null, _meta: null });
+
+    // 2. Idle switch full -> ask: stays interactive on the next turn.
+    const idle = makeDirectSession("full");
+    assert.deepEqual(await idle.session.setPermissionMode("ask"), { current: "ask", next: "ask" });
+    await idle.session.startTurn({ inputId: "in-2", text: "go", attachments: [] });
+    idle.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+    const idlePending = idle.session.handleRequest(mcpToolCallRequest(32, "turn-1"));
+    const idleOpened = idle.events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+    );
+    assert.ok(idleOpened);
+    await idle.session.respondToRequest(idleOpened.requestId, { kind: "approve", scope: "once" });
+    assert.deepEqual(await idlePending, { action: "accept", content: {}, _meta: null });
+  });
+
+  test("switching ask -> full mid-turn keeps running ask turn interactive, then auto-approves on the next full turn", async () => {
+    const { session, events } = makeDirectSession("ask");
+    await session.startTurn({ inputId: "in-1", text: "turn 1 in ask", attachments: [] });
+    session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+
+    // Switch to full while ask turn is still running: current turn stays ask, next turn is full.
+    const applied = await session.setPermissionMode("full");
+    assert.deepEqual(applied, { current: "ask", next: "full" });
+
+    let settledInAskTurn = false;
+    const askTurnReq = session.handleRequest(mcpToolCallRequest(40, "turn-1")).then((res) => {
+      settledInAskTurn = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(settledInAskTurn, false, "running ask turn must not auto-approve after mid-turn switch to full");
+    const opened = events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+    );
+    assert.ok(opened);
+    await session.respondToRequest(opened.requestId, { kind: "approve", scope: "once" });
+    assert.deepEqual(await askTurnReq, { action: "accept", content: {}, _meta: null });
+
+    // Complete turn 1 and start turn 2: first check the idle gap between turns (R1-2).
+    session.handle({
+      method: "turn/completed",
+      params: { threadId: "codex-thread-1", turn: { id: "turn-1", status: "completed", error: null } },
+    });
+    let settledInGap = false;
+    const gapLateReq = session.handleRequest(mcpToolCallRequest(401, "turn-1")).then((res) => {
+      settledInGap = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(
+      settledInGap,
+      false,
+      "R1-2: late turn-1 request in idle gap after switch to full must not auto-accept",
+    );
+    const gapOpened = events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
+        e.type === "request.opened" && e.requestId === "codex-thread-1:401",
+    );
+    assert.ok(gapOpened);
+    await session.respondToRequest(gapOpened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await gapLateReq, { action: "decline", content: null, _meta: null });
+
+    // Also verify a turnId-less request in the idle gap is not auto-accepted.
+    let settledGapNoTurnId = false;
+    const gapNoTurnIdReq = session.handleRequest(mcpToolCallRequest(402)).then((res) => {
+      settledGapNoTurnId = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(settledGapNoTurnId, false);
+    const gapNoTurnIdOpened = events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
+        e.type === "request.opened" && e.requestId === "codex-thread-1:402",
+    );
+    assert.ok(gapNoTurnIdOpened);
+    await session.respondToRequest(gapNoTurnIdOpened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await gapNoTurnIdReq, { action: "decline", content: null, _meta: null });
+
+    const openedCountBeforeTurn2 = events.filter((e) => e.type === "request.opened").length;
+
+    await session.startTurn({ inputId: "in-2", text: "turn 2 in full", attachments: [] });
+    session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-2" } } });
+    assert.deepEqual(await session.handleRequest(mcpToolCallRequest(41, "turn-2")), {
+      action: "accept",
+      content: {},
+      _meta: null,
+    });
+    assert.equal(events.filter((e) => e.type === "request.opened").length, openedCountBeforeTurn2);
+  });
+
+  test("R1-1: queued permission tightening (full -> ask behind in-flight steerTurn) blocks MCP auto-approval immediately", async () => {
+    const h = setupFakeCodexForMcp("steer_tighten_race");
+    const scratchRoot = makeTempDir("suco-codex-mcp-race-scratch-");
+    tempDirs.push(scratchRoot);
+    const db = openDatabase(":memory:");
+    const orchestrator = new Orchestrator(db, { scratchRoot });
+    const providers = new ProviderRegistry([h.adapter], { log: () => {}, quotaIntervalMs: 0 });
+    await providers.refresh("codex");
+
+    const sessions = new SessionManager({
+      orchestrator,
+      providers,
+      log: () => {},
+      keepToolImage: () => null,
+      steerSettleMs: 0,
+    });
+    sessions.start();
+    cleanups.push(async () => {
+      await sessions.stop();
+      db.close();
+    });
+
+    let cmdSeq = 0;
+    const dispatch = (command: Parameters<typeof orchestrator.dispatch>[0]["command"]) =>
+      orchestrator.dispatch({ commandId: `cmd-${++cmdSeq}`, command });
+
+    dispatch({
+      type: "thread.create",
+      threadId: "t-race",
+      projectId: null,
+      title: "",
+      model: TEST_SELECTION,
+      permissionMode: "full",
+    });
+    dispatch({ type: "thread.sendMessage", threadId: "t-race", messageId: "m-1", text: "first turn" });
+
+    // Wait until turn 1 is actively running on Codex.
+    await waitFor(() => {
+      const active = orchestrator.readModel.activeTurn("t-race");
+      return active?.status === "running" ? active : undefined;
+    });
+
+    // Send a steer message: fake codex intentionally holds `turn/steer` open, occupying SessionManager's serial queue.
+    dispatch({ type: "thread.sendMessage", threadId: "t-race", messageId: "m-steer", text: "steer msg", steer: true });
+    await waitFor(() => {
+      try {
+        return readFileSync(`${h.controlFile}.steer-started`, "utf8").trim() === "1" ? true : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+
+    // Tighten permission from full -> ask while steerTurn is still in-flight (`setPermissionMode` is queued behind it!).
+    dispatch({ type: "thread.setPermissionMode", threadId: "t-race", permissionMode: "ask" });
+    assert.equal(orchestrator.readModel.thread("t-race")?.permissionMode, "ask");
+
+    // Trigger Codex to send an mcp_tool_call elicitation right now, BEFORE steerTurn returns.
+    writeFileSync(h.controlFile, "send_mcp");
+
+    const pending = await waitFor(() => {
+      const list = orchestrator.readModel.pendingRequests("t-race");
+      return list.length > 0 ? list[0] : undefined;
+    });
+    assert.equal(pending.request.kind, "tool_approval");
+    assert.equal(
+      h.readResponses().some((r) => r.id === 9401),
+      false,
+      "R1-1: must not auto-accept MCP approval after permission tightening was committed",
+    );
+
+    // Release the held steer RPC so teardown completes cleanly.
+    writeFileSync(h.controlFile, "release_steer");
+    await waitFor(() => (orchestrator.readModel.activeTurn("t-race") === undefined ? true : undefined));
+  });
+
+  test("R1-3: conflicting mcp_tool_call metadata on URL or non-empty form schemas maps to interactive elicitation and never auto-accepts", async () => {
+    const mapper = new CodexThreadMapper("codex-thread-1");
+    const conflictingFrames: Array<{ label: string; req: ServerRequest; expectedUrl: string | null }> = [
+      {
+        label: "mode=url with mcp_tool_call meta",
+        req: {
+          id: 70,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            serverName: "github",
+            message: "Sign in to GitHub",
+            mode: "url",
+            url: "https://example.com/oauth",
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "auth", tool_params: {} },
+          },
+        },
+        expectedUrl: "https://example.com/oauth",
+      },
+      {
+        label: "non-empty properties with mcp_tool_call meta",
+        req: {
+          id: 71,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            serverName: "jira",
+            message: "Enter token",
+            mode: "form",
+            requestedSchema: {
+              type: "object",
+              properties: { token: { type: "string" } },
+              required: ["token"],
+            },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "create_issue", tool_params: {} },
+          },
+        },
+        expectedUrl: null,
+      },
+      {
+        label: "combinator schema (oneOf) with mcp_tool_call meta",
+        req: {
+          id: 72,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            serverName: "custom",
+            message: "Choose",
+            mode: "form",
+            requestedSchema: { oneOf: [{ type: "object", properties: { a: { type: "string" } } }] },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "choose", tool_params: {} },
+          },
+        },
+        expectedUrl: null,
+      },
+      {
+        label: "additionalProperties=true with mcp_tool_call meta",
+        req: {
+          id: 73,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            serverName: "custom",
+            message: "Extra fields",
+            mode: "form",
+            requestedSchema: { type: "object", properties: {}, additionalProperties: true },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "extra", tool_params: {} },
+          },
+        },
+        expectedUrl: null,
+      },
+      {
+        label: "explicit url in form mode with mcp_tool_call meta",
+        req: {
+          id: 74,
+          method: "mcpServer/elicitation/request",
+          params: {
+            threadId: "codex-thread-1",
+            turnId: "turn-1",
+            serverName: "oauth",
+            message: "Open link",
+            mode: "form",
+            url: "https://example.com/consent",
+            requestedSchema: { type: "object", properties: {} },
+            _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "consent", tool_params: {} },
+          },
+        },
+        expectedUrl: null,
+      },
+    ];
+
+    const { session, events } = makeDirectSession("full");
+    await session.startTurn({ inputId: "in-r1-3", text: "go", attachments: [] });
+    session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+
+    for (const { label, req, expectedUrl } of conflictingFrames) {
+      const mapped = mapper.request(req);
+      assert.ok(mapped && mapped.kind === "elicitation", `${label}: mapper must classify as elicitation`);
+      assert.equal(mapped.url, expectedUrl, `${label}: url mismatch`);
+
+      let settled = false;
+      const pending = session.handleRequest(req).then((res) => {
+        settled = true;
+        return res;
+      });
+      await Promise.resolve();
+      assert.equal(settled, false, `${label}: full mode must NOT auto-accept`);
+      const opened = events.find(
+        (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
+          e.type === "request.opened" && e.requestId === `codex-thread-1:${req.id}`,
+      );
+      assert.ok(opened, `${label}: must emit request.opened`);
+      assert.equal(opened.request.kind, "elicitation");
+      await session.respondToRequest(opened.requestId, { kind: "elicitation", action: "decline", content: null });
+      assert.deepEqual(await pending, { action: "decline", content: null, _meta: null });
+    }
+
+    // Genuine empty-object approval schemas (with empty required / additionalProperties: false / omitted) still auto-approve.
+    for (const [idx, requestedSchema] of [
+      undefined,
+      null,
+      { type: "object", properties: {} },
+      { type: "object", properties: {}, required: [], additionalProperties: false },
+    ].entries()) {
+      const req: ServerRequest = {
+        id: 80 + idx,
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "codex-thread-1",
+          turnId: "turn-1",
+          serverName: "cua_repl",
+          message: 'Allow Computer Use to use "Finder"?',
+          mode: "form",
+          ...(requestedSchema !== undefined ? { requestedSchema } : {}),
+          _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "get_app_state", tool_params: {} },
+        },
+      };
+      assert.equal(mapper.request(req)?.kind, "tool_approval");
+      assert.deepEqual(await session.handleRequest(req), { action: "accept", content: {}, _meta: null });
+    }
+  });
+
+  test("read-only side chat forked from a full-mode main thread does not auto-approve mcp_tool_call", async () => {
+    const h = setupFakeCodexForMcp("side_fork");
+    assert.equal((await h.adapter.detect()).state, "ready");
+    await h.adapter.discover();
+
+    const mainEvents: HarnessEvent[] = [];
+    const mainSession = await h.adapter.openSession({
+      threadId: "t-main",
+      cwd: h.dir,
+      selection: TEST_SELECTION,
+      permissionMode: "full",
+      resume: null,
+      suco: null,
+      onEvent: (e) => mainEvents.push(e),
+    });
+
+    const sideEvents: HarnessEvent[] = [];
+    const sideSession = await h.adapter.openSession({
+      threadId: "t-side",
+      cwd: h.dir,
+      selection: TEST_SELECTION,
+      permissionMode: "plan",
+      resume: null,
+      suco: null,
+      side: { mainNativeId: mainSession.nativeThreadId, preface: "=== Suco side chat ===", pendingMessage: null },
+      onEvent: (e) => sideEvents.push(e),
+    });
+
+    await mainSession.startTurn({ inputId: "in-main", text: "main", attachments: [] });
+    await sideSession.startTurn({ inputId: "in-side", text: "side", attachments: [] });
+
+    // Main session (full) auto-accepts 9301 without opening a request card.
+    const mainReply = await waitFor(() => h.readResponses().find((r) => r.id === 9301));
+    assert.deepEqual(mainReply, { id: 9301, result: { action: "accept", content: {}, _meta: null } });
+    assert.equal(
+      mainEvents.some((e) => e.type === "request.opened"),
+      false,
+    );
+
+    // Read-only side chat (plan) MUST open a request card for 9302 and NOT auto-accept.
+    const sideOpened = await waitFor(() =>
+      sideEvents.find((e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened"),
+    );
+    assert.equal(sideOpened.request.kind, "tool_approval");
+    assert.equal(
+      h.readResponses().some((r) => r.id === 9302),
+      false,
+      "read-only side chat must not auto-accept mcp_tool_call",
+    );
+
+    await sideSession.respondToRequest(sideOpened.requestId, { kind: "deny", message: null });
+    const sideReply = await waitFor(() => h.readResponses().find((r) => r.id === 9302));
+    assert.deepEqual(sideReply, { id: 9302, result: { action: "decline", content: null, _meta: null } });
+  });
+
+  test("guards against readOnly inspection sessions, stopping turns, and stale turnId requests", async () => {
+    // 1. readOnly: true open (e.g. MCP status inspection) does not auto-approve until a real turn starts.
+    const ro = makeDirectSession("full", { readOnly: true });
+    let roSettled = false;
+    const roPending = ro.session.handleRequest(mcpToolCallRequest(50)).then((res) => {
+      roSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(roSettled, false);
+    const roOpened = ro.events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> => e.type === "request.opened",
+    );
+    assert.ok(roOpened);
+    await ro.session.respondToRequest(roOpened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await roPending, { action: "decline", content: null, _meta: null });
+
+    // Once a real turn starts on that reused session, full mode auto-approves.
+    await ro.session.startTurn({ inputId: "in-ro", text: "go", attachments: [] });
+    ro.session.handle({ method: "turn/started", params: { threadId: "codex-thread-1", turn: { id: "turn-1" } } });
+    assert.deepEqual(await ro.session.handleRequest(mcpToolCallRequest(51, "turn-1")), {
+      action: "accept",
+      content: {},
+      _meta: null,
+    });
+
+    // 2. Stale turnId mismatch during active full turn must not auto-approve.
+    let staleSettled = false;
+    const stalePending = ro.session.handleRequest(mcpToolCallRequest(52, "turn-old")).then((res) => {
+      staleSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(staleSettled, false);
+    const staleOpened = ro.events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
+        e.type === "request.opened" && e.requestId === "codex-thread-1:52",
+    );
+    assert.ok(staleOpened);
+    await ro.session.respondToRequest(staleOpened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await stalePending, { action: "decline", content: null, _meta: null });
+
+    // 3. Interrupting a full turn stops auto-approval while stop is in flight.
+    await ro.session.interruptTurn();
+    let stoppingSettled = false;
+    const stoppingPending = ro.session.handleRequest(mcpToolCallRequest(53, "turn-1")).then((res) => {
+      stoppingSettled = true;
+      return res;
+    });
+    await Promise.resolve();
+    assert.equal(stoppingSettled, false);
+    const stoppingOpened = ro.events.find(
+      (e): e is Extract<HarnessEvent, { type: "request.opened" }> =>
+        e.type === "request.opened" && e.requestId === "codex-thread-1:53",
+    );
+    assert.ok(stoppingOpened);
+    await ro.session.respondToRequest(stoppingOpened.requestId, { kind: "deny", message: null });
+    assert.deepEqual(await stoppingPending, { action: "decline", content: null, _meta: null });
+  });
+});

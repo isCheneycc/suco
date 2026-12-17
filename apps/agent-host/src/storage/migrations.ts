@@ -754,6 +754,61 @@ export const MIGRATIONS: readonly Migration[] = [
   ALTER TABLE queue_entries ADD COLUMN prepare_id TEXT;
   UPDATE queue_entries SET pause_reason = 'skill_unavailable' WHERE pause_reason = 'skill_provider_changed';
   `,
+  // 42: Persist task deliveries and index all resource owners.
+  // Project from the final row inside the writer's transaction. The same SELECT backfills old
+  // databases, copies forked items and follows side promotion, rollback and edit-pin expiry.
+  function migrateResourcePins(db: DatabaseSync) {
+    db.exec(`
+ ALTER TABLE tasks ADD COLUMN resources TEXT;
+ CREATE TABLE resource_pins(
+ environment_id TEXT NOT NULL,owner_kind TEXT NOT NULL CHECK(owner_kind IN ('item','queue','task','edit_pin','turn_origin')),
+ owner_id TEXT NOT NULL,thread_id TEXT NOT NULL,resource_key TEXT NOT NULL,artifact_id TEXT,
+ ref_json TEXT NOT NULL CHECK(json_type(ref_json)='object'),
+ PRIMARY KEY(owner_kind,owner_id,thread_id,resource_key)
+ ) STRICT;
+ CREATE INDEX pins_environment ON resource_pins(environment_id,resource_key);
+ CREATE INDEX pins_artifact ON resource_pins(artifact_id);
+ CREATE INDEX pins_thread ON resource_pins(thread_id,owner_kind);
+ `);
+    for (const [table, kind, id, thread, refs, column] of [
+      ["items", "item", "id", "thread_id", "json_extract(s.content,'$.resources')", "content"],
+      ["queue_entries", "queue", "id", "thread_id", "s.resources", "resources"],
+      ["tasks", "task", "id", "requester_thread_id", "s.resources", "resources"],
+      ["resource_edit_pins", "edit_pin", "resource_key", "thread_id", "json_array(json(s.ref))", "ref"],
+    ] as const) {
+      const insert = `INSERT INTO resource_pins
+ SELECT DISTINCT j.value->>'environmentId','${kind}',s.${id},s.${thread},
+ json_array(j.value->>'environmentId',j.value->>'kind',coalesce(j.value->>'revisionId',j.value->>'inputId',
+ json_array(j.value->>'workspaceId',j.value->>'repoPath',j.value->>'digest'))),
+ j.value->>'artifactId', j.value FROM ${table} s,json_each(${refs}) j`;
+      const add = insert + ` WHERE s.${id}=NEW.${id} AND s.${thread}=NEW.${thread} ON CONFLICT DO NOTHING;`;
+      const remove = `DELETE FROM resource_pins WHERE owner_kind='${kind}' AND owner_id=OLD.${id} AND thread_id=OLD.${thread};`;
+      db.exec(`${insert} WHERE true ON CONFLICT DO NOTHING;
+ CREATE TRIGGER pin_${kind} AFTER INSERT ON ${table} BEGIN ${add} END;
+ CREATE TRIGGER repin_${kind} AFTER UPDATE OF ${column},${thread} ON ${table} BEGIN ${remove} ${add} END;
+ CREATE TRIGGER unpin_${kind} AFTER DELETE ON ${table} BEGIN ${remove} END;`);
+    }
+    const origins = `INSERT INTO resource_pins SELECT a.environment_id,'turn_origin',coalesce(a.turn_id,a.id),a.thread_id,
+ json_array(a.environment_id,'artifact_revision',r.id),a.id,
+ json_object('kind','artifact_revision','artifactId',a.id,'environmentId',a.environment_id,'revisionId',r.id,
+ 'manifestId',m.id,'entryPath',m.entry_path,'title',a.title,'artifactKind',a.kind,'size',e.size,'mime',e.mime)
+ FROM artifacts a JOIN threads t ON t.id=a.thread_id JOIN artifact_revisions r ON r.id=a.head_revision_id
+ JOIN manifests m ON m.id=r.manifest_id JOIN manifest_entries e ON e.manifest_id=m.id AND e.path=m.entry_path
+ WHERE (a.turn_id IS NULL OR EXISTS(SELECT 1 FROM turns WHERE id=a.turn_id AND thread_id=t.id))`;
+    db.exec(`${origins};
+ CREATE TRIGGER pin_origin AFTER INSERT ON artifact_revisions BEGIN
+ DELETE FROM resource_pins WHERE owner_kind='turn_origin' AND artifact_id=NEW.artifact_id;
+ ${origins} AND a.id=NEW.artifact_id;
+ END;
+ CREATE TRIGGER move_origin AFTER UPDATE OF thread_id ON artifacts BEGIN
+ UPDATE resource_pins SET thread_id=NEW.thread_id WHERE owner_kind='turn_origin' AND artifact_id=NEW.id; END;
+ CREATE TRIGGER drop_origin AFTER DELETE ON artifacts BEGIN
+ DELETE FROM resource_pins WHERE owner_kind='turn_origin' AND artifact_id=OLD.id; END;
+ CREATE TRIGGER unpin_turn AFTER DELETE ON turns BEGIN
+ DELETE FROM resource_pins WHERE owner_kind='turn_origin' AND owner_id=OLD.id AND thread_id=OLD.thread_id; END;
+ CREATE TRIGGER unpin_thread AFTER DELETE ON threads BEGIN
+ DELETE FROM resource_pins WHERE owner_kind='turn_origin' AND thread_id=OLD.id; END;`);
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

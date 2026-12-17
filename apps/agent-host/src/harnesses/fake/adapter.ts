@@ -1,3 +1,4 @@
+import type { DetectionResult } from "../detection.ts";
 import type {
   McpLoginStart,
   McpServer,
@@ -6,7 +7,6 @@ import type {
   PermissionMode,
   ProviderId,
   ProviderSetup,
-  ProviderStatus,
   Quota,
   RuleFile,
   RuntimeAnswer,
@@ -37,7 +37,7 @@ export interface FakeAdapterOptions {
   displayName?: string;
   setup?: ProviderSetup;
   ruleFiles?: (input: RuleFileInput) => Promise<RuleFile[]>;
-  status?: ProviderStatus;
+  status?: DetectionResult;
   discovery?: ProviderDiscovery;
   quota?: Quota;
   capabilities?: Partial<HarnessCapabilities>;
@@ -90,7 +90,7 @@ export interface FakeFork {
   upTo: { nativeTurnId: string | null; anchor: string | null };
 }
 
-export const FAKE_READY: ProviderStatus = {
+export const FAKE_READY: DetectionResult = {
   state: "ready",
   version: "9.9.9",
   executable: "/fake/bin/cli",
@@ -140,7 +140,7 @@ export class FakeAdapter implements HarnessAdapter {
   detectGate: Promise<void> | null = null;
   probeVersion?: () => Promise<CliVersionProbe>;
 
-  async detect(): Promise<ProviderStatus> {
+  async detect(): Promise<DetectionResult> {
     this.detectCalls++;
     await this.detectGate;
     return this.#options.status ?? FAKE_READY;

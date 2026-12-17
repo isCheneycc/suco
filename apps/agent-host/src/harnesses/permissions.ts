@@ -49,7 +49,8 @@ export function delegatedMode(
  * full access or Fast, which a thread would otherwise inherit.
  * - ask uses `untrusted`: with `on-request` commands may run without ever asking.
  * - full uses granular approval with only MCP elicitations on: with plain `never`, Codex refuses browser and
- *   app access requests before the client sees them.
+ *   app access requests before the client sees them. `CodexSession.handleRequest` then auto-accepts
+ *   `mcp_tool_call` approval elicitations in `full` mode while still forwarding form/URL elicitations to the user.
  */
 export function codexPermissionOverrides(
   mode: PermissionMode,

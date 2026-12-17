@@ -41,6 +41,8 @@ import type {
   TurnStatus,
 } from "@suco/protocol";
 import {
+  assetIdentityOf,
+  ResourceRef as RefSchema,
   TurnCapture,
   cutText,
   DEFAULT_KNOWN_PROVIDERS,
@@ -400,6 +402,7 @@ const toQueueEntry = (r: QueueRow): QueueEntry => {
 };
 
 interface TaskRow {
+  resources: string | null;
   worktree_id: string | null;
   id: string;
   requester_thread_id: string;
@@ -453,6 +456,7 @@ const toTask = (r: TaskRow): Task => {
     ...(r.worktree_id ? { workspaceMode: "worktree", workspaceId: r.worktree_id } : {}),
     id: r.id,
     requesterThreadId: r.requester_thread_id,
+    ...(r.resources ? { resources: JSON.parse(r.resources) as ResourceRef[] } : {}),
     childThreadId: r.child_thread_id,
     title: r.title,
     task: r.task,
@@ -1403,16 +1407,41 @@ export class ReadModel {
     );
   }
 
+  outputResources(
+    threadId: string,
+    scope: { turnId: string } | { taskId: string; generation: number },
+    limit = 16,
+  ): ResourceRef[] {
+    const result = new Map<string, ResourceRef>();
+    const turn = "turnId" in scope;
+    const rows = this.#db
+      .prepare(`SELECT j.value ref_json FROM items i JOIN turns t ON t.id=i.turn_id,
+     json_each(i.content,'$.resources') j WHERE i.thread_id=? AND i.kind IN ('assistant_message','tool_call') AND
+     ${turn ? "t.id=?" : "t.task_id=? AND t.generation=?"}
+     ORDER BY i.kind='assistant_message' DESC, i.ordinal DESC,j.key`)
+      .iterate(threadId, ...(turn ? [scope.turnId] : [scope.taskId, scope.generation]));
+    for (const row of rows) {
+      const ref = RefSchema.parse(JSON.parse(String(row.ref_json)));
+      result.set(assetIdentityOf(ref), ref);
+      if (result.size === limit) break;
+    }
+    return [...result.values()];
+  }
+
   lastReply(threadId: string, turnId?: string): string | null {
+    return this.lastReplyMessage(threadId, turnId)?.text ?? null;
+  }
+  lastReplyMessage(threadId: string, turnId?: string) {
     const row = this.#db
       .prepare(
-        `SELECT json_extract(content, '$.text') AS text FROM items
+        `SELECT * FROM items
          WHERE thread_id = ? AND kind = 'assistant_message' AND json_extract(content, '$.text') != ''
            AND (? IS NULL OR turn_id = ?)
          ORDER BY ordinal DESC LIMIT 1`,
       )
-      .get(threadId, turnId ?? null, turnId ?? null) as { text: string } | undefined;
-    return row?.text ?? null;
+      .get(threadId, turnId ?? null, turnId ?? null) as ItemRow | undefined;
+    const message = row && toItem(row);
+    return message?.kind === "assistant_message" ? message : null;
   }
 
   task(id: string): Task | undefined {

@@ -221,8 +221,9 @@ const annotationSelect = `SELECT id,environment_id environmentId,artifact_id art
 function decodeAnnotation(row: Record<string, unknown>) {
   return Annotation.parse({ ...row, anchor: JSON.parse(String(row.anchor_json)) });
 }
-export function reference(a: Artifact, r: ArtifactRevision, m: Manifest): ArtifactRef {
-  const entry = m.entries.find((e) => e.path === m.entryPath)!;
+export function reference(a: Artifact, r: ArtifactRevision, m: Manifest, path = m.entryPath): ArtifactRef {
+  const entry = m.entries.find((e) => e.path === path);
+  if (!entry) invalid("unknown manifest entry");
   return {
     kind: "artifact_revision",
     environmentId: a.environmentId,
@@ -230,8 +231,10 @@ export function reference(a: Artifact, r: ArtifactRevision, m: Manifest): Artifa
     revisionId: r.id,
     manifestId: m.id,
     entryPath: m.entryPath,
-    title: a.title,
+    ...(path !== m.entryPath ? { memberPath: path } : {}),
+    title: path === m.entryPath ? a.title : path.slice(path.lastIndexOf("/") + 1),
     artifactKind: a.kind,
+    ...(entry.mime.startsWith("image/") ? { blobDigest: entry.blobDigest } : {}),
     mime: entry.mime,
     size: entry.size,
   };
