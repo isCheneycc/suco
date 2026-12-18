@@ -6,8 +6,6 @@ import type {
   ProviderSnapshot,
   ProviderUpdateErrorCode,
   ProviderUpdateInfo,
-  ProviderUpdateReasonCode,
-  StructuredTextParams,
 } from "@suco/protocol";
 import { currentLocale, tr } from "./i18n.ts";
 
@@ -185,26 +183,7 @@ export function isProviderUpToDate(
 
 export type InlineUpdateAction =
   | { kind: "update"; label: string; tooltip: string }
-  | { kind: "copy"; label: string; tooltip: string; command: string | null; reason: string | null };
-
-const UPDATE_REASON_KEYS: Readonly<Record<ProviderUpdateReasonCode, { key: string; required: readonly string[] }>> = {
-  homebrew: { key: "provider.updateReason.homebrew", required: ["name", "path"] },
-  external_or_readonly: { key: "provider.updateReason.external_or_readonly", required: ["name", "path"] },
-  not_standalone_binary: { key: "provider.updateReason.not_standalone_binary", required: ["name", "path"] },
-  not_writable_manual: { key: "provider.updateReason.not_writable_manual", required: ["name", "path"] },
-  managed_global: { key: "provider.updateReason.managed_global", required: ["name", "path", "manager"] },
-  managed_project: { key: "provider.updateReason.managed_project", required: ["name", "path", "manager"] },
-  managed_env: { key: "provider.updateReason.managed_env", required: ["name", "path", "manager"] },
-  managed_by: { key: "provider.updateReason.managed_by", required: ["name", "path", "manager"] },
-  npm_not_found: { key: "provider.updateReason.npm_not_found", required: ["name", "path"] },
-  dir_not_writable_manual: { key: "provider.updateReason.dir_not_writable_manual", required: ["name", "path"] },
-  npm_unconfirmed: { key: "provider.updateReason.npm_unconfirmed", required: ["name", "path"] },
-  npm_global_not_writable: { key: "provider.updateReason.npm_global_not_writable", required: ["name", "path"] },
-  external_tool: { key: "provider.updateReason.external_tool", required: ["name", "path"] },
-  project_launcher_script: { key: "provider.updateReason.project_launcher_script", required: ["name", "path"] },
-  not_writable_tool: { key: "provider.updateReason.not_writable_tool", required: ["name", "path"] },
-  unsupported_path: { key: "provider.updateReason.unsupported_path", required: ["path"] },
-};
+  | { kind: "options"; label: string; tooltip: string };
 
 const UPDATE_ERROR_KEYS: Readonly<Record<ProviderUpdateErrorCode, { key: string; required: readonly string[] }>> = {
   unsupported_platform: { key: "provider.updateError.unsupported_platform", required: ["name", "target"] },
@@ -217,23 +196,6 @@ function hasAllParams(params: Record<string, string | number>, required: readonl
     const value = params[field];
     return typeof value === "number" || (typeof value === "string" && value.length > 0);
   });
-}
-
-/** Translates a structured CLI update refusal reason when all required params are present, falling back to `fallback`. */
-export function formatProviderUpdateReason(
-  reasonCode: string | null | undefined,
-  reasonParams: Readonly<StructuredTextParams> | null | undefined,
-  providerName?: string,
-  fallback?: string | null,
-): string | null {
-  if (reasonCode && Object.hasOwn(UPDATE_REASON_KEYS, reasonCode)) {
-    const spec = UPDATE_REASON_KEYS[reasonCode as ProviderUpdateReasonCode];
-    const merged: Record<string, string | number> = { ...reasonParams };
-    if (providerName && !Object.hasOwn(merged, "name")) merged.name = providerName;
-    if (hasAllParams(merged, spec.required)) return tr(spec.key, merged);
-  }
-  const trimmed = fallback?.trim();
-  return trimmed || null;
 }
 
 /** Translates a structured upstream version check error when known, preserving raw HTTP/network errors verbatim. */
@@ -264,21 +226,10 @@ export function providerInlineUpdateAction(
       tooltip: tr("provider.updateTooltip", { version: info.latestVersion }),
     };
   }
-  const command = info.updateCommand ?? null;
-  const resolvedReason = formatProviderUpdateReason(info.reasonCode, info.reasonParams, providerName, info.reason);
-  const reason = resolvedReason ? resolvedReason.replace(/[。.]$/, "") : null;
-  const parts = [tr("provider.newVersion", { version: info.latestVersion })];
-  if (reason) parts.push(reason);
-  if (command) parts.push(tr("provider.copyUpdateCommandTooltip", { command }));
-  const sep = currentLocale() === "en" ? ". " : "。";
   return {
-    kind: "copy",
-    label: command
-      ? tr("provider.copyUpdateCommandLabel", { name: providerName })
-      : tr("provider.viewUpdateNoteLabel", { name: providerName }),
-    tooltip: parts.join(sep),
-    command,
-    reason: resolvedReason,
+    kind: "options",
+    label: tr("provider.viewUpdateNoteLabel", { name: providerName }),
+    tooltip: tr("runtime.options", { version: info.latestVersion }),
   };
 }
 
@@ -313,4 +264,58 @@ export function providerUpdateButtonLabel(items: readonly UpdatableProvider[]): 
   const sep = currentLocale() === "en" ? ", " : "、";
   const list = items.map((item) => `${item.displayName} ${item.latestVersion}`).join(sep);
   return tr("provider.sidebarUpdateTooltip", { list });
+}
+
+export function runtimeNoticeResolved(
+  action: "login" | "install" | "update" | "rollback",
+  state: ProviderSnapshot["status"]["state"],
+  source: NonNullable<ProviderSnapshot["runtime"]>["source"],
+) {
+  if (action === "login") return state === "ready";
+  return action === "install" && source === "managed" && (state === "ready" || state === "not_logged_in");
+}
+
+// Managed releases use stable, three-component versions. Never compare version strings lexically.
+export function localVersionAction(current: string | null, target: string | null) {
+  if (!current || !target || !/^\d+\.\d+\.\d+$/.test(current) || !/^\d+\.\d+\.\d+$/.test(target)) return null;
+  const from = current.split(".").map(Number);
+  for (const [i, n] of target.split(".").map(Number).entries()) {
+    if (n !== from[i]) return n > from[i]! ? "restore" : "rollback";
+  }
+  return null;
+}
+
+export function runtimeSuccessMessage(
+  action: "install" | "switch" | "update" | "rollback",
+  name: string,
+  version: string | null,
+  previous: string | null = null,
+) {
+  if (action === "install")
+    return version ? tr("runtime.installed", { name, version }) : tr("runtime.installDone", { name });
+  if (action === "switch")
+    return version ? tr("runtime.switched", { name, version }) : tr("runtime.switchDone", { name });
+  if (action === "rollback" && version) {
+    const direction = localVersionAction(previous, version);
+    if (direction) return tr(direction === "restore" ? "runtime.restored" : "runtime.rolledBack", { name, version });
+  }
+  return version
+    ? tr("settings.providers.updatedTo", { name, version })
+    : tr("settings.providers.updateDone", { name });
+}
+
+export function runtimeRetryAction(action: "install" | "login" | "update" | "rollback", recheck: boolean) {
+  // Rollback exchanges two pointers. A transport failure can arrive before the
+  // committed snapshot. Refresh first and require an explicit directional choice.
+  return action === "rollback" || recheck ? "refresh" : action;
+}
+export function externalUpdatePlacement(
+  source: "custom" | "system" | "managed" | null,
+  hasUpdate: boolean,
+  busy: boolean,
+  hasNotice: boolean,
+) {
+  if (busy || !(source === "custom" || source === "system")) return null;
+  if (!hasUpdate) return "source";
+  return hasNotice ? "retry" : "update";
 }

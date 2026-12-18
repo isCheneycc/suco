@@ -3,7 +3,6 @@
 import { HOST_TURN_ERROR_CODES, parseHostTurnError, type ProviderId } from "@suco/protocol";
 import { formatConnectionError, isConnectionErrorDescriptor } from "../services/connectionErrors.ts";
 import { tr, trPlural } from "./i18n.ts";
-import { formatProviderUpdateReason } from "./providerMeta.ts";
 
 /** A locale-key failure stored raw in persistent UI state and translated lazily at display time. */
 export interface DeferredLocaleError {
@@ -67,8 +66,6 @@ const PARAMETERIZED_REASON_SPECS: Readonly<Record<string, { key: string; require
   provider_update_unsupported_install: { key: "errors.reason.provider_update_unsupported_install", required: ["name"] },
   provider_update_timeout: { key: "errors.reason.provider_update_timeout", required: ["seconds"] },
 };
-
-const PROVIDER_UPDATE_REASON_PREFIX = "provider_update_";
 
 /**
  * Reasons reused across multiple Host operations (e.g. `workspace_in_use` for managed worktree deletion
@@ -143,12 +140,6 @@ export function describeError(error: unknown): string {
       if (hasParams(reasonParams, spec.required)) {
         return tr(spec.key, reasonParams);
       }
-      if (raw) return raw;
-    }
-    if (reason && reason.startsWith(PROVIDER_UPDATE_REASON_PREFIX)) {
-      const updateReasonCode = reason.slice(PROVIDER_UPDATE_REASON_PREFIX.length);
-      const translated = formatProviderUpdateReason(updateReasonCode, reasonParams, undefined, null);
-      if (translated) return translated;
       if (raw) return raw;
     }
     if (reason && Object.hasOwn(DIAGNOSTIC_REASON_KEYS, reason)) {

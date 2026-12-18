@@ -185,12 +185,8 @@ test("describeError translates Host MCP/CLI update structured reasons with plura
       "Update timed out after 120 seconds.",
     );
     assert.equal(
-      describeError({
-        reason: "provider_update_managed_by",
-        reasonParams: { name: "Codex", manager: "Yarn", path: "/usr/yarn/codex" },
-        message: "legacy",
-      }),
-      "The active Codex CLI is managed by Yarn (/usr/yarn/codex). Update it with Yarn.",
+      describeError({ reason: "provider_update_managed_by", message: "legacy" }),
+      "provider_update_managed_by: legacy",
     );
     // Missing required reasonParams safely falls back to raw message.
     assert.equal(

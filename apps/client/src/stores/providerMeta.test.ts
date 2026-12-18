@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ProviderSnapshot, ProviderUpdateReasonCode } from "@suco/protocol";
+import type { ProviderSnapshot } from "@suco/protocol";
 import { withFallbackLocale } from "./i18n.ts";
 import {
+  runtimeNoticeResolved,
+  runtimeRetryAction,
+  externalUpdatePlacement,
+  localVersionAction,
+  runtimeSuccessMessage,
   applyDisabledProviderOverrides,
   enabledProviders,
   fallbackProviderName,
   formatProviderUpdateError,
-  formatProviderUpdateReason,
   isProviderDisabled,
   isProviderUpToDate,
   providerAccent,
@@ -247,18 +251,13 @@ test("isProviderUpToDate and providerInlineUpdateAction guard unknown versions a
       latestVersion: "0.177.0",
       hasUpdate: true,
       canUpdate: false,
-      updateCommand: "brew upgrade codex",
-      reason: "当前运行的 Codex 位于 Homebrew 目录（/opt/homebrew/bin/codex），请使用 Homebrew 更新。",
       checkedAt: 1,
       error: null,
     },
     "Codex",
   );
-  assert.equal(external?.kind, "copy");
-  assert.equal(external?.command, "brew upgrade codex");
-  assert.ok(external?.tooltip.includes("/opt/homebrew/bin/codex"));
-  assert.ok(external?.tooltip.includes("brew upgrade codex"));
-  assert.equal(external?.tooltip.includes("·"), false);
+  assert.equal(external?.kind, "options");
+  assert.ok(external?.tooltip.includes("0.177.0"));
 });
 
 function withUpdate(
@@ -358,65 +357,7 @@ test("structured mcpStatusHintCode and nativeModeDescriptors localize reactively
   });
 });
 
-test("formatProviderUpdateReason and formatProviderUpdateError translate all structured codes in zh-CN and en while preserving diagnostics", () => {
-  const allReasonCodes: ProviderUpdateReasonCode[] = [
-    "homebrew",
-    "external_or_readonly",
-    "not_standalone_binary",
-    "not_writable_manual",
-    "managed_global",
-    "managed_project",
-    "managed_env",
-    "managed_by",
-    "npm_not_found",
-    "dir_not_writable_manual",
-    "npm_unconfirmed",
-    "npm_global_not_writable",
-    "external_tool",
-    "project_launcher_script",
-    "not_writable_tool",
-    "unsupported_path",
-  ];
-  for (const code of allReasonCodes) {
-    const params = { path: "/opt/cli/bin/codex", manager: "pnpm" };
-    const en = withFallbackLocale("en", () => formatProviderUpdateReason(code, params, "Codex", "fallback"));
-    const zh = withFallbackLocale("zh-CN", () => formatProviderUpdateReason(code, params, "Codex", "fallback"));
-    assert.ok(en && !en.includes("%{") && en.includes("/opt/cli/bin/codex"), `en ${code}: ${en}`);
-    assert.ok(zh && !zh.includes("%{") && zh.includes("/opt/cli/bin/codex"), `zh ${code}: ${zh}`);
-    assert.notEqual(en, "fallback");
-    assert.notEqual(zh, "fallback");
-    assert.equal(/[\u4e00-\u9fff]/.test(en), false, `en ${code} leaked Chinese: ${en}`);
-  }
-
-  // Missing required params safely falls back instead of rendering raw placeholders.
-  assert.equal(
-    withFallbackLocale("en", () =>
-      formatProviderUpdateReason("managed_by", { path: "/p" }, "Codex", "legacy fallback"),
-    ),
-    "legacy fallback",
-  );
-
-  // providerInlineUpdateAction uses localized reason in both tooltip and action.reason.
-  const action = withFallbackLocale("en", () =>
-    providerInlineUpdateAction(
-      {
-        latestVersion: "0.200.0",
-        hasUpdate: true,
-        canUpdate: false,
-        updateCommand: "brew upgrade codex",
-        reason: "当前运行的 Codex 位于 Homebrew 目录（/opt/homebrew/bin/codex），请使用 Homebrew 更新。",
-        reasonCode: "homebrew",
-        reasonParams: { path: "/opt/homebrew/bin/codex" },
-        checkedAt: 1,
-        error: null,
-      },
-      "Codex",
-    ),
-  );
-  assert.equal(action?.kind, "copy");
-  assert.ok(action?.kind === "copy" && action.reason?.includes("Homebrew directory (/opt/homebrew/bin/codex)"));
-  assert.equal(/[\u4e00-\u9fff]/.test(action?.tooltip ?? ""), false);
-
+test("update errors localize in zh-CN and en and preserve raw diagnostics", () => {
   // Upstream update errors: structured codes localize, raw HTTP/network errors pass through verbatim.
   assert.equal(
     withFallbackLocale("en", () =>
@@ -450,4 +391,50 @@ test("formatProviderUpdateReason and formatProviderUpdateError translate all str
     ),
     "HTTP 503 (https://registry.npmjs.org)",
   );
+});
+
+test("a recovered CLI clears only the failure that its current status resolves", () => {
+  assert.equal(runtimeNoticeResolved("login", "ready", "system"), true);
+  assert.equal(runtimeNoticeResolved("login", "not_logged_in", "managed"), false);
+  assert.equal(runtimeNoticeResolved("install", "ready", "system"), false);
+  assert.equal(runtimeNoticeResolved("install", "not_logged_in", "managed"), true);
+  assert.equal(runtimeNoticeResolved("install", "error", "managed"), false);
+  assert.equal(runtimeNoticeResolved("update", "ready", "managed"), false);
+  assert.equal(runtimeNoticeResolved("rollback", "ready", "managed"), false);
+});
+
+test("local releases compare numerically in either direction regardless of upstream", () => {
+  assert.equal(localVersionAction("0.9.12", "0.10.0"), "restore");
+  assert.equal(localVersionAction("1.2.12", "1.2.9"), "rollback");
+  assert.equal(localVersionAction("2.0.0", "1.99.9"), "rollback");
+  assert.equal(localVersionAction("1.0.0", "1.0.0"), null);
+  assert.equal(localVersionAction(null, "1.0.0"), null);
+  assert.equal(localVersionAction("unknown", "1.0.0"), null);
+});
+test("runtime confirmations distinguish installation, switching, updates and both local directions", () => {
+  withFallbackLocale("en", () => {
+    assert.equal(runtimeSuccessMessage("install", "Codex", null), "Codex installed");
+    assert.equal(runtimeSuccessMessage("install", "Codex", "1.0.0"), "Codex installed (1.0.0)");
+    assert.equal(runtimeSuccessMessage("switch", "Codex", null), "Switched Codex to Suco-managed");
+    assert.equal(runtimeSuccessMessage("switch", "Codex", "1.0.0"), "Switched Codex to Suco-managed (1.0.0)");
+    assert.equal(runtimeSuccessMessage("update", "Codex", "1.1.0"), "Codex updated to 1.1.0");
+    assert.equal(runtimeSuccessMessage("rollback", "Codex", "1.1.0", "1.0.0"), "Restored Codex to 1.1.0");
+    assert.equal(runtimeSuccessMessage("rollback", "Codex", "1.0.0", "1.1.0"), "Rolled Codex back to 1.0.0");
+  });
+});
+
+test("retry after losing a rollback response must not exchange the same pointers again", () => {
+  assert.equal(runtimeRetryAction("rollback", false), "refresh");
+  assert.equal(runtimeRetryAction("rollback", true), "refresh");
+  assert.equal(runtimeRetryAction("update", true), "refresh");
+  assert.equal(runtimeRetryAction("install", false), "install");
+  assert.equal(runtimeRetryAction("login", false), "login");
+});
+test("cancelling takeover leaves the external update menu available beside retry", () => {
+  for (const source of ["system", "custom"] as const) {
+    assert.equal(externalUpdatePlacement(source, true, false, true), "retry");
+    assert.equal(externalUpdatePlacement(source, true, true, false), null);
+    assert.equal(externalUpdatePlacement(source, false, false, true), "source");
+  }
+  assert.equal(externalUpdatePlacement("managed", true, false, true), null);
 });

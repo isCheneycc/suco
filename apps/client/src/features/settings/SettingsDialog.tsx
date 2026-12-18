@@ -1,8 +1,14 @@
 // Settings. A dialog over the window: its title bar, the sections on the left (with icons), the
 // chosen one's settings on the right as rows (a label, what it does under it, the control at the right), in groups
 // with a heading where a section has more than one.
-import { settingUpAntigravity } from "./antigravitySetup.ts";
-import { AntigravityCliSettings } from "./AntigravityCliSettings.tsx";
+import {
+  runtimeBusy,
+  clearResolvedRuntimeNotices,
+  runtimeHeader,
+  runtimeNotice,
+  clearRuntimeNotice,
+} from "./runtimeSetup.ts";
+import { ProviderCliSettings, ProviderStatusAction, ProviderUpdateRow } from "./ProviderCliSettings.tsx";
 import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
 import {
   cleanup,
@@ -170,7 +176,6 @@ import {
   isProviderUpToDate,
   providerCurrentVersion,
   providerDisplayName,
-  providerInlineUpdateAction,
   providerNativeModeLabel,
   providerPermissionOverride,
 } from "../../stores/providerMeta.ts";
@@ -236,11 +241,9 @@ export function SettingsDialog() {
         const themeReloadSeq = { current: 0 };
         const shortcutNotice = signal<ShortcutNotice | null>(null);
         const providerCheckError = signal<unknown>(null);
-        const providerUpdateErrors = signal<ReadonlyMap<ProviderId, unknown>>(new Map());
         const providersChecking = signal(false);
         const providersRefreshing = signal<ReadonlySet<ProviderId>>(new Set());
         const savingPath = signal(false);
-        const providersUpdating = signal<ReadonlySet<ProviderId>>(new Set());
         const dialogAlive = { current: true };
         cleanup(() => {
           dialogAlive.current = false;
@@ -327,10 +330,8 @@ export function SettingsDialog() {
                       dialogAlive={dialogAlive}
                       checking={providersChecking}
                       checkError={providerCheckError}
-                      updating={providersUpdating}
                       refreshing={providersRefreshing}
                       savingPath={savingPath}
-                      updateErrors={providerUpdateErrors}
                     />
                   </If>
                   <If when={section() === "shortcuts"}>
@@ -1051,23 +1052,14 @@ function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean, refre
   }
 }
 
-const copyUpdateCommand = (command: string) => {
-  Clipboard.writeText(command).then(
-    () => showToast(t("settings.providers.copiedUpdateCommand")),
-    (error: unknown) => showToast(t("common.copyFailed", { error: describeFailure(error) }), { tone: "error" }),
-  );
-};
-
 function Providers(props: {
   dialogAlive: { current: boolean };
   checking: Signal<boolean>;
   checkError: Signal<unknown>;
-  updating: Signal<ReadonlySet<ProviderId>>;
   refreshing: Signal<ReadonlySet<ProviderId>>;
   savingPath: Signal<boolean>;
-  updateErrors: Signal<ReadonlyMap<ProviderId, unknown>>;
 }) {
-  const { checking, checkError, updating, refreshing, savingPath, updateErrors, dialogAlive } = props;
+  const { checking, checkError, refreshing, savingPath, dialogAlive } = props;
   /** Pending toggle intents (`true` = enabled, `false` = disabled) serialized so rapid clicks never clobber each other. */
   const desiredToggles = signal<ReadonlyMap<ProviderId, boolean>>(new Map());
   const toggleQueue = new Map<ProviderId, boolean>();
@@ -1077,6 +1069,8 @@ function Providers(props: {
   cleanup(() => {
     alive = false;
   });
+
+  effect(clearResolvedRuntimeNotices);
 
   // Once the Host echoes the updated settings (or an external change arrives), drop local optimistic overrides.
   effect(() => {
@@ -1097,26 +1091,11 @@ function Providers(props: {
   const effectiveDisabled = () =>
     applyDisabledProviderOverrides(committedDisabled ?? settings().disabledProviders, desiredToggles());
 
-  const setUpdating = (provider: ProviderId, on: boolean) => {
-    const next = new Set(untracked(updating));
-    if (on) next.add(provider);
-    else next.delete(provider);
-    updating.set(next);
-  };
-
-  const setUpdateError = (provider: ProviderId, error: unknown | null) => {
-    const next = new Map(untracked(updateErrors));
-    if (error === null) next.delete(provider);
-    else next.set(provider, error);
-    updateErrors.set(next);
-  };
-
   const checkLocked = () =>
     checking() ||
-    updating().size > 0 ||
     refreshing().size > 0 ||
     savingPath() ||
-    settingUpAntigravity() ||
+    runtimeBusy() ||
     desiredToggles().size > 0 ||
     enabledProviders(providers(), effectiveDisabled()).length === 0;
 
@@ -1173,42 +1152,11 @@ function Providers(props: {
   };
 
   const toggleProvider = (provider: ProviderId, enabled: boolean) => {
-    setUpdateError(provider, null);
     toggleQueue.set(provider, enabled);
     const nextDesired = new Map(untracked(desiredToggles));
     nextDesired.set(provider, enabled);
     desiredToggles.set(nextDesired);
     void flushToggles();
-  };
-
-  const runUpdate = async (snapshot: ProviderSnapshot) => {
-    const provider = snapshot.provider;
-    if (updating().has(provider)) return;
-    setUpdating(provider, true);
-    setUpdateError(provider, null);
-    try {
-      const result = await connection.request("providers.update", { provider });
-      const name = providerDisplayName(provider, providers());
-      showToast(
-        result.currentVersion
-          ? t("settings.providers.updatedTo", { name, version: result.currentVersion })
-          : t("settings.providers.updateDone", { name }),
-      );
-    } catch (error) {
-      if (dialogAlive.current) setUpdateError(provider, error);
-      if (!alive)
-        showToast(
-          t("settings.providers.updateFailed", {
-            name: providerDisplayName(provider, providers()),
-            error: describeFailure(error),
-          }),
-          {
-            tone: "error",
-          },
-        );
-    } finally {
-      if (dialogAlive.current) setUpdating(provider, false);
-    }
   };
 
   return (
@@ -1219,6 +1167,8 @@ function Providers(props: {
           <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.providers.subtitle")}</Text>
         </View>
         <Button
+          size="sm"
+          variant="secondary"
           label={checking() ? t("settings.providers.checkingUpdates") : t("settings.providers.checkUpdates")}
           busy={checking()}
           disabled={checkLocked()}
@@ -1251,13 +1201,14 @@ function Providers(props: {
                   const p = () => snapshot().provider;
                   const name = () => providerDisplayName(p(), [snapshot()]);
                   const disabled = () => isProviderDisabled(p(), effectiveDisabled());
-                  const status = () => providerStatusText(snapshot(), disabled(), isRefreshing());
-                  const version = () => (disabled() ? null : providerCurrentVersion(snapshot()));
+                  const header = () => runtimeHeader(snapshot());
+                  const status = () => providerStatusText(header(), disabled(), isRefreshing());
+                  const version = () => (disabled() ? null : providerCurrentVersion(header()));
                   const update = () => (disabled() ? null : (snapshot().update ?? null));
-                  const isUpdating = () => updating().has(p());
+                  const isUpdating = () => runtimeBusy(p());
                   const isRefreshing = () => refreshing().has(p());
                   const detecting = () => !disabled() && (isRefreshing() || snapshot().status.state === "checking");
-                  const changingCli = () => p() === "antigravity" && (savingPath() || settingUpAntigravity());
+                  const changingCli = () => savingPath();
                   const locked = () => checking() || detecting() || isUpdating() || changingCli();
                   const actionLocked = () => locked() || desiredToggles().has(p());
                   const refresh = async () => {
@@ -1266,6 +1217,7 @@ function Providers(props: {
                     refreshing.set(new Set(refreshing()).add(provider));
                     try {
                       await connection.request("providers.refresh", { provider });
+                      if (runtimeNotice(provider)?.retry === "refresh") clearRuntimeNotice(provider);
                     } catch (error) {
                       showToast(
                         t("settings.providers.refreshFailed", {
@@ -1282,9 +1234,6 @@ function Providers(props: {
                       }
                     }
                   };
-                  const updateErr = () => updateErrors().get(p()) ?? null;
-                  const inlineAction = () =>
-                    disabled() || isUpdating() ? null : providerInlineUpdateAction(update(), name());
                   const upToDateVersion = () => {
                     const info = update();
                     return isProviderUpToDate(version(), info) ? info!.latestVersion : null;
@@ -1292,12 +1241,10 @@ function Providers(props: {
                   const statusDetail = () => {
                     if (disabled() || detecting()) return null;
                     const s = snapshot().status;
-                    if (s.state === "error") return { text: s.message, error: true };
-                    if (s.state === "version_too_old")
-                      return { text: t("settings.providers.minimumVersion", { minimum: s.minimum }), error: false };
-                    if (s.state === "not_logged_in" && p() === "antigravity") return null;
-                    if (s.state === "not_installed" && p() === "antigravity")
-                      return { text: t("settings.providers.agyMissing"), error: false };
+                    if (s.state === "error")
+                      return runtimeNotice(p())?.text === s.message ? null : { text: s.message, error: true };
+                    if (s.state === "not_logged_in" && snapshot().runtime?.loginSupported) return null;
+                    if (s.state === "not_installed" && snapshot().runtime?.managedSupported) return null;
                     if (s.state === "not_logged_in" || s.state === "not_installed")
                       return { text: s.message, error: false };
                     return null;
@@ -1328,39 +1275,20 @@ function Providers(props: {
                             </If>
                           </View>
                         </View>
-                        <View class="flex-row items-center justify-end gap-2">
-                          <If when={!disabled() && isUpdating()}>
-                            <View
-                              tooltip={t("settings.providers.updatingTooltip", { name: name() })}
-                              class="h-5 w-5 items-center justify-center"
-                            >
-                              <DotMatrix size={12} />
-                            </View>
-                          </If>
-                          <If when={inlineAction()}>
-                            {(action) => (
-                              <BaseButton
-                                accessibilityLabel={action().label}
-                                disabled={actionLocked()}
-                                tooltip={action().tooltip}
-                                onPress={() => {
-                                  if (actionLocked()) return;
-                                  const a = action();
-                                  if (a.kind === "update") void runUpdate(snapshot());
-                                  else if (a.command) copyUpdateCommand(a.command);
-                                  else if (a.reason) showToast(a.reason);
-                                }}
-                                class="h-5 w-5 items-center justify-center rounded-full bg-primary/10 hover:bg-primary/15"
-                              >
-                                <Icon name="update" size={12} class="text-primary" />
-                              </BaseButton>
-                            )}
-                          </If>
-
-                          <View class="mr-1 flex-row items-center gap-1.5">
+                        <View
+                          class={
+                            narrowSettings()
+                              ? "shrink-0 flex-row items-center justify-end gap-1.5"
+                              : "shrink-0 flex-row items-center justify-end gap-2"
+                          }
+                        >
+                          <View class="flex-row items-center gap-1.5">
                             <View class={`size-1.5 rounded-full ${status().dot}`} />
                             <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
                           </View>
+                          <If when={!disabled()}>
+                            <ProviderStatusAction snapshot={header()} locked={actionLocked()} />
+                          </If>
                           <View class="h-6 w-6 shrink-0">
                             <If when={!disabled()}>
                               <If
@@ -1415,22 +1343,11 @@ function Providers(props: {
                         )}
                       </If>
 
-                      <If when={updateErr()}>
-                        {(err) => (
-                          <View selectable class="pl-[30px]">
-                            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
-                              {t("settings.providers.updateErrorRow", { error: describeFailure(err()) })}
-                            </Text>
-                          </View>
-                        )}
-                      </If>
-
-                      <If when={p() === "antigravity" && !disabled()}>
-                        <AntigravityCliSettings
-                          snapshot={snapshot()}
-                          saving={savingPath}
-                          updating={checking() || isUpdating() || detecting() || desiredToggles().has(p())}
-                        />
+                      <If when={!disabled()}>
+                        <ProviderUpdateRow refresh={refresh} snapshot={snapshot()} locked={actionLocked()} />
+                        <If when={snapshot().runtime}>
+                          <ProviderCliSettings snapshot={snapshot()} saving={savingPath} locked={actionLocked()} />
+                        </If>
                       </If>
                       <ProviderEffort snapshot={snapshot()} disabled={disabled()} locked={actionLocked()} />
                     </View>

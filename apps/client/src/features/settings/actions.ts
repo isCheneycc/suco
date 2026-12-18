@@ -28,14 +28,19 @@ export function replayOnboarding(): void {
   });
 }
 
-export async function updateSettings(patch: SettingsPatch): Promise<boolean> {
+export async function saveSettings(patch: SettingsPatch) {
   try {
     await connection.dispatch({ type: "settings.update", patch });
-    return true;
+    return { ok: true } as const;
   } catch (error) {
-    showToast(t("settings.saveFailed", { error: describeFailure(error) }), { tone: "error" });
-    return false;
+    return { ok: false, error: describeFailure(error) } as const;
   }
+}
+
+export async function updateSettings(patch: SettingsPatch): Promise<boolean> {
+  const result = await saveSettings(patch);
+  if (!result.ok) showToast(t("settings.saveFailed", { error: result.error }), { tone: "error" });
+  return result.ok;
 }
 
 /** Exports every conversation as Markdown into a new folder under `directory`. */

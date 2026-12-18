@@ -48,7 +48,7 @@ import {
 } from "../../stores/onboarding.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
-import { antigravitySetup, runAntigravitySetup, settingUpAntigravity } from "../settings/antigravitySetup.ts";
+import { antigravitySetup, runAntigravitySetup, settingUpAntigravity } from "../settings/runtimeSetup.ts";
 import { updateSettings } from "../settings/actions.ts";
 import { fileFocus } from "../workbench/openFile.ts";
 import { activeOnboardingMode, closeOnboardingReplay, firstLaunchDismissed, onboardingOpen } from "./actions.ts";
