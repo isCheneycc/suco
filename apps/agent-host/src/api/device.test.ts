@@ -1161,7 +1161,7 @@ test("only a local bootstrap desktop may configure the Antigravity executable", 
   );
 });
 
-test("refresh reloads PATH, a manual path is exclusive and cannot be updated, and clearing restores detection", async (t) => {
+test("refresh reloads PATH, a manual path is exclusive and cannot be updated, and switching to system restores detection", async (t) => {
   const dir = makeTempDir("suco-agy-refresh-");
   const secret = newSecret();
   let path = "";
@@ -1188,14 +1188,15 @@ test("refresh reloads PATH, a manual path is exclusive and cannot be updated, an
   const client = await desktop(host, await openSession(host.port, secret));
   const provider = "antigravity";
   const refresh = () => host.providers.refresh(provider);
+  assert.equal(host.providers.snapshot(provider)?.runtime?.mode, "system");
   assert.equal((await refresh()).status.state, "not_installed");
   assert.equal(reads, 1);
   path = dir;
-  const auto = join(dir, "agy");
+  const systemCli = join(dir, "agy");
   const specialDir = join(dir, "my cli's");
   mkdirSync(specialDir);
   const manual = join(specialDir, "antigravity");
-  for (const file of [auto, manual]) {
+  for (const file of [systemCli, manual]) {
     writeFileSync(
       file,
       `#!/bin/sh
@@ -1212,14 +1213,15 @@ esac
   }
   assert.equal((await refresh()).status.state, "not_installed");
   assert.equal((await client.request("providers.refresh", { provider })).type, "response");
-  assert.equal(host.providers.snapshot(provider)?.executable, auto);
+  assert.equal(host.providers.snapshot(provider)?.executable, systemCli);
+  assert.equal(host.providers.snapshot(provider)?.runtime?.source, "system");
   assert.equal(reads, 2);
   const configure = async (antigravityCliPath: string | null) => {
     const result = await dispatch(client, {
       type: "settings.update",
       patch: {
         providerRuntimes: {
-          antigravity: antigravityCliPath ? { mode: "custom", path: antigravityCliPath } : { mode: "auto" },
+          antigravity: antigravityCliPath ? { mode: "custom", path: antigravityCliPath } : { mode: "system" },
         },
       },
     });
@@ -1239,7 +1241,7 @@ esac
   );
   assert.equal(JSON.stringify(login).includes("private output"), false);
   assert.ok(existsSync(manual + ".called"));
-  assert.ok(!existsSync(auto + ".called"));
+  assert.ok(!existsSync(systemCli + ".called"));
   assert.equal((await host.providers.adapter(provider)?.probeVersion?.())?.state, "ok");
   const denied = await client.request("providers.updateRuntime", { provider, requestId: randomUUID() });
   assert.equal(denied.type === "responseError" && denied.error.reason, "provider_update_unavailable");
@@ -1250,8 +1252,9 @@ esac
   assert.equal(invalid.type, "responseError");
   assert.equal(host.providers.snapshot(provider)?.executable, manual);
   const restored = await configure(null);
-  assert.equal(restored.executable, auto);
-  assert.equal(restored.setup?.login, auto + " login");
+  assert.equal(restored.runtime?.mode, "system");
+  assert.equal(restored.executable, systemCli);
+  assert.equal(restored.setup?.login, systemCli + " login");
   path = "";
   await client.request("providers.refreshQuota", { provider });
   assert.equal(host.providers.snapshot(provider)?.status.state, "not_installed");
@@ -1316,8 +1319,12 @@ test("desktop installs a provider in isolation, updates, rolls back, and switche
   await run("providers.updateRuntime", "1.7.0");
   await run("providers.rollbackRuntime", "1.6.0");
   assert.equal(
-    (await dispatch(client, { type: "settings.update", patch: { providerRuntimes: { [provider]: { mode: "auto" } } } }))
-      .type,
+    (
+      await dispatch(client, {
+        type: "settings.update",
+        patch: { providerRuntimes: { [provider]: { mode: "system" } } },
+      })
+    ).type,
     "response",
   );
   const restored = await host.providers.refresh(provider);

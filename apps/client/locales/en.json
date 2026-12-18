@@ -2180,7 +2180,6 @@
   "runtime": {
     "signIn": "Sign In",
     "title": "CLI Source",
-    "auto": "Automatic",
     "system": "System PATH",
     "managed": "Suco-managed",
     "install": "Install with Suco",

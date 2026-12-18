@@ -42,13 +42,17 @@ export const RuntimePath = z
   .max(4096)
   .regex(/^\/(?:[^/\p{Cc}]+\/)*[^/\p{Cc}]+$/u);
 export const ProviderRuntimePreference = z.discriminatedUnion("mode", [
-  z.strictObject({ mode: z.literal("auto") }),
   z.strictObject({ mode: z.literal("managed") }),
   z.strictObject({ mode: z.literal("system") }),
   z.strictObject({ mode: z.literal("custom"), path: RuntimePath }),
 ]);
 export type ProviderRuntimePreference = z.infer<typeof ProviderRuntimePreference>;
 const ProviderRuntimes = z.record(ProviderId, ProviderRuntimePreference);
+// Only persisted preferences (including the append-only event log) may contain the former PATH alias.
+const StoredRuntimePreference = z.union([
+  ProviderRuntimePreference,
+  z.strictObject({ mode: z.literal("auto") }).transform(() => ({ mode: "system" as const })),
+]);
 const ProviderPermissionModes = z.record(ProviderId, PermissionMode.nullable());
 
 export const Settings = z.object({
@@ -264,7 +268,7 @@ export function parseStoredSettings(
   const providerRuntimes: Settings["providerRuntimes"] = {};
   if (isPlainObject(parsedJson.providerRuntimes)) {
     for (const [key, value] of Object.entries(parsedJson.providerRuntimes)) {
-      const pref = ProviderRuntimePreference.safeParse(value);
+      const pref = StoredRuntimePreference.safeParse(value);
       if (ProviderId.safeParse(key).success && pref.success) providerRuntimes[key] = pref.data;
       else if (!invalidFields.includes("providerRuntimes")) invalidFields.push("providerRuntimes");
     }
@@ -399,3 +403,9 @@ export const SettingsPatch = z
   })
   .partial();
 export type SettingsPatch = z.infer<typeof SettingsPatch>;
+
+const StoredProviderRuntimes = z.record(ProviderId, StoredRuntimePreference);
+export const SettingsChangedPayload = z.object({
+  settings: Settings.extend({ providerRuntimes: StoredProviderRuntimes.default({}) }),
+  patch: SettingsPatch.extend({ providerRuntimes: StoredProviderRuntimes.optional() }).optional(),
+});

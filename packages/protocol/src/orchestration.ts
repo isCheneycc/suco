@@ -23,7 +23,7 @@ import { EnvironmentId } from "./host.ts";
 import { ClientCommandId, Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage } from "./runtime.ts";
-import { DEFAULT_SETTINGS, Settings, SettingsPatch, UiLocale } from "./settings.ts";
+import { DEFAULT_SETTINGS, Settings, SettingsChangedPayload, SettingsPatch, UiLocale } from "./settings.ts";
 import {
   PARENT_REPORT_SUMMARY_MAX_LENGTH,
   SCOPE_PATHS_MAX,
@@ -1022,7 +1022,7 @@ const eventSchemas = [
   event("task.created", z.object({ task: Task })),
   /** The task as it now is (status, generation, summary). */
   event("task.changed", z.object({ task: Task })),
-  event("settings.changed", z.object({ settings: Settings, patch: SettingsPatch.optional() })),
+  event("settings.changed", SettingsChangedPayload),
   event("queue.added", z.object({ entry: QueueEntry })),
   /** `references` / `skills`: updated mentions after an edit (invalidated ones dropped). */
   event(

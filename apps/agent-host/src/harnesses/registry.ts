@@ -28,6 +28,8 @@ import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRec
 import type { HarnessAdapter } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
 
+const DEFAULT_RUNTIME_PREFERENCE = { mode: "system" } as const;
+
 function detectedCommand(
   adapter: HarnessAdapter,
   runtime: NonNullable<ProviderSnapshot["runtime"]>,
@@ -289,7 +291,7 @@ export class ProviderRegistry {
         displayName: adapter.displayName,
         runtime: adapter.runtime
           ? {
-              mode: this.#preferences[adapter.provider]?.mode ?? "auto",
+              mode: this.#preferences[adapter.provider]?.mode ?? DEFAULT_RUNTIME_PREFERENCE.mode,
               source: null,
               managedSupported: !!adapter.runtime.distribution,
               updateCommand: null,
@@ -462,8 +464,8 @@ export class ProviderRegistry {
       const was = this.#disabled.has(provider);
       const nowDisabled = next.has(provider);
       const changed = !isDeepStrictEqual(
-        previous[provider] ?? { mode: "auto" },
-        this.#preferences[provider] ?? { mode: "auto" },
+        previous[provider] ?? DEFAULT_RUNTIME_PREFERENCE,
+        this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE,
       );
       if (changed) {
         this.#autoChecked.delete(provider);
@@ -478,7 +480,7 @@ export class ProviderRegistry {
           runtime: runtime
             ? {
                 ...runtime,
-                mode: this.#preferences[provider]?.mode ?? "auto",
+                mode: this.#preferences[provider]?.mode ?? DEFAULT_RUNTIME_PREFERENCE.mode,
                 source: null,
                 executable: null,
                 updateCommand: null,
@@ -638,7 +640,7 @@ export class ProviderRegistry {
         let result: import("./detection.ts").DetectionResult;
         try {
           if (adapter.runtime && this.#resolver && runtime) {
-            const pref = this.#preferences[provider] ?? { mode: "auto" };
+            const pref = this.#preferences[provider] ?? DEFAULT_RUNTIME_PREFERENCE;
             if (this.#changing.has(provider) && !options.allowWhileUpdating) {
               await this.#beforeCliSwitch?.(provider);
               await adapter.close();

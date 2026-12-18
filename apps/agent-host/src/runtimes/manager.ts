@@ -71,7 +71,7 @@ export class ProviderRuntimeManager implements RuntimeResolver, RuntimeUpdater {
     return {
       command: path,
       displayPath: path,
-      source: pref.mode === "custom" ? "custom" : "system",
+      source: pref.mode,
       argsPrefix: [],
       managedVersion: null,
     } satisfies RuntimeLaunchSpec;

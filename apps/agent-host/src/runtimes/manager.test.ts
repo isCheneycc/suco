@@ -69,6 +69,22 @@ function fixture(t: TestContext) {
   };
 }
 
+test("system and custom resolve only their own CLI even with a managed release installed", async (t) => {
+  const { root, run, manager } = fixture(t);
+  await run("1.0.0");
+  assert.equal(await manager.resolve("sample", { mode: "system" }), null);
+  const system = join(root, "sample");
+  const custom = join(root, "custom", "sample");
+  mkdirSync(join(root, "custom"));
+  for (const file of [system, custom]) writeFileSync(file, "", { mode: 0o700 });
+  const fromPath = await manager.resolve("sample", { mode: "system" });
+  assert.equal(fromPath?.source, "system");
+  assert.equal(fromPath?.command, system);
+  const fromFile = await manager.resolve("sample", { mode: "custom", path: custom });
+  assert.equal(fromFile?.source, "custom");
+  assert.equal(fromFile?.command, custom);
+});
+
 test("verify before drain, rollback, no downgrade, leases and persistence", async (t) => {
   const { store, run, setProbe, manager } = fixture(t);
   await run("1.0.0");

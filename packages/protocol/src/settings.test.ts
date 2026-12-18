@@ -75,17 +75,34 @@ describe("provider runtimes", () => {
     assert.deepEqual(parseStoredSettings(JSON.stringify(old)).settings.providerRuntimes, {
       antigravity: { mode: "custom", path: old.antigravityCliPath },
     });
-    const prefs = { antigravity: { mode: "auto" }, codex: { mode: "managed" } };
+    const prefs = { antigravity: { mode: "system" }, codex: { mode: "managed" } };
     assert.deepEqual(
       parseStoredSettings(JSON.stringify({ ...old, providerRuntimes: prefs })).settings.providerRuntimes,
       prefs,
     );
   });
+  test("reads legacy auto as system without accepting it on new writes", () => {
+    const providerRuntimes = { antigravity: { mode: "auto" }, codex: { mode: "managed" } };
+    const stored = parseStoredSettings(JSON.stringify({ providerRuntimes, antigravityCliPath: "/old/agy" }));
+    assert.equal(stored.status, "ok");
+    assert.deepEqual(stored.invalidFields, []);
+    assert.deepEqual(stored.settings.providerRuntimes, {
+      antigravity: { mode: "system" },
+      codex: { mode: "managed" },
+    });
+    assert.equal(SettingsPatch.safeParse({ providerRuntimes }).success, false);
+    const malformed = parseStoredSettings(
+      JSON.stringify({ providerRuntimes: { codex: { mode: "auto", path: "/x" } } }),
+    );
+    assert.equal(malformed.status, "partial");
+    assert.deepEqual(malformed.invalidFields, ["providerRuntimes"]);
+  });
+
   test("isolates an invalid path and rejects shell arguments", () => {
     for (const path of ["", "agy", "bin/agy", "~/bin/agy", "/x\0/agy", "/x\n/agy"])
       assert.equal(SettingsPatch.safeParse({ providerRuntimes: { codex: { mode: "custom", path } } }).success, false);
     assert.equal(
-      SettingsPatch.safeParse({ providerRuntimes: { codex: { mode: "auto", args: ["-c"] } } }).success,
+      SettingsPatch.safeParse({ providerRuntimes: { codex: { mode: "system", args: ["-c"] } } }).success,
       false,
     );
     const result = parseStoredSettings(JSON.stringify({ antigravityCliPath: "/bin/sh", editor: "zed" }));

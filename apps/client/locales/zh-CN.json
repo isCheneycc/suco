@@ -2180,7 +2180,6 @@
   "runtime": {
     "signIn": "登录",
     "title": "CLI 来源",
-    "auto": "自动",
     "system": "系统 PATH",
     "managed": "Suco 托管",
     "install": "由 Suco 安装",

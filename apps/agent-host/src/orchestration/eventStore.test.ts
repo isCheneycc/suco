@@ -3,6 +3,23 @@ import { test } from "node:test";
 import { openDatabase } from "../storage/db.ts";
 import { EventStore } from "./eventStore.ts";
 
+test("legacy runtime preferences replay as system in both settings and the event patch", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const patch = { providerRuntimes: { codex: { mode: "auto" } } };
+  db.prepare("INSERT INTO events (event_id, type, payload, occurred_at, command_id) VALUES (?, ?, ?, ?, ?)").run(
+    "e1",
+    "settings.changed",
+    JSON.stringify({ settings: patch, patch }),
+    1,
+    "c1",
+  );
+  const [event] = new EventStore(db).readAfter(0, 10);
+  assert.ok(event?.type === "settings.changed");
+  assert.deepEqual(event.payload.settings.providerRuntimes, { codex: { mode: "system" } });
+  assert.deepEqual(event.payload.patch, { providerRuntimes: { codex: { mode: "system" } } });
+});
+
 test("thread.created events logged before M2b replay with the defaults migration 4 gave their threads", () => {
   const db = openDatabase(":memory:");
   const legacy = {

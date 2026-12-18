@@ -232,12 +232,9 @@ export function ProviderCliSettings(props: RowProps & { saving: Signal<boolean> 
   const source = () => runtime().source;
   const direction = () => localVersionAction(runtime().managedVersion, runtime().previousVersion);
   const title = () => t("runtime.sourceLabel", { name: name() });
-  const description = () =>
-    runtime().mode === "auto" && source()
-      ? modeLabel("auto") + " · " + modeLabel(source()!)
-      : modeLabel(runtime().mode);
+  const description = () => modeLabel(runtime().mode);
   const modes = () =>
-    (["auto", "managed", "system", "custom"] as const)
+    (["managed", "system", "custom"] as const)
       .filter((mode) => mode !== "managed" || runtime().managedSupported)
       .map((mode) => ({
         value: mode,
@@ -325,9 +322,7 @@ export function ProviderCliSettings(props: RowProps & { saving: Signal<boolean> 
         <If when={runtime().executable}>
           {(file) => (
             <View class="min-h-7 flex-row items-center gap-2">
-              <Text class={uiText("xs") + " text-muted-foreground"}>
-                {runtime().mode === "auto" && source() ? modeLabel(source()!) : t("settings.providers.cliPath")}
-              </Text>
+              <Text class={uiText("xs") + " text-muted-foreground"}>{t("settings.providers.cliPath")}</Text>
               <Text
                 tooltip={file()}
                 style={{ textOverflow: "ellipsis-middle" }}

@@ -204,9 +204,10 @@ export const RuntimeProgress = z.object({
   total: z.number().optional(),
 });
 export type RuntimeProgress = z.infer<typeof RuntimeProgress>;
+const RuntimeSource = z.enum(["managed", "system", "custom"]);
 export const ProviderRuntimeSnapshot = z.object({
-  mode: z.enum(["auto", "managed", "system", "custom"]),
-  source: z.enum(["managed", "system", "custom"]).nullable(),
+  mode: RuntimeSource,
+  source: RuntimeSource.nullable(),
   managedSupported: z.boolean(),
   /** Bound to the last local detection, independent of the upstream version cache. */
   updateCommand: z.string().nullable(),
