@@ -11,18 +11,20 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { requestTarget, RpcMethods, type Command, type RpcParams, type Workspace } from "@suco/protocol";
 import { createRpcHandlers } from "../api/rpc.ts";
 import { Checkpoints } from "../checkpoints/checkpoints.ts";
+import { FileIndex } from "../files/fileIndex.ts";
 import { SucoTools } from "../delegation/tools.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { startHost } from "../host.ts";
 import { makeTempDir } from "../temp.ts";
 import { confirm, THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { newSecret, TestSocket } from "../testing/hostClient.ts";
-import { fileKeys, overlap, resolveCheckout } from "./checkoutIdentity.ts";
+import { CommandRejected } from "../orchestration/types.ts";
+import { assertManagedCheckout, fileKeys, overlap, resolveCheckout } from "./checkoutIdentity.ts";
 import { Worktrees } from "./worktree.ts";
 import { CommonRepoGate } from "./worktreeGit.ts";
 
@@ -80,7 +82,8 @@ async function setup(t: TestContext) {
     checkpoints,
     dataDir,
   });
-  const rpc = createRpcHandlers(o, providers, sessions, { worktrees, checkpoints });
+  const files = new FileIndex({ supervisor: processes });
+  const rpc = createRpcHandlers(o, providers, sessions, { worktrees, checkpoints, files });
   const tools = new SucoTools({ orchestrator: o, providers, worktrees, log });
   const create = (overrides: Partial<RpcParams<"worktree.create">> = {}) =>
     rpc["worktree.create"]({ commandId: randomUUID(), projectId: "p", ...overrides });
@@ -917,12 +920,14 @@ test("4A R1-7: denying a task commits even when the automatic wake cannot run", 
   assert.equal(h.adapter.sessions.length, 0);
 });
 
-test("workspace file reads stay in their managed worktree", async (t) => {
+test("workspace file reads stay in their managed worktree while detached HEAD keeps read-only access and blocks writes", async (t) => {
   const h = await setup(t);
   const { workspace } = await h.create();
   h.thread("local");
   h.thread("other", workspace.id);
+  mkdirSync(join(workspace.path, "nested"), { recursive: true });
   writeFileSync(join(workspace.path, "file"), "separate");
+  writeFileSync(join(workspace.path, "nested", "only.ts"), "export const a = 1;");
   const context = await h.rpc["files.context"]({ threadId: "other" });
   assert.equal(context.checkoutId, workspace.checkoutId);
   assert.equal(context.git, true);
@@ -934,5 +939,52 @@ test("workspace file reads stay in their managed worktree", async (t) => {
     assert.ok("text" in file && file.text === expected);
   }
   await h.git(workspace.path, "switch", "--detach");
-  await assert.rejects(h.rpc["files.read"]({ threadId: "other", path: "file" }), /branch changed/);
+  // Read-only file access remains available on detached HEAD within the same checkout identity.
+  const detachedRead = await h.rpc["files.read"]({ threadId: "other", path: "file" });
+  assert.ok("text" in detachedRead && detachedRead.text === "separate");
+  assert.equal((await h.rpc["files.context"]({ threadId: "other" })).checkoutId, workspace.checkoutId);
+  assert.ok((await h.rpc["files.listDir"]({ threadId: "other", dir: "" })).entries.some((e) => e.name === "file"));
+  const resolved = await h.rpc["files.resolve"]({ threadId: "other", path: "only.ts" });
+  assert.deepEqual(resolved, {
+    status: "resolved",
+    repoPath: "nested/only.ts",
+    absolutePath: join(workspace.path, "nested", "only.ts"),
+  });
+  assert.deepEqual(
+    (await h.rpc["files.search"]({ threadId: "other", projectId: null, query: "only.ts", limit: 10 })).paths,
+    ["nested/only.ts"],
+  );
+  // Write/execution guards still strictly enforce managed branch binding.
+  const otherThread = h.read.thread("other")!;
+  await assert.rejects(h.host.sessions.workingDirectory(otherThread), /branch changed/);
+  await assert.rejects(
+    h.rpc["worktree.deliver"]({ commandId: randomUUID(), workspaceId: workspace.id, strategy: "merge" }),
+    (error: unknown) => error instanceof CommandRejected && error.code === "not_managed_worktree",
+  );
+  await assert.rejects(
+    h.rpc["worktree.remove"]({ commandId: randomUUID(), workspaceId: workspace.id }),
+    (error: unknown) => error instanceof CommandRejected && error.code === "not_managed_worktree",
+  );
+});
+
+test("managed worktree accepts relative gitdir links (worktree.useRelativePaths) and rejects tampered targets", async (t) => {
+  const h = await setup(t);
+  const { workspace } = await h.create();
+  const identity = resolveCheckout(workspace);
+  assert.equal(identity.kind, "git");
+  const gitdirFile = join(identity.gitDir.realpath, "gitdir");
+  const relativeGitdir = relative(identity.gitDir.realpath, join(workspace.path, ".git"));
+  writeFileSync(gitdirFile, relativeGitdir + "\n");
+
+  // Both assertManagedCheckout and worktree.list (#verifyBranch) accept relative gitdir links.
+  assert.equal(assertManagedCheckout(workspace).checkoutId, workspace.checkoutId);
+  const listed = await h.rpc["worktree.list"]({ projectId: "p" });
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]!.error, undefined);
+
+  // Tampering gitdir to point elsewhere still fails closed.
+  writeFileSync(gitdirFile, join(h.repo, ".git") + "\n");
+  assert.throws(() => assertManagedCheckout(workspace), /branch changed/);
+  const tampered = await h.rpc["worktree.list"]({ projectId: "p" });
+  assert.ok(tampered[0]!.blockedReasons.includes("not_managed_worktree"));
 });

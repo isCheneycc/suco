@@ -2074,6 +2074,9 @@
     "openInEditor": "Open in Editor",
     "remoteFinderUnavailable": "Cannot open in local Finder for a remote environment",
     "copyPath": "Copy Path",
+    "copyRelativePath": "Copy Relative Path",
+    "fileNotFoundInWorkspace": "File not found in this workspace",
+    "multipleFilesFound": "Multiple matching files found — pick one in the file tree",
     "openLinkNoApp": "Could not open link: no app available",
     "parentAgent": "Parent Agent",
     "collapseReasoning": "Collapse reasoning: %{preview}",
@@ -2117,6 +2120,7 @@
       "open_local": "Open with Default App",
       "open_editor": "Open in Editor",
       "copy_path": "Copy Path",
+      "copy_relative_path": "Copy Relative Path",
       "download": "Download Copy"
     },
     "disabledOffline": "Not connected to background service",
@@ -2126,7 +2130,8 @@
     "revealFailed": "Could not reveal in Finder: %{reason}",
     "openFailed": "Could not open: %{reason}",
     "copyFailed": "Copy failed",
-    "copiedPath": "Path copied"
+    "copiedPath": "Path copied",
+    "copiedRelativePath": "Relative path copied"
   },
   "workbench": {
     "fileUnavailable": "File content unavailable",

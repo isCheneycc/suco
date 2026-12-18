@@ -12,12 +12,12 @@ import {
   WebView,
   type WebViewRef,
 } from "nsh";
-import { ATTACHMENT_MAX_BYTES, FILE_PREVIEW_BYTES, type RpcParams, type RpcResult } from "@suco/protocol";
+import { ATTACHMENT_MAX_BYTES, FILE_PREVIEW_BYTES, resourceName, type RpcParams, type RpcResult } from "@suco/protocol";
 import { ErrorState, Hint, IconButton, PressSurface, TooltipText } from "../../components/index.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
-import { onOrchestrationEvent, onOrchestrationReset } from "../../stores/host.ts";
+import { onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import { pdfMessage } from "../../stores/pdfMessage.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
@@ -40,6 +40,8 @@ export function MediaViewer(props: Props) {
   const version = computed(() => JSON.stringify(props.source));
   const grant = signal<Grant | null>(null);
   const error = signal<ReturnType<typeof readFailure> | null>(null);
+  const missing = signal(false);
+  const currentRevision = signal<string | undefined>(undefined);
   const refresh = signal(0);
   const restarting = signal(false);
   const position = signal<Position | null>(null);
@@ -64,14 +66,17 @@ export function MediaViewer(props: Props) {
     const failure = readFailure(reason);
     error.set({ ...failure, forbidden: forbidden || failure.forbidden });
     grant.set(null);
+    currentRevision.set(undefined);
   };
   effect(() => {
     const identity = connection.resourceSession()?.identity;
     const source = untracked(() => props.source);
     version();
-    refresh();
+    const refreshCount = refresh();
     grant.set(null);
     error.set(null);
+    missing.set(false);
+    currentRevision.set(undefined);
     if (!identity || connection.status().phase !== "ready") {
       fail(deferredError("resources.disabledOffline"));
       return;
@@ -84,15 +89,64 @@ export function MediaViewer(props: Props) {
       if (timer) clearTimeout(timer);
       if (issued) revokeFile(issued);
     });
-    void connection.request("preview.openFile", { threadId, source }).then(
-      (result) => {
-        if (!active || identity !== connection.resourceSession()?.identity) {
+    const stillValid = () => active && identity === connection.resourceSession()?.identity;
+    const canStatWorkspace = () =>
+      source.kind === "workspace" && untracked(orchestration).threads.get(threadId)?.workspaceId === source.workspaceId;
+    const statWorkspaceRevision = async (): Promise<
+      { ok: true; revision: string } | { ok: false; missing?: boolean }
+    > => {
+      if (source.kind !== "workspace") return { ok: false };
+      const stat = await connection.request("files.stat", { threadId, path: source.path });
+      if (!stillValid()) return { ok: false };
+      if (!stat.exists) return { ok: false, missing: true };
+      if (stat.kind !== "file") return { ok: false };
+      return { ok: true, revision: stat.revision };
+    };
+    void (async () => {
+      try {
+        let effectiveSource = source;
+        if (source.kind === "workspace" && refreshCount > 0 && canStatWorkspace()) {
+          const fresh = await statWorkspaceRevision();
+          if (!stillValid()) return;
+          if (!fresh.ok) {
+            if (fresh.missing) missing.set(true);
+            currentRevision.set(undefined);
+            fail(deferredError(fresh.missing ? "resources.reasons.resource_missing" : "workbench.cannotPreview"));
+            return;
+          }
+          effectiveSource = { ...source, revision: fresh.revision };
+        }
+        let result: RpcResult<"preview.openFile">;
+        try {
+          result = await connection.request("preview.openFile", { threadId, source: effectiveSource });
+        } catch (initialError) {
+          if (stillValid() && source.kind === "workspace" && refreshCount === 0 && canStatWorkspace()) {
+            const fresh = await statWorkspaceRevision().catch(() => ({ ok: false as const }));
+            if (!stillValid()) return;
+            if (fresh.ok && fresh.revision !== source.revision) {
+              effectiveSource = { ...source, revision: fresh.revision };
+              result = await connection.request("preview.openFile", { threadId, source: effectiveSource });
+            } else if (!fresh.ok && "missing" in fresh && fresh.missing) {
+              missing.set(true);
+              currentRevision.set(undefined);
+              fail(deferredError("resources.reasons.resource_missing"));
+              return;
+            } else {
+              throw initialError;
+            }
+          } else {
+            throw initialError;
+          }
+        }
+        if (!stillValid()) {
           if (result) revokeFile(result.id);
           return;
         }
         if (!result) return fail(deferredError("workbench.cannotPreview"));
         issued = result.id;
-        const external = source.kind === "external";
+        missing.set(false);
+        if (effectiveSource.kind === "workspace") currentRevision.set(effectiveSource.revision);
+        const external = effectiveSource.kind === "external";
         timer = setTimeout(
           () => {
             if (!active) return;
@@ -102,14 +156,13 @@ export function MediaViewer(props: Props) {
           Math.max(0, result.expiresAt - Date.now() - (external || result.expiresAt - Date.now() < 5000 ? 0 : 1000)),
         );
         grant.set(result);
-      },
-      (reason: unknown) => {
+      } catch (reason: unknown) {
         if (active) fail(reason);
-      },
-    );
+      }
+    })();
   });
   const failureTitle = () => (error()?.forbidden ? t("workbench.noAccessFile") : t("workbench.cannotPreview"));
-  const title = () => grant()?.name ?? (tab.kind === "external" ? tab.name : "");
+  const title = () => grant()?.name ?? (tab.kind === "external" ? tab.name : resource ? resourceName(resource) : "");
   const mode = signal(("manualMode" in tab && tab.manualMode) || "preview");
   const markdown = () => /\.(md|markdown)$/i.test(title());
   const table = () => /\.[ct]sv$/i.test(title());
@@ -153,10 +206,24 @@ export function MediaViewer(props: Props) {
             </View>
           </If>
           <IconButton icon="refresh" label={t("workbench.refreshFile")} size="xs" tooltip onPress={retry} />
-          <If when={resource && grant() ? resource : null}>
-            {(r) => (
-              <ResourceActionMenu resource={r()} surface={"key" in tab && tab.tool ? "tool_file" : "message_file"} />
-            )}
+          <If when={resource}>
+            {(r) => {
+              const live = () => {
+                const ref = r();
+                const rev = currentRevision();
+                return rev && ref.kind === "workspace_file" && !ref.digest
+                  ? { workspaceId: ref.workspaceId, revision: rev }
+                  : undefined;
+              };
+              return (
+                <ResourceActionMenu
+                  resource={r()}
+                  deleted={missing()}
+                  live={live()}
+                  surface={"key" in tab && tab.tool ? "tool_file" : "message_file"}
+                />
+              );
+            }}
           </If>
         </View>
       </If>

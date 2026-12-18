@@ -89,6 +89,12 @@ export class FileIndex {
     }
   }
 
+  /** All indexed relative paths under `dir`, reusing the short-lived listing cache when valid. */
+  async list(dir: string, scratch = false, version = "", fresh = false): Promise<Listing> {
+    // Do not let git discover an enclosing repository in the Host data directory.
+    return scratch ? walk(dir) : this.#listing(dir, version, fresh);
+  }
+
   /** The best `limit` files of `dir` for `query`; an empty query gives the first files listed. */
   async search(
     dir: string,
@@ -98,8 +104,7 @@ export class FileIndex {
     version = "",
     fresh = false,
   ): Promise<Listing> {
-    // Do not let git discover an enclosing repository in the Host data directory.
-    const listing = scratch ? await walk(dir) : await this.#listing(dir, version, fresh);
+    const listing = await this.list(dir, scratch, version, fresh);
     return { paths: fuzzyFilter(listing.paths, query, (p) => p, limit), truncated: listing.truncated };
   }
 

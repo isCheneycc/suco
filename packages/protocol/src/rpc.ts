@@ -131,6 +131,31 @@ const FileRevision = z.string().regex(/^[a-f0-9]{64}$/);
 const DirectoryCursor = z.int().nonnegative();
 const FileAddress = z.strictObject({ threadId: Id, path: ResourcePath });
 const FileMetadata = z.object({ revision: FileRevision, size: z.int().nonnegative(), mime: z.string().max(200) });
+const ResolvedFilePath = text()
+  .min(1)
+  .max(4096)
+  .refine((path) => !path.includes("\0"));
+export const FileResolution = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("resolved"),
+    repoPath: ResourcePath,
+    absolutePath: ResolvedFilePath,
+  }),
+  z.strictObject({
+    status: z.literal("ambiguous"),
+    query: z.string().min(1).max(255),
+    count: z.int().min(2),
+    candidates: z.array(ResourcePath).min(2).max(20),
+  }),
+  z.strictObject({
+    status: z.literal("missing"),
+  }),
+  z.strictObject({
+    status: z.literal("outside_workspace"),
+    absolutePath: ResolvedFilePath,
+  }),
+]);
+export type FileResolution = z.infer<typeof FileResolution>;
 export const FILE_SEARCH_MAX_RESULTS = 200;
 /** The most of a task's diff one response carries, well under the frame limit. */
 export const TASK_CHANGES_MAX_BYTES = 2 * 1024 * 1024;
@@ -412,6 +437,11 @@ export const RpcMethods = {
         truncated: z.boolean(),
       }),
     ]),
+  },
+  "files.resolve": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id, path: ResolvedFilePath }),
+    result: FileResolution,
   },
   /**
    * Files of the thread's working directory (its project, or its scratch directory) matching `query`, best first

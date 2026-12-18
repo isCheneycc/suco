@@ -838,3 +838,73 @@ test("asset batch signs local images, rejects raw paths and staged inputs and ne
     ["error", "error", "error", "error", "external_url"],
   );
 });
+
+test("assets.resolve expands ~/ workspace paths and disambiguates unique bare filenames safely", async (t) => {
+  const { relative } = await import("node:path");
+  const { admin, host } = await setup(t);
+  const workspace = host.orchestrator.readModel.requireWorkspace(host.orchestrator.readModel.thread("t")!.workspaceId);
+  mkdirSync(join(workspace.path, "docs"), { recursive: true });
+  mkdirSync(join(workspace.path, "a"), { recursive: true });
+  mkdirSync(join(workspace.path, "b"), { recursive: true });
+  writeFileSync(join(workspace.path, "docs", "report.pdf"), "%PDF-1.4\n");
+  writeFileSync(join(workspace.path, "a", "dup.pdf"), "%PDF-1.4\n");
+  writeFileSync(join(workspace.path, "b", "dup.pdf"), "%PDF-1.4\n");
+
+  const bareResults = await rpc(admin, "assets.resolve", {
+    threadId: "t",
+    targets: ["report.pdf", "dup.pdf", "missing.pdf"],
+  });
+  assert.equal(bareResults[0]?.kind, "resolved");
+  if (bareResults[0]?.kind === "resolved" && bareResults[0].ref.kind === "workspace_file") {
+    assert.equal(bareResults[0].ref.repoPath, "docs/report.pdf");
+  }
+  assert.deepEqual(bareResults[1], { kind: "error", reason: "resource_missing" });
+  assert.deepEqual(bareResults[2], { kind: "error", reason: "resource_missing" });
+
+  // Test ~/ expansion inside an isolated temp homeDir (never touching user's real $HOME).
+  const fakeHome = realpathSync.native(makeTempDir("suco-home-assets-"));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+  const homeWs = join(fakeHome, ".suco-verify", "worktrees", "env", "wt");
+  mkdirSync(join(homeWs, "docs"), { recursive: true });
+  writeFileSync(join(homeWs, "docs", "guide.pdf"), "%PDF-1.4\n");
+  host.orchestrator.dispatch({
+    commandId: randomUUID(),
+    command: { type: "project.create", projectId: "home-proj", name: "HomeProj", path: homeWs },
+  });
+  host.orchestrator.dispatch({
+    commandId: randomUUID(),
+    command: {
+      type: "thread.create",
+      threadId: "t-home",
+      projectId: "home-proj",
+      title: "home",
+      ...THREAD_DEFAULTS,
+    },
+  });
+  const tildeTarget = `~/${relative(fakeHome, join(homeWs, "docs", "guide.pdf"))}`;
+  const insideRes = host.resources.assets.resolve(tildeTarget, { threadId: "t-home", homeDir: fakeHome });
+  assert.equal(insideRes.kind, "resolved");
+  if (insideRes.kind === "resolved" && insideRes.ref.kind === "workspace_file") {
+    assert.equal(insideRes.ref.repoPath, "docs/guide.pdf");
+  }
+  assert.deepEqual(
+    host.resources.assets.resolve("~/definitely-outside-workspace-file.pdf", { threadId: "t-home", homeDir: fakeHome }),
+    { kind: "error", reason: "outside_scope" },
+  );
+
+  // R1-3: macOS case-insensitive uppercase sensitive directories (.SSH / .AWS) are blocked.
+  if (process.platform === "darwin") {
+    mkdirSync(join(workspace.path, ".SSH"), { recursive: true });
+    mkdirSync(join(workspace.path, ".AWS"), { recursive: true });
+    writeFileSync(join(workspace.path, ".SSH", "key.png"), png);
+    writeFileSync(join(workspace.path, ".AWS", "creds.pdf"), "%PDF-1.4\n");
+    const sensitive = await rpc(admin, "assets.resolve", {
+      threadId: "t",
+      targets: [".SSH/key.png", ".AWS/creds.pdf"],
+    });
+    assert.deepEqual(sensitive, [
+      { kind: "error", reason: "outside_scope" },
+      { kind: "error", reason: "outside_scope" },
+    ]);
+  }
+});

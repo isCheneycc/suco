@@ -80,3 +80,44 @@ test("child asset paths never fall back to the requester after deletion", async 
   await port.resolve({ ...ctx, recordedOnly: true, raw: "report.pdf" });
   assert.deepEqual(calls, ["suco://workspace/w/report.pdf", "suco://workspace/w/docs/report%20two.pdf"]);
 });
+
+test("tilde worktree paths resolve to workspace-relative targets or forward to Host instead of premature outside_scope", async () => {
+  const calls: string[] = [];
+  const port = createClientAssets(async ({ targets }) => {
+    calls.push(...targets);
+    return targets.map(() => ({ kind: "error", reason: "resource_missing" }));
+  }, 1);
+  const wtPath = "/Users/alice/.suco-verify/worktrees/env/wt1";
+  // Matches home-based workspacePath -> converted to workspace-relative path
+  await port.resolve({
+    threadId: "t",
+    workspacePath: wtPath,
+    raw: "~/.suco-verify/worktrees/env/wt1/docs/sample.pdf",
+  });
+  // Matches recorded snapshot directly via ~/ path
+  assert.deepEqual(
+    await port.resolve({
+      threadId: "t",
+      workspacePath: wtPath,
+      resources: [ref],
+      raw: "~/.suco-verify/worktrees/env/wt1/图/a%20b.png",
+    }),
+    { kind: "resolved", ref, mime: ref.mime },
+  );
+  // Tilde path with non-/Users workspacePath still forwards to Host so Host checks real homedir()
+  await port.resolve({
+    threadId: "t",
+    workspacePath: "/custom-home/.suco/worktrees/env/wt1",
+    raw: "~/.suco/worktrees/env/wt1/docs/guide.pdf",
+  });
+  // Path traversal in ~/ is still rejected upfront
+  assert.deepEqual(
+    await port.resolve({
+      threadId: "t",
+      workspacePath: wtPath,
+      raw: "~/.suco-verify/worktrees/env/wt1/../../secret.pdf",
+    }),
+    { kind: "error", reason: "outside_scope" },
+  );
+  assert.deepEqual(calls, ["docs/sample.pdf", "~/.suco/worktrees/env/wt1/docs/guide.pdf"]);
+});

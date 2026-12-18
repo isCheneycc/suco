@@ -1084,6 +1084,37 @@ test("resolveLocal requires a live read grant and local bootstrap even when a pa
   assert.equal(denied.status, 401);
 });
 
+test("files.resolve restricts external paths to a local bootstrap desktop while allowing workspace reads", async (t) => {
+  const dir = realpathSync.native(makeTempDir("suco-resolve-grant-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { admin, host, secret, now, pair } = await setup(t, join(dir, "state.sqlite"));
+  assert.equal((await dispatch(admin, create)).type, "response");
+  const model = host.orchestrator.readModel;
+  const thread = model.thread(create.threadId)!;
+  const workspace = model.requireWorkspace(thread.workspaceId);
+  mkdirSync(workspace.path, { recursive: true });
+  const inside = join(workspace.path, "inside.txt");
+  const outside = join(dir, "outside.txt");
+  writeFileSync(inside, "workspace");
+  writeFileSync(outside, "external");
+  const remote = await desktop(host, (await pair(["read"])).sessionToken, false);
+  const client = await desktop(host, await openSession(host.port, secret, now()));
+  const resolve = async (socket: TestSocket, path: string) => {
+    const reply = await socket.request("files.resolve", { threadId: thread.id, path });
+    assert.ok(reply.type === "response", JSON.stringify(reply));
+    return reply.result;
+  };
+  for (const path of ["inside.txt", inside, `file://${inside}`]) {
+    assert.deepEqual(await resolve(remote, path), { status: "resolved", repoPath: "inside.txt", absolutePath: inside });
+  }
+  for (const path of [outside, `file://${outside}`, "~/Desktop/notes.md", join(dir, "absent.txt")]) {
+    assert.deepEqual(await resolve(remote, path), { status: "missing" });
+    assert.deepEqual(await resolve(admin, path), { status: "missing" });
+  }
+  assert.deepEqual(await resolve(client, outside), { status: "outside_workspace", absolutePath: outside });
+  assert.deepEqual(await resolve(client, "~/.ssh/id_rsa"), { status: "missing" });
+});
+
 test("resolveLocal distinguishes a filesystem error from changed bytes", async (t) => {
   const { host, secret, now } = await setup(t);
   const client = await desktop(host, await openSession(host.port, secret, now()));

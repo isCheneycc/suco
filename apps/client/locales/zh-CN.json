@@ -2074,6 +2074,9 @@
     "openInEditor": "在编辑器中打开",
     "remoteFinderUnavailable": "远程环境无法在本地访达中打开",
     "copyPath": "复制路径",
+    "copyRelativePath": "复制相对路径",
+    "fileNotFoundInWorkspace": "当前工作区中未找到该文件",
+    "multipleFilesFound": "找到多个同名文件，请在文件树中选择",
     "openLinkNoApp": "打不开链接：没有可以打开它的应用",
     "parentAgent": "父会话 Agent",
     "collapseReasoning": "收起思考过程：%{preview}",
@@ -2117,6 +2120,7 @@
       "open_local": "用系统应用打开",
       "open_editor": "在编辑器中打开",
       "copy_path": "复制路径",
+      "copy_relative_path": "复制相对路径",
       "download": "下载副本"
     },
     "disabledOffline": "未连接到后台服务",
@@ -2126,7 +2130,8 @@
     "revealFailed": "无法在访达中显示：%{reason}",
     "openFailed": "打开失败：%{reason}",
     "copyFailed": "复制失败",
-    "copiedPath": "已复制路径"
+    "copiedPath": "已复制路径",
+    "copiedRelativePath": "已复制相对路径"
   },
   "workbench": {
     "fileUnavailable": "文件内容不可用",

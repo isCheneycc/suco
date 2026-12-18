@@ -136,7 +136,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
 });
 
 test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 39);
+  assert.equal(PROTOCOL_VERSION, 40);
 
   const parsed = TurnChecklist.parse({
     steps: [
@@ -228,7 +228,7 @@ test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limit
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 39);
+  assert.equal(PROTOCOL_VERSION, 40);
 
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",

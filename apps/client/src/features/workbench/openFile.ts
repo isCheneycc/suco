@@ -1,13 +1,16 @@
-import { type ResourceRef } from "@suco/protocol";
+import { type FileResolution, type ResourceRef } from "@suco/protocol";
 import { connection, describeFailure } from "../../services/host.ts";
-import { signal, type PressEvent } from "nsh";
+import { batch, signal, untracked, type PressEvent } from "nsh";
 import { showWorkbenchTab } from "../../layouts/panels.ts";
+import { openInEditor } from "../../platform/editor.ts";
 import { t } from "../../platform/i18n.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import { ownerId, shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
 import { pinTab } from "../../stores/workbench.ts";
-import { doublePress, type FilePress } from "../../stores/fileTree.ts";
+import { doublePress, initialTree, type FilePress } from "../../stores/fileTree.ts";
+import { createFileResolveCache, createLatestRequestGuard } from "../../stores/fileResolveCache.ts";
+import { changesOf } from "../changes/data.ts";
 import { executeResourceAction } from "../resources/executor.ts";
 import { workspaceTarget } from "../resources/registry.ts";
 
@@ -17,14 +20,98 @@ function binding(threadId: string) {
   const thread = state.threads.get(threadId);
   return thread && state.workspaces.get(thread.workspaceId);
 }
-export function browseFiles(sourceThreadId: string) {
+export function browseFiles(sourceThreadId: string, filter?: string) {
   const w = binding(sourceThreadId);
   if (!w) return showToast(t("resources.reasons.workspace_unavailable"), { tone: "error" });
   const name =
     (w.kind === "local" && w.projectId && orchestration().projects.get(w.projectId)?.name) ||
     (w.kind === "scratch" ? t("workbench.sessionFolder") : w.path.split("/").at(-1)) ||
     t("workbench.browseFiles");
-  showWorkbenchTab({ kind: "folder", sourceThreadId, workspaceId: w.id, name });
+  batch(() => {
+    showWorkbenchTab({ kind: "folder", sourceThreadId, workspaceId: w.id, name });
+    if (filter !== undefined) {
+      updateWorkbench((s) => ({
+        ...s,
+        trees: new Map(s.trees).set(w.id, { ...(s.trees.get(w.id) ?? initialTree()), filter: filter.slice(0, 500) }),
+      }));
+    }
+  });
+}
+
+const resolvedCache = createFileResolveCache();
+const openGuard = createLatestRequestGuard<string | null>();
+deviceCache.onClear(() => {
+  resolvedCache.clear();
+  openGuard.invalidate();
+});
+
+function resolveCacheKey(threadId: string, path: string): string {
+  const w = binding(threadId);
+  const changes = changesOf(threadId);
+  const changesRevision = changes?.status === "ready" ? changes.revision : 0;
+  return JSON.stringify([threadId, w?.id ?? "", w?.version ?? 0, changesRevision, untracked(fileFocus), path]);
+}
+
+export async function resolveThreadFile(threadId: string, path: string): Promise<FileResolution> {
+  const session = connection.resourceSession();
+  const key = resolveCacheKey(threadId, path);
+  const identity = session?.identity;
+  const captured = deviceCache.capture();
+  return resolvedCache.resolve(
+    key,
+    () => connection.request("files.resolve", { threadId, path }),
+    () => Boolean(identity) && captured() && connection.resourceSession()?.identity === identity,
+  );
+}
+
+export type FilePressSnapshot = {
+  modifiers: { alt?: boolean; shift?: boolean };
+  clickCount?: number;
+  pagePosition?: { x: number; y: number };
+};
+
+function snapshotPressEvent(event?: PressEvent): FilePressSnapshot | undefined {
+  if (!event) return undefined;
+  return {
+    modifiers: { alt: event.modifiers.alt, shift: event.modifiers.shift },
+    clickCount: event.clickCount,
+    pagePosition: event.pagePosition ? { x: event.pagePosition.x, y: event.pagePosition.y } : undefined,
+  };
+}
+
+export async function openResolvedFile(
+  sourceThreadId: string,
+  path: string,
+  options: { event?: PressEvent; line?: number; pinned?: boolean } = {},
+) {
+  const press = snapshotPressEvent(options.event);
+  const owner = untracked(ownerId);
+  const identity = connection.resourceSession()?.identity;
+  const token = openGuard.begin(owner, identity, deviceCache.capture());
+  const stillCurrent = () =>
+    owner !== null && token.isCurrent(untracked(ownerId), connection.resourceSession()?.identity);
+  try {
+    const resolved = await resolveThreadFile(sourceThreadId, path);
+    if (!stillCurrent()) return;
+    switch (resolved.status) {
+      case "resolved":
+        openFile(sourceThreadId, resolved.repoPath, press, options.line, false, options.pinned);
+        return;
+      case "ambiguous":
+        browseFiles(sourceThreadId, resolved.query);
+        showToast(t("message.multipleFilesFound"));
+        return;
+      case "missing":
+        showToast(t("message.fileNotFoundInWorkspace"), { tone: "error" });
+        return;
+      case "outside_workspace":
+        if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, options.line);
+        else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
+        return;
+    }
+  } catch (error) {
+    if (stillCurrent()) showToast(describeFailure(error), { tone: "error" });
+  }
 }
 
 let previous: (FilePress & { tabId: number; owner: string }) | null = null;
@@ -54,7 +141,7 @@ export function pinSecondPress(event: PressEvent) {
 export function openFile(
   sourceThreadId: string,
   path: string,
-  event?: PressEvent,
+  event?: PressEvent | FilePressSnapshot,
   line?: number,
   diff = false,
   pinned = false,
@@ -68,9 +155,10 @@ export function openFile(
     return true;
   }
   const key = { environmentId: w.environmentId, workspaceId: w.id, checkoutId: w.checkoutId, resource };
-  const press = event?.clickCount
-    ? { key: JSON.stringify([owner, w.id, resource.repoPath]), pagePosition: event.pagePosition, time: Date.now() }
-    : null;
+  const press =
+    event?.clickCount && event.pagePosition
+      ? { key: JSON.stringify([owner, w.id, resource.repoPath]), pagePosition: event.pagePosition, time: Date.now() }
+      : null;
   const pin = pinned || event?.modifiers.shift || (press && doublePress(previous, press));
   showWorkbenchTab(
     { kind: "file", sourceThreadId, key, ...(line ? { line } : {}), ...(diff ? { mode: "diff" } : {}) },

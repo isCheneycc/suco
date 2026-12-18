@@ -1559,6 +1559,38 @@ export class ReadModel {
     return row && toFileTouch(row);
   }
 
+  /** Recent workspace file paths touched or referenced by tool calls in `threadId`, newest first. */
+  threadFilePaths(threadId: string, limit = 200): string[] {
+    const seen = new Set<string>();
+    const add = (value: unknown) => {
+      if (typeof value === "string" && value.length > 0 && value.length <= 4096) seen.add(value);
+    };
+    const touchRows = this.#db
+      .prepare("SELECT path FROM file_touches WHERE thread_id = ? ORDER BY touched_at DESC LIMIT ?")
+      .all(threadId, limit) as { path: string }[];
+    for (const row of touchRows) add(row.path);
+    const toolRows = this.#db
+      .prepare("SELECT * FROM items WHERE thread_id = ? AND kind = 'tool_call' ORDER BY ordinal DESC LIMIT ?")
+      .all(threadId, limit) as unknown as ItemRow[];
+    for (const row of toolRows) {
+      const item = toItem(row);
+      if (item.kind !== "tool_call") continue;
+      if (item.tool.kind === "file_change") {
+        for (const change of item.tool.changes) add(change.path);
+      } else if (item.tool.kind === "command" && item.tool.actions) {
+        for (const action of item.tool.actions) {
+          if (action.type === "read") add(action.path);
+        }
+      } else if (item.tool.kind === "other" && item.tool.input && typeof item.tool.input === "object") {
+        const input = item.tool.input as Record<string, unknown>;
+        for (const key of ["file_path", "path", "filePath", "Path", "TargetFile", "AbsolutePath"]) {
+          add(input[key]);
+        }
+      }
+    }
+    return [...seen];
+  }
+
   /** Other conversations' latest changes of `path` in the project at `since` or later, latest first. */
   fileTouchesSince(
     projectId: string,

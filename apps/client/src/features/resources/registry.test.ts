@@ -41,6 +41,7 @@ const artifact: ArtifactRef = {
 };
 const context: ResourceContext = {
   ref: file,
+  workspacePath: "/work/project",
   connection: "ready",
   platform: "macos",
   sameMachine: true,
@@ -50,13 +51,14 @@ const context: ResourceContext = {
 };
 const ids = (ctx: ResourceContext) => resolveResourceActions(ctx).map((a) => a.id);
 
-test("macOS menus prioritize Finder, then system open, with editor and relative path only where applicable", () => {
-  assert.deepEqual(ids(context), ["reveal_in_finder", "open_local", "open_editor", "copy_path"]);
+test("macOS menus prioritize Finder, then system open, with editor and copy path/relative path where applicable", () => {
+  assert.deepEqual(ids(context), ["reveal_in_finder", "open_local", "open_editor", "copy_path", "copy_relative_path"]);
   assert.ok(resolveResourceActions(context).every((a) => a.enabled && !a.disabledReason));
   assert.deepEqual(ids({ ...context, surface: "message_file", ref: { ...file, digest: "0".repeat(64) } }), [
     "reveal_in_finder",
     "open_local",
     "copy_path",
+    "copy_relative_path",
     "download",
   ]);
   for (const ref of [input, artifact])
@@ -69,8 +71,15 @@ test("macOS menus prioritize Finder, then system open, with editor and relative 
   assert.ok(deleted.filter((a) => a.intent).every((a) => !a.enabled && a.disabledReason === "文件已不存在或已被移除"));
   assert.deepEqual(
     deleted.filter((a) => a.enabled).map((a) => a.id),
-    ["copy_path"],
+    ["copy_path", "copy_relative_path"],
   );
+  // Without workspacePath, copy_path (absolute) is disabled while copy_relative_path remains enabled.
+  const noWorkspace = resolveResourceActions({ ...context, workspacePath: null });
+  const copyAbs = noWorkspace.find((a) => a.id === "copy_path");
+  const copyRel = noWorkspace.find((a) => a.id === "copy_relative_path");
+  assert.equal(copyAbs?.enabled, false);
+  assert.equal(copyAbs?.disabledReason, "无法定位该文件所在工作区");
+  assert.equal(copyRel?.enabled, true);
 });
 
 test("remote and non-native contexts keep only safe actions enabled; lack of read takes precedence", () => {
@@ -80,7 +89,7 @@ test("remote and non-native contexts keep only safe actions enabled; lack of rea
       const actions = resolveResourceActions(ctx);
       assert.deepEqual(
         actions.filter((a) => a.enabled).map((a) => a.id),
-        [ref === file ? "copy_path" : "download"],
+        ref === file ? ["copy_path", "copy_relative_path"] : ["download"],
       );
       assert.ok(
         actions.filter((a) => a.intent).every((a) => !a.enabled && a.disabledReason === "远程环境无法在本地访达中打开"),
@@ -108,7 +117,7 @@ test("an adapter can add a surface-specific definition without changing menu con
   ]);
   assert.deepEqual(
     actions.map((a) => a.id),
-    ["reveal_in_finder", "compare", "open_local", "open_editor", "copy_path"],
+    ["reveal_in_finder", "compare", "open_local", "open_editor", "copy_path", "copy_relative_path"],
   );
   assert.ok(actions[1]?.enabled);
 });
@@ -151,6 +160,7 @@ test("structured tool paths are scoped to the selected workspace before entering
     "open_local",
     "open_editor",
     "copy_path",
+    "copy_relative_path",
   ]);
 });
 
@@ -196,7 +206,7 @@ test("confirmed failures disable every local intent until the exact resource is 
       resolveResourceActions(ctx)
         .filter((a) => a.enabled)
         .map((a) => a.id),
-      ["copy_path"],
+      ["copy_path", "copy_relative_path"],
     );
     assert.equal(canRetryLocal(ctx), !["remote_environment", "resource_revoked"].includes(reason));
     assert.equal(canRetryLocal({ ...ctx, deleted: true }), false);

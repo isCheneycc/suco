@@ -194,9 +194,21 @@ export function assertManagedCheckout(w: Workspace) {
     id.kind !== "git" ||
     id.checkoutId !== w.checkoutId ||
     id.root.realpath !== w.path ||
-    id.gitDir.realpath !== join(id.gitCommonDir.realpath, "worktrees", w.id) ||
-    metadata(join(id.gitDir.realpath, "HEAD")) !== "ref: refs/heads/" + w.branch ||
-    metadata(join(id.gitDir.realpath, "gitdir")) !== join(w.path, ".git")
+    id.gitDir.realpath !== join(id.gitCommonDir.realpath, "worktrees", w.id)
+  )
+    throw new Error("managed checkout or branch changed");
+  let head: string;
+  let rawGitdir: string;
+  try {
+    head = metadata(join(id.gitDir.realpath, "HEAD"));
+    rawGitdir = metadata(join(id.gitDir.realpath, "gitdir"));
+  } catch {
+    throw new Error("managed checkout or branch changed");
+  }
+  if (
+    head !== "ref: refs/heads/" + w.branch ||
+    !rawGitdir ||
+    resolve(id.gitDir.realpath, rawGitdir) !== join(w.path, ".git")
   )
     throw new Error("managed checkout or branch changed");
   return id;

@@ -6,9 +6,9 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CheckoutIdentity } from "@suco/protocol";
+import { CheckoutIdentity, type Workspace } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
-import { fileKeys, overlap, resolveCheckout, writerOverlaps } from "./checkoutIdentity.ts";
+import { assertManagedCheckout, fileKeys, overlap, resolveCheckout, writerOverlaps } from "./checkoutIdentity.ts";
 
 test("physical checkout and file identities survive aliases but distinguish Worktrees and root replacements", async (t) => {
   const base = realpathSync(makeTempDir("suco-checkout-"));
@@ -155,4 +155,66 @@ test("checkout metadata refuses links, oversized markers and non-regular files b
   rmSync(common);
   execFileSync("mkfifo", [common]);
   assert.throws(run, /regular/);
+});
+
+function runGit(cwd: string, ...args: string[]) {
+  return execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgSign=false", ...args], {
+    cwd,
+    encoding: "utf8",
+  });
+}
+
+test("R1-7: assertManagedCheckout checks workspace flags before reading gitdir and normalizes gitdir read errors", (t) => {
+  const base = realpathSync.native(makeTempDir("suco-managed-check-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const repo = join(base, "repo");
+  const wtId = "wt-r1-7";
+  const wtPath = join(base, wtId);
+  mkdirSync(repo, { recursive: true });
+  runGit(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "hello");
+  runGit(repo, "add", "a.txt");
+  runGit(repo, "commit", "-qm", "init");
+  runGit(repo, "worktree", "add", "-q", "-b", "suco/wt-r1-7", wtPath, "HEAD");
+
+  const environmentId = randomUUID();
+  const id = resolveCheckout({ environmentId, kind: "worktree", path: wtPath });
+  assert.equal(id.kind, "git");
+  const workspace: Workspace = {
+    id: wtId,
+    environmentId,
+    projectId: "proj",
+    kind: "worktree",
+    path: wtPath,
+    version: 1,
+    managed: true,
+    deliveryState: "active",
+    sourceWorkspaceId: "src",
+    branch: "suco/wt-r1-7",
+    baseRef: "HEAD",
+    checkoutId: id.checkoutId,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  assert.equal(assertManagedCheckout(workspace).checkoutId, id.checkoutId);
+
+  const gitdirFile = join(id.gitDir.realpath, "gitdir");
+  const originalGitdir = fs.readFileSync(gitdirFile, "utf8");
+
+  // Missing gitdir must still throw unified error, and deliveryState === "removed" rejects before reading gitdir.
+  rmSync(gitdirFile);
+  assert.throws(
+    () => assertManagedCheckout({ ...workspace, deliveryState: "removed" }),
+    /^Error: managed checkout or branch changed$/,
+  );
+  assert.throws(() => assertManagedCheckout(workspace), /^Error: managed checkout or branch changed$/);
+
+  // Corrupted/symlinked gitdir throws unified error (never raw ResourceIntegrityError).
+  symlinkSync(join(wtPath, ".git"), gitdirFile);
+  assert.throws(() => assertManagedCheckout(workspace), /^Error: managed checkout or branch changed$/);
+
+  // Restored valid gitdir passes again.
+  rmSync(gitdirFile);
+  writeFileSync(gitdirFile, originalGitdir);
+  assert.equal(assertManagedCheckout(workspace).checkoutId, id.checkoutId);
 });

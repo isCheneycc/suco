@@ -1,4 +1,4 @@
-import { basename, join, relative } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import {
   parseAssetLocator,
@@ -9,6 +9,13 @@ import {
   type ResolvedAssetItem,
   type ContentTarget,
 } from "@suco/protocol";
+import {
+  disambiguateBareFilename,
+  extractWorkspaceRelativePath,
+  hasSensitiveSegment,
+  normalizeDarwinPath,
+  tryRealpath,
+} from "../files/resolveFile.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import type { Database } from "../storage/db.ts";
 import type { ResourceStore } from "./store.ts";
@@ -18,7 +25,7 @@ import { invalid, reference } from "./model.ts";
 type Resolved = Extract<ResolvedAssetItem, { kind: "resolved" }>;
 const authorized = Symbol("authorized");
 export type AuthorizedAsset = Resolved & { readonly [authorized]: true };
-type Context = { threadId: string; turnId?: string; record?: boolean };
+type Context = { threadId: string; turnId?: string; record?: boolean; homeDir?: string };
 export function imageTarget(asset: AuthorizedAsset): ContentTarget {
   const { ref, revision, filePath } = asset;
   return {
@@ -83,7 +90,8 @@ export class AssetResolutionPipeline {
   }
   #materialized(path: string) {
     const store = this.#store;
-    const [area, id, revision, ...parts] = relative(store.root, path).split("/");
+    const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
+    const [area, id, revision, ...parts] = relative(storeRoot, path).split("/");
     if (!id || !revision) return refused;
     if (area === "artifacts") {
       const entry = ResourcePath.parse(parts.join("/"));
@@ -94,14 +102,16 @@ export class AssetResolutionPipeline {
     }
     if (area === "inputs") {
       const asset = this.#managed({ kind: "suco_input", inputId: id });
-      if (asset?.kind === "resolved" && store.pathOf(asset.ref) === path) return asset;
+      if (asset?.kind === "resolved" && normalizeDarwinPath(tryRealpath(store.pathOf(asset.ref))) === path)
+        return asset;
     }
     if (area === "snapshots") {
       for (const row of this.#db
         .prepare("SELECT * FROM workspace_snapshots WHERE environment_id=? AND repo_path LIKE ?")
         .iterate(store.environmentId, "%" + basename(path))) {
         const ref = this.#snapshot(row);
-        if (digestOf(resourceKey(ref)) === id && store.pathOf(ref) === path) return this.authorize(ref);
+        if (digestOf(resourceKey(ref)) === id && normalizeDarwinPath(tryRealpath(store.pathOf(ref))) === path)
+          return this.authorize(ref);
       }
     }
     return refused;
@@ -113,23 +123,57 @@ export class AssetResolutionPipeline {
     if (!thread || (ctx.turnId && turn?.threadId !== thread.id)) return refused;
     let loc = parseAssetLocator(raw);
     try {
-      if (loc.kind === "host_path_candidate" && (!ctx.record || loc.path.split("/").includes(".."))) return refused;
+      if (loc.kind === "host_path_candidate" && loc.path.split("/").includes("..")) return refused;
       const managed = this.#managed(loc);
       if (managed) return managed;
       if (loc.kind === "external_url") return loc;
       const workspaceId = loc.kind === "suco_workspace" ? loc.workspaceId : (turn?.workspaceId ?? thread.workspaceId);
       const workspace = this.#model.requireWorkspace(workspaceId);
       if (workspace.environmentId !== store.environmentId) return refused;
+      let files: ReturnType<ResourceStore["workspaceFiles"]["bind"]>;
+      let rootReal: string;
       if (loc.kind === "host_path_candidate") {
-        const path = loc.path.startsWith("~/") ? join(homedir(), loc.path.slice(2)) : loc.path;
-        if (inside(store.root, path)) return this.#materialized(path);
-        if (!inside(workspace.path, path)) return refused;
-        loc = { kind: "workspace_rel", path: relative(workspace.path, path) };
+        const expanded = loc.path.startsWith("~/")
+          ? join(normalizeDarwinPath(tryRealpath(ctx.homeDir ?? homedir())), loc.path.slice(2))
+          : loc.path;
+        const normalized = normalizeDarwinPath(resolve(expanded));
+        const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
+        if (inside(storeRoot, normalized)) {
+          return ctx.record ? this.#materialized(normalized) : refused;
+        }
+        if (!ctx.record && !loc.path.startsWith("~/")) return refused;
+        files = store.workspaceFiles.bind(workspace);
+        rootReal = files.checkout.workspaceRoot.realpath;
+        const extracted = extractWorkspaceRelativePath(rootReal, normalized);
+        if (!extracted.inWorkspace || !extracted.rel) return refused;
+        loc = { kind: "workspace_rel", path: extracted.rel };
+      } else {
+        if (loc.kind !== "workspace_rel" && loc.kind !== "suco_workspace") return refused;
+        files = store.workspaceFiles.bind(workspace);
+        rootReal = files.checkout.workspaceRoot.realpath;
       }
-      if (loc.kind !== "workspace_rel" && loc.kind !== "suco_workspace") return refused;
-      const path = ResourcePath.parse(loc.path);
-      if (path.split("/").some((part) => [".ssh", ".gnupg", ".aws"].includes(part))) return refused;
-      const files = store.workspaceFiles.bind(workspace);
+      const candidatePath = loc.path.normalize("NFC");
+      if (hasSensitiveSegment(candidatePath)) return refused;
+      let resolved = files.resolveRegular(candidatePath);
+      if (!resolved && !candidatePath.includes("/")) {
+        const hits = disambiguateBareFilename(
+          files,
+          candidatePath,
+          this.#model.threadFilePaths(ctx.threadId),
+          rootReal,
+        );
+        if (hits.length === 1) resolved = hits[0]!;
+      }
+      if (!resolved) {
+        const parsed = ResourcePath.safeParse(candidatePath);
+        if (parsed.success) {
+          const stat = files.stat(parsed.data);
+          if (stat.exists && stat.kind !== "file") return refused;
+        }
+        return { kind: "error", reason: "resource_missing" };
+      }
+      const path = resolved.repoPath;
+      if (hasSensitiveSegment(path)) return refused;
       const stat = files.stat(path);
       if (!stat.exists) return { kind: "error", reason: "resource_missing" };
       if (stat.kind !== "file") return refused;

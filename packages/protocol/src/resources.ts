@@ -155,7 +155,14 @@ export type WorkspaceFileRef = z.infer<typeof WorkspaceFileRef>;
 export const ResourceRef = z.discriminatedUnion("kind", [WorkspaceFileRef, UserInputRef, ArtifactRef]);
 export type ResourceRef = z.infer<typeof ResourceRef>;
 // Presentation identifiers are shared by adapters. Only an intent and a reference cross the local RPC boundary.
-export type ResourceActionId = "reveal_in_finder" | "open_local" | "open_editor" | "copy_path" | "download" | "preview";
+export type ResourceActionId =
+  | "reveal_in_finder"
+  | "open_local"
+  | "open_editor"
+  | "copy_path"
+  | "copy_relative_path"
+  | "download"
+  | "preview";
 export type ResourceActionIcon = "folder" | "external" | "editor" | "copy" | "download" | "preview";
 export const ResourceActionIntent = z.enum(["reveal", "open", "open_editor"]);
 export type ResourceActionIntent = z.infer<typeof ResourceActionIntent>;

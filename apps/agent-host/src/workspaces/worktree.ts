@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   RpcMethods,
   type RpcParams,
@@ -100,10 +100,11 @@ export class Worktrees {
     const identity = this.#paths.verify(w);
     if (
       (await this.#git.branch(w.path)) !== w.branch ||
-      !inspectRegular(
-        join(identity.gitDir.realpath, "gitdir"),
-        (fd, info) => info.size <= 65536n && readFileSync(fd, "utf8").trimEnd() === join(w.path, ".git"),
-      )
+      !inspectRegular(join(identity.gitDir.realpath, "gitdir"), (fd, info) => {
+        if (info.size > 65536n) return false;
+        const raw = readFileSync(fd, "utf8").trimEnd();
+        return raw !== "" && resolve(identity.gitDir.realpath, raw) === join(w.path, ".git");
+      })
     )
       unmanaged();
   }

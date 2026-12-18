@@ -2,8 +2,8 @@ import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import { ASSET_CARD_NODE, ASSET_CHIP_NODE } from "./fileLinks.ts";
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
 // end. Code blocks use Suco's own renderer (the built-in highlighting costs a native node per token).
-import { openFile } from "../workbench/openFile.ts";
-import { connection } from "../../services/host.ts";
+import { browseFiles, openResolvedFile, resolveThreadFile } from "../workbench/openFile.ts";
+import { connection, describeFailure } from "../../services/host.ts";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
 import {
@@ -17,6 +17,7 @@ import {
   reduceMotion,
   signal,
   Text,
+  untracked,
   View,
 } from "nsh";
 import { Menu as DesktopMenu } from "nsh/desktop";
@@ -86,6 +87,9 @@ import {
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "./composerText.ts";
 import { showToast } from "../../stores/toast.ts";
+import { fallbackFileCopyTargets } from "../../stores/filePaths.ts";
+import { createLatestRequestGuard } from "../../stores/fileResolveCache.ts";
+import { ownerId } from "../../stores/workbenchState.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import { openInEditor } from "../../platform/editor.ts";
@@ -198,6 +202,19 @@ function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDoc
   return documentCache.getOrCreate(key, key.length, parse);
 }
 
+const fileContextMenuGuard = createLatestRequestGuard<string | null>();
+deviceCache.onClear(() => fileContextMenuGuard.invalidate());
+
+function copyPathWithToast(value: string, relative: boolean) {
+  void Clipboard.writeText(value).then(
+    (result) => {
+      if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
+      else showToast(relative ? t("resources.copiedRelativePath") : t("resources.copiedPath"));
+    },
+    () => showToast(t("resources.copyFailed"), { tone: "error" }),
+  );
+}
+
 /** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */
 export function MarkdownCustomNode(props: {
   node: TextViewCustomNode;
@@ -214,6 +231,10 @@ export function MarkdownCustomNode(props: {
     );
   }
   if (props.node.name === FILE_REF_NODE) {
+    let mounted = true;
+    cleanup(() => {
+      mounted = false;
+    });
     const attrs = props.node.attributes ?? {};
     const path = attrs.path ?? props.node.text ?? "";
     const line = attrs.line && attrs.line !== "" ? Number(attrs.line) : undefined;
@@ -232,9 +253,127 @@ export function MarkdownCustomNode(props: {
         openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
         return;
       }
-      if (props.threadId && openFile(props.threadId, path, event, line, false, pinned)) return;
+      if (props.threadId) {
+        void openResolvedFile(props.threadId, path, { event, line, pinned });
+        return;
+      }
       if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
       else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
+    };
+    const openContextMenu = async (pagePosition: { x: number; y: number }) => {
+      const threadId = props.threadId;
+      if (!threadId) {
+        const targets = fallbackFileCopyTargets(path, props.folder, line);
+        void DesktopMenu.popup(
+          [
+            {
+              label: t("message.openInEditor"),
+              onSelect: () => {
+                if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
+                else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
+              },
+            },
+            {
+              label: t("message.copyPath"),
+              disabled: targets.absolutePath === null,
+              onSelect: () => {
+                if (targets.absolutePath !== null) copyPathWithToast(targets.absolutePath, false);
+              },
+            },
+            ...(targets.relativePath !== null
+              ? [
+                  {
+                    label: t("message.copyRelativePath"),
+                    onSelect: () => {
+                      if (targets.relativePath !== null) copyPathWithToast(targets.relativePath, true);
+                    },
+                  },
+                ]
+              : []),
+          ],
+          pagePosition,
+        );
+        return;
+      }
+      const owner = untracked(ownerId);
+      const identity = connection.resourceSession()?.identity;
+      const token = fileContextMenuGuard.begin(owner, identity, deviceCache.capture());
+      const stillCurrent = () => mounted && token.isCurrent(untracked(ownerId), connection.resourceSession()?.identity);
+      try {
+        const resolved = await resolveThreadFile(threadId, path);
+        if (!stillCurrent()) return;
+        const format = (targetPath: string) =>
+          formatFileTargetPath(line !== undefined ? { path: targetPath, line } : { path: targetPath });
+        if (resolved.status === "resolved") {
+          void DesktopMenu.popup(
+            [
+              {
+                label: t("message.openInEditor"),
+                onSelect: () => {
+                  if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, line);
+                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
+                },
+              },
+              {
+                label: t("message.copyPath"),
+                onSelect: () => copyPathWithToast(format(resolved.absolutePath), false),
+              },
+              {
+                label: t("message.copyRelativePath"),
+                onSelect: () => copyPathWithToast(format(resolved.repoPath), true),
+              },
+            ],
+            pagePosition,
+          );
+          return;
+        }
+        if (resolved.status === "outside_workspace") {
+          void DesktopMenu.popup(
+            [
+              {
+                label: t("message.openInEditor"),
+                onSelect: () => {
+                  if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, line);
+                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
+                },
+              },
+              {
+                label: t("message.copyPath"),
+                onSelect: () => copyPathWithToast(format(resolved.absolutePath), false),
+              },
+            ],
+            pagePosition,
+          );
+          return;
+        }
+        const onUnresolved = () => {
+          if (resolved.status === "ambiguous") {
+            browseFiles(threadId, resolved.query);
+            showToast(t("message.multipleFilesFound"));
+          } else {
+            showToast(t("message.fileNotFoundInWorkspace"), { tone: "error" });
+          }
+        };
+        void DesktopMenu.popup(
+          [
+            { label: t("message.openInEditor"), onSelect: onUnresolved },
+            { label: t("message.copyPath"), onSelect: onUnresolved },
+            { label: t("message.copyRelativePath"), onSelect: onUnresolved },
+          ],
+          pagePosition,
+        );
+      } catch (error) {
+        if (!stillCurrent()) return;
+        const report = () => showToast(describeFailure(error), { tone: "error" });
+        void DesktopMenu.popup(
+          [
+            { label: t("message.openInEditor"), onSelect: report },
+            { label: t("message.copyPath"), onSelect: report },
+            { label: t("message.copyRelativePath"), onSelect: report },
+          ],
+          pagePosition,
+        );
+      }
     };
     return (
       <View
@@ -256,19 +395,7 @@ export function MarkdownCustomNode(props: {
           if (!e.modifiers.shift || !e.clickCount) open(e);
         }}
         onContextMenu={(e) => {
-          void DesktopMenu.popup(
-            [
-              {
-                label: t("message.openInEditor"),
-                onSelect: () => {
-                  if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
-                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
-                },
-              },
-              { label: t("message.copyPath"), onSelect: () => copyText(copyPath, null, false) },
-            ],
-            e.pagePosition,
-          );
+          void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
         }}
       >
         <View
@@ -305,7 +432,10 @@ export function pressLink(url: string, folder: string | null, threadId?: string)
   if (/^suco:/i.test(url)) return;
   const file = linkTarget(url);
   if (file) {
-    if (threadId && openFile(threadId, file.path, undefined, file.line)) return;
+    if (threadId) {
+      void openResolvedFile(threadId, file.path, { line: file.line });
+      return;
+    }
     if (connection.resourceSession()?.sameMachine) void openInEditor(file.path, folder, file.line);
     else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     return;

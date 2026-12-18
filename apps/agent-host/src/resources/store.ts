@@ -22,7 +22,7 @@ import {
   type RpcParams,
 } from "@suco/protocol";
 import { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
-import { inWorkspaceCheckout, resolveCheckout, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
+import { inWorkspaceCheckout, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import type { Orchestrator, CommandIdentity } from "../orchestration/orchestrator.ts";
 import { type Database, transaction } from "../storage/db.ts";
@@ -332,7 +332,6 @@ export class ResourceStore extends ResourceCatalog {
         invalid("invalid workspace download");
       const workspace = this.#host.readModel.requireWorkspace(workspaceId);
       if (workspace.environmentId !== this.environmentId) invalid("workspace changed");
-      if (workspace.kind === "worktree") assertManagedCheckout(workspace);
       const bytes = this.workspaceFiles.bind(workspace).download(ref.repoPath, live.revision);
       if (purpose === "image") {
         if (imageMime(bytes) !== ref.mime) invalid("not an image");

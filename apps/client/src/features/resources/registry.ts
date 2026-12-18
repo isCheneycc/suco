@@ -1,5 +1,7 @@
 import { assetIdentityOf, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
+import { workspaceAbsolutePath } from "../../stores/filePaths.ts";
 import { tr } from "../../stores/i18n.ts";
+export { workspaceAbsolutePath };
 import type {
   ContentTarget,
   LocalResourceFailure,
@@ -69,6 +71,7 @@ export type ResourceSurface = "tool_file" | "message_file" | "image_preview" | "
 export interface ResourceContext {
   ref: ResourceRef;
   surface: ResourceSurface;
+  workspacePath?: string | null;
   deleted?: boolean;
   live?: ContentTarget["live"];
   localFailure?: LocalResourceFailure | undefined;
@@ -160,6 +163,15 @@ export const registry = [
     applies: ({ ref, capabilities }) => ref.kind === "workspace_file" && capabilities.clipboard,
   },
   {
+    id: "copy_relative_path",
+    get label() {
+      return tr("resources.action.copy_relative_path");
+    },
+    icon: "copy",
+    priority: 45,
+    applies: ({ ref, capabilities }) => ref.kind === "workspace_file" && capabilities.clipboard,
+  },
+  {
     id: "download",
     get label() {
       return tr("resources.action.download");
@@ -199,13 +211,17 @@ export function resolveResourceActions(
             ? tr("resources.disabledMismatch")
             : context.connection !== "ready" || !context.scopes.includes("read")
               ? reasons.resource_revoked
-              : intent && (!context.sameMachine || context.platform !== "macos")
-                ? reasons.remote_environment
-                : intent && context.deleted
-                  ? reasons.resource_missing
-                  : intent && context.localFailure
-                    ? reasons[context.localFailure]
-                    : undefined;
+              : id === "copy_path" &&
+                  context.ref.kind === "workspace_file" &&
+                  !workspaceAbsolutePath(context.workspacePath, context.ref.repoPath)
+                ? reasons.workspace_unavailable
+                : intent && (!context.sameMachine || context.platform !== "macos")
+                  ? reasons.remote_environment
+                  : intent && context.deleted
+                    ? reasons.resource_missing
+                    : intent && context.localFailure
+                      ? reasons[context.localFailure]
+                      : undefined;
       return { id, label, icon, intent, enabled: !disabledReason, disabledReason };
     });
 }

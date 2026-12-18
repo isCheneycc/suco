@@ -5,7 +5,7 @@ import { openInEditor } from "../../platform/editor.ts";
 import { t } from "../../platform/i18n.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
-import { deviceCache } from "../../stores/host.ts";
+import { deviceCache, orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
   type LocalFailures,
@@ -14,6 +14,7 @@ import {
   updateLocalFailures,
   reasons,
   resolveResourceActions,
+  workspaceAbsolutePath,
   type ResourceContext,
   type registry,
 } from "./registry.ts";
@@ -29,6 +30,10 @@ function context(target: ResourceTarget): ResourceContext {
   const current = session?.environmentId === target.ref.environmentId;
   return {
     ...target,
+    workspacePath:
+      target.ref.kind === "workspace_file"
+        ? (orchestration().workspaces.get(target.ref.workspaceId)?.path ?? null)
+        : null,
     localFailure: localFailure(failures(), session?.identity, target.ref),
     connection:
       failure === "session_revoked"
@@ -78,7 +83,7 @@ const local = {
 // Preview is reserved for the embedder. Every other protocol action must have a
 // menu entry and either a native handler or an explicit branch below.
 type Entry = (typeof registry)[number];
-type Handled = Extract<Entry, { intent: keyof typeof local }>["id"] | "copy_path" | "download";
+type Handled = Extract<Entry, { intent: keyof typeof local }>["id"] | "copy_path" | "copy_relative_path" | "download";
 type Registered<Id extends Entry["id"] & Handled> = Id;
 type ExecutableAction = Registered<Exclude<ResourceActionId, "preview">>;
 
@@ -116,10 +121,21 @@ export async function executeResourceAction(target: ResourceTarget, id: Executab
   const { ref } = target;
   try {
     if (id === "copy_path" && ref.kind === "workspace_file") {
-      const result = await Clipboard.writeText(ref.repoPath);
+      const absolutePath = workspaceAbsolutePath(orchestration().workspaces.get(ref.workspaceId)?.path, ref.repoPath);
+      if (!absolutePath) {
+        fail(reasons.workspace_unavailable);
+        return;
+      }
+      const result = await Clipboard.writeText(absolutePath);
       if (valid()) {
         if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
         else showToast(t("resources.copiedPath"));
+      }
+    } else if (id === "copy_relative_path" && ref.kind === "workspace_file") {
+      const result = await Clipboard.writeText(ref.repoPath);
+      if (valid()) {
+        if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
+        else showToast(t("resources.copiedRelativePath"));
       }
     } else if (id === "download") await download(target, valid);
     else if (action.intent) {
@@ -141,7 +157,8 @@ export async function executeResourceAction(target: ResourceTarget, id: Executab
     if (error instanceof RequestError && error.code === "forbidden") {
       if (action.intent) rejectLocal("resource_revoked");
       else fail(reasons.resource_revoked);
-    } else if (id === "copy_path") showToast(t("resources.copyFailed"), { tone: "error" });
+    } else if (id === "copy_path" || id === "copy_relative_path")
+      showToast(t("resources.copyFailed"), { tone: "error" });
     else if (id === "download") showToast(t("resources.downloadFailed"), { tone: "error" });
     else if (error instanceof RequestError && error.code === "connection_lost") fail(t("resources.disabledOffline"));
     else fail(t("resources.reasons.resource_io_error"));

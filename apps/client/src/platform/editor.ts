@@ -6,6 +6,7 @@ import type { Editor } from "@suco/protocol";
 import { Files } from "suco-native";
 import { orchestration } from "../stores/host.ts";
 import { showToast } from "../stores/toast.ts";
+import { resolveEditorPath } from "../stores/filePaths.ts";
 import { t } from "./i18n.ts";
 
 export function editorName(editor: Editor): string {
@@ -45,11 +46,7 @@ export async function openInEditor(
   line?: number,
   evidence?: string,
 ): Promise<void | string | null> {
-  const absolute = path.startsWith("/")
-    ? path
-    : base === null || path.startsWith("~")
-      ? null
-      : `${base.replace(/\/+$/, "")}/${path.replace(/^\.\//, "")}`;
+  const absolute = resolveEditorPath(path, base);
   if (absolute === null) {
     showToast(t("editor.unknownFolder", { path }), { tone: "error" });
     return;

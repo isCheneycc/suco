@@ -1,5 +1,5 @@
 import { lstatSync, readSync, readdirSync, realpathSync, type BigIntStats } from "node:fs";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { projectRelativePath, FILE_PREVIEW_BYTES, ResourcePath, type RpcResult, type Workspace } from "@suco/protocol";
 import { checkoutRoot } from "../git/checkout.ts";
 import {
@@ -180,6 +180,44 @@ export class WorkspaceFileAccess {
     return {
       checkout,
       allowed,
+      resolveRegular(candidatePath: string): { repoPath: string; absolutePath: string } | null {
+        const normalized = candidatePath.normalize("NFC");
+        if (!ResourcePath.safeParse(normalized).success) return null;
+        const parts = normalized.split("/");
+        let current = root.realpath;
+        try {
+          for (let i = 0; i < parts.length - 1; i++) {
+            const next = join(current, parts[i]!);
+            const info = lstatSync(next, { bigint: true, throwIfNoEntry: false });
+            if (!info || !info.isDirectory() || !visible(next, true)) return null;
+            const real = realpathSync.native(next);
+            if (dirname(real) !== current || !visible(real, true)) return null;
+            current = real;
+          }
+          const leafCandidate = join(current, parts[parts.length - 1]!);
+          const info = lstatSync(leafCandidate, { bigint: true, throwIfNoEntry: false });
+          if (!info || !info.isFile() || info.nlink !== 1n) return null;
+          const real = realpathSync.native(leafCandidate);
+          if (dirname(real) !== current || !visible(real, false) || !inWorkspaceCheckout(root.realpath, real)) {
+            return null;
+          }
+          const repoPath = relative(root.realpath, real).split(sep).join("/");
+          if (
+            !ResourcePath.safeParse(repoPath).success ||
+            join(root.realpath, repoPath) !== real ||
+            !allowed(repoPath)
+          ) {
+            return null;
+          }
+          const s = this.stat(repoPath);
+          if (!s.exists || s.kind !== "file") return null;
+          return { repoPath, absolutePath: real };
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === "ENOENT" || code === "ENOTDIR") return null;
+          throw error;
+        }
+      },
       searchVersion() {
         const versions = [];
         for (let dir = root.realpath; dir !== dirname(dir); dir = dirname(dir)) versions.push(fileVersion(dir));

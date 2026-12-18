@@ -29,9 +29,18 @@ function localPath(locator: AssetLocator, workspacePath?: string | null) {
   if (locator.kind === "workspace_rel") return locator.path;
   if (locator.kind !== "host_path_candidate") return;
   const prefix = workspacePath?.replace(/\/+$/, "");
-  if (!prefix || !locator.path.startsWith(prefix + "/")) return;
-  const path = locator.path.slice(prefix.length + 1);
-  if (ResourcePath.safeParse(path).success) return path;
+  if (!prefix) return;
+  let path: string | undefined;
+  if (locator.path.startsWith(prefix + "/")) {
+    path = locator.path.slice(prefix.length + 1);
+  } else if (locator.path.startsWith("~/")) {
+    const homeTail = /^\/(?:Users|home)\/[^/]+(\/.*)$/.exec(prefix)?.[1];
+    const tildePrefix = homeTail ? `~${homeTail}` : undefined;
+    if (tildePrefix && locator.path.startsWith(tildePrefix + "/")) {
+      path = locator.path.slice(tildePrefix.length + 1);
+    }
+  }
+  if (path && ResourcePath.safeParse(path).success) return path;
 }
 export function recordedAsset({ raw, resources, assetTargets, assetWorkspaceId, workspacePath }: AssetRequest) {
   const index = assetTargets?.indexOf(raw) ?? -1;
@@ -106,7 +115,14 @@ export function createClientAssets(
       if (ref) return { kind: "resolved", ref, mime: ref.mime };
       if (input.recordedOnly) return { kind: "error", reason: "resource_missing" };
       const path = localPath(loc, input.workspacePath);
-      if (loc.kind === "host_path_candidate" && !path) return { kind: "error", reason: "outside_scope" };
+      const forwardTilde =
+        loc.kind === "host_path_candidate" &&
+        !path &&
+        loc.path.startsWith("~/") &&
+        !loc.path.split("/").includes("..") &&
+        !input.assetWorkspaceId;
+      if (loc.kind === "host_path_candidate" && !path && !forwardTilde)
+        return { kind: "error", reason: "outside_scope" };
       const target =
         path && input.assetWorkspaceId
           ? workspaceAssetUri(input.assetWorkspaceId, path)
