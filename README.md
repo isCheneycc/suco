@@ -26,7 +26,7 @@ Suco uses NSH and AppKit for its native interface. A local Node.js agent host ru
 
 ## Development
 
-Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.9.0, and Rust.
+Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.10.0, and Rust.
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git

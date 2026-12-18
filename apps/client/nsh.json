@@ -3,7 +3,7 @@
   "id": "dev.suco.app",
   "version": "0.2.3",
   "build": 5,
-  "nsh": "=0.9.0",
+  "nsh": "=0.10.0",
   "updater": {
     "github": "isCheneycc/suco",
     "publicKey": "D8AGbr1s6erxVDacjuaPL3/N1fkhSvPKvDYpSjUKUz0="

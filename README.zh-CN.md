@@ -26,7 +26,7 @@ Suco 使用 NSH 和 AppKit 构建原生界面。本地 Node.js Agent Host 调用
 
 ## 本地开发
 
-需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.9.0 和 Rust 工具链。
+需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.10.0 和 Rust 工具链。
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git

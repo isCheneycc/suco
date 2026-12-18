@@ -41,7 +41,7 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 
 ## 环境与命令
 
-- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.9.0`（`nsh.json` 写 `=0.9.0`，版本不符时 `nsh` 直接报错；`nsh update` 升级 CLI 本身，`nsh upgrade` 升级依赖的 nshm）
+- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.10.0`（`nsh.json` 写 `=0.10.0`，版本不符时 `nsh` 直接报错；`nsh update` 升级 CLI 本身，`nsh upgrade` 升级依赖的 nshm）
 - `pnpm install`：安装依赖
 - `pnpm dev`：启动 NSH 客户端（`nsh run`；改动客户端源码后窗口顶部出现「Update ready」，按 `⌘R` 或点击重新加载）。客户端按正式运行时路径拉起 Host（每次生成新 secret，开发数据在 `.suco-dev/`；正式打包版数据在 `~/.suco/`，隔离验证版在 `~/.suco-verify/`）。改动 Host 或共享包源码时脚本结束当前 Host，客户端按崩溃恢复流程自动拉起（改动 `PROTOCOL_VERSION` 后需按 `⌘R` 重载客户端）；Ctrl-C 或退出客户端时一并停止
 - `pnpm check`：依次执行 `lint`、`fmt:check`、`typecheck`、`test`、`build`
@@ -87,26 +87,26 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 ### 三环境隔离与验收分级
 
 - 三个数据环境均长期保留，互不干扰：
-  - **Suco**（`/Applications/Suco.app`、`~/.suco/`）：正式日常使用与发版前终验；**严禁用于开发或 AI 验证**
+  - **Suco**（`/Applications/Suco.app`、`~/.suco/`）：正式日常使用；**严禁用于开发或 AI 验证**
   - **Suco Dev**（`pnpm dev`、`.suco-dev/`）：人工快速开发与 `⌘R` 热重载调试
   - **Suco Verify**（`SUCO_VERIFY=1 pnpm package:macos`、`~/.suco-verify/`）用于 AI 实机与桌面自动化验收。同一时间仅允许一个任务操作 Verify。严格区分「界面数据清空」与「底层数据库完全初始化」。
     - **启动 Verify** 时，从仓库根目录在终端前台执行 `"apps/client/.nsh/dist-verify.noindex/Suco Verify.app/Contents/MacOS/SucoVerify"`，并在验收期间保持该终端会话运行。禁止使用 `open`、在随即退出的 shell 中用 `&` 后台启动或让桌面自动化工具代为启动。确认本次启动的 `SucoVerify` 进程仍在运行且对应的 Host 已就绪后，才能用 Computer Use 连接该实例。若进程已退出，须从终端重新直启并再次检查。
     - **界面数据清空（常规验收收尾标准）**：任务结束仅通过应用界面或业务删除操作清理本次创建的测试会话/项目，使界面投影（`projects` / `workspaces` / `threads` / `turns` / `items` 等）归零；允许底层 `~/.suco-verify/state.sqlite` 保留事件溯源历史（`events`）、命令幂等回执（`command_receipts`）、已完成 `outbox` 与 `host_meta` 身份配对，**禁止直接删库或手动删除数据库记录，也不引入后台自动清理机制**。
     - **底层数据库完全初始化（特殊场景，常规验收禁止）**：仅在明确要验证全新空库冷启动或数据库从 0 迁移、且确认独占 Verify 时按需评估执行；必须保证客户端 `storage.json` 与 Host `host_meta` 身份配对一致，严禁单边重置导致客户端与 Host 失配。
-  - **Verify 冷启动 `storage.json` 保护**：仅在明确要测空白冷启动且确认无其他任务操作 Verify 时，才允许单次备份重置 `storage.json`；验收结束后须安全恢复并检查一致性（如哈希或字节比对），**禁止覆盖其他任务产生的修改**（归属异常时保留现场并报告）
+  - **Verify 冷启动存储保护**（NSH 0.10.0 起，`storage.json` 和 `storage.log` 必须成对备份、重置和恢复，缺失的文件也要记录并恢复其缺失状态）：仅在明确要测空白冷启动且确认无其他任务操作 Verify 时，才允许单次备份重置 `storage.json`；验收结束后须安全恢复并检查一致性（如哈希或字节比对），**禁止覆盖其他任务产生的修改**（归属异常时保留现场并报告）
   - **`SUCO_VERIFY_FEED` 限制**：`SUCO_VERIFY_FEED` 属于特殊更新测试，安装更新后可能切换至正式数据环境（`~/.suco/`），**仅允许在用户明确授权后执行，禁止常规 AI 验收使用**
 - 桌面自动化验收需亮屏且可能短暂占用焦点，应集中在功能收口阶段一次性完成，不承诺后台无干扰。改动与验收分级：
 
-| 改动类型                                   | 非 UI 检查        | Verify 打包 | 实机桌面验收                |
-| ------------------------------------------ | ----------------- | ----------- | --------------------------- |
-| 文档、注释                                 | 按需              | 不需要      | 不需要                      |
-| 简单文案、单个颜色                         | 需要              | 按需        | 按需                        |
-| 纯后端逻辑                                 | 需要              | 通常不需要  | 通常不需要                  |
-| 数据处理、Git 操作                         | 需要              | 按影响范围  | 按影响范围                  |
-| 界面布局、间距调整                         | 需要              | 需要        | 需要                        |
-| 新功能、复杂交互                           | 需要              | 需要        | 需要                        |
-| 启动、退出、进程、原生权限、更新、数据迁移 | 需要              | 需要        | 需要                        |
-| 正式版本发布                               | 完整 `pnpm check` | 需要        | 需要，另加正式 DMG 人工终验 |
+| 改动类型                                   | 非 UI 检查     | Verify 打包 | 实机桌面验收                                          |
+| ------------------------------------------ | -------------- | ----------- | ----------------------------------------------------- |
+| 文档、注释                                 | 按需           | 不需要      | 不需要                                                |
+| 简单文案、单个颜色                         | 需要           | 按需        | 按需                                                  |
+| 纯后端逻辑                                 | 需要           | 通常不需要  | 通常不需要                                            |
+| 数据处理、Git 操作                         | 需要           | 按影响范围  | 按影响范围                                            |
+| 界面布局、间距调整                         | 需要           | 需要        | 需要                                                  |
+| 新功能、复杂交互                           | 需要           | 需要        | 需要                                                  |
+| 启动、退出、进程、原生权限、更新、数据迁移 | 需要           | 需要        | 需要                                                  |
+| 正式版本发布                               | 完整非 UI 检查 | 开发期完成  | 开发期 Verify 完成（发版默认直发，按需手装 DMG 抽验） |
 
 ### 单任务临时目录与环境收尾
 
@@ -127,14 +127,13 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 - 正式升版时在同一个 `apps/client/nsh.json` 中同步提升 `version`（按更新比较规则）并递增 `build`（严格递增正整数）；日常开发（`pnpm dev`）、Verify（`SUCO_VERIFY=1`）和重复本地构建不自动写回或消耗 `build`。
 - **仅改 `build` 无法触发当前 NSH 桌面整包更新**（更新器比较 `version`）。正式发布前须核对上一正式版；当缺少可信上一版记录（例如本地无 `v*` tag）时须明确人工核对，绝不把缺失的本地标签当成首次发布。
 - `pnpm release:macos` 内置发版前只读校验（清单字段、工作区干净、`main` 分支、`origin` 仓库身份、本地 `HEAD` 与实际远端 `origin/main` 一致、远端标签及含草稿/预发布的 GitHub Releases 冲突与版本顺序）及产后只读校验（本地 `HEAD` 与工作区未变化、产物一致性、`latest.json.sig` Ed25519 密码学验签，详见 `scripts/verify-release.ts`），任一检查不通过或远端无法确认时直接非零退出，不输出可执行的 `gh release create` 发布命令。
-- 正式发版严格按序执行，通过脚本输出的 `--target <40 位完整 SHA>` 将发布锁定到本次实际构建提交（验收期间 `main` 可继续合入新提交，但已存在标签不能靠 `--target` 改指向）：
-  1. 完成全量 `pnpm check` 与 `Suco Verify` 实机验收
+- 正式发版严格按序执行（功能与界面验收在开发期通过 `Suco Verify` 完成，发版默认一次检查通过即直接发布；通过脚本输出的 `--target <40 位完整 SHA>` 将发布锁定到本次实际构建提交，已存在标签不能靠 `--target` 改指向）：
+  1. 完成一次全量允许的非 UI 检查（`lint`、`fmt:check`、`i18n:check`、`typecheck`、非 UI 测试与 `build`）
   2. 整理并提交本次代码
   3. 核对上一正式版后，在 `apps/client/nsh.json` 中同步提升 `version` 与递增 `build` 并提交
   4. 推送 `main`，确认工作区干净且本地 `HEAD` 与 `origin/main` 一致
   5. 运行 `pnpm release:macos <release-notes.md>` 生成签名且公证的 zip、DMG 与更新清单，并等待内置发版前/产后只读校验与 Ed25519 验签通过
-  6. 亲自安装本次生成的 DMG 到 `/Applications/Suco.app` 做最终体验验收
-  7. 确认无误后，用同一批产物执行脚本打印的 `gh release create ... --target <40 位完整 SHA>` 上传发布（发布后无需重装）
+  6. 校验通过后，直接执行脚本打印的 `gh release create ... --target <40 位完整 SHA>` 上传发布（如需人工先装 DMG 抽验，则在执行该命令前暂停）
 
 ## 共享代码与审查
 

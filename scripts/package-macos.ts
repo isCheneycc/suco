@@ -188,7 +188,21 @@ rmSync(staging, { recursive: true, force: true });
 const versionArgs = feedVersion ? ["--app-version", feedVersion] : [];
 must(
   "nsh",
-  ["package", "App.tsx", "--target", "macos", "-o", staging, "--name", config.name, "--id", config.id, ...versionArgs],
+  [
+    "package",
+    "App.tsx",
+    "--target",
+    "macos",
+    "--sign",
+    "-",
+    "-o",
+    staging,
+    "--name",
+    config.name,
+    "--id",
+    config.id,
+    ...versionArgs,
+  ],
   {
     env: { CARGO_PROFILE_RUNNER_STRIP: "none", CARGO_PROFILE_RUNNER_BUILD_OVERRIDE_STRIP: "none" },
   },
@@ -230,7 +244,9 @@ step("Sign");
 mkdirSync(work, { recursive: true });
 // Keep the entitlements NSH signed the app with: the signature below replaces NSH's.
 const appEntitlements = join(work, "app.entitlements");
-const kept = run("codesign", ["-d", "--entitlements", "-", "--xml", built]).stdout;
+const kept = must("codesign", ["-d", "--entitlements", "-", "--xml", built]);
+if (kept && !kept.includes("<plist")) throw new Error("invalid entitlements from the NSH signature");
+if (!kept) process.stderr.write("NSH signed the app without entitlements. Signing with an empty dictionary.\n");
 writeFileSync(
   appEntitlements,
   kept.includes("<plist")
