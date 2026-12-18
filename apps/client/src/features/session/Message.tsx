@@ -1,3 +1,5 @@
+import { iconButtonClass } from "../../components/IconButton.tsx";
+import { contentVisible } from "../../platform/visibility.ts";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import { ASSET_CARD_NODE, ASSET_CHIP_NODE } from "./fileLinks.ts";
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
@@ -46,7 +48,6 @@ import {
   Chevron,
   HOVER_REVEAL,
   Icon,
-  IconButton,
   type IconName,
   ProviderIcon,
   ShimmerText,
@@ -203,7 +204,8 @@ function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDoc
 }
 
 const fileContextMenuGuard = createLatestRequestGuard<string | null>();
-deviceCache.onClear(() => fileContextMenuGuard.invalidate());
+export const invalidateFileMenu = fileContextMenuGuard.invalidate;
+deviceCache.onClear(invalidateFileMenu);
 
 function copyPathWithToast(value: string, relative: boolean) {
   void Clipboard.writeText(value).then(
@@ -231,6 +233,7 @@ export function MarkdownCustomNode(props: {
     );
   }
   if (props.node.name === FILE_REF_NODE) {
+    const active = contentVisible();
     let mounted = true;
     cleanup(() => {
       mounted = false;
@@ -298,7 +301,8 @@ export function MarkdownCustomNode(props: {
       const owner = untracked(ownerId);
       const identity = connection.resourceSession()?.identity;
       const token = fileContextMenuGuard.begin(owner, identity, deviceCache.capture());
-      const stillCurrent = () => mounted && token.isCurrent(untracked(ownerId), connection.resourceSession()?.identity);
+      const stillCurrent = () =>
+        mounted && active() && token.isCurrent(untracked(ownerId), connection.resourceSession()?.identity);
       try {
         const resolved = await resolveThreadFile(threadId, path);
         if (!stillCurrent()) return;
@@ -398,12 +402,11 @@ export function MarkdownCustomNode(props: {
           void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
         }}
       >
-        <View
-          class={props.inBubble ? "shrink-0 align-middle" : "pr-[3px] align-middle"}
-          style={{ verticalAlign: "middle" }}
-        >
-          <Icon name={meta.icon} size={12} class={meta.color} />
-        </View>
+        <Icon
+          name={meta.icon}
+          size={12}
+          class={`${meta.color} align-middle ${props.inBubble ? "shrink-0" : "mr-[3px]"}`}
+        />
         <Text
           style={{ userSelect: "none" }}
           class={`cursor-pointer ${
@@ -728,9 +731,10 @@ export function UserMessage(props: {
   waiting?: boolean;
   fromParent?: boolean;
 }) {
+  const active = contentVisible();
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
   effect(() => {
-    if (props.skills !== undefined || !props.provider) return;
+    if (!active() || props.skills !== undefined || !props.provider) return;
     if (!props.text.includes("$") && !props.text.includes("/") && !props.text.includes("@.agent")) {
       return;
     }
@@ -775,6 +779,10 @@ export function UserMessage(props: {
   // ⌘C while the bubble has a selection (a text input with the focus keeps its own ⌘C): a selection holding a whole
   // model is copied with what brings it back as a model in the composer, any other as the text it is.
   effect(() => {
+    if (!active()) {
+      if (untracked(selection).text) selection.set({ text: "" });
+      return;
+    }
     const selected = selection();
     if (selected.text === "") return;
     const unbind = keymap.bind("mod+c", () => {
@@ -831,7 +839,9 @@ export function UserMessage(props: {
           >
             <View
               selectable
-              onSelectionChange={({ text, start }) => selection.set({ text, start })}
+              onSelectionChange={({ text, start }) => {
+                if (active()) selection.set({ text, start });
+              }}
               class={props.waiting ? "opacity-60" : ""}
             >
               <MessageText
@@ -1082,6 +1092,28 @@ const inSideChat = (threadId: string) => orchestration().threads.get(threadId)?.
 /** The icons of the actions under a message (and a queued one). */
 export const ACTION_ICON = 16;
 
+// These controls repeat under every turn. Keep real buttons (including keyboard and accessibility
+// activation) and let the host present the label without mounting a Tooltip and Text per button.
+function MessageButton(props: {
+  icon: IconName;
+  label: string;
+  tooltip?: string;
+  disabled?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <BaseButton
+      accessibilityLabel={props.label}
+      tooltip={props.tooltip ?? props.label}
+      disabled={props.disabled}
+      onPress={props.onPress}
+      class={iconButtonClass({ ...props, size: "xs" })}
+    >
+      <Icon name={props.icon} size={ACTION_ICON} />
+    </BaseButton>
+  );
+}
+
 /**
  * Under a message, shown on hovering it: copy when it has text. `segments`: a sent message's, so its copy pastes back
  * with its models.
@@ -1103,7 +1135,7 @@ function MessageActions(props: {
     >
       <If when={props.at}>{(at) => <Ago at={at()} />}</If>
       <If when={props.text !== ""}>
-        <IconButton icon="copy" label={t("message.copy")} size="xs" iconSize={ACTION_ICON} tooltip onPress={copy} />
+        <MessageButton icon="copy" label={t("message.copy")} onPress={copy} />
       </If>
       {props.children}
     </View>
@@ -1210,12 +1242,9 @@ export function ItemRow(props: {
                   }
                 >
                   {(turn) => (
-                    <IconButton
+                    <MessageButton
                       icon="pencil"
                       label={t("message.editAndResend")}
-                      size="xs"
-                      iconSize={ACTION_ICON}
-                      tooltip
                       onPress={() =>
                         void openRollback(m().threadId, turn().id, {
                           message: m(),
@@ -1335,7 +1364,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
   // The turn after this one, when loaded: "回滚到此处" keeps this turn and drops it and everything after.
   const after = computed(() => {
     const load = conversations().get(props.turn.threadId);
-    return load?.status === "ready" ? nextTurn(load.state.turns.values(), props.turn) : undefined;
+    return load?.status === "ready" ? nextTurn(load.state.turns, props.turn) : undefined;
   });
   return (
     // Its own row hovers by itself; under a reply, the reply's row does.
@@ -1376,45 +1405,31 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
           focusWithinStyle={{ opacity: 1 }}
         >
           <If when={props.reply}>
-            {(text) => (
-              <IconButton
-                icon="copy"
-                label={t("message.copy")}
-                size="xs"
-                iconSize={ACTION_ICON}
-                tooltip
-                onPress={() => copyText(text())}
-              />
-            )}
+            {(text) => <MessageButton icon="copy" label={t("message.copy")} onPress={() => copyText(text())} />}
           </If>
           <If
             when={inSideChat(props.turn.threadId)}
             else={
-              <IconButton
+              <MessageButton
                 icon="branch"
                 label={t("message.forkFromHere")}
-                size="xs"
-                iconSize={ACTION_ICON}
-                tooltip
                 onPress={() => openFork(props.turn.threadId, props.turn.id)}
               />
             }
           >
             <If when={props.reply?.trim() ? props.reply : null}>
               {(text) => (
-                <IconButton
+                <MessageButton
                   icon="bringBack"
                   label={(() => {
                     const info = sideTargetFor(props.turn.threadId);
                     return info.isMain ? t("side.bringBack") : t("side.bringBackToTarget", { target: info.label });
                   })()}
-                  size="xs"
-                  iconSize={ACTION_ICON}
                   tooltip={(() => {
                     const info = sideTargetFor(props.turn.threadId);
                     return info.unavailableReason === "archived"
                       ? t("side.bringBackTargetArchived", { target: info.label })
-                      : true;
+                      : undefined;
                   })()}
                   disabled={!sideTargetFor(props.turn.threadId).canSend}
                   onPress={() => {
@@ -1429,12 +1444,9 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
           </If>
           <If when={!inSideChat(props.turn.threadId) ? after() : null}>
             {(next) => (
-              <IconButton
+              <MessageButton
                 icon="back"
                 label={t("message.rollbackToHere")}
-                size="xs"
-                iconSize={ACTION_ICON}
-                tooltip
                 onPress={() => void openRollback(props.turn.threadId, next().id)}
               />
             )}
@@ -1454,13 +1466,13 @@ setInterval(() => now.set(Date.now()), 30_000);
 /** When something happened, as the lists say it ("3 分钟前"); the date and time on hover and for screen readers. */
 function Ago(props: { at: number }) {
   return (
-    <View
+    <Text
       accessibilityLabel={exactTime(props.at, now())}
-      tooltip={<TooltipText text={exactTime(props.at, now())} />}
-      class="px-1"
+      tooltip={exactTime(props.at, now())}
+      class={`px-1 ${uiText("xs")} text-faint`}
     >
-      <Text class={`${uiText("xs")} text-faint`}>{relativeTime(props.at, now())}</Text>
-    </View>
+      {relativeTime(props.at, now())}
+    </Text>
   );
 }
 

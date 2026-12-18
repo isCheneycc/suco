@@ -2,7 +2,7 @@
 // message ⌘K found. Opens the conversation, loads older pages until the target is in (`locateStep`),
 // then scrolls to it and highlights it a moment. The conversation's message list does the loading and scrolling (it
 // owns the list); this holds where it stands, for the delegations Tab or the conversation to show.
-import { signal } from "nsh";
+import { batch, signal } from "nsh";
 import type { Task } from "@suco/protocol";
 import { describeFailure } from "../../services/host.ts";
 import { loadOlder, retryConversation } from "../../stores/conversations.ts";
@@ -33,13 +33,16 @@ export const locating = signal<Locating | null>(null);
 export const rowKeyOf = (target: LocateTarget) => (target.kind === "task" ? `task:${target.taskId}` : target.itemId);
 
 function locate(target: LocateTarget, threadId: string, ordinal: number): void {
-  const view = mainView();
-  if (view.kind !== "thread" || view.threadId !== threadId) openThread(threadId);
-  // As a drawer the sidebar (where ⌘K may have been opened from) covers the conversation: out of the way.
-  else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
-  // Only explicit navigation may uncover main. Late history pages must never take the keys from a newer tab.
-  if (panel().coversMain) revealMain();
-  locating.set({ target, threadId, ordinal, phase: "loading" });
+  // A retained list must see the target on activation, before it decides whether to scroll to the end.
+  batch(() => {
+    const view = mainView();
+    if (view.kind !== "thread" || view.threadId !== threadId) openThread(threadId);
+    // As a drawer the sidebar (where ⌘K may have been opened from) covers the conversation: out of the way.
+    else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
+    // Only explicit navigation may uncover main. Late history pages must never take the keys from a newer tab.
+    if (panel().coversMain) revealMain();
+    locating.set({ target, threadId, ordinal, phase: "loading" });
+  });
 }
 
 export function locateTask(task: Task): void {

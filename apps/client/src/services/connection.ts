@@ -486,20 +486,20 @@ export class HostConnection {
     run.session = session;
   }
 
-  async contentUrl(
+  async contentGrant(
     ref: ResourceRef,
     endpoint: { port: number },
     purpose: "image" | "download",
     live?: ContentTarget["live"],
     filePath?: string,
-  ): Promise<string> {
-    const { ticket } = await this.request("resources.grantRead", {
+  ) {
+    const { ticket, expiresAt } = await this.request("resources.grantRead", {
       ref,
       purpose,
       ...(filePath ? { filePath } : {}),
       ...(live ? { live } : {}),
     });
-    return `http://127.0.0.1:${endpoint.port}${resourceContentPath(ticket)}`;
+    return { url: `http://127.0.0.1:${endpoint.port}${resourceContentPath(ticket)}`, expiresAt };
   }
 
   async #ticket(run: HostRun): Promise<string> {

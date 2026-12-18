@@ -1625,10 +1625,6 @@
       "declined": "Declined",
       "interrupted": "Interrupted"
     },
-    "outcomeFailed": {
-      "one": "%{count} failed",
-      "other": "%{count} failed"
-    },
     "outcomeDeclined": {
       "one": "%{count} declined",
       "other": "%{count} declined"

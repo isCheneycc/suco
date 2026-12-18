@@ -1,6 +1,7 @@
 // A delegation block: who works on what, its state, and the result once it is back. The top header band
 // opens the child thread in the side panel, in place; a running task can be stopped from here.
-import { cleanup, computed, signal, Text, View } from "nsh";
+import { contentVisible } from "../../platform/visibility.ts";
+import { cleanup, computed, effect, signal, Text, View } from "nsh";
 import { Button as BaseButton, DiffView } from "nsh/base";
 import type { ModelSelection, RpcResult, Task } from "@suco/protocol";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
@@ -111,11 +112,13 @@ export function DelegationBlock(props: { task: Task }) {
   const showBody = () => !folded() && hasBody();
   // Ticks while it actively runs, for the timer in the header.
   const now = signal(Date.now());
-  const timer = setInterval(() => {
-    const current = task();
-    if (current.status === "running" && current.startedAt !== null) now.set(Date.now());
-  }, 1000);
-  cleanup(() => clearInterval(timer));
+  const visible = contentVisible();
+  effect(() => {
+    if (!visible() || task().status !== "running" || task().startedAt === null) return;
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const time = computed(() => {
     const ms = taskElapsedMs(task(), now());
     return ms === null ? null : formatElapsed(ms);

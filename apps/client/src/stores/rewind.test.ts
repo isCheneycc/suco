@@ -102,8 +102,13 @@ test("only a finished turn is rolled back to or forked from; 回滚到此处 cut
   assert.equal(turnFinished(turn("a", 1, { status: "failed" })), true);
   assert.equal(turnFinished(undefined), false);
   const turns = [turn("c", 3), turn("a", 1), turn("b", 2)];
-  assert.equal(nextTurn(turns, turns[1]!)?.id, "b");
-  assert.equal(nextTurn(turns, turns[0]!), undefined);
+  const all = new Map(turns.map((t) => [t.id, t]));
+  const partial = new Map(all);
+  partial.delete("b");
+  assert.equal(nextTurn(partial, turns[1]!)?.id, "c");
+  assert.equal(nextTurn(all, turns[1]!)?.id, "b");
+  assert.equal(nextTurn(all, turns[0]!), undefined);
+  assert.equal(nextTurn(partial, turns[1]!)?.id, "c");
 });
 
 test("an edited message goes again to the model it was sent to for its turn alone, never an invited one", () => {

@@ -90,7 +90,7 @@ type ExecutableAction = Registered<Exclude<ResourceActionId, "preview">>;
 async function download({ ref, live }: ResourceTarget, valid: () => boolean) {
   const endpoint = connection.contentEndpoint();
   if (!endpoint) throw new Error("no content endpoint");
-  const url = await connection.contentUrl(ref, endpoint, "download", live);
+  const { url } = await connection.contentGrant(ref, endpoint, "download", live);
   if (!valid() || endpoint !== connection.contentEndpoint()) return;
   const { opened } = await openUrl(url);
   if (!opened) showToast(t("resources.downloadFailed"), { tone: "error" });

@@ -21,6 +21,10 @@ export type ConversationLoad =
 /** By thread id. */
 export const conversations = signal<ReadonlyMap<string, ConversationLoad>>(new Map());
 
+/** A snapshot may replace even a thread with the same id and creation time. */
+export const conversationEpoch = signal(0);
+const olderRequests = new Map<string, object>();
+
 const cacheOrder = new ProtectedLruOrder();
 const protectedSources = new Set<() => Iterable<string>>();
 
@@ -115,22 +119,31 @@ export function prefetchConversation(threadId: string): void {
 export async function loadOlder(threadId: string): Promise<void> {
   const current = conversations().get(threadId);
   if (current?.status !== "ready" || current.loadingOlder || !current.state.hasMore) return;
+  const request = {};
+  olderRequests.set(threadId, request);
   const before = current.state.oldestOrdinal;
   set(threadId, { ...current, loadingOlder: true, olderError: null });
   try {
     const page = await connection.request("thread.history", { threadId, beforeOrdinal: before, limit: PAGE });
+    if (olderRequests.get(threadId) !== request) return;
     const now = conversations().get(threadId);
     if (now?.status !== "ready") return;
     set(threadId, { ...now, state: prependHistory(now.state, page), loadingOlder: false });
   } catch (error) {
+    if (olderRequests.get(threadId) !== request) return;
     const now = conversations().get(threadId);
     if (now?.status === "ready") set(threadId, { ...now, loadingOlder: false, olderError: error });
+  } finally {
+    if (olderRequests.get(threadId) === request) olderRequests.delete(threadId);
   }
 }
 
 onOrchestrationEvent((event) => {
   history.event(event);
-  if (event.type === "thread.deleted") set(event.payload.threadId, null);
+  if (event.type === "thread.deleted") {
+    olderRequests.delete(event.payload.threadId);
+    set(event.payload.threadId, null);
+  }
   let changed: Map<string, ConversationLoad> | null = null;
   for (const [threadId, value] of conversations()) {
     if (value.status !== "ready") continue;
@@ -144,17 +157,19 @@ onOrchestrationEvent((event) => {
 
 // Events may have been skipped: what is loaded can no longer be trusted. Threads the snapshot still has reload;
 // the others are gone.
-onOrchestrationReset(() => {
-  const loaded = [...untracked(conversations).keys()];
+function resetConversations() {
+  olderRequests.clear();
+  conversationEpoch.set(untracked(conversationEpoch) + 1);
   cacheOrder.clear();
   conversations.set(new Map());
   history.reset();
+}
+
+onOrchestrationReset(() => {
+  const loaded = [...untracked(conversations).keys()];
+  resetConversations();
   const threads = untracked(orchestration).threads;
   for (const threadId of loaded) if (threads.has(threadId)) void history.load(threadId);
 });
 
-deviceCache.onClear(() => {
-  cacheOrder.clear();
-  conversations.set(new Map());
-  history.reset();
-});
+deviceCache.onClear(resetConversations);

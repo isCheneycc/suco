@@ -1,5 +1,5 @@
 // Finished tool calls in a row, folded (`groupTools`, stores/toolGroups.ts): one line saying what they did, and how
-// many failed or were turned down; pressed, the calls (and the reasoning with them) as they show unfolded.
+// many were turned down or cut off; pressed, the calls (and the reasoning with them) as they show unfolded.
 import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
@@ -10,7 +10,6 @@ import { ItemRow } from "./Message.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
 export const OUTCOME: Record<ToolOutcome["status"], { label: (n: number) => string; tone: string }> = {
-  failed: { label: (n) => tp("session.outcomeFailed.one", "session.outcomeFailed.other", n), tone: "text-destructive" },
   // Turned down by the user, or cut off: outcomes as any, not warnings (as a call's own row says them).
   declined: { label: (n) => tp("session.outcomeDeclined.one", "session.outcomeDeclined.other", n), tone: "text-faint" },
   interrupted: {

@@ -1625,10 +1625,6 @@
       "declined": "已拒绝",
       "interrupted": "已中断"
     },
-    "outcomeFailed": {
-      "one": "%{count} 个失败",
-      "other": "%{count} 个失败"
-    },
     "outcomeDeclined": {
       "one": "%{count} 个已拒绝",
       "other": "%{count} 个已拒绝"

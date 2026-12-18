@@ -121,11 +121,23 @@ export function turnFinished(turn: Turn | undefined): turn is Turn {
   return turn !== undefined && !ACTIVE_TURN_STATUSES.includes(turn.status);
 }
 
-/** The turn after `turn` among `turns` (a conversation's loaded ones): where "回滚到此处" cuts. `undefined`: none. */
-export function nextTurn(turns: Iterable<Turn>, turn: Turn): Turn | undefined {
-  let next: Turn | undefined;
-  for (const t of turns) if (t.ordinal > turn.ordinal && (!next || t.ordinal < next.ordinal)) next = t;
-  return next;
+// History prepends and live updates replace the map. Its iteration order need not be chronological.
+const successors = new WeakMap<ReadonlyMap<string, Turn>, Map<number, Turn>>();
+
+/** Where "回滚到此处" cuts: the next loaded turn, skipping gaps and the current ordinal. */
+export function nextTurn(turns: ReadonlyMap<string, Turn>, turn: Turn): Turn | undefined {
+  let index = successors.get(turns);
+  if (!index) {
+    index = new Map();
+    const ordered = [...turns.values()].toSorted((a, b) => a.ordinal - b.ordinal);
+    let previous: Turn | undefined;
+    for (const current of ordered) {
+      if (previous && previous.ordinal !== current.ordinal) index.set(previous.ordinal, current);
+      previous = current;
+    }
+    successors.set(turns, index);
+  }
+  return index.get(turn.ordinal);
 }
 
 /** The model an edited message goes to again: the one it was sent to for its turn alone, when it was. */

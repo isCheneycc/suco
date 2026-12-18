@@ -16,6 +16,7 @@ import {
   untracked,
   View,
 } from "nsh";
+import { contentVisible } from "../platform/visibility.ts";
 import { ACCENTS } from "../stores/theme.ts";
 import { accent as selectedAccent } from "../stores/ui.ts";
 import { RING_TRACK_ALPHA, sampleRunningRing } from "./runningRing.ts";
@@ -36,8 +37,9 @@ function sharedClock(frameMs: number) {
   let users = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   const use = () => {
+    const visible = contentVisible();
     effect(() => {
-      if (reduceMotion()) return;
+      if (!visible() || reduceMotion()) return;
       users++;
       if (timer === null) {
         // The first mark starts from now, not from when the clock last stopped.
@@ -52,6 +54,7 @@ function sharedClock(frameMs: number) {
         }
       });
     });
+    return visible;
   };
   return { now, use };
 }
@@ -63,12 +66,13 @@ const TAU = Math.PI * 2;
 
 /** An accent-tinted running ring with a smoothly orbiting, stretching arc (`color`: override CSS color). */
 export function DotMatrix(props: { size?: number; color?: string }) {
-  rings.use();
+  const visible = rings.use();
   const size = () => props.size ?? 12;
   return (
     <Canvas
       style={{ width: size(), height: size() }}
       draw={(cx, { width }) => {
+        if (!visible()) return;
         const frame = sampleRunningRing(width, rings.now() - RING_EPOCH, reduceMotion());
         if (!frame) return;
         cx.strokeStyle = props.color ?? accent();
@@ -104,12 +108,13 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
   // short (an ellipsis) where the text is.
   const width = signal(0);
   const measured = signal(false);
+  const visible = contentVisible();
   // How far the light has crossed (0 to 1), over the text's current width: a width that changes (a longer command)
   // stretches the sweep instead of restarting it.
   const progress = new AnimatedValue(0);
   const x = () => progress.mul(width() + SHIMMER_BAND).sub(SHIMMER_BAND);
   effect(() => {
-    if (!measured()) return;
+    if (!visible() || !measured()) return;
     const w = untracked(width);
     progress.set(0);
     const sweep = Animated.loop(
@@ -164,12 +169,13 @@ const ORB_EPOCH = Date.now();
 
 /** A model thinking before anything shows: particles running on tilted orbits around a dotted sphere. */
 export function ThinkingOrb(props: { size?: number }) {
-  orbs.use();
+  const visible = orbs.use();
   const size = () => props.size ?? 24;
   return (
     <Canvas
       style={{ width: size(), height: size() }}
       draw={(cx, { width }) => {
+        if (!visible()) return;
         const elapsed = reduceMotion() ? ORB_STILL_SECONDS : (orbs.now() - ORB_EPOCH) / 1000;
         const dark = colorScheme() === "dark";
         for (const p of projectThinkingOrb(width, elapsed)) {

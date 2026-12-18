@@ -1,3 +1,4 @@
+import { contentVisible } from "../../platform/visibility.ts";
 import { actionsFor, executeResourceAction } from "../resources/executor.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
@@ -22,7 +23,7 @@ import {
   SHARED_IMAGE_TRANSITION,
 } from "../../components/index.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { clearImageFailure } from "./imageRetry.ts";
+import { canKeepImage, clearImageFailure, type GrantedImage } from "./imageRetry.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import {
@@ -75,7 +76,12 @@ function attemptFor(id: string) {
 function imageSource(current: () => PreviewImage) {
   const url = signal<string | null>(null);
   const error = signal<unknown | null>(null);
+  const visible = contentVisible();
+  let granted: GrantedImage | undefined;
   effect(() => {
+    if (!visible()) return;
+    const previous = granted;
+    granted = undefined;
     const image = current();
     error.set(null);
     if ("src" in image) {
@@ -83,7 +89,8 @@ function imageSource(current: () => PreviewImage) {
       return;
     }
     const ref = image.attachment;
-    const attempt = attemptFor(assetIdentityOf(ref))();
+    const asset = assetIdentityOf(ref);
+    const attempt = attemptFor(asset)();
     if (image.ticketUrl && !attempt) {
       url.set(image.ticketUrl);
       return;
@@ -115,19 +122,38 @@ function imageSource(current: () => PreviewImage) {
       return;
     }
     const endpoint = connection.contentEndpoint();
-    url.set(null);
     if (!endpoint) {
+      url.set(null);
       if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
+    const request = { asset, endpoint, attempt, live: image.live, filePath: image.filePath };
+    // Keep the mounted image in place. A decoder error must not itself trigger another request.
+    const source = untracked(url);
+    if (
+      previous &&
+      source &&
+      canKeepImage(
+        previous,
+        request,
+        untracked(() => failureOf(source)),
+        Date.now(),
+      )
+    ) {
+      granted = previous;
+      return;
+    }
+    url.set(null);
     let active = true;
     cleanup(() => {
       active = false;
     });
     const valid = deviceCache.capture();
-    void connection.contentUrl(ref, endpoint, "image", image.live, image.filePath).then(
+    void connection.contentGrant(ref, endpoint, "image", request.live, request.filePath).then(
       (value) => {
-        if (active && valid()) url.set(value);
+        if (!active || !valid() || connection.contentEndpoint() !== endpoint) return;
+        granted = { ...request, valid, expiresAt: value.expiresAt };
+        url.set(value.url);
       },
       (reason) => {
         if (active && valid()) error.set(reason);

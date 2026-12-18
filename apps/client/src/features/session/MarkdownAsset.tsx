@@ -1,3 +1,4 @@
+import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, effect, signal, Text, View } from "nsh";
 import {
   resourceContentPath,
@@ -45,8 +46,10 @@ export function MarkdownAsset(props: {
   const result = signal<ResolvedAssetItem | null>(null);
   const retry = signal(0);
   const thread = () => props.context.previewThreadId ?? props.context.threadId ?? "";
+  const visible = contentVisible();
   let previousKey = "";
   effect(() => {
+    if (!visible()) return;
     retry();
     const endpoint = connection.contentEndpoint();
     const { threadId, turnId, resources, assetTargets, streaming } = props.context;

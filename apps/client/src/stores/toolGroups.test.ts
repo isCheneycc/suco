@@ -151,12 +151,15 @@ describe("groupTools", () => {
     assert.deepEqual(fold.outcomes, [{ status: "interrupted", n: 1 }]);
   });
 
-  test("a failed file change changed nothing: not counted as changed, said as failed", () => {
+  test("a failed file change changed nothing: not counted as changed, and failure is omitted from fold outcomes", () => {
     const out = groupTools([row(edit("e1", "completed")), row(edit("e2", "failed")), row(command("c1"))]);
     const fold = out[0]!;
     assert.ok(fold.kind === "tools");
     assert.equal(fold.summary, "2 步操作");
-    assert.deepEqual(fold.outcomes, [{ status: "failed", n: 1 }]);
+    assert.deepEqual(fold.outcomes, []);
+    // Expanded fold rows still preserve the failed file change item with its status.
+    const failedRow = fold.rows.find((r) => r.key === "e2");
+    assert.ok(failedRow?.item.kind === "tool_call" && failedRow.item.status === "failed");
   });
 
   test("a call that showed an image, a request row and another turn break the run", () => {
@@ -307,18 +310,23 @@ describe("toolsSummary", () => {
 });
 
 describe("toolsOutcome", () => {
-  test("counts the calls that failed, were turned down or cut off, worst first", () => {
+  test("counts declined and interrupted calls while omitting intermediate tool failures from fold summaries", () => {
     const calls = [
       command("c1", { status: "declined" }),
       command("c2", { status: "failed" }),
       command("c3"),
       command("c4", { status: "failed" }),
+      command("c5", { status: "interrupted" }),
     ].map((item) => row(item) as Parameters<typeof toolsOutcome>[0][number]);
     assert.deepEqual(toolsOutcome(calls), [
-      { status: "failed", n: 2 },
       { status: "declined", n: 1 },
+      { status: "interrupted", n: 1 },
     ]);
-    assert.deepEqual(toolsOutcome([row(command("c5")) as Parameters<typeof toolsOutcome>[0][number]]), []);
+    assert.deepEqual(
+      toolsOutcome([row(command("c6", { status: "failed" })) as Parameters<typeof toolsOutcome>[0][number]]),
+      [],
+    );
+    assert.deepEqual(toolsOutcome([row(command("c7")) as Parameters<typeof toolsOutcome>[0][number]]), []);
   });
 });
 

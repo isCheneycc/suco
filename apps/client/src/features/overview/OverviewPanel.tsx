@@ -67,14 +67,15 @@ export function OverviewPanel(props: {
   /** A jump away from it (to the changes Tab): the floating overview closes first. */
   onNavigate?: () => void;
 }) {
-  const thread = () => props.thread;
-  const state = () => {
-    const load = conversations().get(thread().id);
+  const thread = computed(() => props.thread);
+  const current = computed(() => conversations().get(thread().id));
+  const state = computed(() => {
+    const load = current();
     return load?.status === "ready" ? load.state : null;
-  };
+  });
   /** Why the conversation's records cannot be counted yet, kept apart from an empty one. */
   const unavailable = () => {
-    const load = conversations().get(thread().id);
+    const load = current();
     if (!load || load.status === "loading") return t("overview.loading");
     if (load.status === "failed") {
       return load.forbidden
@@ -85,15 +86,19 @@ export function OverviewPanel(props: {
   };
   /** Older pages not loaded yet: the totals cover what is loaded. */
   const partial = () => state()?.hasMore === true;
-  const running = () =>
-    [...(state()?.turns.values() ?? [])].some((turn) => turn.status === "pending" || turn.status === "running");
+  const running = computed(() =>
+    [...(state()?.turns.values() ?? [])].some((turn) => turn.status === "pending" || turn.status === "running"),
+  );
+  // Delegation events can change the child summary without changing any turn of the owner.
+  const base = computed(() => participatingModels(state(), thread()));
+  const tasks = computed(() => orchestration().tasks);
+  const threads = computed(() => orchestration().threads);
   const models = computed(() => {
-    const base = participatingModels(state(), thread());
     const withDel = withDelegatedModels({
-      models: base,
+      models: base(),
       threadId: thread().id,
-      tasks: orchestration().tasks.values(),
-      hasThread: (id) => orchestration().threads.has(id),
+      tasks: tasks().values(),
+      hasThread: (id) => threads().has(id),
       childTurns: childTurnsOf,
       resolveFallback: resolveOverviewEffort,
     });

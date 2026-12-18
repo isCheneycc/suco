@@ -135,9 +135,9 @@ export function toolsSummary(tools: readonly ToolCall[]): string {
   return locals[0]!.settledLabel;
 }
 
-/** How the calls that did not go through ended, worst first: what the fold's line says beside its summary. */
+/** How many calls were turned down or cut off: what the fold's line says beside its summary (tool failures stay inside expanded rows). */
 export function toolsOutcome(calls: readonly ToolRow[]): ToolOutcome[] {
-  const order: ToolOutcome["status"][] = ["failed", "declined", "interrupted"];
+  const order: ToolOutcome["status"][] = ["declined", "interrupted"];
   const statuses = calls.map(callStatus);
   return order.map((status) => ({ status, n: statuses.filter((s) => s === status).length })).filter((o) => o.n > 0);
 }

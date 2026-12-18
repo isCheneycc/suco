@@ -1,7 +1,7 @@
 // A conversation: top bar with the title and the side-panel tools (on the docked overview's own bar while
 // that is the right column), the message stream, the composer.
 import { uiText } from "../../platform/fonts.ts";
-import { Text, View } from "nsh";
+import { computed, Text, View } from "nsh";
 import type { Thread } from "@suco/protocol";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, IconButton, TooltipText } from "../../components/index.ts";
@@ -26,6 +26,9 @@ import {
   toggleRightPanel,
 } from "../../layouts/panels.ts";
 import { Composer } from "./Composer.tsx";
+import { conversations, conversationEpoch } from "../../stores/conversations.ts";
+import { mainLists, type MainLists } from "../../stores/threadSwitch.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { MessageList } from "./MessageList.tsx";
 import type { Pane } from "./panes.ts";
 
@@ -139,6 +142,34 @@ function SessionTitle(props: { thread: Thread }) {
   );
 }
 
+function MainMessages(props: { thread: Thread }) {
+  const lists = computed<MainLists>((previous: MainLists | undefined) =>
+    mainLists(
+      previous,
+      props.thread,
+      conversationEpoch(),
+      (id, createdAt) => orchestration().threads.get(id)?.createdAt === createdAt && conversations().has(id),
+    ),
+  );
+  return (
+    <View class="relative flex-1">
+      <Each of={[0, 1] as const}>
+        {(index) => {
+          const active = computed(() => lists().active === index());
+          const slot = () => lists().slots[index()];
+          return (
+            <View class="absolute inset-0" style={{ visibility: active() ? "visible" : "hidden" }}>
+              <contentVisible.Provider value={active}>
+                <Each of={slot() ? [slot()!] : []}>{(entry) => <MessageList threadId={entry().id} pane="main" />}</Each>
+              </contentVisible.Provider>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
 /**
  * The message stream and the composer, in the main view or the side panel (`pane`): each keeps its own find bar,
  * editor and keys.
@@ -147,10 +178,12 @@ export function SessionBody(props: { thread: Thread; pane?: Pane }) {
   const pane = () => props.pane ?? "main";
   return (
     <View class="flex-1">
-      {/* Keyed by thread: each conversation opens at its end, not where the last one was scrolled to. */}
-      <Each of={[props.thread.id]} key={(id) => id}>
-        {(id) => <MessageList threadId={id()} pane={pane()} />}
-      </Each>
+      <If
+        when={pane() === "main"}
+        else={<Each of={[props.thread.id]}>{(id) => <MessageList threadId={id()} pane="side" />}</Each>}
+      >
+        <MainMessages thread={props.thread} />
+      </If>
       <Composer thread={props.thread} pane={pane()} />
     </View>
   );

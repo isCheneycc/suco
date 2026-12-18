@@ -307,7 +307,7 @@ describe("foldEpisodes", () => {
     assert.equal(untimedEp.summary, "思考过程");
   });
 
-  test("multi-step task stays strictly flat (1 level, zero nested tool groups) and aggregates worked duration and failures", () => {
+  test("multi-step task stays strictly flat (1 level, zero nested tool groups), omits failed outcome badge, and keeps failed step in expanded steps", () => {
     const rows = build(
       [turn("t1", 1, { startedAt: 10_000, completedAt: 34_000 })],
       [
@@ -339,11 +339,13 @@ describe("foldEpisodes", () => {
     const ep = rows[1]!;
     assert.ok(ep.kind === "episode" && ep.live === false);
     assert.equal(ep.summary, "用时 24 秒");
-    assert.deepEqual(ep.outcomes, [{ status: "failed", n: 1 }]);
+    assert.deepEqual(ep.outcomes, []);
     assert.deepEqual(
       ep.steps.map((s) => s.kind),
       ["commentary", "tool", "tool", "commentary", "tool"],
     );
+    const failedStep = ep.steps.at(-1);
+    assert.ok(failedStep?.kind === "tool" && failedStep.item.status === "failed");
   });
 
   test("commander episode stays live while delegation runs, then settles with cross-wave wall-clock duration", () => {
@@ -1042,7 +1044,7 @@ describe("foldEpisodes", () => {
       errEp.steps.map((s) => s.key),
       ["capErr", "task:k1", "tsFail"],
     );
-    assert.deepEqual(errEp.outcomes, [{ status: "failed", n: 1 }]);
+    assert.deepEqual(errEp.outcomes, []);
 
     // Without any delegation row, clean capabilities call stays visible and summarized.
     const standalone = build(
@@ -1718,7 +1720,7 @@ describe("foldEpisodes", () => {
       ),
     ]);
     assert.equal(mcp.summary, "调用工具");
-    assert.deepEqual(mcp.outcomes, [{ status: "failed", n: 1 }]);
+    assert.deepEqual(mcp.outcomes, []);
 
     assert.equal(settledFallbackSummary([], [makeTask("k1", 2)]).summary, "1 个委派");
     assert.equal(
@@ -2087,5 +2089,76 @@ describe("foldEpisodes", () => {
       settledEpRow.steps.map((s) => s.key),
       ["th1", "task:kRun"],
     );
+  });
+
+  test("active episode with failed intermediate tool calls omits failed badge from summary while retaining steps", () => {
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 20_000 });
+    const runningTask = makeTask("k1", 5, { status: "running", completedAt: null, workMs: 0, startedAt: 18_000 });
+    const rows = build(
+      [t1],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall(
+          "c1",
+          "t1",
+          2,
+          { kind: "command", command: "rg foo", cwd: null },
+          { status: "failed", output: "exit 1" },
+        ),
+        toolCall(
+          "c2",
+          "t1",
+          3,
+          { kind: "command", command: "rg bar", cwd: null },
+          { status: "failed", output: "exit 1" },
+        ),
+        assistant("m1", "t1", 4, "先请子代理核对方案。", "commentary"),
+      ],
+      { tasks: [runningTask] },
+    );
+    const liveEp = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    assert.ok(liveEp?.kind === "episode" && liveEp.live === true && liveEp.spinning === true);
+    assert.equal(liveEp.summary, "等待委派回复");
+    assert.deepEqual(liveEp.outcomes, []);
+    const failedSteps = liveEp.steps.filter((s) => s.kind === "tool" && s.item.status === "failed");
+    assert.equal(failedSteps.length, 2);
+  });
+
+  test("settled episode omits failed tools and failed tasks from outcomes while preserving declined/interrupted outcomes and step statuses", () => {
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 25_000 });
+    const failedTask = makeTask("kFail", 4, {
+      status: "failed",
+      startedAt: 12_000,
+      completedAt: 18_000,
+      workMs: 6_000,
+      error: "boom",
+    });
+    const deniedTask = makeTask("kDenied", 5, {
+      status: "denied",
+      startedAt: 12_000,
+      completedAt: 15_000,
+      workMs: 3_000,
+    });
+    const rows = build(
+      [t1],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("cFail", "t1", 2, { kind: "command", command: "false", cwd: null }, { status: "failed" }),
+        toolCall("cInt", "t1", 3, { kind: "command", command: "sleep 10", cwd: null }, { status: "interrupted" }),
+        assistant("rFinal", "t1", 6, "已处理完毕。", "final"),
+      ],
+      { tasks: [failedTask, deniedTask] },
+    );
+    const ep = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    assert.ok(ep?.kind === "episode" && ep.live === false);
+    assert.equal(ep.summary, "用时 15 秒");
+    assert.deepEqual(ep.outcomes, [
+      { status: "declined", n: 1 },
+      { status: "interrupted", n: 1 },
+    ]);
+    const failedToolStep = ep.steps.find((s) => s.kind === "tool" && s.key === "cFail");
+    const failedTaskStep = ep.steps.find((s) => s.kind === "task" && s.task.id === "kFail");
+    assert.ok(failedToolStep?.kind === "tool" && failedToolStep.item.status === "failed");
+    assert.ok(failedTaskStep?.kind === "task" && failedTaskStep.task.status === "failed");
   });
 });

@@ -240,14 +240,13 @@ function computeEpisodeDurationMs(
 }
 
 function aggregateOutcomes(calls: readonly ToolRow[], tasks: readonly Task[]): ToolOutcome[] {
-  const counts: Record<ToolOutcome["status"], number> = { failed: 0, declined: 0, interrupted: 0 };
+  const counts: Record<ToolOutcome["status"], number> = { declined: 0, interrupted: 0 };
   for (const o of toolsOutcome(calls)) counts[o.status] += o.n;
   for (const t of tasks) {
-    if (t.status === "failed") counts.failed += 1;
-    else if (t.status === "denied") counts.declined += 1;
+    if (t.status === "denied") counts.declined += 1;
     else if (t.status === "interrupted") counts.interrupted += 1;
   }
-  const order: ToolOutcome["status"][] = ["failed", "declined", "interrupted"];
+  const order: ToolOutcome["status"][] = ["declined", "interrupted"];
   return order.filter((s) => counts[s] > 0).map((status) => ({ status, n: counts[status] }));
 }
 
@@ -732,7 +731,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
-  // Only attribute terminal task failures/denials/interruptions to the task's latest owning episode (created or followed up).
+  // Only attribute terminal task denials/interruptions to the task's latest owning episode (created or followed up).
   const ownedTaskMap = new Map<string, Task>();
   for (const t of epTasks) if (lastOwner.get(t.id) === epIndex) ownedTaskMap.set(t.id, t);
   for (const fid of ep.followupTaskIds) {

@@ -33,7 +33,10 @@ import {
 } from "../../components/index.ts";
 import { TOOLTIP_ENDING, TOOLTIP_MOTION, TOOLTIP_STARTING } from "../../components/motion.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
-import { orchestration } from "../../stores/host.ts";
+import { deferredSwitch } from "../../stores/threadSwitch.ts";
+import { hasMainList } from "../session/listActivity.ts";
+import { paletteOpen } from "../palette/actions.ts";
+import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
 import { SEEN_SINCE, seenFailures } from "../../stores/liveStripState.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import {
@@ -603,7 +606,21 @@ function ModelLine(props: { thread: Thread; parentArchived: boolean }) {
 type ThreadSidebarRow = Extract<SidebarRow, { kind: "thread" }>;
 type ThreadRowVariant = "child" | "parent" | "standaloneModel" | "leaf";
 
+const pendingId = signal<string | null>(null);
+const pending = deferredSwitch((run) => {
+  // A suspended display link may not deliver a frame (window covered or screen locked).
+  const commit = () => batch(run);
+  const frame = requestAnimationFrame(commit);
+  const timeout = setTimeout(commit, 32);
+  return () => {
+    cancelAnimationFrame(frame);
+    clearTimeout(timeout);
+  };
+}, pendingId.set);
+
 function isRowSelected(threadId: string): boolean {
+  const intent = pendingId();
+  if (intent !== null) return intent === threadId;
   const view = mainView();
   return view.kind === "thread" && view.threadId === threadId;
 }
@@ -768,12 +785,22 @@ function ThreadCard(props: {
 
   const activate = () => {
     const id = thread().id;
-    if (!parent()) return openThread(id);
-    const wasSelected = selected();
+    const view = untracked(mainView);
+    const wasSelected = view.kind === "thread" && view.threadId === id;
+    const fold = parent();
+    const expand = fold && !props.row.expanded;
+    const open = () => {
+      if (untracked(mainView) !== view || !untracked(orchestration).threads.has(id)) return;
+      batch(() => {
+        openThread(id);
+        if (fold && wasSelected) toggleThreadChildren(id);
+        else if (expand) expandThreadChildren(id);
+      });
+    };
     batch(() => {
-      openThread(id);
-      if (wasSelected) toggleThreadChildren(id);
-      else if (!props.row.expanded) expandThreadChildren(id);
+      pending.cancel();
+      if (wasSelected || hasMainList(id)) open();
+      else pending.defer(id, open);
     });
   };
 
@@ -805,8 +832,9 @@ function ThreadCard(props: {
               accessibilityLabel={primaryLabel()}
               selected={selected()}
               expanded={parent() ? props.row.expanded : undefined}
+              onPressDown={() => prefetchConversation(thread().id)}
               onPress={activate}
-              class={`${cardClass()} active:bg-sidebar-foreground/10`}
+              class={cardClass()}
               style={cardStyle()}
             >
               <View
@@ -1001,6 +1029,20 @@ function Row(props: { row: SidebarRow; first: boolean }) {
 }
 
 export function ThreadList() {
+  // Same-thread search need not change mainView. A deleted or reset target must not be reopened
+  // even if its id reappears before the scheduled frame.
+  effect(() => {
+    mainView();
+    paletteOpen();
+    cleanup(pending.cancel);
+  });
+  cleanup(
+    onOrchestrationEvent((event) => {
+      if (event.type === "thread.deleted" && event.payload.threadId === untracked(pendingId)) pending.cancel();
+    }),
+  );
+  cleanup(onOrchestrationReset(pending.cancel));
+  cleanup(deviceCache.onClear(pending.cancel));
   // A read cursor advance keeps both collections by reference.
   const completed = computed(() => sidebarActivity().unreadCompleted);
   const failed = computed(() => sidebarActivity().unreadFailed);

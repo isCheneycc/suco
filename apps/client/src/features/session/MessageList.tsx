@@ -36,14 +36,23 @@ import {
   sameModel,
 } from "../../stores/conversation.ts";
 import { createMessageRowCache, endMark, newMessageSince } from "../../stores/messageRows.ts";
-import { conversations, loadOlder, openConversation, retryConversation } from "../../stores/conversations.ts";
 import {
+  type ConversationLoad,
+  conversations,
+  loadOlder,
+  openConversation,
+  retryConversation,
+} from "../../stores/conversations.ts";
+import {
+  deviceCache,
   onOrchestrationEvent,
   onOrchestrationReset,
   liveItems,
-  liveVersionOf,
+  watchLive,
   orchestration,
 } from "../../stores/host.ts";
+import { registerMainList } from "./listActivity.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { locateStep } from "../../stores/delegations.ts";
 import { savePosition } from "../../stores/workbench.ts";
 import { shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
@@ -69,7 +78,7 @@ import {
   setToolsExpanded,
 } from "./expanded.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
-import { AssistantRow, ItemRow, LiveRow, TurnEnd } from "./Message.tsx";
+import { AssistantRow, invalidateFileMenu, ItemRow, LiveRow, TurnEnd } from "./Message.tsx";
 import { ToolGroup } from "./ToolGroup.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
@@ -366,18 +375,27 @@ function GuestHeader(props: { turn: Turn }) {
 
 const rowCache = createMessageRowCache();
 onOrchestrationReset(rowCache.clear);
+deviceCache.onClear(rowCache.clear);
 onOrchestrationEvent((event) => {
   if (event.type === "thread.deleted") rowCache.forget(event.payload.threadId);
 });
 
 /** `pane`: where it shows (the main view, or the side panel); its find bar and keys are its own. */
 export function MessageList(props: { threadId: string; pane: Pane }) {
+  const active = contentVisible();
+  if (props.pane === "main") registerMainList(props.threadId);
+  const liveVersion = signal(0);
+  effect(() => {
+    if (active()) cleanup(watchLive(props.threadId, liveVersion));
+  });
   // Tracks the thread id only: a failed load must not retry by itself when it writes its state.
   effect(() => {
     const threadId = props.threadId;
     untracked(() => openConversation(threadId));
   });
-  const load = () => conversations().get(props.threadId);
+  const load = computed<ConversationLoad | undefined>((previous: ConversationLoad | undefined) =>
+    active() ? conversations().get(props.threadId) : previous,
+  );
   const failure = () => {
     const current = load();
     return current?.status === "failed" ? current : null;
@@ -386,10 +404,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const current = load();
     return current?.status === "ready" ? current.state : null;
   });
-  const rows = computed(() => {
+  const rows = computed<ConversationRow[]>((previous: ConversationRow[] | undefined) => {
+    if (!active()) return previous ?? [];
     const current = state();
     if (!current) return [];
-    liveVersionOf(props.threadId);
+    liveVersion();
     const o = orchestration();
     const { entries, memo } = rowCache.get(current);
     const pending = o.pendingRequests.get(props.threadId);
@@ -451,24 +470,32 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
   // ⌘F and Esc reach the find bar through the pane router (`panes.ts`): the side panel's bar is not the main one's.
   let findField: InputRef | undefined;
-  registerPaneList(
-    untracked(() => props.pane),
-    {
-      find: () => {
-        if (untracked(finding) === null) finding.set({ query: "", at: 0 });
-        else findField?.focus();
+  effect(() => {
+    if (!active()) {
+      finding.set(null);
+      if (untracked(locating)?.threadId === props.threadId) locating.set(null);
+      list?.clearSelection();
+      return;
+    }
+    registerPaneList(
+      untracked(() => props.pane),
+      {
+        find: () => {
+          if (untracked(finding) === null) finding.set({ query: "", at: 0 });
+          else findField?.focus();
+        },
+        findOpen: () => finding() !== null,
+        dismissFind: () => {
+          if (untracked(finding) === null) return false;
+          finding.set(null);
+          return true;
+        },
+        toEnd: (threadId) => {
+          if (threadId === props.threadId) list?.scrollToEnd({ animated: false });
+        },
       },
-      findOpen: () => finding() !== null,
-      dismissFind: () => {
-        if (untracked(finding) === null) return false;
-        finding.set(null);
-        return true;
-      },
-      toEnd: (threadId) => {
-        if (threadId === props.threadId) list?.scrollToEnd({ animated: false });
-      },
-    },
-  );
+    );
+  });
 
   // Away from the end: past `FOLLOW_WITHIN` the list keeps what the user reads where it is instead of following (its
   // `maintainVisibleContentPosition`), and the way back shows; `far` is past `FAR` (where it shows with nothing at work).
@@ -496,6 +523,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     cleanup(() => clearTimeout(timer));
   });
   const onScroll = (e: { offset: { y: number }; contentSize: { height: number }; size: { height: number } }) => {
+    if (!active()) return;
     const distance = e.contentSize.height - e.size.height - e.offset.y;
     const isAway = distance > FOLLOW_WITHIN;
     if (restored) reading = isAway ? e.offset.y : null;
@@ -538,12 +566,34 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // the Tab says so for a block, the bar over the conversation for a message.
   const highlighted = signal<string | null>(null);
   let unhighlight: ReturnType<typeof setTimeout> | null = null;
-  cleanup(() => {
+  let scroll: ReturnType<typeof setTimeout> | undefined;
+  let generation = 0;
+  const cancelLocate = () => {
+    generation++;
+    clearTimeout(scroll);
     if (unhighlight) clearTimeout(unhighlight);
+    highlighted.set(null);
+  };
+  let opened = false;
+  effect(() => {
+    if (!active()) return;
+    cleanup(() => {
+      cancelLocate();
+      invalidateFileMenu();
+    });
+    // New lists already use initialScrollAtEnd. Only a retained main list needs a reset.
+    if (opened && untracked(locating)?.threadId !== props.threadId) {
+      away.set(false);
+      far.set(false);
+      list?.scrollToEnd({ animated: false });
+    }
+    opened = true;
   });
   effect(() => {
+    if (!active() || props.pane !== "main") return;
     const target = locating();
     if (!target || target.phase !== "loading" || target.threadId !== props.threadId) return;
+    untracked(cancelLocate);
     const step = locateStep(load(), target.ordinal);
     if (step.kind === "wait") return;
     untracked(() => {
@@ -561,10 +611,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           true,
         );
       highlighted.set(matched.key);
-      if (unhighlight) clearTimeout(unhighlight);
       unhighlight = setTimeout(() => highlighted.set(null), 2000);
       // After the list has the pages just loaded.
-      setTimeout(() => {
+      const mine = generation;
+      scroll = setTimeout(() => {
+        if (!active() || mine !== generation) return;
         const index = rows().findIndex((r) => rowContainsKey(r, key));
         if (index >= 0) list?.scrollToIndex({ index, animated: !reduceMotion(), viewPosition: 0.5 });
       }, 50);
@@ -580,6 +631,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       : { state: "loading" };
   };
   effect(() => {
+    if (!active()) return;
     const f = finding();
     const current = load();
     if (!f || f.query.trim() === "" || current?.status !== "ready") return;
@@ -631,13 +683,15 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           ref={(node) => (list = node)}
           each={rows()}
           keyExtractor={(row) => row.key}
-          estimatedItemSize={80}
+          estimatedItemSize={200}
           class="flex-1"
           contentClass="py-4"
           initialScrollAtEnd
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN }}
           onScroll={onScroll}
-          onLoadMoreAtStart={() => void loadOlder(props.threadId)}
+          onLoadMoreAtStart={() => {
+            if (active()) void loadOlder(props.threadId);
+          }}
           empty={
             <If when={orchestration().threads.get(props.threadId)?.origin === "side"}>
               <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />

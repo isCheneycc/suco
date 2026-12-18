@@ -335,8 +335,8 @@ export type ConversationRow =
       checklist: TurnChecklist;
     };
 
-/** How many of a fold's calls ended one way that is not done (`groupTools`). */
-export type ToolOutcome = { status: "failed" | "declined" | "interrupted"; n: number };
+/** How many of a fold's calls were declined or interrupted (`groupTools`; per-step failures stay in expanded rows). */
+export type ToolOutcome = { status: "declined" | "interrupted"; n: number };
 
 /**
  * `steering`: going into the running turn. `preparing`: verifying selected skills before dispatching the turn.

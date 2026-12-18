@@ -44,24 +44,21 @@ type SessionCommands = NonNullable<LiveSession["commandNames"]>;
 export const sessionCommands = signal<ReadonlyMap<string, SessionCommands>>(new Map());
 
 /**
- * Streaming text by item id. Mutated in place on each delta; each thread's version (`liveVersionOf`) ticks at
+ * Streaming text by item id. Mutated in place on each delta; each thread's version (`watchLive`) ticks at
  * most once a frame, so a view only redraws for its own thread's text.
  */
 export const liveItems = new Map<string, LiveItem>();
-const liveVersions = new Map<string, Signal<number>>();
-
-function versionSignal(threadId: string) {
-  let version = liveVersions.get(threadId);
-  if (!version) {
-    version = signal(0);
-    liveVersions.set(threadId, version);
-  }
-  return version;
-}
-
-/** Reads (and so tracks) the thread's live text version. */
-export function liveVersionOf(threadId: string): number {
-  return versionSignal(threadId)();
+// A hidden native list keeps its rows but drops this subscription. Deltas still accumulate
+// in liveItems so reactivation reads the latest text without replaying every frame.
+const liveVersions = new Map<string, Set<Signal<number>>>();
+export function watchLive(threadId: string, version: Signal<number>) {
+  const listeners = liveVersions.get(threadId) ?? new Set<Signal<number>>();
+  listeners.add(version);
+  liveVersions.set(threadId, listeners);
+  return () => {
+    listeners.delete(version);
+    if (!listeners.size && liveVersions.get(threadId) === listeners) liveVersions.delete(threadId);
+  };
 }
 
 const LIVE_FLUSH_MS = 16;
@@ -70,15 +67,15 @@ const touched = new Set<string>();
 /** Marks threads whose live text changed; `null`: all of them (the whole live state was replaced). */
 function touchLive(threadId: string | null) {
   if (threadId === null) for (const id of liveVersions.keys()) touched.add(id);
-  else touched.add(threadId);
+  else if (liveVersions.has(threadId)) touched.add(threadId);
+  if (!touched.size) return;
   liveFlush ??= setTimeout(() => {
     liveFlush = null;
     const ids = [...touched];
     touched.clear();
     batch(() => {
       for (const id of ids) {
-        const version = versionSignal(id);
-        version.set(version() + 1);
+        for (const version of liveVersions.get(id) ?? []) version.set(version() + 1);
       }
     });
   }, LIVE_FLUSH_MS);
