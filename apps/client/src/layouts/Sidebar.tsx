@@ -1,10 +1,11 @@
-// The sidebar: collapse, update (when available), new conversation and quota in the top bar, then the
-// session list with its view (in the user's groups, or by project) to pick once there is a group.
+// The sidebar: collapse, update (when available), new conversation and quota in the top bar, then a slim
+// list header (view switcher once a group exists, otherwise "Projects", plus "Add Project…") above the list.
 import { uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
 import { Text, View } from "nsh";
 import { Button } from "nsh/base";
 import { ErrorState, Hint, Icon, IconButton } from "../components/index.ts";
+import { openAddProject } from "../features/projects/actions.ts";
 import { QuotaButton } from "../features/quota/QuotaButton.tsx";
 import { withShortcut } from "../platform/shortcuts.ts";
 import { controlsInset } from "../platform/windowControls.ts";
@@ -32,26 +33,46 @@ const MODES: readonly { id: SidebarMode; label: () => string }[] = [
   { id: "byProject", label: () => t("sidebar.byProject") },
 ];
 
-/** The list's view, shown while there is a group to list: without one both views are the same. */
-function ModeSwitch() {
+/** Slim header above the session list: view switcher once a group exists (otherwise "Projects") and "Add Project…". */
+function ListHeader() {
   return (
-    <View class="flex-row items-center gap-1 px-4 pt-2">
-      <Each of={MODES}>
-        {(mode) => (
-          <Button
-            accessibilityLabel={mode().label()}
-            selected={sidebarMode() === mode().id}
-            onPress={() => setSidebarMode(mode().id)}
-            class="group min-h-6 items-center justify-center rounded-md px-2 hover:bg-sidebar-accent selected:bg-sidebar-accent"
-          >
-            <Text
-              class={`${uiText("xs")} text-faint group-hover:text-muted-foreground group-selected:text-sidebar-foreground`}
-            >
-              {mode().label()}
-            </Text>
-          </Button>
-        )}
-      </Each>
+    <View class="shrink-0 flex-row items-center justify-between gap-2 pl-2.5 pr-3 pt-1 pb-0.5">
+      <If
+        when={orchestration().groups.size > 0}
+        else={
+          <Text class={`min-w-0 shrink line-clamp-1 px-2 ${uiText("xs")} text-faint`}>{t("sidebar.projects")}</Text>
+        }
+      >
+        <View class="min-w-0 flex-row items-center gap-1">
+          <Each of={MODES}>
+            {(mode) => (
+              <Button
+                accessibilityLabel={mode().label()}
+                selected={sidebarMode() === mode().id}
+                onPress={() => setSidebarMode(mode().id)}
+                class="group min-h-6 min-w-0 shrink items-center justify-center rounded-md px-2 hover:bg-sidebar-accent selected:bg-sidebar-accent"
+              >
+                <Text
+                  class={`line-clamp-1 ${uiText("xs")} text-faint group-hover:text-muted-foreground group-selected:text-sidebar-foreground`}
+                >
+                  {mode().label()}
+                </Text>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+      <IconButton
+        icon="folderPlus"
+        size="xs"
+        iconSize={16}
+        label={t("common.addProject")}
+        tooltip
+        tooltipPlacement="bottom"
+        tooltipAlign="end"
+        onPress={() => openAddProject()}
+        class="hover:bg-sidebar-accent hover:text-sidebar-foreground"
+      />
     </View>
   );
 }
@@ -108,10 +129,8 @@ export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }
           </If>
         }
       >
+        <ListHeader />
         <If when={!empty()} else={<Hint text={t("sidebar.emptySessions")} class="px-4 py-3" />}>
-          <If when={orchestration().groups.size > 0}>
-            <ModeSwitch />
-          </If>
           <ThreadList />
         </If>
         <If when={archivedCount() > 0}>

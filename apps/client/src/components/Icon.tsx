@@ -65,6 +65,8 @@ import fileText12 from "../../assets/icons/ui/12/file-text.svg";
 import fileText16 from "../../assets/icons/ui/16/file-text.svg";
 import folder12 from "../../assets/icons/ui/12/folder.svg";
 import folder16 from "../../assets/icons/ui/16/folder.svg";
+import folderPlus12 from "../../assets/icons/ui/12/folder-plus.svg";
+import folderPlus16 from "../../assets/icons/ui/16/folder-plus.svg";
 import folderWrite12 from "../../assets/icons/ui/12/folder-write.svg";
 import folderWrite16 from "../../assets/icons/ui/16/folder-write.svg";
 import gauge12 from "../../assets/icons/ui/12/gauge.svg";
@@ -195,6 +197,7 @@ const ICONS_12 = {
   fileMedia: fileMedia12,
   fileText: fileText12,
   folder: folder12,
+  folderPlus: folderPlus12,
   folderWrite: folderWrite12,
   gauge: gauge12,
   gear: gear12,
@@ -278,6 +281,7 @@ const ICONS_16 = {
   fileMedia: fileMedia16,
   fileText: fileText16,
   folder: folder16,
+  folderPlus: folderPlus16,
   folderWrite: folderWrite16,
   gauge: gauge16,
   gear: gear16,
