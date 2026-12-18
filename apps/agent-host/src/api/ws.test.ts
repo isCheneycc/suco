@@ -56,7 +56,7 @@ describe("websocket gateway", () => {
     const early = await socket.next();
     assert.equal(early.type === "error" && early.error.code, "not_ready");
 
-    socket.send({ type: "hello", minProtocolVersion: 41, maxProtocolVersion: 41 });
+    socket.send({ type: "hello", minProtocolVersion: 42, maxProtocolVersion: 42 });
     const refusal = await socket.next();
     assert.equal(refusal.type === "error" && refusal.error.code, "host_too_old");
     assert.equal((await socket.closed).code, CloseCode.protocolMismatch);
@@ -98,13 +98,13 @@ describe("websocket gateway", () => {
     socket.send({
       type: "hello",
       minProtocolVersion: 20,
-      maxProtocolVersion: 40,
+      maxProtocolVersion: 41,
       expectedEnvironmentId: host.environmentId,
       clientPlatform: "desktop",
     });
     assert.deepEqual(await socket.next(), {
       type: "welcome",
-      protocolVersion: 40,
+      protocolVersion: 41,
       mode: "hosted",
       hostPid: process.pid,
       environmentId: host.environmentId,
@@ -426,20 +426,12 @@ describe("providers stream", () => {
           hasUpdate: currentVersion !== "0.177.0",
           canUpdate: true,
           installKind: "npm-prefix",
-          updateCommand: "npm install --prefix /x @openai/codex@latest",
           reason: null,
           checkedAt: 100,
           error: null,
         }),
-        inspect: async () => ({
-          resolvedPath: "/x/node_modules/@openai/codex/bin/codex.js",
-          installKind: "npm-prefix",
-          canUpdate: true,
-          updateCommand: "npm install --prefix /x @openai/codex@latest",
-          reason: null,
-          exec: { command: "npm", args: ["install", "--prefix", "/x", "@openai/codex@latest"] },
-        }),
-        runUpdate: async () => {
+        runUpdate: async (_provider: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+          await tx.drain();
           version = "0.177.0";
         },
       },
@@ -452,10 +444,11 @@ describe("providers stream", () => {
     assert.ok(checked.type === "response");
     assert.equal((checked.result as { update?: { hasUpdate?: boolean } }[])[0]?.update?.hasUpdate, true);
 
-    const updated = await socket.request("providers.update", { provider: "codex" });
-    assert.ok(updated.type === "response");
-    assert.equal((updated.result as { currentVersion: string | null }).currentVersion, "0.177.0");
-
+    const updated = await socket.request("providers.installRuntime", {
+      provider: "codex",
+      requestId: crypto.randomUUID(),
+    });
+    assert.equal(updated.type, "responseError", "non-desktop socket cannot install");
     // Ready provider: providers.refreshQuota refreshes quota cleanly without re-running full detect/discover.
     const quotaRes = await socket.request("providers.refreshQuota", { provider: "codex" });
     assert.ok(quotaRes.type === "response");

@@ -1,3 +1,4 @@
+import type { ProviderRuntimeSpec, RuntimeLaunchSpec } from "../runtimes/contract.ts";
 import type { DetectionResult } from "./detection.ts";
 import type {
   AssistantMessagePhase,
@@ -87,12 +88,14 @@ export function lowestEffort(model: ModelInfo | undefined): Effort | null {
 }
 
 export interface CliDetectionOptions {
-  configuredPath?: string | null;
+  launch?: RuntimeLaunchSpec | null;
   /** Close idle sessions and the shared process before changing executables. */
   beforeSwitch?: () => Promise<void>;
 }
 
 export interface HarnessAdapter {
+  readonly runtime?: ProviderRuntimeSpec;
+  login?(input: { executable: string; signal: AbortSignal; authorize: () => void }): Promise<void>;
   readonly provider: ProviderId;
   /** Human-readable provider name shown in the UI (e.g. `"Codex"`, `"Claude"`). */
   readonly displayName: string;

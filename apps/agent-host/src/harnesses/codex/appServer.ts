@@ -27,6 +27,7 @@ export type ServerRequestHandler = (request: ServerRequest) => Promise<unknown>;
 
 export interface AppServerOptions {
   executable: string;
+  argsPrefix?: readonly string[];
   env: NodeJS.ProcessEnv;
   processes: ProcessSupervisor;
   log: Log;
@@ -86,7 +87,7 @@ export class CodexAppServer {
   static async start(options: AppServerOptions): Promise<CodexAppServer> {
     const process = options.processes.spawn({
       command: options.executable,
-      args: ["app-server"],
+      args: [...(options.argsPrefix ?? []), "app-server"],
       label: "codex app-server",
       env: options.env,
       stdio: ["pipe", "pipe", "pipe"],

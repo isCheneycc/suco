@@ -1,3 +1,4 @@
+import { antigravityRuntime } from "../runtimeSpecs.ts";
 // Antigravity harness adapter over one shared `agy acp` process.
 import type { DetectionResult } from "../detection.ts";
 import {
@@ -52,7 +53,8 @@ import {
   SteerRejected,
   type TurnInput,
 } from "../contract.ts";
-import { antigravityCommand } from "../cliUpdates.ts";
+import { antigravityCommand } from "./commands.ts";
+import { createCliLogin } from "../login.ts";
 import { atLeastAsStrict } from "../permissions.ts";
 import {
   ACP_SERVER_REQUEST_HANDLED,
@@ -154,6 +156,8 @@ interface PendingAcpComplete {
 }
 
 export class AntigravityAdapter implements HarnessAdapter {
+  readonly runtime;
+  readonly login;
   readonly provider = "antigravity" as const;
   readonly displayName = "Antigravity";
   setup = {
@@ -210,6 +214,8 @@ export class AntigravityAdapter implements HarnessAdapter {
   private discoverEpoch = 0;
   constructor(options: AntigravityAdapterOptions) {
     this.#options = options;
+    this.login = createCliLogin(options.processes, { shellPath: options.path, environment: cleanAntigravityEnv });
+    this.runtime = antigravityRuntime({ ...options, now: options.now ?? Date.now });
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
     this.#executable = options.executableOverride ?? null;
@@ -269,7 +275,7 @@ export class AntigravityAdapter implements HarnessAdapter {
         path: this.#options.path,
         now: this.#now,
       },
-      options?.configuredPath,
+      options?.launch?.command,
     );
     const resolved = executable ? await realpath(executable).catch(() => executable) : null;
     const version = "version" in status ? status.version : null;
@@ -290,7 +296,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     };
     this.#version = version;
     this.#ready = status.state === "ready";
-    this.#configuredPath = options?.configuredPath ?? null;
+    this.#configuredPath = options?.launch?.source === "system" ? null : (options?.launch?.command ?? null);
     this.#executable = executable;
     return status;
   }

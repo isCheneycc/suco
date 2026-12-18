@@ -10,7 +10,8 @@ import {
   type ProviderUpdateInfo,
   type Quota,
   type RuleFile,
-  type RpcParams,
+  type ProviderRuntimePreference,
+  type RuntimeProgress,
   type RpcResult,
 } from "@suco/protocol";
 import { StructuredHostError } from "../errors.ts";
@@ -20,12 +21,22 @@ import { SkillCatalog } from "../skills/catalog.ts";
 import type { SkillDescriptor, SkillDiscovery } from "../skills/contract.ts";
 import { hashNativeSkillIdentity } from "../skills/identity.ts";
 import { SkillResolver } from "../skills/resolver.ts";
-import { setupDiagnostic, type AntigravitySetup } from "./antigravity/setup.ts";
-import { isNewerVersion, type ProviderCliUpdater } from "./cliUpdates.ts";
+import type { RuntimeUpdater, RuntimeResolver, RuntimeLaunchSpec, RuntimeAction } from "../runtimes/contract.ts";
+import { isNewerVersion } from "../runtimes/semver.ts";
 import { publicStatus } from "./detection.ts";
 import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRecovery.ts";
 import type { HarnessAdapter } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
+
+function detectedCommand(
+  adapter: HarnessAdapter,
+  runtime: NonNullable<ProviderSnapshot["runtime"]>,
+  version: string | null,
+) {
+  return version && runtime.executable && (runtime.source === "system" || runtime.source === "custom")
+    ? (adapter.runtime?.manualUpgrade?.(runtime.executable) ?? null)
+    : null;
+}
 
 export interface ProviderRegistryOptions {
   log: Log;
@@ -39,14 +50,15 @@ export interface ProviderRegistryOptions {
   updateCheckIntervalMs?: number;
   /** Providers initially disabled in settings; their CLIs are not started at boot. */
   disabledProviders?: readonly ProviderId[];
-  setupAntigravity?: AntigravitySetup;
+  resolver?: RuntimeResolver;
+  activate?: (provider: ProviderId) => void;
   setupTimeoutMs?: number;
-  antigravityCliPath?: string | null;
+  providerRuntimes?: Record<string, ProviderRuntimePreference>;
   invalidateShellPath?: () => void;
   /** Drains idle sessions and rejects if a turn is active. */
   beforeCliSwitch?: (provider: ProviderId) => Promise<void>;
   /** Checks upstream CLI versions and executes safe in-place CLI updates. */
-  updater?: ProviderCliUpdater;
+  updater?: RuntimeUpdater;
   /** Static table of official default reasoning efforts injected for models whose provider API omits them. */
   knownModelDefaults?: Readonly<Record<string, Effort>>;
   /** Short TTL (ms) for `SkillCatalog` workspace baselines (defaults to 5_000). */
@@ -151,20 +163,25 @@ export class ProviderRegistry {
   readonly #quotaIntervalMs: number;
   readonly #autoCheckUpdates: boolean;
   readonly #updateCheckIntervalMs: number;
-  readonly #updater: ProviderCliUpdater | null;
+  readonly #updater: RuntimeUpdater | null;
   readonly #invalidateShellPath: ProviderRegistryOptions["invalidateShellPath"];
   readonly #beforeCliSwitch: ProviderRegistryOptions["beforeCliSwitch"];
   readonly #reloadingPath = new Set<ProviderId>();
-  #antigravityCliPath: string | null;
-  #changingAntigravityPath = false;
-  readonly #setupAntigravity?: AntigravitySetup;
+  #preferences: Record<string, ProviderRuntimePreference>;
+  readonly #resolver?: RuntimeResolver;
+  readonly #activate?: ProviderRegistryOptions["activate"];
+  readonly #leases = new Map<string, () => void>();
+  readonly #changing = new Set<string>();
   readonly #setupTimeoutMs: number;
-  #setup: {
-    owner: string;
-    requestId: string;
-    abort: AbortController;
-    pending: Promise<RpcResult<"providers.setup">>;
-  } | null = null;
+  readonly #operations = new Map<
+    string,
+    {
+      owner: string;
+      requestId: string;
+      abort: AbortController;
+      pending: Promise<RpcResult<"providers.installRuntime">>;
+    }
+  >();
   readonly #knownModelDefaults: Readonly<Record<string, Effort>>;
   #timer: NodeJS.Timeout | null = null;
   #updateTimer: NodeJS.Timeout | null = null;
@@ -234,9 +251,10 @@ export class ProviderRegistry {
     this.#updater = options.updater ?? null;
     this.#invalidateShellPath = options.invalidateShellPath;
     this.#beforeCliSwitch = options.beforeCliSwitch;
-    this.#antigravityCliPath = options.antigravityCliPath ?? null;
-    this.#setupAntigravity = options.setupAntigravity;
-    this.#setupTimeoutMs = options.setupTimeoutMs ?? 180_000;
+    this.#preferences = options.providerRuntimes ?? {};
+    this.#resolver = options.resolver;
+    this.#activate = options.activate;
+    this.#setupTimeoutMs = options.setupTimeoutMs ?? 480000;
     this.#knownModelDefaults = options.knownModelDefaults ?? KNOWN_MODEL_DEFAULT_EFFORTS;
     this.skills = new SkillCatalog({ ttlMs: options.skillCacheTtlMs, now: this.#now });
     this.skillResolver = new SkillResolver(this.skills);
@@ -269,6 +287,20 @@ export class ProviderRegistry {
       this.#snapshots.set(adapter.provider, {
         provider: adapter.provider,
         displayName: adapter.displayName,
+        runtime: adapter.runtime
+          ? {
+              mode: this.#preferences[adapter.provider]?.mode ?? "auto",
+              source: null,
+              managedSupported: !!adapter.runtime.distribution,
+              updateCommand: null,
+              loginSupported: !!adapter.login,
+              customNames: [...(adapter.runtime.customNames ?? adapter.runtime.systemBinaryNames)],
+              executable: null,
+              managedVersion: null,
+              previousVersion: null,
+              progress: null,
+            }
+          : undefined,
         setup: adapter.setup ?? null,
         status: { state: "checking" },
         executable: null,
@@ -341,10 +373,12 @@ export class ProviderRegistry {
       this.#bumpUpdateEpoch(provider);
       this.#supersedeQuotaInFlight(provider);
     }
-    this.#setup?.abort.abort("cancelled");
-    await this.#setup?.pending;
+    for (const op of this.#operations.values()) op.abort.abort("cancelled");
+    await Promise.allSettled([...this.#operations.values()].map((op) => op.pending));
     await Promise.allSettled(this.#inFlight.values());
     await Promise.allSettled([...this.#adapters.values()].map((a) => a.close()));
+    for (const release of this.#leases.values()) release();
+    this.#leases.clear();
   }
 
   adapter(provider: ProviderId): HarnessAdapter | undefined {
@@ -369,11 +403,13 @@ export class ProviderRegistry {
   }
 
   isUpdating(provider: ProviderId): boolean {
-    return this.#updating.has(provider) || (provider === "antigravity" && this.#changingAntigravityPath);
+    return this.#updating.has(provider) || this.#changing.has(provider);
   }
 
-  #configuredPath(provider: ProviderId): string | null {
-    return provider === "antigravity" ? this.#antigravityCliPath : null;
+  validatePreference(provider: string, pref: ProviderRuntimePreference) {
+    if (this.isUpdating(provider) || this.#operations.has(provider)) throw this.updatingHostError(provider);
+    if (!this.#resolver) throw new Error("Missing runtime resolver");
+    this.#resolver.validate(provider, pref);
   }
 
   providerName(provider: ProviderId): string {
@@ -411,7 +447,7 @@ export class ProviderRegistry {
   async setDisabledProviders(
     ids: readonly ProviderId[],
     options: {
-      antigravityCliPath?: string | null;
+      providerRuntimes?: Record<string, ProviderRuntimePreference>;
       refreshEnabled?: boolean;
       beforeCloseAdapter?: (provider: ProviderId) => Promise<void>;
       canCloseAdapter?: (provider: ProviderId) => boolean;
@@ -420,36 +456,44 @@ export class ProviderRegistry {
     const next = new Set(ids);
     const newlyDisabled: ProviderId[] = [];
     const newlyEnabled: ProviderId[] = [];
-    const pathChanged =
-      options.antigravityCliPath !== undefined && options.antigravityCliPath !== this.#antigravityCliPath;
-    if (pathChanged) {
-      this.#antigravityCliPath = options.antigravityCliPath ?? null;
-      this.#autoChecked.delete("antigravity");
-      if (this.#adapters.has("antigravity")) {
-        // Prevent a new turn or an update from using the previous binary while detection is pending.
-        this.#changingAntigravityPath = this.#started && !next.has("antigravity") && options.refreshEnabled !== false;
-        this.#update("antigravity", {
+    const previous = this.#preferences;
+    if (options.providerRuntimes) this.#preferences = options.providerRuntimes;
+    for (const provider of this.#adapters.keys()) {
+      const was = this.#disabled.has(provider);
+      const nowDisabled = next.has(provider);
+      const changed = !isDeepStrictEqual(
+        previous[provider] ?? { mode: "auto" },
+        this.#preferences[provider] ?? { mode: "auto" },
+      );
+      if (changed) {
+        this.#autoChecked.delete(provider);
+        if (this.#started && !nowDisabled && options.refreshEnabled !== false) this.#changing.add(provider);
+        const runtime = this.snapshot(provider)?.runtime;
+        this.#update(provider, {
           status: { state: "checking" },
           executable: null,
           update: null,
           setup: null,
           ...EMPTY_CATALOG,
+          runtime: runtime
+            ? {
+                ...runtime,
+                mode: this.#preferences[provider]?.mode ?? "auto",
+                source: null,
+                executable: null,
+                updateCommand: null,
+              }
+            : undefined,
         });
       }
-    }
-    for (const provider of this.#adapters.keys()) {
-      const was = this.#disabled.has(provider);
-      const nowDisabled = next.has(provider);
       if (!was && nowDisabled) newlyDisabled.push(provider);
-      else if (!nowDisabled && (was || (pathChanged && provider === "antigravity"))) newlyEnabled.push(provider);
+      else if (!nowDisabled && (was || changed)) newlyEnabled.push(provider);
     }
     this.#disabled.clear();
     for (const id of next) this.#disabled.add(id);
     for (const provider of newlyDisabled) {
-      if (provider === "antigravity") {
-        this.#changingAntigravityPath = false;
-        this.#setup?.abort.abort("cancelled");
-      }
+      this.#changing.delete(provider);
+      this.#operations.get(provider)?.abort.abort("cancelled");
       this.#autoChecked.delete(provider);
     }
     for (const provider of [...newlyDisabled, ...newlyEnabled]) {
@@ -584,33 +628,71 @@ export class ProviderRegistry {
         if (!silent) {
           this.#update(provider, {
             status: { state: "checking" },
+            ...(before.runtime ? { runtime: { ...before.runtime, updateCommand: null } } : {}),
             discoveryError: null,
             ...(before.models?.length === 0 ? { models: null } : {}),
           });
         }
-        const result = await adapter.detect({
-          configuredPath: this.#configuredPath(provider),
-          beforeSwitch: async () => {
-            if (!stillCurrent()) throw new Error("CLI detection superseded");
-            // Block new turns while detaching sessions from the old shared server.
-            const locked = this.#updating.has(provider);
-            this.#updating.add(provider);
-            try {
+        let launch: RuntimeLaunchSpec | null | undefined;
+        let runtime = this.snapshot(provider)?.runtime;
+        let result: import("./detection.ts").DetectionResult;
+        try {
+          if (adapter.runtime && this.#resolver && runtime) {
+            const pref = this.#preferences[provider] ?? { mode: "auto" };
+            if (this.#changing.has(provider) && !options.allowWhileUpdating) {
               await this.#beforeCliSwitch?.(provider);
               await adapter.close();
-            } finally {
-              if (!locked) this.#updating.delete(provider);
             }
-          },
-        });
+            if (!stillCurrent()) return this.#snapshots.get(provider)!;
+            launch = await this.#resolver.resolve(provider, pref);
+            if (!stillCurrent()) return this.#snapshots.get(provider)!;
+            const release = launch?.source === "managed" ? this.#resolver.lease(provider, launch) : null;
+            this.#leases.get(provider)?.();
+            this.#leases.delete(provider);
+            if (release) this.#leases.set(provider, release);
+            runtime = {
+              ...runtime,
+              mode: pref.mode,
+              source: launch?.source ?? null,
+              executable: launch?.displayPath ?? null,
+              ...this.#resolver.installed(provider),
+            };
+          }
+          result = await adapter.detect({
+            launch,
+            beforeSwitch: async () => {
+              if (!stillCurrent()) throw new Error("CLI detection superseded");
+              // Block new turns while detaching sessions from the old shared server.
+              const locked = this.#updating.has(provider);
+              this.#updating.add(provider);
+              try {
+                await this.#beforeCliSwitch?.(provider);
+                await adapter.close();
+              } finally {
+                if (!locked) this.#updating.delete(provider);
+              }
+            },
+          });
+        } catch (error) {
+          result = { state: "error", at: this.#now(), message: message(error) };
+          if (runtime) runtime = { ...runtime, source: null, executable: null };
+        }
         const status = publicStatus(result);
-        const executable = statusExecutable(status, adapter);
+        const executable = runtime ? runtime.executable : statusExecutable(status, adapter);
         if (!stillCurrent()) {
           const current = this.#snapshots.get(provider)!;
           finishQuotaStage(current);
           return current;
         }
-        if (provider === "antigravity") this.#changingAntigravityPath = false;
+        this.#changing.delete(provider);
+        // The visible symlink and CLI version can both stay the same across a Node switch.
+        // Rebind locally on every detection, never as part of an async upstream response.
+        if (runtime)
+          runtime = {
+            ...runtime,
+            progress: this.snapshot(provider)?.runtime?.progress ?? null,
+            updateCommand: detectedCommand(adapter, runtime, statusVersion(status)),
+          };
         if (result.state === "error" && result.transient) {
           this.#recovery.failed(provider, this.#updating.has(provider));
         } else {
@@ -648,6 +730,7 @@ export class ProviderRegistry {
           }
           const next = this.#update(provider, {
             status,
+            runtime,
             executable,
             ...(clearUpdate ? { update: null } : {}),
             setup: adapter.setup ?? null,
@@ -666,6 +749,7 @@ export class ProviderRegistry {
           before.status.state === "ready" && before.status.account?.label !== status.account?.label;
         this.#update(provider, {
           status,
+          runtime,
           executable,
           setup: adapter.setup ?? null,
           ...(installChanged || accountChanged ? EMPTY_CATALOG : {}),
@@ -737,8 +821,7 @@ export class ProviderRegistry {
   ): Promise<ProviderSnapshot | undefined> {
     const adapter = this.#adapters.get(provider);
     const snapshot = this.#snapshots.get(provider);
-    if (!adapter || !snapshot || !this.#updater || this.#configuredPath(provider) || this.isUpdating(provider))
-      return snapshot;
+    if (!adapter || !snapshot || !this.#updater || this.isUpdating(provider)) return snapshot;
     if (this.#stopped || this.#disabled.has(provider)) return snapshot;
     const probeLocal = options.probeLocal !== false;
     const baselineVersion = statusVersion(snapshot.status);
@@ -825,6 +908,15 @@ export class ProviderRegistry {
         ) {
           return this.#snapshots.get(provider);
         }
+        const local = this.snapshot(provider);
+        if (local?.runtime && local.status.state !== "checking") {
+          const command =
+            probe.state === "ok" && probe.executable === local.runtime.executable
+              ? detectedCommand(adapter, local.runtime, probe.version)
+              : null;
+          if (command !== local.runtime.updateCommand)
+            this.#update(provider, { runtime: { ...local.runtime, updateCommand: command } });
+        }
         if (probe.state === "error") {
           this.#log(`quiet version probe for ${provider} failed: ${probe.message}`);
           if (!entry.reportErrors) return this.#snapshots.get(provider);
@@ -871,7 +963,12 @@ export class ProviderRegistry {
 
       let update: ProviderUpdateInfo;
       try {
-        update = await this.#updater!.check(provider, checkedVersion, checkedExec);
+        update = await this.#updater!.check(
+          provider,
+          checkedVersion,
+          checkedExec,
+          this.snapshot(provider)?.runtime?.source ?? null,
+        );
       } catch (error) {
         if (!entry.reportErrors) {
           this.#log(`quiet update check for ${provider} failed`, error);
@@ -931,14 +1028,7 @@ export class ProviderRegistry {
       targets.map(async (id) => {
         if (this.#disabled.has(id) || this.isUpdating(id)) return;
         const refreshed = await this.refresh(id, { skipAutoUpdateCheck: true, reloadPath: true });
-        if (
-          this.#stopped ||
-          this.#disabled.has(id) ||
-          this.#updating.has(id) ||
-          !this.#updater ||
-          this.#configuredPath(id)
-        )
-          return;
+        if (this.#stopped || this.#disabled.has(id) || this.#updating.has(id) || !this.#updater) return;
         const updateEpoch = this.#updateEpoch(id);
         const baselineVersion = statusVersion(refreshed.status);
         const baselineExec = refreshed.executable ?? statusExecutable(refreshed.status, this.#adapters.get(id));
@@ -954,207 +1044,145 @@ export class ProviderRegistry {
     return this.snapshots();
   }
 
-  disconnectSetup(owner: string): void {
-    if (this.#setup?.owner === owner) this.#setup.abort.abort("cancelled");
+  disconnectSetup(owner: string) {
+    for (const op of this.#operations.values()) if (op.owner === owner) op.abort.abort("cancelled");
   }
 
-  /** Shares the update lock so settings, CLI updates and new turns cannot race an interactive setup. */
-  async setup(
-    { provider, action, requestId }: RpcParams<"providers.setup">,
-    owner: string,
-    guard: Pick<ProviderUpdateGuard, "authorize" | "activeTurns">,
-  ): Promise<RpcResult<"providers.setup">> {
-    const result = (outcome: RpcResult<"providers.setup">["outcome"]) => ({
-      outcome,
-      snapshot: this.#snapshots.get(provider)!,
-    });
+  async updateProvider(
+    provider: string,
+    guard: ProviderUpdateGuard,
+    action: RuntimeAction | "login" | "cancel" = "install",
+    owner = "",
+    requestId = "",
+  ): Promise<RpcResult<"providers.installRuntime">> {
+    const adapter = this.adapter(provider);
+    if (!adapter) throw new Error("Unknown provider");
+    const before = this.snapshot(provider)!;
+    const previousVersion = statusVersion(before.status);
+    const result = (outcome: RpcResult<"providers.installRuntime">["outcome"]) => {
+      const snapshot = this.snapshot(provider)!;
+      return { snapshot, previousVersion, currentVersion: statusVersion(snapshot.status), outcome };
+    };
+    const running = this.#operations.get(provider);
     if (action === "cancel") {
-      if (this.#setup?.owner !== owner || this.#setup.requestId !== requestId) return result("failed");
-      this.#setup.abort.abort("cancelled");
-      return this.#setup.pending;
+      if (!running || owner !== running.owner || requestId !== running.requestId) return result("failed");
+      running.abort.abort("cancelled");
+      return running.pending;
     }
-    const setup = this.#setupAntigravity;
-    if (!setup || this.#disabled.has(provider) || this.#stopped) return result("failed");
-    if (this.isUpdating(provider) || guard.activeTurns()) return result("busy");
-    this.#updating.add(provider);
-    this.#recovery.pause(provider);
-    this.#bumpUpdateEpoch(provider);
+    if (this.#disabled.has(provider)) throw this.disabledHostError(provider);
+    if (this.isUpdating(provider) || running) throw this.updatingHostError(provider);
+    if (
+      (action === "login" ? !adapter.login : !this.#updater) ||
+      ((action === "update" || action === "rollback") && before.runtime?.source !== "managed")
+    )
+      throw new StructuredHostError("provider_update_unavailable", "CLI operation unavailable");
     const abort = new AbortController();
-    const { signal } = abort;
-    const timer = setTimeout(() => abort.abort("timeout"), this.#setupTimeoutMs);
-    // A passive preflight may include an unrelated discovery. Cancelling must not wait for its deadline.
-    const aborted = new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-    });
+    const signal = abort.signal;
     const authorize = () => {
       signal.throwIfAborted();
       guard.authorize?.();
-      if (this.#stopped || this.#disabled.has(provider) || guard.activeTurns())
-        throw new Error("Setup no longer allowed");
-    };
-    const refresh = async () => {
-      authorize();
-      const next = await Promise.race([
-        this.refresh(provider, { allowWhileUpdating: true, reloadPath: true }),
-        aborted,
-      ]);
-      authorize();
-      return next;
-    };
-    const pending = (async () => {
-      let attempted = false;
-      try {
-        await Promise.race([this.#inFlight.get(provider), aborted]);
-        const before = await refresh();
-        const installed = (snapshot: ProviderSnapshot) =>
-          snapshot.status.state === "ready" || (action === "install" && snapshot.status.state === "not_logged_in");
-        if (installed(before)) return result("success");
-        if (action === "install") {
-          if (this.#antigravityCliPath || before.status.state !== "not_installed") return result("failed");
-        } else if (before.status.state !== "not_logged_in" || !before.executable) {
-          return result("failed");
-        }
-        attempted = true;
-        await setup({ action, executable: before.executable ?? null, signal, authorize });
-        const after = await refresh();
-        const sameTarget = action === "install" || after.executable === before.executable;
-        return result(sameTarget && installed(after) ? "success" : "failed");
-      } catch (error) {
-        // Installation or login can have committed before a failure or cancellation. Refresh passively
-        // in the background, without holding the caller open beyond the cancellation/timeout.
-        if (attempted && !this.#stopped && !this.#disabled.has(provider) && !this.#inFlight.has(provider)) {
-          void this.refresh(provider, { allowWhileUpdating: true, reloadPath: true });
-        }
-        if (signal.aborted) return result(signal.reason === "timeout" ? "timeout" : "cancelled");
-        // Never record login output, browser URLs or credentials.
-        this.#log(`Antigravity ${action} failed`, setupDiagnostic(error));
-        return result("failed");
-      } finally {
-        clearTimeout(timer);
-        this.#setup = null;
-        this.#updating.delete(provider);
-        this.#recovery.resume(provider);
-        if (!this.#stopped && !this.#disabled.has(provider) && this.snapshot(provider)?.status.state === "checking") {
-          void this.refresh(provider);
-        }
-      }
-    })();
-    this.#setup = { owner, requestId, abort, pending };
-    return pending;
-  }
-
-  /**
-   * Updates one provider's CLI in place when its install source supports safe updating.
-   * Acquires `#updating` synchronously before any await so new turns and RPCs are blocked while draining and updating (R1-2).
-   */
-  async updateProvider(
-    provider: ProviderId,
-    guard: ProviderUpdateGuard,
-  ): Promise<{ snapshot: ProviderSnapshot; previousVersion: string | null; currentVersion: string | null }> {
-    const adapter = this.#adapters.get(provider);
-    if (!adapter) throw new Error(`provider ${provider} is not configured on this Host`);
-    if (this.#disabled.has(provider)) throw this.disabledHostError(provider);
-    if (!this.#updater || this.#configuredPath(provider)) {
-      throw new StructuredHostError("provider_update_unavailable", "此 Host 未启用提供方 CLI 更新功能");
-    }
-    const name = this.providerName(provider);
-    if (this.isUpdating(provider)) {
-      throw new StructuredHostError("provider_update_in_progress", `${name} 正在更新中，请稍候`, { name });
-    }
-
-    // Refuse immediately when turns are already active BEFORE bumping epoch, so an in-flight refresh keeps settling (R2-1).
-    const activeBeforeLock = guard.activeTurns();
-    if (activeBeforeLock > 0) {
-      throw new StructuredHostError(
-        "provider_update_active_sessions",
-        `当前有 ${activeBeforeLock} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
-        { name, count: activeBeforeLock },
-      );
-    }
-
-    // Hold the per-provider update lock synchronously before any await so no new turn can open during drain/update.
-    this.#updating.add(provider);
-    this.#recovery.pause(provider);
-    this.#bumpEpoch(provider);
-    this.#bumpUpdateEpoch(provider);
-    this.#supersedeQuotaInFlight(provider);
-    try {
-      // Wait for any in-flight refresh to exit before inspecting or closing the adapter.
-      const prevRefresh = this.#inFlight.get(provider);
-      if (prevRefresh) await prevRefresh.catch(() => {});
-
-      const running = guard.activeTurns();
-      if (running > 0) {
+      if (this.#stopped || this.#disabled.has(provider)) throw this.disabledHostError(provider);
+      const count = guard.activeTurns();
+      const name = this.providerName(provider);
+      if (count)
         throw new StructuredHostError(
           "provider_update_active_sessions",
-          `当前有 ${running} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
-          { name, count: running },
+          "当前有 " + count + " 个使用 " + name + " 的会话正在运行，请先停止后再更新",
+          { name, count },
         );
-      }
-
-      let current = this.#snapshots.get(provider)!;
-      let executable = current.executable ?? statusExecutable(current.status, adapter);
-      if (!executable) {
-        current = await this.refresh(provider, { allowWhileUpdating: true });
-        executable = current.executable ?? statusExecutable(current.status, adapter);
-      }
-      if (!executable) {
-        throw new StructuredHostError("provider_update_not_installed", `${name} 尚未安装，无法直接更新`, { name });
-      }
-      const previousVersion = statusVersion(current.status);
-      const plan = await this.#updater.inspect(provider, executable);
-      if (!plan.canUpdate || !plan.exec) {
-        if (plan.reasonCode) {
-          throw new StructuredHostError(
-            `provider_update_${plan.reasonCode}`,
-            plan.reason || `${name} 当前安装方式不支持在 Suco 内直接更新`,
-            { name, ...plan.reasonParams },
-          );
-        }
-        if (plan.reason && plan.reason.trim()) {
-          throw new Error(plan.reason);
-        }
-        throw new StructuredHostError(
-          "provider_update_unsupported_install",
-          `${name} 当前安装方式不支持在 Suco 内直接更新`,
-          { name },
-        );
-      }
-
-      guard.authorize?.();
-      await guard.closeIdleSessions();
-
-      // Re-check after draining idle sessions while `#updating` is held: zero turns can start now.
-      const runningNow = guard.activeTurns();
-      if (runningNow > 0) {
-        throw new StructuredHostError(
-          "provider_update_active_sessions",
-          `当前有 ${runningNow} 个使用 ${name} 的会话正在运行，请先停止后再更新`,
-          { name, count: runningNow },
-        );
-      }
-
-      await adapter.close().catch((error: unknown) => this.#log(`closing ${provider} before update failed`, error));
-      guard.authorize?.();
-      await this.#updater.runUpdate(provider, plan);
-
-      const refreshed = await this.refresh(provider, { allowWhileUpdating: true });
-      const currentVersion = statusVersion(refreshed.status);
-      const nextExec = refreshed.executable ?? statusExecutable(refreshed.status, adapter) ?? executable;
-      const update = await this.#updater.check(provider, currentVersion, nextExec);
-      if (currentVersion !== null && !this.#disabled.has(provider)) this.#autoChecked.add(provider);
-      const finalSnapshot = this.#disabled.has(provider) ? refreshed : this.#update(provider, { update });
-      return { snapshot: finalSnapshot, previousVersion, currentVersion };
-    } finally {
-      this.#updating.delete(provider);
-      this.#recovery.resume(provider);
+    };
+    authorize();
+    const progress = (value: RuntimeProgress | null) => {
+      const runtime = this.snapshot(provider)?.runtime;
+      if (runtime) this.#update(provider, { runtime: { ...runtime, progress: value } });
+    };
+    let locked = false;
+    let rechecked = false;
+    const drain = async () => {
+      authorize();
+      if (this.isUpdating(provider)) throw this.updatingHostError(provider);
+      locked = true;
+      this.#updating.add(provider);
       this.#bumpEpoch(provider);
       this.#bumpUpdateEpoch(provider);
-      // If an earlier `checking` refresh was invalidated and this update aborted before re-detecting, recover cleanly.
-      if (!this.#disabled.has(provider) && this.#snapshots.get(provider)?.status.state === "checking") {
-        void this.refresh(provider);
+      this.#supersedeQuotaInFlight(provider);
+      await this.#inFlight.get(provider);
+      authorize();
+      await guard.closeIdleSessions();
+      authorize();
+      await adapter.close();
+      this.#leases.get(provider)?.();
+      this.#leases.delete(provider);
+      authorize();
+    };
+    this.#recovery.pause(provider);
+    const timer = setTimeout(() => abort.abort("timeout"), this.#setupTimeoutMs);
+    const pending = Promise.resolve().then(async () => {
+      try {
+        if (action === "login") {
+          await drain();
+          const executable = before.executable;
+          if (!executable || before.status.state !== "not_logged_in") return result("failed");
+          progress({ phase: "login" });
+          await adapter.login!({ executable, signal, authorize });
+          authorize();
+        } else {
+          await this.#updater!.runUpdate(provider, {
+            action,
+            signal,
+            currentVersion: previousVersion,
+            progress,
+            authorize,
+            drain,
+            activate: () => this.#activate?.(provider),
+          });
+        }
+        clearTimeout(timer);
+        progress({ phase: "refresh" });
+        const after = await this.refresh(provider, {
+          allowWhileUpdating: true,
+          reloadPath: true,
+          skipAutoUpdateCheck: true,
+        });
+        rechecked = true;
+        if (action === "login")
+          return result(
+            after.status.state === "ready" && after.executable === before.executable ? "success" : "failed",
+          );
+        if (after.status.state !== "ready" && after.status.state !== "not_logged_in") return result("failed");
+        const version = statusVersion(after.status);
+        const update = await this.#updater!.check(
+          provider,
+          version,
+          after.executable ?? null,
+          after.runtime?.source ?? null,
+        );
+        if (!this.isDisabled(provider) && !this.#stopped) this.#update(provider, { update });
+        return result("success");
+      } catch (error) {
+        if (signal.aborted) return result(signal.reason === "timeout" ? "timeout" : "cancelled");
+        if (action === "login") return result("failed");
+        throw error;
+      } finally {
+        clearTimeout(timer);
+        this.#operations.delete(provider);
+        if (locked) this.#updating.delete(provider);
+        this.#recovery.resume(provider);
+        progress(null);
+        if (
+          locked &&
+          !this.#stopped &&
+          !this.isDisabled(provider) &&
+          (!rechecked ||
+            this.#changing.has(provider) ||
+            this.snapshot(provider)?.status.state === "checking" ||
+            signal.aborted)
+        )
+          void this.refresh(provider);
       }
-    }
+    });
+    this.#operations.set(provider, { owner, requestId, abort, pending });
+    return pending;
   }
 
   /**

@@ -467,7 +467,7 @@ test("provider snapshots require read even through a refresh or update", async (
   for (const method of ["providers.refresh", "providers.refreshQuota", "providers.checkUpdates"]) {
     forbidden(await writer.request(method, { provider: "claude" }));
   }
-  forbidden(await manager.request("providers.update", { provider: "claude" }));
+  forbidden(await manager.request("providers.updateRuntime", { provider: "claude", requestId: randomUUID() }));
 });
 
 async function slowOpen(t: TestContext) {
@@ -1135,17 +1135,30 @@ test("resolveLocal distinguishes a filesystem error from changed bytes", async (
 
 test("only a local bootstrap desktop may configure the Antigravity executable", async (t) => {
   const { admin, host, secret, now, pair } = await setup(t);
-  const command = { type: "settings.update", patch: { antigravityCliPath: "/custom/bin/agy" } };
+  const command = { type: "settings.update", patch: { providerRuntimes: { codex: { mode: "system" } } } };
   const remote = await desktop(host, (await pair(["read", "admin"])).sessionToken, false);
-  const login = { provider: "antigravity", action: "login", requestId: randomUUID() };
-  forbidden(await remote.request("providers.setup", login));
-  forbidden(await admin.request("providers.setup", login));
-  forbidden(await dispatch(remote, command));
-  forbidden(await dispatch(admin, command));
-  assert.equal(host.orchestrator.readModel.settings().antigravityCliPath, null);
+  for (const client of [remote, admin]) {
+    for (const method of [
+      "providers.login",
+      "providers.installRuntime",
+      "providers.updateRuntime",
+      "providers.rollbackRuntime",
+      "providers.cancelRuntime",
+    ] as const)
+      forbidden(await client.request(method, { provider: "codex", requestId: randomUUID() }));
+    forbidden(await dispatch(client, command));
+  }
+  assert.deepEqual(host.orchestrator.readModel.settings().providerRuntimes, {});
   const client = await desktop(host, await openSession(host.port, secret, now()));
-  assert.equal((await dispatch(client, command)).type, "response");
-  assert.equal(host.orchestrator.readModel.settings().antigravityCliPath, "/custom/bin/agy");
+  assert.equal(
+    (
+      await dispatch(client, {
+        type: "settings.update",
+        patch: { providerRuntimes: { codex: { mode: "custom", path: "/bin/sh" } } },
+      })
+    ).type,
+    "responseError",
+  );
 });
 
 test("refresh reloads PATH, a manual path is exclusive and cannot be updated, and clearing restores detection", async (t) => {
@@ -1202,7 +1215,14 @@ esac
   assert.equal(host.providers.snapshot(provider)?.executable, auto);
   assert.equal(reads, 2);
   const configure = async (antigravityCliPath: string | null) => {
-    const result = await dispatch(client, { type: "settings.update", patch: { antigravityCliPath } });
+    const result = await dispatch(client, {
+      type: "settings.update",
+      patch: {
+        providerRuntimes: {
+          antigravity: antigravityCliPath ? { mode: "custom", path: antigravityCliPath } : { mode: "auto" },
+        },
+      },
+    });
     assert.equal(result.type, "response");
     return refresh();
   };
@@ -1210,10 +1230,10 @@ esac
   assert.equal(selected.executable, manual);
   assert.equal(selected.setup?.login, `'${dir}/my cli'\\''s/antigravity' login`);
   assert.equal(selected.setup?.upgrade, `'${dir}/my cli'\\''s/antigravity' update`);
-  const login = await client.request("providers.setup", { provider, action: "login", requestId: randomUUID() });
+  const login = await client.request("providers.login", { provider, requestId: randomUUID() });
   assert.ok(login.type === "response");
   assert.equal(
-    RpcMethods["providers.setup"].result.parse(login.result).outcome,
+    RpcMethods["providers.login"].result.parse(login.result).outcome,
     "failed",
     "exit zero alone cannot prove login",
   );
@@ -1221,16 +1241,86 @@ esac
   assert.ok(existsSync(manual + ".called"));
   assert.ok(!existsSync(auto + ".called"));
   assert.equal((await host.providers.adapter(provider)?.probeVersion?.())?.state, "ok");
-  const denied = await client.request("providers.update", { provider });
+  const denied = await client.request("providers.updateRuntime", { provider, requestId: randomUUID() });
   assert.equal(denied.type === "responseError" && denied.error.reason, "provider_update_unavailable");
-  const invalid = await configure(join(dir, "missing", "agy"));
-  assert.equal(invalid.status.state, "error");
-  assert.equal(invalid.executable, null);
-  assert.equal(invalid.setup?.login, "");
+  const invalid = await dispatch(client, {
+    type: "settings.update",
+    patch: { providerRuntimes: { antigravity: { mode: "custom", path: join(dir, "missing", "agy") } } },
+  });
+  assert.equal(invalid.type, "responseError");
+  assert.equal(host.providers.snapshot(provider)?.executable, manual);
   const restored = await configure(null);
   assert.equal(restored.executable, auto);
   assert.equal(restored.setup?.login, auto + " login");
   path = "";
   await client.request("providers.refreshQuota", { provider });
   assert.equal(host.providers.snapshot(provider)?.status.state, "not_installed");
+});
+
+test("desktop installs a provider in isolation, updates, rolls back, and switches back to PATH", async (t) => {
+  const secret = newSecret();
+  let version = "1.6.0";
+  const host = await startHost({
+    secret,
+    databasePath: ":memory:",
+    mode: "daemon",
+    portBase: 0,
+    quotaIntervalMs: 0,
+    log: () => {},
+    shellPath: async () => "",
+    adapters: (processes, path) => {
+      const adapter = new AntigravityAdapter({ processes, path, log: () => {}, clientVersion: "test" });
+      adapter.runtime.distribution = {
+        async checkLatest() {
+          return {
+            version,
+            sha512: createHash("sha512").update(version).digest("hex"),
+            entry: { path: "antigravity", kind: "native" },
+            url: "",
+          };
+        },
+        async stage(release, dir) {
+          writeFileSync(
+            join(dir, "antigravity"),
+            '#!/bin/sh\ncase "$*" in\n--version) echo ' +
+              release.version +
+              ';;\n"acp --help") echo "Usage: agy acp";;\n"login --status") echo "Not signed in.";;\n*) exit 1;;\nesac\n',
+            { mode: 0o700 },
+          );
+          return release.entry;
+        },
+      };
+      return [adapter];
+    },
+  });
+  t.after(() => host.close());
+  const client = await desktop(host, await openSession(host.port, secret));
+  const provider = "antigravity";
+  await host.providers.refresh(provider);
+  const run = async (
+    method: "providers.installRuntime" | "providers.updateRuntime" | "providers.rollbackRuntime",
+    expected: string,
+  ) => {
+    const reply = await client.request(method, { provider, requestId: randomUUID() });
+    assert.ok(reply.type === "response", JSON.stringify(reply));
+    const result = RpcMethods[method].result.parse(reply.result);
+    assert.equal(result.outcome, "success", JSON.stringify(result));
+    assert.equal(result.currentVersion, expected);
+    assert.equal(result.snapshot.runtime?.source, "managed");
+    assert.equal(result.snapshot.status.state, "not_logged_in");
+    assert.equal(result.snapshot.update?.canUpdate, true);
+    assert.deepEqual(host.orchestrator.readModel.settings().providerRuntimes[provider], { mode: "managed" });
+  };
+  await run("providers.installRuntime", "1.6.0");
+  version = "1.7.0";
+  await run("providers.updateRuntime", "1.7.0");
+  await run("providers.rollbackRuntime", "1.6.0");
+  assert.equal(
+    (await dispatch(client, { type: "settings.update", patch: { providerRuntimes: { [provider]: { mode: "auto" } } } }))
+      .type,
+    "response",
+  );
+  const restored = await host.providers.refresh(provider);
+  assert.equal(restored.status.state, "not_installed");
+  assert.equal(restored.runtime?.managedVersion, "1.6.0");
 });

@@ -1,3 +1,4 @@
+import { claudeRuntime } from "../runtimeSpecs.ts";
 import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { randomUUID } from "node:crypto";
 import { readRegular } from "../../resources/files.ts";
@@ -58,7 +59,7 @@ import {
   withHandoff,
   withSidePreface,
 } from "../contract.ts";
-import { findExecutable } from "../environment.ts";
+import { systemPath } from "../../runtimes/manager.ts";
 import { CLAUDE_PERMISSION_MODES, STRICTER } from "../permissions.ts";
 import { claudeQuotaFromRateLimitEvent, claudeQuotaFromUsage } from "../quota.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
@@ -206,6 +207,7 @@ interface QueryExtras {
  * or a steer is intended, because anything pushed mid-turn joins that turn.
  */
 export class ClaudeAdapter implements HarnessAdapter {
+  readonly runtime;
   readonly provider = "claude" as const;
   readonly displayName = "Claude";
   readonly setup = {
@@ -238,6 +240,7 @@ export class ClaudeAdapter implements HarnessAdapter {
 
   constructor(options: ClaudeAdapterOptions) {
     this.#options = options;
+    this.runtime = claudeRuntime(options.processes);
     this.#now = options.now ?? Date.now;
   }
 
@@ -245,11 +248,12 @@ export class ClaudeAdapter implements HarnessAdapter {
     return claudeRuleFiles(input);
   }
 
-  async detect(): Promise<DetectionResult> {
+  async detect(options?: import("../contract.ts").CliDetectionOptions): Promise<DetectionResult> {
     let checkingAccount = false;
     try {
       const path = await this.#options.path();
-      const executable = findExecutable("claude", path);
+      const executable =
+        options?.launch === undefined ? systemPath(this.runtime.systemBinaryNames, path) : options.launch?.command;
       if (!executable) return { state: "not_installed", message: "claude was not found on the login shell's PATH" };
       const env = { ...process.env, PATH: path };
       const version = await this.#version(executable, env);

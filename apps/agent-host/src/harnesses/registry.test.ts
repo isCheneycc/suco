@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import type { ProviderSnapshot } from "@suco/protocol";
 import { deferred } from "../testing/fixtures.ts";
+import { ProviderRuntimeManager } from "../runtimes/manager.ts";
 import { makeTempDir } from "../temp.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import { detectAntigravity, probeAntigravityVersion } from "./antigravity/cli.ts";
@@ -313,20 +314,12 @@ test("checkUpdates and updateProvider guard active turns, concurrency, and refre
       hasUpdate: currentVersion !== "0.177.0",
       canUpdate: true,
       installKind: "npm-prefix" as const,
-      updateCommand: "npm install --prefix /Users/me/.local/share/codex-cli @openai/codex@latest",
       reason: null,
       checkedAt: 100,
       error: null,
     }),
-    inspect: async () => ({
-      resolvedPath: "/Users/me/.local/share/codex-cli/node_modules/@openai/codex/bin/codex.js",
-      installKind: "npm-prefix" as const,
-      canUpdate: true,
-      updateCommand: "npm install --prefix /Users/me/.local/share/codex-cli @openai/codex@latest",
-      reason: null,
-      exec: { command: "/usr/local/bin/npm", args: ["install", "--prefix", "/x", "@openai/codex@latest"] },
-    }),
-    runUpdate: async () => {
+    runUpdate: async (_provider: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+      await tx.drain();
       version = "0.177.0";
     },
   };
@@ -353,58 +346,6 @@ test("checkUpdates and updateProvider guard active turns, concurrency, and refre
   assert.equal(result.previousVersion, "0.175.0");
   assert.equal(result.currentVersion, "0.177.0");
   assert.equal(result.snapshot.update?.hasUpdate, false);
-
-  await registry.stop();
-});
-
-test("updateProvider preserves custom free-text install plan reason when reasonCode is absent", async () => {
-  const codex = new FakeAdapter({ provider: "codex", displayName: "Codex" });
-  codex.detect = async () => ({
-    state: "ready",
-    version: "0.175.0",
-    executable: "/opt/custom/codex",
-    account: { label: null, plan: null, billing: "subscription" },
-  });
-  let planReason: string | null = "  Custom manager\n  at /opt/custom\n";
-  const updater = {
-    check: async () => ({
-      latestVersion: "0.177.0",
-      hasUpdate: true,
-      canUpdate: false,
-      installKind: "external" as const,
-      updateCommand: null,
-      reason: planReason,
-      checkedAt: 100,
-      error: null,
-    }),
-    inspect: async () => ({
-      resolvedPath: "/opt/custom/codex",
-      installKind: "external" as const,
-      canUpdate: false,
-      updateCommand: null,
-      reason: planReason,
-      exec: null,
-    }),
-    runUpdate: async () => {},
-  };
-  const registry = new ProviderRegistry([codex], { log: quiet, quotaIntervalMs: 0, updater });
-  await assert.rejects(
-    registry.updateProvider("codex", { activeTurns: () => 0, closeIdleSessions: async () => {} }),
-    (err: unknown) =>
-      !(err instanceof Error && "reason" in err) &&
-      err instanceof Error &&
-      err.message === "  Custom manager\n  at /opt/custom\n",
-  );
-
-  // When both reasonCode and non-blank free-text reason are absent, fall back to generic structured reason.
-  for (const blank of [null, "  \n  "]) {
-    planReason = blank;
-    await assert.rejects(
-      registry.updateProvider("codex", { activeTurns: () => 0, closeIdleSessions: async () => {} }),
-      (err: unknown) =>
-        err instanceof Error && (err as { reason?: string }).reason === "provider_update_unsupported_install",
-    );
-  }
 
   await registry.stop();
 });
@@ -483,21 +424,13 @@ test("stale checkUpdates never overwrites a newer updateProvider result, and upd
         hasUpdate: currentVersion !== "0.177.0",
         canUpdate: true,
         installKind: "npm-prefix" as const,
-        updateCommand: "npm install --prefix /x @openai/codex@latest",
         reason: null,
         checkedAt: idx * 100,
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/x/node_modules/@openai/codex/bin/codex.js",
-      installKind: "npm-prefix" as const,
-      canUpdate: true,
-      updateCommand: "npm install --prefix /x @openai/codex@latest",
-      reason: null,
-      exec: { command: "npm", args: ["install", "--prefix", "/x", "@openai/codex@latest"] },
-    }),
-    runUpdate: async () => {
+    runUpdate: async (_provider: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+      await tx.drain();
       version = "0.177.0";
     },
   };
@@ -573,14 +506,6 @@ test("rejected updateProvider during in-flight refresh never leaves snapshot stu
   };
   const updater = {
     check: async () => ({ latestVersion: "0.177.0", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null }),
-    inspect: async () => ({
-      resolvedPath: "/x",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: "codex update",
-      reason: null,
-      exec: { command: "codex", args: ["update"] },
-    }),
     runUpdate: async () => {},
   };
   const registry = new ProviderRegistry([codex], { log: quiet, quotaIntervalMs: 0, updater });
@@ -616,14 +541,6 @@ test("ordinary refresh clears stale update info when local version or executable
       canUpdate: true,
       checkedAt: 1,
       error: null,
-    }),
-    inspect: async () => ({
-      resolvedPath: "/Users/me/.local/bin/codex",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: "codex update",
-      reason: null,
-      exec: { command: "codex", args: ["update"] },
     }),
     runUpdate: async () => {},
   };
@@ -697,14 +614,6 @@ test("autoCheckUpdates runs quiet check after detect without blocking discover/q
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/x",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: null,
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -782,14 +691,6 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
         error: nextResult.error,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/usr/local/bin/codex",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: null,
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -877,14 +778,6 @@ test("quiet update check deduplicates concurrent calls, upgrades error reporting
       });
       return { latestVersion: null, hasUpdate: false, canUpdate: false, checkedAt: 300, error: "HTTP 502" };
     },
-    inspect: async () => ({
-      resolvedPath: "/usr/local/bin/codex",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: null,
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
   const joinedRegistry = new ProviderRegistry([codex2], {
@@ -947,14 +840,6 @@ test("periodic update timer runs quietly, skips disabled providers, discards in-
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/x",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: null,
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -1033,17 +918,8 @@ test("R1-1 & R2-4: quiet periodic check skips full refresh when unchanged, clear
       latestVersion: upstreamError ? null : upstreamVersion,
       hasUpdate: !upstreamError && currentVersion !== upstreamVersion,
       canUpdate: false,
-      updateCommand: "brew upgrade codex",
       checkedAt: 100,
       error: upstreamError,
-    }),
-    inspect: async () => ({
-      resolvedPath: "/opt/homebrew/bin/codex",
-      installKind: "homebrew" as const,
-      canUpdate: false,
-      updateCommand: "brew upgrade codex",
-      reason: null,
-      exec: null,
     }),
     runUpdate: async () => {},
   };
@@ -1144,14 +1020,6 @@ test("R2-1 & R2-2: switching CLI path or downgrading below minimum runs full ref
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: localExec,
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: null,
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -1303,14 +1171,6 @@ test("R1-2: unchanged refresh (quota refresh) during an in-flight quiet update c
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/usr/local/bin/codex",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: "codex update",
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -1391,14 +1251,6 @@ test("R3-2: transient error during probe-triggered full refresh recovers via bac
         error: null,
       };
     },
-    inspect: async () => ({
-      resolvedPath: "/usr/local/bin/agy",
-      installKind: "standalone" as const,
-      canUpdate: true,
-      updateCommand: "agy update",
-      reason: null,
-      exec: null,
-    }),
     runUpdate: async () => {},
   };
 
@@ -1595,19 +1447,11 @@ test("refreshQuota skips disabled and updating providers without calling readQuo
       latestVersion: "2.0.0",
       hasUpdate: true,
       canUpdate: true,
-      updateCommand: "npm i -g codex",
       checkedAt: 1,
       error: null,
     }),
-    inspect: async () => ({
-      resolvedPath: "/usr/local/bin/codex",
-      installKind: "npm-prefix" as const,
-      canUpdate: true,
-      updateCommand: "npm i -g codex",
-      reason: null,
-      exec: { command: "npm", args: ["i"], label: "update" },
-    }),
-    runUpdate: async () => {
+    runUpdate: async (_provider: string, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+      await tx.drain();
       await updateGate;
     },
   };
@@ -2003,15 +1847,19 @@ test("disable, CLI switch, upgrade and stop cancel pending timers and reject sta
       },
       updater: {
         check: async () => assert.fail("no upstream check"),
-        inspect: async () => assert.fail("no install"),
-        runUpdate: async () => assert.fail("no install"),
+        runUpdate: async () => {
+          throw new Error("尚未安装");
+        },
       },
     });
     await registry.refresh("antigravity");
     const stale = fire;
     adapter.options.status = { state: "not_installed", message: "missing" };
     if (action === "disable") await registry.setDisabledProviders(["antigravity"]);
-    if (action === "switch") await registry.setDisabledProviders([], { antigravityCliPath: "/new/agy" });
+    if (action === "switch")
+      await registry.setDisabledProviders([], {
+        providerRuntimes: { antigravity: { mode: "custom", path: "/new/agy" } },
+      });
     if (action === "stop") await registry.stop();
     if (action === "upgrade") {
       const update = registry.updateProvider("antigravity", {
@@ -2038,7 +1886,6 @@ test("an older version probe cannot retry a concurrent failed manual detection",
     log: quiet,
     updater: {
       check: async () => assert.fail("no upstream check"),
-      inspect: async () => assert.fail("no upgrade"),
       runUpdate: async () => assert.fail("no upgrade"),
     },
   });
@@ -2055,4 +1902,130 @@ test("an older version probe cannot retry a concurrent failed manual detection",
     assert.equal(adapter.detectCalls, count + (failure === transient ? 2 : 1));
   }
   await registry.stop();
+});
+
+test("staging permits turns but cancellation is owner-bound and disconnect aborts before drain", async () => {
+  const adapter = new FakeAdapter();
+  const provider = adapter.provider;
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    updater: {
+      check: async () => assert.fail("no update"),
+      runUpdate: async (_, tx) => {
+        await new Promise<void>((resolve) => tx.signal.addEventListener("abort", () => resolve(), { once: true }));
+        tx.signal.throwIfAborted();
+      },
+    },
+  });
+  const guard = { activeTurns: () => 0, closeIdleSessions: async () => assert.fail("no drain") };
+  for (const disconnect of [false, true]) {
+    const pending = registry.updateProvider(provider, guard, "install", "first", "operation");
+    await setImmediate();
+    assert.equal(registry.isUpdating(provider), false);
+    assert.equal((await registry.updateProvider(provider, guard, "cancel", "second", "operation")).outcome, "failed");
+    assert.equal((await registry.updateProvider(provider, guard, "cancel", "first", "stale")).outcome, "failed");
+    if (disconnect) registry.disconnectSetup("first");
+    else await registry.updateProvider(provider, guard, "cancel", "first", "operation");
+    assert.equal((await pending).outcome, "cancelled");
+  }
+  await registry.stop();
+});
+
+test("an external Codex binary must never suggest updating an unrelated global npm installation", async () => {
+  const adapter = new CodexAdapter({
+    processes: fakeProcessSupervisor({ code: 0, stdout: "0.177.0", stderr: "", timedOut: false }),
+    clientVersion: "test",
+    log: quiet,
+    path: async () => "",
+  });
+  adapter.detect = async () => ({
+    state: "version_too_old",
+    version: "0.100.0",
+    minimum: "0.172.0",
+    executable: "/custom/codex",
+  });
+  const registry = new ProviderRegistry([adapter], {
+    log: quiet,
+    updater: {
+      check: async () => ({ canUpdate: false, latestVersion: "0.179.0", hasUpdate: true, checkedAt: 1, error: null }),
+      runUpdate: async () => assert.fail("no install"),
+    },
+  });
+  const [snapshot] = await registry.checkUpdates("codex");
+  assert.ok(!snapshot?.runtime?.updateCommand);
+  assert.ok(!snapshot?.setup?.upgrade);
+  await registry.stop();
+});
+
+test("same-version Codex symlink retargeting replaces the local command even during a remote check", async (t) => {
+  const root = realpathSync(makeTempDir("suco-cli-retarget-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const link = join(root, "codex");
+  function select(name: string) {
+    const prefix = join(root, name);
+    const bin = join(prefix, "bin");
+    const modules = join(prefix, "lib/node_modules");
+    const cli = join(modules, "@openai/codex/bin/codex.js");
+    mkdirSync(join(modules, "@openai/codex/bin"), { recursive: true });
+    mkdirSync(join(modules, "npm/bin"), { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(cli, "", { mode: 0o755 });
+    writeFileSync(join(bin, "node"), "", { mode: 0o755 });
+    writeFileSync(join(modules, "npm/bin/npm-cli.js"), "");
+    symlinkSync(cli, join(bin, "codex"));
+    rmSync(link, { force: true });
+    symlinkSync(join(bin, "codex"), link);
+  }
+  select("node-a");
+  const adapter = new CodexAdapter({
+    processes: fakeProcessSupervisor({ code: 0, stdout: "0.178.0", stderr: "", timedOut: false }),
+    clientVersion: "test",
+    log: quiet,
+    path: async () => root,
+  });
+  adapter.detect = async () => ({ state: "not_logged_in", version: "0.178.0", message: "sign in" });
+  const started = deferred(),
+    finish = deferred();
+  let checks = 0;
+  const manager = new ProviderRuntimeManager(
+    [
+      {
+        ...adapter.runtime,
+        distribution: {
+          async checkLatest() {
+            if (++checks === 2) {
+              started.resolve();
+              await finish.promise;
+            }
+            return { version: "0.179.0", url: "", sha512: "", entry: { path: "codex", kind: "native" } };
+          },
+          async stage() {
+            throw new Error("no install");
+          },
+        },
+      },
+    ],
+    root,
+    async () => root,
+    quiet,
+  );
+  const registry = new ProviderRegistry([adapter], { log: quiet, updater: manager, resolver: manager });
+  t.after(() => registry.stop());
+  const command = () => registry.snapshot("codex")?.runtime?.updateCommand;
+  await registry.checkUpdates("codex");
+  assert.match(command() ?? "", /node-a\/bin\/node/);
+  const pending = registry.checkUpdates("codex");
+  await started.promise;
+  select("node-b");
+  await registry.refresh("codex", { reloadPath: true });
+  const refreshed = command();
+  finish.resolve();
+  await pending;
+  assert.match(refreshed ?? "", /node-b\/bin\/node/);
+  assert.equal(command(), refreshed);
+  rmSync(join(root, "node-b/bin/node"));
+  await registry.refresh("codex");
+  assert.equal(command(), null);
+  assert.equal(checks, 2);
+  assert.equal(registry.snapshot("codex")?.update?.hasUpdate, true);
 });

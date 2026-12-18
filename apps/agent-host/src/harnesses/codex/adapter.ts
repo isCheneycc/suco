@@ -1,3 +1,5 @@
+import { createCliLogin } from "../login.ts";
+import { codexRuntime } from "../runtimeSpecs.ts";
 import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
@@ -52,7 +54,7 @@ import {
   type TurnInput,
   type SideSessionInput,
 } from "../contract.ts";
-import { findExecutable } from "../environment.ts";
+import { systemPath } from "../../runtimes/manager.ts";
 import { codexPermissionOverrides } from "../permissions.ts";
 import { codexQuota } from "../quota.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
@@ -179,12 +181,14 @@ interface PendingCodexComplete {
  * access, Fast) would be inherited.
  */
 export class CodexAdapter implements HarnessAdapter {
+  readonly runtime;
+  readonly login;
   readonly provider = "codex" as const;
   readonly displayName = "Codex";
   readonly setup = {
     install: "npm install -g @openai/codex",
     login: "codex login",
-    upgrade: "npm install -g @openai/codex@latest",
+    upgrade: "",
   } as const;
   readonly capabilities: HarnessCapabilities = {
     steer: true,
@@ -221,6 +225,7 @@ export class CodexAdapter implements HarnessAdapter {
   readonly #quotaListeners = new Set<(quota: Quota) => void>();
   readonly #commandListeners = new Set<(commands: NativeCommand[]) => void>();
   #executable: string | null = null;
+  #launch?: import("../../runtimes/contract.ts").RuntimeLaunchSpec | null;
   #completeCwd: string | null = null;
   // Queued native work and completions still opening must not outlive close().
   #lifetime = new AbortController();
@@ -317,6 +322,8 @@ export class CodexAdapter implements HarnessAdapter {
 
   constructor(options: CodexAdapterOptions) {
     this.#options = options;
+    this.runtime = codexRuntime(options.processes);
+    this.login = createCliLogin(options.processes, { shellPath: options.path });
     this.#now = options.now ?? Date.now;
     this.#completeTimeoutMs = options.completeTimeoutMs ?? COMPLETE_TIMEOUT_MS;
     this.#idleServerMs = options.idleServerMs ?? DEFAULT_IDLE_SERVER_MS;
@@ -339,13 +346,16 @@ export class CodexAdapter implements HarnessAdapter {
   async probeVersion(): Promise<CliVersionProbe> {
     try {
       const path = await this.#options.path();
-      const executable = findExecutable("codex", path);
+      const executable =
+        this.#launch && this.#launch.source !== "system"
+          ? this.#launch.command
+          : systemPath(this.runtime.systemBinaryNames, path);
       if (!executable) return { state: "not_installed" };
       const result = await this.#options.processes.run({
         command: executable,
-        args: ["--version"],
+        args: [...(this.#launch?.argsPrefix ?? []), "--version"],
         label: "codex --version",
-        env: { ...process.env, PATH: path },
+        env: { ...process.env, PATH: path, ...this.#launch?.env },
         timeoutMs: 15_000,
       });
       const parsed = readVersionOutput("codex --version", result);
@@ -366,8 +376,10 @@ export class CodexAdapter implements HarnessAdapter {
       let checkingAccount = false;
       try {
         const path = await this.#options.path();
-        const executable = findExecutable("codex", path);
+        const executable =
+          options?.launch === undefined ? systemPath(this.runtime.systemBinaryNames, path) : options.launch?.command;
         if (this.#server && executable !== this.#executable) await options?.beforeSwitch?.();
+        this.#launch = options?.launch;
         if (!executable) {
           this.#executable = null;
           return { state: "not_installed", message: "codex was not found on the login shell's PATH" };
@@ -375,9 +387,9 @@ export class CodexAdapter implements HarnessAdapter {
         this.#executable = executable;
         const result = await this.#options.processes.run({
           command: executable,
-          args: ["--version"],
+          args: [...(this.#launch?.argsPrefix ?? []), "--version"],
           label: "codex --version",
-          env: { ...process.env, PATH: path },
+          env: { ...process.env, PATH: path, ...this.#launch?.env },
           timeoutMs: 15_000,
         });
         const parsed = readVersionOutput("codex --version", result);
@@ -1112,7 +1124,8 @@ export class CodexAdapter implements HarnessAdapter {
       lifetime.throwIfAborted();
       const server = await CodexAppServer.start({
         executable: currentExec,
-        env: { ...process.env, PATH: path },
+        argsPrefix: this.#launch?.argsPrefix,
+        env: { ...process.env, PATH: path, ...this.#launch?.env },
         processes: this.#options.processes,
         log: this.#options.log,
         clientVersion: this.#options.clientVersion,

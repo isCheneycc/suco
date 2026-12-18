@@ -410,18 +410,26 @@ export function project(db: Database, event: OrchestrationEvent): void {
               for (const [key, value] of Object.entries(patch)) {
                 if (value === undefined) continue;
                 if (
-                  key === "providerPermissionModes" &&
+                  (key === "providerPermissionModes" || key === "providerRuntimes") &&
                   value !== null &&
                   typeof value === "object" &&
                   !Array.isArray(value)
                 ) {
-                  const baseModes =
-                    merged.providerPermissionModes !== null &&
-                    typeof merged.providerPermissionModes === "object" &&
-                    !Array.isArray(merged.providerPermissionModes)
-                      ? (merged.providerPermissionModes as Record<string, unknown>)
-                      : {};
-                  merged.providerPermissionModes = { ...baseModes, ...(value as Record<string, unknown>) };
+                  const original = merged[key];
+                  const entries: Record<string, unknown> =
+                    original !== null && typeof original === "object" && !Array.isArray(original)
+                      ? { ...(original as Record<string, unknown>), ...value }
+                      : { ...(value as Record<string, unknown>) };
+                  if (key === "providerRuntimes" && Object.hasOwn(merged, "antigravityCliPath")) {
+                    // Keep opaque sibling preferences intact while migrating valid legacy paths.
+                    const legacy = settings.providerRuntimes.antigravity;
+                    if (Object.hasOwn(value, "antigravity")) delete merged.antigravityCliPath;
+                    else if (!Object.hasOwn(entries, "antigravity") && legacy?.mode === "custom") {
+                      entries.antigravity = legacy;
+                      delete merged.antigravityCliPath;
+                    }
+                  }
+                  merged[key] = entries;
                 } else if (
                   key === "effortOverrides" &&
                   value !== null &&

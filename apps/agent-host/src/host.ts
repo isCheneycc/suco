@@ -23,8 +23,8 @@ import { createRpcHandlers } from "./api/rpc.ts";
 import { registerSucoMcp, SUCO_MCP_PATH } from "./api/sucoMcp.ts";
 import { SucoTools } from "./delegation/tools.ts";
 import { WsGateway } from "./api/ws.ts";
-import { createAntigravitySetup } from "./harnesses/antigravity/setup.ts";
-import { createProviderCliUpdater, type ProviderCliUpdater } from "./harnesses/cliUpdates.ts";
+import { ProviderRuntimeManager } from "./runtimes/manager.ts";
+import type { RuntimeUpdater } from "./runtimes/contract.ts";
 import type { HarnessAdapter } from "./harnesses/contract.ts";
 import { createShellPath, loginShellPath } from "./harnesses/environment.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS } from "./harnesses/knownModelDefaults.ts";
@@ -81,7 +81,7 @@ export interface HostOptions {
   /** Shared login shell PATH resolver (optional; lazily resolved when needed). */
   shellPath?: () => Promise<string>;
   /** Custom CLI updater (tests). */
-  updater?: ProviderCliUpdater;
+  updater?: RuntimeUpdater;
   quotaIntervalMs?: number;
   /** Automatically check upstream provider CLI versions in the background; off in tests. */
   autoCheckProviderUpdates?: boolean;
@@ -241,8 +241,13 @@ async function wire(
     commandId: `${INTERNAL_COMMAND_ID_PREFIX}recover:${randomUUID()}`,
     command: { type: "host.recover" },
   });
-  const updater =
-    options.updater ?? createProviderCliUpdater({ processes, shellPath: shellPath.get, now: options.now });
+  const manager = new ProviderRuntimeManager(
+    adapters.flatMap((adapter) => (adapter.runtime ? [adapter.runtime] : [])),
+    dataDir,
+    shellPath.get,
+    log,
+  );
+  const updater = options.updater ?? manager;
   const inspectedSettings = orchestrator.readModel.inspectSettings();
   if (inspectedSettings.status === "corrupt" || inspectedSettings.status === "unsupported_version") {
     log(
@@ -256,8 +261,14 @@ async function wire(
     autoCheckUpdates: options.autoCheckProviderUpdates,
     updateCheckIntervalMs: options.updateCheckIntervalMs,
     disabledProviders: inspectedSettings.settings.disabledProviders,
-    antigravityCliPath: inspectedSettings.settings.antigravityCliPath,
-    setupAntigravity: createAntigravitySetup(processes, { shellPath: shellPath.get, log }),
+    providerRuntimes: inspectedSettings.settings.providerRuntimes,
+    resolver: manager,
+    activate: (provider) => {
+      orchestrator.dispatch({
+        commandId: INTERNAL_COMMAND_ID_PREFIX + "runtime:" + randomUUID(),
+        command: { type: "settings.update", patch: { providerRuntimes: { [provider]: { mode: "managed" } } } },
+      });
+    },
     invalidateShellPath: shellPath.invalidate,
     beforeCliSwitch: async (provider) => {
       if (sessions.activeTurnsForProvider(provider) > 0)
@@ -433,7 +444,7 @@ async function wire(
       const nextDisabled = event.payload.settings.disabledProviders;
       void providers
         .setDisabledProviders(nextDisabled, {
-          antigravityCliPath: event.payload.settings.antigravityCliPath,
+          providerRuntimes: event.payload.settings.providerRuntimes,
           beforeCloseAdapter: (p) => sessions.closeIdleProviderSessions(p),
           canCloseAdapter: (p) => sessions.activeTurnsForProvider(p) === 0,
         })

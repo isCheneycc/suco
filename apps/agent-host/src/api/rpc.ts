@@ -213,6 +213,32 @@ export function createRpcHandlers(
   } = {},
 ): RpcHandlers {
   const { resources } = orchestrator;
+  const runtimeOperation =
+    (action: "install" | "update" | "rollback" | "cancel" | "login") =>
+    async ({ provider, requestId }: RpcParams<"providers.installRuntime">, ctx?: RpcCallContext) => {
+      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
+        throw new Forbidden("local desktop required");
+      ctx.authorize?.(["read", "admin"]);
+      if (!providers.adapter(provider)) throw new InvalidRequest("Provider not configured");
+      try {
+        return await providers.updateProvider(
+          provider,
+          {
+            authorize: () => ctx.authorize?.(["read", "admin"]),
+            activeTurns: () => sessions.activeTurnsForProvider(provider),
+            closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
+          },
+          action,
+          ctx.connectionId,
+          requestId,
+        );
+      } catch (error) {
+        if (error instanceof Forbidden) throw error;
+        if (error instanceof StructuredHostError)
+          throw new InvalidRequest(error.message, error.reason, error.reasonParams);
+        throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+      }
+    };
   const { files, checkpoints, git, changes: gitChanges } = extras;
   const { workspaceFiles } = resources;
   function composerWorkspace(threadId: string | null, projectId: string | null, verifyManagedBranch = true) {
@@ -1308,32 +1334,11 @@ export function createRpcHandlers(
       }
       return providers.checkUpdates(provider);
     },
-    "providers.setup": async (input, ctx) => {
-      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view)) {
-        throw new Forbidden("local desktop required");
-      }
-      if (!providers.adapter(input.provider)) throw new InvalidRequest("Antigravity is not configured on this Host");
-      return providers.setup(input, ctx.connectionId, {
-        authorize: () => ctx.authorize?.(["read", "admin"]),
-        activeTurns: () => sessions.activeTurnsForProvider(input.provider),
-      });
-    },
-    "providers.update": async ({ provider }, ctx) => {
-      if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
-      assertProviderAvailable(providers, provider);
-      try {
-        return await providers.updateProvider(provider, {
-          authorize: ctx?.authorize,
-          activeTurns: () => sessions.activeTurnsForProvider(provider),
-          closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
-        });
-      } catch (error) {
-        if (error instanceof StructuredHostError) {
-          throw new InvalidRequest(error.message, error.reason, error.reasonParams);
-        }
-        throw new InvalidRequest(error instanceof Error ? error.message : String(error));
-      }
-    },
+    "providers.installRuntime": runtimeOperation("install"),
+    "providers.updateRuntime": runtimeOperation("update"),
+    "providers.rollbackRuntime": runtimeOperation("rollback"),
+    "providers.cancelRuntime": runtimeOperation("cancel"),
+    "providers.login": runtimeOperation("login"),
     "orchestration.dispatch": async (input, ctx) => {
       ctx?.authorize?.();
       const envelope = CommandEnvelope.parse(input);
@@ -1404,24 +1409,25 @@ export function createRpcHandlers(
           try {
             // Synchronous provider availability check right at the commit boundary (zero awaits before dispatch) (R1-2).
             assertCommandProvidersAvailable(prepared.command, orchestrator, providers);
-            if (
-              prepared.command.type === "settings.update" &&
-              prepared.command.patch.antigravityCliPath !== undefined
-            ) {
-              if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view)) {
+            if (prepared.command.type === "settings.update" && prepared.command.patch.providerRuntimes) {
+              if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
                 throw new Forbidden("local desktop required");
-              }
-              const name = providers.providerName("antigravity");
-              if (providers.isUpdating("antigravity")) {
-                throw new InvalidRequest(providers.updatingError("antigravity"), "provider_updating", { name });
-              }
-              const count = sessions.activeTurnsForProvider("antigravity");
-              if (count > 0) {
-                throw new InvalidRequest(
-                  "Cannot change the Antigravity CLI during an active turn",
-                  "provider_update_active_sessions",
-                  { name, count },
-                );
+              ctx.authorize?.(["read", "admin"]);
+              for (const [provider, pref] of Object.entries(prepared.command.patch.providerRuntimes)) {
+                const name = providers.providerName(provider);
+                const count = sessions.activeTurnsForProvider(provider);
+                if (count)
+                  throw new InvalidRequest("Cannot change CLI during a turn", "provider_update_active_sessions", {
+                    name,
+                    count,
+                  });
+                try {
+                  providers.validatePreference(provider, pref);
+                } catch (error) {
+                  if (error instanceof StructuredHostError)
+                    throw new InvalidRequest(error.message, error.reason, error.reasonParams);
+                  throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+                }
               }
             }
             if (prepared.command.type === "request.respond") {

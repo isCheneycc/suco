@@ -740,20 +740,12 @@ function createProviderTestRig(disabledProviders: readonly ProviderId[] = []) {
       hasUpdate: false,
       canUpdate: true,
       installKind: "npm-prefix" as const,
-      updateCommand: "npm install",
       reason: null,
       checkedAt: 1,
       error: null,
     }),
-    inspect: async () => ({
-      resolvedPath: "/fake/bin/cli",
-      installKind: "npm-prefix" as const,
-      canUpdate: true,
-      updateCommand: "npm install",
-      reason: null,
-      exec: { command: "npm", args: ["install"] },
-    }),
-    runUpdate: async (provider: ProviderId) => {
+    runUpdate: async (provider: ProviderId, tx: import("../runtimes/contract.ts").RuntimeTransaction) => {
+      await tx.drain();
       const gate = gates.get(provider);
       gate?.entered();
       await gate?.release;

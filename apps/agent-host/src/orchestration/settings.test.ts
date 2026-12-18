@@ -533,3 +533,25 @@ describe("A-02: Host settings field isolation, conservative fallbacks, and versi
     assert.deepEqual(inspected.settings.disabledProviders, []);
   });
 });
+
+test("one CLI preference migrates the old path and preserves unrecognized sibling settings", (t) => {
+  const db = openDatabase(":memory:");
+  t.after(() => db.close());
+  const future = { mode: "future", metadata: { keep: true } };
+  db.prepare("INSERT OR REPLACE INTO settings (id,value) VALUES (1,?)").run(
+    JSON.stringify({ antigravityCliPath: "/custom/agy", providerRuntimes: { future } }),
+  );
+  const orchestrator = new Orchestrator(db);
+  orchestrator.dispatch({
+    commandId: "codex",
+    command: { type: "settings.update", patch: { providerRuntimes: { codex: { mode: "managed" } } } },
+  });
+  const raw = orchestrator.readModel.inspectSettings();
+  assert.equal(raw.status, "partial");
+  assert.deepEqual(raw.raw.providerRuntimes, {
+    future,
+    codex: { mode: "managed" },
+    antigravity: { mode: "custom", path: "/custom/agy" },
+  });
+  assert.equal(Object.hasOwn(raw.raw, "antigravityCliPath"), false);
+});
