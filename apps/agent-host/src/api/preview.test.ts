@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { statSync, realpathSync, mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
 import { get } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
@@ -213,6 +214,59 @@ test("a loopback origin per preview, one manifest pipeline, exact paths and no c
   rmSync(path);
   assert.equal((await fetch(new URL(entry.path, b.entryUrl))).status, 500);
 });
+test("only the importing actor can preview a staged image, while it is valid", async (t) => {
+  const { host, admin, control, token, pair, ticket } = await setup(t);
+  const dir = makeTempDir("suco-preview-input-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "picture.png");
+  writeFileSync(path, png);
+  const ref = await rpc(admin, "resources.import", { path });
+  writeFileSync(path, "changed");
+  const other = await pair(["read", "write"]);
+  await assert.rejects(ticket(ref, "image", undefined, other.socket), /uncommitted/);
+  await assert.rejects(ticket(ref, "download"), /uncommitted/);
+  assert.throws(() => host.resources.read(ref), /uncommitted/);
+  await assert.rejects(ticket({ ...ref, name: "other.png" }, "image"), /mismatched/);
+  const text = await rpc(admin, "resources.import", { path });
+  await assert.rejects(ticket(text, "image"), /not an image/);
+
+  const target = encodeURIComponent(JSON.stringify({ ref, purpose: "image" }));
+  const direct = await fetch(control + "/resources/content?target=" + target, {
+    headers: { authorization: "Bearer " + token },
+  });
+  assert.equal(direct.status, 404);
+  const url = await ticket(ref, "image");
+  const response = await fetch(url);
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+  assert.ok(host.resources.staged(ref));
+  host.db.prepare("UPDATE user_inputs SET created_at = 1, expires_at = 2 WHERE id = ?").run(ref.inputId);
+  assert.equal((await fetch(url)).status, 404);
+  await assert.rejects(ticket(ref, "image"), /expired/);
+});
+
+test("staging expiry cuts off a backpressured image even while the ticket is valid", async (t) => {
+  const { host, admin, ticket } = await setup(t);
+  const dir = makeTempDir("suco-preview-expiry-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "large.png");
+  writeFileSync(path, Buffer.concat([png, Buffer.alloc(12 * 1024 * 1024)]));
+  const ref = await rpc(admin, "resources.import", { path });
+  const url = await ticket(ref, "image");
+  const expiresAt = Date.now() + 1000;
+  host.db.prepare("UPDATE user_inputs SET expires_at = ? WHERE id = ?").run(expiresAt, ref.inputId);
+  const response = await fetch(url);
+  assert.equal(response.status, 200);
+  const stream = response.body!.getReader();
+  assert.equal((await stream.read()).done, false);
+  await delay(expiresAt - Date.now() + 50);
+  await assert.rejects(async () => {
+    while (!(await stream.read()).done) {
+      /* drain */
+    }
+  }, /terminated|reset|aborted/i);
+});
+
 test("purpose-limited capabilities, forced downloads, exact entries, snapshots and real-time read checks", async (t) => {
   const { host, control, admin, token, create, ticket, tick, pair } = await setup(t);
   const ref = await create(

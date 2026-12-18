@@ -28,7 +28,7 @@ import { t, tp } from "../../platform/i18n.ts";
 
 export type PendingAttachment =
   | { localId: number; name: string; status: "uploading" }
-  | { localId: number; name: string; status: "ready"; attachment: ResourceRef; localUrl?: string; staged?: boolean }
+  | { localId: number; name: string; status: "ready"; attachment: ResourceRef; localUrl?: string }
   | { localId: number; name: string; status: "failed"; error: unknown };
 
 /** By composer (thread id, or the home page's key). */
@@ -104,7 +104,7 @@ function add(key: unknown, name: string, keep: () => Promise<UserInputRef>, byte
         bytes && showsAsImage(attachment)
           ? URL.createObjectURL(new Blob([bytes], { type: attachment.mime }))
           : undefined;
-      settle({ localId, name: attachment.name, status: "ready", attachment, localUrl, staged: true });
+      settle({ localId, name: attachment.name, status: "ready", attachment, localUrl });
     },
     (error: unknown) => {
       // A folder whose URL did not say so (no trailing `/`, a link to one, an app bundle): the Host told.
@@ -291,9 +291,7 @@ const IMAGE_NAME = /\.(png|jpe?g|gif|webp)$/i;
 
 /** An image to show as a thumbnail: one the Host keeps as an image, or one on its way. */
 const isImage = (e: PendingAttachment) =>
-  e.status === "ready"
-    ? (!e.staged || !!e.localUrl) && showsAsImage(e.attachment)
-    : e.status === "uploading" && IMAGE_NAME.test(e.name);
+  e.status === "ready" ? showsAsImage(e.attachment) : e.status === "uploading" && IMAGE_NAME.test(e.name);
 
 /** How many images the composer shows; the rest are one button that opens the preview at the next. */
 const IMAGES_SHOWN = 6;
@@ -378,6 +376,9 @@ export function ComposerImages(props: { composerKey: unknown }) {
   );
 }
 
+// In NSH 0.9, max-width alone clips the text but leaves the chip sized for the unabridged name.
+const attachmentNameClass = () => `line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`;
+
 /** The resources above the composer's text that are not images, each with its state and a remove button. */
 export function AttachmentBar(props: { composerKey: unknown }) {
   const list = () => attachmentsOf(props.composerKey).filter((e) => !isImage(e));
@@ -402,7 +403,7 @@ export function AttachmentBar(props: { composerKey: unknown }) {
                       : FILE_CATEGORY_META[fileCategory(entry().name)].color
                 }
               />
-              <Text class={`line-clamp-1 max-w-[220px] ${uiText("xs")} text-foreground`}>{entry().name}</Text>
+              <Text class={attachmentNameClass()}>{entry().name}</Text>
               <Text class={`${uiText("xs")} ${entry().status === "failed" ? "text-destructive" : "text-faint"}`}>
                 {(() => {
                   const e = entry();
@@ -448,9 +449,7 @@ export function SentAttachments(props: { threadId: string; resources: readonly R
                   size={12}
                   class={FILE_CATEGORY_META[fileCategory(resourceName(a()))].color}
                 />
-                <Text class={`line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`}>
-                  {resourceName(a())}
-                </Text>
+                <Text class={attachmentNameClass()}>{resourceName(a())}</Text>
                 <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
               </PressSurface>
               <ResourceActionMenu resource={a()} surface="message_file" />

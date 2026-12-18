@@ -1054,7 +1054,7 @@ export function createRpcHandlers(
     "resources.grantRead": async (target, ctx) => {
       if (!ctx?.view || !extras.auth) throw new Forbidden("missing device grant");
       extras.auth.authorize(ctx.view, ["read"]);
-      resources.content(target);
+      resources.content(target, actor(ctx));
       return extras.auth.grantRead(ctx.view, target);
     },
     "annotations.list": async (params) => listAnnotations(resources, params),

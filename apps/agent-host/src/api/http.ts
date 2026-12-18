@@ -128,14 +128,17 @@ export function createHostServer(
         return fail(reply, 404, "not_found", "unknown environment");
       let file;
       try {
-        file = resources.content(request);
+        file = resources.content(request, ticket ? auth.commandActor(view) : undefined);
       } catch (error) {
         if (error instanceof Error && "code" in error && error.code === "resource_invalid")
           return fail(reply, 404, "not_found", error.message);
         return fail(reply, 500, "resource_invalid", "missing or damaged resource");
       }
+      // Staging uses the resource store's wall clock, independently of the auth clock.
+      const stagedUntil = file.stagedUntil ?? Infinity;
+      const remaining = () => Math.min(expiresAt - auth.now(), stagedUntil - Date.now());
       const valid = () =>
-        auth.now() < expiresAt && !!auth.device(view.session.sessionId, view.session.authVersion)?.allows("read");
+        remaining() > 0 && !!auth.device(view.session.sessionId, view.session.authVersion)?.allows("read");
       if (!valid()) return fail(reply, 401, "bad_session", "session changed");
       if (request.purpose === "download") {
         const name = safeName(file.name).replace(/[^a-zA-Z0-9._ -]/g, "_");
@@ -143,7 +146,7 @@ export function createHostServer(
           .header("content-disposition", `attachment; filename="${name}"`)
           .header("content-type", "application/octet-stream");
       } else reply.header("content-type", file.mime);
-      const stream = guardedStream(reply.raw, file.bytes, valid, expiresAt - auth.now(), (stop) =>
+      const stream = guardedStream(reply.raw, file.bytes, valid, remaining(), (stop) =>
         auth.onInvalidated((id) => {
           if (id === view.session.sessionId) stop();
         }),

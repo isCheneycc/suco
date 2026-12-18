@@ -63,6 +63,7 @@ export interface SweepResult extends PruneResult {
 }
 type Publication = RpcParams<"artifacts.create"> | RpcParams<"artifacts.revise">;
 type Owner = { threadId: string; turnId: string };
+type ResourceBytes = { bytes: Buffer; stagedUntil?: number };
 const bare = ({ purpose: _purpose, ...ref }: ResourceRef) => ref;
 
 export class ResourceStore extends ResourceCatalog {
@@ -243,14 +244,18 @@ export class ResourceStore extends ResourceCatalog {
     return {
       bytes: readRegular(managed(this.root, "staging", ref.inputId), { digest: ref.blobDigest, size: ref.size }),
       staged: true,
+      stagedUntil: Number(row.expires_at),
     };
   }
   // Authenticated metadata only. A digest alone never resolves a file.
   read(resource: ResourceRef): Buffer {
+    return this.#read(resource).bytes;
+  }
+  #read(resource: ResourceRef, previewActor?: string): ResourceBytes {
     this.#open();
     const ref = ResourceRef.parse(resource);
     if (ref.environmentId !== this.environmentId) invalid("wrong resource environment");
-    if (ref.kind === "user_input") return this.#input(ref).bytes;
+    if (ref.kind === "user_input") return this.#input(ref, previewActor);
     if (ref.kind === "workspace_file") {
       if (
         !ref.digest ||
@@ -262,7 +267,7 @@ export class ResourceStore extends ResourceCatalog {
         ref.name !== basename(ref.repoPath)
       )
         invalid("unknown workspace snapshot");
-      return this.#bytes(ref.digest, ref.size);
+      return { bytes: this.#bytes(ref.digest, ref.size) };
     }
     const a = this.artifact(ref.artifactId);
     const r = this.revision(a.id, ref.revisionId);
@@ -276,7 +281,7 @@ export class ResourceStore extends ResourceCatalog {
       const bytes = this.#bytes(e.blobDigest, e.size);
       if (e.path === (ref.memberPath ?? ref.entryPath)) entry = bytes;
     }
-    return entry ?? invalid("missing artifact entry");
+    return { bytes: entry ?? invalid("missing artifact entry") };
   }
   revisionManifest(artifactId: string, revisionId: string) {
     const revision = this.revision(artifactId, revisionId);
@@ -317,7 +322,10 @@ export class ResourceStore extends ResourceCatalog {
       read: (start: number, length: number) => bytes.subarray(start, start + length),
     };
   }
-  content({ ref, filePath, purpose, live }: ContentTarget) {
+  content(
+    { ref, filePath, purpose, live }: ContentTarget,
+    previewActor?: string,
+  ): ResourceBytes & { name: string; mime: string } {
     if (live) {
       const workspaceId =
         "workspaceId" in live ? live.workspaceId : this.#host.readModel.thread(live.threadId)?.workspaceId;
@@ -340,12 +348,15 @@ export class ResourceStore extends ResourceCatalog {
       return { bytes, name: ref.name, mime: "application/octet-stream" };
     }
     // Validate the complete immutable reference, including ownership and all manifest members.
-    const bytes = this.read(ref);
+    // Only image previews may read the actor's own staged input. Check its signature below,
+    // even when the input is too large for a provider and has mediaKind "file".
+    const { bytes, stagedUntil } = this.#read(ref, purpose === "image" ? previewActor : undefined);
     const file =
       ref.kind === "artifact_revision" && filePath !== undefined && filePath !== (ref.memberPath ?? ref.entryPath)
         ? this.revisionFile(ref.artifactId, ref.revisionId, filePath)
         : {
             bytes,
+            stagedUntil,
             mime: ref.mime,
             name: ref.kind === "artifact_revision" ? basename(ref.memberPath ?? ref.entryPath) : ref.name,
           };

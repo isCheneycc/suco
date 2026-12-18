@@ -128,6 +128,8 @@ test("import is an independent snapshot, refuses symlinks, folders, unsafe names
   await assert.rejects(s.save("big", "", new Uint8Array(ATTACHMENT_MAX_BYTES + 1)), AttachmentTooLarge);
   const large = await s.save("large", "", Buffer.concat([PNG, Buffer.alloc(IMAGE_MAX_BYTES)]));
   assert.deepEqual([large.mediaKind, large.mime], ["file", "image/png"]);
+  assert.equal(s.content({ ref: large, purpose: "image" }, "host").bytes.length, large.size);
+  assert.throws(() => s.content({ ref: large, purpose: "download" }, "host"), /uncommitted/);
   assert.equal(safeName("a/b\\c.txt"), "c.txt");
   assert.equal(safeName("..\0"), "attachment");
   assert.equal(safeName("line\nbreak.md"), "linebreak.md");
