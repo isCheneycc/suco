@@ -68,26 +68,30 @@ describe("settings effortOverrides schema and parseStoredSettings", () => {
   });
 });
 
-describe("Antigravity CLI path", () => {
-  test("keeps automatic discovery for old settings and distinguishes reset from no change", () => {
-    assert.equal(parseStoredSettings("{}").settings.antigravityCliPath, null);
-    assert.deepEqual(SettingsPatch.parse({}), {});
-    assert.deepEqual(SettingsPatch.parse({ antigravityCliPath: null }), { antigravityCliPath: null });
-    for (const path of ["/Users/Example Person/bin/agy", "/opt/cli/antigravity"]) {
-      const patch = SettingsPatch.parse({ antigravityCliPath: path });
-      assert.equal(patch.antigravityCliPath, path);
-      assert.equal(parseStoredSettings(JSON.stringify(patch)).settings.antigravityCliPath, path);
-    }
+describe("provider runtimes", () => {
+  test("migrates the legacy path unless a preference already exists", () => {
+    assert.deepEqual(parseStoredSettings("{}").settings.providerRuntimes, {});
+    const old = { antigravityCliPath: "/my cli/agy" };
+    assert.deepEqual(parseStoredSettings(JSON.stringify(old)).settings.providerRuntimes, {
+      antigravity: { mode: "custom", path: old.antigravityCliPath },
+    });
+    const prefs = { antigravity: { mode: "auto" }, codex: { mode: "managed" } };
+    assert.deepEqual(
+      parseStoredSettings(JSON.stringify({ ...old, providerRuntimes: prefs })).settings.providerRuntimes,
+      prefs,
+    );
   });
-
-  test("rejects commands and malformed paths and isolates a bad persisted field", () => {
-    for (const path of ["", "agy", "bin/agy", "~/bin/agy", "/tmp/agy --flag", "/bin/sh", "/x\0/agy", "/x\n/agy"]) {
-      assert.equal(SettingsPatch.safeParse({ antigravityCliPath: path }).success, false, path);
-    }
+  test("isolates an invalid path and rejects shell arguments", () => {
+    for (const path of ["", "agy", "bin/agy", "~/bin/agy", "/x\0/agy", "/x\n/agy"])
+      assert.equal(SettingsPatch.safeParse({ providerRuntimes: { codex: { mode: "custom", path } } }).success, false);
+    assert.equal(
+      SettingsPatch.safeParse({ providerRuntimes: { codex: { mode: "auto", args: ["-c"] } } }).success,
+      false,
+    );
     const result = parseStoredSettings(JSON.stringify({ antigravityCliPath: "/bin/sh", editor: "zed" }));
     assert.equal(result.status, "partial");
-    assert.deepEqual(result.invalidFields, ["antigravityCliPath"]);
-    assert.equal(result.settings.antigravityCliPath, null);
+    assert.deepEqual(result.invalidFields, ["providerRuntimes"]);
+    assert.deepEqual(result.settings.providerRuntimes, {});
     assert.equal(result.settings.editor, "zed");
   });
 });

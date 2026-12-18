@@ -32,11 +32,23 @@ const StoredTitleModel = z
   .transform((value): TitleModel => (value === "auto" ? null : value));
 
 /** Local executable only. A path is passed to the process supervisor as one filename, never a shell command. */
-export const AntigravityCliPath = z
+const AntigravityCliPath = z
   .string()
   .max(4096)
   .regex(/^\/(?:[^/\p{Cc}]+\/)*(?:agy|antigravity)$/u);
 
+export const RuntimePath = z
+  .string()
+  .max(4096)
+  .regex(/^\/(?:[^/\p{Cc}]+\/)*[^/\p{Cc}]+$/u);
+export const ProviderRuntimePreference = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.literal("auto") }),
+  z.strictObject({ mode: z.literal("managed") }),
+  z.strictObject({ mode: z.literal("system") }),
+  z.strictObject({ mode: z.literal("custom"), path: RuntimePath }),
+]);
+export type ProviderRuntimePreference = z.infer<typeof ProviderRuntimePreference>;
+const ProviderRuntimes = z.record(ProviderId, ProviderRuntimePreference);
 const ProviderPermissionModes = z.record(ProviderId, PermissionMode.nullable());
 
 export const Settings = z.object({
@@ -58,7 +70,7 @@ export const Settings = z.object({
   onboarded: z.boolean().default(false),
   /** Providers disabled by the user in Settings › 提供方; their CLIs are not started and models are hidden. */
   disabledProviders: z.array(ProviderId).default([]),
-  antigravityCliPath: AntigravityCliPath.nullable().default(null),
+  providerRuntimes: ProviderRuntimes.default({}),
   /** How conversation titles are generated after the first turn: `null` (fixed default lightweight model), `"off"`, or an explicit `ModelSelection`. */
   titleModel: StoredTitleModel.default(null),
   /** User-configured default reasoning effort overrides, keyed by `provider` or `provider/model`. */
@@ -249,7 +261,19 @@ export function parseStoredSettings(
   const retention = readField("retention", Retention, DEFAULT_SETTINGS.retention, "forever");
   const editor = readField("editor", Editor, DEFAULT_SETTINGS.editor, DEFAULT_SETTINGS.editor);
   const onboarded = readField("onboarded", z.boolean(), DEFAULT_SETTINGS.onboarded, DEFAULT_SETTINGS.onboarded);
-  const antigravityCliPath = readField("antigravityCliPath", AntigravityCliPath.nullable(), null, null);
+  const providerRuntimes: Settings["providerRuntimes"] = {};
+  if (isPlainObject(parsedJson.providerRuntimes)) {
+    for (const [key, value] of Object.entries(parsedJson.providerRuntimes)) {
+      const pref = ProviderRuntimePreference.safeParse(value);
+      if (ProviderId.safeParse(key).success && pref.success) providerRuntimes[key] = pref.data;
+      else if (!invalidFields.includes("providerRuntimes")) invalidFields.push("providerRuntimes");
+    }
+  } else if (parsedJson.providerRuntimes !== undefined) invalidFields.push("providerRuntimes");
+  if (!providerRuntimes.antigravity && parsedJson.antigravityCliPath != null) {
+    const old = AntigravityCliPath.safeParse(parsedJson.antigravityCliPath);
+    if (old.success) providerRuntimes.antigravity = { mode: "custom", path: old.data };
+    else if (!invalidFields.includes("providerRuntimes")) invalidFields.push("providerRuntimes");
+  }
   const titleModel = readField("titleModel", StoredTitleModel, DEFAULT_SETTINGS.titleModel, "off");
 
   let providerPermissionModes: Settings["providerPermissionModes"] = {};
@@ -334,7 +358,7 @@ export function parseStoredSettings(
     editor,
     onboarded,
     disabledProviders,
-    antigravityCliPath,
+    providerRuntimes,
     titleModel,
     effortOverrides,
   };
@@ -368,7 +392,7 @@ export const SettingsPatch = z
     editor: Editor,
     onboarded: z.boolean(),
     disabledProviders: z.array(ProviderId),
-    antigravityCliPath: AntigravityCliPath.nullable(),
+    providerRuntimes: ProviderRuntimes,
     titleModel: TitleModel,
     /** By `provider` or `provider/model`; `null` removes the override, omitted keys stay. */
     effortOverrides: EffortOverridesPatch,

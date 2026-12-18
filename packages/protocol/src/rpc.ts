@@ -236,6 +236,16 @@ export const CommandScopes = {
 } as const satisfies Record<ClientCommand["type"], readonly Scope[]>;
 
 const sessionTarget = z.object({ sessionId: z.uuid() });
+const runtimeOperation = {
+  scope: ["read", "admin"],
+  params: z.strictObject({ provider: ProviderId, requestId: z.uuid() }),
+  result: z.object({
+    outcome: z.enum(["success", "cancelled", "timeout", "failed", "busy"]),
+    snapshot: ProviderSnapshot,
+    previousVersion: z.string().nullable(),
+    currentVersion: z.string().nullable(),
+  }),
+} as const;
 export const RpcMethods = {
   "auth.createPairing": {
     scope: "admin",
@@ -873,28 +883,11 @@ export const RpcMethods = {
     result: z.array(ProviderSnapshot),
   },
   /** Local desktop only. No caller-provided program, URL or arguments. */
-  "providers.setup": {
-    scope: ["read", "admin"],
-    params: z.strictObject({
-      provider: z.literal("antigravity"),
-      action: z.enum(["install", "login", "cancel"]),
-      requestId: z.uuid(),
-    }),
-    result: z.object({
-      outcome: z.enum(["success", "cancelled", "timeout", "failed", "busy"]),
-      snapshot: ProviderSnapshot,
-    }),
-  },
-  /** Updates a provider CLI in place when its install source supports safe updating, then refreshes its snapshot. */
-  "providers.update": {
-    scope: ["read", "admin"],
-    params: z.object({ provider: ProviderId }),
-    result: z.object({
-      snapshot: ProviderSnapshot,
-      previousVersion: z.string().nullable(),
-      currentVersion: z.string().nullable(),
-    }),
-  },
+  "providers.installRuntime": runtimeOperation,
+  "providers.updateRuntime": runtimeOperation,
+  "providers.rollbackRuntime": runtimeOperation,
+  "providers.cancelRuntime": runtimeOperation,
+  "providers.login": runtimeOperation,
 } as const satisfies Record<
   string,
   { scope: Scope | readonly Scope[] | "command"; params: z.ZodType; result: z.ZodType }

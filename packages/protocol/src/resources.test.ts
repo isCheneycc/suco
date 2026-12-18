@@ -14,7 +14,7 @@ const file = (path: string) => ({
 });
 test("v30 manifests reject absolute, ambiguous or colliding paths, links and missing entries", () => {
   assert.ok(ArtifactDraft.safeParse({ entryPath: "index.html", entries: [file("index.html")] }).success);
-  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 40, maxProtocolVersion: 40 });
+  assert.deepEqual(SUPPORTED_PROTOCOLS, { minProtocolVersion: 41, maxProtocolVersion: 41 });
   for (const path of ["/x", "C:/x", "a//b", "../file", "a/./file", "x/..", "x\\y", "a\0b", "a\nb", "./x", "foo/"]) {
     assert.equal(ArtifactDraft.safeParse({ entryPath: path, entries: [file(path)] }).success, false, path);
   }

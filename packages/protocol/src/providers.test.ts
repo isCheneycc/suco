@@ -208,8 +208,6 @@ test("model mentions and settings accept open provider ids", () => {
       latestVersion: "0.177.0",
       hasUpdate: true,
       canUpdate: true,
-      installKind: "npm-prefix",
-      updateCommand: "npm install --prefix /Users/me/.local/share/codex-cli @openai/codex@latest",
       reason: null,
       checkedAt: 1000,
       error: null,
@@ -230,7 +228,7 @@ test("model mentions and settings accept open provider ids", () => {
   });
   assert.equal(withUpdate.executable, "/Users/me/.local/bin/codex");
   assert.equal(withUpdate.update?.latestVersion, "0.177.0");
-  assert.equal(withUpdate.update?.installKind, "npm-prefix");
+  assert.equal(withUpdate.update?.canUpdate, true);
 });
 
 test("ModelSelection.cyber and ModelInfo.cyberPrograms parse with backward compatibility", () => {
@@ -403,8 +401,7 @@ test("Host i18n structured protocol extensions are optional and backward compati
     mode: "default",
     noteCode: "session_auto_approve",
   });
-  assert.equal(withStructuredProvider.update?.reasonCode, "homebrew");
-  assert.deepEqual(withStructuredProvider.update?.reasonParams, { path: "/opt/homebrew/bin/agy" });
+  assert.equal(Object.hasOwn(withStructuredProvider.update!, "reasonCode"), false);
   assert.equal(withStructuredProvider.update?.errorCode, "invalid_version_format");
 
   // export.markdown accepts omitted or explicit locale and rejects unknown values.
@@ -513,15 +510,12 @@ test("Host i18n structured protocol extensions are optional and backward compati
 });
 
 test("CLI setup accepts only fixed local actions and a cancellable operation id", () => {
-  const setup = RpcMethods["providers.setup"];
+  const setup = RpcMethods["providers.installRuntime"];
   assert.deepEqual(setup.scope, ["read", "admin"]);
-  const request = { provider: "antigravity", action: "install", requestId: crypto.randomUUID() };
-  for (const action of ["install", "login", "cancel"]) {
-    assert.ok(setup.params.safeParse({ ...request, action }).success);
-  }
+  const request = { provider: "antigravity", requestId: crypto.randomUUID() };
+  for (const provider of ["antigravity", "codex"]) assert.ok(setup.params.safeParse({ ...request, provider }).success);
   for (const extra of [
-    { provider: "codex" },
-    { action: "update" },
+    { action: "install" },
     { requestId: "" },
     { executable: "/tmp/agy" },
     { args: ["--no-browser"] },

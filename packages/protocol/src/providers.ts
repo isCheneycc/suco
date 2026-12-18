@@ -198,36 +198,26 @@ export const ProviderCapabilities = z.object({
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 
-/** How a provider CLI binary is installed on this machine, determining whether Suco can update it safely in place. */
-export const ProviderInstallKind = z.enum([
-  "standalone",
-  "npm-prefix",
-  "npm-global",
-  "homebrew",
-  "managed",
-  "external",
-]);
-export type ProviderInstallKind = z.infer<typeof ProviderInstallKind>;
-
-export const ProviderUpdateReasonCode = z.enum([
-  "homebrew",
-  "external_or_readonly",
-  "not_standalone_binary",
-  "not_writable_manual",
-  "managed_global",
-  "managed_project",
-  "managed_env",
-  "managed_by",
-  "npm_not_found",
-  "dir_not_writable_manual",
-  "npm_unconfirmed",
-  "npm_global_not_writable",
-  "external_tool",
-  "project_launcher_script",
-  "not_writable_tool",
-  "unsupported_path",
-]);
-export type ProviderUpdateReasonCode = z.infer<typeof ProviderUpdateReasonCode>;
+export const RuntimeProgress = z.object({
+  phase: z.enum(["check", "download", "extract", "verify", "switch", "login", "refresh"]),
+  bytes: z.number().optional(),
+  total: z.number().optional(),
+});
+export type RuntimeProgress = z.infer<typeof RuntimeProgress>;
+export const ProviderRuntimeSnapshot = z.object({
+  mode: z.enum(["auto", "managed", "system", "custom"]),
+  source: z.enum(["managed", "system", "custom"]).nullable(),
+  managedSupported: z.boolean(),
+  /** Bound to the last local detection, independent of the upstream version cache. */
+  updateCommand: z.string().nullable(),
+  loginSupported: z.boolean(),
+  managedVersion: z.string().nullable(),
+  previousVersion: z.string().nullable(),
+  executable: z.string().nullable(),
+  customNames: z.array(z.string()),
+  progress: RuntimeProgress.nullable(),
+});
+export type ProviderRuntimeSnapshot = z.infer<typeof ProviderRuntimeSnapshot>;
 
 export const ProviderUpdateErrorCode = z.enum(["unsupported_platform", "invalid_version_format"]);
 export type ProviderUpdateErrorCode = z.infer<typeof ProviderUpdateErrorCode>;
@@ -235,20 +225,11 @@ export type ProviderUpdateErrorCode = z.infer<typeof ProviderUpdateErrorCode>;
 export const StructuredTextParams = z.record(z.string(), z.union([z.string(), z.number()]));
 export type StructuredTextParams = z.infer<typeof StructuredTextParams>;
 
-/** Result of checking upstream release channels and local install writability for a provider CLI. */
+/** Result of checking upstream release channels and runtime ownership for a provider CLI. */
 export const ProviderUpdateInfo = z.object({
   latestVersion: z.string().nullable(),
   hasUpdate: z.boolean(),
   canUpdate: z.boolean(),
-  installKind: ProviderInstallKind.optional(),
-  /** Exact shell command to update this installation (also shown for copy when `canUpdate` is `false`). */
-  updateCommand: z.string().nullable().optional(),
-  /** Human-readable explanation when `canUpdate` is `false` (names the actual executable path and install source). */
-  reason: z.string().nullable().optional(),
-  /** Structured reason code when `canUpdate` is `false`; clients translate locally using `reasonParams`. */
-  reasonCode: ProviderUpdateReasonCode.nullable().optional(),
-  /** Interpolation parameters paired with `reasonCode` (e.g. `path`, `manager`). */
-  reasonParams: StructuredTextParams.nullable().optional(),
   checkedAt: Timestamp,
   /** Raw error from upstream version check when the check failed; never swallowed. */
   error: z.string().nullable().optional(),
@@ -261,6 +242,7 @@ export type ProviderUpdateInfo = z.infer<typeof ProviderUpdateInfo>;
 
 export const ProviderSnapshot = z.object({
   provider: ProviderId,
+  runtime: ProviderRuntimeSnapshot.optional(),
   /** Human-readable provider name shown across the UI (e.g. `"Codex"`, `"Claude"`). */
   displayName: z.string().default(""),
   /** Setup commands shown during onboarding; absent or `null` when not applicable. */
