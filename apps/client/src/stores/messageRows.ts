@@ -327,9 +327,20 @@ const after = (row: ConversationRow) =>
   row.kind === "queueHeld" ||
   row.key === "divider:next";
 
+/** The newest created delegation key inside an episode row (chronological order, unaffected by status reordering). */
+function lastEpisodeDelegationKey(row: ConversationRow): string | null {
+  if (row.kind !== "episode" || !row.delegations?.length) return null;
+  for (let i = row.delegations.length - 1; i >= 0; i--) {
+    const entry = row.delegations[i]!;
+    if (entry.key.startsWith("task:")) return entry.key;
+  }
+  return null;
+}
+
 /**
- * Where the end of the conversation is, to tell what comes after it from what loads before it: the last message,
- * else (none loaded: a long turn's last page may hold only its calls) the conversation's last row.
+ * Where the end of the conversation is, to tell what comes after it from what loads before it: the last message
+ * (including a newly created delegation inside a trailing episode), else (none loaded: a long turn's last page may
+ * hold only its calls) the conversation's last row.
  */
 export function endMark(rows: readonly ConversationRow[]): { message: string | null; row: string | null } {
   let message: string | null = null;
@@ -337,9 +348,28 @@ export function endMark(rows: readonly ConversationRow[]): { message: string | n
   for (let i = rows.length - 1; i >= 0 && (message === null || row === null); i--) {
     const r = rows[i]!;
     if (row === null && !after(r)) row = r.key;
-    if (message === null && isMessage(r)) message = r.key;
+    if (message === null) {
+      if (isMessage(r)) message = r.key;
+      else {
+        const delegated = lastEpisodeDelegationKey(r);
+        if (delegated !== null) message = delegated;
+      }
+    }
   }
   return { message, row };
+}
+
+function keyPosition(rows: readonly ConversationRow[], key: string): { row: number; sub: number } | null {
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    if (r.key === key) return { row: i, sub: -1 };
+    if (r.kind === "episode" && r.delegations?.length) {
+      const sub = r.delegations.findIndex((d) => d.key === key);
+      if (sub >= 0) return { row: i, sub };
+    }
+    if (rowContainsKey(r, key)) return { row: i, sub: -1 };
+  }
+  return null;
 }
 
 /**
@@ -353,6 +383,8 @@ export function newMessageSince(rows: readonly ConversationRow[], before: Return
   if (now === null || now === before.message) return false;
   const anchor = before.message ?? before.row;
   if (anchor === null) return false;
-  const at = rows.findIndex((r) => rowContainsKey(r, anchor));
-  return at >= 0 && at < rows.findIndex((r) => r.key === now);
+  const anchorPos = keyPosition(rows, anchor);
+  const nowPos = keyPosition(rows, now);
+  if (!anchorPos || !nowPos) return false;
+  return anchorPos.row < nowPos.row || (anchorPos.row === nowPos.row && anchorPos.sub < nowPos.sub);
 }

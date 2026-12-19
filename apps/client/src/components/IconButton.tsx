@@ -47,11 +47,14 @@ export function iconButtonTooltip(props: IconButtonProps) {
 }
 
 /** A square icon-only button. */
-export function IconButton(props: IconButtonProps & { onPress?: () => void; selected?: boolean }) {
+export function IconButton(
+  props: IconButtonProps & { onPress?: () => void; onPressDown?: () => void; selected?: boolean },
+) {
   return (
     <Button
       accessibilityLabel={props.label}
       onPress={props.onPress}
+      onPressDown={props.onPressDown}
       disabled={props.disabled}
       selected={props.selected}
       tooltip={iconButtonTooltip(props)}

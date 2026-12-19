@@ -245,6 +245,59 @@ export type EpisodeStep =
   | { kind: "wake"; key: string; item: Extract<Item, { kind: "user_message" }> }
   | { kind: "switch"; key: string; turn: Turn; from: ModelSelection | null; otherConversation: boolean };
 
+/** One delegation anchored persistently between an episode's work fold and its answer (Scheme A). */
+export interface EpisodeDelegation {
+  readonly key: string;
+  readonly task: Task;
+  /** Task was later followed up in another episode, so live status/workMs belong to a later generation. */
+  readonly superseded?: boolean;
+  /** Number of non-failed `task_followup` / `task_continue` calls targeting this task within this episode. */
+  readonly followups: number;
+}
+
+/** Maximum delegations shown before collapsing the remainder behind `另有 N 个委派`. */
+export const EPISODE_DELEGATION_PREVIEW_LIMIT = 3;
+
+function episodeDelegationPriority(entry: EpisodeDelegation): number {
+  if (entry.superseded) return 2;
+  switch (entry.task.status) {
+    case "failed":
+    case "pending_approval":
+    case "denied":
+    case "interrupted":
+      return 0;
+    case "running":
+      return 1;
+    case "completed":
+    case "cancelled":
+      return 2;
+  }
+}
+
+/**
+ * Orders an episode's delegations when overflowing `EPISODE_DELEGATION_PREVIEW_LIMIT` so attention-needed and running
+ * tasks surface first while preserving chronological order within each tier. Keeps pure chronological order when all
+ * delegations already fit within the preview limit.
+ */
+export function orderEpisodeDelegations(delegations: readonly EpisodeDelegation[]): readonly EpisodeDelegation[] {
+  if (delegations.length <= EPISODE_DELEGATION_PREVIEW_LIMIT) return delegations;
+  return delegations
+    .map((entry, index) => ({ entry, index, priority: episodeDelegationPriority(entry) }))
+    .toSorted((a, b) => a.priority - b.priority || a.index - b.index)
+    .map((item) => item.entry);
+}
+
+/** Delegations currently visible outside the episode fold, respecting the `> 3` overflow toggle. */
+export function visibleEpisodeDelegations(
+  delegations: readonly EpisodeDelegation[],
+  expanded: boolean,
+): readonly EpisodeDelegation[] {
+  const ordered = orderEpisodeDelegations(delegations);
+  return !expanded && ordered.length > EPISODE_DELEGATION_PREVIEW_LIMIT
+    ? ordered.slice(0, EPISODE_DELEGATION_PREVIEW_LIMIT)
+    : ordered;
+}
+
 /** What the message list shows, oldest first. Keys stay the same when a streaming item is recorded. */
 export type ConversationRow =
   | {
@@ -280,7 +333,7 @@ export type ConversationRow =
    */
   | { kind: "guest"; key: string; turn: Turn }
   /** A delegation block, where the task was created in the requester's thread. */
-  | { kind: "task"; key: string; task: Task }
+  | { kind: "task"; key: string; task: Task; superseded?: boolean }
   /**
    * The model at work before anything of it shows (`thinkingTurn`), or `null`: one row at the end that is always
    * there (empty, of no height, when nothing is at work), so the list never takes a row out and puts another in at
@@ -321,6 +374,8 @@ export type ConversationRow =
       liveActivity?: LiveEpisodeActivity;
       outcomes: readonly ToolOutcome[];
       steps: readonly EpisodeStep[];
+      /** Delegations associated with this episode, kept visible between the work fold and the reply. */
+      delegations?: readonly EpisodeDelegation[];
       images: readonly ResourceRef[];
       innerKeys: readonly string[];
       /** Settled checklists owned by this episode (rendered at the top of the expanded area). */
@@ -793,6 +848,8 @@ export const codeBlockKey = (owner: string, block: { language?: string; code: st
 /** Which collapsible regions and inner items are currently expanded (`⌘F` searches only visible text). */
 export interface FindVisibility {
   isEpisodeOpen?: (episodeId: string, innerKeys: readonly string[]) => boolean;
+  /** Whether an episode's `> 3` delegation overflow list is expanded (`false` when omitted). */
+  isEpisodeDelegationsOpen?: (episodeId: string) => boolean;
   isToolsOpen?: (rowKeys: readonly string[]) => boolean;
   isToolOpen?: (itemId: string) => boolean;
   isReasoningOpen?: (itemId: string) => boolean;
@@ -1118,6 +1175,7 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
     case "request":
       return requestSearchableText(row.request);
     case "task":
+      if (row.superseded) return row.task.title;
       return (visibility.isDelegationOpen?.(row.task.id) ?? true)
         ? [row.task.title, row.task.summary ?? "", row.task.error ?? ""].filter(Boolean).join("\n")
         : row.task.title;
@@ -1132,18 +1190,23 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
       const head = row.checklistFailed
         ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
         : row.summary;
+      const delegationTitles = visibleEpisodeDelegations(
+        row.delegations ?? [],
+        visibility.isEpisodeDelegationsOpen?.(row.episodeId) === true,
+      ).map((entry) => entry.task.title);
       if (hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
         return [
           head,
           ...checklists.map(checklistVisibleText),
           ...row.steps.map((step) => episodeStepText(step, visibility)),
+          ...delegationTitles,
         ].join("\n");
       }
       // While live and collapsed, the Scheme 2 preview tail is visible on screen and stays searchable via ⌘F.
       if (row.live && row.liveActivity && row.liveActivity.tail.length > 0) {
-        return [head, ...row.liveActivity.tail.map((entry) => entry.label)].join("\n");
+        return [head, ...row.liveActivity.tail.map((entry) => entry.label), ...delegationTitles].join("\n");
       }
-      return head;
+      return delegationTitles.length > 0 ? [head, ...delegationTitles].join("\n") : head;
     }
     case "checklistSnapshot": {
       const head = row.failedLabel ? `${row.summary}\n${row.failedLabel}` : row.summary;

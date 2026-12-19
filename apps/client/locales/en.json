@@ -1043,7 +1043,18 @@
     "waitingDelegations": {
       "one": "Waiting on %{count} delegation",
       "other": "Waiting on %{count} delegations"
-    }
+    },
+    "delegatedStep": "Delegated to %{model}: %{title}",
+    "delegationFollowups": {
+      "one": "%{count} follow-up",
+      "other": "%{count} follow-ups"
+    },
+    "moreDelegations": {
+      "one": "%{count} more delegation",
+      "other": "%{count} more delegations"
+    },
+    "collapseDelegations": "Show less",
+    "stopTaskA11y": "Stop task %{target}"
   },
   "overview": {
     "subAgentFallback": "Subagent",

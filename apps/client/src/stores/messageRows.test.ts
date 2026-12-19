@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { Item, LiveItem, ThreadHistory, Turn } from "@suco/protocol";
+import type { Item, LiveItem, Task, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
 import { withFallbackLocale } from "./i18n.ts";
 import {
@@ -510,5 +510,81 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     const newEpIdx = s2.rows.findIndex((r) => r.kind === "episode" && r.live);
     assert.equal(newEpIdx, oldEpIdx + 100);
     assert.notEqual(s2.at(newEpIdx), s1.at(oldEpIdx));
+  });
+
+  test("newMessageSince detects newly created delegations inside a live episode without firing on status updates or older prepends", () => {
+    const t1 = turn("t1", 1, "running");
+    const u1 = user("u1", "t1", 1);
+    const c1 = command("c1", "t1", 2, "running");
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1],
+      items: [u1, c1],
+      requests: [],
+      hasMore: false,
+    });
+    const baseTask: Task = {
+      id: "k1",
+      requesterThreadId: "t1",
+      childThreadId: "child-k1",
+      title: "Task 1",
+      task: "Do 1",
+      context: null,
+      projectId: null,
+      target: MODEL,
+      contextMode: "task_only",
+      permissionMode: "auto",
+      writeScope: null,
+      scopeCheck: null,
+      source: "agent",
+      generation: 1,
+      status: "running",
+      summary: null,
+      error: null,
+      outerTaskId: null,
+      outerGeneration: null,
+      startedAt: 10,
+      workMs: 0,
+      resultTurnId: null,
+      ordinal: 3,
+      number: 1,
+      waveId: "u1",
+      waveTitle: "u1",
+      waveStartedAt: 1,
+      createdAt: 3,
+      updatedAt: 3,
+      completedAt: null,
+    };
+
+    const beforeRows = buildRows(inputsOf(state), []);
+    const beforeMark = endMark(beforeRows);
+
+    // 1. First delegation spawned inside the live episode -> triggers newMessageSince.
+    const withOne = buildRows({ ...inputsOf(state), tasks: [baseTask] }, []);
+    assert.equal(newMessageSince(withOne, beforeMark), true);
+    const markOne = endMark(withOne);
+
+    // 2. Same delegation transitions running -> completed -> does NOT falsely trigger newMessageSince.
+    const oneDone = buildRows(
+      { ...inputsOf(state), tasks: [{ ...baseTask, status: "completed", completedAt: 20 }] },
+      [],
+    );
+    assert.equal(newMessageSince(oneDone, markOne), false);
+
+    // 3. Second delegation spawned in the same episode -> triggers newMessageSince.
+    const secondTask: Task = {
+      ...baseTask,
+      id: "k2",
+      childThreadId: "child-k2",
+      title: "Task 2",
+      ordinal: 4,
+      number: 2,
+    };
+    const withTwo = buildRows(
+      { ...inputsOf(state), tasks: [{ ...baseTask, status: "completed", completedAt: 20 }, secondTask] },
+      [],
+    );
+    assert.equal(newMessageSince(withTwo, markOne), true);
   });
 });

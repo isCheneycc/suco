@@ -7,6 +7,7 @@ import { createHistoryLoader } from "./historyLoader.ts";
 function setup() {
   const reads: { id: string; done: (sequence: number) => void; fail: (error: unknown) => void }[] = [];
   const ready = new Map<string, ConversationState>();
+  const warmed: { id: string; state: ConversationState }[] = [];
   const loading: string[] = [];
   const failures: unknown[] = [];
   const loader = createHistoryLoader(
@@ -22,9 +23,10 @@ function setup() {
       loading: (id) => loading.push(id),
       ready: (id, state) => ready.set(id, state),
       failed: (_, error) => failures.push(error),
+      warmed: (id, state) => warmed.push({ id, state }),
     },
   );
-  return { loader, reads, ready, loading, failures };
+  return { loader, reads, ready, warmed, loading, failures };
 }
 
 test("only one speculative request runs, opening promotes it and other opens remain independent", async () => {
@@ -91,13 +93,17 @@ test("deletion and reset discard late pages, a speculative failure does not pois
   assert.deepEqual(failures, [denied]);
 });
 
-test("only the most recently prefetched page is retained", async () => {
-  const { loader, reads, ready } = setup();
+test("only the most recently prefetched page is retained and invokes warmed callback", async () => {
+  const { loader, reads, ready, warmed } = setup();
   for (const id of ["a", "b"]) {
     const work = loader.load(id, true);
     reads.at(-1)!.done(1);
     await work;
   }
+  assert.deepEqual(
+    warmed.map((entry) => entry.id),
+    ["a", "b"],
+  );
   await loader.load("b");
   assert.equal(ready.get("b")?.sequence, 1);
   const open = loader.load("a");
@@ -105,4 +111,6 @@ test("only the most recently prefetched page is retained", async () => {
   reads[2]!.done(4);
   await open;
   assert.equal(ready.get("a")?.sequence, 4);
+  // Non-speculative load must not trigger warmed.
+  assert.equal(warmed.length, 2);
 });

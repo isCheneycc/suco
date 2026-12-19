@@ -11,6 +11,7 @@ export function createHistoryLoader(
     loading(id: string): void;
     ready(id: string, state: ConversationState): void;
     failed(id: string, error: unknown): void;
+    warmed?(id: string, state: ConversationState): void;
   },
 ) {
   const pending = new Map<string, { held: Event[]; speculative: boolean }>();
@@ -45,8 +46,12 @@ export function createHistoryLoader(
       if (pending.get(id) !== mine) return;
       let state = fromHistory(page);
       for (const event of mine.held) state = applyConversationEvent(state, event);
-      if (mine.speculative) warm = state;
-      else publish.ready(id, state);
+      if (mine.speculative) {
+        warm = state;
+        publish.warmed?.(id, state);
+      } else {
+        publish.ready(id, state);
+      }
     } catch (error) {
       if (pending.get(id) === mine && !mine.speculative) publish.failed(id, error);
     } finally {

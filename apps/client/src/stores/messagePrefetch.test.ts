@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ConversationRow } from "./conversation.ts";
-import { collectPrefetchMarkdown } from "./messagePrefetch.ts";
+import { collectPrefetchMarkdown, collectTailPrefetchMarkdown } from "./messagePrefetch.ts";
 
 function assistantRow(id: string, text: string): ConversationRow {
   return {
@@ -70,5 +70,100 @@ describe("collectPrefetchMarkdown", () => {
 
     assert.deepEqual(collectPrefetchMarkdown(slice, 5, -3), ["hello"]);
     assert.deepEqual(collectPrefetchMarkdown({ length: 0, at: () => rows[0]! }, 0, 5), []);
+  });
+});
+
+describe("collectTailPrefetchMarkdown", () => {
+  test("selects newest finalized assistant messages first within count and character budgets", () => {
+    const items = new Map([
+      [
+        "u1",
+        {
+          id: "u1",
+          threadId: "t1",
+          turnId: "turn1",
+          ordinal: 1,
+          kind: "user_message" as const,
+          text: "ask",
+          origin: "user" as const,
+          taskId: null,
+          references: [],
+          resources: [],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+      [
+        "a1",
+        {
+          id: "a1",
+          threadId: "t1",
+          turnId: "turn1",
+          ordinal: 2,
+          kind: "assistant_message" as const,
+          text: "oldest",
+          createdAt: 2,
+          updatedAt: 2,
+        },
+      ],
+      [
+        "a2",
+        {
+          id: "a2",
+          threadId: "t1",
+          turnId: "turn2",
+          ordinal: 4,
+          kind: "assistant_message" as const,
+          text: "second",
+          createdAt: 4,
+          updatedAt: 4,
+        },
+      ],
+      [
+        "a3",
+        {
+          id: "a3",
+          threadId: "t1",
+          turnId: "turn3",
+          ordinal: 6,
+          kind: "assistant_message" as const,
+          text: "x".repeat(500),
+          createdAt: 6,
+          updatedAt: 6,
+        },
+      ],
+      [
+        "a4",
+        {
+          id: "a4",
+          threadId: "t1",
+          turnId: "turn4",
+          ordinal: 8,
+          kind: "assistant_message" as const,
+          text: "newest",
+          createdAt: 8,
+          updatedAt: 8,
+        },
+      ],
+      [
+        "a5",
+        {
+          id: "a5",
+          threadId: "t1",
+          turnId: "turn5",
+          ordinal: 9,
+          kind: "assistant_message" as const,
+          text: "",
+          createdAt: 9,
+          updatedAt: 9,
+        },
+      ],
+    ]);
+
+    assert.deepEqual(collectTailPrefetchMarkdown({ items }, { maxMessages: 2, maxChars: 20, maxItemChars: 100 }), [
+      "newest",
+      "second",
+    ]);
+    assert.deepEqual(collectTailPrefetchMarkdown({ items: new Map() }), []);
   });
 });

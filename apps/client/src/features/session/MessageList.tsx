@@ -31,9 +31,11 @@ import { type ModelSelection, type Task, type Turn } from "@suco/protocol";
 import { describeFailure } from "../../services/host.ts";
 import {
   type ConversationRow,
+  EPISODE_DELEGATION_PREVIEW_LIMIT,
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
+  orderEpisodeDelegations,
   rowContainsKey,
   sameModel,
 } from "../../stores/conversation.ts";
@@ -80,9 +82,11 @@ import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
 import { type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
 import {
   isDelegationExpanded,
+  isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
   isToggled,
   isToolsExpanded,
+  setEpisodeDelegationsOpen,
   setEpisodeOpen,
   setToolsExpanded,
 } from "./expanded.ts";
@@ -216,6 +220,7 @@ function Row(props: {
   row: ConversationRow;
   found: boolean;
   revealTarget?: EpisodeRevealTarget | null;
+  highlightedTaskId?: string | null;
 }) {
   const row = () => props.row;
   const kind = computed(() => cellKindOf(props.row));
@@ -313,7 +318,7 @@ function Row(props: {
           }
           case "task": {
             const r = keepWhile(row, (value) => rowOf(value, "task"));
-            return <DelegationBlock task={r().task} />;
+            return <DelegationBlock task={r().task} superseded={r().superseded} />;
           }
           case "waiting": {
             const r = keepWhile(row, (value) => rowOf(value, "waiting"));
@@ -351,11 +356,13 @@ function Row(props: {
                 liveActivity={r().liveActivity}
                 outcomes={r().outcomes}
                 steps={r().steps}
+                delegations={r().delegations}
                 images={r().images}
                 innerKeys={r().innerKeys}
                 checklists={r().checklists}
                 checklistFailed={r().checklistFailed}
                 revealTarget={props.revealTarget}
+                highlightedTaskId={props.highlightedTaskId}
                 renderSwitch={(turn, from, otherConversation) => (
                   <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
                 )}
@@ -587,6 +594,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const finding = signal<{ query: string; at: number; seq: number } | null>(null);
   const findVisibility: FindVisibility = {
     isEpisodeOpen: isEpisodeExpanded,
+    isEpisodeDelegationsOpen: isEpisodeDelegationsExpanded,
     isToolsOpen: isToolsExpanded,
     isToolOpen: (id) => isToggled(`tool:${id}`),
     isReasoningOpen: (id) => isToggled(`reasoning:${id}`),
@@ -734,6 +742,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // the Tab says so for a block, the bar over the conversation for a message.
   const highlighted = signal<string | null>(null);
   const locatedEpisodeTarget = signal<{ rowKey: string; target: EpisodeRevealTarget } | null>(null);
+  const locatedDelegation = signal<{ rowKey: string; taskId: string } | null>(null);
   let unhighlight: ReturnType<typeof setTimeout> | null = null;
   let scroll: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
@@ -743,6 +752,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (unhighlight) clearTimeout(unhighlight);
     highlighted.set(null);
     locatedEpisodeTarget.set(null);
+    locatedDelegation.set(null);
   };
   let opened = false;
   effect(() => {
@@ -775,21 +785,39 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       const matched = rows().find((r) => rowContainsKey(r, key));
       if (!matched) return locating.set({ ...target, phase: "notFound" });
       locating.set(null);
-      if (matched.kind === "episode") setEpisodeOpen(matched.episodeId, true);
-      else if (matched.kind === "tools")
+      let revealInEpisode = false;
+      let delegationHighlightId: string | null = null;
+      if (matched.kind === "episode") {
+        const delegations = matched.delegations ?? [];
+        const locatedTaskId = target.target.kind === "task" ? target.target.taskId : null;
+        if (locatedTaskId !== null && delegations.some((entry) => entry.task.id === locatedTaskId)) {
+          const ordered = orderEpisodeDelegations(delegations);
+          const pos = ordered.findIndex((entry) => entry.task.id === locatedTaskId);
+          if (pos >= EPISODE_DELEGATION_PREVIEW_LIMIT) setEpisodeDelegationsOpen(matched.episodeId, true);
+          delegationHighlightId = locatedTaskId;
+        } else {
+          setEpisodeOpen(matched.episodeId, true);
+          revealInEpisode = key !== matched.key;
+        }
+      } else if (matched.kind === "tools") {
         setToolsExpanded(
           matched.rows.map((r) => r.key),
           true,
         );
-      highlighted.set(matched.key);
+      }
+      highlighted.set(delegationHighlightId === null ? matched.key : null);
+      locatedDelegation.set(
+        delegationHighlightId !== null ? { rowKey: matched.key, taskId: delegationHighlightId } : null,
+      );
       locatedEpisodeTarget.set(
-        matched.kind === "episode" && key !== matched.key
+        matched.kind === "episode" && revealInEpisode
           ? { rowKey: matched.key, target: { key, seq: nextRevealSeq() } }
           : null,
       );
       unhighlight = setTimeout(() => {
         highlighted.set(null);
         locatedEpisodeTarget.set(null);
+        locatedDelegation.set(null);
       }, 2000);
       // After the list has the pages just loaded.
       const mine = generation;
@@ -889,12 +917,17 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
               if (found?.rowKey === rowKey) return found.target;
               return null;
             };
+            const highlightedTaskId = () => {
+              const loc = locatedDelegation();
+              return loc?.rowKey === row().key ? loc.taskId : null;
+            };
             return (
               <Row
                 threadId={props.threadId}
                 row={row()}
                 found={row().key === foundKey() || row().key === highlighted()}
                 revealTarget={revealTarget()}
+                highlightedTaskId={highlightedTaskId()}
               />
             );
           }}

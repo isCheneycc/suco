@@ -1,11 +1,13 @@
-// Request episode row (Scheme 2 + bounded scroll):
+// Request episode row (Scheme 2 + Scheme A persistent delegations + bounded scroll):
 // - While working (`live: true`): provider-agnostic header switching cleanly between `ThinkingOrb` (thinking/waiting)
 //   and semantic action icons (reading, searching, web, researching, editing, running commands…), with a non-interactive
 //   1-3 line live action tail beneath when collapsed. Clicking the header expands the bounded 1-level flat timeline.
 // - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
-//   unavailable) above the final reply, expandable to the same borderless bounded 1-level timeline, with commentary in
-//   normal body foreground typography and borderless single-line completed Agent rows (single click opens the right panel).
+//   unavailable) above the final reply, expandable to the same borderless bounded 1-level timeline.
+// - Across both live and settled states (collapsed or expanded), delegations associated with the episode stay anchored
+//   at the bottom of `EpisodeRow` right above the answer as borderless single-line entries (`CompactAgentRow`).
 import { uiText } from "../../platform/fonts.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import {
   cleanup,
   computed,
@@ -14,6 +16,7 @@ import {
   reduceMotion,
   Scroll,
   type ScrollEvent,
+  signal,
   Text,
   untracked,
   View,
@@ -22,21 +25,47 @@ import {
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ResourceRef, ModelSelection, Task, Turn, TurnChecklist } from "@suco/protocol";
-import { PressSurface, Chevron, Icon, ProviderIcon, ShimmerText, Tag, ThinkingOrb } from "../../components/index.ts";
-import { EPISODE_CHECKLIST_REVEAL_KEY, type EpisodeStep, type ToolOutcome } from "../../stores/conversation.ts";
-import { childWasMade, taskElapsedMs } from "../../stores/delegations.ts";
+import {
+  PressSurface,
+  Chevron,
+  Icon,
+  IconButton,
+  ProviderIcon,
+  ShimmerText,
+  Tag,
+  ThinkingOrb,
+  TooltipText,
+} from "../../components/index.ts";
+import {
+  EPISODE_CHECKLIST_REVEAL_KEY,
+  EPISODE_DELEGATION_PREVIEW_LIMIT,
+  type EpisodeDelegation,
+  type EpisodeStep,
+  orderEpisodeDelegations,
+  type ToolOutcome,
+} from "../../stores/conversation.ts";
+import { prefetchConversation } from "../../stores/conversations.ts";
+import { childWasMade, taskElapsedMs, taskErrorProvider } from "../../stores/delegations.ts";
+import { formatTurnError } from "../../stores/errors.ts";
 import {
   episodeBodyMaxHeight,
   type EpisodeFollowState,
   formatDuration,
+  formatElapsed,
   nextEpisodeFollowState,
 } from "../../stores/episodes.ts";
 import type { LiveActivityEntry, LiveEpisodeActivity } from "../../stores/liveActivity.ts";
-import { orchestration, providers } from "../../stores/host.ts";
-import { providerAccent } from "../../stores/providerMeta.ts";
+import { orchestration } from "../../stores/host.ts";
+import { visibleConversation } from "../../stores/workbenchState.ts";
 import { openDelegation } from "../side/side.ts";
+import { cancelTask } from "./actions.ts";
 import { modelLabelOf, TASK_STATUS } from "./DelegationBlock.tsx";
-import { isEpisodeExpanded, setEpisodeOpen } from "./expanded.ts";
+import {
+  isEpisodeDelegationsExpanded,
+  isEpisodeExpanded,
+  setEpisodeDelegationsOpen,
+  setEpisodeOpen,
+} from "./expanded.ts";
 import { MessageImages } from "./Images.tsx";
 import { Markdown, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { RequestCard } from "./RequestCard.tsx";
@@ -54,6 +83,7 @@ export interface EpisodeRevealTarget {
  * Collapsible work section of a live or settled request episode.
  * Strictly 1 level, flush left with no vertical guide line; header stays a fixed `h-7` across all live/settled
  * transitions with zero unmount/remount, and respects manual expansion (never auto-expanded by `⌘F`).
+ * Associated delegations remain persistently visible beneath the work section right above the reply (Scheme A).
  */
 export function EpisodeRow(props: {
   threadId: string;
@@ -64,14 +94,17 @@ export function EpisodeRow(props: {
   liveActivity?: LiveEpisodeActivity;
   outcomes: readonly ToolOutcome[];
   steps: readonly EpisodeStep[];
+  delegations?: readonly EpisodeDelegation[];
   images: readonly ResourceRef[];
   innerKeys: readonly string[];
   checklists?: readonly TurnChecklist[];
   checklistFailed?: number;
   revealTarget?: EpisodeRevealTarget | null;
+  highlightedTaskId?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const checklists = () => props.checklists ?? [];
+  const delegations = () => props.delegations ?? [];
   const canExpand = () => props.steps.length > 0 || checklists().length > 0;
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
   const liveActivity = () => (props.live ? props.liveActivity : undefined);
@@ -161,6 +194,61 @@ export function EpisodeRow(props: {
             />
           )}
         </Each>
+      </If>
+      {/* Scheme A: delegations stay persistently anchored right above the answer whether work is collapsed or expanded. */}
+      <If when={delegations().length > 0}>
+        <EpisodeDelegations
+          episodeId={props.episodeId}
+          delegations={delegations()}
+          highlightedTaskId={props.highlightedTaskId ?? null}
+        />
+      </If>
+    </View>
+  );
+}
+
+/** Persistent delegation list below the work header/timeline, folding overflow beyond 3 with priority ordering. */
+function EpisodeDelegations(props: {
+  episodeId: string;
+  delegations: readonly EpisodeDelegation[];
+  highlightedTaskId: string | null;
+}) {
+  const ordered = computed(() => orderEpisodeDelegations(props.delegations));
+  const hasOverflow = () => ordered().length > EPISODE_DELEGATION_PREVIEW_LIMIT;
+  const expanded = () => !hasOverflow() || isEpisodeDelegationsExpanded(props.episodeId);
+  const shown = () => (expanded() ? ordered() : ordered().slice(0, EPISODE_DELEGATION_PREVIEW_LIMIT));
+  const hiddenCount = () => Math.max(0, ordered().length - EPISODE_DELEGATION_PREVIEW_LIMIT);
+
+  return (
+    <View class="gap-0.5">
+      <Each of={shown()} key={(entry) => entry.key}>
+        {(entry) => (
+          <CompactAgentRow
+            task={entry().task}
+            superseded={entry().superseded}
+            followups={entry().followups}
+            highlighted={props.highlightedTaskId === entry().task.id}
+          />
+        )}
+      </Each>
+      <If when={hasOverflow()}>
+        <BaseButton
+          accessibilityLabel={
+            expanded()
+              ? t("conversation.collapseDelegations")
+              : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())
+          }
+          expanded={expanded()}
+          onPress={() => setEpisodeDelegationsOpen(props.episodeId, !expanded())}
+          class="group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start rounded-md px-1.5 hover:bg-accent"
+        >
+          <Text class={`${uiText("xs")} tabular-nums text-faint group-hover:text-foreground`}>
+            {expanded()
+              ? t("conversation.collapseDelegations")
+              : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())}
+          </Text>
+          <Chevron open={expanded()} size={12} tint="text-faint group-hover:text-foreground" />
+        </BaseButton>
       </If>
     </View>
   );
@@ -347,7 +435,7 @@ function EpisodeStepView(props: {
       <If when={asStep("tool")}>
         {(s) => <ToolCallRow item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
       </If>
-      <If when={asStep("task")}>{(s) => <CompactAgentRow task={s().task} superseded={s().superseded} />}</If>
+      <If when={asStep("task")}>{(s) => <DelegationTimelineStep task={s().task} />}</If>
       <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
       <If when={asStep("wake")}>
         {(s) => (
@@ -365,83 +453,167 @@ function EpisodeStepView(props: {
   );
 }
 
+/** Calm chronological milestone inside the expanded work timeline (no duplicate interactive card). */
+function DelegationTimelineStep(props: { task: Task }) {
+  return (
+    <View class="flex-row items-center gap-2 py-1">
+      <Icon name="delegate" size={16} class="shrink-0 text-faint" />
+      <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13)} text-muted-foreground`}>
+        {t("conversation.delegatedStep", { model: modelLabelOf(props.task.target), title: props.task.title })}
+      </Text>
+      <If when={props.task.number > 0}>
+        <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`#${props.task.number}`}</Text>
+      </If>
+    </View>
+  );
+}
+
 /**
- * Borderless single-line completed delegation row inside an expanded episode:
- * `[ProviderIcon] <model>  <title>   #N   ✓ <workMs>  ›`
- * Clicking anywhere on the row opens the child conversation directly in the right side panel (no inline card).
+ * Borderless single-line delegation row persistently anchored between the work fold and the answer:
+ * `[ProviderIcon] <model>  <title>  [续接 N 次]   #N   <status> <duration>  ›`
+ * Clicking opens the child conversation directly in the right workbench; hovering/pressing prefetches its history.
  */
-function CompactAgentRow(props: { task: Task; superseded?: boolean }) {
+function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: number; highlighted?: boolean }) {
   const task = () => props.task;
+  const visible = contentVisible();
   const childExists = () => orchestration().threads.has(task().childThreadId);
   const childDeleted = () => !childExists() && childWasMade(task());
   // When superseded by a follow-up in a later episode, live status & cumulative workMs belong to that later generation.
   const showOutcome = () => props.superseded !== true;
+  const isRunning = () => showOutcome() && task().status === "running";
+  const canStop = () => showOutcome() && (task().status === "running" || task().status === "pending_approval");
+  const isSelected = () => visibleConversation()?.threadId === task().childThreadId;
+
+  const now = signal(Date.now());
+  effect(() => {
+    if (!visible() || !isRunning() || task().startedAt === null) return;
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
+
+  const hovered = signal(false);
+  let lastChildId = untracked(() => task().childThreadId);
+  effect(() => {
+    const nextChildId = task().childThreadId;
+    if (nextChildId === lastChildId) return;
+    lastChildId = nextChildId;
+    if (untracked(hovered)) hovered.set(false);
+  });
+  const hoverTarget = computed(() => (hovered() && childExists() && !isSelected() ? task().childThreadId : null));
+  effect(() => {
+    const id = hoverTarget();
+    if (!id) return;
+    const timer = setTimeout(() => prefetchConversation(id), 75);
+    cleanup(() => clearTimeout(timer));
+  });
+
   const elapsed = () => {
     if (!showOutcome()) return null;
-    const ms = taskElapsedMs(task(), task().completedAt ?? Date.now());
-    return ms === null ? null : formatDuration(ms);
+    const tsk = task();
+    const ms = taskElapsedMs(tsk, isRunning() ? now() : (tsk.completedAt ?? Date.now()));
+    if (ms === null) return null;
+    return isRunning() ? formatElapsed(ms) : formatDuration(ms);
   };
   const status = () => TASK_STATUS[task().status];
+  const disabledTooltip = () => {
+    if (childExists()) return undefined;
+    const tsk = task();
+    if (tsk.status === "pending_approval") return <TooltipText text={t("delegations.pendingChildTooltip")} />;
+    if (tsk.error) {
+      const text = formatTurnError(tsk.error, taskErrorProvider(tsk)) ?? tsk.error;
+      return <TooltipText text={text} />;
+    }
+    return undefined;
+  };
+  const followupLabel = () =>
+    props.followups > 0
+      ? tp("conversation.delegationFollowups.one", "conversation.delegationFollowups.other", props.followups)
+      : null;
+  const taskTargetLabel = () => (task().number > 0 ? `#${task().number} ${task().title}` : task().title);
+
   return (
-    <PressSurface
-      accessibilityLabel={
-        childExists()
-          ? t("session.openChildSessionWithModel", { model: modelLabelOf(task().target), title: task().title })
-          : childDeleted()
-            ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(task().target), title: task().title })
-            : `${modelLabelOf(task().target)} ${task().title}`
-      }
-      disabled={!childExists()}
-      onPress={(event) => openDelegation(task(), event.modifiers.shift)}
-      class={`group -mx-1.5 flex-row items-center gap-2 rounded-[7px] px-1.5 py-[5px] ${
-        childExists() ? "hover:bg-accent" : "opacity-75"
-      }`}
-    >
-      <View class="w-4 shrink-0 items-center justify-center">
-        <ProviderIcon provider={task().target.provider} size={15} />
-      </View>
-      <Text
-        class={`shrink-0 ${uiText(13.5, 500)} ${
-          providerAccent(task().target.provider, providers()) === "primary" ? "text-primary" : "text-foreground"
-        }`}
+    <View class="-mx-1.5 flex-row items-center gap-0.5">
+      <PressSurface
+        accessibilityLabel={[
+          childExists()
+            ? t("session.openChildSessionWithModel", { model: modelLabelOf(task().target), title: task().title })
+            : childDeleted()
+              ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(task().target), title: task().title })
+              : `${modelLabelOf(task().target)} ${task().title}`,
+          task().number > 0 ? `#${task().number}` : null,
+          followupLabel(),
+          showOutcome() ? status().label : null,
+        ]
+          .filter(Boolean)
+          .join(t("checklist.listJoiner"))}
+        selected={isSelected()}
+        disabled={!childExists()}
+        tooltip={disabledTooltip()}
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        onPressDown={() => {
+          if (childExists()) prefetchConversation(task().childThreadId);
+        }}
+        onPress={(event) => openDelegation(task(), event.modifiers.shift)}
+        class={`group min-w-0 flex-1 flex-row items-center gap-2 rounded-[7px] px-1.5 py-[5px] ${
+          props.highlighted ? "bg-primary/15" : ""
+        } ${childExists() ? "hover:bg-accent selected:bg-accent/70" : "opacity-75"}`}
       >
-        {modelLabelOf(task().target)}
-      </Text>
-      <Text
-        class={`line-clamp-1 min-w-0 flex-1 ${uiText(13.5)} text-muted-foreground ${
-          childExists() ? "group-hover:text-foreground" : ""
-        }`}
-      >
-        {task().title}
-      </Text>
-      <If when={task().number > 0}>
-        <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`#${task().number}`}</Text>
-      </If>
-      <If when={showOutcome()}>
-        <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
-          <Icon name="check" size={12} class="shrink-0 text-success" />
+        <View class="w-4 shrink-0 items-center justify-center">
+          <ProviderIcon provider={task().target.provider} size={15} />
+        </View>
+        <Text class={`shrink-0 ${uiText(13.5, 500)} text-foreground`}>{modelLabelOf(task().target)}</Text>
+        <Text
+          class={`line-clamp-1 min-w-0 flex-1 ${uiText(13.5)} text-muted-foreground ${
+            childExists() ? "group-hover:text-foreground group-selected:text-foreground" : ""
+          }`}
+        >
+          {task().title}
+        </Text>
+        <If when={followupLabel()}>
+          {(label) => <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{label()}</Text>}
         </If>
-      </If>
-      <If when={elapsed()}>
-        {(duration) => (
-          <Text
-            class={`shrink-0 ${uiText(12.5)} tabular-nums ${task().status === "completed" ? "text-success" : "text-faint"}`}
+        <If when={task().number > 0}>
+          <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`#${task().number}`}</Text>
+        </If>
+        <If when={showOutcome()}>
+          <If
+            when={isRunning()}
+            else={
+              <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
+                <Icon name="check" size={12} class="shrink-0 text-success" />
+              </If>
+            }
           >
-            {duration()}
-          </Text>
-        )}
-      </If>
-      <If
-        when={childExists()}
-        else={
-          <If when={childDeleted()}>
-            <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("session.deleted")}</Text>
+            <ThinkingOrb size={13} />
           </If>
-        }
-      >
-        <Icon name="chevronRight" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
+        </If>
+        <If when={elapsed()}>
+          {(duration) => <Text class={`shrink-0 ${uiText(12.5)} tabular-nums text-faint`}>{duration()}</Text>}
+        </If>
+        <If
+          when={childExists()}
+          else={
+            <If when={childDeleted()}>
+              <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("session.deleted")}</Text>
+            </If>
+          }
+        >
+          <Icon name="chevronRight" size={12} class="shrink-0 text-faint group-hover:text-muted-foreground" />
+        </If>
+      </PressSurface>
+      <If when={canStop()}>
+        <IconButton
+          icon="stop"
+          label={t("conversation.stopTaskA11y", { target: taskTargetLabel() })}
+          size="2xs"
+          tooltip={t("delegationBlock.stopTask")}
+          class="hover:text-destructive"
+          onPress={() => void cancelTask(task().id, task().generation)}
+        />
       </If>
-    </PressSurface>
+    </View>
   );
 }
 

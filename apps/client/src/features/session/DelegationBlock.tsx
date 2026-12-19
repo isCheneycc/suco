@@ -16,7 +16,7 @@ import {
   type TagTone,
   ThinkingOrb,
 } from "../../components/index.ts";
-import { conversations } from "../../stores/conversations.ts";
+import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryBinding } from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
@@ -91,20 +91,19 @@ export function taskModelLabel(task: Task): string {
   return modelName(task.target);
 }
 
-export function DelegationBlock(props: { task: Task }) {
+export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
   const task = () => props.task;
+  const showOutcome = () => props.superseded !== true;
   const binding = computed(() => taskSummaryBinding(orchestration(), task()));
-  const active = () => task().status === "running" || task().status === "pending_approval";
+  const active = () => showOutcome() && (task().status === "running" || task().status === "pending_approval");
   const childExists = () => orchestration().threads.has(task().childThreadId);
   // Open unless the user folds it so the result stays in view. Kept by task,
   // so it stays folded while the list recycles its row.
-  const hasChanges = () => task().projectId !== null && childExists();
+  const hasChanges = () => showOutcome() && task().projectId !== null && childExists();
   const folded = () => !isDelegationExpanded(task().id);
   const hasBody = () =>
     Boolean(
-      task().summary ||
-      task().writeScope ||
-      task().error ||
+      (showOutcome() && (task().summary || task().writeScope || task().error)) ||
       (!childExists() && childWasMade(task())) ||
       hasChanges() ||
       active(),
@@ -114,14 +113,30 @@ export function DelegationBlock(props: { task: Task }) {
   const now = signal(Date.now());
   const visible = contentVisible();
   effect(() => {
-    if (!visible() || task().status !== "running" || task().startedAt === null) return;
+    if (!visible() || !showOutcome() || task().status !== "running" || task().startedAt === null) return;
     now.set(Date.now());
     const timer = setInterval(() => now.set(Date.now()), 1000);
     cleanup(() => clearInterval(timer));
   });
   const time = computed(() => {
+    if (!showOutcome()) return null;
     const ms = taskElapsedMs(task(), now());
     return ms === null ? null : formatElapsed(ms);
+  });
+  const hovered = signal(false);
+  let lastChildId = untracked(() => task().childThreadId);
+  effect(() => {
+    const nextChildId = task().childThreadId;
+    if (nextChildId === lastChildId) return;
+    lastChildId = nextChildId;
+    if (untracked(hovered)) hovered.set(false);
+  });
+  const hoverTarget = computed(() => (hovered() && childExists() ? task().childThreadId : null));
+  effect(() => {
+    const id = hoverTarget();
+    if (!id) return;
+    const timer = setTimeout(() => prefetchConversation(id), 75);
+    cleanup(() => clearTimeout(timer));
   });
   const status = () => TASK_STATUS[task().status];
   // "提到侧边栏" is in the side panel's "⋯", the delegations Tab and the child's own top bar, not on the block.
@@ -131,6 +146,11 @@ export function DelegationBlock(props: { task: Task }) {
         <PressSurface
           accessibilityLabel={t("session.openChildSession", { title: task().title })}
           disabled={!childExists()}
+          onMouseEnter={() => hovered.set(true)}
+          onMouseLeave={() => hovered.set(false)}
+          onPressDown={() => {
+            if (childExists()) prefetchConversation(task().childThreadId);
+          }}
           onPress={(event) => openDelegation(task(), event.modifiers.shift)}
           class={`w-full gap-1 pl-3.5 pr-[46px] pt-2.5 focus-visible:-outline-offset-2 ${
             showBody() ? "rounded-t-xl pb-2.5" : "rounded-xl pb-3"
@@ -157,15 +177,17 @@ export function DelegationBlock(props: { task: Task }) {
             <If when={task().number > 0}>
               <Text class={`shrink-0 ${uiText(13)} tabular-nums text-faint`}>{`#${task().number}`}</Text>
             </If>
-            <If
-              when={task().status === "running"}
-              else={
-                <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
-                  <Icon name="check" size={16} class="text-success" />
-                </If>
-              }
-            >
-              <ThinkingOrb size={16} />
+            <If when={showOutcome()}>
+              <If
+                when={task().status === "running"}
+                else={
+                  <If when={task().status === "completed"} else={<Tag tone={status().tone} label={status().label} />}>
+                    <Icon name="check" size={16} class="text-success" />
+                  </If>
+                }
+              >
+                <ThinkingOrb size={16} />
+              </If>
             </If>
             <If when={time()}>
               {(duration) => (
@@ -179,18 +201,20 @@ export function DelegationBlock(props: { task: Task }) {
           </View>
           <Text class={`line-clamp-2 ${uiText("sm", 500)} text-foreground`}>{task().title}</Text>
         </PressSurface>
-        <BaseButton
-          accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
-          expanded={!folded()}
-          onPress={() => setToggled(`delegation:${task().id}`, !folded())}
-          class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
-        >
-          <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />
-        </BaseButton>
+        <If when={hasBody()}>
+          <BaseButton
+            accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
+            expanded={!folded()}
+            onPress={() => setToggled(`delegation:${task().id}`, !folded())}
+            class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
+          >
+            <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />
+          </BaseButton>
+        </If>
       </View>
       <If when={showBody()}>
         <View class="gap-1.5 px-3.5 pb-3">
-          <If when={task().summary}>
+          <If when={showOutcome() ? task().summary : null}>
             {(summary) => (
               <View class="max-h-60 overflow-hidden">
                 <Markdown
@@ -208,14 +232,14 @@ export function DelegationBlock(props: { task: Task }) {
               </View>
             )}
           </If>
-          <If when={task().writeScope}>
+          <If when={showOutcome() ? task().writeScope : null}>
             {(scope) => (
               <Text class={`line-clamp-2 ${uiText("xs")} text-faint`}>
                 {t("delegationBlock.writeScope", { paths: scope().join(t("delegationBlock.scopeJoiner")) })}
               </Text>
             )}
           </If>
-          <If when={task().error}>
+          <If when={showOutcome() ? task().error : null}>
             {(error) => {
               const tsk = task();
               const childLoad = conversations().get(tsk.childThreadId);

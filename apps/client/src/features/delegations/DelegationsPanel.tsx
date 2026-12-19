@@ -3,7 +3,7 @@
 // searched and filtered. A row opens its child conversation in the side panel over the Tab; "定位到主对话" goes to its
 // block in the conversation that delegated it.
 import { uiEmphasis, uiText } from "../../platform/fonts.ts";
-import { computed, List, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { Task, Thread } from "@suco/protocol";
 import {
@@ -29,6 +29,7 @@ import {
   type DelegationTally,
   delegationTally,
 } from "../../stores/delegations.ts";
+import { prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
 import { rowDensity } from "../../stores/ui.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
@@ -352,6 +353,21 @@ function TaskRow(props: { entry: DelegationEntry }) {
   const status = () => (props.entry.waiting ? t("delegations.waitingConfirmation") : TASK_STATUS[task().status].label);
   const detail = () => (task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent"));
   const state = () => (props.entry.childDeleted ? t("delegations.childDeleted") : null);
+  const hovered = signal(false);
+  let lastChildId = untracked(() => task().childThreadId);
+  effect(() => {
+    const nextChildId = task().childThreadId;
+    if (nextChildId === lastChildId) return;
+    lastChildId = nextChildId;
+    if (untracked(hovered)) hovered.set(false);
+  });
+  const hoverTarget = computed(() => (hovered() && props.entry.childExists ? task().childThreadId : null));
+  effect(() => {
+    const id = hoverTarget();
+    if (!id) return;
+    const timer = setTimeout(() => prefetchConversation(id), 75);
+    cleanup(() => clearTimeout(timer));
+  });
   return (
     <View class="group mx-2 rounded-lg hover:bg-accent" style={{ marginLeft: 8 + props.entry.depth * INDENT }}>
       <PressSurface
@@ -365,6 +381,11 @@ function TaskRow(props: { entry: DelegationEntry }) {
           ...(state() ? [state()!] : []),
         ].join(t("checklist.listJoiner"))}
         disabled={!props.entry.childExists}
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        onPressDown={() => {
+          if (props.entry.childExists) prefetchConversation(task().childThreadId);
+        }}
         onPress={(event) => openDelegation(task(), event.modifiers.shift)}
         tooltip={
           !props.entry.childExists && task().status === "pending_approval" ? (

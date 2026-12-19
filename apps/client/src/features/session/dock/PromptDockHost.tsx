@@ -5,6 +5,7 @@ import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import type { Task } from "@suco/protocol";
 import { PressSurface, IconButton, ProviderIcon, TooltipText } from "../../../components/index.ts";
 import { openDelegation } from "../../side/side.ts";
+import { prefetchConversation } from "../../../stores/conversations.ts";
 import { orchestration, promptSessions } from "../../../stores/host.ts";
 import {
   promptTargetKey,
@@ -69,6 +70,9 @@ function PromptSource(props: { task: Task; busy: boolean }) {
     <PressSurface
       accessibilityLabel={label()}
       tooltip={<TooltipText text={label()} />}
+      onPressDown={() => {
+        if (orchestration().threads.has(props.task.childThreadId)) prefetchConversation(props.task.childThreadId);
+      }}
       onPress={(event) => openDelegation(props.task, event.modifiers.shift)}
       disabled={props.busy}
       class="group min-w-0 flex-row items-center gap-1.5 px-3 pt-2.5 cursor-pointer"

@@ -67,7 +67,8 @@ import {
   DOCUMENT_CACHE_MAX_ENTRIES,
   DOCUMENT_CACHE_MAX_ITEM_CHARS,
 } from "../../stores/boundedCache.ts";
-import { conversations } from "../../stores/conversations.ts";
+import { conversations, onConversationWarmed } from "../../stores/conversations.ts";
+import { collectTailPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
 import {
@@ -202,6 +203,12 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
   const key = `${files ? "1" : "0"}\0${text}`;
   return cachedDocument(key, () => transformDocument(TextView.parse(text), { files }));
 }
+
+onConversationWarmed((state) => {
+  for (const text of collectTailPrefetchMarkdown(state)) {
+    if (!hasCachedMarkdownDocument(text, true)) cachedMarkdownDocument(text, true);
+  }
+});
 
 function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDocument {
   return documentCache.getOrCreate(key, key.length, parse);

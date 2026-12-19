@@ -5,6 +5,9 @@ import { View, type JSX, type PressEvent } from "nsh";
 export function PressSurface(props: {
   accessibilityLabel: string;
   onPress: (event: PressEvent) => void;
+  onPressDown?: (event: PressEvent) => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
   selected?: boolean;
   disabled?: boolean;
   class?: string;
@@ -23,6 +26,15 @@ export function PressSurface(props: {
       onPress={(event) => {
         if (!props.disabled) props.onPress(event);
       }}
+      onPressDown={
+        props.onPressDown
+          ? (event) => {
+              if (!props.disabled) props.onPressDown?.(event);
+            }
+          : undefined
+      }
+      onMouseEnter={props.onMouseEnter}
+      onMouseLeave={props.onMouseLeave}
       class={`cursor-pointer hover:bg-accent selected:bg-accent focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-40 ${props.class ?? ""}`}
     >
       {props.children}

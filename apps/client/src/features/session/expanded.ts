@@ -88,3 +88,12 @@ export function setToolsExpanded(rowKeys: readonly string[], open: boolean): voi
 export function isDelegationExpanded(taskId: string): boolean {
   return !isToggled(`delegation:${taskId}`);
 }
+
+/** Whether an episode's `> 3` delegation overflow list is currently expanded (shared by EpisodeRow and ⌘F). */
+export function isEpisodeDelegationsExpanded(episodeId: string): boolean {
+  return isToggled(`episodeDelegations:${episodeId}`);
+}
+
+export function setEpisodeDelegationsOpen(episodeId: string, open: boolean): void {
+  setToggled(`episodeDelegations:${episodeId}`, open);
+}

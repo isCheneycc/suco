@@ -12,6 +12,7 @@ import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedT
 import {
   type ConversationRow,
   type ConversationState,
+  type EpisodeDelegation,
   type EpisodeStep,
   liveReasoningLabel,
   reasoningPreview,
@@ -165,7 +166,7 @@ function rowTurnId(row: ConversationRow): string | null {
 }
 
 /** Extracts task ids targeted by non-failed `suco.task_followup` / `task_continue` calls in `row`. */
-function followupTaskIdsOf(row: ConversationRow): string[] {
+function followupTaskIdsOf(row: ConversationRow, tasksById?: ReadonlyMap<string, Task>): string[] {
   const out: string[] = [];
   const inspect = (item: Item) => {
     if (item.kind !== "tool_call") return;
@@ -174,8 +175,32 @@ function followupTaskIdsOf(row: ConversationRow): string[] {
     if (!ok) return;
     const input = item.tool.input;
     if (input !== null && typeof input === "object" && !Array.isArray(input)) {
-      const taskId = (input as { taskId?: unknown }).taskId;
-      if (typeof taskId === "string" && taskId.trim() !== "") out.push(taskId.trim());
+      const rec = input as { taskId?: unknown; truncated?: unknown; preview?: unknown };
+      if (typeof rec.taskId === "string" && rec.taskId.trim() !== "") {
+        out.push(rec.taskId.trim());
+        return;
+      }
+      // When Host `capInput` truncated a long follow-up message (>8 KiB), recover `taskId` from the authoritative
+      // completed JSON output first, falling back to a known-task match in the truncated input preview while running.
+      if (item.status === "completed" && item.output) {
+        try {
+          const parsed: unknown = JSON.parse(item.output);
+          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const outputTaskId = (parsed as { taskId?: unknown }).taskId;
+            if (typeof outputTaskId === "string" && outputTaskId.trim() !== "") {
+              out.push(outputTaskId.trim());
+              return;
+            }
+          }
+        } catch {
+          // Ignore non-JSON output and fall back to preview inspection below.
+        }
+      }
+      if (rec.truncated === true && typeof rec.preview === "string") {
+        const match = /"taskId"\s*:\s*"([^"\\]+)"/.exec(rec.preview);
+        const candidate = match?.[1]?.trim() ?? "";
+        if (candidate !== "" && (!tasksById || tasksById.has(candidate))) out.push(candidate);
+      }
     }
   };
   if (row.kind === "item") inspect(row.item);
@@ -467,6 +492,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         liveActivity,
         outcomes: [],
         steps: [],
+        ...(activeEpisodeTasks.length > 0
+          ? { delegations: activeEpisodeTasks.map((task) => ({ key: `active:${task.id}`, task, followups: 0 })) }
+          : {}),
         images: [],
         innerKeys: [],
       });
@@ -504,6 +532,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     !hasAbnormalTurn;
 
   const active = (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool) && !hasAbnormalTurn;
+
+  const isTaskSuperseded = (task: Task): boolean =>
+    lastOwner.get(task.id) !== epIndex ||
+    (task.generation > 1 && task.status !== "cancelled" && !ep.followupTaskIds.has(task.id));
 
   if (!settled && !active) {
     // Fallback-protected (no final reply / errored / interrupted / commentary-only / pending on ended turn): keep flat!
@@ -555,6 +587,11 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         // Suppress benign intermediate turnEnd rows while delegations or subsequent turns are still active.
         if (!abnormal && (hasActiveTask || hasLaterWork || hasActiveTurn)) continue;
       }
+      if (row.kind === "task") {
+        const superseded = isTaskSuperseded(row.task);
+        out.push(superseded ? { ...row, superseded: true } : row);
+        continue;
+      }
       out.push(row);
       const tid = rowTurnId(row);
       if (tid && row.kind !== "turnEnd" && !hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) {
@@ -596,6 +633,36 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const outsideBefore: ConversationRow[] = [];
   let hasStreamingCommentary = false;
   const outsideAfter: ConversationRow[] = [];
+
+  // Count per-task follow-ups inside this episode's work rows so same-episode follow-ups collapse into one row
+  // with an accurate `续接 N 次` count, and follow-up-only episodes still surface the delegated task persistently.
+  const followupCounts = new Map<string, number>();
+  for (const row of workRows) {
+    for (const fid of followupTaskIdsOf(row, ctx.tasksById)) {
+      followupCounts.set(fid, (followupCounts.get(fid) ?? 0) + 1);
+    }
+  }
+  const delegations: EpisodeDelegation[] = [];
+  const seenDelegationIds = new Set<string>();
+  const recordDelegation = (task: Task, key: string, superseded: boolean) => {
+    if (seenDelegationIds.has(task.id)) return;
+    seenDelegationIds.add(task.id);
+    delegations.push({
+      key,
+      task,
+      ...(superseded ? { superseded: true } : {}),
+      followups: followupCounts.get(task.id) ?? 0,
+    });
+  };
+  const recordFollowupDelegations = (row: ConversationRow) => {
+    for (const fid of followupTaskIdsOf(row, ctx.tasksById)) {
+      if (seenDelegationIds.has(fid)) continue;
+      const task = ctx.tasksById.get(fid);
+      if (!task) continue;
+      const superseded = lastOwner.get(task.id) !== epIndex;
+      recordDelegation(task, `followup:${task.id}`, superseded);
+    }
+  };
 
   const appendToolRow = (toolRow: ToolRow) => {
     if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) return;
@@ -658,12 +725,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           continue;
         }
         if (item.kind === "tool_call") {
+          recordFollowupDelegations(row);
           appendToolRow(row as ToolRow);
           continue;
         }
         continue;
       }
       case "tools": {
+        recordFollowupDelegations(row);
         // Flatten any tool batch into direct single-level steps (zero nested ToolGroups in both live and settled).
         for (const inner of row.rows) {
           if (inner.item.kind === "reasoning") {
@@ -676,15 +745,11 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         continue;
       }
       case "task": {
-        // Active (running / pending_approval) delegations stay visible above the live activity line as DelegationBlock cards.
-        if (!settled && ACTIVE_TASK_SET.has(row.task.status)) {
-          outsideBefore.push(row);
-          continue;
-        }
         // When a later episode followed up this task, live status/workMs belong to that later generation.
-        const superseded =
-          lastOwner.get(row.task.id) !== epIndex ||
-          (row.task.generation > 1 && row.task.status !== "cancelled" && !ep.followupTaskIds.has(row.task.id));
+        const superseded = isTaskSuperseded(row.task);
+        // Keep the delegation persistently visible between the work fold and the answer across live -> settled
+        // (Scheme A), while retaining a calm chronological launch record inside `steps` for expanded timelines.
+        recordDelegation(row.task, row.key, superseded);
         steps.push({ kind: "task", key: row.key, task: row.task, ...(superseded ? { superseded: true } : {}) });
         innerKeys.push(row.key);
         continue;
@@ -720,6 +785,15 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
+  // For paginated partial episodes whose running/pending delegations were created on an unloaded older page,
+  // still surface those active tasks persistently (without adding to `innerKeys` so locateTask still loads older pages).
+  if (!settled) {
+    for (const task of activeEpisodeTasks) {
+      if (seenDelegationIds.has(task.id)) continue;
+      recordDelegation(task, `active:${task.id}`, false);
+    }
+  }
+
   // Only attribute terminal task denials/interruptions to the task's latest owning episode (created or followed up).
   const ownedTaskMap = new Map<string, Task>();
   for (const t of epTasks) if (lastOwner.get(t.id) === epIndex) ownedTaskMap.set(t.id, t);
@@ -748,8 +822,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       return true;
     });
     const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
-    // Pure text reply with no work and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
-    if (steps.length === 0 && settledChecklists.length === 0) {
+    // Pure text reply with no work, no delegations, and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
+    if (steps.length === 0 && settledChecklists.length === 0 && delegations.length === 0) {
       for (const row of trailingRows) out.push(row);
       return;
     }
@@ -771,6 +845,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       summary,
       outcomes,
       steps,
+      ...(delegations.length > 0 ? { delegations } : {}),
       images: remaining,
       innerKeys,
       ...(settledChecklists.length > 0
@@ -784,10 +859,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     return;
   }
 
-  // Active (in-progress) episode: show process commentary, settled visible requests, and active delegation cards
-  // chronologically above the structured live activity indicator (Scheme 2: ThinkingOrb vs semantic tool icon +
-  // compact 1-3 line action tail when collapsed), followed by pending requests / image-bearing tools and any
-  // streaming/final reply. Everything folds into `用时 <时长>` only once the complete reply settles.
+  // Active (in-progress) episode: show process commentary and settled visible requests chronologically above the
+  // structured live activity indicator (Scheme 2: ThinkingOrb vs semantic tool icon + compact 1-3 line action tail
+  // when collapsed), with episode delegations anchored persistently right beneath the work section (Scheme A),
+  // followed by pending requests / image-bearing tools and any streaming/final reply.
   const liveActivity = projectLiveEpisodeActivity(steps, {
     hasActivelyRunningTurn,
     runningTaskCount,
@@ -802,7 +877,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   for (const row of outsideBefore) out.push(row);
 
-  if (steps.length > 0 || liveActivity.spinning) {
+  if (steps.length > 0 || liveActivity.spinning || delegations.length > 0) {
     out.push({
       kind: "episode",
       key: `episode:${ep.episodeId}`,
@@ -813,6 +888,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       liveActivity,
       outcomes,
       steps,
+      ...(delegations.length > 0 ? { delegations } : {}),
       images: [],
       innerKeys,
     });
@@ -986,7 +1062,7 @@ export function foldEpisodes(
       ep.seenWaveIds.add(row.task.waveId);
       if (ep.waveId === null) ep.waveId = row.task.waveId;
     }
-    for (const fid of followupTaskIdsOf(row)) {
+    for (const fid of followupTaskIdsOf(row, tasksById)) {
       ep.followupTaskIds.add(fid);
       ep.taskIds.add(fid);
     }

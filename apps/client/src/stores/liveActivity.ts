@@ -4,7 +4,7 @@
 // - Separates visual `mode` (`"thinking"` -> ThinkingOrb, `"working"` -> semantic tool icon, `"waiting"` -> ThinkingOrb)
 //   from the coarse header `headline` and compact non-interactive 1-3 line live `tail`.
 // Pure (no NSH imports) so `node:test` covers every state transition.
-import type { Task, ToolCall } from "@suco/protocol";
+import type { ToolCall } from "@suco/protocol";
 import { unwrapShellCommand } from "@suco/shared";
 import {
   type ActivityActionKind,
@@ -66,23 +66,6 @@ function waitingDelegationsLabel(count: number): string {
   return count > 1
     ? trPlural("conversation.waitingDelegations.one", "conversation.waitingDelegations.other", count)
     : tr("conversation.waitingDelegation");
-}
-
-function taskEntryStatus(status: Task["status"]): LiveActivityEntryStatus {
-  switch (status) {
-    case "running":
-    case "pending_approval":
-      return "running";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "denied":
-      return "declined";
-    case "interrupted":
-    case "cancelled":
-      return "interrupted";
-  }
 }
 
 /** Structural identity check between a running tool step and a pending ComposerDock `tool_approval` request. */
@@ -168,14 +151,6 @@ export function projectLiveEpisodeActivity(
         status,
       });
       if (running) candidateRunningTools.push({ step, classified });
-    } else if (step.kind === "task") {
-      entries.push({
-        key: step.key,
-        action: "delegate",
-        icon: "delegate",
-        label: step.task.title,
-        status: taskEntryStatus(step.task.status),
-      });
     }
   }
 

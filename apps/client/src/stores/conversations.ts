@@ -27,11 +27,18 @@ const olderRequests = new Map<string, object>();
 
 const cacheOrder = new ProtectedLruOrder();
 const protectedSources = new Set<() => Iterable<string>>();
+const warmListeners = new Set<(state: ConversationState) => void>();
 
 /** Registers a provider of thread IDs currently visible in UI views (main view, side chat, workbench) that must never be evicted. */
 export function addProtectedConversations(source: () => Iterable<string>): () => void {
   protectedSources.add(source);
   return () => protectedSources.delete(source);
+}
+
+/** Subscribes to speculative prefetch completions (used to pre-warm tail Markdown parse caches before click). */
+export function onConversationWarmed(listener: (state: ConversationState) => void): () => void {
+  warmListeners.add(listener);
+  return () => warmListeners.delete(listener);
 }
 
 function collectProtectedIds(extraId?: string): Set<string> {
@@ -74,6 +81,9 @@ const history = createHistoryLoader(
     ready: (id, state) => set(id, { status: "ready", state, loadingOlder: false, olderError: null }),
     failed: (id, error) =>
       set(id, { status: "failed", error, forbidden: error instanceof RequestError && error.code === "forbidden" }),
+    warmed: (_id, state) => {
+      for (const listener of warmListeners) listener(state);
+    },
   },
 );
 

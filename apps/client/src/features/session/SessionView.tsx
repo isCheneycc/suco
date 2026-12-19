@@ -28,6 +28,7 @@ import {
 import { Composer } from "./Composer.tsx";
 import { conversations, conversationEpoch } from "../../stores/conversations.ts";
 import { mainLists, MAIN_LIST_SLOTS, type MainLists } from "../../stores/threadSwitch.ts";
+import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { MessageList } from "./MessageList.tsx";
 import type { Pane } from "./panes.ts";
@@ -146,6 +147,7 @@ const MAIN_SLOT_INDICES = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => 
 
 function MainMessages(props: { thread: Thread }) {
   const parentVisible = contentVisible();
+  const slotHost = createRetainedSlotHost();
   const lists = computed<MainLists>((previous) =>
     mainLists(
       previous,
@@ -155,20 +157,14 @@ function MainMessages(props: { thread: Thread }) {
     ),
   );
   return (
-    <View class="relative flex-1">
+    <View class="relative flex-1" onLayout={({ bounds }) => slotHost.recordSize(bounds.size)}>
       <Each of={MAIN_SLOT_INDICES}>
         {(index) => {
           const active = computed(() => parentVisible() && lists().active === index());
           const slot = () => lists().slots[index()];
+          const frame = slotHost.slot();
           return (
-            <View
-              class="absolute inset-0"
-              accessibilityElementsHidden={!active()}
-              style={{
-                visibility: active() ? "visible" : "hidden",
-                pointerEvents: active() ? "auto" : "none",
-              }}
-            >
+            <View class="absolute" accessibilityElementsHidden={!active()} style={frame.style(active())}>
               <contentVisible.Provider value={active}>
                 <Each of={slot() ? [slot()!] : []}>{(entry) => <MessageList threadId={entry().id} pane="main" />}</Each>
               </contentVisible.Provider>

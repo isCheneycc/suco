@@ -1043,7 +1043,18 @@
     "waitingDelegations": {
       "one": "等待 %{count} 条委派回复",
       "other": "等待 %{count} 条委派回复"
-    }
+    },
+    "delegatedStep": "委派 %{model}：%{title}",
+    "delegationFollowups": {
+      "one": "续接 %{count} 次",
+      "other": "续接 %{count} 次"
+    },
+    "moreDelegations": {
+      "one": "另有 %{count} 个委派",
+      "other": "另有 %{count} 个委派"
+    },
+    "collapseDelegations": "收起",
+    "stopTaskA11y": "停止任务 %{target}"
   },
   "overview": {
     "subAgentFallback": "子 Agent",
