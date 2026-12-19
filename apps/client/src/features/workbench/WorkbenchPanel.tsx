@@ -3,6 +3,7 @@ import type { Thread } from "@suco/protocol";
 import { contentVisible } from "../../platform/visibility.ts";
 import { conversationEpoch } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
+import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
 import { conversationId } from "../../stores/workbench.ts";
 import {
   isSharedWorkbenchSlot,
@@ -21,6 +22,7 @@ const SLOT_INDICES = Array.from({ length: WORKBENCH_SLOTS }, (_, index) => index
 
 export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; below?: JSX.Element }) {
   const parentVisible = contentVisible();
+  const slotHost = createRetainedSlotHost();
   const takeKeys = () => {
     if (untracked(parentVisible)) activePane.set(rightDomain());
   };
@@ -57,20 +59,14 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
     >
       <WorkbenchTabBar thread={props.thread} leading={props.leading} />
       {props.below}
-      <View class="relative flex-1">
+      <View class="relative flex-1" onLayout={({ bounds }) => slotHost.recordSize(bounds.size)}>
         <Each of={SLOT_INDICES}>
           {(index) => {
             const slot = () => slots().slots[index()] ?? null;
             const slotActive = computed(() => parentVisible() && slots().active === index());
+            const frame = slotHost.slot();
             return (
-              <View
-                class="absolute inset-0"
-                accessibilityElementsHidden={!slotActive()}
-                style={{
-                  visibility: slotActive() ? "visible" : "hidden",
-                  pointerEvents: slotActive() ? "auto" : "none",
-                }}
-              >
+              <View class="absolute" accessibilityElementsHidden={!slotActive()} style={frame.style(slotActive())}>
                 <contentVisible.Provider value={slotActive}>
                   <Each of={slot() ? [slot()!] : []} key={(s) => `${s.slotKey}\0${s.epoch}`}>
                     {(entry) =>

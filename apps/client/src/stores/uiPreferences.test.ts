@@ -115,9 +115,13 @@ test("model picker honors explicit tabs across sessions, falling back only while
 test("the right dock saves one width, accepting a legacy workbench drag as a fallback", () => {
   const legacy = parseUiState({ layout: { sideWidth: 417 } }).runtime.layout;
   const both = parseUiState({ layout: { rightWidth: 510, sideWidth: 417 } }).runtime.layout;
+  const wide = parseUiState({ layout: { rightWidth: 850 } }).runtime.layout;
+  const tooNarrow = parseUiState({ layout: { rightWidth: 120 } }).runtime.layout;
   assert.deepEqual(legacy, { rightWidth: 417 });
   assert.deepEqual(both, { rightWidth: 510 });
-  assert.deepEqual(changeLayout(legacy, { rightWidth: 580 }), { rightWidth: 580 });
+  assert.deepEqual(wide, { rightWidth: 850 });
+  assert.deepEqual(tooNarrow, { rightWidth: 360 });
+  assert.deepEqual(changeLayout(legacy, { rightWidth: 820 }), { rightWidth: 820 });
 });
 
 test("an explicit operating system or fixed appearance survives a product default change", () => {
@@ -282,7 +286,7 @@ test("invalid fields never become explicit defaults on the next save", () => {
   assert.deepEqual(JSON.parse(serializeUiState(state.overrides, state.runtime)), {
     schemaVersion: 1,
     typography: { code: { size: 12 } },
-    layout: { sidebarWidth: 240, rightWidth: 640 },
+    layout: { sidebarWidth: 240, rightWidth: 9999 },
     collapsedGroups: ["g"],
   });
 });

@@ -1,7 +1,7 @@
 import type { Workbench } from "./workbench.ts";
 
-export const MAIN_MIN = 400;
-export const WORKBENCH = { size: 480, min: 360, max: 640 } as const;
+export const MAIN_MIN = 360;
+export const WORKBENCH = { size: 480, min: 360 } as const;
 export const FLOATING_OVERVIEW_WIDTH = 360;
 export const DRAWER_BELOW = 1100;
 
@@ -32,7 +32,7 @@ export function workbenchLayout(
     docked: dockedOverview || (expanded && !drawer),
     overviewFloats: compact || hasTabs,
     allowPopover: (compact || hasTabs) && !drawer && !maximized,
-    width: Math.max(bounds.min, Math.min(bounds.max, preferredWidth, available)),
+    width: Math.max(bounds.min, Math.min(preferredWidth, available)),
     bounds,
   };
 }

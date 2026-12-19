@@ -13,7 +13,8 @@ import { closeWorkbenchTab, collapseWorkbench, maximizeWorkbench, panel, selectT
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { withShortcut } from "../../platform/shortcuts.ts";
-import { pinTab, type Tab } from "../../stores/workbench.ts";
+import { prefetchConversation } from "../../stores/conversations.ts";
+import { conversationId, pinTab, type Tab } from "../../stores/workbench.ts";
 import { railOverflow } from "../../stores/workbenchLayout.ts";
 import { shownTabOf, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
 import { ConflictDot } from "../changes/ConflictNotice.tsx";
@@ -47,6 +48,10 @@ function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) 
         accessibilityLabel={title()}
         selected={active()}
         tooltip={<TooltipText text={tabSpec(tab()).subtitle?.(tab()) || title()} placement="bottom" />}
+        onPressDown={() => {
+          const conv = conversationId(tab());
+          if (conv) prefetchConversation(conv);
+        }}
         onPress={(event) => {
           if (preview() && event.clickCount === 2) pin();
           selectTab(tab().id);

@@ -28,10 +28,12 @@ test("narrow: the overview floats and only the expanded workbench gets a drawer"
   assert.ok(narrow(max).docked && !narrow(max).drawer);
   assert.deepEqual(narrow(closeTab(max, max.activeTabId!)), narrow(empty));
 });
-test("400pt main minimum never overwrites the drag preference", () => {
+test("360pt main minimum clamps effective width without overwriting wide drag preferences", () => {
   for (const state of [null, empty, open, closeTab(open, open.activeTabId!)]) {
-    assert.equal(workbenchLayout(state, 1100, 260, true, 600).width, 440);
+    assert.equal(workbenchLayout(state, 1100, 260, true, 600).width, 480);
     assert.equal(workbenchLayout(state, 1440, 260, true, 600).width, 600);
+    assert.equal(workbenchLayout(state, 1512, 260, true, 850).width, 850);
+    assert.equal(workbenchLayout(state, 1512, 260, true, 1000).width, 892);
     assert.equal(workbenchLayout(state, 1440, 260, true, 417).width, 417);
   }
 });
@@ -91,5 +93,5 @@ test("opening the file tree leaves the dock and conversation widths unchanged", 
   assert.equal(wide(tree).width, 480);
   assert.equal(workbenchLayout(tree, 1280, 260, true, 460).width, 460);
   assert.equal(wide(openTab(tree, { kind: "changes", sourceThreadId: "m" })).width, 480);
-  assert.equal(workbenchLayout(tree, 1100, 260, true).width, 440);
+  assert.equal(workbenchLayout(tree, 1100, 260, true).width, 480);
 });

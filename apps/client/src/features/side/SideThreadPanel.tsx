@@ -4,7 +4,7 @@ import { contentVisible } from "../../platform/visibility.ts";
 import { computed, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, IconButton, IconMenuButton, MenuRow } from "../../components/index.ts";
-import { conversations } from "../../stores/conversations.ts";
+import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
 import { isDelegated, untitledSession } from "../../stores/sidebarModel.ts";
 import { latestReply, resolveSideTarget } from "../../stores/sideChat.ts";
@@ -67,6 +67,10 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
               tooltipPlacement="bottom"
               tooltipAlign="end"
               disabled={neighbors().previous === null}
+              onPressDown={() => {
+                const prev = neighbors().previous;
+                if (prev) prefetchConversation(prev.childThreadId);
+              }}
               onPress={() => {
                 const prev = neighbors().previous;
                 if (prev) openDelegation(prev);
@@ -80,6 +84,10 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
               tooltipPlacement="bottom"
               tooltipAlign="end"
               disabled={neighbors().next === null}
+              onPressDown={() => {
+                const next = neighbors().next;
+                if (next) prefetchConversation(next.childThreadId);
+              }}
               onPress={() => {
                 const next = neighbors().next;
                 if (next) openDelegation(next);

@@ -1,4 +1,5 @@
 import { batch, signal, untracked, windowSize } from "nsh";
+import { openConversation } from "../stores/conversations.ts";
 import { drawers, layout, type RightTab, SIDEBAR_DRAWER_BELOW, updateLayout } from "../stores/ui.ts";
 import {
   activateTab,
@@ -43,6 +44,8 @@ function reveal(change: (s: Workbench) => Workbench) {
     overviewPopoverOpen.set(false);
     if (drawers().sidebar) drawers.set({ sidebar: false });
     updateWorkbench(change);
+    const side = visibleConversation();
+    if (side) openConversation(side.threadId);
     if (shownTab()) takeWorkbenchFocus();
   });
 }

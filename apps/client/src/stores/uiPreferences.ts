@@ -199,13 +199,13 @@ function parseLayout(value: unknown): Partial<Layout> {
   const layout: Partial<Layout> = {};
   if (typeof saved.sidebarOpen === "boolean") layout.sidebarOpen = saved.sidebarOpen;
   if (typeof saved.rightOpen === "boolean") layout.rightOpen = saved.rightOpen;
-  const limits = { sidebarWidth: SIDEBAR, rightWidth: WORKBENCH };
-  for (const key of ["sidebarWidth", "rightWidth"] as const) {
-    // Older builds stored a separate workbench width. Prefer the overview drag when both exist.
-    const width = key === "rightWidth" && !Number.isFinite(saved.rightWidth) ? saved.sideWidth : saved[key];
-    if (typeof width === "number" && Number.isFinite(width)) {
-      layout[key] = Math.min(limits[key].max, Math.max(limits[key].min, width));
-    }
+  if (typeof saved.sidebarWidth === "number" && Number.isFinite(saved.sidebarWidth)) {
+    layout.sidebarWidth = Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, saved.sidebarWidth));
+  }
+  // Older builds stored a separate workbench width. Prefer the overview drag when both exist.
+  const rightWidth = Number.isFinite(saved.rightWidth) ? saved.rightWidth : saved.sideWidth;
+  if (typeof rightWidth === "number" && Number.isFinite(rightWidth)) {
+    layout.rightWidth = Math.max(WORKBENCH.min, rightWidth);
   }
   return layout;
 }

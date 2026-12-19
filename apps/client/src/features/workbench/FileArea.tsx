@@ -298,7 +298,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
   const id = () => props.tab.id;
   const width = signal(0);
   const height = signal(420);
-  const placement = () => fileTreePlacement(panel(), width());
+  const placement = computed(() => fileTreePlacement(panel(), width()));
   const pin = () => updateWorkbench((s) => pinTab(s, id()));
   const trigger = signal(0);
   const refresh = () => {
@@ -363,7 +363,12 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
   ]);
   const treeKey = () => `${threadId()}\0${props.thread.workspaceId}`;
   const content = () => (
-    <View class="min-w-0 flex-1" onLayout={({ bounds }) => height.set(bounds.size.height)}>
+    <View
+      class="min-w-0 flex-1"
+      onLayout={({ bounds }) => {
+        if (bounds.size.height > 0) height.set(bounds.size.height);
+      }}
+    >
       <If when={change.error()}>
         {(e) => (
           <Hint
@@ -459,7 +464,12 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
     </View>
   );
   return (
-    <View class="flex-1" onLayout={({ bounds }) => width.set(bounds.size.width)}>
+    <View
+      class="flex-1"
+      onLayout={({ bounds }) => {
+        if (bounds.size.width > 0) width.set(bounds.size.width);
+      }}
+    >
       <View class="h-8 shrink-0 flex-row items-center gap-1 border-b border-border px-1.5">
         <IconButton
           icon="sidebar"

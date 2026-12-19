@@ -1,5 +1,5 @@
 // Delegate navigation and workbench lifetime. Closing local views never dispatches a turn command.
-import { effect, untracked } from "nsh";
+import { batch, effect, untracked } from "nsh";
 import type { Task } from "@suco/protocol";
 import { showWorkbenchTab, showTab } from "../../layouts/panels.ts";
 import { childWasMade, delegationOrder } from "../../stores/delegations.ts";
@@ -39,14 +39,17 @@ export function openDelegation(task: Task, independent = false): void {
   if (!state.threads.has(task.childThreadId)) return openRequester(task);
   const here = main !== null && main !== task.childThreadId && tasksUnder(state, main).some((t) => t.id === task.id);
   const owner = here ? main : (state.threads.get(task.requesterThreadId)?.rootThreadId ?? task.requesterThreadId);
-  if (owner !== main) openThread(owner);
-  else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
-  const sourceThreadId = task.requesterThreadId;
-  showWorkbenchTab(
-    independent
-      ? { kind: "child", sourceThreadId, targetThreadId: task.childThreadId }
-      : { kind: "delegations", sourceThreadId, inspectedChildId: task.childThreadId },
-  );
+  batch(() => {
+    if (owner !== main) openThread(owner);
+    else if (drawers().sidebar) drawers.set({ ...drawers(), sidebar: false });
+    const sourceThreadId = task.requesterThreadId;
+    // `showWorkbenchTab` eagerly calls `openConversation(childThreadId)` inside this batch before mount.
+    showWorkbenchTab(
+      independent
+        ? { kind: "child", sourceThreadId, targetThreadId: task.childThreadId }
+        : { kind: "delegations", sourceThreadId, inspectedChildId: task.childThreadId },
+    );
+  });
 }
 
 /**
