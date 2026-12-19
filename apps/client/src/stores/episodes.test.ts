@@ -4,17 +4,21 @@ import type { ArtifactRef, Item, LiveItem, RuntimeRequestRecord, Task, ThreadHis
 import {
   CODE_FOLD_LINES,
   codeBlockKey,
+  EPISODE_CHECKLIST_REVEAL_KEY,
+  findEpisodeMatchKey,
   findRows,
   fromHistory,
   orderedEntries,
   rowContainsKey,
 } from "./conversation.ts";
 import {
+  episodeBodyMaxHeight,
   foldEpisodes,
   formatDuration,
   formatElapsed,
   formatWorkedLabel,
   liveReasoningLabel,
+  nextEpisodeFollowState,
   reasoningPreview,
 } from "./episodes.ts";
 import { buildRows, type RowInputs } from "./messageRows.ts";
@@ -2160,5 +2164,88 @@ describe("foldEpisodes", () => {
     const failedTaskStep = ep.steps.find((s) => s.kind === "task" && s.task.id === "kFail");
     assert.ok(failedToolStep?.kind === "tool" && failedToolStep.item.status === "failed");
     assert.ok(failedTaskStep?.kind === "task" && failedTaskStep.task.status === "failed");
+  });
+
+  test("episodeBodyMaxHeight scales with window height and clamps to safe bounds", () => {
+    assert.equal(episodeBodyMaxHeight(300), 180);
+    assert.equal(episodeBodyMaxHeight(600), 240);
+    assert.equal(episodeBodyMaxHeight(800), 320);
+    assert.equal(episodeBodyMaxHeight(900), 360);
+    assert.equal(episodeBodyMaxHeight(1200), 400);
+    assert.equal(episodeBodyMaxHeight(0), 340);
+    assert.equal(episodeBodyMaxHeight(-100), 340);
+    assert.equal(episodeBodyMaxHeight(Number.NaN), 340);
+    assert.equal(episodeBodyMaxHeight(Number.POSITIVE_INFINITY), 340);
+  });
+
+  test("nextEpisodeFollowState preserves pinning across content growth, unpins on upward scroll, and re-pins near bottom", () => {
+    const initial = { pinned: true, lastOffsetY: 0 };
+    // Content grows past maxHeight while scroll offset has not moved: stays pinned.
+    const grown = nextEpisodeFollowState(initial, 0, 460, 360);
+    assert.deepEqual(grown, { pinned: true, lastOffsetY: 0 });
+    // Programmatic reveal scrolls to the bottom.
+    const atEnd = nextEpisodeFollowState(grown, 100, 460, 360);
+    assert.deepEqual(atEnd, { pinned: true, lastOffsetY: 100 });
+    // User scrolls upward past the 24pt threshold: pauses auto-follow.
+    const scrolledUp = nextEpisodeFollowState(atEnd, 40, 460, 360);
+    assert.deepEqual(scrolledUp, { pinned: false, lastOffsetY: 40 });
+    // More steps append while reading history: stays unpinned.
+    const appendedWhileReading = nextEpisodeFollowState(scrolledUp, 40, 620, 360);
+    assert.deepEqual(appendedWhileReading, { pinned: false, lastOffsetY: 40 });
+    // User scrolls back within 24pt of the bottom: resumes auto-follow.
+    const backNearBottom = nextEpisodeFollowState(appendedWhileReading, 240, 620, 360);
+    assert.deepEqual(backNearBottom, { pinned: true, lastOffsetY: 240 });
+  });
+
+  test("findEpisodeMatchKey locates matching inner steps and checklists while respecting collapsed visibility", () => {
+    const t1 = turn("t1", 1, {
+      startedAt: 10_000,
+      completedAt: 25_000,
+      checklist: {
+        explanation: "执行检查计划",
+        steps: [{ title: "验证数据库迁移", status: "completed" }],
+        updatedAt: 15_000,
+      },
+    });
+    const k1 = makeTask("k1", 4, {
+      status: "completed",
+      title: "审查嵌套滚动方案",
+      startedAt: 12_000,
+      completedAt: 18_000,
+      workMs: 6_000,
+    });
+    const rows = build(
+      [t1],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall(
+          "c1",
+          "t1",
+          2,
+          { kind: "command", command: "pnpm test", cwd: null },
+          { output: "unique-tool-output-marker" },
+        ),
+        assistant("rFinal", "t1", 6, "已完成。", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    const ep = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    assert.ok(ep?.kind === "episode");
+
+    // Collapsed episode never reveals an inner target.
+    assert.equal(findEpisodeMatchKey(ep, "审查嵌套滚动", { isEpisodeOpen: () => false }), null);
+
+    const openVis = { isEpisodeOpen: () => true, isToolOpen: (id: string) => id === "c1" };
+    // Matching checklist returns the checklist reveal key.
+    assert.equal(findEpisodeMatchKey(ep, "数据库迁移", openVis), EPISODE_CHECKLIST_REVEAL_KEY);
+    // Matching a collapsed/expanded tool output or delegated task returns that step's exact key.
+    assert.equal(findEpisodeMatchKey(ep, "unique-tool-output-marker", openVis), "c1");
+    assert.equal(
+      findEpisodeMatchKey(ep, "unique-tool-output-marker", { isEpisodeOpen: () => true, isToolOpen: () => false }),
+      null,
+    );
+    assert.equal(findEpisodeMatchKey(ep, "审查嵌套滚动", openVis), "task:k1");
+    // Header-only match returns null (header stays visible outside scroll).
+    assert.equal(findEpisodeMatchKey(ep, "用时 15 秒", openVis), null);
   });
 });

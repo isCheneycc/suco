@@ -4,7 +4,10 @@
 // The line a fold of calls shows (`toolGroups.ts`) takes its wording for Suco's tools from here too. Pure (no NSH
 // imports) so node:test can cover it; the model names come from the caller.
 import { type CommandAction, type ModelSelection, ProviderId, type ToolCall, type ToolCategory } from "@suco/protocol";
+import { unwrapShellCommand } from "@suco/shared";
 import { tr, trPlural } from "./i18n.ts";
+
+export { unwrapShellCommand };
 
 /** The icons a tool call shows (names of `components/Icon.tsx`). */
 export type ToolIconKind =
@@ -292,7 +295,9 @@ export function toolActivity(tool: ToolCall): ToolActivity {
       const actions = tool.actions;
       if (actions && actions.length > 0 && !actions.some((a) => a.type === "unknown")) {
         if (actions.every((a) => a.type === "read")) return ACTIVITIES.read;
-        if (actions.every((a) => a.type === "search" || a.type === "list")) return ACTIVITIES.search;
+        if (actions.every((a) => a.type === "read" || a.type === "search" || a.type === "list")) {
+          return ACTIVITIES.search;
+        }
       }
       return ACTIVITIES.command;
     }
@@ -480,19 +485,6 @@ const CATEGORY_ICONS: Record<ToolCategory, ToolIconKind> = {
   tool: "tool",
 };
 
-/** Strips a shell invocation wrapper (`/bin/zsh -lc "..."`, `bash -lc '...'`, `sh -c ...`) when present. */
-export function unwrapShellCommand(command: string): string {
-  const trimmed = command.trim();
-  const wrapped =
-    /^(?:(?:\/usr\/bin\/env\s+)?(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh)\s+-[a-zA-Z]*c\s+(['"])([\s\S]*)\1$/.exec(trimmed);
-  if (!wrapped) return trimmed;
-  const quote = wrapped[1]!;
-  const body = wrapped[2]!;
-  if (quote === "'") return body.replaceAll("'\\''", "'").trim();
-  // Double-quoted shell wrapper: unescape \" \\ \$ \`
-  return body.replace(/\\(["\\$`])/g, "$1").trim();
-}
-
 /** Clean command text for display: unwraps shell wrappers (`zsh -lc`), falling back to `actions[0].command` if needed. */
 export function displayCommand(tool: Extract<ToolCall, { kind: "command" }>): string {
   const raw = unwrapShellCommand(tool.command);
@@ -561,7 +553,7 @@ export function toolIconKind(tool: ToolCall): ToolIconKind {
       if (actions && actions.length > 0 && !actions.some((a) => a.type === "unknown")) {
         if (actions.every((a) => a.type === "read")) return "rules";
         if (actions.every((a) => a.type === "list")) return "folder";
-        if (actions.every((a) => a.type === "search" || a.type === "list")) return "search";
+        if (actions.every((a) => a.type === "read" || a.type === "search" || a.type === "list")) return "search";
       }
       return "terminal";
     }

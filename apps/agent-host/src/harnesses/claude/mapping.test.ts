@@ -62,7 +62,12 @@ test("a turn: streamed text matches the completed block id; a tool call opens an
   assert.equal(delta.itemId, completed.itemId);
   const tool = events[5]!;
   assert.ok(tool.type === "tool.completed");
-  assert.deepEqual(tool.tool, { kind: "command", command: "ls", cwd: null });
+  assert.deepEqual(tool.tool, {
+    kind: "command",
+    command: "ls",
+    cwd: null,
+    actions: [{ type: "list", path: null }],
+  });
   assert.equal(tool.status, "completed");
   assert.equal(tool.output, "a.txt");
   const done = events[6]!;
@@ -172,6 +177,19 @@ test("tool names map to Suco tool kinds", () => {
   });
   assert.deepEqual(claudeTool("WebSearch", { query: "nsh" }), { kind: "web_search", query: "nsh" });
   assert.deepEqual(claudeTool("Grep", { pattern: "x" }), { kind: "other", name: "Grep", input: { pattern: "x" } });
+  assert.deepEqual(claudeTool("Bash", { command: "rg -n foo apps/client", description: "Search foo in client" }), {
+    kind: "command",
+    command: "rg -n foo apps/client",
+    cwd: null,
+    title: "Search foo in client",
+    actions: [{ type: "search", query: "foo", path: "apps/client" }],
+  });
+  assert.deepEqual(claudeTool("Bash", { command: "pnpm test", description: "Run unit tests" }), {
+    kind: "command",
+    command: "pnpm test",
+    cwd: null,
+    title: "Run unit tests",
+  });
 });
 
 /** A path that leads where it says (no link in the way). */

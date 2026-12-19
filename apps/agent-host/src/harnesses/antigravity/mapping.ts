@@ -22,6 +22,7 @@ import {
   type UserInputOption,
   type UserInputQuestion,
 } from "@suco/protocol";
+import { extractCommandTitle, inferCommandActions } from "../commandSemantics.ts";
 import { type HarnessEvent, tail, type ToolImage, toolImages } from "../contract.ts";
 import {
   ACP_ERROR_CODES,
@@ -578,10 +579,15 @@ export function mapAcpToolCall(payload: AcpToolCallPayload): ToolCall {
     name === "run_command" ||
     (kind === "execute" && (str(args.CommandLine) !== null || str(args.command) !== null))
   ) {
+    const command = str(args.CommandLine) ?? str(args.command) ?? str(payload.title) ?? "";
+    const title = extractCommandTitle([str(args.toolSummary), str(payload.title)], command);
+    const actions = inferCommandActions(command);
     return {
       kind: "command",
-      command: str(args.CommandLine) ?? str(args.command) ?? str(payload.title) ?? "",
+      command,
       cwd: str(args.Cwd) ?? str(args.cwd),
+      ...(title ? { title } : {}),
+      ...(actions ? { actions } : {}),
     };
   }
   // File edits / writes / deletes
@@ -668,11 +674,12 @@ export function mapAcpToolCall(payload: AcpToolCallPayload): ToolCall {
   }
   // Native subagent / workflow
   if (name === "invoke_subagent" || name === "run_workflow") {
+    const title = str(payload.title) ?? str(args.Role) ?? str(args.Description);
     return {
       kind: "other",
       name,
       input: args,
-      ...(str(payload.title) ? { title: str(payload.title)! } : {}),
+      ...(title ? { title } : {}),
       category: "agent",
     };
   }
@@ -684,6 +691,97 @@ export function mapAcpToolCall(payload: AcpToolCallPayload): ToolCall {
     ...(str(payload.title) ? { title: str(payload.title)! } : {}),
     ...(category ? { category } : {}),
   };
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasNonEmptyInput(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value !== "object") return true;
+  if (Array.isArray(value)) return value.length > 0;
+  return Object.keys(value as Record<string, unknown>).length > 0;
+}
+
+/**
+ * Merges a partial `tool_call` / `tool_call_update` payload onto an already-open `ToolCall` without degrading
+ * structured semantics:
+ * - Never downgrades an already structured tool (`command` / `file_change` / `web_search` / `mcp`) into `other`.
+ * - For `command`, only replaces `command` / recomputes `actions` when explicit `CommandLine` / `command` arrives
+ *   (never letting an incremental `title` or output `content` overwrite the command).
+ * - For `other` (including subagents), shallow-merges object inputs so partial updates keep `TypeName` / `Role`.
+ */
+export function mergeAcpToolCall(existing: ToolCall, payload: AcpToolCallPayload): ToolCall {
+  const args = obj(payload.args ?? payload.rawInput);
+  const hasArgs = hasNonEmptyInput(payload.args) || hasNonEmptyInput(payload.rawInput);
+
+  switch (existing.kind) {
+    case "command": {
+      const explicitCommand = str(args.CommandLine) ?? str(args.command);
+      const command = explicitCommand !== null && explicitCommand !== "" ? explicitCommand : existing.command;
+      const cwd = str(args.Cwd) ?? str(args.cwd) ?? existing.cwd;
+      const title = extractCommandTitle([str(args.toolSummary), str(payload.title)], command) ?? existing.title;
+      const actions =
+        explicitCommand !== null && explicitCommand !== "" && explicitCommand !== existing.command
+          ? inferCommandActions(command)
+          : existing.actions;
+      return {
+        kind: "command",
+        command,
+        cwd,
+        ...(title ? { title } : {}),
+        ...(actions ? { actions } : {}),
+      };
+    }
+    case "file_change": {
+      const paths = extractFilePaths(payload, args);
+      if (paths.length === 0) return existing;
+      const next = mapAcpToolCall(payload);
+      return next.kind === "file_change" && next.changes.some((c) => c.path !== "") ? next : existing;
+    }
+    case "web_search": {
+      const query = str(args.query) ?? str(args.Query);
+      return query ? { kind: "web_search", query } : existing;
+    }
+    case "mcp": {
+      if (!hasArgs && !str(payload.name)) return existing;
+      const next = mapAcpToolCall(payload);
+      if (next.kind !== "mcp") return existing;
+      return {
+        kind: "mcp",
+        server: next.server !== "" ? next.server : existing.server,
+        tool: next.tool !== "" ? next.tool : existing.tool,
+        input: hasNonEmptyInput(next.input) ? next.input : existing.input,
+      };
+    }
+    case "other": {
+      const hasUpgradableMeta = hasArgs || Boolean(str(payload.name)) || Boolean(str(payload.kind));
+      if (!hasUpgradableMeta && !str(payload.title)) return existing;
+      if (hasUpgradableMeta) {
+        const next = mapAcpToolCall(payload);
+        // Allow an initially unknown/fallback `other` tool to upgrade into a richer structured kind once args arrive.
+        if (next.kind !== "other") return next;
+        const mergedInput =
+          isObjectRecord(existing.input) && isObjectRecord(next.input)
+            ? { ...existing.input, ...next.input }
+            : hasNonEmptyInput(next.input)
+              ? next.input
+              : existing.input;
+        const title = next.title ?? existing.title;
+        const category = next.category ?? existing.category;
+        return {
+          kind: "other",
+          name: next.name && next.name !== "tool" ? next.name : existing.name,
+          input: mergedInput,
+          ...(title ? { title } : {}),
+          ...(category ? { category } : {}),
+        };
+      }
+      const title = str(payload.title) ?? existing.title;
+      return title === existing.title ? existing : { ...existing, title };
+    }
+  }
 }
 
 /** Extracts text output (or diff preview) from a completed/failed ACP tool call update. */
@@ -1266,8 +1364,9 @@ export class AntigravitySessionMapper {
           this.#handleQuestionCall(turnId, itemId, payload, events);
           return events;
         }
-        const tool = mapAcpToolCall(payload);
-        if (!this.#openTools.has(itemId)) {
+        const existing = this.#openTools.get(itemId);
+        const tool = existing ? mergeAcpToolCall(existing, payload) : mapAcpToolCall(payload);
+        if (!existing) {
           this.#openTools.set(itemId, tool);
           events.push({ type: "tool.started", turnId, itemId, tool });
         } else {
@@ -1306,7 +1405,7 @@ export class AntigravitySessionMapper {
         }
         const existing = this.#openTools.get(itemId);
         const hasToolMeta = Boolean(str(payload.name) || str(payload.kind) || payload.args || payload.rawInput);
-        const tool = hasToolMeta ? mapAcpToolCall(payload) : existing;
+        const tool = existing ? mergeAcpToolCall(existing, payload) : hasToolMeta ? mapAcpToolCall(payload) : undefined;
         if (!tool) return [];
         if (!existing) {
           this.#flushThought(turnId, events);

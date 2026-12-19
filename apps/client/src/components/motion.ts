@@ -4,10 +4,13 @@ import {
   cleanup,
   effect,
   type LayoutAnimationAnimation,
+  lifecycle,
   reduceMotion,
   signal,
   untracked,
 } from "nsh";
+import { contentVisible } from "../platform/visibility.ts";
+import { windowOpen } from "../stores/ui.ts";
 import type { PopupSide } from "./popupLayout.ts";
 
 // How Suco's controls move. Restrained and functional: motion says where something came from (a popup grows out of
@@ -95,11 +98,12 @@ const SKELETON_MIN_OPACITY = 0.45;
 const SKELETON_MAX_OPACITY = 0.85;
 const SKELETON_STATIC_OPACITY = 0.65;
 
-/** Smoothly pulses opacity between 0.45 and 0.85 while mounted; holds steady when reduceMotion is active. */
+/** Smoothly pulses opacity between 0.45 and 0.85 while visible and active; holds steady when reduced motion or hidden. */
 export function useSkeletonPulse(): AnimatedValue {
   const opacity = new AnimatedValue(SKELETON_STATIC_OPACITY);
+  const visible = contentVisible();
   effect(() => {
-    if (reduceMotion()) {
+    if (!visible() || !windowOpen() || lifecycle() !== "active" || reduceMotion()) {
       opacity.set(SKELETON_STATIC_OPACITY);
       return;
     }
@@ -110,11 +114,13 @@ export function useSkeletonPulse(): AnimatedValue {
           toValue: SKELETON_MAX_OPACITY,
           duration: SKELETON_PULSE_HALF_MS,
           easing: "easeInOut",
+          frameRate: 30,
         }),
         Animated.timing(opacity, {
           toValue: SKELETON_MIN_OPACITY,
           duration: SKELETON_PULSE_HALF_MS,
           easing: "easeInOut",
+          frameRate: 30,
         }),
       ]),
     );

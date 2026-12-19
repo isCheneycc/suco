@@ -18,7 +18,8 @@ import {
   type ToolOutcome,
   toolRunning,
 } from "./conversation.ts";
-import { isNativeAgentTool, toolActivity } from "./toolDisplay.ts";
+import { projectLiveEpisodeActivity } from "./liveActivity.ts";
+import { isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
 import { callStatus, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
 import { tr, trPlural } from "./i18n.ts";
 
@@ -31,6 +32,43 @@ const ACTIVE_TASK_SET = new Set<Task["status"]>(["running", "pending_approval"])
 const SILENT_DELEGATION_TOOLS = new Set(["task_status", "capabilities"]);
 const FOLLOWUP_TOOLS = new Set(["task_followup", "task_continue"]);
 const SYNTHETIC_DELEGATE_TOOL: ToolCall = { kind: "mcp", server: "suco", tool: "delegate_task", input: {} };
+
+const EPISODE_BODY_MIN_HEIGHT = 180;
+const EPISODE_BODY_MAX_HEIGHT = 400;
+const EPISODE_BODY_WINDOW_RATIO = 0.4;
+const EPISODE_BODY_FALLBACK_WINDOW_HEIGHT = 850;
+export const EPISODE_LIVE_FOLLOW_WITHIN = 24;
+
+/** Dynamic max height (pt) for an expanded episode work timeline (never CSS `min()`, which NSH does not support). */
+export function episodeBodyMaxHeight(winHeight: number): number {
+  const h = Number.isFinite(winHeight) && winHeight > 0 ? winHeight : EPISODE_BODY_FALLBACK_WINDOW_HEIGHT;
+  return Math.max(
+    EPISODE_BODY_MIN_HEIGHT,
+    Math.min(EPISODE_BODY_MAX_HEIGHT, Math.round(h * EPISODE_BODY_WINDOW_RATIO)),
+  );
+}
+
+export interface EpisodeFollowState {
+  pinned: boolean;
+  lastOffsetY: number;
+}
+
+/**
+ * Updates live episode bottom-follow state from a scroll event.
+ * Content growth alone (stationary or downward `offsetY`) never unpins; scrolling upward away from the bottom unpins,
+ * and returning within `threshold` of the bottom re-pins.
+ */
+export function nextEpisodeFollowState(
+  prev: EpisodeFollowState,
+  offsetY: number,
+  contentHeight: number,
+  viewportHeight: number,
+  threshold = EPISODE_LIVE_FOLLOW_WITHIN,
+): EpisodeFollowState {
+  const distance = contentHeight - viewportHeight - offsetY;
+  if (distance <= threshold) return { pinned: true, lastOffsetY: offsetY };
+  return { pinned: prev.pinned && offsetY >= prev.lastOffsetY, lastOffsetY: offsetY };
+}
 
 /** Formats a duration in ms cleanly without ever producing "60 秒" or "1 分 60 秒". */
 export function formatDuration(ms: number): string {
@@ -102,6 +140,8 @@ interface EpisodeContext {
   taskTouchCount: ReadonlyMap<string, number>;
   /** Latest episode index containing each turnId (prevents pre-steer segments of a running turn from spinning). */
   lastTurnEpisode: ReadonlyMap<string, number>;
+  /** Optional display label formatter hooks (e.g. model display names). */
+  labelOptions?: ToolLabelOptions;
 }
 
 function rowTurnId(row: ConversationRow): string | null {
@@ -335,80 +375,6 @@ function summarizeEpisode(steps: readonly EpisodeStep[]): string {
   return hasAnyTool ? tr("tools.activity.tool") : tr("conversation.reasoningProcess");
 }
 
-function waitingDelegationsLabel(count: number): string {
-  return count > 1
-    ? trPlural("conversation.waitingDelegations.one", "conversation.waitingDelegations.other", count)
-    : tr("conversation.waitingDelegation");
-}
-
-function activeEpisodeHeader(
-  steps: readonly EpisodeStep[],
-  opts: {
-    hasActivelyRunningTurn: boolean;
-    runningTaskCount: number;
-    pendingTaskCount: number;
-    hasStreamingReply: boolean;
-    hasStreamingCommentary: boolean;
-    hasPendingRequest: boolean;
-  },
-): { summary: string; spinning: boolean } {
-  const runningTools: Extract<EpisodeStep, { kind: "tool" }>[] = [];
-  for (const step of steps) {
-    if (step.kind === "tool" && toolRunning(step.item, step.approval)) runningTools.push(step);
-  }
-  if (runningTools.length > 0) {
-    const last = runningTools.at(-1)!;
-    const act = toolActivity(last.item.tool);
-    let summary = act.liveLabel;
-    if (act.kind === "delegate") {
-      const runningDelegates =
-        runningTools.filter((t) => toolActivity(t.item.tool).kind === "delegate").length + opts.runningTaskCount;
-      summary = waitingDelegationsLabel(Math.max(1, runningDelegates));
-    }
-    const spinning = (opts.hasActivelyRunningTurn && !opts.hasPendingRequest) || opts.runningTaskCount > 0;
-    return { summary, spinning };
-  }
-
-  if (opts.hasStreamingReply) {
-    if (opts.runningTaskCount > 0) {
-      return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
-    }
-    return { summary: summarizeEpisode(steps), spinning: false };
-  }
-
-  for (let i = steps.length - 1; i >= 0; i--) {
-    const step = steps[i]!;
-    if (step.kind === "live_reasoning") {
-      return {
-        summary: liveReasoningLabel(step.live.text),
-        spinning: opts.hasActivelyRunningTurn && !opts.hasPendingRequest,
-      };
-    }
-  }
-
-  if (opts.hasStreamingCommentary) {
-    if (opts.runningTaskCount > 0) {
-      return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
-    }
-    return { summary: summarizeEpisode(steps), spinning: false };
-  }
-
-  if (opts.hasActivelyRunningTurn) {
-    if (opts.hasPendingRequest) return { summary: summarizeEpisode(steps), spinning: false };
-    return { summary: tr("conversation.thinking"), spinning: true };
-  }
-
-  if (opts.runningTaskCount > 0) {
-    return { summary: waitingDelegationsLabel(opts.runningTaskCount), spinning: true };
-  }
-
-  if (opts.pendingTaskCount > 0) {
-    return { summary: waitingDelegationsLabel(opts.pendingTaskCount), spinning: false };
-  }
-
-  return { summary: summarizeEpisode(steps), spinning: false };
-}
-
 function makeChecklistSnapshotRow(turn: Turn): Extract<ConversationRow, { kind: "checklistSnapshot" }> {
   const checklist = turn.checklist!;
   const header = flatChecklistHeader(checklist, turn.status);
@@ -450,8 +416,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const runningTaskCount = activeEpisodeTasks.filter((t) => t.status === "running").length;
   const pendingTaskCount = activeEpisodeTasks.filter((t) => t.status === "pending_approval").length;
 
-  const hasPendingInBody = ep.body.some((r) => r.kind === "request" && isPendingBlockingRequest(r.request));
-  const hasPendingInThread = pending.some((r) => {
+  const pendingInBody = ep.body
+    .filter(
+      (r): r is Extract<ConversationRow, { kind: "request" }> =>
+        r.kind === "request" && isPendingBlockingRequest(r.request),
+    )
+    .map((r) => r.request);
+  const pendingInThread = pending.filter((r) => {
     if (!isPendingBlockingRequest(r)) return false;
     if (r.turnId !== null && ep.turnIds.has(r.turnId) && lastTurnEpisode.get(r.turnId) === epIndex) return true;
     const linkedTaskId = requestLinkedTaskId(r.request);
@@ -460,7 +431,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
     return false;
   });
-  const hasPending = hasPendingInBody || hasPendingInThread;
+  const pendingApprovalTools: ToolCall[] = [];
+  const seenPendingRequestIds = new Set<string>();
+  for (const record of [...pendingInBody, ...pendingInThread]) {
+    if (seenPendingRequestIds.has(record.id)) continue;
+    seenPendingRequestIds.add(record.id);
+    if (record.request.kind === "tool_approval") pendingApprovalTools.push(record.request.tool);
+  }
+  const hasPending = pendingInBody.length > 0 || pendingInThread.length > 0;
   const hasActiveTurn = epTurns.some(isTurnActive);
   const hasOwnedActiveTurn = ownedTurns.some(isTurnActive);
   const hasActivelyRunningTurn = ownedTurns.some((t) => isTurnActive(t) && t.interruptRequestedAt === null);
@@ -469,13 +447,24 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   if (ep.body.length === 0) {
     if (!hasAbnormalTurn && !hasPending && (hasActivelyRunningTurn || runningTaskCount > 0)) {
+      const liveActivity = projectLiveEpisodeActivity([], {
+        hasActivelyRunningTurn,
+        runningTaskCount,
+        pendingTaskCount,
+        hasStreamingReply: false,
+        hasStreamingCommentary: false,
+        hasPendingRequest: false,
+        fallbackSummary: () => tr("conversation.thinking"),
+        labelOptions: ctx.labelOptions,
+      });
       out.push({
         kind: "episode",
         key: `episode:${ep.episodeId}`,
         episodeId: ep.episodeId,
         live: true,
-        spinning: true,
-        summary: hasActivelyRunningTurn ? tr("conversation.thinking") : waitingDelegationsLabel(runningTaskCount),
+        spinning: liveActivity.spinning,
+        summary: liveActivity.headline,
+        liveActivity,
         outcomes: [],
         steps: [],
         images: [],
@@ -796,28 +785,32 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
 
   // Active (in-progress) episode: show process commentary, settled visible requests, and active delegation cards
-  // chronologically above the single in-place activity line at the work frontier (when there are steps or active
-  // work), followed by pending requests / image-bearing tools and any streaming/final reply. Everything folds into
-  // `用时 <时长>` only once the complete reply settles.
-  const header = activeEpisodeHeader(steps, {
+  // chronologically above the structured live activity indicator (Scheme 2: ThinkingOrb vs semantic tool icon +
+  // compact 1-3 line action tail when collapsed), followed by pending requests / image-bearing tools and any
+  // streaming/final reply. Everything folds into `用时 <时长>` only once the complete reply settles.
+  const liveActivity = projectLiveEpisodeActivity(steps, {
     hasActivelyRunningTurn,
     runningTaskCount,
     pendingTaskCount,
     hasStreamingReply: trailingRows.length > 0,
     hasStreamingCommentary,
     hasPendingRequest: hasPending,
+    pendingApprovalTools,
+    fallbackSummary: () => summarizeEpisode(steps),
+    labelOptions: ctx.labelOptions,
   });
 
   for (const row of outsideBefore) out.push(row);
 
-  if (steps.length > 0 || header.spinning) {
+  if (steps.length > 0 || liveActivity.spinning) {
     out.push({
       kind: "episode",
       key: `episode:${ep.episodeId}`,
       episodeId: ep.episodeId,
       live: true,
-      spinning: header.spinning,
-      summary: header.summary,
+      spinning: liveActivity.spinning,
+      summary: liveActivity.headline,
+      liveActivity,
       outcomes,
       steps,
       images: [],
@@ -867,11 +860,17 @@ function startEpisode(
  *   or partial pagination with an unloaded active delegation) stay flat and live.
  * - Appends a subtle `waiting` tail row when the parent thread is idle while waiting on running delegations.
  */
+export interface FoldEpisodesOptions {
+  /** Optional label options forwarded to tool display formatters (e.g. model display names). */
+  labelOptions?: ToolLabelOptions;
+}
+
 export function foldEpisodes(
   rows: readonly ConversationRow[],
   state: ConversationState,
   tasks: readonly Task[],
   pending: readonly RuntimeRequestRecord[],
+  options: FoldEpisodesOptions = {},
 ): ConversationRow[] {
   const tasksById = new Map(tasks.map((t) => [t.id, t]));
   const segments: Segment[] = [];
@@ -1012,6 +1011,7 @@ export function foldEpisodes(
     }
   }
 
+  const labelOptions = options.labelOptions;
   const out: ConversationRow[] = [];
   episodeCounter = 0;
   for (const seg of segments) {
@@ -1022,7 +1022,17 @@ export function foldEpisodes(
     const epIndex = episodeCounter++;
     flushEpisode(
       seg.ep,
-      { epIndex, state, tasks, tasksById, pending, lastOwner, taskTouchCount, lastTurnEpisode },
+      {
+        epIndex,
+        state,
+        tasks,
+        tasksById,
+        pending,
+        lastOwner,
+        taskTouchCount,
+        lastTurnEpisode,
+        labelOptions,
+      },
       out,
     );
   }

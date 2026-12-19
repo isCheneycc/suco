@@ -1,4 +1,5 @@
 import { type GoalCommand, type McpServer, parseGoalCommand, type TokenUsage, type ToolCall } from "@suco/protocol";
+import { extractCommandTitle, inferCommandActions } from "../commandSemantics.ts";
 import { type HarnessEvent, type HarnessGoal, tail, toolImages } from "../contract.ts";
 import { claudePlugins } from "./commands.ts";
 
@@ -45,8 +46,18 @@ function plugins(list: unknown): HarnessEvent[] {
 export function claudeTool(name: string, input: unknown): ToolCall {
   const i = obj(input);
   switch (name) {
-    case "Bash":
-      return { kind: "command", command: str(i.command) ?? "", cwd: null };
+    case "Bash": {
+      const command = str(i.command) ?? "";
+      const title = extractCommandTitle([str(i.description)], command);
+      const actions = inferCommandActions(command);
+      return {
+        kind: "command",
+        command,
+        cwd: null,
+        ...(title ? { title } : {}),
+        ...(actions ? { actions } : {}),
+      };
+    }
     case "Write":
     case "Edit":
     case "MultiEdit":

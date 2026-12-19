@@ -420,6 +420,121 @@ describe("AntigravitySessionMapper", () => {
     assert.equal(completed[0]?.type, "tool.completed");
     assert.equal(completed[0].status, "failed");
     assert.equal(completed[0].output, "boom");
+
+    const searchCmd = mapAcpToolCall({
+      name: "run_command",
+      kind: "execute",
+      args: {
+        CommandLine: "grep -rn EpisodeRow apps/client/src | head -n 20",
+        toolSummary: "Search EpisodeRow usage",
+      },
+    });
+    assert.deepEqual(searchCmd, {
+      kind: "command",
+      command: "grep -rn EpisodeRow apps/client/src | head -n 20",
+      cwd: null,
+      title: "Search EpisodeRow usage",
+      actions: [{ type: "search", query: "EpisodeRow", path: "apps/client/src" }],
+    });
+
+    const researchAgent = mapAcpToolCall({
+      name: "invoke_subagent",
+      args: { TypeName: "research", Role: "Codebase Researcher", Prompt: "Inspect rendering flow" },
+    });
+    assert.deepEqual(researchAgent, {
+      kind: "other",
+      name: "invoke_subagent",
+      input: { TypeName: "research", Role: "Codebase Researcher", Prompt: "Inspect rendering flow" },
+      title: "Codebase Researcher",
+      category: "agent",
+    });
+
+    // Partial completion `tool_call_update` frames (name/kind/status/output only) preserve initial tool semantics.
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "cmd-read-1",
+      name: "run_command",
+      kind: "execute",
+      status: "in_progress",
+      args: { CommandLine: "cat foo.ts", toolSummary: "Inspect foo.ts" },
+    });
+    const readDone = mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-read-1",
+      name: "run_command",
+      kind: "execute",
+      status: "completed",
+      rawOutput: { output: "export const foo = 1;", exit_code: 0 },
+    });
+    assert.equal(readDone[0]?.type, "tool.completed");
+    assert.deepEqual(readDone[0].tool, {
+      kind: "command",
+      command: "cat foo.ts",
+      cwd: null,
+      title: "Inspect foo.ts",
+      actions: [{ type: "read", name: "foo.ts", path: "foo.ts" }],
+    });
+
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sub-research-1",
+      name: "invoke_subagent",
+      status: "in_progress",
+      args: { TypeName: "research", Role: "Codebase Researcher", Prompt: "Inspect rendering flow" },
+    });
+    const researchDone = mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "sub-research-1",
+      name: "invoke_subagent",
+      status: "completed",
+      rawInput: { status: "done" },
+      rawOutput: { output: "Done" },
+    });
+    assert.equal(researchDone[0]?.type, "tool.completed");
+    assert.deepEqual(researchDone[0].tool, {
+      kind: "other",
+      name: "invoke_subagent",
+      input: { TypeName: "research", Role: "Codebase Researcher", Prompt: "Inspect rendering flow", status: "done" },
+      title: "Codebase Researcher",
+      category: "agent",
+    });
+
+    // Incremental updates carrying only `content`, `title`, or partial `cwd` never corrupt `command` or `actions`.
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "cmd-partial-1",
+      name: "run_command",
+      kind: "execute",
+      status: "in_progress",
+      args: { CommandLine: "cat a.ts", toolSummary: "Read a.ts" },
+    });
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-partial-1",
+      content: [{ type: "text", text: "streaming..." }],
+    });
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-partial-1",
+      name: "run_command",
+      title: "Read file",
+    });
+    const partialDone = mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "cmd-partial-1",
+      kind: "execute",
+      rawInput: { cwd: "src" },
+      status: "completed",
+      rawOutput: { output: "ok", exit_code: 0 },
+    });
+    assert.equal(partialDone[0]?.type, "tool.completed");
+    assert.deepEqual(partialDone[0].tool, {
+      kind: "command",
+      command: "cat a.ts",
+      cwd: "src",
+      title: "Read file",
+      actions: [{ type: "read", name: "a.ts", path: "a.ts" }],
+    });
   });
 
   test("mergeAcpUsage sums partial steer usages cleanly", () => {

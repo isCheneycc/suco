@@ -1,17 +1,37 @@
-// Request episode row (Scheme A + Batch 2b/2c):
-// - While working (`live: true`): single-line in-place abstract activity bar (`ThinkingOrb` + `ShimmerText` + light
-//   chevron) that never stacks rows, expandable on click to the strictly 1-level flat timeline of steps so far.
+// Request episode row (Scheme 2 + bounded scroll):
+// - While working (`live: true`): provider-agnostic header switching cleanly between `ThinkingOrb` (thinking/waiting)
+//   and semantic action icons (reading, searching, web, researching, editing, running commands…), with a non-interactive
+//   1-3 line live action tail beneath when collapsed. Clicking the header expands the bounded 1-level flat timeline.
 // - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
-//   unavailable) above the final reply, expandable to the same borderless 1-level timeline, with commentary in normal
-//   body foreground typography and borderless single-line completed Agent rows (single click opens the right panel).
+//   unavailable) above the final reply, expandable to the same borderless bounded 1-level timeline, with commentary in
+//   normal body foreground typography and borderless single-line completed Agent rows (single click opens the right panel).
 import { uiText } from "../../platform/fonts.ts";
-import { type JSX, reduceMotion, Text, View } from "nsh";
+import {
+  cleanup,
+  computed,
+  effect,
+  type JSX,
+  reduceMotion,
+  Scroll,
+  type ScrollEvent,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+  windowSize,
+} from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ResourceRef, ModelSelection, Task, Turn, TurnChecklist } from "@suco/protocol";
 import { PressSurface, Chevron, Icon, ProviderIcon, ShimmerText, Tag, ThinkingOrb } from "../../components/index.ts";
-import type { EpisodeStep, ToolOutcome } from "../../stores/conversation.ts";
+import { EPISODE_CHECKLIST_REVEAL_KEY, type EpisodeStep, type ToolOutcome } from "../../stores/conversation.ts";
 import { childWasMade, taskElapsedMs } from "../../stores/delegations.ts";
-import { formatDuration } from "../../stores/episodes.ts";
+import {
+  episodeBodyMaxHeight,
+  type EpisodeFollowState,
+  formatDuration,
+  nextEpisodeFollowState,
+} from "../../stores/episodes.ts";
+import type { LiveActivityEntry, LiveEpisodeActivity } from "../../stores/liveActivity.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { providerAccent } from "../../stores/providerMeta.ts";
 import { openDelegation } from "../side/side.ts";
@@ -24,6 +44,12 @@ import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
+/** Explicit inner step target to reveal inside an expanded episode scroll container. */
+export interface EpisodeRevealTarget {
+  key: string;
+  seq: number;
+}
+
 /**
  * Collapsible work section of a live or settled request episode.
  * Strictly 1 level, flush left with no vertical guide line; header stays a fixed `h-7` across all live/settled
@@ -35,17 +61,26 @@ export function EpisodeRow(props: {
   live: boolean;
   spinning: boolean;
   summary: string;
+  liveActivity?: LiveEpisodeActivity;
   outcomes: readonly ToolOutcome[];
   steps: readonly EpisodeStep[];
   images: readonly ResourceRef[];
   innerKeys: readonly string[];
   checklists?: readonly TurnChecklist[];
   checklistFailed?: number;
+  revealTarget?: EpisodeRevealTarget | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const checklists = () => props.checklists ?? [];
   const canExpand = () => props.steps.length > 0 || checklists().length > 0;
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
+  const liveActivity = () => (props.live ? props.liveActivity : undefined);
+  const headline = () => liveActivity()?.headline ?? props.summary;
+  const actionIcon = () => {
+    const act = liveActivity();
+    return act && act.mode === "working" ? act.icon : null;
+  };
+  const liveTail = () => liveActivity()?.tail ?? [];
   const outcomes = () => [
     ...props.outcomes.map((o) => ({ text: OUTCOME[o.status].label(o.n), tone: OUTCOME[o.status].tone })),
     ...((props.checklistFailed ?? 0) > 0
@@ -61,7 +96,7 @@ export function EpisodeRow(props: {
   return (
     <View class="gap-1.5">
       <BaseButton
-        accessibilityLabel={[props.summary, ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
+        accessibilityLabel={[headline(), ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
         disabled={!canExpand()}
         expanded={canExpand() ? open() : undefined}
         onPress={() => {
@@ -69,10 +104,15 @@ export function EpisodeRow(props: {
         }}
         class={`group h-7 max-w-full flex-row items-center gap-2 self-start ${canExpand() ? "cursor-pointer" : ""}`}
       >
-        <If when={props.spinning}>
-          <View class="w-4 shrink-0 items-center justify-center">
-            <ThinkingOrb size={16} />
-          </View>
+        <If
+          when={actionIcon()}
+          else={
+            <If when={props.spinning}>
+              <ThinkingOrb size={16} />
+            </If>
+          }
+        >
+          {(icon) => <Icon name={icon()} size={16} class={props.spinning ? "text-muted-foreground" : "text-faint"} />}
         </If>
         <If
           when={props.spinning && !reduceMotion()}
@@ -82,13 +122,13 @@ export function EpisodeRow(props: {
                 canExpand() ? "group-hover:text-foreground" : ""
               }`}
             >
-              {props.summary}
+              {headline()}
             </Text>
           }
         >
           <View class="min-w-0 shrink flex-row">
             <ShimmerText
-              text={props.summary}
+              text={headline()}
               class={`${uiText("sm", 400, 20)} text-faint ${canExpand() ? "group-hover:text-foreground" : ""}`}
               lightClass={`${uiText("sm", 400, 20)} text-foreground`}
             />
@@ -96,27 +136,190 @@ export function EpisodeRow(props: {
         </If>
         <Each of={outcomes()}>{(o) => <Text class={`shrink-0 ${uiText("xs")} ${o().tone}`}>{o().text}</Text>}</Each>
         <If when={canExpand()}>
-          <Chevron
-            open={open()}
-            size={12}
-            tint={canExpand() ? "text-faint group-hover:text-foreground" : "text-faint"}
-            class="shrink-0"
-          />
+          <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
         </If>
       </BaseButton>
+      {/* Scheme 2: compact non-interactive 1-3 line live preview of recent actions while working and collapsed. */}
+      <If when={props.live && !open() && liveTail().length > 0}>
+        <LiveActivityTail entries={liveTail()} />
+      </If>
       {/* Screenshots produced by tools stay visible even while the episode work fold is collapsed. */}
       <If when={!open() && props.images.length > 0}>
         <MessageImages threadId={props.threadId} tool images={props.images} align="start" />
       </If>
       <If when={open()}>
-        <View class="gap-1.5">
-          <Each of={checklists()}>{(c) => <ChecklistSnapshotCard checklist={c()} active={false} />}</Each>
-          <Each of={props.steps} key={(step) => step.key}>
-            {(step) => <EpisodeStepView step={step()} renderSwitch={props.renderSwitch} />}
-          </Each>
-        </View>
+        {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
+            across episodes, while preserving continuity as the same episode streams and settles. */}
+        <Each of={[props.episodeId]} key={(id) => id}>
+          {() => (
+            <EpisodeBodyScroll
+              live={props.live}
+              checklists={checklists()}
+              steps={props.steps}
+              revealTarget={props.revealTarget ?? null}
+              renderSwitch={props.renderSwitch}
+            />
+          )}
+        </Each>
       </If>
     </View>
+  );
+}
+
+function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
+  return (
+    <View class="gap-0.5 pl-6">
+      {/* Position-keyed slots (`key="index"`) update text/icons in place across the 3-line sliding window without
+          destroying/recreating native views or toggling compositing opacity layers on every step. */}
+      <Each of={props.entries} key="index">
+        {(entry) => {
+          const iconName = () => {
+            const e = entry();
+            if (e.status === "running") return e.icon;
+            if (e.status === "completed") return "check" as const;
+            if (e.status === "failed") return "close" as const;
+            return "info" as const;
+          };
+          const tone = () => {
+            const s = entry().status;
+            if (s === "running") return "text-muted-foreground";
+            if (s === "failed") return "text-destructive/80";
+            return "text-faint";
+          };
+          return (
+            <View class="h-5 flex-row items-center gap-1.5">
+              <View class="w-3.5 shrink-0 items-center justify-center">
+                <Icon name={iconName()} size={12} class={tone()} />
+              </View>
+              <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(12.5, 400, 18)} ${tone()}`}>{entry().label}</Text>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+function EpisodeBodyScroll(props: {
+  live: boolean;
+  checklists: readonly TurnChecklist[];
+  steps: readonly EpisodeStep[];
+  revealTarget: EpisodeRevealTarget | null;
+  renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
+}) {
+  let follow: EpisodeFollowState = { pinned: untracked(() => props.live), lastOffsetY: 0 };
+  let checklistEl: ViewRef | undefined;
+  const stepEls = new Map<string, ViewRef>();
+  let pendingReveal: EpisodeRevealTarget | null = null;
+  let revealedSeq = -1;
+  let pendingFollowKey: string | null = null;
+
+  const tryReveal = (target: EpisodeRevealTarget) => {
+    if (revealedSeq === target.seq) return;
+    const node = target.key === EPISODE_CHECKLIST_REVEAL_KEY ? checklistEl : stepEls.get(target.key);
+    if (!node) {
+      pendingReveal = target;
+      return;
+    }
+    pendingReveal = null;
+    pendingFollowKey = null;
+    revealedSeq = target.seq;
+    follow = { ...follow, pinned: false };
+    node.reveal({ vertical: "center", animated: false });
+  };
+
+  const tryFollow = (stepKey: string) => {
+    const node = stepEls.get(stepKey);
+    if (!node) {
+      pendingFollowKey = stepKey;
+      return;
+    }
+    pendingFollowKey = null;
+    node.reveal({ vertical: "end", animated: false });
+  };
+
+  const onScroll = (e: ScrollEvent) => {
+    if (!untracked(() => props.live)) return;
+    follow = nextEpisodeFollowState(follow, e.offset.y, e.contentSize.height, e.size.height);
+  };
+
+  effect(() => {
+    const target = props.revealTarget;
+    if (!target) {
+      pendingReveal = null;
+      return;
+    }
+    tryReveal(target);
+  });
+
+  // Memoize by last step key so 16ms streaming output patches on the same step do not re-trigger `reveal`.
+  const liveLastStepKey = computed(() => (props.live ? (props.steps.at(-1)?.key ?? null) : null));
+
+  effect(() => {
+    const lastKey = liveLastStepKey();
+    if (lastKey === null) {
+      pendingFollowKey = null;
+      return;
+    }
+    if (untracked(() => props.revealTarget !== null) || !follow.pinned) return;
+    tryFollow(lastKey);
+  });
+
+  return (
+    /* Negative horizontal margin matches inner step rows' `-mx-1.5 px-1.5` hover pills so the scroll viewport does not clip them.
+       Omit `fadingEdgeLength`: on macOS nested `<Scroll>` inside `<List>` cells, NSH 0.10.0's gradient mask lags behind
+       `clipView` scroll offsets and masks half the viewport to blank during vertical scrolling. */
+    <Scroll
+      style={{ maxHeight: episodeBodyMaxHeight(windowSize().height) }}
+      scrollEventThrottle={50}
+      onScroll={onScroll}
+      class="-mx-1.5"
+      contentClass="gap-1.5 px-1.5"
+    >
+      <If when={props.checklists.length > 0}>
+        {() => {
+          let el: ViewRef | undefined;
+          cleanup(() => {
+            if (el !== undefined && checklistEl === el) checklistEl = undefined;
+          });
+          return (
+            <View
+              ref={(node) => {
+                el = node;
+                checklistEl = node;
+                if (pendingReveal?.key === EPISODE_CHECKLIST_REVEAL_KEY) tryReveal(pendingReveal);
+              }}
+              class="gap-1.5"
+            >
+              <Each of={props.checklists}>{(c) => <ChecklistSnapshotCard checklist={c()} active={false} />}</Each>
+            </View>
+          );
+        }}
+      </If>
+      <Each of={props.steps} key={(step) => step.key}>
+        {(step) => {
+          const stepKey = untracked(() => step().key);
+          let el: ViewRef | undefined;
+          cleanup(() => {
+            if (el !== undefined && stepEls.get(stepKey) === el) stepEls.delete(stepKey);
+          });
+          return (
+            <View
+              ref={(node) => {
+                el = node;
+                stepEls.set(stepKey, node);
+                if (pendingReveal?.key === stepKey) tryReveal(pendingReveal);
+                else if (pendingFollowKey === stepKey && untracked(() => props.live) && follow.pinned) {
+                  tryFollow(stepKey);
+                }
+              }}
+            >
+              <EpisodeStepView step={step()} renderSwitch={props.renderSwitch} />
+            </View>
+          );
+        }}
+      </Each>
+    </Scroll>
   );
 }
 

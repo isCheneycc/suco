@@ -27,6 +27,8 @@ import chat12 from "../../assets/icons/ui/12/chat.svg";
 import chat16 from "../../assets/icons/ui/16/chat.svg";
 import check12 from "../../assets/icons/ui/12/check.svg";
 import check16 from "../../assets/icons/ui/16/check.svg";
+import checkCircle12 from "../../assets/icons/ui/12/check-circle.svg";
+import checkCircle16 from "../../assets/icons/ui/16/check-circle.svg";
 import chevronDown12 from "../../assets/icons/ui/12/chevron-down.svg";
 import chevronDown16 from "../../assets/icons/ui/16/chevron-down.svg";
 import chevronLeft12 from "../../assets/icons/ui/12/chevron-left.svg";
@@ -178,6 +180,7 @@ const ICONS_12 = {
   bringBack: bringBack12,
   chat: chat12,
   check: check12,
+  checkCircle: checkCircle12,
   chevronDown: chevronDown12,
   chevronLeft: chevronLeft12,
   chevronRight: chevronRight12,
@@ -262,6 +265,7 @@ const ICONS_16 = {
   bringBack: bringBack16,
   chat: chat16,
   check: check16,
+  checkCircle: checkCircle16,
   chevronDown: chevronDown16,
   chevronLeft: chevronLeft16,
   chevronRight: chevronRight16,
