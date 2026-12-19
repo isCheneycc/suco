@@ -21,6 +21,7 @@ import { extractThemeTypography } from "../stores/theme.ts";
 import {
   bodyTextClass,
   codeMetrics,
+  fontFamilyClass,
   themedTextStyle,
   type TextRole,
   type UiSize,
@@ -35,21 +36,9 @@ export const READING_FACES = [figtree, figtreeItalic, figtreeMedium, figtreeSemi
 /** The code faces registered: upright and italic, every weight in each. */
 export const CODE_FACES = [katagamiMono, katagamiMonoItalic];
 
-const cssFamilyToken = (family: string) =>
-  family
-    .split(",")
-    .map((part) =>
-      part
-        .trim()
-        .replace(/^["']|["']$/g, "")
-        .replaceAll(" ", "_"),
-    )
-    .filter(Boolean)
-    .join(",");
-
-const DEFAULT_READING_FONT = `font-[family-name:${figtree.replaceAll(" ", "_")}]`;
+const DEFAULT_READING_FONT = fontFamilyClass([figtree], "sans-serif");
 const DEFAULT_CODE_FAMILY = `${katagamiMono}, monospace`;
-const DEFAULT_CODE_FONT = `font-[family-name:${katagamiMono.replaceAll(" ", "_")},monospace]`;
+const DEFAULT_CODE_FONT = fontFamilyClass([katagamiMono], "monospace");
 
 const themeFonts = computed(() => extractThemeTypography(customTheme().theme));
 const textStyle = (role: TextRole) => themedTextStyle(role, typography(), themeFonts());
@@ -58,8 +47,8 @@ export const codeStyle = computed(() => codeMetrics(typography(), themeFonts()))
 
 /** Apply at the window and each detached popup. Leave the family unset for the native system font. */
 export const uiFont = computed(() => {
-  const token = cssFamilyToken(themeFonts().uiFont ?? "");
-  return token ? `font-[family-name:${token}] ${fontSmoothingClass()}` : fontSmoothingClass();
+  const face = fontFamilyClass([themeFonts().uiFont], "sans-serif");
+  return face ? `${face} ${fontSmoothingClass()}` : fontSmoothingClass();
 });
 
 export function uiText(size: UiSize, weight = 400, leading?: number): string {
@@ -74,8 +63,7 @@ export function uiEmphasis(weight = 500): string {
 /** The reactive class for conversation & composer text (`theme.json` `font-sans` over bundled Figtree). */
 export function readingFont(): string {
   const custom = themeFonts().sansFont;
-  const token = custom ? cssFamilyToken(custom) : "";
-  const face = token ? `font-[family-name:${token},${figtree.replaceAll(" ", "_")}]` : DEFAULT_READING_FONT;
+  const face = custom ? fontFamilyClass([custom, figtree], "sans-serif") : DEFAULT_READING_FONT;
   return `${face} ${fontSmoothingClass()}`;
 }
 
@@ -88,8 +76,7 @@ export function codeFamily(): string {
 /** The reactive class for code (`theme.json` `font-mono` over bundled Katagami Mono). */
 export function codeFont(): string {
   const custom = themeFonts().monoFont;
-  const token = custom ? cssFamilyToken(custom) : "";
-  const face = token ? `font-[family-name:${token},${katagamiMono.replaceAll(" ", "_")},monospace]` : DEFAULT_CODE_FONT;
+  const face = custom ? fontFamilyClass([custom, katagamiMono], "monospace") : DEFAULT_CODE_FONT;
   return `${face} ${fontSmoothingClass()}`;
 }
 

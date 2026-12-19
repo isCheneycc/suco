@@ -99,6 +99,47 @@ export function bodyTextClass({ size, weight }: TextStyle, ratio?: number): stri
   return `text-[${size}px]${spacing} font-[${weight}]`;
 }
 
+// Generic font family tokens recognized by NSH's `for_each_font_family` (case-sensitive).
+const SYSTEM_SANS_FAMILIES = new Set([
+  "sans-serif",
+  "system-ui",
+  "ui-sans-serif",
+  "-apple-system",
+  "BlinkMacSystemFont",
+]);
+const SYSTEM_MONO_FAMILIES = new Set(["monospace", "ui-monospace"]);
+
+/**
+ * Formats one or more comma-separated CSS `font-family` entries into a Tailwind `font-[family-name:...]` class and
+ * guarantees a generic system fallback (`sans-serif` or `monospace`).
+ *
+ * On macOS CoreText, a named Latin-only font (such as bundled Figtree) without an explicit fallback in
+ * `kCTFontCascadeListAttribute` resolves CJK runs via `TFont::UserFallbacksForLanguage` whenever
+ * `kCTLanguageAttributeName` (e.g. `zh-CN`) is present, repeatedly running `TFont::InitShapingGlyphs` and XType XPC
+ * on every `CTFramesetter` (~50× slower). Appending `sans-serif` attaches `NSFont.systemFontOfSize_weight` to the
+ * cascade list so CoreText hits its cached fallback path with identical metrics.
+ */
+export function fontFamilyClass(
+  families: readonly (string | null | undefined)[],
+  fallback: "sans-serif" | "monospace",
+): string {
+  const parts: string[] = [];
+  for (const family of families) {
+    if (!family) continue;
+    for (const raw of family.split(",")) {
+      const cleaned = raw
+        .trim()
+        .replace(/^["']|["']$/g, "")
+        .replaceAll(" ", "_");
+      if (cleaned) parts.push(cleaned);
+    }
+  }
+  if (parts.length === 0) return "";
+  const generics = fallback === "monospace" ? SYSTEM_MONO_FAMILIES : SYSTEM_SANS_FAMILIES;
+  if (!parts.some((part) => generics.has(part))) parts.push(fallback);
+  return `font-[family-name:${parts.join(",")}]`;
+}
+
 /** The component scales and emphasis steps were authored at this size and weight. */
 export const UI_DESIGN_BASE = { size: 14, weight: 400 } as const;
 

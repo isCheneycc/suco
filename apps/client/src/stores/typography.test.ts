@@ -5,6 +5,7 @@ import { extractThemeTypography } from "./theme.ts";
 import {
   codeMetrics,
   DEFAULT_TYPOGRAPHY,
+  fontFamilyClass,
   UI_DESIGN_BASE,
   TEXT_WEIGHTS,
   lineHeight,
@@ -133,4 +134,20 @@ test("font choices always separate inheritance from every fixed size and weight"
     assert.deepEqual(textChoices("reply", "size")[0], { value: "default", title: "Default (16 pt)" });
     assert.deepEqual(textChoices("ui", "weight", changed)[0], { value: "default", title: "Default (Medium)" });
   });
+});
+
+test("fontFamilyClass always ensures a generic system fallback without duplicating existing generics", () => {
+  assert.equal(fontFamilyClass([null, undefined, "  "], "sans-serif"), "");
+  assert.equal(fontFamilyClass(["Figtree"], "sans-serif"), "font-[family-name:Figtree,sans-serif]");
+  assert.equal(
+    fontFamilyClass(['"IBM Plex Sans", PingFang SC', "Figtree"], "sans-serif"),
+    "font-[family-name:IBM_Plex_Sans,PingFang_SC,Figtree,sans-serif]",
+  );
+  assert.equal(fontFamilyClass(["Inter, system-ui"], "sans-serif"), "font-[family-name:Inter,system-ui]");
+  assert.equal(fontFamilyClass(["Sans-Serif"], "sans-serif"), "font-[family-name:Sans-Serif,sans-serif]");
+  assert.equal(fontFamilyClass(["Katagami Mono"], "monospace"), "font-[family-name:Katagami_Mono,monospace]");
+  assert.equal(
+    fontFamilyClass(["JetBrains Mono, ui-monospace", "Katagami Mono"], "monospace"),
+    "font-[family-name:JetBrains_Mono,ui-monospace,Katagami_Mono]",
+  );
 });
