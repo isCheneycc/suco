@@ -33,10 +33,8 @@ async function main() {
   await loadUiState(initLocaleSync);
   initLocaleSync();
   connection.start();
-  await loadShortcuts();
-  await loadModelNames();
-  await loadProviderCache();
-  await loadDrafts();
+  const lastThreadPromise = lastThread();
+  await Promise.all([loadShortcuts(), loadModelNames(), loadProviderCache(), loadDrafts()]);
   // Event-driven migration: survives RPC timeout or lost reply whenever `thread.sidePromoted` arrives (R1-5).
   onOrchestrationEvent((event) => {
     if (event.type === "thread.sidePromoted") {
@@ -62,7 +60,7 @@ async function main() {
     if (lifecycle() !== "active") void flushDrafts();
   });
   pruneDraftsOnceLoaded();
-  openLastAtLaunch();
+  openLastAtLaunch(lastThreadPromise);
   mount(() => (
     <Window
       id="main"
@@ -143,14 +141,14 @@ function pruneDraftsOnceLoaded() {
 }
 
 /** "Open the last conversation" at launch: once the conversations are known, if it is still there. */
-function openLastAtLaunch() {
+function openLastAtLaunch(prefetchedLastThread: Promise<string | null>) {
   let done = false;
   effect(() => {
     if (done || !orchestrationSync().loaded) return;
     done = true;
     untracked(() => {
       if (orchestration().settings.launchView !== "last") return;
-      void lastThread().then((id) => {
+      void prefetchedLastThread.then((id) => {
         const thread = id ? orchestration().threads.get(id) : undefined;
         if (thread && thread.archivedAt === null && mainView().kind === "home") openThread(thread.id);
       });

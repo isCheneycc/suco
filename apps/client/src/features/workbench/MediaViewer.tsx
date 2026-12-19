@@ -15,6 +15,7 @@ import {
 import { ATTACHMENT_MAX_BYTES, FILE_PREVIEW_BYTES, resourceName, type RpcParams, type RpcResult } from "@suco/protocol";
 import { ErrorState, Hint, IconButton, PressSurface, TooltipText } from "../../components/index.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import { onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
@@ -385,6 +386,7 @@ function PdfViewer(props: {
   onRestart: () => void;
   fail: Failure;
 }) {
+  const shown = contentVisible();
   const g = props.grant;
   const web = signal<WebViewRef | null>(null);
   const state = signal<Position | null>(null);
@@ -398,6 +400,9 @@ function PdfViewer(props: {
     sequence++;
     selection.set(null);
   };
+  effect(() => {
+    if (!shown()) clear();
+  });
   const fail = (error: unknown, denied = false) => {
     if (active)
       props.fail(deferredError("workbench.pdfLoadFailedWithError", { cause: error, redact: g.nonce }), denied);
@@ -456,10 +461,10 @@ function PdfViewer(props: {
       loading.set(false);
     }
     if (message.type === "oversized") showToast(t("workbench.selectionTooLong"), { tone: "error" });
-    if (message.type !== "selection") return;
+    if (message.type !== "selection" || !untracked(shown)) return;
     const seq = sequence;
     const measured = await web()?.measure();
-    if (!active || seq !== sequence || !measured) return;
+    if (!active || !untracked(shown) || seq !== sequence || !measured) return;
     const { pagePosition, bounds } = measured;
     const { x, y, width, height } = message;
     if (x >= bounds.size.width || y >= bounds.size.height) return;

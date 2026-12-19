@@ -18,14 +18,13 @@ export const ownerId = computed(() => {
   const view = mainView();
   return view.kind === "thread" ? view.threadId : null;
 });
-export const workbench = computed(() => {
-  const owner = ownerId();
-  return owner === null ? null : (stacks().get(owner) ?? null);
-});
-export const shownTab = computed(() => {
-  const s = workbench();
+export const workbenchOf = (id: string | null) => (id === null ? null : (stacks().get(id) ?? null));
+export const shownTabOf = (id: string | null) => {
+  const s = workbenchOf(id);
   return s?.open ? activeTab(s) : undefined;
-});
+};
+export const workbench = computed(() => workbenchOf(ownerId()));
+export const shownTab = computed(() => shownTabOf(ownerId()));
 export const panel = computed(() => {
   const l = layout();
   return workbenchLayout(
@@ -89,5 +88,20 @@ addProtectedConversations(() => {
   }
   return ids;
 });
+
+export function sameWorkbenchFrame(targetThreadId: string): boolean {
+  const l = untracked(layout);
+  const w = untracked(windowSize).width;
+  const sidebarW = l.sidebarOpen && w >= SIDEBAR_DRAWER_BELOW ? l.sidebarWidth : 0;
+  const current = untracked(panel);
+  const targetStack = untracked(stacks).get(targetThreadId) ?? null;
+  const target = workbenchLayout(targetStack, w, sidebarW, l.rightOpen, l.rightWidth);
+  return (
+    current.docked === target.docked &&
+    current.maximized === target.maximized &&
+    current.expanded === target.expanded &&
+    current.dockedOverview === target.dockedOverview
+  );
+}
 
 deviceCache.onClear(() => stacks.set(new Map()));

@@ -9,12 +9,13 @@ import {
 import { ErrorState, Hint, IconButton, PressSurface, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import { fileTreePlacement } from "../../stores/workbenchLayout.ts";
-import { ownerId, panel, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
+import { ownerId, panel, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
 import { changesOf, diffData, fileQuery, loadChanges, readFailure, watchChanges } from "../changes/data.ts";
 import { PatchView } from "../changes/PatchView.tsx";
 import { NotesBar } from "../changes/ChangesPanel.tsx";
@@ -29,23 +30,55 @@ import type { ViewContext } from "./registry.ts";
 type Body = Extract<RpcResult<"files.read">, { revision: string }>;
 type Failure = ReturnType<typeof readFailure>;
 type Load = { status: "loading" | "missing" } | Failure | { status: "ready"; body: Body };
-// A small cache of bytes, never views. Even on a hit, a new mount must revalidate
-// against its own authenticated session before it may display the old bytes.
+// A small cache of bytes bound to the current authenticated resource session (cleared on disconnect/reset).
+// Same-session hits render immediately so tab/thread switches avoid a loading flash, while every mount or
+// change still revalidates immediately via `files.read({ ifRevision })` and clears on missing/error.
 const cache = new Map<string, { identity: object; body: Body }>();
 deviceCache.onClear(() => cache.clear());
 
-function useFile(thread: () => Thread, path: string, refresh: () => number) {
-  const state = signal<Load>({ status: "loading" });
+function cachedBodyFor(id: string): Body | undefined {
+  const session = connection.resourceSession();
+  if (!session || connection.status().phase !== "ready") return undefined;
+  const cached = cache.get(id);
+  return cached?.identity === session.identity ? cached.body : undefined;
+}
+
+function useFile(thread: () => Thread, path: () => string, refresh: () => number) {
+  const visible = contentVisible();
   const revision = computed(() => {
     const l = changesOf(thread().id);
     return l?.status === "ready" ? l.revision : 0;
   });
-  const key = computed(() => JSON.stringify([thread().id, thread().createdAt, thread().workspaceId, path]));
+  const key = computed(() => JSON.stringify([thread().id, thread().createdAt, thread().workspaceId, path()]));
+  const initialSession = untracked(() =>
+    connection.status().phase === "ready" ? (connection.resourceSession()?.identity ?? null) : null,
+  );
+  const state = signal<Load>(
+    untracked(() => {
+      const hit = cachedBodyFor(key());
+      return hit ? { status: "ready", body: hit } : { status: "loading" };
+    }),
+  );
+  let lastId = untracked(key);
+  let lastSessionIdentity: object | null = initialSession;
+  // Drop any retained body immediately when the authenticated resource session disconnects or rotates,
+  // even while this viewer sits hidden in a retained workbench slot.
   effect(() => {
+    const session = connection.resourceSession();
+    const ready = connection.status().phase === "ready";
+    const nextIdentity = ready && session ? session.identity : null;
+    if (nextIdentity === lastSessionIdentity) return;
+    lastSessionIdentity = nextIdentity;
+    if (untracked(state).status !== "loading") state.set({ status: "loading" });
+  });
+  effect(() => {
+    if (!visible()) return;
     const id = key();
     const threadId = untracked(thread).id;
+    const targetPath = untracked(path);
     const session = connection.resourceSession();
     if (!session || connection.status().phase !== "ready") {
+      lastId = id;
       state.set({ status: "failed", error: deferredError("resources.disabledOffline"), forbidden: false });
       return;
     }
@@ -54,12 +87,18 @@ function useFile(thread: () => Thread, path: string, refresh: () => number) {
     fileFocus();
     const cached = cache.get(id);
     const previous = cached?.identity === session.identity ? cached.body : undefined;
+    if (id !== lastId) {
+      lastId = id;
+      state.set(previous ? { status: "ready", body: previous } : { status: "loading" });
+    } else if (previous && untracked(state).status === "loading") {
+      state.set({ status: "ready", body: previous });
+    }
     let current = true;
     cleanup(() => {
       current = false;
     });
     void connection
-      .request("files.read", { threadId, path, ...(previous ? { ifRevision: previous.revision } : {}) })
+      .request("files.read", { threadId, path: targetPath, ...(previous ? { ifRevision: previous.revision } : {}) })
       .then(
         (result) => {
           if (!current || connection.resourceSession()?.identity !== session.identity) return;
@@ -89,18 +128,31 @@ function useFile(thread: () => Thread, path: string, refresh: () => number) {
   return state;
 }
 
-function useChange(thread: () => Thread, path: string) {
-  const file = signal<ChangedFile | null>(null);
+function changeTargetKey(q: NonNullable<ReturnType<typeof fileQuery>>): string {
+  return JSON.stringify([q.threadId, q.workspaceId, q.path]);
+}
+
+function useChange(thread: () => Thread, path: () => string) {
+  const visible = contentVisible();
+  const file = signal<{ key: string; value: ChangedFile } | null>(null);
   const error = signal<Failure | null>(null);
-  const query = computed(() => fileQuery(thread(), path));
+  const query = computed(() => fileQuery(thread(), path()));
   const key = computed(() => JSON.stringify(query()));
+  let lastTargetKey: string | null = null;
   effect(() => {
+    if (!visible()) return;
     key();
     const q = untracked(query);
     error.set(null);
     if (!q) {
+      lastTargetKey = null;
       file.set(null);
       return;
+    }
+    const targetKey = changeTargetKey(q);
+    if (targetKey !== lastTargetKey) {
+      lastTargetKey = targetKey;
+      file.set(null);
     }
     let active = true;
     cleanup(() => {
@@ -108,7 +160,7 @@ function useChange(thread: () => Thread, path: string) {
     });
     void diffData.change(q).then(
       (value) => {
-        if (active) file.set(value);
+        if (active) file.set(value ? { key: targetKey, value } : null);
       },
       (reason: unknown) => {
         if (active) {
@@ -119,7 +171,11 @@ function useChange(thread: () => Thread, path: string) {
     );
   });
   return {
-    file,
+    file: () => {
+      const current = file();
+      const q = query();
+      return current && q && current.key === changeTargetKey(q) ? current.value : null;
+    },
     error: () => {
       const l = changesOf(thread().id);
       return l?.status === "failed" ? l : error();
@@ -127,45 +183,59 @@ function useChange(thread: () => Thread, path: string) {
   };
 }
 
-export function renderFileArea({ tab }: ViewContext) {
-  if (tab.kind === "external")
-    return <MediaViewer standalone tab={tab} source={{ kind: "external", previewSessionId: tab.previewSessionId }} />;
-  if ("key" in tab && tab.liveRevision && tab.key.resource.kind === "workspace_file" && !tab.key.resource.digest)
+export function renderFileArea({ tab, owner }: ViewContext) {
+  const initial = untracked(tab);
+  if (initial.kind === "external")
+    return (
+      <MediaViewer standalone tab={initial} source={{ kind: "external", previewSessionId: initial.previewSessionId }} />
+    );
+  if (
+    "key" in initial &&
+    initial.liveRevision &&
+    initial.key.resource.kind === "workspace_file" &&
+    !initial.key.resource.digest
+  )
     return (
       <MediaViewer
         standalone
-        tab={tab}
+        tab={initial}
         source={{
           kind: "workspace",
-          path: tab.key.resource.repoPath,
-          workspaceId: tab.key.resource.workspaceId,
-          revision: tab.liveRevision,
+          path: initial.key.resource.repoPath,
+          workspaceId: initial.key.resource.workspaceId,
+          revision: initial.liveRevision,
         }}
       />
     );
-  if ("key" in tab && (tab.key.resource.kind !== "workspace_file" || tab.key.resource.digest))
-    return <MediaViewer standalone tab={tab} source={{ kind: "resource", resource: tab.key.resource }} />;
+  if ("key" in initial && (initial.key.resource.kind !== "workspace_file" || initial.key.resource.digest))
+    return <MediaViewer standalone tab={initial} source={{ kind: "resource", resource: initial.key.resource }} />;
+  if (initial.kind === "folder") {
+    return (
+      <If when={orchestration().threads.get(initial.sourceThreadId)}>{(thread) => <Folder thread={thread()} />}</If>
+    );
+  }
+  type ActiveFile = { thread: Thread; tab: Tab; resource: WorkspaceFileRef };
+  const activeFile = computed<ActiveFile | null>((previous) => {
+    const current = tab();
+    const thread = orchestration().threads.get(current.sourceThreadId);
+    if (
+      !thread ||
+      current.kind !== "file" ||
+      current.key.resource.kind !== "workspace_file" ||
+      current.key.workspaceId !== thread.workspaceId
+    ) {
+      return null;
+    }
+    const resource = current.key.resource;
+    if (previous && previous.thread === thread && previous.tab === current && previous.resource === resource) {
+      return previous;
+    }
+    return { thread, tab: current, resource };
+  });
   return (
-    <If when={orchestration().threads.get(tab.sourceThreadId)}>
-      {(thread) => (
-        <If
-          when={tab.kind === "folder"}
-          else={
-            <If
-              when={
-                tab.kind === "file" &&
-                tab.key.resource.kind === "workspace_file" &&
-                tab.key.workspaceId === thread().workspaceId
-                  ? tab.key.resource
-                  : null
-              }
-            >
-              {(resource) => <FileArea thread={thread()} tab={tab} resource={resource()} />}
-            </If>
-          }
-        >
-          <Folder thread={thread()} />
-        </If>
+    <If when={activeFile()}>
+      {(entry) => (
+        <FileArea thread={entry().thread} ownerId={owner().id} tab={entry().tab} resource={entry().resource} />
       )}
     </If>
   );
@@ -218,21 +288,22 @@ function Folder(props: { thread: Thread }) {
   );
 }
 
-const tree = () => workbench()?.treeOpen ?? false;
 const toggle = () => updateWorkbench((s) => ({ ...s, treeOpen: !s.treeOpen }));
-function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef }) {
-  watchChanges(() => props.thread);
-  const path = props.resource.repoPath;
-  const threadId = props.thread.id;
-  const id = props.tab.id;
+function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: WorkspaceFileRef }) {
+  const visible = contentVisible();
+  const tree = () => workbenchOf(props.ownerId)?.treeOpen ?? false;
+  watchChanges(() => (visible() ? props.thread : null));
+  const path = () => props.resource.repoPath;
+  const threadId = () => props.thread.id;
+  const id = () => props.tab.id;
   const width = signal(0);
   const height = signal(420);
   const placement = () => fileTreePlacement(panel(), width());
-  const pin = () => updateWorkbench((s) => pinTab(s, id));
+  const pin = () => updateWorkbench((s) => pinTab(s, id()));
   const trigger = signal(0);
   const refresh = () => {
     trigger.set(trigger() + 1);
-    void loadChanges(threadId, true);
+    void loadChanges(threadId(), true);
   };
   const state = useFile(() => props.thread, path, trigger);
   const change = useChange(() => props.thread, path);
@@ -252,25 +323,45 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
     const s = state();
     return s.status === "failed" ? s : null;
   };
-  const markdown = /\.(md|markdown)$/i.test(path);
-  const table = /\.[ct]sv$/i.test(path);
-  const line = "key" in props.tab ? props.tab.line : undefined;
-  const defaultMode = (markdown || table) && !line ? "preview" : "source";
-  const mode = signal<"preview" | "source" | "diff">(
-    ("key" in props.tab && (props.tab.manualMode ?? props.tab.mode)) || defaultMode,
+  const markdown = () => /\.(md|markdown)$/i.test(path());
+  const table = () => /\.[ct]sv$/i.test(path());
+  const line = () => ("key" in props.tab ? props.tab.line : undefined);
+  const defaultMode = () => ((markdown() || table()) && !line() ? "preview" : "source");
+  const initialMode = () => ("key" in props.tab && (props.tab.manualMode ?? props.tab.mode)) || defaultMode();
+  const mode = signal<"preview" | "source" | "diff">(untracked(initialMode));
+  const modeKey = computed(() =>
+    JSON.stringify([
+      threadId(),
+      id(),
+      path(),
+      "key" in props.tab ? (props.tab.manualMode ?? null) : null,
+      "key" in props.tab ? (props.tab.mode ?? null) : null,
+      line() ?? null,
+    ]),
   );
+  let lastModeKey = untracked(modeKey);
+  effect(() => {
+    const nextKey = modeKey();
+    if (nextKey === lastModeKey) return;
+    lastModeKey = nextKey;
+    mode.set(untracked(initialMode));
+  });
   const diff = () => (mode() === "diff" ? change.file() : null);
-  const from = () =>
-    threadId !== ownerId() && !workbench()?.tabs.some((tab) => tab.kind === "child" && tab.targetThreadId === threadId)
-      ? taskOfChild(threadId)
+  const from = () => {
+    const tid = threadId();
+    const owner = ownerId() ?? props.ownerId;
+    return tid !== owner && !workbenchOf(owner)?.tabs.some((tab) => tab.kind === "child" && tab.targetThreadId === tid)
+      ? taskOfChild(tid)
       : null;
+  };
   const segments = computed(() => [
-    ...(markdown || table
-      ? [{ id: "preview" as const, label: markdown ? t("workbench.preview") : t("workbench.table") }]
+    ...(markdown() || table()
+      ? [{ id: "preview" as const, label: markdown() ? t("workbench.preview") : t("workbench.table") }]
       : []),
     { id: "source" as const, label: media() ? t("workbench.preview") : t("workbench.source") },
     ...(change.file() ? [{ id: "diff" as const, label: t("workbench.diff") }] : []),
   ]);
+  const treeKey = () => `${threadId()}\0${props.thread.workspaceId}`;
   const content = () => (
     <View class="min-w-0 flex-1" onLayout={({ bounds }) => height.set(bounds.size.height)}>
       <If when={change.error()}>
@@ -306,10 +397,19 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
             </If>
             <If when={media()}>
               {(data) => (
-                <MediaViewer
-                  tab={props.tab}
-                  source={{ kind: "workspace", workspaceId: props.thread.workspaceId, path, revision: data().revision }}
-                />
+                <Each of={[`${threadId()}\0${id()}\0${path()}`]} key={(k) => k}>
+                  {() => (
+                    <MediaViewer
+                      tab={props.tab}
+                      source={{
+                        kind: "workspace",
+                        workspaceId: props.thread.workspaceId,
+                        path: path(),
+                        revision: data().revision,
+                      }}
+                    />
+                  )}
+                </Each>
               )}
             </If>
             <If when={!media() && body()?.binary}>
@@ -327,10 +427,12 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
                   >
                     <If
                       when={mode() === "preview"}
-                      else={<SourceViewer text={data().text} path={path} line={line} threadId={threadId} pin={pin} />}
+                      else={
+                        <SourceViewer text={data().text} path={path()} line={line()} threadId={threadId()} pin={pin} />
+                      }
                     >
-                      <If when={markdown} else={<TableViewer text={data().text} path={path} />}>
-                        <MarkdownViewer text={data().text} path={path} threadId={threadId} pin={pin} />
+                      <If when={markdown()} else={<TableViewer text={data().text} path={path()} />}>
+                        <MarkdownViewer text={data().text} path={path()} threadId={threadId()} pin={pin} />
                       </If>
                     </If>
                   </If>
@@ -350,7 +452,7 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
                 onAnnotate={pin}
               />
             </Scroll>
-            <NotesBar threadId={threadId} />
+            <NotesBar threadId={threadId()} />
           </>
         )}
       </If>
@@ -377,8 +479,8 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
             </PressSurface>
           )}
         </If>
-        <View class="min-w-0 flex-1" tooltip={<TooltipText text={path} />}>
-          <Text class={`line-clamp-1 ${uiText(12)} text-muted-foreground`}>{path}</Text>
+        <View class="min-w-0 flex-1" tooltip={<TooltipText text={path()} />}>
+          <Text class={`line-clamp-1 ${uiText(12)} text-muted-foreground`}>{path()}</Text>
         </View>
         <If when={segments().length > 1}>
           <View class="flex-row rounded-md bg-muted p-0.5">
@@ -389,7 +491,7 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
                   accessibilityLabel={s().label}
                   onPress={() => {
                     mode.set(s().id);
-                    updateWorkbench((w) => saveFileMode(w, id, s().id));
+                    updateWorkbench((w) => saveFileMode(w, id(), s().id));
                   }}
                   class="h-5 justify-center rounded px-1.5 selected:bg-card"
                 >
@@ -403,21 +505,29 @@ function FileArea(props: { thread: Thread; tab: Tab; resource: WorkspaceFileRef 
         <ResourceActionMenu
           resource={props.resource}
           surface="changes_list"
-          live={body() && body()!.size <= ATTACHMENT_MAX_BYTES ? { threadId, revision: body()!.revision } : undefined}
+          live={
+            body() && body()!.size <= ATTACHMENT_MAX_BYTES
+              ? { threadId: threadId(), revision: body()!.revision }
+              : undefined
+          }
           deleted={state().status === "missing"}
         />
       </View>
       <View class="relative flex-1 flex-row overflow-hidden">
         <If when={tree() && placement() === "split"}>
           <View class="w-[184px] border-r border-border">
-            <FileTree thread={props.thread} path={path} placement="split" />
+            <Each of={[treeKey()]} key={(k) => k}>
+              {() => <FileTree thread={props.thread} path={path()} placement="split" />}
+            </Each>
           </View>
         </If>
         {content()}
         <If when={tree() && placement() === "drawer"}>
           <View class="absolute inset-0 flex-row">
             <View class="w-[220px] border-r border-border shadow-lg">
-              <FileTree thread={props.thread} path={path} placement="drawer" />
+              <Each of={[treeKey()]} key={(k) => k}>
+                {() => <FileTree thread={props.thread} path={path()} placement="drawer" />}
+              </Each>
             </View>
             <View class="flex-1 bg-foreground/10" onPress={toggle} />
           </View>

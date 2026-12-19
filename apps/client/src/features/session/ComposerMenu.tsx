@@ -286,6 +286,13 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     if (current) {
       editor.run(setSuggestionOpen(false, current.trigger));
       editor.run(exitSuggestion(current.trigger));
+      return;
+    }
+    for (const trigger of KINDS) {
+      if (editor.suggestion(trigger)?.active) {
+        editor.run(setSuggestionOpen(false, trigger));
+        editor.run(exitSuggestion(trigger));
+      }
     }
   };
   dismissOnNewModal(() => menu() !== null, dismissMenu);
@@ -723,5 +730,5 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   /** Whether a trigger's list is active (Esc then closes it rather than stopping the turn). */
   const active = () => KINDS.some((k) => editor.suggestion(k)?.active);
 
-  return { bubble, active };
+  return { bubble, active, dismiss: dismissMenu };
 }

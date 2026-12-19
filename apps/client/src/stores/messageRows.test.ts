@@ -6,7 +6,7 @@ import { withFallbackLocale } from "./i18n.ts";
 import {
   buildRows,
   createMessageRowCache,
-  createRowMemo,
+  createRowSourceMemo,
   endMark,
   newMessageSince,
   type RowInputs,
@@ -99,11 +99,11 @@ describe("message rows memo", () => {
   test("patched frames give what building in full gives, without building", () => {
     const state = fromHistory(history());
     const inputs = inputsOf(state);
-    const memo = createRowMemo();
+    const memo = createRowSourceMemo();
     let built = 0;
     const deps = [state, inputs.entries];
     const frame = (items: LiveItem[]) => {
-      const rows = memo(deps, state, () => (built++, inputs), items);
+      const rows = memo(deps, state, () => (built++, inputs), items).rows;
       assert.deepEqual(rows, buildRows(inputs, items));
       return rows;
     };
@@ -135,12 +135,12 @@ describe("message rows memo", () => {
       hasMore: false,
     });
     const inputs = inputsOf(state);
-    const memo = createRowMemo();
+    const memo = createRowSourceMemo();
     let built = 0;
     const deps = [state, inputs.entries];
     const reason = live("th1", "a", "**分析架构**\n第一步检查 runtime", "reasoning");
 
-    const first = memo(deps, state, () => (built++, inputs), [reason]);
+    const first = memo(deps, state, () => (built++, inputs), [reason]).rows;
     assert.equal(built, 1);
     assert.deepEqual(first, buildRows(inputs, [reason]));
     const ep1 = first.find((r) => r.kind === "episode");
@@ -148,7 +148,7 @@ describe("message rows memo", () => {
     assert.equal(ep1.summary, "思考：第一步检查 runtime");
 
     reason.text += "\n第二步检查 episodes";
-    const second = memo(deps, state, () => (built++, inputs), [reason]);
+    const second = memo(deps, state, () => (built++, inputs), [reason]).rows;
     assert.equal(built, 1, "reasoning delta only: patched in place");
     assert.deepEqual(second, buildRows(inputs, [reason]));
     const ep2 = second.find((r) => r.kind === "episode");
@@ -167,7 +167,7 @@ describe("message rows memo", () => {
       hasMore: false,
     });
     const inputs = inputsOf(state);
-    const memo = createRowMemo();
+    const memo = createRowSourceMemo();
     let built = 0;
     const deps = [state, inputs.entries];
     const commentary: LiveItem = {
@@ -180,7 +180,7 @@ describe("message rows memo", () => {
       truncated: false,
     };
 
-    const first = memo(deps, state, () => (built++, inputs), [commentary]);
+    const first = memo(deps, state, () => (built++, inputs), [commentary]).rows;
     assert.equal(built, 1);
     assert.deepEqual(first, buildRows(inputs, [commentary]));
     assert.deepEqual(
@@ -191,19 +191,19 @@ describe("message rows memo", () => {
     assert.deepEqual(first[2], { kind: "thinking", key: "thinking", turn: null });
 
     commentary.text += " package.json";
-    const second = memo(deps, state, () => (built++, inputs), [commentary]);
+    const second = memo(deps, state, () => (built++, inputs), [commentary]).rows;
     assert.equal(built, 1, "streaming commentary delta patched in place");
     assert.deepEqual(second, buildRows(inputs, [commentary]));
     assert.ok(second[1]?.kind === "live" && second[1].live.text === "先读 package.json");
   });
 
   test("a change of what the rows come from builds them again", () => {
-    const memo = createRowMemo();
+    const memo = createRowSourceMemo();
     let built = 0;
     const one = fromHistory(history());
     memo([one], one, () => (built++, inputsOf(one)), []);
     const other = fromHistory(history());
-    const rows = memo([other], other, () => (built++, inputsOf(other)), []);
+    const rows = memo([other], other, () => (built++, inputsOf(other)), []).rows;
     assert.equal(built, 2);
     assert.deepEqual(rows, buildRows(inputsOf(other), []));
   });
@@ -295,11 +295,11 @@ describe("message rows memo locale awareness", () => {
     });
     const inputs = inputsOf(state);
     const deps = [state, inputs.entries];
-    const memo = createRowMemo();
+    const memo = createRowSourceMemo();
     let built = 0;
     const streaming = live("r2", "b", "hel");
 
-    const zhRows = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    const zhRows = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]).rows);
     assert.equal(built, 1);
     const zhEpisode = zhRows.find((r) => r.kind === "episode");
     assert.ok(zhEpisode && zhEpisode.kind === "episode");
@@ -307,7 +307,7 @@ describe("message rows memo locale awareness", () => {
 
     // Same locale streaming update still hits the patch fast path (no full rebuild).
     streaming.text += "lo";
-    const zhStreamed = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    const zhStreamed = withFallbackLocale("zh-CN", () => memo(deps, state, () => (built++, inputs), [streaming]).rows);
     assert.equal(built, 1);
     assert.equal(
       zhStreamed.find((r) => r.kind === "episode"),
@@ -315,7 +315,7 @@ describe("message rows memo locale awareness", () => {
     );
 
     // Switching to English invalidates memo and rebuilds localized episode summary with stable keys.
-    const enRows = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    const enRows = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]).rows);
     assert.equal(built, 2);
     assert.deepEqual(
       enRows.map((r) => r.key),
@@ -327,7 +327,7 @@ describe("message rows memo locale awareness", () => {
 
     // Subsequent English streaming update reuses the English cache without rebuilding.
     streaming.text += "!";
-    const enStreamed = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]));
+    const enStreamed = withFallbackLocale("en", () => memo(deps, state, () => (built++, inputs), [streaming]).rows);
     assert.equal(built, 2);
     assert.equal(
       enStreamed.find((r) => r.kind === "episode"),
@@ -342,14 +342,11 @@ test("reopening reuses ordered history and rows until the state changes, evictio
   const b = fromHistory({ ...history(), threadId: "b" });
   const c = fromHistory({ ...history(), threadId: "c" });
   const first = cache.get(a);
-  const rows = first.memo([a], a, () => inputsOf(a), []);
+  const rows = first.source([a], a, () => inputsOf(a), []).rows;
   const second = cache.get(b);
   const again = cache.get(a);
   assert.equal(again.entries, first.entries);
-  assert.equal(
-    again.memo([a], a, () => assert.fail("unexpected rebuild"), []),
-    rows,
-  );
+  assert.equal(again.source([a], a, () => assert.fail("unexpected rebuild"), []).rows, rows);
   cache.get(c);
   assert.notEqual(cache.get(b), second);
   const changed = fromHistory({ ...history(), items: [] });
@@ -357,4 +354,161 @@ test("reopening reuses ordered history and rows until the state changes, evictio
   const beforeDelete = cache.get(changed);
   cache.forget(changed.threadId);
   assert.notEqual(cache.get(changed), beforeDelete);
+});
+
+describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
+  test("streaming patch emits [0, 0, 0] with fresh row refs, rejects skipped ancestors, and preserves identity on no-op", () => {
+    const state = fromHistory(history());
+    const inputs = inputsOf(state);
+    const deps = [state, inputs.entries];
+    const source = createRowSourceMemo();
+    const text = live("r2", "b", "一");
+    const output = live("c3", "b", "line 1", "tool_output");
+
+    const s0 = source(deps, state, () => inputs, [text, output]);
+    assert.equal(s0.length, s0.rows.length);
+    assert.equal(s0.at(0), s0.rows[0]);
+    assert.equal(s0.spliceFrom([]), undefined);
+
+    // Only the streaming reply grows: [0, 0, 0] refreshes changed row ref without structural splice.
+    const replyIdx = s0.rows.findIndex((r) => r.key === "r2");
+    text.text += "二";
+    const s1 = source(deps, state, () => inputs, [text, output]);
+    assert.deepEqual(s1.spliceFrom(s0), [0, 0, 0]);
+    assert.notEqual(s1.at(replyIdx), s0.at(replyIdx));
+    assert.equal(s1.at(0), s0.at(0));
+
+    // A skipped ancestor cannot use s2's direct splice span.
+    text.text += "三";
+    const s2 = source(deps, state, () => inputs, [text, output]);
+    assert.deepEqual(s2.spliceFrom(s1), [0, 0, 0]);
+    assert.equal(s2.spliceFrom(s0), undefined);
+
+    // Tool-output-only stream with unchanged text preserves snapshot identity.
+    const toolOnly = fromHistory({
+      ...history(),
+      items: history().items.filter((item) => item.id !== "r2"),
+    });
+    const toolInputs = inputsOf(toolOnly);
+    const toolDeps = [toolOnly, toolInputs.entries];
+    const toolSource = createRowSourceMemo();
+    const t0 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
+    const t1 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
+    assert.equal(t1, t0);
+  });
+
+  test("rebuilds compute exact head prepend and tail append splices across state transitions", () => {
+    const cache = createMessageRowCache(4);
+    const t2 = turn("b", 2, "completed");
+    const u2 = user("u2", "b", 3);
+    const r2 = reply("r2", "b", 4, "second");
+
+    const page1 = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t2],
+      items: [u2, r2],
+      requests: [],
+      hasMore: true,
+    });
+    const e1 = cache.get(page1);
+    const s1 = e1.source([page1], page1, () => inputsOf(page1), []);
+
+    // Prepending older history page at the start emits an exact head-insert splice span and preserves suffix keys.
+    const t1 = turn("a", 1, "completed");
+    const u1 = user("u1", "a", 1);
+    const r1 = reply("r1", "a", 2, "first");
+    const page2 = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1, t2],
+      items: [u1, r1, u2, r2],
+      requests: [],
+      hasMore: false,
+    });
+    const e2 = cache.get(page2);
+    const s2 = e2.source([page2], page2, () => inputsOf(page2), []);
+    assert.deepEqual(s2.spliceFrom(s1), [0, 0, 2]);
+    assert.equal(s2.at(2).key, s1.at(0).key);
+
+    // Appending a new running user message emits an exact tail-insert splice span after the 4-row prefix.
+    const t3 = turn("c", 3, "running");
+    const u3 = user("u3", "c", 5);
+    const page3 = fromHistory({
+      sequence: 2,
+      threadId: "t1",
+      turns: [t1, t2, t3],
+      items: [u1, r1, u2, r2, u3],
+      requests: [],
+      hasMore: false,
+    });
+    const e3 = cache.get(page3);
+    const s3 = e3.source([page3], page3, () => inputsOf(page3), []);
+    assert.deepEqual(s3.spliceFrom(s2), [4, 0, s3.length - s2.length]);
+    assert.equal(s3.at(0).key, s2.at(0).key);
+
+    // Locale switch returns undefined from spliceFrom so the list refreshes cleanly.
+    const en = withFallbackLocale("en", () => e3.source([page3], page3, () => inputsOf(page3), []));
+    assert.equal(en.spliceFrom(s3), undefined);
+  });
+
+  test("prepending older history while a live reply and live episode stream preserves [0, 0, prepended] and refreshes tail refs", () => {
+    const cache = createMessageRowCache(4);
+    const olderTurns: Turn[] = [];
+    const olderItems: Item[] = [];
+    for (let i = 1; i <= 50; i++) {
+      const tid = `old-${i}`;
+      olderTurns.push(turn(tid, i, "completed"));
+      olderItems.push(user(`ou-${i}`, tid, i * 2 - 1), reply(`or-${i}`, tid, i * 2, `old reply ${i}`));
+    }
+    const recentTurns: Turn[] = [];
+    const recentItems: Item[] = [];
+    for (let i = 51; i <= 99; i++) {
+      const tid = `rec-${i}`;
+      recentTurns.push(turn(tid, i, "completed"));
+      recentItems.push(user(`ru-${i}`, tid, i * 2 - 1), reply(`rr-${i}`, tid, i * 2, `recent reply ${i}`));
+    }
+    const liveTurn = turn("live-100", 100, "running");
+    const liveUser = user("lu-100", "live-100", 199);
+    const liveCmd = command("lc-100", "live-100", 200, "running");
+    const liveReply = live("lr-100", "live-100", "streaming");
+    const liveReasoning = live("lth-100", "live-100", "thinking step 1", "reasoning");
+
+    const beforeState = fromHistory({
+      sequence: 10,
+      threadId: "t1",
+      turns: [...recentTurns, liveTurn],
+      items: [...recentItems, liveUser, liveCmd],
+      requests: [],
+      hasMore: true,
+    });
+    const e1 = cache.get(beforeState);
+    const s1 = e1.source([beforeState], beforeState, () => inputsOf(beforeState), [liveReply, liveReasoning]);
+
+    // Stream text grows concurrently with loadOlder prepending 100 older rows.
+    liveReply.text += " more";
+    liveReasoning.text += "\nstep 2";
+    const afterState = fromHistory({
+      sequence: 10,
+      threadId: "t1",
+      turns: [...olderTurns, ...recentTurns, liveTurn],
+      items: [...olderItems, ...recentItems, liveUser, liveCmd],
+      requests: [],
+      hasMore: false,
+    });
+    const e2 = cache.get(afterState);
+    const s2 = e2.source([afterState], afterState, () => inputsOf(afterState), [liveReply, liveReasoning]);
+
+    assert.deepEqual(s2.spliceFrom(s1), [0, 0, 100]);
+    assert.equal(s2.at(100).key, s1.at(0).key);
+    // Live reply and live episode rows get fresh object references so shifted cells refresh in place.
+    const oldReplyIdx = s1.rows.findIndex((r) => r.key === "lr-100");
+    const newReplyIdx = s2.rows.findIndex((r) => r.key === "lr-100");
+    assert.equal(newReplyIdx, oldReplyIdx + 100);
+    assert.notEqual(s2.at(newReplyIdx), s1.at(oldReplyIdx));
+    const oldEpIdx = s1.rows.findIndex((r) => r.kind === "episode" && r.live);
+    const newEpIdx = s2.rows.findIndex((r) => r.kind === "episode" && r.live);
+    assert.equal(newEpIdx, oldEpIdx + 100);
+    assert.notEqual(s2.at(newEpIdx), s1.at(oldEpIdx));
+  });
 });

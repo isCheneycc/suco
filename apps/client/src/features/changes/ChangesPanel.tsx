@@ -1,7 +1,7 @@
 // The right panel's "改动" Tab: the project folder's uncommitted files (all, or the
 // ones this conversation changed), each opening its diff, parallel edits with other conversations on top, and notes on
 // diff lines that go to the agent as one message.
-import { computed, Scroll, signal, Text, View } from "nsh";
+import { computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ChangedFile, Thread } from "@suco/protocol";
 import {
@@ -218,19 +218,25 @@ function ChangesBody(props: { thread: Thread; files: ChangedFile[]; conflictPath
                 />
               }
             >
-              <Scroll class="flex-1" contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}>
-                <Each of={props.files} key={(f) => f.path}>
-                  {(file) => (
-                    <FileRow thread={props.thread} file={file()} conflicted={props.conflictPaths.has(file().path)} />
-                  )}
-                </Each>
-                <If when={changes().truncated}>
-                  <Hint
-                    text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
-                    class={`px-4 py-3 text-center ${uiText("xs")}`}
-                  />
-                </If>
-              </Scroll>
+              <List
+                each={props.files}
+                keyExtractor={(f) => f.path}
+                estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
+                class="flex-1"
+                contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+                footer={
+                  changes().truncated ? (
+                    <Hint
+                      text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
+                      class={`px-4 py-3 text-center ${uiText("xs")}`}
+                    />
+                  ) : undefined
+                }
+              >
+                {(file) => (
+                  <FileRow thread={props.thread} file={file()} conflicted={props.conflictPaths.has(file().path)} />
+                )}
+              </List>
             </If>
           )}
         </If>
@@ -246,6 +252,14 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
   const file = () => props.file;
   const menuOpen = signal(false);
   const threadId = () => props.thread.id;
+  // Reset per-row menu visibility when `<List>` recycles a cell for a different file path.
+  let lastPath = untracked(() => file().path);
+  effect(() => {
+    const nextPath = file().path;
+    if (nextPath === lastPath) return;
+    lastPath = nextPath;
+    untracked(() => menuOpen.set(false));
+  });
   const open = () => isOpen(threadId(), file().path);
   const status = () => CHANGE_STATUS[file().status];
   const others = () => otherTouchers(file(), threadId(), orchestration());
@@ -333,6 +347,7 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
         >
           <WorkspaceActionMenu
             source={{ surface: "changes_list", workspaceId: props.thread.workspaceId }}
+            open={menuOpen()}
             onOpenChange={menuOpen.set}
             path={file().path}
             deleted={file().status === "deleted"}

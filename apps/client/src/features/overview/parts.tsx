@@ -1,7 +1,7 @@
 // Pieces the right panel's tabs share: a titled section and a label–value line.
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { Text, View, type JSX } from "nsh";
-import { Icon, type IconName } from "../../components/index.ts";
+import { Icon, type IconName, TooltipText } from "../../components/index.ts";
 
 export const tokens = (n: number) =>
   n >= 1_000_000
@@ -12,6 +12,8 @@ export const tokens = (n: number) =>
 
 export function Section(props: {
   title: string;
+  /** Optional subtle info icon beside the title, revealed on hover. */
+  hint?: string;
   detail?: string;
   /** A light action at the end of the title line (in place of a line of its own under the section). */
   action?: JSX.Element;
@@ -20,7 +22,20 @@ export function Section(props: {
   return (
     <View class="gap-1.5 border-b border-border/60 px-4 py-3">
       <View class="flex-row items-center justify-between gap-2">
-        <Text class={`${uiText("sm", 500)} text-foreground`}>{props.title}</Text>
+        <View class="flex-row items-center gap-1">
+          <Text class={`${uiText("sm", 500)} text-foreground`}>{props.title}</Text>
+          <If when={props.hint}>
+            {(text) => (
+              <View
+                class="group h-4 w-4 items-center justify-center"
+                accessibilityLabel={text()}
+                tooltip={<TooltipText text={text()} />}
+              >
+                <Icon name="info" size={12} class="text-faint group-hover:text-muted-foreground" />
+              </View>
+            )}
+          </If>
+        </View>
         <If when={props.detail}>{(d) => <Text class={`${uiText("xs")} text-faint`}>{d()}</Text>}</If>
         {props.action}
       </View>

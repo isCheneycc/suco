@@ -12,6 +12,7 @@ import type { Task } from "@suco/protocol";
 import {
   threadWorkspacePath,
   applyEvent,
+  applyEventWithChange,
   EMPTY_STATE,
   fromSnapshot,
   type OrchestrationState,
@@ -604,4 +605,58 @@ test("F-01: in-flight steering entry stays untouched on queue.resumed and update
   assert.equal(bFailed.pausedAt, 20);
   assert.equal(bFailed.pauseReason, "permission_changed");
   assert.equal(bFailed.expectedPermissionMode, "plan");
+});
+
+describe("applyEventWithChange", () => {
+  test("reports changed=false for sequence-only events and changed=true for projected mutations", () => {
+    const created = applyEventWithChange(EMPTY_STATE, {
+      sequence: 1,
+      eventId: "e1",
+      occurredAt: 1,
+      commandId: null,
+      type: "thread.created",
+      payload: { thread: thread("t1") },
+    } as OrchestrationEvent);
+    assert.equal(created.changed, true);
+    assert.equal(created.state.sequence, 1);
+
+    const recorded = applyEventWithChange(created.state, {
+      sequence: 2,
+      eventId: "e2",
+      occurredAt: 2,
+      commandId: null,
+      type: "item.recorded",
+      payload: { item: message("m1", "t1", "turn1") },
+    } as OrchestrationEvent);
+    assert.equal(recorded.changed, false);
+    assert.equal(recorded.state.sequence, 2);
+    assert.equal(recorded.state.threads, created.state.threads);
+
+    const touched = applyEventWithChange(recorded.state, {
+      sequence: 3,
+      eventId: "e3",
+      occurredAt: 3,
+      commandId: null,
+      type: "files.touched",
+      payload: {
+        threadId: "t1",
+        projectId: "p1",
+        turnId: "turn1",
+        source: "tool",
+        paths: ["a.ts"],
+        touchedAt: 3,
+        conflicts: [],
+      },
+    } as OrchestrationEvent);
+    assert.equal(touched.changed, false);
+    assert.equal(touched.state.sequence, 3);
+
+    const unknown = applyEventWithChange(touched.state, {
+      sequence: 4,
+      type: "unknown",
+      rawType: "future.event",
+    });
+    assert.equal(unknown.changed, false);
+    assert.equal(unknown.state.sequence, 4);
+  });
 });

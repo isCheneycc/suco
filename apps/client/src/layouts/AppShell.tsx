@@ -4,7 +4,8 @@
 // widths are remembered.
 import { uiFont, uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
-import { cleanup, effect, Text, untracked, View, windowSize } from "nsh";
+import { cleanup, computed, effect, Text, untracked, View, windowSize } from "nsh";
+import type { Thread } from "@suco/protocol";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Drawer, IconButton, ToastHost } from "../components/index.ts";
 import { AddProjectDialog } from "../features/projects/AddProjectDialog.tsx";
@@ -35,9 +36,11 @@ import { OnboardingDialog, onboardingOpen } from "../features/onboarding/Onboard
 import { bindShortcuts, withShortcut } from "../platform/shortcuts.ts";
 import { controlsInset } from "../platform/windowControls.ts";
 import { ModalMark, modalOpen } from "../platform/modals.ts";
+import { contentVisible } from "../platform/visibility.ts";
 import { HANDLE_CLASS, PanelHandle } from "./PanelHandle.tsx";
 import {
   collapseWorkbench,
+  compact,
   panel,
   dockedOverviewOnly,
   narrow,
@@ -55,8 +58,46 @@ const currentThread = () => {
   return view.kind === "thread" ? orchestration().threads.get(view.threadId) : undefined;
 };
 
+const sessionShown = computed(() => currentThread() !== undefined);
+// Keep the last viewed session mounted while on Home or Archived so returning reuses the warm
+// message list pool and composer shell. Drop immediately on thread deletion, recreation, or reset.
+const sessionThread = computed<Thread | undefined>((previous) => {
+  const active = currentThread();
+  if (active) return active;
+  if (!orchestrationSync().loaded || !previous) return undefined;
+  const kept = orchestration().threads.get(previous.id);
+  return kept && kept.createdAt === previous.createdAt ? kept : undefined;
+});
+
 const rightDocked = () => currentThread() !== undefined && panel().docked;
 const sideFills = () => currentThread() !== undefined && panel().maximized;
+// Preserve the hidden session's split geometry across Home/Archived visits so its retained
+// message list does not reflow to full width and back on return.
+const keptRightDocked = computed<boolean>((previous) => {
+  if (!sessionThread()) return false;
+  return sessionShown() ? rightDocked() : (previous ?? false);
+});
+const keptSideFills = computed<boolean>((previous) => {
+  if (!sessionThread()) return false;
+  return sessionShown() ? sideFills() : (previous ?? false);
+});
+const keptRightWidth = computed<number>((previous) => (sessionShown() ? panel().width : (previous ?? panel().width)));
+const keptRightBounds = computed<{ min: number; max: number }>((previous) =>
+  sessionShown() ? panel().bounds : (previous ?? panel().bounds),
+);
+// Keep the docked right panel mounted while hidden on Home/Archived (unless narrow drawer mode takes over)
+// so returning to the session avoids cold-mounting WorkbenchPanel or RightPanel. While showing a session,
+// always honor live docked/maximized layout (including narrow-screen maximized workbench).
+const keptWorkbenchMounted = computed<boolean>((previous) => {
+  if (!sessionThread()) return false;
+  if (sessionShown()) return rightDocked() && panel().expanded;
+  return !compact() && (previous ?? false) && keptRightDocked();
+});
+const keptOverviewMounted = computed<boolean>((previous) => {
+  if (!sessionThread()) return false;
+  if (sessionShown()) return dockedOverviewOnly();
+  return !compact() && (previous ?? false) && keptRightDocked();
+});
 
 const expandSidebar = () => (
   <If when={!sidebarShown()}>
@@ -154,83 +195,103 @@ export function AppShell() {
           </View>
         }
       >
-        <If
-          when={currentThread()}
-          else={
-            <If
-              when={mainView().kind === "archived"}
-              else={
-                <View class="flex-1">
-                  <View
-                    desktop={{ windowDrag: true }}
-                    class="h-12 flex-row items-center gap-2 border-b border-border px-3"
-                  >
-                    {expandSidebar()}
-                    <Text class={`min-w-0 flex-1 line-clamp-1 px-1 ${uiText(15, 500)} text-foreground`}>
-                      {t("session.new")}
-                    </Text>
-                  </View>
-                  <ReconnectBanner />
-                  <HomeView />
-                </View>
-              }
-            >
-              <ArchivedView leading={expandSidebar()} below={<ReconnectBanner />} />
-            </If>
-          }
-        >
-          {(thread) => (
-            // One group whatever shows on the right: the conversation stays in the same place in it (its scroll,
-            // draft and focus kept) as the right column opens, changes or closes. The right column runs from the
-            // window's top with its own top bar, level with the conversation's.
-            <ResizablePanelGroup
-              axis="horizontal"
-              class="flex-1"
-              handleClass={HANDLE_CLASS}
-              renderHandle={PanelHandle}
-              handleAccessibilityLabel={t("sidebar.resizeHandle")}
-            >
-              {/* Hidden, not unmounted, while the side panel fills the view: its scroll and draft stay. */}
-              <ResizablePanel minSize={MAIN_MIN} visible={!sideFills()}>
-                <View class="flex-1">
-                  <SessionTopBar
-                    thread={thread()}
-                    tools={!dockedOverviewOnly()}
-                    leading={sideFills() ? undefined : expandSidebar()}
-                  />
-                  <ReconnectBanner />
-                  <View class="flex-1" onFocusIn={() => activePane.set("main")}>
-                    <SessionBody thread={thread()} />
-                    {/* Over the body, at its right edge: the top bar above stays reachable (its tool toggles it). */}
-                    <OverviewFloatingDrawer thread={thread()} />
-                  </View>
-                </View>
-              </ResizablePanel>
-              <ResizablePanel
-                size={sideFills() ? null : panel().width}
-                minSize={panel().bounds.min}
-                maxSize={sideFills() ? null : panel().bounds.max}
-                fixed={!sideFills()}
-                visible={rightDocked()}
-                onResize={({ size }) => {
-                  if (sideFills() || !rightDocked()) return;
-                  updateLayout({ rightWidth: size });
+        <View class="relative flex-1">
+          <If when={sessionThread()}>
+            {(thread) => (
+              <View
+                class="absolute inset-0"
+                accessibilityElementsHidden={!sessionShown()}
+                style={{
+                  visibility: sessionShown() ? "visible" : "hidden",
+                  pointerEvents: sessionShown() ? "auto" : "none",
                 }}
               >
-                <If when={rightDocked() && panel().expanded}>
-                  <WorkbenchPanel
-                    thread={thread()}
-                    leading={sideFills() && !sidebarShown() ? expandSidebar() : undefined}
-                    below={sideFills() ? <ReconnectBanner /> : undefined}
-                  />
-                </If>
-                <If when={dockedOverviewOnly()}>
-                  <RightPanel thread={thread()} />
-                </If>
-              </ResizablePanel>
-            </ResizablePanelGroup>
-          )}
-        </If>
+                <contentVisible.Provider value={sessionShown}>
+                  {/* One group whatever shows on the right: the conversation stays in the same place in it (its scroll,
+                      draft and focus kept) as the right column opens, changes or closes. The right column runs from the
+                      window's top with its own top bar, level with the conversation's. */}
+                  <ResizablePanelGroup
+                    axis="horizontal"
+                    class="flex-1"
+                    handleClass={HANDLE_CLASS}
+                    renderHandle={PanelHandle}
+                    handleAccessibilityLabel={t("sidebar.resizeHandle")}
+                  >
+                    {/* Hidden, not unmounted, while the side panel fills the view: its scroll and draft stay. */}
+                    <ResizablePanel minSize={MAIN_MIN} visible={!keptSideFills()}>
+                      <View class="flex-1">
+                        <SessionTopBar
+                          thread={thread()}
+                          tools={!dockedOverviewOnly()}
+                          leading={keptSideFills() ? undefined : expandSidebar()}
+                        />
+                        <ReconnectBanner />
+                        <View
+                          class="flex-1"
+                          onFocusIn={() => {
+                            if (sessionShown()) activePane.set("main");
+                          }}
+                        >
+                          <SessionBody thread={thread()} />
+                          {/* Over the body, at its right edge: the top bar above stays reachable (its tool toggles it). */}
+                          <If when={sessionShown()}>
+                            <OverviewFloatingDrawer thread={thread()} />
+                          </If>
+                        </View>
+                      </View>
+                    </ResizablePanel>
+                    <ResizablePanel
+                      size={keptSideFills() ? null : keptRightWidth()}
+                      minSize={keptRightBounds().min}
+                      maxSize={keptSideFills() ? null : keptRightBounds().max}
+                      fixed={!keptSideFills()}
+                      visible={keptRightDocked()}
+                      onResize={({ size }) => {
+                        if (!sessionShown() || sideFills() || !rightDocked()) return;
+                        updateLayout({ rightWidth: size });
+                      }}
+                    >
+                      <If when={keptWorkbenchMounted()}>
+                        <WorkbenchPanel
+                          thread={thread()}
+                          leading={keptSideFills() && !sidebarShown() ? expandSidebar() : undefined}
+                          below={keptSideFills() ? <ReconnectBanner /> : undefined}
+                        />
+                      </If>
+                      <If when={keptOverviewMounted()}>
+                        <RightPanel thread={thread()} />
+                      </If>
+                    </ResizablePanel>
+                  </ResizablePanelGroup>
+                </contentVisible.Provider>
+              </View>
+            )}
+          </If>
+          <If when={!sessionShown()}>
+            <View class="absolute inset-0 bg-background">
+              <If
+                when={mainView().kind === "archived"}
+                else={
+                  <View class="flex-1">
+                    <View
+                      desktop={{ windowDrag: true }}
+                      class="h-12 flex-row items-center gap-2 border-b border-border px-3"
+                    >
+                      {expandSidebar()}
+                      <Text class={`min-w-0 flex-1 line-clamp-1 px-1 ${uiText(15, 500)} text-foreground`}>
+                        {t("session.new")}
+                      </Text>
+                    </View>
+                    <ReconnectBanner />
+                    <HomeView />
+                  </View>
+                }
+              >
+                <ArchivedView leading={expandSidebar()} below={<ReconnectBanner />} />
+              </If>
+            </View>
+          </If>
+        </View>
       </If>
     </View>
   );

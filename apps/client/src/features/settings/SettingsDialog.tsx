@@ -896,8 +896,7 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
       !isProviderDisabled(chosen.provider, disabled) &&
       (!list || list.some((p) => p.provider === chosen.provider))
     ) {
-      const { effortInherited: _inherited, ...rest } = chosen;
-      return { ...rest, effort: null };
+      return chosen;
     }
     return defaultModel(list, disabled);
   };
@@ -922,14 +921,10 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
             {(m) => (
               <ModelPicker
                 liveOnly
-                hideEffort
                 selection={m()}
                 placement="bottom"
                 align="end"
-                onChange={(selection) => {
-                  const { effortInherited: _inherited, ...rest } = selection;
-                  return updateSettings({ defaultModel: { ...rest, effort: null } });
-                }}
+                onChange={(selection) => updateSettings({ defaultModel: selection })}
               />
             )}
           </If>
@@ -1266,7 +1261,11 @@ function Providers(props: {
                             <If when={upToDateVersion()}>
                               {(latest) => (
                                 <Text
-                                  tooltip={t("settings.providers.upToDateTooltip", { version: latest() })}
+                                  tooltip={
+                                    <TooltipText
+                                      text={t("settings.providers.upToDateTooltip", { version: latest() })}
+                                    />
+                                  }
                                   class={`${uiText("xs")} text-faint`}
                                 >
                                   {t("settings.providers.upToDate")}
@@ -1306,7 +1305,9 @@ function Providers(props: {
                               >
                                 <View
                                   class="h-6 w-6 shrink-0 items-center justify-center"
-                                  tooltip={t("settings.providers.refreshingTooltip", { name: name() })}
+                                  tooltip={
+                                    <TooltipText text={t("settings.providers.refreshingTooltip", { name: name() })} />
+                                  }
                                   accessibilityLabel={t("settings.providers.refreshingTooltip", { name: name() })}
                                 >
                                   <DotMatrix size={12} />

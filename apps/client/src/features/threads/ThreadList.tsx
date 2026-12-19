@@ -34,6 +34,7 @@ import {
 import { TOOLTIP_ENDING, TOOLTIP_MOTION, TOOLTIP_STARTING } from "../../components/motion.ts";
 import { prefetchConversation } from "../../stores/conversations.ts";
 import { deferredSwitch } from "../../stores/threadSwitch.ts";
+import { sameWorkbenchFrame } from "../../stores/workbenchState.ts";
 import { hasMainList } from "../session/listActivity.ts";
 import { paletteOpen } from "../palette/actions.ts";
 import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
@@ -186,8 +187,16 @@ function GroupMenu(props: { group: ThreadGroup }) {
 function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?: boolean }) {
   const key = () => groupKey(props.group.id);
   const moreOpen = signal(false);
+  let lastId = untracked(() => props.group.id);
+  effect(() => {
+    const nextId = props.group.id;
+    if (nextId === lastId) return;
+    lastId = nextId;
+    if (untracked(moreOpen)) moreOpen.set(false);
+  });
   return (
     <RowContextMenu
+      resetKey={props.group.id}
       trigger={
         <View
           style={headerStyle(props.first)}
@@ -327,8 +336,16 @@ function GroupHeaderRow(props: {
 
 function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first?: boolean }) {
   const moreOpen = signal(false);
+  let lastId = untracked(() => props.project.id);
+  effect(() => {
+    const nextId = props.project.id;
+    if (nextId === lastId) return;
+    lastId = nextId;
+    if (untracked(moreOpen)) moreOpen.set(false);
+  });
   return (
     <RowContextMenu
+      resetKey={props.project.id}
       trigger={
         <GroupHeaderRow
           label={props.project.name}
@@ -500,18 +517,23 @@ function StatusSlot(props: { status: SidebarThreadStatus; pinned: boolean; hover
   const isBlocking = () => props.status.kind === "approval" || props.status.kind === "input";
   const approval = () => props.status.kind === "approval";
   const tip = () => statusTooltip(props.status);
+  const actionsShown = () => props.hovered || props.moreOpen;
   // Shift blocking badges left while hover actions show so both the badge and `⋯` remain visible and clickable.
-  const blockingShift = () => (props.hovered || props.moreOpen ? (props.pinned ? 52 : 26) : 0);
+  const blockingShift = () => (actionsShown() ? (props.pinned ? 52 : 26) : 0);
+  // Reserve room for absolute `RowHoverActions` (`right-1` + 24pt `⋯`, or 50pt with `pinOff`) so idle and pinned
+  // row titles truncate cleanly before the action buttons instead of overlapping them.
+  const hoverReserve = () => (actionsShown() ? (props.pinned ? 46 : 20) : undefined);
 
   return (
     <If
       when={isBlocking()}
       else={
-        <If when={props.status.kind !== "idle"}>
+        <If when={props.status.kind !== "idle" || actionsShown()}>
           <View
-            class={`shrink-0 flex-row items-center justify-end gap-1 pl-1 ${props.moreOpen ? "opacity-0" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
-            accessibilityLabel={tip()}
-            tooltip={tip() ? <TooltipText text={tip()!} placement="right" /> : undefined}
+            class={`shrink-0 flex-row items-center justify-end gap-1 ${props.status.kind !== "idle" ? "pl-1" : ""} ${actionsShown() ? "opacity-0" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
+            style={{ minWidth: hoverReserve() }}
+            accessibilityLabel={props.status.kind === "idle" ? undefined : tip()}
+            tooltip={!actionsShown() && tip() ? <TooltipText text={tip()!} placement="right" /> : undefined}
           >
             <If when={props.status.kind === "running"}>
               <View class="h-[14px] w-[14px] items-center justify-center">
@@ -533,7 +555,7 @@ function StatusSlot(props: { status: SidebarThreadStatus; pinned: boolean; hover
             </If>
             <If when={props.status.kind === "completed"}>
               <View class="h-[14px] w-[14px] items-center justify-center">
-                <Icon name="check" size={12} class="text-success" />
+                <Icon name="checkCircle" size={12} class="text-success" />
               </View>
             </If>
           </View>
@@ -739,7 +761,7 @@ function ParentSummaryLine(props: { row: ThreadSidebarRow; isEditing: boolean })
           </If>
           <If when={collapsedUnread() > 0}>
             <View class="flex-row items-center gap-0.5">
-              <Icon name="check" size={12} class="text-success" />
+              <Icon name="checkCircle" size={12} class="text-success" />
               <If when={collapsedUnread() >= 2}>
                 <Text class={`${uiText(11, 500, 16)} tabular-nums text-success`}>{String(collapsedUnread())}</Text>
               </If>
@@ -799,7 +821,7 @@ function ThreadCard(props: {
     };
     batch(() => {
       pending.cancel();
-      if (wasSelected || hasMainList(id)) open();
+      if (wasSelected || (hasMainList(id) && sameWorkbenchFrame(id))) open();
       else pending.defer(id, open);
     });
   };
@@ -894,6 +916,15 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   const moreOpen = signal(false);
   const hovered = signal(false);
 
+  let lastThreadId = untracked(() => thread().id);
+  effect(() => {
+    const nextId = thread().id;
+    if (nextId === lastThreadId) return;
+    lastThreadId = nextId;
+    if (untracked(moreOpen)) moreOpen.set(false);
+    if (untracked(hovered)) hovered.set(false);
+  });
+
   effect(() => {
     if (renaming() === thread().id) moreOpen.set(false);
   });
@@ -913,6 +944,7 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   return (
     <RowContextMenu
       disabled={isEditing()}
+      resetKey={thread().id}
       trigger={
         <View
           class="relative"
@@ -960,16 +992,15 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   );
 }
 
-/** Keeps a narrowed view of a recycled list cell's row while its kind and business key stay matched. */
+/** Keeps a narrowed view of a recycled list cell's row while its kind stays matched. */
 function narrowRow<K extends SidebarRow["kind"]>(
   source: () => SidebarRow,
   expectedKind: K,
-  expectedKey: string,
 ): () => Extract<SidebarRow, { kind: K }> {
   let last = untracked(source) as Extract<SidebarRow, { kind: K }>;
   return () => {
     const current = source();
-    if (current.kind === expectedKind && current.key === expectedKey) {
+    if (current.kind === expectedKind) {
       last = current as Extract<SidebarRow, { kind: K }>;
     }
     return last;
@@ -978,15 +1009,12 @@ function narrowRow<K extends SidebarRow["kind"]>(
 
 function Row(props: { row: SidebarRow; first: boolean }) {
   const row = () => props.row;
-  // Isolate row instances by kind + business key so folding/updates on the same row update in place without flashing,
-  // while recycling a cell to another thread/project/group remounts its context menu and local UI state cleanly.
-  const identity = computed(() => `${props.row.kind}\0${props.row.key}`);
+  // Recycle cells in place across items of the same kind; per-row transient menu/hover state resets on id change.
+  const kind = computed(() => props.row.kind);
   return (
     <View class="px-2">
       {(() => {
-        identity();
-        const initial = untracked(row);
-        switch (initial.kind) {
+        switch (kind()) {
           case "pinnedHeader":
             return (
               <View style={headerStyle(props.first)} class="flex-row items-center gap-1 px-2.5">
@@ -995,7 +1023,7 @@ function Row(props: { row: SidebarRow; first: boolean }) {
               </View>
             );
           case "groupHeader": {
-            const r = narrowRow(row, "groupHeader", initial.key);
+            const r = narrowRow(row, "groupHeader");
             return <UserGroupHeader group={r().group} collapsed={r().collapsed} first={props.first} />;
           }
           case "groupEmpty":
@@ -1005,11 +1033,11 @@ function Row(props: { row: SidebarRow; first: boolean }) {
               </View>
             );
           case "projectHeader": {
-            const r = narrowRow(row, "projectHeader", initial.key);
+            const r = narrowRow(row, "projectHeader");
             return <ProjectGroupHeader project={r().project} collapsed={r().collapsed} first={props.first} />;
           }
           case "noProjectHeader": {
-            const r = narrowRow(row, "noProjectHeader", initial.key);
+            const r = narrowRow(row, "noProjectHeader");
             return <NoProjectGroupHeader collapsed={r().collapsed} first={props.first} />;
           }
           case "empty":
@@ -1019,7 +1047,7 @@ function Row(props: { row: SidebarRow; first: boolean }) {
               </View>
             );
           case "thread": {
-            const r = narrowRow(row, "thread", initial.key);
+            const r = narrowRow(row, "thread");
             return <ThreadRow row={r()} />;
           }
         }

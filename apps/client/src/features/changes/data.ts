@@ -1,6 +1,7 @@
 // One live subscription per visible conversation, shared by the overview, changes tab and file viewers.
 import { cleanup, computed, effect, signal, untracked } from "nsh";
 import type { GitChanges, Thread } from "@suco/protocol";
+import { contentVisible } from "../../platform/visibility.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { createWorkspaceWatches } from "../../stores/workspaceWatches.ts";
@@ -168,16 +169,18 @@ function subscribe(thread: Thread) {
   };
 }
 
-export function watchChanges(thread: () => Thread): void {
+export function watchChanges(thread: () => Thread | null): void {
+  const visible = contentVisible();
   const binding = computed(() => {
     const t = thread();
+    if (!t) return null;
     return JSON.stringify([t.id, t.createdAt, t.workspaceId, orchestration().workspaces.get(t.workspaceId)?.version]);
   });
   effect(() => {
-    binding();
+    if (!visible() || binding() === null) return;
     if (connection.status().phase !== "ready") return;
     const t = untracked(thread);
-    if (!untracked(orchestration).threads.has(t.id)) return;
+    if (!t || !untracked(orchestration).threads.has(t.id)) return;
     bindings.track(t);
     cacheOrder.touch(t.id);
     const lease = subscriptions.get(t.id) ?? { count: 0, stop: untracked(() => subscribe(t)) };

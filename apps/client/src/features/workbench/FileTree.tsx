@@ -5,6 +5,7 @@ import type { Thread } from "@suco/protocol";
 import { Chevron, Hint, Icon, PressSurface, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import { orchestration } from "../../stores/host.ts";
@@ -46,6 +47,7 @@ function copyTreePath(value: string, relative: boolean) {
 const tree = () => rowDensity("tree");
 
 export function FileTree(props: { thread: Thread; path: string; placement: TreePlacement }) {
+  const visible = contentVisible();
   const { workspaceId, id: threadId } = props.thread;
   const initial = initialTree();
   const view = computed(() => workbench()?.trees.get(workspaceId) ?? initial);
@@ -65,7 +67,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
   const retry = signal(0);
   const rows = computed(() => treeRows(view(), pages(), search()?.paths));
   let generation = 0;
-  let located = false;
+  let locatedPath: string | null = null;
   const put = (dir: string, page: Page) => pages.set(new Map(untracked(pages)).set(dir, page));
   function load(dir: string) {
     const before = untracked(pages).get(dir);
@@ -82,25 +84,30 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
       },
     );
   }
+  let lastPagesRefresh: string | null = null;
   effect(() => {
-    revision();
-    fileFocus();
+    if (!visible()) return;
+    const nextRefresh = `${revision()}:${fileFocus()}`;
+    if (nextRefresh === lastPagesRefresh) return;
+    lastPagesRefresh = nextRefresh;
     generation++;
-    located = false;
+    locatedPath = null;
     pages.set(new Map());
-    cleanup(() => {
-      generation++;
-    });
+  });
+  cleanup(() => {
+    generation++;
   });
   let lastQuery = "";
   let lastScope = `${threadId}:${workspaceId}`;
   let lastRefreshKey = "";
   effect(() => {
+    if (!visible()) return;
     const term = query();
     const scope = `${threadId}:${workspaceId}`;
     const refreshKey = `${fileFocus()}:${revision()}:${retry()}`;
     const queryChanged = term !== lastQuery || scope !== lastScope;
     const isRefresh = !queryChanged && lastRefreshKey !== "" && refreshKey !== lastRefreshKey;
+    if (!queryChanged && lastRefreshKey === refreshKey) return;
     lastQuery = term;
     lastScope = scope;
     lastRefreshKey = refreshKey;
@@ -111,6 +118,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
     // Keep existing results visible during external refresh (focus/revision/retry) to avoid flicker; clear on term/scope change.
     if (queryChanged) search.set(null);
     let active = true;
+    let settled = false;
     const delayMs = isRefresh ? 0 : 80;
     const timer = setTimeout(() => {
       void connection
@@ -123,42 +131,49 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
         })
         .then(
           (result) => {
-            if (active) search.set(result);
+            if (!active) return;
+            settled = true;
+            search.set(result);
           },
           (error: unknown) => {
-            if (active) search.set({ paths: [], error: failure(error) });
+            if (!active) return;
+            settled = true;
+            search.set({ paths: [], error: failure(error) });
           },
         );
     }, delayMs);
     cleanup(() => {
       active = false;
       clearTimeout(timer);
+      if (!settled) lastRefreshKey = "";
     });
   });
   let list: ListRef | undefined;
   effect(() => {
+    if (!visible()) return;
     if (query()) {
-      located = false;
+      locatedPath = null;
       return;
     }
+    const targetPath = props.path;
     const data = pages();
-    const visible = rows();
-    const missing = visible.find((row) => row.kind === "pending" && !data.has(row.path));
+    const visibleRows = rows();
+    const missing = visibleRows.find((row) => row.kind === "pending" && !data.has(row.path));
     if (missing) {
       load(missing.path);
       return;
     }
-    if (!props.path || located) return;
-    const next = revealPage(props.path, data, view());
+    if (!targetPath || locatedPath === targetPath) return;
+    const next = revealPage(targetPath, data, view());
     if (next !== null) {
       load(next);
       return;
     }
-    const index = visible.findIndex((r) => r.kind === "file" && r.path === props.path);
+    const index = visibleRows.findIndex((r) => r.kind === "file" && r.path === targetPath);
     if (index >= 0) {
       const timer = setTimeout(() => {
-        if (list) {
-          located = true;
+        if (list && untracked(visible) && props.path === targetPath) {
+          locatedPath = targetPath;
           list.scrollToIndex({ index, viewPosition: 0.4 });
         }
       }, 0);

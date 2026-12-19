@@ -36,11 +36,13 @@ export function SkillChip(props: {
       copyText={props.copyText}
       accessibilityLabel={t("message.skillA11y", { name: props.name })}
       tooltip={tip() ? <TooltipText text={tip()} /> : undefined}
-      class={`h-[22px] max-w-[200px] min-w-0 flex-row items-center gap-1 rounded-[4px] px-[2px] ${
+      class={`${props.inMessage ? "h-[22px] " : ""}max-w-[200px] min-w-0 flex-row items-center gap-1 rounded-[4px] px-[2px] ${
         props.selected ? "bg-primary/15" : ""
       }`}
-      // TextView's middle uses half the x-height. Lift the chip to the body line's optical center.
-      style={{ verticalAlign: "middle", translate: props.inMessage ? [0, -1.5] : undefined }}
+      // In TextView bubbles (`inMessage`), middle-align + -1.5pt lift centers the 22pt chip on the 26pt line.
+      // In RichEditor (`!inMessage`), default baseline alignment + natural 18pt height matches the 21pt composer
+      // line strut so confirming a skill tag never expands line height or shifts the baseline/caret.
+      style={props.inMessage ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
     >
       <Icon name="skill" size={12} class="shrink-0 text-primary" />
       <Text

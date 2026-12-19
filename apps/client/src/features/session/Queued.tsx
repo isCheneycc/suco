@@ -3,7 +3,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { QueueEntry } from "@suco/protocol";
-import { HOVER_REVEAL, Icon, IconButton, ProviderIcon } from "../../components/index.ts";
+import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
 import { classifyHeldQueue, type QueuedStatus } from "../../stores/conversation.ts";
 import { orchestration } from "../../stores/host.ts";
@@ -186,7 +186,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
           {(name) => (
             <BaseButton
               accessibilityLabel={t("queued.steerModel", { model: name() })}
-              tooltip={t("queued.steerModel", { model: name() })}
+              tooltip={<TooltipText text={t("queued.steerModel", { model: name() })} />}
               onPress={() => void sendQueuedNow(entry().threadId, entry().id)}
               class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
             >

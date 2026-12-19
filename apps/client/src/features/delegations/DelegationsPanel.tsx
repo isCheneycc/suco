@@ -3,7 +3,7 @@
 // searched and filtered. A row opens its child conversation in the side panel over the Tab; "定位到主对话" goes to its
 // block in the conversation that delegated it.
 import { uiEmphasis, uiText } from "../../platform/fonts.ts";
-import { computed, List, Text, View } from "nsh";
+import { computed, List, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { Task, Thread } from "@suco/protocol";
 import {
@@ -251,26 +251,40 @@ function LocateStatus() {
   );
 }
 
+/** Keeps a narrowed view of a recycled list cell's row while its kind stays matched. */
+function narrowDelegationRow<K extends DelegationRow["kind"]>(
+  source: () => DelegationRow,
+  expectedKind: K,
+): () => Extract<DelegationRow, { kind: K }> {
+  let last = untracked(source) as Extract<DelegationRow, { kind: K }>;
+  return () => {
+    const current = source();
+    if (current.kind === expectedKind) last = current as Extract<DelegationRow, { kind: K }>;
+    return last;
+  };
+}
+
 /**
- * One row, made again when the cell shows another key (as the message list's rows); the props stay live, so a group
- * opened or a task's new state shows in the row that has it.
+ * One row, recycled in place across items of the same kind (`group` or `task`).
  */
 function Row(props: { row: DelegationRow }) {
+  const row = () => props.row;
+  const kind = computed(() => props.row.kind);
   return (
     <View style={{ paddingVertical: rowDensity("list").inset }}>
-      <Each of={[props.row.key]} key={(key) => key}>
-        {() => (
-          <If when={props.row.kind === "group"} else={<TaskRow entry={(props.row as TaskItem).entry} />}>
-            <GroupRow row={props.row as GroupItem} />
-          </If>
-        )}
-      </Each>
+      {(() => {
+        if (kind() === "group") {
+          const r = narrowDelegationRow(row, "group");
+          return <GroupRow row={r()} />;
+        }
+        const r = narrowDelegationRow(row, "task");
+        return <TaskRow entry={r().entry} />;
+      })()}
     </View>
   );
 }
 
 type GroupItem = Extract<DelegationRow, { kind: "group" }>;
-type TaskItem = Extract<DelegationRow, { kind: "task" }>;
 
 function GroupRow(props: { row: GroupItem }) {
   const row = () => props.row;

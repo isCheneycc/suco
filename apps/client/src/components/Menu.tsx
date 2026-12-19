@@ -21,6 +21,7 @@ import { Button as BaseButton, ContextMenu, Menu, MenuItem, MenuSeparator, Popov
 import { noOrphan } from "@suco/shared";
 import { fontSmoothingClass, rowDensity } from "../stores/ui.ts";
 import { dismissOnNewModal } from "../platform/modals.ts";
+import { contentVisible } from "../platform/visibility.ts";
 import { Icon, type IconName } from "./Icon.tsx";
 import {
   HOVER_REVEAL,
@@ -85,12 +86,16 @@ interface PopupProps {
 }
 
 function popupControl(props: Pick<PopupProps, "open" | "onOpenChange">) {
+  const visible = contentVisible();
   const local = signal(false);
   const requested = () => props.open ?? local();
   const setOpen = (open: boolean) => {
     if (props.open === undefined) local.set(open);
     props.onOpenChange?.(open);
   };
+  effect(() => {
+    if (!visible() && untracked(requested)) setOpen(false);
+  });
   return { requested, setOpen };
 }
 
@@ -301,8 +306,21 @@ export function PopupPanel(props: PopupProps & { fixedTypography?: boolean }) {
 
 /** A menu the secondary click (or a held finger) on `trigger` opens at the pointer. It only fades: it has no trigger
  * side to grow from, and its submenus would take its scale. */
-export function RowContextMenu(props: { trigger: JSX.Element; children: JSX.Element; disabled?: boolean }) {
+export function RowContextMenu(props: {
+  trigger: JSX.Element;
+  children: JSX.Element;
+  disabled?: boolean;
+  /** Closes an open context menu when a recycled list cell switches to another item. */
+  resetKey?: string;
+}) {
   const localOpen = signal(false);
+  let lastReset = untracked(() => props.resetKey);
+  effect(() => {
+    const next = props.resetKey;
+    if (next === lastReset) return;
+    lastReset = next;
+    if (untracked(localOpen)) localOpen.set(false);
+  });
   dismissOnNewModal(localOpen, () => localOpen.set(false));
   return (
     <ContextMenu

@@ -111,6 +111,10 @@ export class CharBudgetLruCache<V> {
     return this.#totalChars;
   }
 
+  has(key: string): boolean {
+    return this.#entries.has(key);
+  }
+
   get(key: string): V | undefined {
     const entry = this.#entries.get(key);
     if (!entry) return undefined;

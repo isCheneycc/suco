@@ -19,7 +19,13 @@ import {
   watchActivity,
   watchQuota,
 } from "../stores/notifications.ts";
-import { onOrchestrationEvent, orchestration, orchestrationSync, providers } from "../stores/host.ts";
+import {
+  onOrchestrationEvent,
+  orchestration,
+  orchestrationPosition,
+  orchestrationSync,
+  providers,
+} from "../stores/host.ts";
 import { enabledProviders } from "../stores/providerMeta.ts";
 import { windowOpen } from "../stores/ui.ts";
 
@@ -114,7 +120,7 @@ export async function startNotifications(onPress: (target: NotificationTarget) =
     untracked(() => {
       // Every new subscription, snapshot reset, and replayed event through `head` (inclusive) rebuilds the baseline:
       // only live events after `head` (`sequence > head`) emit new notifications; withdrawals still run throughout.
-      const rebaselining = isReplayBaseline(state.sequence, sync, lastGeneration);
+      const rebaselining = isReplayBaseline(orchestrationPosition(), sync, lastGeneration);
       lastGeneration = sync.generation;
       if (
         !rebaselining &&

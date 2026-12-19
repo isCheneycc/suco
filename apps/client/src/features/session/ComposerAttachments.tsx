@@ -16,7 +16,7 @@ import {
   PASTE_ATTACHMENT_BYTES,
 } from "@suco/protocol";
 import { openAttachment } from "../workbench/openFile.ts";
-import { PressSurface, HOVER_REVEAL, Icon, IconButton } from "../../components/index.ts";
+import { PressSurface, HOVER_REVEAL, Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -323,7 +323,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
                 else={
                   <View
                     accessibilityLabel={t("attachments.uploadingNamed", { name: entry().name })}
-                    tooltip={t("attachments.uploadingNamed", { name: entry().name })}
+                    tooltip={<TooltipText text={t("attachments.uploadingNamed", { name: entry().name })} />}
                     class="h-12 w-12 items-center justify-center rounded-lg bg-secondary"
                   >
                     <Icon name="attach" size={16} class="text-faint" />
@@ -346,7 +346,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
               </If>
               <BaseButton
                 accessibilityLabel={t("attachments.removeNamed", { name: entry().name })}
-                tooltip={t("attachments.remove")}
+                tooltip={<TooltipText text={t("attachments.remove")} />}
                 onPress={() => removeAttachment(props.composerKey, entry().localId)}
                 class={`absolute -right-[5px] -top-[5px] h-4 w-4 items-center justify-center rounded-full bg-foreground opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
                 focusVisibleStyle={{ opacity: 1 }}

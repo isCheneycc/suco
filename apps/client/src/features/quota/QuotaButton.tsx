@@ -74,6 +74,7 @@ function QuotaRefreshButton(props: {
                 animationDuration: "650ms",
                 animationTimingFunction: "linear",
                 animationIterationCount: "infinite",
+                animationFrameRate: 60,
               }
             : undefined
         }

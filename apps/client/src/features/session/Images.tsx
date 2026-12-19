@@ -21,6 +21,7 @@ import {
   POPUP_STARTING,
   popupOriginFor,
   SHARED_IMAGE_TRANSITION,
+  TooltipText,
 } from "../../components/index.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { canKeepImage, clearImageFailure, type GrantedImage } from "./imageRetry.ts";
@@ -321,7 +322,7 @@ export function ImageThumb(props: {
             }
           : undefined
       }
-      tooltip={failure() === null ? undefined : failureText(failure()!)}
+      tooltip={failure() === null ? undefined : <TooltipText text={failureText(failure()!)} />}
       onContextMenu={
         props.onPin
           ? (e) => {
@@ -451,7 +452,7 @@ function PreviewButton(props: {
   return (
     <BaseButton
       accessibilityLabel={props.label}
-      tooltip={props.label}
+      tooltip={<TooltipText text={props.label} />}
       disabled={props.disabled}
       selected={props.selected}
       onPress={props.onPress}

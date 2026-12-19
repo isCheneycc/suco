@@ -2,7 +2,13 @@
 // from startup so cold-start replay stays silent, while post-bootstrap background completions and failures light up
 // sidebar rows until viewed in `mainView` or `visibleConversation`.
 import { effect, signal, untracked } from "nsh";
-import { onOrchestrationEvent, onOrchestrationReset, orchestration, orchestrationSync } from "../../stores/host.ts";
+import {
+  onOrchestrationEvent,
+  onOrchestrationReset,
+  orchestration,
+  orchestrationPosition,
+  orchestrationSync,
+} from "../../stores/host.ts";
 import {
   applySidebarActivityEvent,
   EMPTY_SIDEBAR_ACTIVITY,
@@ -77,7 +83,7 @@ export function startSidebarActivity(): void {
     if (viewed.size === 0) return;
     untracked(() => {
       const current = sidebarActivity();
-      const next = markThreadsViewed(current, viewed, orchestration().sequence);
+      const next = markThreadsViewed(current, viewed, orchestrationPosition());
       if (next !== current) sidebarActivity.set(next);
     });
   });

@@ -4,6 +4,7 @@ import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol";
 import { Button, Hint, Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { describeFailure } from "../../services/host.ts";
 import { diffRows, patchLines, quoteLines } from "../../stores/changes.ts";
 import {
@@ -43,6 +44,7 @@ type DiffLoad = { status: "loading" } | { status: "ready"; diff: GitFileDiff } |
 
 /** The same file renderer and in-memory editors are used in list rows and standalone file views. */
 export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?: number; onAnnotate?: () => void }) {
+  const visible = contentVisible();
   const threadId = () => props.thread.id;
   const path = () => props.file.path;
   const state = signal<DiffLoad>({ status: "loading" });
@@ -52,22 +54,44 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
     return q && { ...q, oldPath: props.file.oldPath };
   });
   const key = computed(() => JSON.stringify(query()));
+  let loadedKey: string | null = null;
+  let loadedRetry = -1;
   effect(() => {
-    key();
-    retry();
+    if (!visible()) return;
+    const nextKey = key();
+    const nextRetry = retry();
+    if (nextKey === loadedKey && nextRetry === loadedRetry) return;
     const q = untracked(query);
+    if (!q) {
+      loadedKey = nextKey;
+      loadedRetry = nextRetry;
+      state.set({ status: "loading" });
+      return;
+    }
     state.set({ status: "loading" });
-    if (!q) return;
     let active = true;
+    let settled = false;
     cleanup(() => {
       active = false;
+      if (!settled) {
+        loadedKey = null;
+        loadedRetry = -1;
+      }
     });
     void diffData.diff(q).then(
       (diff) => {
-        if (active) state.set({ status: "ready", diff });
+        if (!active) return;
+        settled = true;
+        loadedKey = nextKey;
+        loadedRetry = nextRetry;
+        state.set({ status: "ready", diff });
       },
       (error: unknown) => {
-        if (active) state.set(readFailure(error));
+        if (!active) return;
+        settled = true;
+        loadedKey = nextKey;
+        loadedRetry = nextRetry;
+        state.set(readFailure(error));
       },
     );
   });

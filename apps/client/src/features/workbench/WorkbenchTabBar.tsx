@@ -15,14 +15,12 @@ import { t } from "../../platform/i18n.ts";
 import { withShortcut } from "../../platform/shortcuts.ts";
 import { pinTab, type Tab } from "../../stores/workbench.ts";
 import { railOverflow } from "../../stores/workbenchLayout.ts";
-import { shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
+import { shownTabOf, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
 import { ConflictDot } from "../changes/ConflictNotice.tsx";
 import { tabSpec } from "./registry.ts";
 import { PendingRequests, QuickOpen } from "./WorkbenchTools.tsx";
 
 const label = (tab: Tab) => tabSpec(tab).title(tab);
-const isActive = (tab: Tab) => shownTab()?.id === tab.id;
-const tabs = () => workbench()?.tabs ?? [];
 
 export function closeTabs(selected: readonly Tab[]) {
   batch(() => {
@@ -33,12 +31,12 @@ export function closeTabs(selected: readonly Tab[]) {
   });
 }
 
-function TabButton(props: { tab: Tab; measure: (width: number) => void }) {
+function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) => void }) {
   const tab = () => props.tab;
   const title = () => label(tab());
-  const active = () => isActive(tab());
-  const preview = () => workbench()?.previewTabId === tab().id;
-  const pin = () => updateWorkbench((s) => pinTab(s, tab().id));
+  const active = () => shownTabOf(props.ownerId)?.id === tab().id;
+  const preview = () => workbenchOf(props.ownerId)?.previewTabId === tab().id;
+  const pin = () => updateWorkbench((s) => pinTab(s, tab().id), props.ownerId);
   return (
     <View
       desktop={{ windowDrag: false }}
@@ -86,6 +84,9 @@ function TabButton(props: { tab: Tab; measure: (width: number) => void }) {
 }
 
 function TabRail(props: { thread: Thread }) {
+  const ownerId = () => props.thread.id;
+  const tabs = () => workbenchOf(ownerId())?.tabs ?? [];
+  const isActive = (tab: Tab) => shownTabOf(ownerId())?.id === tab.id;
   let rail: ScrollRef | undefined;
   let offset = 0;
   const available = signal(0);
@@ -106,7 +107,7 @@ function TabRail(props: { thread: Thread }) {
   });
   // A wheel gesture remains native. Reveal the active tab only on selection or geometry changes.
   effect(() => {
-    const active = shownTab()?.id;
+    const active = shownTabOf(ownerId())?.id;
     const index = tabs().findIndex((tab) => tab.id === active);
     const w = widths();
     const room = viewport();
@@ -137,7 +138,7 @@ function TabRail(props: { thread: Thread }) {
         }}
       >
         <Each of={tabs()} key={(tab) => String(tab.id)}>
-          {(tab) => <TabButton tab={tab()} measure={(w) => measure(tab().id, w)} />}
+          {(tab) => <TabButton ownerId={ownerId()} tab={tab()} measure={(w) => measure(tab().id, w)} />}
         </Each>
       </Scroll>
       <If when={count() > 0}>

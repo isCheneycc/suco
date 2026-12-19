@@ -169,10 +169,18 @@ function withoutConflicts(
   return new Map([...conflicts].filter(([, c]) => !gone(c)));
 }
 
+/** Applies one event and reports whether any projected field changed besides `sequence`. */
+export function applyEventWithChange(
+  state: OrchestrationState,
+  event: OrchestrationEvent | UnknownEvent,
+): { state: OrchestrationState; changed: boolean } {
+  const next = reduce(state, event);
+  return { state: { ...next, sequence: event.sequence }, changed: next !== state };
+}
+
 /** Applies one event; the feed has verified the batch and assigned local order. */
 export function applyEvent(state: OrchestrationState, event: OrchestrationEvent | UnknownEvent): OrchestrationState {
-  const next = reduce(state, event);
-  return { ...next, sequence: event.sequence };
+  return applyEventWithChange(state, event).state;
 }
 
 function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEvent): OrchestrationState {

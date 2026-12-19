@@ -48,3 +48,45 @@ test("native changes captured before the next revision callback keep an accepted
   capture();
   assert.equal(saved, undefined);
 });
+
+test("selection-only revision bumps do not trigger recordEdit or block clearing an accepted send", () => {
+  const send = new ComposerSend(10);
+  let native = 1;
+  let saved: number | undefined = 10;
+  let doc = "hello";
+  let savedDoc = "hello";
+  let recorded = 0;
+  const guard = createDraftRevision(
+    () => native,
+    () => saved,
+    () => doc !== savedDoc,
+  );
+  guard.markSaved();
+
+  // Caret move / selection change bumps native revision without changing doc.
+  native++;
+  assert.equal(guard.changed(), false);
+  guard.capture(() => {
+    recorded++;
+    send.onEdit();
+    saved = (saved ?? 0) + 1;
+    savedDoc = doc;
+    guard.markSaved();
+  });
+  assert.equal(recorded, 0);
+  assert.ok(send.canClear(saved));
+
+  // Real edit bumps native revision and changes doc.
+  native++;
+  doc = "hello!";
+  assert.equal(guard.changed(), true);
+  guard.capture(() => {
+    recorded++;
+    send.onEdit();
+    saved = (saved ?? 0) + 1;
+    savedDoc = doc;
+    guard.markSaved();
+  });
+  assert.equal(recorded, 1);
+  assert.equal(send.canClear(saved), false);
+});

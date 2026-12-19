@@ -199,30 +199,23 @@ describe("providerCache SWR store", () => {
     });
   });
 
-  test("resolveHomeDefaultModel normalizes legacy effort on settings.defaultModel to null", () => {
-    const legacySettingsDefault = {
+  test("resolveHomeDefaultModel preserves explicit effort on settings.defaultModel", () => {
+    const settingsDefault = {
       provider: "antigravity",
       model: "gemini-4-neon",
       effort: "high" as const,
-      effortInherited: true,
       speed: null,
       ultracode: false,
     };
     const checking = [snapshot("antigravity", "Antigravity", { state: "checking" }, null)];
     assert.deepEqual(
       resolveHomeDefaultModel({
-        settingsDefault: legacySettingsDefault,
+        settingsDefault,
         live: checking,
         cache: EMPTY_PROVIDER_CACHE,
         disabledProviders: [],
       }),
-      {
-        provider: "antigravity",
-        model: "gemini-4-neon",
-        effort: null,
-        speed: null,
-        ultracode: false,
-      },
+      settingsDefault,
     );
   });
 

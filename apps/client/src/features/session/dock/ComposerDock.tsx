@@ -9,6 +9,7 @@ import {
   toggleChecklistDockExpanded,
 } from "../../../stores/composerDock.ts";
 import { liveSessions, orchestration } from "../../../stores/host.ts";
+import { contentVisible } from "../../../platform/visibility.ts";
 import type { Pane } from "../panes.ts";
 import { ChecklistDock } from "./ChecklistDock.tsx";
 import { GoalBar } from "./GoalBar.tsx";
@@ -24,9 +25,11 @@ export function ComposerDock(props: {
   /** Optional custom override for Layer 4 (`prompt`); defaults to `PromptDockHost` for the thread. */
   prompt?: () => JSX.Element | null;
 }) {
+  const visible = contentVisible();
   const now = signal(Date.now());
-  // Only run a 1-second timer while an active turn is waiting for stop confirmation.
+  // Only run a 1-second timer while visible and an active turn is waiting for stop confirmation.
   effect(() => {
+    if (!visible()) return;
     const thread = props.thread;
     const turn = thread ? orchestration().activeTurns.get(thread.id) : undefined;
     if (turn?.interruptRequestedAt == null) return;
@@ -78,7 +81,7 @@ export function ComposerDock(props: {
   };
 
   return (
-    <Each of={slots().hasAny && props.thread ? [props.thread] : []} key={(thread) => thread.id}>
+    <Each of={visible() && slots().hasAny && props.thread ? [props.thread] : []} key={(thread) => thread.id}>
       {(thread) => (
         <View class="gap-1">
           <If when={slots().ambient}>{(goal) => <GoalBar thread={thread()} goal={goal()} />}</If>

@@ -66,7 +66,7 @@ import { openFork } from "../session/rewindActions.ts";
 import { closePalette, paletteOpen } from "./actions.ts";
 
 /** How long typing pauses before the Host searches the messages. */
-const SEARCH_DELAY_MS = 180;
+const SEARCH_DELAY_MS = 80;
 
 const currentThread = () => {
   const view = mainView();

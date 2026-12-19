@@ -22,6 +22,7 @@ import {
   type TurnChecklist,
   type UnknownEvent,
 } from "@suco/protocol";
+import type { LiveEpisodeActivity } from "./liveActivity.ts";
 import { displayCommand, toolLabel } from "./toolDisplay.ts";
 import { isPendingBlockingRequest, requestPendingSurface, requestSearchableText } from "./requestSpecs.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
@@ -316,6 +317,8 @@ export type ConversationRow =
       live: boolean;
       spinning: boolean;
       summary: string;
+      /** Structured provider-agnostic live activity IR (Scheme 2); omitted once settled. */
+      liveActivity?: LiveEpisodeActivity;
       outcomes: readonly ToolOutcome[];
       steps: readonly EpisodeStep[];
       images: readonly ResourceRef[];
@@ -1129,13 +1132,18 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
       const head = row.checklistFailed
         ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
         : row.summary;
-      return hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)
-        ? [
-            head,
-            ...checklists.map(checklistVisibleText),
-            ...row.steps.map((step) => episodeStepText(step, visibility)),
-          ].join("\n")
-        : head;
+      if (hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
+        return [
+          head,
+          ...checklists.map(checklistVisibleText),
+          ...row.steps.map((step) => episodeStepText(step, visibility)),
+        ].join("\n");
+      }
+      // While live and collapsed, the Scheme 2 preview tail is visible on screen and stays searchable via ⌘F.
+      if (row.live && row.liveActivity && row.liveActivity.tail.length > 0) {
+        return [head, ...row.liveActivity.tail.map((entry) => entry.label)].join("\n");
+      }
+      return head;
     }
     case "checklistSnapshot": {
       const head = row.failedLabel ? `${row.summary}\n${row.failedLabel}` : row.summary;
@@ -1154,6 +1162,37 @@ export function rowContainsKey(row: ConversationRow, key: string): boolean {
   if (row.kind === "tools") return row.rows.some((inner) => inner.key === key);
   if (row.kind === "episode") return row.innerKeys.includes(key);
   return false;
+}
+
+/** Synthetic reveal key for matching checklist snapshots rendered at the top of an expanded episode. */
+export const EPISODE_CHECKLIST_REVEAL_KEY = "__episode_checklist__";
+
+/**
+ * For an expanded `episode` row matching a `⌘F` query, returns the inner reveal key (`step.key`, or
+ * `EPISODE_CHECKLIST_REVEAL_KEY` when a checklist matches) so the internal scroll view can bring it into view.
+ * Returns `null` when collapsed, unmatched, or only the header matches.
+ */
+export function findEpisodeMatchKey(
+  row: Extract<ConversationRow, { kind: "episode" }>,
+  query: string,
+  visibility: FindVisibility = {},
+): string | null {
+  const q = query.trim().toLowerCase();
+  if (q === "") return null;
+  const checklists = row.checklists ?? [];
+  if (
+    (row.steps.length === 0 && checklists.length === 0) ||
+    !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)
+  ) {
+    return null;
+  }
+  for (const checklist of checklists) {
+    if (checklistVisibleText(checklist).toLowerCase().includes(q)) return EPISODE_CHECKLIST_REVEAL_KEY;
+  }
+  for (const step of row.steps) {
+    if (episodeStepText(step, visibility).toLowerCase().includes(q)) return step.key;
+  }
+  return null;
 }
 
 /** The positions in `rows` whose currently visible text contains `query`, ignoring case; none for an empty query. */

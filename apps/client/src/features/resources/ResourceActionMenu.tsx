@@ -30,6 +30,7 @@ export function ResourceActionMenu(props: {
   surface: ResourceTarget["surface"];
   deleted?: boolean;
   live?: ResourceTarget["live"];
+  open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
   const busy = signal(false);
@@ -54,6 +55,7 @@ export function ResourceActionMenu(props: {
       size={actionSize[props.surface]}
       align="end"
       placement={preview() ? "top" : "bottom"}
+      open={props.open}
       onOpenChange={props.onOpenChange}
       class={preview() ? "text-white hover:bg-white/15 hover:text-white" : undefined}
       openClass={preview() ? "bg-white/15 text-white" : undefined}
@@ -90,6 +92,7 @@ export function WorkspaceActionMenu(props: {
   source: WorkspaceSource;
   path: string;
   deleted: boolean;
+  open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
   const resource = () => rowTarget(orchestration().workspaces, props.source, props.path);
@@ -100,6 +103,7 @@ export function WorkspaceActionMenu(props: {
           resource={ref()}
           surface={props.source.surface}
           deleted={props.deleted}
+          open={props.open}
           onOpenChange={props.onOpenChange}
         />
       )}

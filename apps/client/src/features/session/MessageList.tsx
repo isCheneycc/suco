@@ -1,7 +1,7 @@
 // The conversation's message stream, oldest first: at its end it follows a reply as it streams; scrolled up
 // it keeps what the user reads where it is (rows growing below or loading above never move it) and offers a way back
 // to the end. Older pages load as the user scrolls up.
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { uiText } from "../../platform/fonts.ts";
 import {
   cleanup,
   computed,
@@ -25,17 +25,26 @@ import {
   ProviderIcon,
   ShimmerText,
   ThinkingOrb,
+  TooltipText,
 } from "../../components/index.ts";
-import { type ModelSelection, type Turn } from "@suco/protocol";
+import { type ModelSelection, type Task, type Turn } from "@suco/protocol";
 import { describeFailure } from "../../services/host.ts";
 import {
   type ConversationRow,
+  findEpisodeMatchKey,
   findRows,
   type FindVisibility,
   rowContainsKey,
   sameModel,
 } from "../../stores/conversation.ts";
-import { createMessageRowCache, endMark, newMessageSince } from "../../stores/messageRows.ts";
+import { collectPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
+import {
+  createMessageRowCache,
+  EMPTY_ROW_SNAPSHOT,
+  endMark,
+  type MessageRowSnapshot,
+  newMessageSince,
+} from "../../stores/messageRows.ts";
 import {
   type ConversationLoad,
   conversations,
@@ -45,9 +54,9 @@ import {
 } from "../../stores/conversations.ts";
 import {
   deviceCache,
+  liveItemsOf,
   onOrchestrationEvent,
   onOrchestrationReset,
-  liveItems,
   watchLive,
   orchestration,
 } from "../../stores/host.ts";
@@ -68,7 +77,7 @@ import {
 } from "../delegations/locate.ts";
 import { DelegationBlock } from "./DelegationBlock.tsx";
 import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
-import { EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
+import { type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
 import {
   isDelegationExpanded,
   isEpisodeExpanded,
@@ -78,12 +87,25 @@ import {
   setToolsExpanded,
 } from "./expanded.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
-import { AssistantRow, invalidateFileMenu, ItemRow, LiveRow, TurnEnd } from "./Message.tsx";
+import {
+  AssistantRow,
+  cachedMarkdownDocument,
+  hasCachedMarkdownDocument,
+  invalidateFileMenu,
+  ItemRow,
+  LiveRow,
+  Reasoning,
+  TurnEnd,
+} from "./Message.tsx";
 import { ToolGroup } from "./ToolGroup.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { bindFocusedFindKeys, type Pane, registerPaneList } from "./panes.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";
+
+const EPISODE_LABEL_OPTIONS = {
+  modelName: (selection: Pick<ModelSelection, "provider" | "model">) => untracked(() => modelDisplayName(selection)),
+};
 
 /** Within this of the end (pt) the list follows the conversation as it grows; further up it stays where it is. */
 const FOLLOW_WITHIN = 24;
@@ -130,20 +152,73 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
   return null;
 }
 
-/**
- * One row. A recycled cell shows another row by key: its content is made again then, so what a row keeps of its
- * own (a form's values, an expanded block) never carries over to the next.
- */
-function Row(props: { threadId: string; row: ConversationRow; found: boolean }) {
-  return (
-    <Each of={[props.row.key]} key={(key) => key}>
-      {() => <RowContent threadId={props.threadId} row={props.row} found={props.found} />}
-    </Each>
-  );
+type ReasoningRowData = {
+  id: string;
+  text: string;
+  streaming: boolean;
+};
+
+function reasoningRowOf(row: ConversationRow): ReasoningRowData | null {
+  if (row.kind === "live" && row.live.kind === "reasoning") {
+    return { id: row.live.itemId, text: row.live.text, streaming: true };
+  }
+  if (row.kind === "item" && row.item.kind === "reasoning") {
+    return { id: row.item.id, text: row.item.text, streaming: false };
+  }
+  return null;
 }
 
-function RowContent(props: { threadId: string; row: ConversationRow; found: boolean }) {
+type CellKind =
+  | "assistant"
+  | "user"
+  | "reasoning"
+  | "tool_call"
+  | "live"
+  | "request"
+  | "turnEnd"
+  | "divider"
+  | "switch"
+  | "guest"
+  | "task"
+  | "waiting"
+  | "thinking"
+  | "queued"
+  | "queueHeld"
+  | "tools"
+  | "episode"
+  | "checklistSnapshot";
+
+function cellKindOf(row: ConversationRow): CellKind {
+  if (assistantRowOf(row) !== null) return "assistant";
+  if (reasoningRowOf(row) !== null) return "reasoning";
+  if (row.kind === "item") {
+    return row.item.kind === "user_message" ? "user" : "tool_call";
+  }
+  return row.kind;
+}
+
+/** Keeps the last matched projection while a recycled cell's branch is disposing on a kind transition. */
+function keepWhile<T, R>(source: () => T, extract: (value: T) => R | null): () => R {
+  let last: R = extract(untracked(source))!;
+  return () => {
+    const next = extract(source());
+    if (next !== null) last = next;
+    return last;
+  };
+}
+
+/**
+ * One row, recycled natively in place across rows of the same structural kind (per NSH `<List>` rules).
+ * Stateful settled request cards remain key-isolated inside their own branch.
+ */
+function Row(props: {
+  threadId: string;
+  row: ConversationRow;
+  found: boolean;
+  revealTarget?: EpisodeRevealTarget | null;
+}) {
   const row = () => props.row;
+  const kind = computed(() => cellKindOf(props.row));
   // The row for the model at work when nothing is, or a same-model normal handoff with nothing to announce: of no height.
   const empty = () => {
     const r = row();
@@ -151,94 +226,155 @@ function RowContent(props: { threadId: string; row: ConversationRow; found: bool
     if (r.kind === "switch") return switchNoticeContent(r.turn, r.from, r.otherConversation) === null;
     return false;
   };
-  const nonAssistantItem = () => {
-    const r = rowOf(row(), "item");
-    return r && r.item.kind !== "assistant_message" ? r : null;
-  };
-  const nonAssistantLive = () => {
-    const r = rowOf(row(), "live");
-    return r && r.live.kind !== "assistant_message" ? r : null;
-  };
   return (
     <View
       class={`mx-auto w-full ${conversationWidthClass()} rounded-lg px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
     >
-      <If when={assistantRowOf(row())}>
-        {(a) => (
-          <AssistantRow
-            id={a().id}
-            threadId={a().threadId}
-            text={a().text}
-            streaming={a().streaming}
-            commentary={a().commentary}
-            end={a().end}
-          />
-        )}
-      </If>
-      <If when={nonAssistantItem()}>
-        {(r) => (
-          <ItemRow
-            item={r().item}
-            liveOutput={r().liveOutput}
-            end={r().end}
-            commentary={r().commentary}
-            steeredInto={r().steered ? r().turn : undefined}
-            approval={r().approval}
-            turn={r().turn}
-            steered={r().steered === true}
-          />
-        )}
-      </If>
-      <If when={rowOf(row(), "request")}>{(r) => <RequestCard record={r().request} />}</If>
-      <If when={nonAssistantLive()}>{(r) => <LiveRow live={r().live} />}</If>
-      <If when={rowOf(row(), "turnEnd")}>{(r) => <TurnEnd turn={r().turn} />}</If>
-      <If when={row().kind === "divider"}>
-        <Divider />
-      </If>
-      <If when={rowOf(row(), "switch")}>
-        {(r) => <SwitchNotice turn={r().turn} from={r().from} otherConversation={r().otherConversation} />}
-      </If>
-      <If when={rowOf(row(), "guest")}>{(r) => <GuestHeader turn={r().turn} />}</If>
-      <If when={rowOf(row(), "task")}>{(r) => <DelegationBlock task={r().task} />}</If>
-      <If when={rowOf(row(), "waiting")}>{(r) => <WaitingDelegationsRow count={r().count} />}</If>
-      <If when={rowOf(row(), "thinking")?.turn}>
-        <Thinking />
-      </If>
-      <If when={rowOf(row(), "queued")}>{(r) => <QueuedMessage entry={r().entry} status={r().status} />}</If>
-      <If when={rowOf(row(), "queueHeld")}>{(r) => <QueueHeld threadId={r().threadId} held={r().held} />}</If>
-      <If when={rowOf(row(), "tools")}>
-        {(r) => <ToolGroup rows={r().rows} summary={r().summary} outcomes={r().outcomes} />}
-      </If>
-      <If when={rowOf(row(), "episode")}>
-        {(r) => (
-          <EpisodeRow
-            threadId={props.threadId}
-            episodeId={r().episodeId}
-            live={r().live}
-            spinning={r().spinning}
-            summary={r().summary}
-            outcomes={r().outcomes}
-            steps={r().steps}
-            images={r().images}
-            innerKeys={r().innerKeys}
-            checklists={r().checklists}
-            checklistFailed={r().checklistFailed}
-            renderSwitch={(turn, from, otherConversation) => (
-              <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
-            )}
-          />
-        )}
-      </If>
-      <If when={rowOf(row(), "checklistSnapshot")}>
-        {(r) => (
-          <ChecklistSnapshotRow
-            turnId={r().turnId}
-            summary={r().summary}
-            failedLabel={r().failedLabel}
-            checklist={r().checklist}
-          />
-        )}
-      </If>
+      {(() => {
+        switch (kind()) {
+          case "assistant": {
+            const a = keepWhile(row, assistantRowOf);
+            return (
+              <AssistantRow
+                id={a().id}
+                threadId={a().threadId}
+                text={a().text}
+                streaming={a().streaming}
+                commentary={a().commentary}
+                end={a().end}
+              />
+            );
+          }
+          case "reasoning": {
+            const r = keepWhile(row, reasoningRowOf);
+            return <Reasoning id={r().id} text={r().text} streaming={r().streaming} />;
+          }
+          case "user": {
+            const r = keepWhile(row, (value) => {
+              const item = rowOf(value, "item");
+              return item && item.item.kind === "user_message" ? item : null;
+            });
+            return (
+              <ItemRow
+                item={r().item}
+                liveOutput={r().liveOutput}
+                end={r().end}
+                commentary={r().commentary}
+                steeredInto={r().steered ? r().turn : undefined}
+                approval={r().approval}
+                turn={r().turn}
+                steered={r().steered === true}
+              />
+            );
+          }
+          case "tool_call": {
+            const r = keepWhile(row, (value) => {
+              const item = rowOf(value, "item");
+              return item && item.item.kind === "tool_call" ? item : null;
+            });
+            return (
+              <ItemRow
+                item={r().item}
+                liveOutput={r().liveOutput}
+                end={r().end}
+                commentary={r().commentary}
+                steeredInto={r().steered ? r().turn : undefined}
+                approval={r().approval}
+                turn={r().turn}
+                steered={r().steered === true}
+              />
+            );
+          }
+          case "live": {
+            const r = keepWhile(row, (value) => rowOf(value, "live"));
+            return <LiveRow live={r().live} />;
+          }
+          case "request": {
+            const r = keepWhile(row, (value) => rowOf(value, "request"));
+            return (
+              <Each of={[r().key]} key={(key) => key}>
+                {() => <RequestCard record={r().request} />}
+              </Each>
+            );
+          }
+          case "turnEnd": {
+            const r = keepWhile(row, (value) => rowOf(value, "turnEnd"));
+            return <TurnEnd turn={r().turn} />;
+          }
+          case "divider":
+            return <Divider />;
+          case "switch": {
+            const r = keepWhile(row, (value) => rowOf(value, "switch"));
+            return <SwitchNotice turn={r().turn} from={r().from} otherConversation={r().otherConversation} />;
+          }
+          case "guest": {
+            const r = keepWhile(row, (value) => rowOf(value, "guest"));
+            return <GuestHeader turn={r().turn} />;
+          }
+          case "task": {
+            const r = keepWhile(row, (value) => rowOf(value, "task"));
+            return <DelegationBlock task={r().task} />;
+          }
+          case "waiting": {
+            const r = keepWhile(row, (value) => rowOf(value, "waiting"));
+            return <WaitingDelegationsRow count={r().count} />;
+          }
+          case "thinking": {
+            const r = keepWhile(row, (value) => rowOf(value, "thinking"));
+            return (
+              <If when={r().turn}>
+                <Thinking />
+              </If>
+            );
+          }
+          case "queued": {
+            const r = keepWhile(row, (value) => rowOf(value, "queued"));
+            return <QueuedMessage entry={r().entry} status={r().status} />;
+          }
+          case "queueHeld": {
+            const r = keepWhile(row, (value) => rowOf(value, "queueHeld"));
+            return <QueueHeld threadId={r().threadId} held={r().held} />;
+          }
+          case "tools": {
+            const r = keepWhile(row, (value) => rowOf(value, "tools"));
+            return <ToolGroup rows={r().rows} summary={r().summary} outcomes={r().outcomes} />;
+          }
+          case "episode": {
+            const r = keepWhile(row, (value) => rowOf(value, "episode"));
+            return (
+              <EpisodeRow
+                threadId={props.threadId}
+                episodeId={r().episodeId}
+                live={r().live}
+                spinning={r().spinning}
+                summary={r().summary}
+                liveActivity={r().liveActivity}
+                outcomes={r().outcomes}
+                steps={r().steps}
+                images={r().images}
+                innerKeys={r().innerKeys}
+                checklists={r().checklists}
+                checklistFailed={r().checklistFailed}
+                revealTarget={props.revealTarget}
+                renderSwitch={(turn, from, otherConversation) => (
+                  <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
+                )}
+              />
+            );
+          }
+          case "checklistSnapshot": {
+            const r = keepWhile(row, (value) => rowOf(value, "checklistSnapshot"));
+            return (
+              <ChecklistSnapshotRow
+                turnId={r().turnId}
+                summary={r().summary}
+                failedLabel={r().failedLabel}
+                checklist={r().checklist}
+              />
+            );
+          }
+        }
+      })()}
     </View>
   );
 }
@@ -393,7 +529,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const threadId = props.threadId;
     untracked(() => openConversation(threadId));
   });
-  const load = computed<ConversationLoad | undefined>((previous: ConversationLoad | undefined) =>
+  const load = computed<ConversationLoad | undefined>((previous) =>
     active() ? conversations().get(props.threadId) : previous,
   );
   const failure = () => {
@@ -404,35 +540,51 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const current = load();
     return current?.status === "ready" ? current.state : null;
   });
-  const rows = computed<ConversationRow[]>((previous: ConversationRow[] | undefined) => {
+  const threadTasks = computed<readonly Task[]>((previous) => {
     if (!active()) return previous ?? [];
+    const next: Task[] = [];
+    for (const task of orchestration().tasks.values()) {
+      if (task.requesterThreadId === props.threadId) next.push(task);
+    }
+    if (previous && previous.length === next.length && next.every((task, index) => task === previous[index])) {
+      return previous;
+    }
+    return next;
+  });
+  const rowSource = computed<MessageRowSnapshot>((previous) => {
+    if (!active()) return previous ?? EMPTY_ROW_SNAPSHOT;
     const current = state();
-    if (!current) return [];
+    if (!current) return EMPTY_ROW_SNAPSHOT;
     liveVersion();
     const o = orchestration();
-    const { entries, memo } = rowCache.get(current);
+    const { entries, source } = rowCache.get(current);
+    const tasks = threadTasks();
     const pending = o.pendingRequests.get(props.threadId);
     const queue = o.queues.get(props.threadId);
     const clearPending = o.threads.get(props.threadId)?.contextClearPending === true;
-    return memo(
-      [current, o.tasks, pending, queue, clearPending, activeLocale()],
+    return source(
+      [current, tasks, pending, queue, clearPending, activeLocale()],
       current,
       () => ({
         state: current,
         entries,
-        tasks: [...o.tasks.values()].filter((task) => task.requesterThreadId === props.threadId),
+        tasks,
         pending: pending ?? [],
         clearPending,
         queue: queue ?? [],
+        labelOptions: EPISODE_LABEL_OPTIONS,
       }),
-      [...liveItems.values()],
+      liveItemsOf(props.threadId),
     );
   });
+  const rows = () => rowSource().rows;
 
   // ⌘F: find in the currently visible text of the loaded conversation, newest match first. Collapsed
   // work sections, tool outputs, and reasoning bodies are skipped unless manually expanded by the user.
   let list: ListRef | undefined;
-  const finding = signal<{ query: string; at: number } | null>(null);
+  let revealSeq = 0;
+  const nextRevealSeq = () => ++revealSeq;
+  const finding = signal<{ query: string; at: number; seq: number } | null>(null);
   const findVisibility: FindVisibility = {
     isEpisodeOpen: isEpisodeExpanded,
     isToolsOpen: isToolsExpanded,
@@ -459,13 +611,23 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const index = matches()[at];
     return index === undefined ? null : (rows()[index]?.key ?? null);
   };
+  const foundEpisodeTarget = computed<{ rowKey: string; target: EpisodeRevealTarget } | null>(() => {
+    const f = finding();
+    const at = activeAt();
+    if (!f || at === null) return null;
+    const index = matches()[at];
+    const row = index === undefined ? undefined : rows()[index];
+    if (!row || row.kind !== "episode") return null;
+    const key = findEpisodeMatchKey(row, f.query, findVisibility);
+    return key === null ? null : { rowKey: row.key, target: { key, seq: f.seq } };
+  });
   const go = (step: number) => {
     const f = finding();
     const n = matches().length;
     if (!f || n === 0) return;
     const current = Math.min(f.at, n - 1);
     const at = (current + step + n) % n;
-    finding.set({ ...f, at });
+    finding.set({ ...f, at, seq: nextRevealSeq() });
     list?.scrollToIndex({ index: matches()[at]!, animated: false, viewPosition: 0.5 });
   };
   // ⌘F and Esc reach the find bar through the pane router (`panes.ts`): the side panel's bar is not the main one's.
@@ -481,7 +643,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       untracked(() => props.pane),
       {
         find: () => {
-          if (untracked(finding) === null) finding.set({ query: "", at: 0 });
+          if (untracked(finding) === null) finding.set({ query: "", at: 0, seq: nextRevealSeq() });
           else findField?.focus();
         },
         findOpen: () => finding() !== null,
@@ -531,6 +693,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const isFar = distance > FAR;
     if (isFar !== untracked(far)) far.set(isFar);
   };
+  const onPrefetch = ({ first, last }: { first: number; last: number }) => {
+    if (!untracked(active)) return;
+    for (const text of collectPrefetchMarkdown(untracked(rowSource), first, last)) {
+      if (!hasCachedMarkdownDocument(text, true)) cachedMarkdownDocument(text, true);
+    }
+  };
   // Something new came while the user read further up: the way back says so. A new message, reply, request or
   // delegation is new; a reply growing, calls folding into one row and what waits in the queue are not.
   // Older pages loading at the top are not new: only a message that comes after the end there was (`newMessageSince`).
@@ -565,6 +733,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // message is in, then it scrolls into view and is highlighted a moment. A failure or a target not there stops it;
   // the Tab says so for a block, the bar over the conversation for a message.
   const highlighted = signal<string | null>(null);
+  const locatedEpisodeTarget = signal<{ rowKey: string; target: EpisodeRevealTarget } | null>(null);
   let unhighlight: ReturnType<typeof setTimeout> | null = null;
   let scroll: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
@@ -573,6 +742,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     clearTimeout(scroll);
     if (unhighlight) clearTimeout(unhighlight);
     highlighted.set(null);
+    locatedEpisodeTarget.set(null);
   };
   let opened = false;
   effect(() => {
@@ -581,8 +751,9 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       cancelLocate();
       invalidateFileMenu();
     });
-    // New lists already use initialScrollAtEnd. Only a retained main list needs a reset.
-    if (opened && untracked(locating)?.threadId !== props.threadId) {
+    // New lists already use initialScrollAtEnd. Only a retained main list resets to the end on revisit;
+    // retained side/child tabs keep their live reading position across tab switches.
+    if (props.pane === "main" && opened && untracked(locating)?.threadId !== props.threadId) {
       away.set(false);
       far.set(false);
       list?.scrollToEnd({ animated: false });
@@ -611,7 +782,15 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           true,
         );
       highlighted.set(matched.key);
-      unhighlight = setTimeout(() => highlighted.set(null), 2000);
+      locatedEpisodeTarget.set(
+        matched.kind === "episode" && key !== matched.key
+          ? { rowKey: matched.key, target: { key, seq: nextRevealSeq() } }
+          : null,
+      );
+      unhighlight = setTimeout(() => {
+        highlighted.set(null);
+        locatedEpisodeTarget.set(null);
+      }, 2000);
       // After the list has the pages just loaded.
       const mine = generation;
       scroll = setTimeout(() => {
@@ -670,7 +849,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
               older={older()}
               onRetry={() => void loadOlder(props.threadId)}
               onQuery={(query) => {
-                finding.set({ query, at: 0 });
+                finding.set({ query, at: 0, seq: nextRevealSeq() });
                 const first = newestFirst(query)[0];
                 if (first !== undefined) list?.scrollToIndex({ index: first, animated: false, viewPosition: 0.5 });
               }}
@@ -681,14 +860,16 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         </If>
         <List
           ref={(node) => (list = node)}
-          each={rows()}
+          each={rowSource()}
           keyExtractor={(row) => row.key}
           estimatedItemSize={200}
           class="flex-1"
           contentClass="py-4"
           initialScrollAtEnd
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN }}
+          scrollEventThrottle={50}
           onScroll={onScroll}
+          onPrefetch={onPrefetch}
           onLoadMoreAtStart={() => {
             if (active()) void loadOlder(props.threadId);
           }}
@@ -699,13 +880,24 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           }
           header={<OlderStatus threadId={props.threadId} />}
         >
-          {(row) => (
-            <Row
-              threadId={props.threadId}
-              row={row()}
-              found={row().key === foundKey() || row().key === highlighted()}
-            />
-          )}
+          {(row) => {
+            const revealTarget = () => {
+              const rowKey = row().key;
+              const loc = locatedEpisodeTarget();
+              if (loc?.rowKey === rowKey) return loc.target;
+              const found = foundEpisodeTarget();
+              if (found?.rowKey === rowKey) return found.target;
+              return null;
+            };
+            return (
+              <Row
+                threadId={props.threadId}
+                row={row()}
+                found={row().key === foundKey() || row().key === highlighted()}
+                revealTarget={revealTarget()}
+              />
+            );
+          }}
         </List>
         <BackToEnd shown={showBack()} fresh={fresh()} onPress={() => list?.scrollToEnd({ animated: false })} />
       </If>
@@ -804,9 +996,7 @@ function FindBar(props: {
         class={`w-14 text-center ${uiText("xs")} ${props.older.state === "failed" ? "text-destructive" : "text-faint"}`}
         tooltip={
           props.older.state === "failed" ? (
-            <Text class={`${uiFont()} ${uiText("xs")}`}>
-              {t("messageList.olderLoadFailed", { error: props.older.error })}
-            </Text>
+            <TooltipText text={t("messageList.olderLoadFailed", { error: props.older.error })} />
           ) : undefined
         }
       >

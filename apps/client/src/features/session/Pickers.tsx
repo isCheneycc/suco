@@ -41,6 +41,7 @@ import {
   PopupMenu,
   PopupPanel,
   ProviderIcon,
+  TooltipText,
   useSkeletonPulse,
 } from "../../components/index.ts";
 import { openSettings } from "../settings/actions.ts";
@@ -252,7 +253,7 @@ export function withModel(
   model: string,
   liveOnly = false,
   preview?: { effort?: Effort; speed?: string | null; cyber?: string | null },
-  options?: { hideEffort?: boolean; independentEffort?: boolean },
+  options?: { independentEffort?: boolean },
 ): ModelSelection | null {
   const snapshots = liveOnly ? liveActiveProviders() : activeProviders();
   const next = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
@@ -263,26 +264,6 @@ export function withModel(
   const currentEffort =
     s.effort ?? effectiveDefaultFor(s.provider, currentInfo, s.model, overrides ?? {}, independentEffort).effort;
   const carried = carrySelection(s, provider, model, next, providerCapabilities(provider, snapshots).ultracode);
-  if (options?.hideEffort) {
-    let speed = carried.speed;
-    if (
-      preview?.speed !== undefined &&
-      (preview.speed === null || next.speeds.some((x) => x.id === preview.speed && x.available !== false))
-    ) {
-      speed = preview.speed;
-    }
-    let cyber = carried.cyber;
-    if (preview?.cyber !== undefined) {
-      const allowed = visibleCyberPrograms(next.cyberPrograms);
-      if (preview.cyber !== null && allowed.includes(preview.cyber)) cyber = preview.cyber;
-    }
-    return {
-      ...carried,
-      effort: null,
-      speed,
-      ...(cyber !== undefined ? { cyber } : {}),
-    };
-  }
   const targetDefault = effectiveDefaultFor(provider, next, model, overrides ?? {}, independentEffort).effort;
   const switched = resolveModelSwitchEffort({
     fromProvider: s.provider,
@@ -531,19 +512,19 @@ function EffortSlider(props: {
     orb1Phase.set(0);
     orb2Phase.set(0);
     const silkLoop = Animated.loop(
-      Animated.timing(silkPhase, { toValue: 1, duration: EFFORT_SILK_DURATION_MS, easing: "linear" }),
+      Animated.timing(silkPhase, { toValue: 1, duration: EFFORT_SILK_DURATION_MS, easing: "linear", frameRate: 30 }),
       { resetBeforeIteration: true },
     );
     const orb1Loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(orb1Phase, { toValue: 1, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut" }),
-        Animated.timing(orb1Phase, { toValue: 0, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut" }),
+        Animated.timing(orb1Phase, { toValue: 1, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut", frameRate: 30 }),
+        Animated.timing(orb1Phase, { toValue: 0, duration: EFFORT_ORB1_HALF_MS, easing: "easeInOut", frameRate: 30 }),
       ]),
     );
     const orb2Loop = Animated.loop(
       Animated.sequence([
-        Animated.timing(orb2Phase, { toValue: 1, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut" }),
-        Animated.timing(orb2Phase, { toValue: 0, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut" }),
+        Animated.timing(orb2Phase, { toValue: 1, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut", frameRate: 30 }),
+        Animated.timing(orb2Phase, { toValue: 0, duration: EFFORT_ORB2_HALF_MS, easing: "easeInOut", frameRate: 30 }),
       ]),
     );
     void silkLoop.start();
@@ -803,7 +784,7 @@ function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: 
               role="radio"
               selected={props.speed === tier().id}
               disabled={!tier().available}
-              tooltip={tier().reason}
+              tooltip={tier().reason ? <TooltipText text={tier().reason!} /> : undefined}
               onPress={() => props.onChoose(tier().id)}
               class={`rounded-md px-2 py-1 disabled:opacity-40 ${props.speed === tier().id ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
             >
@@ -902,12 +883,12 @@ export function ModelPicker(props: {
   align?: "start" | "end";
   /** Opens the menu each time it changes. */
   request?: ModelMenuRequest | null;
+  /** Resets open/transient state and isolates queued commits when reused across conversations or hidden. */
+  scopeKey?: string;
   /** Read live Host snapshots only (never SWR cache); used by Settings › 默认模型 (R2-3). */
   liveOnly?: boolean;
   /** Hide session-only capabilities (`cyber`, `ultracode`) that do not apply to one-off completions (e.g. titles). */
   hideExtendedCapabilities?: boolean;
-  /** Hide the reasoning effort slider and keep saved `effort: null` (used by Settings › 对话 › 默认模型). */
-  hideEffort?: boolean;
   /** Keep effort changes isolated from global per-provider conversation effort memory. */
   independentEffort?: boolean;
 }) {
@@ -922,6 +903,7 @@ export function ModelPicker(props: {
   let requestedSession = newPickerSession();
   const displayed = signal(requestedSession);
   let disposed = false;
+  let scopeEpoch = 0;
   let pending: Promise<unknown> | null = null;
   let chainSelection: ModelSelection | null = null;
   cleanup(() => {
@@ -932,15 +914,16 @@ export function ModelPicker(props: {
    * even before the Host's WS broadcast echoes back, while failed commits leave `chainSelection` untouched.
    */
   const enqueue = (build: (current: ModelSelection) => ModelSelection | null): Promise<CommitStatus> => {
+    const epoch = scopeEpoch;
     const run = async (): Promise<CommitStatus> => {
-      if (disposed) return "noop";
+      if (disposed || epoch !== scopeEpoch) return "noop";
       const base = chainSelection ?? props.selection;
       const next = build(base);
       if (!next) return "noop";
       try {
         const result = await props.onChange(next);
         if (result === false) return "failed";
-        chainSelection = next;
+        if (epoch === scopeEpoch) chainSelection = next;
         return "applied";
       } catch {
         return "failed";
@@ -989,11 +972,10 @@ export function ModelPicker(props: {
     let backfill: { provider: ProviderId; effort: Effort } | null = null;
     void enqueue((current) => {
       const next = withModel(current, provider, model, liveOnly(), preview, {
-        hideEffort: props.hideEffort,
         independentEffort: props.independentEffort,
       });
       if (next) {
-        if (!props.hideEffort && !props.independentEffort) {
+        if (!props.independentEffort) {
           const snapshots = liveOnly() ? liveActiveProviders() : activeProviders();
           const entry = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
           const overrides = untracked(() => orchestration().settings.effortOverrides);
@@ -1018,7 +1000,7 @@ export function ModelPicker(props: {
       }
       return next;
     }).then((status) => {
-      if (status === "applied" && backfill && !props.independentEffort && !props.hideEffort) {
+      if (status === "applied" && backfill && !props.independentEffort) {
         rememberProviderEffortIfMissing(backfill.provider, backfill.effort);
       }
     });
@@ -1145,7 +1127,7 @@ export function ModelPicker(props: {
     return switched.effort ?? targetDefault().effort;
   };
   const targetCyberPrograms = () => visibleCyberPrograms(panelTarget()?.model.cyberPrograms);
-  const hasEffort = () => !props.hideEffort && (panelTarget()?.model.efforts.length ?? 0) > 0;
+  const hasEffort = () => (panelTarget()?.model.efforts.length ?? 0) > 0;
   const hasSpeeds = () => (panelTarget()?.model.speeds.length ?? 0) > 0;
   const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
   const hasUltracode = () => {
@@ -1169,6 +1151,20 @@ export function ModelPicker(props: {
     displayed.set(requestedSession);
     scrollPanel.set(false);
   };
+
+  let lastScope = untracked(() => props.scopeKey);
+  effect(() => {
+    const next = props.scopeKey;
+    if (next === lastScope) return;
+    lastScope = next;
+    scopeEpoch++;
+    pending = null;
+    chainSelection = null;
+    untracked(() => {
+      if (open()) open.set(false);
+      resetTransientState();
+    });
+  });
 
   effect(() => {
     if (props.request) setOpen(true);
@@ -1218,7 +1214,7 @@ export function ModelPicker(props: {
         <View class="flex-row items-center gap-1 px-1 py-0.5">
           <Button
             accessibilityLabel={t("picker.favorites")}
-            tooltip={t("picker.favorites")}
+            tooltip={<TooltipText text={t("picker.favorites")} />}
             role="tab"
             selected={resolvedTab() === FAVORITES_TAB}
             onPress={() => rememberModelPickerTab(FAVORITES_TAB)}
@@ -1240,7 +1236,7 @@ export function ModelPicker(props: {
               return (
                 <Button
                   accessibilityLabel={name()}
-                  tooltip={name()}
+                  tooltip={<TooltipText text={name()} />}
                   role="tab"
                   selected={selected()}
                   onPress={() => rememberModelPickerTab(snapshot().provider)}
@@ -1529,14 +1525,26 @@ export function PermissionPicker(props: {
   mode: PermissionMode;
   /** Which side of the trigger the menu opens on (default `"top"` for the bottom composer). */
   placement?: "top" | "bottom";
+  /** Closes an open menu when reused across conversations or hidden. */
+  scopeKey?: string;
   onChange: (mode: PermissionMode) => void;
 }) {
+  const open = signal(false);
+  let lastScope = untracked(() => props.scopeKey);
+  effect(() => {
+    const next = props.scopeKey;
+    if (next === lastScope) return;
+    lastScope = next;
+    if (untracked(open)) open.set(false);
+  });
   return (
     <PopupMenu
       label={t("picker.permissionMode")}
       placement={props.placement ?? "top"}
       wide
       preferredHeight={360}
+      open={open()}
+      onOpenChange={open.set}
       trigger={(bind) => (
         <PickerTrigger
           triggerRef={bind}

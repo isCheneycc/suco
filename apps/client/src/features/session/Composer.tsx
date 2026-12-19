@@ -2,7 +2,7 @@
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
 // above the box with edit, delete and "send now". Esc stops the turn; a stop the provider does not confirm shows a
 // notice with "force stop". Also includes the `/` `@` menus, history and resources.
-import { cleanup, Clipboard, effect, Scroll, type Signal, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, Scroll, type Signal, signal, Text, untracked, View } from "nsh";
 import {
   AlertDialog,
   Button as BaseButton,
@@ -44,8 +44,11 @@ import {
   validateMessageSkillMentions,
 } from "@suco/protocol";
 import { orderedEntries } from "../../stores/conversation.ts";
-import { conversations } from "../../stores/conversations.ts";
-import { Button, Icon, IconButton, PanelRow, PopupPanel, ProviderIcon } from "../../components/index.ts";
+import { conversations, conversationEpoch } from "../../stores/conversations.ts";
+import { mainLists, MAIN_LIST_SLOTS, type MainLists } from "../../stores/threadSwitch.ts";
+import { conversationId } from "../../stores/workbench.ts";
+import { workbenchOf } from "../../stores/workbenchState.ts";
+import { Button, Icon, IconButton, PanelRow, PopupPanel, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, liveSessions, orchestration, providers } from "../../stores/host.ts";
@@ -99,7 +102,6 @@ import {
   hasVisibleContent,
   holes,
   consumeWorktreeCommand,
-  isSlashCommand,
   type MarkdownCodec,
   MENU_LIMIT,
   type MenuEntry,
@@ -160,6 +162,7 @@ import type { StoredDraft } from "../../stores/drafts.ts";
 import { draftStore, flushDrafts, HOME_DRAFT_KEY, threadDraftKey } from "../../platform/drafts.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { modalOpen } from "../../platform/modals.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
 import { ComposerSend, createDraftRevision } from "../../stores/composerSend.ts";
 import {
@@ -487,6 +490,7 @@ const editors = new Map<
   ComposerKey,
   {
     editor: RichEditorSession;
+    visible: () => boolean;
     syncStored: () => void;
     captureEdit: () => void;
     recordEdit: () => void;
@@ -657,7 +661,7 @@ export const canNameModels = (thread: Thread | null) =>
  */
 export function insertModelTag(threadId: string | null, tag: ComposerTag): boolean {
   const shown = editors.get(threadId ?? HOME);
-  if (!shown) return false;
+  if (!shown || !untracked(shown.visible)) return false;
   shown.editor.focus();
   const inserted = shown.editor.insertContent([tagClipboard.bind(tagNode(tag)), { type: "text", text: " " }]);
   if (inserted) shown.recordEdit();
@@ -666,7 +670,8 @@ export function insertModelTag(threadId: string | null, tag: ComposerTag): boole
 
 /** Gives the composer of `threadId` (`null`: the home page's) the focus, when it is shown. */
 export function focusComposer(threadId: string | null): void {
-  editors.get(threadId ?? HOME)?.editor.focus();
+  const shown = editors.get(threadId ?? HOME);
+  if (shown && untracked(shown.visible)) shown.editor.focus();
 }
 
 /**
@@ -675,7 +680,8 @@ export function focusComposer(threadId: string | null): void {
  */
 export function followUpWith(threadId: string, model: ModelSelection): void {
   setTurnOverride(threadId, model);
-  editors.get(threadId)?.editor.focus();
+  const shown = editors.get(threadId);
+  if (shown && untracked(shown.visible)) shown.editor.focus();
 }
 
 function startSend(key: ComposerKey, rev: number | null) {
@@ -911,7 +917,7 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
         <If when={parts().detail}>{(detail) => <Text class={`${uiText(13)} text-primary/60`}>{detail()}</Text>}</If>
         <BaseButton
           accessibilityLabel={t("composer.cancelTurnOverride")}
-          tooltip={t("composer.cancelTurnOverride")}
+          tooltip={<TooltipText text={t("composer.cancelTurnOverride")} />}
           onPress={props.onCancel}
           class="group h-5 w-5 items-center justify-center rounded-full hover:bg-primary/15"
         >
@@ -922,97 +928,473 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
   );
 }
 
-/** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
-export function Composer(props: { thread: Thread | null; pane?: Pane }) {
-  const home: HomeChoices = { model: signal(null), mode: signal(null) };
-  // setContent is undoable in NSH. Never reuse a dirty editor for another thread.
-  // Keep one unused editor ready per pane, outside the switching path. A burst
-  // of switches falls back to synchronous creation and only schedules one refill.
-  let spare: { source: boolean; bind: ReturnType<typeof prepareEditor> } | undefined;
-  let refill: ReturnType<typeof setTimeout> | undefined;
-  const takeEditor = (source: boolean) => {
-    const bind = spare?.source === source ? spare.bind : prepareEditor(source);
-    spare = undefined;
-    if (props.thread) {
-      clearTimeout(refill);
-      refill = setTimeout(() => {
-        spare = { source, bind: prepareEditor(source) };
-      }, 100);
-    }
-    return bind;
-  };
-  cleanup(() => {
-    clearTimeout(refill);
-    void flushDrafts();
-  });
-  return (
-    <View class={`mx-auto w-full ${conversationWidthClass()} gap-1.5 px-6 pb-4`}>
-      <ComposerDock thread={props.thread} pane={props.pane ?? "main"} />
-      {/* Scope native listeners, transient menus, pickers and async callbacks to one draft. */}
-      <Each of={[props.thread]} key={(thread) => thread?.id ?? HOME}>
-        {(thread) => (
-          <If
-            when={composerSource()}
-            else={
-              <ComposerBox
-                thread={thread()}
-                pane={props.pane ?? "main"}
-                source={false}
-                home={home}
-                takeEditor={takeEditor}
-              />
-            }
-          >
-            <ComposerBox thread={thread()} pane={props.pane ?? "main"} source home={home} takeEditor={takeEditor} />
-          </If>
-        )}
-      </Each>
-    </View>
-  );
+interface ComposerSessionHandle {
+  submit: (steer?: boolean) => Promise<void>;
+  typeAt: () => void;
+  focus: () => void;
+  blur: () => void;
+  empty: () => boolean;
+  hasText: () => boolean;
 }
 
-/** The composer's box in one view: formatted Markdown, or its source (`source`). */
-function ComposerBox(props: {
-  thread: Thread | null;
-  pane: Pane;
-  source: boolean;
-  home: HomeChoices;
-  takeEditor: (source: boolean) => ReturnType<typeof prepareEditor>;
-}) {
-  const key: ComposerKey = props.thread?.id ?? HOME;
-  const pane = untracked(() => props.pane);
-  const source = untracked(() => props.source);
-  const empty = signal(true);
+const MAIN_EDITOR_SLOTS = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => index);
+
+/** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
+export function Composer(props: { thread: Thread | null; pane?: Pane }) {
+  const pane = untracked(() => props.pane ?? "main");
+  const visible = contentVisible();
+  const home: HomeChoices = { model: signal(null), mode: signal(null) };
+  cleanup(() => {
+    void flushDrafts();
+  });
+
+  const key = (): ComposerKey => props.thread?.id ?? HOME;
+  const scopeKey = () => (visible() ? (props.thread?.id ?? "__home__") : "__hidden__");
+  const activeSession = signal<ComposerSessionHandle | null>(null);
+  const empty = () => activeSession()?.empty() ?? true;
   /** Whether the editor holds sendable text or tags (same source of truth as `submit()`). */
-  const hasText = signal(false);
-  /** What is typed is a slash command: it waits for the turn to end, never steers it. */
-  const slash = signal(false);
-  /** Monotonic revision counter bumped whenever the editor document changes. */
-  const docVersion = signal(0);
-  /** Whether the current composer draft contains any inline skill tags. */
-  const draftHasSkills = signal(false);
-  const homeModel = props.home.model;
-  const homeMode = props.home.mode;
+  const hasText = () => activeSession()?.hasText() ?? false;
+  const editorFocused = signal(false);
+  let lastFocusKey = untracked(key);
+  effect(() => {
+    const next = key();
+    if (next !== lastFocusKey) {
+      lastFocusKey = next;
+      untracked(() => editorFocused.set(false));
+    }
+  });
+
   const running = () => (props.thread ? orchestration().activeTurns.has(props.thread.id) : false);
   // Withdraw a cached manual home choice as soon as live detection rejects or settings disables its provider (R2-2).
   effect(() => {
     if (props.thread) return;
-    const chosen = homeModel();
+    const chosen = home.model();
     if (!chosen) return;
     if (isProviderRejectedByLive(chosen.provider, providers(), orchestration().settings.disabledProviders)) {
-      homeModel.set(null);
+      home.model.set(null);
     }
   });
   /** The default model, while its provider is ready; else the first ready provider's default. */
-  const selection = () => props.thread?.model ?? resolvedHomeModel(homeModel());
+  const selection = () => props.thread?.model ?? resolvedHomeModel(home.model());
   const mode = (): PermissionMode => {
     if (props.thread) return props.thread.permissionMode;
     const { providerPermissionModes, defaultPermissionMode } = orchestration().settings;
     const provider = selection()?.provider;
-    return homeMode() ?? providerPermissionOverride(providerPermissionModes, provider) ?? defaultPermissionMode;
+    return home.mode() ?? providerPermissionOverride(providerPermissionModes, provider) ?? defaultPermissionMode;
   };
+  const sending = () => pendingSends().has(key());
+  const branch = useComposerBranch(() => props.thread, sending);
+
+  // Reply suggestion: grey placeholder text in an empty composer once the turn is over. Typing
+  // dismisses it for good; Tab or → fills it in without sending. A turn undone takes its suggestion with it.
+  const dismissed = signal<string | null>(null);
+  let lastDismissKey = untracked(key);
+  effect(() => {
+    const next = key();
+    if (next !== lastDismissKey) {
+      lastDismissKey = next;
+      untracked(() => dismissed.set(null));
+    }
+  });
+  const suggestion = () => {
+    if (!props.thread || running()) return null;
+    const s = liveSessions().get(props.thread.id)?.suggestion;
+    if (!s || dismissed() === s.turnId) return null;
+    const loaded = conversations().get(props.thread.id);
+    if (loaded?.status === "ready" && (loaded.state.turns.get(s.turnId)?.undoneAt ?? null) !== null) return null;
+    return s;
+  };
+  const shownSuggestion = () => (empty() ? (suggestion()?.text ?? null) : null);
+
+  /** Tasks this conversation delegated that still run: stopping it stops them too. */
+  const tasksRunning = () =>
+    props.thread !== null &&
+    [...orchestration().tasks.values()].some(
+      (task) =>
+        task.requesterThreadId === props.thread?.id &&
+        (task.status === "running" || task.status === "pending_approval"),
+    );
+  const stop = () => {
+    const thread = untracked(() => props.thread);
+    if (!thread) return;
+    if (
+      untracked(running) ? !orchestration().activeTurns.get(thread.id)?.interruptRequestedAt : untracked(tasksRunning)
+    ) {
+      void interruptTurn(thread.id);
+    }
+  };
+  /**
+   * Esc: in the side panel it stops that conversation's own turn alone, never the tasks it delegated (its stop
+   * button still stops them all); in the main view as the stop button does.
+   */
+  const escapeStop = () => {
+    if (pane !== "side") return stop();
+    const thread = untracked(() => props.thread);
+    if (thread && untracked(running) && !orchestration().activeTurns.get(thread.id)?.interruptRequestedAt) {
+      void interruptTurnOnly(thread.id);
+    }
+  };
+
+  const changeModel = (next: ModelSelection): void | Promise<boolean> => {
+    const thread = untracked(() => props.thread);
+    if (thread) {
+      // The model set for the next message alone, once the conversation's own: nothing left to set. Only once the
+      // switch went through: a failed one keeps it.
+      const threadId = thread.id;
+      const record = turnOverrides().get(threadId) ?? null;
+      const becomesOwn = record !== null && turnOverrideFor(next, record.model) === null;
+      return setModel(threadId, next).then((ok) => {
+        if (ok && becomesOwn) consumeTurnOverride(threadId, record);
+        return ok;
+      });
+    }
+    home.model.set(next);
+  };
+  /** From the menu and ⇧Tab alike: full access always comes with its warning. */
+  const changeMode = (next: PermissionMode) => {
+    if (next === "full") showToast(t("composer.fullAccessToast"));
+    const thread = untracked(() => props.thread);
+    if (thread) void setPermissionMode(thread.id, next);
+    else home.mode.set(next);
+  };
+
+  const hasDraft = () => hasText() || attachmentsOf(key()).length > 0;
+  const showStop = () => !hasDraft() && (running() || tasksRunning());
+  const sendDisabled = () => !hasDraft() || sending();
+  const actionLabel = () =>
+    showStop()
+      ? running()
+        ? t("composer.stop")
+        : t("composer.stopAllTasks")
+      : running()
+        ? t("composer.enqueue")
+        : t("composer.send");
+
+  /** ⌘/ opens the model menu. */
+  const menuRequest = signal<ModelMenuRequest | null>(null);
+  const openModelMenu = () => {
+    menuRequest.set({ seq: (untracked(menuRequest)?.seq ?? 0) + 1 });
+  };
+  const menuKeys = {
+    modelMenu: openModelMenu,
+  };
+  effect(() => {
+    void scopeKey();
+    untracked(() => menuRequest.set(null));
+  });
+  // Esc (stop: its key is fixed, it closes menus and dialogs too), the permission key, ⌘L and the model menu reach
+  // the composer of the pane with the focus through the pane router (`panes.ts`), as the user set them.
+  effect(() => {
+    if (!visible()) {
+      untracked(() => {
+        editorFocused.set(false);
+        activeSession()?.blur();
+      });
+      return;
+    }
+    registerPaneComposer(pane, {
+      editorFocused,
+      stop: escapeStop,
+      cycleMode: () => changeMode(nextPermissionMode(untracked(mode))),
+      focus: () => untracked(activeSession)?.focus(),
+      ...menuKeys,
+    });
+  });
+  // Global summon and the like ask for the focus: the composer of the pane with the keys takes it.
+  let focusSeen = untracked(composerFocusRequest);
+  effect(() => {
+    const request = composerFocusRequest();
+    if (request === focusSeen) return;
+    focusSeen = request;
+    untracked(() => {
+      if (visible() && currentPane() === pane) activeSession()?.focus();
+    });
+  });
+  // The editor keeps window shortcuts while focused (⌘B stays the editor's bold); take app-level keys here.
+  bindShortcuts(
+    {
+      newChat: openHome,
+      settings: () => openSettings(),
+      palette: togglePalette,
+      rightPanel: toggleRightPanel,
+    },
+    { when: "always", overFocused: true },
+    () => visible() && editorFocused(),
+  );
+  bindShortcuts(
+    {
+      quota: () => quotaOpen.set(!quotaOpen()),
+      ...menuKeys,
+    },
+    { when: "always", overFocused: true },
+    () => visible() && editorFocused() && currentPane() === pane && !modalOpen(),
+  );
+  // Another permission key than ⇧Tab (it needs ⌘, ⌃ or ⌥, so no input method composes with it) reaches this
+  // conversation from the editor too.
+  bindShortcuts(
+    { permission: () => dispatchPaneKey(pane, "permission") },
+    { when: "always", overFocused: true },
+    () => visible() && editorFocused() && shortcuts().permission !== PERMISSION_EDITOR_KEY,
+  );
+
+  const blockingHint = () => (running() ? blockingPromptComposerHint(props.thread?.id ?? null, pane) : null);
+  const softYield = () => blockingHint() !== null && shownSuggestion() === null && !editorFocused();
+
+  // Retain up to 3 active main-pane RichEditor slots (matching MainMessages's 3-slot LRU) using native
+  // `display: none` so switching among recent threads avoids tearing down/remounting ProseMirror and
+  // preserves each thread's undo history. Never retain a thread concurrently open in the active workbench.
+  const mainSlots = computed<MainLists | null>((previous) => {
+    const current = props.thread;
+    if (pane !== "main" || !current) return null;
+    const ownerStack = workbenchOf(current.id);
+    return mainLists(previous ?? undefined, current, conversationEpoch(), (id, createdAt) => {
+      if (orchestration().threads.get(id)?.createdAt !== createdAt || !conversations().has(id)) return false;
+      if (ownerStack?.open && ownerStack.tabs.some((tab) => conversationId(tab) === id)) return false;
+      return true;
+    });
+  });
+
+  const bindSession = (handle: ComposerSessionHandle) => {
+    activeSession.set(handle);
+    return () => {
+      if (untracked(activeSession) === handle) {
+        activeSession.set(null);
+        editorFocused.set(false);
+      }
+    };
+  };
+
+  const renderSlot = (
+    slot: () => { thread: Thread | null; source: boolean },
+    selected: () => boolean,
+    slotVisible: () => boolean,
+  ) => (
+    <ComposerEditorSlot
+      thread={slot().thread}
+      pane={pane}
+      source={slot().source}
+      selected={selected}
+      visible={slotVisible}
+      branch={branch}
+      selection={selection}
+      mode={mode}
+      changeModel={changeModel}
+      suggestion={suggestion}
+      shownSuggestion={shownSuggestion}
+      dismissSuggestion={(turnId) => dismissed.set(turnId)}
+      softYield={softYield}
+      blockingHint={blockingHint}
+      onFocus={() => {
+        if (untracked(slotVisible)) editorFocused.set(true);
+      }}
+      onBlur={() => {
+        if (untracked(selected)) editorFocused.set(false);
+      }}
+      onSession={bindSession}
+    />
+  );
+
+  return (
+    <View class={`mx-auto w-full ${conversationWidthClass()} gap-1.5 px-6 pb-4`}>
+      <ComposerDock thread={props.thread} pane={pane} />
+      <View class="gap-1.5">
+        <View
+          class={`relative gap-1 rounded-[18px] border bg-card px-3 pb-2 pt-2.5 ${
+            softYield() ? "border-border/60" : "border-border"
+          }`}
+          style={{ boxShadow: softYield() ? "0 1px 4px rgba(0, 0, 0, 0.02)" : "0 2px 10px rgba(0, 0, 0, 0.04)" }}
+          onFileDrop={(e) => {
+            const targetKey = key();
+            for (const uri of e.uris) addLocalFile(targetKey, uri);
+          }}
+        >
+          <If when={props.thread ? turnOverrideOf(props.thread) : null}>
+            {(model) => (
+              <TurnModelTag model={model()} onCancel={() => props.thread && setTurnOverride(props.thread.id, null)} />
+            )}
+          </If>
+          <ComposerImages composerKey={key()} />
+          <AttachmentBar composerKey={key()} />
+          <If
+            when={pane === "main" && props.thread !== null}
+            else={
+              <Each
+                of={[{ thread: props.thread, source: composerSource() }]}
+                key={({ thread, source }) => `${thread?.id ?? "__home__"}\0${source ? "1" : "0"}`}
+              >
+                {(slot) => renderSlot(slot, () => true, visible)}
+              </Each>
+            }
+          >
+            <Each of={MAIN_EDITOR_SLOTS}>
+              {(index) => {
+                const slotEntry = () => {
+                  const lists = mainSlots();
+                  const entry = lists?.slots[index()] ?? null;
+                  if (!entry) return null;
+                  const thread = orchestration().threads.get(entry.id);
+                  if (!thread || thread.createdAt !== entry.createdAt) return null;
+                  return { thread, source: composerSource(), epoch: entry.epoch };
+                };
+                const selected = computed(() => mainSlots()?.active === index());
+                const slotVisible = computed(() => visible() && selected());
+                return (
+                  <View
+                    class="min-w-0 gap-1"
+                    accessibilityElementsHidden={!selected()}
+                    // Explicit `display: "flex"` defaults to row in NSH (unlike omitted display -> column); keep column
+                    // so the editor stretches full width, wraps text inside the card, and stacks banners above it.
+                    style={{ display: selected() ? "flex" : "none", flexDirection: "column" }}
+                  >
+                    <Each
+                      of={slotEntry() ? [slotEntry()!] : []}
+                      key={(s) => `${s.thread.id}\0${s.thread.createdAt}\0${s.source ? "1" : "0"}\0${s.epoch}`}
+                    >
+                      {(slot) => renderSlot(slot, selected, slotVisible)}
+                    </Each>
+                  </View>
+                );
+              }}
+            </Each>
+          </If>
+          <View class="flex-row items-center gap-1">
+            <IconButton
+              icon="attach"
+              label={t("composer.addAttachment")}
+              size="sm"
+              onPress={() => void pickAttachments(key())}
+            />
+            <IconButton
+              icon="at"
+              label={props.thread?.origin === "side" ? t("composer.mentionFile") : t("composer.mentionModelOrFile")}
+              size="sm"
+              onPress={() => untracked(activeSession)?.typeAt()}
+            />
+            <View class="flex-1" />
+            {/* The model next to send: what the message goes to. */}
+            <View class="mr-1 min-w-0 shrink">
+              <If
+                when={selection()}
+                else={
+                  <If when={modelCatalogLoading()}>
+                    <ModelPickerSkeleton />
+                  </If>
+                }
+              >
+                {(s) => (
+                  <ModelPicker
+                    selection={s()}
+                    scopeKey={scopeKey()}
+                    placement={props.thread ? "top" : "bottom"}
+                    align="end"
+                    onChange={changeModel}
+                    request={menuRequest()}
+                  />
+                )}
+              </If>
+            </View>
+            {/* Single adaptive action button: Stop while running (or delegated tasks running) with an empty draft; Send /
+              Queue as soon as there is text or resources. Esc still stops at any time. One button, so switching
+              crossfades its fill and mark in place instead of swapping buttons. */}
+            <BaseButton
+              accessibilityLabel={actionLabel()}
+              tooltip={showStop() || running() ? <TooltipText text={actionLabel()} /> : undefined}
+              disabled={!showStop() && sendDisabled()}
+              onPress={() => {
+                if (!showStop()) void untracked(activeSession)?.submit();
+                else if (!running()) stop();
+                else if (props.thread) void interruptTurn(props.thread.id);
+              }}
+              class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-action hover:bg-action-hover"}`}
+            >
+              <View
+                class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? ACTION_MARK_HIDDEN : ""}`}
+              >
+                <Icon
+                  name="send"
+                  size={16}
+                  class={sendDisabled() ? "text-muted-foreground" : "text-action-foreground"}
+                />
+              </View>
+              <View
+                class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}
+              >
+                <View class="h-[9px] w-[9px] rounded-[2px] bg-background" />
+              </View>
+            </BaseButton>
+          </View>
+        </View>
+        <View class="min-w-0 flex-row items-center gap-1 px-1">
+          <WorkspaceContext control={branch} />
+          <PermissionPicker
+            mode={mode()}
+            scopeKey={scopeKey()}
+            placement={props.thread ? "top" : "bottom"}
+            onChange={changeMode}
+          />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function jsonEquals(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!jsonEquals(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) {
+    if (!Object.hasOwn(b, k) || !jsonEquals((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** The editor slot bound to one draft/mode: owns the RichEditor session, menus, draft persistence and skill status banner. */
+function ComposerEditorSlot(props: {
+  thread: Thread | null;
+  pane: Pane;
+  source: boolean;
+  selected: () => boolean;
+  visible: () => boolean;
+  branch: ReturnType<typeof useComposerBranch>;
+  selection: () => ModelSelection | null;
+  mode: () => PermissionMode;
+  changeModel: (next: ModelSelection) => void | Promise<boolean>;
+  suggestion: () => { turnId: string; text: string } | null;
+  shownSuggestion: () => string | null;
+  dismissSuggestion: (turnId: string) => void;
+  softYield: () => boolean;
+  blockingHint: () => string | null;
+  onFocus: () => void;
+  onBlur: () => void;
+  onSession: (handle: ComposerSessionHandle) => () => void;
+}) {
+  const key: ComposerKey = untracked(() => props.thread?.id ?? HOME);
+  const pane = untracked(() => props.pane);
+  const source = untracked(() => props.source);
+  const { branch, changeModel } = props;
+  const running = () => (props.thread ? orchestration().activeTurns.has(props.thread.id) : false);
+  const selection = () => (props.thread ? props.thread.model : props.selection());
+  const mode = () => (props.thread ? props.thread.permissionMode : props.mode());
   const sending = () => pendingSends().has(key);
-  const branch = useComposerBranch(props.thread, sending);
+  const suggestion = () => (props.selected() ? props.suggestion() : null);
+  const shownSuggestion = () => (props.selected() ? props.shownSuggestion() : null);
+  const softYield = () => props.selected() && props.softYield();
+  const empty = signal(true);
+  const hasText = signal(false);
+  /** Monotonic revision counter bumped whenever the editor document changes. */
+  const docVersion = signal(0);
+  /** Whether the current composer draft contains any inline skill tags. */
+  const draftHasSkills = signal(false);
 
   /** The message ↑ brought back while the editor still shows it unchanged; carried over in the draft. */
   let browsing: Recalled | null = recalledDrafts.get(key) ?? null;
@@ -1059,7 +1441,7 @@ function ComposerBox(props: {
         if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
         doc = editor.getJSON() as DocNode;
       }
-      const status = untracked(readSkillStatus);
+      const status = untracked(evaluateSkillStatus);
       if (status && (status.kind !== "checked" || status.result.issues.length > 0)) {
         const currentCount = countSkillTags(doc);
         showToast(
@@ -1325,31 +1707,7 @@ function ComposerBox(props: {
         if (created !== null && threadSend) finishSend(created, threadSend);
       }
     }
-    if (editors.get(key)?.editor === editor && currentPane() === pane) editor.focus();
-  };
-  /** Tasks this conversation delegated that still run: stopping it stops them too. */
-  const tasksRunning = () =>
-    props.thread !== null &&
-    [...orchestration().tasks.values()].some(
-      (task) =>
-        task.requesterThreadId === props.thread?.id &&
-        (task.status === "running" || task.status === "pending_approval"),
-    );
-  const stop = () => {
-    if (!props.thread) return;
-    if (running() ? !orchestration().activeTurns.get(props.thread.id)?.interruptRequestedAt : tasksRunning()) {
-      void interruptTurn(props.thread.id);
-    }
-  };
-  /**
-   * Esc: in the side panel it stops that conversation's own turn alone, never the tasks it delegated (its stop
-   * button still stops them all); in the main view as the stop button does.
-   */
-  const escapeStop = () => {
-    if (pane !== "side") return stop();
-    if (props.thread && running() && !orchestration().activeTurns.get(props.thread.id)?.interruptRequestedAt) {
-      void interruptTurnOnly(props.thread.id);
-    }
+    if (editors.get(key)?.editor === editor && untracked(props.visible) && currentPane() === pane) editor.focus();
   };
   /** The messages sent here before, oldest first, for ↑ / ↓ (the loaded part of the conversation), as sent. */
   const sentBefore = (): SentBefore[] => {
@@ -1409,18 +1767,6 @@ function ComposerBox(props: {
     editor.focus();
   };
 
-  // Reply suggestion: grey placeholder text in an empty composer once the turn is over. Typing
-  // dismisses it for good; Tab or → fills it in without sending. A turn undone takes its suggestion with it.
-  const dismissed = signal<string | null>(null);
-  const suggestion = () => {
-    if (!props.thread || running()) return null;
-    const s = liveSessions().get(props.thread.id)?.suggestion;
-    if (!s || dismissed() === s.turnId) return null;
-    const loaded = conversations().get(props.thread.id);
-    if (loaded?.status === "ready" && (loaded.state.turns.get(s.turnId)?.undoneAt ?? null) !== null) return null;
-    return s;
-  };
-  const shownSuggestion = () => (empty() ? (suggestion()?.text ?? null) : null);
   const accept = () => {
     const text = untracked(shownSuggestion);
     if (!text) return;
@@ -1436,7 +1782,7 @@ function ComposerBox(props: {
     send: sendKey,
     cycle: cycleKey,
     codec,
-  } = props.takeEditor(source)({
+  } = prepareEditor(source)({
     send: () => void submit(),
     // While a turn runs, the send key with ⌘ (with ⇧ when ⌘Enter sends) steers it.
     modSend: (shift) => {
@@ -1490,6 +1836,26 @@ function ComposerBox(props: {
   /** The message a document of this composer says. */
   const textOf = (doc: DocNode) => messageText(doc, source ? undefined : codec);
 
+  // Cache `(doc, text)` per `editor.revision` so one keystroke does not repeatedly serialize the whole
+  // ProseMirror document across `revision.changed()`, `recordEdit`, `saveDraft`, `syncStored`, `effectiveTarget`,
+  // and `rawSkillStatus`.
+  let docSnapshotCache: { rev: number; doc: DocNode; text: string | null } | null = null;
+  const currentDoc = (): DocNode => {
+    const rev = editor.revision;
+    if (docSnapshotCache && docSnapshotCache.rev === rev) return docSnapshotCache.doc;
+    const doc = editor.getJSON() as DocNode;
+    docSnapshotCache = { rev, doc, text: null };
+    return doc;
+  };
+  const currentDraftText = (): string => {
+    const doc = currentDoc();
+    if (docSnapshotCache && docSnapshotCache.rev === editor.revision) {
+      if (docSnapshotCache.text === null) docSnapshotCache.text = textOf(doc);
+      return docSnapshotCache.text;
+    }
+    return textOf(doc);
+  };
+
   const activeSideChat = (): Thread | undefined => {
     const thread = props.thread;
     if (!thread || thread.origin === "side") return undefined;
@@ -1521,12 +1887,12 @@ function ComposerBox(props: {
   };
 
   /** Effective target model for the next turn (`/side` > explicit override > unchanged `↑` recall > `@model;reply` > default). */
-  const effectiveTarget = () => {
+  const effectiveTarget = computed(() => {
     docVersion();
     browsingVersion();
-    const doc = editor.getJSON() as DocNode;
-    return resolveTargetFor(doc, textOf(doc));
-  };
+    const doc = currentDoc();
+    return resolveTargetFor(doc, currentDraftText());
+  });
   const effectiveTargetModel = (): ModelSelection | null => effectiveTarget().model;
   const effectiveProvider = (): ProviderId | null => effectiveTargetModel()?.provider ?? null;
   const skillContext = (routedToSide: boolean) =>
@@ -1544,6 +1910,7 @@ function ComposerBox(props: {
   const setTaggedContent = (doc: DocNode) => {
     // A restored draft can have a different /side prefix from the outgoing editor contents.
     const workspace = untracked(() => skillContext(resolveTargetFor(doc, textOf(doc)).routedToSide).workspaceKey);
+    docSnapshotCache = null;
     editor.setContent(tagClipboard.bind(doc, workspace) as RichNodeJSON);
   };
   const effectiveCommandTarget = () => {
@@ -1624,7 +1991,7 @@ function ComposerBox(props: {
     | { kind: "error"; error: string }
     | { kind: "checked"; result: ReturnType<typeof reconcileDraftSkills>; catalogError: string | null };
 
-  const readSkillStatus = (): DraftSkillStatus | null => {
+  const evaluateSkillStatus = (): DraftSkillStatus | null => {
     docVersion();
     browsingVersion();
     if (!draftHasSkills()) return null;
@@ -1639,7 +2006,7 @@ function ComposerBox(props: {
     if (catalog.status === "unauthorized") return { kind: "unauthorized", error: catalog.error };
     if (catalog.status === "unavailable") return { kind: "unavailable", error: catalog.error };
     if (catalog.status === "error") return { kind: "error", error: catalog.error };
-    const doc = editor.getJSON() as DocNode;
+    const doc = currentDoc();
     if (target) {
       const catRev = getCommandCatalogRevision(provider, target, { disabledProviders: disabled });
       const expectedKey = draftResolutionKeyFor(doc, target, catRev);
@@ -1667,8 +2034,10 @@ function ComposerBox(props: {
     });
     return { kind: "checked", result, catalogError: catalog.error };
   };
+  const rawSkillStatus = computed<DraftSkillStatus | null>(() => (props.visible() ? evaluateSkillStatus() : null));
 
   effect(() => {
+    if (!props.visible()) return;
     acceptKeys.capturing = shownSuggestion() !== null;
   });
   effect(() => {
@@ -1743,47 +2112,55 @@ function ComposerBox(props: {
     act: (action) => void act(action),
   });
 
+  let savedDoc: DocNode | null = null;
   const revision = createDraftRevision(
     () => editor.revision,
     () => draftStore.get(draftKey(key))?.rev,
+    () => (editor.isEmpty ? savedDoc !== null : savedDoc === null || !jsonEquals(currentDoc(), savedDoc)),
   );
   // Only after restoring from storage or writing the current document to it.
-  const syncStored = (doc?: DocNode) => {
-    revision.markSaved();
+  const syncStored = (doc?: DocNode, precomputedText?: string) => {
     const isEmpty = editor.isEmpty;
-    history.capturing = isEmpty || browsing !== null;
-    empty.set(isEmpty);
-    docVersion.set(untracked(docVersion) + 1);
     if (isEmpty) {
+      docSnapshotCache = null;
+      savedDoc = null;
+      revision.markSaved();
+      history.capturing = true;
+      empty.set(true);
+      docVersion.set(untracked(docVersion) + 1);
       hasText.set(false);
       draftHasSkills.set(false);
       draftWorkspaceKey = untracked(effectiveWorkspaceKey);
       branch.draft.set("");
-      slash.set(false);
       return;
     }
-    const json = doc ?? (editor.getJSON() as DocNode);
-    const text = textOf(json);
+    const json = doc ?? currentDoc();
+    savedDoc = json;
+    revision.markSaved();
+    history.capturing = browsing !== null;
+    empty.set(false);
+    docVersion.set(untracked(docVersion) + 1);
+    const text = precomputedText ?? (doc ? textOf(doc) : currentDraftText());
     const skillsPresent = hasSkillTags(json);
     draftHasSkills.set(skillsPresent);
     if (!skillsPresent) draftWorkspaceKey = untracked(effectiveWorkspaceKey);
     hasText.set(hasVisibleContent(json) && sendableText(text) !== "");
     if (!props.thread) branch.draft.set(text);
-    slash.set(isSlashCommand(text));
   };
 
   function saveDraft() {
     if (editor.isEmpty) {
+      docSnapshotCache = null;
       void draftStore.delete(draftKey(key));
       recalledDrafts.delete(key);
       syncStored();
     } else {
-      const json = editor.getJSON() as DocNode;
-      const text = textOf(json);
+      const json = currentDoc();
+      const text = currentDraftText();
       void draftStore.set(draftKey(key), { source, json }, text);
       if (browsing) recalledDrafts.set(key, browsing);
       else recalledDrafts.delete(key);
-      syncStored(json);
+      syncStored(json, text);
     }
   }
   // A queued message taken back to edit (`editQueuedInComposer`), before what is typed: that is read first, as the
@@ -1795,7 +2172,7 @@ function ComposerBox(props: {
       setTaggedContent({ type: "doc", content: [...(queued.content ?? []), ...typed] });
       setBrowsing(null);
       saveDraft();
-      editor.focus();
+      if (untracked(props.visible)) editor.focus();
     };
     queueTakers.set(key, take);
     const takeText = (text: string) => {
@@ -1804,7 +2181,7 @@ function ComposerBox(props: {
       editor.setContent({ type: "doc", content: [...typed, ...(added.content ?? [])] } as RichNodeJSON);
       setBrowsing(null);
       saveDraft();
-      editor.run(focusAt("end"));
+      if (untracked(props.visible)) editor.run(focusAt("end"));
     };
     textTakers.set(key, takeText);
     cleanup(() => {
@@ -1819,21 +2196,23 @@ function ComposerBox(props: {
   syncStored();
   const recordEdit = () => {
     untracked(pendingSends).get(key)?.onEdit();
-    if (browsing && JSON.stringify(editor.getJSON()) !== browsing.doc) setBrowsing(null);
+    if (browsing && JSON.stringify(currentDoc()) !== browsing.doc) setBrowsing(null);
     if (!editor.isEmpty) {
       const s = untracked(suggestion);
-      if (s) dismissed.set(s.turnId);
+      if (s) props.dismissSuggestion(s.turnId);
     }
     saveDraft();
   };
   const captureEdit = () => revision.capture(recordEdit);
-  editor.on("revision", () => {
+  editor.on("update", () => {
+    // Subscribe to `update` (doc changes only), not `revision` (which also fires on caret/selection moves).
     // An explicit edit still saves if the previous draft aged out of storage.
     if (revision.changed()) recordEdit();
   });
 
   // Load the effective target's workspace commands and batch-resolve draft skills whenever the draft holds skill tags.
   effect(() => {
+    if (!props.visible()) return;
     docVersion();
     browsingVersion();
     if (!draftHasSkills()) {
@@ -1852,7 +2231,7 @@ function ComposerBox(props: {
     const catalog = getCommandCatalog(target.provider, target, { disabledProviders: disabled });
     if (!catalog || catalog.status !== "ready") return;
     const catRev = getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled });
-    const doc = editor.getJSON() as DocNode;
+    const doc = currentDoc();
     const resKey = draftResolutionKeyFor(doc, target, catRev);
     if (untracked(draftResolution)?.key !== resKey) {
       void resolveDraftNow(doc, target);
@@ -1862,8 +2241,8 @@ function ComposerBox(props: {
   // Automatically convert confirmed identical skills when the effective turn target or workspace changes.
   let applyingReconcile = false;
   effect(() => {
-    if (reselectOpen()) return;
-    const status = readSkillStatus();
+    if (!props.visible() || reselectOpen()) return;
+    const status = rawSkillStatus();
     if (!status || status.kind !== "checked") return;
     if (status.result.updatedDoc && !applyingReconcile) {
       applyingReconcile = true;
@@ -1937,7 +2316,7 @@ function ComposerBox(props: {
       reselectQuery.set("");
       return;
     }
-    const s = readSkillStatus();
+    const s = rawSkillStatus();
     if (!s) {
       reselectTarget.set(null);
       reselectQuery.set("");
@@ -1999,8 +2378,20 @@ function ComposerBox(props: {
       (entry): entry is Extract<MenuEntry, { kind: "tag" }> => entry.kind === "tag",
     );
   };
+  effect(() => {
+    if (!props.visible()) {
+      untracked(() => {
+        editor.blur();
+        menus.dismiss();
+        reselectTarget.set(null);
+        reselectQuery.set("");
+      });
+    }
+  });
+
   editors.set(key, {
     editor,
+    visible: props.visible,
     syncStored,
     captureEdit,
     recordEdit,
@@ -2009,11 +2400,12 @@ function ComposerBox(props: {
       if (!force && !editor.isEmpty) return;
       setTaggedContent(inView(entry.doc, source, codec));
       setBrowsing(null);
-      syncStored(entry.doc.json);
+      syncStored();
     },
     clearDraft: () => {
       setBrowsing(null);
       if (!editor.isEmpty) {
+        docSnapshotCache = null;
         editor.setContent("");
         syncStored();
       }
@@ -2027,402 +2419,256 @@ function ComposerBox(props: {
     editors.delete(key);
   });
 
-  const changeModel = (next: ModelSelection): void | Promise<boolean> => {
-    if (props.thread) {
-      // The model set for the next message alone, once the conversation's own: nothing left to set. Only once the
-      // switch went through: a failed one keeps it.
-      const threadId = props.thread.id;
-      const record = turnOverrides().get(threadId) ?? null;
-      const becomesOwn = record !== null && turnOverrideFor(next, record.model) === null;
-      return setModel(threadId, next).then((ok) => {
-        if (ok && becomesOwn) consumeTurnOverride(threadId, record);
-        return ok;
-      });
-    }
-    homeModel.set(next);
-  };
-  /** From the menu and ⇧Tab alike: full access always comes with its warning. */
-  const changeMode = (next: PermissionMode) => {
-    if (next === "full") showToast(t("composer.fullAccessToast"));
-    if (props.thread) void setPermissionMode(props.thread.id, next);
-    else homeMode.set(next);
-  };
-
-  const hasDraft = () => hasText() || attachmentsOf(key).length > 0;
-  const showStop = () => !hasDraft() && (running() || tasksRunning());
-  const sendDisabled = () => !hasDraft() || sending();
-  const actionLabel = () =>
-    showStop()
-      ? running()
-        ? t("composer.stop")
-        : t("composer.stopAllTasks")
-      : running()
-        ? t("composer.enqueue")
-        : t("composer.send");
   /** The `@` button: types `@` where the caret is (it opens after any character), so its menu opens as if typed. */
   const typeAt = () => {
     editor.focus();
     editor.run(insertText("@"));
   };
-
-  /** ⌘/ opens the model menu. */
-  const menuRequest = signal<ModelMenuRequest | null>(null);
-  const openModelMenu = () => {
-    menuRequest.set({ seq: (untracked(menuRequest)?.seq ?? 0) + 1 });
-  };
-  const menuKeys = {
-    modelMenu: openModelMenu,
-  };
-  // Esc (stop: its key is fixed, it closes menus and dialogs too), the permission key, ⌘L and the model menu reach
-  // the composer of the pane with the focus through the pane router (`panes.ts`), as the user set them.
-  const editorFocused = signal(false);
-  registerPaneComposer(pane, {
-    editorFocused,
-    stop: escapeStop,
-    cycleMode: () => changeMode(nextPermissionMode(untracked(mode))),
+  const sessionHandle: ComposerSessionHandle = {
+    submit,
+    typeAt,
     focus: () => editor.focus(),
-    ...menuKeys,
-  });
-  // Global summon and the like ask for the focus: the composer of the pane with the keys takes it.
-  let focusSeen = untracked(composerFocusRequest);
+    blur: () => editor.blur(),
+    empty,
+    hasText,
+  };
   effect(() => {
-    const request = composerFocusRequest();
-    if (request === focusSeen) return;
-    focusSeen = request;
-    untracked(() => {
-      if (currentPane() === pane) editor.focus();
-    });
+    if (!props.selected()) return;
+    cleanup(props.onSession(sessionHandle));
   });
-  // The editor keeps window shortcuts while focused (⌘B stays the editor's bold); take app-level keys here.
-  bindShortcuts(
-    {
-      newChat: openHome,
-      settings: () => openSettings(),
-      palette: togglePalette,
-      rightPanel: toggleRightPanel,
-    },
-    { when: "always", overFocused: true },
-    editorFocused,
-  );
-  bindShortcuts(
-    {
-      quota: () => quotaOpen.set(!quotaOpen()),
-      ...menuKeys,
-    },
-    { when: "always", overFocused: true },
-    () => editorFocused() && currentPane() === pane && !modalOpen(),
-  );
-  // Another permission key than ⇧Tab (it needs ⌘, ⌃ or ⌥, so no input method composes with it) reaches this
-  // conversation from the editor too.
-  bindShortcuts(
-    { permission: () => dispatchPaneKey(pane, "permission") },
-    { when: "always", overFocused: true },
-    () => editorFocused() && shortcuts().permission !== PERMISSION_EDITOR_KEY,
-  );
-  const takeAppKeys = () => editorFocused.set(true);
-  const releaseAppKeys = () => editorFocused.set(false);
-  const blockingHint = () => (running() ? blockingPromptComposerHint(props.thread?.id ?? null, pane) : null);
-  const softYield = () => blockingHint() !== null && shownSuggestion() === null && !editorFocused();
+
+  const skillLoading = computed(() => rawSkillStatus()?.kind === "loading");
+  // Defer showing the "verifying skills…" banner briefly when no banner is currently open so fast local
+  // `skills.resolveDraft` checks after picking a skill do not flash and bounce composer height.
+  const showSkillLoading = signal(false);
+  const skillBannerStatus = computed<DraftSkillStatus | null>((previous) => {
+    const s = rawSkillStatus();
+    if (reselectOpen()) return s ?? ({ kind: "loading" } as const);
+    if (!s) return null;
+    if (s.kind === "loading") return Boolean(previous) || showSkillLoading() ? s : null;
+    if (s.kind === "checked" && s.result.issues.length === 0) return null;
+    return s;
+  });
+  effect(() => {
+    if (!skillLoading()) {
+      untracked(() => showSkillLoading.set(false));
+      return;
+    }
+    const timer = setTimeout(() => showSkillLoading.set(true), 250);
+    cleanup(() => clearTimeout(timer));
+  });
 
   return (
-    <View class="gap-1.5">
-      <View
-        class={`relative gap-1 rounded-[18px] border bg-card px-3 pb-2 pt-2.5 ${
-          softYield() ? "border-border/60" : "border-border"
-        }`}
-        style={{ boxShadow: softYield() ? "0 1px 4px rgba(0, 0, 0, 0.02)" : "0 2px 10px rgba(0, 0, 0, 0.04)" }}
-        onFileDrop={(e) => {
-          for (const uri of e.uris) addLocalFile(key, uri);
-        }}
-      >
-        <If when={props.thread ? turnOverrideOf(props.thread) : null}>
-          {(model) => (
-            <TurnModelTag model={model()} onCancel={() => props.thread && setTurnOverride(props.thread.id, null)} />
-          )}
-        </If>
-        <ComposerImages composerKey={key} />
-        <AttachmentBar composerKey={key} />
-        <If
-          when={(() => {
-            const s = readSkillStatus();
-            if (reselectOpen()) return s ?? ({ kind: "loading" } as const);
-            if (!s) return null;
-            if (s.kind === "checked" && s.result.issues.length === 0) return null;
-            return s;
-          })()}
-        >
-          {(status) => {
-            const allIssues = () => {
-              const s = status();
-              return s.kind === "checked" ? s.result.issues : [];
-            };
-            // While the re-select picker is open, keep banner text and actions pinned to that exact target (R2-5).
-            const firstIssue = () => {
-              const issues = allIssues();
-              const pinned = reselectTarget();
-              if (pinned) {
-                return issues.find((i) => i.index === pinned.index && i.name === pinned.name) ?? null;
-              }
-              return issues[0] ?? null;
-            };
-            const activeReselectTarget = () => {
-              const pinned = reselectTarget();
-              if (pinned) return pinned;
-              const issue = firstIssue();
-              return issue && (issue.kind === "missing" || issue.kind === "ambiguous_source")
-                ? { index: issue.index, name: issue.name }
-                : null;
-            };
-            const message = () => {
-              const s = status();
-              if (s.kind === "loading") return t("composer.skillLoading");
-              if (s.kind === "unauthorized") return t("composer.skillUnauthorized", { error: s.error });
-              if (s.kind === "unavailable") return t("composer.skillUnavailable", { error: s.error });
-              if (s.kind === "error") return t("composer.skillLoadFailed", { error: s.error });
-              const issue = firstIssue();
-              if (!issue) return "";
-              if (issue.kind === "too_many") {
-                const count = countSkillTags(editor.getJSON() as DocNode);
-                return t("composer.skillTooMany", { count, max: MESSAGE_SKILLS_MAX });
-              }
-              const base =
-                issue.kind === "missing"
-                  ? t("composer.skillMissing", { name: issue.name })
-                  : t("composer.skillAmbiguous", { name: issue.name });
-              const total = allIssues().length;
-              return total > 1 ? `${base}${t("composer.skillIssueCount", { count: total })}` : base;
-            };
-            const isLoading = () => status().kind === "loading";
-            const isCatalogError = () => {
-              const k = status().kind;
-              return k === "unauthorized" || k === "unavailable" || k === "error";
-            };
-            return (
-              <View class="flex-row flex-wrap items-center gap-1.5 rounded-lg bg-muted/70 px-2.5 py-1.5">
-                <Text
-                  class={`min-w-0 flex-1 ${uiText("xs")} ${isLoading() ? "text-muted-foreground" : "text-destructive"}`}
-                >
-                  {message()}
-                </Text>
-                <If when={isCatalogError()}>
-                  <Button label={t("common.retry")} variant="ghost" class="min-h-6" onPress={retrySkillCatalog} />
-                </If>
-                <If when={firstIssue() || reselectOpen()}>
-                  <View class="flex-row items-center gap-1">
-                    <If when={activeReselectTarget()}>
-                      {(target) => (
-                        <PopupPanel
-                          label={t("composer.skillReselect")}
-                          placement="top"
-                          align="end"
-                          wide
-                          preferredHeight={320}
-                          open={reselectOpen()}
-                          onOpenChange={(next) => {
-                            if (next) {
-                              const current = untracked(firstIssue);
-                              if (current && (current.kind === "missing" || current.kind === "ambiguous_source")) {
-                                reselectTarget.set({
-                                  index: current.index,
-                                  name: current.name,
-                                  docVersion: untracked(docVersion),
-                                });
-                              }
-                            } else {
-                              reselectTarget.set(null);
-                              reselectQuery.set("");
-                              editor.focus();
+    <>
+      <If when={skillBannerStatus()}>
+        {(status) => {
+          const allIssues = () => {
+            const s = status();
+            return s.kind === "checked" ? s.result.issues : [];
+          };
+          // While the re-select picker is open, keep banner text and actions pinned to that exact target (R2-5).
+          const firstIssue = () => {
+            const issues = allIssues();
+            const pinned = reselectTarget();
+            if (pinned) {
+              return issues.find((i) => i.index === pinned.index && i.name === pinned.name) ?? null;
+            }
+            return issues[0] ?? null;
+          };
+          const activeReselectTarget = () => {
+            const pinned = reselectTarget();
+            if (pinned) return pinned;
+            const issue = firstIssue();
+            return issue && (issue.kind === "missing" || issue.kind === "ambiguous_source")
+              ? { index: issue.index, name: issue.name }
+              : null;
+          };
+          const message = () => {
+            const s = status();
+            if (s.kind === "loading") return t("composer.skillLoading");
+            if (s.kind === "unauthorized") return t("composer.skillUnauthorized", { error: s.error });
+            if (s.kind === "unavailable") return t("composer.skillUnavailable", { error: s.error });
+            if (s.kind === "error") return t("composer.skillLoadFailed", { error: s.error });
+            const issue = firstIssue();
+            if (!issue) return "";
+            if (issue.kind === "too_many") {
+              const count = countSkillTags(editor.getJSON() as DocNode);
+              return t("composer.skillTooMany", { count, max: MESSAGE_SKILLS_MAX });
+            }
+            const base =
+              issue.kind === "missing"
+                ? t("composer.skillMissing", { name: issue.name })
+                : t("composer.skillAmbiguous", { name: issue.name });
+            const total = allIssues().length;
+            return total > 1 ? `${base}${t("composer.skillIssueCount", { count: total })}` : base;
+          };
+          const isLoading = () => status().kind === "loading";
+          const isCatalogError = () => {
+            const k = status().kind;
+            return k === "unauthorized" || k === "unavailable" || k === "error";
+          };
+          return (
+            <View class="flex-row flex-wrap items-center gap-1.5 rounded-lg bg-muted/70 px-2.5 py-1.5">
+              <Text
+                class={`min-w-0 flex-1 ${uiText("xs")} ${isLoading() ? "text-muted-foreground" : "text-destructive"}`}
+              >
+                {message()}
+              </Text>
+              <If when={isCatalogError()}>
+                <Button label={t("common.retry")} variant="ghost" class="min-h-6" onPress={retrySkillCatalog} />
+              </If>
+              <If when={firstIssue() || reselectOpen()}>
+                <View class="flex-row items-center gap-1">
+                  <If when={activeReselectTarget()}>
+                    {(target) => (
+                      <PopupPanel
+                        label={t("composer.skillReselect")}
+                        placement="top"
+                        align="end"
+                        wide
+                        preferredHeight={320}
+                        open={reselectOpen()}
+                        onOpenChange={(next) => {
+                          if (next) {
+                            const current = untracked(firstIssue);
+                            if (current && (current.kind === "missing" || current.kind === "ambiguous_source")) {
+                              reselectTarget.set({
+                                index: current.index,
+                                name: current.name,
+                                docVersion: untracked(docVersion),
+                              });
                             }
-                          }}
-                          onBeforeOpen={openReselectPicker}
-                          trigger={(bind) => (
-                            <View
-                              ref={(node) => bind(node)}
-                              class={`min-h-6 flex-row items-center justify-center rounded-lg px-3 hover:bg-accent ${
-                                reselectOpen() ? "bg-accent" : ""
-                              }`}
-                            >
-                              <Text class={`${uiText("sm", 500)} text-foreground`}>{t("composer.skillReselect")}</Text>
-                            </View>
-                          )}
-                        >
-                          <View class="gap-1 p-1">
-                            <Input
-                              accessibilityLabel={t("composer.skillReselectFilter")}
-                              placeholder={t("composer.skillReselectFilter")}
-                              autoFocus
-                              value={reselectQuery()}
-                              onChange={({ value }) => reselectQuery.set(value)}
-                              onSubmit={() => {
-                                const firstMatch = reselectEntries()[0];
-                                if (firstMatch) replaceProblemSkill(target(), firstMatch.tag);
-                              }}
-                              class={`h-7 rounded-md border border-border bg-background px-2 ${uiText("xs")} text-foreground`}
-                            />
-                            <Scroll class="max-h-[240px]">
-                              <If when={reselectEntries().length > 0}>
-                                <Each of={reselectEntries()} key={(e) => e.key}>
-                                  {(entry) => (
-                                    <PanelRow
-                                      label={entry().label}
-                                      description={entry().detail || undefined}
-                                      onSelect={() => replaceProblemSkill(target(), entry().tag)}
-                                    />
-                                  )}
-                                </Each>
-                              </If>
-                              <If when={!reselectCatalog() || reselectCatalog()?.status === "loading"}>
-                                <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
-                                  {t("composerMenu.loadingSkills")}
-                                </Text>
-                              </If>
-                              <If
-                                when={
-                                  reselectCatalog()?.status === "ready" &&
-                                  !reselectCatalog()?.error &&
-                                  reselectEntries().length === 0
-                                }
-                              >
-                                <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
-                                  {t("composerMenu.emptySkills")}
-                                </Text>
-                              </If>
-                              <If when={reselectCatalog()?.status === "unauthorized" ? reselectCatalog()?.error : null}>
-                                {(err) => (
-                                  <Text class={`px-2 py-1.5 ${uiText("xs")} text-destructive`}>
-                                    {t("composerMenu.commandsUnauthorized", { error: err() })}
-                                  </Text>
-                                )}
-                              </If>
-                              <If when={reselectError()}>
-                                {(err) => (
-                                  <View class="flex-row items-center gap-2 px-2 py-1">
-                                    <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
-                                      {t("composerMenu.commandsLoadFailed", { error: err() })}
-                                    </Text>
-                                    <Button
-                                      label={t("common.retry")}
-                                      variant="ghost"
-                                      class="min-h-6"
-                                      onPress={retrySkillCatalog}
-                                    />
-                                  </View>
-                                )}
-                              </If>
-                            </Scroll>
+                          } else {
+                            reselectTarget.set(null);
+                            reselectQuery.set("");
+                            editor.focus();
+                          }
+                        }}
+                        onBeforeOpen={openReselectPicker}
+                        trigger={(bind) => (
+                          <View
+                            ref={(node) => bind(node)}
+                            class={`min-h-6 flex-row items-center justify-center rounded-lg px-3 hover:bg-accent ${
+                              reselectOpen() ? "bg-accent" : ""
+                            }`}
+                          >
+                            <Text class={`${uiText("sm", 500)} text-foreground`}>{t("composer.skillReselect")}</Text>
                           </View>
-                        </PopupPanel>
-                      )}
-                    </If>
-                    <If when={firstIssue()}>
-                      {(issue) => (
-                        <Button
-                          label={t("composer.skillRemove")}
-                          variant="ghost"
-                          class="min-h-6"
-                          onPress={() => removeProblemSkills([issue()])}
-                        />
-                      )}
-                    </If>
-                  </View>
-                </If>
-              </View>
-            );
-          }}
-        </If>
-        <RichEditor
-          editor={editor}
-          accessibilityLabel={t("composer.inputA11y")}
-          placeholder={
-            shownSuggestion() ??
-            (softYield()
-              ? blockingHint()!
-              : running()
-                ? t("composer.placeholderRunning")
-                : t("composer.placeholderIdle"))
-          }
-          pasteMaxSize={ATTACHMENT_MAX_BYTES}
-          onPasteFiles={({ paste }) => {
-            for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
-            for (const file of paste.tooLarge) tooLarge(file.name);
-            for (const uri of paste.uris) addLocalFile(key, uri);
-          }}
-          // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
-          class={`max-h-48 min-h-[56px] ${composerText()} text-foreground tabular-nums ${readingFont()}`}
-          classes={editorClasses()}
-          bubbleMenu={menus.bubble()}
-          bubbleMenuPlacement="top"
-          bubbleMenuOffset={8}
-          onFocus={takeAppKeys}
-          onBlur={releaseAppKeys}
-        />
-        <View class="flex-row items-center gap-1">
-          <IconButton
-            icon="attach"
-            label={t("composer.addAttachment")}
-            size="sm"
-            onPress={() => void pickAttachments(key)}
-          />
-          <IconButton
-            icon="at"
-            label={props.thread?.origin === "side" ? t("composer.mentionFile") : t("composer.mentionModelOrFile")}
-            size="sm"
-            onPress={typeAt}
-          />
-          <View class="flex-1" />
-          {/* The model next to send: what the message goes to. */}
-          <View class="mr-1 min-w-0 shrink">
-            <If
-              when={selection()}
-              else={
-                <If when={modelCatalogLoading()}>
-                  <ModelPickerSkeleton />
-                </If>
-              }
-            >
-              {(s) => (
-                <ModelPicker
-                  selection={s()}
-                  placement={props.thread ? "top" : "bottom"}
-                  align="end"
-                  onChange={changeModel}
-                  request={menuRequest()}
-                />
-              )}
-            </If>
-          </View>
-          {/* Single adaptive action button: Stop while running (or delegated tasks running) with an empty draft; Send /
-            Queue as soon as there is text or resources. Esc still stops at any time. One button, so switching
-            crossfades its fill and mark in place instead of swapping buttons. */}
-          <BaseButton
-            accessibilityLabel={actionLabel()}
-            tooltip={showStop() || running() ? actionLabel() : undefined}
-            disabled={!showStop() && sendDisabled()}
-            onPress={() => {
-              if (!showStop()) void submit();
-              else if (!running()) stop();
-              else if (props.thread) void interruptTurn(props.thread.id);
-            }}
-            class={`h-7 w-7 items-center justify-center rounded-full ${ACTION_MOTION} ${showStop() ? "bg-foreground hover:bg-foreground/85" : sendDisabled() ? "bg-foreground/10" : "bg-action hover:bg-action-hover"}`}
-          >
-            <View
-              class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? ACTION_MARK_HIDDEN : ""}`}
-            >
-              <Icon name="send" size={16} class={sendDisabled() ? "text-muted-foreground" : "text-action-foreground"} />
+                        )}
+                      >
+                        <View class="gap-1 p-1">
+                          <Input
+                            accessibilityLabel={t("composer.skillReselectFilter")}
+                            placeholder={t("composer.skillReselectFilter")}
+                            autoFocus
+                            value={reselectQuery()}
+                            onChange={({ value }) => reselectQuery.set(value)}
+                            onSubmit={() => {
+                              const firstMatch = reselectEntries()[0];
+                              if (firstMatch) replaceProblemSkill(target(), firstMatch.tag);
+                            }}
+                            class={`h-7 rounded-md border border-border bg-background px-2 ${uiText("xs")} text-foreground`}
+                          />
+                          <Scroll class="max-h-[240px]">
+                            <If when={reselectEntries().length > 0}>
+                              <Each of={reselectEntries()} key={(e) => e.key}>
+                                {(entry) => (
+                                  <PanelRow
+                                    label={entry().label}
+                                    description={entry().detail || undefined}
+                                    onSelect={() => replaceProblemSkill(target(), entry().tag)}
+                                  />
+                                )}
+                              </Each>
+                            </If>
+                            <If when={!reselectCatalog() || reselectCatalog()?.status === "loading"}>
+                              <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
+                                {t("composerMenu.loadingSkills")}
+                              </Text>
+                            </If>
+                            <If
+                              when={
+                                reselectCatalog()?.status === "ready" &&
+                                !reselectCatalog()?.error &&
+                                reselectEntries().length === 0
+                              }
+                            >
+                              <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
+                                {t("composerMenu.emptySkills")}
+                              </Text>
+                            </If>
+                            <If when={reselectCatalog()?.status === "unauthorized" ? reselectCatalog()?.error : null}>
+                              {(err) => (
+                                <Text class={`px-2 py-1.5 ${uiText("xs")} text-destructive`}>
+                                  {t("composerMenu.commandsUnauthorized", { error: err() })}
+                                </Text>
+                              )}
+                            </If>
+                            <If when={reselectError()}>
+                              {(err) => (
+                                <View class="flex-row items-center gap-2 px-2 py-1">
+                                  <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
+                                    {t("composerMenu.commandsLoadFailed", { error: err() })}
+                                  </Text>
+                                  <Button
+                                    label={t("common.retry")}
+                                    variant="ghost"
+                                    class="min-h-6"
+                                    onPress={retrySkillCatalog}
+                                  />
+                                </View>
+                              )}
+                            </If>
+                          </Scroll>
+                        </View>
+                      </PopupPanel>
+                    )}
+                  </If>
+                  <If when={firstIssue()}>
+                    {(issue) => (
+                      <Button
+                        label={t("composer.skillRemove")}
+                        variant="ghost"
+                        class="min-h-6"
+                        onPress={() => removeProblemSkills([issue()])}
+                      />
+                    )}
+                  </If>
+                </View>
+              </If>
             </View>
-            <View
-              class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}
-            >
-              <View class="h-[9px] w-[9px] rounded-[2px] bg-background" />
-            </View>
-          </BaseButton>
-        </View>
-      </View>
-      <View class="min-w-0 flex-row items-center gap-1 px-1">
-        <WorkspaceContext control={branch} />
-        <PermissionPicker mode={mode()} placement={props.thread ? "top" : "bottom"} onChange={changeMode} />
-      </View>
-    </View>
+          );
+        }}
+      </If>
+      <RichEditor
+        editor={editor}
+        accessibilityLabel={t("composer.inputA11y")}
+        placeholder={
+          shownSuggestion() ??
+          (softYield()
+            ? props.blockingHint()!
+            : running()
+              ? t("composer.placeholderRunning")
+              : t("composer.placeholderIdle"))
+        }
+        pasteMaxSize={ATTACHMENT_MAX_BYTES}
+        onPasteFiles={({ paste }) => {
+          for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
+          for (const file of paste.tooLarge) tooLarge(file.name);
+          for (const uri of paste.uris) addLocalFile(key, uri);
+        }}
+        // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
+        class={`max-h-48 min-h-[56px] w-full min-w-0 ${composerText()} text-foreground tabular-nums ${readingFont()}`}
+        classes={editorClasses()}
+        // Fill the 56px minimum viewport height so clicking anywhere below line 1 in the empty box focuses the editor.
+        styles={{ content: { boxSizing: "border-box", minHeight: 56 } }}
+        bubbleMenu={props.visible() ? menus.bubble() : undefined}
+        bubbleMenuPlacement="top"
+        bubbleMenuOffset={8}
+        onFocus={props.onFocus}
+        onBlur={props.onBlur}
+      />
+    </>
   );
 }
 

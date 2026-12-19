@@ -17,8 +17,86 @@ import {
 } from "./conversation.ts";
 import { foldEpisodes, liveReasoningLabel } from "./episodes.ts";
 import { currentLocale } from "./i18n.ts";
+import { patchLiveActivityHeadline } from "./liveActivity.ts";
 import type { AppLocale } from "./locale.ts";
+import type { ToolLabelOptions } from "./toolDisplay.ts";
 import { groupTools } from "./toolGroups.ts";
+
+export type RowSplice = readonly [at: number, removed: number, inserted: number];
+
+const SNAPSHOT_ID = Symbol("MessageRowSnapshotId");
+
+/**
+ * Immutable indexed row snapshot compatible with NSH 0.10.0 `ReadonlyListSource<ConversationRow>`.
+ * Stores only the prior snapshot's identity symbol (never a strong parent reference chain) so old
+ * streaming snapshots are garbage-collected immediately.
+ */
+export interface MessageRowSnapshot {
+  readonly [SNAPSHOT_ID]: symbol;
+  readonly rows: readonly ConversationRow[];
+  readonly length: number;
+  at(index: number): ConversationRow;
+  spliceFrom(
+    previous: readonly ConversationRow[] | { readonly length: number; at(index: number): ConversationRow },
+  ): RowSplice | undefined;
+}
+
+function createRowSnapshot(
+  rows: readonly ConversationRow[],
+  expectedParentId: symbol | null,
+  span: RowSplice | undefined,
+): MessageRowSnapshot {
+  const id = Symbol("rows");
+  return {
+    [SNAPSHOT_ID]: id,
+    rows,
+    get length() {
+      return rows.length;
+    },
+    at(index: number) {
+      return rows[index]!;
+    },
+    spliceFrom(previous) {
+      if (expectedParentId === null || span === undefined || typeof previous !== "object" || previous === null) {
+        return undefined;
+      }
+      return SNAPSHOT_ID in previous && (previous as MessageRowSnapshot)[SNAPSHOT_ID] === expectedParentId
+        ? span
+        : undefined;
+    },
+  };
+}
+
+export const EMPTY_ROW_SNAPSHOT: MessageRowSnapshot = createRowSnapshot([], null, undefined);
+
+const NOOP_SPLICE: RowSplice = [0, 0, 0];
+
+/**
+ * Computes structural prefix/suffix splice against `prev` strictly by stable `row.key` so `loadOlder()`
+ * head-prepend anchoring and O(1) structural diffs stay intact even while tail rows stream.
+ */
+function reconcileRowRebuild(
+  prev: readonly ConversationRow[],
+  next: readonly ConversationRow[],
+): RowSplice | undefined {
+  if (prev.length === 0 || next.length === 0) return undefined;
+
+  let prefix = 0;
+  const maxPrefix = Math.min(prev.length, next.length);
+  while (prefix < maxPrefix && prev[prefix]!.key === next[prefix]!.key) prefix++;
+
+  let suffix = 0;
+  const maxSuffix = Math.min(prev.length - prefix, next.length - prefix);
+  while (suffix < maxSuffix && prev[prev.length - 1 - suffix]!.key === next[next.length - 1 - suffix]!.key) {
+    suffix++;
+  }
+
+  const removed = prev.length - prefix - suffix;
+  const inserted = next.length - prefix - suffix;
+  if (removed === 0 && inserted === 0) return NOOP_SPLICE;
+  if (prefix === 0 && suffix === 0) return undefined;
+  return [prefix, removed, inserted] as const;
+}
 
 /** What the rows are built from, besides the streamed text. */
 export interface RowInputs {
@@ -30,6 +108,8 @@ export interface RowInputs {
   /** `/clear` sent and nothing since: the divider shows where the next message will start. */
   clearPending: boolean;
   queue: readonly QueueEntry[];
+  /** Optional display label hooks (e.g. model names) forwarded into live activity projections. */
+  labelOptions?: ToolLabelOptions;
 }
 
 /** The rows in full: the conversation's, the row for the model at work, the divider and what waits to run. */
@@ -37,7 +117,9 @@ export function buildRows(inputs: RowInputs, live: Iterable<LiveItem>): Conversa
   const all = conversationRows(inputs.state, live, inputs.entries, inputs.tasks);
   const thinking = thinkingTurn(inputs.state, all, inputs.pending);
   const grouped = groupTools(attachEnds(all));
-  const shown = foldEpisodes(grouped, inputs.state, inputs.tasks, inputs.pending);
+  const shown = foldEpisodes(grouped, inputs.state, inputs.tasks, inputs.pending, {
+    labelOptions: inputs.labelOptions,
+  });
   const liveEpisodeShown = shown.some((r) => r.kind === "episode" && r.live);
   // Always last when there is anything (empty when nothing is at work): the end the list follows keeps its rows.
   if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: liveEpisodeShown ? null : thinking });
@@ -104,13 +186,17 @@ function patch(
   where: Map<string, Slot>,
   live: readonly LiveItem[],
   threadId: string,
-) {
-  const out = rows.slice();
+): { rows: ConversationRow[]; changed: boolean } {
+  let out: ConversationRow[] | null = null;
+  const setAt = (index: number, next: ConversationRow) => {
+    out ??= rows.slice();
+    out[index] = next;
+  };
   for (const item of live) {
     if (item.threadId !== threadId) continue;
     const slot = where.get(item.itemId);
     if (!slot) continue;
-    const row = out[slot.at]!;
+    const row = (out ?? rows)[slot.at]!;
     if (slot.inEpisode !== undefined) {
       if (row.kind !== "episode") continue;
       const step = row.steps[slot.inEpisode]!;
@@ -118,12 +204,15 @@ function patch(
         if (step.liveOutput === item.text) continue;
         const steps = row.steps.slice();
         steps[slot.inEpisode] = { ...step, liveOutput: item.text };
-        out[slot.at] = { ...row, steps };
+        setAt(slot.at, { ...row, steps });
       } else if (step.kind === "live_reasoning" && item.kind === "reasoning") {
         const steps = row.steps.slice();
         steps[slot.inEpisode] = { ...step, live: item };
         const summary = slot.updatesSummary ? liveReasoningLabel(item.text) : row.summary;
-        out[slot.at] = { ...row, summary, steps };
+        const liveActivity = slot.updatesSummary
+          ? patchLiveActivityHeadline(row.liveActivity, summary)
+          : row.liveActivity;
+        setAt(slot.at, { ...row, summary, liveActivity, steps });
       }
     } else if (slot.inFold !== undefined) {
       if (row.kind !== "tools" || item.kind !== "tool_output") continue;
@@ -131,28 +220,30 @@ function patch(
       if (inner.liveOutput === item.text) continue;
       const folded = row.rows.slice();
       folded[slot.inFold] = { ...inner, liveOutput: item.text };
-      out[slot.at] = { ...row, rows: folded };
+      setAt(slot.at, { ...row, rows: folded });
     } else if (row.kind === "live" && item.kind !== "tool_output") {
       // A new row each time: the live item is the same object, its text grown in place (`stores/host.ts`).
-      out[slot.at] = { ...row, live: item };
+      setAt(slot.at, { ...row, live: item });
     } else if (row.kind === "item" && item.kind === "tool_output" && row.liveOutput !== item.text) {
-      out[slot.at] = { ...row, liveOutput: item.text };
+      setAt(slot.at, { ...row, liveOutput: item.text });
     }
   }
-  return out;
+  return out ? { rows: out, changed: true } : { rows: rows as ConversationRow[], changed: false };
 }
 
 /**
- * A memo of the rows: `deps` are what the inputs come from (compared by identity: the conversation's state, its
- * entries, the orchestration state the tasks, requests and queue are read from); `inputs` is called only when they
- * or the live shape change.
+ * A memo of row snapshots (`ReadonlyListSource<ConversationRow>` + exact `spliceFrom` spans):
+ * - Streaming `patch()` frames emit a new snapshot with `[0, 0, 0]` (zero structural diff; NSH refreshes only
+ *   bound cells whose row reference changed) and reuse the prior snapshot when nothing changed.
+ * - Full rebuilds compute structural splices by stable `row.key` (keeping `loadOlder()` head-prepend anchors intact
+ *   even while a tail `live` row or `episode` is streaming) while refreshing changed rows in place.
  */
-export function createRowMemo() {
+export function createRowSourceMemo() {
   let last: {
     deps: readonly unknown[];
     shape: string;
     locale: AppLocale;
-    rows: ConversationRow[];
+    snapshot: MessageRowSnapshot;
     where: Map<string, Slot>;
   } | null = null;
   return (
@@ -160,18 +251,26 @@ export function createRowMemo() {
     state: ConversationState,
     inputs: () => RowInputs,
     live: readonly LiveItem[],
-  ): ConversationRow[] => {
+  ): MessageRowSnapshot => {
     const shape = liveShape(state, live);
     const locale = currentLocale();
     if (last && last.shape === shape && last.locale === locale && sameDeps(last.deps, deps)) {
-      if (!shape) return last.rows;
-      const rows = patch(last.rows, last.where, live, state.threadId);
-      last = { ...last, rows };
-      return rows;
+      if (!shape) return last.snapshot;
+      const patched = patch(last.snapshot.rows, last.where, live, state.threadId);
+      if (!patched.changed) return last.snapshot;
+      const snapshot = createRowSnapshot(patched.rows, last.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
+      last = { ...last, snapshot };
+      return snapshot;
     }
     const rows = buildRows(inputs(), live);
-    last = { deps, shape, locale, rows, where: slots(rows) };
-    return rows;
+    const where = slots(rows);
+    const span = last && last.locale === locale ? reconcileRowRebuild(last.snapshot.rows, rows) : undefined;
+    const snapshot =
+      rows.length === 0
+        ? EMPTY_ROW_SNAPSHOT
+        : createRowSnapshot(rows, last && last.locale === locale ? last.snapshot[SNAPSHOT_ID] : null, span);
+    last = { deps, shape, locale, snapshot, where };
+    return snapshot;
   };
 }
 
@@ -179,13 +278,26 @@ export function createRowMemo() {
 export function createMessageRowCache(capacity = 6) {
   const recent = new Map<
     string,
-    { state: ConversationState; entries: ConversationEntry[]; memo: ReturnType<typeof createRowMemo> }
+    {
+      state: ConversationState;
+      entries: ConversationEntry[];
+      source: ReturnType<typeof createRowSourceMemo>;
+    }
   >();
   return {
     get(state: ConversationState) {
       const id = state.threadId;
       let entry = recent.get(id);
-      if (entry?.state !== state) entry = { state, entries: orderedEntries(state), memo: createRowMemo() };
+      if (!entry) {
+        entry = {
+          state,
+          entries: orderedEntries(state),
+          source: createRowSourceMemo(),
+        };
+      } else if (entry.state !== state) {
+        // Keep the per-thread source memo across state updates so `spliceFrom` links appends & older-page prepends.
+        entry = { state, entries: orderedEntries(state), source: entry.source };
+      }
       recent.delete(id);
       recent.set(id, entry);
       if (recent.size > capacity) recent.delete(recent.keys().next().value!);

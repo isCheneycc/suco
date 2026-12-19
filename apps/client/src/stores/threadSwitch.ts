@@ -32,25 +32,30 @@ interface Slot extends Identity {
   epoch: number;
 }
 
+export const MAIN_LIST_SLOTS = 3;
+
 export interface MainLists {
-  active: 0 | 1;
-  slots: readonly [Slot | null, Slot | null];
+  active: number;
+  slots: readonly (Slot | null)[];
+  /** Occupied slot indices ordered from least-recently-used to most-recently-used. */
+  order: readonly number[];
 }
 
-// Keep the current native list in place. A miss always replaces the *other* list, including
-// after a deletion left an empty slot. The epoch changes on host/device snapshot replacement.
+// Keep mounted native lists in their stable indices across switches (up to 3 LRU slots).
+// A miss claims the first empty slot or evicts the least-recently-used slot. The epoch changes on
+// host/device snapshot replacement.
 export function mainLists(
   previous: MainLists | undefined,
   thread: Identity,
   epoch: number,
   resident: (id: string, createdAt: number) => boolean,
 ): MainLists {
-  const slots: [Slot | null, Slot | null] = [null, null];
+  const slots: (Slot | null)[] = [null, null, null];
   const next = { id: thread.id, createdAt: thread.createdAt, epoch };
-  if (!previous) return { active: 0, slots: [next, null] };
-  let hit: 0 | 1 | undefined;
-  for (const index of [0, 1] as const) {
-    const slot = previous.slots[index];
+  if (!previous) return { active: 0, slots: [next, null, null], order: [0] };
+  let hit = -1;
+  for (let index = 0; index < MAIN_LIST_SLOTS; index++) {
+    const slot = previous.slots[index] ?? null;
     if (!slot || slot.epoch !== epoch) continue;
     if (slot.id === thread.id) {
       if (slot.createdAt !== thread.createdAt) continue;
@@ -58,9 +63,21 @@ export function mainLists(
     } else if (!resident(slot.id, slot.createdAt)) continue;
     slots[index] = slot;
   }
-  const active = hit ?? (previous.active === 0 ? 1 : 0);
-  if (hit === undefined) slots[active] = next;
-  return active === previous.active && slots[0] === previous.slots[0] && slots[1] === previous.slots[1]
-    ? previous
-    : { active, slots };
+  const order = previous.order.filter((index) => slots[index] !== null);
+  let active = hit;
+  if (active < 0) {
+    active = slots.findIndex((slot) => slot === null);
+    if (active < 0) active = order[0] ?? 0;
+    slots[active] = next;
+  }
+  const nextOrder = [...order.filter((index) => index !== active), active];
+  if (
+    active === previous.active &&
+    slots.every((slot, i) => slot === previous.slots[i]) &&
+    nextOrder.length === previous.order.length &&
+    nextOrder.every((index, i) => index === previous.order[i])
+  ) {
+    return previous;
+  }
+  return { active, slots, order: nextOrder };
 }

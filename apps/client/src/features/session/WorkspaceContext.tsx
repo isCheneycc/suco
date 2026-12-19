@@ -4,6 +4,7 @@ import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import type { RpcResult, Thread } from "@suco/protocol";
 import { Button, Icon, IconButton, PanelRow, PopupPanel, TooltipText } from "../../components/index.ts";
 import { ModalMark } from "../../platform/modals.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -25,21 +26,27 @@ const source = (info: Branch) => info.branch ?? t("overview.detachedAt", { head:
 export const homeIsolation = signal<WorktreeIntent | null>(null);
 deviceCache.onClear(() => homeIsolation.set(null));
 
-export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
+export function useComposerBranch(thread: () => Thread | null, busy: () => boolean) {
+  const visible = contentVisible();
+  const isHome = untracked(thread) === null;
   const draft = signal("");
   const open = signal(false);
   const naming = signal(false);
   const manual = signal(false);
   const name = signal("");
   const home = signal<Load>({ status: "loading" });
-  const project = computed(() => (thread ? thread.projectId : homeProjectId()));
-  const intent = () => (thread ? null : homeIsolation());
+  const project = computed(() => {
+    const currentThread = thread();
+    return currentThread ? currentThread.projectId : homeProjectId();
+  });
+  const intent = () => (thread() ? null : homeIsolation());
   const permission = computed(access);
   let revision = 0;
   const refresh = async (quiet = false) => {
     const id = project();
     if (!id) return;
-    if (thread) return loadChanges(thread.id, quiet);
+    const currentThread = untracked(thread);
+    if (currentThread) return loadChanges(currentThread.id, quiet);
     const seq = ++revision;
     if (permission() === "forbidden") return home.set({ status: "failed", forbidden: true, error: null });
     if (!quiet) home.set({ status: "loading" });
@@ -52,8 +59,22 @@ export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
       if (current() && seq === revision && project() === id) home.set(readFailure(error));
     }
   };
-  if (thread) {
-    if (thread.projectId) watchChanges(() => thread);
+  effect(() => {
+    void thread()?.id;
+    const shown = visible();
+    if (!shown || !isHome) {
+      untracked(() => {
+        open.set(false);
+        naming.set(false);
+      });
+    }
+  });
+  if (!isHome) {
+    watchChanges(() => {
+      if (!visible()) return null;
+      const currentThread = thread();
+      return currentThread?.projectId ? currentThread : null;
+    });
   } else {
     effect(() => {
       const id = project();
@@ -90,8 +111,9 @@ export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
   });
 
   const load = (): Load => {
-    if (!thread) return home();
-    const entry = changesOf(thread.id);
+    const currentThread = thread();
+    if (!currentThread) return home();
+    const entry = changesOf(currentThread.id);
     if (!entry) return { status: "loading" };
     if (entry.status !== "ready") return entry;
     const g = entry.changes;
@@ -101,7 +123,7 @@ export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
     const l = load();
     return l.status === "ready" ? l.info : null;
   };
-  const enabled = () => !thread && !busy() && !!project() && !!info()?.head && !!info()?.atRoot && canCreate();
+  const enabled = () => !thread() && !busy() && !!project() && !!info()?.head && !!info()?.atRoot && canCreate();
   const locked = () => busy() || !!intent()?.locked();
   const select = (custom: string | null) => {
     const id = project(),
@@ -125,7 +147,7 @@ export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
     }
   };
   const toggle = () => {
-    if (thread || busy()) return;
+    if (thread() || busy()) return;
     if (intent()) cancel();
     else if (!select(null)) showToast(t("branchPicker.unavailable"), { tone: "error" });
   };
@@ -134,7 +156,7 @@ export function useComposerBranch(thread: Thread | null, busy: () => boolean) {
       const chosen = intent()?.choice?.custom;
       manual.set(chosen != null);
       name.set(chosen ?? intent()?.preview(draft())?.slice(5) ?? "");
-      if (!thread) void refresh(true);
+      if (!thread()) void refresh(true);
     }
     if (next && intent()) naming.set(true);
     open.set(next && !intent());
@@ -263,7 +285,10 @@ function Naming(props: { control: Control; intent: WorktreeIntent }) {
 export function WorkspaceContext(props: { control: Control }) {
   const c = props.control;
   const project = () => orchestration().projects.get(c.project() ?? "");
-  const workspace = () => (c.thread ? orchestration().workspaces.get(c.thread.workspaceId) : null);
+  const workspace = () => {
+    const currentThread = c.thread();
+    return currentThread ? orchestration().workspaces.get(currentThread.workspaceId) : null;
+  };
   const managed = () => workspace()?.kind === "worktree";
   const label = () => {
     c.busy();
@@ -282,7 +307,7 @@ export function WorkspaceContext(props: { control: Control }) {
     <View class="min-w-0 flex-1 flex-row items-center gap-1">
       <View class={`min-w-0 shrink-0 flex-row items-center ${show() ? "max-w-[55%]" : ""}`}>
         <If
-          when={!c.thread}
+          when={!c.thread()}
           else={
             <View
               class="min-w-0 max-w-40 shrink flex-row items-center gap-1 px-2"
@@ -304,7 +329,7 @@ export function WorkspaceContext(props: { control: Control }) {
         >
           <PopupPanel
             wide
-            placement={c.thread ? "top" : "bottom"}
+            placement={c.thread() ? "top" : "bottom"}
             preferredHeight={130}
             label={label()}
             open={c.open()}
@@ -346,7 +371,7 @@ export function WorkspaceContext(props: { control: Control }) {
                   </Text>
                   <Text class={`${uiText("sm", 500)} font-mono text-foreground`}>{label()}</Text>
                 </View>
-                <If when={!c.thread && c.info()}>
+                <If when={!c.thread() && c.info()}>
                   <PanelRow
                     label={t("branchPicker.new")}
                     icon="plus"
@@ -367,7 +392,7 @@ export function WorkspaceContext(props: { control: Control }) {
                     }}
                   />
                 </If>
-                <If when={managed() && c.thread?.origin !== "side"}>
+                <If when={managed() && c.thread()?.origin !== "side"}>
                   <PanelRow
                     label={t("branchPicker.manage")}
                     description={deliveryLabels[workspace()!.deliveryState]}

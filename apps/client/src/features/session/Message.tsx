@@ -194,6 +194,10 @@ const documentCache = new CharBudgetLruCache<TextViewDocument>({
   maxItemChars: DOCUMENT_CACHE_MAX_ITEM_CHARS,
 });
 
+export function hasCachedMarkdownDocument(text: string, files: boolean): boolean {
+  return documentCache.has(`${files ? "1" : "0"}\0${text}`);
+}
+
 export function cachedMarkdownDocument(text: string, files: boolean): TextViewDocument {
   const key = `${files ? "1" : "0"}\0${text}`;
   return cachedDocument(key, () => transformDocument(TextView.parse(text), { files }));
@@ -385,7 +389,7 @@ export function MarkdownCustomNode(props: {
         role="link"
         copyText={displayLabel}
         accessibilityLabel={copyPath}
-        tooltip={copyPath}
+        tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
         class={
           props.inBubble
             ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
@@ -776,6 +780,13 @@ export function UserMessage(props: {
   });
   /** What is selected in the bubble, as a copy gives it, and where it starts. */
   const selection = signal<{ text: string; start?: number }>({ text: "" });
+  let lastMessageId = untracked(() => props.id);
+  effect(() => {
+    const nextId = props.id;
+    if (nextId === lastMessageId) return;
+    lastMessageId = nextId;
+    if (untracked(selection).text) selection.set({ text: "" });
+  });
   // ⌘C while the bubble has a selection (a text input with the focus keeps its own ⌘C): a selection holding a whole
   // model is copied with what brings it back as a model in the composer, any other as the text it is.
   effect(() => {
@@ -1104,7 +1115,7 @@ function MessageButton(props: {
   return (
     <BaseButton
       accessibilityLabel={props.label}
-      tooltip={props.tooltip ?? props.label}
+      tooltip={<TooltipText text={props.tooltip ?? props.label} />}
       disabled={props.disabled}
       onPress={props.onPress}
       class={iconButtonClass({ ...props, size: "xs" })}
@@ -1468,7 +1479,7 @@ function Ago(props: { at: number }) {
   return (
     <Text
       accessibilityLabel={exactTime(props.at, now())}
-      tooltip={exactTime(props.at, now())}
+      tooltip={<TooltipText text={exactTime(props.at, now())} />}
       class={`px-1 ${uiText("xs")} text-faint`}
     >
       {relativeTime(props.at, now())}

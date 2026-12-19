@@ -1,6 +1,7 @@
 // Workbench conversation views share its tab bar. Each keeps only its own context actions.
 import { uiText } from "../../platform/fonts.ts";
-import { computed, signal, Text, View } from "nsh";
+import { contentVisible } from "../../platform/visibility.ts";
+import { computed, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, IconButton, IconMenuButton, MenuRow } from "../../components/index.ts";
 import { conversations } from "../../stores/conversations.ts";
@@ -17,6 +18,7 @@ import { backToDelegations, openDelegation, sideNeighbors, taskOfChild } from ".
 import { bringBackToMain, promoteSideChat } from "./sideChat.ts";
 
 export function SideThreadPanel(props: { threadId: string; inspecting: boolean }) {
+  const visible = contentVisible();
   const thread = () => orchestration().threads.get(props.threadId);
   const task = () => taskOfChild(props.threadId);
   const title = () => {
@@ -34,7 +36,9 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
     <View
       class="flex-1 bg-background"
       // The keys go to the pane the focus went into (its editor, its find bar, a button of it).
-      onFocusIn={() => activePane.set("side")}
+      onFocusIn={() => {
+        if (untracked(visible)) activePane.set("side");
+      }}
     >
       <View class="h-8 flex-row items-center gap-0.5 border-b border-border px-1.5">
         <BaseButton
@@ -127,6 +131,7 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
  * its turn alone). The model and the permission show in its composer.
  */
 export function SideChatPanel(props: { threadId: string }) {
+  const visible = contentVisible();
   const thread = () => orchestration().threads.get(props.threadId);
   const load = () => conversations().get(props.threadId);
   const reply = () => {
@@ -154,7 +159,12 @@ export function SideChatPanel(props: { threadId: string }) {
   const bringBackTooltip = () =>
     target().unavailableReason === "archived" ? t("side.bringBackTargetArchived", { target: target().label }) : true;
   return (
-    <View class="flex-1 bg-background" onFocusIn={() => activePane.set("side")}>
+    <View
+      class="flex-1 bg-background"
+      onFocusIn={() => {
+        if (untracked(visible)) activePane.set("side");
+      }}
+    >
       <View class="h-8 flex-row items-center gap-0.5 border-b border-border px-2">
         {/* Pressing the title hands the keys to the side chat, its composer taking the focus. */}
         <BaseButton

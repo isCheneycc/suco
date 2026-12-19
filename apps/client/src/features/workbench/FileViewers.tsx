@@ -6,8 +6,10 @@ import {
   keymap,
   Overlay,
   Scroll,
+  type ScrollRef,
   signal,
   Text,
+  untracked,
   View,
   type Bounds,
 } from "nsh";
@@ -17,9 +19,10 @@ import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { bindShortcuts } from "../../platform/shortcuts.ts";
 import { modalOpen } from "../../platform/modals.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { parseCsv } from "../../stores/csv.ts";
 import { formatQuote, markdownQuote, type Quote } from "../../stores/fileQuote.ts";
-import { orchestration } from "../../stores/host.ts";
+import { deviceCache, orchestration } from "../../stores/host.ts";
 import { matchesSide, sideOwner } from "../../stores/workbench.ts";
 import { ownerId } from "../../stores/workbenchState.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -111,8 +114,9 @@ export function QuoteCapsule(props: {
   );
 }
 
-const active = () => currentPane() === "workbench" && !modalOpen();
 export function SourceViewer(props: ViewerProps) {
+  const shown = contentVisible();
+  const active = () => shown() && currentPane() === "workbench" && !modalOpen();
   let editor: EditorRef | undefined;
   let input: InputRef | undefined;
   let generation = 0;
@@ -166,12 +170,47 @@ export function SourceViewer(props: ViewerProps) {
     active,
   );
   effect(() => {
-    if (active() && search() !== null) cleanup(keymap.bind("escape", close, keys));
+    if (!shown()) dismiss();
   });
   effect(() => {
-    void props.text;
+    if (active() && search() !== null) cleanup(keymap.bind("escape", close, keys));
+  });
+  const fileId = computed(() => `${props.threadId}\0${props.path}`);
+  let lastFileId = untracked(fileId);
+  effect(() => {
+    const nextFileId = fileId();
+    if (nextFileId === lastFileId) return;
+    lastFileId = nextFileId;
+    search.set(null);
+    count.set("");
     dismiss();
-    if (props.line) editor?.revealPosition({ line: line(), column: 0 }, true);
+    editor?.revealPosition({ line: untracked(() => (props.line ? line() : 0)), column: 0 }, true);
+  });
+  let lastContentThread = untracked(() => props.threadId);
+  let lastContentPath = untracked(() => props.path);
+  let lastContentText = untracked(() => props.text);
+  effect(() => {
+    const nextThread = props.threadId;
+    const nextPath = props.path;
+    const nextText = props.text;
+    if (nextThread === lastContentThread && nextPath === lastContentPath && nextText === lastContentText) return;
+    lastContentThread = nextThread;
+    lastContentPath = nextPath;
+    lastContentText = nextText;
+    dismiss();
+  });
+  let lastLineThread = untracked(() => props.threadId);
+  let lastLinePath = untracked(() => props.path);
+  let lastLine = untracked(() => props.line);
+  effect(() => {
+    const nextThread = props.threadId;
+    const nextPath = props.path;
+    const nextLine = props.line;
+    if (nextThread === lastLineThread && nextPath === lastLinePath && nextLine === lastLine) return;
+    lastLineThread = nextThread;
+    lastLinePath = nextPath;
+    lastLine = nextLine;
+    if (nextLine) editor?.revealPosition({ line: untracked(line), column: 0 }, true);
   });
   return (
     <View class="flex-1">
@@ -239,17 +278,79 @@ export function SourceViewer(props: ViewerProps) {
   );
 }
 
+const MARKDOWN_SCROLL_CACHE_LIMIT = 16;
+const markdownScrollOffsets = new Map<string, number>();
+deviceCache.onClear(() => markdownScrollOffsets.clear());
+
+function saveMarkdownScroll(key: string, y: number) {
+  markdownScrollOffsets.delete(key);
+  markdownScrollOffsets.set(key, Math.max(0, y));
+  if (markdownScrollOffsets.size > MARKDOWN_SCROLL_CACHE_LIMIT) {
+    markdownScrollOffsets.delete(markdownScrollOffsets.keys().next().value!);
+  }
+}
+
 export function MarkdownViewer(props: ViewerProps) {
+  const shown = contentVisible();
+  let scroll: ScrollRef | undefined;
+  let restoring = false;
+  let restoreFrame: number | undefined;
   const selection = signal<Selection | null>(null);
   const dismiss = () => selection.set(null);
+  effect(() => {
+    if (!shown()) dismiss();
+  });
+  const fileId = computed(() => `${props.threadId}\0${props.path}`);
   const document = computed(() => cachedMarkdownDocument(props.text, false));
   const copied = computed(() => markdownCopyText(document()));
+  const restoreScrollFor = (id: string) => {
+    const targetY = markdownScrollOffsets.get(id) ?? 0;
+    restoring = true;
+    scroll?.scrollTo({ y: targetY, animated: false });
+    if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
+    restoreFrame = requestAnimationFrame(() => {
+      restoreFrame = undefined;
+      if (untracked(fileId) === id) scroll?.scrollTo({ y: targetY, animated: false });
+      restoring = false;
+    });
+  };
+  cleanup(() => {
+    if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
+  });
+  let lastContentThread = untracked(() => props.threadId);
+  let lastContentPath = untracked(() => props.path);
+  let lastContentText = untracked(() => props.text);
   effect(() => {
-    void props.text;
+    const nextThread = props.threadId;
+    const nextPath = props.path;
+    const nextText = props.text;
+    if (nextThread === lastContentThread && nextPath === lastContentPath && nextText === lastContentText) return;
+    lastContentThread = nextThread;
+    lastContentPath = nextPath;
+    lastContentText = nextText;
     dismiss();
   });
+  let lastFileId = untracked(fileId);
+  effect(() => {
+    const nextFileId = fileId();
+    if (nextFileId === lastFileId) return;
+    lastFileId = nextFileId;
+    restoreScrollFor(nextFileId);
+  });
   return (
-    <Scroll class="flex-1" contentClass="p-4" onScroll={dismiss}>
+    <Scroll
+      ref={(node) => {
+        scroll = node;
+        const saved = markdownScrollOffsets.get(untracked(fileId));
+        if (saved && saved > 0) restoreScrollFor(untracked(fileId));
+      }}
+      class="flex-1"
+      contentClass="p-4"
+      onScroll={(e) => {
+        dismiss();
+        if (!restoring) saveMarkdownScroll(untracked(fileId), e.offset.y);
+      }}
+    >
       <View
         selectable
         onSelectionChange={({ text, start, pageBounds, dragging }) => {

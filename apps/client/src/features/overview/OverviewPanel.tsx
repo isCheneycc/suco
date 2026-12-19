@@ -2,6 +2,7 @@
 // plus MCP servers and plugins). Models, context and sub-agents come from the loaded conversation; Git is asked of
 // the Host and asked again when a turn of the thread ends or the repository's `.git` changes.
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, computed, effect, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, Button as BaseButton } from "nsh/base";
 import {
@@ -180,13 +181,10 @@ export function OverviewPanel(props: {
       {/* Only when more than one model took part: a lone model is the composer's already, and while the records
           load or fail the context section says so. */}
       <If when={unavailable() === null && models().length > 1}>
-        <Section title={t("overview.modelsSection")}>
+        <Section title={t("overview.modelsSection")} hint={partial() ? t("overview.partialHistoryNote") : undefined}>
           <View class="flex-row flex-wrap gap-2 pt-0.5">
             <Each of={models()}>{(m) => <ModelAvatar model={m()} />}</Each>
           </View>
-          <If when={partial()}>
-            <Text class={`${uiText("xs")} text-faint`}>{t("overview.partialHistoryNote")}</Text>
-          </If>
         </Section>
       </If>
 
@@ -523,13 +521,16 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
 }
 
 function AgentRow(props: { agent: NativeAgent }) {
+  const visible = contentVisible();
   const agent = () => props.agent;
   const expanded = signal(false);
   const now = signal(Date.now());
-  const timer = setInterval(() => {
-    if (agent().endedAt === null) now.set(Date.now());
-  }, 1000);
-  cleanup(() => clearInterval(timer));
+  effect(() => {
+    if (!visible() || agent().endedAt !== null) return;
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
   const status = () => {
     const a = agent();
     switch (a.status) {
@@ -678,6 +679,7 @@ function ModelAvatar(props: { model: ParticipatingModel }) {
                   animationName: "spin",
                   animationDuration: "3s",
                   animationIterationCount: "infinite",
+                  animationFrameRate: 30,
                 }
           }
         />

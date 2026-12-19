@@ -1,6 +1,6 @@
 // Signals over what the Host streams: the orchestration read model, provider snapshots and live session state.
 // The connection writes them through `streamHandlers`; views read them.
-import { batch, type Signal, signal } from "nsh";
+import { batch, type Signal, signal, untracked } from "nsh";
 import type {
   LiveItem,
   SyncCursor,
@@ -13,11 +13,16 @@ import type {
 import { DeviceCache } from "../services/streams.ts";
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";
-import { applyEvent, EMPTY_STATE, fromSnapshot, type OrchestrationState } from "./orchestrationState.ts";
+import { applyEventWithChange, EMPTY_STATE, fromSnapshot, type OrchestrationState } from "./orchestrationState.ts";
 import { createPromptSessions } from "./promptDock.ts";
 import { type SessionPlugins, withSessionPlugins } from "./sessionPlugins.ts";
 
 export const orchestration = signal<OrchestrationState>(EMPTY_STATE);
+
+/** Latest local orchestration sequence, updated even for events that leave projected state unchanged. */
+let latestSequence = 0;
+let latestCursor: SyncCursor | null = null;
+export const orchestrationPosition = (): number => latestSequence;
 
 /**
  * `loaded`: the read model has caught up with the Host at least once (until then lists are unknown, not empty).
@@ -48,6 +53,39 @@ export const sessionCommands = signal<ReadonlyMap<string, SessionCommands>>(new 
  * most once a frame, so a view only redraws for its own thread's text.
  */
 export const liveItems = new Map<string, LiveItem>();
+const EMPTY_LIVE_ITEMS: readonly LiveItem[] = [];
+const liveItemsByThread = new Map<string, Map<string, LiveItem>>();
+
+function setLiveItem(item: LiveItem) {
+  liveItems.set(item.itemId, item);
+  let byThread = liveItemsByThread.get(item.threadId);
+  if (!byThread) {
+    byThread = new Map();
+    liveItemsByThread.set(item.threadId, byThread);
+  }
+  byThread.set(item.itemId, item);
+}
+
+function deleteLiveItem(id: string) {
+  const existing = liveItems.get(id);
+  if (!existing) return;
+  liveItems.delete(id);
+  const byThread = liveItemsByThread.get(existing.threadId);
+  if (byThread) {
+    byThread.delete(id);
+    if (byThread.size === 0) liveItemsByThread.delete(existing.threadId);
+  }
+}
+
+function clearLiveItems() {
+  liveItems.clear();
+  liveItemsByThread.clear();
+}
+
+export function liveItemsOf(threadId: string): readonly LiveItem[] {
+  const byThread = liveItemsByThread.get(threadId);
+  return byThread && byThread.size > 0 ? [...byThread.values()] : EMPTY_LIVE_ITEMS;
+}
 // A hidden native list keeps its rows but drops this subscription. Deltas still accumulate
 // in liveItems so reactivation reads the latest text without replaying every frame.
 const liveVersions = new Map<string, Set<Signal<number>>>();
@@ -112,17 +150,16 @@ export const promptSessions = createPromptSessions(signal);
 
 function applyLocal(event: OrchestrationEvent | UnknownEvent) {
   if (event.type === "turn.completed" || event.type === "thread.deleted") {
-    for (const [id, item] of liveItems) {
-      if (
-        event.type === "turn.completed"
-          ? item.turnId === event.payload.turnId
-          : item.threadId === event.payload.threadId
-      )
-        liveItems.delete(id);
+    const byThread = liveItemsByThread.get(event.payload.threadId);
+    if (byThread) {
+      for (const [id, item] of byThread) {
+        if (event.type === "thread.deleted" || item.turnId === event.payload.turnId) deleteLiveItem(id);
+      }
     }
     touchLive(event.payload.threadId);
   }
-  const state = applyEvent(orchestration(), event);
+  const { state, changed } = applyEventWithChange(untracked(orchestration), event);
+  latestSequence = event.sequence;
   if (
     event.type === "request.answered" ||
     event.type === "request.closed" ||
@@ -131,7 +168,7 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
   ) {
     promptSessions.prune(state.pendingRequests);
   }
-  orchestration.set(state);
+  if (changed) orchestration.set(state);
   for (const listener of eventListeners) listener(event);
 }
 
@@ -147,10 +184,12 @@ deviceCache.onClear(() => {
 export const streamHandlers: StreamHandlers = {
   local: deviceCache,
   orchestration: {
-    cursor: () => orchestrationSync().cursor,
-    position: () => orchestration().sequence,
+    cursor: () => latestCursor,
+    position: () => latestSequence,
     clear() {
       batch(() => {
+        latestSequence = 0;
+        latestCursor = null;
         promptSessions.prune(EMPTY_STATE.pendingRequests);
         orchestration.set(EMPTY_STATE);
         orchestrationSync.set({
@@ -159,7 +198,7 @@ export const streamHandlers: StreamHandlers = {
           head: null,
           cursor: null,
           headCursor: null,
-          generation: orchestrationSync().generation + 1,
+          generation: untracked(orchestrationSync).generation + 1,
         });
         for (const listener of resetListeners) listener();
       });
@@ -167,9 +206,11 @@ export const streamHandlers: StreamHandlers = {
     reset(snapshot, cursor) {
       const state = fromSnapshot(snapshot);
       batch(() => {
+        latestSequence = state.sequence;
+        latestCursor = cursor;
         promptSessions.prune(state.pendingRequests);
         orchestration.set(state);
-        const sync = orchestrationSync();
+        const sync = untracked(orchestrationSync);
         const caughtUp = cursor === sync.headCursor;
         orchestrationSync.set({
           ...sync,
@@ -184,21 +225,26 @@ export const streamHandlers: StreamHandlers = {
     },
     apply(events, cursor) {
       batch(() => {
-        const sync = orchestrationSync();
+        const sync = untracked(orchestrationSync);
         for (const event of events) applyLocal(event);
+        latestCursor = cursor;
         const caughtUp = sync.caughtUp || cursor === sync.headCursor;
-        const head = sync.caughtUp ? sync.head : caughtUp ? orchestration().sequence : null;
-        orchestrationSync.set({ ...sync, cursor, head, caughtUp, loaded: sync.loaded || caughtUp });
+        const head = sync.caughtUp ? sync.head : caughtUp ? latestSequence : null;
+        const loaded = sync.loaded || caughtUp;
+        if (loaded !== sync.loaded || caughtUp !== sync.caughtUp || head !== sync.head) {
+          orchestrationSync.set({ ...sync, cursor, head, caughtUp, loaded });
+        }
       });
     },
     subscribed(headCursor) {
-      const sync = orchestrationSync();
-      const caughtUp = sync.cursor === headCursor;
+      const sync = untracked(orchestrationSync);
+      const caughtUp = latestCursor === headCursor;
       orchestrationSync.set({
         ...sync,
+        cursor: latestCursor,
         headCursor,
         caughtUp,
-        head: caughtUp ? orchestration().sequence : null,
+        head: caughtUp ? latestSequence : null,
         generation: sync.generation + 1,
       });
     },
@@ -208,8 +254,8 @@ export const streamHandlers: StreamHandlers = {
   },
   live: {
     reset(state) {
-      liveItems.clear();
-      for (const item of state.items) liveItems.set(item.itemId, item);
+      clearLiveItems();
+      for (const item of state.items) setLiveItem(item);
       liveSessions.set(new Map(state.sessions.map((s) => [s.threadId, s])));
       sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
       sessionCommands.set(
@@ -242,7 +288,7 @@ export const streamHandlers: StreamHandlers = {
         item.text += delta.text;
         if (delta.phase && !item.phase) item.phase = delta.phase;
       } else {
-        liveItems.set(delta.itemId, { ...delta, truncated: false });
+        setLiveItem({ ...delta, truncated: false });
       }
       touchLive(delta.threadId);
     },

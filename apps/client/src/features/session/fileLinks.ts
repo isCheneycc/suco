@@ -276,6 +276,7 @@ export function fileFormatLabel(path: string, mime?: string): string {
 
 /** A path with an optional line (`:12`, `:12:3`, `#L12`), or `null` when the text does not read as a file. */
 export function asFileTarget(text: string): FileTarget | null {
+  if (!text.includes(".")) return null;
   const match = PATH.exec(text);
   if (!match) return null;
   const hasFolder = text.includes("/");
@@ -683,7 +684,7 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
           const alreadyTagged =
             baseContent.at(-1)?.type === "custom" &&
             (baseContent.at(-1) as Extract<DocInline, { type: "custom" }>).name === EXT_ICON_NODE;
-          if (alreadyTagged) return baseContent === node.content ? node : { ...node, content: baseContent };
+          if (alreadyTagged) return { ...node, content: baseContent };
           return { ...node, content: [...baseContent, makeExtIconNode()] };
         }
         if (inlineFileLinks && containsImage(node.content)) {
@@ -713,10 +714,9 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFile
       case "paragraph": {
         const content = transformInlines(block.content, files, inlineFileLinks);
         if (files) {
-          const nodes = content.filter((n) => n.type !== "text" || n.text.trim());
-          const only = nodes[0];
-          if (nodes.length === 1 && only?.type === "custom" && only.name === ASSET_CHIP_NODE)
-            return { ...only, name: ASSET_CARD_NODE };
+          const nonBlank = content.filter((n) => n.type !== "text" || n.text.trim());
+          if (nonBlank.length === 1 && nonBlank[0]!.type === "custom" && nonBlank[0]!.name === ASSET_CHIP_NODE)
+            return { ...nonBlank[0]!, name: ASSET_CARD_NODE };
         }
         return { ...block, content };
       }

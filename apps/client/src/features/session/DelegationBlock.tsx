@@ -1,7 +1,7 @@
 // A delegation block: who works on what, its state, and the result once it is back. The top header band
 // opens the child thread in the side panel, in place; a running task can be stopped from here.
 import { contentVisible } from "../../platform/visibility.ts";
-import { cleanup, computed, effect, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, DiffView } from "nsh/base";
 import type { ModelSelection, RpcResult, Task } from "@suco/protocol";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
@@ -294,6 +294,17 @@ const note = (status: RpcResult<"task.changes">["status"]) =>
 function TaskChanges(props: { taskId: string; generation: number; available: boolean; active: boolean }) {
   const state = signal<ChangesState>({ status: "closed" });
   let request = 0;
+  let lastTaskId = untracked(() => props.taskId);
+  effect(() => {
+    const nextTaskId = props.taskId;
+    if (nextTaskId === lastTaskId) return;
+    lastTaskId = nextTaskId;
+    request++;
+    if (untracked(state).status !== "closed") state.set({ status: "closed" });
+  });
+  cleanup(() => {
+    request++;
+  });
   const load = async () => {
     const mine = ++request;
     state.set({ status: "loading" });

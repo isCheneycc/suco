@@ -303,8 +303,7 @@ export function resolveHomeDefaultModel(args: {
 }): ModelSelection | null {
   const { settingsDefault, live, cache, disabledProviders } = args;
   if (settingsDefault && !isProviderRejectedByLive(settingsDefault.provider, live, disabledProviders)) {
-    const { effortInherited: _inherited, ...rest } = settingsDefault;
-    return { ...rest, effort: null };
+    return settingsDefault;
   }
   const effective = effectiveModelProviders(live, cache, disabledProviders);
   const fromEffective = defaultModelFromReady(effective, disabledProviders);

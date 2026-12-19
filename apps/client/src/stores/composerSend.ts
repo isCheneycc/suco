@@ -17,9 +17,14 @@ export class ComposerSend {
   }
 }
 
-// Native edits precede the next JS revision callback. Capture them before
+// Native edits precede the next JS update callback. Capture them before
 // unmount or send acknowledgement, unless the stored draft was moved/replaced.
-export function createDraftRevision(nativeRevision: () => number, draftRevision: () => number | undefined) {
+// `docChanged` distinguishes real document edits from selection-only revision bumps.
+export function createDraftRevision(
+  nativeRevision: () => number,
+  draftRevision: () => number | undefined,
+  docChanged: () => boolean = () => true,
+) {
   let savedNative: number | undefined;
   let savedDraft: number | undefined;
   return {
@@ -27,9 +32,14 @@ export function createDraftRevision(nativeRevision: () => number, draftRevision:
       savedNative = nativeRevision();
       savedDraft = draftRevision();
     },
-    changed: () => nativeRevision() !== savedNative,
+    changed: () => nativeRevision() !== savedNative && docChanged(),
     capture(recordEdit: () => void) {
-      if (nativeRevision() !== savedNative && draftRevision() === savedDraft) recordEdit();
+      if (nativeRevision() === savedNative) return;
+      if (!docChanged()) {
+        savedNative = nativeRevision();
+        return;
+      }
+      if (draftRevision() === savedDraft) recordEdit();
     },
   };
 }

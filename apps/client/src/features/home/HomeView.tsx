@@ -4,12 +4,13 @@ import { t } from "../../platform/i18n.ts";
 import { computed, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, SucoMark } from "../../components/index.ts";
+import { prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { needsHomeProviderConnect } from "../../stores/onboarding.ts";
+import { untitledSession } from "../../stores/sidebarModel.ts";
 import { conversationWidthClass, openThread, rowDensity } from "../../stores/ui.ts";
 import { openOnboardingConnect } from "../onboarding/actions.ts";
 import { Composer } from "../session/Composer.tsx";
-import { untitledSession } from "../../stores/sidebarModel.ts";
 import { relativeTime } from "./time.ts";
 
 const RECENT = 5;
@@ -69,6 +70,7 @@ export function HomeView() {
               {(thread) => (
                 <BaseButton
                   accessibilityLabel={thread().title || untitledSession()}
+                  onPressDown={() => prefetchConversation(thread().id)}
                   onPress={() => openThread(thread().id)}
                   style={rowDensity("list").style}
                   class="group flex-row items-center gap-2.5 rounded-lg px-2 hover:bg-accent"

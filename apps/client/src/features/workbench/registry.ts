@@ -13,7 +13,7 @@ import { renderFileArea } from "./FileArea.tsx";
 import { renderChanges, renderChild, renderDelegations, renderSide } from "./TabViews.tsx";
 
 export interface ViewContext {
-  tab: Tab;
+  tab: () => Tab;
   owner: () => Thread;
 }
 export interface TabTypeSpec {

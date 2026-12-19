@@ -2,7 +2,17 @@ import { RuntimePath, type ProviderSnapshot, type ProviderRuntimePreference } fr
 import { Clipboard, cleanup, effect, keymap, signal, type Signal, Text, View } from "nsh";
 import { Button as BaseButton, Input, Progress } from "nsh/base";
 import { homedir } from "os";
-import { Button, Chevron, Choice, DotMatrix, Icon, IconButton, MenuRow, PopupMenu } from "../../components/index.ts";
+import {
+  Button,
+  Chevron,
+  Choice,
+  DotMatrix,
+  Icon,
+  IconButton,
+  MenuRow,
+  PopupMenu,
+  TooltipText,
+} from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -324,7 +334,7 @@ export function ProviderCliSettings(props: RowProps & { saving: Signal<boolean> 
             <View class="min-h-7 flex-row items-center gap-2">
               <Text class={uiText("xs") + " text-muted-foreground"}>{t("settings.providers.cliPath")}</Text>
               <Text
-                tooltip={file()}
+                tooltip={<TooltipText text={file()} />}
                 style={{ textOverflow: "ellipsis-middle" }}
                 class={uiText("xs") + " min-w-0 flex-1 line-clamp-1 font-mono text-muted-foreground"}
               >

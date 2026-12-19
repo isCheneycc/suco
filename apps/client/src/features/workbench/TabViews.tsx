@@ -1,4 +1,4 @@
-import { View } from "nsh";
+import { untracked, View } from "nsh";
 import { orchestration } from "../../stores/host.ts";
 import { ChangesBarTools, ChangesPanel } from "../changes/ChangesPanel.tsx";
 import { DelegationsPanel } from "../delegations/DelegationsPanel.tsx";
@@ -6,25 +6,28 @@ import { SideChatPanel, SideThreadPanel } from "../side/SideThreadPanel.tsx";
 import type { ViewContext } from "./registry.ts";
 
 export function renderDelegations({ owner, tab }: ViewContext) {
-  if (tab.kind !== "delegations") return null;
-  return tab.inspectedChildId ? (
-    <SideThreadPanel threadId={tab.inspectedChildId} inspecting />
+  const initial = untracked(tab);
+  if (initial.kind !== "delegations") return null;
+  return initial.inspectedChildId ? (
+    <SideThreadPanel threadId={initial.inspectedChildId} inspecting />
   ) : (
     <DelegationsPanel thread={owner()} />
   );
 }
 
 export function renderChild({ tab }: ViewContext) {
-  return tab.kind === "child" ? <SideThreadPanel threadId={tab.targetThreadId} inspecting={false} /> : null;
+  const current = untracked(tab);
+  return current.kind === "child" ? <SideThreadPanel threadId={current.targetThreadId} inspecting={false} /> : null;
 }
 
 export function renderSide({ tab }: ViewContext) {
-  return tab.kind === "side" ? <SideChatPanel threadId={tab.targetThreadId} /> : null;
+  const current = untracked(tab);
+  return current.kind === "side" ? <SideChatPanel threadId={current.targetThreadId} /> : null;
 }
 
 export function renderChanges({ tab }: ViewContext) {
   return (
-    <If when={orchestration().threads.get(tab.sourceThreadId)}>
+    <If when={orchestration().threads.get(tab().sourceThreadId)}>
       {(thread) => (
         <>
           <View class="h-8 flex-row items-center gap-2 border-b border-border px-2">

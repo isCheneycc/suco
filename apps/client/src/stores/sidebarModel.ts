@@ -216,6 +216,22 @@ const isFailureVisible = (state: OrchestrationState, task: Task): boolean => {
   return !childWasMade(task);
 };
 
+/** Follows one active `outerTaskId` link with matching `outerGeneration`, stopping on cycles or broken links. */
+function nextActiveOuterTask(state: OrchestrationState, cur: Task, seen: Set<string>): Task | null {
+  if (cur.outerTaskId === null || cur.outerTaskId === undefined || seen.has(cur.outerTaskId)) return null;
+  seen.add(cur.outerTaskId);
+  const outer = state.tasks.get(cur.outerTaskId);
+  if (
+    !outer ||
+    outer.status !== "running" ||
+    outer.childThreadId !== cur.requesterThreadId ||
+    !isActiveTask(state, outer)
+  )
+    return null;
+  if (cur.outerGeneration != null && outer.generation !== cur.outerGeneration) return null;
+  return outer;
+}
+
 /**
  * Returns the direct root task (`root.requesterThreadId === threadId`) when `task` is active and belongs to `threadId`'s
  * active return chain via `outerTaskId` with matching `outerGeneration`; `null` otherwise. Independent tasks
@@ -235,21 +251,10 @@ export function activeReturnRootOf(
   if (hiddenOnly && visible(task)) return null;
   if (task.requesterThreadId === threadId) return task;
   const seen = new Set<string>([task.id]);
-  let cur: Task = task;
-  while (cur.outerTaskId !== null && cur.outerTaskId !== undefined && !seen.has(cur.outerTaskId)) {
-    seen.add(cur.outerTaskId);
-    const outer = state.tasks.get(cur.outerTaskId);
-    if (
-      !outer ||
-      outer.status !== "running" ||
-      outer.childThreadId !== cur.requesterThreadId ||
-      !isActiveTask(state, outer) ||
-      (hiddenOnly && visible(outer))
-    )
-      return null;
-    if (cur.outerGeneration != null && outer.generation !== cur.outerGeneration) return null;
-    if (outer.requesterThreadId === threadId) return outer;
-    cur = outer;
+  let cur: Task | null = task;
+  while ((cur = nextActiveOuterTask(state, cur, seen))) {
+    if (hiddenOnly && visible(cur)) return null;
+    if (cur.requesterThreadId === threadId) return cur;
   }
   return null;
 }
@@ -280,6 +285,24 @@ export function delegatedRequestTask(state: OrchestrationState, record: RuntimeR
   )
     return null;
   return generation != null && generation !== task.generation ? null : task;
+}
+
+/**
+ * Walks `outerTaskId` links starting from an active `task`, yielding the first active root task seen for each
+ * requester thread along the return chain (matching `activeReturnRootOf(..., false)`).
+ */
+function walkActiveReturnRoots(state: OrchestrationState, task: Task, visit: (root: Task) => void): void {
+  if (!isActiveTask(state, task)) return;
+  const seenTasks = new Set<string>([task.id]);
+  const seenRequesters = new Set<string>([task.requesterThreadId]);
+  visit(task);
+  let cur: Task | null = task;
+  while ((cur = nextActiveOuterTask(state, cur, seenTasks))) {
+    if (!seenRequesters.has(cur.requesterThreadId)) {
+      seenRequesters.add(cur.requesterThreadId);
+      visit(cur);
+    }
+  }
 }
 
 /**
@@ -330,8 +353,10 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
   const anchorOf = anchors(state);
   const children = new Map<string, Thread[]>();
   const topLevel: Thread[] = [];
+  const listedAnchorById = new Map<string, string | null>();
   for (const thread of visible) {
     const anchor = anchorOf(thread);
+    listedAnchorById.set(thread.id, anchor?.id ?? null);
     if (anchor) {
       const list = children.get(anchor.id);
       if (list) list.push(thread);
@@ -378,17 +403,82 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     (task.completedAt ?? task.updatedAt ?? 0) >= seenSince &&
     !seenFailures.has(failureKey(task));
 
+  const nearestListedCache = new Map<string, string | null>();
   const nearestListedId = (threadId: string): string | null => {
+    if (nearestListedCache.has(threadId)) return nearestListedCache.get(threadId)!;
     const seen = new Set<string>();
+    let result: string | null = null;
     for (let id: string | null = threadId; id !== null && !seen.has(id);) {
+      if (nearestListedCache.has(id)) {
+        result = nearestListedCache.get(id)!;
+        break;
+      }
       seen.add(id);
       const t = state.threads.get(id);
-      if (!t || t.archivedAt !== null || isSide(t)) return null;
-      if (listed(state, t)) return t.id;
+      if (!t || t.archivedAt !== null || isSide(t)) {
+        result = null;
+        break;
+      }
+      if (listed(state, t)) {
+        result = t.id;
+        break;
+      }
       id = t.parentThreadId;
     }
-    return null;
+    for (const id of seen) nearestListedCache.set(id, result);
+    return result;
   };
+
+  /** True when `nearestListed` is a visible direct child anchored under top-level `targetThreadId`. */
+  const isDirectChildOf = (nearestListed: string | null, targetThreadId: string): boolean =>
+    nearestListed !== null &&
+    listedAnchorById.get(targetThreadId) === null &&
+    listedAnchorById.get(nearestListed) === targetThreadId;
+
+  // Pre-aggregate active return roots and hidden delegated blockers once per buildSidebar pass (O(K + R))
+  // instead of scanning all tasks and pending requests per visible thread (O(T * (K + R))).
+  const waitingRootsByThread = new Map<string, Set<string>>();
+  const hiddenApprovalThreads = new Set<string>();
+  const hiddenInputThreads = new Set<string>();
+
+  for (const task of state.tasks.values()) {
+    const nearest = task.status === "pending_approval" ? nearestListedId(task.requesterThreadId) : null;
+    walkActiveReturnRoots(state, task, (root) => {
+      const target = root.requesterThreadId;
+      let roots = waitingRootsByThread.get(target);
+      if (!roots) {
+        roots = new Set();
+        waitingRootsByThread.set(target, roots);
+      }
+      roots.add(root.id);
+      // A task may arrive one event before its approval request.
+      if (
+        task.status === "pending_approval" &&
+        target !== task.requesterThreadId &&
+        !isDirectChildOf(nearest, target)
+      ) {
+        hiddenApprovalThreads.add(target);
+      }
+    });
+  }
+
+  for (const [id, requests] of state.pendingRequests) {
+    const nearest = nearestListedId(id);
+    for (const record of requests) {
+      if (!isPendingBlockingRequest(record)) continue;
+      const approval = isApprovalRequest(record);
+      const input = isInputRequest(record);
+      if (!approval && !input) continue;
+      const source = delegatedRequestTask(state, record);
+      if (!source) continue;
+      walkActiveReturnRoots(state, source, (root) => {
+        const target = root.requesterThreadId;
+        if (target === id || isDirectChildOf(nearest, target)) return;
+        if (approval) hiddenApprovalThreads.add(target);
+        if (input) hiddenInputThreads.add(target);
+      });
+    }
+  }
 
   /**
    * Hidden live delegation descendants strictly below `rootId` (stops at any `listed` thread boundary so promoted or
@@ -410,42 +500,17 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     return out;
   };
 
-  const directChildIdsOf = (thread: Thread): ReadonlySet<string> => {
-    const kids = anchorOf(thread) === null ? (children.get(thread.id) ?? []) : [];
-    return kids.length > 0 ? new Set(kids.map((k) => k.id)) : EMPTY_SET;
-  };
-
   /** Computes the status of a single listed thread from itself, its hidden delegations, and its active `outerTaskId` return chains. */
   const computeSelfStatus = (thread: Thread): ThreadSelfStatus => {
     const ownReqs = pendingBlockingRequestsOf(state, thread.id);
     const ownTasks = tasksByRequester.get(thread.id) ?? [];
     const hiddenKids = hiddenDelegationsOf(thread.id);
-    const directChildIds = directChildIdsOf(thread);
 
     const ownApproval = ownReqs.some(isApprovalRequest) || ownTasks.some((task) => task.status === "pending_approval");
     const ownInput = ownReqs.some(isInputRequest);
-    let hiddenApproval = false;
-    let hiddenInput = false;
+    const hiddenApproval = hiddenApprovalThreads.has(thread.id);
+    const hiddenInput = hiddenInputThreads.has(thread.id);
     const failedTasks = new Map<string, Task>();
-
-    // A listed child owns its own label. Hidden requests must belong to this task generation,
-    // even if the same child conversation also hosts an independent user turn.
-    for (const [id, requests] of state.pendingRequests) {
-      if (id === thread.id || directChildIds.has(nearestListedId(id) ?? "")) continue;
-      for (const record of requests) {
-        if (!isPendingBlockingRequest(record)) continue;
-        const source = delegatedRequestTask(state, record);
-        if (!source || !activeReturnRootOf(state, source, thread.id)) continue;
-        if (isApprovalRequest(record)) hiddenApproval = true;
-        if (isInputRequest(record)) hiddenInput = true;
-      }
-    }
-    // A task may arrive one event before its approval request.
-    for (const task of state.tasks.values()) {
-      if (task.status !== "pending_approval" || task.requesterThreadId === thread.id) continue;
-      if (directChildIds.has(nearestListedId(task.requesterThreadId) ?? "")) continue;
-      if (activeReturnRootOf(state, task, thread.id)) hiddenApproval = true;
-    }
 
     // Own requested tasks that failed unread (including pre-start failures whose child thread was never created).
     for (const t of ownTasks) {
@@ -538,13 +603,13 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
       };
     }
 
-    const waitingRoots = activeReturnRootTasks(state, thread.id);
-    if (waitingRoots.size > 0 || hasPendingAutoQueue(state, thread.id)) {
+    const waitingCount = waitingRootsByThread.get(thread.id)?.size ?? 0;
+    if (waitingCount > 0 || hasPendingAutoQueue(state, thread.id)) {
       return {
         status: {
           kind: "waiting",
           badge: null,
-          waitingCount: waitingRoots.size,
+          waitingCount,
           runningFailedCount: 0,
           stopping: false,
           guestModel: null,
