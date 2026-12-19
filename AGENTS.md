@@ -41,7 +41,7 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 
 ## 环境与命令
 
-- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.10.0`（`nsh.json` 写 `=0.10.0`，版本不符时 `nsh` 直接报错；`nsh update` 升级 CLI 本身，`nsh upgrade` 升级依赖的 nshm）
+- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.10.1`（`nsh.json` 写 `=0.10.1`，版本不符时 `nsh` 直接报错；`nsh upgrade` 升级 CLI 本身，`nsh update` 升级依赖的 nshm 与本地 crate）
 - `pnpm install`：安装依赖
 - `pnpm dev`：启动 NSH 客户端（`nsh run`；改动客户端源码后窗口顶部出现「Update ready」，按 `⌘R` 或点击重新加载）。客户端按正式运行时路径拉起 Host（每次生成新 secret，开发数据在 `.suco-dev/`；正式打包版数据在 `~/.suco/`，隔离验证版在 `~/.suco-verify/`）。改动 Host 或共享包源码时脚本结束当前 Host，客户端按崩溃恢复流程自动拉起（改动 `PROTOCOL_VERSION` 后需按 `⌘R` 重载客户端）；Ctrl-C 或退出客户端时一并停止
 - `pnpm check`：依次执行 `lint`、`fmt:check`、`typecheck`、`test`、`build`
