@@ -26,6 +26,7 @@ import { StructuredHostError } from "../errors.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
 import { extractCauseNativeIds, redactNativeIds } from "../harnesses/redact.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
+import { LiveDeltaCoalescer } from "./liveCoalescer.ts";
 import type { Log } from "../log.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import { CommandRejected } from "../orchestration/types.ts";
@@ -85,6 +86,7 @@ export class WsGateway {
   readonly #unsubscribe: () => void;
   readonly #unsubscribeProviders: () => void;
   readonly #unsubscribeLive: () => void;
+  readonly #liveDeltas: LiveDeltaCoalescer;
 
   readonly #onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => this.#upgrade(req, socket, head);
 
@@ -99,6 +101,7 @@ export class WsGateway {
     // A fixed cadence even when idle prevents a restricted view from counting hidden commits.
     this.#checkpointTimer = setInterval(() => this.#checkpoint(), 1000);
     this.#checkpointTimer.unref();
+    this.#liveDeltas = new LiveDeltaCoalescer((delta) => this.#sendLive({ type: "live.delta", delta }));
     this.#unsubscribe = options.orchestrator.onCommitted((events) => this.#broadcast(events));
     this.#unsubscribeProviders = options.providers.onChange(() => this.#broadcastProviders());
     this.#unsubscribeLive = options.sessions.onLive((message) => this.#broadcastLive(message));
@@ -106,6 +109,7 @@ export class WsGateway {
 
   close(): void {
     clearInterval(this.#checkpointTimer);
+    this.#liveDeltas.clear();
     this.#unsubscribeAuth();
     this.#unsubscribe();
     this.#unsubscribeProviders();
@@ -264,6 +268,9 @@ export class WsGateway {
         }
         if (message.stream === "live") {
           this.#guardStream(connection, "live", () => {
+            // Flush buffered deltas to existing subscribers first so this snapshot reflects the exact live
+            // state and no already-included delta is replayed right after subscribing.
+            this.#liveDeltas.flush();
             const { sessions, items } = this.#options.sessions.liveState();
             connection.watchesLive = this.#sendInFrames(connection, { sessions, items }, (part, final) => ({
               type: "live",
@@ -554,6 +561,23 @@ export class WsGateway {
   }
 
   #broadcastLive(message: LiveMessage): void {
+    if (message.type === "live.delta") {
+      let hasWatcher = false;
+      for (const connection of this.#connections) {
+        if (connection.watchesLive) {
+          hasWatcher = true;
+          break;
+        }
+      }
+      if (!hasWatcher) return;
+      this.#liveDeltas.push(message.delta);
+      return;
+    }
+    this.#liveDeltas.flush();
+    this.#sendLive(message);
+  }
+
+  #sendLive(message: LiveMessage): void {
     for (const connection of this.#connections) {
       if (!connection.watchesLive || !this.#sessionAlive(connection) || !this.#canRead(connection)) continue;
       this.#sendOrClose(connection, message);
@@ -583,6 +607,8 @@ export class WsGateway {
   }
 
   #broadcast(events: readonly OrchestrationEvent[]): void {
+    // Keep streaming deltas strictly ordered before any persisted orchestration commit (e.g. item.recorded, turn.completed).
+    this.#liveDeltas.flush();
     for (const connection of this.#connections) {
       if (connection.gitWatches.size)
         for (const event of events) {

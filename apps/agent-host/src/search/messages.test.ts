@@ -16,6 +16,7 @@ import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
+import { isItemsFtsReady, ITEMS_FTS_BACKFILL_META_KEY, runItemsFtsBackfillStep } from "./ftsBackfill.ts";
 import { likeLiteral, searchMessages, snippetOf } from "./messages.ts";
 
 const scratch = makeTempDir("suco-search-");
@@ -199,6 +200,125 @@ describe("threads.search", () => {
     assert.equal(params.safeParse({ query: "\uD800" }).success, false);
     // A read: a session without the read scope is refused (`forbidden`) by the gateway before the handler runs.
     assert.equal(RpcMethods["threads.search"].scope, "read");
+  });
+
+  test("FTS5 index stays synced across updates, deletes, short queries, quotes, emoji, and resource names", async () => {
+    const s = setup();
+    await s.thread("a");
+    const envId = (s.db.prepare("SELECT value FROM host_meta WHERE key = 'environment_id'").get() as { value: string })
+      .value;
+    const msgId = s.user("a", '先看 "quoted" 进度', {
+      resources: [
+        {
+          kind: "user_input",
+          environmentId: envId,
+          inputId: "11111111-1111-4111-8111-111111111111",
+          name: "architecture-spec.pdf",
+          mime: "application/pdf",
+          size: 42,
+          blobDigest: "a".repeat(64),
+          mediaKind: "file",
+        },
+      ],
+    });
+    const emojiId = s.reply("a", "收到 😀😀 马上修");
+
+    // Quoted punctuation & resource names resolve through FTS5.
+    assert.deepEqual(
+      searchMessages(s.db, '"quoted"').hits.map((h) => h.itemId),
+      [msgId],
+    );
+    assert.deepEqual(
+      searchMessages(s.db, "architecture-spec").hits.map((h) => h.itemId),
+      [msgId],
+    );
+    // Two code-point emoji & short 2-char Chinese fallback cleanly outside trigram length.
+    assert.deepEqual(
+      searchMessages(s.db, "😀😀").hits.map((h) => h.itemId),
+      [emojiId],
+    );
+    assert.deepEqual(
+      searchMessages(s.db, "马上").hits.map((h) => h.itemId),
+      [emojiId],
+    );
+
+    // Updating item content replaces old FTS5 tokens cleanly.
+    s.db
+      .prepare("UPDATE items SET content = ? WHERE id = ?")
+      .run(JSON.stringify({ kind: "assistant_message", text: "全新索引验证内容" }), emojiId);
+    assert.deepEqual(searchMessages(s.db, "马上修").hits, []);
+    assert.deepEqual(
+      searchMessages(s.db, "索引验证").hits.map((h) => h.itemId),
+      [emojiId],
+    );
+
+    // Deleting an item removes it from FTS5.
+    s.db.prepare("DELETE FROM items WHERE id = ?").run(emojiId);
+    assert.deepEqual(searchMessages(s.db, "索引验证").hits, []);
+  });
+
+  test("resumable chunked FTS5 backfill falls back safely while pending and uses indexed plan once ready", async () => {
+    const s = setup();
+    await s.thread("a");
+    const first = s.user("a", "第一批历史消息 alpha");
+    const second = s.reply("a", "第二批历史消息 beta");
+    const third = s.user("a", "第三批历史消息 gamma");
+
+    // Simulate a deferred large-DB upgrade: clear FTS5 and set a pending backfill cursor.
+    s.db.exec("DELETE FROM items_fts");
+    const maxRowid = (s.db.prepare("SELECT max(rowid) AS m FROM items").get() as { m: number }).m;
+    s.db
+      .prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)")
+      .run(ITEMS_FTS_BACKFILL_META_KEY, JSON.stringify({ cursor: 0, target: maxRowid }));
+    assert.equal(isItemsFtsReady(s.db), false);
+
+    // Searches remain accurate via compatible fallback before backfill finishes.
+    assert.deepEqual(
+      searchMessages(s.db, "beta").hits.map((h) => h.itemId),
+      [second],
+    );
+
+    // Updating a row before backfill reaches it (trigger writes to items_fts) must not conflict with backfill.
+    s.db
+      .prepare("UPDATE items SET content = ? WHERE id = ?")
+      .run(JSON.stringify({ kind: "assistant_message", text: "第二批历史消息 beta 更新版" }), second);
+
+    // Advance chunk by chunk (batchSize = 1) until done.
+    let steps = 0;
+    while (runItemsFtsBackfillStep(s.db, 1)) steps++;
+    assert.ok(steps >= 2);
+    assert.equal(isItemsFtsReady(s.db), true);
+
+    assert.deepEqual(
+      searchMessages(s.db, "alpha").hits.map((h) => h.itemId),
+      [first],
+    );
+    assert.deepEqual(
+      searchMessages(s.db, "更新版").hits.map((h) => h.itemId),
+      [second],
+    );
+    assert.deepEqual(
+      searchMessages(s.db, "gamma").hits.map((h) => h.itemId),
+      [third],
+    );
+
+    // Verify FTS5 query plan drives from FTS5 + partial marked index with zero full-table SCAN items.
+    const plan = s.db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         WITH candidates(rid) AS MATERIALIZED (
+           SELECT rowid AS rid FROM items_fts WHERE items_fts MATCH '"alpha"'
+           UNION
+           SELECT rowid AS rid FROM items INDEXED BY items_search_marked
+           WHERE kind IN ('user_message', 'assistant_message')
+             AND (instr(content, '{suco-model') > 0 OR instr(content, '[suco-thread:') > 0)
+         )
+         SELECT i.id FROM candidates c CROSS JOIN items i ON i.rowid = c.rid`,
+      )
+      .all() as { detail: string }[];
+    assert.ok(plan.some((p) => p.detail.includes("items_fts")));
+    assert.ok(plan.some((p) => p.detail.includes("items_search_marked")));
+    assert.ok(!plan.some((p) => p.detail === "SCAN items" || p.detail.includes("items_search_order")));
   });
 });
 

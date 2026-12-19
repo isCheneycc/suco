@@ -96,9 +96,24 @@ export class GitChangesReader {
   async #read(scope: Scope, owners: Owners, path?: string) {
     const { top, prefix, identity } = scope;
     const limit = prefix === "" ? [] : ["--", prefix];
-    const status = await this.#inventory(scope);
-    const base = status.oid ?? (await this.#git(scope, ["hash-object", "-t", "tree", "/dev/null"])).trim();
-    const counts = parseNumstatFiles(await this.#git(scope, [...DIFF, base, "--numstat", "-z", "-M", ...limit]));
+    // Run `git status` and `git diff HEAD --numstat` concurrently; unborn repos (no HEAD) fall back to the empty tree.
+    const [status, headNumstat] = await Promise.all([
+      this.#inventory(scope),
+      this.#git(scope, [...DIFF, "HEAD", "--numstat", "-z", "-M", ...limit]).then(
+        (stdout) => ({ ok: true as const, stdout }),
+        (error: unknown) => ({ ok: false as const, error }),
+      ),
+    ]);
+    let numstatOut: string;
+    if (status.oid === null) {
+      const base = (await this.#git(scope, ["hash-object", "-t", "tree", "/dev/null"])).trim();
+      numstatOut = await this.#git(scope, [...DIFF, base, "--numstat", "-z", "-M", ...limit]);
+    } else if (headNumstat.ok) {
+      numstatOut = headNumstat.stdout;
+    } else {
+      numstatOut = await this.#git(scope, [...DIFF, status.oid, "--numstat", "-z", "-M", ...limit]);
+    }
+    const counts = parseNumstatFiles(numstatOut);
     // numstat compares the working tree to HEAD. Its rename detection may split an index
     // rename into a deletion and addition. Sum that whole delta once, independently of status.
     let totalAdded: number | null = 0;
@@ -206,9 +221,19 @@ export class GitChangesReader {
     if (!scope) throw new NotRepository("the conversation's folder is not in a git repository");
     const { prefix, root } = scope;
     for (const p of oldPath === null ? [path] : [path, oldPath]) await assertInside(root, p);
-    // Git pathspecs also match descendants. Only pass exact status entries, including a verified rename source.
-    const status = await this.#inventory(scope);
-    const entry = status.entries.find((e) => e.path === prefix + path);
+    // Fast path: scope `git status` to the single target path when `oldPath` is not provided.
+    // Modified, deleted, untracked, and unchanged paths can never be staged rename/copy targets;
+    // only a staged addition (or explicit `oldPath` verification) falls back to full repo status.
+    let status = oldPath === null ? await this.#inventory(scope, prefix + path) : await this.#inventory(scope);
+    let entry = status.entries.find((e) => e.path === prefix + path);
+    if (
+      oldPath === null &&
+      entry &&
+      ((entry.staged && entry.status === "added") || entry.status === "renamed" || entry.status === "copied")
+    ) {
+      status = await this.#inventory(scope);
+      entry = status.entries.find((e) => e.path === prefix + path);
+    }
     if (!entry) {
       await lstat(join(root, path)).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
@@ -254,8 +279,8 @@ export class GitChangesReader {
     return newFilePatch(root, path, max);
   }
 
-  async #inventory(scope: Scope) {
-    const { prefix } = scope;
+  async #inventory(scope: Scope, targetPath?: string) {
+    const pathspec = targetPath ?? (scope.prefix || null);
     const status = parsePorcelain(
       await this.#git(scope, [
         "status",
@@ -263,7 +288,7 @@ export class GitChangesReader {
         "--branch",
         "-z",
         "--untracked-files=all",
-        ...(prefix ? ["--", prefix] : []),
+        ...(pathspec ? ["--", pathspec] : []),
       ]),
     );
     // A staged deletion followed by an untracked replacement has two records for one path.

@@ -809,6 +809,73 @@ export const MIGRATIONS: readonly Migration[] = [
  CREATE TRIGGER unpin_thread AFTER DELETE ON threads BEGIN
  DELETE FROM resource_pins WHERE owner_kind='turn_origin' AND thread_id=OLD.id; END;`);
   },
+  // 43: Full-text trigram search index (FTS5) and ordering/partial indexes for fast ⌘K message search
+  // and conversation request history reads. Triggers keep items_fts synchronized on every item write;
+  // small histories (<= 2000 messages) backfill synchronously, while large histories record a resumable
+  // cursor in host_meta so Host startup never blocks past the client ready timeout.
+  function migrateMessageSearchFts(db: DatabaseSync) {
+    const bodyExpr = `CASE WHEN json_valid($COL) THEN coalesce(json_extract($COL, '$.text'), '') ||
+      CASE WHEN json_type($COL, '$.resources') = 'array' THEN ' ' || coalesce((
+        SELECT group_concat(coalesce(CASE WHEN j.value->>'kind' = 'artifact_revision'
+          THEN j.value->>'title' ELSE j.value->>'name' END, ''), ' ')
+        FROM json_each(json_extract($COL, '$.resources')) j), '') ELSE '' END
+    ELSE '' END`;
+    const newBody = bodyExpr.replaceAll("$COL", "NEW.content");
+    const rowBody = bodyExpr.replaceAll("$COL", "content");
+    db.exec(`
+      CREATE INDEX items_search_order
+        ON items (created_at DESC, id DESC)
+        WHERE kind IN ('user_message', 'assistant_message');
+      CREATE INDEX items_search_marked
+        ON items (created_at DESC, id DESC)
+        WHERE kind IN ('user_message', 'assistant_message')
+          AND (instr(content, '{suco-model') > 0 OR instr(content, '[suco-thread:') > 0);
+      CREATE INDEX runtime_requests_ordinal
+        ON runtime_requests (thread_id, ordinal DESC);
+      CREATE VIRTUAL TABLE items_fts USING fts5(
+        body,
+        content='',
+        contentless_delete=1,
+        tokenize='trigram'
+      );
+      CREATE TRIGGER items_fts_ai AFTER INSERT ON items
+      WHEN NEW.kind IN ('user_message', 'assistant_message')
+      BEGIN
+        INSERT INTO items_fts(rowid, body) VALUES (NEW.rowid, ${newBody});
+      END;
+      CREATE TRIGGER items_fts_au AFTER UPDATE OF kind, content ON items
+      BEGIN
+        DELETE FROM items_fts WHERE rowid = OLD.rowid;
+        INSERT INTO items_fts(rowid, body)
+        SELECT NEW.rowid, ${newBody}
+        WHERE NEW.kind IN ('user_message', 'assistant_message');
+      END;
+      CREATE TRIGGER items_fts_ad AFTER DELETE ON items
+      WHEN OLD.kind IN ('user_message', 'assistant_message')
+      BEGIN
+        DELETE FROM items_fts WHERE rowid = OLD.rowid;
+      END;
+    `);
+    const stats = db
+      .prepare(
+        "SELECT count(*) AS n, coalesce(max(rowid), 0) AS max_rowid FROM items WHERE kind IN ('user_message', 'assistant_message')",
+      )
+      .get() as { n: number; max_rowid: number };
+    if (stats.n === 0) return;
+    if (stats.n <= 2000) {
+      db.exec(`
+        INSERT INTO items_fts(rowid, body)
+          SELECT rowid, ${rowBody}
+          FROM items
+          WHERE kind IN ('user_message', 'assistant_message');
+      `);
+      return;
+    }
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: stats.max_rowid }));
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

@@ -48,6 +48,7 @@ import { FileIndex } from "./files/fileIndex.ts";
 import { ProcessSupervisor } from "./processes/supervisor.ts";
 import { threadCwd } from "./sessions/cwd.ts";
 import { SessionManager } from "./sessions/manager.ts";
+import { startItemsFtsBackfill } from "./search/ftsBackfill.ts";
 import { type Database, environmentId, openDatabase } from "./storage/db.ts";
 import { acquireDataDirLock, canonicalFilePath } from "./storage/lock.ts";
 import { makeTempDir } from "./temp.ts";
@@ -464,6 +465,7 @@ async function wire(
   effects.start();
   providers.start();
   sessions.start();
+  const stopFtsBackfill = startItemsFtsBackfill(db, log);
   // Retention: conversations idle past the setting are archived, at start and then hourly.
   const archiveIdle = () => {
     try {
@@ -488,6 +490,7 @@ async function wire(
   const close = () =>
     (closing ??= (async () => {
       clearInterval(retention);
+      stopFtsBackfill();
       unsubscribeCommitted();
       unsubscribeProviders();
       previews.close();

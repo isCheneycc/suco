@@ -7,7 +7,7 @@ import { realpathSync, type Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { fuzzyFilter } from "@suco/shared";
-import type { ProcessSupervisor, RunResult } from "../processes/supervisor.ts";
+import type { ProcessSupervisor } from "../processes/supervisor.ts";
 
 /** At most this many files are indexed per directory; more are reported as `truncated`. */
 export const FILE_INDEX_MAX_FILES = 100_000;
@@ -132,9 +132,9 @@ export class FileIndex {
   }
 
   async #list(dir: string): Promise<Listing> {
-    let git: RunResult;
-    try {
-      git = await this.#supervisor.run({
+    // Run the two independent `git ls-files` invocations concurrently to cut cold-index latency on large repos.
+    const [gitSettled, deletedSettled] = await Promise.allSettled([
+      this.#supervisor.run({
         command: "git",
         args: ["-c", "core.quotePath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         label: "git ls-files",
@@ -142,32 +142,35 @@ export class FileIndex {
         env: gitEnvironment(),
         timeoutMs: GIT_TIMEOUT_MS,
         maxOutputBytes: 64 * 1024 * 1024,
-      });
-    } catch (error) {
+      }),
+      this.#supervisor.run({
+        command: "git",
+        args: ["-c", "core.quotePath=false", "ls-files", "-z", "--deleted"],
+        label: "git ls-files --deleted",
+        cwd: dir,
+        env: gitEnvironment(),
+        timeoutMs: GIT_TIMEOUT_MS,
+        maxOutputBytes: 64 * 1024 * 1024,
+      }),
+    ]);
+    if (gitSettled.status === "rejected") {
       // Without git there is no telling which files a repository ignores: a failure, not a walk.
+      const error = gitSettled.reason;
       throw new Error(`git ls-files could not start: ${error instanceof Error ? error.message : String(error)}`, {
         cause: error,
       });
     }
+    const git = gitSettled.value;
     if (git.code === 0 && !git.timedOut) {
       // Exclude tracked files deleted or renamed in the working tree without staging (R1-9).
-      let deleted: RunResult;
-      try {
-        deleted = await this.#supervisor.run({
-          command: "git",
-          args: ["-c", "core.quotePath=false", "ls-files", "-z", "--deleted"],
-          label: "git ls-files --deleted",
-          cwd: dir,
-          env: gitEnvironment(),
-          timeoutMs: GIT_TIMEOUT_MS,
-          maxOutputBytes: 64 * 1024 * 1024,
-        });
-      } catch (error) {
+      if (deletedSettled.status === "rejected") {
+        const error = deletedSettled.reason;
         throw new Error(
           `git ls-files --deleted could not start: ${error instanceof Error ? error.message : String(error)}`,
           { cause: error },
         );
       }
+      const deleted = deletedSettled.value;
       if (deleted.code !== 0 || deleted.timedOut) {
         const why = deleted.timedOut ? "timed out" : deleted.stderr.trim().slice(-500) || `exited with ${deleted.code}`;
         throw new Error(`git ls-files --deleted failed: ${why}`);

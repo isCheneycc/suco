@@ -1419,3 +1419,22 @@ test("migration 42 indexes existing queue and item resources and follows removal
     db.close();
   }
 });
+
+test("migration 43 backfills items_fts for existing v42 messages and keeps triggers synced", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 42));
+    db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i1','t','u',1,'assistant_message',?,1,1)",
+    ).run(JSON.stringify({ kind: "assistant_message", text: "历史回填全文索引验证" }));
+    db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i2','t','u',2,'tool_call',?,2,2)",
+    ).run(JSON.stringify({ kind: "tool_call", text: "历史回填全文索引验证" }));
+    migrate(db, MIGRATIONS);
+    assert.equal(db.prepare("SELECT count(*) n FROM items_fts WHERE items_fts MATCH '\"回填全\"'").get()?.n, 1);
+    db.prepare("DELETE FROM items WHERE id = 'i1'").run();
+    assert.equal(db.prepare("SELECT count(*) n FROM items_fts WHERE items_fts MATCH '\"回填全\"'").get()?.n, 0);
+  } finally {
+    db.close();
+  }
+});

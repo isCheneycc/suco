@@ -165,7 +165,7 @@ export function openDatabase(path: string, scratchRoot?: string): Database {
       }
     }
     db.exec(
-      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+      "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
     );
     applyMigrations(db, MIGRATIONS, current, scratchRoot);
     if (current === 0) {
