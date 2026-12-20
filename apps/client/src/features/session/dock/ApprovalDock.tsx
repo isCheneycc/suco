@@ -4,13 +4,23 @@
 import { uiText } from "../../../platform/fonts.ts";
 import { cleanup, effect, type JSX, keymap, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { RuntimeAnswer, RuntimeRequest, RuntimeRequestRecord } from "@suco/protocol";
-import { Button, Icon, type IconName, ProviderIcon, TooltipText } from "../../../components/index.ts";
+import type { RuntimeAnswer, RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
+import {
+  Button,
+  Icon,
+  IconButton,
+  type IconName,
+  PressSurface,
+  ProviderIcon,
+  TooltipText,
+} from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
+import { prefetchConversation } from "../../../stores/conversations.ts";
 import { orchestration, promptSessions } from "../../../stores/host.ts";
 import { modelDisplayName } from "../../../stores/modelNames.ts";
-import { type DockAction, questionBodyMaxHeight } from "../../../stores/promptDock.ts";
+import { type DockAction, promptCollapsedSummary, questionBodyMaxHeight } from "../../../stores/promptDock.ts";
 import { showToast } from "../../../stores/toast.ts";
+import { openDelegation } from "../../side/side.ts";
 import { respond } from "../actions.ts";
 import { isToggled, setToggled } from "../expanded.ts";
 import { markdownSummary } from "../fileLinks.ts";
@@ -18,6 +28,7 @@ import { cachedMarkdownDocument, Markdown } from "../Message.tsx";
 import { ownsKeys, type Pane, paneFindOpen } from "../panes.ts";
 import { PERMISSION_LABELS } from "../Pickers.tsx";
 import { closedLabel, deliveryTone } from "../requests.ts";
+import type { PromptQueueNav } from "./promptRegistry.tsx";
 import { t } from "../../../platform/i18n.ts";
 
 type ToolApprovalRequest = Extract<RuntimeRequest, { kind: "tool_approval" }>;
@@ -29,6 +40,10 @@ export interface ApprovalDockProps<R extends RuntimeRequest> {
   request: R;
   pane: Pane;
   hasOtherDockLayers: boolean;
+  source?: () => Task | undefined;
+  collapsed: () => boolean;
+  onToggleCollapse: () => void;
+  queueNav?: PromptQueueNav;
 }
 
 interface DockLayout {
@@ -39,14 +54,139 @@ function dockKeysActive(pane: Pane) {
   return ownsKeys(pane) && !modalOpen() && !paneFindOpen(pane);
 }
 
-/** Shared docked confirmation card shell (Scheme 1), aligned with `QuestionDock`. */
+const COLLAPSED_TONE = {
+  primary: { dot: "bg-primary", pill: "bg-primary/15", text: "text-primary" },
+  warning: { dot: "bg-warning", pill: "bg-warning/15", text: "text-warning" },
+  link: { dot: "bg-link", pill: "bg-link/15", text: "text-link" },
+} as const;
+
+/** Delegated-task provenance link rendered at the top of an expanded Layer 4 dock card. */
+export function PromptSourceBanner(props: { task: Task; busy: boolean }) {
+  const label = () =>
+    props.task.number > 0
+      ? t("dock.fromTaskNumber", { number: props.task.number, title: props.task.title })
+      : t("dock.fromDelegation", { title: props.task.title });
+  return (
+    <PressSurface
+      accessibilityLabel={label()}
+      tooltip={<TooltipText text={label()} />}
+      onPressDown={() => {
+        if (orchestration().threads.has(props.task.childThreadId)) prefetchConversation(props.task.childThreadId);
+      }}
+      onPress={(event) => openDelegation(props.task, event.modifiers.shift)}
+      disabled={props.busy}
+      class="group min-w-0 flex-row items-center gap-1.5 px-3 pt-2 cursor-pointer"
+    >
+      <ProviderIcon provider={props.task.target.provider} size={14} />
+      <Text class={`line-clamp-1 min-w-0 shrink ${uiText(12)} text-muted-foreground group-hover:text-foreground`}>
+        {label()}
+      </Text>
+    </PressSurface>
+  );
+}
+
+/** Inline queue switcher (`1/2 < >`) and temporary collapse trigger shared across all Layer 4 headers. */
+export function PromptHeaderControls(props: { queueNav?: PromptQueueNav; busy: boolean; onCollapse: () => void }) {
+  return (
+    <View class="shrink-0 flex-row items-center gap-0.5">
+      <If when={props.queueNav && props.queueNav.total() > 1}>
+        <View class="flex-row items-center gap-0.5 pr-1">
+          <Text class={`${uiText(11.5)} tabular-nums text-muted-foreground`}>
+            {`${props.queueNav!.current()}/${props.queueNav!.total()}`}
+          </Text>
+          <IconButton
+            icon="chevronLeft"
+            label={t("dock.previousPending")}
+            size="2xs"
+            iconSize={12}
+            disabled={props.queueNav!.disabled()}
+            onPress={props.queueNav!.onPrev}
+          />
+          <IconButton
+            icon="chevronRight"
+            label={t("dock.nextPending")}
+            size="2xs"
+            iconSize={12}
+            disabled={props.queueNav!.disabled()}
+            onPress={props.queueNav!.onNext}
+          />
+          <View class="ml-0.5 h-3.5 w-px bg-border/70" />
+        </View>
+      </If>
+      <IconButton
+        icon="chevronDown"
+        label={t("dock.collapsePrompt")}
+        size="xs"
+        iconSize={12}
+        tooltip
+        tooltipPlacement="top"
+        tooltipAlign="end"
+        disabled={props.busy}
+        onPress={props.onCollapse}
+      />
+    </View>
+  );
+}
+
+/** High-visibility attached top cap shown when the user temporarily collapses a Layer 4 dock card. */
+export function CollapsedPromptBar(props: {
+  record: RuntimeRequestRecord;
+  questionStepIndex?: number;
+  extraMeta?: string | null;
+  source?: () => Task | undefined;
+  queueNav?: PromptQueueNav;
+  busy: boolean;
+  onExpand: () => void;
+}) {
+  const summary = () => promptCollapsedSummary(props.record, props.questionStepIndex ?? 0);
+  const tone = () => COLLAPSED_TONE[summary().tone];
+  const queueText = () =>
+    props.queueNav && props.queueNav.total() > 1 ? `${props.queueNav.current()}/${props.queueNav.total()}` : null;
+  const a11yLabel = () =>
+    [summary().badge, summary().title, props.extraMeta, queueText(), t("dock.expandPrompt")]
+      .filter(Boolean)
+      .join(t("checklist.listJoiner"));
+  return (
+    <BaseButton
+      accessibilityLabel={a11yLabel()}
+      expanded={false}
+      disabled={props.busy}
+      onPress={props.onExpand}
+      class="group min-h-9 w-full flex-row items-center gap-2 bg-card px-3 hover:bg-accent/60 disabled:opacity-60"
+    >
+      <View class={`size-[7px] shrink-0 rounded-full ${tone().dot}`} />
+      <View class={`shrink-0 rounded-full px-1.5 py-[1px] ${tone().pill}`}>
+        <Text class={`${uiText(11, 500)} ${tone().text}`}>{summary().badge}</Text>
+      </View>
+      <If when={props.source?.()}>{(task) => <ProviderIcon provider={task().target.provider} size={13} />}</If>
+      <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(12.5, 500)} text-foreground`}>{summary().title}</Text>
+      <If when={props.extraMeta}>
+        {(meta) => <Text class={`shrink-0 ${uiText(11.5)} tabular-nums text-faint`}>{meta()}</Text>}
+      </If>
+      <If when={queueText()}>
+        {(counter) => <Text class={`shrink-0 ${uiText(11.5)} tabular-nums text-muted-foreground`}>{counter()}</Text>}
+      </If>
+      <View class="shrink-0" style={{ transform: [{ rotate: "180deg" }] }}>
+        <Icon name="chevronDown" size={12} class="text-muted-foreground group-hover:text-foreground" />
+      </View>
+    </BaseButton>
+  );
+}
+
+/** Shared docked confirmation card shell inside the unified attached drawer, aligned with `QuestionDock`. */
 export function PromptDockShell(props: {
+  record: RuntimeRequestRecord;
   icon: IconName;
   tone: "warning" | "link";
   title: string;
   meta?: string | null;
   pane: Pane;
   hasOtherDockLayers: boolean;
+  source?: () => Task | undefined;
+  collapsed: () => boolean;
+  onToggleCollapse: () => void;
+  queueNav?: PromptQueueNav;
+  busy: boolean;
   footerLeft: (layout: DockLayout) => JSX.Element;
   footerRight: (layout: DockLayout) => JSX.Element;
   children: JSX.Element;
@@ -56,17 +196,30 @@ export function PromptDockShell(props: {
   const layout = { compact: () => width() < 224 };
 
   return (
-    <>
-      <View class="min-h-9 flex-row items-center gap-1.5 px-3 pt-2.5 pb-1">
+    <If
+      when={!props.collapsed()}
+      else={
+        <CollapsedPromptBar
+          record={props.record}
+          source={props.source}
+          queueNav={props.queueNav}
+          busy={props.busy}
+          onExpand={props.onToggleCollapse}
+        />
+      }
+    >
+      <If when={props.source?.()}>{(task) => <PromptSourceBanner task={task()} busy={props.busy} />}</If>
+      <View class="min-h-9 flex-row items-center gap-1.5 border-b border-border/70 pl-3 pr-2 py-1.5">
         <Icon name={props.icon} size={16} class={props.tone === "link" ? "text-link" : "text-warning"} />
         <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13, 500)} text-foreground`}>{props.title}</Text>
         <If when={props.meta}>
           {(meta) => (
-            <View class="max-w-[40%]" tooltip={<TooltipText text={meta()} />}>
+            <View class="max-w-[36%]" tooltip={<TooltipText text={meta()} />}>
               <Text class={`line-clamp-1 ${uiText(11.5)} text-muted-foreground`}>{meta()}</Text>
             </View>
           )}
         </If>
+        <PromptHeaderControls queueNav={props.queueNav} busy={props.busy} onCollapse={props.onToggleCollapse} />
       </View>
 
       <Scroll style={{ maxHeight: bodyMaxHeight() }} contentClass="px-3 py-2.5 gap-2">
@@ -85,7 +238,7 @@ export function PromptDockShell(props: {
           {props.footerRight(layout)}
         </View>
       </View>
-    </>
+    </If>
   );
 }
 
@@ -119,25 +272,26 @@ export function DockActionButton(props: {
   );
 }
 
-/** Safe non-editing `Enter` / `Esc` bindings for dock cards (never intercepts editor or modal/find input). */
+/** Safe non-editing `Enter` / `Esc` bindings for dock cards (never fires while collapsed, editing, or in modal/find). */
 export function bindDockKeys(opts: {
   pane: () => Pane;
   busy: () => boolean;
+  collapsed?: () => boolean;
   onEnter: () => void;
   onEscape: () => void;
 }): void {
   effect(() => {
     const pane = opts.pane();
-    const active = dockKeysActive(pane) && !opts.busy();
+    const active = dockKeysActive(pane) && !opts.busy() && !opts.collapsed?.();
     if (!active) return;
     cleanup(
       keymap.bind(
         {
           enter: () => {
-            if (dockKeysActive(pane) && !untracked(opts.busy)) opts.onEnter();
+            if (dockKeysActive(pane) && !untracked(opts.busy) && !opts.collapsed?.()) opts.onEnter();
           },
           escape: () => {
-            if (dockKeysActive(pane) && !untracked(opts.busy)) opts.onEscape();
+            if (dockKeysActive(pane) && !untracked(opts.busy) && !opts.collapsed?.()) opts.onEscape();
           },
         },
         { when: "notEditing" },
@@ -237,6 +391,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
   bindDockKeys({
     pane: () => props.pane,
     busy,
+    collapsed: props.collapsed,
     onEnter: approveOnce,
     onEscape: deny,
   });
@@ -253,12 +408,18 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
 
   return (
     <PromptDockShell
+      record={props.record}
       icon={toolApprovalIcon(tool())}
       tone="warning"
       title={toolApprovalTitle(tool())}
       meta={meta()}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
+      source={props.source}
+      collapsed={props.collapsed}
+      onToggleCollapse={props.onToggleCollapse}
+      queueNav={props.queueNav}
+      busy={busy()}
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}
@@ -357,18 +518,25 @@ export function PlanApprovalDock(props: ApprovalDockProps<PlanApprovalRequest>) 
   bindDockKeys({
     pane: () => props.pane,
     busy,
+    collapsed: props.collapsed,
     onEnter: approve,
     onEscape: revise,
   });
 
   return (
     <PromptDockShell
+      record={props.record}
       icon="list"
       tone="warning"
       title={t("dock.confirmPlanTitle")}
       meta={threadProjectName(props.record.threadId)}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
+      source={props.source}
+      collapsed={props.collapsed}
+      onToggleCollapse={props.onToggleCollapse}
+      queueNav={props.queueNav}
+      busy={busy()}
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}
@@ -432,6 +600,7 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
   bindDockKeys({
     pane: () => props.pane,
     busy,
+    collapsed: props.collapsed,
     onEnter: approve,
     onEscape: deny,
   });
@@ -443,12 +612,18 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
 
   return (
     <PromptDockShell
+      record={props.record}
       icon="shield"
       tone="warning"
       title={props.request.followup ? t("dock.delegationFollowupTitle") : t("dock.delegationTitle")}
       meta={meta()}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
+      source={props.source}
+      collapsed={props.collapsed}
+      onToggleCollapse={props.onToggleCollapse}
+      queueNav={props.queueNav}
+      busy={busy()}
       footerLeft={(layout) => (
         <DockActionButton
           layout={layout}

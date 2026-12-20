@@ -18,6 +18,7 @@ import {
   requestComposerHint,
   requestDockPriority,
   requestPendingSurface,
+  userInputQuestionText,
 } from "./requestSpecs.ts";
 
 export type UserInputRequest = Extract<RuntimeRequest, { kind: "user_input" }>;
@@ -49,6 +50,137 @@ export function promptTargetKey(item: PromptDockItem): string {
   return item.source === "request"
     ? JSON.stringify([item.source, item.id, item.record.runtimeInstanceId, item.record.pendingVersion])
     : JSON.stringify([item.source, item.id]);
+}
+
+/** Per-(pane, targetKey) key for temporary Layer 4 collapse state (default expanded; resets for new/renewed prompts). */
+export function promptCollapseKey(pane: PromptPane, item: PromptDockItem): string {
+  return `${pane}:${promptTargetKey(item)}`;
+}
+
+/** Whether a Layer 4 dock item is currently collapsed in `pane` (default `false` — always starts expanded). */
+export function isPromptDockCollapsed(collapsed: ReadonlySet<string>, pane: PromptPane, item: PromptDockItem): boolean {
+  return collapsed.has(promptCollapseKey(pane, item));
+}
+
+/** Toggles temporary collapsed state for one `(pane, item)` Layer 4 dock prompt. */
+export function togglePromptDockCollapsed(
+  collapsed: ReadonlySet<string>,
+  pane: PromptPane,
+  item: PromptDockItem,
+): ReadonlySet<string> {
+  const key = promptCollapseKey(pane, item);
+  const next = new Set(collapsed);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}
+
+/** Drops collapsed entries whose underlying pending request revision is no longer active. */
+export function prunePromptDockCollapsed(
+  collapsed: ReadonlySet<string>,
+  pending: ReadonlyMap<string, readonly RuntimeRequestRecord[]>,
+): ReadonlySet<string> {
+  if (collapsed.size === 0) return collapsed;
+  const liveTargets = new Set<string>();
+  for (const records of pending.values()) {
+    for (const record of records) {
+      if (record.status !== "pending" || requestPendingSurface(record) !== "dock") continue;
+      liveTargets.add(JSON.stringify(["request", record.id, record.runtimeInstanceId, record.pendingVersion]));
+    }
+  }
+  let changed = false;
+  const next = new Set<string>();
+  for (const key of collapsed) {
+    const sep = key.indexOf(":");
+    const target = sep >= 0 ? key.slice(sep + 1) : "";
+    if (liveTargets.has(target)) next.add(key);
+    else changed = true;
+  }
+  return changed ? next : collapsed;
+}
+
+export interface PromptCollapsedSummary {
+  tone: "primary" | "warning" | "link";
+  badge: string;
+  title: string;
+}
+
+function firstLineTrimmed(text: string): string {
+  const line = text
+    .split("\n")
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  return line ?? "";
+}
+
+function toolApprovalSummary(request: Extract<RuntimeRequest, { kind: "tool_approval" }>): string {
+  const tool = request.tool;
+  switch (tool.kind) {
+    case "command": {
+      const detail = firstLineTrimmed(tool.command);
+      const title = tr("dock.toolApproval.command");
+      return detail ? tr("dock.collapsedSummaryWithDetail", { title, detail }) : title;
+    }
+    case "file_change": {
+      const title =
+        tool.changes.length > 1
+          ? tr("dock.toolApproval.fileChangeMany", { count: tool.changes.length })
+          : tr("dock.toolApproval.fileChangeOne");
+      const firstPath = tool.changes[0]?.path;
+      return tool.changes.length === 1 && firstPath
+        ? tr("dock.collapsedSummaryWithDetail", { title, detail: firstPath })
+        : title;
+    }
+    case "mcp":
+      return tr("dock.collapsedSummaryWithDetail", {
+        title: tr("dock.toolApproval.mcp"),
+        detail: `${tool.server}.${tool.tool}`,
+      });
+    case "web_search": {
+      const detail = firstLineTrimmed(tool.query);
+      const title = tr("dock.toolApproval.webSearch");
+      return detail ? tr("dock.collapsedSummaryWithDetail", { title, detail }) : title;
+    }
+    case "other": {
+      const detail = firstLineTrimmed(tool.name);
+      const title = tr("dock.toolApproval.other");
+      return detail ? tr("dock.collapsedSummaryWithDetail", { title, detail }) : title;
+    }
+  }
+}
+
+/** Concise high-visibility summary rendered when the user temporarily collapses a Layer 4 dock card. */
+export function promptCollapsedSummary(
+  record: Pick<RuntimeRequestRecord, "request">,
+  questionStepIndex = 0,
+): PromptCollapsedSummary {
+  const req = record.request;
+  switch (req.kind) {
+    case "user_input": {
+      const idx = Math.max(0, Math.min(questionStepIndex, Math.max(0, req.questions.length - 1)));
+      const q = req.questions[idx];
+      const title = q ? userInputQuestionText(q) : tr("dock.questionDefaultSingle");
+      return { tone: "primary", badge: tr("dock.collapsedBadge.input"), title };
+    }
+    case "tool_approval":
+      return { tone: "warning", badge: tr("dock.collapsedBadge.approval"), title: toolApprovalSummary(req) };
+    case "plan_approval":
+      return { tone: "warning", badge: tr("dock.collapsedBadge.approval"), title: tr("dock.confirmPlanTitle") };
+    case "delegation_approval": {
+      const base = req.followup ? tr("dock.delegationFollowupTitle") : tr("dock.delegationTitle");
+      const detail = req.title.trim();
+      return {
+        tone: "warning",
+        badge: tr("dock.collapsedBadge.approval"),
+        title: detail ? tr("dock.collapsedSummaryWithDetail", { title: base, detail }) : base,
+      };
+    }
+    case "elicitation":
+      return {
+        tone: "link",
+        badge: tr("dock.collapsedBadge.elicitation"),
+        title: tr("dock.elicitationTitle", { server: req.server }),
+      };
+  }
 }
 
 /**

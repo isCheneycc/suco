@@ -8,7 +8,20 @@ import { deviceCache } from "../../stores/host.ts";
 // other images of the same message a step away.
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
-import { type Signal, batch, cleanup, effect, Image, keymap, signal, Text, untracked, View, windowSize } from "nsh";
+import {
+  type Signal,
+  batch,
+  cleanup,
+  computed,
+  effect,
+  Image,
+  keymap,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
 import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol";
 import {
@@ -24,7 +37,13 @@ import {
   TooltipText,
 } from "../../components/index.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { canKeepImage, clearImageFailure, type GrantedImage } from "./imageRetry.ts";
+import {
+  canKeepImage,
+  clearImageFailure,
+  createImageGrantCache,
+  GRANT_REUSE_MARGIN_MS,
+  type GrantedImage,
+} from "./imageRetry.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import {
@@ -48,6 +67,7 @@ export type PreviewImage =
       threadId?: string;
       localUrl?: string;
       ticketUrl?: string;
+      ticketExpiresAt?: number;
       /** Takes it out of the composer (an image not sent yet). */
       remove?: () => void;
     }
@@ -73,30 +93,47 @@ function attemptFor(id: string) {
   return value;
 }
 
-/** Acquire on each mount, preview change, reconnect or retry. Never reuse a thumbnail ticket for a later preview. */
+const recentGrants = createImageGrantCache();
+
+/** Delay before showing "加载中…" in the full preview so local/cached images never flash loading copy. */
+const LOADING_HINT_DELAY_MS = 180;
+
+/**
+ * Acquires a readable image URL for a thumbnail or preview. Reuses an unexpired verified grant from `recentGrants`
+ * (keeping a safety margin and falling back once to a fresh `contentGrant` on load error) so opening a preview avoids
+ * an extra RPC and hits NSH's in-memory L3 encoded-byte cache.
+ */
 function imageSource(current: () => PreviewImage) {
   const url = signal<string | null>(null);
   const error = signal<unknown | null>(null);
+  const refresh = signal(0);
   const visible = contentVisible();
   let granted: GrantedImage | undefined;
+  let reusedUrl: string | null = null;
+  let skippedReusedUrl: string | null = null;
+  let lastAsset: string | null = null;
   effect(() => {
     if (!visible()) return;
+    refresh();
     const previous = granted;
     granted = undefined;
     const image = current();
     error.set(null);
     if ("src" in image) {
+      reusedUrl = null;
+      lastAsset = null;
       url.set(image.src);
       return;
     }
     const ref = image.attachment;
     const asset = assetIdentityOf(ref);
-    const attempt = attemptFor(asset)();
-    if (image.ticketUrl && !attempt) {
-      url.set(image.ticketUrl);
-      return;
+    if (asset !== lastAsset) {
+      lastAsset = asset;
+      skippedReusedUrl = null;
     }
+    const attempt = attemptFor(asset)();
     if (image.localUrl) {
+      reusedUrl = null;
       if (!attempt) {
         url.set(image.localUrl);
         return;
@@ -124,11 +161,34 @@ function imageSource(current: () => PreviewImage) {
     }
     const endpoint = connection.contentEndpoint();
     if (!endpoint) {
+      reusedUrl = null;
       url.set(null);
       if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
     const request = { asset, endpoint, attempt, live: image.live, filePath: image.filePath };
+    const now = Date.now();
+    if (
+      image.ticketUrl &&
+      !attempt &&
+      image.ticketUrl !== skippedReusedUrl &&
+      untracked(() => failureOf(image.ticketUrl!)) === null &&
+      (image.ticketExpiresAt === undefined || image.ticketExpiresAt > now + GRANT_REUSE_MARGIN_MS)
+    ) {
+      if (image.ticketExpiresAt !== undefined) {
+        const nextGrant = {
+          ...request,
+          valid: deviceCache.capture(),
+          expiresAt: image.ticketExpiresAt,
+          url: image.ticketUrl,
+        };
+        granted = nextGrant;
+        recentGrants.set(nextGrant);
+      }
+      reusedUrl = image.ticketUrl;
+      url.set(image.ticketUrl);
+      return;
+    }
     // Keep the mounted image in place. A decoder error must not itself trigger another request.
     const source = untracked(url);
     if (
@@ -138,12 +198,24 @@ function imageSource(current: () => PreviewImage) {
         previous,
         request,
         untracked(() => failureOf(source)),
-        Date.now(),
+        now,
       )
     ) {
       granted = previous;
       return;
     }
+    const cached = recentGrants.get(
+      request,
+      (candidate) => (candidate === skippedReusedUrl ? "skipped" : untracked(() => failureOf(candidate))),
+      now,
+    );
+    if (cached) {
+      granted = cached;
+      reusedUrl = cached.url;
+      url.set(cached.url);
+      return;
+    }
+    reusedUrl = null;
     url.set(null);
     let active = true;
     cleanup(() => {
@@ -153,7 +225,9 @@ function imageSource(current: () => PreviewImage) {
     void connection.contentGrant(ref, endpoint, "image", request.live, request.filePath).then(
       (value) => {
         if (!active || !valid() || connection.contentEndpoint() !== endpoint) return;
-        granted = { ...request, valid, expiresAt: value.expiresAt };
+        const nextGrant = { ...request, valid, expiresAt: value.expiresAt, url: value.url };
+        granted = nextGrant;
+        recentGrants.set(nextGrant);
         url.set(value.url);
       },
       (reason) => {
@@ -167,6 +241,18 @@ function imageSource(current: () => PreviewImage) {
       const e = error();
       if (e !== null) return e === "" ? "" : describeFailure(e);
       return failureOf(url());
+    },
+    onImageError: (failedUrl: string, message: string) => {
+      if (reusedUrl !== null && failedUrl === reusedUrl) {
+        const image = untracked(current);
+        if ("attachment" in image) recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
+        granted = undefined;
+        skippedReusedUrl = failedUrl;
+        reusedUrl = null;
+        refresh.set(untracked(refresh) + 1);
+        return;
+      }
+      rememberFailure(failedUrl, message);
     },
   };
 }
@@ -255,6 +341,7 @@ export function ImageThumb(props: {
   attachment: ResourceRef;
   localUrl?: string;
   ticketUrl?: string;
+  ticketExpiresAt?: number;
   height: number;
   full?: boolean;
   live?: ContentTarget["live"];
@@ -267,10 +354,11 @@ export function ImageThumb(props: {
 }) {
   const valid = deviceCache.capture();
   const key = () => assetIdentityOf(props.attachment);
-  const { url, failure } = imageSource(() => ({
+  const { url, failure, onImageError } = imageSource(() => ({
     attachment: props.attachment,
     localUrl: props.localUrl,
     ticketUrl: props.ticketUrl,
+    ticketExpiresAt: props.ticketExpiresAt,
     live: props.live,
     filePath: props.filePath,
   }));
@@ -371,7 +459,7 @@ export function ImageThumb(props: {
                 if (valid()) rememberSize(key(), size);
               }}
               onError={({ message }) => {
-                if (valid()) rememberFailure(src(), message);
+                if (valid()) onImageError(src(), message);
               }}
               style={(() => {
                 const b = box();
@@ -507,7 +595,7 @@ function PreviewBody(props: {
   dialogOpened: boolean;
 }) {
   const current = () => props.images[props.index]!;
-  const { url, failure } = imageSource(current);
+  const { url, failure, onImageError } = imageSource(current);
   const key = () => keyOf(current());
   const many = () => props.images.length > 1;
   const flightKey = signal<string | null>(null);
@@ -661,6 +749,7 @@ function PreviewBody(props: {
                 drawn={drawn()}
                 flightKey={flightKey()}
                 settled={settled()}
+                onImageError={onImageError}
               />
             }
           >
@@ -736,21 +825,40 @@ function PreviewBody(props: {
   );
 }
 
-/** The picture, at its own shape; "loading" (and no white behind it yet) until its own pixels are in. */
+/** The picture, at its own shape; shows "loading" only if still decoding past `LOADING_HINT_DELAY_MS`. */
 function PreviewPicture(props: {
   src: string | null;
   image: PreviewImage;
   drawn: PreviewDrawn | null;
   flightKey: string | null;
   settled: boolean;
+  onImageError: (url: string, message: string) => void;
 }) {
   const valid = deviceCache.capture();
   const key = () => keyOf(props.image);
+  const sharedKey = () => (props.drawn && props.flightKey ? props.flightKey : undefined);
+  const shownSrc = signal<string | null>(null);
+  const loaded = () => props.src !== null && shownSrc() === props.src;
+  const waiting = computed(() => props.settled && (!loaded() || !props.drawn));
+  const showLoading = signal(false);
+  effect(() => {
+    key();
+    if (!waiting()) {
+      showLoading.set(false);
+      return;
+    }
+    showLoading.set(false);
+    const timer = setTimeout(() => showLoading.set(true), LOADING_HINT_DELAY_MS);
+    cleanup(() => clearTimeout(timer));
+  });
   return (
     <Each of={[props.src]} key={(src) => src}>
       {(src) => {
         const shown = signal(false);
-        const sharedKey = () => (props.drawn && props.flightKey ? props.flightKey : undefined);
+        const currentSrc = untracked(src);
+        cleanup(() => {
+          if (currentSrc !== null && untracked(shownSrc) === currentSrc) shownSrc.set(null);
+        });
         return (
           <View class="items-center justify-center" onPress={() => {}}>
             <If when={src()}>
@@ -765,9 +873,10 @@ function PreviewPicture(props: {
                     if (!valid()) return;
                     rememberSize(key(), size);
                     shown.set(true);
+                    shownSrc.set(url());
                   }}
                   onError={({ message }) => {
-                    if (valid()) rememberFailure(url(), message);
+                    if (valid()) props.onImageError(url(), message);
                   }}
                   class={shown() ? "rounded-lg bg-white" : ""}
                   style={{
@@ -779,7 +888,7 @@ function PreviewPicture(props: {
                 />
               )}
             </If>
-            <If when={props.settled && (!shown() || !props.drawn)}>
+            <If when={showLoading() && waiting()}>
               <View class="absolute inset-0 items-center justify-center">
                 <Text class={`${uiText("sm")} text-white/60`}>{t("images.loading")}</Text>
               </View>
@@ -795,6 +904,7 @@ deviceCache.onClear(() => {
   batch(() => {
     preview.set(null);
     attempts.clear();
+    recentGrants.clear();
     sizes.set(new Map());
     failures.set(new Map());
   });

@@ -16,7 +16,7 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import type { RuntimeRequestRecord, UserInputQuestion } from "@suco/protocol";
+import type { RuntimeRequestRecord, Task, UserInputQuestion } from "@suco/protocol";
 import { Icon, IconButton, TooltipText } from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
 import { onOrchestrationReset, orchestrationSync } from "../../../stores/host.ts";
@@ -45,7 +45,15 @@ import {
   type UserInputRequest,
 } from "../../../stores/promptDock.ts";
 import { userInputQuestionText } from "../../../stores/requestSpecs.ts";
-import { DockActionButton, dockResponder, SettledStatus } from "./ApprovalDock.tsx";
+import {
+  CollapsedPromptBar,
+  DockActionButton,
+  dockResponder,
+  PromptHeaderControls,
+  PromptSourceBanner,
+  SettledStatus,
+} from "./ApprovalDock.tsx";
+import type { PromptQueueNav } from "./promptRegistry.tsx";
 import { pauseAutoResolve } from "../actions.ts";
 import { activePane, ownsKeys, type Pane, paneEditorFocused, paneFindOpen } from "../panes.ts";
 import { t } from "../../../platform/i18n.ts";
@@ -55,6 +63,10 @@ export interface QuestionDockProps {
   request: UserInputRequest;
   pane: Pane;
   hasOtherDockLayers: boolean;
+  source?: () => Task | undefined;
+  collapsed: () => boolean;
+  onToggleCollapse: () => void;
+  queueNav?: PromptQueueNav;
 }
 
 const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
@@ -291,7 +303,7 @@ export function QuestionDock(props: QuestionDockProps) {
   };
 
   const handleInputSubmit = () => {
-    if (!ownsKeys(props.pane) || untracked(composing) || untracked(busy)) return;
+    if (!ownsKeys(props.pane) || untracked(props.collapsed) || untracked(composing) || untracked(busy)) return;
     const idx = untracked(stepIndex);
     if (total() > 1 && idx < total() - 1) {
       if (isQuestionAnswered(currentQuestion(), getDraft(currentQuestion().id))) {
@@ -302,10 +314,20 @@ export function QuestionDock(props: QuestionDockProps) {
     if (untracked(canSubmit)) void submitAnswer();
   };
 
+  // Clear pending focus and blur active <Input> when collapsed (keeping `secretDrafts` intact while mounted).
+  effect(() => {
+    if (!props.collapsed()) return;
+    clearPendingFocus();
+    activeInputRef?.blur();
+    activeInputRef = undefined;
+    inputFocused.set(false);
+    composing.set(false);
+  });
+
   // Focus-safe Escape etiquette: while an <Input> in QuestionDock has focus (and no IME composition),
   // 1st Escape blurs the input without losing drafts or sending RPC; 2nd Escape falls through to pane stop.
   effect(() => {
-    if (!ownsKeys(props.pane) || !inputFocused() || composing()) return;
+    if (!ownsKeys(props.pane) || props.collapsed() || !inputFocused() || composing()) return;
     cleanup(
       keymap.bind(
         "escape",
@@ -317,9 +339,9 @@ export function QuestionDock(props: QuestionDockProps) {
     );
   });
 
-  // Non-editing keyboard navigation gated strictly on active pane, no open modal, and no open ⌘F find bar.
+  // Non-editing keyboard navigation gated strictly on expanded state, active pane, no open modal, and no open ⌘F find bar.
   effect(() => {
-    const active = !busy() && ownsKeys(props.pane) && !modalOpen() && !paneFindOpen(props.pane);
+    const active = !busy() && !props.collapsed() && ownsKeys(props.pane) && !modalOpen() && !paneFindOpen(props.pane);
     if (!active) return;
 
     const bindings: Record<string, () => void> = {
@@ -401,10 +423,30 @@ export function QuestionDock(props: QuestionDockProps) {
     return t("dock.hintChoice");
   };
 
+  const collapsedExtraMeta = () => {
+    const secs = countdown();
+    if (secs !== null) return t("dock.skipCountdown", { seconds: secs });
+    return total() > 1 ? `${stepIndex() + 1}/${total()}` : null;
+  };
+
   return (
-    <>
-      {/* Header: single-question title OR multi-question stepper + 跳过 */}
-      <View class="min-h-9 flex-row items-center gap-1.5 border-b border-border/70 px-3 py-1.5">
+    <If
+      when={!props.collapsed()}
+      else={
+        <CollapsedPromptBar
+          record={props.record}
+          questionStepIndex={stepIndex()}
+          extraMeta={collapsedExtraMeta()}
+          source={props.source}
+          queueNav={props.queueNav}
+          busy={busy()}
+          onExpand={props.onToggleCollapse}
+        />
+      }
+    >
+      <If when={props.source?.()}>{(task) => <PromptSourceBanner task={task()} busy={busy()} />}</If>
+      {/* Header: single-question title OR multi-question stepper + 跳过 + queue/collapse controls */}
+      <View class="min-h-9 flex-row items-center gap-1.5 border-b border-border/70 pl-3 pr-2 py-1.5">
         <If
           when={total() > 1}
           else={
@@ -446,9 +488,6 @@ export function QuestionDock(props: QuestionDockProps) {
                         >
                           {stepLabel()}
                         </Text>
-                        <If when={done()}>
-                          <Icon name="check" size={12} class={active() ? "text-primary" : "text-success"} />
-                        </If>
                       </BaseButton>
                     );
                   }}
@@ -457,13 +496,16 @@ export function QuestionDock(props: QuestionDockProps) {
             }
           >
             <View class="min-w-0 flex-1 flex-row items-center gap-1">
-              <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} tabular-nums text-foreground`}>
-                {`${stepIndex() + 1}/${total()} ${titleFor(currentQuestion(), stepIndex())}`}
+              <Text class={`shrink-0 ${uiText("xs", 500)} tabular-nums text-muted-foreground`}>
+                {`${stepIndex() + 1}/${total()}`}
+              </Text>
+              <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} text-foreground`}>
+                {titleFor(currentQuestion(), stepIndex())}
               </Text>
               <IconButton
                 icon="chevronLeft"
                 label={t("dock.previousQuestion")}
-                size="sm"
+                size="2xs"
                 iconSize={12}
                 disabled={busy() || stepIndex() === 0}
                 onPress={() => setStepIndex(stepIndex() - 1)}
@@ -471,7 +513,7 @@ export function QuestionDock(props: QuestionDockProps) {
               <IconButton
                 icon="chevronRight"
                 label={t("dock.nextQuestion")}
-                size="sm"
+                size="2xs"
                 iconSize={12}
                 disabled={busy() || stepIndex() >= total() - 1}
                 onPress={() => setStepIndex(stepIndex() + 1)}
@@ -497,6 +539,7 @@ export function QuestionDock(props: QuestionDockProps) {
         >
           <Text class={`${uiText(12)} text-muted-foreground`}>{t("dock.skip")}</Text>
         </BaseButton>
+        <PromptHeaderControls queueNav={props.queueNav} busy={busy()} onCollapse={props.onToggleCollapse} />
       </View>
 
       {/* Scrollable question body */}
@@ -813,7 +856,7 @@ export function QuestionDock(props: QuestionDockProps) {
           />
         </View>
       </View>
-    </>
+    </If>
   );
 }
 

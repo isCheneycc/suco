@@ -5,7 +5,15 @@ import { fileFocus } from "./src/features/workbench/openFile.ts";
 import { openRequestThread } from "./src/features/workbench/requests.ts";
 import { revealMain } from "./src/layouts/panels.ts";
 import { AppShell } from "./src/layouts/AppShell.tsx";
-import { draftStore, flushDrafts, loadDrafts, pruneDrafts, threadDraftKey } from "./src/platform/drafts.ts";
+import {
+  draftStore,
+  flushDrafts,
+  HOME_DRAFT_KEY,
+  loadDrafts,
+  pruneDrafts,
+  threadDraftKey,
+} from "./src/platform/drafts.ts";
+import { clearLegacyHomeMigrationMarker, loadHomeDrafts, migrateLegacyHomeDraft } from "./src/platform/homeDrafts.ts";
 import { pendingPromoteConflictIds, transferComposerDraft } from "./src/features/session/Composer.tsx";
 import { attachmentsOf } from "./src/features/session/ComposerAttachments.tsx";
 import { liveThreadIdsForDraftPrune, reconcilePromotedDrafts } from "./src/stores/sideChat.ts";
@@ -34,7 +42,17 @@ async function main() {
   initLocaleSync();
   connection.start();
   const lastThreadPromise = lastThread();
-  await Promise.all([loadShortcuts(), loadModelNames(), loadProviderCache(), loadDrafts()]);
+  await Promise.all([loadShortcuts(), loadModelNames(), loadProviderCache(), loadDrafts(), loadHomeDrafts()]);
+  const legacyHome = draftStore.get(HOME_DRAFT_KEY);
+  if (legacyHome && (await migrateLegacyHomeDraft(legacyHome))) {
+    void draftStore.delete(HOME_DRAFT_KEY, { immediate: true, lossless: true }).then(() => {
+      if (!draftStore.has(HOME_DRAFT_KEY) && !draftStore.isDirty() && !draftStore.isStorageBlocked()) {
+        void clearLegacyHomeMigrationMarker();
+      }
+    });
+  } else if (!legacyHome && !draftStore.isStorageBlocked()) {
+    void clearLegacyHomeMigrationMarker();
+  }
   // Event-driven migration: survives RPC timeout or lost reply whenever `thread.sidePromoted` arrives (R1-5).
   onOrchestrationEvent((event) => {
     if (event.type === "thread.sidePromoted") {
@@ -150,7 +168,9 @@ function openLastAtLaunch(prefetchedLastThread: Promise<string | null>) {
       if (orchestration().settings.launchView !== "last") return;
       void prefetchedLastThread.then((id) => {
         const thread = id ? orchestration().threads.get(id) : undefined;
-        if (thread && thread.archivedAt === null && mainView().kind === "home") openThread(thread.id);
+        if (thread && thread.archivedAt === null && mainView().kind === "home") {
+          openThread(thread.id, { leaveHome: false });
+        }
       });
     });
   });

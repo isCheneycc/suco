@@ -180,6 +180,8 @@ export async function startConversation(
   modelOverride: ModelSelection | null = null,
   isolation: ReturnType<typeof createWorktreeIntent> | null = null,
   skills: readonly MessageSkillMention[] = [],
+  /** Returns `false` if the user navigated away while creation was in flight and should not be pulled back. */
+  shouldOpen: () => boolean = () => true,
 ): Promise<string | null> {
   const current = deviceCache.capture();
   let binding: { workspaceId: string } | undefined;
@@ -248,9 +250,10 @@ export async function startConversation(
     )
       return null;
   }
+  const openAfterCreate = shouldOpen();
   if (!onCreated(threadId)) return isolationFailed(t("branchPicker.conflict"));
   isolation?.finish("success");
-  openThread(threadId);
+  if (openAfterCreate) openThread(threadId);
   if (review) {
     showToast(t("branchPicker.review"));
     return null;

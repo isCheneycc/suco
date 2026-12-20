@@ -1,14 +1,20 @@
 // Decoupled 4-layer dock mounted directly above ComposerBox:
-// 1. ambient (`GoalBar`) -> 2. progress (`ChecklistDock`) -> 3. alert (`StopNoticeBar`) -> 4. prompt (`PromptDockHost`).
+// 1. ambient (`GoalBar`, borderless above the shell)
+// -> shared attached drawer shell (inset flush on ComposerBox top edge):
+//    2. progress (`ChecklistDock`, default expanded in both panes)
+//    3. alert (`StopNoticeBar`)
+//    4. prompt (`PromptDockHost`, all Layer 4 cards default expanded & collapsible).
 import { cleanup, computed, effect, type JSX, signal, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol";
 import {
   applyBlockingOverlayTransition,
   checklistDockKey,
+  isChecklistDockOpen,
   resolveComposerDock,
-  toggleChecklistDockExpanded,
+  toggleChecklistDockCollapsed,
+  type ChecklistCollapseReason,
 } from "../../../stores/composerDock.ts";
-import { liveSessions, orchestration } from "../../../stores/host.ts";
+import { deviceCache, liveSessions, orchestration } from "../../../stores/host.ts";
 import { contentVisible } from "../../../platform/visibility.ts";
 import type { Pane } from "../panes.ts";
 import { ChecklistDock } from "./ChecklistDock.tsx";
@@ -16,8 +22,15 @@ import { GoalBar } from "./GoalBar.tsx";
 import { hasAnyPromptForThread, hasBlockingPromptForThread, PromptDockHost } from "./PromptDockHost.tsx";
 import { StopNoticeBar } from "./StopNoticeBar.tsx";
 
-/** Per-(pane, turnId) checklist drawer open state (default collapsed; isolated across panes and turns). */
-const expandedChecklists = signal<ReadonlySet<string>>(new Set());
+/** Per-(pane, turnId) checklist collapse state (default expanded across main & side panes). */
+const collapsedChecklists = signal<ReadonlyMap<string, ChecklistCollapseReason>>(new Map());
+/** Per-(pane, turnId) last observed blocking-overlay state for accurate rising/falling edge transitions across thread switches. */
+const blockingOverlayByKey = new Map<string, boolean>();
+
+deviceCache.onClear(() => {
+  collapsedChecklists.set(new Map());
+  blockingOverlayByKey.clear();
+});
 
 export function ComposerDock(props: {
   thread: Thread | null;
@@ -57,22 +70,22 @@ export function ComposerDock(props: {
     });
   });
 
-  // Auto-collapse the active checklist drawer when a blocking overlay (`alert` or blocking `prompt`) activates.
-  // The user remains free to manually expand it again while the overlay stays visible.
-  let blockingThread: string | undefined;
+  // Auto-collapse an expanded checklist drawer on the rising edge of a blocking overlay (`alert` or blocking `prompt`),
+  // and restore an auto-collapsed drawer on the falling edge (preserving manual collapses and manual re-expansions).
   effect(() => {
     const current = slots();
     const isBlocking = current.hasBlockingOverlay;
     const key = current.progress ? checklistDockKey(props.pane, current.progress.turnId) : null;
-    const id = props.thread?.id;
-    if (isBlocking && blockingThread !== id && key) {
+    if (!key) return;
+    const wasBlocking = blockingOverlayByKey.get(key) ?? false;
+    if (wasBlocking !== isBlocking) {
       untracked(() => {
-        const prev = expandedChecklists();
-        const next = applyBlockingOverlayTransition(prev, key, false, true);
-        if (next !== prev) expandedChecklists.set(next);
+        const prev = collapsedChecklists();
+        const next = applyBlockingOverlayTransition(prev, key, wasBlocking, isBlocking);
+        if (next !== prev) collapsedChecklists.set(next);
       });
+      blockingOverlayByKey.set(key, isBlocking);
     }
-    blockingThread = isBlocking ? id : undefined;
   });
 
   const hasOtherDockLayers = () => {
@@ -80,34 +93,63 @@ export function ComposerDock(props: {
     return s.ambient !== null || s.progress !== null || s.alert !== null;
   };
 
+  const hasAttachedShell = () => {
+    const s = slots();
+    return s.progress !== null || s.alert !== null || s.prompt;
+  };
+
+  const hasElevatedLayer = () => {
+    const s = slots();
+    return s.alert !== null || s.prompt;
+  };
+
   return (
     <Each of={visible() && slots().hasAny && props.thread ? [props.thread] : []} key={(thread) => thread.id}>
       {(thread) => (
-        <View class="gap-1">
-          <If when={slots().ambient}>{(goal) => <GoalBar thread={thread()} goal={goal()} />}</If>
-          <If when={slots().progress}>
-            {(progress) => {
-              const open = () => expandedChecklists().has(checklistDockKey(props.pane, progress().turnId));
-              return (
-                <ChecklistDock
-                  pane={props.pane}
-                  progress={progress()}
-                  open={open()}
-                  onToggle={() =>
-                    expandedChecklists.set(
-                      toggleChecklistDockExpanded(expandedChecklists(), props.pane, progress().turnId),
-                    )
-                  }
-                />
-              );
-            }}
+        <View>
+          <If when={slots().ambient}>
+            {(goal) => (
+              <View class={hasAttachedShell() ? "pb-1" : "pb-1.5"}>
+                <GoalBar thread={thread()} goal={goal()} />
+              </View>
+            )}
           </If>
-          <If when={slots().alert}>{(alert) => <StopNoticeBar thread={thread()} alert={alert()} />}</If>
-          <If
-            when={customPrompt()}
-            else={<PromptDockHost threadId={thread().id} pane={props.pane} hasOtherDockLayers={hasOtherDockLayers()} />}
-          >
-            {(el) => el()}
+          <If when={hasAttachedShell()}>
+            <View
+              class={`overflow-hidden border border-b-0 border-border ${
+                props.pane === "side" ? "mx-2.5 rounded-t-[12px]" : "mx-4 rounded-t-[14px]"
+              } ${hasElevatedLayer() ? "bg-card" : "bg-secondary/60 dark:bg-card/45"}`}
+            >
+              <If when={slots().progress}>
+                {(progress) => {
+                  const open = () => isChecklistDockOpen(collapsedChecklists(), props.pane, progress().turnId);
+                  return (
+                    <ChecklistDock
+                      pane={props.pane}
+                      progress={progress()}
+                      open={open()}
+                      hasBelow={slots().alert !== null || slots().prompt}
+                      onToggle={() =>
+                        collapsedChecklists.set(
+                          toggleChecklistDockCollapsed(collapsedChecklists(), props.pane, progress().turnId),
+                        )
+                      }
+                    />
+                  );
+                }}
+              </If>
+              <If when={slots().alert}>
+                {(alert) => <StopNoticeBar thread={thread()} alert={alert()} hasBelow={slots().prompt} />}
+              </If>
+              <If
+                when={customPrompt()}
+                else={
+                  <PromptDockHost threadId={thread().id} pane={props.pane} hasOtherDockLayers={hasOtherDockLayers()} />
+                }
+              >
+                {(el) => el()}
+              </If>
+            </View>
           </If>
         </View>
       )}

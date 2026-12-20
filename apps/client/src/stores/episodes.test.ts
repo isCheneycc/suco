@@ -852,8 +852,8 @@ describe("foldEpisodes", () => {
     );
   });
 
-  test("fallback protection: commentary-only, failed, interrupted, or pending-request episodes never auto-collapse", () => {
-    const failedTurn = turn("t1", 1, { status: "failed", error: "boom" });
+  test("fallback protection: commentary-only or pending-request completed episodes stay flat, while terminal failed turns fold work and keep reply + error visible outside", () => {
+    const failedTurn = turn("t1", 1, { status: "failed", error: "boom", startedAt: 10_000, completedAt: 15_000 });
     const failedRows = build(
       [failedTurn],
       [
@@ -862,10 +862,18 @@ describe("foldEpisodes", () => {
         assistant("r1", "t1", 3, "做到一半出错了"),
       ],
     );
-    assert.equal(
-      failedRows.some((r) => r.kind === "episode"),
-      false,
+    assert.deepEqual(
+      failedRows.map((r) => r.key),
+      ["u1", "episode:u1", "r1", "thinking"],
     );
+    const failedEp = failedRows[1]!;
+    assert.ok(failedEp.kind === "episode" && failedEp.live === false && failedEp.summary === "用时 5 秒");
+    assert.deepEqual(
+      failedEp.steps.map((s) => s.key),
+      ["c1"],
+    );
+    const failedReply = failedRows[2]!;
+    assert.ok(failedReply.kind === "item" && failedReply.end?.status === "failed" && failedReply.end.error === "boom");
 
     const commentaryOnly = build(
       [turn("t1", 1)],
@@ -906,6 +914,186 @@ describe("foldEpisodes", () => {
       withPending.some((r) => r.kind === "episode"),
       false,
     );
+  });
+
+  test("manually stopped turn folds leading/trailing reasoning and tools into one bounded EpisodeRow without emitting a ToolGroup", () => {
+    const runningTurn = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const stoppedTurn = turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 85_000 });
+    const workItems = [
+      userMsg("u1", "t1", 1),
+      reasoning("th1", "t1", 2, "Target elements lack file manager reveal"),
+      toolCall("c1", "t1", 3, {
+        kind: "command",
+        command: "cat Message.tsx",
+        cwd: null,
+        actions: [{ type: "read", name: "Message.tsx", path: "Message.tsx" }],
+      }),
+      toolCall("c2", "t1", 4, { kind: "command", command: "git status", cwd: null }),
+      toolCall("c3", "t1", 5, { kind: "command", command: "rg reveal", cwd: null }, { status: "interrupted" }),
+      reasoning("th2", "t1", 6, "Git status confirms core component files remain clean"),
+    ];
+
+    // Live before stop vs settled-style EpisodeRow after manual stop share the exact same `episode:u1` key.
+    const liveRows = build([runningTurn], workItems);
+    const liveEp = liveRows.find((r) => r.kind === "episode");
+    assert.ok(liveEp?.kind === "episode" && liveEp.key === "episode:u1" && liveEp.live === true);
+
+    const stoppedRows = build([stoppedTurn], workItems);
+    assert.equal(
+      stoppedRows.some((r) => r.kind === "tools"),
+      false,
+      "manually stopped turn must never fall back to legacy ToolGroup ('N 步操作')",
+    );
+    assert.deepEqual(
+      stoppedRows.map((r) => r.key),
+      ["u1", "episode:u1", "end:t1", "thinking"],
+    );
+    const ep = stoppedRows[1]!;
+    assert.ok(ep.kind === "episode" && ep.live === false && ep.spinning === false);
+    assert.equal(ep.summary, "用时 1 分 15 秒");
+    assert.deepEqual(ep.outcomes, [{ status: "interrupted", n: 1 }]);
+    assert.deepEqual(
+      ep.steps.map((s) => s.key),
+      ["th1", "c1", "c2", "c3", "th2"],
+    );
+    assert.ok(rowContainsKey(ep, "th1") && rowContainsKey(ep, "c2") && rowContainsKey(ep, "th2"));
+    assert.equal(findEpisodeMatchKey(ep, "core component files", { isEpisodeOpen: () => true }), "th2");
+    const endRow = stoppedRows[2]!;
+    assert.ok(endRow.kind === "turnEnd" && endRow.turn.status === "interrupted");
+  });
+
+  test("stopped/failed turns preserve commentary, trailing commentary with attached end, empty reply with attached end, tool screenshots, and active delegations", () => {
+    const shot: ArtifactRef = {
+      environmentId: "env",
+      artifactId: "art",
+      revisionId: "img-stop",
+      manifestId: "manifest",
+      entryPath: "shot.png",
+      artifactKind: "image",
+      kind: "artifact_revision",
+      title: "shot.png",
+      mime: "image/png",
+      size: 64,
+    };
+
+    // 1) Earlier commentary (before more tools, no trailing reply) stays visible above EpisodeRow so stopping never hides it.
+    const stoppedMidCommentary = build(
+      [turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 30_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }, { resources: [shot] }),
+        assistant("m1", "t1", 3, "已找到入口，准备继续修改。", "commentary"),
+        toolCall("c2", "t1", 4, { kind: "command", command: "pwd", cwd: null }),
+      ],
+    );
+    assert.deepEqual(
+      stoppedMidCommentary.map((r) => r.key),
+      ["u1", "m1", "episode:u1", "end:t1", "thinking"],
+    );
+    const midCommentaryRow = stoppedMidCommentary[1]!;
+    assert.ok(midCommentaryRow.kind === "item" && midCommentaryRow.commentary === true && !midCommentaryRow.end);
+    const midEp = stoppedMidCommentary[2]!;
+    assert.ok(midEp.kind === "episode" && midEp.live === false && midEp.summary === "用时 20 秒");
+    assert.deepEqual(midEp.images, [shot], "tool screenshot remains visible outside collapsed stopped episode");
+    assert.deepEqual(
+      midEp.steps.map((s) => s.key),
+      ["c1", "c2"],
+    );
+
+    // 2) Trailing commentary with attached abnormal turnEnd stays below EpisodeRow in chronological order.
+    const stoppedTailCommentary = build(
+      [turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 22_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        toolCall("c2", "t1", 3, { kind: "command", command: "pwd", cwd: null }),
+        assistant("mTail", "t1", 4, "刚查完目录结构。", "commentary"),
+      ],
+    );
+    assert.deepEqual(
+      stoppedTailCommentary.map((r) => r.key),
+      ["u1", "episode:u1", "mTail", "thinking"],
+    );
+    const tailRow = stoppedTailCommentary[2]!;
+    assert.ok(tailRow.kind === "item" && tailRow.commentary === true && tailRow.end?.status === "interrupted");
+
+    // 3) Empty or whitespace-only trailing assistant_message on a failed turn keeps the error visible outside EpisodeRow.
+    const emptyReplyFailed = build(
+      [turn("t1", 1, { status: "failed", error: "upstream error", startedAt: 10_000, completedAt: 18_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        toolCall("c2", "t1", 3, { kind: "command", command: "pwd", cwd: null }),
+        assistant("emptyReply", "t1", 4, ""),
+      ],
+    );
+    assert.deepEqual(
+      emptyReplyFailed.map((r) => r.key),
+      ["u1", "episode:u1", "end:t1", "thinking"],
+    );
+    const emptyEnd = emptyReplyFailed[2]!;
+    assert.ok(
+      emptyEnd.kind === "turnEnd" && emptyEnd.turn.status === "failed" && emptyEnd.turn.error === "upstream error",
+    );
+
+    const whitespaceReplyFailed = build(
+      [turn("t1", 1, { status: "failed", error: "upstream error", startedAt: 10_000, completedAt: 18_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        toolCall("c2", "t1", 3, { kind: "command", command: "pwd", cwd: null }),
+        assistant("wsReply", "t1", 4, "   "),
+      ],
+    );
+    assert.deepEqual(
+      whitespaceReplyFailed.map((r) => r.key),
+      ["u1", "episode:u1", "wsReply", "thinking"],
+    );
+    const wsEnd = whitespaceReplyFailed[2]!;
+    assert.ok(wsEnd.kind === "item" && wsEnd.end?.status === "failed" && wsEnd.end.error === "upstream error");
+
+    // 4) Stopped turn with tools + still-running delegation folds tools into EpisodeRow, anchors delegation, and keeps waiting tail.
+    const runningTask = makeTask("kRun", 4, { status: "running", completedAt: null, workMs: 0 });
+    const stoppedWithTask = build(
+      [turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 25_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "ls", cwd: null }),
+        toolCall("c2", "t1", 3, { kind: "command", command: "pwd", cwd: null }),
+      ],
+      { tasks: [runningTask] },
+    );
+    assert.deepEqual(
+      stoppedWithTask.map((r) => r.key),
+      ["u1", "episode:u1", "end:t1", "waiting", "thinking"],
+    );
+    const taskEp = stoppedWithTask[1]!;
+    assert.ok(taskEp.kind === "episode" && taskEp.live === false && taskEp.summary === "用时 15 秒");
+    assert.deepEqual(
+      taskEp.delegations?.map((d) => d.task.id),
+      ["kRun"],
+    );
+
+    // 5) Silent tool-only completed turn (no assistant message) also folds into EpisodeRow instead of emitting ToolGroup.
+    const silentCompleted = build(
+      [turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 19_000 })],
+      [
+        userMsg("u1", "t1", 1),
+        reasoning("th1", "t1", 2, "checking"),
+        toolCall("c1", "t1", 3, { kind: "command", command: "ls", cwd: null }),
+        toolCall("c2", "t1", 4, { kind: "command", command: "pwd", cwd: null }),
+      ],
+    );
+    assert.equal(
+      silentCompleted.some((r) => r.kind === "tools"),
+      false,
+    );
+    assert.deepEqual(
+      silentCompleted.map((r) => r.key),
+      ["u1", "episode:u1", "end:t1", "thinking"],
+    );
+    const silentEp = silentCompleted[1]!;
+    assert.ok(silentEp.kind === "episode" && silentEp.live === false && silentEp.summary === "用时 9 秒");
   });
 
   test("preserves tool images, native sub-agents, report_to_parent notices, and visibility-aware ⌘F matching", () => {

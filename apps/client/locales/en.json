@@ -129,7 +129,22 @@
     },
     "childRunning": "%{count} running",
     "childFailed": "%{count} failed",
-    "childUnread": "%{count} unread"
+    "childUnread": "%{count} unread",
+    "unsentDraft": "Unsent draft",
+    "unsentSessions": "Unsent Sessions",
+    "openUnsentSession": "Open unsent session \"%{preview}\" (%{project})",
+    "discardDraft": "Discard Draft",
+    "discardDraftNamed": "Discard unsent session \"%{preview}\"",
+    "draftDiscarded": "Discarded unsent session",
+    "draftLimitEvicted": "Up to %{max} unsent sessions are kept; removed the oldest one",
+    "draftImageCount": {
+      "one": "%{count} image",
+      "other": "%{count} images"
+    },
+    "draftAttachmentCount": {
+      "one": "%{count} attachment",
+      "other": "%{count} attachments"
+    }
   },
   "home": {
     "greetingMorning": "Good morning",
@@ -1427,7 +1442,15 @@
     "noteOldSide": "%{lines} (before)",
     "scopeGroup": "Scope",
     "scopeAll": "All Changes",
+    "scopeAllCompact": "All",
     "scopeThread": "This Session",
+    "scopeOverlap": "Overlap",
+    "scopeOverlapA11y": {
+      "one": "Overlapping edits, %{count} file",
+      "other": "Overlapping edits, %{count} files"
+    },
+    "overlapLabel": "Overlapping Edits",
+    "noUncommittedDiff": "No uncommitted diff",
     "fileCount": {
       "one": "%{count} file",
       "other": "%{count} files"
@@ -1464,15 +1487,10 @@
     "insertIntoComposer": "Insert in Composer",
     "sendNotes": "Send Notes",
     "openSessionA11y": "Open session: %{title}",
-    "conflictSummary": {
-      "one": "%{count} file also modified by another session",
-      "other": "%{count} files also modified by other sessions"
-    },
-    "conflictA11y": "Parallel edit notice: %{summary}",
-    "alsoModifiedBy": "Also modified by:",
+    "alsoModifiedBy": "Also modified by",
     "overviewConflictA11y": {
-      "one": "Parallel edit notice: %{count} file also modified by another session, view changes",
-      "other": "Parallel edit notice: %{count} files also modified by other sessions, view changes"
+      "one": "Overlapping edit notice: %{count} file also modified by another session, view changes",
+      "other": "Overlapping edit notice: %{count} files also modified by another session, view changes"
     },
     "loadingDiff": "Loading diff…",
     "fileDiffFailed": "Failed to load diff for this file: %{error}",
@@ -1940,6 +1958,15 @@
     "collapsePlanText": "Collapse full plan",
     "expandPlanText": "Expand full plan",
     "collapseChecklist": "Collapse checklist",
+    "expandChecklist": "Expand checklist",
+    "collapsePrompt": "Collapse prompt",
+    "expandPrompt": "Expand prompt",
+    "collapsedBadge": {
+      "input": "Input",
+      "approval": "Approval",
+      "elicitation": "Form"
+    },
+    "collapsedSummaryWithDetail": "%{title} · %{detail}",
     "stepsHeader": "Steps",
     "elicitationTitle": "%{server} requests input",
     "submit": "Submit",

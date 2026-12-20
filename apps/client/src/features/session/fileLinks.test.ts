@@ -89,6 +89,10 @@ test("pressed links: files open in the editor, the rest as URLs", () => {
   assert.deepEqual(linkTarget("Makefile:12"), { path: "Makefile", line: 12 });
   assert.deepEqual(linkTarget("guide.ipynb:4"), { path: "guide.ipynb", line: 4 });
   assert.deepEqual(linkTarget("file://localhost/Users/me/app.ts"), { path: "/Users/me/app.ts" });
+  assert.deepEqual(linkTarget("FILE:///Users/me/app.ts:9"), { path: "/Users/me/app.ts", line: 9 });
+  assert.deepEqual(linkTarget("FILE://LOCALHOST/Users/me/app.ts"), { path: "/Users/me/app.ts" });
+  assert.equal(linkTarget("file://other-host/Users/me/app.ts"), null);
+  assert.equal(linkTarget("file:relative.ts"), null);
   assert.equal(linkTarget(`${FILE_LINK_SCHEME}%ZZ`), null);
   assert.equal(linkTarget("localhost:3000"), null);
   assert.equal(linkTarget("https://example.com/a.ts"), null);

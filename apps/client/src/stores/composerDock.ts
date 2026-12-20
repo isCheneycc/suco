@@ -270,30 +270,56 @@ export function checklistDockKey(pane: string, turnId: string): string {
   return `${pane}:${turnId}`;
 }
 
-/** Toggles expansion state for `(pane, turnId)` without affecting other panes or turns. */
-export function toggleChecklistDockExpanded(
-  expanded: ReadonlySet<string>,
+/**
+ * Why a `(pane, turnId)` checklist drawer is collapsed (default is expanded across both `main` and `side` panes):
+ * - `"manual"`: explicitly collapsed by the user; stays collapsed until the user re-expands it.
+ * - `"auto"`: collapsed automatically when a blocking overlay (`alert` / blocking `prompt`) activated;
+ *   restores to expanded once the blocking overlay clears, unless the user toggled it manually meanwhile.
+ */
+export type ChecklistCollapseReason = "manual" | "auto";
+
+/** Whether the `(pane, turnId)` checklist drawer is currently expanded (default `true`). */
+export function isChecklistDockOpen(
+  collapsed: ReadonlyMap<string, ChecklistCollapseReason>,
   pane: string,
   turnId: string,
-): ReadonlySet<string> {
+): boolean {
+  return !collapsed.has(checklistDockKey(pane, turnId));
+}
+
+/** Toggles manual collapse state for `(pane, turnId)` without affecting other panes or turns. */
+export function toggleChecklistDockCollapsed(
+  collapsed: ReadonlyMap<string, ChecklistCollapseReason>,
+  pane: string,
+  turnId: string,
+): ReadonlyMap<string, ChecklistCollapseReason> {
   const key = checklistDockKey(pane, turnId);
-  const next = new Set(expanded);
-  if (!next.delete(key)) next.add(key);
+  const next = new Map(collapsed);
+  if (!next.delete(key)) next.set(key, "manual");
   return next;
 }
 
 /**
- * Auto-collapses the active `(pane, turnId)` checklist drawer on the rising edge of `hasBlockingOverlay`
- * (`false -> true`). While `hasBlockingOverlay` stays true, the user may still manually re-expand it.
+ * Applies blocking-overlay edge transitions for `(pane, turnId)`:
+ * - Rising edge (`false -> true`): auto-collapses if currently expanded (never downgrades `"manual"` to `"auto"`).
+ * - Falling edge (`true -> false`): restores to expanded only if it was `"auto"`-collapsed (preserves `"manual"`).
+ * - Steady state (`wasBlocking === isBlocking`): unchanged, so manual re-expansion stays open while overlay lasts.
  */
 export function applyBlockingOverlayTransition(
-  expanded: ReadonlySet<string>,
+  collapsed: ReadonlyMap<string, ChecklistCollapseReason>,
   key: string | null,
   wasBlocking: boolean,
   isBlocking: boolean,
-): ReadonlySet<string> {
-  if (!key || !isBlocking || wasBlocking || !expanded.has(key)) return expanded;
-  const next = new Set(expanded);
+): ReadonlyMap<string, ChecklistCollapseReason> {
+  if (!key || wasBlocking === isBlocking) return collapsed;
+  if (isBlocking) {
+    if (collapsed.has(key)) return collapsed;
+    const next = new Map(collapsed);
+    next.set(key, "auto");
+    return next;
+  }
+  if (collapsed.get(key) !== "auto") return collapsed;
+  const next = new Map(collapsed);
   next.delete(key);
   return next;
 }

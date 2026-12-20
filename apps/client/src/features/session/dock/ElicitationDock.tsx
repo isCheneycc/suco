@@ -4,12 +4,13 @@
 import { uiText } from "../../../platform/fonts.ts";
 import { cleanup, effect, type InputRef, keymap, openUrl, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import type { RuntimeRequest, RuntimeRequestRecord } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
 import { Choice, Icon, Toggle } from "../../../components/index.ts";
 import { showToast } from "../../../stores/toast.ts";
 import { type Field, fieldsOf, type FieldValue, formContent, valueIn } from "../elicitation.ts";
 import { ownsKeys, type Pane } from "../panes.ts";
 import { bindDockKeys, dockResponder, DockActionButton, PromptDockShell, SettledStatus } from "./ApprovalDock.tsx";
+import type { PromptQueueNav } from "./promptRegistry.tsx";
 import { t } from "../../../platform/i18n.ts";
 
 type ElicitationRequest = Extract<RuntimeRequest, { kind: "elicitation" }>;
@@ -19,6 +20,10 @@ export interface ElicitationDockProps {
   request: ElicitationRequest;
   pane: Pane;
   hasOtherDockLayers: boolean;
+  source?: () => Task | undefined;
+  collapsed: () => boolean;
+  onToggleCollapse: () => void;
+  queueNav?: PromptQueueNav;
 }
 
 export function ElicitationDock(props: ElicitationDockProps) {
@@ -55,9 +60,18 @@ export function ElicitationDock(props: ElicitationDockProps) {
     });
   };
 
+  // Blur active field cleanly when collapsed so hidden inputs never retain focus.
+  effect(() => {
+    if (!props.collapsed()) return;
+    activeInputRef?.blur();
+    activeInputRef = undefined;
+    inputFocused.set(false);
+    composing.set(false);
+  });
+
   // Focus-safe Escape while typing in an elicitation <Input>: 1st Escape blurs the field without cancelling.
   effect(() => {
-    if (!ownsKeys(props.pane) || !inputFocused() || composing()) return;
+    if (!ownsKeys(props.pane) || props.collapsed() || !inputFocused() || composing()) return;
     cleanup(
       keymap.bind(
         "escape",
@@ -72,6 +86,7 @@ export function ElicitationDock(props: ElicitationDockProps) {
   bindDockKeys({
     pane: () => props.pane,
     busy,
+    collapsed: props.collapsed,
     onEnter: () => {
       if (!untracked(unsupported) && untracked(problem) === null) void decide("accept");
     },
@@ -79,17 +94,23 @@ export function ElicitationDock(props: ElicitationDockProps) {
   });
 
   const handleFieldSubmit = () => {
-    if (!ownsKeys(props.pane) || untracked(composing) || untracked(busy)) return;
+    if (!ownsKeys(props.pane) || untracked(props.collapsed) || untracked(composing) || untracked(busy)) return;
     if (!untracked(unsupported) && untracked(problem) === null) void decide("accept");
   };
 
   return (
     <PromptDockShell
+      record={props.record}
       icon="chat"
       tone="link"
       title={t("dock.elicitationTitle", { server: props.request.server })}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
+      source={props.source}
+      collapsed={props.collapsed}
+      onToggleCollapse={props.onToggleCollapse}
+      queueNav={props.queueNav}
+      busy={busy()}
       footerLeft={(layout) => (
         <>
           <DockActionButton

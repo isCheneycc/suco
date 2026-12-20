@@ -40,6 +40,7 @@ import {
   sameModel,
 } from "../../stores/conversation.ts";
 import { collectPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
+import { createMessageScrollTracker, FOLLOW_WITHIN, STALE_GROWTH_DEFER_MS } from "../../stores/messageScroll.ts";
 import {
   createMessageRowCache,
   EMPTY_ROW_SNAPSHOT,
@@ -110,11 +111,6 @@ import { activeLocale, t } from "../../platform/i18n.ts";
 const EPISODE_LABEL_OPTIONS = {
   modelName: (selection: Pick<ModelSelection, "provider" | "model">) => untracked(() => modelDisplayName(selection)),
 };
-
-/** Within this of the end (pt) the list follows the conversation as it grows; further up it stays where it is. */
-const FOLLOW_WITHIN = 24;
-/** With nothing at work, the way back to the end shows only this far up (pt): a little scroll is not reading back. */
-const FAR = 200;
 
 const rowOf = <K extends ConversationRow["kind"]>(row: ConversationRow, kind: K) =>
   row.kind === kind ? (row as Extract<ConversationRow, { kind: K }>) : null;
@@ -636,6 +632,8 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const current = Math.min(f.at, n - 1);
     const at = (current + step + n) % n;
     finding.set({ ...f, at, seq: nextRevealSeq() });
+    clearDeferredScroll();
+    scrollTracker.release();
     list?.scrollToIndex({ index: matches()[at]!, animated: false, viewPosition: 0.5 });
   };
   // ⌘F and Esc reach the find bar through the pane router (`panes.ts`): the side panel's bar is not the main one's.
@@ -661,7 +659,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           return true;
         },
         toEnd: (threadId) => {
-          if (threadId === props.threadId) list?.scrollToEnd({ animated: false });
+          if (threadId === props.threadId) jumpToEnd();
         },
       },
     );
@@ -671,6 +669,23 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   // `maintainVisibleContentPosition`), and the way back shows; `far` is past `FAR` (where it shows with nothing at work).
   const away = signal(false);
   const far = signal(false);
+  const scrollTracker = createMessageScrollTracker();
+  let deferredScroll: ReturnType<typeof setTimeout> | null = null;
+  const clearDeferredScroll = () => {
+    if (deferredScroll !== null) {
+      clearTimeout(deferredScroll);
+      deferredScroll = null;
+    }
+  };
+  cleanup(clearDeferredScroll);
+  const jumpToEnd = () => {
+    clearDeferredScroll();
+    away.set(false);
+    far.set(false);
+    if (!list) return;
+    scrollTracker.expectEnd();
+    list.scrollToEnd({ animated: false });
+  };
   // Store only the last reading offset, never answer fields or a list instance. The owner and tab id
   // are captured before teardown so a late unmount cannot write into another owner's stack.
   const stack = props.pane === "side" ? untracked(workbench) : null;
@@ -688,18 +703,35 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (restored || restoreY === null || !state() || !rows().length) return;
     const timer = setTimeout(() => {
       restored = true;
+      clearDeferredScroll();
+      scrollTracker.release();
       list?.scrollToOffset({ offset: restoreY, animated: false });
     }, 0);
     cleanup(() => clearTimeout(timer));
   });
-  const onScroll = (e: { offset: { y: number }; contentSize: { height: number }; size: { height: number } }) => {
-    if (!active()) return;
-    const distance = e.contentSize.height - e.size.height - e.offset.y;
-    const isAway = distance > FOLLOW_WITHIN;
-    if (restored) reading = isAway ? e.offset.y : null;
+  const applyScrollState = (isAway: boolean, isFar: boolean, offsetY: number) => {
+    if (restored) reading = isAway ? offsetY : null;
     if (isAway !== untracked(away)) away.set(isAway);
-    const isFar = distance > FAR;
     if (isFar !== untracked(far)) far.set(isFar);
+  };
+  const onScroll = (e: { offset: { y: number }; contentSize: { height: number }; size: { height: number } }) => {
+    if (!active() || !restored) return;
+    const decision = scrollTracker.onScroll(
+      { y: e.offset.y, contentHeight: e.contentSize.height, viewportHeight: e.size.height },
+      untracked(away),
+      Date.now(),
+    );
+    if (decision.kind === "ignore") return;
+    clearDeferredScroll();
+    if (decision.kind === "defer") {
+      deferredScroll = setTimeout(() => {
+        deferredScroll = null;
+        if (!untracked(active)) return;
+        applyScrollState(decision.away, decision.far, decision.offsetY);
+      }, STALE_GROWTH_DEFER_MS);
+      return;
+    }
+    applyScrollState(decision.away, decision.far, decision.offsetY);
   };
   const onPrefetch = ({ first, last }: { first: number; last: number }) => {
     if (!untracked(active)) return;
@@ -756,7 +788,16 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   };
   let opened = false;
   effect(() => {
-    if (!active()) return;
+    if (!active()) {
+      clearDeferredScroll();
+      scrollTracker.deactivate();
+      // Reset retained main-pane indicators while hidden so revisiting never plays a fade-out flash.
+      if (props.pane === "main") {
+        away.set(false);
+        far.set(false);
+      }
+      return;
+    }
     cleanup(() => {
       cancelLocate();
       invalidateFileMenu();
@@ -764,9 +805,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     // New lists already use initialScrollAtEnd. Only a retained main list resets to the end on revisit;
     // retained side/child tabs keep their live reading position across tab switches.
     if (props.pane === "main" && opened && untracked(locating)?.threadId !== props.threadId) {
-      away.set(false);
-      far.set(false);
-      list?.scrollToEnd({ animated: false });
+      jumpToEnd();
     }
     opened = true;
   });
@@ -824,7 +863,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       scroll = setTimeout(() => {
         if (!active() || mine !== generation) return;
         const index = rows().findIndex((r) => rowContainsKey(r, key));
-        if (index >= 0) list?.scrollToIndex({ index, animated: !reduceMotion(), viewPosition: 0.5 });
+        if (index >= 0) {
+          clearDeferredScroll();
+          scrollTracker.release();
+          list?.scrollToIndex({ index, animated: !reduceMotion(), viewPosition: 0.5 });
+        }
       }, 50);
     });
   });
@@ -879,7 +922,11 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
               onQuery={(query) => {
                 finding.set({ query, at: 0, seq: nextRevealSeq() });
                 const first = newestFirst(query)[0];
-                if (first !== undefined) list?.scrollToIndex({ index: first, animated: false, viewPosition: 0.5 });
+                if (first !== undefined) {
+                  clearDeferredScroll();
+                  scrollTracker.release();
+                  list?.scrollToIndex({ index: first, animated: false, viewPosition: 0.5 });
+                }
               }}
               onStep={go}
               onClose={() => finding.set(null)}
@@ -887,7 +934,14 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           )}
         </If>
         <List
-          ref={(node) => (list = node)}
+          ref={(node) => {
+            const mounted = node !== undefined && node !== list;
+            list = node;
+            if (mounted && restored) {
+              clearDeferredScroll();
+              scrollTracker.expectEnd();
+            }
+          }}
           each={rowSource()}
           keyExtractor={(row) => row.key}
           estimatedItemSize={200}
@@ -897,6 +951,12 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN }}
           scrollEventThrottle={50}
           onScroll={onScroll}
+          onScrollDragStart={() => {
+            clearDeferredScroll();
+            scrollTracker.userScrollStart();
+          }}
+          onScrollDragEnd={() => scrollTracker.userScrollEnd()}
+          onScrollEnd={() => scrollTracker.userScrollEnd()}
           onPrefetch={onPrefetch}
           onLoadMoreAtStart={() => {
             if (active()) void loadOlder(props.threadId);
@@ -932,7 +992,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             );
           }}
         </List>
-        <BackToEnd shown={showBack()} fresh={fresh()} onPress={() => list?.scrollToEnd({ animated: false })} />
+        <BackToEnd shown={showBack()} fresh={fresh()} onPress={jumpToEnd} />
       </If>
     </View>
   );

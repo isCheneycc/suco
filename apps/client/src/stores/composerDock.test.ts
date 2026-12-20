@@ -7,11 +7,13 @@ import {
   checklistDockKey,
   episodeChecklistAnnotation,
   flatChecklistHeader,
+  isChecklistDockOpen,
   OFFER_FORCE_AFTER_MS,
   resolveComposerDock,
   stepAccessibilityLabel,
   summarizeChecklist,
-  toggleChecklistDockExpanded,
+  toggleChecklistDockCollapsed,
+  type ChecklistCollapseReason,
 } from "./composerDock.ts";
 
 const CODEX = { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false } as const;
@@ -326,21 +328,39 @@ describe("resolveComposerDock & blocking overlay auto-collapse", () => {
     assert.equal(cleared.progress, null);
   });
 
-  test("isolates expansion by (pane, turnId) and auto-collapses only on blocking overlay rising edge", () => {
-    let expanded: ReadonlySet<string> = new Set();
-    expanded = toggleChecklistDockExpanded(expanded, "main", "t1");
-    assert.equal(expanded.has(checklistDockKey("main", "t1")), true);
-    assert.equal(expanded.has(checklistDockKey("side", "t1")), false);
-    assert.equal(expanded.has(checklistDockKey("main", "t2")), false);
+  test("defaults to expanded across panes, isolates manual collapse, and auto-collapses/restores on blocking overlay edges", () => {
+    let collapsed: ReadonlyMap<string, ChecklistCollapseReason> = new Map();
+    // Both main and side panes default to expanded.
+    assert.equal(isChecklistDockOpen(collapsed, "main", "t1"), true);
+    assert.equal(isChecklistDockOpen(collapsed, "side", "t1"), true);
 
-    // Rising edge of blocking overlay (false -> true) auto-collapses main:t1.
-    const collapsed = applyBlockingOverlayTransition(expanded, checklistDockKey("main", "t1"), false, true);
-    assert.equal(collapsed.has(checklistDockKey("main", "t1")), false);
+    // Manual toggle collapses only (main, t1).
+    collapsed = toggleChecklistDockCollapsed(collapsed, "main", "t1");
+    assert.equal(isChecklistDockOpen(collapsed, "main", "t1"), false);
+    assert.equal(isChecklistDockOpen(collapsed, "side", "t1"), true);
+    assert.equal(isChecklistDockOpen(collapsed, "main", "t2"), true);
+    assert.equal(collapsed.get(checklistDockKey("main", "t1")), "manual");
 
-    // User manually re-expands while blocking overlay remains true -> stays open!
-    const reopened = toggleChecklistDockExpanded(collapsed, "main", "t1");
-    const stillOpen = applyBlockingOverlayTransition(reopened, checklistDockKey("main", "t1"), true, true);
-    assert.equal(stillOpen.has(checklistDockKey("main", "t1")), true);
+    // Blocking overlay rising edge does not downgrade an already-manual collapse, and clearing overlay preserves it.
+    const stillManual = applyBlockingOverlayTransition(collapsed, checklistDockKey("main", "t1"), false, true);
+    assert.equal(stillManual.get(checklistDockKey("main", "t1")), "manual");
+    const afterClearManual = applyBlockingOverlayTransition(stillManual, checklistDockKey("main", "t1"), true, false);
+    assert.equal(isChecklistDockOpen(afterClearManual, "main", "t1"), false);
+
+    // Rising edge on an expanded turn auto-collapses it (`"auto"`).
+    const autoCollapsed = applyBlockingOverlayTransition(new Map(), checklistDockKey("main", "t2"), false, true);
+    assert.equal(isChecklistDockOpen(autoCollapsed, "main", "t2"), false);
+    assert.equal(autoCollapsed.get(checklistDockKey("main", "t2")), "auto");
+
+    // User manually re-expands while blocking overlay remains active -> stays open on steady state!
+    const reopened = toggleChecklistDockCollapsed(autoCollapsed, "main", "t2");
+    assert.equal(isChecklistDockOpen(reopened, "main", "t2"), true);
+    const stillOpen = applyBlockingOverlayTransition(reopened, checklistDockKey("main", "t2"), true, true);
+    assert.equal(isChecklistDockOpen(stillOpen, "main", "t2"), true);
+
+    // Falling edge (true -> false) restores an `"auto"`-collapsed turn back to default-expanded.
+    const restored = applyBlockingOverlayTransition(autoCollapsed, checklistDockKey("main", "t2"), true, false);
+    assert.equal(isChecklistDockOpen(restored, "main", "t2"), true);
   });
 
   test("checklist summaries use singular/plural forms properly in English for 1 vs multiple steps", () => {

@@ -1,10 +1,11 @@
 // Finished tool calls in a row, folded (`groupTools`, stores/toolGroups.ts): one line saying what they did, and how
-// many were turned down or cut off; pressed, the calls (and the reasoning with them) as they show unfolded.
+// many were turned down or cut off; pressed, the calls (and the reasoning with them) inside a bounded scroll viewport.
 import { uiText } from "../../platform/fonts.ts";
-import { Text, View } from "nsh";
+import { Scroll, Text, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Chevron } from "../../components/index.ts";
 import { type ConversationRow, type ToolOutcome } from "../../stores/conversation.ts";
+import { episodeBodyMaxHeight } from "../../stores/episodes.ts";
 import { isToolsExpanded, setToolsExpanded } from "./expanded.ts";
 import { ItemRow } from "./Message.tsx";
 import { t, tp } from "../../platform/i18n.ts";
@@ -24,6 +25,7 @@ const rowKeys = (rows: readonly Row[]) => rows.map((row) => row.key);
 
 export function ToolGroup(props: { rows: readonly Row[]; summary: string; outcomes: readonly ToolOutcome[] }) {
   const open = () => isToolsExpanded(rowKeys(props.rows));
+  const groupKey = () => props.rows[0]?.key ?? "";
   const outcomes = () =>
     props.outcomes.map((o) => ({ text: OUTCOME[o.status].label(o.n), tone: OUTCOME[o.status].tone }));
   return (
@@ -41,11 +43,21 @@ export function ToolGroup(props: { rows: readonly Row[]; summary: string; outcom
         <Each of={outcomes()}>{(o) => <Text class={`shrink-0 ${uiText("xs")} ${o().tone}`}>{o().text}</Text>}</Each>
       </BaseButton>
       <If when={open()}>
-        <View class="gap-1.5">
-          <Each of={props.rows} key={(row) => row.key}>
-            {(row) => <ItemRow item={row().item} liveOutput={row().liveOutput} approval={row().approval} />}
-          </Each>
-        </View>
+        {/* Key-isolate the native `<Scroll>` by the group's first row key so virtual `<List>` cell recycling never
+            leaks scroll offset across groups; negative horizontal margin matches inner hover pills. */}
+        <Each of={[groupKey()]} key={(k) => k}>
+          {() => (
+            <Scroll
+              style={{ maxHeight: episodeBodyMaxHeight(windowSize().height) }}
+              class="-mx-1.5"
+              contentClass="gap-1.5 px-1.5"
+            >
+              <Each of={props.rows} key={(row) => row.key}>
+                {(row) => <ItemRow item={row().item} liveOutput={row().liveOutput} approval={row().approval} />}
+              </Each>
+            </Scroll>
+          )}
+        </Each>
       </If>
     </View>
   );

@@ -4,6 +4,7 @@ import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import type { RpcResult, Thread } from "@suco/protocol";
 import { Button, Icon, IconButton, PanelRow, PopupPanel, TooltipText } from "../../components/index.ts";
 import { ModalMark } from "../../platform/modals.ts";
+import { activeHomeDraftId, registerHomeDraftRuntime } from "../../platform/homeDrafts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
@@ -22,9 +23,40 @@ type Branch = NonNullable<RpcResult<"git.branchInfo">>;
 type Load = { status: "loading" } | ReadFailure | { status: "ready"; info: Branch | null };
 const source = (info: Branch) => info.branch ?? t("overview.detachedAt", { head: info.head?.slice(0, 7) ?? "?" });
 
-// The unsent draft survives navigation between Home and sessions. Its selection and receipt must too.
-export const homeIsolation = signal<WorktreeIntent | null>(null);
-deviceCache.onClear(() => homeIsolation.set(null));
+// Unsent Home drafts survive navigation between Home and sessions; each draft keeps its own worktree intent.
+const homeIsolations = signal<ReadonlyMap<string, WorktreeIntent>>(new Map());
+deviceCache.onClear(() => homeIsolations.set(new Map()));
+
+export function homeIsolationOf(draftId: string): WorktreeIntent | null {
+  return homeIsolations().get(draftId) ?? null;
+}
+
+export function setHomeIsolation(draftId: string, intent: WorktreeIntent | null): void {
+  const current = untracked(homeIsolations);
+  if (intent === null) {
+    if (!current.has(draftId)) return;
+    const next = new Map(current);
+    next.delete(draftId);
+    homeIsolations.set(next);
+    return;
+  }
+  if (current.get(draftId) === intent) return;
+  const next = new Map(current);
+  next.set(draftId, intent);
+  homeIsolations.set(next);
+}
+
+registerHomeDraftRuntime({
+  detachIsolation: (draftId) => {
+    const current = untracked(() => homeIsolationOf(draftId));
+    setHomeIsolation(draftId, null);
+    return current;
+  },
+  reattachIsolation: (draftId, snapshot) => {
+    if (snapshot) setHomeIsolation(draftId, snapshot as WorktreeIntent);
+  },
+  clearIsolation: (draftId) => setHomeIsolation(draftId, null),
+});
 
 export function useComposerBranch(thread: () => Thread | null, busy: () => boolean) {
   const visible = contentVisible();
@@ -37,9 +69,9 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
   const home = signal<Load>({ status: "loading" });
   const project = computed(() => {
     const currentThread = thread();
-    return currentThread ? currentThread.projectId : homeProjectId();
+    return currentThread ? currentThread.projectId : homeProjectId(activeHomeDraftId());
   });
-  const intent = () => (thread() ? null : homeIsolation());
+  const intent = () => (thread() ? null : homeIsolationOf(activeHomeDraftId()));
   const permission = computed(access);
   let revision = 0;
   const refresh = async (quiet = false) => {
@@ -77,12 +109,14 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
     });
   } else {
     effect(() => {
+      const currentDraftId = activeHomeDraftId();
       const id = project();
       untracked(() => {
         open.set(false);
         naming.set(false);
-        if (homeIsolation() && id !== homeIsolation()?.projectId) {
-          homeIsolation.set(null);
+        const currentIntent = homeIsolationOf(currentDraftId);
+        if (currentIntent && id !== currentIntent.projectId) {
+          setHomeIsolation(currentDraftId, null);
           showToast(t("branchPicker.switched"));
         }
       });
@@ -129,7 +163,8 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
     const id = project(),
       git = info();
     if (!id || !git?.head || !enabled() || locked()) return false;
-    homeIsolation.set(
+    setHomeIsolation(
+      untracked(activeHomeDraftId),
       createWorktreeIntent(id, {
         custom,
         seed: intent()?.choice?.seed ?? randomUUID().slice(0, 8),
@@ -141,7 +176,7 @@ export function useComposerBranch(thread: () => Thread | null, busy: () => boole
   };
   const cancel = () => {
     if (!busy()) {
-      homeIsolation.set(null);
+      setHomeIsolation(untracked(activeHomeDraftId), null);
       naming.set(false);
       open.set(false);
     }

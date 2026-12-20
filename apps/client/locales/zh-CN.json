@@ -129,7 +129,22 @@
     },
     "childRunning": "%{count} 运行中",
     "childFailed": "%{count} 失败",
-    "childUnread": "%{count} 未读"
+    "childUnread": "%{count} 未读",
+    "unsentDraft": "有未发送草稿",
+    "unsentSessions": "未发送的会话",
+    "openUnsentSession": "打开未发送会话「%{preview}」（%{project}）",
+    "discardDraft": "删除草稿",
+    "discardDraftNamed": "删除未发送会话「%{preview}」",
+    "draftDiscarded": "已删除未发送会话",
+    "draftLimitEvicted": "未发送会话最多保留 %{max} 个，已移除最早一条",
+    "draftImageCount": {
+      "one": "图片 · %{count} 张",
+      "other": "图片 · %{count} 张"
+    },
+    "draftAttachmentCount": {
+      "one": "%{count} 个附件",
+      "other": "%{count} 个附件"
+    }
   },
   "home": {
     "greetingMorning": "早上好",
@@ -1427,7 +1442,15 @@
     "noteOldSide": "%{lines}（改动前）",
     "scopeGroup": "范围",
     "scopeAll": "全部改动",
+    "scopeAllCompact": "全部",
     "scopeThread": "本会话",
+    "scopeOverlap": "重叠",
+    "scopeOverlapA11y": {
+      "one": "重叠修改，%{count} 个文件",
+      "other": "重叠修改，%{count} 个文件"
+    },
+    "overlapLabel": "重叠修改",
+    "noUncommittedDiff": "无未提交差异",
     "fileCount": {
       "one": "%{count} 个文件",
       "other": "%{count} 个文件"
@@ -1464,15 +1487,10 @@
     "insertIntoComposer": "插入输入框",
     "sendNotes": "发送批注",
     "openSessionA11y": "打开会话：%{title}",
-    "conflictSummary": {
-      "one": "%{count} 个文件也被其他会话修改",
-      "other": "%{count} 个文件也被其他会话修改"
-    },
-    "conflictA11y": "并行修改提醒：%{summary}",
-    "alsoModifiedBy": "同时修改：",
+    "alsoModifiedBy": "同时修改",
     "overviewConflictA11y": {
-      "one": "并行修改提醒：%{count} 个文件也被其他会话修改，查看改动",
-      "other": "并行修改提醒：%{count} 个文件也被其他会话修改，查看改动"
+      "one": "重叠修改提醒：%{count} 个文件也被其他会话修改，查看改动",
+      "other": "重叠修改提醒：%{count} 个文件也被其他会话修改，查看改动"
     },
     "loadingDiff": "正在读取改动…",
     "fileDiffFailed": "读不到这个文件的改动：%{error}",
@@ -1940,6 +1958,15 @@
     "collapsePlanText": "收起计划全文",
     "expandPlanText": "展开计划全文",
     "collapseChecklist": "收起步骤清单",
+    "expandChecklist": "展开步骤清单",
+    "collapsePrompt": "收起待处理面板",
+    "expandPrompt": "展开待处理面板",
+    "collapsedBadge": {
+      "input": "待回答",
+      "approval": "待审批",
+      "elicitation": "待填写"
+    },
+    "collapsedSummaryWithDetail": "%{title} · %{detail}",
     "stepsHeader": "步骤",
     "elicitationTitle": "%{server} 请求信息",
     "submit": "提交",

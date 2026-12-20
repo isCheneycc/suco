@@ -25,14 +25,14 @@ function stopText(stop: NonNullable<LiveSession["stop"]>): string {
 }
 
 /** After "stop": the provider's confirmation is pending, or the forced stop needs the user. */
-export function StopNoticeBar(props: { thread: Thread; alert: ComposerDockAlert }) {
+export function StopNoticeBar(props: { thread: Thread; alert: ComposerDockAlert; hasBelow?: boolean }) {
   const busy = signal(false);
   const message = () => {
     const s = props.alert.stop;
     return s ? stopText(s) : t("dock.stop.unconfirmed");
   };
   return (
-    <View class="flex-row items-center gap-2 rounded-xl border border-border bg-card px-3 py-2">
+    <View class={`flex-row items-center gap-2 bg-card px-3 py-2 ${props.hasBelow ? "border-b border-border/70" : ""}`}>
       <Icon name="warning" size={16} class="text-warning" />
       <Text class={`flex-1 ${uiText("sm")} text-foreground`}>{message()}</Text>
       <If when={props.alert.canForce}>

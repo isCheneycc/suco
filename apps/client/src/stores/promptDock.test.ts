@@ -4,9 +4,13 @@ import type { RuntimeRequestRecord, Task, Turn, UserInputQuestion } from "@suco/
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread } from "./testFixtures.ts";
 import {
+  promptCollapsedSummary,
   promptTargetKey,
   createPromptSessions,
+  isPromptDockCollapsed,
+  prunePromptDockCollapsed,
   selectThreadAndDelegatedPrompts,
+  togglePromptDockCollapsed,
   beginPauseRequest,
   buildUserInputSubmitAnswer,
   canSubmitUserInput,
@@ -706,5 +710,95 @@ describe("selectThreadAndDelegatedPrompts", () => {
     for (const patch of [{ outerTaskId: null }, { outerGeneration: 1 }, { requesterThreadId: "grand" }]) {
       assert.deepEqual(ids({ ...s, tasks: new Map(s.tasks).set("next", { ...waiting, ...patch }) }), []);
     }
+  });
+});
+
+describe("promptDock collapsible Layer 4 state & summary", () => {
+  test("isolates collapse by (pane, targetKey), resets on renewed revisions, and prunes closed requests", () => {
+    const rec1 = makeRecord("req-1", 1, { kind: "user_input", blocking: true, questions: [Q_SINGLE, Q_MULTI] });
+    const rec1v2 = { ...rec1, pendingVersion: 2 };
+    const rec2 = makeRecord("req-2", 2, { kind: "user_input", blocking: true, questions: [Q_SINGLE] });
+    const item1 = selectPromptDockQueue([rec1])[0]!;
+    const item1v2 = selectPromptDockQueue([rec1v2])[0]!;
+    const item2 = selectPromptDockQueue([rec2])[0]!;
+
+    let collapsed: ReadonlySet<string> = new Set();
+    assert.equal(isPromptDockCollapsed(collapsed, "main", item1), false);
+    collapsed = togglePromptDockCollapsed(collapsed, "main", item1);
+    assert.equal(isPromptDockCollapsed(collapsed, "main", item1), true);
+    // Isolated across panes, other requests, and renewed pending revisions.
+    assert.equal(isPromptDockCollapsed(collapsed, "side", item1), false);
+    assert.equal(isPromptDockCollapsed(collapsed, "main", item2), false);
+    assert.equal(isPromptDockCollapsed(collapsed, "main", item1v2), false);
+
+    // Pruning keeps live revisions and drops closed or superseded revisions.
+    const kept = prunePromptDockCollapsed(collapsed, new Map([["t1", [rec1, rec2]]]));
+    assert.equal(isPromptDockCollapsed(kept, "main", item1), true);
+    const pruned = prunePromptDockCollapsed(collapsed, new Map([["t1", [rec1v2, rec2]]]));
+    assert.equal(pruned.size, 0);
+  });
+
+  test("promptCollapsedSummary produces concise localized badge & title for all 5 request kinds", () => {
+    const qRec = makeRecord("q", 1, { kind: "user_input", blocking: true, questions: [Q_SINGLE, Q_MULTI] });
+    assert.deepEqual(promptCollapsedSummary(qRec, 0), { tone: "primary", badge: "待回答", title: "选框架" });
+    assert.deepEqual(promptCollapsedSummary(qRec, 1), { tone: "primary", badge: "待回答", title: "选特性" });
+
+    const cmdRec: Pick<RuntimeRequestRecord, "request"> = {
+      request: {
+        kind: "tool_approval",
+        tool: { kind: "command", command: "\npnpm check\n--filter client", cwd: null },
+        reason: null,
+        allowForSession: true,
+      },
+    };
+    assert.deepEqual(promptCollapsedSummary(cmdRec), {
+      tone: "warning",
+      badge: "待审批",
+      title: "运行终端命令 · pnpm check",
+    });
+
+    const planRec: Pick<RuntimeRequestRecord, "request"> = {
+      request: { kind: "plan_approval", plan: "# Plan" },
+    };
+    assert.deepEqual(promptCollapsedSummary(planRec), {
+      tone: "warning",
+      badge: "待审批",
+      title: "确认执行计划",
+    });
+
+    const delRec: Pick<RuntimeRequestRecord, "request"> = {
+      request: {
+        kind: "delegation_approval",
+        taskId: "t1",
+        title: "审查抽屉",
+        task: "body",
+        target: { provider: "codex", model: "sol", effort: null, speed: null, ultracode: false },
+        permissionMode: "full",
+        requesterMode: "ask",
+        projectId: null,
+        followup: null,
+      },
+    };
+    assert.deepEqual(promptCollapsedSummary(delRec), {
+      tone: "warning",
+      badge: "待审批",
+      title: "委派申请更高权限 · 审查抽屉",
+    });
+
+    const eliRec: Pick<RuntimeRequestRecord, "request"> = {
+      request: {
+        kind: "elicitation",
+        server: "figma",
+        message: "Provide key",
+        schema: {},
+        schemaTruncated: false,
+        url: null,
+      },
+    };
+    assert.deepEqual(promptCollapsedSummary(eliRec), {
+      tone: "link",
+      badge: "待填写",
+      title: "figma 请求信息",
+    });
   });
 });

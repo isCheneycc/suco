@@ -494,13 +494,25 @@ export function expandThreadChildren(threadId: string) {
 
 const lastThreadStore = createLastThreadStorageController(Storage);
 
-export function openThread(threadId: string) {
+export interface HomeNavigationHooks {
+  onLeaveHome: () => void;
+  onOpenBlankHome: (onHome: boolean, projectId?: string | null) => void;
+  onOpenParkedDraft: (onHome: boolean, draftId: string) => boolean;
+}
+
+let homeNavigation: HomeNavigationHooks | null = null;
+export function registerHomeNavigation(hooks: HomeNavigationHooks | null): void {
+  homeNavigation = hooks;
+}
+
+export function openThread(threadId: string, opts: { leaveHome?: boolean } = {}) {
   const current = untracked(mainView);
   const changed = current.kind !== "thread" || current.threadId !== threadId;
   const open = untracked(drawers);
   if (!changed && !open.sidebar) return;
   batch(() => {
     if (changed) {
+      if (current.kind === "home" && opts.leaveHome !== false) homeNavigation?.onLeaveHome();
       openConversation(threadId);
       mainView.set({ kind: "thread", threadId });
       void lastThreadStore.write(threadId);
@@ -518,13 +530,47 @@ export function lastThread(): Promise<string | null> {
 export const windowOpen = signal(true);
 
 export function openArchived() {
-  mainView.set({ kind: "archived" });
-  drawers.set({ ...drawers(), sidebar: false });
+  const current = untracked(mainView);
+  batch(() => {
+    if (current.kind === "home") homeNavigation?.onLeaveHome();
+    mainView.set({ kind: "archived" });
+    drawers.set({ ...untracked(drawers), sidebar: false });
+  });
 }
 
 export function openHome() {
-  mainView.set({ kind: "home" });
-  drawers.set({ ...drawers(), sidebar: false });
+  const onHome = untracked(mainView).kind === "home";
+  batch(() => {
+    homeNavigation?.onOpenBlankHome(onHome);
+    if (!onHome) mainView.set({ kind: "home" });
+    drawers.set({ ...untracked(drawers), sidebar: false });
+  });
+}
+
+export function openHomeInProject(projectId: string | null) {
+  const onHome = untracked(mainView).kind === "home";
+  batch(() => {
+    homeNavigation?.onOpenBlankHome(onHome, projectId);
+    if (!onHome) mainView.set({ kind: "home" });
+    drawers.set({ ...untracked(drawers), sidebar: false });
+  });
+}
+
+export function openHomeDraft(draftId: string) {
+  const onHome = untracked(mainView).kind === "home";
+  batch(() => {
+    if (homeNavigation && !homeNavigation.onOpenParkedDraft(onHome, draftId)) return;
+    if (!onHome) mainView.set({ kind: "home" });
+    drawers.set({ ...untracked(drawers), sidebar: false });
+  });
+}
+
+/** Switches `mainView` to `"home"` directly without triggering park/new-blank transitions (used by eviction undo). */
+export function showHomeView() {
+  batch(() => {
+    if (untracked(mainView).kind !== "home") mainView.set({ kind: "home" });
+    drawers.set({ ...untracked(drawers), sidebar: false });
+  });
 }
 
 deviceCache.onClear(() => {

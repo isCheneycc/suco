@@ -25,7 +25,6 @@ import {
   cachedMarkdownDocument,
   markdownClasses,
   MarkdownCustomNode,
-  markdownStyles,
   pressLink,
   webLinkContextMenu,
 } from "../session/Message.tsx";
@@ -320,7 +319,6 @@ function Notes(props: { notes: string | null }) {
             renderCustom={(node) => <MarkdownCustomNode node={node} folder={null} />}
             onLinkPress={({ url }) => pressLink(url, null)}
             class={`text-foreground ${fontSmoothingClass()}`}
-            styles={markdownStyles()}
             classes={{ ...markdownClasses(), paragraph: uiText("sm", 400, 24), listItemContent: uiText("sm", 400, 24) }}
           />
         </Scroll>

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canKeepImage, type ImageRequest } from "./imageRetry.ts";
+import {
+  canKeepImage,
+  canReuseGrant,
+  createImageGrantCache,
+  GRANT_REUSE_MARGIN_MS,
+  type ImageRequest,
+} from "./imageRetry.ts";
 
 const request = {
   asset: "env/asset",
@@ -34,4 +40,69 @@ test("a different asset, member, retry or decoder failure always needs a fresh r
   assert.equal(keep({ attempt: 1 }), false);
   assert.equal(canKeepImage(granted, request, "", 99), false);
   assert.equal(canKeepImage(granted, request, "decode failed", 99), false);
+});
+
+test("canReuseGrant enforces safety margin and rejects retries, failures, or mismatched scope", () => {
+  const fresh = { ...request, valid: () => true, expiresAt: 60_000 };
+  assert.equal(canReuseGrant(fresh, request, null, 60_000 - GRANT_REUSE_MARGIN_MS - 1), true);
+  assert.equal(canReuseGrant(fresh, request, null, 60_000 - GRANT_REUSE_MARGIN_MS), false);
+  // Retrying increments attempt, so an older grant (attempt 0) is never reused for attempt 1.
+  assert.equal(canReuseGrant(fresh, { ...request, attempt: 1 }, null, 1_000), false);
+  // Once retry attempt 1 succeeds and is cached, opening preview on attempt 1 reuses it.
+  assert.equal(canReuseGrant({ ...fresh, attempt: 1 }, { ...request, attempt: 1 }, null, 1_000), true);
+  assert.equal(canReuseGrant(fresh, request, "401", 1_000), false);
+  assert.equal(canReuseGrant(fresh, { ...request, endpoint: { port: 4300 } }, null, 1_000), false);
+  assert.equal(
+    canReuseGrant(fresh, { ...request, live: { workspaceId: "space", revision: "v2" } }, null, 1_000),
+    false,
+  );
+});
+
+test("createImageGrantCache reuses valid grants, forgets failed urls, evicts oldest, and clears on reset", () => {
+  const cache = createImageGrantCache(2);
+  let alive = true;
+  const grantA = { ...request, asset: "env/a", valid: () => alive, expiresAt: 60_000, url: "http://127.0.0.1:4300/a" };
+  const grantB = { ...request, asset: "env/b", valid: () => alive, expiresAt: 60_000, url: "http://127.0.0.1:4300/b" };
+  const grantC = { ...request, asset: "env/c", valid: () => alive, expiresAt: 60_000, url: "http://127.0.0.1:4300/c" };
+
+  cache.set(grantA);
+  assert.equal(cache.get({ ...request, asset: "env/a" }, () => null, 10_000)?.url, grantA.url);
+  assert.equal(
+    cache.get({ ...request, asset: "env/a" }, () => null, 55_000),
+    null,
+  );
+
+  cache.set(grantB);
+  cache.set(grantC);
+  // Bounded to 2 entries: oldest (env/a) was evicted.
+  assert.equal(
+    cache.get({ ...request, asset: "env/a" }, () => null, 10_000),
+    null,
+  );
+  assert.equal(cache.get({ ...request, asset: "env/b" }, () => null, 10_000)?.url, grantB.url);
+  assert.equal(cache.get({ ...request, asset: "env/c" }, () => null, 10_000)?.url, grantC.url);
+
+  // Forget only drops matching url.
+  cache.forget("env/b", "http://127.0.0.1:4300/other");
+  assert.equal(cache.get({ ...request, asset: "env/b" }, () => null, 10_000)?.url, grantB.url);
+  cache.forget("env/b", grantB.url);
+  assert.equal(
+    cache.get({ ...request, asset: "env/b" }, () => null, 10_000),
+    null,
+  );
+
+  // Invalidated deviceCache drops entry.
+  alive = false;
+  assert.equal(
+    cache.get({ ...request, asset: "env/c" }, () => null, 10_000),
+    null,
+  );
+
+  alive = true;
+  cache.set(grantC);
+  cache.clear();
+  assert.equal(
+    cache.get({ ...request, asset: "env/c" }, () => null, 10_000),
+    null,
+  );
 });

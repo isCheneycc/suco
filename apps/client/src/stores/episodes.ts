@@ -413,6 +413,17 @@ function makeChecklistSnapshotRow(turn: Turn): Extract<ConversationRow, { kind: 
   };
 }
 
+function isAbnormalTurnEnd(turn: Turn): boolean {
+  return turn.status === "failed" || turn.status === "interrupted" || turn.undoneAt !== null;
+}
+
+function hasRowAbnormalEnd(row: ConversationRow): boolean {
+  return (
+    (row.kind === "turnEnd" && isAbnormalTurnEnd(row.turn)) ||
+    (row.kind === "item" && row.end !== undefined && isAbnormalTurnEnd(row.end))
+  );
+}
+
 function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[]): void {
   const { state, tasks, pending, epIndex, lastOwner, lastTurnEpisode } = ctx;
   const epTurns = collectEpisodeTurns(ep, state);
@@ -522,6 +533,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     (r) => r.kind === "item" && r.item.kind === "tool_call" && toolRunning(r.item, r.approval),
   );
 
+  const tailAssistantIdx =
+    tail &&
+    tail.kind === "item" &&
+    tail.item.kind === "assistant_message" &&
+    (tail.item.text.trim() !== "" || (tail.end !== undefined && isAbnormalTurnEnd(tail.end)))
+      ? tailIdx
+      : -1;
+
   const settled =
     finalReplyIdx >= 0 &&
     !hasLive &&
@@ -533,12 +552,29 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   const active = (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool) && !hasAbnormalTurn;
 
+  const endedIdle = !hasActiveTurn && !hasLive && !hasRunningTool && !hasPending;
+  const endedSplitIdx = tailAssistantIdx >= 0 ? tailAssistantIdx : tailIdx + 1;
+  // Fold work steps of an ended abnormal (`interrupted`/`failed`) episode or a silent tool-only completed episode
+  // into a bounded single-level `EpisodeRow` (instead of falling back to legacy `ToolGroup` + loose reasoning),
+  // while keeping terminal replies, commentary (when no trailing reply exists), checklists, and `TurnEnd` visible
+  // outside the fold. Multi-turn episodes with an earlier failed/interrupted/undone turn inside `workRows` stay flat
+  // so earlier errors are never hidden (`R1-1`).
+  const hasAssistantInBody = ep.body.some(
+    (r) => r.kind === "item" && r.item.kind === "assistant_message" && r.item.text.trim() !== "",
+  );
+  const foldedEnded =
+    !settled &&
+    !active &&
+    endedIdle &&
+    !ep.body.slice(0, endedSplitIdx).some(hasRowAbnormalEnd) &&
+    (hasAbnormalTurn || (!hasActiveTask && tailAssistantIdx < 0 && !hasAssistantInBody));
+
   const isTaskSuperseded = (task: Task): boolean =>
     lastOwner.get(task.id) !== epIndex ||
     (task.generation > 1 && task.status !== "cancelled" && !ep.followupTaskIds.has(task.id));
 
-  if (!settled && !active) {
-    // Fallback-protected (no final reply / errored / interrupted / commentary-only / pending on ended turn): keep flat!
+  const emitFlatFallback = () => {
+    // Fallback-protected (earlier abnormal turn / commentary-only / pending on ended turn / delegation-only): keep flat!
     const snapshotByTurn = new Map(endedChecklistTurns.map((t) => [t.id, t]));
     const emittedSnapshots = new Set<string>();
     const lastNonEndIndexByTurn = new Map<string, number>();
@@ -568,8 +604,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         const isCommentary =
           row.item.phase === "commentary" || (i !== finalReplyIdx && (finalReplyIdx >= 0 || hasLaterWork));
         if (isCommentary) {
-          const keepEnd =
-            row.end && (row.end.status === "failed" || row.end.status === "interrupted" || row.end.undoneAt !== null);
+          const keepEnd = row.end !== undefined && isAbnormalTurnEnd(row.end);
           out.push({
             ...row,
             commentary: true,
@@ -582,8 +617,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       }
       if (row.kind === "turnEnd") {
         emitSnapshot(row.turn.id);
-        const abnormal =
-          row.turn.status === "failed" || row.turn.status === "interrupted" || row.turn.undoneAt !== null;
+        const abnormal = isAbnormalTurnEnd(row.turn);
         // Suppress benign intermediate turnEnd rows while delegations or subsequent turns are still active.
         if (!abnormal && (hasActiveTask || hasLaterWork || hasActiveTurn)) continue;
       }
@@ -599,16 +633,23 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       }
     }
     for (const turn of endedChecklistTurns) emitSnapshot(turn.id);
+  };
+
+  if (!settled && !active && !foldedEnded) {
+    emitFlatFallback();
     return;
   }
 
-  // Determine the trailing visible reply (outside the episode fold):
+  // Determine the trailing visible reply / terminal turnEnd (outside the episode fold):
   // - Settled: the recorded final reply (finalReplyIdx) + trailing rows.
+  // - Folded ended (interrupted/failed/silent tool-only): trailing reply (if any) + trailing turnEnd rows.
   // - Active: a streaming non-commentary assistant_message at the tail, a recorded `phase: "final"` reply at the tail,
   //   or a recorded non-commentary reply at the tail when no tools/tasks/live items are still running.
   let splitIdx = -1;
   if (settled) {
     splitIdx = finalReplyIdx;
+  } else if (foldedEnded) {
+    splitIdx = endedSplitIdx;
   } else if (tail) {
     if (tail.kind === "live" && tail.live.kind === "assistant_message" && tail.live.phase !== "commentary") {
       splitIdx = tailIdx;
@@ -622,6 +663,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
+  const collapsed = settled || foldedEnded;
   const workRows = splitIdx >= 0 ? ep.body.slice(0, splitIdx) : ep.body;
   const trailingRows = splitIdx >= 0 ? ep.body.slice(splitIdx) : [];
 
@@ -667,12 +709,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const appendToolRow = (toolRow: ToolRow) => {
     if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) return;
     // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
-    if (!settled && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
+    if (!collapsed && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
       outsideAfter.push(toolRow);
       return;
     }
     allCalls.push(toolRow);
-    if (settled && toolRow.item.resources?.length) images.push(...toolRow.item.resources);
+    if (collapsed && toolRow.item.resources?.length) images.push(...toolRow.item.resources);
     steps.push({
       kind: "tool",
       key: toolRow.key,
@@ -710,11 +752,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           continue;
         }
         if (item.kind === "assistant_message") {
-          if (settled) {
+          if (settled || (foldedEnded && tailAssistantIdx >= 0)) {
             steps.push({ kind: "commentary", key: row.key, item });
             innerKeys.push(row.key);
           } else {
-            // While working, keep recorded commentary visible above the live activity line (normal body Markdown, no TurnEnd/actions).
+            // While working, or when an abnormal turn stopped without a trailing reply, keep recorded commentary
+            // visible above the EpisodeRow so text the user may have stopped on never disappears into the fold.
             outsideBefore.push({ ...row, commentary: true, end: undefined });
           }
           continue;
@@ -755,13 +798,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         continue;
       }
       case "request": {
-        // Pending user requests (approvals, plan confirmation, elicitation) ALWAYS stay outside below EpisodeRow.
+        // Pending user requests (approvals, plan confirmation, elicitation, non-blocking input) ALWAYS stay outside below EpisodeRow.
         if (!settled && row.request.status === "pending") {
           outsideAfter.push(row);
           continue;
         }
-        // Settled `user_input` stays visible ABOVE the active EpisodeRow for immediate confirmation, then folds on settle.
-        if (!settled && requestActiveSettledPlacement(row.request) === "visible_outside") {
+        // Settled `user_input` stays visible ABOVE the active EpisodeRow for immediate confirmation, then folds once ended.
+        if (!collapsed && requestActiveSettledPlacement(row.request) === "visible_outside") {
           outsideBefore.push(row);
           continue;
         }
@@ -804,7 +847,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
   const outcomes = aggregateOutcomes(allCalls, [...ownedTaskMap.values()]);
 
-  if (settled) {
+  if (collapsed) {
+    // Ended abnormal / silent episodes without non-task work (e.g. delegation-only, checklist-only, or pure-text
+    // interrupted turns) keep flat output so we never wrap a lone delegation or empty work section in a fold bar.
+    if (foldedEnded && !steps.some((s) => s.kind !== "task")) {
+      emitFlatFallback();
+      return;
+    }
+
     for (const task of ownedTaskMap.values())
       for (const ref of task.resources ?? []) if (ref.mime.startsWith("image/")) images.push(ref);
     const embedded = new Set<string>();
@@ -821,6 +871,38 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       embedded.add(key);
       return true;
     });
+
+    if (foldedEnded) {
+      for (const row of outsideBefore) out.push(row);
+      const durationMs = computeEpisodeDurationMs(ep, epTurns, epTasks, ctx);
+      const summary =
+        durationMs !== undefined ? formatWorkedLabel(durationMs) : steps.length > 0 ? summarizeEpisode(steps) : "";
+      out.push({
+        kind: "episode",
+        key: `episode:${ep.episodeId}`,
+        episodeId: ep.episodeId,
+        live: false,
+        spinning: false,
+        summary,
+        outcomes,
+        steps,
+        ...(delegations.length > 0 ? { delegations } : {}),
+        images: remaining,
+        innerKeys,
+      });
+      for (const row of outsideAfter) out.push(row);
+      for (const turn of endedChecklistTurns) out.push(makeChecklistSnapshotRow(turn));
+      for (const row of trailingRows) {
+        if (row.kind === "turnEnd" && !isAbnormalTurnEnd(row.turn) && hasActiveTask) continue;
+        if (row.kind === "item" && row.item.kind === "assistant_message" && row.item.phase === "commentary") {
+          out.push({ ...row, commentary: true });
+          continue;
+        }
+        out.push(row);
+      }
+      return;
+    }
+
     const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
     // Pure text reply with no work, no delegations, and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
     if (steps.length === 0 && settledChecklists.length === 0 && delegations.length === 0) {
@@ -931,9 +1013,12 @@ function startEpisode(
 /**
  * Groups `rows` (already passed through `attachEnds` and `groupTools`) into request episodes:
  * - Settled episodes with work collapse into one flat single-level `episode` row right above their final reply.
+ * - Ended interrupted/failed episodes (without an earlier abnormal turn mid-episode) and silent tool-only turns
+ *   also collapse their work steps into one bounded single-level `episode` row while keeping terminal replies,
+ *   commentary (when no trailing reply exists), standalone checklists, and `TurnEnd` errors/stop notices outside.
  * - Pure text replies emit no fold bar.
- * - In-progress or incomplete episodes (no final reply, errored/interrupted, pending requests, running delegations,
- *   or partial pagination with an unloaded active delegation) stay flat and live.
+ * - Episodes with earlier mid-episode errors (`R1-1`), commentary-only completed turns, pending requests on ended
+ *   turns, or delegation-only abnormal turns stay flat.
  * - Appends a subtle `waiting` tail row when the parent thread is idle while waiting on running delegations.
  */
 export interface FoldEpisodesOptions {

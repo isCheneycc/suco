@@ -360,8 +360,11 @@ export function linkTarget(url: string): FileTarget | null {
     const code = decoded(url.slice(FILE_LINK_SCHEME.length));
     return code === null ? null : asFileTarget(code);
   }
-  // `file:///path` and `file://localhost/path`: the path is absolute either way.
-  if (url.startsWith("file://")) return localTarget(url.slice("file://".length).replace(/^localhost(?=\/)/i, ""));
+  // `file:///path` and `file://localhost/path` (case-insensitive scheme): accept local authority only.
+  if (/^file:/i.test(url)) {
+    const match = /^file:\/\/(?:localhost)?(\/.*)$/i.exec(url);
+    return match ? localTarget(match[1]!) : null;
+  }
   const bare = asFileTarget(url);
   if (bare) return bare;
   // A bare name with a line and no extension (`Makefile:12`) reads like a scheme; a host and port does not count.

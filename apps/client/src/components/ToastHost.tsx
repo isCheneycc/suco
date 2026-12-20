@@ -1,7 +1,7 @@
 import { uiFont, uiText } from "../platform/fonts.ts";
-import { createMotion, Overlay, Text, View } from "nsh";
+import { cleanup, createMotion, Overlay, Text, View } from "nsh";
 import { Button as BaseButton, Toast } from "nsh/base";
-import { dismissToast, toast, type ToastMessage, toastLeaving } from "../stores/toast.ts";
+import { dismissToast, pauseToast, resumeToast, toast, type ToastMessage, toastLeaving } from "../stores/toast.ts";
 import { Icon } from "./Icon.tsx";
 
 /** The shown toast, as a list of at most one (keyed by its id). */
@@ -31,11 +31,14 @@ export function ToastHost() {
  * the toast's own translation is its swipe's. With reduced motion it does not rise. */
 function ToastCard(props: { message: ToastMessage }) {
   const rise = createMotion({ enter: { keyframes: { translateY: [8, 0] }, duration: 200, easing: "easeOut" } });
+  cleanup(() => resumeToast(props.message.id));
   return (
     <View style={{ transform: rise.transform, pointerEvents: "box-none" }}>
       <Toast
         accessibilityLabel={props.message.text}
         onDismissRequest={() => dismissToast(props.message.id)}
+        onMouseEnter={() => pauseToast(props.message.id)}
+        onMouseLeave={() => resumeToast(props.message.id)}
         transitionStatus={toastLeaving() ? "ending" : "starting"}
         startingClass="opacity-0"
         endingClass="opacity-0 duration-150"

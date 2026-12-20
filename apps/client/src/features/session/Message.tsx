@@ -4,8 +4,9 @@ import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import { ASSET_CARD_NODE, ASSET_CHIP_NODE } from "./fileLinks.ts";
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
 // end. Code blocks use Suco's own renderer (the built-in highlighting costs a native node per token).
-import { browseFiles, openResolvedFile, resolveThreadFile } from "../workbench/openFile.ts";
-import { connection, describeFailure } from "../../services/host.ts";
+import { openResolvedFile } from "../workbench/openFile.ts";
+import { invalidateFileMenu, openInlineFileContextMenu } from "../workbench/fileMenu.ts";
+import { connection } from "../../services/host.ts";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
 import {
@@ -22,7 +23,6 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Menu as DesktopMenu } from "nsh/desktop";
 import {
   Button as BaseButton,
   TextView,
@@ -30,7 +30,6 @@ import {
   type TextViewCustomNode,
   type TextViewDocument,
   type TextViewMenuItem,
-  type TextViewStyles,
 } from "nsh/base";
 import {
   type ResourceRef,
@@ -89,9 +88,6 @@ import {
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "./composerText.ts";
 import { showToast } from "../../stores/toast.ts";
-import { fallbackFileCopyTargets } from "../../stores/filePaths.ts";
-import { createLatestRequestGuard } from "../../stores/fileResolveCache.ts";
-import { ownerId } from "../../stores/workbenchState.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import { openInEditor } from "../../platform/editor.ts";
@@ -179,15 +175,6 @@ export function webLinkContextMenu(): TextViewMenuItem[] {
   ];
 }
 
-/** Explicit `TextView` inline styles overriding NSH's built-in link underline. */
-const MARKDOWN_STYLES: TextViewStyles = {
-  link: { textDecorationLine: "none" },
-};
-
-export function markdownStyles(): TextViewStyles {
-  return MARKDOWN_STYLES;
-}
-
 /** Bounded memo cache of parsed + transformed `TextViewDocument` instances constrained by entry count and total character budget. */
 const documentCache = new CharBudgetLruCache<TextViewDocument>({
   maxEntries: DOCUMENT_CACHE_MAX_ENTRIES,
@@ -214,19 +201,7 @@ function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDoc
   return documentCache.getOrCreate(key, key.length, parse);
 }
 
-const fileContextMenuGuard = createLatestRequestGuard<string | null>();
-export const invalidateFileMenu = fileContextMenuGuard.invalidate;
-deviceCache.onClear(invalidateFileMenu);
-
-function copyPathWithToast(value: string, relative: boolean) {
-  void Clipboard.writeText(value).then(
-    (result) => {
-      if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
-      else showToast(relative ? t("resources.copiedRelativePath") : t("resources.copiedPath"));
-    },
-    () => showToast(t("resources.copyFailed"), { tone: "error" }),
-  );
-}
+export { invalidateFileMenu };
 
 /** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */
 export function MarkdownCustomNode(props: {
@@ -274,122 +249,15 @@ export function MarkdownCustomNode(props: {
       if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
       else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     };
-    const openContextMenu = async (pagePosition: { x: number; y: number }) => {
-      const threadId = props.threadId;
-      if (!threadId) {
-        const targets = fallbackFileCopyTargets(path, props.folder, line);
-        void DesktopMenu.popup(
-          [
-            {
-              label: t("message.openInEditor"),
-              onSelect: () => {
-                if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
-                else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
-              },
-            },
-            {
-              label: t("message.copyPath"),
-              disabled: targets.absolutePath === null,
-              onSelect: () => {
-                if (targets.absolutePath !== null) copyPathWithToast(targets.absolutePath, false);
-              },
-            },
-            ...(targets.relativePath !== null
-              ? [
-                  {
-                    label: t("message.copyRelativePath"),
-                    onSelect: () => {
-                      if (targets.relativePath !== null) copyPathWithToast(targets.relativePath, true);
-                    },
-                  },
-                ]
-              : []),
-          ],
-          pagePosition,
-        );
-        return;
-      }
-      const owner = untracked(ownerId);
-      const identity = connection.resourceSession()?.identity;
-      const token = fileContextMenuGuard.begin(owner, identity, deviceCache.capture());
-      const stillCurrent = () =>
-        mounted && active() && token.isCurrent(untracked(ownerId), connection.resourceSession()?.identity);
-      try {
-        const resolved = await resolveThreadFile(threadId, path);
-        if (!stillCurrent()) return;
-        const format = (targetPath: string) =>
-          formatFileTargetPath(line !== undefined ? { path: targetPath, line } : { path: targetPath });
-        if (resolved.status === "resolved") {
-          void DesktopMenu.popup(
-            [
-              {
-                label: t("message.openInEditor"),
-                onSelect: () => {
-                  if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, line);
-                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
-                },
-              },
-              {
-                label: t("message.copyPath"),
-                onSelect: () => copyPathWithToast(format(resolved.absolutePath), false),
-              },
-              {
-                label: t("message.copyRelativePath"),
-                onSelect: () => copyPathWithToast(format(resolved.repoPath), true),
-              },
-            ],
-            pagePosition,
-          );
-          return;
-        }
-        if (resolved.status === "outside_workspace") {
-          void DesktopMenu.popup(
-            [
-              {
-                label: t("message.openInEditor"),
-                onSelect: () => {
-                  if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, line);
-                  else showToast(t("message.remoteFinderUnavailable"), { tone: "error" });
-                },
-              },
-              {
-                label: t("message.copyPath"),
-                onSelect: () => copyPathWithToast(format(resolved.absolutePath), false),
-              },
-            ],
-            pagePosition,
-          );
-          return;
-        }
-        const onUnresolved = () => {
-          if (resolved.status === "ambiguous") {
-            browseFiles(threadId, resolved.query);
-            showToast(t("message.multipleFilesFound"));
-          } else {
-            showToast(t("message.fileNotFoundInWorkspace"), { tone: "error" });
-          }
-        };
-        void DesktopMenu.popup(
-          [
-            { label: t("message.openInEditor"), onSelect: onUnresolved },
-            { label: t("message.copyPath"), onSelect: onUnresolved },
-            { label: t("message.copyRelativePath"), onSelect: onUnresolved },
-          ],
-          pagePosition,
-        );
-      } catch (error) {
-        if (!stillCurrent()) return;
-        const report = () => showToast(describeFailure(error), { tone: "error" });
-        void DesktopMenu.popup(
-          [
-            { label: t("message.openInEditor"), onSelect: report },
-            { label: t("message.copyPath"), onSelect: report },
-            { label: t("message.copyRelativePath"), onSelect: report },
-          ],
-          pagePosition,
-        );
-      }
-    };
+    const openContextMenu = (pagePosition: { x: number; y: number }) =>
+      openInlineFileContextMenu({
+        path,
+        line,
+        folder: props.folder,
+        threadId: props.threadId,
+        pagePosition,
+        isCurrent: () => mounted && active(),
+      });
     return (
       <View
         focusable
@@ -454,6 +322,7 @@ export function pressLink(url: string, folder: string | null, threadId?: string)
     else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
     return;
   }
+  if (/^file:/i.test(url)) return;
   openUrl(url).then(
     ({ opened }) => {
       if (!opened) showToast(t("message.openLinkNoApp"), { tone: "error" });
@@ -479,6 +348,7 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
     const turnId = props.turnId ?? message?.turnId;
     const workspaceId = turnId && load?.status === "ready" ? load.state.turns.get(turnId)?.workspaceId : undefined;
     return {
+      sourceThreadId: props.threadId,
       threadId: props.threadId ?? props.previewThreadId,
       turnId,
       assetWorkspaceId: props.assetWorkspaceId,
@@ -527,7 +397,6 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard={props.inCard} />}
       class={`text-foreground ${readingFont()}`}
-      styles={markdownStyles()}
       classes={{
         ...markdownClasses(),
         ...replyParts(),
@@ -542,8 +411,8 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
 }
 
 /**
- * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in ocean blue without
- * underline (subtle opacity hover feedback). An ordered list's numbers are of one width (`tabular-nums`, Figtree's
+ * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in ocean blue with
+ * underline on hover (no color change). An ordered list's numbers are of one width (`tabular-nums`, Figtree's
  * `tnum`), so `1.` to `9.` line up. Read in a reactive place: it follows the sizes picked.
  */
 export function markdownClasses() {
@@ -552,7 +421,7 @@ export function markdownClasses() {
     listItemContent: replyText(),
     listMarker: "tabular-nums",
     code: `rounded-[5px] bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "cursor-pointer text-link no-underline hover:text-foreground",
+    link: "cursor-pointer text-link no-underline decoration-link hover:underline",
   };
 }
 
@@ -714,7 +583,6 @@ function MessageText(props: {
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard />}
       class={`text-foreground ${readingFont()}`}
-      styles={markdownStyles()}
       classes={{
         paragraph: `${messageText()} ${readingFont()}`,
         listItemContent: `${messageText()} ${readingFont()}`,
@@ -930,7 +798,6 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
             options={{ streaming: props.streaming ?? false }}
             selectable
             class={`text-muted-foreground ${fontSmoothingClass()}`}
-            styles={markdownStyles()}
             classes={{
               paragraph: uiText(13, 400, 20),
               listItemContent: uiText(13, 400, 20),

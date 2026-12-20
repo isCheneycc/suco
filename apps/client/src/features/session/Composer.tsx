@@ -2,7 +2,7 @@
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
 // above the box with edit, delete and "send now". Esc stops the turn; a stop the provider does not confirm shows a
 // notice with "force stop". Also includes the `/` `@` menus, history and resources.
-import { cleanup, Clipboard, computed, effect, Scroll, type Signal, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
 import {
   AlertDialog,
   Button as BaseButton,
@@ -78,7 +78,8 @@ import {
   clearAttachments,
   clearSentAttachments,
   mergeAttachmentsExact,
-  moveAttachments,
+  moveSentAttachments,
+  onAttachmentMutation,
   pasteBecomesAttachment,
   pickAttachments,
   readyAttachments,
@@ -149,17 +150,33 @@ import {
   getCommandCatalog,
   getCommandCatalogRevision,
 } from "../../stores/workspaceCommands.ts";
-import { composerSource, conversationWidthClass, favoriteModels, openHome } from "../../stores/ui.ts";
+import { composerSource, conversationWidthClass, favoriteModels, mainView, openHome } from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
-import { homeIsolation, useComposerBranch, WorkspaceContext } from "./WorkspaceContext.tsx";
+import { homeIsolationOf, setHomeIsolation, useComposerBranch, WorkspaceContext } from "./WorkspaceContext.tsx";
 import { homeProjectId } from "../projects/actions.ts";
 import { openFork } from "./rewindActions.ts";
 import { openSettings } from "../settings/actions.ts";
 import { toggleRightPanel } from "../../layouts/panels.ts";
 import { codeFont, codeText, composerText, readingFont, uiText } from "../../platform/fonts.ts";
-import type { StoredDraft } from "../../stores/drafts.ts";
-import { draftStore, flushDrafts, HOME_DRAFT_KEY, threadDraftKey } from "../../platform/drafts.ts";
+import type { StoredDraft, StoredDraftDoc } from "../../stores/drafts.ts";
+import { draftStore, flushDrafts, threadDraftKey } from "../../platform/drafts.ts";
+import {
+  activeHomeDraft,
+  activeHomeDraftId,
+  beginHomeDraftSend,
+  finishSentHomeDraft,
+  getHomeDraft,
+  homeComposerKey,
+  homeDraftIdForComposerKey,
+  registerHomeDraftRuntime,
+  settleHomeDraftSend,
+  touchHomeDraftAttachments,
+  updateHomeDraftDoc,
+  updateHomeDraftMode,
+  updateHomeDraftModel,
+} from "../../platform/homeDrafts.ts";
+import { reconcileHomeModel } from "../../stores/homeDrafts.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { modalOpen } from "../../platform/modals.ts";
 import { contentVisible } from "../../platform/visibility.ts";
@@ -475,10 +492,9 @@ function mentionNodes(segments: readonly MessageSegment[], codec: MarkdownCodec 
   return lines.length === 1 ? lines[0]! : paragraphs;
 }
 
-/** The home page's key: a symbol, so no thread id can take its draft. */
-const HOME = Symbol("home");
-type ComposerKey = string | typeof HOME;
-const draftKey = (key: ComposerKey): string => (key === HOME ? HOME_DRAFT_KEY : threadDraftKey(key));
+/** Thread composers are keyed by `threadId` (`string`); Home drafts by per-draft `symbol` (`homeComposerKey`). */
+type ComposerKey = string | symbol;
+const activeHomeComposerKey = () => homeComposerKey(untracked(activeHomeDraftId));
 
 /**
  * The message ↑ brought back while the draft is still unchanged (`Recalled`); session-local only.
@@ -660,7 +676,7 @@ export const canNameModels = (thread: Thread | null) =>
  * `threadId` (`null`: the home page's), which takes the focus. `false` when that composer is not shown.
  */
 export function insertModelTag(threadId: string | null, tag: ComposerTag): boolean {
-  const shown = editors.get(threadId ?? HOME);
+  const shown = editors.get(threadId ?? activeHomeComposerKey());
   if (!shown || !untracked(shown.visible)) return false;
   shown.editor.focus();
   const inserted = shown.editor.insertContent([tagClipboard.bind(tagNode(tag)), { type: "text", text: " " }]);
@@ -670,9 +686,22 @@ export function insertModelTag(threadId: string | null, tag: ComposerTag): boole
 
 /** Gives the composer of `threadId` (`null`: the home page's) the focus, when it is shown. */
 export function focusComposer(threadId: string | null): void {
-  const shown = editors.get(threadId ?? HOME);
+  const shown = editors.get(threadId ?? activeHomeComposerKey());
   if (shown && untracked(shown.visible)) shown.editor.focus();
 }
+
+registerHomeDraftRuntime({
+  captureEditor: (draftId) => editors.get(homeComposerKey(draftId))?.captureEdit(),
+  focusHomeEditor: () => focusComposer(null),
+  isSending: (draftId) => untracked(pendingSends).has(homeComposerKey(draftId)),
+  hasAttachments: (draftId) => attachmentsOf(homeComposerKey(draftId)).length > 0,
+  clearAttachments: (draftId) => clearAttachments(homeComposerKey(draftId)),
+});
+
+onAttachmentMutation((key) => {
+  const draftId = homeDraftIdForComposerKey(key);
+  if (draftId) touchHomeDraftAttachments(draftId);
+});
 
 /**
  * "追问它" under a guest's reply: its model answers the conversation's next message too, and the
@@ -698,8 +727,8 @@ function finishSend(key: ComposerKey, token: ComposerSend) {
   pendingSends.set(next);
 }
 
-function clearSent(key: ComposerKey, token: ComposerSend) {
-  const storageKey = draftKey(key);
+function clearSent(key: string, token: ComposerSend) {
+  const storageKey = threadDraftKey(key);
   if (untracked(pendingSends).get(key) !== token) return;
   const shown = editors.get(key);
   shown?.captureEdit();
@@ -759,12 +788,6 @@ interface Recalled {
   position: number;
   message: SentBefore;
   doc: string;
-}
-
-/** The home page's choices, until made (falling back to settings defaults): kept while the composer switches views. */
-interface HomeChoices {
-  model: Signal<ModelSelection | null>;
-  mode: Signal<PermissionMode | null>;
 }
 
 /**
@@ -943,13 +966,13 @@ const MAIN_EDITOR_SLOTS = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => 
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   const pane = untracked(() => props.pane ?? "main");
   const visible = contentVisible();
-  const home: HomeChoices = { model: signal(null), mode: signal(null) };
   cleanup(() => {
     void flushDrafts();
   });
 
-  const key = (): ComposerKey => props.thread?.id ?? HOME;
-  const scopeKey = () => (visible() ? (props.thread?.id ?? "__home__") : "__hidden__");
+  const homeDraft = () => (props.thread ? null : activeHomeDraft());
+  const key = (): ComposerKey => (props.thread ? props.thread.id : homeComposerKey(activeHomeDraftId()));
+  const scopeKey = () => (visible() ? (props.thread ? props.thread.id : `home:${activeHomeDraftId()}`) : "__hidden__");
   const activeSession = signal<ComposerSessionHandle | null>(null);
   const empty = () => activeSession()?.empty() ?? true;
   /** Whether the editor holds sendable text or tags (same source of truth as `submit()`). */
@@ -965,22 +988,25 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   });
 
   const running = () => (props.thread ? orchestration().activeTurns.has(props.thread.id) : false);
-  // Withdraw a cached manual home choice as soon as live detection rejects or settings disables its provider (R2-2).
-  effect(() => {
-    if (props.thread) return;
-    const chosen = home.model();
-    if (!chosen) return;
-    if (isProviderRejectedByLive(chosen.provider, providers(), orchestration().settings.disabledProviders)) {
-      home.model.set(null);
-    }
-  });
   /** The default model, while its provider is ready; else the first ready provider's default. */
-  const selection = () => props.thread?.model ?? resolvedHomeModel(home.model());
+  const selection = () => {
+    if (props.thread) return props.thread.model;
+    const chosen = reconcileHomeModel(
+      homeDraft()?.model ?? null,
+      providers(),
+      orchestration().settings.disabledProviders,
+    );
+    return resolvedHomeModel(chosen);
+  };
   const mode = (): PermissionMode => {
     if (props.thread) return props.thread.permissionMode;
     const { providerPermissionModes, defaultPermissionMode } = orchestration().settings;
     const provider = selection()?.provider;
-    return home.mode() ?? providerPermissionOverride(providerPermissionModes, provider) ?? defaultPermissionMode;
+    return (
+      homeDraft()?.permissionMode ??
+      providerPermissionOverride(providerPermissionModes, provider) ??
+      defaultPermissionMode
+    );
   };
   const sending = () => pendingSends().has(key());
   const branch = useComposerBranch(() => props.thread, sending);
@@ -1048,14 +1074,14 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
         return ok;
       });
     }
-    home.model.set(next);
+    updateHomeDraftModel(untracked(activeHomeDraftId), next);
   };
   /** From the menu and ⇧Tab alike: full access always comes with its warning. */
   const changeMode = (next: PermissionMode) => {
     if (next === "full") showToast(t("composer.fullAccessToast"));
     const thread = untracked(() => props.thread);
     if (thread) void setPermissionMode(thread.id, next);
-    else home.mode.set(next);
+    else updateHomeDraftMode(untracked(activeHomeDraftId), next);
   };
 
   const hasDraft = () => hasText() || attachmentsOf(key()).length > 0;
@@ -1165,12 +1191,13 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   };
 
   const renderSlot = (
-    slot: () => { thread: Thread | null; source: boolean },
+    slot: () => { thread: Thread | null; homeDraftId: string | null; source: boolean },
     selected: () => boolean,
     slotVisible: () => boolean,
   ) => (
     <ComposerEditorSlot
       thread={slot().thread}
+      homeDraftId={slot().homeDraftId}
       pane={pane}
       source={slot().source}
       selected={selected}
@@ -1195,7 +1222,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   );
 
   return (
-    <View class={`mx-auto w-full ${conversationWidthClass()} gap-1.5 px-6 pb-4`}>
+    <View class={`mx-auto w-full ${conversationWidthClass()} px-6 pb-4`}>
       <ComposerDock thread={props.thread} pane={pane} />
       <View class="gap-1.5">
         <View
@@ -1219,8 +1246,16 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
             when={pane === "main" && props.thread !== null}
             else={
               <Each
-                of={[{ thread: props.thread, source: composerSource() }]}
-                key={({ thread, source }) => `${thread?.id ?? "__home__"}\0${source ? "1" : "0"}`}
+                of={[
+                  {
+                    thread: props.thread,
+                    homeDraftId: props.thread ? null : activeHomeDraftId(),
+                    source: composerSource(),
+                  },
+                ]}
+                key={({ thread, homeDraftId, source }) =>
+                  `${thread?.id ?? `home:${homeDraftId}`}\0${source ? "1" : "0"}`
+                }
               >
                 {(slot) => renderSlot(slot, () => true, visible)}
               </Each>
@@ -1234,7 +1269,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
                   if (!entry) return null;
                   const thread = orchestration().threads.get(entry.id);
                   if (!thread || thread.createdAt !== entry.createdAt) return null;
-                  return { thread, source: composerSource(), epoch: entry.epoch };
+                  return { thread, homeDraftId: null as string | null, source: composerSource(), epoch: entry.epoch };
                 };
                 const selected = computed(() => mainSlots()?.active === index());
                 const slotVisible = computed(() => visible() && selected());
@@ -1361,6 +1396,7 @@ function jsonEquals(a: unknown, b: unknown): boolean {
 /** The editor slot bound to one draft/mode: owns the RichEditor session, menus, draft persistence and skill status banner. */
 function ComposerEditorSlot(props: {
   thread: Thread | null;
+  homeDraftId: string | null;
   pane: Pane;
   source: boolean;
   selected: () => boolean;
@@ -1378,7 +1414,12 @@ function ComposerEditorSlot(props: {
   onBlur: () => void;
   onSession: (handle: ComposerSessionHandle) => () => void;
 }) {
-  const key: ComposerKey = untracked(() => props.thread?.id ?? HOME);
+  const homeDraftId = untracked(() => props.homeDraftId);
+  const key: ComposerKey = untracked(() => (props.thread ? props.thread.id : homeComposerKey(homeDraftId!)));
+  const currentDraftRev = (): number | null =>
+    homeDraftId !== null
+      ? (getHomeDraft(homeDraftId)?.docRev ?? 0)
+      : (draftStore.get(threadDraftKey(key as string))?.rev ?? null);
   const pane = untracked(() => props.pane);
   const source = untracked(() => props.source);
   const { branch, changeModel } = props;
@@ -1414,7 +1455,7 @@ function ComposerEditorSlot(props: {
     if (disposed || sending() || verifyingSkills) return;
     captureEdit();
     let doc = editor.getJSON() as DocNode;
-    const submittedRev = draftStore.get(draftKey(key))?.rev ?? null;
+    const submittedRev = currentDraftRev();
     if (hasSkillTags(doc)) {
       const skillCount = countSkillTags(doc);
       if (skillCount > MESSAGE_SKILLS_MAX) {
@@ -1431,14 +1472,14 @@ function ComposerEditorSlot(props: {
           });
           if (disposed) return;
           captureEdit();
-          if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
+          if (currentDraftRev() !== submittedRev) return;
           await resolveDraftNow(editor.getJSON() as DocNode, target);
         } finally {
           verifyingSkills = false;
         }
         if (disposed) return;
         captureEdit();
-        if (draftStore.get(draftKey(key))?.rev !== submittedRev) return;
+        if (currentDraftRev() !== submittedRev) return;
         doc = editor.getJSON() as DocNode;
       }
       const status = untracked(evaluateSkillStatus);
@@ -1528,7 +1569,7 @@ function ComposerEditorSlot(props: {
         });
         if (opened && sent && browsing === recalled) {
           setBrowsing(null);
-          clearSent(key, token);
+          clearSent(props.thread.id, token);
           clearSentAttachments(key, resources);
         }
       } finally {
@@ -1549,7 +1590,7 @@ function ComposerEditorSlot(props: {
         const res = await readGoal(props.thread.id);
         if (res.ok) {
           setBrowsing(null);
-          clearSent(key, token);
+          clearSent(props.thread.id, token);
           showToast(
             res.goal ? t("composer.currentGoalToast", { condition: res.goal.condition }) : t("composer.noGoalToast"),
           );
@@ -1570,7 +1611,7 @@ function ComposerEditorSlot(props: {
       try {
         if (await endGoal(props.thread.id, props.thread.model.provider, running())) {
           setBrowsing(null);
-          clearSent(key, token);
+          clearSent(props.thread.id, token);
         }
       } finally {
         finishSend(key, token);
@@ -1612,7 +1653,7 @@ function ComposerEditorSlot(props: {
           // Only what this send was: a recall made while it was on its way stays, draft and all.
           if (browsing === recalled) {
             setBrowsing(null);
-            clearSent(key, token);
+            clearSent(thread.id, token);
           }
           clearSentAttachments(key, resources);
           // Sent: back to the conversation's model, unless another was set meanwhile. Also one that was the
@@ -1649,15 +1690,26 @@ function ComposerEditorSlot(props: {
         catalogEntry,
         (p) => providerCapabilities(p, providers()).ultracode,
       );
-      const isolation = homeIsolation();
-      const token = startSend(HOME, submittedRev);
+      const draftId = homeDraftId!;
+      const draftKeySym = key;
+      const submittedDraft = getHomeDraft(draftId);
+      const submittedDoc: StoredDraftDoc | null = hasVisibleContent(doc) ? { source, json: doc } : null;
+      const submittedText = text;
+      const submittedModelRev = submittedDraft?.modelRev ?? 0;
+      const submittedModeRev = submittedDraft?.modeRev ?? 0;
+      const projectId = untracked(() => homeProjectId(draftId));
+      const isolation = untracked(() => homeIsolationOf(draftId));
+      const token = startSend(draftKeySym, submittedRev);
+      const sendHandle = beginHomeDraftSend(draftId);
       let created: string | null = null;
       let threadSend: ComposerSend | null = null;
       let draftMoved = false;
+      let threadDraftSeeded = false;
       try {
         // The draft and the pending send go with the new conversation: if sending fails there, the draft is
         // still there to edit. If the user edited Home (even a trailing newline on an attachment-only send) while
-        // `thread.create` was in flight, keep their new Home edit intact instead of wiping it (R1-5).
+        // `thread.create` was in flight, keep their new Home edit intact instead of wiping it (R1-5), while
+        // seeding the newly created thread with the originally submitted copy so a failed first send can retry (P2-03).
         const threadId = await startConversation(
           text,
           resources,
@@ -1666,44 +1718,69 @@ function ComposerEditorSlot(props: {
           (id) => {
             if (
               isolation &&
-              (homeIsolation() !== isolation ||
-                homeProjectId() !== isolation.projectId ||
+              (homeIsolationOf(draftId) !== isolation ||
+                homeProjectId(draftId) !== isolation.projectId ||
                 pendingSends().has(id) ||
                 draftStore.get(threadDraftKey(id)) ||
                 attachmentsOf(id).length > 0 ||
                 editors.has(id))
             )
               return false;
-            const home = editors.get(HOME);
-            home?.captureEdit();
-            if (token.canClear(draftStore.get(HOME_DRAFT_KEY)?.rev ?? null)) {
-              // move() updates the cache synchronously, before its asynchronous persistence flush.
-              void draftStore.move(HOME_DRAFT_KEY, threadDraftKey(id), { overwrite: false });
-              if (draftStore.get(HOME_DRAFT_KEY)) return false;
+            const homeEditor = editors.get(draftKeySym);
+            homeEditor?.captureEdit();
+            const latestDraft = getHomeDraft(draftId);
+            const latestDocRev = latestDraft?.docRev ?? 0;
+            let movedThreadRev: number | null = null;
+            if (token.canClear(latestDocRev)) {
+              if (latestDraft?.doc) {
+                if (draftStore.get(threadDraftKey(id))) return false;
+                void draftStore.set(threadDraftKey(id), latestDraft.doc, latestDraft.text, { immediate: true });
+                movedThreadRev = draftStore.get(threadDraftKey(id))?.rev ?? null;
+                threadDraftSeeded = true;
+              }
               draftMoved = true;
-              recalledDrafts.delete(HOME);
-              home?.editor.setContent("");
-              home?.syncStored();
+              recalledDrafts.delete(draftKeySym);
+              homeEditor?.editor.setContent("");
+              homeEditor?.syncStored();
+            } else if (submittedDoc) {
+              if (draftStore.get(threadDraftKey(id))) return false;
+              void draftStore.set(threadDraftKey(id), submittedDoc, submittedText, { immediate: true });
+              movedThreadRev = draftStore.get(threadDraftKey(id))?.rev ?? null;
+              threadDraftSeeded = true;
             }
-            if (homeIsolation() === isolation) homeIsolation.set(null);
+            if (homeIsolationOf(draftId) === isolation) setHomeIsolation(draftId, null);
+            moveSentAttachments(draftKeySym, id, resources);
+            const hasRemainingAttachments = attachmentsOf(draftKeySym).length > 0;
+            finishSentHomeDraft(sendHandle, {
+              textMoved: draftMoved,
+              hasRemainingAttachments,
+              modelRev: submittedModelRev,
+              modeRev: submittedModeRev,
+            });
+            // Creation is committed; clear the Home sending flag and settle `sendHandle` right here before
+            // `openThread` runs `onLeaveHome()`, so residual edits/attachments park cleanly AND this send's
+            // later `finally` cannot touch a newer overlapping send of the same draft (P1-02).
+            finishSend(draftKeySym, token);
+            settleHomeDraftSend(sendHandle);
             created = id;
-            threadSend = startSend(id, submittedRev);
-            moveAttachments(HOME, id);
+            threadSend = startSend(id, movedThreadRev);
             return true;
           },
           references,
-          homeProjectId(),
+          projectId,
           tagged,
           override,
           isolation,
           skills,
+          () => untracked(mainView).kind === "home" && untracked(activeHomeDraftId) === draftId,
         );
         if (threadId) {
-          if (draftMoved && threadSend) clearSent(threadId, threadSend);
+          if (threadDraftSeeded && threadSend) clearSent(threadId, threadSend);
           clearSentAttachments(threadId, resources);
         }
       } finally {
-        finishSend(HOME, token);
+        finishSend(draftKeySym, token);
+        settleHomeDraftSend(sendHandle);
         if (created !== null && threadSend) finishSend(created, threadSend);
       }
     }
@@ -1900,8 +1977,8 @@ function ComposerEditorSlot(props: {
       ? skillSessionTarget(props.thread, routedToSide, routedToSide ? activeSideChat() : undefined)
       : {
           threadId: null,
-          projectId: homeProjectId(),
-          workspaceKey: `home:${homeProjectId() ?? ""}:${homeIsolation()?.projectId ?? ""}`,
+          projectId: homeProjectId(homeDraftId!),
+          workspaceKey: `home:${homeDraftId}:${homeProjectId(homeDraftId!) ?? ""}:${homeIsolationOf(homeDraftId!)?.projectId ?? ""}`,
         };
   // The draft belongs to its composer even when /side or /btw sends the next turn elsewhere.
   const effectiveWorkspaceKey = () => skillContext(false).workspaceKey;
@@ -2101,7 +2178,13 @@ function ComposerEditorSlot(props: {
         worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
       });
     },
-    searchFiles: (query) => searchFiles(props.thread?.id ?? null, untracked(homeProjectId), query, MENU_LIMIT),
+    searchFiles: (query) =>
+      searchFiles(
+        props.thread?.id ?? null,
+        untracked(() => (homeDraftId ? homeProjectId(homeDraftId) : null)),
+        query,
+        MENU_LIMIT,
+      ),
     // Naming a model is for delegating: not in a conversation at the nesting limit.
     models: () => (canNameModels(props.thread) ? modelEntries(mentionableProviders()) : []),
     favorites: () => favoriteModels(),
@@ -2115,7 +2198,7 @@ function ComposerEditorSlot(props: {
   let savedDoc: DocNode | null = null;
   const revision = createDraftRevision(
     () => editor.revision,
-    () => draftStore.get(draftKey(key))?.rev,
+    () => currentDraftRev() ?? undefined,
     () => (editor.isEmpty ? savedDoc !== null : savedDoc === null || !jsonEquals(currentDoc(), savedDoc)),
   );
   // Only after restoring from storage or writing the current document to it.
@@ -2151,13 +2234,15 @@ function ComposerEditorSlot(props: {
   function saveDraft() {
     if (editor.isEmpty) {
       docSnapshotCache = null;
-      void draftStore.delete(draftKey(key));
+      if (homeDraftId !== null) void updateHomeDraftDoc(homeDraftId, null, "");
+      else void draftStore.delete(threadDraftKey(key as string));
       recalledDrafts.delete(key);
       syncStored();
     } else {
       const json = currentDoc();
       const text = currentDraftText();
-      void draftStore.set(draftKey(key), { source, json }, text);
+      if (homeDraftId !== null) void updateHomeDraftDoc(homeDraftId, { source, json }, text);
+      else void draftStore.set(threadDraftKey(key as string), { source, json }, text);
       if (browsing) recalledDrafts.set(key, browsing);
       else recalledDrafts.delete(key);
       syncStored(json, text);
@@ -2189,8 +2274,9 @@ function ComposerEditorSlot(props: {
       if (textTakers.get(key) === takeText) textTakers.delete(key);
     });
   }
-  const saved = draftStore.get(draftKey(key));
-  if (saved) setTaggedContent(inView(saved.doc, source, codec));
+  const savedDocEntry =
+    homeDraftId !== null ? getHomeDraft(homeDraftId)?.doc : draftStore.get(threadDraftKey(key as string))?.doc;
+  if (savedDocEntry) setTaggedContent(inView(savedDocEntry, source, codec));
   // The draft was saved as the recalled message, unchanged: what the editor shows now is that message.
   if (browsing) setBrowsing({ ...browsing, doc: JSON.stringify(editor.getJSON()) });
   syncStored();

@@ -40,6 +40,13 @@ export const attachmentsOf = (key: unknown): readonly PendingAttachment[] => pen
 export const hasUploadingAttachments = (key: unknown): boolean =>
   attachmentsOf(key).some((e) => e.status === "uploading");
 
+const attachmentMutationListeners = new Set<(key: unknown) => void>();
+/** Notifies listeners whenever a composer key's pending attachments change (add/remove/restore). */
+export function onAttachmentMutation(listener: (key: unknown) => void): () => void {
+  attachmentMutationListeners.add(listener);
+  return () => attachmentMutationListeners.delete(listener);
+}
+
 function update(key: unknown, change: (list: readonly PendingAttachment[]) => readonly PendingAttachment[]) {
   const next = new Map(pending());
   const previous = next.get(key) ?? [];
@@ -49,6 +56,9 @@ function update(key: unknown, change: (list: readonly PendingAttachment[]) => re
   if (list.length > 0) next.set(key, list);
   else next.delete(key);
   pending.set(next);
+  if (list !== previous) {
+    for (const listener of attachmentMutationListeners) listener(key);
+  }
 }
 
 /** By composer: room kept for resources on their way to it (`reserveAttachments`). */
@@ -197,6 +207,36 @@ function revokeUnusedUrls(
   for (const e of dropped) {
     if (e.status === "ready" && e.localUrl && !active.has(e.localUrl)) URL.revokeObjectURL(e.localUrl);
   }
+}
+
+/** Moves only the `sent` ready attachments from `from` to `to`, keeping any newer attachments added during send on `from`. */
+export function moveSentAttachments(from: unknown, to: unknown, sent: readonly ResourceRef[]): void {
+  if (from === to || sent.length === 0) return;
+  const list = attachmentsOf(from);
+  if (list.length === 0) return;
+  const ids = new Set(sent.map(resourceKey));
+  const moving: PendingAttachment[] = [];
+  const staying: PendingAttachment[] = [];
+  for (const entry of list) {
+    if (entry.status === "ready" && ids.has(resourceKey(entry.attachment))) moving.push(entry);
+    else staying.push(entry);
+  }
+  if (moving.length === 0) return;
+  const next = new Map(pending());
+  const current = next.get(to) ?? [];
+  const room = Math.max(0, MESSAGE_MAX_ATTACHMENTS - current.length);
+  if (moving.length > room) {
+    showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
+  }
+  const kept = moving.slice(0, room);
+  const dropped = moving.slice(room);
+  const merged = [...current, ...kept];
+  if (staying.length > 0) next.set(from, staying);
+  else next.delete(from);
+  if (merged.length > 0) next.set(to, merged);
+  else next.delete(to);
+  revokeUnusedUrls(dropped, next.values());
+  pending.set(next);
 }
 
 /** Drops all pending attachments for `key` and revokes any object URLs no longer referenced elsewhere. */

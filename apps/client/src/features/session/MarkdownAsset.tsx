@@ -1,5 +1,6 @@
 import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, effect, signal, Text, View } from "nsh";
+import { Menu as DesktopMenu } from "nsh/desktop";
 import {
   resourceContentPath,
   resourceName,
@@ -12,15 +13,26 @@ import { deviceCache } from "../../stores/host.ts";
 import { createClientAssets } from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
 import { readingFont, uiText } from "../../platform/fonts.ts";
-import { Icon, PressSurface } from "../../components/index.ts";
+import { Icon, PressSurface, TooltipText } from "../../components/index.ts";
+import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { openAttachment } from "../workbench/openFile.ts";
-import { FILE_CATEGORY_META, fileCategory, fileFormatLabel, resourceMetaPath } from "./fileLinks.ts";
+import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
+import { invalidateFileMenu, openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
+import { openAttachment, openResolvedFile, resolveThreadFileFresh } from "../workbench/openFile.ts";
+import {
+  FILE_CATEGORY_META,
+  fileCategory,
+  fileFormatLabel,
+  formatFileTargetPath,
+  linkTarget,
+  resourceMetaPath,
+} from "./fileLinks.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "./Images.tsx";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
 deviceCache.onClear(() => assets.clear());
 export interface MarkdownContext {
+  sourceThreadId?: string;
   previewThreadId?: string;
   workspacePath?: string | null;
   recordedOnly?: boolean;
@@ -44,9 +56,16 @@ export function MarkdownAsset(props: {
   external: (url: string) => void;
 }) {
   const result = signal<ResolvedAssetItem | null>(null);
+  const outsideFallback = signal<{ key: string; absolutePath: string } | null>(null);
   const retry = signal(0);
-  const thread = () => props.context.previewThreadId ?? props.context.threadId ?? "";
+  const binding = () => resolveAssetFileSource(props.context);
+  const previewThread = () => binding().previewThreadId;
+  const resolveThread = () => binding().resolveThreadId;
   const visible = contentVisible();
+  let mounted = true;
+  cleanup(() => {
+    mounted = false;
+  });
   let previousKey = "";
   effect(() => {
     if (!visible()) return;
@@ -110,7 +129,7 @@ export function MarkdownAsset(props: {
     const endpoint = connection.contentEndpoint();
     return grant && endpoint ? "http://127.0.0.1:" + endpoint.port + resourceContentPath(grant.ticket) : undefined;
   };
-  const pin = (ref: ResourceRef) => openAttachment(thread(), ref, true, true, live()?.revision);
+  const pin = (ref: ResourceRef) => openAttachment(previewThread(), ref, true, true, live()?.revision);
   const gallery = (ref: ResourceRef) => {
     const list: PreviewImage[] = [];
     const seen = new Set<string>();
@@ -120,15 +139,97 @@ export function MarkdownAsset(props: {
       if (!showsAsImage(attachment) || seen.has(key)) continue;
       seen.add(key);
       if (key === assetIdentityOf(ref)) index = list.length;
-      list.push({ attachment, threadId: thread(), tool: true });
+      list.push({ attachment, threadId: previewThread(), tool: true });
     }
     if (index < 0) {
       index = list.length;
-      list.push({ attachment: ref, threadId: thread(), tool: true, live: live(), filePath: resolved()?.filePath });
+      list.push({
+        attachment: ref,
+        threadId: previewThread(),
+        tool: true,
+        live: live(),
+        filePath: resolved()?.filePath,
+      });
     }
     return { list, index };
   };
   const chipCopy = () => (props.chip ? (props.label ?? "") : undefined);
+  const outsideFallbackKey = () => {
+    const tid = resolveThread();
+    if (!tid) return "";
+    return JSON.stringify([
+      tid,
+      props.raw,
+      props.context.workspacePath ?? null,
+      props.context.assetWorkspaceId ?? null,
+      props.context.recordedOnly ?? false,
+    ]);
+  };
+  effect(() => {
+    if (!visible()) return;
+    retry();
+    const err = error();
+    const tid = resolveThread();
+    const key = outsideFallbackKey();
+    const session = connection.resourceSession();
+    const raw = props.raw;
+    const target = !raw.startsWith("suco://") ? linkTarget(raw) : null;
+    if (err !== "resource_missing" || !tid || !key || !session?.sameMachine || !target) {
+      outsideFallback.set(null);
+      return;
+    }
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
+    const identity = session.identity;
+    const valid = deviceCache.capture();
+    outsideFallback.set(null);
+    void resolveThreadFileFresh(tid, target.path).then(
+      (res) => {
+        if (!active || !valid() || connection.resourceSession()?.identity !== identity) return;
+        if (outsideFallbackKey() !== key || error() !== "resource_missing") return;
+        if (res.status === "outside_workspace") {
+          outsideFallback.set({ key, absolutePath: res.absolutePath });
+        }
+      },
+      () => {
+        /* keep standard resource_missing error pill when fallback resolution fails */
+      },
+    );
+  });
+  const localOutsideTarget = () => {
+    const tid = resolveThread();
+    if (!tid || props.raw.startsWith("suco://")) return null;
+    if (!connection.resourceSession()?.sameMachine) return null;
+    const target = linkTarget(props.raw);
+    if (!target) return null;
+    if (error() === "outside_scope") return target;
+    const matched = outsideFallback();
+    if (error() === "resource_missing" && matched && matched.key === outsideFallbackKey()) {
+      return { path: matched.absolutePath, ...(target.line !== undefined ? { line: target.line } : {}) };
+    }
+    return null;
+  };
+  const fallbackLocalTarget = () => {
+    if (props.raw.startsWith("suco://")) return null;
+    return linkTarget(props.raw);
+  };
+  const openResourceContextMenu = (ref: ResourceRef, pagePosition: { x: number; y: number }) => {
+    invalidateFileMenu();
+    const target = { ref, surface: "message_file" as const, live: live() };
+    void DesktopMenu.popup(
+      [
+        ...actionsFor(target).map((action) => ({
+          label: action.label,
+          disabled: !action.enabled,
+          onSelect: () => void executeResourceAction(target, action.id),
+        })),
+        ...(canRetryResource(target) ? [{ label: t("common.retry"), onSelect: () => void retryResource(target) }] : []),
+      ],
+      pagePosition,
+    );
+  };
   return (
     <If
       when={resolved()}
@@ -155,19 +256,110 @@ export function MarkdownAsset(props: {
               }
             >
               {(reason) => (
-                <View copyText={chipCopy()} style={{ verticalAlign: props.chip ? "middle" : undefined }}>
-                  <PressSurface
-                    disabled={reason() === "outside_scope"}
-                    accessibilityLabel={t("common.retry")}
-                    class="self-start flex-row items-center gap-2 rounded-md bg-secondary px-2 py-1"
-                    onPress={() => retry.set(retry() + 1)}
-                  >
-                    <Text class="text-sm text-muted-foreground">{t(`resources.reasons.${reason()}`)}</Text>
-                    <If when={reason() !== "outside_scope"}>
-                      <Text class="text-sm text-link">{t("common.retry")}</Text>
-                    </If>
-                  </PressSurface>
-                </View>
+                <If
+                  when={localOutsideTarget()}
+                  else={
+                    <View
+                      copyText={chipCopy()}
+                      style={{ verticalAlign: props.chip ? "middle" : undefined }}
+                      onContextMenu={(e) => {
+                        const target = fallbackLocalTarget();
+                        if (!target) return;
+                        const tid = resolveThread();
+                        if (!tid) {
+                          openReadOnlyCopyMenu({
+                            path: target.path,
+                            line: target.line,
+                            folder: null,
+                            pagePosition: e.pagePosition,
+                          });
+                          return;
+                        }
+                        void openInlineFileContextMenu({
+                          path: target.path,
+                          line: target.line,
+                          folder: props.context.workspacePath ?? null,
+                          threadId: tid,
+                          pagePosition: e.pagePosition,
+                          isCurrent: () => mounted && visible(),
+                        });
+                      }}
+                    >
+                      <PressSurface
+                        disabled={reason() === "outside_scope"}
+                        accessibilityLabel={t("common.retry")}
+                        class="self-start flex-row items-center gap-2 rounded-md bg-secondary px-2 py-1"
+                        onPress={() => retry.set(retry() + 1)}
+                      >
+                        <Text class="text-sm text-muted-foreground">{t(`resources.reasons.${reason()}`)}</Text>
+                        <If when={reason() !== "outside_scope"}>
+                          <Text class="text-sm text-link">{t("common.retry")}</Text>
+                        </If>
+                      </PressSurface>
+                    </View>
+                  }
+                >
+                  {(target) => {
+                    const display = () => props.label?.trim() || target().path.split("/").pop() || target().path;
+                    const fullPath = () => formatFileTargetPath(target());
+                    const meta = () => FILE_CATEGORY_META[fileCategory(target().path)];
+                    const openTarget = () => {
+                      const tid = resolveThread();
+                      if (tid) void openResolvedFile(tid, target().path, { line: target().line });
+                    };
+                    const openMenu = (pagePosition: { x: number; y: number }) => {
+                      const tid = resolveThread();
+                      if (!tid) return;
+                      void openInlineFileContextMenu({
+                        path: target().path,
+                        line: target().line,
+                        folder: props.context.workspacePath ?? null,
+                        threadId: tid,
+                        pagePosition,
+                        isCurrent: () => mounted && visible(),
+                      });
+                    };
+                    return (
+                      <View
+                        copyText={display()}
+                        tooltip={<TooltipText text={fullPath()} />}
+                        style={{
+                          userSelect: "none",
+                          verticalAlign: props.chip ? "middle" : undefined,
+                          translate: props.inBubble ? [0, -1.5] : undefined,
+                        }}
+                        onContextMenu={(e) => openMenu(e.pagePosition)}
+                        class={
+                          props.inBubble
+                            ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+                            : props.chip
+                              ? "group flex-row items-center px-[2px]"
+                              : "group self-start flex-row items-center rounded-[10px] border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent"
+                        }
+                      >
+                        <PressSurface
+                          accessibilityLabel={fullPath()}
+                          class="min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
+                          onPress={openTarget}
+                        >
+                          <Icon name={meta().icon} size={props.chip ? 12 : 16} class={`shrink-0 ${meta().color}`} />
+                          <Text
+                            style={{ userSelect: "none" }}
+                            class={
+                              props.inBubble
+                                ? `line-clamp-1 min-w-0 shrink text-foreground ${readingFont()}`
+                                : props.chip
+                                  ? `line-clamp-1 min-w-0 shrink text-file group-hover:text-foreground ${readingFont()}`
+                                  : `line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-foreground`
+                            }
+                          >
+                            {display()}
+                          </Text>
+                        </PressSurface>
+                      </View>
+                    );
+                  }}
+                </If>
               )}
             </If>
           }
@@ -206,8 +398,9 @@ export function MarkdownAsset(props: {
                     style={{ userSelect: "none" }}
                     onMouseUp={(e) => {
                       if (e.button === "left" && e.modifiers.shift)
-                        openAttachment(thread(), value().ref, true, false, live()?.revision);
+                        openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                     }}
+                    onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
                     class="group min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 rounded-[10px] border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent"
                   >
                     <PressSurface
@@ -215,7 +408,7 @@ export function MarkdownAsset(props: {
                       class="min-w-0 grow shrink flex-row items-center gap-2.5 hover:bg-transparent"
                       onPress={(e) => {
                         if (!e.modifiers.shift || !e.clickCount)
-                          openAttachment(thread(), value().ref, e.modifiers.shift, false, live()?.revision);
+                          openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
                       }}
                     >
                       <View
@@ -241,8 +434,9 @@ export function MarkdownAsset(props: {
                   }}
                   onMouseUp={(e) => {
                     if (e.button === "left" && e.modifiers.shift)
-                      openAttachment(thread(), value().ref, true, false, live()?.revision);
+                      openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                   }}
+                  onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
                   class={
                     props.inBubble
                       ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
@@ -254,7 +448,7 @@ export function MarkdownAsset(props: {
                     class="min-w-0 shrink flex-row items-center gap-1 hover:bg-transparent"
                     onPress={(e) => {
                       if (!e.modifiers.shift || !e.clickCount)
-                        openAttachment(thread(), value().ref, e.modifiers.shift, false, live()?.revision);
+                        openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
                     }}
                   >
                     <Icon name={meta().icon} size={12} class={`shrink-0 ${meta().color}`} />
@@ -280,6 +474,7 @@ export function MarkdownAsset(props: {
               live={live()}
               filePath={value().filePath}
               ticketUrl={grantUrl()}
+              ticketExpiresAt={resolved()?.grant?.expiresAt}
               label={title()}
               onPin={() => pin(value().ref)}
               onPress={(flight) => {

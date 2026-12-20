@@ -12,7 +12,7 @@ import { t } from "../../../platform/i18n.ts";
 /**
  * 5-state optical status mark inside a fixed 16pt (`size-4`) slot:
  * - `pending`: faint ring
- * - `in_progress`: static primary dot when active; degrades to static muted ring when settled/inactive
+ * - `in_progress`: Linear-style half-filled progress circle (`inProgress`) when active; degrades to static muted ring when settled/inactive
  * - `completed`: success check icon
  * - `skipped`: faint horizontal dash
  * - `failed`: destructive warning icon
@@ -25,7 +25,7 @@ export function ChecklistStatusMark(props: { status: ChecklistStepStatus; active
       </If>
       <If when={props.status === "in_progress"}>
         <If when={props.active} else={<View class="size-2.5 rounded-full border border-muted-foreground/60" />}>
-          <View class="size-2 rounded-full bg-primary" />
+          <Icon name="inProgress" size={12} class="text-primary" />
         </If>
       </If>
       <If when={props.status === "completed"}>
