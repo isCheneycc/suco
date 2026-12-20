@@ -1,3 +1,4 @@
+import { extractMentionedPaths } from "../files/resolveFile.ts";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
   Effort,
@@ -1587,6 +1588,34 @@ export class ReadModel {
           add(input[key]);
         }
       }
+    }
+    return [...seen];
+  }
+
+  /** Recent explicit absolute/`~/`/`file://` paths mentioned in messages or shell commands of `threadId`, newest first. */
+  threadMentionedPaths(threadId: string, limit = 200): string[] {
+    const seen = new Set<string>();
+    const addFrom = (text: string) => {
+      for (const path of extractMentionedPaths(text)) {
+        seen.add(path);
+        if (seen.size >= 400) return true;
+      }
+      return false;
+    };
+    const rows = this.#db
+      .prepare(
+        `SELECT CASE WHEN kind = 'tool_call' THEN json_extract(content, '$.tool.command')
+                     ELSE json_extract(content, '$.text') END AS body
+         FROM items
+         WHERE thread_id = ?
+           AND (kind IN ('assistant_message', 'user_message')
+                OR (kind = 'tool_call' AND json_extract(content, '$.tool.kind') = 'command'))
+         ORDER BY ordinal DESC
+         LIMIT ?`,
+      )
+      .iterate(threadId, limit) as IterableIterator<{ body: unknown }>;
+    for (const row of rows) {
+      if (typeof row.body === "string" && addFrom(row.body)) break;
     }
     return [...seen];
   }

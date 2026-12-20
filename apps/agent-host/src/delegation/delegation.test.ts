@@ -437,7 +437,10 @@ describe("delegation", () => {
     assert.deepEqual(names.toSorted(), [
       "capabilities",
       "invite_reply",
+      "publish_artifact",
+      "read_artifact",
       "report_to_parent",
+      "revise_artifact",
       "thread_read",
       "turn_assets",
       "view_resource",

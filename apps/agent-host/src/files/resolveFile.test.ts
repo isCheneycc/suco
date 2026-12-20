@@ -5,7 +5,7 @@ import { join, relative } from "node:path";
 import { test } from "node:test";
 import type { Workspace } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
-import { hasSensitiveSegment, resolveWorkspaceFile } from "./resolveFile.ts";
+import { extractMentionedPaths, hasSensitiveSegment, resolveWorkspaceFile } from "./resolveFile.ts";
 import { WorkspaceFileAccess } from "./workspaceFileAccess.ts";
 
 function setupWorkspace(t: test.TestContext) {
@@ -261,4 +261,296 @@ test("normalizes case-mismatched paths to disk realpath on case-insensitive macO
     repoPath: "Src/DemoFile.ts",
     absolutePath: target,
   });
+});
+
+test("resolves partial workspace suffixes and external bare/relative paths from thread context on local desktop", async (t) => {
+  const { base, homeDir, resourcesRoot, wsPath, bound } = setupWorkspace(t);
+  mkdirSync(join(wsPath, "apps", "host", "antigravity"), { recursive: true });
+  mkdirSync(join(wsPath, "apps", "host", "codex"), { recursive: true });
+  writeFileSync(join(wsPath, "apps", "host", "antigravity", "skills.ts"), "export const a = 1;");
+  writeFileSync(join(wsPath, "apps", "host", "codex", "skills.ts"), "export const b = 2;");
+
+  const extSkill = join(homeDir, ".agents", "skills", "task-notes", "SKILL.md");
+  const extSkill2 = join(homeDir, ".agents", "skills", "other", "SKILL.md");
+  const extManifest = join(base, "skills-hub", "manifest.yaml");
+  const extPendingConfig = join(homeDir, ".gemini", "config", "skills.json");
+  mkdirSync(join(homeDir, ".agents", "skills", "task-notes"), { recursive: true });
+  mkdirSync(join(homeDir, ".agents", "skills", "other"), { recursive: true });
+  mkdirSync(join(base, "skills-hub"), { recursive: true });
+  writeFileSync(extSkill, "# task-notes");
+  writeFileSync(extSkill2, "# other");
+  writeFileSync(extManifest, "name: hub");
+
+  const listWorkspaceFiles = async () => ({
+    paths: ["apps/host/antigravity/skills.ts", "apps/host/codex/skills.ts"],
+    bound,
+  });
+
+  // Partial relative path inside workspace resolves uniquely via index.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "antigravity/skills.ts",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      listWorkspaceFiles,
+    }),
+    {
+      status: "resolved",
+      repoPath: "apps/host/antigravity/skills.ts",
+      absolutePath: join(wsPath, "apps", "host", "antigravity", "skills.ts"),
+    },
+  );
+
+  // External bare filename and relative suffix resolve via tool-touched threadPaths on local desktop.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "SKILL.md",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [extSkill, extManifest],
+      listWorkspaceFiles,
+    }),
+    { status: "outside_workspace", absolutePath: extSkill },
+  );
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "skills-hub/manifest.yaml",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [extSkill, extManifest],
+      listWorkspaceFiles,
+    }),
+    { status: "outside_workspace", absolutePath: extManifest },
+  );
+
+  // External bare filename mentioned in messages (even before file creation) resolves uniquely via externalMentionedPaths.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "skills.json",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [],
+      externalMentionedPaths: () => ["~/.gemini/config/skills.json"],
+      listWorkspaceFiles,
+    }),
+    { status: "outside_workspace", absolutePath: extPendingConfig },
+  );
+
+  // Multiple distinct existing external matches stay missing rather than guessing the wrong file.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "SKILL.md",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [extSkill, extSkill2],
+      externalMentionedPaths: () => [extSkill],
+      listWorkspaceFiles,
+    }),
+    { status: "missing" },
+  );
+
+  // Workspace match always takes priority over external thread paths with the same basename.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "skills.ts",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [join(base, "elsewhere", "skills.ts")],
+      listWorkspaceFiles,
+    }),
+    {
+      status: "ambiguous",
+      query: "skills.ts",
+      count: 2,
+      candidates: ["apps/host/antigravity/skills.ts", "apps/host/codex/skills.ts"],
+    },
+  );
+
+  // Remote/non-bootstrap grants must never fall back to external thread or mentioned paths.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "SKILL.md",
+      allowOutsideWorkspace: false,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => [extSkill],
+      externalMentionedPaths: () => [extSkill],
+      listWorkspaceFiles,
+    }),
+    { status: "missing" },
+  );
+
+  // Sensitive external paths in thread history remain blocked.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "id_rsa",
+      allowOutsideWorkspace: true,
+      resourcesRoot,
+      homeDir,
+      threadPaths: () => ["~/.ssh/id_rsa", join(resourcesRoot, "secret.txt")],
+      externalMentionedPaths: () => ["~/.ssh/id_rsa"],
+      listWorkspaceFiles,
+    }),
+    { status: "missing" },
+  );
+});
+
+test("extractMentionedPaths captures explicit home, absolute, and file:// paths without URLs or slash commands", () => {
+  const sample = [
+    "支持 `~/.gemini/config/skills.json`、`~/` 展开和 `~/.gemini/config/skills/` 目录。",
+    "参见 [说明](file:///Users/cheney/My%20Docs/guide.md#L12-L20) 与 `/Users/cheney/文档/清单.yaml:4`。",
+    "忽略 https://example.com/a/b/c.json、/review、foo/bar.ts、~/../secret.txt。",
+  ].join("\n");
+  assert.deepEqual(extractMentionedPaths(sample), [
+    "file:///Users/cheney/My%20Docs/guide.md",
+    "~/.gemini/config/skills.json",
+    "/Users/cheney/文档/清单.yaml",
+  ]);
+});
+
+test("blocks symlink loops (fail-closed), macOS case-variant uncreated resourcesRoot, uppercase FILE://, and ambiguous touched workspace files", async (t) => {
+  const { base, homeDir, wsPath, bound } = setupWorkspace(t);
+  const uncreatedResourcesRoot = join(homeDir, ".suco", "uncreated-resources");
+  const loopA = join(base, "loop-a");
+  const loopB = join(base, "loop-b");
+  symlinkSync(loopB, loopA);
+  symlinkSync(loopA, loopB);
+
+  // Symlink cycle must fail closed as missing, never outside_workspace.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: loopA,
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+    }),
+    { status: "missing" },
+  );
+
+  // Case-variant path inside uncreated resourcesRoot on darwin must still be blocked.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: join(homeDir, ".SUCO", "UNCREATED-RESOURCES", "staged", "secret.txt"),
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+      platform: "darwin",
+    }),
+    { status: "missing" },
+  );
+
+  // Uppercase FILE:// scheme strips cleanly.
+  const ext = join(base, "upper-scheme.txt");
+  writeFileSync(ext, "ok");
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: `FILE://${ext}`,
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+    }),
+    { status: "outside_workspace", absolutePath: ext },
+  );
+
+  // Multiple touched workspace hits stay workspace-ambiguous even when a smaller index only contains one of them.
+  mkdirSync(join(wsPath, "x"), { recursive: true });
+  mkdirSync(join(wsPath, "y"), { recursive: true });
+  writeFileSync(join(wsPath, "x", "dup.log"), "1");
+  writeFileSync(join(wsPath, "y", "dup.log"), "2");
+  const extDup = join(base, "dup.log");
+  writeFileSync(extDup, "3");
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "dup.log",
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+      threadPaths: () => ["x/dup.log", "y/dup.log", extDup],
+      listWorkspaceFiles: async () => ({ paths: ["x/dup.log"], bound }),
+    }),
+    { status: "ambiguous", query: "dup.log", count: 2, candidates: ["x/dup.log", "y/dup.log"] },
+  );
+
+  // External symlink whose physical target falls inside the current workspace must be rejected, never outside_workspace.
+  const wsPrivate = join(wsPath, "x", "dup.log");
+  const extLinkIntoWs = join(base, "ext-into-ws.log");
+  symlinkSync(wsPrivate, extLinkIntoWs);
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: extLinkIntoWs,
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+    }),
+    { status: "missing" },
+  );
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "ext-into-ws.log",
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+      threadPaths: () => [extLinkIntoWs],
+      listWorkspaceFiles: async () => ({ paths: [], bound }),
+    }),
+    { status: "missing" },
+  );
+
+  // Non-local file:// authority must be rejected instead of falling through as a workspace relative path.
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "file://other-host/x/dup.log",
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+    }),
+    { status: "missing" },
+  );
+  assert.deepEqual(
+    await resolveWorkspaceFile({
+      bound,
+      rawPath: "file:x/dup.log",
+      allowOutsideWorkspace: true,
+      resourcesRoot: uncreatedResourcesRoot,
+      homeDir,
+    }),
+    { status: "missing" },
+  );
+});
+
+test("extractMentionedPaths preserves spaces, percent-encoded markdown links, escaped spaces, and literal % without truncation", () => {
+  const sample = [
+    'cat "/Users/alice/My Docs/skills-hub/manifest.yaml"',
+    "cat /Users/alice/My\\ Docs/notes/plan.md",
+    "[guide](/Users/alice/My%20Docs/skills.json#L8)",
+    'edit "/Users/alice/report%23final.md"',
+    "raw unquoted /Users/alice/My%20Docs/ignored-fragment.txt",
+  ].join("\n");
+  assert.deepEqual(extractMentionedPaths(sample), [
+    "/Users/alice/My Docs/skills.json",
+    "/Users/alice/My Docs/skills-hub/manifest.yaml",
+    "/Users/alice/report%23final.md",
+    "/Users/alice/My Docs/notes/plan.md",
+  ]);
 });

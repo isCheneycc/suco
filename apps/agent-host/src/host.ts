@@ -16,6 +16,7 @@ import {
 } from "@suco/protocol";
 import type { FastifyInstance } from "fastify";
 import { pickPreviewFile } from "./resources/previewFile.ts";
+import { assertDisjointManagedRoots } from "./resources/sessionDrafts.ts";
 import { PreviewServer } from "./api/previewServer.ts";
 import { LocalAuth } from "./api/auth.ts";
 import { createHostServer, listenOnFreePort } from "./api/http.ts";
@@ -92,6 +93,8 @@ export interface HostOptions {
   scratchRoot?: string;
   /** Where resources are kept; defaults to `resources/` beside the database. */
   resourcesRoot?: string;
+  /** Where ephemeral per-session artifact drafts are staged; defaults to `drafts/` beside the database. */
+  draftsRoot?: string;
   /** Name conversations with a small model after their first turn; off in tests. */
   titles?: boolean;
   /** In-process fault injection for restore integration tests. */
@@ -123,7 +126,12 @@ function hasNonIgnoredEntries(dir: string): boolean {
   return readdirSync(dir).some((name) => name !== ".DS_Store");
 }
 
-function assertNoOrphanedDataOnMissingDb(dataDir: string, resourcesRoot: string, defaultScratchRoot: string | null) {
+function assertNoOrphanedDataOnMissingDb(
+  dataDir: string,
+  resourcesRoot: string,
+  defaultScratchRoot: string | null,
+  defaultDraftsRoot: string | null,
+) {
   for (const sub of ["staging", "inputs", "snapshots", "artifacts", "blobs"]) {
     const dir = join(resourcesRoot, sub);
     if (hasNonIgnoredEntries(dir)) {
@@ -141,6 +149,11 @@ function assertNoOrphanedDataOnMissingDb(dataDir: string, resourcesRoot: string,
   if (defaultScratchRoot !== null && hasNonIgnoredEntries(defaultScratchRoot)) {
     throw new Error(
       `database file is missing while existing scratch data remains in ${defaultScratchRoot}; refusing to initialize a new database`,
+    );
+  }
+  if (defaultDraftsRoot !== null && hasNonIgnoredEntries(defaultDraftsRoot)) {
+    throw new Error(
+      `database file is missing while existing draft data remains in ${defaultDraftsRoot}; refusing to initialize a new database`,
     );
   }
 }
@@ -178,12 +191,24 @@ export async function startHost(options: HostOptions): Promise<RunningHost> {
       join(databasePath === null ? (temporary ??= makeTempDir("suco-memory-")) : dirname(databasePath), name);
     const scratchRoot = options.scratchRoot ?? beside("scratch");
     const resourcesRoot = options.resourcesRoot ?? beside("resources");
+    const draftsRoot = options.draftsRoot ?? beside("drafts");
+    assertDisjointManagedRoots(resourcesRoot, draftsRoot);
     const dataDir = dirname(beside("worktrees"));
     if (databasePath !== null && lstatSync(databasePath, { throwIfNoEntry: false }) === undefined) {
-      assertNoOrphanedDataOnMissingDb(dataDir, resourcesRoot, options.scratchRoot === undefined ? scratchRoot : null);
+      assertNoOrphanedDataOnMissingDb(
+        dataDir,
+        resourcesRoot,
+        options.scratchRoot === undefined ? scratchRoot : null,
+        draftsRoot,
+      );
     }
     db = openDatabase(databasePath ?? ":memory:", scratchRoot);
-    return await wire(options, db, { scratchRoot, resourcesRoot, dataDir, isFileDb: databasePath !== null }, release);
+    return await wire(
+      options,
+      db,
+      { scratchRoot, resourcesRoot, draftsRoot, dataDir, isFileDb: databasePath !== null },
+      release,
+    );
   } catch (error) {
     try {
       db?.close();
@@ -200,9 +225,10 @@ async function wire(
   {
     scratchRoot,
     resourcesRoot,
+    draftsRoot,
     dataDir,
     isFileDb,
-  }: { scratchRoot: string; resourcesRoot: string; dataDir: string; isFileDb: boolean },
+  }: { scratchRoot: string; resourcesRoot: string; draftsRoot: string; dataDir: string; isFileDb: boolean },
   release: () => void,
 ): Promise<RunningHost> {
   const { log } = options;
@@ -212,6 +238,7 @@ async function wire(
     mode: options.mode ?? "hosted",
   };
   assertDirectoryEnvironment(join(resourcesRoot, "blobs"), identity.environmentId, "resources/blobs");
+  assertDirectoryEnvironment(draftsRoot, identity.environmentId, "drafts");
   if (isFileDb) {
     assertDirectoryEnvironment(join(dataDir, "worktrees"), identity.environmentId, "worktrees");
   }
@@ -226,6 +253,7 @@ async function wire(
   const orchestrator = new Orchestrator(db, {
     scratchRoot,
     resourcesRoot,
+    draftsRoot,
     knownProviders,
     reactor: (event) => [
       ...(reactor?.(event) ?? []),
@@ -323,6 +351,14 @@ async function wire(
         `resource sweep preserved ${result.preservedUnknown.length} unverified disk entry(ies) without deleting: ${sample}${more}`,
       );
     }
+    const draftSweep = orchestrator.drafts.sweepOrphans(orchestrator.readModel.threads().map((t) => t.id));
+    if (draftSweep.preservedUnknown.length > 0) {
+      const sample = draftSweep.preservedUnknown.slice(0, 5).join(", ");
+      const more = draftSweep.preservedUnknown.length > 5 ? ` (+${draftSweep.preservedUnknown.length - 5} more)` : "";
+      log(
+        `draft sweep preserved ${draftSweep.preservedUnknown.length} unverified disk entry(ies) without deleting: ${sample}${more}`,
+      );
+    }
     return result;
   };
   // A "clear local data" cut short before its resources went: complete synchronously before listening or sweeping.
@@ -392,7 +428,10 @@ async function wire(
       auth,
       previews,
       ...(identity.mode === "hosted"
-        ? { pickPreviewFile: (title?: string) => pickPreviewFile(processes, [dataDir, resourcesRoot], title) }
+        ? {
+            pickPreviewFile: (title?: string) =>
+              pickPreviewFile(processes, [dataDir, resourcesRoot, draftsRoot], title),
+          }
         : {}),
       worktrees,
       restoreHook: options.restoreHook,
@@ -421,9 +460,19 @@ async function wire(
       log("resource sweep failed", error);
     }
   };
+  let pendingSweep: NodeJS.Timeout | null = null;
+  const scheduleSweep = () => {
+    if (pendingSweep !== null) return;
+    pendingSweep = setTimeout(() => {
+      pendingSweep = null;
+      sweep();
+    }, 50);
+    pendingSweep.unref();
+  };
 
   const unsubscribeCommitted = orchestrator.onCommitted((events) => {
     let wakeCodexArchive = false;
+    let sweepResources = false;
     const invalidatedWorkspaces = new Set<string>();
     const invalidateThreadWorkspace = (threadId: string) => {
       const workspaceId = orchestrator.readModel.thread(threadId)?.workspaceId;
@@ -431,6 +480,20 @@ async function wire(
     };
     for (const event of events) {
       if (CODEX_ARCHIVE_WAKE_EVENTS.has(event.type)) wakeCodexArchive = true;
+      if (event.type === "thread.deleted") {
+        sweepResources = true;
+        try {
+          orchestrator.drafts.removeThread(event.payload.threadId);
+        } catch (error) {
+          log("removing session draft directory failed", error);
+        }
+      } else if (event.type === "thread.sidePromoted") {
+        try {
+          orchestrator.drafts.removeThread(event.payload.sideThreadId);
+        } catch (error) {
+          log("removing side session draft directory failed", error);
+        }
+      }
       if (event.type === "files.turnCaptured") {
         invalidatedWorkspaces.add(event.payload.set.workspaceId);
       } else if (
@@ -456,6 +519,7 @@ async function wire(
       if (workspace) files.invalidate(workspace.path);
     }
     if (wakeCodexArchive) effects.wakeDeferred(CODEX_ARCHIVE);
+    if (sweepResources) scheduleSweep();
   });
   const unsubscribeProviders = providers.onChange((snapshot) => {
     effects.wakeDeferred(TITLE_EFFECT);
@@ -490,6 +554,10 @@ async function wire(
   const close = () =>
     (closing ??= (async () => {
       clearInterval(retention);
+      if (pendingSweep !== null) {
+        clearTimeout(pendingSweep);
+        pendingSweep = null;
+      }
       stopFtsBackfill();
       unsubscribeCommitted();
       unsubscribeProviders();

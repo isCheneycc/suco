@@ -161,6 +161,7 @@ export async function finishClear(orchestrator: Orchestrator, resources: Resourc
     throw new Error("host_meta.environment_id does not match running environment; refusing to finish clear");
   }
   await resources.remove();
+  orchestrator.drafts.clearNonLive(orchestrator.readModel.threads().map((t) => t.id));
   if (orchestrator.events.meta(CLEAR_REMOVALS) === listed) orchestrator.events.setMeta(CLEAR_REMOVALS, null);
 }
 
@@ -1183,14 +1184,19 @@ export function createRpcHandlers(
     "files.stat": async ({ threadId, path }, ctx) => readWorkspace(threadId, ctx, (f) => f.stat(path)),
     "files.read": async ({ threadId, path, ifRevision }, ctx) =>
       readWorkspace(threadId, ctx, (f) => f.read(path, ifRevision)),
-    "files.resolve": async ({ threadId, path }, ctx) =>
-      readWorkspace(threadId, ctx, (bound, workspace) =>
+    "files.resolve": async ({ threadId, path }, ctx) => {
+      const allowOutsideWorkspace = Boolean(ctx?.localDesktop && ctx.view && extras.auth?.isBootstrap(ctx.view));
+      return readWorkspace(threadId, ctx, (bound, workspace) =>
         resolveWorkspaceFile({
           bound,
           rawPath: path,
-          allowOutsideWorkspace: Boolean(ctx?.localDesktop && ctx.view && extras.auth?.isBootstrap(ctx.view)),
+          allowOutsideWorkspace,
           resourcesRoot: resources.root,
+          protectedRoots: [orchestrator.drafts.root],
           threadPaths: () => orchestrator.readModel.threadFilePaths(threadId),
+          ...(allowOutsideWorkspace
+            ? { externalMentionedPaths: () => orchestrator.readModel.threadMentionedPaths(threadId) }
+            : {}),
           ...(files
             ? {
                 listWorkspaceFiles: async () => {
@@ -1206,7 +1212,8 @@ export function createRpcHandlers(
               }
             : {}),
         }),
-      ),
+      );
+    },
     "files.search": async ({ threadId, projectId, query, limit, fresh }, ctx) => {
       if (!files) throw new InvalidRequest("file search is not available on this Host");
       if (threadId === null && projectId === null) return { paths: [], truncated: false };

@@ -10,7 +10,9 @@ import {
   MIME_BY_EXTENSION,
   ResourceIntegrityError,
 } from "../resources/files.ts";
+import { insideCaseAware } from "../resources/sessionDrafts.ts";
 import { inWorkspaceCheckout, resolveCheckout, physicalPath, fileVersion } from "../workspaces/checkoutIdentity.ts";
+import { normalizeDarwinPath } from "./resolveFile.ts";
 
 const mimes: Record<string, string> = {
   ...MIME_BY_EXTENSION,
@@ -69,9 +71,9 @@ export function decodePreview(buffer: Buffer, size: number) {
 // Workspace ids are stable across RPCs. Local and scratch bindings have no persisted checkoutId.
 // Remember the physical directory for the lifetime of the Host, including non-Git subdirectories.
 export class WorkspaceFileAccess {
-  readonly #resources?: string;
-  constructor(resources?: string) {
-    this.#resources = resources;
+  readonly #protectedRoots: readonly string[];
+  constructor(resources?: string, extraProtectedRoots: readonly string[] = []) {
+    this.#protectedRoots = [resources, ...extraProtectedRoots].filter((r): r is string => Boolean(r));
   }
   readonly #roots = new Map<string, string>();
   #key(w: Workspace) {
@@ -103,10 +105,14 @@ export class WorkspaceFileAccess {
     const original = this.#roots.get(key);
     if (original && original !== identity) refuse();
     this.#roots.set(key, identity);
-    // The data directory can sit inside a project. Never let a workspace grant
-    // substitute for the ownership checks on staged or cleared resources.
-    const managed = this.#resources ? physicalPath(this.#resources) : null;
-    const outsideStore = (absolute: string) => !managed || !inside(managed, absolute);
+    // The data directory (resources or session drafts) can sit inside a project. Never let a
+    // workspace grant substitute for ownership checks on managed resources or session drafts.
+    // Re-resolve protected roots on every bind() so lazily created directories stay protected.
+    const managedRoots = this.#protectedRoots.map((r) => normalizeDarwinPath(physicalPath(r)));
+    const outsideStore = (absolute: string) => {
+      const normalized = normalizeDarwinPath(absolute);
+      return !managedRoots.some((managedRoot) => insideCaseAware(managedRoot, normalized));
+    };
     if (!outsideStore(root.realpath)) refuse();
     // A directory's own .git marker matters too, including for stat and listing its parent.
     function visible(absolute: string, directory: boolean) {

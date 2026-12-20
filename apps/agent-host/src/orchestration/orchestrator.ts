@@ -1,5 +1,6 @@
 import { contains, assertManagedCheckout } from "../workspaces/checkoutIdentity.ts";
 import { join } from "node:path";
+import { assertDisjointManagedRoots, SessionDrafts } from "../resources/sessionDrafts.ts";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -24,6 +25,7 @@ import { CommandRejected, type Reactor } from "./types.ts";
 export interface OrchestratorOptions {
   scratchRoot?: string;
   resourcesRoot?: string;
+  draftsRoot?: string;
   knownProviders?: readonly ProviderId[];
   /** Maps committed events to outbox effects; none by default. */
   reactor?: Reactor;
@@ -74,6 +76,7 @@ export type CommittedListener = (events: readonly OrchestrationEvent[], authoriz
 export class Orchestrator {
   readonly environmentId: string;
   readonly #scratchRoot: string;
+  readonly drafts: SessionDrafts;
   readonly resources: ResourceStore;
   readonly codexArchives: CodexArchives;
   readonly readModel: ReadModel;
@@ -95,7 +98,11 @@ export class Orchestrator {
     this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
     this.readModel = new ReadModel(db, { knownProviders: options.knownProviders });
     this.codexArchives = new CodexArchives(db, this.readModel, this.#now);
-    this.resources = new ResourceStore(options.resourcesRoot ?? join(this.#scratchRoot, "resources"), this, db);
+    const resourcesRoot = options.resourcesRoot ?? join(this.#scratchRoot, "resources");
+    const draftsRoot = options.draftsRoot ?? join(this.#scratchRoot, "drafts");
+    assertDisjointManagedRoots(resourcesRoot, draftsRoot);
+    this.drafts = new SessionDrafts(draftsRoot, this.environmentId);
+    this.resources = new ResourceStore(resourcesRoot, this, db);
     this.events = new EventStore(db);
     this.#reactor = options.reactor ?? (() => []);
     this.restorePlans = new RestorePlans(db, this.environmentId, this.#onListenerError);

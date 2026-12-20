@@ -76,8 +76,8 @@ export class ResourceStore extends ResourceCatalog {
   constructor(root: string, host: Orchestrator, db: Database) {
     super(db, host.environmentId);
     this.root = root;
-    this.assets = new AssetResolutionPipeline(this, host.readModel, db);
-    this.workspaceFiles = new WorkspaceFileAccess(root);
+    this.assets = new AssetResolutionPipeline(this, host.readModel, db, host);
+    this.workspaceFiles = new WorkspaceFileAccess(root, [host.drafts.root]);
     this.#host = host;
     for (const w of host.readModel.workspaces()) this.workspaceFiles.observe(w);
     host.onCommitted((events) => {
@@ -138,6 +138,31 @@ export class ResourceStore extends ResourceCatalog {
       throw error;
     }
     return upload;
+  }
+  /**
+   * Removes internal agent-staged uploads once published or abandoned.
+   * Deletes the DB row and registers `pending_resource_removals.staging` in ONE SQLite transaction before
+   * unlinking the disk file so a SIGKILL between DB and disk cleanup stays recoverable under A-01 sweep.
+   */
+  discardArtifactUploads(uploads: readonly ArtifactUpload[], actor: string): void {
+    if (this.#closed) return;
+    for (const upload of uploads) {
+      if (upload.environmentId !== this.environmentId) continue;
+      const owned = transaction(this.db, () => {
+        const res = this.db
+          .prepare("DELETE FROM artifact_uploads WHERE id=? AND environment_id=? AND actor_id=?")
+          .run(upload.uploadId, this.environmentId, actor);
+        if (Number(res.changes) > 0) {
+          recordPendingResourceRemovals(this.db, { staging: [upload.uploadId] });
+          return true;
+        }
+        return false;
+      });
+      if (!owned) continue;
+      const path = managed(this.root, "staging", upload.uploadId);
+      rmSync(path, { force: true });
+      clearPendingResourceRemovals(this.db, { staging: [upload.uploadId] });
+    }
   }
   #draftBytes(upload: ArtifactUpload, actor: string) {
     if (

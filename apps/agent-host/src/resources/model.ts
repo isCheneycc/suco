@@ -154,6 +154,121 @@ export class ResourceCatalog {
       .all(thread, this.environmentId)
       .map((r) => Artifact.parse(r));
   }
+  pinnedRevisionIds(threadId: string, artifactId: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT r.id revisionId, r.created_at, r.rowid
+         FROM resource_pins p
+         JOIN artifact_revisions r
+           ON r.id = json_extract(p.ref_json, '$.revisionId')
+          AND r.artifact_id = p.artifact_id
+          AND r.environment_id = p.environment_id
+         WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = ?3
+           AND p.owner_kind != 'turn_origin'
+         ORDER BY r.created_at DESC, r.rowid DESC`,
+      )
+      .all(this.environmentId, threadId, artifactId) as { revisionId: string }[];
+    return rows.map((r) => String(r.revisionId));
+  }
+  listAccessiblePage(
+    threadId: string,
+    limit: number,
+    offset: number,
+  ): {
+    items: Array<{
+      artifact: Artifact;
+      owned: boolean;
+      visibleRevisionId: string;
+      visibleUpdatedAt: number;
+    }>;
+    hasMore: boolean;
+  } {
+    const rows = this.db
+      .prepare(
+        `SELECT ${fields},
+                CASE WHEN a.thread_id = ?2 THEN 1 ELSE 0 END AS owned,
+                CASE WHEN a.thread_id = ?2 THEN a.head_revision_id ELSE (
+                  SELECT r.id
+                  FROM resource_pins p
+                  JOIN artifact_revisions r
+                    ON r.id = json_extract(p.ref_json, '$.revisionId')
+                   AND r.artifact_id = a.id
+                   AND r.environment_id = a.environment_id
+                  WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
+                    AND p.owner_kind != 'turn_origin'
+                  ORDER BY r.created_at DESC, r.rowid DESC
+                  LIMIT 1
+                ) END AS visibleRevisionId,
+                CASE WHEN a.thread_id = ?2 THEN a.updated_at ELSE (
+                  SELECT r.created_at
+                  FROM resource_pins p
+                  JOIN artifact_revisions r
+                    ON r.id = json_extract(p.ref_json, '$.revisionId')
+                   AND r.artifact_id = a.id
+                   AND r.environment_id = a.environment_id
+                  WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
+                    AND p.owner_kind != 'turn_origin'
+                  ORDER BY r.created_at DESC, r.rowid DESC
+                  LIMIT 1
+                ) END AS visibleUpdatedAt
+         FROM artifacts a
+         WHERE a.environment_id = ?1
+           AND (
+             a.thread_id = ?2
+             OR EXISTS(
+               SELECT 1 FROM resource_pins p
+               JOIN artifact_revisions r
+                 ON r.id = json_extract(p.ref_json, '$.revisionId')
+                AND r.artifact_id = a.id
+                AND r.environment_id = a.environment_id
+               WHERE p.environment_id = ?1 AND p.thread_id = ?2 AND p.artifact_id = a.id
+                 AND p.owner_kind != 'turn_origin'
+             )
+           )
+         ORDER BY visibleUpdatedAt DESC, a.id ASC
+         LIMIT ?3 OFFSET ?4`,
+      )
+      .all(this.environmentId, threadId, limit + 1, offset) as Array<
+      Record<string, unknown> & { owned: number; visibleRevisionId: string; visibleUpdatedAt: number }
+    >;
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    return {
+      items: page.map((row) => {
+        const { owned, visibleRevisionId, visibleUpdatedAt, ...artifactFields } = row;
+        return {
+          artifact: Artifact.parse(artifactFields),
+          owned: owned === 1,
+          visibleRevisionId: String(visibleRevisionId),
+          visibleUpdatedAt: Number(visibleUpdatedAt),
+        };
+      }),
+      hasMore,
+    };
+  }
+  turnArtifactRefs(threadId: string, turnId: string, limit = 32): ArtifactRef[] {
+    const rows = this.db
+      .prepare(
+        `SELECT a.id artifactId, r.id revisionId
+         FROM artifact_revisions r
+         JOIN artifacts a ON a.id=r.artifact_id AND a.environment_id=r.environment_id
+         WHERE a.environment_id=?1 AND a.thread_id=?2
+           AND (r.source_turn_id=?3 OR (r.parent_revision_id IS NULL AND a.turn_id=?3))
+         ORDER BY r.created_at DESC, r.rowid DESC`,
+      )
+      .all(this.environmentId, threadId, turnId) as { artifactId: string; revisionId: string }[];
+    const seen = new Set<string>();
+    const refs: ArtifactRef[] = [];
+    for (const row of rows) {
+      if (seen.has(row.artifactId)) continue;
+      seen.add(row.artifactId);
+      const artifact = this.artifact(row.artifactId);
+      const revision = this.revision(artifact.id, row.revisionId);
+      refs.push(reference(artifact, revision, this.manifest(revision.manifestId)));
+      if (refs.length >= limit) break;
+    }
+    return refs;
+  }
   artifact(id: string) {
     const row = this.db
       .prepare("SELECT " + fields + " FROM artifacts WHERE id=? AND environment_id=?")

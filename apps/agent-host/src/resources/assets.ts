@@ -16,10 +16,22 @@ import {
   normalizeDarwinPath,
   tryRealpath,
 } from "../files/resolveFile.ts";
+import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import type { Database } from "../storage/db.ts";
+import { inferArtifactKind, inferArtifactMime, payloadFingerprint, publishPreparedArtifact } from "./artifactImport.ts";
+import { matchesDirectoryIdentity } from "./sessionDrafts.ts";
 import type { ResourceStore } from "./store.ts";
-import { digestOf, inside, imageMime, ResourceIntegrityError } from "./files.ts";
+import {
+  AttachmentIsFolder,
+  AttachmentTooLarge,
+  digestOf,
+  inside,
+  imageMime,
+  readRegular,
+  ResourceIntegrityError,
+  safeName,
+} from "./files.ts";
 import { invalid, reference } from "./model.ts";
 
 type Resolved = Extract<ResolvedAssetItem, { kind: "resolved" }>;
@@ -40,10 +52,12 @@ export class AssetResolutionPipeline {
   readonly #store: ResourceStore;
   readonly #model: ReadModel;
   readonly #db: Database;
-  constructor(store: ResourceStore, model: ReadModel, db: Database) {
+  readonly #host?: Orchestrator;
+  constructor(store: ResourceStore, model: ReadModel, db: Database, host?: Orchestrator) {
     this.#store = store;
     this.#model = model;
     this.#db = db;
+    this.#host = host;
   }
   authorize(ref: ResourceRef): AuthorizedAsset {
     this.#store.read(ref);
@@ -116,6 +130,56 @@ export class AssetResolutionPipeline {
     }
     return refused;
   }
+  #ingestDraft(normalized: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    const host = this.#host;
+    if (!host) return refused;
+    const thread = this.#model.thread(ctx.threadId);
+    if (!thread || thread.archivedAt !== null) return refused;
+    const hit = host.drafts.resolvePath(ctx.threadId, normalized, { homeDir: ctx.homeDir });
+    if (!hit || hit.kind !== "file") return refused;
+    const pinnedDraftDir = hit.threadDir;
+    const storeRoot = normalizeDarwinPath(tryRealpath(this.#store.root));
+    const bytes = readRegular(hit.absolutePath, undefined, (real) => {
+      if (!matchesDirectoryIdentity(pinnedDraftDir)) {
+        throw new ResourceIntegrityError("session draft directory changed while reading");
+      }
+      const normReal = normalizeDarwinPath(real);
+      if (!inside(pinnedDraftDir.realpath, normReal) || inside(storeRoot, normReal)) {
+        throw new ResourceIntegrityError("draft file escaped allowed boundary");
+      }
+    });
+    const entryName = safeName(basename(hit.relativePath)).normalize("NFC");
+    const entryPath = ResourcePath.parse(entryName);
+    const mime = inferArtifactMime(bytes, entryPath);
+    const entry = { path: entryPath, mime, bytes };
+    const payload = {
+      title: entryPath,
+      kind: inferArtifactKind(entry, 1),
+      entryPath,
+      entries: [entry],
+    };
+    const digest = digestOf(bytes);
+    const actorId = `agent:${ctx.threadId}`;
+    const commandId = `suco:draft:ingest:${digestOf([ctx.threadId, ctx.turnId ?? "", hit.relativePath, digest].join("\0")).slice(0, 32)}`;
+    const identity = host.identity(actorId, {
+      source: "draft_ingest",
+      threadId: ctx.threadId,
+      turnId: ctx.turnId ?? null,
+      relativePath: hit.relativePath,
+      ...payloadFingerprint(payload),
+    });
+    const ref = publishPreparedArtifact(host, {
+      mode: "create",
+      threadId: ctx.threadId,
+      turnId: ctx.turnId ?? null,
+      commandId,
+      actorId,
+      identity,
+      payload,
+      checkExisting: true,
+    });
+    return this.authorize(ref);
+  }
   resolve(raw: string, ctx: Context): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
     const store = this.#store;
     const thread = this.#model.thread(ctx.threadId);
@@ -140,6 +204,9 @@ export class AssetResolutionPipeline {
         const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
         if (inside(storeRoot, normalized)) {
           return ctx.record ? this.#materialized(normalized) : refused;
+        }
+        if (this.#host?.drafts.containsPath(normalized, ctx.homeDir)) {
+          return ctx.record ? this.#ingestDraft(normalized, ctx) : refused;
         }
         if (!ctx.record && !loc.path.startsWith("~/")) return refused;
         files = store.workspaceFiles.bind(workspace);
@@ -195,6 +262,8 @@ export class AssetResolutionPipeline {
     } catch (error) {
       if (
         error instanceof ResourceIntegrityError ||
+        error instanceof AttachmentTooLarge ||
+        error instanceof AttachmentIsFolder ||
         ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")
       )
         return refused;

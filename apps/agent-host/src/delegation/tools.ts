@@ -1,6 +1,24 @@
-import { deliverableOf, parseAssetLocator } from "@suco/protocol";
+import {
+  assetIdentityOf,
+  ArtifactRef,
+  deliverableOf,
+  formatAssetUri,
+  parseAssetLocator,
+  ResourcePath,
+  type Artifact,
+} from "@suco/protocol";
 import { VisualDelivery } from "../harnesses/visualDelivery.ts";
+import { decodePreview } from "../files/workspaceFileAccess.ts";
+import {
+  ArtifactImportError,
+  INLINE_ARTIFACT_MAX_FILES,
+  prepareArtifactPayload,
+  publishPreparedArtifact,
+} from "../resources/artifactImport.ts";
+import { imageMime, ResourceIntegrityError } from "../resources/files.ts";
+import { reference } from "../resources/model.ts";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
 import {
   cutText,
   Effort,
@@ -85,6 +103,46 @@ const ReadArgs = z.strictObject({
   chunk: z.number().int().min(0).max(1_000_000).optional(),
 });
 const NoArgs = z.strictObject({});
+const ArtifactKindArg = z.enum(["html", "image", "file", "bundle"]);
+const InlineArtifactFileArg = z.strictObject({
+  path: z.string().min(1).max(512),
+  content: z.string(),
+  mime: z.string().min(1).max(200).optional(),
+});
+const PublishArtifactArgs = z.strictObject({
+  title: z.string().trim().min(1).max(255).optional(),
+  kind: ArtifactKindArg.optional(),
+  entryPath: z.string().min(1).max(512).optional(),
+  mime: z.string().min(1).max(200).optional(),
+  content: z.string().optional(),
+  files: z.array(InlineArtifactFileArg).min(1).max(INLINE_ARTIFACT_MAX_FILES).optional(),
+  path: z.string().min(1).max(4096).optional(),
+  dir: z.string().min(1).max(4096).optional(),
+  clientRequestId: z.string().min(1).max(200).optional(),
+});
+const ReviseArtifactArgs = z.strictObject({
+  artifactId: z.uuid(),
+  expectedHeadRevisionId: z.uuid().optional(),
+  entryPath: z.string().min(1).max(512).optional(),
+  mime: z.string().min(1).max(200).optional(),
+  content: z.string().optional(),
+  files: z.array(InlineArtifactFileArg).min(1).max(INLINE_ARTIFACT_MAX_FILES).optional(),
+  path: z.string().min(1).max(4096).optional(),
+  dir: z.string().min(1).max(4096).optional(),
+  clientRequestId: z.string().min(1).max(200).optional(),
+});
+const ReadArtifactArgs = z.strictObject({
+  artifactId: z.uuid().optional(),
+  revisionId: z.uuid().optional(),
+  filePath: z.string().min(1).max(512).optional(),
+  extractToDraft: z.boolean().optional(),
+  maxChars: z.number().int().min(1).max(200_000).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  offset: z.number().int().min(0).max(1_000_000).optional(),
+});
+
+const DEFAULT_READ_ARTIFACT_MAX_CHARS = 64_000;
+const DEFAULT_READ_ARTIFACT_LIST_LIMIT = 32;
 
 const STATIC_EXAMPLES: Record<string, string> = {
   task_followup: `{"taskId": "<taskId from delegate_task>", "message": "Also check the tests"}`,
@@ -93,6 +151,9 @@ const STATIC_EXAMPLES: Record<string, string> = {
   thread_read: `{"ids": ["r12", "r13"]}`,
   thread_read_chunk: `{"ids": ["r161"], "chunk": 3}`,
   report_to_parent: `{"message": "Findings: the login bug comes from the expired token check in src/auth.ts; fixed and tested.", "summary": "Login bug found and fixed"}`,
+  publish_artifact: `{"title": "Preview", "entryPath": "preview.html", "content": "<!doctype html><h1>Hello</h1>"}`,
+  revise_artifact: `{"artifactId": "<artifactId>", "content": "<!doctype html><h1>Updated</h1>"}`,
+  read_artifact: `{"artifactId": "<artifactId>"}`,
   capabilities: "{}",
 };
 
@@ -221,6 +282,143 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
         properties: { uri: { type: "string" } },
         required: ["uri"],
         additionalProperties: false,
+      },
+    },
+    {
+      name: "publish_artifact",
+      description:
+        "Publish a Suco-managed conversation artifact (HTML preview/prototype, generated image/chart, standalone report, or multi-file bundle) and get an immutable suco://artifact/... URI to link in your reply. Provide exactly one of content (inline text), files (inline multi-file bundle), path (single file in this conversation's draft folder or workspace), or dir (directory in this conversation's draft folder or a workspace subdirectory). " +
+        `Example: ${STATIC_EXAMPLES.publish_artifact}`,
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          title: { type: "string", description: "Short display name (defaults to the entry file or folder name)." },
+          kind: {
+            type: "string",
+            enum: ArtifactKindArg.options,
+            description: "Optional artifact kind; inferred from the entry file when omitted.",
+          },
+          entryPath: {
+            type: "string",
+            description: "Relative entry path inside the artifact (e.g. index.html or preview.html).",
+          },
+          mime: { type: "string", description: "Optional MIME type override for single-file artifacts." },
+          content: {
+            type: "string",
+            description:
+              "Inline UTF-8 text content (up to 512 KiB). Write larger or binary files to the draft folder and pass path.",
+          },
+          files: {
+            type: "array",
+            description: "Inline multi-file UTF-8 bundle (up to 64 files, 512 KiB total).",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["path", "content"],
+              properties: {
+                path: { type: "string" },
+                content: { type: "string" },
+                mime: { type: "string" },
+              },
+            },
+          },
+          path: {
+            type: "string",
+            description: "Single file inside this conversation's draft folder or bound workspace (up to 20 MiB).",
+          },
+          dir: {
+            type: "string",
+            description:
+              "Directory inside this conversation's draft folder or a bound workspace subdirectory (up to 256 files, 20 MiB total).",
+          },
+          clientRequestId: { type: "string", description: "Makes a retried call publish the artifact only once." },
+        },
+      },
+    },
+    {
+      name: "revise_artifact",
+      description:
+        "Publish a new revision of an artifact owned by this conversation. Provide exactly one of content, files, path, or dir. Returns the new revisionId and suco://artifact/... URI. " +
+        `Example: ${STATIC_EXAMPLES.revise_artifact}`,
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["artifactId"],
+        properties: {
+          artifactId: { type: "string", description: "Artifact id from publish_artifact or read_artifact." },
+          expectedHeadRevisionId: {
+            type: "string",
+            description: "Optional optimistic-concurrency guard: must match the current headRevisionId when provided.",
+          },
+          entryPath: { type: "string", description: "Relative entry path inside the revised artifact." },
+          mime: { type: "string", description: "Optional MIME type override for single-file revisions." },
+          content: { type: "string", description: "Inline UTF-8 text content (up to 512 KiB)." },
+          files: {
+            type: "array",
+            description: "Inline multi-file UTF-8 bundle (up to 64 files, 512 KiB total).",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["path", "content"],
+              properties: {
+                path: { type: "string" },
+                content: { type: "string" },
+                mime: { type: "string" },
+              },
+            },
+          },
+          path: { type: "string", description: "Single file inside this conversation's draft folder or workspace." },
+          dir: {
+            type: "string",
+            description: "Directory inside this conversation's draft folder or a workspace subdirectory.",
+          },
+          clientRequestId: { type: "string", description: "Makes a retried call create the revision only once." },
+        },
+      },
+    },
+    {
+      name: "read_artifact",
+      description:
+        "List artifacts owned by or pinned to this conversation (omit artifactId, paginated with limit/offset), or inspect one artifact's manifest and text content. Pass extractToDraft: true to copy all files of an artifact into a new unique subfolder of this conversation's draft folder for editing before calling revise_artifact. Returns headRevisionId as the latest revision visible to this conversation. " +
+        `Example: ${STATIC_EXAMPLES.read_artifact}`,
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          artifactId: {
+            type: "string",
+            description: "Omit to list artifacts owned by or pinned to this conversation.",
+          },
+          revisionId: {
+            type: "string",
+            description: "Specific revision id (defaults to the latest visible revision).",
+          },
+          filePath: { type: "string", description: "Member path to read (defaults to entryPath)." },
+          extractToDraft: {
+            type: "boolean",
+            description:
+              "Copy the artifact's files into a new unique folder inside this conversation's draft folder and return extractedDir.",
+          },
+          maxChars: {
+            type: "integer",
+            minimum: 1,
+            maximum: 200000,
+            description: `Maximum UTF-16 characters to return for text content (default ${DEFAULT_READ_ARTIFACT_MAX_CHARS}).`,
+          },
+          limit: {
+            type: "integer",
+            minimum: 1,
+            maximum: 100,
+            description: `List mode only (no artifactId): max items to return (default ${DEFAULT_READ_ARTIFACT_LIST_LIMIT}).`,
+          },
+          offset: {
+            type: "integer",
+            minimum: 0,
+            maximum: 1000000,
+            description: "List mode only (no artifactId): zero-based offset for pagination (default 0).",
+          },
+        },
       },
     },
     {
@@ -423,10 +621,14 @@ export class SucoTools {
    * session speaks as a guest of the thread (`invite_reply`, a message the user sent it for one turn).
    */
   instructions(thread: Thread, guest: ModelSelection | null = null): string {
+    const draftDir = this.#orchestrator.drafts.dirFor(thread.id);
     const lines = [
       "You are running inside Suco, a desktop app that runs multiple coding agent conversations side by side.",
       'Suco gives you MCP tools (server "suco").',
       "Use turn_assets to get URIs for screenshots and other tool images. Show images with ![description](suco://...) and files with [name](suco://...) on their own lines, using the exact URIs in deliverables. Use view_resource only to inspect pixels.",
+      `- For conversation deliverables that do not belong in the project repository (HTML previews/prototypes, generated images/charts, design demos, standalone reports or multi-file bundles): publish them with publish_artifact (or revise_artifact to update an existing one) and link the returned suco://... URI in your reply. Do not write them to the project repo, /tmp, or provider-private scratch directories unless the user explicitly asks for a specific path.`,
+      `- For small text/HTML/multi-file deliverables, pass content or files directly to publish_artifact / revise_artifact. When generating binary files, charts, screenshots, or large multi-file outputs on disk, stage temporary drafts under this conversation's draft folder (${draftDir}) and publish with publish_artifact (path or dir); Suco deletes this draft folder automatically when the conversation is deleted.`,
+      "- Use read_artifact to list or inspect this conversation's artifacts, or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact.",
     ];
     if (guest) {
       lines.push(
@@ -483,10 +685,24 @@ export class SucoTools {
         case "turn_assets": {
           parse(NoArgs, args ?? {}, name, snapshots);
           const turn = read.activeTurn(threadId) ?? read.latestTurn(threadId);
-          return {
-            deliverables: turn ? read.outputResources(threadId, { turnId: turn.id }, 32).map(deliverableOf) : [],
-          };
+          if (!turn) return { deliverables: [] };
+          const combined = new Map<string, ReturnType<typeof deliverableOf>>();
+          for (const ref of read.outputResources(threadId, { turnId: turn.id }, 32)) {
+            combined.set(assetIdentityOf(ref), deliverableOf(ref));
+          }
+          for (const ref of this.#orchestrator.resources.turnArtifactRefs(threadId, turn.id, 32)) {
+            if (combined.size >= 32) break;
+            const key = assetIdentityOf(ref);
+            if (!combined.has(key)) combined.set(key, deliverableOf(ref));
+          }
+          return { deliverables: [...combined.values()] };
         }
+        case "publish_artifact":
+          return this.#publishArtifact(thread, parse(PublishArtifactArgs, args, name, snapshots));
+        case "revise_artifact":
+          return this.#reviseArtifact(thread, parse(ReviseArtifactArgs, args, name, snapshots));
+        case "read_artifact":
+          return this.#readArtifact(thread, parse(ReadArtifactArgs, args, name, snapshots));
         case "view_resource": {
           const { uri } = parse(z.strictObject({ uri: z.string().max(8192) }), args, name, snapshots);
           const loc = parseAssetLocator(uri);
@@ -524,6 +740,314 @@ export class SucoTools {
       if (error instanceof CommandRejected) throw new ToolError(`${error.code}: ${error.message}`);
       throw error;
     }
+  }
+
+  #publishArtifact(thread: Thread, args: z.infer<typeof PublishArtifactArgs>) {
+    if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
+    const actorId = `agent:${thread.id}`;
+    const { clientRequestId, ...requestParams } = args;
+    const commandId = clientRequestId
+      ? `suco:mcp:artifact:create:${createHash("sha256").update(`${thread.id}\n${clientRequestId}`).digest("hex").slice(0, 32)}`
+      : `suco:mcp:artifact:create:${this.#newId()}`;
+    const identity = this.#orchestrator.identity(actorId, {
+      tool: "publish_artifact",
+      threadId: thread.id,
+      params: requestParams,
+    });
+    if (clientRequestId !== undefined) {
+      const previous = this.#orchestrator.rpcResult(commandId, identity);
+      if (previous !== undefined) return this.#artifactResult(ArtifactRef.parse(previous));
+    }
+    let payload;
+    try {
+      payload = prepareArtifactPayload(this.#orchestrator, thread, args);
+    } catch (error) {
+      if (error instanceof ArtifactImportError) throw new ToolError(error.message);
+      throw error;
+    }
+    const turn = this.#orchestrator.readModel.activeTurn(thread.id);
+    const ref = publishPreparedArtifact(this.#orchestrator, {
+      mode: "create",
+      threadId: thread.id,
+      turnId: turn?.id ?? null,
+      commandId,
+      actorId,
+      identity,
+      payload,
+      checkExisting: clientRequestId !== undefined,
+      onCleanupError: (error, uploadIds) => this.log("discarding staged artifact uploads failed", { uploadIds, error }),
+    });
+    return this.#artifactResult(ref);
+  }
+
+  #reviseArtifact(thread: Thread, args: z.infer<typeof ReviseArtifactArgs>) {
+    if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
+    let current: Artifact;
+    try {
+      current = this.#orchestrator.resources.artifact(args.artifactId);
+    } catch {
+      throw new ToolError(`artifact ${args.artifactId} not found or owned by another conversation`);
+    }
+    if (current.threadId !== thread.id) {
+      throw new ToolError(
+        `artifact ${args.artifactId} is owned by another conversation; use publish_artifact to create a new artifact in this conversation`,
+      );
+    }
+    const actorId = `agent:${thread.id}`;
+    const { clientRequestId, ...requestParams } = args;
+    const commandId = clientRequestId
+      ? `suco:mcp:artifact:revise:${createHash("sha256").update(`${thread.id}\n${args.artifactId}\n${clientRequestId}`).digest("hex").slice(0, 32)}`
+      : `suco:mcp:artifact:revise:${this.#newId()}`;
+    const identity = this.#orchestrator.identity(actorId, {
+      tool: "revise_artifact",
+      threadId: thread.id,
+      artifactId: current.id,
+      expectedHeadRevisionId: args.expectedHeadRevisionId ?? null,
+      params: requestParams,
+    });
+    if (clientRequestId !== undefined) {
+      const previous = this.#orchestrator.rpcResult(commandId, identity);
+      if (previous !== undefined) return this.#artifactResult(ArtifactRef.parse(previous), true);
+    }
+    let payload;
+    try {
+      payload = prepareArtifactPayload(this.#orchestrator, thread, {
+        ...args,
+        kind: current.kind,
+        title: current.title,
+      });
+    } catch (error) {
+      if (error instanceof ArtifactImportError) throw new ToolError(error.message);
+      throw error;
+    }
+    const turn = this.#orchestrator.readModel.activeTurn(thread.id);
+    const ref = publishPreparedArtifact(this.#orchestrator, {
+      mode: "revise",
+      artifactId: current.id,
+      expectedHeadRevisionId: args.expectedHeadRevisionId ?? current.headRevisionId,
+      sourceTurnId: turn?.id ?? null,
+      commandId,
+      actorId,
+      identity,
+      payload,
+      checkExisting: clientRequestId !== undefined,
+      onCleanupError: (error, uploadIds) => this.log("discarding staged artifact uploads failed", { uploadIds, error }),
+    });
+    return this.#artifactResult(ref, true);
+  }
+
+  #artifactResult(ref: ArtifactRef, includeParent = false) {
+    const resources = this.#orchestrator.resources;
+    const artifact = resources.artifact(ref.artifactId);
+    const revision = resources.revision(artifact.id, ref.revisionId);
+    const manifest = resources.manifest(revision.manifestId);
+    return {
+      artifactId: artifact.id,
+      revisionId: revision.id,
+      ...(includeParent ? { parentRevisionId: revision.parentRevisionId } : {}),
+      kind: artifact.kind,
+      title: artifact.title,
+      entryPath: manifest.entryPath,
+      mime: ref.mime,
+      size: manifest.totalSize,
+      uri: formatAssetUri(ref),
+      files: manifest.entries.map((entry) => ({
+        path: entry.path,
+        mime: entry.mime,
+        size: entry.size,
+        uri: formatAssetUri(reference(artifact, revision, manifest, entry.path)),
+      })),
+    };
+  }
+
+  #authorizeArtifactAccess(
+    thread: Thread,
+    artifact: Artifact,
+  ):
+    | { mode: "owner"; canRevise: true; visibleHeadRevisionId: string }
+    | { mode: "tree"; canRevise: false; visibleHeadRevisionId: string }
+    | { mode: "pinned"; canRevise: false; visibleHeadRevisionId: string; allowedRevisionIds: ReadonlySet<string> }
+    | null {
+    if (artifact.threadId === thread.id) {
+      return { mode: "owner", canRevise: true, visibleHeadRevisionId: artifact.headRevisionId };
+    }
+    const owner = this.#orchestrator.readModel.thread(artifact.threadId);
+    if (
+      owner &&
+      (owner.rootThreadId === thread.rootThreadId || this.#orchestrator.readModel.referencedThread(thread.id, owner.id))
+    ) {
+      return { mode: "tree", canRevise: false, visibleHeadRevisionId: artifact.headRevisionId };
+    }
+    const pinnedRevisions = this.#orchestrator.resources.pinnedRevisionIds(thread.id, artifact.id);
+    if (pinnedRevisions.length > 0) {
+      return {
+        mode: "pinned",
+        canRevise: false,
+        visibleHeadRevisionId: pinnedRevisions[0]!,
+        allowedRevisionIds: new Set(pinnedRevisions),
+      };
+    }
+    return null;
+  }
+
+  #readArtifact(thread: Thread, args: z.infer<typeof ReadArtifactArgs>) {
+    const resources = this.#orchestrator.resources;
+    const drafts = this.#orchestrator.drafts;
+    if (!args.artifactId) {
+      if (
+        args.revisionId !== undefined ||
+        args.filePath !== undefined ||
+        args.extractToDraft !== undefined ||
+        args.maxChars !== undefined
+      ) {
+        throw new ToolError(
+          `artifactId is required when passing revisionId, filePath, extractToDraft, or maxChars. Example: ${STATIC_EXAMPLES.read_artifact}`,
+        );
+      }
+      const limit = args.limit ?? DEFAULT_READ_ARTIFACT_LIST_LIMIT;
+      const offset = args.offset ?? 0;
+      const page = resources.listAccessiblePage(thread.id, limit, offset);
+      return {
+        draftDir: drafts.dirFor(thread.id),
+        limit,
+        offset,
+        hasMore: page.hasMore,
+        artifacts: page.items.map(({ artifact, owned, visibleRevisionId, visibleUpdatedAt }) => {
+          const rev = resources.revision(artifact.id, visibleRevisionId);
+          const manifest = resources.manifest(rev.manifestId);
+          const ref = reference(artifact, rev, manifest);
+          return {
+            artifactId: artifact.id,
+            title: artifact.title,
+            kind: artifact.kind,
+            ownerThreadId: artifact.threadId,
+            canRevise: owned,
+            headRevisionId: visibleRevisionId,
+            entryPath: manifest.entryPath,
+            mime: ref.mime,
+            size: manifest.totalSize,
+            filesCount: manifest.entries.length,
+            uri: formatAssetUri(ref),
+            updatedAt: visibleUpdatedAt,
+          };
+        }),
+      };
+    }
+
+    if (args.limit !== undefined || args.offset !== undefined) {
+      throw new ToolError("limit and offset are only valid when listing artifacts (omit artifactId)");
+    }
+
+    let artifact: Artifact;
+    try {
+      artifact = resources.artifact(args.artifactId);
+    } catch {
+      throw new ToolError(`artifact ${args.artifactId} not found or not accessible from this conversation`);
+    }
+    const access = this.#authorizeArtifactAccess(thread, artifact);
+    if (!access) {
+      throw new ToolError(`artifact ${args.artifactId} not found or not accessible from this conversation`);
+    }
+    const revisionId = args.revisionId ?? access.visibleHeadRevisionId;
+    if (access.mode === "pinned" && !access.allowedRevisionIds.has(revisionId)) {
+      throw new ToolError(`revision ${revisionId} not found or not accessible from this conversation`);
+    }
+    let revision;
+    try {
+      revision = resources.revision(artifact.id, revisionId);
+    } catch {
+      throw new ToolError(`revision ${revisionId} not found for artifact ${artifact.id}`);
+    }
+    const manifest = resources.manifest(revision.manifestId);
+    const entryRef = reference(artifact, revision, manifest);
+    // Validate full manifest + blob integrity before returning or extracting.
+    resources.read(entryRef);
+
+    let targetPath = manifest.entryPath;
+    if (args.filePath !== undefined) {
+      const parsed = ResourcePath.safeParse(
+        args.filePath
+          .trim()
+          .replace(/^(?:\.\/)+/, "")
+          .normalize("NFC"),
+      );
+      if (!parsed.success || !manifest.entries.some((e) => e.path === parsed.data)) {
+        throw new ToolError(`file ${JSON.stringify(args.filePath)} is not in artifact ${artifact.id}`);
+      }
+      targetPath = parsed.data;
+    }
+
+    const targetRef = reference(artifact, revision, manifest, targetPath);
+    const targetFile = resources.revisionFile(artifact.id, revision.id, targetPath);
+
+    let extractedDir: string | undefined;
+    let extractedEntryPath: string | undefined;
+    if (args.extractToDraft) {
+      if (thread.archivedAt !== null) throw new ToolError("this conversation is archived");
+      const filesToExtract = manifest.entries.map((entry) => ({
+        path: entry.path,
+        bytes: resources.revisionFile(artifact.id, revision.id, entry.path).bytes,
+      }));
+      try {
+        extractedDir = drafts.extractDraftTree(
+          thread.id,
+          `artifact-${artifact.id.slice(0, 8)}-${revision.id.slice(0, 8)}`,
+          filesToExtract,
+        );
+      } catch (error) {
+        if (error instanceof ResourceIntegrityError) throw new ToolError(error.message);
+        throw error;
+      }
+      extractedEntryPath = join(extractedDir, manifest.entryPath);
+    }
+
+    const files = manifest.entries.map((entry) => ({
+      path: entry.path,
+      mime: entry.mime,
+      size: entry.size,
+      uri: formatAssetUri(reference(artifact, revision, manifest, entry.path)),
+    }));
+    const base = {
+      artifactId: artifact.id,
+      revisionId: revision.id,
+      headRevisionId: access.visibleHeadRevisionId,
+      title: artifact.title,
+      kind: artifact.kind,
+      canRevise: access.canRevise,
+      entryPath: manifest.entryPath,
+      filePath: targetPath,
+      mime: targetRef.mime,
+      size: targetFile.bytes.length,
+      uri: formatAssetUri(targetRef),
+      files,
+      ...(extractedDir ? { extractedDir, extractedEntryPath } : {}),
+    };
+
+    if (imageMime(targetFile.bytes)) {
+      return {
+        ...base,
+        isBinary: true,
+        isImage: true,
+        note: "Image file; call view_resource with uri only if you need to inspect its pixels.",
+      };
+    }
+    const decoded = decodePreview(targetFile.bytes, targetFile.bytes.length);
+    if (decoded.binary) {
+      return {
+        ...base,
+        isBinary: true,
+        note: "Binary file; pass extractToDraft: true to copy it into this conversation's draft folder.",
+      };
+    }
+    const limit = args.maxChars ?? DEFAULT_READ_ARTIFACT_MAX_CHARS;
+    const truncated = decoded.truncated || decoded.text.length > limit;
+    return {
+      ...base,
+      isBinary: false,
+      truncated,
+      ...(decoded.truncated ? {} : { totalChars: decoded.text.length }),
+      content: decoded.text.length > limit ? decoded.text.slice(0, limit) : decoded.text,
+    };
   }
 
   async #delegate(thread: Thread, args: z.infer<typeof DelegateArgs>) {

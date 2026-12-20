@@ -1113,6 +1113,20 @@ test("files.resolve restricts external paths to a local bootstrap desktop while 
   }
   assert.deepEqual(await resolve(client, outside), { status: "outside_workspace", absolutePath: outside });
   assert.deepEqual(await resolve(client, "~/.ssh/id_rsa"), { status: "missing" });
+  assert.equal(
+    (
+      await dispatch(admin, {
+        type: "thread.sendMessage",
+        threadId: thread.id,
+        messageId: "m-ext",
+        text: `see ${outside}`,
+      })
+    ).type,
+    "response",
+  );
+  assert.deepEqual(await resolve(client, "outside.txt"), { status: "outside_workspace", absolutePath: outside });
+  assert.deepEqual(await resolve(remote, "outside.txt"), { status: "missing" });
+  assert.deepEqual(await resolve(admin, "outside.txt"), { status: "missing" });
 });
 
 test("resolveLocal distinguishes a filesystem error from changed bytes", async (t) => {
