@@ -51,13 +51,14 @@ impl Files {
         path: String,
         evidence: String,
         action: String,
+        line: Option<u32>,
     ) -> Result<Option<String>, String> {
         blocking(move || {
             let files: Vec<verified::Evidence> =
                 serde_json::from_str(&evidence).map_err(|e| e.to_string())?;
             let target = match action.as_str() {
                 "reveal" | "system" => path.clone(),
-                editor => verified::editor_url(editor, &path)?,
+                editor => verified::editor_url(editor, &path, line)?,
             };
             if let Some(reason) = verified::failure(&path, &files)? {
                 return Ok(Some(reason));
@@ -72,20 +73,47 @@ impl Files {
 
 async fn open_target(path: String, reveal: bool) -> Result<(), String> {
     blocking(move || {
-        let target = std::path::Path::new(&path);
-        if !target.is_absolute() {
-            return Err("expected an absolute path".to_string());
-        }
-        let info = target
-            .symlink_metadata()
-            .map_err(|error| format!("cannot locate target: {error}"))?;
-        if !(info.is_file() || info.is_dir()) {
-            return Err("expected a file or directory".to_string());
-        }
+        validate_open_target(&path, reveal)?;
         launch(&path, reveal)
     })
     .await
     .map_err(|error| format!("open task failed: {error}"))?
+}
+
+fn format_target_io_error(error: std::io::Error) -> String {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    ) {
+        format!("target not found: {error}")
+    } else {
+        format!("cannot access target: {error}")
+    }
+}
+
+fn validate_open_target(path: &str, reveal: bool) -> Result<(), String> {
+    let target = std::path::Path::new(path);
+    if !target.is_absolute() {
+        return Err("expected an absolute path".to_string());
+    }
+    let info = target.symlink_metadata().map_err(format_target_io_error)?;
+    if reveal {
+        if !(info.is_file() || info.is_dir() || info.is_symlink()) {
+            return Err("expected a file or directory".to_string());
+        }
+        return Ok(());
+    }
+    if info.is_symlink() {
+        let resolved = target.metadata().map_err(format_target_io_error)?;
+        if !(resolved.is_file() || resolved.is_dir()) {
+            return Err("expected a file or directory".to_string());
+        }
+        return Ok(());
+    }
+    if !(info.is_file() || info.is_dir()) {
+        return Err("expected a file or directory".to_string());
+    }
+    Ok(())
 }
 
 fn launch(target: &str, reveal: bool) -> Result<(), String> {
@@ -106,5 +134,45 @@ fn launch(target: &str, reveal: bool) -> Result<(), String> {
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn validate_open_target_handles_files_dirs_and_symlinks() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("suco-open-target-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("note.md");
+        fs::write(&file, b"hi").unwrap();
+        let file_link = dir.join("note-link.md");
+        let dir_link = dir.join("sub-link");
+        let broken_link = dir.join("broken-link.md");
+        symlink(&file, &file_link).unwrap();
+        symlink(dir.join("sub"), &dir_link).unwrap();
+        symlink(dir.join("missing.md"), &broken_link).unwrap();
+
+        assert!(validate_open_target(file.to_str().unwrap(), false).is_ok());
+        assert!(validate_open_target(file.to_str().unwrap(), true).is_ok());
+        assert!(validate_open_target(dir.join("sub").to_str().unwrap(), false).is_ok());
+        assert!(validate_open_target(dir.join("sub").to_str().unwrap(), true).is_ok());
+        assert!(validate_open_target(file_link.to_str().unwrap(), false).is_ok());
+        assert!(validate_open_target(file_link.to_str().unwrap(), true).is_ok());
+        assert!(validate_open_target(dir_link.to_str().unwrap(), false).is_ok());
+        assert!(validate_open_target(dir_link.to_str().unwrap(), true).is_ok());
+        assert!(validate_open_target(broken_link.to_str().unwrap(), true).is_ok());
+        assert!(validate_open_target(broken_link.to_str().unwrap(), false).is_err());
+        assert!(validate_open_target(dir.join("absent.md").to_str().unwrap(), true).is_err());
+        assert!(validate_open_target("relative/path.md", true).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,6 +1,5 @@
-import { batch, cleanup, Clipboard, computed, effect, List, type ListRef, signal, Text, untracked, View } from "nsh";
+import { batch, cleanup, computed, effect, List, type ListRef, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
-import { Menu as DesktopMenu } from "nsh/desktop";
 import type { Thread } from "@suco/protocol";
 import { Chevron, Hint, Icon, PressSurface, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
@@ -8,8 +7,6 @@ import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
-import { orchestration } from "../../stores/host.ts";
-import { showToast } from "../../stores/toast.ts";
 import {
   appendPage,
   initialTree,
@@ -25,23 +22,13 @@ import { rowDensity } from "../../stores/ui.ts";
 import { afterTreeSelection, type TreePlacement } from "../../stores/workbenchLayout.ts";
 import { panel, workbench, updateWorkbench } from "../../stores/workbenchState.ts";
 import { changesOf, readFailure } from "../changes/data.ts";
-import { workspaceAbsolutePath } from "../resources/registry.ts";
 import { FILE_CATEGORY_META, fileCategory } from "../session/fileLinks.ts";
+import { openFileTreeContextMenu } from "./fileMenu.ts";
 import { fileFocus, openFile } from "./openFile.ts";
 
 function failure(error: unknown): unknown {
   const failed = readFailure(error);
   return failed.forbidden ? deferredError("resources.reasons.resource_revoked") : failed.error;
-}
-
-function copyTreePath(value: string, relative: boolean) {
-  void Clipboard.writeText(value).then(
-    (result) => {
-      if (result === "failed") showToast(t("resources.copyFailed"), { tone: "error" });
-      else showToast(relative ? t("resources.copiedRelativePath") : t("resources.copiedPath"));
-    },
-    () => showToast(t("resources.copyFailed"), { tone: "error" }),
-  );
 }
 
 const tree = () => rowDensity("tree");
@@ -227,23 +214,13 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
             onContextMenu={(e) => {
               const item = row();
               if (item.kind !== "file" && item.kind !== "directory") return;
-              const abs = workspaceAbsolutePath(orchestration().workspaces.get(workspaceId)?.path, item.path);
-              void DesktopMenu.popup(
-                [
-                  {
-                    label: t("message.copyPath"),
-                    disabled: !abs,
-                    onSelect: () => {
-                      if (abs) copyTreePath(abs, false);
-                    },
-                  },
-                  {
-                    label: t("message.copyRelativePath"),
-                    onSelect: () => copyTreePath(item.path, true),
-                  },
-                ],
-                e.pagePosition,
-              );
+              openFileTreeContextMenu({
+                workspaceId,
+                kind: item.kind,
+                symlink: item.symlink,
+                repoPath: item.path,
+                pagePosition: e.pagePosition,
+              });
             }}
           >
             <PressSurface

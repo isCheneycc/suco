@@ -17,15 +17,26 @@ import {
   TooltipText,
 } from "../../components/index.ts";
 import { openFile } from "../workbench/openFile.ts";
+import { type SegmentedItem, WorkbenchSegmentedControl } from "../workbench/WorkbenchSubBar.tsx";
 import { draftDestination } from "../../stores/workbench.ts";
 import { ownerId } from "../../stores/workbenchState.ts";
 import { revealMain, showWorkbenchTab } from "../../layouts/panels.ts";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { uiEmphasis, uiText } from "../../platform/fonts.ts";
+import { uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
 import { describeFailure } from "../../services/host.ts";
 import { PatchView } from "./PatchView.tsx";
-import { CHANGE_STATUS, type ChangesScope, otherTouchers, scopeFiles, threadConflicts } from "../../stores/changes.ts";
+import {
+  CHANGE_STATUS,
+  type ChangesScope,
+  type ConflictGroup,
+  effectiveChangesScope,
+  otherTouchers,
+  overlapEntries,
+  type OverlapEntry,
+  scopeFiles,
+  threadConflicts,
+} from "../../stores/changes.ts";
 import { restoreNotes, clearNotes, type DiffNote, notesMarkdown, notesOf } from "../../stores/diffNotes.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import { rowDensity } from "../../stores/ui.ts";
@@ -33,13 +44,17 @@ import { showToast } from "../../stores/toast.ts";
 import { insertInComposer } from "../session/Composer.tsx";
 import { sendMessage } from "../session/actions.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
-import { captureChanges, changesOf, loadChanges, noteState, watchChanges } from "./data.ts";
-import { ConflictList } from "./ConflictNotice.tsx";
+import {
+  captureChanges,
+  changesOf,
+  changesScopeOf,
+  loadChanges,
+  noteState,
+  setChangesScope,
+  watchChanges,
+} from "./data.ts";
+import { OverlapSessions } from "./ConflictNotice.tsx";
 
-const SCOPES: readonly { id: ChangesScope; labelKey: "changes.scopeAll" | "changes.scopeThread" }[] = [
-  { id: "all", labelKey: "changes.scopeAll" },
-  { id: "thread", labelKey: "changes.scopeThread" },
-];
 const TONE_CLASS = {
   neutral: "text-muted-foreground",
   success: "text-success",
@@ -50,10 +65,8 @@ const TONE_CLASS = {
 const titleOf = (threadId: string) => orchestration().threads.get(threadId)?.title || untitledSession();
 
 // Kept while the panel shows other conversations or Tabs (going there and back keeps what was open).
-const scopes = signal<ReadonlyMap<string, ChangesScope>>(new Map());
 const openFiles = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map());
 
-const scopeOf = (threadId: string) => scopes().get(threadId) ?? "all";
 const isOpen = (threadId: string, path: string) => openFiles().get(threadId)?.has(path) ?? false;
 function toggleFile(threadId: string, path: string) {
   const next = new Set(openFiles().get(threadId) ?? []);
@@ -62,8 +75,8 @@ function toggleFile(threadId: string, path: string) {
 }
 
 /**
- * The Tab's tools on the right panel's one top bar (beside its close button): the scope (all files, or the ones this
- * conversation changed), how many files, and refresh.
+ * The Tab's tools on the right panel's one top bar (beside its close button): the scope (all files, this session's,
+ * and overlapping parallel edits when present), how many files, and refresh.
  */
 export function ChangesBarTools(props: { thread: Thread }) {
   const threadId = () => props.thread.id;
@@ -72,52 +85,67 @@ export function ChangesBarTools(props: { thread: Thread }) {
     const l = load();
     return l?.status === "ready" && l.changes.state === "ready" ? l.changes : null;
   };
-  const scope = () => scopeOf(threadId());
+  const conflicts = computed(() => threadConflicts(orchestration(), threadId(), Date.now()));
+  const hasOverlaps = () => conflicts().length > 0;
+  const scope = () => effectiveChangesScope(changesScopeOf(threadId()), hasOverlaps());
+  const items = (): SegmentedItem<ChangesScope>[] =>
+    hasOverlaps()
+      ? [
+          { id: "all", label: t("changes.scopeAllCompact") },
+          { id: "thread", label: t("changes.scopeThread") },
+          {
+            id: "overlap",
+            label: t("changes.scopeOverlap"),
+            badge: conflicts().length,
+            badgeTone: "warning",
+            accessibilityLabel: tp(
+              "changes.scopeOverlapA11y.one",
+              "changes.scopeOverlapA11y.other",
+              conflicts().length,
+            ),
+          },
+        ]
+      : [
+          { id: "all", label: t("changes.scopeAll") },
+          { id: "thread", label: t("changes.scopeThread") },
+        ];
   const refreshing = () => {
     const l = load();
     return l?.status === "loading" || (l?.status === "ready" && l.refreshing);
   };
+  const countText = () => {
+    const c = ready();
+    if (scope() === "overlap") {
+      return c
+        ? tp("changes.fileCountRatio.one", "changes.fileCountRatio.other", c.summary.total, {
+            mine: conflicts().length,
+          })
+        : tp("changes.fileCount.one", "changes.fileCount.other", conflicts().length);
+    }
+    if (!c) return null;
+    return scope() === "all"
+      ? tp("changes.fileCount.one", "changes.fileCount.other", c.summary.total)
+      : tp("changes.fileCountRatio.one", "changes.fileCountRatio.other", c.summary.total, {
+          mine: c.summary.mine,
+        });
+  };
   return (
     <>
-      <View
-        class="shrink-0 flex-row rounded-md bg-muted p-0.5"
-        role="radiogroup"
+      <WorkbenchSegmentedControl
+        items={items()}
+        value={scope()}
         accessibilityLabel={t("changes.scopeGroup")}
-      >
-        <Each of={SCOPES}>
-          {(s) => (
-            <BaseButton
-              accessibilityLabel={t(s().labelKey)}
-              selected={scope() === s().id}
-              onPress={() => scopes.set(new Map(scopes()).set(threadId(), s().id))}
-              class="group min-h-6 justify-center rounded px-2.5 selected:bg-card selected:shadow-sm"
-            >
-              <Text
-                class={`${uiText("xs")} text-muted-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
-              >
-                {t(s().labelKey)}
-              </Text>
-            </BaseButton>
-          )}
-        </Each>
-      </View>
+        onChange={(id) => setChangesScope(threadId(), id)}
+      />
       <View class="min-w-0 flex-1 flex-row items-center justify-end">
-        <If when={ready()}>
-          {(c) => (
-            <Text class={`min-w-0 line-clamp-1 ${uiText("xs")} tabular-nums text-faint`}>
-              {scope() === "all"
-                ? tp("changes.fileCount.one", "changes.fileCount.other", c().summary.total)
-                : tp("changes.fileCountRatio.one", "changes.fileCountRatio.other", c().summary.total, {
-                    mine: c().summary.mine,
-                  })}
-            </Text>
-          )}
+        <If when={countText()}>
+          {(label) => <Text class={`min-w-0 line-clamp-1 ${uiText("xs")} tabular-nums text-faint`}>{label()}</Text>}
         </If>
       </View>
       <IconButton
         icon="refresh"
         label={t("changes.refreshChanges")}
-        size="sm"
+        size="xs"
         tooltip
         tooltipPlacement="bottom"
         tooltipAlign="end"
@@ -128,7 +156,7 @@ export function ChangesBarTools(props: { thread: Thread }) {
   );
 }
 
-/** Under the right panel's top bar (its tools there: `ChangesBarTools`): parallel edits, the files, the notes. */
+/** Under the right panel's top bar (its tools there: `ChangesBarTools`): the files and the notes. */
 export function ChangesPanel(props: { thread: Thread }) {
   watchChanges(() => props.thread);
   const threadId = () => props.thread.id;
@@ -137,27 +165,37 @@ export function ChangesPanel(props: { thread: Thread }) {
     const l = load();
     return l?.status === "ready" && l.changes.state === "ready" ? l.changes : null;
   };
-  const scope = () => scopeOf(threadId());
+  const conflicts = computed(() => threadConflicts(orchestration(), threadId(), Date.now()));
+  const scope = () => effectiveChangesScope(changesScopeOf(threadId()), conflicts().length > 0);
   const shown = computed(() => {
     const changes = ready();
     return changes ? scopeFiles(changes.files, scope()) : [];
   });
-  const conflicts = computed(() => threadConflicts(orchestration(), threadId(), Date.now()));
+  const overlaps = computed(() => overlapEntries(conflicts(), ready()?.files ?? []));
   const conflictPaths = computed(() => new Set(conflicts().map((c) => c.path)));
 
   return (
     <View class="flex-1">
-      <If when={conflicts().length > 0}>
-        <ConflictList threadId={threadId()} groups={conflicts()} />
-      </If>
-      <ChangesBody thread={props.thread} files={shown()} conflictPaths={conflictPaths()} />
+      <ChangesBody
+        thread={props.thread}
+        scope={scope()}
+        files={shown()}
+        overlaps={overlaps()}
+        conflictPaths={conflictPaths()}
+      />
       <NotesBar threadId={threadId()} />
     </View>
   );
 }
 
 /** Loading, no project, not a repository, nothing changed, failed or not allowed, or the files. */
-function ChangesBody(props: { thread: Thread; files: ChangedFile[]; conflictPaths: ReadonlySet<string> }) {
+function ChangesBody(props: {
+  thread: Thread;
+  scope: ChangesScope;
+  files: ChangedFile[];
+  overlaps: OverlapEntry[];
+  conflictPaths: ReadonlySet<string>;
+}) {
   const threadId = () => props.thread.id;
   const load = () => changesOf(threadId());
   return (
@@ -191,54 +229,87 @@ function ChangesBody(props: { thread: Thread; files: ChangedFile[]; conflictPath
     >
       {(ready) => (
         <If
-          when={(() => {
-            const c = ready().changes;
-            return c.state === "ready" ? c : null;
-          })()}
+          when={props.scope === "overlap" && props.overlaps.length > 0}
           else={
-            <Hint
-              text={ready().changes.state === "noProject" ? t("changes.noProject") : t("changes.notGitRepo")}
-              class="px-4 py-6 text-center"
-            />
-          }
-        >
-          {(changes) => (
             <If
-              when={props.files.length > 0}
+              when={(() => {
+                const c = ready().changes;
+                return c.state === "ready" ? c : null;
+              })()}
               else={
                 <Hint
-                  text={
-                    changes().total === 0
-                      ? t("changes.emptyAll")
-                      : changes().summary.mine === 0
-                        ? t("changes.emptyThread")
-                        : t("changes.truncatedList", { shown: changes().files.length, total: changes().total })
-                  }
+                  text={ready().changes.state === "noProject" ? t("changes.noProject") : t("changes.notGitRepo")}
                   class="px-4 py-6 text-center"
                 />
               }
             >
-              <List
-                each={props.files}
-                keyExtractor={(f) => f.path}
-                estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
-                class="flex-1"
-                contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
-                footer={
-                  changes().truncated ? (
+              {(changes) => (
+                <If
+                  when={props.files.length > 0}
+                  else={
                     <Hint
-                      text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
-                      class={`px-4 py-3 text-center ${uiText("xs")}`}
+                      text={
+                        changes().total === 0
+                          ? t("changes.emptyAll")
+                          : changes().summary.mine === 0
+                            ? t("changes.emptyThread")
+                            : t("changes.truncatedList", { shown: changes().files.length, total: changes().total })
+                      }
+                      class="px-4 py-6 text-center"
                     />
-                  ) : undefined
+                  }
+                >
+                  <List
+                    each={props.files}
+                    keyExtractor={(f) => f.path}
+                    estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
+                    class="flex-1"
+                    contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+                    footer={
+                      changes().truncated ? (
+                        <Hint
+                          text={t("changes.truncatedList", { shown: changes().files.length, total: changes().total })}
+                          class={`px-4 py-3 text-center ${uiText("xs")}`}
+                        />
+                      ) : undefined
+                    }
+                  >
+                    {(file) => (
+                      <FileRow thread={props.thread} file={file()} conflicted={props.conflictPaths.has(file().path)} />
+                    )}
+                  </List>
+                </If>
+              )}
+            </If>
+          }
+        >
+          <List
+            each={props.overlaps}
+            keyExtractor={(entry) => entry.group.path}
+            estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2 + 24}
+            class="flex-1"
+            contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+          >
+            {(entry) => (
+              <If
+                when={entry().file}
+                else={
+                  <OverlapFallbackRow
+                    thread={props.thread}
+                    group={entry().group}
+                    showCleanStatus={(() => {
+                      const c = ready().changes;
+                      return c.state === "ready" && !c.truncated;
+                    })()}
+                  />
                 }
               >
                 {(file) => (
-                  <FileRow thread={props.thread} file={file()} conflicted={props.conflictPaths.has(file().path)} />
+                  <FileRow thread={props.thread} file={file()} conflicted overlapOthers={entry().group.others} />
                 )}
-              </List>
-            </If>
-          )}
+              </If>
+            )}
+          </List>
         </If>
       )}
     </If>
@@ -248,7 +319,12 @@ function ChangesBody(props: { thread: Thread; files: ChangedFile[]; conflictPath
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const folderOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
-function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean }) {
+function FileRow(props: {
+  thread: Thread;
+  file: ChangedFile;
+  conflicted: boolean;
+  overlapOthers?: readonly { threadId: string; touchedAt: number }[];
+}) {
   const file = () => props.file;
   const menuOpen = signal(false);
   const threadId = () => props.thread.id;
@@ -262,7 +338,7 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
   });
   const open = () => isOpen(threadId(), file().path);
   const status = () => CHANGE_STATUS[file().status];
-  const others = () => otherTouchers(file(), threadId(), orchestration());
+  const others = () => props.overlapOthers ?? otherTouchers(file(), threadId(), orchestration());
   const othersText = () =>
     others()
       .map((item) => t("changes.quotedTitle", { title: titleOf(item.threadId) }))
@@ -309,12 +385,12 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
                 </Text>
                 <Text class={`${uiText("xs")} ${TONE_CLASS[status().tone]}`}>{status().label}</Text>
                 <View class="flex-1" />
-                <If when={props.conflicted}>
+                <If when={props.conflicted && !props.overlapOthers}>
                   <View tooltip={<TooltipText text={t("changes.parallelEditTooltip", { others: othersText() })} />}>
                     <Icon name="warning" size={12} class="text-warning" />
                   </View>
                 </If>
-                <If when={!props.conflicted && others().length > 0}>
+                <If when={!props.conflicted && !props.overlapOthers && others().length > 0}>
                   <View tooltip={<TooltipText text={t("changes.alsoModifiedTooltip", { others: othersText() })} />}>
                     <Icon name="chat" size={12} class="text-faint" />
                   </View>
@@ -341,6 +417,13 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
             </View>
           </PressSurface>
         </View>
+        <If when={props.overlapOthers?.length ? props.overlapOthers : null}>
+          {(list) => (
+            <View class="pb-1.5 pl-7 pr-3">
+              <OverlapSessions others={list()} />
+            </View>
+          )}
+        </If>
         <View
           class={`absolute right-1 top-1 flex-row ${menuOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
           focusWithinStyle={{ opacity: 1 }}
@@ -359,6 +442,75 @@ function FileRow(props: { thread: Thread; file: ChangedFile; conflicted: boolean
           <PatchView thread={props.thread} file={file()} />
         </View>
       </If>
+    </View>
+  );
+}
+
+/** An overlapping file currently absent from the uncommitted Git list (e.g. already committed/reverted or non-Git). */
+function OverlapFallbackRow(props: { thread: Thread; group: ConflictGroup; showCleanStatus: boolean }) {
+  const menuOpen = signal(false);
+  const threadId = () => props.thread.id;
+  const path = () => props.group.path;
+  let lastPath = untracked(path);
+  effect(() => {
+    const nextPath = path();
+    if (nextPath === lastPath) return;
+    lastPath = nextPath;
+    untracked(() => menuOpen.set(false));
+  });
+  const othersText = () =>
+    props.group.others
+      .map((item) => t("changes.quotedTitle", { title: titleOf(item.threadId) }))
+      .join(t("changes.listSeparator"));
+  const label = () =>
+    [
+      path(),
+      ...(props.showCleanStatus ? [t("changes.noUncommittedDiff")] : []),
+      t("changes.parallelEditTooltip", { others: othersText() }),
+    ].join(", ");
+  return (
+    <View class="mx-2">
+      <View class="group rounded-lg hover:bg-accent" style={rowDensity("list").style}>
+        <View class="flex-row items-start pr-10">
+          <View class="h-8 w-7 items-center justify-center">
+            <Icon name="file" size={12} class="text-faint" />
+          </View>
+          <PressSurface
+            accessibilityLabel={label()}
+            onPress={(e) => {
+              openFile(threadId(), path(), e);
+            }}
+            class={`flex-1 rounded-lg py-[${rowDensity("list").padding}px]`}
+          >
+            <View class="min-w-0 flex-1 gap-0.5">
+              <View class="flex-row items-center gap-1.5">
+                <Text class={`line-clamp-1 min-w-0 shrink ${uiText("sm")} text-foreground`}>{basename(path())}</Text>
+                <If when={props.showCleanStatus}>
+                  <Text class={`${uiText("xs")} text-faint`}>{t("changes.noUncommittedDiff")}</Text>
+                </If>
+              </View>
+              <If when={folderOf(path()) !== ""}>
+                <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{folderOf(path())}</Text>
+              </If>
+            </View>
+          </PressSurface>
+        </View>
+        <View class="pb-1.5 pl-7 pr-3">
+          <OverlapSessions others={props.group.others} />
+        </View>
+        <View
+          class={`absolute right-1 top-1 flex-row ${menuOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
+          focusWithinStyle={{ opacity: 1 }}
+        >
+          <WorkspaceActionMenu
+            source={{ surface: "changes_list", workspaceId: props.thread.workspaceId }}
+            open={menuOpen()}
+            onOpenChange={menuOpen.set}
+            path={path()}
+            deleted={false}
+          />
+        </View>
+      </View>
     </View>
   );
 }
@@ -442,7 +594,6 @@ export function NotesBar(props: { threadId: string }) {
 }
 
 deviceCache.onClear(() => {
-  scopes.set(new Map());
   openFiles.set(new Map());
   sendingNotes.set(new Set());
 });

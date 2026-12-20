@@ -30,7 +30,7 @@ import { revealMain } from "../../layouts/panels.ts";
 import { currentPane } from "../session/panes.ts";
 import { markdownCopyText } from "../session/mentions.ts";
 import { insertInComposer } from "../session/Composer.tsx";
-import { cachedMarkdownDocument, markdownClasses, markdownStyles } from "../session/Message.tsx";
+import { cachedMarkdownDocument, markdownClasses } from "../session/Message.tsx";
 import { openDelegation, taskOfChild } from "../side/side.ts";
 import { openSideChat } from "../side/sideChat.ts";
 
@@ -358,14 +358,7 @@ export function MarkdownViewer(props: ViewerProps) {
           selection.set({ ...markdownQuote(props.text, text, start, copied()), bounds: pageBounds });
         }}
       >
-        <TextView
-          document={document()}
-          selectable
-          links="report"
-          classes={markdownClasses()}
-          styles={markdownStyles()}
-          class="text-foreground"
-        />
+        <TextView document={document()} selectable links="report" classes={markdownClasses()} class="text-foreground" />
       </View>
       <If when={selection()}>{(s) => <QuoteCapsule selection={s()} viewer={props} dismiss={dismiss} />}</If>
     </Scroll>

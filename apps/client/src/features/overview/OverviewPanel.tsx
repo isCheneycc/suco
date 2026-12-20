@@ -3,7 +3,7 @@
 // the Host and asked again when a turn of the thread ends or the repository's `.git` changes.
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
-import { cleanup, computed, effect, openUrl, reduceMotion, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, colorScheme, computed, effect, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
 import { AlertDialog, Button as BaseButton } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
@@ -13,7 +13,7 @@ import {
   type Thread,
   type Turn,
 } from "@suco/protocol";
-import { Chevron, Icon, ProviderIcon, Tag } from "../../components/index.ts";
+import { Chevron, DotMatrix, Icon, ProviderIcon, Tag } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
@@ -36,7 +36,7 @@ import {
 } from "../../stores/overview.ts";
 import { browseFiles } from "../workbench/openFile.ts";
 import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
-import { changesOf, loadChanges, watchChanges } from "../changes/data.ts";
+import { changesOf, clearOverlapScope, loadChanges, watchChanges } from "../changes/data.ts";
 import { showWorkbenchTab } from "../../layouts/panels.ts";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { Line, Section, tokens } from "./parts.tsx";
@@ -183,7 +183,7 @@ export function OverviewPanel(props: {
       <If when={unavailable() === null && models().length > 1}>
         <Section title={t("overview.modelsSection")} hint={partial() ? t("overview.partialHistoryNote") : undefined}>
           <View class="flex-row flex-wrap gap-2 pt-0.5">
-            <Each of={models()}>{(m) => <ModelAvatar model={m()} />}</Each>
+            <Each of={models()}>{(m) => <ModelAvatar model={m()} floating={props.maxHeight !== undefined} />}</Each>
           </View>
         </Section>
       </If>
@@ -471,6 +471,7 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
   };
   const open = () => {
     const sourceThreadId = props.threadId;
+    clearOverlapScope(sourceThreadId);
     props.onNavigate?.();
     showWorkbenchTab({ kind: "changes", sourceThreadId });
   };
@@ -623,9 +624,15 @@ function sameModelName(selection: ModelSelection): string {
 
 const avatarName = (s: ModelSelection) => `${providerDisplayName(s.provider, providers())} ${modelLabelOf(s)}`;
 
-/** One model as a round logo: the current one ringed, a running one circled by a turning dashed ring; details on
- * hover. */
-function ModelAvatar(props: { model: ParticipatingModel }) {
+/** Subtle elevated surface for the active model avatar, distinct from muted past participants. */
+const currentAvatarShadow = () =>
+  colorScheme() === "dark"
+    ? "inset 0 0 0 1px rgba(255, 255, 255, 0.18), 0 1px 3px rgba(0, 0, 0, 0.35)"
+    : "inset 0 0 0 1px rgba(28, 28, 28, 0.14), 0 1px 2px rgba(0, 0, 0, 0.06)";
+
+/** One model as a round logo: the current one elevated as a card, a running one marked by a bottom-right cutout
+ * micro-ring (`DotMatrix`); details on hover. */
+function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean }) {
   const m = () => props.model;
   const state = () =>
     m().running
@@ -663,26 +670,17 @@ function ModelAvatar(props: { model: ParticipatingModel }) {
           </Text>
         </View>
       }
-      class="h-9 w-9 items-center justify-center rounded-full bg-muted"
-      style={m().current ? { boxShadow: "inset 0 0 0 1.5px rgba(127, 127, 127, 0.55)" } : undefined}
+      class={`h-9 w-9 items-center justify-center rounded-full ${m().current ? "bg-card" : "bg-muted"}`}
+      style={m().current ? { boxShadow: currentAvatarShadow() } : undefined}
     >
       <ProviderIcon provider={m().selection.provider} size={20} />
       <If when={m().running}>
         <View
-          class="absolute -inset-[3px] rounded-full border-[1.5px] border-primary"
-          // With reduced motion the dashed ring stands still: it still says the model is at work.
-          style={
-            reduceMotion()
-              ? { borderStyle: "dashed" }
-              : {
-                  borderStyle: "dashed",
-                  animationName: "spin",
-                  animationDuration: "3s",
-                  animationIterationCount: "infinite",
-                  animationFrameRate: 30,
-                }
-          }
-        />
+          class={`absolute -bottom-[2px] -right-[2px] h-4 w-4 items-center justify-center rounded-full ${props.floating ? "bg-popover" : "bg-background"}`}
+          style={{ pointerEvents: "none" }}
+        >
+          <DotMatrix size={12} />
+        </View>
       </If>
     </View>
   );

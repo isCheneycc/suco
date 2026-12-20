@@ -6,7 +6,7 @@ import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { createWorkspaceWatches } from "../../stores/workspaceWatches.ts";
 import { CHANGES_CACHE_LIMIT, ProtectedLruOrder } from "../../stores/boundedCache.ts";
-import { LatestRequests, touchAffectsThread } from "../../stores/changes.ts";
+import { type ChangesScope, LatestRequests, touchAffectsThread } from "../../stores/changes.ts";
 import { forgetNotes, type NoteState } from "../../stores/diffNotes.ts";
 import { changeBindings, createDiffData } from "../../stores/diffData.ts";
 import {
@@ -197,6 +197,18 @@ export function watchChanges(thread: () => Thread | null): void {
 
 export const noteState = signal<NoteState>({ drafts: new Map(), editors: new Map() });
 
+// Kept while the panel shows other conversations or Tabs (going there and back keeps what was open).
+const scopes = signal<ReadonlyMap<string, ChangesScope>>(new Map());
+export const changesScopeOf = (threadId: string): ChangesScope => scopes().get(threadId) ?? "all";
+export function setChangesScope(threadId: string, scope: ChangesScope): void {
+  const next = new Map(untracked(scopes));
+  next.set(threadId, scope);
+  scopes.set(next);
+}
+export function clearOverlapScope(threadId: string): void {
+  if (untracked(scopes).get(threadId) === "overlap") setChangesScope(threadId, "all");
+}
+
 // The deleted thread may have no open view. Invalidate outside the per-view subscriptions,
 // including when reconnect replaces the entire projection and skips the deletion event.
 const bindings = changeBindings((id) => {
@@ -206,6 +218,8 @@ const bindings = changeBindings((id) => {
   const next = new Map(untracked(changesLoads));
   next.delete(id);
   changesLoads.set(next);
+  const nextScopes = new Map(untracked(scopes));
+  if (nextScopes.delete(id)) scopes.set(nextScopes);
   diffData.clear();
   noteState.set(forgetNotes(untracked(noteState), id));
 });
@@ -222,5 +236,6 @@ deviceCache.onClear(() => {
   cacheOrder.clear();
   diffData.clear();
   changesLoads.set(new Map());
+  scopes.set(new Map());
   noteState.set({ drafts: new Map(), editors: new Map() });
 });

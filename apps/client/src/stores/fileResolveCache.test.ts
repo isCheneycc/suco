@@ -84,6 +84,32 @@ test("R1-2: never caches missing or ambiguous results and expires resolved resul
     { status: "resolved", repoPath: "a/dup.ts", absolutePath: "/ws/a/dup.ts" },
   );
   assert.equal(calls, 5);
+
+  // Outside-workspace resolutions are never cached so external path/symlink checks stay fresh.
+  const external: FileResolution = { status: "outside_workspace", absolutePath: "/Users/alice/notes.md" };
+  assert.deepEqual(
+    await cache.resolve(
+      "k:ext",
+      async () => {
+        calls++;
+        return external;
+      },
+      () => true,
+    ),
+    external,
+  );
+  assert.deepEqual(
+    await cache.resolve(
+      "k:ext",
+      async () => {
+        calls++;
+        return { status: "missing" };
+      },
+      () => true,
+    ),
+    { status: "missing" },
+  );
+  assert.equal(calls, 7);
 });
 
 test("a shared failed resolution preserves the error and allows an immediate retry", async () => {

@@ -28,6 +28,7 @@ const actionSize = {
 export function ResourceActionMenu(props: {
   resource: ResourceRef;
   surface: ResourceTarget["surface"];
+  size?: IconButtonSize;
   deleted?: boolean;
   live?: ResourceTarget["live"];
   open?: boolean;
@@ -52,7 +53,7 @@ export function ResourceActionMenu(props: {
       icon="more"
       tooltip
       busy={busy()}
-      size={actionSize[props.surface]}
+      size={props.size ?? actionSize[props.surface]}
       align="end"
       placement={preview() ? "top" : "bottom"}
       open={props.open}

@@ -14,9 +14,9 @@ export interface FileResolveCache {
 }
 
 /**
- * Short-lived cache for `files.resolve` results.
- * Never caches `missing` or `ambiguous` so newly created or disambiguated files in non-git,
- * scratch, or background child workspaces are immediately visible on the next click.
+ * Short-lived cache for workspace `files.resolve` results.
+ * Never caches `missing`, `ambiguous`, or `outside_workspace` so newly created files, disambiguation changes,
+ * and external path / symlink checks always re-verify with the Host.
  */
 export function createFileResolveCache(
   options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {},
@@ -43,7 +43,7 @@ export function createFileResolveCache(
         if (pending) return pending;
       }
       const req = fetcher().then((result) => {
-        if (canCache() && (result.status === "resolved" || result.status === "outside_workspace")) {
+        if (canCache() && result.status === "resolved") {
           cache.delete(key);
           cache.set(key, { value: result, expiresAt: now() + ttlMs });
           if (cache.size > maxEntries) cache.delete(cache.keys().next().value!);

@@ -11,8 +11,14 @@ import {
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { tr } from "./i18n.ts";
 
-/** `all`: every uncommitted file of the folder; `thread`: those the open conversation changed. */
-export type ChangesScope = "all" | "thread";
+/** `all`: every uncommitted file of the folder; `thread`: those the open conversation changed; `overlap`: files
+ * modified in parallel with another active conversation. */
+export type ChangesScope = "all" | "thread" | "overlap";
+
+/** Falls back to `all` when `overlap` is selected after all parallel edits have cleared or expired. */
+export function effectiveChangesScope(scope: ChangesScope, hasOverlaps: boolean): ChangesScope {
+  return scope === "overlap" && !hasOverlaps ? "all" : scope;
+}
 
 export function touchAffectsThread(
   threadId: string,
@@ -74,7 +80,19 @@ export const CHANGE_STATUS: Record<ChangedFileStatus, { readonly label: string; 
 
 /** `thread`: the files the conversation the changes were read for changed (`mine`, kept by the Host). */
 export function scopeFiles(files: readonly ChangedFile[], scope: ChangesScope): ChangedFile[] {
-  return scope === "all" ? [...files] : files.filter((f) => f.mine);
+  return scope === "thread" ? files.filter((f) => f.mine) : [...files];
+}
+
+/** An overlapping file from `threadConflicts`, paired with its live Git entry when present in the changes list. */
+export interface OverlapEntry {
+  readonly group: ConflictGroup;
+  readonly file: ChangedFile | null;
+}
+
+/** Joins parallel-edit groups (preserving latest-first order) with matching uncommitted Git files when available. */
+export function overlapEntries(groups: readonly ConflictGroup[], files: readonly ChangedFile[]): OverlapEntry[] {
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  return groups.map((group) => ({ group, file: byPath.get(group.path) ?? null }));
 }
 
 /** The other conversations that changed a file and are still there, latest first. */

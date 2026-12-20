@@ -27,6 +27,7 @@ import { readFailure } from "../changes/data.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { MarkdownViewer, QuoteCapsule, type Selection, SourceViewer, TableViewer } from "./FileViewers.tsx";
 import { revokeFile } from "./openFile.ts";
+import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
 
 type Grant = NonNullable<RpcResult<"preview.openFile">>;
 type Position = { page: number; total: number; zoom: number };
@@ -164,7 +165,9 @@ export function MediaViewer(props: Props) {
   });
   const failureTitle = () => (error()?.forbidden ? t("workbench.noAccessFile") : t("workbench.cannotPreview"));
   const title = () => grant()?.name ?? (tab.kind === "external" ? tab.name : resource ? resourceName(resource) : "");
-  const mode = signal(("manualMode" in tab && tab.manualMode) || "preview");
+  const mode = signal<"preview" | "source">(
+    "manualMode" in tab && (tab.manualMode === "source" || tab.manualMode === "diff") ? "source" : "preview",
+  );
   const markdown = () => /\.(md|markdown)$/i.test(title());
   const table = () => /\.[ct]sv$/i.test(title());
   const restart = () => {
@@ -172,39 +175,27 @@ export function MediaViewer(props: Props) {
     restarting.set(true);
     retry();
   };
+  const modeItems = () =>
+    (["preview", "source"] as const).map((id) => ({
+      id,
+      label: id === "source" ? t("workbench.source") : markdown() ? t("workbench.preview") : t("workbench.table"),
+    }));
   return (
     <View class="flex-1">
       <If when={props.standalone}>
-        <View class="h-8 shrink-0 flex-row items-center gap-1 border-b border-border px-1.5">
+        <WorkbenchSubBar class="gap-1.5">
           <View class="min-w-0 flex-1" tooltip={<TooltipText text={title()} />}>
             <Text class="line-clamp-1 text-xs text-muted-foreground">{title()}</Text>
           </View>
           <If when={grant()?.kind === "text" && (markdown() || table())}>
-            <View class="flex-row rounded-md bg-muted p-0.5">
-              <Each of={["preview", "source"] as const}>
-                {(id) => {
-                  const label = () =>
-                    id() === "source"
-                      ? t("workbench.source")
-                      : markdown()
-                        ? t("workbench.preview")
-                        : t("workbench.table");
-                  return (
-                    <PressSurface
-                      accessibilityLabel={label()}
-                      selected={mode() === id()}
-                      class="h-5 justify-center rounded px-1.5 selected:bg-card"
-                      onPress={() => {
-                        mode.set(id());
-                        updateWorkbench((s) => saveFileMode(s, tab.id, id()));
-                      }}
-                    >
-                      <Text class="text-xs text-foreground">{label()}</Text>
-                    </PressSurface>
-                  );
-                }}
-              </Each>
-            </View>
+            <WorkbenchSegmentedControl
+              items={modeItems()}
+              value={mode()}
+              onChange={(id) => {
+                mode.set(id);
+                updateWorkbench((s) => saveFileMode(s, tab.id, id));
+              }}
+            />
           </If>
           <IconButton icon="refresh" label={t("workbench.refreshFile")} size="xs" tooltip onPress={retry} />
           <If when={resource}>
@@ -221,12 +212,13 @@ export function MediaViewer(props: Props) {
                   resource={r()}
                   deleted={missing()}
                   live={live()}
+                  size="xs"
                   surface={"key" in tab && tab.tool ? "tool_file" : "message_file"}
                 />
               );
             }}
           </If>
-        </View>
+        </WorkbenchSubBar>
       </If>
       <If when={error()}>
         {(e) => (

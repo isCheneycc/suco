@@ -31,12 +31,31 @@ export function editorUrl(editor: Exclude<Editor, "system">, path: string, line?
 }
 
 const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const isMissingTarget = (error: unknown) => /target not found|does not exist|No such file|ENOENT/i.test(reason(error));
 
 /** Opens a file or folder with the app macOS gives it (Finder for a folder); says so when it cannot. */
 export function openWithSystem(path: string): void {
-  Files.open(path).catch((error: unknown) =>
-    showToast(t("editor.openFailed", { error: reason(error) }), { tone: "error" }),
-  );
+  Files.open(path).catch((error: unknown) => {
+    const why = isMissingTarget(error) ? t("resources.reasons.resource_missing") : reason(error);
+    showToast(t("editor.openFailed", { error: why }), { tone: "error" });
+  });
+}
+
+/** Selects an existing file, directory, or symlink in Finder; reports a localized error when unavailable. */
+export async function revealInFinder(path: string, base: string | null = null): Promise<void> {
+  const absolute = resolveEditorPath(path, base);
+  if (absolute === null) {
+    showToast(t("resources.revealFailed", { reason: t("resources.reasons.workspace_unavailable") }), {
+      tone: "error",
+    });
+    return;
+  }
+  try {
+    await Files.reveal(absolute);
+  } catch (error) {
+    const why = isMissingTarget(error) ? t("resources.reasons.resource_missing") : reason(error);
+    showToast(t("resources.revealFailed", { reason: why }), { tone: "error" });
+  }
 }
 
 /** `path` absolute, or relative to `base` (the thread's folder); a relative path without a base cannot open. */
@@ -52,7 +71,7 @@ export async function openInEditor(
     return;
   }
   const editor = orchestration().settings.editor;
-  if (evidence !== undefined) return Files.openResource(absolute, evidence, editor);
+  if (evidence !== undefined) return Files.openResource(absolute, evidence, editor, line ?? null);
   try {
     if (editor === "system") {
       await Files.open(absolute);
@@ -60,7 +79,11 @@ export async function openInEditor(
     }
     const { opened } = await openUrl(editorUrl(editor, absolute, line));
     if (!opened) showToast(t("editor.appNotFound", { editor: editorName(editor) }), { tone: "error" });
-  } catch {
+  } catch (error) {
+    if (editor === "system" && isMissingTarget(error)) {
+      showToast(t("resources.openFailed", { reason: t("resources.reasons.resource_missing") }), { tone: "error" });
+      return;
+    }
     showToast(t("editor.systemFailed"), { tone: "error" });
   }
 }

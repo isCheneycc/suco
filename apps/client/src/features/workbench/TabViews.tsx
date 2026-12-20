@@ -1,9 +1,10 @@
-import { untracked, View } from "nsh";
+import { untracked } from "nsh";
 import { orchestration } from "../../stores/host.ts";
 import { ChangesBarTools, ChangesPanel } from "../changes/ChangesPanel.tsx";
 import { DelegationsPanel } from "../delegations/DelegationsPanel.tsx";
 import { SideChatPanel, SideThreadPanel } from "../side/SideThreadPanel.tsx";
 import type { ViewContext } from "./registry.ts";
+import { WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
 
 export function renderDelegations({ owner, tab }: ViewContext) {
   const initial = untracked(tab);
@@ -30,9 +31,9 @@ export function renderChanges({ tab }: ViewContext) {
     <If when={orchestration().threads.get(tab().sourceThreadId)}>
       {(thread) => (
         <>
-          <View class="h-8 flex-row items-center gap-2 border-b border-border px-2">
+          <WorkbenchSubBar>
             <ChangesBarTools thread={thread()} />
-          </View>
+          </WorkbenchSubBar>
           <ChangesPanel thread={thread()} />
         </>
       )}

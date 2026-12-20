@@ -26,6 +26,7 @@ import { FileTree } from "./FileTree.tsx";
 import { MarkdownViewer, SourceViewer, TableViewer } from "./FileViewers.tsx";
 import { fileFocus } from "./openFile.ts";
 import type { ViewContext } from "./registry.ts";
+import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
 
 type Body = Extract<RpcResult<"files.read">, { revision: string }>;
 type Failure = ReturnType<typeof readFailure>;
@@ -470,7 +471,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
         if (bounds.size.width > 0) width.set(bounds.size.width);
       }}
     >
-      <View class="h-8 shrink-0 flex-row items-center gap-1 border-b border-border px-1.5">
+      <WorkbenchSubBar class="gap-1.5">
         <IconButton
           icon="sidebar"
           size="xs"
@@ -493,23 +494,14 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
           <Text class={`line-clamp-1 ${uiText(12)} text-muted-foreground`}>{path()}</Text>
         </View>
         <If when={segments().length > 1}>
-          <View class="flex-row rounded-md bg-muted p-0.5">
-            <Each of={segments()} key={(s) => s.id}>
-              {(s) => (
-                <PressSurface
-                  selected={s().id === (mode() === "diff" && !diff() ? "source" : mode())}
-                  accessibilityLabel={s().label}
-                  onPress={() => {
-                    mode.set(s().id);
-                    updateWorkbench((w) => saveFileMode(w, id(), s().id));
-                  }}
-                  class="h-5 justify-center rounded px-1.5 selected:bg-card"
-                >
-                  <Text class={`${uiText(12)} text-foreground`}>{s().label}</Text>
-                </PressSurface>
-              )}
-            </Each>
-          </View>
+          <WorkbenchSegmentedControl
+            items={segments()}
+            value={mode() === "diff" && !diff() ? "source" : mode()}
+            onChange={(next) => {
+              mode.set(next);
+              updateWorkbench((w) => saveFileMode(w, id(), next));
+            }}
+          />
         </If>
         <IconButton icon="refresh" label={t("workbench.refreshFile")} size="xs" tooltip onPress={refresh} />
         <ResourceActionMenu
@@ -522,7 +514,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
           }
           deleted={state().status === "missing"}
         />
-      </View>
+      </WorkbenchSubBar>
       <View class="relative flex-1 flex-row overflow-hidden">
         <If when={tree() && placement() === "split"}>
           <View class="w-[184px] border-r border-border">

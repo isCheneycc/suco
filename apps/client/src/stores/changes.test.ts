@@ -3,8 +3,10 @@ import { describe, test } from "node:test";
 import { type ChangedFile, FILE_CONFLICT_SHOW_MS, type FileConflict } from "@suco/protocol";
 import {
   diffRows,
+  effectiveChangesScope,
   LatestRequests,
   otherTouchers,
+  overlapEntries,
   patchLines,
   quoteLines,
   scopeFiles,
@@ -97,6 +99,28 @@ describe("changes Tab", () => {
     );
     const archivedC = state([conflict("a", "c", "x.ts", now)], ["c"]);
     assert.deepEqual(threadConflicts(archivedC, "a", now), [], "an archived other conversation is not shown");
+  });
+
+  test("overlap scope falls back to all when overlaps clear, and overlapEntries joins live Git entries without dropping clean files", () => {
+    assert.equal(effectiveChangesScope("overlap", true), "overlap");
+    assert.equal(effectiveChangesScope("overlap", false), "all");
+    assert.equal(effectiveChangesScope("thread", false), "thread");
+    assert.equal(effectiveChangesScope("all", false), "all");
+
+    const now = 10 * FILE_CONFLICT_SHOW_MS;
+    const groups = threadConflicts(
+      state([conflict("a", "b", "dirty.ts", now - 5), conflict("a", "c", "clean.ts", now - 1)]),
+      "a",
+      now,
+    );
+    const entries = overlapEntries(groups, [file("dirty.ts", ["a", "b"], true), file("unrelated.ts", ["a"], true)]);
+    assert.deepEqual(
+      entries.map((e) => [e.group.path, e.file?.path ?? null, e.group.others.map((o) => o.threadId)]),
+      [
+        ["clean.ts", null, ["c"]],
+        ["dirty.ts", "dirty.ts", ["b"]],
+      ],
+    );
   });
 
   test("parallel edits follow the stream: added, told, and gone with their conversation or project", () => {

@@ -51,6 +51,7 @@ import {
 } from "./view.ts";
 import { PromoteToggle } from "../threads/PromoteToggle.tsx";
 import { openDelegation } from "../side/side.ts";
+import { WorkbenchSegmentedControl } from "../workbench/WorkbenchSubBar.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 
 const FILTERS: readonly DelegationFilter[] = ["all", "running", "failed", "chatted"];
@@ -191,28 +192,12 @@ function Toolbar() {
         </Each>
       </View>
       <View class="flex-row items-center justify-between">
-        <View
-          class="flex-row rounded-md bg-muted p-0.5"
-          role="radiogroup"
+        <WorkbenchSegmentedControl
+          items={GROUPINGS.map((g) => ({ id: g, label: groupingLabel(g) }))}
+          value={grouping()}
           accessibilityLabel={t("delegations.groupingGroupA11y")}
-        >
-          <Each of={GROUPINGS}>
-            {(g) => (
-              <BaseButton
-                accessibilityLabel={groupingLabel(g())}
-                selected={grouping() === g()}
-                onPress={() => setGrouping(g())}
-                class="group min-h-6 justify-center rounded px-2.5 selected:bg-card selected:shadow-sm"
-              >
-                <Text
-                  class={`${uiText("xs")} text-muted-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
-                >
-                  {groupingLabel(g())}
-                </Text>
-              </BaseButton>
-            )}
-          </Each>
-        </View>
+          onChange={setGrouping}
+        />
         <BaseButton
           accessibilityLabel={t("delegations.sortA11y", { sort: sortLabel(sort()) })}
           onPress={() => setSort(sort() === "newest" ? "oldest" : "newest")}

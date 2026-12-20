@@ -75,9 +75,9 @@ export async function retryResource(target: ResourceTarget) {
 }
 
 const local = {
-  reveal: (path: string, proof: string) => Files.openResource(path, proof, "reveal"),
-  open: (path: string, proof: string) => Files.openResource(path, proof, "system"),
-  open_editor: (path: string, proof: string) => openInEditor(path, null, undefined, proof),
+  reveal: (path: string, proof: string) => Files.openResource(path, proof, "reveal", null),
+  open: (path: string, proof: string) => Files.openResource(path, proof, "system", null),
+  open_editor: (path: string, proof: string, line?: number) => openInEditor(path, null, line, proof),
 };
 
 // Preview is reserved for the embedder. Every other protocol action must have a
@@ -97,7 +97,15 @@ async function download({ ref, live }: ResourceTarget, valid: () => boolean) {
 }
 
 // Always resolve again on selection. An old menu cannot carry an enabled action across a disconnect or a new grant.
-export async function executeResourceAction(target: ResourceTarget, id: ExecutableAction) {
+export async function executeResourceAction(
+  target: ResourceTarget,
+  id: ExecutableAction,
+  options?: { retryLocal?: boolean; line?: number },
+) {
+  if (options?.retryLocal && canRetryResource(target)) {
+    const retrySession = connection.resourceSession();
+    if (retrySession) failures.set(updateLocalFailures(failures(), retrySession.identity, target.ref, null));
+  }
   const action = actionsFor(target).find((item) => item.id === id);
   const fail = (why: string) =>
     showToast(
@@ -146,7 +154,10 @@ export async function executeResourceAction(target: ResourceTarget, id: Executab
         return;
       }
       if (!actionsFor(target).some((item) => item.id === id && item.enabled)) return;
-      const reason = await local[action.intent](result.path, JSON.stringify(result.files));
+      const reason =
+        action.intent === "open_editor"
+          ? await local.open_editor(result.path, JSON.stringify(result.files), options?.line)
+          : await local[action.intent](result.path, JSON.stringify(result.files));
       if (reason !== null && valid()) {
         const code = LocalResourceFailure.safeParse(reason);
         rejectLocal(code.success ? code.data : "resource_io_error");

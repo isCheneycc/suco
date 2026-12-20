@@ -102,7 +102,7 @@ pub fn failure(path: &str, files: &[Evidence]) -> Result<Option<String>, String>
     }
 }
 
-pub fn editor_url(editor: &str, path: &str) -> Result<String, String> {
+pub fn editor_url(editor: &str, path: &str, line: Option<u32>) -> Result<String, String> {
     if !matches!(editor, "vscode" | "cursor" | "zed") {
         return Err("invalid editor".into());
     }
@@ -113,6 +113,10 @@ pub fn editor_url(editor: &str, path: &str) -> Result<String, String> {
         } else {
             url.push_str(&format!("%{byte:02X}"));
         }
+    }
+    if let Some(line) = line {
+        url.push(':');
+        url.push_str(&line.to_string());
     }
     Ok(url)
 }
@@ -168,7 +172,8 @@ mod tests {
             read_only: false,
         }];
         assert_eq!(failure(path, &proof).unwrap(), None);
-        assert!(editor_url("zed", path).unwrap().ends_with("/a%20%23.txt"));
+        assert!(editor_url("zed", path, None).unwrap().ends_with("/a%20%23.txt"));
+        assert!(editor_url("vscode", path, Some(42)).unwrap().ends_with("/a%20%23.txt:42"));
         fs::write(&file, b"def").unwrap();
         assert_eq!(
             failure(path, &proof).unwrap().as_deref(),

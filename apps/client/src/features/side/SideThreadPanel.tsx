@@ -13,6 +13,7 @@ import { activePane, focusPane } from "../session/panes.ts";
 import { hasUploadingAttachments } from "../session/ComposerAttachments.tsx";
 import { SessionBody } from "../session/SessionView.tsx";
 import { setPromoted } from "../threads/actions.ts";
+import { WorkbenchSubBar } from "../workbench/WorkbenchSubBar.tsx";
 import { t } from "../../platform/i18n.ts";
 import { backToDelegations, openDelegation, sideNeighbors, taskOfChild } from "./side.ts";
 import { bringBackToMain, promoteSideChat } from "./sideChat.ts";
@@ -40,14 +41,14 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
         if (untracked(visible)) activePane.set("side");
       }}
     >
-      <View class="h-8 flex-row items-center gap-0.5 border-b border-border px-1.5">
+      <WorkbenchSubBar class="gap-1.5">
         <BaseButton
           accessibilityLabel={t("side.backToDelegations")}
           onPress={backToDelegations}
-          class="h-6 flex-row items-center rounded-lg bg-muted px-1.5 hover:bg-accent"
+          class="h-6 flex-row items-center gap-0.5 rounded-md bg-foreground/[0.06] px-1.5 hover:bg-accent dark:bg-white/[0.06] dark:hover:bg-accent"
         >
-          <Icon name="chevronLeft" size={12} />
-          <Text class={uiText(12)}>{t("side.delegations")}</Text>
+          <Icon name="chevronLeft" size={12} class="text-muted-foreground" />
+          <Text class={`${uiText(12)} text-muted-foreground`}>{t("side.delegations")}</Text>
         </BaseButton>
         {/* Pressing the title hands the keys to this conversation, its composer taking the focus. */}
         <BaseButton
@@ -120,14 +121,14 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
             <BaseButton
               accessibilityLabel={t("side.pinAsTab")}
               onPress={() => openDelegation(item(), true)}
-              class="h-6 flex-row items-center gap-1 rounded-md px-1 hover:bg-accent"
+              class="h-6 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
             >
-              <Icon name="pin" size={12} />
-              <Text class={uiText(12)}>{t("side.pinAsTab")}</Text>
+              <Icon name="pin" size={12} class="text-muted-foreground" />
+              <Text class={`${uiText(12)} text-muted-foreground`}>{t("side.pinAsTab")}</Text>
             </BaseButton>
           )}
         </If>
-      </View>
+      </WorkbenchSubBar>
       <If when={thread()}>{(item) => <SessionBody thread={item()} pane="side" />}</If>
     </View>
   );
@@ -173,7 +174,7 @@ export function SideChatPanel(props: { threadId: string }) {
         if (untracked(visible)) activePane.set("side");
       }}
     >
-      <View class="h-8 flex-row items-center gap-0.5 border-b border-border px-2">
+      <WorkbenchSubBar class="gap-1">
         {/* Pressing the title hands the keys to the side chat, its composer taking the focus. */}
         <BaseButton
           accessibilityLabel={headerTitle()}
@@ -215,7 +216,7 @@ export function SideChatPanel(props: { threadId: string }) {
             }}
           />
         </If>
-      </View>
+      </WorkbenchSubBar>
       <If when={thread()}>{(item) => <SessionBody thread={item()} pane="side" />}</If>
     </View>
   );

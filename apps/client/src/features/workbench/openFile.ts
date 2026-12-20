@@ -64,6 +64,11 @@ export async function resolveThreadFile(threadId: string, path: string): Promise
   );
 }
 
+/** Uncached `files.resolve` request (bypasses both TTL cache and in-flight deduplication) for execution-time checks. */
+export function resolveThreadFileFresh(threadId: string, path: string): Promise<FileResolution> {
+  return connection.request("files.resolve", { threadId, path });
+}
+
 export type FilePressSnapshot = {
   modifiers: { alt?: boolean; shift?: boolean };
   clickCount?: number;
@@ -104,10 +109,25 @@ export async function openResolvedFile(
       case "missing":
         showToast(t("message.fileNotFoundInWorkspace"), { tone: "error" });
         return;
-      case "outside_workspace":
-        if (connection.resourceSession()?.sameMachine) void openInEditor(resolved.absolutePath, null, options.line);
-        else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
+      case "outside_workspace": {
+        const fresh = await resolveThreadFileFresh(sourceThreadId, resolved.absolutePath);
+        if (!stillCurrent()) return;
+        const session = connection.resourceSession();
+        if (!session?.sameMachine || !session.scopes.includes("read")) {
+          showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
+          return;
+        }
+        if (fresh.status === "outside_workspace" && fresh.absolutePath === resolved.absolutePath) {
+          void openInEditor(fresh.absolutePath, null, options.line);
+        } else if (fresh.status === "missing") {
+          showToast(t("message.fileNotFoundInWorkspace"), { tone: "error" });
+        } else {
+          showToast(t("resources.openFailed", { reason: t("resources.reasons.resource_tampered") }), {
+            tone: "error",
+          });
+        }
         return;
+      }
     }
   } catch (error) {
     if (stillCurrent()) showToast(describeFailure(error), { tone: "error" });
