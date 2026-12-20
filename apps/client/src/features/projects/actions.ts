@@ -6,20 +6,18 @@ import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { orchestration } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
+import { homeDraftProjectId, updateHomeDraftProject } from "../../platform/homeDrafts.ts";
 import { t } from "../../platform/i18n.ts";
 import { folderName } from "./paths.ts";
 
-/**
- * The project picked for a conversation started on the home page (`null`: none, Suco's scratch folder;
- * `undefined`: not picked, the default project setting).
- */
-export const homeProject = signal<string | null | undefined>(undefined);
+/** Where a home draft's next conversation runs; a project removed since it was picked counts as none. */
+export function homeProjectId(draftId?: string): string | null {
+  return homeDraftProjectId(draftId);
+}
 
-/** Where the home page's next conversation runs; a project removed since it was picked counts as none. */
-export function homeProjectId(): string | null {
-  const state = orchestration();
-  const id = homeProject() === undefined ? state.settings.defaultProjectId : homeProject();
-  return id && state.projects.has(id) ? id : null;
+/** Picks the project for the active (or specified) home draft (`null`: none, Suco's scratch folder). */
+export function setHomeProject(projectId: string | null, draftId?: string): void {
+  updateHomeDraftProject(projectId, draftId);
 }
 
 /** The "add project" dialog: open, and what to do with the project once added (the home page selects it). */

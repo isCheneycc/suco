@@ -4,7 +4,7 @@ import { t } from "../../platform/i18n.ts";
 import { Scroll, signal, Text, View } from "nsh";
 import { Icon, PanelDivider, PanelRow, PopupPanel } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
-import { homeProject, homeProjectId, openAddProject } from "./actions.ts";
+import { homeProjectId, openAddProject, setHomeProject } from "./actions.ts";
 
 const projects = () => [...orchestration().projects.values()].toSorted((a, b) => a.name.localeCompare(b.name));
 const chosen = () => {
@@ -43,7 +43,7 @@ export function ProjectPicker(props: { placement?: "top" | "bottom"; busy?: bool
               radio
               checked={chosen()?.id === p().id}
               onSelect={() => {
-                homeProject.set(p().id);
+                setHomeProject(p().id);
                 open.set(false);
               }}
             />
@@ -55,7 +55,7 @@ export function ProjectPicker(props: { placement?: "top" | "bottom"; busy?: bool
           radio
           checked={chosen() === null}
           onSelect={() => {
-            homeProject.set(null);
+            setHomeProject(null);
             open.set(false);
           }}
         />
@@ -67,7 +67,7 @@ export function ProjectPicker(props: { placement?: "top" | "bottom"; busy?: bool
         icon="plus"
         onSelect={() => {
           open.set(false);
-          openAddProject((projectId) => homeProject.set(projectId));
+          openAddProject((projectId) => setHomeProject(projectId));
         }}
       />
     </PopupPanel>

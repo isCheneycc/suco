@@ -11,6 +11,7 @@ import { withShortcut } from "../platform/shortcuts.ts";
 import { controlsInset } from "../platform/windowControls.ts";
 import { ProviderUpdateButton } from "../features/updates/ProviderUpdateButton.tsx";
 import { UpdateButton } from "../features/updates/UpdateButton.tsx";
+import { HomeDraftList } from "../features/threads/HomeDraftList.tsx";
 import { ThreadList } from "../features/threads/ThreadList.tsx";
 import { describeConnectionError } from "../services/connectionErrors.ts";
 import { connection } from "../services/host.ts";
@@ -129,6 +130,7 @@ export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }
           </If>
         }
       >
+        <HomeDraftList />
         <ListHeader />
         <If when={!empty()} else={<Hint text={t("sidebar.emptySessions")} class="px-4 py-3" />}>
           <ThreadList />

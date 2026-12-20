@@ -6,6 +6,7 @@ import {
   CLIENT_STORAGE,
   formatStorageBlockedReason,
   isPlainObject,
+  isQuotaStorageError,
   parseStorageEnvelope,
   readStorageEnvelope,
   serializeVersionedPayload,
@@ -20,6 +21,9 @@ export const HOME_DRAFT_KEY = "home";
 export const THREAD_DRAFT_PREFIX = "thread:";
 /** Maps a conversation thread ID to its namespaced draft storage key. */
 export const threadDraftKey = (threadId: string): string => `${THREAD_DRAFT_PREFIX}${threadId}`;
+/** Extracts the conversation thread ID from a namespaced draft storage key, or `null` for non-thread keys. */
+export const threadIdFromDraftKey = (key: string): string | null =>
+  key.startsWith(THREAD_DRAFT_PREFIX) ? key.slice(THREAD_DRAFT_PREFIX.length) : null;
 /** Maximum number of drafts retained (most recently updated win). */
 export const DRAFTS_MAX_ENTRIES = 100;
 /** Maximum serialized UTF-8 byte length of a single persisted draft entry. */
@@ -292,6 +296,8 @@ export interface DraftPersistenceOptions {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   onError?: (what: string, error: unknown) => void;
+  /** Fired only when the set of stored draft keys changes (added, removed, loaded, moved, pruned, or evicted). */
+  onKeysChange?: (keys: ReadonlySet<string>) => void;
 }
 
 /**
@@ -312,8 +318,11 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
 
   const entries = new Map<string, DraftEntry>();
   const touchedBeforeLoad = new Set<string>();
+  let lastNotifiedKeys = new Set<string>();
   let nextRev = 0;
   let stateVersion = 0;
+  let persistedVersion = 0;
+  let losslessUntilVersion = 0;
   let loaded = false;
   let storageBlocked = false;
   let blockedReason: StorageBlockedReason | null = null;
@@ -323,6 +332,22 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
   let writing: Promise<void> | null = null;
   let writeAgain = false;
 
+  const notifyKeys = () => {
+    if (!options.onKeysChange) return;
+    if (entries.size === lastNotifiedKeys.size) {
+      let same = true;
+      for (const k of entries.keys()) {
+        if (!lastNotifiedKeys.has(k)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return;
+    }
+    lastNotifiedKeys = new Set(entries.keys());
+    options.onKeysChange(lastNotifiedKeys);
+  };
+
   const cancelTimer = () => {
     if (timer !== null) {
       clearTimer(timer);
@@ -330,8 +355,11 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
     }
   };
 
-  /** Writes the current drafts to Storage; on write failure shrinks older entries once before reporting. */
-  const writeSnapshot = async (): Promise<void> => {
+  /**
+   * Writes the current drafts to Storage; shrinks older entries ONLY on genuine quota errors (never transient I/O)
+   * AND only if no lossless mutation or newer state version arrived while `setItem` was in flight (P1-02, P1-03).
+   */
+  const writeSnapshot = async (attemptVersion: number): Promise<void> => {
     if (entries.size === 0) {
       await options.storage.removeItem(storageKey);
       return;
@@ -341,6 +369,13 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       await options.storage.setItem(storageKey, primaryRaw);
       return;
     } catch (firstError) {
+      if (
+        persistedVersion < losslessUntilVersion ||
+        stateVersion !== attemptVersion ||
+        !isQuotaStorageError(firstError)
+      ) {
+        throw firstError;
+      }
       const primaryBytes = byteLength(primaryRaw);
       // Try progressively tighter total budgets (evicting oldest drafts) in case other Storage keys consume quota.
       const fallbackBudgets = [Math.floor(primaryBytes / 2), Math.floor(primaryBytes / 4), 16 * 1024].filter(
@@ -348,6 +383,7 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       );
       let lastError: unknown = firstError;
       for (const budget of fallbackBudgets) {
+        if (persistedVersion < losslessUntilVersion || stateVersion !== attemptVersion) throw firstError;
         const smaller = serializeDrafts(entries, { maxEntries, maxBytes, maxTotalBytes: budget });
         if (byteLength(smaller) >= primaryBytes) continue;
         try {
@@ -355,6 +391,9 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
           return;
         } catch (err) {
           lastError = err;
+          if (persistedVersion < losslessUntilVersion || stateVersion !== attemptVersion || !isQuotaStorageError(err)) {
+            throw err;
+          }
         }
       }
       throw lastError;
@@ -375,13 +414,16 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
         dirty = false;
         writeAgain = false;
         try {
-          await writeSnapshot();
+          await writeSnapshot(attemptVersion);
+          persistedVersion = attemptVersion;
         } catch (error) {
           // Keep dirty so a subsequent edit or quit flush retries instead of silently losing drafts.
           dirty = true;
-          onError("save", error);
-          // Only loop immediately if fresh edits arrived while the failed write was in flight.
-          if (stateVersion === attemptVersion) break;
+          // Only notify and stop if no fresh edits arrived while the failed write was in flight.
+          if (stateVersion === attemptVersion) {
+            onError("save", error);
+            break;
+          }
           continue;
         }
         if (stateVersion === attemptVersion && !dirty && !writeAgain) break;
@@ -393,8 +435,9 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
     return run;
   };
 
-  const scheduleWrite = (immediate = false, userEdit = false): Promise<void> => {
+  const scheduleWrite = (immediate = false, userEdit = false, allowQuotaShrink = true): Promise<void> => {
     stateVersion++;
+    if (!allowQuotaShrink) losslessUntilVersion = stateVersion;
     if (storageBlocked) {
       if (userEdit && !blockedNotified && blockedReason !== null) {
         blockedNotified = true;
@@ -457,6 +500,7 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
         if (!touchedBeforeLoad.has(key)) entries.set(key, { ...entry, rev: ++nextRev });
       }
       enforceDraftLimit(entries, maxEntries);
+      notifyKeys();
     },
 
     isStorageBlocked(): boolean {
@@ -484,21 +528,24 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       if (isEmptyDraft(doc.json)) {
         if (!entries.has(key)) return Promise.resolve();
         entries.delete(key);
+        notifyKeys();
         return scheduleWrite(opts.immediate, true);
       }
       // Keep the full untruncated document in memory; `serializeDrafts` applies disk byte limits on persist.
       entries.set(key, { doc, text, updatedAt: now(), rev: ++nextRev });
       enforceDraftLimit(entries, maxEntries);
+      notifyKeys();
       return scheduleWrite(opts.immediate, true);
     },
 
-    delete(key: string, opts: { immediate?: boolean; expectedRev?: number } = {}): Promise<void> {
+    delete(key: string, opts: { immediate?: boolean; expectedRev?: number; lossless?: boolean } = {}): Promise<void> {
       if (!loaded) touchedBeforeLoad.add(key);
       const current = entries.get(key);
       if (!current) return Promise.resolve();
       if (opts.expectedRev !== undefined && current.rev !== opts.expectedRev) return Promise.resolve();
       entries.delete(key);
-      return scheduleWrite(opts.immediate, true);
+      notifyKeys();
+      return scheduleWrite(opts.immediate, true, !opts.lossless);
     },
 
     move(fromKey: string, toKey: string, opts: { overwrite?: boolean } = {}): Promise<boolean> {
@@ -518,11 +565,13 @@ export function createDraftPersistence(options: DraftPersistenceOptions) {
       entries.set(toKey, { ...existing, updatedAt: now() });
       entries.delete(fromKey);
       enforceDraftLimit(entries, maxEntries);
+      notifyKeys();
       return scheduleWrite(true, true).then(() => true);
     },
 
     prune(validThreadIds: ReadonlySet<string>): Promise<void> {
       if (!pruneDraftEntries(entries, validThreadIds)) return Promise.resolve();
+      notifyKeys();
       return scheduleWrite(true, false);
     },
 

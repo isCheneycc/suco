@@ -38,14 +38,15 @@ function mockStorage(initial?: Record<string, string>, fail?: { get?: Error; set
 }
 
 describe("CLIENT_STORAGE registry and envelope helpers", () => {
-  test("defines all 10 fixed device-local storage keys without version suffixes", () => {
+  test("defines all 11 fixed device-local storage keys without version suffixes", () => {
     const entries = Object.entries(CLIENT_STORAGE);
-    assert.equal(entries.length, 10);
+    assert.equal(entries.length, 11);
     const keys = entries.map(([, spec]) => spec.key);
     assert.deepEqual(keys, [
       "suco.ui",
       "suco.lastThread",
       "suco.drafts",
+      "suco.homeDrafts",
       "suco.hostedEnvironment",
       "suco.providerCache",
       "suco.shortcuts",
@@ -54,7 +55,7 @@ describe("CLIENT_STORAGE registry and envelope helpers", () => {
       "suco.modelNames",
       "suco.claudeFastConfirmed",
     ]);
-    assert.equal(new Set(keys).size, 10);
+    assert.equal(new Set(keys).size, 11);
     for (const [name, spec] of entries) {
       assert.equal(spec.version, name === "providerCache" ? 2 : 1);
       assert.doesNotMatch(spec.key, /\.v\d+$/);

@@ -1,4 +1,4 @@
-// Centralized registry and schema-versioned JSON envelope helpers for all 10 device-local client Storage keys.
+// Centralized registry and schema-versioned JSON envelope helpers for all 11 device-local client Storage keys.
 // Pure (zero NSH / Node / DOM imports) so stores, services, platform wrappers, and node:test share one source of truth.
 import { tr } from "./i18n.ts";
 
@@ -12,6 +12,7 @@ export const CLIENT_STORAGE = {
   ui: { key: "suco.ui", version: 1 },
   lastThread: { key: "suco.lastThread", version: 1 },
   drafts: { key: "suco.drafts", version: 1 },
+  homeDrafts: { key: "suco.homeDrafts", version: 1 },
   hostedEnvironment: { key: "suco.hostedEnvironment", version: 1 },
   providerCache: { key: "suco.providerCache", version: 2 },
   shortcuts: { key: "suco.shortcuts", version: 1 },
@@ -58,6 +59,21 @@ export function formatStorageBlockedReason(reason: StorageBlockedReason): string
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Identifies genuine storage-quota / disk-full errors eligible for lossy size-shrinking fallback.
+ * Never matches generic transient errors such as `Error("deadline exceeded")` or `EIO`.
+ */
+export function isQuotaStorageError(error: unknown): boolean {
+  if (!error) return false;
+  if (typeof error === "object") {
+    const obj = error as { name?: unknown; code?: unknown };
+    if (obj.name === "QuotaExceededError" || obj.name === "NS_ERROR_DOM_QUOTA_REACHED") return true;
+    if (obj.code === "ENOSPC" || obj.code === "EDQUOT" || obj.code === 22 || obj.code === 1014) return true;
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return /quota\s*exceeded|quotaexceedederror|storage\s*(is\s*)?full|no\s+space\s+left|enospc|edquot/i.test(message);
 }
 
 /**

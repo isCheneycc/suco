@@ -16,6 +16,7 @@ import {
   serializeDrafts,
   type StoredDraft,
   threadDraftKey,
+  threadIdFromDraftKey,
 } from "./drafts.ts";
 
 const paragraph = (text: string): DocNode => ({
@@ -567,5 +568,51 @@ describe("draft persistence controller", () => {
       assert.equal(saveNotices.length, 0);
       assert.ok(mem.store.has(DRAFTS_STORAGE_KEY));
     }
+  });
+
+  test("onKeysChange fires only on key membership changes and threadIdFromDraftKey extracts thread IDs", async () => {
+    assert.equal(threadIdFromDraftKey(threadDraftKey("t-1")), "t-1");
+    assert.equal(threadIdFromDraftKey(HOME_DRAFT_KEY), null);
+    assert.equal(threadIdFromDraftKey("legacy-raw"), null);
+
+    const mem = memoryStorage();
+    const snapshots: string[][] = [];
+    const p = createDraftPersistence({
+      storage: mem.storage,
+      debounceMs: 0,
+      onKeysChange: (keys) => snapshots.push([...keys].toSorted()),
+    });
+    await p.load();
+    assert.equal(snapshots.length, 0);
+
+    // First write adds key -> notifies once.
+    await p.set(threadDraftKey("t-1"), { source: false, json: paragraph("a") }, "a", { immediate: true });
+    assert.deepEqual(snapshots, [[threadDraftKey("t-1")]]);
+
+    // Subsequent typing edits inside the same draft -> zero extra notifications!
+    await p.set(threadDraftKey("t-1"), { source: false, json: paragraph("ab") }, "ab", { immediate: true });
+    await p.set(threadDraftKey("t-1"), { source: false, json: paragraph("abc") }, "abc", { immediate: true });
+    assert.equal(snapshots.length, 1);
+
+    // Emptying or deleting notifies once.
+    await p.set(threadDraftKey("t-1"), { source: false, json: paragraph("") }, "", { immediate: true });
+    assert.deepEqual(snapshots, [[threadDraftKey("t-1")], []]);
+
+    // Move & prune & reload notify accurately.
+    await p.set(threadDraftKey("side-1"), { source: false, json: paragraph("s") }, "s", { immediate: true });
+    await p.move(threadDraftKey("side-1"), threadDraftKey("t-2"));
+    assert.deepEqual(snapshots.at(-1), [threadDraftKey("t-2")]);
+    await p.prune(new Set());
+    assert.deepEqual(snapshots.at(-1), []);
+
+    // Reload from disk notifies once with loaded keys.
+    await p.set(threadDraftKey("t-3"), { source: false, json: paragraph("saved") }, "saved", { immediate: true });
+    const reloadedSnapshots: string[][] = [];
+    const p2 = createDraftPersistence({
+      storage: mem.storage,
+      onKeysChange: (keys) => reloadedSnapshots.push([...keys].toSorted()),
+    });
+    await p2.load();
+    assert.deepEqual(reloadedSnapshots, [[threadDraftKey("t-3")]]);
   });
 });

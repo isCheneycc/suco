@@ -1,5 +1,6 @@
 // Virtualized sidebar. Each cell owns the spacing around its card, with the tree line spanning the whole cell.
 import { uiFont, uiText } from "../../platform/fonts.ts";
+import { hasThreadTextDraft } from "../../platform/drafts.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import {
   batch,
@@ -35,6 +36,7 @@ import { TOOLTIP_ENDING, TOOLTIP_MOTION, TOOLTIP_STARTING } from "../../componen
 import { prefetchConversation } from "../../stores/conversations.ts";
 import { deferredSwitch } from "../../stores/threadSwitch.ts";
 import { sameWorkbenchFrame } from "../../stores/workbenchState.ts";
+import { attachmentsOf } from "../session/ComposerAttachments.tsx";
 import { hasMainList } from "../session/listActivity.ts";
 import { paletteOpen } from "../palette/actions.ts";
 import { deviceCache, onOrchestrationEvent, onOrchestrationReset, orchestration } from "../../stores/host.ts";
@@ -54,14 +56,13 @@ import {
   expandThreadChildren,
   folds,
   mainView,
-  openHome,
+  openHomeInProject,
   openThread,
   rowDensity,
   sidebarMode,
   toggleGroup,
   toggleThreadChildren,
 } from "../../stores/ui.ts";
-import { homeProject } from "../projects/actions.ts";
 import { sidebarActivity } from "./activity.ts";
 import {
   archiveThread,
@@ -279,8 +280,7 @@ function MoreButton(props: {
 
 /** A new conversation in a group: its project, or none for "no project". */
 function newConversationIn(project: Project | null) {
-  homeProject.set(project?.id ?? null);
-  openHome();
+  openHomeInProject(project?.id ?? null);
 }
 
 function GroupHeaderRow(props: {
@@ -513,49 +513,70 @@ function RenameLineInput(props: { threadId: string; initialTitle: string; compac
 }
 
 /** The status is part of the row hit target. Only the hover menu and unpin have separate actions. */
-function StatusSlot(props: { status: SidebarThreadStatus; pinned: boolean; hovered: boolean; moreOpen: boolean }) {
+function StatusSlot(props: {
+  status: SidebarThreadStatus;
+  hasDraft: boolean;
+  pinned: boolean;
+  hovered: boolean;
+  moreOpen: boolean;
+}) {
   const isBlocking = () => props.status.kind === "approval" || props.status.kind === "input";
   const approval = () => props.status.kind === "approval";
-  const tip = () => statusTooltip(props.status);
+  const statusTip = () => statusTooltip(props.status);
   const actionsShown = () => props.hovered || props.moreOpen;
   // Shift blocking badges left while hover actions show so both the badge and `⋯` remain visible and clickable.
   const blockingShift = () => (actionsShown() ? (props.pinned ? 52 : 26) : 0);
-  // Reserve room for absolute `RowHoverActions` (`right-1` + 24pt `⋯`, or 50pt with `pinOff`) so idle and pinned
-  // row titles truncate cleanly before the action buttons instead of overlapping them.
+  // Reserve room for absolute `RowHoverActions` (`right-1` + 24pt `⋯`, or 50pt with `pinOff`) so idle, draft,
+  // and pinned row titles truncate cleanly before the action buttons instead of overlapping them.
   const hoverReserve = () => (actionsShown() ? (props.pinned ? 46 : 20) : undefined);
 
   return (
     <If
       when={isBlocking()}
       else={
-        <If when={props.status.kind !== "idle" || actionsShown()}>
-          <View
-            class={`shrink-0 flex-row items-center justify-end gap-1 ${props.status.kind !== "idle" ? "pl-1" : ""} ${actionsShown() ? "opacity-0" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
-            style={{ minWidth: hoverReserve() }}
-            accessibilityLabel={props.status.kind === "idle" ? undefined : tip()}
-            tooltip={!actionsShown() && tip() ? <TooltipText text={tip()!} placement="right" /> : undefined}
-          >
-            <If when={props.status.kind === "running"}>
-              <View class="h-[14px] w-[14px] items-center justify-center">
-                <DotMatrix size={14} />
+        <If when={props.hasDraft || props.status.kind !== "idle" || actionsShown()}>
+          <View class={`shrink-0 flex-row items-center justify-end gap-1 ${props.hasDraft ? "pl-1" : ""}`}>
+            <If when={props.hasDraft}>
+              <View
+                class="h-[14px] w-[14px] items-center justify-center"
+                accessibilityLabel={t("sidebar.unsentDraft")}
+                tooltip={<TooltipText text={t("sidebar.unsentDraft")} placement="right" />}
+              >
+                <Icon name="pencil" size={12} class="text-primary" />
               </View>
             </If>
-            <If when={props.status.kind === "failed"}>
-              <View class="h-[14px] w-[14px] items-center justify-center">
-                <Icon name="warning" size={12} class="text-destructive" />
-              </View>
-            </If>
-            <If when={props.status.kind === "waiting"}>
-              <View class="min-w-[14px] flex-row items-center justify-center gap-0.5">
-                <Icon name="clock" size={12} class="text-muted-foreground" />
-                <If when={props.status.waitingCount >= 2}>
-                  <Text class={`${uiText(11)} tabular-nums text-faint`}>{String(props.status.waitingCount)}</Text>
+            <If when={props.status.kind !== "idle" || actionsShown()}>
+              <View
+                class={`shrink-0 flex-row items-center justify-end gap-1 ${props.status.kind !== "idle" && !props.hasDraft ? "pl-1" : ""} ${actionsShown() ? "opacity-0" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
+                style={{ minWidth: hoverReserve() }}
+                accessibilityLabel={props.status.kind === "idle" ? undefined : statusTip()}
+                tooltip={
+                  !actionsShown() && statusTip() ? <TooltipText text={statusTip()!} placement="right" /> : undefined
+                }
+              >
+                <If when={props.status.kind === "running"}>
+                  <View class="size-4 items-center justify-center">
+                    <DotMatrix size={15} />
+                  </View>
                 </If>
-              </View>
-            </If>
-            <If when={props.status.kind === "completed"}>
-              <View class="h-[14px] w-[14px] items-center justify-center">
-                <Icon name="checkCircle" size={12} class="text-success" />
+                <If when={props.status.kind === "failed"}>
+                  <View class="size-4 items-center justify-center">
+                    <Icon name="warning" size={16} class="text-destructive" />
+                  </View>
+                </If>
+                <If when={props.status.kind === "waiting"}>
+                  <View class="min-w-4 flex-row items-center justify-center gap-0.5">
+                    <Icon name="clock" size={16} class="text-muted-foreground" />
+                    <If when={props.status.waitingCount >= 2}>
+                      <Text class={`${uiText(11)} tabular-nums text-faint`}>{String(props.status.waitingCount)}</Text>
+                    </If>
+                  </View>
+                </If>
+                <If when={props.status.kind === "completed"}>
+                  <View class="size-4 items-center justify-center">
+                    <Icon name="checkCircle" size={16} class="text-success" />
+                  </View>
+                </If>
               </View>
             </If>
           </View>
@@ -567,7 +588,16 @@ function StatusSlot(props: { status: SidebarThreadStatus; pinned: boolean; hover
         class="min-h-5 shrink-0 flex-row items-center gap-1"
         style={{ marginRight: blockingShift() }}
       >
-        <Icon name={approval() ? "shield" : "chat"} size={12} class={approval() ? "text-warning" : "text-link"} />
+        <If when={props.hasDraft}>
+          <View
+            class="h-[14px] w-[14px] items-center justify-center"
+            accessibilityLabel={t("sidebar.unsentDraft")}
+            tooltip={<TooltipText text={t("sidebar.unsentDraft")} placement="right" />}
+          >
+            <Icon name="pencil" size={12} class="text-primary" />
+          </View>
+        </If>
+        <Icon name={approval() ? "shield" : "chat"} size={16} class={approval() ? "text-warning" : "text-link"} />
         <Text class={`${uiText(11, 500)} text-muted-foreground`}>{props.status.badge}</Text>
       </View>
     </If>
@@ -785,11 +815,17 @@ function ThreadCard(props: {
   const thread = () => props.row.thread;
   const title = () => thread().title || untitledSession();
   const selected = () => isRowSelected(thread().id);
+  const hasDraft = () => !selected() && (hasThreadTextDraft(thread().id) || attachmentsOf(thread().id).length > 0);
   const parent = () => props.variant === "parent";
   const child = () => props.variant === "child";
   const compact = () => child() || props.variant === "standaloneModel";
   const primaryLabel = () =>
-    [title(), props.row.status.badge, parent() ? foldButtonLabel(props.row) : null]
+    [
+      title(),
+      hasDraft() ? t("sidebar.unsentDraft") : null,
+      props.row.status.badge,
+      parent() ? foldButtonLabel(props.row) : null,
+    ]
       .filter(Boolean)
       .join(activeLocale() === "en" ? ", " : "，");
   const cardClass = () =>
@@ -872,6 +908,7 @@ function ThreadCard(props: {
                 />
                 <StatusSlot
                   status={props.row.status}
+                  hasDraft={hasDraft()}
                   pinned={thread().pinnedAt !== null}
                   hovered={props.hovered}
                   moreOpen={props.moreOpen}
