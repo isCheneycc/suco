@@ -22,9 +22,12 @@ import {
   bodyTextClass,
   codeMetrics,
   fontFamilyClass,
+  listMarkerClass,
+  orderedListLayout,
   themedTextStyle,
   type TextRole,
   type UiSize,
+  uiListMarkerClass,
   uiTextClass,
   uiWeight,
 } from "../stores/typography.ts";
@@ -55,6 +58,11 @@ export function uiText(size: UiSize, weight = 400, leading?: number): string {
   return uiTextClass(uiStyle(), size, weight, leading);
 }
 
+/** List markers inside UI-scaled Markdown (`UpdateDialog`, reasoning blocks). */
+export function uiListMarker(size: UiSize, leading?: number): string {
+  return uiListMarkerClass(uiStyle(), size, leading);
+}
+
 /** For state variants and emphasis inside another line of UI text. */
 export function uiEmphasis(weight = 500): string {
   return `font-[${uiWeight(uiStyle().weight, weight)}]`;
@@ -80,14 +88,28 @@ export function codeFont(): string {
   return `${face} ${fontSmoothingClass()}`;
 }
 
+const REPLY_LINE_RATIO = 1.7;
+const MESSAGE_LINE_RATIO = 1.6;
+const COMPOSER_LINE_RATIO = 1.5;
+
 /** The replies' body text. Its lines are 1.7 times the size, as the TextView's own (15pt in 25.5pt lines). */
 export function replyText(): string {
-  return bodyTextClass(textStyle("reply"), 1.7);
+  return bodyTextClass(textStyle("reply"), REPLY_LINE_RATIO);
+}
+
+/** List markers inside replies and Markdown file previews, tracking reply size/leading one weight step bolder. */
+export function replyListMarker(): string {
+  return listMarkerClass(textStyle("reply"), REPLY_LINE_RATIO);
 }
 
 /** A sent message's text: the replies' size and weight, in tighter lines (a bubble's). */
 export function messageText(): string {
-  return bodyTextClass(textStyle("reply"), 1.6);
+  return bodyTextClass(textStyle("reply"), MESSAGE_LINE_RATIO);
+}
+
+/** List markers inside sent message bubbles, tracking message size/leading one weight step bolder. */
+export function messageListMarker(): string {
+  return listMarkerClass(textStyle("reply"), MESSAGE_LINE_RATIO);
 }
 
 /**
@@ -111,7 +133,17 @@ export function replyParts() {
 
 /** The composer's text. */
 export function composerText(): string {
-  return bodyTextClass(textStyle("composer"), 1.5);
+  return bodyTextClass(textStyle("composer"), COMPOSER_LINE_RATIO);
+}
+
+/** List markers inside the formatting composer, tracking composer size/leading one weight step bolder. */
+export function composerListMarker(): string {
+  return listMarkerClass(textStyle("composer"), COMPOSER_LINE_RATIO);
+}
+
+/** Indent and marker box width for formatted ordered lists in the composer so two-digit markers stay unclipped. */
+export function composerOrderedListLayout(): { indent: number; markerWidth: number } {
+  return orderedListLayout(textStyle("composer").size);
 }
 
 /** Code's size and weight: inline code and code blocks in the conversation and the composer. */

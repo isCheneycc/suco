@@ -35,6 +35,7 @@ export {
 } from "./Menu.tsx";
 export { ErrorState, Hint } from "./StateView.tsx";
 export { SkillChip } from "./SkillChip.tsx";
+export { RADIUS, SURFACE } from "./surfaces.ts";
 export { Tag, type TagTone } from "./Tag.tsx";
 export { Toggle } from "./Toggle.tsx";
 export { ToastHost } from "./ToastHost.tsx";

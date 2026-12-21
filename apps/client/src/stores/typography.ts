@@ -99,6 +99,22 @@ export function bodyTextClass({ size, weight }: TextStyle, ratio?: number): stri
   return `text-[${size}px]${spacing} font-[${weight}]`;
 }
 
+/** List markers match their surrounding body text's size and line height, one weight step bolder, with tabular digits. */
+export function listMarkerClass({ size, weight }: TextStyle, ratio?: number): string {
+  return `${bodyTextClass({ size, weight: uiWeight(weight, 500) }, ratio)} tabular-nums`;
+}
+
+/**
+ * Layout metrics for a formatted ordered list in `RichEditor`: keeps two-digit tabular markers (`10.`–`99.`) inside
+ * both the clipped viewport (`content px-1` adds 4pt, NSH's marker adds 6pt trailing padding → `indent - 2` usable)
+ * and NSH's marker box (`markerWidth - 6` usable, default 32pt). The `1.55` factor is calibrated to bundled Figtree
+ * Bold tabular figures (~1.512 × size).
+ */
+export function orderedListLayout(size: number): { indent: number; markerWidth: number } {
+  const indent = Math.max(20, Math.ceil(size * 1.55) + 2);
+  return { indent, markerWidth: Math.max(32, indent + 4) };
+}
+
 // Generic font family tokens recognized by NSH's `for_each_font_family` (case-sensitive).
 const SYSTEM_SANS_FAMILIES = new Set([
   "sans-serif",
@@ -166,4 +182,9 @@ export function uiTextClass(style: TextStyle, scale: UiSize, weight = 400, leadi
   const spacing = line === undefined ? "" : ` leading-[${lineHeight(adjusted, line / size)}px]`;
   const boldness = uiWeight(style.weight, weight);
   return `${text}${spacing}${boldness === 400 ? "" : ` font-[${boldness}]`}`;
+}
+
+/** UI-scaled Markdown list markers match the item's scaled size and leading, one weight step bolder, with tabular digits. */
+export function uiListMarkerClass(style: TextStyle, scale: UiSize, leading?: number): string {
+  return `${uiTextClass(style, scale, 500, leading)} tabular-nums`;
 }

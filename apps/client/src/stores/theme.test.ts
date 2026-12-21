@@ -91,8 +91,17 @@ test("destructive buttons use dedicated high-contrast destructive-foreground una
     "light destructive contrast",
   );
   assert.ok(
+    contrast(BUILT_THEME.cssVars.light["destructive-hover"], BUILT_THEME.cssVars.light["destructive-foreground"]) >=
+      4.5,
+    "light destructive-hover contrast",
+  );
+  assert.ok(
     contrast(BUILT_THEME.cssVars.dark.destructive, BUILT_THEME.cssVars.dark["destructive-foreground"]) >= 4.5,
     "dark destructive contrast",
+  );
+  assert.ok(
+    contrast(BUILT_THEME.cssVars.dark["destructive-hover"], BUILT_THEME.cssVars.dark["destructive-foreground"]) >= 4.5,
+    "dark destructive-hover contrast",
   );
   for (const accent of ACCENTS) {
     const vars = (composeTheme(accent.id, {}) ?? BUILT_THEME).cssVars;
@@ -106,7 +115,9 @@ test("destructive buttons use dedicated high-contrast destructive-foreground una
   assert.equal(custom?.light?.["destructive-foreground"], "#fafafa");
   assert.equal(custom?.dark?.["destructive-foreground"], "#111111");
   assert.equal(BUILT_THEME.cssVars.light["skill-chip"], "#e7e7e6");
+  assert.equal(BUILT_THEME.cssVars.light["skill-chip-selected"], "#dadad8");
   assert.equal(BUILT_THEME.cssVars.dark["skill-chip"], "#3b3b3b");
+  assert.equal(BUILT_THEME.cssVars.dark["skill-chip-selected"], "#4a4a4a");
 });
 
 test("custom primary colors reach buttons unless overridden by button-specific colors", () => {
@@ -228,7 +239,11 @@ test("a custom theme is read with its structure and names checked; NSH checks th
   );
   assert.ok(rich.ok);
   const composed = composeTheme(DEFAULT_ACCENT, rich.theme);
-  assert.deepEqual(composed?.cssVars.theme, { radius: "0.75rem" }, "font tokens stay out of NSH cssVars");
+  assert.deepEqual(
+    composed?.cssVars.theme,
+    { ...BUILT_THEME.cssVars.theme, radius: "0.75rem" },
+    "derived radius steps stay linked and font tokens stay out of NSH cssVars",
+  );
   assert.deepEqual(extractThemeTypography(rich.theme), {
     uiFont: null,
     uiSize: null,
@@ -240,35 +255,167 @@ test("a custom theme is read with its structure and names checked; NSH checks th
   });
 });
 
-test("semantic link and file tokens have readable contrast, survive accent switches, and allow custom overrides", () => {
+const hexChannel = (hex: string, i: number) => parseInt(hex.slice(i, i + 2), 16);
+const compositeOver = (fgHex: string, alpha: number, bgHex: string) => {
+  const mix = (i: number) => Math.round(hexChannel(fgHex, i) * alpha + hexChannel(bgHex, i) * (1 - alpha));
+  return `#${[1, 3, 5].map((i) => mix(i).toString(16).padStart(2, "0")).join("")}`;
+};
+const parseRgba = (css: string): [string, number] => {
+  const m = /^rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)$/.exec(css);
+  assert.ok(m, `expected rgba(): ${css}`);
+  const hex = `#${[1, 2, 3].map((i) => Number(m[i]).toString(16).padStart(2, "0")).join("")}`;
+  return [hex, Number(m[4])];
+};
+
+test("built radius tokens lock the approved 4pt concentric scale and normalize legacy units for NSH", () => {
+  assert.deepEqual(BUILT_THEME.cssVars.theme, {
+    radius: "0.5rem",
+    "radius-xs": "calc(var(--radius) * 0.25)",
+    "radius-sm": "calc(var(--radius) * 0.5)",
+    "radius-md": "calc(var(--radius) * 0.75)",
+    "radius-lg": "var(--radius)",
+    "radius-xl": "calc(var(--radius) * 1.5)",
+    "radius-2xl": "calc(var(--radius) * 2)",
+    "radius-3xl": "calc(var(--radius) * 2.5)",
+  });
+  // Legacy `pt`, `em`, and bare `"0"` values accepted by Suco's validator are normalized to NSH-supported units.
+  const legacy = parseCustomTheme(
+    '{"theme":{"radius":"8pt","radius-md":".5em","radius-xl":"0","radius-2xl":18},"light":{"background":"#fafafa"}}',
+  );
+  assert.ok(legacy.ok);
+  const composed = composeTheme(DEFAULT_ACCENT, legacy.theme);
+  assert.equal(composed?.cssVars.theme?.radius, "8px");
+  assert.equal(composed?.cssVars.theme?.["radius-md"], ".5rem");
+  assert.equal(composed?.cssVars.theme?.["radius-xl"], "0px");
+  assert.equal(composed?.cssVars.theme?.["radius-2xl"], 18);
+  assert.equal(composed?.cssVars.theme?.["radius-lg"], "var(--radius)");
+  assert.equal(composed?.cssVars.light?.background, "#fafafa");
+  // Numeric zero radius stays valid and preserves proportional scaling formulas.
+  const sharp = parseCustomTheme('{"theme":{"radius":0}}');
+  assert.ok(sharp.ok);
+  const sharpComposed = composeTheme(DEFAULT_ACCENT, sharp.theme);
+  assert.equal(sharpComposed?.cssVars.theme?.radius, 0);
+  assert.equal(sharpComposed?.cssVars.theme?.["radius-md"], "calc(var(--radius) * 0.75)");
+});
+
+test("semantic link, file, caution, and hover tokens have readable contrast, survive accent switches, and allow custom overrides", () => {
   for (const scheme of ["light", "dark"] as const) {
     const vars = BUILT_THEME.cssVars[scheme];
+    const selectedMenuBg = compositeOver(vars.foreground, 0.1, vars.popover);
     assert.ok(contrast(vars.link, vars.background) >= 4.5, `${scheme} link vs background`);
+    assert.ok(contrast(vars["link-hover"], vars.background) >= 4.5, `${scheme} link-hover vs background`);
     assert.ok(contrast(vars.file, vars.background) >= 4.5, `${scheme} file vs background`);
+    assert.ok(contrast(vars["file-hover"], vars.background) >= 4.5, `${scheme} file-hover vs background`);
+    assert.ok(contrast(vars.caution, vars.background) >= 4.5, `${scheme} caution vs background`);
+    assert.ok(contrast(vars.caution, vars.popover) >= 4.5, `${scheme} caution vs popover`);
+    assert.ok(contrast(vars.caution, vars.accent) >= 4.5, `${scheme} caution vs accent (hover/expanded)`);
+    assert.ok(contrast(vars.caution, selectedMenuBg) >= 4.5, `${scheme} caution vs selected menu row`);
+    assert.notEqual(vars["file-hover"], vars.foreground, `${scheme} file-hover stays distinct from body text`);
+    assert.notEqual(vars["file-hover"], vars.file, `${scheme} file-hover differs from default file color`);
+    assert.notEqual(vars["link-hover"], vars.link, `${scheme} link-hover differs from default link color`);
+    // Segmented-control numeric badges (`WorkbenchSubBar`: `bg-warning/20` and `bg-foreground/10` with `text-foreground`)
+    // must remain AA readable on selected `control-active` and unselected `control-track` over `background` & `secondary`.
+    const [trackHex, trackAlpha] = parseRgba(vars["control-track"]);
+    for (const [label, surface] of [
+      ["selected control-active", vars["control-active"]],
+      ["unselected track over background", compositeOver(trackHex, trackAlpha, vars.background)],
+      ["unselected track over secondary", compositeOver(trackHex, trackAlpha, vars.secondary)],
+    ] as const) {
+      const warnBadgeBg = compositeOver(vars.warning, 0.2, surface);
+      const neutralBadgeBg = compositeOver(vars.foreground, 0.1, surface);
+      assert.ok(contrast(vars.foreground, warnBadgeBg) >= 4.5, `${scheme} warning badge on ${label}`);
+      assert.ok(contrast(vars.foreground, neutralBadgeBg) >= 4.5, `${scheme} neutral badge on ${label}`);
+    }
   }
   for (const a of ACCENTS) {
     const vars = accentVars(a.id);
-    assert.equal("link" in vars.light, false, `${a.id} light does not override link`);
-    assert.equal("file" in vars.light, false, `${a.id} light does not override file`);
-    assert.equal("link" in vars.dark, false, `${a.id} dark does not override link`);
-    assert.equal("file" in vars.dark, false, `${a.id} dark does not override file`);
+    for (const key of [
+      "link",
+      "link-hover",
+      "file",
+      "file-hover",
+      "caution",
+      "control-track",
+      "control-active",
+      "scrim",
+    ] as const) {
+      assert.equal(key in vars.light, false, `${a.id} light does not override ${key}`);
+      assert.equal(key in vars.dark, false, `${a.id} dark does not override ${key}`);
+    }
     const composed = composeTheme(a.id, {});
     if (composed) {
-      assert.equal(composed.cssVars.light?.link, BUILT_THEME.cssVars.light.link);
-      assert.equal(composed.cssVars.light?.file, BUILT_THEME.cssVars.light.file);
-      assert.equal(composed.cssVars.dark?.link, BUILT_THEME.cssVars.dark.link);
-      assert.equal(composed.cssVars.dark?.file, BUILT_THEME.cssVars.dark.file);
+      for (const key of ["link", "link-hover", "file", "file-hover", "caution", "destructive-hover"] as const) {
+        assert.equal(composed.cssVars.light?.[key], BUILT_THEME.cssVars.light[key]);
+        assert.equal(composed.cssVars.dark?.[key], BUILT_THEME.cssVars.dark[key]);
+      }
     }
   }
+  // Overriding base interactive colors without explicit hover keys derives color-mix hover variants automatically.
   const custom = parseCustomTheme(
-    '{"light":{"link":"#123456","file":"#234567"},"dark":{"link":"#88ccff","file":"#66bbaa"}}',
+    '{"light":{"link":"#123456","file":"#234567","destructive":"#aa2222"},"dark":{"link":"#88ccff","file":"#66bbaa","file-hover":"#99eedd"}}',
   );
   assert.ok(custom.ok);
   const composed = composeTheme("teal", custom.theme);
   assert.equal(composed?.cssVars.light?.link, "#123456");
+  assert.equal(composed?.cssVars.light?.["link-hover"], "color-mix(in srgb, #123456 80%, #000000)");
   assert.equal(composed?.cssVars.light?.file, "#234567");
+  assert.equal(composed?.cssVars.light?.["file-hover"], "color-mix(in srgb, #234567 80%, #000000)");
+  assert.equal(composed?.cssVars.light?.["destructive-hover"], "color-mix(in srgb, #aa2222 80%, #000000)");
   assert.equal(composed?.cssVars.dark?.link, "#88ccff");
+  assert.equal(composed?.cssVars.dark?.["link-hover"], "color-mix(in srgb, #88ccff 80%, #ffffff)");
   assert.equal(composed?.cssVars.dark?.file, "#66bbaa");
+  assert.equal(composed?.cssVars.dark?.["file-hover"], "#99eedd");
+  // Destructive hover derivation must follow the effective `destructive-foreground` contrast rather than assuming
+  // dark mode always uses dark button text (and vice versa in light mode).
+  const invertedDestructive = parseCustomTheme(
+    JSON.stringify({
+      dark: { destructive: "#b8432f", "destructive-foreground": "#ffffff" },
+      light: { destructive: "#ec7f6a", "destructive-foreground": "#1c1c1c" },
+    }),
+  );
+  assert.ok(invertedDestructive.ok);
+  const invertedComposed = composeTheme(DEFAULT_ACCENT, invertedDestructive.theme);
+  assert.equal(
+    invertedComposed?.cssVars.dark?.["destructive-hover"],
+    "color-mix(in srgb, #b8432f 80%, #000000)",
+    "dark theme with white destructive-foreground darkens fill on hover to preserve contrast",
+  );
+  assert.equal(
+    invertedComposed?.cssVars.light?.["destructive-hover"],
+    "color-mix(in srgb, #ec7f6a 80%, #ffffff)",
+    "light theme with dark destructive-foreground lightens fill on hover to preserve contrast",
+  );
+  assert.ok(
+    contrast("#ffffff", compositeOver("#b8432f", 0.8, "#000000")) >= 4.5,
+    "derived dark destructive-hover keeps AA contrast with white label",
+  );
+  assert.ok(
+    contrast("#1c1c1c", compositeOver("#ec7f6a", 0.8, "#ffffff")) >= 4.5,
+    "derived light destructive-hover keeps AA contrast with dark label",
+  );
+  // Intermediate gray foreground chooses the higher-contrast mix direction for both dark and light fills,
+  // including non-hex CSS color formats (`oklch`, `rgb`, `hsl`).
+  const midGray = parseCustomTheme(
+    JSON.stringify({
+      dark: { destructive: "rgb(17, 17, 17)", "destructive-foreground": "#757575" },
+      light: { destructive: "hsl(0 0% 93%)", "destructive-foreground": "oklch(0.56 0 0)" },
+    }),
+  );
+  assert.ok(midGray.ok);
+  const midGrayComposed = composeTheme(DEFAULT_ACCENT, midGray.theme);
+  assert.equal(
+    midGrayComposed?.cssVars.dark?.["destructive-hover"],
+    "color-mix(in srgb, rgb(17, 17, 17) 80%, #000000)",
+  );
+  assert.equal(midGrayComposed?.cssVars.light?.["destructive-hover"], "color-mix(in srgb, hsl(0 0% 93%) 80%, #ffffff)");
+  // Derived radius steps can also be individually overridden with explicit lengths and report their exact key on error.
+  const radiusStep = parseCustomTheme('{"theme":{"radius-xl":"14px","radius-2xl":18}}');
+  assert.ok(radiusStep.ok);
+  const stepComposed = composeTheme(DEFAULT_ACCENT, radiusStep.theme);
+  assert.equal(stepComposed?.cssVars.theme?.["radius-xl"], "14px");
+  assert.equal(stepComposed?.cssVars.theme?.["radius-2xl"], 18);
+  assert.match(error('{"theme":{"radius-xl":"bad"}}'), /"theme.radius-xl" 应为有效长度/);
+  assert.match(error('{"theme":{"radius-xl":-2}}'), /"theme.radius-xl" 应为 0 到/);
 });
 
 test("UI theme overrides stay separate from the reading and code fonts and NSH theme", () => {
