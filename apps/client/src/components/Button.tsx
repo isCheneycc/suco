@@ -3,6 +3,7 @@ import { type JSX, Text } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, type IconName } from "./Icon.tsx";
 import { PRESS } from "./motion.ts";
+import { RADIUS } from "./surfaces.ts";
 
 export type ButtonVariant =
   | "primary"
@@ -24,7 +25,7 @@ const VARIANTS: Record<ButtonVariant, { box: string; text: string }> = {
   },
   ghost: { box: "hover:bg-accent", text: "text-foreground" },
   destructive: {
-    box: "bg-destructive hover:opacity-90",
+    box: "bg-destructive hover:bg-destructive-hover",
     text: "text-destructive-foreground",
   },
   /** A destructive action that is not the main one. */
@@ -53,7 +54,7 @@ export function Button(props: {
 }) {
   const small = () => props.size === "sm";
   const dimensions = () =>
-    small() ? `min-h-7 shrink-0 rounded-[6px] ${props.compact ? "px-1.5" : "px-2.5"}` : "min-h-8 rounded-lg px-3";
+    small() ? `min-h-7 shrink-0 ${RADIUS.md} ${props.compact ? "px-1.5" : "px-2.5"}` : `min-h-8 ${RADIUS.lg} px-3`;
   const v = () => VARIANTS[props.variant ?? "secondary"];
   return (
     <BaseButton

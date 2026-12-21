@@ -54,7 +54,7 @@ function HomeDraftCard(props: { draft: HomeDraft }) {
             accessibilityLabel={t("sidebar.openUnsentSession", { preview: preview(), project: projectName() })}
             selected={selected()}
             onPress={() => openHomeDraft(props.draft.id)}
-            class={`w-full justify-center gap-0.5 rounded-lg border px-2.5 py-1.5 ${
+            class={`w-full justify-center gap-0.5 rounded-lg corner-squircle border px-2.5 py-1.5 ${
               selected()
                 ? "border-sidebar-border bg-sidebar-accent"
                 : hovered()

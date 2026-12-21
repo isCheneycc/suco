@@ -24,7 +24,7 @@ export function ProjectPicker(props: { placement?: "top" | "bottom"; busy?: bool
       trigger={(bind) => (
         <View
           ref={(node) => bind(node)}
-          class={`min-h-7 max-w-40 min-w-0 shrink flex-row items-center gap-1 rounded-md px-2 hover:bg-accent ${open() ? "bg-accent" : ""}`}
+          class={`min-h-7 max-w-40 min-w-0 shrink flex-row items-center gap-1 rounded-md corner-squircle px-2 hover:bg-accent ${open() ? "bg-accent" : ""}`}
         >
           <Icon name="folder" size={12} class="shrink-0 text-muted-foreground" />
           <Text class={`line-clamp-1 min-w-0 shrink ${uiText("xs")} text-muted-foreground`}>

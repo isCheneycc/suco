@@ -7,6 +7,7 @@ import {
   MenuRow,
   PopupMenu,
   PressSurface,
+  RADIUS,
   TooltipText,
 } from "../../components/index.ts";
 import { closeWorkbenchTab, collapseWorkbench, maximizeWorkbench, panel, selectTab } from "../../layouts/panels.ts";
@@ -42,7 +43,7 @@ function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) 
     <View
       desktop={{ windowDrag: false }}
       onLayout={({ bounds }) => props.measure(bounds.size.width)}
-      class={`group h-7 shrink-0 flex-row items-center rounded-[7px] hover:bg-accent/70 ${active() ? "bg-accent" : ""}`}
+      class={`group h-7 shrink-0 flex-row items-center ${RADIUS.md} hover:bg-accent/70 ${active() ? "bg-accent" : ""}`}
     >
       <PressSurface
         accessibilityLabel={title()}
@@ -56,7 +57,7 @@ function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) 
           if (preview() && event.clickCount === 2) pin();
           selectTab(tab().id);
         }}
-        class={`h-7 max-w-[198px] flex-row items-center gap-[5px] rounded-[7px] pl-2 ${preview() ? "min-w-[128px] pr-[47px]" : "min-w-[88px] pr-[27px]"}`}
+        class={`h-7 max-w-[198px] flex-row items-center gap-[5px] ${RADIUS.md} pl-2 ${preview() ? "min-w-[128px] pr-[47px]" : "min-w-[88px] pr-[27px]"}`}
       >
         <Icon name={tabSpec(tab()).icon} size={12} class={active() ? "text-foreground" : "text-muted-foreground"} />
         <If when={tab().kind === "changes"}>
@@ -153,7 +154,7 @@ function TabRail(props: { thread: Thread }) {
           trigger={
             <View
               desktop={{ windowDrag: false }}
-              class="h-[26px] flex-row items-center gap-px rounded-md px-1 hover:bg-accent"
+              class="h-[26px] flex-row items-center gap-px rounded-md corner-squircle px-1 hover:bg-accent"
               onLayout={({ bounds }) => trigger.set(bounds.size.width)}
               tooltip={<TooltipText text={t("workbench.allTabs")} placement="bottom" />}
             >

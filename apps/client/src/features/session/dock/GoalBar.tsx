@@ -53,7 +53,7 @@ export function GoalBar(props: { thread: Thread; goal: ThreadGoal }) {
           await endGoal(props.thread.id, props.thread.model.provider, orchestration().activeTurns.has(props.thread.id));
           busy.set(false);
         }}
-        class="group min-h-6 justify-center rounded-md px-1.5 hover:bg-accent disabled:opacity-50"
+        class="group min-h-6 justify-center rounded-md corner-squircle px-1.5 hover:bg-accent disabled:opacity-50"
       >
         <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{t("dock.endGoal")}</Text>
       </BaseButton>

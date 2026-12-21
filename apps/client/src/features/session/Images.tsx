@@ -26,6 +26,7 @@ import { Button as BaseButton, Dialog, Popover } from "nsh/base";
 import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol";
 import {
   PressSurface,
+  RADIUS,
   ToastHost,
   Icon,
   type IconName,
@@ -34,6 +35,7 @@ import {
   POPUP_STARTING,
   popupOriginFor,
   SHARED_IMAGE_TRANSITION,
+  SURFACE,
   TooltipText,
 } from "../../components/index.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
@@ -439,7 +441,7 @@ export function ImageThumb(props: {
           if (!e.modifiers.shift || !props.onPin) press();
           else if (!props.full || !e.clickCount) props.onPin();
         }}
-        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 ${showBg() ? "bg-secondary" : "hover:bg-transparent"} ${props.square ? "rounded-lg" : "rounded-[10px]"}`}
+        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 ${showBg() ? "bg-secondary" : "hover:bg-transparent"} ${props.square ? RADIUS.lg : SURFACE.card}`}
       >
         <If
           when={failure() === null ? url() : null}
@@ -544,7 +546,7 @@ function PreviewButton(props: {
       disabled={props.disabled}
       selected={props.selected}
       onPress={props.onPress}
-      class={`h-8 w-8 items-center justify-center rounded-lg ${props.disabled ? "opacity-25" : "opacity-80 hover:bg-white/15 hover:opacity-100 selected:bg-white/15 selected:opacity-100"}`}
+      class={`h-8 w-8 items-center justify-center ${RADIUS.lg} ${props.disabled ? "opacity-25" : "opacity-80 hover:bg-white/15 hover:opacity-100 selected:bg-white/15 selected:opacity-100"}`}
     >
       <Icon name={props.icon} size={20} class="text-white" />
     </BaseButton>
@@ -697,7 +699,7 @@ function PreviewBody(props: {
         <If when={managedImage()?.threadId}>
           <BaseButton
             accessibilityLabel={t("images.pinToRight")}
-            class="h-8 flex-row items-center gap-1 rounded-lg px-2 hover:bg-white/15"
+            class={`h-8 flex-row items-center gap-1 ${RADIUS.lg} px-2 hover:bg-white/15`}
             onPress={() => {
               const image = managedImage();
               if (image?.threadId && openAttachment(image.threadId, image.attachment, true, image.tool)) closePreview();
@@ -759,7 +761,7 @@ function PreviewBody(props: {
                 <BaseButton
                   accessibilityLabel={t("common.retry")}
                   onPress={() => retry(current(), url())}
-                  class="rounded-lg border border-white/30 px-3 py-1.5 hover:bg-white/15"
+                  class={`${RADIUS.lg} border border-white/30 px-3 py-1.5 hover:bg-white/15`}
                 >
                   <Text class={`${uiText("sm")} text-white`}>{t("common.retry")}</Text>
                 </BaseButton>
@@ -789,7 +791,7 @@ function PreviewBody(props: {
               offset={6}
               onPosition={infoOrigin.onPosition}
               onClose={infoOrigin.onClose}
-              popupClass={`gap-1 rounded-lg border border-white/10 bg-[#262626] px-3 py-2 shadow-lg ${POPUP_MOTION} ${uiFont()}`}
+              popupClass={`gap-1 ${RADIUS.lg} border border-white/10 bg-[#262626] px-3 py-2 shadow-lg ${POPUP_MOTION} ${uiFont()}`}
               popupStyle={infoOrigin.style()}
               popupStartingClass={POPUP_STARTING}
               popupEndingClass={POPUP_ENDING}
@@ -878,7 +880,7 @@ function PreviewPicture(props: {
                   onError={({ message }) => {
                     if (valid()) props.onImageError(url(), message);
                   }}
-                  class={shown() ? "rounded-lg bg-white" : ""}
+                  class={shown() ? `${RADIUS.lg} bg-white` : ""}
                   style={{
                     width: props.drawn?.width ?? 1,
                     height: props.drawn?.height ?? 1,

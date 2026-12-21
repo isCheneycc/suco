@@ -49,6 +49,7 @@ import {
   Icon,
   type IconName,
   ProviderIcon,
+  RADIUS,
   ShimmerText,
   SkillChip,
   ThinkingOrb,
@@ -91,7 +92,18 @@ import { showToast } from "../../stores/toast.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import { openInEditor } from "../../platform/editor.ts";
-import { codeFont, codeText, messageText, readingFont, replyParts, replyText, uiText } from "../../platform/fonts.ts";
+import {
+  codeFont,
+  codeText,
+  messageListMarker,
+  messageText,
+  readingFont,
+  replyListMarker,
+  replyParts,
+  replyText,
+  uiListMarker,
+  uiText,
+} from "../../platform/fonts.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
 import { openFork, openRollback } from "./rewindActions.ts";
 import { followUpWith } from "./Composer.tsx";
@@ -138,7 +150,7 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
       class={
         props.inCard
           ? "gap-1 border-t border-border/70 py-2"
-          : "gap-1 rounded-lg border border-border bg-muted px-3 py-2"
+          : `gap-1 ${RADIUS.lg} border border-border bg-muted px-3 py-2`
       }
     >
       <If when={props.block.language}>
@@ -153,7 +165,7 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
             folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
           }
           onPress={() => setToggled(key(), !expanded())}
-          class="self-start rounded-md px-1 py-0.5 hover:bg-accent"
+          class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
         >
           <Text class={`${uiText("xs")} text-muted-foreground`}>
             {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
@@ -267,7 +279,7 @@ export function MarkdownCustomNode(props: {
         tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
         class={
           props.inBubble
-            ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+            ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
             : "group cursor-pointer flex-row items-center px-[2px]"
         }
         style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
@@ -291,7 +303,7 @@ export function MarkdownCustomNode(props: {
           class={`cursor-pointer ${
             props.inBubble
               ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-              : `text-file group-hover:text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
+              : `text-file group-hover:text-file-hover ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
           }`}
         >
           {base}
@@ -403,6 +415,7 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
         ...(props.inCard ? { code: `${codeFont()} ${codeText()}` } : {}),
         paragraph: `${replyText()} ${readingFont()}`,
         listItemContent: `${replyText()} ${readingFont()}`,
+        listMarker: `${replyListMarker()} ${readingFont()}`,
         heading: readingFont(),
         blockquote: readingFont(),
       }}
@@ -411,17 +424,18 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
 }
 
 /**
- * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in ocean blue with
- * underline on hover (no color change). An ordered list's numbers are of one width (`tabular-nums`, Figtree's
- * `tnum`), so `1.` to `9.` line up. Read in a reactive place: it follows the sizes picked.
+ * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in semantic `link`
+ * color with `link-hover` and underline on hover. List markers match the body size and line height, one weight step
+ * bolder, with tabular digits (`tabular-nums`, Figtree's `tnum`) so `1.` to `9.` line up. Read in a reactive place:
+ * it follows the sizes and weights picked.
  */
 export function markdownClasses() {
   return {
     paragraph: replyText(),
     listItemContent: replyText(),
-    listMarker: "tabular-nums",
-    code: `rounded-[5px] bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "cursor-pointer text-link no-underline decoration-link hover:underline",
+    listMarker: replyListMarker(),
+    code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
+    link: "cursor-pointer text-link no-underline decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline",
   };
 }
 
@@ -489,7 +503,7 @@ function ModelPiece(props: { provider: ProviderId; label: string }) {
   );
 }
 
-const COMMAND_TAG = "rounded-[5px] bg-primary/10 px-1 font-mono text-[13px] text-primary";
+const commandTagClass = () => `rounded-sm bg-primary/10 px-1 ${codeFont()} ${codeText()} text-primary`;
 
 /** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, inline file/asset chip, picked model, skill, or command. */
 function MessagePiece(props: {
@@ -539,7 +553,7 @@ function MessagePiece(props: {
   return (
     <Text copyText={raw}>
       {attr("1")}
-      <Text class={COMMAND_TAG}>{found.command}</Text>
+      <Text class={commandTagClass()}>{found.command}</Text>
       {found.rest}
     </Text>
   );
@@ -588,7 +602,7 @@ function MessageText(props: {
         listItemContent: `${messageText()} ${readingFont()}`,
         heading: readingFont(),
         blockquote: readingFont(),
-        listMarker: markdownClasses().listMarker,
+        listMarker: `${messageListMarker()} ${readingFont()}`,
         code: `${codeFont()} ${codeText()}`,
         link: markdownClasses().link,
       }}
@@ -695,8 +709,7 @@ export function UserMessage(props: {
       </If>
       <If when={hasText() || props.fromParent}>
         <View
-          class={`max-w-[78%] min-w-0 gap-1 rounded-2xl px-4 py-[10.5px] ${props.waiting ? "bg-secondary/55" : "bg-secondary"}`}
-          style={{ borderBottomRightRadius: 4 }}
+          class={`max-w-[78%] min-w-0 gap-1 ${RADIUS["2xl"]} rounded-br-sm px-4 py-[10.5px] ${props.waiting ? "bg-secondary/55" : "bg-secondary"}`}
         >
           <If when={props.fromParent}>
             <View
@@ -764,7 +777,7 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
         }
         expanded={open()}
         onPress={() => setToggled(`reasoning:${props.id}`, !open())}
-        class="group -mx-1.5 max-w-full flex-row items-center gap-2 self-start rounded-md px-1.5 py-[3px] hover:bg-accent"
+        class={`group -mx-1.5 max-w-full flex-row items-center gap-2 self-start ${RADIUS.md} px-1.5 py-[3px] hover:bg-accent`}
       >
         <View class="w-4 shrink-0 items-center justify-center">
           <If when={props.streaming} else={<Chevron open={open()} size={12} />}>
@@ -801,7 +814,7 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
             classes={{
               paragraph: uiText(13, 400, 20),
               listItemContent: uiText(13, 400, 20),
-              listMarker: markdownClasses().listMarker,
+              listMarker: uiListMarker(13, 20),
               code: markdownClasses().code,
               link: markdownClasses().link,
             }}
@@ -852,7 +865,7 @@ export function ToolCallRow(props: {
     return cmd !== "" ? cmd : null;
   };
   // Raw command fallback reads as code; human-readable titles, normalized command actions and other calls use sans font.
-  const mono = () => (toolIsMono(props.item.tool) ? "font-mono text-[12.5px]" : uiText(13));
+  const mono = () => (toolIsMono(props.item.tool) ? `${codeFont()} ${uiText(12.5)}` : uiText(13));
   return (
     <View class="gap-1">
       <BaseButton
@@ -865,7 +878,7 @@ export function ToolCallRow(props: {
           .join(t("checklist.listJoiner"))}
         expanded={open()}
         onPress={() => setToggled(`tool:${props.item.id}`, !open())}
-        class="group -mx-1.5 flex-row items-center gap-2 rounded-md px-1.5 py-1 hover:bg-accent"
+        class={`group -mx-1.5 flex-row items-center gap-2 ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
       >
         {/* What kind of tool it is, running or not (the orb is the model thinking's); running, a light sweeping across
             the command says so (the word too with reduced motion). */}
@@ -903,7 +916,7 @@ export function ToolCallRow(props: {
       />
       {/* Opened, what there is to show: command line (when a command), changed files, and output. */}
       <If when={open() && (files().length > 0 || rawCommand() !== null || output() || !props.item.resources?.length)}>
-        <View class="ml-6 gap-1.5 rounded-[7px] bg-muted px-2.5 py-2" selectable>
+        <View class={`ml-6 gap-1.5 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
           <If when={rawCommand()}>
             {(cmd) => (
               <Text class="font-mono text-xs leading-[18px] text-foreground">
@@ -1255,7 +1268,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
     // Its own row hovers by itself; under a reply, the reply's row does.
     <View class={`gap-1 pb-2 ${props.reply === undefined ? "group" : ""}`}>
       <If when={props.turn.status === "failed"}>
-        <View class="rounded-lg border border-border px-3 py-2" selectable>
+        <View class={`${RADIUS.lg} border border-border px-3 py-2`} selectable>
           <Text class={`${uiText("sm")} text-destructive`}>
             {(() => {
               const formatted = formatTurnError(props.turn.error, props.turn.model.provider);
@@ -1278,7 +1291,7 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
             <BaseButton
               accessibilityLabel={t("message.followUpGuest")}
               onPress={() => followUpWith(props.turn.threadId, guest().model)}
-              class="h-7 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
+              class={`h-7 flex-row items-center gap-1 ${RADIUS.md} px-1.5 hover:bg-accent`}
             >
               <Icon name="reply" size={12} class="text-muted-foreground" />
               <Text class={`${uiText("xs")} text-muted-foreground`}>{t("message.followUpGuest")}</Text>

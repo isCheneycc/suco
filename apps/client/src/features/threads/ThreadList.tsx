@@ -201,13 +201,13 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
       trigger={
         <View
           style={headerStyle(props.first)}
-          class={`group flex-row items-center rounded-lg hover:bg-sidebar-accent ${moreOpen() ? "bg-sidebar-accent" : ""}`}
+          class={`group flex-row items-center rounded-lg corner-squircle hover:bg-sidebar-accent ${moreOpen() ? "bg-sidebar-accent" : ""}`}
         >
           <Button
             accessibilityLabel={props.group.name}
             expanded={!props.collapsed}
             onPress={() => toggleGroup(key())}
-            class="flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
+            class="flex-1 flex-row items-center gap-1 rounded-lg corner-squircle pl-2.5"
             // Room for the "…" at its right, so a long name ends before it.
             style={{ minHeight: sidebar().minHeight, paddingRight: 36 }}
           >
@@ -298,13 +298,13 @@ function GroupHeaderRow(props: {
     // The row is the hover target: its highlight stays while the pointer is on its buttons.
     <View
       style={headerStyle(props.first)}
-      class={`group flex-row items-center rounded-lg hover:bg-sidebar-accent ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
+      class={`group flex-row items-center rounded-lg corner-squircle hover:bg-sidebar-accent ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
     >
       <Button
         accessibilityLabel={props.label}
         expanded={!props.collapsed}
         onPress={() => toggleGroup(props.groupKey)}
-        class="flex-1 flex-row items-center gap-1 rounded-lg pl-2.5"
+        class="flex-1 flex-row items-center gap-1 rounded-lg corner-squircle pl-2.5"
         // Room for the actions at its right ("…" for a project, "+"), so a long name ends before them.
         style={{ minHeight: sidebar().minHeight, paddingRight: props.paddingRight }}
       >
@@ -456,7 +456,7 @@ function SidebarEdgeTooltip(props: { text: string }) {
     <Tooltip
       placement="right"
       offset={20}
-      class={`rounded-md bg-foreground px-2 py-1 ${TOOLTIP_MOTION} ${uiFont()}`}
+      class={`rounded-md corner-squircle bg-foreground px-2 py-1 ${TOOLTIP_MOTION} ${uiFont()}`}
       startingClass={TOOLTIP_STARTING}
       endingClass={TOOLTIP_ENDING}
     >
@@ -506,7 +506,7 @@ function RenameLineInput(props: { threadId: string; initialTitle: string; compac
           unbindEscape = keymap.bind("escape", () => finish(false), { when: "always", overFocused: true });
         }}
         onBlur={() => finish(true)}
-        class={`${props.compact ? "min-h-[22px]" : "min-h-6"} ${uiText(props.compact ? 13 : "sm")} flex-1 rounded-md border border-ring bg-card px-1.5 text-foreground`}
+        class={`${props.compact ? "min-h-[22px]" : "min-h-6"} ${uiText(props.compact ? 13 : "sm")} flex-1 rounded-md corner-squircle border border-ring bg-card px-1.5 text-foreground`}
       />
     </View>
   );
@@ -829,7 +829,7 @@ function ThreadCard(props: {
       .filter(Boolean)
       .join(activeLocale() === "en" ? ", " : "，");
   const cardClass = () =>
-    `justify-center rounded-lg pr-2 ${selected() || props.moreOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+    `justify-center rounded-lg corner-squircle pr-2 ${selected() || props.moreOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
   const cardStyle = () => {
     const density = sidebar();
     const heights = {

@@ -11,6 +11,7 @@ import {
   IconButton,
   MenuRow,
   PopupMenu,
+  RADIUS,
   TooltipText,
 } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
@@ -126,7 +127,7 @@ function UpdateOptions(props: RowProps) {
       trigger={
         <View
           class={
-            "min-h-7 flex-row items-center justify-center gap-1.5 rounded-[6px] px-2.5 bg-secondary hover:bg-foreground/10 dark:bg-foreground/10 dark:hover:bg-foreground/20 text-foreground" +
+            `min-h-7 flex-row items-center justify-center gap-1.5 ${RADIUS.md} px-2.5 bg-secondary hover:bg-foreground/10 dark:bg-foreground/10 dark:hover:bg-foreground/20 text-foreground` +
             (props.locked ? " opacity-50" : "")
           }
         >
@@ -403,7 +404,7 @@ export function ProviderCliSettings(props: RowProps & { saving: Signal<boolean> 
           onSubmit={submit}
           class={
             uiText("xs") +
-            " h-8 rounded-md border bg-card px-2 font-mono " +
+            ` h-8 ${RADIUS.md} border bg-card px-2 font-mono ` +
             (validation() ? "border-destructive" : "border-input")
           }
         />

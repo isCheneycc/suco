@@ -188,7 +188,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
               accessibilityLabel={t("queued.steerModel", { model: name() })}
               tooltip={<TooltipText text={t("queued.steerModel", { model: name() })} />}
               onPress={() => void sendQueuedNow(entry().threadId, entry().id)}
-              class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+              class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
             >
               <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("queued.steer")}</Text>
             </BaseButton>
@@ -239,7 +239,7 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
           <BaseButton
             accessibilityLabel={t("queued.resumeSending")}
             onPress={() => void resumeQueue(props.threadId)}
-            class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+            class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
           >
             <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.resumeSending")}</Text>
           </BaseButton>
@@ -249,7 +249,7 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
             <BaseButton
               accessibilityLabel={t("queued.edit")}
               onPress={() => void editQueuedInComposer(blocked())}
-              class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+              class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
             >
               <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.edit")}</Text>
             </BaseButton>
@@ -259,7 +259,7 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
           <BaseButton
             accessibilityLabel={t("queued.clear")}
             onPress={() => void clear()}
-            class="min-h-[26px] justify-center rounded-md px-1.5 hover:bg-accent"
+            class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
           >
             <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.clear")}</Text>
           </BaseButton>

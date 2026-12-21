@@ -361,7 +361,7 @@ function FileRow(props: {
     ].join(", ");
   return (
     <View class="mx-2">
-      <View class="group rounded-lg hover:bg-accent" style={rowDensity("list").style}>
+      <View class="group rounded-lg corner-squircle hover:bg-accent" style={rowDensity("list").style}>
         <View class="flex-row items-start pr-10">
           <BaseButton
             accessibilityLabel={label()}
@@ -376,7 +376,7 @@ function FileRow(props: {
             onPress={(e) => {
               if (!openFile(threadId(), file().path, e, undefined, true)) toggleFile(threadId(), file().path);
             }}
-            class={`flex-1 rounded-lg py-[${rowDensity("list").padding}px]`}
+            class={`flex-1 rounded-lg corner-squircle py-[${rowDensity("list").padding}px]`}
           >
             <View class="min-w-0 flex-1 gap-0.5">
               <View class="flex-row items-center gap-1.5">
@@ -470,7 +470,7 @@ function OverlapFallbackRow(props: { thread: Thread; group: ConflictGroup; showC
     ].join(", ");
   return (
     <View class="mx-2">
-      <View class="group rounded-lg hover:bg-accent" style={rowDensity("list").style}>
+      <View class="group rounded-lg corner-squircle hover:bg-accent" style={rowDensity("list").style}>
         <View class="flex-row items-start pr-10">
           <View class="h-8 w-7 items-center justify-center">
             <Icon name="file" size={12} class="text-faint" />
@@ -480,7 +480,7 @@ function OverlapFallbackRow(props: { thread: Thread; group: ConflictGroup; showC
             onPress={(e) => {
               openFile(threadId(), path(), e);
             }}
-            class={`flex-1 rounded-lg py-[${rowDensity("list").padding}px]`}
+            class={`flex-1 rounded-lg corner-squircle py-[${rowDensity("list").padding}px]`}
           >
             <View class="min-w-0 flex-1 gap-0.5">
               <View class="flex-row items-center gap-1.5">

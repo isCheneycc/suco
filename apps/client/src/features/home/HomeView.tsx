@@ -44,7 +44,7 @@ export function HomeView() {
         <View class="gap-3">
           <If when={showConnectBanner()}>
             <View class="px-6">
-              <View class="flex-row items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/10 px-3.5 py-2.5">
+              <View class="flex-row items-center justify-between gap-3 rounded-xl corner-squircle border border-primary/25 bg-primary/10 px-3.5 py-2.5">
                 <View class="min-w-0 flex-1 flex-row items-center gap-2">
                   <Icon name="terminal" size={16} class="text-primary" />
                   <Text class={`line-clamp-1 ${uiText("sm")} text-foreground`}>{t("onboarding.homeNoProvider")}</Text>
@@ -52,7 +52,7 @@ export function HomeView() {
                 <BaseButton
                   accessibilityLabel={t("onboarding.homeConnectProvider")}
                   onPress={openOnboardingConnect}
-                  class="flex-row items-center gap-1 rounded-md px-2 py-1 hover:bg-primary/15"
+                  class="flex-row items-center gap-1 rounded-md corner-squircle px-2 py-1 hover:bg-primary/15"
                 >
                   <Text class={`${uiText("xs", 500)} text-primary`}>{t("onboarding.homeConnectProvider")}</Text>
                   <Icon name="chevronRight" size={12} class="text-primary" />
@@ -73,7 +73,7 @@ export function HomeView() {
                   onPressDown={() => prefetchConversation(thread().id)}
                   onPress={() => openThread(thread().id)}
                   style={rowDensity("list").style}
-                  class="group flex-row items-center gap-2.5 rounded-lg px-2 hover:bg-accent"
+                  class="group flex-row items-center gap-2.5 rounded-lg corner-squircle px-2 hover:bg-accent"
                 >
                   <Icon name="chat" size={16} class="text-faint group-hover:text-muted-foreground" />
                   <Text class={`line-clamp-1 flex-1 ${uiText("sm")} text-foreground`}>

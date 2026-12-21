@@ -53,7 +53,9 @@ import {
 import { RightPanel } from "./RightPanel.tsx";
 import { Sidebar } from "./Sidebar.tsx";
 
-const PANEL_HANDLE_CLASS = "w-px bg-border group-hover:bg-ring group-active:bg-primary";
+// Structural panel divider stays neutral (does not track brand accent color): subtle lift on hover, firmer tone while dragging.
+const PANEL_HANDLE_CLASS =
+  "w-px bg-border transition-colors duration-100 group-hover:bg-foreground/25 group-active:bg-foreground/40";
 
 const currentThread = () => {
   const view = mainView();

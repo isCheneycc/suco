@@ -1993,11 +1993,11 @@ describe("foldEpisodes", () => {
     assert.ok(ep && ep.kind === "episode", "checklist-only settled episode must emit an EpisodeRow");
     assert.equal(ep.steps.length, 0);
     assert.deepEqual(ep.checklists, [checklist]);
-    assert.equal(ep.summary, "用时 4 秒，完成 2 步");
+    assert.equal(ep.summary, "用时 4 秒");
     assert.equal(ep.checklistFailed, undefined);
   });
 
-  test("settled episode with partial/skipped/failed checklist appends summary suffix and tracks checklistFailed", () => {
+  test("settled episode with partial/skipped/failed checklist keeps concise summary and tracks checklistFailed", () => {
     const checklist = {
       steps: [
         { title: "步 1", status: "completed" as const },
@@ -2018,7 +2018,7 @@ describe("foldEpisodes", () => {
     );
     const ep = rows.find((r) => r.kind === "episode");
     assert.ok(ep && ep.kind === "episode");
-    assert.equal(ep.summary, "用时 4 秒，步骤 1/3，跳过 1");
+    assert.equal(ep.summary, "用时 4 秒");
     assert.equal(ep.checklistFailed, 1);
   });
 

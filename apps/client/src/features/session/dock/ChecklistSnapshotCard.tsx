@@ -4,7 +4,7 @@ import { uiText } from "../../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ChecklistStep, ChecklistStepStatus, TurnChecklist } from "@suco/protocol";
-import { Chevron, Icon } from "../../../components/index.ts";
+import { Chevron, Icon, SURFACE } from "../../../components/index.ts";
 import { stepAccessibilityLabel } from "../../../stores/composerDock.ts";
 import { isToggled, setToggled } from "../expanded.ts";
 import { t } from "../../../platform/i18n.ts";
@@ -85,7 +85,7 @@ export function ChecklistStepsList(props: { steps: readonly ChecklistStep[]; act
 /** Framed read-only checklist snapshot card for settled `EpisodeRow` expansions and flat turn snapshots. */
 export function ChecklistSnapshotCard(props: { checklist: TurnChecklist; active?: boolean }) {
   return (
-    <View class="gap-1 rounded-[11px] border border-border/80 bg-card/70 px-1.5 py-1.5">
+    <View class={`gap-1 ${SURFACE.card} border border-border/80 bg-card/70 px-1.5 py-1.5`}>
       <If when={props.checklist.explanation}>
         {(explanation) => (
           <Text class={`px-2 pb-0.5 ${uiText("xs", 400, 17)} text-muted-foreground`}>{explanation()}</Text>

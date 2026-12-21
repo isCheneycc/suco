@@ -141,7 +141,7 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
   const status = () => TASK_STATUS[task().status];
   // "提到侧边栏" is in the side panel's "⋯", the delegations Tab and the child's own top bar, not on the block.
   return (
-    <View class="overflow-hidden rounded-xl border border-border">
+    <View class="overflow-hidden rounded-xl corner-squircle border border-border">
       <View class="relative">
         <PressSurface
           accessibilityLabel={t("session.openChildSession", { title: task().title })}
@@ -153,7 +153,7 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
           }}
           onPress={(event) => openDelegation(task(), event.modifiers.shift)}
           class={`w-full gap-1 pl-3.5 pr-[46px] pt-2.5 focus-visible:-outline-offset-2 ${
-            showBody() ? "rounded-t-xl pb-2.5" : "rounded-xl pb-3"
+            showBody() ? "rounded-t-xl corner-squircle pb-2.5" : "rounded-xl corner-squircle pb-3"
           } ${
             childExists()
               ? "hover:bg-accent/60 active:bg-accent"
@@ -206,7 +206,7 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
             accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
             expanded={!folded()}
             onPress={() => setToggled(`delegation:${task().id}`, !folded())}
-            class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md hover:bg-accent"
+            class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md corner-squircle hover:bg-accent"
           >
             <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />
           </BaseButton>

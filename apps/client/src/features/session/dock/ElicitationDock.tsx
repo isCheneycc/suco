@@ -162,10 +162,12 @@ export function ElicitationDock(props: ElicitationDockProps) {
                 }),
               );
             }}
-            class="h-7 self-start flex-row items-center gap-1.5 hover:opacity-75"
+            class="group h-7 self-start flex-row items-center gap-1.5"
           >
-            <Icon name="externalLink" size={12} class="text-link" />
-            <Text class={`${uiText("xs", 500)} text-link`}>{t("dock.openLink")}</Text>
+            <Icon name="externalLink" size={12} class="text-link group-hover:text-link-hover" />
+            <Text class={`${uiText("xs", 500)} text-link group-hover:text-link-hover group-hover:underline`}>
+              {t("dock.openLink")}
+            </Text>
           </BaseButton>
         )}
       </If>
@@ -308,7 +310,7 @@ export function SettledElicitationCard(props: { record: RuntimeRequestRecord }) 
   return (
     <If when={req()}>
       {(r) => (
-        <View class="gap-1 rounded-xl border border-border/80 bg-card/90 px-3.5 py-2.5">
+        <View class="gap-1 rounded-xl corner-squircle border border-border/80 bg-card/90 px-3.5 py-2.5">
           <View class="flex-row items-center justify-between gap-2">
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <Icon name="chat" size={12} class="shrink-0 text-muted-foreground" />

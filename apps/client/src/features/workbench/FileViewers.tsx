@@ -97,12 +97,12 @@ export function QuoteCapsule(props: {
       onCancel={props.dismiss}
       onPressOutside={props.dismiss}
     >
-      <View class="flex-row items-center gap-0.5 rounded-lg border border-border bg-card p-1 shadow-md">
+      <View class="flex-row items-center gap-0.5 rounded-xl corner-squircle border border-border bg-card p-1 shadow-md">
         <Each of={targets()} key={(item) => item.id}>
           {(item) => (
             <PressSurface
               accessibilityLabel={item().label}
-              class="h-6 justify-center rounded-md px-2"
+              class="h-6 justify-center rounded-lg corner-squircle px-2"
               onPress={() => void insert(item().id)}
             >
               <Text class={`${uiText(12, 500)} text-foreground`}>{item().label}</Text>

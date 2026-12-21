@@ -1,6 +1,7 @@
 import { uiFont } from "../platform/fonts.ts";
 import { Sheet } from "nsh/base";
 import { cleanup, effect, keymap, type JSX } from "nsh";
+import { SURFACE } from "./surfaces.ts";
 
 /** A panel that slides over the window from one side (narrow windows). */
 export function Drawer(props: {
@@ -31,7 +32,7 @@ export function Drawer(props: {
       }}
       popupClass={`h-full border-border shadow-lg ${props.side === "left" ? "bg-sidebar" : "bg-background"} ${uiFont()}`}
       popupStyle={{ width: props.width }}
-      backdropClass="bg-black/30"
+      backdropClass={SURFACE.backdrop}
     >
       {props.children}
     </Sheet>

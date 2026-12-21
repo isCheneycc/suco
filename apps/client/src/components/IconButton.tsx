@@ -1,13 +1,14 @@
 import { Button } from "nsh/base";
 import { Icon, type IconName, type IconSize } from "./Icon.tsx";
 import { PRESS_ICON } from "./motion.ts";
+import { RADIUS } from "./surfaces.ts";
 import { TooltipText } from "./Tooltip.tsx";
 
 const sizes = {
-  "2xs": { box: "h-5 w-5 rounded", iconSize: 12 },
-  xs: { box: "h-6 w-6 rounded-md", iconSize: 12 },
-  sm: { box: "h-7 w-7 rounded-md", iconSize: 16 },
-  md: { box: "h-8 w-8 rounded-lg", iconSize: 16 },
+  "2xs": { box: `h-5 w-5 ${RADIUS.sm}`, iconSize: 12 },
+  xs: { box: `h-6 w-6 ${RADIUS.md}`, iconSize: 12 },
+  sm: { box: `h-7 w-7 ${RADIUS.md}`, iconSize: 16 },
+  md: { box: `h-8 w-8 ${RADIUS.lg}`, iconSize: 16 },
 } as const;
 export type IconButtonSize = keyof typeof sizes;
 
@@ -32,7 +33,7 @@ export function iconButtonSize(props: IconButtonProps): IconSize {
 
 export function iconButtonClass(props: IconButtonProps) {
   const size = props.size ?? "md";
-  const box = size === "md" && props.compact ? "h-8 w-7 rounded-lg" : sizes[size].box;
+  const box = size === "md" && props.compact ? `h-8 w-7 ${RADIUS.lg}` : sizes[size].box;
   return `group shrink-0 items-center justify-center ${box} text-muted-foreground hover:bg-accent hover:text-foreground selected:bg-accent selected:text-foreground disabled:opacity-40 ${PRESS_ICON} ${props.class ?? ""}`;
 }
 

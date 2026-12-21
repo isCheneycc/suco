@@ -58,7 +58,9 @@ export function Line(props: {
       class="min-h-7 flex-row items-center gap-2"
       tooltip={
         props.tooltip ? (
-          <Text class={`rounded-md bg-foreground px-2 py-1 ${uiFont()} ${uiText("xs")} text-background`}>
+          <Text
+            class={`rounded-md corner-squircle bg-foreground px-2 py-1 ${uiFont()} ${uiText("xs")} text-background`}
+          >
             {props.tooltip}
           </Text>
         ) : undefined

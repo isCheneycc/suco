@@ -41,6 +41,8 @@ import {
   PopupMenu,
   PopupPanel,
   ProviderIcon,
+  RADIUS,
+  SURFACE,
   TooltipText,
   useSkeletonPulse,
 } from "../../components/index.ts";
@@ -358,7 +360,7 @@ export function ModelPickerSkeleton() {
   return (
     <View
       accessibilityLabel={t("picker.loadingModelsA11y")}
-      class="h-8 flex-row items-center gap-1.5 rounded-lg px-2"
+      class={`h-8 flex-row items-center gap-1.5 ${RADIUS.lg} px-2`}
       style={{ opacity }}
     >
       <View class="h-[14px] w-[14px] rounded-full bg-foreground/10" />
@@ -387,12 +389,12 @@ function PickerTrigger(props: {
   return (
     <View
       ref={(node) => props.triggerRef?.(node)}
-      class={`min-h-8 ${props.noShrink ? "shrink-0" : "min-w-0 shrink"} flex-row items-center gap-1.5 rounded-lg px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
+      class={`min-h-8 ${props.noShrink ? "shrink-0" : "min-w-0 shrink"} flex-row items-center gap-1.5 ${RADIUS.lg} px-2 hover:bg-accent aria-expanded:bg-accent ${props.open ? "bg-accent" : ""}`}
     >
       <If when={props.provider}>{(provider) => <ProviderIcon provider={provider()} size={14} />}</If>
       <If when={props.badge}>{(badge) => <Icon name={badge()} size={12} class="text-muted-foreground" />}</If>
       <If when={props.icon}>
-        {(icon) => <Icon name={icon()} size={16} class={props.warning ? "text-[#E58C82]" : "text-muted-foreground"} />}
+        {(icon) => <Icon name={icon()} size={16} class={props.warning ? "text-caution" : "text-muted-foreground"} />}
       </If>
       <If
         when={props.loading}
@@ -400,7 +402,7 @@ function PickerTrigger(props: {
           <>
             <If when={props.text}>
               <Text
-                class={`${props.noShrink ? "shrink-0" : "min-w-0 shrink"} line-clamp-1 ${uiText(13.5)} ${props.warning ? "text-[#E58C82]" : "text-muted-foreground"}`}
+                class={`${props.noShrink ? "shrink-0" : "min-w-0 shrink"} line-clamp-1 ${uiText(13.5)} ${props.warning ? "text-caution" : "text-muted-foreground"}`}
               >
                 {props.text}
               </Text>
@@ -411,7 +413,7 @@ function PickerTrigger(props: {
       >
         <PickerTriggerSkeletonBars />
       </If>
-      <Icon name="chevronDown" size={12} class={props.warning ? "text-[#E58C82] opacity-70" : "text-faint"} />
+      <Icon name="chevronDown" size={12} class={props.warning ? "text-caution opacity-70" : "text-faint"} />
     </View>
   );
 }
@@ -722,7 +724,7 @@ function EffortSlider(props: {
                 role="radio"
                 selected={selected()}
                 onPress={() => commit(e())}
-                class="group w-[36px] items-center justify-center rounded-md py-0.5 hover:bg-accent"
+                class={`group w-[36px] items-center justify-center ${RADIUS.md} py-0.5 hover:bg-accent`}
               >
                 <Text
                   class={
@@ -772,7 +774,7 @@ function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: 
         <Icon name="bolt" size={12} class={props.speed ? "text-primary" : "text-muted-foreground"} />
         <Text class="text-[13px] text-popover-foreground">Fast Mode</Text>
       </View>
-      <View class="flex-row rounded-lg bg-muted p-0.5">
+      <View class={SURFACE.segmentTrack}>
         <Each of={tiers()}>
           {(tier) => (
             <Button
@@ -786,7 +788,7 @@ function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: 
               disabled={!tier().available}
               tooltip={tier().reason ? <TooltipText text={tier().reason!} /> : undefined}
               onPress={() => props.onChoose(tier().id)}
-              class={`rounded-md px-2 py-1 disabled:opacity-40 ${props.speed === tier().id ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
+              class={`${SURFACE.segmentItem} px-2 py-1 disabled:opacity-40 ${props.speed === tier().id ? "bg-control-active shadow-sm" : "hover:bg-accent"}`}
             >
               <Text
                 class={`text-xs ${props.speed === tier().id ? "font-medium text-foreground" : "text-muted-foreground"}`}
@@ -814,7 +816,7 @@ function CyberRow(props: {
         <Icon name="shield" size={12} class={current() !== "standard" ? "text-primary" : "text-muted-foreground"} />
         <Text class="text-[13px] text-popover-foreground">Cyber</Text>
       </View>
-      <View class="flex-row rounded-lg bg-muted p-0.5">
+      <View class={SURFACE.segmentTrack}>
         <Each of={props.programs}>
           {(p) => {
             const selected = () => current() === p();
@@ -825,7 +827,7 @@ function CyberRow(props: {
                 role="radio"
                 selected={selected()}
                 onPress={() => props.onChoose(p())}
-                class={`rounded-md px-2 py-1 ${selected() ? "bg-card shadow-sm dark:bg-[#3a3a3a]" : "hover:bg-accent"}`}
+                class={`${SURFACE.segmentItem} px-2 py-1 ${selected() ? "bg-control-active shadow-sm" : "hover:bg-accent"}`}
               >
                 <Text class={`text-xs ${selected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>
                   {label()}
@@ -1200,7 +1202,7 @@ export function ModelPicker(props: {
           setOpen(false);
           openSettings("providers");
         }}
-        class="h-7 self-start justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent"
+        class={`h-7 self-start justify-center ${RADIUS.md} border border-border bg-card px-2.5 hover:bg-accent`}
       >
         <Text class="text-xs text-foreground">{t("picker.goToProviderSettings")}</Text>
       </Button>
@@ -1218,7 +1220,7 @@ export function ModelPicker(props: {
             role="tab"
             selected={resolvedTab() === FAVORITES_TAB}
             onPress={() => rememberModelPickerTab(FAVORITES_TAB)}
-            class={`h-7 w-7 items-center justify-center rounded-lg ${
+            class={`h-7 w-7 items-center justify-center ${RADIUS.lg} ${
               resolvedTab() === FAVORITES_TAB ? "bg-foreground/10" : "hover:bg-accent"
             }`}
           >
@@ -1240,7 +1242,7 @@ export function ModelPicker(props: {
                   role="tab"
                   selected={selected()}
                   onPress={() => rememberModelPickerTab(snapshot().provider)}
-                  class={`h-7 w-7 items-center justify-center rounded-lg ${
+                  class={`h-7 w-7 items-center justify-center ${RADIUS.lg} ${
                     selected() ? "bg-foreground/10" : "hover:bg-accent"
                   }`}
                 >

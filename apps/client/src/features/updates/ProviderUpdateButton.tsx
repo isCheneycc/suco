@@ -21,7 +21,7 @@ export function ProviderUpdateButton(props: { compact?: boolean }) {
           accessibilityLabel={text()}
           tooltip={<TooltipText text={text()} placement="bottom" align="start" />}
           onPress={() => openSettings("providers")}
-          class={`h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg hover:bg-accent`}
+          class={`h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg corner-squircle hover:bg-accent`}
         >
           <Icon name="providerUpdate" size={16} class="text-foreground" />
         </BaseButton>

@@ -14,7 +14,7 @@ import {
   setSuggestionOpen,
   suggestion,
 } from "nsh/base";
-import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, SkillChip } from "../../components/index.ts";
+import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, RADIUS, SkillChip, SURFACE } from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { FavoriteModel } from "../../stores/favoriteModels.ts";
@@ -79,7 +79,7 @@ const TAG_MODE_ICONS = { auto: "at", reply: "reply", delegate: "delegate" } as c
 
 function TagTooltip(props: { text: string }) {
   return (
-    <View class={`max-w-[360px] rounded-md bg-foreground px-2 py-1 ${uiFont()}`}>
+    <View class={`max-w-[360px] ${RADIUS.md} bg-foreground px-2 py-1 ${uiFont()}`}>
       <Text class={`${uiText("xs")} text-background`}>{props.text}</Text>
     </View>
   );
@@ -102,7 +102,7 @@ function TagChip(props: RichNodeViewProps) {
         tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
       >
         <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
-        <Text class="text-[14px] text-primary">{label()}</Text>
+        <Text class={`${uiText("sm")} text-primary`}>{label()}</Text>
         <If when={model() ? mentionModeOf(text()) : null}>
           {(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}
         </If>
@@ -564,7 +564,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       isModelEntry(shown[0]) === isModelEntry(shown.at(-1));
     const headingClass = `px-2 pb-0.5 pt-1.5 ${uiText("xs")} text-faint`;
     return (
-      <View class={`w-[320px] gap-0.5 rounded-xl border border-border bg-popover p-1.5 shadow-lg ${uiFont()}`}>
+      <View class={`w-[320px] gap-0.5 ${SURFACE.menuPopup} p-1 ${uiFont()}`}>
         <Each of={shown} key={(e) => e.key}>
           {(entry, i) => {
             const selected = () => first + i() === state.index;
@@ -590,7 +590,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                         const current = menu();
                         if (current) pick(current, entry());
                       }}
-                      class={`flex-row items-center gap-2.5 rounded-lg px-2 py-1.5 ${selected() ? "bg-accent" : ""}`}
+                      class={`flex-row items-center gap-2.5 ${SURFACE.menuItem} px-2 py-1.5 ${selected() ? "bg-accent" : ""}`}
                     >
                       <If when={entry().kind === "tag" ? (entry() as { provider?: ProviderId }).provider : undefined}>
                         {(provider) => <ProviderIcon provider={provider()} size={15} />}
@@ -602,7 +602,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                     </BaseButton>
                   }
                 >
-                  <View class={`flex-row items-center rounded-lg ${selected() ? "bg-accent" : ""}`}>
+                  <View class={`flex-row items-center ${SURFACE.menuItem} ${selected() ? "bg-accent" : ""}`}>
                     <BaseButton
                       accessibilityLabel={(entry() as { search?: string }).search || entry().label}
                       onPress={() => {

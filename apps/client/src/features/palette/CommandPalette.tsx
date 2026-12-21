@@ -13,7 +13,7 @@ import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle
 import { shortcuts } from "../../platform/shortcuts.ts";
 import { Command, type CommandEntry, type CommandItem, type CommandRef, Dialog } from "nsh/base";
 import type { ProviderId } from "@suco/protocol";
-import { Icon, type IconName, ProviderIcon, Tag } from "../../components/index.ts";
+import { Icon, type IconName, ProviderIcon, SURFACE, Tag } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import {
@@ -339,12 +339,12 @@ export function CommandPalette() {
           refocus = null;
           refocusSide = false;
         }}
-        backdropClass="bg-black/30"
+        backdropClass={SURFACE.backdrop}
         backdropStyle={boxSize()}
         class={`h-full w-full items-center justify-center ${uiFont()}`}
         style={{ ...boxSize(), pointerEvents: "box-none" }}
       >
-        <View class="max-h-[84%] w-[620px] max-w-[92%] overflow-hidden rounded-xl border border-border bg-popover shadow-lg">
+        <View class={`max-h-[84%] w-[620px] max-w-[92%] overflow-hidden ${SURFACE.menuPopup}`}>
           <Command
             ref={(r) => (palette = r)}
             items={items()}
@@ -368,11 +368,11 @@ export function CommandPalette() {
             searchBarClass="h-12 flex-row items-center gap-2.5 border-b border-border px-4"
             searchClass={`h-12 flex-1 ${uiText(15)} text-foreground`}
             searchPrefix={<Icon name="search" size={16} class="text-muted-foreground" />}
-            listClass="max-h-[420px] min-h-0 shrink px-1.5"
-            listStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
+            listClass="max-h-[420px] min-h-0 shrink px-1"
+            listStyle={{ paddingVertical: 4 - rowDensity("list").inset }}
             groupClass={`px-2.5 pb-1 pt-2 ${uiText("xs", 500)} text-muted-foreground`}
             separatorClass="mx-1 my-1 h-px bg-border"
-            itemClass="group flex-row items-center rounded-lg px-2.5 focus:bg-accent disabled:opacity-100"
+            itemClass={`group flex-row items-center ${SURFACE.menuItem} px-2.5 focus:bg-accent disabled:opacity-100`}
             itemStyle={{ ...rowDensity("list").style, paddingVertical: rowDensity("list").padding }}
             empty={<Text class={`py-8 text-center ${uiText("sm")} text-muted-foreground`}>{t("search.empty")}</Text>}
             renderGroup={(g) => <Text class={`${uiText("xs", 500)} text-muted-foreground`}>{g.heading}</Text>}

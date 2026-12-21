@@ -6,7 +6,7 @@ import { ModalMark } from "../../platform/modals.ts";
 import { signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { Folders } from "suco-native";
-import { Button, Icon, IconButton } from "../../components/index.ts";
+import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { addProject, addProjectDialog } from "./actions.ts";
 import { pastedPath, pathOfFileUrl } from "./paths.ts";
 
@@ -53,8 +53,8 @@ export function AddProjectDialog() {
         onOpenChange={({ open: o }) => {
           if (!o) close();
         }}
-        backdropClass="bg-black/30"
-        class={`w-[440px] gap-4 my-auto self-center rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
+        backdropClass={SURFACE.backdrop}
+        class={`w-[440px] gap-4 my-auto self-center ${SURFACE.dialog} p-5 ${uiFont()}`}
       >
         <View class="flex-row items-center justify-between">
           <Text class={`${uiText("base", 600)} text-foreground`}>{t("projects.addTitle")}</Text>
@@ -68,7 +68,7 @@ export function AddProjectDialog() {
           }}
           onFileDragEnter={() => hovering.set(true)}
           onFileDragLeave={() => hovering.set(false)}
-          class={`h-32 items-center justify-center gap-2 rounded-lg border border-dashed ${hovering() ? "border-primary bg-primary/5" : "border-border"}`}
+          class={`h-32 items-center justify-center gap-2 ${RADIUS.lg} border border-dashed ${hovering() ? "border-primary bg-primary/5" : "border-border"}`}
         >
           <Icon name="folder" size={20} class="text-muted-foreground" />
           <Text class={`${uiText("sm")} text-muted-foreground`}>{t("projects.dropHere")}</Text>
@@ -81,7 +81,7 @@ export function AddProjectDialog() {
             value={typed()}
             onChange={({ value }) => typed.set(value)}
             onSubmit={() => void add(pastedPath(typed()))}
-            class={`h-9 flex-1 rounded-md border border-input px-3 ${uiText("sm")} text-foreground`}
+            class={`h-9 flex-1 ${RADIUS.md} border border-input px-3 ${uiText("sm")} text-foreground`}
           />
           <Button
             label={t("projects.add")}

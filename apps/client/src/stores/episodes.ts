@@ -913,11 +913,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     const baseSummary =
       durationMs !== undefined ? formatWorkedLabel(durationMs) : steps.length > 0 ? summarizeEpisode(steps) : "";
     const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
-    const summary = annotation
-      ? baseSummary
-        ? `${baseSummary}，${annotation.suffix}`
-        : annotation.suffix
-      : baseSummary;
+    // Keep the collapsed work header concise (`用时 xx 秒`) without appending `，步骤 X/Y` counts;
+    // only fall back to the checklist label when neither duration nor work steps exist.
+    const summary = baseSummary || (annotation?.suffix ?? "");
     out.push({
       kind: "episode",
       key: `episode:${ep.episodeId}`,

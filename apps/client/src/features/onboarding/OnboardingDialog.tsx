@@ -599,7 +599,7 @@ function OnboardingFallback(props: {
 
         <View
           selectable
-          class="flex-row items-center justify-between gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2"
+          class="flex-row items-center justify-between gap-3 rounded-lg corner-squircle border border-destructive/30 bg-destructive/10 px-3 py-2"
         >
           <Text class={`flex-1 ${uiText("xs", 400, 18)} text-destructive`}>
             {t("onboarding.fallbackNotice", { error: props.error })}
@@ -609,13 +609,19 @@ function OnboardingFallback(props: {
 
         <If when={props.state.providersError}>
           {(err) => (
-            <View selectable class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
+            <View
+              selectable
+              class="rounded-lg corner-squircle border border-destructive/30 bg-destructive/10 px-3 py-2"
+            >
               <Text class={`${uiText("xs", 400, 18)} text-destructive`}>{err()}</Text>
             </View>
           )}
         </If>
 
-        <Scroll class="min-h-0 flex-1 rounded-lg border border-border" contentClass="divide-y divide-border">
+        <Scroll
+          class="min-h-0 flex-1 rounded-lg corner-squircle border border-border"
+          contentClass="divide-y divide-border"
+        >
           <If
             when={props.state.providersLoaded}
             else={
@@ -686,7 +692,7 @@ function OnboardingFallback(props: {
                           <If when={row().setupHint}>
                             {(hint) => <Text class={`${uiText("xs")} text-muted-foreground`}>{hint()}</Text>}
                           </If>
-                          <View class="flex-row items-center gap-2 rounded-md bg-muted py-1 pl-2.5 pr-1">
+                          <View class="flex-row items-center gap-2 rounded-md corner-squircle bg-muted py-1 pl-2.5 pr-1">
                             <View class="flex-1" selectable>
                               <Text class="font-mono text-xs text-foreground">{cmd()}</Text>
                             </View>

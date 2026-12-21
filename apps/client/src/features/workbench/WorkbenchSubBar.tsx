@@ -3,6 +3,7 @@
 // surface (Scheme 2), soft hairline bottom divider, and `xs` (12pt) icon rhythm distinct from the 48pt tab bar.
 import { type JSX, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
+import { SURFACE } from "../../components/index.ts";
 import { uiEmphasis, uiText } from "../../platform/fonts.ts";
 
 export interface SegmentedItem<T extends string> {
@@ -26,9 +27,7 @@ export function WorkbenchSubBar(props: { class?: string; children: JSX.Element }
 
 /**
  * Compact 24pt segmented switch shared by `WorkbenchSubBar` consumers and `DelegationsPanel`.
- * Fixes dark-mode elevation inversion (`nsh.json` dark `muted` `#2a2a2a` > `card` `#262626`) by pairing a
- * darker recessed track (`bg-foreground/[0.06] dark:bg-black/30`) with a lighter elevated pill
- * (`selected:bg-card dark:selected:bg-accent`).
+ * Uses semantic `control-track` / `control-active` elevation tokens and concentric corners (`6pt = 2pt + 4pt`).
  */
 export function WorkbenchSegmentedControl<T extends string>(props: {
   items: readonly SegmentedItem<T>[];
@@ -37,11 +36,7 @@ export function WorkbenchSegmentedControl<T extends string>(props: {
   onChange: (id: T) => void;
 }) {
   return (
-    <View
-      class="shrink-0 flex-row gap-px rounded-[7px] bg-foreground/[0.06] p-0.5 dark:bg-black/30"
-      role="radiogroup"
-      accessibilityLabel={props.accessibilityLabel}
-    >
+    <View class={SURFACE.segmentCompactTrack} role="radiogroup" accessibilityLabel={props.accessibilityLabel}>
       <Each of={props.items} key={(item) => item.id}>
         {(item) => (
           <BaseButton
@@ -51,7 +46,7 @@ export function WorkbenchSegmentedControl<T extends string>(props: {
             }
             selected={props.value === item().id}
             onPress={() => props.onChange(item().id)}
-            class="group h-5 flex-row items-center justify-center gap-1 rounded-[5px] px-2 selected:bg-card selected:shadow-sm dark:selected:bg-accent"
+            class={`group h-5 flex-row items-center justify-center gap-1 ${SURFACE.segmentCompactItem} px-2 selected:bg-control-active selected:shadow-sm`}
           >
             <Text
               class={`${uiText(11.5)} text-muted-foreground group-hover:text-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
@@ -61,16 +56,10 @@ export function WorkbenchSegmentedControl<T extends string>(props: {
             <If when={item().badge !== undefined}>
               <View
                 class={`min-w-[15px] items-center justify-center rounded-full px-1 ${
-                  item().badgeTone === "warning" ? "bg-warning/15" : "bg-foreground/10"
+                  item().badgeTone === "warning" ? "bg-warning/20" : "bg-foreground/10"
                 }`}
               >
-                <Text
-                  class={`${uiText(10.5, 600, 14)} tabular-nums ${
-                    item().badgeTone === "warning" ? "text-warning" : "text-muted-foreground"
-                  }`}
-                >
-                  {String(item().badge)}
-                </Text>
+                <Text class={`${uiText(10.5, 600, 14)} tabular-nums text-foreground`}>{String(item().badge)}</Text>
               </View>
             </If>
           </BaseButton>

@@ -31,6 +31,7 @@ import {
   Icon,
   IconButton,
   ProviderIcon,
+  RADIUS,
   ShimmerText,
   Tag,
   ThinkingOrb,
@@ -240,7 +241,7 @@ function EpisodeDelegations(props: {
           }
           expanded={expanded()}
           onPress={() => setEpisodeDelegationsOpen(props.episodeId, !expanded())}
-          class="group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start rounded-md px-1.5 hover:bg-accent"
+          class={`group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start ${RADIUS.md} px-1.5 hover:bg-accent`}
         >
           <Text class={`${uiText("xs")} tabular-nums text-faint group-hover:text-foreground`}>
             {expanded()
@@ -556,7 +557,7 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: n
           if (childExists()) prefetchConversation(task().childThreadId);
         }}
         onPress={(event) => openDelegation(task(), event.modifiers.shift)}
-        class={`group min-w-0 flex-1 flex-row items-center gap-2 rounded-[7px] px-1.5 py-[5px] ${
+        class={`group min-w-0 flex-1 flex-row items-center gap-2 ${RADIUS.lg} px-1.5 py-[5px] ${
           props.highlighted ? "bg-primary/15" : ""
         } ${childExists() ? "hover:bg-accent selected:bg-accent/70" : "opacity-75"}`}
       >

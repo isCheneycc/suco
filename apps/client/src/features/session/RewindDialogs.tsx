@@ -7,7 +7,7 @@ import { effect, Scroll, signal, Text, View } from "nsh";
 import { Checkbox, Dialog, Input, Radio, RadioGroup } from "nsh/base";
 import type { FrozenRestore } from "@suco/protocol";
 import { forkTitle } from "@suco/shared";
-import { Button, Icon, IconButton } from "../../components/index.ts";
+import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { connection } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import {
@@ -40,8 +40,7 @@ import {
   watchUnansweredEdit,
 } from "./rewindActions.ts";
 
-const DIALOG_CLASS =
-  "w-[420px] max-w-[92%] gap-4 my-auto self-center rounded-xl border border-border bg-background p-5 shadow-lg";
+const DIALOG_CLASS = `w-[420px] max-w-[92%] gap-4 my-auto self-center ${SURFACE.dialog} p-5`;
 
 /** A dialog's top line: its title on one line, what it is for under it, and close. */
 function DialogHeader(props: { title: string; subtitle?: string | null; onClose: () => void }) {
@@ -84,7 +83,7 @@ function FrozenFiles(props: { frozen: FrozenRestore }) {
       <If when={!canRelease(props.frozen)}>
         <Text class={`${uiText("sm")} text-muted-foreground`}>{t("rewindDialog.unfreezePermissionHint")}</Text>
       </If>
-      <Scroll class="max-h-[160px] shrink rounded-lg border border-border" contentClass="gap-1 px-3 py-2">
+      <Scroll class={`max-h-[160px] shrink ${RADIUS.lg} border border-border`} contentClass="gap-1 px-3 py-2">
         <Each of={props.frozen.affectedFiles}>
           {(file) => (
             <Text class={`min-w-0 ${uiText("xs")} text-muted-foreground`}>
@@ -132,7 +131,7 @@ function FrozenRestoreDialog() {
             onOpenChange={({ open }) => {
               if (!open) closeFrozen();
             }}
-            backdropClass="bg-black/30"
+            backdropClass={SURFACE.backdrop}
             class={`${DIALOG_CLASS} max-h-[92%] ${uiFont()}`}
           >
             <DialogHeader title={t("rewindDialog.unfreezeTitle")} onClose={closeFrozen} />
@@ -283,7 +282,7 @@ function RollbackConfirmation() {
               onOpenChange={({ open }) => {
                 if (!open) close();
               }}
-              backdropClass="bg-black/30"
+              backdropClass={SURFACE.backdrop}
               class={`${DIALOG_CLASS} max-h-[92%] ${uiFont()}`}
             >
               <DialogHeader title={title()} onClose={close} />
@@ -337,7 +336,7 @@ function RollbackConfirmation() {
                       </Checkbox>
                       <If when={restore()}>
                         <Scroll
-                          class="max-h-[200px] shrink rounded-lg border border-border"
+                          class={`max-h-[200px] shrink ${RADIUS.lg} border border-border`}
                           contentClass="gap-1 px-3 py-2"
                         >
                           <Each of={rollbackFileLines(f().files)}>
@@ -429,7 +428,7 @@ export function ForkDialog() {
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
-        backdropClass="bg-black/30"
+        backdropClass={SURFACE.backdrop}
         class={`${DIALOG_CLASS} ${uiFont()}`}
       >
         <DialogHeader
@@ -446,7 +445,7 @@ export function ForkDialog() {
                   checked={chosen() === place()}
                   disabled={disabled()}
                   onChange={() => asChild.set(place())}
-                  class="group h-9 flex-row items-center gap-2.5 rounded-lg border border-border px-3 hover:bg-accent checked:border-primary disabled:opacity-50"
+                  class={`group h-9 flex-row items-center gap-2.5 ${RADIUS.lg} border border-border px-3 hover:bg-accent checked:border-primary disabled:opacity-50`}
                 >
                   <View class="size-4 items-center justify-center rounded-full border border-input group-checked:border-primary">
                     <View class="size-2 rounded-full bg-transparent group-checked:bg-primary" />
@@ -472,7 +471,7 @@ export function ForkDialog() {
           readonly={pending() !== null}
           onChange={({ value }) => title.set(value)}
           onSubmit={() => void confirm()}
-          class={`h-9 rounded-md border border-input px-3 ${uiText("sm")} text-foreground`}
+          class={`h-9 ${RADIUS.md} border border-input px-3 ${uiText("sm")} text-foreground`}
         />
         {/* A turn still running is not copied: the fork goes through the last finished one. */}
         <If when={forkDialog()?.throughTurnId === null && source() && orchestration().activeTurns.has(source()!.id)}>

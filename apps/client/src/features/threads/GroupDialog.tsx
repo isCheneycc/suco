@@ -7,7 +7,7 @@ import { ModalMark } from "../../platform/modals.ts";
 import { effect, keymap, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
 import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol";
-import { Button, IconButton } from "../../components/index.ts";
+import { Button, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { groupNameError } from "../../stores/groups.ts";
 import { orchestration } from "../../stores/host.ts";
 import { setSidebarMode } from "../../stores/ui.ts";
@@ -96,8 +96,8 @@ export function GroupDialog() {
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
-        backdropClass="bg-black/30"
-        class={`w-[400px] max-w-[92%] gap-4 my-auto self-center rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
+        backdropClass={SURFACE.backdrop}
+        class={`w-[400px] max-w-[92%] gap-4 my-auto self-center ${SURFACE.dialog} p-5 ${uiFont()}`}
       >
         <View class="flex-row items-center justify-between gap-3">
           <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("base", 600)} text-foreground`}>
@@ -121,7 +121,7 @@ export function GroupDialog() {
               if (error() !== null && !busy()) error.set(null);
             }}
             onSubmit={() => void submit()}
-            class={`h-9 rounded-md border border-input px-3 ${uiText("sm")} text-foreground`}
+            class={`h-9 ${RADIUS.md} border border-input px-3 ${uiText("sm")} text-foreground`}
           />
         </View>
         <If when={error()}>{(e) => <Text class={`${uiText("sm")} text-destructive`}>{e()}</Text>}</If>

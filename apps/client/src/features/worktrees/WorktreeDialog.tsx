@@ -1,7 +1,7 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Checkbox, Dialog, Radio, RadioGroup } from "nsh/base";
 import type { WorktreeStatus } from "@suco/protocol";
-import { Button, Icon } from "../../components/index.ts";
+import { Button, Icon, RADIUS, SURFACE } from "../../components/index.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
@@ -51,8 +51,8 @@ export function WorktreeDialog(props: {
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
-        backdropClass="bg-black/30"
-        class={`w-[420px] max-w-[92%] max-h-[92%] gap-4 my-auto self-center rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
+        backdropClass={SURFACE.backdrop}
+        class={`w-[420px] max-w-[92%] max-h-[92%] gap-4 my-auto self-center ${SURFACE.dialog} p-5 ${uiFont()}`}
       >
         <Text class={`${uiText("base", 600)} text-foreground`}>{title()}</Text>
         <Scroll class="min-h-0 shrink" contentClass="gap-3">
@@ -72,7 +72,7 @@ export function WorktreeDialog(props: {
                     checked={strategy() === key()}
                     disabled={props.busy}
                     onChange={() => strategy.set(key())}
-                    class="group h-9 flex-row items-center gap-2.5 rounded-lg border border-border px-3 hover:bg-accent checked:border-primary disabled:opacity-50"
+                    class={`group h-9 flex-row items-center gap-2.5 ${RADIUS.lg} border border-border px-3 hover:bg-accent checked:border-primary disabled:opacity-50`}
                   >
                     <View class="size-4 items-center justify-center rounded-full border border-input group-checked:border-primary">
                       <View class="size-2 rounded-full bg-transparent group-checked:bg-primary" />

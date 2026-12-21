@@ -1,7 +1,7 @@
 // Interactive agent question card (`user_input`) rendered in ComposerDock Layer 4, plus compact settled card for
 // the conversation timeline (`SettledQuestionCard`). Supports single/multiple choice, "其他", free text, and
 // masked secret input (secret drafts stay strictly component-local and are wiped on unmount / reset / submit).
-import { uiText } from "../../../platform/fonts.ts";
+import { codeFont, uiText } from "../../../platform/fonts.ts";
 import {
   cleanup,
   computed,
@@ -17,7 +17,7 @@ import {
 } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
 import type { RuntimeRequestRecord, Task, UserInputQuestion } from "@suco/protocol";
-import { Icon, IconButton, TooltipText } from "../../../components/index.ts";
+import { Icon, IconButton, RADIUS, SURFACE, TooltipText } from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
 import { onOrchestrationReset, orchestrationSync } from "../../../stores/host.ts";
 import {
@@ -76,7 +76,7 @@ function OptionMark(props: { index: number; multiple: boolean; selected: boolean
     <View class="h-[18px] shrink-0 flex-row items-center gap-1.5">
       <Text class={`w-3 text-center ${uiText(11.5)} tabular-nums text-muted-foreground`}>{props.index + 1}</Text>
       <View
-        class={`size-[14px] items-center justify-center border ${props.multiple ? "rounded-[3px]" : "rounded-full"} ${props.selected ? "border-primary" : "border-muted-foreground/60"}`}
+        class={`size-[14px] items-center justify-center border ${props.multiple ? RADIUS.xs : "rounded-full"} ${props.selected ? "border-primary" : "border-muted-foreground/60"}`}
       >
         <If when={props.selected}>
           <If when={props.multiple} else={<View class="size-2 rounded-full bg-primary" />}>
@@ -535,7 +535,7 @@ export function QuestionDock(props: QuestionDockProps) {
           disabled={busy()}
           busy={pendingAction() === "skip"}
           onPress={() => void skipRequest()}
-          class="shrink-0 rounded-md px-2 py-1 hover:bg-accent"
+          class={`shrink-0 ${RADIUS.md} px-2 py-1 hover:bg-accent`}
         >
           <Text class={`${uiText(12)} text-muted-foreground`}>{t("dock.skip")}</Text>
         </BaseButton>
@@ -620,7 +620,7 @@ export function QuestionDock(props: QuestionDockProps) {
                               <If when={opt().preview}>
                                 {(preview) => (
                                   <View class="mt-0.5 pl-2">
-                                    <Text class="font-mono text-[11.5px] leading-[16px] text-muted-foreground">
+                                    <Text class={`${codeFont()} ${uiText(11.5, 400, 16)} text-muted-foreground`}>
                                       {preview()}
                                     </Text>
                                   </View>
@@ -723,7 +723,7 @@ export function QuestionDock(props: QuestionDockProps) {
                                   }
                                   disabled={busy()}
                                   onPress={() => toggleReveal(q().id)}
-                                  class="h-8 shrink-0 items-center justify-center rounded-md px-2 hover:bg-accent"
+                                  class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
                                 >
                                   <Text class={`${uiText("xs")} text-muted-foreground`}>
                                     {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
@@ -795,7 +795,7 @@ export function QuestionDock(props: QuestionDockProps) {
                           accessibilityLabel={isRevealed(q().id) ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")}
                           disabled={busy()}
                           onPress={() => toggleReveal(q().id)}
-                          class="h-8 shrink-0 items-center justify-center rounded-md px-2 hover:bg-accent"
+                          class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
                         >
                           <Text class={`${uiText("xs")} text-muted-foreground`}>
                             {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
@@ -876,7 +876,7 @@ export function SettledQuestionCard(props: { record: RuntimeRequestRecord }) {
   return (
     <If when={req()}>
       {(r) => (
-        <View class="gap-1.5 rounded-xl border border-border/80 bg-card/90 px-3.5 py-2.5">
+        <View class={`gap-1.5 ${SURFACE.card} border border-border/80 bg-card/90 px-3.5 py-2.5`}>
           <If
             when={submitted()}
             else={

@@ -229,7 +229,7 @@ function Row(props: {
   };
   return (
     <View
-      class={`mx-auto w-full ${conversationWidthClass()} rounded-lg px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
+      class={`mx-auto w-full ${conversationWidthClass()} rounded-lg corner-squircle px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
     >
       {(() => {
         switch (kind()) {
@@ -1012,7 +1012,7 @@ function MessageLocateStatus(props: { threadId: string }) {
     <If when={here()}>
       {(l) => (
         <View class={`mx-auto w-full ${conversationWidthClass()} flex-row items-center gap-2 px-6 pt-2`}>
-          <View class="min-w-0 flex-1 flex-row items-center gap-2 rounded-lg border border-border bg-card px-3 py-1.5">
+          <View class="min-w-0 flex-1 flex-row items-center gap-2 rounded-lg corner-squircle border border-border bg-card px-3 py-1.5">
             <Text
               class={`min-w-0 flex-1 ${uiText("xs")} ${l().phase === "failed" ? "text-destructive" : "text-muted-foreground"}`}
             >
@@ -1068,7 +1068,7 @@ function FindBar(props: {
     cleanup(keymap.bind("shift+enter", () => props.onStep(-1), { when: "always", overFocused: true }));
   });
   return (
-    <View class="absolute right-6 top-2 z-10 flex-row items-center gap-1 rounded-lg border border-border bg-popover px-2 py-1 shadow-md">
+    <View class="absolute right-6 top-2 z-10 flex-row items-center gap-1 rounded-lg corner-squircle border border-border bg-popover px-2 py-1 shadow-md">
       <Input
         ref={props.fieldRef}
         accessibilityLabel={t("messageList.findInSessionA11y")}
@@ -1083,7 +1083,7 @@ function FindBar(props: {
           composing.set(false);
         }}
         onCompositionChange={({ composing: on }) => composing.set(on)}
-        class={`h-7 w-56 rounded-md px-2 ${uiText("sm")} text-foreground`}
+        class={`h-7 w-56 rounded-md corner-squircle px-2 ${uiText("sm")} text-foreground`}
       />
       <Text
         class={`w-14 text-center ${uiText("xs")} ${props.older.state === "failed" ? "text-destructive" : "text-faint"}`}

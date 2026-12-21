@@ -103,7 +103,7 @@ export function PendingRequests(props: { thread: Thread }) {
           <View
             desktop={{ windowDrag: false }}
             tooltip={<TooltipText text={t("workbench.pendingRequests")} placement="bottom" />}
-            class="h-7 flex-row items-center gap-1 rounded-md px-1 hover:bg-accent"
+            class="h-7 flex-row items-center gap-1 rounded-md corner-squircle px-1 hover:bg-accent"
           >
             <Icon name="bell" size={12} class="text-warning" />
             <Text class={`${uiText(12)} text-warning`}>{requests().length}</Text>

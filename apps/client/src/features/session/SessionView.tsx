@@ -77,7 +77,7 @@ export function SessionTools(props: { thread: Thread }) {
             />
           }
           onPress={toggleRightPanel}
-          class="h-7 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
+          class="h-7 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 hover:bg-accent"
         >
           <Icon name="rightPanel" size={16} class="text-muted-foreground" />
           <Text class={uiText(12)}>{workbench()?.tabs.length}</Text>
@@ -129,7 +129,7 @@ function SessionTitle(props: { thread: Thread }) {
           <BaseButton
             accessibilityLabel={t("sessionView.backToParent", { title: p().title || untitledSession() })}
             onPress={() => openThread(p().id)}
-            class="group -ml-1.5 min-w-0 max-w-[38%] shrink rounded-md px-1.5 py-1 hover:bg-accent"
+            class="group -ml-1.5 min-w-0 max-w-[38%] shrink rounded-md corner-squircle px-1.5 py-1 hover:bg-accent"
           >
             <Text class={`line-clamp-1 ${uiText(14)} text-muted-foreground group-hover:text-foreground`}>
               {p().title || untitledSession()}

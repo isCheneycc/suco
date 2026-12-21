@@ -43,7 +43,7 @@ export function ArchivedView(props: {
           <View class="mx-auto w-full max-w-[720px] px-6">
             <View
               style={{ minHeight: rowDensity("list").detailHeight, marginVertical: rowDensity("list").inset }}
-              class="group flex-row items-center gap-3 rounded-lg px-2 hover:bg-accent"
+              class="group flex-row items-center gap-3 rounded-lg corner-squircle px-2 hover:bg-accent"
             >
               <BaseButton
                 accessibilityLabel={t("threads.openSessionLabel", { title: thread().title || untitledSession() })}

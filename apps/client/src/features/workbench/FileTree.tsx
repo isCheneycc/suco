@@ -169,7 +169,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
   });
   return (
     <View class="flex-1 bg-background">
-      <View class="mx-2 my-1.5 min-h-7 flex-row items-center gap-1.5 rounded-md bg-muted px-2">
+      <View class="mx-2 my-1.5 min-h-7 flex-row items-center gap-1.5 rounded-md corner-squircle bg-muted px-2">
         <Icon name="search" size={12} class="text-faint" />
         <Input
           accessibilityLabel={t("workbench.filterFiles")}
@@ -239,7 +239,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
                   });
                 } else load(item.path);
               }}
-              class={`mx-1 min-h-[${tree().minHeight}px] flex-row items-center rounded-md px-1`}
+              class={`mx-1 min-h-[${tree().minHeight}px] flex-row items-center rounded-md corner-squircle px-1`}
             >
               <View class="items-end justify-center" style={{ width: 14 + Math.min(row().depth, 10) * 12 }}>
                 <If when={row().kind === "directory"}>

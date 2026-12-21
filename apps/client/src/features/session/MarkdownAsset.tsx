@@ -13,7 +13,7 @@ import { deviceCache } from "../../stores/host.ts";
 import { createClientAssets } from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
 import { readingFont, uiText } from "../../platform/fonts.ts";
-import { Icon, PressSurface, TooltipText } from "../../components/index.ts";
+import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
 import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
@@ -244,8 +244,8 @@ export function MarkdownAsset(props: {
                   copyText={chipCopy()}
                   class={
                     props.chip
-                      ? `rounded-[5px] ${props.inBubble ? "bg-background/60" : "bg-secondary"}`
-                      : "self-start rounded-[10px] bg-secondary"
+                      ? `rounded-sm ${props.inBubble ? "bg-background/60" : "bg-secondary"}`
+                      : `self-start ${SURFACE.card} bg-secondary`
                   }
                   style={{
                     width: props.chip ? 90 : 220,
@@ -288,12 +288,12 @@ export function MarkdownAsset(props: {
                       <PressSurface
                         disabled={reason() === "outside_scope"}
                         accessibilityLabel={t("common.retry")}
-                        class="self-start flex-row items-center gap-2 rounded-md bg-secondary px-2 py-1"
+                        class={`group self-start flex-row items-center gap-2 ${RADIUS.md} bg-secondary px-2 py-1`}
                         onPress={() => retry.set(retry() + 1)}
                       >
                         <Text class="text-sm text-muted-foreground">{t(`resources.reasons.${reason()}`)}</Text>
                         <If when={reason() !== "outside_scope"}>
-                          <Text class="text-sm text-link">{t("common.retry")}</Text>
+                          <Text class="text-sm text-link group-hover:text-link-hover">{t("common.retry")}</Text>
                         </If>
                       </PressSurface>
                     </View>
@@ -331,10 +331,10 @@ export function MarkdownAsset(props: {
                         onContextMenu={(e) => openMenu(e.pagePosition)}
                         class={
                           props.inBubble
-                            ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+                            ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
                             : props.chip
                               ? "group flex-row items-center px-[2px]"
-                              : "group self-start flex-row items-center rounded-[10px] border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent"
+                              : `group self-start flex-row items-center ${SURFACE.card} border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent`
                         }
                       >
                         <PressSurface
@@ -349,7 +349,7 @@ export function MarkdownAsset(props: {
                               props.inBubble
                                 ? `line-clamp-1 min-w-0 shrink text-foreground ${readingFont()}`
                                 : props.chip
-                                  ? `line-clamp-1 min-w-0 shrink text-file group-hover:text-foreground ${readingFont()}`
+                                  ? `line-clamp-1 min-w-0 shrink text-file group-hover:text-file-hover ${readingFont()}`
                                   : `line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-foreground`
                             }
                           >
@@ -367,11 +367,11 @@ export function MarkdownAsset(props: {
           <View copyText={chipCopy()} style={{ verticalAlign: props.chip ? "middle" : undefined }}>
             <PressSurface
               accessibilityLabel={t("resources.openExternalImage")}
-              class="self-start flex-row items-center gap-1 rounded-full bg-secondary px-3 py-1"
+              class="group self-start flex-row items-center gap-1 rounded-full bg-secondary px-3 py-1"
               onPress={() => props.external(props.raw)}
             >
-              <Icon name="externalLink" size={16} />
-              <Text class="text-link">{t("resources.openExternalImage")}</Text>
+              <Icon name="externalLink" size={16} class="text-link group-hover:text-link-hover" />
+              <Text class="text-link group-hover:text-link-hover">{t("resources.openExternalImage")}</Text>
             </PressSurface>
           </View>
         </If>
@@ -401,7 +401,7 @@ export function MarkdownAsset(props: {
                         openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                     }}
                     onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
-                    class="group min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 rounded-[10px] border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent"
+                    class={`group min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 ${SURFACE.card} border border-border bg-secondary/80 px-2 py-1.5 hover:border-foreground/15 hover:bg-accent`}
                   >
                     <PressSurface
                       accessibilityLabel={title()}
@@ -412,7 +412,7 @@ export function MarkdownAsset(props: {
                       }}
                     >
                       <View
-                        class={`h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg ${meta().badgeBg}`}
+                        class={`h-[30px] w-[30px] shrink-0 items-center justify-center ${RADIUS.md} ${meta().badgeBg}`}
                       >
                         <Icon name={meta().icon} size={16} class={meta().color} />
                       </View>
@@ -439,7 +439,7 @@ export function MarkdownAsset(props: {
                   onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
                   class={
                     props.inBubble
-                      ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-[5px] border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+                      ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
                       : "group flex-row items-center px-[2px]"
                   }
                 >
@@ -457,7 +457,7 @@ export function MarkdownAsset(props: {
                       class={
                         props.inBubble
                           ? `line-clamp-1 min-w-0 shrink text-foreground ${readingFont()}`
-                          : `line-clamp-1 min-w-0 shrink text-file group-hover:text-foreground ${readingFont()}`
+                          : `line-clamp-1 min-w-0 shrink text-file group-hover:text-file-hover ${readingFont()}`
                       }
                     >
                       {title()}

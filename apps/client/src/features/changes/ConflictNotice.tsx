@@ -5,7 +5,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
 import { computed, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { Icon } from "../../components/index.ts";
+import { Icon, RADIUS } from "../../components/index.ts";
 import { showWorkbenchTab } from "../../layouts/panels.ts";
 import { threadConflicts } from "../../stores/changes.ts";
 import { orchestration } from "../../stores/host.ts";
@@ -25,7 +25,7 @@ export function OverlapSessions(props: { others: readonly { threadId: string; to
           <BaseButton
             accessibilityLabel={t("changes.openSessionA11y", { title: titleOf(other().threadId) })}
             onPress={() => openThread(other().threadId)}
-            class="group max-w-full flex-row items-center gap-0.5 rounded-[5px] bg-muted px-1.5 py-0.5 hover:bg-warning/15"
+            class="group max-w-full flex-row items-center gap-0.5 rounded-sm bg-muted px-1.5 py-0.5 hover:bg-warning/15"
           >
             <Text class={`min-w-0 shrink line-clamp-1 ${uiText(11)} text-muted-foreground group-hover:text-foreground`}>
               {titleOf(other().threadId)}
@@ -55,7 +55,7 @@ export function OverviewConflictHint(props: { threadId: string; onNavigate?: () 
           props.onNavigate?.();
           showWorkbenchTab({ kind: "changes", sourceThreadId });
         }}
-        class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent"
+        class={`-mx-1.5 min-h-7 flex-row items-center gap-2 ${RADIUS.md} px-1.5 hover:bg-accent`}
       >
         <Icon name="warning" size={16} class="shrink-0 text-warning" />
         <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("sm")} text-foreground`}>{t("changes.overlapLabel")}</Text>

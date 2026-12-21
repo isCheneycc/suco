@@ -45,7 +45,7 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
         <BaseButton
           accessibilityLabel={t("side.backToDelegations")}
           onPress={backToDelegations}
-          class="h-6 flex-row items-center gap-0.5 rounded-md bg-foreground/[0.06] px-1.5 hover:bg-accent dark:bg-white/[0.06] dark:hover:bg-accent"
+          class="h-6 flex-row items-center gap-0.5 rounded-md corner-squircle bg-foreground/[0.06] px-1.5 hover:bg-accent dark:bg-white/[0.06] dark:hover:bg-accent"
         >
           <Icon name="chevronLeft" size={12} class="text-muted-foreground" />
           <Text class={`${uiText(12)} text-muted-foreground`}>{t("side.delegations")}</Text>
@@ -54,7 +54,7 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
         <BaseButton
           accessibilityLabel={title()}
           onPress={() => focusPane("side")}
-          class="min-w-0 flex-1 justify-center rounded-md px-1.5 py-1"
+          class="min-w-0 flex-1 justify-center rounded-md corner-squircle px-1.5 py-1"
         >
           <Text class={`line-clamp-1 ${uiText(12, 500)} text-foreground`}>{title()}</Text>
         </BaseButton>
@@ -121,7 +121,7 @@ export function SideThreadPanel(props: { threadId: string; inspecting: boolean }
             <BaseButton
               accessibilityLabel={t("side.pinAsTab")}
               onPress={() => openDelegation(item(), true)}
-              class="h-6 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent"
+              class="h-6 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 hover:bg-accent"
             >
               <Icon name="pin" size={12} class="text-muted-foreground" />
               <Text class={`${uiText(12)} text-muted-foreground`}>{t("side.pinAsTab")}</Text>
@@ -179,7 +179,7 @@ export function SideChatPanel(props: { threadId: string }) {
         <BaseButton
           accessibilityLabel={headerTitle()}
           onPress={() => focusPane("side")}
-          class="min-w-0 flex-1 flex-row items-center rounded-md py-1"
+          class="min-w-0 flex-1 flex-row items-center rounded-md corner-squircle py-1"
         >
           <Text class={`line-clamp-1 ${uiText(12, 500)} text-foreground`}>{headerTitle()}</Text>
         </BaseButton>

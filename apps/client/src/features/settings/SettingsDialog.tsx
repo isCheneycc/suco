@@ -49,6 +49,8 @@ import {
   IconButton,
   type IconName,
   ProviderIcon,
+  RADIUS,
+  SURFACE,
   Toggle,
   TooltipText,
 } from "../../components/index.ts";
@@ -271,8 +273,8 @@ export function SettingsDialog() {
               onOpenChange={({ open }) => {
                 if (!open) settingsSection.set(null);
               }}
-              backdropClass="bg-black/30"
-              class={`h-[640px] max-h-[92%] w-[860px] max-w-[94%] my-auto self-center overflow-hidden rounded-2xl border border-border bg-background shadow-lg ${uiFont()}`}
+              backdropClass={SURFACE.backdrop}
+              class={`h-[640px] max-h-[92%] w-[860px] max-w-[94%] my-auto self-center overflow-hidden ${SURFACE.dialogLarge} ${uiFont()}`}
             >
               <View class="h-12 flex-row items-center justify-between border-b border-border pl-5 pr-3">
                 <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(15, 600)} text-foreground`}>
@@ -300,7 +302,7 @@ export function SettingsDialog() {
                         selected={section() === s().id}
                         onPress={() => settingsSection.set(s().id)}
                         style={rowDensity("list").style}
-                        class={`group flex-row items-center rounded-lg hover:bg-accent selected:bg-accent ${narrowSettings() ? "gap-2 px-2" : "gap-2.5 px-2.5"}`}
+                        class={`group flex-row items-center ${RADIUS.lg} hover:bg-accent selected:bg-accent ${narrowSettings() ? "gap-2 px-2" : "gap-2.5 px-2.5"}`}
                       >
                         <Icon
                           name={s().icon}
@@ -419,7 +421,7 @@ function IconSegmented<T extends string>(props: {
   onChange: (value: T) => void;
 }) {
   return (
-    <View class="flex-row rounded-lg bg-muted p-0.5" role="radiogroup" accessibilityLabel={props.label}>
+    <View class={SURFACE.segmentTrack} role="radiogroup" accessibilityLabel={props.label}>
       <Each of={props.options}>
         {(o) => (
           <BaseButton
@@ -428,7 +430,7 @@ function IconSegmented<T extends string>(props: {
             selected={props.value === o().value}
             onPress={() => props.onChange(o().value)}
             tooltip={<TooltipText text={o().label} />}
-            class="group h-7 w-8 items-center justify-center rounded-md selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a]"
+            class={`group h-7 w-8 items-center justify-center ${SURFACE.segmentItem} selected:bg-control-active selected:shadow-sm`}
           >
             <Icon
               name={o().icon}
@@ -453,7 +455,7 @@ function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
 }) {
   return (
-    <View class="flex-row rounded-lg bg-muted p-0.5" role="radiogroup" accessibilityLabel={props.label}>
+    <View class={SURFACE.segmentTrack} role="radiogroup" accessibilityLabel={props.label}>
       <Each of={props.options}>
         {(o) => (
           <BaseButton
@@ -462,7 +464,7 @@ function Segmented<T extends string>(props: {
             selected={props.value === o().value}
             disabled={props.disabled}
             onPress={() => (props.allowReselect || props.value !== o().value) && props.onChange(o().value)}
-            class={`min-h-7 justify-center rounded-md ${props.compact ? "items-center min-w-9 px-2" : "px-3"} selected:bg-card selected:shadow-sm dark:selected:bg-[#3a3a3a] disabled:opacity-50`}
+            class={`min-h-7 justify-center ${SURFACE.segmentItem} ${props.compact ? "items-center min-w-9 px-2" : "px-3"} selected:bg-control-active selected:shadow-sm disabled:opacity-50`}
           >
             <Text class={`${uiText(12)} ${props.value === o().value ? "text-foreground" : "text-muted-foreground"}`}>
               {o().label}
@@ -487,7 +489,7 @@ function General() {
     <>
       <If when={uiStorageError()}>
         {(error) => (
-          <View selectable class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2">
+          <View selectable class={`${RADIUS.lg} border border-destructive/30 bg-destructive/10 px-3 py-2`}>
             <Text class={`${uiText("xs", 400, 18)} text-destructive`}>
               {t("settings.storageReadError", { error: error() })}
             </Text>
@@ -721,7 +723,7 @@ function CustomThemeEditor(props: {
             props.state.set(next);
           }
         }}
-        class="h-36 rounded-lg border border-input bg-card px-3 py-2 text-xs leading-[18px] text-foreground"
+        class={`h-36 ${RADIUS.lg} border border-input bg-card px-3 py-2 text-xs leading-[18px] text-foreground`}
         style={{ fontFamily: codeFamily() }}
       />
       <If when={problem()}>{(p) => <Text class={`${uiText("xs", 400, 18)} text-destructive`}>{p()}</Text>}</If>
@@ -1615,12 +1617,12 @@ function ModelEffort(props: { provider: ProviderId; model: ModelInfo; locked: bo
           align="end"
           offset={6}
           margin={8}
-          popupClass={`rounded-lg border border-border bg-popover px-1 py-[${4 - effortMenu().inset}px] shadow-lg ${POPUP_MOTION} ${uiFont()}`}
+          popupClass={`${SURFACE.menuPopup} px-1 py-[${4 - effortMenu().inset}px] ${POPUP_MOTION} ${uiFont()}`}
           popupStartingClass={POPUP_FADE_STARTING}
           popupEndingClass={POPUP_FADE_ENDING}
           listClass="max-h-64"
           itemStyle={{ minHeight: effortMenu().choiceHeight, marginVertical: effortMenu().inset }}
-          itemClass={`justify-center rounded-md px-2.5 focus:bg-accent ${uiText("sm")} text-popover-foreground selected:${uiEmphasis()}`}
+          itemClass={`justify-center ${SURFACE.menuItem} px-2.5 focus:bg-accent ${uiText("sm")} text-popover-foreground selected:${uiEmphasis()}`}
           trigger={
             <View class="group min-h-8 cursor-pointer flex-row items-center justify-end gap-1.5 disabled:cursor-default disabled:opacity-50">
               <Text
@@ -1844,7 +1846,7 @@ function About() {
               accessibilityLabel={t("settings.about.copyVersion")}
               tooltip={<TooltipText text={t("settings.about.copyVersion")} />}
               onPress={copyVersionInfo}
-              class={`min-h-7 shrink-0 flex-row items-center justify-center gap-1.5 rounded-[6px] px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS}`}
+              class={`min-h-7 shrink-0 flex-row items-center justify-center gap-1.5 ${RADIUS.md} px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS}`}
             >
               <Icon name="copy" size={12} />
               <Text class={uiText(12, 500)}>{t("settings.about.copyShort")}</Text>
@@ -1934,7 +1936,7 @@ function Shortcuts(props: { notice: Signal<ShortcutNotice | null> }) {
 /** A key as a key: quiet, in figures of one width. */
 function KeyChip(props: { text: string; faint?: boolean }) {
   return (
-    <View class="h-7 min-w-[64px] items-center justify-center rounded-md border border-border bg-card px-2.5">
+    <View class={`h-7 min-w-[64px] items-center justify-center ${RADIUS.md} border border-border bg-card px-2.5`}>
       <Text class={`${uiText("xs")} tabular-nums ${props.faint ? "text-faint" : "text-foreground"}`}>{props.text}</Text>
     </View>
   );
@@ -2041,7 +2043,7 @@ function ShortcutRow(props: {
             accessibilityValue={{ text: keys() === null ? t("settings.shortcuts.unset") : keymap.label(keys()!) }}
             selected={recording()}
             onPress={start}
-            class="h-7 min-w-[64px] items-center justify-center rounded-md border border-border bg-card px-2.5 hover:bg-accent selected:border-primary"
+            class={`h-7 min-w-[64px] items-center justify-center ${RADIUS.md} border border-border bg-card px-2.5 hover:bg-accent selected:border-primary`}
           >
             <Text
               class={`${uiText("xs")} tabular-nums ${recording() ? "text-primary" : keys() === null ? "text-faint" : "text-foreground"}`}

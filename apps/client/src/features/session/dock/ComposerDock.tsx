@@ -116,8 +116,8 @@ export function ComposerDock(props: {
           </If>
           <If when={hasAttachedShell()}>
             <View
-              class={`overflow-hidden border border-b-0 border-border ${
-                props.pane === "side" ? "mx-2.5 rounded-t-[12px]" : "mx-4 rounded-t-[14px]"
+              class={`overflow-hidden border border-b-0 border-border rounded-t-xl corner-squircle ${
+                props.pane === "side" ? "mx-2.5" : "mx-4"
               } ${hasElevatedLayer() ? "bg-card" : "bg-secondary/60 dark:bg-card/45"}`}
             >
               <If when={slots().progress}>

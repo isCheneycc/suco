@@ -3,6 +3,7 @@ import { cleanup, createMotion, Overlay, Text, View } from "nsh";
 import { Button as BaseButton, Toast } from "nsh/base";
 import { dismissToast, pauseToast, resumeToast, toast, type ToastMessage, toastLeaving } from "../stores/toast.ts";
 import { Icon } from "./Icon.tsx";
+import { RADIUS, SURFACE } from "./surfaces.ts";
 
 /** The shown toast, as a list of at most one (keyed by its id). */
 const current = () => {
@@ -42,8 +43,7 @@ function ToastCard(props: { message: ToastMessage }) {
         transitionStatus={toastLeaving() ? "ending" : "starting"}
         startingClass="opacity-0"
         endingClass="opacity-0 duration-150"
-        class={`max-w-[480px] flex-row items-center gap-3 rounded-[10px] bg-foreground px-4 py-2.5 transition-opacity duration-200 ease-out-strong ${uiFont()}`}
-        style={{ boxShadow: "0 10px 30px rgba(0, 0, 0, 0.2)" }}
+        class={`max-w-[480px] flex-row items-center gap-3 ${SURFACE.toast} px-4 py-2.5 transition-opacity duration-200 ease-out-strong ${uiFont()}`}
       >
         <If when={props.message.tone === "error"}>
           <Icon name="warning" size={16} class="text-background" />
@@ -58,7 +58,7 @@ function ToastCard(props: { message: ToastMessage }) {
               onPress={() => {
                 if (dismissToast(props.message.id)) action().run();
               }}
-              class="rounded-md px-2 py-1 hover:bg-background/15"
+              class={`${RADIUS.md} px-2 py-1 hover:bg-background/15`}
             >
               <Text class={`${uiText("sm", 500)} text-background/80`}>{action().label}</Text>
             </BaseButton>

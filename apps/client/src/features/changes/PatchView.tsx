@@ -1,7 +1,7 @@
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, DiffView, type DiffLineRange, Input } from "nsh/base";
 import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol";
-import { Button, Hint, Icon, IconButton, TooltipText } from "../../components/index.ts";
+import { Button, Hint, Icon, IconButton, RADIUS, TooltipText } from "../../components/index.ts";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
@@ -174,7 +174,7 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
             props.onAnnotate?.();
             begin(threadId(), { path: path(), side: null, start: null, end: null, code: null });
           }}
-          class="group -mx-1.5 flex-row items-center gap-1 self-start rounded-md px-1.5 py-0.5 hover:bg-accent"
+          class="group -mx-1.5 flex-row items-center gap-1 self-start rounded-md corner-squircle px-1.5 py-0.5 hover:bg-accent"
         >
           <Icon name="plus" size={12} class="text-faint group-hover:text-foreground" />
           <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
@@ -253,7 +253,7 @@ function PatchLinesView(props: {
         </BaseButton>
       )}
       onScroll={({ contentSize }) => measured.set(contentSize.height + 2)}
-      class={`w-full min-w-0 self-stretch overflow-hidden rounded-lg border border-border font-[${codeStyle().weight}] ${fontSmoothingClass()}`}
+      class={`w-full min-w-0 self-stretch overflow-hidden rounded-lg corner-squircle border border-border font-[${codeStyle().weight}] ${fontSmoothingClass()}`}
       style={{ height: height() }}
     />
   );
@@ -263,7 +263,7 @@ function PatchLinesView(props: {
 function NoteCard(props: { threadId: string; note: DiffNote; inline?: boolean }) {
   return (
     <View
-      class={`flex-row items-start gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 ${props.inline ? "mx-2 my-1" : ""}`}
+      class={`flex-row items-start gap-2 rounded-md corner-squircle border border-border bg-card px-2.5 py-1.5 ${props.inline ? "mx-2 my-1" : ""}`}
     >
       <Icon name="chat" size={12} class="mt-0.5 text-muted-foreground" />
       <View class="min-w-0 flex-1 gap-0.5">
@@ -296,7 +296,7 @@ function NoteForm(props: { editor: NoteEditor; inline?: boolean }) {
   const d = () => props.editor;
   const finish = (action: "save" | "cancel") => noteState.set(finishEditor(noteState(), d(), action));
   return (
-    <View class={`gap-1.5 rounded-md border border-border bg-card p-2 ${props.inline ? "mx-2 my-1" : ""}`}>
+    <View class={`gap-1.5 ${RADIUS["2xl"]} border border-border bg-card p-2 ${props.inline ? "mx-2 my-1" : ""}`}>
       <Text class={`${uiText("xs")} text-faint`}>{noteLocation(d())}</Text>
       <Input
         accessibilityLabel={t("changes.noteInputLabel")}
@@ -307,7 +307,7 @@ function NoteForm(props: { editor: NoteEditor; inline?: boolean }) {
         onChange={({ value }) => {
           noteState.set(writeEditor(noteState(), d(), value));
         }}
-        class={`min-h-14 rounded-md border border-input bg-background px-2 py-1.5 ${uiText(13)} text-foreground`}
+        class={`min-h-14 ${RADIUS.lg} border border-input bg-background px-2 py-1.5 ${uiText(13)} text-foreground`}
       />
       <View class="flex-row justify-end gap-1.5">
         <Button label={t("common.cancel")} variant="secondary" onPress={() => finish("cancel")} />

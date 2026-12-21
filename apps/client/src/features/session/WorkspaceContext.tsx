@@ -2,7 +2,16 @@ import { randomUUID } from "crypto";
 import { lifecycle, cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import type { RpcResult, Thread } from "@suco/protocol";
-import { Button, Icon, IconButton, PanelRow, PopupPanel, TooltipText } from "../../components/index.ts";
+import {
+  Button,
+  Icon,
+  IconButton,
+  PanelRow,
+  PopupPanel,
+  RADIUS,
+  SURFACE,
+  TooltipText,
+} from "../../components/index.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { activeHomeDraftId, registerHomeDraftRuntime } from "../../platform/homeDrafts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
@@ -237,8 +246,8 @@ function Naming(props: { control: Control; intent: WorktreeIntent }) {
         onOpenChange={({ open }) => {
           if (!open) close();
         }}
-        backdropClass="bg-black/30"
-        class={`w-[380px] gap-3 my-auto self-center rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
+        backdropClass={SURFACE.backdrop}
+        class={`w-[380px] gap-3 my-auto self-center ${SURFACE.dialog} p-5 ${uiFont()}`}
       >
         <View class="flex-row items-center gap-2">
           <Icon name="branch" size={16} class="text-primary" />
@@ -253,13 +262,13 @@ function Naming(props: { control: Control; intent: WorktreeIntent }) {
           </Text>
         </View>
         <If when={!c.locked()}>
-          <View class="flex-row gap-1 rounded-lg bg-muted p-0.5">
+          <View class={`${SURFACE.segmentTrack} gap-1`}>
             <Each of={[false, true]}>
               {(manual) => (
                 <BaseButton
                   accessibilityLabel={manual() ? t("branchPicker.custom") : t("branchPicker.auto")}
                   selected={manual() === c.manual()}
-                  class={`min-h-7 flex-1 items-center justify-center rounded-md ${manual() === c.manual() ? "bg-background border border-border shadow-sm" : "hover:bg-accent"}`}
+                  class={`min-h-7 flex-1 items-center justify-center ${SURFACE.segmentItem} ${manual() === c.manual() ? "bg-control-active shadow-sm" : "hover:bg-accent"}`}
                   onPress={() => c.manual.set(manual())}
                 >
                   <Text
@@ -272,7 +281,7 @@ function Naming(props: { control: Control; intent: WorktreeIntent }) {
             </Each>
           </View>
         </If>
-        <View class="min-h-9 flex-row items-center rounded-md border border-input bg-muted/40 px-2">
+        <View class={`min-h-9 flex-row items-center ${RADIUS.md} border border-input bg-muted/40 px-2`}>
           <Text class={`font-mono ${uiText("xs")} text-muted-foreground`}>suco/</Text>
           <If
             when={c.manual() && !c.locked()}
@@ -360,7 +369,7 @@ export function WorkspaceContext(props: { control: Control }) {
       </View>
       <If when={show()}>
         <View
-          class={`min-w-0 shrink flex-row items-center rounded-lg ${c.intent() || managed() ? "bg-primary/10" : ""}`}
+          class={`min-w-0 shrink flex-row items-center ${RADIUS.lg} ${c.intent() || managed() ? "bg-primary/10" : ""}`}
         >
           <PopupPanel
             wide
@@ -372,7 +381,7 @@ export function WorkspaceContext(props: { control: Control }) {
             trigger={(bind) => (
               <View
                 ref={(node) => bind(node)}
-                class="min-h-7 min-w-0 shrink flex-row items-center gap-1 rounded-lg px-2 hover:bg-accent"
+                class={`min-h-7 min-w-0 shrink flex-row items-center gap-1 ${RADIUS.lg} px-2 hover:bg-accent`}
               >
                 <Icon
                   name="branch"

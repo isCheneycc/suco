@@ -36,7 +36,7 @@ export function SkillChip(props: {
       copyText={props.copyText}
       accessibilityLabel={t("message.skillA11y", { name: props.name })}
       tooltip={tip() ? <TooltipText text={tip()} /> : undefined}
-      class={`${props.inMessage ? "h-[22px] " : ""}max-w-[200px] min-w-0 flex-row items-center gap-1 rounded-[4px] px-[2px] ${
+      class={`${props.inMessage ? "h-[22px] " : ""}max-w-[200px] min-w-0 flex-row items-center gap-1 rounded-sm px-[2px] ${
         props.selected ? "bg-primary/15" : ""
       }`}
       // In TextView bubbles (`inMessage`), middle-align + -1.5pt lift centers the 22pt chip on the 26pt line.

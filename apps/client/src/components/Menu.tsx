@@ -33,6 +33,7 @@ import {
   popupOrigin,
 } from "./motion.ts";
 import { type IconButtonProps, iconButtonClass, iconButtonSize, iconButtonTooltip } from "./IconButton.tsx";
+import { RADIUS, SURFACE } from "./surfaces.ts";
 import {
   CLOSED_POPUP,
   closePopup,
@@ -49,8 +50,7 @@ import {
 } from "./popupLayout.ts";
 
 const menu = () => rowDensity("menu");
-const popupClass = () =>
-  `min-w-56 max-w-80 rounded-[14px] border border-border bg-popover px-1.5 py-[${6 - menu().inset}px] shadow-lg ${POPUP_MOTION}`;
+const popupClass = () => `min-w-56 max-w-80 ${SURFACE.menuPopup} px-1 py-[${4 - menu().inset}px] ${POPUP_MOTION}`;
 
 function rowClass(
   { checked, action, indent }: { checked?: boolean; action?: MenuRowAction; indent?: boolean } = {},
@@ -64,7 +64,7 @@ function rowClass(
         ? "hover:bg-accent focus-visible:bg-accent"
         : "hover:bg-accent focus:bg-accent";
   const spacing = action ? "pr-9" : `pr-2.5 my-[${menu().inset}px]`;
-  return `group flex-row items-center gap-2.5 rounded-lg disabled:opacity-40 min-h-[${menu().minHeight}px] py-[${menu().padding}px] ${indent ? "pl-9" : "pl-2.5"} ${spacing} ${fill}`;
+  return `group flex-row items-center gap-2.5 ${SURFACE.menuItem} disabled:opacity-40 min-h-[${menu().minHeight}px] py-[${menu().padding}px] ${indent ? "pl-9" : "pl-2.5"} ${spacing} ${fill}`;
 }
 
 interface PopupProps {
@@ -349,12 +349,12 @@ export function MenuHeader(props: { text: string }) {
 }
 
 export function MenuDivider() {
-  return <MenuSeparator class={`mx-1.5 my-[${6 - menu().inset}px] h-px bg-border`} />;
+  return <MenuSeparator class={`mx-1 my-[${4 - menu().inset}px] h-px bg-border`} />;
 }
 
 /** Divider for `PopupPanel` (plain `View`, never `MenuSeparator`). */
 export function PanelDivider() {
-  return <View class={`mx-1.5 my-[${6 - menu().inset}px] h-px bg-border`} />;
+  return <View class={`mx-1 my-[${4 - menu().inset}px] h-px bg-border`} />;
 }
 
 function RowContent(props: {
@@ -374,9 +374,9 @@ function RowContent(props: {
       ? `text-sm leading-5 ${emphasized() ? "font-medium" : ""}`
       : uiText("sm", emphasized() ? 500 : 400, 20);
   const labelColor = () =>
-    props.destructive ? "text-destructive" : props.warning ? "text-[#E58C82]" : "text-popover-foreground";
+    props.destructive ? "text-destructive" : props.warning ? "text-caution" : "text-popover-foreground";
   const iconColor = () =>
-    props.destructive ? "text-destructive" : props.warning ? "text-[#E58C82]" : "text-muted-foreground";
+    props.destructive ? "text-destructive" : props.warning ? "text-caution" : "text-muted-foreground";
   return (
     <>
       <If
@@ -440,7 +440,7 @@ function RowFrame(props: { action?: MenuRowAction; checked?: boolean; disabled?:
   return (
     <If when={props.action} else={props.children}>
       {(action) => (
-        <View class={`group justify-center rounded-lg my-[${menu().inset}px] ${fill()}`}>
+        <View class={`group justify-center ${SURFACE.menuItem} my-[${menu().inset}px] ${fill()}`}>
           {props.children}
           <View
             class={`absolute right-1 ${HOVER_REVEAL} ${reveal()}`}
@@ -452,7 +452,7 @@ function RowFrame(props: { action?: MenuRowAction; checked?: boolean; disabled?:
               role={action().checked === undefined ? "button" : "menuitemcheckbox"}
               selected={action().checked}
               onPress={() => action().onPress()}
-              class="size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-foreground/10 hover:text-foreground selected:text-primary"
+              class={`size-6 items-center justify-center ${RADIUS.md} text-muted-foreground hover:bg-foreground/10 hover:text-foreground selected:text-primary`}
             >
               <Icon name={action().icon} size={action().checked === undefined ? 12 : 16} />
             </BaseButton>

@@ -364,7 +364,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
                   <View
                     accessibilityLabel={t("attachments.uploadingNamed", { name: entry().name })}
                     tooltip={<TooltipText text={t("attachments.uploadingNamed", { name: entry().name })} />}
-                    class="h-12 w-12 items-center justify-center rounded-lg bg-secondary"
+                    class="h-12 w-12 items-center justify-center rounded-lg corner-squircle bg-secondary"
                   >
                     <Icon name="attach" size={16} class="text-faint" />
                   </View>
@@ -406,7 +406,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
                 .find((e) => e.status === "ready");
               if (next) open(next.localId);
             }}
-            class="group h-12 w-12 items-center justify-center rounded-lg bg-secondary"
+            class="group h-12 w-12 items-center justify-center rounded-lg corner-squircle bg-secondary"
           >
             <Text class={`${uiText(13)} text-muted-foreground group-hover:text-foreground`}>{`+${more()}`}</Text>
           </BaseButton>
@@ -428,7 +428,7 @@ export function AttachmentBar(props: { composerKey: unknown }) {
         <Each of={list()} key={(e) => e.localId}>
           {(entry) => (
             <View
-              class={`min-h-7 flex-row items-center gap-1.5 rounded-md border pl-2 pr-1 ${
+              class={`min-h-7 flex-row items-center gap-1.5 rounded-md corner-squircle border pl-2 pr-1 ${
                 entry().status === "failed" ? "border-destructive" : "border-border"
               }`}
             >
@@ -477,11 +477,11 @@ export function SentAttachments(props: { threadId: string; resources: readonly R
         <Each of={files()} key={resourceKey}>
           {(a) => (
             <View
-              class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md border border-border pl-2 pr-1"}`}
+              class={`min-h-7 flex-row items-center gap-1.5 ${props.flat ? "max-w-full" : "rounded-md corner-squircle border border-border pl-2 pr-1"}`}
             >
               <PressSurface
                 accessibilityLabel={resourceName(a())}
-                class="min-w-0 shrink flex-row items-center gap-1.5 rounded-md"
+                class="min-w-0 shrink flex-row items-center gap-1.5 rounded-md corner-squircle"
                 onPress={(event) => openAttachment(props.threadId, a(), event.modifiers.shift)}
               >
                 <Icon

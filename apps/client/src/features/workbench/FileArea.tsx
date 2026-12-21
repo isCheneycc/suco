@@ -484,7 +484,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
             <PressSurface
               accessibilityLabel={t("workbench.backToDelegation", { number: task().number })}
               onPress={() => openDelegation(task())}
-              class="rounded-md px-1"
+              class="rounded-md corner-squircle px-1"
             >
               <Text class="text-xs text-foreground">{`‹ #${task().number}`}</Text>
             </PressSurface>

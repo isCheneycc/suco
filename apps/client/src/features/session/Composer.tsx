@@ -48,7 +48,17 @@ import { conversations, conversationEpoch } from "../../stores/conversations.ts"
 import { mainLists, MAIN_LIST_SLOTS, type MainLists } from "../../stores/threadSwitch.ts";
 import { conversationId } from "../../stores/workbench.ts";
 import { workbenchOf } from "../../stores/workbenchState.ts";
-import { Button, Icon, IconButton, PanelRow, PopupPanel, ProviderIcon, TooltipText } from "../../components/index.ts";
+import {
+  Button,
+  Icon,
+  IconButton,
+  PanelRow,
+  PopupPanel,
+  ProviderIcon,
+  RADIUS,
+  SURFACE,
+  TooltipText,
+} from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, liveSessions, orchestration, providers } from "../../stores/host.ts";
@@ -158,7 +168,15 @@ import { homeProjectId } from "../projects/actions.ts";
 import { openFork } from "./rewindActions.ts";
 import { openSettings } from "../settings/actions.ts";
 import { toggleRightPanel } from "../../layouts/panels.ts";
-import { codeFont, codeText, composerText, readingFont, uiText } from "../../platform/fonts.ts";
+import {
+  codeFont,
+  codeText,
+  composerListMarker,
+  composerOrderedListLayout,
+  composerText,
+  readingFont,
+  uiText,
+} from "../../platform/fonts.ts";
 import type { StoredDraft, StoredDraftDoc } from "../../stores/drafts.ts";
 import { draftStore, flushDrafts, threadDraftKey } from "../../platform/drafts.ts";
 import {
@@ -303,30 +321,33 @@ const markdownPaste = defineExtension({
  * The editor's look: formatted Markdown drawn as the reply's (`Message.tsx`), smaller to fit the box: list numbers
  * of one width, code in the code font.
  */
-const editorClasses = () => ({
-  content: "px-1 py-1",
-  placeholder: "text-faint",
-  bulletMarker: "text-muted-foreground",
-  orderedMarker: "text-muted-foreground tabular-nums",
-  nodes: {
-    bulletList: "pl-5",
-    orderedList: "pl-5",
-    taskList: "pl-1",
-    blockquote: "border-l-2 border-border pl-3",
-    codeBlock: `my-1 rounded-lg border border-border bg-muted px-3 py-2 ${codeFont()} ${codeText()}`,
-    "heading[level=1]": "text-xl font-semibold",
-    "heading[level=2]": "text-lg font-semibold",
-    "heading[level=3]": "text-base font-semibold",
-    horizontalRule: "my-2 h-px bg-border",
-  },
-  marks: {
-    bold: "font-semibold",
-    italic: "italic",
-    strike: "line-through",
-    code: `rounded-[5px] bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "underline",
-  },
-});
+const editorClasses = () => {
+  const marker = `${composerListMarker()} ${readingFont()} text-muted-foreground`;
+  return {
+    content: "px-1 py-1",
+    placeholder: "text-faint",
+    bulletMarker: marker,
+    orderedMarker: marker,
+    nodes: {
+      bulletList: "pl-4",
+      orderedList: `pl-[${composerOrderedListLayout().indent}px]`,
+      taskList: "pl-1",
+      blockquote: "border-l-2 border-border pl-3",
+      codeBlock: `my-1 ${RADIUS.lg} border border-border bg-muted px-3 py-2 ${codeFont()} ${codeText()}`,
+      "heading[level=1]": "text-xl font-semibold",
+      "heading[level=2]": "text-lg font-semibold",
+      "heading[level=3]": "text-base font-semibold",
+      horizontalRule: "my-2 h-px bg-border",
+    },
+    marks: {
+      bold: "font-semibold",
+      italic: "italic",
+      strike: "line-through",
+      code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
+      link: "underline",
+    },
+  };
+};
 
 let starter: RichSchema | null = null;
 
@@ -1226,10 +1247,9 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
       <ComposerDock thread={props.thread} pane={pane} />
       <View class="gap-1.5">
         <View
-          class={`relative gap-1 rounded-[18px] border bg-card px-3 pb-2 pt-2.5 ${
-            softYield() ? "border-border/60" : "border-border"
+          class={`relative gap-1 ${SURFACE.composer} px-3 pb-2 pt-2.5 ${
+            softYield() ? "border-border/60 shadow-composer-soft" : "border-border shadow-composer"
           }`}
-          style={{ boxShadow: softYield() ? "0 1px 4px rgba(0, 0, 0, 0.02)" : "0 2px 10px rgba(0, 0, 0, 0.04)" }}
           onFileDrop={(e) => {
             const targetKey = key();
             for (const uri of e.uris) addLocalFile(targetKey, uri);
@@ -1354,7 +1374,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
               <View
                 class={`absolute inset-0 items-center justify-center ${ACTION_MARK} ${showStop() ? "" : ACTION_MARK_HIDDEN}`}
               >
-                <View class="h-[9px] w-[9px] rounded-[2px] bg-background" />
+                <View class="h-[9px] w-[9px] rounded-xs bg-background" />
               </View>
             </BaseButton>
           </View>
@@ -2594,7 +2614,7 @@ function ComposerEditorSlot(props: {
             return k === "unauthorized" || k === "unavailable" || k === "error";
           };
           return (
-            <View class="flex-row flex-wrap items-center gap-1.5 rounded-lg bg-muted/70 px-2.5 py-1.5">
+            <View class={`flex-row flex-wrap items-center gap-1.5 ${RADIUS.lg} bg-muted/70 px-2.5 py-1.5`}>
               <Text
                 class={`min-w-0 flex-1 ${uiText("xs")} ${isLoading() ? "text-muted-foreground" : "text-destructive"}`}
               >
@@ -2634,7 +2654,7 @@ function ComposerEditorSlot(props: {
                         trigger={(bind) => (
                           <View
                             ref={(node) => bind(node)}
-                            class={`min-h-6 flex-row items-center justify-center rounded-lg px-3 hover:bg-accent ${
+                            class={`min-h-6 flex-row items-center justify-center ${RADIUS.lg} px-3 hover:bg-accent ${
                               reselectOpen() ? "bg-accent" : ""
                             }`}
                           >
@@ -2653,7 +2673,7 @@ function ComposerEditorSlot(props: {
                               const firstMatch = reselectEntries()[0];
                               if (firstMatch) replaceProblemSkill(target(), firstMatch.tag);
                             }}
-                            class={`h-7 rounded-md border border-border bg-background px-2 ${uiText("xs")} text-foreground`}
+                            class={`h-7 ${RADIUS.md} border border-border bg-background px-2 ${uiText("xs")} text-foreground`}
                           />
                           <Scroll class="max-h-[240px]">
                             <If when={reselectEntries().length > 0}>
@@ -2747,7 +2767,10 @@ function ComposerEditorSlot(props: {
         class={`max-h-48 min-h-[56px] w-full min-w-0 ${composerText()} text-foreground tabular-nums ${readingFont()}`}
         classes={editorClasses()}
         // Fill the 56px minimum viewport height so clicking anywhere below line 1 in the empty box focuses the editor.
-        styles={{ content: { boxSizing: "border-box", minHeight: 56 } }}
+        styles={{
+          content: { boxSizing: "border-box", minHeight: 56 },
+          orderedMarker: { width: composerOrderedListLayout().markerWidth },
+        }}
         bubbleMenu={props.visible() ? menus.bubble() : undefined}
         bubbleMenuPlacement="top"
         bubbleMenuOffset={8}

@@ -93,7 +93,7 @@ function FloatingCard(props: { thread: Thread; leaving: boolean; onGone: () => v
   });
   return (
     <View
-      class="absolute z-40 overflow-hidden rounded-xl border border-border bg-popover shadow-lg"
+      class="absolute z-40 overflow-hidden rounded-xl corner-squircle border border-border bg-popover shadow-lg"
       style={{
         right: INSET,
         top: INSET,

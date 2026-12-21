@@ -2,13 +2,13 @@
 // with its error), then the newer version (its notes, Skip, Later, Install and the automatic-updates choice), its
 // download (progress, a failure with its error and Try again) and the install (restart now, or as Suco quits).
 // What it shows is platform/updates.ts's state; services/updateFlow.ts decides it.
-import { uiFont, uiText } from "../../platform/fonts.ts";
+import { uiFont, uiListMarker, uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { cleanup, keymap, reduceMotion, Scroll, Text, View, type JSX } from "nsh";
 import { Checkbox, Dialog, Progress, TextView } from "nsh/base";
 import type { AppUpdate } from "nsh/updater";
-import { Button, DotMatrix, Icon, IconButton } from "../../components/index.ts";
+import { Button, DotMatrix, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import {
   checkForUpdatesNow,
   closeUpdateDialog,
@@ -69,8 +69,8 @@ export function UpdateDialog() {
         onOpenChange={({ open }) => {
           if (!open) closeUpdateDialog();
         }}
-        backdropClass="bg-black/30"
-        class={`max-h-[88%] w-[460px] max-w-[94%] my-auto self-center gap-4 rounded-xl border border-border bg-background p-5 shadow-lg ${uiFont()}`}
+        backdropClass={SURFACE.backdrop}
+        class={`max-h-[88%] w-[460px] max-w-[94%] my-auto self-center gap-4 ${SURFACE.dialog} p-5 ${uiFont()}`}
       >
         <If when={dialogKind() === "checking"}>
           <Frame title={t("updates.checkTitle")}>
@@ -142,7 +142,7 @@ function Frame(props: { title: string; children: JSX.Element; footer?: JSX.Eleme
 /** A raw error, selectable so it can be copied. */
 function ErrorText(props: { text: string }) {
   return (
-    <View selectable class="rounded-lg bg-muted px-3 py-2">
+    <View selectable class={`${RADIUS.lg} bg-muted px-3 py-2`}>
       <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{props.text}</Text>
     </View>
   );
@@ -158,7 +158,7 @@ function RestartNotice() {
       when={activeRestartTurns() > 0}
       else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.restartHint")}</Text>}
     >
-      <View class="flex-row items-start gap-2.5 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2.5">
+      <View class={`flex-row items-start gap-2.5 ${RADIUS.lg} border border-warning/30 bg-warning/10 px-3 py-2.5`}>
         <Icon name="warning" size={16} class="mt-0.5 shrink-0 text-warning" />
         <Text class={`flex-1 ${uiText("sm", 400, 20)} text-foreground`}>
           {tp("updates.runningTurnsWarning.one", "updates.runningTurnsWarning.other", activeRestartTurns())}
@@ -310,7 +310,7 @@ function Notes(props: { notes: string | null }) {
   return (
     <If when={props.notes?.trim()}>
       {(notes) => (
-        <Scroll class="max-h-[280px] shrink rounded-lg border border-border" contentClass="px-3.5 py-3">
+        <Scroll class={`max-h-[280px] shrink ${RADIUS.lg} border border-border`} contentClass="px-3.5 py-3">
           <TextView
             document={cachedMarkdownDocument(notes(), false)}
             selectable
@@ -319,7 +319,12 @@ function Notes(props: { notes: string | null }) {
             renderCustom={(node) => <MarkdownCustomNode node={node} folder={null} />}
             onLinkPress={({ url }) => pressLink(url, null)}
             class={`text-foreground ${fontSmoothingClass()}`}
-            classes={{ ...markdownClasses(), paragraph: uiText("sm", 400, 24), listItemContent: uiText("sm", 400, 24) }}
+            classes={{
+              ...markdownClasses(),
+              paragraph: uiText("sm", 400, 24),
+              listItemContent: uiText("sm", 400, 24),
+              listMarker: uiListMarker("sm", 24),
+            }}
           />
         </Scroll>
       )}

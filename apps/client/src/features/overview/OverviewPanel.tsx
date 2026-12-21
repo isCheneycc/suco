@@ -196,7 +196,7 @@ export function OverviewPanel(props: {
               accessibilityLabel={t("overview.compactAction")}
               disabled={running()}
               onPress={() => void sendMessage(thread().id, "/compact")}
-              class="group -mr-1.5 h-6 shrink-0 flex-row items-center rounded-md px-1.5 hover:bg-accent disabled:opacity-40"
+              class="group -mr-1.5 h-6 shrink-0 flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent disabled:opacity-40"
             >
               <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
                 {t("overview.compactAction")}
@@ -248,7 +248,7 @@ export function OverviewPanel(props: {
       <Section title={t("overview.environmentSection")}>
         <BaseButton
           accessibilityLabel={t("overview.browseFiles")}
-          class="-mx-1.5 rounded-md px-1.5 hover:bg-accent"
+          class="-mx-1.5 rounded-md corner-squircle px-1.5 hover:bg-accent"
           onPress={() => {
             const id = thread().id;
             props.onNavigate?.();
@@ -300,7 +300,7 @@ export function OverviewPanel(props: {
               busy={mcpChecking()}
               disabled={mcpChecking()}
               onPress={() => void checkMcp()}
-              class="group -mr-1.5 h-6 shrink-0 flex-row items-center gap-1 rounded-md px-1.5 hover:bg-accent disabled:opacity-50"
+              class="group -mr-1.5 h-6 shrink-0 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 hover:bg-accent disabled:opacity-50"
             >
               <Icon name="refresh" size={12} class="text-muted-foreground group-hover:text-foreground" />
               <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
@@ -365,7 +365,7 @@ export function OverviewPanel(props: {
                     }
                     expanded={pluginsExpanded()}
                     onPress={() => pluginsExpanded.set(!pluginsExpanded())}
-                    class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md px-1.5 hover:bg-accent"
+                    class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent"
                   >
                     <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
                       {pluginsExpanded()
@@ -446,7 +446,7 @@ function McpRow(props: { server: McpServer; threadId: string }) {
           <BaseButton
             accessibilityLabel={t("overview.mcpSignInTitle", { server: props.server.name })}
             onPress={() => void signIn(props.threadId, props.server.name)}
-            class="rounded-md px-1.5 py-0.5 hover:bg-accent"
+            class="rounded-md corner-squircle px-1.5 py-0.5 hover:bg-accent"
           >
             <Text class={`${uiText("xs")} text-warning`}>{t("overview.mcpSignInButton")}</Text>
           </BaseButton>
@@ -479,7 +479,7 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
     <BaseButton
       accessibilityLabel={t("overview.viewChanges")}
       onPress={open}
-      class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md px-1.5 hover:bg-accent"
+      class="-mx-1.5 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-1.5 hover:bg-accent"
     >
       <Icon name="branch" size={16} class="text-muted-foreground" />
       <Text class={`line-clamp-1 min-w-0 flex-1 font-mono ${uiText("sm")} text-foreground`}>
@@ -554,7 +554,7 @@ function AgentRow(props: { agent: NativeAgent }) {
       <BaseButton
         accessibilityLabel={t("overview.agentA11y", { name: agent().name, status: status() })}
         onPress={() => expanded.set(!expanded())}
-        class="-mx-2 min-h-7 flex-row items-center gap-2 rounded-md px-2 py-1 hover:bg-accent"
+        class="-mx-2 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 hover:bg-accent"
       >
         <Chevron open={expanded()} size={12} />
         <View class="flex-1">
@@ -568,7 +568,7 @@ function AgentRow(props: { agent: NativeAgent }) {
         </View>
       </BaseButton>
       <If when={expanded()}>
-        <View class="ml-5 rounded-md bg-muted px-2.5 py-2">
+        <View class="ml-5 rounded-md corner-squircle bg-muted px-2.5 py-2">
           <View selectable>
             <Text class={`${uiText("xs")} text-muted-foreground`}>
               {agent().output ??
@@ -661,7 +661,7 @@ function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean }) {
     <View
       accessibilityLabel={t("overview.modelA11y", { name: avatarName(m().selection), state: state() })}
       tooltip={
-        <View class={`gap-0.5 rounded-lg bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
+        <View class={`gap-0.5 rounded-lg corner-squircle bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
           <Text class={`${uiText("xs", 500)} text-background`}>{avatarName(m().selection)}</Text>
           <Text class={`${uiText("xs")} text-background/70`}>
             {[effortText(), state(), m().turns > 0 ? `${tokens(m().tokens)} tokens` : null]

@@ -1,7 +1,7 @@
 // Docked precision confirmation cards (Scheme 1) rendered in ComposerDock Layer 4 for `tool_approval`,
 // `plan_approval`, and `delegation_approval`, plus shared dock shell/action primitives and compact settled
 // timeline cards (`SettledPlanCard`, `SettledDelegationApprovalCard`).
-import { uiText } from "../../../platform/fonts.ts";
+import { codeFont, uiText } from "../../../platform/fonts.ts";
 import { cleanup, effect, type JSX, keymap, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { RuntimeAnswer, RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
@@ -12,6 +12,8 @@ import {
   type IconName,
   PressSurface,
   ProviderIcon,
+  RADIUS,
+  SURFACE,
   TooltipText,
 } from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
@@ -457,7 +459,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
     >
       <View class="flex-row items-start gap-2">
         <If when={tool().kind === "command"}>
-          <Text class="shrink-0 font-mono text-[12.5px] leading-[18px] text-muted-foreground">$</Text>
+          <Text class={`shrink-0 ${codeFont()} ${uiText(12.5, 400, 18)} text-muted-foreground`}>$</Text>
         </If>
         <If when={tool().kind === "file_change"}>
           <View class="mt-[3px] shrink-0">
@@ -468,7 +470,7 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
           when={fileChanges()}
           else={
             <View selectable class="min-w-0 flex-1">
-              <Text class="font-mono text-[12.5px] leading-[18px] text-foreground">
+              <Text class={`${codeFont()} ${uiText(12.5, 400, 18)} text-foreground`}>
                 {toolDisplayText(props.request)}
               </Text>
             </View>
@@ -483,12 +485,10 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
                     <View class="flex-row items-start gap-1.5">
                       <If when={mark()}>
                         {(m) => (
-                          <Text class={`shrink-0 font-mono text-[12.5px] font-semibold leading-[18px] ${m().tone}`}>
-                            {m().glyph}
-                          </Text>
+                          <Text class={`shrink-0 ${codeFont()} ${uiText(12.5, 600, 18)} ${m().tone}`}>{m().glyph}</Text>
                         )}
                       </If>
-                      <Text class="min-w-0 flex-1 font-mono text-[12.5px] leading-[18px] text-foreground">
+                      <Text class={`min-w-0 flex-1 ${codeFont()} ${uiText(12.5, 400, 18)} text-foreground`}>
                         {change().path}
                       </Text>
                     </View>
@@ -581,7 +581,7 @@ function ExpandableTaskWell(props: { id: string; text: string; clampLines?: numb
           disabled={props.disabled}
           accessibilityLabel={full() ? t("dock.collapseTaskText") : t("dock.expandTaskText")}
           onPress={() => setToggled(`request:${props.id}`, !full())}
-          class="self-start rounded-md px-1.5 py-0.5 hover:bg-accent"
+          class={`self-start ${RADIUS.md} px-1.5 py-0.5 hover:bg-accent`}
         >
           <Text class={`${uiText("xs")} text-muted-foreground`}>
             {full() ? t("overview.collapse") : t("dock.expandFull")}
@@ -685,7 +685,7 @@ export function SettledPlanCard(props: { record: RuntimeRequestRecord }) {
       {(r) => {
         const long = () => r().plan.split("\n").length > 6 || r().plan.length > 320;
         return (
-          <View class="gap-2 rounded-xl border border-border/80 bg-card/90 px-3.5 py-2.5">
+          <View class={`gap-2 ${SURFACE.card} border border-border/80 bg-card/90 px-3.5 py-2.5`}>
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row items-center gap-1.5">
                 <Icon name="list" size={12} class="text-muted-foreground" />
@@ -727,7 +727,7 @@ export function SettledDelegationApprovalCard(props: { record: RuntimeRequestRec
   return (
     <If when={req()}>
       {(r) => (
-        <View class="gap-1.5 rounded-xl border border-border/80 bg-card/90 px-3.5 py-2.5">
+        <View class={`gap-1.5 ${SURFACE.card} border border-border/80 bg-card/90 px-3.5 py-2.5`}>
           <View class="flex-row items-center justify-between gap-2">
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <Icon name="shield" size={12} class="shrink-0 text-muted-foreground" />

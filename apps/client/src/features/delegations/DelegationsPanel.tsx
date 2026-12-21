@@ -105,7 +105,7 @@ export function DelegationsTool(props: { threadId: string; selected: boolean; on
       tooltip={<TooltipText text={t("delegations.title")} placement="bottom" align="end" />}
       selected={props.selected}
       onPress={props.onPress}
-      class="group h-8 w-8 items-center justify-center rounded-lg hover:bg-accent selected:bg-accent"
+      class="group h-8 w-8 items-center justify-center rounded-lg corner-squircle hover:bg-accent selected:bg-accent"
     >
       <Icon
         name="delegate"
@@ -156,7 +156,7 @@ export function DelegationsPanel(props: { thread: Thread }) {
 function Toolbar() {
   return (
     <View class="gap-2 border-b border-border/60 px-3 pb-2.5 pt-1">
-      <View class="min-h-8 flex-row items-center gap-1.5 rounded-md bg-muted/70 pl-2.5 pr-1">
+      <View class="min-h-8 flex-row items-center gap-1.5 rounded-md corner-squircle bg-muted/70 pl-2.5 pr-1">
         <Icon name="search" size={16} class="text-faint" />
         <Input
           accessibilityLabel={t("delegations.searchPlaceholder")}
@@ -180,7 +180,7 @@ function Toolbar() {
               accessibilityLabel={filterLabel(f())}
               selected={filter() === f()}
               onPress={() => setFilter(f())}
-              class="group min-h-7 justify-center rounded-md px-2.5 hover:bg-accent selected:bg-accent"
+              class="group min-h-7 justify-center rounded-md corner-squircle px-2.5 hover:bg-accent selected:bg-accent"
             >
               <Text
                 class={`${uiText(13)} text-muted-foreground group-selected:${uiEmphasis()} group-selected:text-foreground`}
@@ -201,7 +201,7 @@ function Toolbar() {
         <BaseButton
           accessibilityLabel={t("delegations.sortA11y", { sort: sortLabel(sort()) })}
           onPress={() => setSort(sort() === "newest" ? "oldest" : "newest")}
-          class="group min-h-7 flex-row items-center gap-1 rounded-md px-2 hover:bg-accent"
+          class="group min-h-7 flex-row items-center gap-1 rounded-md corner-squircle px-2 hover:bg-accent"
         >
           <Icon name={sort() === "newest" ? "arrowDown" : "arrowUp"} size={12} class="text-muted-foreground" />
           <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{sortLabel(sort())}</Text>
@@ -286,7 +286,7 @@ function GroupRow(props: { row: GroupItem }) {
       expanded={row().expanded}
       onPress={() => toggleGroup(row().groupKey)}
       style={{ minHeight: rowDensity("list").detailHeight, paddingVertical: rowDensity("list").padding }}
-      class="mx-2 flex-row items-start gap-2 rounded-lg px-2 hover:bg-accent"
+      class="mx-2 flex-row items-start gap-2 rounded-lg corner-squircle px-2 hover:bg-accent"
     >
       <View class="h-5 justify-center">
         <Chevron open={row().expanded} size={12} />
@@ -354,7 +354,10 @@ function TaskRow(props: { entry: DelegationEntry }) {
     cleanup(() => clearTimeout(timer));
   });
   return (
-    <View class="group mx-2 rounded-lg hover:bg-accent" style={{ marginLeft: 8 + props.entry.depth * INDENT }}>
+    <View
+      class="group mx-2 rounded-lg corner-squircle hover:bg-accent"
+      style={{ marginLeft: 8 + props.entry.depth * INDENT }}
+    >
       <PressSurface
         accessibilityLabel={[
           `#${task().number}`,
@@ -377,7 +380,7 @@ function TaskRow(props: { entry: DelegationEntry }) {
             <TooltipText text={t("delegations.pendingChildTooltip")} />
           ) : undefined
         }
-        class={`min-h-[${rowDensity("list").detailHeight}px] gap-0.5 rounded-lg py-[${rowDensity("list").padding}px] pl-2 pr-16`}
+        class={`min-h-[${rowDensity("list").detailHeight}px] gap-0.5 rounded-lg corner-squircle py-[${rowDensity("list").padding}px] pl-2 pr-16`}
       >
         <View class="flex-row items-center gap-1.5">
           <Text class={`w-9 ${uiText("xs")} tabular-nums text-faint`}>{`#${task().number}`}</Text>

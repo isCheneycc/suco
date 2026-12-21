@@ -14,6 +14,8 @@ import {
   POPUP_STARTING,
   popupOriginFor,
   ProviderIcon,
+  RADIUS,
+  SURFACE,
   TooltipText,
   useSkeletonPulse,
 } from "../../components/index.ts";
@@ -64,7 +66,7 @@ function QuotaRefreshButton(props: {
       accessibilityLabel={props.label}
       disabled={props.disabled}
       onPress={props.onPress}
-      class={`h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40 transition-transform duration-100 ease-out-strong active:duration-75 motion-safe:active:scale-[0.95] ${props.class ?? ""}`}
+      class={`h-7 w-7 items-center justify-center ${RADIUS.md} text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40 transition-transform duration-100 ease-out-strong active:duration-75 motion-safe:active:scale-[0.95] ${props.class ?? ""}`}
     >
       <View
         style={
@@ -97,7 +99,7 @@ export function QuotaButton(props: { tooltipAlign?: "start" | "center" | "end"; 
       offset={6}
       onPosition={origin.onPosition}
       onClose={origin.onClose}
-      popupClass={`w-[332px] rounded-[18px] border border-border bg-popover shadow-lg ${POPUP_MOTION} ${uiFont()}`}
+      popupClass={`w-[332px] ${SURFACE.popoverPanel} ${POPUP_MOTION} ${uiFont()}`}
       popupStyle={origin.style()}
       popupStartingClass={POPUP_STARTING}
       popupEndingClass={POPUP_ENDING}
@@ -110,7 +112,7 @@ export function QuotaButton(props: { tooltipAlign?: "start" | "center" | "end"; 
               <TooltipText text={label()} placement="bottom" align={props.tooltipAlign ?? "end"} />
             )
           }
-          class={`group h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:bg-accent hover:text-foreground selected:bg-accent selected:text-foreground`}
+          class={`group h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center ${RADIUS.lg} text-muted-foreground hover:bg-accent hover:text-foreground selected:bg-accent selected:text-foreground`}
         >
           <Icon name="gauge" size={16} />
         </BaseButton>
@@ -127,15 +129,17 @@ function QuotaInitialSkeleton() {
     <View accessibilityLabel={t("quota.loadingLabel")} class="gap-2" style={{ opacity }}>
       <Each of={[0, 1]} key={(i) => i}>
         {() => (
-          <View class="gap-2.5 rounded-[10px] border border-border/70 bg-muted/45 px-3 py-2.5 dark:bg-background/55">
+          <View
+            class={`gap-2.5 ${SURFACE.panelCard} border border-border/70 bg-muted/45 px-3 py-2.5 dark:bg-background/55`}
+          >
             <View class="flex-row items-center gap-1.5 py-1">
               <View class="h-[15px] w-[15px] rounded-full bg-foreground/10" />
-              <View class="h-[14px] w-[72px] rounded-[5px] bg-foreground/10" />
+              <View class="h-[14px] w-[72px] rounded-sm bg-foreground/10" />
             </View>
             <View class="gap-1.5">
               <View class="flex-row items-center justify-between">
-                <View class="h-[13px] w-[58px] rounded-[5px] bg-foreground/10" />
-                <View class="h-[13px] w-[32px] rounded-[5px] bg-foreground/10" />
+                <View class="h-[13px] w-[58px] rounded-sm bg-foreground/10" />
+                <View class="h-[13px] w-[32px] rounded-sm bg-foreground/10" />
               </View>
               <View class="h-[5px] w-full rounded-full bg-foreground/10" />
             </View>
@@ -151,8 +155,8 @@ function QuotaWindowSkeleton() {
   return (
     <View accessibilityLabel={t("quota.loadingLabel")} class="gap-1.5" style={{ opacity }}>
       <View class="flex-row items-center justify-between">
-        <View class="h-[13px] w-[58px] rounded-[5px] bg-foreground/10" />
-        <View class="h-[13px] w-[32px] rounded-[5px] bg-foreground/10" />
+        <View class="h-[13px] w-[58px] rounded-sm bg-foreground/10" />
+        <View class="h-[13px] w-[32px] rounded-sm bg-foreground/10" />
       </View>
       <View class="h-[5px] w-full rounded-full bg-foreground/10" />
     </View>
@@ -268,13 +272,15 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
   const hasCredits = computed(() => credits() !== null);
 
   return (
-    <View class="group gap-2.5 rounded-[10px] border border-border/70 bg-muted/45 px-3 py-2.5 dark:bg-background/55">
+    <View
+      class={`group gap-2.5 ${SURFACE.panelCard} border border-border/70 bg-muted/45 px-3 py-2.5 dark:bg-background/55`}
+    >
       <View class="flex-row items-center gap-1.5">
         <ProviderIcon provider={props.snapshot.provider} size={15} />
         <Text class={`${uiText(13.5, 600)} text-foreground`}>{providerName()}</Text>
         <If when={plan()}>
           {(p) => (
-            <View class="rounded-[5px] bg-foreground/[0.07] px-1.5 py-0.5">
+            <View class="rounded-sm bg-foreground/[0.07] px-1.5 py-0.5">
               <Text class={`${uiText(11, 500)} text-muted-foreground`}>{planLabel(p())}</Text>
             </View>
           )}
@@ -297,7 +303,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
             return <Text class={`${uiText(12.5)} text-muted-foreground`}>{t("quota.disconnected")}</Text>;
           case "unavailable":
             return (
-              <View class="gap-0.5 rounded-[7px] bg-destructive/10 px-2.5 py-2">
+              <View class={`gap-0.5 ${RADIUS.md} bg-destructive/10 px-2.5 py-2`}>
                 <Text class={`${uiText(12.5, 500)} text-destructive`}>{t("quota.unavailableTitle")}</Text>
                 <If when={Boolean(unavailable()?.message)}>
                   <Text class={`line-clamp-2 ${uiText(11.5)} text-muted-foreground`}>

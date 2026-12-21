@@ -51,7 +51,7 @@ function ListHeader() {
                 accessibilityLabel={mode().label()}
                 selected={sidebarMode() === mode().id}
                 onPress={() => setSidebarMode(mode().id)}
-                class="group min-h-6 min-w-0 shrink items-center justify-center rounded-md px-2 hover:bg-sidebar-accent selected:bg-sidebar-accent"
+                class="group min-h-6 min-w-0 shrink items-center justify-center rounded-md corner-squircle px-2 hover:bg-sidebar-accent selected:bg-sidebar-accent"
               >
                 <Text
                   class={`line-clamp-1 ${uiText("xs")} text-faint group-hover:text-muted-foreground group-selected:text-sidebar-foreground`}
@@ -142,7 +142,7 @@ export function Sidebar(props: { onCollapse: () => void; collapseLabel: string }
               selected={mainView().kind === "archived"}
               onPress={openArchived}
               style={rowDensity("sidebar").style}
-              class="group flex-row items-center gap-2.5 rounded-lg px-2.5 hover:bg-sidebar-accent selected:bg-sidebar-accent"
+              class="group flex-row items-center gap-2.5 rounded-lg corner-squircle px-2.5 hover:bg-sidebar-accent selected:bg-sidebar-accent"
             >
               <Icon name="archive" class="text-muted-foreground" />
               <Text class={`flex-1 ${uiText("sm")} text-muted-foreground`}>{t("sidebar.archived")}</Text>

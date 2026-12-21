@@ -23,7 +23,7 @@ export function UpdateButton(props: { compact?: boolean }) {
           accessibilityLabel={info().tooltip}
           tooltip={<TooltipText text={info().tooltip} placement="bottom" align="start" />}
           onPress={pressUpdateButton}
-          class={`h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg hover:bg-accent`}
+          class={`h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg corner-squircle hover:bg-accent`}
         >
           <If when={info().visual === "available"}>
             <Icon name="juiceAvailable" size={16} class="text-primary" />
