@@ -269,7 +269,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         state.loading ||
         state.error !== null ||
         state.commands !== "ready" ||
-        state.commandsError !== null ||
         state.trigger === "skill";
       editor.run(setSuggestionOpen(shows, state.trigger));
     }
@@ -445,7 +444,8 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       error: null,
       truncated: false,
       commands: status,
-      commandsError: cat?.error ?? null,
+      // A ready catalog can include diagnostics for skipped skills. Only show failures of the catalog itself.
+      commandsError: status === "ready" ? null : (cat?.error ?? null),
     };
   };
 
@@ -549,7 +549,6 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
         !state.loading &&
         state.error === null &&
         state.commands === "ready" &&
-        state.commandsError === null &&
         state.trigger !== "skill")
     ) {
       return undefined;
@@ -652,14 +651,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             {state.trigger === "skill" ? t("composerMenu.loadingSkills") : t("composerMenu.loadingCommands")}
           </Text>
         </If>
-        <If
-          when={
-            state.trigger === "skill" &&
-            state.commands === "ready" &&
-            state.commandsError === null &&
-            state.entries.length === 0
-          }
-        >
+        <If when={state.trigger === "skill" && state.commands === "ready" && state.entries.length === 0}>
           <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.emptySkills")}</Text>
         </If>
         <If when={state.commands === "unauthorized" ? state.commandsError : null}>
@@ -669,13 +661,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
             </Text>
           )}
         </If>
-        <If
-          when={
-            state.commands === "error" || (state.commands === "ready" && state.commandsError !== null)
-              ? state.commandsError
-              : null
-          }
-        >
+        <If when={state.commands === "error" ? state.commandsError : null}>
           {(error) => (
             <View class="flex-row items-center gap-2 px-2 py-0.5">
               <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>

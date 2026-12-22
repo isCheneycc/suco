@@ -24,6 +24,7 @@ import { folderName, isFolderUrl } from "../projects/paths.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { FILE_CATEGORY_META, fileCategory } from "./fileLinks.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type TakeFlight } from "./Images.tsx";
+import { canPopStashAttachments } from "../../stores/composerStash.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
 export type PendingAttachment =
@@ -64,6 +65,9 @@ function update(key: unknown, change: (list: readonly PendingAttachment[]) => re
 /** By composer: room kept for resources on their way to it (`reserveAttachments`). */
 const reserved = new Map<unknown, number>();
 const roomTaken = (key: unknown) => attachmentsOf(key).length + (reserved.get(key) ?? 0);
+
+/** Number of attachment slots currently occupied or reserved for `key`. */
+export const attachmentSlotCount = (key: unknown): number => roomTaken(key);
 
 /**
  * Keeps room in the composer for `count` resources on their way to it (a queued message taken back to edit), so
@@ -145,19 +149,32 @@ export function addLocalFile(key: unknown, uri: string): void {
   add(key, path.slice(path.lastIndexOf("/") + 1), () => connection.request("resources.import", { path }));
 }
 
+function toReadyPendingAttachments(resources: readonly ResourceRef[]): PendingAttachment[] {
+  return resources.map((attachment) => ({
+    localId: ++nextLocalId,
+    name: resourceName(attachment),
+    status: "ready",
+    attachment,
+  }));
+}
+
 /** Attachments the Host keeps already (a queued message taken back to edit), before the composer's own. */
 export function restoreAttachments(key: unknown, resources: readonly ResourceRef[]): void {
   if (resources.length === 0) return;
   const room = MESSAGE_MAX_ATTACHMENTS - attachmentsOf(key).length;
   if (resources.length > room)
     showToast(t("attachments.maxCount", { count: MESSAGE_MAX_ATTACHMENTS }), { tone: "error" });
-  const kept = resources.slice(0, Math.max(0, room)).map((attachment): PendingAttachment => ({
-    localId: ++nextLocalId,
-    name: resourceName(attachment),
-    status: "ready",
-    attachment,
-  }));
+  const kept = toReadyPendingAttachments(resources.slice(0, Math.max(0, room)));
   update(key, (list) => [...kept, ...list]);
+}
+
+/** Appends all `resources` after the composer's own without truncation; returns `false` without partial adds if full. */
+export function appendAttachmentsExact(key: unknown, resources: readonly ResourceRef[]): boolean {
+  if (!canPopStashAttachments(roomTaken(key), resources.length)) return false;
+  if (resources.length === 0) return true;
+  const kept = toReadyPendingAttachments(resources);
+  update(key, (list) => [...list, ...kept]);
+  return true;
 }
 
 export function removeAttachment(key: unknown, localId: number): void {

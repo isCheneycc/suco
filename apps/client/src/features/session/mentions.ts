@@ -12,7 +12,7 @@ import {
   THREAD_REFERENCE_PATTERN,
   validateMessageSkillMentions,
 } from "@suco/protocol";
-import { type DocBlock, type DocInline, EXT_ICON_NODE, type MarkdownDocument } from "./fileLinks.ts";
+import type { DocBlock, DocInline, MarkdownDocument } from "./fileLinks.ts";
 import { tr } from "../../stores/i18n.ts";
 
 export const SKILL_NODE = "skill";
@@ -580,7 +580,6 @@ function flattenInlines(
         flattenInlines(inline.content, shortName, out);
         break;
       case "custom": {
-        if (inline.name === EXT_ICON_NODE) break;
         if (inline.name === "model") {
           const attr = (i: string) => inline.attributes?.[i] ?? "";
           const parsedProvider = ProviderId.safeParse(attr("2"));
@@ -877,7 +876,7 @@ function appendSlicedPieces(entry: SelectionEntry, from: number, to: number, out
 /**
  * The pieces of a native selection in a sent message's rendered `TextViewDocument`: derives the exact copied text and
  * model UTF-16 spans from the same document passed to `TextView` (where NSH 0.9 `selection.start` already measures
- * copied UTF-16 length, empty-`copyText` attachments such as `↗` occupy 0 units, and `ModelPiece` carries
+ * copied UTF-16 length and `ModelPiece` carries
  * `copyText={shortName}`). Mirrors NSH's prefix `copy_offset` and `SelectionModel::rows` (`selection.rs:675-902`)
  * across blocks, list items, tables, and `CodeBlock` padding/folding so Markdown links, bare URLs, loose lists,
  * tables, and code blocks before `@model` never skew offsets or collide with hand-written model names.

@@ -49,6 +49,11 @@ import {
 import { openSettings } from "../settings/actions.ts";
 import { providerCache } from "../../platform/providerCache.ts";
 import { availableFavorites, isFavorite } from "../../stores/favoriteModels.ts";
+import {
+  areAllCatalogModelsHidden,
+  shouldShowUnlistedCurrentModel,
+  visibleModelsForProvider,
+} from "../../stores/hiddenModels.ts";
 import { confirmExtraBillingWithStorage } from "../../stores/clientStorage.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
@@ -68,6 +73,7 @@ import {
 } from "../../stores/providerEfforts.ts";
 import {
   favoriteModels,
+  hiddenModels,
   modelPickerTab,
   providerEfforts,
   rememberModelPickerTab,
@@ -852,6 +858,15 @@ function catalog(provider: ProviderId, liveOnly = false) {
   return snapshot && unavailableReason(snapshot) === null ? snapshot.models : null;
 }
 
+/** A provider's visible (non-hidden) models for picker and favorite candidate lists. */
+function visibleCatalog(provider: ProviderId, liveOnly = false) {
+  const all = catalog(provider, liveOnly);
+  return all ? visibleModelsForProvider(all, provider, hiddenModels()) : null;
+}
+
+const visibleModelsOf = (snapshot: ProviderSnapshot) =>
+  visibleModelsForProvider(snapshot.models, snapshot.provider, hiddenModels());
+
 /** Opens the model menu (⌘/); a new `seq` each time. */
 export interface ModelMenuRequest {
   seq: number;
@@ -896,7 +911,7 @@ export function ModelPicker(props: {
 }) {
   const liveOnly = () => Boolean(props.liveOnly);
   const pickerProviders = () => (liveOnly() ? liveActiveProviders() : activeProviders());
-  const pickerCatalog = (provider: ProviderId) => catalog(provider, liveOnly());
+  const pickerCatalog = (provider: ProviderId) => visibleCatalog(provider, liveOnly());
   const pickerFavorites = () => availableFavorites(favoriteModels(), pickerCatalog);
   const open = signal(false);
   const scrollPanel = signal(false);
@@ -947,7 +962,7 @@ export function ModelPicker(props: {
       modelPickerTab(),
       pickerProviders(),
       props.selection.provider,
-      (s) => unavailableReason(s) === null,
+      (s) => unavailableReason(s) === null && visibleModelsOf(s).length > 0,
     ),
   );
   const selectedSnapshot = (): ProviderSnapshot | null => {
@@ -1094,7 +1109,7 @@ export function ModelPicker(props: {
     }
     const snap = selectedSnapshot();
     if (!snap || unavailableReason(snap) !== null) return null;
-    const ref = referenceModelForProvider(snap.models);
+    const ref = referenceModelForProvider(visibleModelsOf(snap));
     return ref ? { kind: "preview", provider: snap.provider, model: ref } : null;
   };
   const targetDefault = () => {
@@ -1209,6 +1224,19 @@ export function ModelPicker(props: {
     </View>
   );
 
+  const openModelSettingsButton = () => (
+    <Button
+      accessibilityLabel={t("picker.openModelSettingsA11y")}
+      onPress={() => {
+        setOpen(false);
+        openSettings("models");
+      }}
+      class={`h-7 self-start justify-center ${RADIUS.md} border border-border bg-card px-2.5 hover:bg-accent`}
+    >
+      <Text class="text-xs text-foreground">{t("picker.goToModelSettings")}</Text>
+    </Button>
+  );
+
   function content() {
     return (
       <If when={resolvedTab() !== null} else={noProviders()}>
@@ -1260,11 +1288,21 @@ export function ModelPicker(props: {
           <If
             when={pickerFavorites().length > 0}
             else={
-              <View class="grow items-center justify-center gap-1.5 px-3 py-6">
-                <Icon name="star" size={16} class="text-faint opacity-60" />
-                <Text class="text-xs text-muted-foreground">{t("picker.favoritesEmpty")}</Text>
-                <If when={pickerProviders().length === 0}>{noProviders()}</If>
-              </View>
+              <If
+                when={pickerProviders().length > 0 && areAllCatalogModelsHidden(pickerProviders(), hiddenModels())}
+                else={
+                  <View class="grow items-center justify-center gap-1.5 px-3 py-6">
+                    <Icon name="star" size={16} class="text-faint opacity-60" />
+                    <Text class="text-xs text-muted-foreground">{t("picker.favoritesEmpty")}</Text>
+                    <If when={pickerProviders().length === 0}>{noProviders()}</If>
+                  </View>
+                }
+              >
+                <View class="grow justify-center gap-2 px-3 py-5">
+                  <Text class="text-xs leading-5 text-muted-foreground">{t("picker.allModelsHidden")}</Text>
+                  {openModelSettingsButton()}
+                </View>
+              </If>
             }
           >
             <ModelList scrollPanel={scrollPanel()}>
@@ -1291,81 +1329,94 @@ export function ModelPicker(props: {
         </If>
 
         <If when={selectedSnapshot()}>
-          {(snapshot) => (
-            <>
-              <View class="flex-row items-center justify-between px-2.5 pb-1 pt-0.5">
-                <Text class="text-xs font-medium text-muted-foreground">
-                  {providerDisplayName(snapshot().provider, pickerProviders())}
-                </Text>
-                <If when={unavailableReason(snapshot()) === null}>
-                  <Text class="text-xs text-faint">{String(snapshot().models?.length ?? 0)}</Text>
+          {(snapshot) => {
+            const visibleList = () => visibleModelsOf(snapshot());
+            return (
+              <>
+                <View class="flex-row items-center justify-between px-2.5 pb-1 pt-0.5">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {providerDisplayName(snapshot().provider, pickerProviders())}
+                  </Text>
+                  <If when={unavailableReason(snapshot()) === null}>
+                    <Text class="text-xs text-faint">{String(visibleList().length)}</Text>
+                  </If>
+                </View>
+                <If
+                  when={unavailableReason(snapshot())}
+                  else={
+                    <ModelList scrollPanel={scrollPanel()}>
+                      <View class="pr-2">
+                        {/* Echo the active model only when genuinely unlisted in the catalog (never when user-hidden). */}
+                        <If
+                          when={shouldShowUnlistedCurrentModel({
+                            selection: props.selection,
+                            provider: snapshot().provider,
+                            catalogModels: snapshot().models,
+                            hidden: hiddenModels(),
+                          })}
+                        >
+                          <PanelRow
+                            fixedTypography
+                            label={props.selection.model}
+                            radio
+                            checked
+                            onSelect={() => setOpen(false)}
+                          />
+                        </If>
+                        <Each of={visibleList()}>
+                          {(m) => {
+                            const selected = () => isCurrent(snapshot().provider, m().id);
+                            const starred = () => isFavorite(favoriteModels(), snapshot().provider, m().id);
+                            return (
+                              <PanelRow
+                                fixedTypography
+                                label={m().label}
+                                radio
+                                checked={selected()}
+                                onSelect={() => {
+                                  chooseModel(snapshot().provider, m().id);
+                                  setOpen(false);
+                                }}
+                                action={{
+                                  icon: starred() ? "starFilled" : "star",
+                                  label: starred()
+                                    ? t("picker.unfavoriteModel", { label: m().label })
+                                    : t("picker.favoriteModel", { label: m().label }),
+                                  checked: starred(),
+                                  reveal: starred() ? "always" : "hover",
+                                  onPress: () => toggleFavoriteModel(snapshot().provider, m().id),
+                                }}
+                              />
+                            );
+                          }}
+                        </Each>
+                        <If when={visibleList().length === 0}>
+                          <View class="gap-2 px-2.5 py-3">
+                            <Text class="text-xs leading-5 text-muted-foreground">
+                              {t("picker.providerAllModelsHidden")}
+                            </Text>
+                            {openModelSettingsButton()}
+                          </View>
+                        </If>
+                      </View>
+                    </ModelList>
+                  }
+                >
+                  {(reason) => (
+                    <PanelRow
+                      fixedTypography
+                      label={providerDisplayName(snapshot().provider, providers())}
+                      leading={<ProviderIcon provider={snapshot().provider} size={15} dim />}
+                      value={reason().text}
+                      description={reason().detail}
+                      disabled
+                      onSelect={() => {}}
+                    />
+                  )}
                 </If>
-              </View>
-              <If
-                when={unavailableReason(snapshot())}
-                else={
-                  <ModelList scrollPanel={scrollPanel()}>
-                    <View class="pr-2">
-                      {/* A conversation's model the catalog no longer lists still shows, checked. */}
-                      <If
-                        when={
-                          props.selection.provider === snapshot().provider &&
-                          !snapshot().models?.some((m) => m.id === props.selection.model)
-                        }
-                      >
-                        <PanelRow
-                          fixedTypography
-                          label={props.selection.model}
-                          radio
-                          checked
-                          onSelect={() => setOpen(false)}
-                        />
-                      </If>
-                      <Each of={snapshot().models ?? []}>
-                        {(m) => {
-                          const selected = () => isCurrent(snapshot().provider, m().id);
-                          const starred = () => isFavorite(favoriteModels(), snapshot().provider, m().id);
-                          return (
-                            <PanelRow
-                              fixedTypography
-                              label={m().label}
-                              radio
-                              checked={selected()}
-                              onSelect={() => {
-                                chooseModel(snapshot().provider, m().id);
-                                setOpen(false);
-                              }}
-                              action={{
-                                icon: starred() ? "starFilled" : "star",
-                                label: starred()
-                                  ? t("picker.unfavoriteModel", { label: m().label })
-                                  : t("picker.favoriteModel", { label: m().label }),
-                                checked: starred(),
-                                reveal: starred() ? "always" : "hover",
-                                onPress: () => toggleFavoriteModel(snapshot().provider, m().id),
-                              }}
-                            />
-                          );
-                        }}
-                      </Each>
-                    </View>
-                  </ModelList>
-                }
-              >
-                {(reason) => (
-                  <PanelRow
-                    fixedTypography
-                    label={providerDisplayName(snapshot().provider, providers())}
-                    leading={<ProviderIcon provider={snapshot().provider} size={15} dim />}
-                    value={reason().text}
-                    description={reason().detail}
-                    disabled
-                    onSelect={() => {}}
-                  />
-                )}
-              </If>
-            </>
-          )}
+              </>
+            );
+          }}
         </If>
 
         {/* Zone 3: Reasoning effort thick silk-gradient slider (kept visible across provider & favorites tabs). */}

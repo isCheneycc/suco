@@ -7,6 +7,7 @@ import type {
   Item,
   ModelSelection,
   PermissionMode,
+  ProviderId,
   Task,
   Thread,
   ToolItemStatus,
@@ -14,6 +15,15 @@ import type {
 } from "@suco/protocol";
 import type { ConversationState } from "./conversation.ts";
 import { tr } from "./i18n.ts";
+import {
+  formatNativeAgentPath,
+  isGenericNativeToolTitle,
+  isNativeSubagentSpawn,
+  isTruncatedToolInput,
+  parseAntigravityModelSpec,
+  parseCodexCollabPayload,
+  parseEffort,
+} from "./nativeAgents.ts";
 import { EFFORT_ORDER } from "./providerEfforts.ts";
 
 export interface ParticipatingModel {
@@ -401,34 +411,48 @@ export function contextUsage(state: ConversationState | null, thread: Thread): C
   return null;
 }
 
+export type NativeAgentStatus = ToolItemStatus | "launched" | "unknown";
+
 export interface NativeAgent {
   itemId: string;
-  /** What it was asked to do: Claude's description, else the start of the prompt. */
+  /** What it was asked to do: Role / description, else the start of the prompt. */
   name: string;
-  /** Claude's sub-agent type, or the model Codex gave it. */
+  /** Provider that owns this native sub-agent when identifiable. */
+  provider: ProviderId | null;
+  /** Sub-agent's model id or label when known. */
+  model: string | null;
+  /** Sub-agent's reasoning effort when known (never fabricated). */
+  effort: Effort | null;
+  /** Sub-agent role/type tag (e.g. `research`, `Explore`, or Codex model). */
   type: string | null;
-  /** `unknown`: Codex started it but has not said how it is doing since. */
-  status: ToolItemStatus | "unknown";
+  /** Full task description / prompt for inline expansion before output exists. */
+  prompt: string | null;
+  /**
+   * Lifecycle state:
+   * - `launched`: background launch confirmed (Antigravity `invoke_subagent`, or Codex `spawn_agent` / `pendingInit` before running/terminal report)
+   * - `unknown`: Codex reported `notFound` or unrecognized state
+   */
+  status: NativeAgentStatus;
+  /** True when the provider does not stream completion updates after a background launch (Antigravity). */
+  noFollowUpStatus?: boolean;
   startedAt: number;
-  /** When it was last seen ending; `null` while it runs or when unknown. */
+  /** Latest known activity timestamp (spawn completion or latest Codex state report), used for overview ordering. */
+  lastActivityAt: number;
+  /** When it was last seen ending; `null` while running, background-launched, or unknown. */
   endedAt: number | null;
   output: string | null;
 }
 
-/** The tool names providers use to start a sub-agent of their own: Claude's Task (Agent) tool, Codex's spawnAgent. */
-const SPAWN_TOOLS = new Set(["Task", "Agent", "spawn_agent"]);
 const NAME_LIMIT = 80;
 
-function field(input: unknown, key: string): string | null {
+function field(input: unknown, ...keys: string[]): string | null {
   if (typeof input !== "object" || input === null) return null;
-  const value = (input as Record<string, unknown>)[key];
-  return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
-}
-
-function record(input: unknown, key: string): Record<string, unknown> {
-  if (typeof input !== "object" || input === null) return {};
-  const value = (input as Record<string, unknown>)[key];
-  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  const rec = input as Record<string, unknown>;
+  for (const key of keys) {
+    const value = rec[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return null;
 }
 
 function firstLine(text: string): string {
@@ -437,8 +461,8 @@ function firstLine(text: string): string {
 }
 
 /** Codex's agent states (`CollabAgentStatus`) as the overview tells them. */
-const CODEX_STATES: Record<string, NativeAgent["status"]> = {
-  pendingInit: "running",
+const CODEX_STATES: Record<string, NativeAgentStatus> = {
+  pendingInit: "launched",
   running: "running",
   completed: "completed",
   errored: "failed",
@@ -448,71 +472,363 @@ const CODEX_STATES: Record<string, NativeAgent["status"]> = {
 };
 
 type ToolItem = Item & { kind: "tool_call" };
-type Report = { status: string | null; message: string | null; at: number };
+type Report = {
+  status: string;
+  message: string | null;
+  at: number;
+  ordinal: number;
+  startup: boolean;
+};
+
+function isTerminalCodexStatus(status: string): boolean {
+  return status === "completed" || status === "errored" || status === "interrupted" || status === "shutdown";
+}
+
+function compareReportOrder(a: { at: number; ordinal: number }, b: { at: number; ordinal: number }): number {
+  return a.at !== b.at ? a.at - b.at : a.ordinal - b.ordinal;
+}
+
+function resolveCodexReports(reports: readonly Report[]): Report | undefined {
+  if (reports.length === 0) return undefined;
+  const nonStartup = reports.filter((r) => !r.startup);
+  let winner: Report;
+  if (nonStartup.length > 0) {
+    winner = nonStartup.reduce((best, cur) => (compareReportOrder(cur, best) >= 0 ? cur : best));
+  } else {
+    // Only startup snapshots (`pendingInit` / `running` on `spawn_agent`): never downgrade confirmed `running` to `pendingInit`.
+    const running = reports.filter((r) => r.status === "running");
+    const pool = running.length > 0 ? running : reports;
+    winner = pool.reduce((best, cur) => (compareReportOrder(cur, best) >= 0 ? cur : best));
+  }
+  if (winner.message !== null) return winner;
+  // Order-independent same-round message preservation: find the latest report with the same status carrying a
+  // message that did not precede a newer `running` round boundary.
+  let roundBoundary: { at: number; ordinal: number } | null = null;
+  for (const r of reports) {
+    if (r.status === "running" && compareReportOrder(r, winner) < 0) {
+      if (!roundBoundary || compareReportOrder(r, roundBoundary) > 0) {
+        roundBoundary = { at: r.at, ordinal: r.ordinal };
+      }
+    }
+  }
+  let bestWithMsg: Report | null = null;
+  for (const r of reports) {
+    if (r.status !== winner.status || r.message === null) continue;
+    if (roundBoundary && compareReportOrder(r, roundBoundary) < 0) continue;
+    if (!bestWithMsg || compareReportOrder(r, bestWithMsg) >= 0) bestWithMsg = r;
+  }
+  return bestWithMsg ? { ...winner, message: bestWithMsg.message } : winner;
+}
 
 /**
- * The provider's own sub-agents in the loaded conversation, oldest first. Claude's Task call lasts as
- * long as its agent. Codex's spawnAgent call ends once the agent started: its state comes from the latest Codex
- * agent call (wait, sendInput…) that reported on that agent, by its thread id.
+ * The provider's own sub-agents in the loaded conversation, oldest first:
+ * - Codex `spawn_agent`: launch completion yields `"launched"` (including `pendingInit`) until a state report on
+ *   `spawn_agent` or a later `collab_*` call reports `running` or a terminal state; reports aggregate
+ *   order-independently per `agentThreadId` so late startup snapshots never overwrite terminal states and
+ *   message-less terminal reports retain non-null output from the same execution round.
+ * - Antigravity `invoke_subagent`: background launch completion yields `"launched"` (`noFollowUpStatus: true`) rather
+ *   than falsely claiming `"completed"`.
+ * - Legacy Claude `Task`/`Agent`: retained as-is.
  */
-export function nativeAgents(state: ConversationState | null): NativeAgent[] {
+export function nativeAgents(state: ConversationState | null, thread?: Thread | null): NativeAgent[] {
   if (!state) return [];
   const tools = [...state.items.values()]
     .filter((i): i is ToolItem => i.kind === "tool_call" && i.tool.kind === "other")
     .toSorted((a, b) => a.ordinal - b.ordinal);
-  /** Codex: each agent's latest reported state and when, by its thread id. */
-  const reported = new Map<string, Report>();
+  /** Codex: all reported states per agent thread id, plus latest interaction timestamp (e.g. `collab_interacted`). */
+  const rawReports = new Map<string, Report[]>();
+  const interactedAt = new Map<string, number>();
   for (const item of tools) {
     const name = item.tool.kind === "other" ? item.tool.name : "";
     if (name !== "spawn_agent" && !name.startsWith("collab_")) continue;
-    for (const [id, value] of Object.entries(
-      record(item.tool.kind === "other" ? item.tool.input : null, "agentsStates"),
-    )) {
-      reported.set(id, { status: field(value, "status"), message: field(value, "message"), at: item.updatedAt });
+    const payload = parseCodexCollabPayload(item.tool.kind === "other" ? item.tool.input : null);
+    if (!payload) continue;
+    const itemAt = payload.eventAt ?? item.updatedAt;
+    if (name === "collab_interacted") {
+      for (const id of payload.receiverThreadIds) {
+        interactedAt.set(id, Math.max(interactedAt.get(id) ?? 0, itemAt));
+      }
+    }
+    for (const [id, entry] of Object.entries(payload.agentsStates)) {
+      if (entry.status === null) continue;
+      const report: Report = {
+        status: entry.status,
+        message: entry.message,
+        at: entry.eventAt ?? itemAt,
+        ordinal: item.ordinal,
+        startup: name === "spawn_agent" && !isTerminalCodexStatus(entry.status),
+      };
+      const list = rawReports.get(id);
+      if (list) list.push(report);
+      else rawReports.set(id, [report]);
     }
   }
-  return tools
-    .filter((item) => item.tool.kind === "other" && SPAWN_TOOLS.has(item.tool.name))
-    .map((item) => agentOf(item, item.tool.kind === "other" ? item.tool.input : null, reported));
+  const reported = new Map<string, Report>();
+  for (const [id, list] of rawReports) {
+    const resolved = resolveCodexReports(list);
+    if (resolved) reported.set(id, resolved);
+  }
+  const out: NativeAgent[] = [];
+  const codexMetaByThreadId = new Map<
+    string,
+    { index: number; hasExplicitDescription: boolean; hasAgentPath: boolean; hasPrompt: boolean }
+  >();
+  for (const item of tools) {
+    if (!isNativeSubagentSpawn(item.tool)) continue;
+    const input = item.tool.kind === "other" ? item.tool.input : null;
+    const parentTurn = state.turns.get(item.turnId) ?? null;
+    const produced = agentsOf(item, input, reported, interactedAt, parentTurn, thread ?? null);
+    if (item.tool.kind === "other" && item.tool.name === "spawn_agent" && produced.length === 1) {
+      const candidate = produced[0]!;
+      const payload = parseCodexCollabPayload(input);
+      const codexId = payload?.receiverThreadIds[0] ?? null;
+      const candHasDesc = Boolean(payload?.description);
+      const candHasPath = payload !== null && formatNativeAgentPath(payload.agentPath) !== null;
+      const candHasPrompt = Boolean(payload?.prompt);
+      const existingMeta = codexId === null ? undefined : codexMetaByThreadId.get(codexId);
+      if (existingMeta !== undefined) {
+        const prev = out[existingMeta.index]!;
+        // Order-independent precedence:
+        // - name: explicit description > subAgentActivity agentPath > prompt first line > fallback
+        // - model/effort: subAgentActivity (resolved) > legacy spawnAgent (requested)
+        // - prompt: whichever entry carries the prompt
+        const candNameRank = candHasDesc ? 3 : candHasPath ? 2 : candHasPrompt ? 1 : 0;
+        const prevNameRank = existingMeta.hasExplicitDescription
+          ? 3
+          : existingMeta.hasAgentPath
+            ? 2
+            : existingMeta.hasPrompt
+              ? 1
+              : 0;
+        const preferCandModel = candHasPath && !existingMeta.hasAgentPath;
+        const mergedStatus = candidate.lastActivityAt >= prev.lastActivityAt ? candidate.status : prev.status;
+        const mergedEndedAt = candidate.lastActivityAt >= prev.lastActivityAt ? candidate.endedAt : prev.endedAt;
+        const mergedModel = preferCandModel ? (candidate.model ?? prev.model) : (prev.model ?? candidate.model);
+        const mergedEffort = preferCandModel ? (candidate.effort ?? prev.effort) : (prev.effort ?? candidate.effort);
+        out[existingMeta.index] = {
+          ...prev,
+          name: candNameRank > prevNameRank ? candidate.name : prev.name,
+          model: mergedModel,
+          effort: mergedEffort,
+          type: mergedModel,
+          prompt: prev.prompt ?? candidate.prompt,
+          status: mergedStatus,
+          startedAt: Math.min(prev.startedAt, candidate.startedAt),
+          lastActivityAt: Math.max(prev.lastActivityAt, candidate.lastActivityAt),
+          endedAt: mergedEndedAt,
+          output: candidate.output ?? prev.output,
+        };
+        existingMeta.hasExplicitDescription ||= candHasDesc;
+        existingMeta.hasAgentPath ||= candHasPath;
+        existingMeta.hasPrompt ||= candHasPrompt;
+        continue;
+      }
+      out.push(candidate);
+      if (codexId !== null) {
+        codexMetaByThreadId.set(codexId, {
+          index: out.length - 1,
+          hasExplicitDescription: candHasDesc,
+          hasAgentPath: candHasPath,
+          hasPrompt: candHasPrompt,
+        });
+      }
+      continue;
+    }
+    out.push(...produced);
+  }
+  return out;
 }
 
-function agentOf(item: ToolItem, input: unknown, reported: ReadonlyMap<string, Report>): NativeAgent {
-  const description = field(input, "description");
-  const prompt = field(input, "prompt");
-  const base = {
-    itemId: item.id,
-    name: description ?? (prompt ? firstLine(prompt) : tr("overview.subAgentFallback")),
-    type: field(input, "subagent_type") ?? field(input, "model"),
-    startedAt: item.createdAt,
-  };
-  if (item.tool.kind !== "other" || item.tool.name !== "spawn_agent") {
+function parentFallbackFor(
+  provider: ProviderId,
+  turn: Turn | null,
+  thread: Thread | null,
+): { model: string | null; effort: Effort | null } {
+  if (turn && turn.model.provider === provider) {
+    return { model: turn.model.model, effort: recordTurnEffort(turn).effort };
+  }
+  if (thread && thread.model.provider === provider) {
+    return { model: thread.model.model, effort: thread.model.effort ?? null };
+  }
+  return { model: null, effort: null };
+}
+
+function antigravityAgentOf(
+  item: ToolItem,
+  entry: unknown,
+  itemId: string,
+  toolTitle: string | null,
+  fallback: { model: string | null; effort: Effort | null },
+): NativeAgent {
+  const truncated = isTruncatedToolInput(entry);
+  const role = truncated ? null : field(entry, "Role", "role", "Description", "description");
+  const prompt = truncated ? null : field(entry, "Prompt", "prompt");
+  const typeName = truncated ? null : field(entry, "TypeName", "typeName");
+  const rawModel =
+    !truncated && typeof entry === "object" && entry !== null
+      ? ((entry as Record<string, unknown>).Model ?? (entry as Record<string, unknown>).model)
+      : undefined;
+  const parsed = truncated ? { model: null, effort: null } : parseAntigravityModelSpec(rawModel, fallback);
+  const meaningfulTitle = toolTitle && !isGenericNativeToolTitle(toolTitle, "invoke_subagent") ? toolTitle : null;
+  const name = role ?? meaningfulTitle ?? (prompt ? firstLine(prompt) : tr("overview.subAgentFallback"));
+
+  if (item.status === "completed") {
     return {
-      ...base,
-      status: item.status,
-      endedAt: item.status === "running" ? null : item.updatedAt,
-      output: item.output,
+      itemId,
+      name,
+      provider: "antigravity",
+      model: parsed.model,
+      effort: parsed.effort,
+      type: typeName,
+      prompt,
+      status: "launched",
+      noFollowUpStatus: true,
+      startedAt: item.createdAt,
+      lastActivityAt: item.updatedAt,
+      endedAt: null,
+      output: null,
     };
   }
-  // Codex: the spawn call failing or still starting says it all; once started, only reports tell.
-  if (item.status !== "completed") {
-    return {
-      ...base,
-      status: item.status,
-      endedAt: item.status === "running" ? null : item.updatedAt,
-      output: item.output,
-    };
-  }
-  const receivers =
-    typeof input === "object" && input !== null ? (input as { receiverThreadIds?: unknown }).receiverThreadIds : null;
-  const id = Array.isArray(receivers) && typeof receivers[0] === "string" ? receivers[0] : null;
-  const last = id === null ? undefined : reported.get(id);
-  const status = last?.status ? (CODEX_STATES[last.status] ?? "unknown") : "unknown";
   return {
-    ...base,
-    status,
-    endedAt: status === "running" || status === "unknown" || !last ? null : last.at,
-    output: last?.message ?? null,
+    itemId,
+    name,
+    provider: "antigravity",
+    model: parsed.model,
+    effort: parsed.effort,
+    type: typeName,
+    prompt,
+    status: item.status,
+    startedAt: item.createdAt,
+    lastActivityAt: item.updatedAt,
+    endedAt: item.status === "running" ? null : item.updatedAt,
+    output: item.status === "running" ? null : item.output,
   };
+}
+
+function agentsOf(
+  item: ToolItem,
+  input: unknown,
+  reported: ReadonlyMap<string, Report>,
+  interactedAt: ReadonlyMap<string, number>,
+  parentTurn: Turn | null,
+  thread: Thread | null,
+): NativeAgent[] {
+  const toolName = item.tool.kind === "other" ? item.tool.name : "";
+  const toolTitle = item.tool.kind === "other" && item.tool.title?.trim() ? item.tool.title.trim() : null;
+
+  if (toolName === "invoke_subagent") {
+    const fallback = parentFallbackFor("antigravity", parentTurn, thread);
+    const batch =
+      typeof input === "object" && input !== null && Array.isArray((input as { Subagents?: unknown }).Subagents)
+        ? ((input as { Subagents: unknown[] }).Subagents as unknown[])
+        : null;
+    if (batch && batch.length > 0) {
+      return batch.map((entry, idx) =>
+        antigravityAgentOf(item, entry, `${item.id}:${idx}`, batch.length === 1 ? toolTitle : null, fallback),
+      );
+    }
+    return [antigravityAgentOf(item, input, item.id, toolTitle, fallback)];
+  }
+
+  if (toolName === "spawn_agent") {
+    const payload = parseCodexCollabPayload(input);
+    const prompt = payload?.prompt ?? null;
+    const description = payload?.description ?? null;
+    const pathName = payload ? formatNativeAgentPath(payload.agentPath) : null;
+    const model = payload?.model ?? null;
+    const effort = payload ? parseEffort(payload.reasoningEffort ?? payload.effort) : null;
+    const base = {
+      itemId: item.id,
+      name: description ?? pathName ?? (prompt ? firstLine(prompt) : tr("overview.subAgentFallback")),
+      provider: "codex" as const,
+      model,
+      effort,
+      type: model,
+      prompt,
+      startedAt: item.createdAt,
+    };
+    if (item.status !== "completed") {
+      return [
+        {
+          ...base,
+          status: item.status,
+          lastActivityAt: item.updatedAt,
+          endedAt: item.status === "running" ? null : item.updatedAt,
+          output: item.output,
+        },
+      ];
+    }
+    const id = payload?.receiverThreadIds[0] ?? null;
+    const last = id === null ? undefined : reported.get(id);
+    const touchedAt = id === null ? 0 : (interactedAt.get(id) ?? 0);
+    if (!last) {
+      return [
+        {
+          ...base,
+          status: "launched",
+          lastActivityAt: Math.max(item.updatedAt, touchedAt),
+          endedAt: null,
+          output: null,
+        },
+      ];
+    }
+    const status = CODEX_STATES[last.status] ?? "unknown";
+    return [
+      {
+        ...base,
+        status,
+        lastActivityAt: Math.max(item.updatedAt, last.at, touchedAt),
+        endedAt: status === "running" || status === "launched" || status === "unknown" ? null : last.at,
+        output: last.message ?? null,
+      },
+    ];
+  }
+
+  // Legacy Claude (`Task` / `Agent`) and any other `category: "agent"` tools
+  const truncated = isTruncatedToolInput(input);
+  const description = truncated ? null : field(input, "description", "Role", "role");
+  const prompt = truncated ? null : field(input, "prompt", "Prompt");
+  const model = truncated ? null : field(input, "model");
+  const provider: ProviderId | null =
+    toolName === "Task" || toolName === "Agent"
+      ? "claude"
+      : (parentTurn?.model.provider ?? thread?.model.provider ?? null);
+  return [
+    {
+      itemId: item.id,
+      name: description ?? toolTitle ?? (prompt ? firstLine(prompt) : tr("overview.subAgentFallback")),
+      provider,
+      model,
+      effort: null,
+      type: truncated ? null : (field(input, "subagent_type") ?? model),
+      prompt,
+      status: item.status,
+      startedAt: item.createdAt,
+      lastActivityAt: item.updatedAt,
+      endedAt: item.status === "running" ? null : item.updatedAt,
+      output: item.output,
+    },
+  ];
+}
+
+/**
+ * Overview display order for native sub-agents:
+ * 1. Confirmed `running` agents first (most recent activity first).
+ * 2. All other states (`launched`, `completed`, `failed`, `declined`, `interrupted`, `unknown`) by most recent
+ *    activity (`lastActivityAt`) descending; ties keep newer-created entries first.
+ * `launched` and `unknown` intentionally do NOT get `running` top pinning.
+ */
+export function orderOverviewAgents(agents: readonly NativeAgent[]): NativeAgent[] {
+  return agents
+    .map((agent, index) => ({ agent, index }))
+    .toSorted((a, b) => {
+      const aRun = a.agent.status === "running" ? 1 : 0;
+      const bRun = b.agent.status === "running" ? 1 : 0;
+      if (aRun !== bRun) return bRun - aRun;
+      if (a.agent.lastActivityAt !== b.agent.lastActivityAt) return b.agent.lastActivityAt - a.agent.lastActivityAt;
+      return b.index - a.index;
+    })
+    .map((entry) => entry.agent);
 }
 
 /** Where the agent may write: `computer` for full access, `none` for plan, else the working folder. */

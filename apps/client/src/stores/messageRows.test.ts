@@ -587,4 +587,173 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     );
     assert.equal(newMessageSince(withTwo, markOne), true);
   });
+
+  test("patches streaming live_reasoning inside post-delegation episode row without touching settled pre-work or delegation wave", () => {
+    const t1 = turn("t1", 1, "completed");
+    const t2 = turn("t2", 2, "running");
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1, t2],
+      items: [
+        user("u1", "t1", 1),
+        command("c1", "t1", 2, "completed"),
+        {
+          ...base("w1", "t2", 4),
+          kind: "user_message",
+          text: "wake",
+          resources: [],
+          origin: "system",
+          taskId: "k1",
+          references: [],
+        } as Item,
+      ],
+      requests: [],
+      hasMore: false,
+    });
+    const doneTask: Task = {
+      id: "k1",
+      requesterThreadId: "t1",
+      childThreadId: "child-k1",
+      title: "Review",
+      task: "Review changes",
+      context: null,
+      projectId: null,
+      target: MODEL,
+      contextMode: "task_only",
+      permissionMode: "auto",
+      writeScope: null,
+      scopeCheck: null,
+      source: "agent",
+      generation: 1,
+      status: "completed",
+      summary: "ok",
+      error: null,
+      outerTaskId: null,
+      outerGeneration: null,
+      startedAt: 10,
+      workMs: 1000,
+      resultTurnId: null,
+      ordinal: 3,
+      number: 1,
+      waveId: "u1",
+      waveTitle: "u1",
+      waveStartedAt: 1,
+      createdAt: 3,
+      updatedAt: 20,
+      completedAt: 20,
+    };
+    const inputs: RowInputs = { ...inputsOf(state), tasks: [doneTask] };
+    const memo = createRowSourceMemo();
+    let built = 0;
+    const deps = [state, inputs.entries, inputs.tasks];
+    const reason = live("th2", "t2", "核对第一条审查意见", "reasoning");
+
+    const first = memo(deps, state, () => (built++, inputs), [reason]).rows;
+    assert.equal(built, 1);
+    assert.deepEqual(
+      first.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+    );
+    assert.ok(first[3]?.kind === "episode" && first[3].summary === "思考：核对第一条审查意见");
+
+    reason.text += "\n核对第二条审查意见";
+    const second = memo(deps, state, () => (built++, inputs), [reason]).rows;
+    assert.equal(built, 1, "post-delegation reasoning delta patches in place without rebuilding");
+    assert.deepEqual(second, buildRows(inputs, [reason]));
+    assert.equal(second[1], first[1], "pre-work settled episode reference stays identical");
+    assert.equal(second[2], first[2], "delegation wave reference stays identical");
+    assert.notEqual(second[3], first[3], "post-delegation live episode refreshes with updated reasoning");
+    assert.ok(second[3]?.kind === "episode" && second[3].summary === "思考：核对第二条审查意见");
+  });
+
+  test("review S1: newMessageSince triggers on an independent follow-up wave without firing on same-wave counts or status updates", () => {
+    const t1 = turn("t1", 1, "completed");
+    const t2 = turn("t2", 2, "running");
+    const k1: Task = {
+      id: "k1",
+      requesterThreadId: "t1",
+      childThreadId: "child-k1",
+      title: "Review",
+      task: "Review changes",
+      context: null,
+      projectId: null,
+      target: MODEL,
+      contextMode: "task_only",
+      permissionMode: "auto",
+      writeScope: null,
+      scopeCheck: null,
+      source: "agent",
+      generation: 1,
+      status: "completed",
+      summary: "ok",
+      error: null,
+      outerTaskId: null,
+      outerGeneration: null,
+      startedAt: 10,
+      workMs: 1000,
+      resultTurnId: null,
+      ordinal: 2,
+      number: 1,
+      waveId: "u1",
+      waveTitle: "u1",
+      waveStartedAt: 1,
+      createdAt: 2,
+      updatedAt: 20,
+      completedAt: 20,
+    };
+    const baseItems: Item[] = [
+      user("u1", "t1", 1),
+      {
+        ...base("w1", "t2", 3),
+        kind: "user_message",
+        text: "wake",
+        resources: [],
+        origin: "system",
+        taskId: "k1",
+        references: [],
+      } as Item,
+      command("c1", "t2", 4, "completed"),
+    ];
+    const beforeState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1, t2],
+      items: baseItems,
+      requests: [],
+      hasMore: false,
+    });
+    const beforeRows = buildRows({ ...inputsOf(beforeState), tasks: [k1] }, []);
+    const beforeMark = endMark(beforeRows);
+
+    // An independent follow-up wave after intervening tool work triggers newMessageSince.
+    const fuItem: Item = {
+      ...base("fu1", "t2", 5),
+      kind: "tool_call",
+      tool: { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId: "k1", message: "再核对" } },
+      status: "completed",
+      output: JSON.stringify({ taskId: "k1", generation: 2, status: "running" }),
+    } as Item;
+    const afterState = fromHistory({
+      sequence: 2,
+      threadId: "t1",
+      turns: [t1, t2],
+      items: [...baseItems, fuItem],
+      requests: [],
+      hasMore: false,
+    });
+    const afterRows = buildRows(
+      { ...inputsOf(afterState), tasks: [{ ...k1, generation: 2, status: "running", completedAt: null }] },
+      [],
+    );
+    assert.equal(newMessageSince(afterRows, beforeMark), true);
+    const markAfterFu1 = endMark(afterRows);
+
+    // Status update on the same follow-up wave does NOT falsely re-trigger newMessageSince.
+    const doneRows = buildRows(
+      { ...inputsOf(afterState), tasks: [{ ...k1, generation: 2, status: "completed", completedAt: 40 }] },
+      [],
+    );
+    assert.equal(newMessageSince(doneRows, markAfterFu1), false);
+  });
 });

@@ -128,6 +128,7 @@ describe("orchestration state", () => {
       sequence: 7,
       settings: DEFAULT_SETTINGS,
       fileConflicts: [],
+      composerStashes: [],
       workspaces: [],
       projects: [],
       groups: [],
@@ -329,6 +330,7 @@ describe("orchestration state", () => {
       sequence: 0,
       settings: DEFAULT_SETTINGS,
       fileConflicts: [],
+      composerStashes: [],
       workspaces: [],
       projects: [],
       groups: [group],
@@ -367,6 +369,24 @@ describe("orchestration state", () => {
     const s = applyEvent(EMPTY_STATE, { sequence: 1, type: "unknown", rawType: "thread.somethingNew" });
     assert.equal(s.sequence, 1);
     assert.equal(s.threads, EMPTY_STATE.threads);
+  });
+
+  test("composer stashes: created and deleted update composerStashes map", () => {
+    const stash = {
+      id: "s1",
+      doc: {
+        source: false,
+        json: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "hi" }] }] },
+      },
+      text: "hi",
+      resources: [],
+      source: { kind: "home" as const, threadId: null, projectId: null, title: "" },
+      createdAt: 42,
+    };
+    let s = apply(EMPTY_STATE, { type: "stash.created", payload: { stash } });
+    assert.deepEqual(s.composerStashes.get("s1"), stash);
+    s = apply(s, { type: "stash.deleted", payload: { stashId: "s1", preserveResources: true } });
+    assert.equal(s.composerStashes.size, 0);
   });
 });
 

@@ -93,6 +93,7 @@ import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
+  bulletFont,
   codeFont,
   codeText,
   messageListMarker,
@@ -101,15 +102,16 @@ import {
   replyListMarker,
   replyParts,
   replyText,
+  uiBodyFont,
   uiListMarker,
   uiText,
 } from "../../platform/fonts.ts";
+import { markdownListFontClasses } from "../../stores/typography.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
 import { openFork, openRollback } from "./rewindActions.ts";
 import { followUpWith } from "./Composer.tsx";
 import { bringBackToMain } from "../side/sideChat.ts";
 import {
-  EXT_ICON_NODE,
   FILE_CATEGORY_META,
   FILE_REF_NODE,
   type FileCategory,
@@ -215,21 +217,14 @@ function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDoc
 
 export { invalidateFileMenu };
 
-/** Renders custom inline nodes produced by `transformDocument`: trailing `↗` on external links, and inline file references. */
-export function MarkdownCustomNode(props: {
+/** Renders inline file references produced by `transformDocument`. */
+function MarkdownCustomNode(props: {
   node: TextViewCustomNode;
   folder: string | null;
   threadId?: string;
   /** Compact bordered chip styling used inside user message bubbles. */
   inBubble?: boolean;
 }) {
-  if (props.node.name === EXT_ICON_NODE) {
-    return (
-      <View class="pl-[2px] align-middle" style={{ verticalAlign: "middle" }}>
-        <Icon name="externalLink" size={12} class="text-link opacity-75" />
-      </View>
-    );
-  }
   if (props.node.name === FILE_REF_NODE) {
     const active = contentVisible();
     let mounted = true;
@@ -376,6 +371,16 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
   });
 
   const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
+  const replyClasses = () => {
+    const reading = readingFont();
+    const parts = replyParts();
+    return {
+      ...markdownClasses(reading),
+      ...parts,
+      ...(props.inCard ? { code: `${codeFont()} ${codeText()}` } : {}),
+      table: `${parts.table} ${reading}`,
+    };
+  };
   return (
     <TextView
       markdown={props.streaming ? props.text : undefined}
@@ -394,11 +399,20 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
         <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
       )}
       renderCustom={(node) =>
-        node.name === ASSET_CARD_NODE || node.name === ASSET_CHIP_NODE ? (
+        node.name === ASSET_CARD_NODE ? (
+          <View class={readingFont()}>
+            <MarkdownAsset
+              raw={node.attributes?.rawUrl ?? ""}
+              label={node.text}
+              context={context()}
+              external={external}
+            />
+          </View>
+        ) : node.name === ASSET_CHIP_NODE ? (
           <MarkdownAsset
             raw={node.attributes?.rawUrl ?? ""}
             label={node.text}
-            chip={node.name === ASSET_CHIP_NODE}
+            chip
             context={context()}
             external={external}
           />
@@ -409,16 +423,7 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
       codeBlockActions={CODE_ACTIONS}
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard={props.inCard} />}
       class={`text-foreground ${readingFont()}`}
-      classes={{
-        ...markdownClasses(),
-        ...replyParts(),
-        ...(props.inCard ? { code: `${codeFont()} ${codeText()}` } : {}),
-        paragraph: `${replyText()} ${readingFont()}`,
-        listItemContent: `${replyText()} ${readingFont()}`,
-        listMarker: `${replyListMarker()} ${readingFont()}`,
-        heading: readingFont(),
-        blockquote: readingFont(),
-      }}
+      classes={replyClasses()}
     />
   );
 }
@@ -426,12 +431,14 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
 /**
  * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in semantic `link`
  * color with `link-hover` and underline on hover. List markers match the body size and line height, one weight step
- * bolder, with tabular digits (`tabular-nums`, Figtree's `tnum`) so `1.` to `9.` line up. Read in a reactive place:
- * it follows the sizes and weights picked.
+ * bolder, with tabular digits (`tabular-nums`, Figtree's `tnum`) so `1.` to `9.` line up; unordered list markers
+ * inherit bundled Katagami Mono (`•`, `◦`, `▪`) while ordered lists and prose blocks keep `bodyFont`.
+ * Read in a reactive place: it follows the sizes and weights picked.
  */
-export function markdownClasses() {
+export function markdownClasses(bodyFont = uiBodyFont()) {
   return {
-    paragraph: replyText(),
+    ...markdownListFontClasses(bodyFont, bulletFont()),
+    paragraph: `${replyText()} ${bodyFont}`,
     listItemContent: replyText(),
     listMarker: replyListMarker(),
     code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
@@ -505,7 +512,7 @@ function ModelPiece(props: { provider: ProviderId; label: string }) {
 
 const commandTagClass = () => `rounded-sm bg-primary/10 px-1 ${codeFont()} ${codeText()} text-primary`;
 
-/** A sent message's piece that `messageExtensions` or `transformDocument` produced: external `↗`, inline file/asset chip, picked model, skill, or command. */
+/** A sent message's inline file/asset chip, picked model, skill, or command. */
 function MessagePiece(props: {
   node: TextViewCustomNode;
   commands: ReadonlySet<string>;
@@ -513,13 +520,6 @@ function MessagePiece(props: {
   folder: string | null;
   context: MarkdownContext;
 }) {
-  if (props.node.name === EXT_ICON_NODE) {
-    return (
-      <View class="pl-[2px] align-middle" style={{ verticalAlign: "middle" }}>
-        <Icon name="externalLink" size={12} class="text-link opacity-75" />
-      </View>
-    );
-  }
   if (props.node.name === FILE_REF_NODE) {
     return <MarkdownCustomNode node={props.node} folder={props.folder} threadId={props.threadId} inBubble />;
   }
@@ -561,7 +561,7 @@ function MessagePiece(props: {
 
 /**
  * A sent message, as Markdown: picked models as their mark and name, skills and commands as tags, handwritten
- * Markdown images and local file links as compact inline chips, external HTTP(S) links with trailing `↗`
+ * Markdown images and local file links as compact inline chips, external HTTP(S) links as written
  * (inline code spans stay untouched so `@model` selection offsets remain exact). Its HTML shows as text and `$`
  * as itself (a skill, a price), not a formula.
  */
@@ -598,11 +598,10 @@ function MessageText(props: {
       renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard />}
       class={`text-foreground ${readingFont()}`}
       classes={{
+        ...markdownListFontClasses(readingFont(), bulletFont()),
         paragraph: `${messageText()} ${readingFont()}`,
-        listItemContent: `${messageText()} ${readingFont()}`,
-        heading: readingFont(),
-        blockquote: readingFont(),
-        listMarker: `${messageListMarker()} ${readingFont()}`,
+        listItemContent: messageText(),
+        listMarker: messageListMarker(),
         code: `${codeFont()} ${codeText()}`,
         link: markdownClasses().link,
       }}
@@ -812,7 +811,8 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
             selectable
             class={`text-muted-foreground ${fontSmoothingClass()}`}
             classes={{
-              paragraph: uiText(13, 400, 20),
+              ...markdownListFontClasses(uiBodyFont(), bulletFont()),
+              paragraph: `${uiText(13, 400, 20)} ${uiBodyFont()}`,
               listItemContent: uiText(13, 400, 20),
               listMarker: uiListMarker(13, 20),
               code: markdownClasses().code,

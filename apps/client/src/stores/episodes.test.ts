@@ -147,6 +147,38 @@ const makeTask = (id: string, ordinal: number, patch: Partial<Task> = {}): Task 
   ...patch,
 });
 
+function makeDelegationApproval(
+  id: string,
+  ordinal: number,
+  status: RuntimeRequestRecord["status"],
+  answer: RuntimeRequestRecord["answer"],
+): RuntimeRequestRecord {
+  return {
+    runtimeInstanceId: null,
+    pendingVersion: 1,
+    id,
+    threadId: "t1",
+    turnId: null,
+    ordinal,
+    request: {
+      kind: "delegation_approval",
+      taskId: "k1",
+      title: "Task k1",
+      task: "Do k1",
+      target: ASTRA,
+      permissionMode: "full",
+      requesterMode: "auto",
+      projectId: null,
+      followup: null,
+    },
+    status,
+    answer,
+    deliveryStatus: "delivered",
+    createdAt: 11_100,
+    closedAt: status === "pending" ? null : 11_500,
+  };
+}
+
 function build(
   turns: Turn[],
   items: Item[],
@@ -354,9 +386,15 @@ describe("foldEpisodes", () => {
     assert.ok(failedStep?.kind === "tool" && failedStep.item.status === "failed");
   });
 
-  test("commander episode stays live while delegation runs, then settles with cross-wave wall-clock duration", () => {
+  test("commander episode segments chronologically around delegation while live and settles without double-counting delegation time", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000 });
-    const runningTask = makeTask("k1", 4, { status: "running", completedAt: null, workMs: 0, startedAt: 30_000 });
+    const runningTask = makeTask("k1", 4, {
+      status: "running",
+      createdAt: 28_000,
+      startedAt: 30_000,
+      completedAt: null,
+      workMs: 0,
+    });
 
     const liveRows = build(
       [t1],
@@ -372,43 +410,42 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [runningTask] },
     );
-    const liveEp = liveRows.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    assert.ok(liveEp?.kind === "episode" && liveEp.live === true && liveEp.spinning === true);
-    assert.equal(liveEp.summary, "等待委派回复");
-    // While working, process commentary stays visible directly outside BEFORE the single-line activity bar;
-    // delegations stay anchored persistently on the episode row across live -> settled (Scheme A).
+    // Pre-delegation commentary & completed work stay above the delegation wave; waiting frontier grows below.
     assert.deepEqual(
       liveRows.map((r) => r.key),
-      ["u1", "m1", "episode:u1", "thinking"],
+      ["u1", "m1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
     );
     const liveCommentaryRow = liveRows[1]!;
     assert.ok(
       liveCommentaryRow.kind === "item" && liveCommentaryRow.commentary === true && liveCommentaryRow.end === undefined,
     );
+    const preEp = liveRows[2]!;
+    assert.ok(preEp.kind === "episode" && preEp.live === false && preEp.spinning === false);
+    assert.equal(preEp.summary, "用时 18 秒");
     assert.deepEqual(
-      liveEp.steps.map((s) => s.key),
-      ["c1", "task:k1"],
-      "tool steps and task launch milestone stay in timeline without duplicating visible commentary",
+      preEp.steps.map((s) => s.key),
+      ["c1"],
     );
+    const waveRow = liveRows[3]!;
+    assert.ok(waveRow.kind === "delegations");
     assert.deepEqual(
-      liveEp.delegations?.map((d) => [d.key, d.task.id, d.followups, d.superseded ?? false]),
+      waveRow.delegations.map((d) => [d.key, d.task.id, d.followups, d.superseded ?? false]),
       [["task:k1", "k1", 0, false]],
-      "running delegation stays persistently anchored on the live episode row",
+      "running delegation renders at its chronological wave position",
     );
-    assert.equal(
-      liveEp.liveActivity?.tail.some((entry) => entry.key === "task:k1"),
-      false,
-      "live tail does not duplicate delegations already shown beneath the episode header",
-    );
+    const liveEp = liveRows[4]!;
+    assert.ok(liveEp.kind === "episode" && liveEp.live === true && liveEp.spinning === true);
+    assert.equal(liveEp.summary, "等待委派回复");
     assert.equal(
       liveRows.some((r) => r.kind === "waiting"),
       false,
-      "no duplicate waiting tail row when live episode already shows 等待委派回复",
+      "no duplicate waiting tail row when post-delegation live episode already shows 等待委派回复",
     );
 
-    // Now the delegation finishes, wakes the parent (t2), parent checks status and writes final reply.
+    // Now the delegation finishes, wakes the parent (t2), parent checks status, runs a verification command, and replies.
     const doneTask = makeTask("k1", 4, {
       status: "completed",
+      createdAt: 28_000,
       startedAt: 30_000,
       completedAt: 153_000,
       workMs: 123_000,
@@ -428,30 +465,39 @@ describe("foldEpisodes", () => {
         userMsg("w1", "t2", 5, { origin: "system", taskId: "k1" }),
         toolCall("cap1", "t1", 2.5, { kind: "mcp", server: "suco", tool: "capabilities", input: {} }),
         toolCall("ts1", "t2", 6, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        toolCall("c2", "t2", 6.5, { kind: "command", command: "pnpm check", cwd: null }),
         assistant("rFinal", "t2", 7, "已完成并验收通过。", "final"),
       ],
       { tasks: [doneTask] },
     );
     assert.deepEqual(
-      settledRows.map((r) => r.kind),
-      ["item", "episode", "item", "thinking"],
+      settledRows.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "rFinal", "thinking"],
     );
-    const ep = settledRows[1]!;
-    assert.ok(ep.kind === "episode" && ep.live === false);
-    // 171_000 - 10_000 = 161_000ms = 2 分 41 秒 wall clock across wake-up turn
-    assert.equal(ep.summary, "用时 2 分 41 秒");
-    // Same-episode WakeNotice is superseded by the compact Agent row; clean suco.capabilities and suco.task_status
-    // housekeeping calls are silently merged out of both steps and summary.
+    const settledPre = settledRows[1]!;
+    const settledWave = settledRows[2]!;
+    const settledPost = settledRows[3]!;
+    assert.ok(settledPre.kind === "episode" && settledPre.live === false);
+    assert.ok(settledWave.kind === "delegations");
+    assert.ok(settledPost.kind === "episode" && settledPost.live === false);
+    // Pre-work: 28_000 - 10_000 = 18s; post-work: 171_000 - 153_000 = 18s (never double-counts k1's 123s!)
+    assert.equal(settledPre.summary, "用时 18 秒");
+    assert.equal(settledPost.summary, "用时 18 秒");
+    // Same-episode WakeNotice is superseded by the delegation wave; clean capabilities/task_status are silently merged.
     assert.deepEqual(
-      ep.steps.map((s) => s.key),
-      ["c1", "m1", "task:k1"],
+      settledPre.steps.map((s) => s.key),
+      ["c1", "m1"],
     );
-    assert.ok(rowContainsKey(ep, "task:k1"));
-    assert.ok(rowContainsKey(ep, "c1"));
-    assert.equal(rowContainsKey(ep, "ts1"), false);
-    assert.equal(rowContainsKey(ep, "cap1"), false);
+    assert.deepEqual(
+      settledPost.steps.map((s) => s.key),
+      ["c2"],
+    );
+    assert.ok(rowContainsKey(settledWave, "task:k1"));
+    assert.ok(rowContainsKey(settledPre, "c1"));
+    assert.equal(rowContainsKey(settledPre, "cap1"), false);
+    assert.equal(rowContainsKey(settledPost, "ts1"), false);
 
-    const finalReply = settledRows[2]!;
+    const finalReply = settledRows[4]!;
     assert.ok(finalReply.kind === "item");
     assert.equal("episodeTiming" in finalReply, false);
   });
@@ -560,16 +606,18 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [runningFollowup] },
     );
-    const ep1Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    assert.ok(
-      ep1Live?.kind === "episode" && ep1Live.live === false,
-      "earlier settled episode u1 must stay collapsed while u2 runs gen 2",
+    const u1WaveLive = whileRunning.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    assert.ok(u1WaveLive?.kind === "delegations", "earlier settled episode u1 keeps its delegation wave");
+    // R2-1: delegation wave in u1 must be marked superseded so it does not show gen 2's live running state/workMs.
+    assert.equal(u1WaveLive.delegations[0]?.superseded, true);
+    assert.equal(
+      whileRunning.some((r) => r.kind === "episode" && r.episodeId === "u1"),
+      false,
+      "u1 had no pre/post work steps around k1, so no empty fold bar is emitted",
     );
-    // R2-1: expanded task step in u1 must be marked superseded so it does not show gen 2's live running state/workMs.
-    const ep1TaskLive = ep1Live.steps.find((s) => s.kind === "task" && s.task.id === "k1");
-    assert.ok(ep1TaskLive?.kind === "task" && ep1TaskLive.superseded === true);
-    assert.equal(ep1Live.summary, "用时 14 秒", "earlier episode duration stays frozen at 14s while gen 2 runs");
-    const ep2Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "u2");
+    const u2WaveLive = whileRunning.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu1");
+    assert.ok(u2WaveLive?.kind === "delegations" && u2WaveLive.delegations[0]?.superseded === undefined);
+    const ep2Live = whileRunning.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fu1");
     assert.ok(
       ep2Live?.kind === "episode" &&
         ep2Live.live === true &&
@@ -606,20 +654,22 @@ describe("foldEpisodes", () => {
         }),
         userMsg("w2", "t4", 7, { origin: "system", taskId: "k1" }),
         toolCall("ts2", "t4", 8, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        toolCall("c4", "t4", 8.5, { kind: "command", command: "pnpm test", cwd: null }),
         assistant("r2", "t4", 9, "续接已完成。"),
       ],
       { tasks: [doneFollowup] },
     );
-    const ep1Done = afterDone.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    assert.ok(ep1Done?.kind === "episode" && ep1Done.live === false);
-    assert.equal(
-      ep1Done.summary,
-      "用时 14 秒",
-      "old request wall-clock duration stays frozen at 14s after gen 2 finishes",
-    );
-    const ep2 = afterDone.find((r) => r.kind === "episode" && r.episodeId === "u2");
+    const u1WaveDone = afterDone.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    assert.ok(u1WaveDone?.kind === "delegations" && u1WaveDone.delegations[0]?.superseded === true);
+    const u2WaveDone = afterDone.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu1");
+    assert.ok(u2WaveDone?.kind === "delegations" && u2WaveDone.delegations[0]?.followups === 1);
+    const ep2 = afterDone.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fu1");
     assert.ok(ep2?.kind === "episode" && ep2.live === false);
-    assert.equal(ep2.summary, "用时 58 秒", "follow-up request wall-clock duration spans t3 -> t4 (58s)");
+    assert.equal(
+      ep2.summary,
+      "用时 2 秒",
+      "post-followup work segment times only wake turn t4 (2s), not delegation wait",
+    );
     assert.equal(
       ep2.steps.some((s) => s.key === "ts2"),
       false,
@@ -746,7 +796,7 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [failedFollowup] },
     );
-    const ep2 = followupRows.find((r) => r.kind === "episode" && r.episodeId === "u2");
+    const ep2 = followupRows.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fu1");
     assert.ok(ep2?.kind === "episode");
     assert.ok(
       ep2.steps.some((s) => s.key === "tsFailJson"),
@@ -830,20 +880,27 @@ describe("foldEpisodes", () => {
       },
       [],
     );
+    const partialWave = rows.find((r) => r.kind === "delegations");
     const partialEp = rows.find((r) => r.kind === "episode");
+    assert.ok(partialWave?.kind === "delegations");
+    assert.deepEqual(
+      partialWave.delegations.map((d) => [d.key, d.task.id, d.superseded ?? false]),
+      [["active:k1", "k1", false]],
+      "partial paginated episode surfaces its active delegation chronologically before loaded work without false superseded",
+    );
+    assert.equal(
+      rowContainsKey(partialWave, "task:k1"),
+      false,
+      "fallback active delegation does not use task:k1 key so locateTask still loads older pages",
+    );
     assert.ok(
       partialEp?.kind === "episode" && partialEp.live === true && partialEp.summary === "等待委派回复",
       "partial paginated episode with an unloaded running delegation stays live waiting instead of settling",
     );
-    assert.deepEqual(
-      partialEp.delegations?.map((d) => [d.key, d.task.id]),
-      [["active:k1", "k1"]],
-      "partial paginated episode surfaces its active delegation persistently so the user can inspect or stop it",
-    );
     assert.equal(
       rowContainsKey(partialEp, "task:k1"),
       false,
-      "fallback active delegation does not pollute innerKeys so locateTask still loads older pages",
+      "partial episode work segment does not claim task:k1 either",
     );
     assert.equal(
       rows.some((r) => r.kind === "waiting"),
@@ -1052,8 +1109,9 @@ describe("foldEpisodes", () => {
     const wsEnd = whitespaceReplyFailed[2]!;
     assert.ok(wsEnd.kind === "item" && wsEnd.end?.status === "failed" && wsEnd.end.error === "upstream error");
 
-    // 4) Stopped turn with tools + still-running delegation folds tools into EpisodeRow, anchors delegation, and keeps waiting tail.
-    const runningTask = makeTask("kRun", 4, { status: "running", completedAt: null, workMs: 0 });
+    // 4) Stopped turn with tools + still-running delegation folds tools into EpisodeRow, emits delegation wave
+    //    chronologically after pre-work, and keeps end:t1 + waiting tail.
+    const runningTask = makeTask("kRun", 4, { status: "running", createdAt: 15_000, completedAt: null, workMs: 0 });
     const stoppedWithTask = build(
       [turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 25_000 })],
       [
@@ -1065,12 +1123,14 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       stoppedWithTask.map((r) => r.key),
-      ["u1", "episode:u1", "end:t1", "waiting", "thinking"],
+      ["u1", "episode:u1", "delegations:task:kRun", "end:t1", "waiting", "thinking"],
     );
     const taskEp = stoppedWithTask[1]!;
-    assert.ok(taskEp.kind === "episode" && taskEp.live === false && taskEp.summary === "用时 15 秒");
+    const taskWave = stoppedWithTask[2]!;
+    assert.ok(taskEp.kind === "episode" && taskEp.live === false && taskEp.summary === "用时 5 秒");
+    assert.ok(taskWave.kind === "delegations");
     assert.deepEqual(
-      taskEp.delegations?.map((d) => d.task.id),
+      taskWave.delegations.map((d) => d.task.id),
       ["kRun"],
     );
 
@@ -1142,12 +1202,14 @@ describe("foldEpisodes", () => {
     );
 
     const ep = rows[1]!;
+    const wave = rows[2]!;
     assert.ok(ep.kind === "episode");
-    assert.deepEqual(ep.images, [shot], "tool images are preserved on collapsed episode");
+    assert.ok(wave.kind === "delegations");
+    assert.deepEqual(ep.images, [shot], "tool images are preserved on collapsed work segment");
     const other = { ...shot, revisionId: "second" };
     const answer = assistant("answer", "t1", 4, "![a](shot.png)", "final");
     assert.ok(answer.kind === "assistant_message");
-    const folded = build(
+    const foldedRows = build(
       [turn("t1", 1)],
       [
         userMsg("ask", "t1", 1),
@@ -1155,8 +1217,11 @@ describe("foldEpisodes", () => {
         { ...answer, resources: [shot], assetTargets: ["shot.png"], embeddedAssets: [0] },
       ],
       { tasks: [{ ...doneTask, resources: [shot, other] }] },
-    ).find((row) => row.kind === "episode");
-    assert.deepEqual(folded?.images, [other]);
+    );
+    const foldedEp = foldedRows.find((row) => row.kind === "episode");
+    const foldedWave = foldedRows.find((row) => row.kind === "delegations");
+    assert.deepEqual(foldedEp?.images, [], "embedded shot deduplicated from work segment");
+    assert.deepEqual(foldedWave?.images, [other], "non-embedded task image stays visible under delegation wave");
     const linked = build(
       [turn("t1", 1)],
       [
@@ -1180,7 +1245,7 @@ describe("foldEpisodes", () => {
     const tool = { ...shot, blobDigest: digest };
     const changed = { ...other, blobDigest: "b".repeat(64) };
     for (const inline of [true, false]) {
-      const result: Extract<ReturnType<typeof build>[number], { kind: "episode" }> | undefined = build(
+      const built = build(
         [turn("t1", 1)],
         [
           userMsg("ask", "t1", 1),
@@ -1190,26 +1255,29 @@ describe("foldEpisodes", () => {
             : assistant("answer", "t1", 4, "done", "final"),
         ],
         { tasks: [{ ...doneTask, resources: [snapshot, tool, changed] }] },
-      ).find((row) => row.kind === "episode");
-      assert.deepEqual(result?.images, inline ? [changed] : [tool, changed]);
+      );
+      const allImages = built.flatMap((row) =>
+        row.kind === "episode" ? row.images : row.kind === "delegations" ? (row.images ?? []) : [],
+      );
+      assert.deepEqual(allImages, inline ? [changed] : [tool, changed]);
     }
     const nativeStep = ep.steps.find((s) => s.kind === "tool" && s.nativeAgent);
     assert.ok(nativeStep, "native sub-agent stays a first-class step");
 
-    // Collapsed episode: ⌘F skips hidden commentary, tool labels, and tool outputs, while persistently visible
-    // delegations (Scheme A) and the header stay searchable.
+    // Collapsed work segment + visible delegation wave: ⌘F skips hidden commentary, tool labels, and tool outputs,
+    // while the delegation wave row (index 2) and work header (index 1) stay searchable.
     assert.deepEqual(findRows(rows, "先截一张图"), []);
     assert.deepEqual(findRows(rows, "check auth"), []);
     assert.deepEqual(findRows(rows, "secret-needle"), []);
-    assert.deepEqual(findRows(rows, "审查导出模块"), [1]);
+    assert.deepEqual(findRows(rows, "审查导出模块"), [2]);
     assert.deepEqual(findRows(rows, "用时"), [1]);
 
-    // Episode expanded, inner tool still collapsed: commentary, visible tool label, and task title match;
-    // hidden tool output and unrendered task.summary remain excluded.
+    // Episode expanded, inner tool still collapsed: commentary and visible tool label match row 1;
+    // task title matches delegation wave row 2; hidden tool output and unrendered task.summary remain excluded.
     const epOpen = { isEpisodeOpen: (id: string) => id === "u1" };
     assert.deepEqual(findRows(rows, "先截一张图", epOpen), [1]);
     assert.deepEqual(findRows(rows, "check auth", epOpen), [1]);
-    assert.deepEqual(findRows(rows, "审查导出模块", epOpen), [1]);
+    assert.deepEqual(findRows(rows, "审查导出模块", epOpen), [2]);
     assert.deepEqual(findRows(rows, "hidden-task-summary", epOpen), []);
     assert.deepEqual(findRows(rows, "secret-needle", epOpen), []);
 
@@ -1219,7 +1287,7 @@ describe("foldEpisodes", () => {
       [1],
     );
 
-    const r1 = rows[2]!;
+    const r1 = rows[3]!;
     assert.ok(r1.kind === "item" && !("episodeTiming" in r1));
     assert.ok(
       rows.some((r) => r.key === "rep1"),
@@ -1253,13 +1321,23 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [doneTask] },
     );
-    const errEp = withErrors[1]!;
-    assert.ok(errEp.kind === "episode");
     assert.deepEqual(
-      errEp.steps.map((s) => s.key),
-      ["capErr", "task:k1", "tsFail"],
+      withErrors.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "r1", "thinking"],
     );
-    assert.deepEqual(errEp.outcomes, []);
+    const errPre = withErrors[1]!;
+    const errPost = withErrors[3]!;
+    assert.ok(errPre.kind === "episode" && errPost.kind === "episode");
+    assert.deepEqual(
+      errPre.steps.map((s) => s.key),
+      ["capErr"],
+    );
+    assert.deepEqual(
+      errPost.steps.map((s) => s.key),
+      ["tsFail"],
+    );
+    assert.deepEqual(errPre.outcomes, []);
+    assert.deepEqual(errPost.outcomes, []);
 
     // Without any delegation row, clean capabilities call stays visible and summarized.
     const standalone = build(
@@ -1346,7 +1424,8 @@ describe("foldEpisodes", () => {
     assert.ok(partialEp?.kind === "episode" && partialEp.live === false);
     assert.equal(partialEp.summary, "运行命令", "unloaded owning request must fall back to short title, not 6 秒");
 
-    // Full history loaded (`hasMore: false`): w1 merges into u1 and reports full 95s wall clock (1 分 35 秒).
+    // Full history loaded (`hasMore: false`): w1 merges into u1, placing k1 first and timing post-delegation work
+    // strictly by wake turn t2 (6s) without double-counting k1's 79s duration.
     const fullRows = build(
       [t1, t2],
       [
@@ -1357,9 +1436,13 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [k1] },
     );
-    const fullEp = fullRows.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    assert.ok(fullEp?.kind === "episode" && fullEp.live === false);
-    assert.equal(fullEp.summary, "用时 1 分 35 秒");
+    assert.deepEqual(
+      fullRows.map((r) => r.key),
+      ["u1", "delegations:task:k1", "episode:after:task:k1", "rFinal", "thinking"],
+    );
+    const fullEp = fullRows[2]!;
+    assert.ok(fullEp.kind === "episode" && fullEp.live === false);
+    assert.equal(fullEp.summary, "用时 6 秒");
 
     // Genuine late wake-up AFTER a visible user request on a `hasMore: true` page still reports its own 6s duration.
     const lateWakeHistory: ThreadHistory = {
@@ -1738,19 +1821,27 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       withExclusions.map((r) => r.key),
-      ["u1", "episode:u1", "cShot", "thinking"],
+      ["u1", "episode:u1", "delegations:task:kDone", "episode:after:task:kDone", "cShot", "thinking"],
     );
-    const liveWithExcl = withExclusions[1]!;
+    const preWithExcl = withExclusions[1]!;
+    const waveWithExcl = withExclusions[2]!;
+    const liveWithExcl = withExclusions[3]!;
+    assert.ok(preWithExcl.kind === "episode" && !preWithExcl.live);
+    assert.deepEqual(
+      preWithExcl.steps.map((s) => s.key),
+      ["cRead"],
+    );
+    assert.ok(waveWithExcl.kind === "delegations");
+    assert.deepEqual(
+      waveWithExcl.delegations.map((d) => d.task.id),
+      ["kDone", "kRun"],
+      "both completed and running delegations stay grouped in their chronological wave",
+    );
     assert.ok(liveWithExcl.kind === "episode" && liveWithExcl.live);
     assert.deepEqual(
       liveWithExcl.steps.map((s) => s.key),
-      ["cRead", "task:kDone", "task:kRun", "cCmd"],
-      "delegation milestones stay in timeline while image tool stays below and pending dock approval does not duplicate",
-    );
-    assert.deepEqual(
-      liveWithExcl.delegations?.map((d) => d.task.id),
-      ["kDone", "kRun"],
-      "both completed and running delegations stay persistently visible on the live episode",
+      ["cCmd"],
+      "post-delegation steps stay below the wave while image tool stays below and pending dock approval does not duplicate",
     );
 
     // 4b) Pending dock approval without running delegations pauses episode spinning while awaiting user decision.
@@ -1775,7 +1866,8 @@ describe("foldEpisodes", () => {
     const pausedEp = pausedByApproval.find((r) => r.kind === "episode");
     assert.ok(pausedEp && pausedEp.kind === "episode" && pausedEp.live && pausedEp.spinning === false);
 
-    // 5) Two active delegations while main turn is idle -> both anchored on `episode:u1` with `等待 2 条委派回复`
+    // 5) Two parallel active delegations while main turn is idle -> pre-work settles, both tasks group in one wave,
+    //    and waiting frontier shows `等待 2 条委派回复` below.
     const idleTurn = turn("t1", 1, { status: "completed" });
     const activeTask2 = makeTask("kRun2", 5, { status: "running", completedAt: null, workMs: 0 });
     const waitingTwo = build([idleTurn], [userMsg("u1", "t1", 1), reasoning("th1", "t1", 2, "拆成两个任务")], {
@@ -1783,17 +1875,19 @@ describe("foldEpisodes", () => {
     });
     assert.deepEqual(
       waitingTwo.map((r) => r.key),
-      ["u1", "episode:u1", "thinking"],
+      ["u1", "episode:u1", "delegations:task:kRun", "episode:after:task:kRun", "thinking"],
+    );
+    assert.ok(waitingTwo[1]?.kind === "episode" && !waitingTwo[1].live);
+    assert.ok(waitingTwo[2]?.kind === "delegations");
+    assert.deepEqual(
+      waitingTwo[2].delegations.map((d) => d.task.id),
+      ["kRun", "kRun2"],
     );
     assert.ok(
-      waitingTwo[1]?.kind === "episode" &&
-        waitingTwo[1].live &&
-        waitingTwo[1].spinning &&
-        waitingTwo[1].summary === "等待 2 条委派回复",
-    );
-    assert.deepEqual(
-      waitingTwo[1].delegations?.map((d) => d.task.id),
-      ["kRun", "kRun2"],
+      waitingTwo[3]?.kind === "episode" &&
+        waitingTwo[3].live &&
+        waitingTwo[3].spinning &&
+        waitingTwo[3].summary === "等待 2 条委派回复",
     );
 
     // 6) Streaming final reply renders right below calm summary (no empty bar for pure text reply)
@@ -1946,13 +2040,18 @@ describe("foldEpisodes", () => {
     assert.equal(mcp.summary, "调用工具");
     assert.deepEqual(mcp.outcomes, []);
 
-    assert.equal(settledFallbackSummary([], [makeTask("k1", 2)]).summary, "1 个委派");
+    assert.equal(
+      settledFallbackSummary([
+        toolCall("sub0", "t1", 2, { kind: "other", name: "spawn_agent", input: { prompt: "check" } }),
+      ]).summary,
+      "启动子 Agent",
+    );
     assert.equal(
       settledFallbackSummary(
         [toolCall("sub1", "t1", 3, { kind: "other", name: "spawn_agent", input: { prompt: "check" } })],
         [makeTask("k1", 2)],
       ).summary,
-      "2 个委派",
+      "启动子 Agent",
     );
     assert.equal(
       settledFallbackSummary([
@@ -1964,17 +2063,15 @@ describe("foldEpisodes", () => {
       ]).summary,
       "5 步操作",
     );
-    assert.equal(
-      settledFallbackSummary(
-        [
-          toolCall("r1", "t1", 2, { kind: "other", name: "Read", input: { file_path: "a.ts" } }),
-          toolCall("c1", "t1", 3, { kind: "command", command: "pnpm test", cwd: null }),
-          toolCall("e1", "t1", 4, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
-          toolCall("w1", "t1", 5, { kind: "web_search", query: "api" }),
-        ],
-        [makeTask("k1", 6), makeTask("k2", 7)],
-      ).summary,
-      "4 步操作，2 个委派",
+    // Delegation-only episode with zero work emits the delegation wave directly with no empty fold bar.
+    const delegationOnly = build(
+      [turn("t1", 1, { completedAt: null })],
+      [userMsg("u1", "t1", 1), assistant("rFinal", "t1", 99, "完成。", "final")],
+      { tasks: [makeTask("k1", 2)] },
+    );
+    assert.deepEqual(
+      delegationOnly.map((r) => r.key),
+      ["u1", "delegations:task:k1", "rFinal", "thinking"],
     );
   });
 
@@ -2207,11 +2304,18 @@ describe("foldEpisodes", () => {
     );
   });
 
-  test("Scheme A: episode keeps delegations anchored across live -> settled, keeps pending request cards BELOW, and deduplicates follow-ups", () => {
+  test("chronological timeline: delegations stay at dispatch position across live -> settled and keep pending request cards BELOW", () => {
     const runningTurn = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
-    const runningTask = makeTask("kRun", 3, { status: "running", startedAt: 12_000, completedAt: null, workMs: 0 });
+    const runningTask = makeTask("kRun", 3, {
+      status: "running",
+      createdAt: 12_000,
+      startedAt: 12_000,
+      completedAt: null,
+      workMs: 0,
+    });
     const pendingTask = makeTask("kPend", 4, {
       status: "pending_approval",
+      createdAt: 12_500,
       startedAt: null,
       completedAt: null,
       workMs: 0,
@@ -2233,7 +2337,8 @@ describe("foldEpisodes", () => {
       closedAt: null,
     };
 
-    // 1) Active turn with running & pending_approval delegations: anchored on `episode:u1`.
+    // 1) Active turn with pre-work + parallel running & pending_approval delegations: pre-work settles in place,
+    //    delegations group below it, and parent's live thinking frontier grows below the delegation wave.
     const whileParentThinking = build(
       [runningTurn],
       [userMsg("u1", "t1", 1), reasoning("th1", "t1", 2, "先派两个委派")],
@@ -2241,20 +2346,24 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       whileParentThinking.map((r) => r.key),
-      ["u1", "episode:u1", "thinking"],
+      ["u1", "episode:u1", "delegations:task:kRun", "episode:after:task:kRun", "thinking"],
     );
-    const thinkingEp = whileParentThinking[1]!;
-    assert.ok(thinkingEp.kind === "episode" && thinkingEp.live === true && thinkingEp.summary === "正在思考");
+    const preWork = whileParentThinking[1]!;
+    const wave = whileParentThinking[2]!;
+    const thinkingEp = whileParentThinking[3]!;
+    assert.ok(preWork.kind === "episode" && preWork.live === false && preWork.summary === "用时 2 秒");
+    assert.ok(wave.kind === "delegations");
     assert.deepEqual(
-      thinkingEp.delegations?.map((d) => [d.task.id, d.task.status]),
+      wave.delegations.map((d) => [d.task.id, d.task.status]),
       [
         ["kRun", "running"],
         ["kPend", "pending_approval"],
       ],
     );
+    assert.ok(thinkingEp.kind === "episode" && thinkingEp.live === true && thinkingEp.summary === "正在思考");
 
     // 2) Direct foldEpisodes check with an inline pending request row:
-    //    delegations stay anchored on `episode:u1`, pending request card stays BELOW live episode row.
+    //    pre-work -> delegation wave -> post-delegation waiting frontier -> pending request card BELOW.
     const state = fromHistory({
       sequence: 1,
       threadId: "t1",
@@ -2282,16 +2391,17 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       folded.map((r) => r.key),
-      ["u1", "episode:u1", "req-inline"],
+      ["u1", "episode:u1", "delegations:task:kRun", "episode:after:task:kRun", "req-inline"],
     );
-    assert.ok(folded[1]?.kind === "episode" && folded[1].live === true);
+    assert.ok(folded[2]?.kind === "delegations");
     assert.deepEqual(
-      folded[1].delegations?.map((d) => d.task.id),
+      folded[2].delegations.map((d) => d.task.id),
       ["kRun"],
     );
+    assert.ok(folded[3]?.kind === "episode" && folded[3].live === true && folded[3].summary === "等待委派回复");
 
-    // 3) Once delegation finishes and the episode settles with a final reply, the exact same delegation stays anchored
-    //    between `用时 xx 秒` and the final reply.
+    // 3) Once delegation finishes and wake turn runs tools then replies, each segment keeps its own duration
+    //    without moving the delegation wave or double-counting its 13s execution time.
     const doneTurn1 = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 15_000 });
     const doneTurn2 = turn("t2", 2, {
       requestedBy: "system",
@@ -2301,6 +2411,7 @@ describe("foldEpisodes", () => {
     });
     const doneTask = makeTask("kRun", 3, {
       status: "completed",
+      createdAt: 12_000,
       startedAt: 12_000,
       completedAt: 25_000,
       workMs: 13_000,
@@ -2311,27 +2422,36 @@ describe("foldEpisodes", () => {
         userMsg("u1", "t1", 1),
         reasoning("th1", "t1", 2, "先派一个委派"),
         userMsg("w1", "t2", 4, { origin: "system", taskId: "kRun" }),
+        reasoning("th2", "t2", 4.5, "核对委派结论"),
         assistant("rFinal", "t2", 5, "委派已完成并汇总。", "final"),
       ],
       { tasks: [doneTask] },
     );
     assert.deepEqual(
       settledRows.map((r) => r.key),
-      ["u1", "episode:u1", "rFinal", "thinking"],
+      ["u1", "episode:u1", "delegations:task:kRun", "episode:after:task:kRun", "rFinal", "thinking"],
     );
-    const settledEpRow = settledRows[1]!;
-    assert.ok(settledEpRow.kind === "episode" && settledEpRow.live === false && settledEpRow.summary === "用时 19 秒");
+    const settledPre = settledRows[1]!;
+    const settledWave = settledRows[2]!;
+    const settledPost = settledRows[3]!;
+    assert.ok(settledPre.kind === "episode" && settledPre.live === false && settledPre.summary === "用时 2 秒");
     assert.deepEqual(
-      settledEpRow.steps.map((s) => s.key),
-      ["th1", "task:kRun"],
+      settledPre.steps.map((s) => s.key),
+      ["th1"],
     );
+    assert.ok(settledWave.kind === "delegations");
     assert.deepEqual(
-      settledEpRow.delegations?.map((d) => [d.key, d.task.id, d.followups]),
+      settledWave.delegations.map((d) => [d.key, d.task.id, d.followups]),
       [["task:kRun", "kRun", 0]],
+    );
+    assert.ok(settledPost.kind === "episode" && settledPost.live === false && settledPost.summary === "用时 4 秒");
+    assert.deepEqual(
+      settledPost.steps.map((s) => s.key),
+      ["th2"],
     );
   });
 
-  test("Scheme A: same-episode follow-ups deduplicate with count, and cross-episode follow-ups keep old episode superseded while surfacing in new episode", () => {
+  test("consecutive same-episode follow-ups merge in one wave, cross-episode follow-ups mark old wave superseded", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 12_000 });
     const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 22_000, completedAt: 24_000 });
     const t3 = turn("t3", 3, { startedAt: 40_000, completedAt: 42_000 });
@@ -2388,25 +2508,30 @@ describe("foldEpisodes", () => {
       { tasks: [k1] },
     );
 
-    const ep1 = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    const ep2 = rows.find((r) => r.kind === "episode" && r.episodeId === "u2");
-    assert.ok(ep1?.kind === "episode" && ep2?.kind === "episode");
+    const wave1 = rows.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    const wave2 = rows.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu2");
+    const ep1Post = rows.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(wave1?.kind === "delegations" && wave2?.kind === "delegations");
+    assert.ok(
+      ep1Post?.kind === "episode" && ep1Post.steps.some((s) => s.key === "fuFail"),
+      "failed task_followup stays visible as a work step",
+    );
     assert.deepEqual(
-      ep1.delegations?.map((d) => ({ key: d.key, id: d.task.id, followups: d.followups, superseded: d.superseded })),
+      wave1.delegations.map((d) => ({ key: d.key, id: d.task.id, followups: d.followups, superseded: d.superseded })),
       [{ key: "task:k1", id: "k1", followups: 2, superseded: true }],
-      "same-episode follow-ups deduplicate into one row counting only non-failed follow-ups, marked superseded by u2",
+      "consecutive same-episode follow-ups deduplicate into one wave entry counting only non-failed follow-ups, marked superseded by u2",
     );
     assert.deepEqual(
-      ep2.delegations?.map((d) => ({ key: d.key, id: d.task.id, followups: d.followups, superseded: d.superseded })),
-      [{ key: "followup:k1", id: "k1", followups: 1, superseded: undefined }],
-      "follow-up-only episode still surfaces the task persistently with its follow-up count",
+      wave2.delegations.map((d) => ({ key: d.key, id: d.task.id, followups: d.followups, superseded: d.superseded })),
+      [{ key: "followup:fu2", id: "k1", followups: 1, superseded: undefined }],
+      "follow-up-only episode still surfaces the task as its own chronological wave with its follow-up count",
     );
-    // locateTask("task:k1") must jump ONLY to the creating episode u1, not u2.
-    assert.equal(rowContainsKey(ep1, "task:k1"), true);
-    assert.equal(rowContainsKey(ep2, "task:k1"), false);
+    // locateTask("task:k1") must jump ONLY to the creating wave in u1, not u2.
+    assert.equal(rowContainsKey(wave1, "task:k1"), true);
+    assert.equal(rowContainsKey(wave2, "task:k1"), false);
   });
 
-  test("Scheme A: >3 delegation overflow prioritizes attention-needed and running tasks and respects ⌘F visibility", () => {
+  test(">3 delegation overflow prioritizes attention-needed and running tasks and respects ⌘F visibility", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000 });
     const kDone1 = makeTask("k1", 2, { number: 1, title: "完成任务一", status: "completed" });
     const kDone2 = makeTask("k2", 3, { number: 2, title: "完成任务二", status: "completed" });
@@ -2446,23 +2571,29 @@ describe("foldEpisodes", () => {
       ["k4", "k5", "k1", "k2", "k3"],
     );
 
-    // Settled episode with 4 tasks: failed task surfaces in top 3 and matches ⌘F while collapsed;
-    // the 4th overflow task ("完成任务三") is hidden from ⌘F until overflow is expanded.
+    // Settled episode with 4 tasks in one wave: failed task surfaces in top 3 and matches ⌘F while collapsed;
+    // the 4th overflow task ("完成任务三") is hidden from ⌘F until that wave's groupId overflow is expanded.
     const rows = build([t1], [userMsg("u1", "t1", 1), assistant("r1", "t1", 10, "已汇总。", "final")], {
       tasks: [kDone1, kDone2, kDone3, kFail],
     });
-    const ep = rows.find((r) => r.kind === "episode");
-    assert.ok(ep?.kind === "episode");
+    const wave = rows.find((r) => r.kind === "delegations");
+    assert.ok(wave?.kind === "delegations");
     assert.deepEqual(findRows(rows, "失败审查任务"), [1]);
     assert.deepEqual(findRows(rows, "完成任务一"), [1]);
     assert.deepEqual(findRows(rows, "完成任务二"), [1]);
     assert.deepEqual(findRows(rows, "完成任务三"), []);
-    assert.deepEqual(findRows(rows, "完成任务三", { isEpisodeDelegationsOpen: (id) => id === "u1" }), [1]);
+    assert.deepEqual(findRows(rows, "完成任务三", { isEpisodeDelegationsOpen: (id) => id === wave.groupId }), [1]);
   });
 
   test("active episode with failed intermediate tool calls omits failed badge from summary while retaining steps", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 20_000 });
-    const runningTask = makeTask("k1", 5, { status: "running", completedAt: null, workMs: 0, startedAt: 18_000 });
+    const runningTask = makeTask("k1", 5, {
+      status: "running",
+      createdAt: 18_000,
+      startedAt: 18_000,
+      completedAt: null,
+      workMs: 0,
+    });
     const rows = build(
       [t1],
       [
@@ -2485,18 +2616,21 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [runningTask] },
     );
-    const liveEp = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const preEp = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const liveEp = rows.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(preEp?.kind === "episode" && preEp.live === false);
+    assert.deepEqual(preEp.outcomes, []);
+    const failedSteps = preEp.steps.filter((s) => s.kind === "tool" && s.item.status === "failed");
+    assert.equal(failedSteps.length, 2);
     assert.ok(liveEp?.kind === "episode" && liveEp.live === true && liveEp.spinning === true);
     assert.equal(liveEp.summary, "等待委派回复");
-    assert.deepEqual(liveEp.outcomes, []);
-    const failedSteps = liveEp.steps.filter((s) => s.kind === "tool" && s.item.status === "failed");
-    assert.equal(failedSteps.length, 2);
   });
 
-  test("settled episode omits failed tools and failed tasks from outcomes while preserving declined/interrupted outcomes and step statuses", () => {
+  test("settled work segment omits failed tools from outcomes while preserving interrupted tool outcomes and keeping task statuses on the delegation wave", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 25_000 });
     const failedTask = makeTask("kFail", 4, {
       status: "failed",
+      createdAt: 12_000,
       startedAt: 12_000,
       completedAt: 18_000,
       workMs: 6_000,
@@ -2504,7 +2638,8 @@ describe("foldEpisodes", () => {
     });
     const deniedTask = makeTask("kDenied", 5, {
       status: "denied",
-      startedAt: 12_000,
+      createdAt: 12_500,
+      startedAt: 12_500,
       completedAt: 15_000,
       workMs: 3_000,
     });
@@ -2519,16 +2654,20 @@ describe("foldEpisodes", () => {
       { tasks: [failedTask, deniedTask] },
     );
     const ep = rows.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const wave = rows.find((r) => r.kind === "delegations");
     assert.ok(ep?.kind === "episode" && ep.live === false);
-    assert.equal(ep.summary, "用时 15 秒");
-    assert.deepEqual(ep.outcomes, [
-      { status: "declined", n: 1 },
-      { status: "interrupted", n: 1 },
-    ]);
+    assert.equal(ep.summary, "用时 2 秒");
+    assert.deepEqual(ep.outcomes, [{ status: "interrupted", n: 1 }]);
     const failedToolStep = ep.steps.find((s) => s.kind === "tool" && s.key === "cFail");
-    const failedTaskStep = ep.steps.find((s) => s.kind === "task" && s.task.id === "kFail");
     assert.ok(failedToolStep?.kind === "tool" && failedToolStep.item.status === "failed");
-    assert.ok(failedTaskStep?.kind === "task" && failedTaskStep.task.status === "failed");
+    assert.ok(wave?.kind === "delegations");
+    assert.deepEqual(
+      wave.delegations.map((d) => [d.task.id, d.task.status]),
+      [
+        ["kFail", "failed"],
+        ["kDenied", "denied"],
+      ],
+    );
   });
 
   test("episodeBodyMaxHeight scales with window height and clamps to safe bounds", () => {
@@ -2598,20 +2737,21 @@ describe("foldEpisodes", () => {
     assert.ok(ep?.kind === "episode");
 
     // Collapsed episode never reveals an inner target.
-    assert.equal(findEpisodeMatchKey(ep, "审查嵌套滚动", { isEpisodeOpen: () => false }), null);
+    assert.equal(findEpisodeMatchKey(ep, "unique-tool-output-marker", { isEpisodeOpen: () => false }), null);
 
     const openVis = { isEpisodeOpen: () => true, isToolOpen: (id: string) => id === "c1" };
     // Matching checklist returns the checklist reveal key.
     assert.equal(findEpisodeMatchKey(ep, "数据库迁移", openVis), EPISODE_CHECKLIST_REVEAL_KEY);
-    // Matching a collapsed/expanded tool output or delegated task returns that step's exact key.
+    // Matching a collapsed/expanded tool output returns that step's exact key.
     assert.equal(findEpisodeMatchKey(ep, "unique-tool-output-marker", openVis), "c1");
     assert.equal(
       findEpisodeMatchKey(ep, "unique-tool-output-marker", { isEpisodeOpen: () => true, isToolOpen: () => false }),
       null,
     );
-    assert.equal(findEpisodeMatchKey(ep, "审查嵌套滚动", openVis), "task:k1");
+    // Delegations live on their own top-level `delegations` row, directly searchable via `findRows`.
+    assert.deepEqual(findRows(rows, "审查嵌套滚动"), [2]);
     // Header-only match returns null (header stays visible outside scroll).
-    assert.equal(findEpisodeMatchKey(ep, "用时 15 秒", openVis), null);
+    assert.equal(findEpisodeMatchKey(ep, ep.summary, openVis), null);
   });
 
   test("M1 & M2: truncated long task_followup keeps cross-episode ownership, and flat fallback marks superseded task rows", () => {
@@ -2651,16 +2791,20 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [runningGen2] },
     );
-    const ep1 = afterTruncatedFollowup.find((r) => r.kind === "episode" && r.episodeId === "u1");
-    const ep2 = afterTruncatedFollowup.find((r) => r.kind === "episode" && r.episodeId === "u2");
-    assert.ok(ep1?.kind === "episode" && ep1.live === false);
-    assert.equal(ep1.delegations?.[0]?.superseded, true, "u1 stays settled and superseded after long follow-up");
-    assert.ok(ep2?.kind === "episode" && ep2.live === true && ep2.summary === "等待委派回复");
+    const wave1 = afterTruncatedFollowup.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    const wave2 = afterTruncatedFollowup.find(
+      (r) => r.kind === "delegations" && r.key === "delegations:followup:fuLong",
+    );
+    const ep2 = afterTruncatedFollowup.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fuLong");
+    assert.ok(wave1?.kind === "delegations");
+    assert.equal(wave1.delegations[0]?.superseded, true, "u1 stays settled and superseded after long follow-up");
+    assert.ok(wave2?.kind === "delegations");
     assert.deepEqual(
-      ep2.delegations?.map((d) => [d.key, d.task.id, d.followups, d.superseded ?? false]),
-      [["followup:k1", "k1", 1, false]],
+      wave2.delegations.map((d) => [d.key, d.task.id, d.followups, d.superseded ?? false]),
+      [["followup:fuLong", "k1", 1, false]],
       "u2 recovers taskId from completed task_followup JSON output and shows running delegation",
     );
+    assert.ok(ep2?.kind === "episode" && ep2.live === true && ep2.summary === "等待委派回复");
 
     // Also recover taskId from truncated preview while the follow-up tool call is still running (validated against known tasks).
     const runningTurn = turn("t3", 3, { status: "running", startedAt: 50_000, completedAt: null });
@@ -2682,12 +2826,16 @@ describe("foldEpisodes", () => {
       ],
       { tasks: [runningGen2] },
     );
-    const ep2Running = whileToolRunning.find((r) => r.kind === "episode" && r.episodeId === "u2");
-    assert.ok(ep2Running?.kind === "episode" && ep2Running.live === true);
+    const wave2Running = whileToolRunning.find(
+      (r) => r.kind === "delegations" && r.key === "delegations:followup:fuRunning",
+    );
+    const ep2Running = whileToolRunning.find((r) => r.kind === "episode" && r.episodeId === "after:followup:fuRunning");
+    assert.ok(wave2Running?.kind === "delegations");
     assert.deepEqual(
-      ep2Running.delegations?.map((d) => [d.task.id, d.followups]),
+      wave2Running.delegations.map((d) => [d.task.id, d.followups]),
       [["k1", 1]],
     );
+    assert.ok(ep2Running?.kind === "episode" && ep2Running.live === true);
 
     // M2: flat fallback episode (interrupted turn without final reply) marks its task row superseded once u2 follows up k1.
     const interruptedT1 = turn("t1", 1, { status: "interrupted", startedAt: 10_000, completedAt: 12_000 });
@@ -2713,5 +2861,760 @@ describe("foldEpisodes", () => {
     assert.ok(flatTaskRow?.kind === "task" && flatTaskRow.superseded === true);
     // Superseded flat DelegationBlock does not expose later-generation summary in ⌘F.
     assert.deepEqual(findRows(flatWithFollowup, "gen2-secret-summary"), []);
+  });
+
+  test("chronological timeline: immediate delegation -> wake-up thinking & tools grow BELOW completed delegation -> settles cleanly", () => {
+    const t1 = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 13_000 });
+    const k1Running = makeTask("k1", 2, {
+      title: "Review Suco delegation",
+      status: "running",
+      createdAt: 11_000,
+      startedAt: 11_000,
+      completedAt: null,
+      workMs: 0,
+    });
+
+    // Step 1: parent delegated immediately and wrote commentary after delegate_task, now waiting.
+    const waitingRows = build(
+      [t1],
+      [userMsg("u1", "t1", 1), assistant("mAfter", "t1", 3, "已委派 Astra 做只读 review。", "commentary")],
+      { tasks: [k1Running] },
+    );
+    assert.deepEqual(
+      waitingRows.map((r) => r.key),
+      ["u1", "delegations:task:k1", "mAfter", "episode:after:task:k1", "thinking"],
+    );
+    assert.ok(waitingRows[1]?.kind === "delegations");
+    assert.ok(waitingRows[3]?.kind === "episode" && waitingRows[3].live && waitingRows[3].summary === "等待委派回复");
+
+    // Step 2: delegation completes, parent wakes up (t2) and starts thinking + reading files BELOW the delegation wave!
+    const k1Done = { ...k1Running, status: "completed" as const, completedAt: 102_000, workMs: 91_000 };
+    const t2Live = turn("t2", 2, { requestedBy: "system", status: "running", startedAt: 102_000, completedAt: null });
+    const liveReason: LiveItem = {
+      threadId: "t1",
+      turnId: "t2",
+      itemId: "th2",
+      kind: "reasoning",
+      text: "核实 Astra 的每条审查意见",
+      truncated: false,
+    };
+    const wakingRows = build(
+      [t1, t2Live],
+      [
+        userMsg("u1", "t1", 1),
+        assistant("mAfter", "t1", 3, "已委派 Astra 做只读 review。", "commentary"),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("read1", "t2", 5, { kind: "other", name: "Read", input: { file_path: "delegation/tools.ts" } }),
+      ],
+      { tasks: [k1Done], live: [liveReason] },
+    );
+    assert.deepEqual(
+      wakingRows.map((r) => r.key),
+      ["u1", "delegations:task:k1", "mAfter", "episode:after:task:k1", "thinking"],
+      "delegation wave stays ABOVE post-delegation commentary and live thinking/tools (never inverted)",
+    );
+    const wakingEp = wakingRows[3]!;
+    assert.ok(wakingEp.kind === "episode" && wakingEp.live && wakingEp.spinning);
+    assert.equal(wakingEp.summary, "思考：核实 Astra 的每条审查意见");
+
+    // Step 3: parent finishes with final reply -> settles into `[delegations] -> [用时 xx >] -> [rFinal]`
+    // with duration summing only active parent time: t1 post-wave [11s..13s] (2s) + t2 [102s..142s] (40s) = 42s!
+    const t2Done = { ...t2Live, status: "completed" as const, completedAt: 142_000 };
+    const settledRows = build(
+      [t1, t2Done],
+      [
+        userMsg("u1", "t1", 1),
+        assistant("mAfter", "t1", 3, "已委派 Astra 做只读 review。", "commentary"),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("read1", "t2", 5, { kind: "other", name: "Read", input: { file_path: "delegation/tools.ts" } }),
+        reasoning("th2", "t2", 6, "核实 Astra 的每条审查意见"),
+        assistant("rFinal", "t2", 7, "我已核实 Astra 的审查意见。", "final"),
+      ],
+      { tasks: [k1Done] },
+    );
+    assert.deepEqual(
+      settledRows.map((r) => r.key),
+      ["u1", "delegations:task:k1", "episode:after:task:k1", "rFinal", "thinking"],
+    );
+    const settledPost = settledRows[2]!;
+    assert.ok(settledPost.kind === "episode" && !settledPost.live);
+    assert.equal(settledPost.summary, "用时 42 秒", "excludes the 89s idle wait while Astra ran");
+    assert.deepEqual(
+      settledPost.steps.map((s) => s.key),
+      ["mAfter", "read1", "th2"],
+    );
+  });
+
+  test("chronological timeline: mid-work delegation appends downward with stable keys, supports parallel main work and multi-wave follow-ups", () => {
+    const t1Live = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+
+    // Phase 0: pre-work before delegation
+    const phase0 = build(
+      [t1Live],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
+      ],
+    );
+    assert.deepEqual(
+      phase0.map((r) => r.key),
+      ["u1", "episode:u1", "thinking"],
+    );
+
+    // Phase 1: mid-work dispatches k1 and main agent immediately continues running c2 in parallel!
+    const k1Run = makeTask("k1", 3, {
+      title: "Review a.ts",
+      status: "running",
+      createdAt: 25_000,
+      startedAt: 25_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const phase1 = build(
+      [t1Live],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
+        toolCall(
+          "c2",
+          "t1",
+          4,
+          { kind: "command", command: "pnpm test", cwd: null },
+          { status: "running", output: null },
+        ),
+      ],
+      { tasks: [k1Run] },
+    );
+    assert.deepEqual(
+      phase1.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+      "pre-work keeps key episode:u1 in place while delegation and parallel main work append below",
+    );
+    const p1Pre = phase1[1]!;
+    const p1Post = phase1[3]!;
+    assert.ok(p1Pre.kind === "episode" && !p1Pre.live && p1Pre.summary === "用时 15 秒");
+    assert.ok(p1Post.kind === "episode" && p1Post.live && p1Post.spinning && p1Post.summary === "运行命令");
+
+    // Phase 2: parallel k2 joins wave 1 -> wave key and post-wave episode key stay completely stable!
+    const k2Run = makeTask("k2", 3.5, {
+      title: "Check docs",
+      status: "running",
+      createdAt: 26_000,
+      startedAt: 26_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const phase2 = build(
+      [t1Live],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
+        toolCall(
+          "c2",
+          "t1",
+          4,
+          { kind: "command", command: "pnpm test", cwd: null },
+          { status: "running", output: null },
+        ),
+      ],
+      { tasks: [k1Run, k2Run] },
+    );
+    assert.deepEqual(
+      phase2.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+    );
+    assert.ok(phase2[2]?.kind === "delegations");
+    assert.deepEqual(
+      phase2[2].delegations.map((d) => d.task.id),
+      ["k1", "k2"],
+    );
+
+    // Phase 3: same-episode interleaved follow-up (Work0 -> Wave1(k1) -> Work1 -> Wave2(followup k1) -> Work2 -> rFinal)
+    const t1Done = { ...t1Live, status: "completed" as const, completedAt: 35_000 };
+    const t2Done = turn("t2", 2, { requestedBy: "system", startedAt: 80_000, completedAt: 95_000 });
+    const t3Done = turn("t3", 3, { requestedBy: "system", startedAt: 140_000, completedAt: 160_000 });
+    const k1Gen2Done = makeTask("k1", 3, {
+      title: "Review a.ts",
+      generation: 2,
+      status: "completed",
+      createdAt: 25_000,
+      startedAt: 92_000,
+      completedAt: 140_000,
+      workMs: 100_000,
+    });
+    const multiWave = build(
+      [t1Done, t2Done, t3Done],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
+        toolCall("c2", "t1", 4, { kind: "command", command: "pnpm test", cwd: null }),
+        userMsg("w1", "t2", 5, { origin: "system", taskId: "k1" }),
+        toolCall("c3", "t2", 6, { kind: "other", name: "Read", input: { file_path: "a.ts" } }),
+        toolCall(
+          "fu1",
+          "t2",
+          7,
+          { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId: "k1", message: "讨论第 2 条" } },
+          { createdAt: 92_000 },
+        ),
+        userMsg("w2", "t3", 8, { origin: "system", taskId: "k1" }),
+        toolCall("c4", "t3", 9, { kind: "file_change", changes: [{ path: "a.ts", change: "modify" }] }),
+        assistant("rFinal", "t3", 10, "双方达成一致并已修复。", "final"),
+      ],
+      { tasks: [k1Gen2Done] },
+    );
+    assert.deepEqual(
+      multiWave.map((r) => r.key),
+      [
+        "u1",
+        "episode:u1",
+        "delegations:task:k1",
+        "episode:after:task:k1",
+        "delegations:followup:fu1",
+        "episode:after:followup:fu1",
+        "rFinal",
+        "thinking",
+      ],
+    );
+    const mwWork0 = multiWave[1]!;
+    const mwWave1 = multiWave[2]!;
+    const mwWork1 = multiWave[3]!;
+    const mwWave2 = multiWave[4]!;
+    const mwWork2 = multiWave[5]!;
+    assert.ok(mwWork0.kind === "episode" && mwWork0.summary === "用时 15 秒"); // t1 [10s..25s]
+    assert.ok(mwWave1.kind === "delegations" && mwWave1.delegations[0]?.superseded === true);
+    assert.equal(mwWave1.delegations[0]?.followups, 0);
+    // Work1: t1 parallel [25s..35s] (10s) + t2 before fu1 [80s..92s] (12s) = 22s!
+    assert.ok(mwWork1.kind === "episode" && mwWork1.summary === "用时 22 秒");
+    assert.ok(mwWave2.kind === "delegations" && mwWave2.delegations[0]?.superseded === undefined);
+    assert.equal(mwWave2.delegations[0]?.followups, 1);
+    // Work2: t3 [140s..160s] = 20s!
+    assert.ok(mwWork2.kind === "episode" && mwWork2.summary === "用时 20 秒");
+    // locateTask("task:k1") jumps ONLY to creating Wave 1!
+    assert.equal(rowContainsKey(mwWave1, "task:k1"), true);
+    assert.equal(rowContainsKey(mwWave2, "task:k1"), false);
+  });
+
+  test("chronological timeline: still-running pre-delegation tool stays live without spawning a duplicate empty trailing spinner", () => {
+    const t1Live = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const k1Run = makeTask("k1", 3, {
+      status: "running",
+      createdAt: 12_000,
+      startedAt: 12_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const rows = build(
+      [t1Live],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall(
+          "cRunning",
+          "t1",
+          2,
+          { kind: "command", command: "pnpm build", cwd: null },
+          { status: "running", output: null },
+        ),
+      ],
+      { tasks: [k1Run] },
+    );
+    assert.deepEqual(
+      rows.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "thinking"],
+    );
+    const ep0 = rows[1]!;
+    assert.ok(ep0.kind === "episode" && ep0.live && ep0.spinning && ep0.summary === "运行命令");
+  });
+
+  test("review M1: settled delegation_approval never splits parallel delegation wave or shifts post-wave keys, and retains denied/repeated approvals", () => {
+    const t1 = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const k1Pending = makeTask("k1", 2, {
+      status: "pending_approval",
+      createdAt: 11_000,
+      startedAt: null,
+      completedAt: null,
+      workMs: 0,
+    });
+    const k2Run = makeTask("k2", 4, {
+      status: "running",
+      createdAt: 12_000,
+      startedAt: 12_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const pendingReq = makeDelegationApproval("req-del-1", 3, "pending", null);
+    const beforeApproval = build(
+      [t1],
+      [userMsg("u1", "t1", 1), toolCall("c1", "t1", 5, { kind: "command", command: "ls", cwd: null })],
+      { tasks: [k1Pending, k2Run], requests: [pendingReq], pending: [pendingReq] },
+    );
+    assert.deepEqual(
+      beforeApproval.map((r) => r.key),
+      ["u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+    );
+
+    // Approve K1: settled delegation_approval at ordinal 3 must NOT split [K1, K2] or change episode:after:task:k1!
+    const approvedReq = makeDelegationApproval("req-del-1", 3, "answered", { kind: "approve", scope: "once" });
+    const k1Run = { ...k1Pending, status: "running" as const, startedAt: 11_500 };
+    const afterApproval = build(
+      [t1],
+      [userMsg("u1", "t1", 1), toolCall("c1", "t1", 5, { kind: "command", command: "ls", cwd: null })],
+      { tasks: [k1Run, k2Run], requests: [approvedReq], pending: [] },
+    );
+    assert.deepEqual(
+      afterApproval.map((r) => r.key),
+      ["u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+    );
+    assert.ok(afterApproval[1]?.kind === "delegations");
+    assert.deepEqual(
+      afterApproval[1].delegations.map((d) => d.task.id),
+      ["k1", "k2"],
+    );
+    assert.ok(afterApproval[2]?.kind === "episode");
+    assert.deepEqual(
+      afterApproval[2].steps.map((s) => s.key),
+      ["req-del-1", "c1"],
+      "settled approval record is preserved inside the post-wave expanded steps without splitting the wave",
+    );
+
+    // Denied approval with zero post-wave work steps retains its settled card on the delegation wave itself.
+    const tDone = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 15_000 });
+    const deniedReq = makeDelegationApproval("req-del-deny", 3, "answered", { kind: "deny", message: null });
+    const k1Denied = { ...k1Pending, status: "denied" as const, completedAt: 11_500 };
+    const deniedNoPostWork = build(
+      [tDone],
+      [userMsg("u1", "t1", 1), assistant("rFinal", "t1", 6, "委派已被拒绝。", "final")],
+      { tasks: [k1Denied], requests: [deniedReq] },
+    );
+    assert.deepEqual(
+      deniedNoPostWork.map((r) => r.key),
+      ["u1", "delegations:task:k1", "rFinal", "thinking"],
+    );
+    assert.ok(deniedNoPostWork[1]?.kind === "delegations");
+    assert.deepEqual(
+      deniedNoPostWork[1].approvals?.map((a) => a.id),
+      ["req-del-deny"],
+    );
+  });
+
+  test("review M3: loadOlder preserves delegation wave and post-wave keys/expansion state, and multiple partial episodes never duplicate active:k1", () => {
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000 });
+    const tasks = [
+      makeTask("k1", 3, { number: 1, title: "子任务一", status: "completed", createdAt: 15_000 }),
+      makeTask("k2", 4, { number: 2, title: "子任务二", status: "completed", createdAt: 15_100 }),
+      makeTask("k3", 5, { number: 3, title: "子任务三", status: "completed", createdAt: 15_200 }),
+      makeTask("k4", 6, { number: 4, title: "隐藏子任务四", status: "completed", createdAt: 15_300 }),
+    ];
+    const page1State = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1],
+      items: [
+        reasoning("th0", "t1", 2, "前置思考"),
+        toolCall("cAfter", "t1", 7, { kind: "other", name: "Read", input: { file_path: "after.ts" } }),
+        assistant("r1", "t1", 8, "完成。", "final"),
+      ],
+      requests: [],
+      hasMore: true,
+    });
+    const page1Rows = buildRows(
+      { state: page1State, entries: orderedEntries(page1State), tasks, pending: [], clearPending: false, queue: [] },
+      [],
+    );
+    const fullState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1],
+      items: [
+        userMsg("u1", "t1", 1),
+        reasoning("th0", "t1", 2, "前置思考"),
+        toolCall("cAfter", "t1", 7, { kind: "other", name: "Read", input: { file_path: "after.ts" } }),
+        assistant("r1", "t1", 8, "完成。", "final"),
+      ],
+      requests: [],
+      hasMore: false,
+    });
+    const fullRows = buildRows(
+      { state: fullState, entries: orderedEntries(fullState), tasks, pending: [], clearPending: false, queue: [] },
+      [],
+    );
+    const waveBefore = page1Rows.find((r) => r.kind === "delegations");
+    const waveAfter = fullRows.find((r) => r.kind === "delegations");
+    const postBefore = page1Rows.find((r) => r.kind === "episode" && r.steps.some((s) => s.key === "cAfter"));
+    const postAfter = fullRows.find((r) => r.kind === "episode" && r.steps.some((s) => s.key === "cAfter"));
+    assert.ok(waveBefore?.kind === "delegations" && waveAfter?.kind === "delegations");
+    assert.ok(postBefore?.kind === "episode" && postAfter?.kind === "episode");
+    assert.equal(waveBefore.key, waveAfter.key);
+    assert.equal(waveBefore.groupId, waveAfter.groupId);
+    assert.equal(postBefore.key, postAfter.key);
+    assert.equal(postBefore.episodeId, postAfter.episodeId);
+    // Overflow & post-work expansion states captured before loadOlder still match in ⌘F after loadOlder!
+    const savedVis = {
+      isEpisodeDelegationsOpen: (id: string) => id === waveBefore.groupId,
+      isEpisodeOpen: (id: string) => id === postBefore.episodeId,
+    };
+    assert.equal(findRows(fullRows, "隐藏子任务四", savedVis).length, 1);
+    assert.equal(findRows(fullRows, "after.ts", savedVis).length, 1);
+
+    // Two distinct partial wake episodes on a `hasMore: true` page must claim an unloaded active task at most once.
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 20_000, completedAt: 22_000 });
+    const t3 = turn("t3", 3, { requestedBy: "system", startedAt: 30_000, completedAt: 32_000 });
+    const unloadedActive = makeTask("kUnloaded", 2, {
+      waveId: "uOld",
+      status: "running",
+      createdAt: 11_000,
+      startedAt: 11_000,
+      completedAt: null,
+      workMs: 0,
+    });
+    const otherTask = makeTask("kOther", 1, { waveId: "uOther", status: "completed", completedAt: 18_000 });
+    const twoPartialsState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t2, t3],
+      items: [
+        userMsg("wA", "t2", 10, { origin: "system", taskId: "kOther" }),
+        assistant("mA", "t2", 11, "等其他任务", "commentary"),
+        userMsg("wB", "t3", 12, { origin: "system", taskId: "kUnloaded" }),
+        assistant("mB", "t3", 13, "继续等", "commentary"),
+      ],
+      requests: [],
+      hasMore: true,
+    });
+    const twoPartialsRows = buildRows(
+      {
+        state: twoPartialsState,
+        entries: orderedEntries(twoPartialsState),
+        tasks: [otherTask, unloadedActive],
+        pending: [],
+        clearPending: false,
+        queue: [],
+      },
+      [],
+    );
+    const activeWaves = twoPartialsRows.filter(
+      (r) => r.kind === "delegations" && r.delegations.some((d) => d.task.id === "kUnloaded"),
+    );
+    assert.equal(activeWaves.length, 1, "unloaded active task is claimed at most once across partial episodes");
+    assert.equal(
+      activeWaves[0]?.kind === "delegations" && activeWaves[0].delegations[0]?.superseded,
+      undefined,
+      "active fallback delegation is not falsely superseded",
+    );
+  });
+
+  test("review M4: silent wake turn contributes to existing post-wave work duration and never misplaces its checklist before the delegation", () => {
+    // 4a: t1 (10s..30s) delegates at 15s and runs c2 until 30s; t2 (95s..105s) only runs silent task_status + rFinal.
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 95_000, completedAt: 105_000 });
+    const k1 = makeTask("k1", 2, {
+      status: "completed",
+      createdAt: 15_000,
+      startedAt: 15_000,
+      completedAt: 95_000,
+      workMs: 80_000,
+    });
+    const rowsTiming = build(
+      [t1, t2],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c2", "t1", 3, { kind: "command", command: "pnpm check", cwd: null }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("ts1", "t2", 5, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        assistant("rFinal", "t2", 6, "已完成。", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    const postEp = rowsTiming.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(postEp?.kind === "episode" && !postEp.live);
+    assert.equal(postEp.summary, "用时 25 秒", "15s parallel t1 work + 10s wake turn t2 work = 25s (zero wait gap)");
+
+    // 4b: t1 has pre-work only; t2 has a failed checklist + silent task_status + rFinal -> checklist stays AFTER k1!
+    const t1Pre = turn("t1", 1, { startedAt: 10_000, completedAt: 16_000 });
+    const t2Checklist = turn("t2", 2, {
+      requestedBy: "system",
+      startedAt: 95_000,
+      completedAt: 105_000,
+      checklist: {
+        explanation: null,
+        steps: [
+          { title: "汇总结果", status: "completed" },
+          { title: "验证回滚", status: "failed" },
+        ],
+        updatedAt: 104_000,
+      },
+    });
+    const rowsChecklist = build(
+      [t1Pre, t2Checklist],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 1.5, { kind: "command", command: "ls", cwd: null }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("ts1", "t2", 5, { kind: "mcp", server: "suco", tool: "task_status", input: { taskId: "k1" } }),
+        assistant("rFinal", "t2", 6, "已汇总。", "final"),
+      ],
+      { tasks: [k1] },
+    );
+    assert.deepEqual(
+      rowsChecklist.map((r) => r.key),
+      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "rFinal", "thinking"],
+    );
+    const preWork = rowsChecklist[1]!;
+    const postChecklist = rowsChecklist[3]!;
+    assert.ok(preWork.kind === "episode" && preWork.checklists === undefined && preWork.checklistFailed === undefined);
+    assert.ok(
+      postChecklist.kind === "episode" &&
+        postChecklist.checklists?.length === 1 &&
+        postChecklist.checklistFailed === 1 &&
+        postChecklist.summary === "用时 10 秒",
+      "wake turn checklist stays after the delegation wave with wake turn duration",
+    );
+  });
+
+  test("review M5: pending tool approval is consumed once globally and never hides a genuinely running post-wave tool or trailing wait", () => {
+    const t1 = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const cmdA: Extract<Item, { kind: "tool_call" }>["tool"] = { kind: "command", command: "rm -rf /tmp/a", cwd: null };
+    const cmdB: Extract<Item, { kind: "tool_call" }>["tool"] = { kind: "command", command: "pnpm test", cwd: null };
+    const approvalA: RuntimeRequestRecord = {
+      runtimeInstanceId: null,
+      pendingVersion: 1,
+      id: "req-a",
+      threadId: "t1",
+      turnId: "t1",
+      ordinal: 2.5,
+      request: { kind: "tool_approval", tool: cmdA, reason: null, allowForSession: false },
+      status: "pending",
+      answer: null,
+      createdAt: 11_000,
+      closedAt: null,
+    };
+    const k1Run = makeTask("k1", 3, {
+      status: "running",
+      createdAt: 12_000,
+      startedAt: 12_000,
+      completedAt: null,
+      workMs: 0,
+    });
+
+    // 5a: cmdA waits on approval before k1, while cmdB genuinely runs after k1.
+    const withB = build(
+      [t1],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("cA", "t1", 2, cmdA, { status: "running", output: null }),
+        toolCall("cB", "t1", 4, cmdB, { status: "running", output: null }),
+      ],
+      { tasks: [k1Run], requests: [approvalA], pending: [approvalA] },
+    );
+    const epPre = withB.find((r) => r.kind === "episode" && r.episodeId === "u1");
+    const epPost = withB.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(epPre?.kind === "episode" && epPre.liveActivity?.runningCount === 0 && epPre.spinning === false);
+    assert.ok(
+      epPost?.kind === "episode" &&
+        epPost.liveActivity?.runningCount === 1 &&
+        epPost.spinning === true &&
+        epPost.summary === "运行命令",
+      "post-wave running command B is not falsely suppressed by command A's pending approval",
+    );
+
+    // 5b: when cmdB hasn't started yet, paused cmdA must NOT suppress the trailing waiting-delegation frontier!
+    const withoutB = build(
+      [t1],
+      [userMsg("u1", "t1", 1), toolCall("cA", "t1", 2, cmdA, { status: "running", output: null })],
+      { tasks: [k1Run], requests: [approvalA], pending: [approvalA] },
+    );
+    const trailingWait = withoutB.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(
+      trailingWait?.kind === "episode" &&
+        trailingWait.live === true &&
+        trailingWait.spinning === true &&
+        trailingWait.summary === "等待委派回复",
+    );
+  });
+
+  test("review M6: flat fallback preserves follow-up delegation waves (including inside tools batches) and supersedes earlier occurrences", () => {
+    // 6a: cross-episode follow-up whose parent turn fails while gen 2 is running must NOT drop the active delegation row!
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 12_000 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 22_000, completedAt: 24_000 });
+    const t3Failed = turn("t3", 3, {
+      status: "failed",
+      error: "network blip",
+      startedAt: 40_000,
+      completedAt: 42_000,
+    });
+    const k1RunningGen2 = makeTask("k1", 2, {
+      generation: 2,
+      status: "running",
+      startedAt: 41_000,
+      completedAt: null,
+      workMs: 10_000,
+    });
+    const crossFailed = build(
+      [t1, t2, t3Failed],
+      [
+        userMsg("u1", "t1", 1),
+        userMsg("w1", "t2", 3, { origin: "system", taskId: "k1" }),
+        assistant("r1", "t2", 4, "第一轮完成。"),
+        userMsg("u2", "t3", 5),
+        toolCall("fuFailTurn", "t3", 6, {
+          kind: "mcp",
+          server: "suco",
+          tool: "task_followup",
+          input: { taskId: "k1", message: "补测" },
+        }),
+      ],
+      { tasks: [k1RunningGen2] },
+    );
+    const u1Wave = crossFailed.find((r) => r.kind === "delegations" && r.key === "delegations:task:k1");
+    const u2Wave = crossFailed.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fuFailTurn");
+    assert.ok(u1Wave?.kind === "delegations" && u1Wave.delegations[0]?.superseded === true);
+    assert.ok(
+      u2Wave?.kind === "delegations" && u2Wave.delegations[0]?.superseded === undefined,
+      "u2 keeps its active gen-2 delegation wave visible even when parent turn failed",
+    );
+
+    // 6b: same-episode K1 -> C1 -> FU1 -> C2 -> FU2 -> failed turn -> successful wake (R1-1 flat fallback)
+    // splits tools around followups and marks K1 and FU1 superseded while FU2 shows current gen!
+    const t1Err = turn("t1", 1, { status: "failed", error: "err", startedAt: 10_000, completedAt: 20_000 });
+    const t2Wake = turn("t2", 2, { requestedBy: "system", startedAt: 30_000, completedAt: 35_000 });
+    const k1Gen3 = makeTask("k1", 2, {
+      generation: 3,
+      status: "completed",
+      summary: "gen3-unique-summary",
+      completedAt: 30_000,
+      workMs: 15_000,
+    });
+    const multiFlat = build(
+      [t1Err, t2Wake],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 3, { kind: "command", command: "ls", cwd: null }),
+        toolCall("fu1", "t1", 4, {
+          kind: "mcp",
+          server: "suco",
+          tool: "task_followup",
+          input: { taskId: "k1", message: "一" },
+        }),
+        toolCall("c2", "t1", 5, { kind: "command", command: "pwd", cwd: null }),
+        toolCall("fu2", "t1", 6, {
+          kind: "mcp",
+          server: "suco",
+          tool: "task_followup",
+          input: { taskId: "k1", message: "二" },
+        }),
+        userMsg("w2", "t2", 7, { origin: "system", taskId: "k1" }),
+        assistant("rFinal", "t2", 8, "完成。", "final"),
+      ],
+      { tasks: [k1Gen3] },
+    );
+    const flatTask = multiFlat.find((r) => r.kind === "task" && r.task.id === "k1");
+    const flatFu1 = multiFlat.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu1");
+    const flatFu2 = multiFlat.find((r) => r.kind === "delegations" && r.key === "delegations:followup:fu2");
+    assert.ok(flatTask?.kind === "task" && flatTask.superseded === true);
+    assert.ok(flatFu1?.kind === "delegations" && flatFu1.delegations[0]?.superseded === true);
+    assert.ok(flatFu2?.kind === "delegations" && flatFu2.delegations[0]?.superseded === undefined);
+    // Original superseded K1 card no longer leaks gen3-unique-summary to ⌘F!
+    assert.deepEqual(findRows(multiFlat, "gen3-unique-summary"), []);
+  });
+
+  test("review M7: steered-out episode with delegations stays segmented (never flips to flat) when its delegation finishes while shared turn runs steer", () => {
+    const t1Running = turn("t1", 1, { status: "running", startedAt: 10_000, completedAt: null });
+    const k1Done = makeTask("k1", 3, {
+      status: "completed",
+      createdAt: 15_000,
+      startedAt: 15_000,
+      completedAt: 25_000,
+      workMs: 10_000,
+    });
+
+    // Case A: pre-work + commentary + delegation + post-work -> steer while shared turn still runs
+    const steeredWithWork = build(
+      [t1Running],
+      [
+        userMsg("u1", "t1", 1, { createdAt: 10_000 }),
+        assistant("m1", "t1", 2, "先派审查。", "commentary"),
+        toolCall("c1", "t1", 4, { kind: "command", command: "ls", cwd: null }),
+        userMsg("u2", "t1", 5, { steered: true, createdAt: 35_000 }),
+        toolCall("c2", "t1", 6, { kind: "command", command: "pwd", cwd: null }, { status: "running", output: null }),
+      ],
+      { tasks: [k1Done] },
+    );
+    assert.equal(
+      steeredWithWork.some((r) => r.kind === "task"),
+      false,
+      "steered-out delegated episode never flips back to flat DelegationBlock",
+    );
+    assert.ok(steeredWithWork.some((r) => r.kind === "delegations" && r.key === "delegations:task:k1"));
+    const postPreSteer = steeredWithWork.find((r) => r.kind === "episode" && r.episodeId === "after:task:k1");
+    assert.ok(
+      postPreSteer?.kind === "episode" && !postPreSteer.live && postPreSteer.summary === "用时 20 秒",
+      "uses endOverride.at (35s - 15s = 20s) while shared turn is still running",
+    );
+
+    // Case B: delegation-only before steer stays as compact `delegations` row instead of flipping to DelegationBlock
+    const steeredDelegationOnly = build(
+      [t1Running],
+      [
+        userMsg("u1", "t1", 1, { createdAt: 10_000 }),
+        userMsg("u2", "t1", 5, { steered: true, createdAt: 35_000 }),
+        toolCall("c2", "t1", 6, { kind: "command", command: "pwd", cwd: null }, { status: "running", output: null }),
+      ],
+      { tasks: [k1Done] },
+    );
+    assert.equal(
+      steeredDelegationOnly.some((r) => r.kind === "task"),
+      false,
+    );
+    assert.ok(steeredDelegationOnly.some((r) => r.kind === "delegations" && r.key === "delegations:task:k1"));
+  });
+
+  test("review M8: truncated long task_followup with taskId past cutoff never re-activates older settled episodes (gen 2 or gen 3)", () => {
+    const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 12_000 });
+    const t2 = turn("t2", 2, { requestedBy: "system", startedAt: 20_000, completedAt: 22_000 });
+    const t3 = turn("t3", 3, { startedAt: 30_000, completedAt: 32_000 });
+    const t4 = turn("t4", 4, { requestedBy: "system", startedAt: 40_000, completedAt: 42_000 });
+    const t5Running = turn("t5", 5, { status: "running", startedAt: 50_000, completedAt: null });
+
+    const k1Gen3Running = makeTask("k1", 2, {
+      generation: 3,
+      status: "running",
+      startedAt: 51_000,
+      completedAt: null,
+      workMs: 20_000,
+    });
+    const truncatedNoId = { truncated: true, preview: `{"message":"${"z".repeat(200)}` };
+    const gen2Output = JSON.stringify({ taskId: "k1", childThreadId: "child-k1", status: "running", generation: 2 });
+
+    const rows = build(
+      [t1, t2, t3, t4, t5Running],
+      [
+        userMsg("u1", "t1", 1),
+        userMsg("w1", "t2", 3, { origin: "system", taskId: "k1" }),
+        assistant("r1", "t2", 4, "第一轮完成。"),
+        userMsg("u2", "t3", 5),
+        toolCall(
+          "fuGen2",
+          "t3",
+          6,
+          { kind: "mcp", server: "suco", tool: "task_followup", input: { taskId: "k1", message: "第二轮" } },
+          { status: "completed", output: gen2Output },
+        ),
+        userMsg("w2", "t4", 7, { origin: "system", taskId: "k1" }),
+        assistant("r2", "t4", 8, "第二轮完成。"),
+        userMsg("u3", "t5", 9),
+        toolCall(
+          "fuGen3",
+          "t5",
+          10,
+          { kind: "mcp", server: "suco", tool: "task_followup", input: truncatedNoId },
+          { status: "running", output: null },
+        ),
+      ],
+      { tasks: [k1Gen3Running] },
+    );
+
+    const liveEpisodes = rows.filter((r) => r.kind === "episode" && r.live);
+    assert.equal(liveEpisodes.length, 1, "only u3 is live; neither u1 nor u2 re-enters waiting state");
+    assert.equal(liveEpisodes[0]?.kind === "episode" && liveEpisodes[0].episodeId, "u3");
   });
 });

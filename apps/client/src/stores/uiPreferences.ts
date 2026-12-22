@@ -2,6 +2,7 @@
 import { CLIENT_STORAGE, parseStorageEnvelope, serializeVersionedPayload } from "./clientStorage.ts";
 import type { Density, DensitySettings, DensitySurface } from "./density.ts";
 import { type FavoriteModel, parseFavorites } from "./favoriteModels.ts";
+import { type HiddenModel, parseHiddenModels } from "./hiddenModels.ts";
 import { tr } from "./i18n.ts";
 import { type AppLocale, DEFAULT_LANGUAGE, type LanguagePreference, parseLanguageOverride } from "./locale.ts";
 import { type ModelPickerTab, parseModelPickerTab } from "./modelPickerTab.ts";
@@ -85,6 +86,7 @@ export interface UiRuntime {
   collapsedGroups: readonly string[];
   expandedThreads: readonly string[];
   favoriteModels: readonly FavoriteModel[];
+  hiddenModels: readonly HiddenModel[];
   modelPickerTab: ModelPickerTab | null;
   providerEfforts: ProviderEfforts;
   /** Only for environments without a data directory. Otherwise theme.json is independent. */
@@ -239,6 +241,7 @@ export function parseUiState(value: unknown, defaults = UI_DEFAULTS) {
     collapsedGroups: strings(saved.collapsedGroups),
     expandedThreads: strings(saved.expandedThreads),
     favoriteModels: parseFavorites(saved.favoriteModels),
+    hiddenModels: parseHiddenModels(saved.hiddenModels),
     modelPickerTab: parseModelPickerTab(saved.modelPickerTab),
     providerEfforts: parseProviderEfforts(saved.providerEfforts),
   };
@@ -297,13 +300,15 @@ export function parseUiStorage(raw: string | null, defaults = UI_DEFAULTS): UiSt
 }
 
 export function serializeUiState(overrides: UiOverrides, runtime: UiRuntime): string {
-  const { layout, collapsedGroups, expandedThreads, favoriteModels, providerEfforts, customTheme } = runtime;
+  const { layout, collapsedGroups, expandedThreads, favoriteModels, hiddenModels, providerEfforts, customTheme } =
+    runtime;
   return serializeVersionedPayload(CLIENT_STORAGE.ui.version, {
     ...overrides,
     layout: Object.keys(layout).length ? layout : undefined,
     collapsedGroups: collapsedGroups.length ? collapsedGroups : undefined,
     expandedThreads: expandedThreads.length ? expandedThreads : undefined,
     favoriteModels: favoriteModels.length ? favoriteModels : undefined,
+    hiddenModels: hiddenModels.length ? hiddenModels : undefined,
     modelPickerTab: runtime.modelPickerTab ?? undefined,
     providerEfforts: Object.keys(providerEfforts).length ? providerEfforts : undefined,
     customTheme: customTheme || undefined,

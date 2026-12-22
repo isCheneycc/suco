@@ -10,6 +10,7 @@ import { resolveHostCommand } from "../services/hostCommand.ts";
 import { createLastThreadStorageController } from "./clientStorage.ts";
 import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
 import { type FavoriteModel, toggleFavorite } from "./favoriteModels.ts";
+import { type HiddenModel, setModelHidden } from "./hiddenModels.ts";
 import { tr } from "./i18n.ts";
 import type { AppLocale, LanguagePreference } from "./locale.ts";
 import type { ModelPickerTab } from "./modelPickerTab.ts";
@@ -70,6 +71,7 @@ export const sidebarMode = computed(() => temporarySidebarMode() ?? preferences(
 /** Drawers are transient: closed whenever the window is wide enough to dock the panel. */
 export const drawers = signal({ sidebar: false });
 export const favoriteModels = signal<readonly FavoriteModel[]>([]);
+export const hiddenModels = signal<readonly HiddenModel[]>([]);
 export const modelPickerTab = signal<ModelPickerTab | null>(null);
 export const providerEfforts = signal<ProviderEfforts>({});
 export const appearance = computed(() => preferences().appearance);
@@ -244,6 +246,7 @@ export async function loadUiState(onPreferencesLoaded?: () => void): Promise<voi
     expandedThreads: new Set(runtime.expandedThreads),
   });
   favoriteModels.set(runtime.favoriteModels);
+  hiddenModels.set(runtime.hiddenModels);
   modelPickerTab.set(runtime.modelPickerTab);
   providerEfforts.set(runtime.providerEfforts);
   overrides.set(state.overrides);
@@ -381,6 +384,7 @@ function saveNow(): Promise<void> {
     collapsedGroups: [...f.collapsedGroups],
     expandedThreads: [...f.expandedThreads],
     favoriteModels: favoriteModels(),
+    hiddenModels: hiddenModels(),
     modelPickerTab: modelPickerTab(),
     providerEfforts: providerEfforts(),
     customTheme: themeFilePath() ? undefined : customTheme().text,
@@ -422,6 +426,15 @@ export function setComposerSource(value: boolean): Promise<void> {
 export function toggleFavoriteModel(provider: ProviderId, model: string) {
   favoriteModels.set(toggleFavorite(favoriteModels(), provider, model));
   save();
+}
+
+/** Shows or hides a model in picker and mention candidate lists, saving immediately like other Settings toggles. */
+export function setModelVisible(provider: ProviderId, model: string, visible: boolean): Promise<void> {
+  const current = hiddenModels();
+  const next = setModelHidden(current, provider, model, !visible);
+  if (next === current) return Promise.resolve();
+  hiddenModels.set(next);
+  return saveNow();
 }
 
 /** Only explicit tab presses update this device preference, never a temporary provider fallback. */

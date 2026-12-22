@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ArtifactRef, Item, LiveItem, RuntimeRequestRecord, ToolCall, Turn } from "@suco/protocol";
+import { classifyToolActivity } from "./activityClassifier.ts";
 import { type EpisodeStep, findRows, fromHistory, orderedEntries } from "./conversation.ts";
 import { foldEpisodes } from "./episodes.ts";
 import {
+  liveActivityEntryIcon,
   patchLiveActivityHeadline,
   projectLiveEpisodeActivity,
   selectLiveActivityTail,
@@ -451,5 +453,121 @@ describe("liveActivity", () => {
     // Helper no-ops cleanly on identical headline or undefined.
     assert.equal(patchLiveActivityHeadline(undefined, "x"), undefined);
     assert.equal(patchLiveActivityHeadline(ep2.liveActivity, "思考：第二步定位根因"), ep2.liveActivity);
+  });
+
+  test("native subagents (Antigravity invoke_subagent / Codex spawn_agent) never show Suco waiting-delegation wording", () => {
+    const agySubagent = makeToolStep(
+      "ag1",
+      {
+        kind: "other",
+        name: "invoke_subagent",
+        input: { TypeName: "self", Role: "M2-A Worker", Prompt: "Build journal" },
+        title: "M2-A Worker",
+        category: "agent",
+      },
+      "running",
+    );
+    const agyLive = projectLiveEpisodeActivity([agySubagent], {
+      hasActivelyRunningTurn: true,
+      runningTaskCount: 0,
+      pendingTaskCount: 0,
+      hasStreamingReply: false,
+      hasStreamingCommentary: false,
+      hasPendingRequest: false,
+      fallbackSummary: () => "fallback",
+    });
+    assert.equal(agyLive.mode, "working");
+    assert.equal(agyLive.action, "subagent");
+    assert.equal(agyLive.headline, "启动子 Agent");
+
+    const codexSubagent = makeToolStep(
+      "cx1",
+      {
+        kind: "other",
+        name: "spawn_agent",
+        input: { prompt: "Audit storage", model: "gpt-6.3-astra", reasoningEffort: "high" },
+      },
+      "running",
+    );
+    const codexLive = projectLiveEpisodeActivity([codexSubagent], {
+      hasActivelyRunningTurn: true,
+      runningTaskCount: 0,
+      pendingTaskCount: 0,
+      hasStreamingReply: false,
+      hasStreamingCommentary: false,
+      hasPendingRequest: false,
+      fallbackSummary: () => "fallback",
+    });
+    assert.equal(codexLive.mode, "working");
+    assert.equal(codexLive.action, "subagent");
+    assert.equal(codexLive.headline, "启动子 Agent");
+  });
+
+  test("liveActivityEntryIcon keeps every tool's semantic icon on completion and uses alertCircle on failure", () => {
+    const cases: Array<{ tool: ToolCall; expectedIcon: string }> = [
+      {
+        tool: { kind: "other", name: "spawn_agent", input: { agentPath: "/root/first" } },
+        expectedIcon: "subagent",
+      },
+      {
+        tool: {
+          kind: "other",
+          name: "invoke_subagent",
+          input: { TypeName: "research", Role: "Sunset Poet" },
+          category: "agent",
+        },
+        expectedIcon: "search",
+      },
+      {
+        tool: {
+          kind: "other",
+          name: "invoke_subagent",
+          input: { TypeName: "self", Role: "Worker" },
+          category: "agent",
+        },
+        expectedIcon: "subagent",
+      },
+      {
+        tool: { kind: "other", name: "Agent", input: { subagent_type: "Explore", description: "Check layout" } },
+        expectedIcon: "search",
+      },
+      {
+        tool: { kind: "other", name: "Read", input: { file_path: "src/app.ts" }, category: "read" },
+        expectedIcon: "rules",
+      },
+      {
+        tool: { kind: "command", command: "pnpm test", cwd: null },
+        expectedIcon: "terminal",
+      },
+      {
+        tool: { kind: "file_change", changes: [{ path: "src/app.ts", change: "modify" }] },
+        expectedIcon: "diff",
+      },
+      {
+        tool: {
+          kind: "command",
+          command: "rg foo src",
+          cwd: null,
+          actions: [{ type: "search", query: "foo", path: "src" }],
+        },
+        expectedIcon: "search",
+      },
+      {
+        tool: { kind: "web_search", query: "Suco" },
+        expectedIcon: "globe",
+      },
+      {
+        tool: { kind: "mcp", server: "suco", tool: "read_artifact", input: {} },
+        expectedIcon: "tool",
+      },
+    ];
+    for (const { tool, expectedIcon } of cases) {
+      const classified = classifyToolActivity(tool);
+      assert.equal(liveActivityEntryIcon({ icon: classified.icon, status: "running" }), expectedIcon);
+      assert.equal(liveActivityEntryIcon({ icon: classified.icon, status: "completed" }), expectedIcon);
+      assert.equal(liveActivityEntryIcon({ icon: classified.icon, status: "failed" }), "alertCircle");
+      assert.equal(liveActivityEntryIcon({ icon: classified.icon, status: "declined" }), "info");
+      assert.equal(liveActivityEntryIcon({ icon: classified.icon, status: "interrupted" }), "info");
+    }
   });
 });

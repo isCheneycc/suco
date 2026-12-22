@@ -44,6 +44,10 @@ import {
   clearImageFailure,
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
+  type ImageRequest,
+  isRetryableImageGrantError,
+  nextImageAutoRetryDelay,
+  sameImageRequestIdentity,
   type GrantedImage,
 } from "./imageRetry.ts";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -113,29 +117,53 @@ function imageSource(current: () => PreviewImage) {
   let granted: GrantedImage | undefined;
   let reusedUrl: string | null = null;
   let skippedReusedUrl: string | null = null;
-  let lastAsset: string | null = null;
+  let lastRequest: ImageRequest | null = null;
+  let autoRetryCount = 0;
+  let autoRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearAutoRetry = () => {
+    if (autoRetryTimer !== null) {
+      clearTimeout(autoRetryTimer);
+      autoRetryTimer = null;
+    }
+  };
+  cleanup(clearAutoRetry);
+  const scheduleSilentRetry = (): boolean => {
+    const delay = nextImageAutoRetryDelay(autoRetryCount, true);
+    if (delay === null) return false;
+    autoRetryCount++;
+    clearAutoRetry();
+    autoRetryTimer = setTimeout(() => {
+      autoRetryTimer = null;
+      refresh.set(untracked(refresh) + 1);
+    }, delay);
+    return true;
+  };
   effect(() => {
-    if (!visible()) return;
+    if (!visible()) {
+      clearAutoRetry();
+      return;
+    }
     refresh();
+    clearAutoRetry();
     const previous = granted;
     granted = undefined;
     const image = current();
     error.set(null);
     if ("src" in image) {
       reusedUrl = null;
-      lastAsset = null;
+      lastRequest = null;
+      autoRetryCount = 0;
       url.set(image.src);
       return;
     }
     const ref = image.attachment;
     const asset = assetIdentityOf(ref);
-    if (asset !== lastAsset) {
-      lastAsset = asset;
-      skippedReusedUrl = null;
-    }
     const attempt = attemptFor(asset)();
+    const endpoint = connection.contentEndpoint();
     if (image.localUrl) {
       reusedUrl = null;
+      lastRequest = null;
+      autoRetryCount = 0;
       if (!attempt) {
         url.set(image.localUrl);
         return;
@@ -161,18 +189,25 @@ function imageSource(current: () => PreviewImage) {
         });
       return;
     }
-    const endpoint = connection.contentEndpoint();
     if (!endpoint) {
       reusedUrl = null;
+      lastRequest = null;
+      autoRetryCount = 0;
       url.set(null);
       if (connection.capabilities()?.actions.readImages === false) error.set(deferredError("images.noReadPermission"));
       return;
     }
-    const request = { asset, endpoint, attempt, live: image.live, filePath: image.filePath };
+    const request: ImageRequest = { asset, endpoint, attempt, live: image.live, filePath: image.filePath };
+    if (!lastRequest || !sameImageRequestIdentity(lastRequest, request)) {
+      lastRequest = request;
+      skippedReusedUrl = null;
+      autoRetryCount = 0;
+    }
     const now = Date.now();
     if (
       image.ticketUrl &&
       !attempt &&
+      !autoRetryCount &&
       image.ticketUrl !== skippedReusedUrl &&
       untracked(() => failureOf(image.ticketUrl!)) === null &&
       (image.ticketExpiresAt === undefined || image.ticketExpiresAt > now + GRANT_REUSE_MARGIN_MS)
@@ -206,11 +241,13 @@ function imageSource(current: () => PreviewImage) {
       granted = previous;
       return;
     }
-    const cached = recentGrants.get(
-      request,
-      (candidate) => (candidate === skippedReusedUrl ? "skipped" : untracked(() => failureOf(candidate))),
-      now,
-    );
+    const cached = !autoRetryCount
+      ? recentGrants.get(
+          request,
+          (candidate) => (candidate === skippedReusedUrl ? "skipped" : untracked(() => failureOf(candidate))),
+          now,
+        )
+      : null;
     if (cached) {
       granted = cached;
       reusedUrl = cached.url;
@@ -233,7 +270,9 @@ function imageSource(current: () => PreviewImage) {
         url.set(value.url);
       },
       (reason) => {
-        if (active && valid()) error.set(reason);
+        if (!active || !valid()) return;
+        if (isRetryableImageGrantError(reason) && scheduleSilentRetry()) return;
+        error.set(reason);
       },
     );
   });
@@ -245,14 +284,24 @@ function imageSource(current: () => PreviewImage) {
       return failureOf(url());
     },
     onImageError: (failedUrl: string, message: string) => {
+      // Ignore late native error events belonging to a superseded URL.
+      if (untracked(url) !== failedUrl) return;
+      const image = untracked(current);
       if (reusedUrl !== null && failedUrl === reusedUrl) {
-        const image = untracked(current);
         if ("attachment" in image) recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
         granted = undefined;
         skippedReusedUrl = failedUrl;
         reusedUrl = null;
         refresh.set(untracked(refresh) + 1);
         return;
+      }
+      if ("attachment" in image && !image.localUrl) {
+        recentGrants.forget(assetIdentityOf(image.attachment), failedUrl);
+        granted = undefined;
+        if (scheduleSilentRetry()) {
+          url.set(null);
+          return;
+        }
       }
       rememberFailure(failedUrl, message);
     },
@@ -298,6 +347,8 @@ function rememberSize(key: string, size: Size) {
   if (known?.width === size.width && known.height === size.height) return;
   sizes.set(new Map(sizes()).set(key, size));
 }
+const MAX_REMEMBERED_FAILURES = 128;
+
 function rememberFailure(url: string, message: string) {
   // The URL carries the token that reads resources: never shown. What is left of the message is the reason.
   const reason = message
@@ -305,7 +356,17 @@ function rememberFailure(url: string, message: string) {
     .replace(/ticket=[^&\s"']+/g, "ticket=…")
     .replace(/^[\s:：,-]+/, "")
     .trim();
-  if (failures().get(url) !== reason) failures.set(new Map(failures()).set(url, reason));
+  const current = failures();
+  if (current.get(url) === reason) return;
+  const next = new Map(current);
+  next.delete(url);
+  next.set(url, reason);
+  while (next.size > MAX_REMEMBERED_FAILURES) {
+    const oldest = next.keys().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  failures.set(next);
 }
 /** What a failure says: why, when the message told more than the URL. */
 const failureText = (reason: string) =>
@@ -441,14 +502,26 @@ export function ImageThumb(props: {
           if (!e.modifiers.shift || !props.onPin) press();
           else if (!props.full || !e.clickCount) props.onPin();
         }}
-        class={`h-full w-full items-center justify-center overflow-hidden border border-foreground/10 ${showBg() ? "bg-secondary" : "hover:bg-transparent"} ${props.square ? RADIUS.lg : SURFACE.card}`}
+        class={`h-full w-full items-center justify-center overflow-hidden border ${failure() !== null && props.full ? "border-border bg-secondary/40" : `border-foreground/10 ${showBg() ? "bg-secondary" : "hover:bg-transparent"}`} ${props.square ? RADIUS.lg : SURFACE.card}`}
       >
         <If
           when={failure() === null ? url() : null}
           else={
             <If when={failure() !== null}>
               <If when={props.full} else={<FailedMark />}>
-                <Text>{t("common.retry")}</Text>
+                <View class="max-w-full items-center justify-center gap-1.5 px-4 py-3">
+                  <View class={`h-7 w-7 items-center justify-center ${RADIUS.md} bg-secondary/80`}>
+                    <Icon name="fileMedia" size={16} class="text-faint" />
+                  </View>
+                  <If when={props.label.trim() !== "" && props.label.trim() !== t("images.loadFailed")}>
+                    <Text class={`line-clamp-1 max-w-full text-center ${uiText(12.5, 500, 17)} text-muted-foreground`}>
+                      {props.label.trim()}
+                    </Text>
+                  </If>
+                  <Text class={`line-clamp-1 max-w-full text-center ${uiText("xs")} text-faint`}>
+                    {t("images.loadFailed")}
+                  </Text>
+                </View>
               </If>
             </If>
           }

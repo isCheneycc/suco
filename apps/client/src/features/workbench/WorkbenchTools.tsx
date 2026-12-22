@@ -12,7 +12,12 @@ import { openSideChat } from "../side/sideChat.ts";
 import { connection } from "../../services/host.ts";
 import { browseFiles, openFile, pickExternal } from "./openFile.ts";
 import { changesOf, watchChanges } from "../changes/data.ts";
+import { FILE_CATEGORY_META, fileCategory } from "../session/fileLinks.ts";
 import { openRequestThread } from "./requests.ts";
+
+function quickOpenFileIcon(path: string) {
+  return /\.json[5c]?$/i.test(path) ? "fileJson" : FILE_CATEGORY_META[fileCategory(path)].icon;
+}
 
 export function QuickOpen(props: { thread: Thread }) {
   watchChanges(() => props.thread);
@@ -49,7 +54,7 @@ export function QuickOpen(props: { thread: Thread }) {
         <Each of={related()} key={(f) => f.path}>
           {(file) => (
             <MenuRow
-              icon="file"
+              icon={quickOpenFileIcon(file().path)}
               label={file().path}
               onSelect={() => openFile(props.thread.id, file().path, undefined, undefined, file().status === "deleted")}
             />
@@ -58,11 +63,11 @@ export function QuickOpen(props: { thread: Thread }) {
         <If when={related().length > 0}>
           <MenuDivider />
         </If>
-        <MenuRow label={t("workbench.browseFiles")} icon="folder" onSelect={() => browseFiles(props.thread.id)} />
+        <MenuRow label={t("workbench.browseFiles")} icon="folderOpen" onSelect={() => browseFiles(props.thread.id)} />
         <If when={connection.resourceSession()?.sameMachine}>
           <MenuRow
             label={t("workbench.previewExternalFile")}
-            icon="file"
+            icon="eye"
             onSelect={() => void pickExternal(props.thread.id)}
           />
         </If>

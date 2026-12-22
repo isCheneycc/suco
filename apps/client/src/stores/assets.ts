@@ -59,51 +59,151 @@ export function recordedAsset({ raw, resources, assetTargets, assetWorkspaceId, 
 type Batch = {
   threadId: string;
   turnId?: string;
+  timer: ReturnType<typeof setTimeout>;
   entries: Map<string, ((result: ResolvedAssetItem | null) => void)[]>;
 };
+
+export const DEFAULT_ASSET_RETRY_DELAYS_MS = [300, 900] as const;
+
+const NON_RETRYABLE_RPC_CODES = new Set([
+  "forbidden",
+  "command_rejected",
+  "invalid_params",
+  "protocol_mismatch",
+  "method_not_found",
+  "frame_too_large",
+]);
+
+/**
+ * Classifies a rejected `assets.resolve` RPC error according to Suco's wire protocol (`RequestError`):
+ * - `forbidden` -> permanent `outside_scope` (never retried)
+ * - deterministic protocol/domain rejections (`command_rejected`, `invalid_params`, `protocol_mismatch`,
+ *   `method_not_found`, `frame_too_large`) -> permanent `resource_io_error` (never retried)
+ * - transient transport/runtime failures (`connection_lost`, `timeout`, `internal`, unknown) -> retryable `resource_io_error`
+ */
+export function classifyAssetRpcError(error: unknown): {
+  reason: "outside_scope" | "resource_io_error";
+  retryable: boolean;
+} {
+  const code = typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+  if (code === "forbidden") return { reason: "outside_scope", retryable: false };
+  if (typeof code === "string" && NON_RETRYABLE_RPC_CODES.has(code)) {
+    return { reason: "resource_io_error", retryable: false };
+  }
+  return { reason: "resource_io_error", retryable: true };
+}
+
 export function createClientAssets(
   request: (p: RpcParams<"assets.resolve">) => Promise<ResolvedAssetItem[]>,
   delay = 180,
+  retryDelays: readonly number[] = DEFAULT_ASSET_RETRY_DELAYS_MS,
 ): ClientAssetPort {
   const cache = new Map<string, ResolvedAssetItem>();
   const batches = new Map<string, Batch>();
+  const pendingRetries = new Map<ReturnType<typeof setTimeout>, ((result: ResolvedAssetItem | null) => void)[]>();
+  const latestSeq = new Map<string, number>();
+  let seqCounter = 0;
   let generation = 0;
-  function flush(id: string, batch: Batch) {
-    if (batches.get(id) !== batch) return;
-    batches.delete(id);
-    const epoch = generation;
-    const keys = [...batch.entries.keys()];
+
+  function dispatchTargets(
+    id: string,
+    threadId: string,
+    turnId: string | undefined,
+    entries: Map<string, { waiters: ((result: ResolvedAssetItem | null) => void)[]; seq: number }>,
+    epoch: number,
+    attempt: number,
+  ) {
+    const keys = [...entries.keys()];
     for (let i = 0; i < keys.length; i += 32) {
       const targets = keys.slice(i, i + 32);
-      const finish = (results: ResolvedAssetItem[]) =>
+      const finish = (results: ResolvedAssetItem[], allowRetry = true) => {
+        const retryEntries = new Map<
+          string,
+          { waiters: ((result: ResolvedAssetItem | null) => void)[]; seq: number }
+        >();
         targets.forEach((raw, index) => {
           const result = results[index] ?? ({ kind: "error", reason: "resource_io_error" } as const);
-          if (epoch === generation && result.kind === "resolved" && (!result.revision || result.grant)) {
-            cache.set(JSON.stringify([id, raw]), result);
+          const entry = entries.get(raw)!;
+          if (epoch !== generation) {
+            for (const resolve of entry.waiters) resolve(null);
+            return;
+          }
+          if (
+            allowRetry &&
+            result.kind === "error" &&
+            result.reason === "resource_io_error" &&
+            attempt < retryDelays.length
+          ) {
+            retryEntries.set(raw, entry);
+            return;
+          }
+          const cacheKey = JSON.stringify([id, raw]);
+          // Guard against stale in-flight requests / slow retries overwriting a newer result for the same target.
+          if (
+            result.kind === "resolved" &&
+            (!result.revision || result.grant) &&
+            latestSeq.get(cacheKey) === entry.seq
+          ) {
+            cache.set(cacheKey, result);
             if (cache.size > 128) cache.delete(cache.keys().next().value!);
           }
-          for (const resolve of batch.entries.get(raw)!) resolve(epoch === generation ? result : null);
+          for (const resolve of entry.waiters) resolve(result);
         });
-      void request({ threadId: batch.threadId, turnId: batch.turnId, targets, includeImageTicket: true }).then(
-        finish,
+        if (retryEntries.size > 0 && epoch === generation) {
+          const allWaiters = [...retryEntries.values()].flatMap((e) => e.waiters);
+          const timer = setTimeout(() => {
+            pendingRetries.delete(timer);
+            if (epoch !== generation) {
+              for (const resolve of allWaiters) resolve(null);
+              return;
+            }
+            dispatchTargets(id, threadId, turnId, retryEntries, epoch, attempt + 1);
+          }, retryDelays[attempt]!);
+          pendingRetries.set(timer, allWaiters);
+        }
+      };
+      void request({ threadId, turnId, targets, includeImageTicket: true }).then(
+        (results) => finish(results, true),
         (error) => {
           console.warn("assets.resolve", error);
+          const classified = classifyAssetRpcError(error);
           finish(
-            (error as { code?: string } | null)?.code === "forbidden"
-              ? targets.map(() => ({ kind: "error", reason: "outside_scope" }))
-              : [],
+            targets.map(() => ({ kind: "error" as const, reason: classified.reason })),
+            classified.retryable,
           );
         },
       );
     }
   }
+
+  function flush(id: string, batch: Batch) {
+    if (batches.get(id) !== batch) return;
+    batches.delete(id);
+    const seqEntries = new Map<string, { waiters: ((result: ResolvedAssetItem | null) => void)[]; seq: number }>();
+    for (const [raw, waiters] of batch.entries) {
+      const cacheKey = JSON.stringify([id, raw]);
+      const seq = ++seqCounter;
+      latestSeq.set(cacheKey, seq);
+      if (latestSeq.size > 256) latestSeq.delete(latestSeq.keys().next().value!);
+      seqEntries.set(raw, { waiters, seq });
+    }
+    dispatchTargets(id, batch.threadId, batch.turnId, seqEntries, generation, 0);
+  }
   return {
     clear() {
       generation++;
       cache.clear();
-      for (const batch of batches.values())
+      latestSeq.clear();
+      for (const batch of batches.values()) {
+        clearTimeout(batch.timer);
         for (const group of batch.entries.values()) for (const done of group) done(null);
+      }
       batches.clear();
+      for (const [timer, waiters] of pendingRetries) {
+        clearTimeout(timer);
+        for (const done of waiters) done(null);
+      }
+      pendingRetries.clear();
     },
     async resolve(input) {
       const { raw, streaming, text, threadId, turnId } = input;
@@ -141,10 +241,15 @@ export function createClientAssets(
       return new Promise((resolve) => {
         let batch = batches.get(id);
         if (!batch) {
-          const created: Batch = { threadId, turnId, entries: new Map() };
+          const entries = new Map<string, ((result: ResolvedAssetItem | null) => void)[]>();
+          const created: Batch = {
+            threadId,
+            turnId,
+            entries,
+            timer: setTimeout(() => flush(id, created), streaming ? delay : 0),
+          };
           batch = created;
           batches.set(id, created);
-          setTimeout(() => flush(id, created), streaming ? delay : 0);
         }
         const group = batch.entries.get(target) ?? [];
         group.push(resolve);

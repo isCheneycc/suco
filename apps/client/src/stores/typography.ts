@@ -188,3 +188,19 @@ export function uiTextClass(style: TextStyle, scale: UiSize, weight = 400, leadi
 export function uiListMarkerClass(style: TextStyle, scale: UiSize, leading?: number): string {
   return `${uiTextClass(style, scale, 500, leading)} tabular-nums`;
 }
+
+/**
+ * Splits unordered vs ordered list marker fonts in `TextView`: unordered lists inherit `bulletFont` so `•`, `◦` and
+ * `▪` stay matched and full-sized, while ordered lists and every block container that can hold prose inside a list
+ * item explicitly reset back to `bodyFont`.
+ */
+export function markdownListFontClasses(bodyFont: string, bulletFont: string) {
+  return {
+    unorderedList: bulletFont,
+    orderedList: bodyFont,
+    heading: bodyFont,
+    blockquote: bodyFont,
+    table: bodyFont,
+    details: bodyFont,
+  };
+}

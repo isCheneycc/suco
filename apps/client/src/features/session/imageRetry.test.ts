@@ -5,6 +5,9 @@ import {
   canReuseGrant,
   createImageGrantCache,
   GRANT_REUSE_MARGIN_MS,
+  isRetryableImageGrantError,
+  nextImageAutoRetryDelay,
+  sameImageRequestIdentity,
   type ImageRequest,
 } from "./imageRetry.ts";
 
@@ -105,4 +108,31 @@ test("createImageGrantCache reuses valid grants, forgets failed urls, evicts old
     cache.get({ ...request, asset: "env/c" }, () => null, 10_000),
     null,
   );
+});
+
+test("nextImageAutoRetryDelay schedules bounded silent backoff and stops when exhausted or non-retryable", () => {
+  assert.equal(nextImageAutoRetryDelay(0, true), 300);
+  assert.equal(nextImageAutoRetryDelay(1, true), 900);
+  assert.equal(nextImageAutoRetryDelay(2, true), null);
+  assert.equal(nextImageAutoRetryDelay(-1, true), null);
+  assert.equal(nextImageAutoRetryDelay(0, false), null);
+});
+
+test("isRetryableImageGrantError rejects permanent protocol/domain errors and allows transient errors", () => {
+  assert.equal(isRetryableImageGrantError({ code: "command_rejected", reason: "resource_invalid" }), false);
+  assert.equal(isRetryableImageGrantError({ code: "forbidden" }), false);
+  assert.equal(isRetryableImageGrantError({ code: "invalid_params" }), false);
+  assert.equal(isRetryableImageGrantError({ code: "protocol_mismatch" }), false);
+  assert.equal(isRetryableImageGrantError({ code: "timeout" }), true);
+  assert.equal(isRetryableImageGrantError({ code: "connection_lost" }), true);
+  assert.equal(isRetryableImageGrantError({ code: "internal" }), true);
+});
+
+test("sameImageRequestIdentity distinguishes live.revision and filePath changes", () => {
+  assert.equal(sameImageRequestIdentity(request, { ...request }), true);
+  assert.equal(
+    sameImageRequestIdentity(request, { ...request, live: { workspaceId: "space", revision: "v2" } }),
+    false,
+  );
+  assert.equal(sameImageRequestIdentity(request, { ...request, filePath: "other.png" }), false);
 });

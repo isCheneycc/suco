@@ -37,6 +37,7 @@ export type SettingsSectionId =
   | "appearance"
   | "conversation"
   | "providers"
+  | "models"
   | "shortcuts"
   | "permissions"
   | "notifications"
@@ -54,6 +55,9 @@ export const SETTINGS_SECTION_LABELS: Record<SettingsSectionId, string> = {
   },
   get providers() {
     return tr("settings.sections.providers");
+  },
+  get models() {
+    return tr("settings.sections.models");
   },
   get shortcuts() {
     return tr("settings.sections.shortcuts");
@@ -82,12 +86,28 @@ const SETTINGS_KEYWORDS: Record<SettingsSectionId, string[]> = {
     "providers",
     "cli",
     "codex",
+    "claude",
     "antigravity",
     "agy",
     "update",
     "提供方",
-    "模型",
     "更新",
+    "设置",
+  ],
+  models: [
+    "settings",
+    "model",
+    "models",
+    "effort",
+    "reasoning",
+    "picker",
+    "hide",
+    "show",
+    "模型",
+    "推理强度",
+    "模型选择器",
+    "显示",
+    "隐藏",
     "设置",
   ],
   shortcuts: ["settings", "shortcuts", "keyboard", "keys", "hotkey", "快捷键", "按键", "设置"],
@@ -634,6 +654,7 @@ const SETTINGS_ICONS: Record<SettingsSectionId, string> = {
   appearance: "palette",
   conversation: "chat",
   providers: "terminal",
+  models: "list",
   shortcuts: "keyboard",
   permissions: "lock",
   notifications: "bell",

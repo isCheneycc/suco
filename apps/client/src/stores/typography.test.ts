@@ -9,6 +9,7 @@ import {
   fontFamilyClass,
   lineHeight,
   listMarkerClass,
+  markdownListFontClasses,
   orderedListLayout,
   parseTypographyOverrides,
   resolveTypography,
@@ -205,4 +206,18 @@ test("orderedListLayout scales indent and marker width so two-digit tabular mark
     assert.ok(indent + 4 - 6 >= worstCaseTwoDigit, `viewport clips two-digit marker at ${size}pt`);
     assert.ok(markerWidth - 6 >= worstCaseTwoDigit, `marker box clips/wraps two-digit marker at ${size}pt`);
   }
+});
+
+test("markdownListFontClasses isolates unordered bullet font and resets ordered lists and nested prose blocks", () => {
+  const body = "font-[family-name:Figtree,sans-serif] antialiased";
+  const bullet = "font-[family-name:Katagami_Mono,monospace] antialiased";
+  const classes = markdownListFontClasses(body, bullet);
+  assert.deepEqual(classes, {
+    unorderedList: bullet,
+    orderedList: body,
+    heading: body,
+    blockquote: body,
+    table: body,
+    details: body,
+  });
 });

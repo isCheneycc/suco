@@ -44,6 +44,83 @@ export interface MarkdownContext {
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
 }
+function UnavailableAsset(props: {
+  reason: Extract<ResolvedAssetItem, { kind: "error" }>["reason"];
+  label: string;
+  chip?: boolean;
+  image?: boolean;
+  inBubble?: boolean;
+}) {
+  const reasonText = () => t(`resources.reasons.${props.reason}`);
+  const title = () => props.label.trim();
+  const hasDistinctTitle = () => title() !== "" && title() !== reasonText();
+  const tooltipText = () => (hasDistinctTitle() ? `${title()} · ${reasonText()}` : reasonText());
+  return (
+    <If
+      when={props.chip}
+      else={
+        <If
+          when={props.image}
+          else={
+            <View
+              tooltip={<TooltipText text={tooltipText()} />}
+              class={`min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 ${SURFACE.card} border border-border bg-secondary/40 px-2 py-1.5`}
+            >
+              <View class={`h-[30px] w-[30px] shrink-0 items-center justify-center ${RADIUS.md} bg-secondary/80`}>
+                <Icon name="warning" size={16} class="text-faint" />
+              </View>
+              <View class="min-w-0 shrink gap-0.5">
+                <If
+                  when={hasDistinctTitle()}
+                  else={
+                    <Text class={`line-clamp-1 ${uiText(12.5, 400, 17)} text-muted-foreground`}>{reasonText()}</Text>
+                  }
+                >
+                  <Text class={`line-clamp-1 ${uiText(13, 500, 17)} text-muted-foreground`}>{title()}</Text>
+                  <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{reasonText()}</Text>
+                </If>
+              </View>
+            </View>
+          }
+        >
+          <View
+            tooltip={<TooltipText text={tooltipText()} />}
+            style={{ width: 220, height: 112 }}
+            class={`self-start items-center justify-center gap-1.5 ${SURFACE.card} border border-border bg-secondary/40 px-4 py-3`}
+          >
+            <View class={`h-7 w-7 items-center justify-center ${RADIUS.md} bg-secondary/80`}>
+              <Icon name="fileMedia" size={16} class="text-faint" />
+            </View>
+            <If when={hasDistinctTitle()}>
+              <Text class={`line-clamp-1 max-w-full text-center ${uiText(12.5, 500, 17)} text-muted-foreground`}>
+                {title()}
+              </Text>
+            </If>
+            <Text class={`line-clamp-1 max-w-full text-center ${uiText("xs")} text-faint`}>{reasonText()}</Text>
+          </View>
+        </If>
+      }
+    >
+      <View
+        tooltip={<TooltipText text={reasonText()} />}
+        class={
+          props.inBubble
+            ? "h-[21px] max-w-[240px] min-w-0 flex-row items-center gap-1 rounded-sm border border-border/75 bg-background/50 px-[6px]"
+            : "flex-row items-center gap-1 px-[2px]"
+        }
+      >
+        <Icon name="warning" size={12} class="shrink-0 text-faint" />
+        <Text
+          style={{ userSelect: "none" }}
+          class={`line-clamp-1 min-w-0 shrink text-muted-foreground ${readingFont()}`}
+        >
+          {title() || reasonText()}
+        </Text>
+      </View>
+    </If>
+  );
+}
+
 export function MarkdownAsset(props: {
   context: MarkdownContext;
   raw: string;
@@ -57,7 +134,6 @@ export function MarkdownAsset(props: {
 }) {
   const result = signal<ResolvedAssetItem | null>(null);
   const outsideFallback = signal<{ key: string; absolutePath: string } | null>(null);
-  const retry = signal(0);
   const binding = () => resolveAssetFileSource(props.context);
   const previewThread = () => binding().previewThreadId;
   const resolveThread = () => binding().resolveThreadId;
@@ -69,7 +145,6 @@ export function MarkdownAsset(props: {
   let previousKey = "";
   effect(() => {
     if (!visible()) return;
-    retry();
     const endpoint = connection.contentEndpoint();
     const { threadId, turnId, resources, assetTargets, streaming } = props.context;
     const raw = props.raw;
@@ -167,7 +242,6 @@ export function MarkdownAsset(props: {
   };
   effect(() => {
     if (!visible()) return;
-    retry();
     const err = error();
     const tid = resolveThread();
     const key = outsideFallbackKey();
@@ -261,7 +335,11 @@ export function MarkdownAsset(props: {
                   else={
                     <View
                       copyText={chipCopy()}
-                      style={{ verticalAlign: props.chip ? "middle" : undefined }}
+                      style={{
+                        userSelect: "none",
+                        verticalAlign: props.chip ? "middle" : undefined,
+                        translate: props.chip && props.inBubble ? [0, -1.5] : undefined,
+                      }}
                       onContextMenu={(e) => {
                         const target = fallbackLocalTarget();
                         if (!target) return;
@@ -285,17 +363,13 @@ export function MarkdownAsset(props: {
                         });
                       }}
                     >
-                      <PressSurface
-                        disabled={reason() === "outside_scope"}
-                        accessibilityLabel={t("common.retry")}
-                        class={`group self-start flex-row items-center gap-2 ${RADIUS.md} bg-secondary px-2 py-1`}
-                        onPress={() => retry.set(retry() + 1)}
-                      >
-                        <Text class="text-sm text-muted-foreground">{t(`resources.reasons.${reason()}`)}</Text>
-                        <If when={reason() !== "outside_scope"}>
-                          <Text class="text-sm text-link group-hover:text-link-hover">{t("common.retry")}</Text>
-                        </If>
-                      </PressSurface>
+                      <UnavailableAsset
+                        reason={reason()}
+                        label={props.label?.trim() || fallbackLocalTarget()?.path.split("/").pop() || ""}
+                        chip={props.chip}
+                        image={props.image}
+                        inBubble={props.inBubble}
+                      />
                     </View>
                   }
                 >

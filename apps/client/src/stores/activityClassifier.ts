@@ -3,6 +3,7 @@
 // raw provider tool names. Pure (no NSH imports) so `node:test` covers every classification path.
 import type { ToolCall } from "@suco/protocol";
 import { tr } from "./i18n.ts";
+import { formatNativeAgentPath, isGenericNativeToolTitle } from "./nativeAgents.ts";
 import {
   type ActivityKind,
   clip,
@@ -58,9 +59,11 @@ function isResearchSubagent(tool: Extract<ToolCall, { kind: "other" }>): boolean
 
 function researchTopic(tool: Extract<ToolCall, { kind: "other" }>): string | null {
   const input = recordOf(tool.input);
-  const explicitTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
+  const rawTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
+  const explicitTitle = rawTitle && !isGenericNativeToolTitle(rawTitle, tool.name) ? rawTitle : null;
   return (
     stringField(input, "description", "Description", "Role", "role") ??
+    formatNativeAgentPath(input.agentPath) ??
     explicitTitle ??
     stringField(input, "Prompt", "prompt")
   );

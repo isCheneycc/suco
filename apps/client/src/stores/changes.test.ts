@@ -135,6 +135,7 @@ describe("changes Tab", () => {
       pendingRequests: [],
       tasks: [],
       fileConflicts: [conflict("a", "b", "x.ts", 1)],
+      composerStashes: [],
       settings: EMPTY_STATE.settings,
     });
     assert.equal(s.fileConflicts.size, 1);

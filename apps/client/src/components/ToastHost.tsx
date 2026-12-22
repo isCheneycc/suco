@@ -32,6 +32,8 @@ export function ToastHost() {
  * the toast's own translation is its swipe's. With reduced motion it does not rise. */
 function ToastCard(props: { message: ToastMessage }) {
   const rise = createMotion({ enter: { keyframes: { translateY: [8, 0] }, duration: 200, easing: "easeOut" } });
+  // The 6pt action radius plus the 6pt inset matches the toast's 12pt radius.
+  const padding = props.message.action ? "pl-4 pr-1.5 py-1.5" : "px-4 py-2.5";
   cleanup(() => resumeToast(props.message.id));
   return (
     <View style={{ transform: rise.transform, pointerEvents: "box-none" }}>
@@ -43,7 +45,7 @@ function ToastCard(props: { message: ToastMessage }) {
         transitionStatus={toastLeaving() ? "ending" : "starting"}
         startingClass="opacity-0"
         endingClass="opacity-0 duration-150"
-        class={`max-w-[480px] flex-row items-center gap-3 ${SURFACE.toast} px-4 py-2.5 transition-opacity duration-200 ease-out-strong ${uiFont()}`}
+        class={`max-w-[480px] flex-row items-center gap-3 ${SURFACE.toast} ${padding} transition-opacity duration-200 ease-out-strong ${uiFont()}`}
       >
         <If when={props.message.tone === "error"}>
           <Icon name="warning" size={16} class="text-background" />

@@ -60,6 +60,7 @@ const frame = (prevCursor: string, nextCursor: string, ...events: unknown[]) => 
 const snapshot = (threads: string[] = []): ViewSnapshot => ({
   settings: DEFAULT_SETTINGS,
   fileConflicts: [],
+  composerStashes: [],
   workspaces: [],
   projects: [],
   groups: [],

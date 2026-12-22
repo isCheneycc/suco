@@ -6,7 +6,6 @@ import {
   ASSET_CHIP_NODE,
   type DocBlock,
   type DocInline,
-  EXT_ICON_NODE,
   FILE_CATEGORY_META,
   FILE_LINK_SCHEME,
   FILE_REF_NODE,
@@ -220,7 +219,7 @@ describe("fileCategory, line suffix splitting, and label heuristics", () => {
 const isFileRef = (node: DocInline | undefined) => node?.type === "custom" && node.name === FILE_REF_NODE;
 
 describe("transformDocument AST rewriting", () => {
-  test("converts file-path code spans and local file links, preserves ordinary code, adds ext-icon to web links, and exempts pure-image links and #anchors", () => {
+  test("converts local files and preserves ordinary code, web links, pure-image links and anchors", () => {
     const doc: MarkdownDocument = {
       blocks: [
         {
@@ -259,7 +258,7 @@ describe("transformDocument AST rewriting", () => {
               url: "#section-1",
               content: [{ type: "text", text: "Jump" }],
             },
-            // Pure-image links must remain completely untouched (no file-ref, no ext-icon).
+            // Pure-image links must remain completely untouched.
             {
               type: "link",
               url: "large.png",
@@ -311,14 +310,16 @@ describe("transformDocument AST rewriting", () => {
       assert.equal(p1[1]!.attributes?.lineSuffix, "");
       assert.equal(p1[1]!.attributes?.mono, "0");
     }
-    // Web link -> keeps inner code span intact and appends ext-icon with empty text
-    assert.equal(p1[2]!.type, "link");
-    if (p1[2]!.type === "link") {
-      assert.equal(p1[2]!.content.length, 3);
-      assert.deepEqual(p1[2]!.content[1], { type: "code", code: "src/app.ts" });
-      assert.deepEqual(p1[2]!.content[2], { type: "custom", name: EXT_ICON_NODE, text: "" });
-    }
-    // Anchor link -> no ext-icon
+    // A web link keeps its exact label, including code that looks like a local file.
+    assert.deepEqual(p1[2], {
+      type: "link",
+      url: "https://example.com/docs",
+      content: [
+        { type: "text", text: "Docs " },
+        { type: "code", code: "src/app.ts" },
+      ],
+    });
+    // Anchor link -> untouched
     assert.equal(p1[3]!.type, "link");
     if (p1[3]!.type === "link") assert.equal(p1[3]!.content.length, 1);
     // Pure-image links -> untouched
@@ -365,7 +366,7 @@ describe("transformDocument AST rewriting", () => {
     assert.ok(isFileRef((out.footnotes![0]!.children[0] as Extract<DocBlock, { type: "paragraph" }>).content[0]));
   });
 
-  test("files: false (UpdateDialog mode) adds ext-icon to external links without converting local files", () => {
+  test("files: false preserves code and local and external links in release notes", () => {
     const doc: MarkdownDocument = {
       blocks: [
         {
@@ -378,14 +379,7 @@ describe("transformDocument AST rewriting", () => {
         },
       ],
     };
-    const out = transformDocument(doc, { files: false });
-    const content = (out.blocks[0] as Extract<DocBlock, { type: "paragraph" }>).content;
-    assert.deepEqual(content[0], { type: "code", code: "src/app.ts:12" });
-    assert.equal(content[1]!.type, "link");
-    assert.equal(content[2]!.type, "link");
-    if (content[2]!.type === "link") {
-      assert.deepEqual(content[2]!.content[1], { type: "custom", name: EXT_ICON_NODE, text: "" });
-    }
+    assert.deepEqual(transformDocument(doc, { files: false }), doc);
   });
 });
 
@@ -526,10 +520,7 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     assert.equal(imgExt?.type, "link");
     if (imgExt?.type === "link") {
       assert.equal(imgExt.url, "https://example.com/logo.png");
-      assert.deepEqual(imgExt.content, [
-        { type: "text", text: "外图" },
-        { type: "custom", name: EXT_ICON_NODE, text: "" },
-      ]);
+      assert.deepEqual(imgExt.content, [{ type: "text", text: "外图" }]);
     }
     assert.equal(linkedLocal?.type, "custom");
     if (linkedLocal?.type === "custom") {
@@ -541,10 +532,7 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     assert.equal(linkedExt?.type, "link");
     if (linkedExt?.type === "link") {
       assert.equal(linkedExt.url, "https://example.com");
-      assert.deepEqual(linkedExt.content, [
-        { type: "text", text: "外链图" },
-        { type: "custom", name: EXT_ICON_NODE, text: "" },
-      ]);
+      assert.deepEqual(linkedExt.content, [{ type: "text", text: "外链图" }]);
     }
     assert.deepEqual(codeSpan, { type: "code", code: "src/app.ts:12" });
   }

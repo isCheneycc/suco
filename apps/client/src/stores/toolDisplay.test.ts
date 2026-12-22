@@ -81,8 +81,25 @@ describe("toolLabel", () => {
     assert.equal(toolLabel(other("LS", { path: "/repo/src" })), "列出目录 repo/src");
     assert.equal(toolLabel(other("WebFetch", { url: "https://docs.example.com/a?b=1" })), "访问 docs.example.com");
     assert.equal(toolLabel(other("ToolSearch", { query: "select:Read" })), "加载工具");
-    assert.equal(toolLabel(other("Task", { description: "找出调用方", prompt: "…" })), "子 Agent：找出调用方");
-    assert.equal(toolLabel(other("spawn_agent", { prompt: "Review\nthe diff" })), "子 Agent：Review the diff");
+    assert.equal(toolLabel(other("Task", { description: "找出调用方", prompt: "…" })), "启动子 Agent：找出调用方");
+    assert.equal(toolLabel(other("spawn_agent", { prompt: "Review\nthe diff" })), "启动子 Agent：Review the diff");
+    assert.equal(toolLabel(other("spawn_agent", { agentPath: "/root/first", prompt: null })), "启动子 Agent：first");
+    assert.equal(
+      toolLabel({
+        kind: "other",
+        name: "invoke_subagent",
+        title: "Run invoke_subagent",
+        input: { Role: "Calc Logic Reviewer", Prompt: "Check calc.ts" },
+        category: "agent",
+      }),
+      "启动子 Agent：Calc Logic Reviewer",
+    );
+    assert.equal(toolLabel(other("collab_wait")), "等待子 Agent");
+    assert.equal(toolLabel(other("collab_interacted", { agentPath: "/root/first" })), "续接子 Agent：first");
+    assert.equal(toolLabel(other("collab_completed", { agentPath: "/root/first" })), "子 Agent 已完成：first");
+    assert.equal(toolLabel(other("collab_interrupted", { agentPath: "/root/second" })), "子 Agent 已中断：second");
+    assert.equal(toolLabel(other("collab_closeAgent")), "停止子 Agent");
+    assert.equal(toolLabel(other("collab_listAgents")), "查看子 Agent");
     assert.equal(toolLabel(other("Skill", { skill: "ui-verification" })), "使用技能 ui-verification");
     assert.equal(toolLabel(other("NotebookEdit", { notebook_path: "n.ipynb" })), "编辑笔记本 n.ipynb");
     assert.equal(toolLabel(other("AskUserQuestion")), "向你确认");
@@ -185,7 +202,9 @@ describe("toolIconKind", () => {
     assert.equal(toolIconKind(other("Grep")), "search");
     assert.equal(toolIconKind(other("Read")), "rules");
     assert.equal(toolIconKind(other("WebFetch")), "globe");
-    assert.equal(toolIconKind(other("collab_wait")), "delegate");
+    assert.equal(toolIconKind(other("collab_wait")), "subagent");
+    assert.equal(toolIconKind(other("spawn_agent")), "subagent");
+    assert.equal(toolIconKind(other("invoke_subagent")), "subagent");
     assert.equal(toolIconKind(other("TodoWrite")), "list");
     assert.equal(toolIconKind(other("ToolSearch")), "tool");
     assert.equal(toolIconKind({ kind: "command", command: "ls", cwd: null }), "terminal");
@@ -277,10 +296,30 @@ describe("toolActivity", () => {
       liveLabel: "等待委派回复",
       settledLabel: "1 个委派",
     });
+    assert.deepEqual(toolActivity(other("collab_wait")), {
+      kind: "subagent",
+      liveLabel: "等待子 Agent",
+      settledLabel: "等待子 Agent",
+    });
+    assert.deepEqual(toolActivity(other("collab_interacted", { agentPath: "/root/first" })), {
+      kind: "subagent",
+      liveLabel: "续接子 Agent",
+      settledLabel: "续接子 Agent",
+    });
+    assert.deepEqual(toolActivity(other("collab_completed", { agentPath: "/root/first" })), {
+      kind: "subagent",
+      liveLabel: "子 Agent",
+      settledLabel: "子 Agent",
+    });
     assert.deepEqual(toolActivity({ kind: "other", name: "custom_agent", input: {}, category: "agent" }), {
-      kind: "delegate",
-      liveLabel: "等待委派回复",
-      settledLabel: "1 个委派",
+      kind: "subagent",
+      liveLabel: "启动子 Agent",
+      settledLabel: "启动子 Agent",
+    });
+    assert.deepEqual(toolActivity({ kind: "other", name: "run_workflow", input: {}, category: "agent" }), {
+      kind: "workflow",
+      liveLabel: "运行工作流",
+      settledLabel: "运行工作流",
     });
     assert.deepEqual(toolActivity({ kind: "mcp", server: "suco-verify", tool: "verify_choice", input: {} }), {
       kind: "tool",
@@ -362,7 +401,7 @@ describe("semantic normalized tool fields", () => {
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "web" }), "globe");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "image" }), "rules");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "skill" }), "tool");
-    assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "agent" }), "delegate");
+    assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "agent" }), "subagent");
 
     assert.equal(toolIsMono({ kind: "command", command: "pnpm check", cwd: null }), true);
     assert.equal(toolIsMono({ kind: "command", command: "pnpm check", cwd: null, title: "运行全量检查" }), false);
@@ -388,7 +427,10 @@ describe("semantic normalized tool fields", () => {
 
     assert.equal(isNativeAgentTool({ kind: "other", name: "Task", input: {} }), true);
     assert.equal(isNativeAgentTool({ kind: "other", name: "spawn_agent", input: {} }), true);
+    assert.equal(isNativeAgentTool({ kind: "other", name: "invoke_subagent", input: {}, category: "agent" }), true);
     assert.equal(isNativeAgentTool({ kind: "other", name: "custom", input: {}, category: "agent" }), true);
+    assert.equal(isNativeAgentTool({ kind: "other", name: "run_workflow", input: {}, category: "agent" }), false);
+    assert.equal(isNativeAgentTool({ kind: "other", name: "collab_wait", input: {} }), false);
     assert.equal(isNativeAgentTool({ kind: "other", name: "Read", input: {} }), false);
 
     assert.equal(unwrapShellCommand("/bin/zsh -lc \"printf '%s\\n' suco-verifier\""), "printf '%s\\n' suco-verifier");

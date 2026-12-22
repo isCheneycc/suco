@@ -327,19 +327,19 @@ const after = (row: ConversationRow) =>
   row.kind === "queueHeld" ||
   row.key === "divider:next";
 
-/** The newest created delegation key inside an episode row (chronological order, unaffected by status reordering). */
-function lastEpisodeDelegationKey(row: ConversationRow): string | null {
-  if (row.kind !== "episode" || !row.delegations?.length) return null;
+/** The newest created/followed-up delegation key inside a delegation wave row (chronological order, unaffected by status reordering). */
+function lastDelegationKey(row: ConversationRow): string | null {
+  if (row.kind !== "delegations" || row.delegations.length === 0) return null;
   for (let i = row.delegations.length - 1; i >= 0; i--) {
     const entry = row.delegations[i]!;
-    if (entry.key.startsWith("task:")) return entry.key;
+    if (entry.key.startsWith("task:") || entry.key.startsWith("followup:")) return entry.key;
   }
   return null;
 }
 
 /**
  * Where the end of the conversation is, to tell what comes after it from what loads before it: the last message
- * (including a newly created delegation inside a trailing episode), else (none loaded: a long turn's last page may
+ * (including a newly created delegation inside a delegation wave), else (none loaded: a long turn's last page may
  * hold only its calls) the conversation's last row.
  */
 export function endMark(rows: readonly ConversationRow[]): { message: string | null; row: string | null } {
@@ -351,7 +351,7 @@ export function endMark(rows: readonly ConversationRow[]): { message: string | n
     if (message === null) {
       if (isMessage(r)) message = r.key;
       else {
-        const delegated = lastEpisodeDelegationKey(r);
+        const delegated = lastDelegationKey(r);
         if (delegated !== null) message = delegated;
       }
     }
@@ -363,7 +363,7 @@ function keyPosition(rows: readonly ConversationRow[], key: string): { row: numb
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i]!;
     if (r.key === key) return { row: i, sub: -1 };
-    if (r.kind === "episode" && r.delegations?.length) {
+    if (r.kind === "delegations") {
       const sub = r.delegations.findIndex((d) => d.key === key);
       if (sub >= 0) return { row: i, sub };
     }

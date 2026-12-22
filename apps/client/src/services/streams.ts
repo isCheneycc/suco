@@ -58,6 +58,7 @@ export class OrchestrationFeed {
           pendingRequests: [...frame.pendingRequests],
           tasks: [...frame.tasks],
           fileConflicts: [...frame.fileConflicts],
+          composerStashes: [...frame.composerStashes],
         },
       };
     } else {
@@ -72,6 +73,7 @@ export class OrchestrationFeed {
       part.pendingRequests.push(...frame.pendingRequests);
       part.tasks.push(...frame.tasks);
       part.fileConflicts.push(...frame.fileConflicts);
+      part.composerStashes.push(...frame.composerStashes);
     }
     if (!final) return "buffered";
     const complete = this.#partial;

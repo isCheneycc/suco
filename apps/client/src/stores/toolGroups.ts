@@ -132,6 +132,10 @@ export function toolsSummary(tools: readonly ToolCall[]): string {
     const genLabel = tr("tools.activity.imageGen");
     return locals.every((a) => a.settledLabel === genLabel) ? genLabel : tr("tools.activity.imageView");
   }
+  if (onlyKind === "subagent") {
+    const first = locals[0]!.settledLabel;
+    return locals.every((a) => a.settledLabel === first) ? first : tr("tools.activity.subagentCollab");
+  }
   return locals[0]!.settledLabel;
 }
 

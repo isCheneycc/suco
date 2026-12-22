@@ -173,6 +173,33 @@ test("with nothing typed, a long list keeps some of every group: many commands d
   assert.deepEqual(filterEntries(few, ""), few);
 });
 
+test("skill prefixes outrank shorter word and substring matches before the menu limit", () => {
+  const entries = skillEntries([
+    ...Array.from({ length: 60 }, (_, i) => native(`lark-${i}`, "skill")),
+    native("review-agent", "skill"),
+    native("animated-tutorial", "skill"),
+  ]);
+  assert.equal(filterEntries(entries, "")[0]?.label, "$lark-0");
+  const matches = filterEntries(entries, "a");
+  assert.equal(matches.length, 50);
+  assert.deepEqual(
+    matches.slice(0, 3).map((e) => e.label),
+    ["$animated-tutorial", "$review-agent", "$lark-0"],
+  );
+});
+
+test("skill search ranks canonical names, keeping hints for display only", () => {
+  const entries = skillEntries([
+    ...["a-t", "cat", "cat:atlas", "attribution", "atom"].map((name) => native(name, "skill")),
+    { ...native("at", "skill"), argumentHint: "<target>" },
+    { ...native("run", "skill"), argumentHint: "<at>" },
+  ]);
+  assert.deepEqual(
+    filterEntries(entries, "AT").map((e) => e.label),
+    ["$at <target>", "$atom", "$attribution", "$cat:atlas", "$cat", "$a-t"],
+  );
+});
+
 test("entries filter by what was typed", () => {
   const entries = slashEntries(COMMANDS, { atStart: true, suco: [] });
   assert.deepEqual(
@@ -976,4 +1003,27 @@ test("atModelEntries ranks favorites ahead at equal search relevance while keepi
     relevance.map((e) => e.key),
     ["model:codex:gpt", "model:antigravity:pro"],
   );
+});
+
+test("sucoEntries hides models from /model while keeping /fast working for an active hidden model via currentModel", () => {
+  const hiddenActive: ModelInfo = {
+    id: "claude-opus",
+    label: "Opus",
+    efforts: ["high"],
+    defaultEffort: "high",
+    speeds: [{ id: "fast", label: "Fast", available: true, disabledReason: null, extraBilling: false }],
+    isDefault: true,
+  };
+  const visibleOther = makeModel("claude-sonnet", "Sonnet");
+  const entries = sucoEntries(
+    [visibleOther],
+    { provider: "claude", model: hiddenActive.id, effort: null, speed: null, ultracode: false },
+    { inConversation: true, currentModel: hiddenActive },
+  );
+  assert.deepEqual(
+    entries.filter((e) => e.key.startsWith("suco:model:")).map((e) => e.key),
+    ["suco:model:claude-sonnet"],
+  );
+  const fast = entries.find((e) => e.key === "suco:fast");
+  assert.ok(fast, "active hidden model still exposes /fast");
 });

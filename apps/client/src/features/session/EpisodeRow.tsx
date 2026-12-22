@@ -1,11 +1,11 @@
-// Request episode row (Scheme 2 + Scheme A persistent delegations + bounded scroll):
+// Request episode work row and chronological delegation wave row (Scheme 2 + bounded scroll):
 // - While working (`live: true`): provider-agnostic header switching cleanly between `ThinkingOrb` (thinking/waiting)
 //   and semantic action icons (reading, searching, web, researching, editing, running commands…), with a non-interactive
 //   1-3 line live action tail beneath when collapsed. Clicking the header expands the bounded 1-level flat timeline.
 // - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
-//   unavailable) above the final reply, expandable to the same borderless bounded 1-level timeline.
-// - Across both live and settled states (collapsed or expanded), delegations associated with the episode stay anchored
-//   at the bottom of `EpisodeRow` right above the answer as borderless single-line entries (`CompactAgentRow`).
+//   unavailable), expandable to the same borderless bounded 1-level timeline.
+// - Delegation waves render as their own chronological timeline rows (`DelegationsRow` / `CompactAgentRow`) at the
+//   exact point they were dispatched, so work always appends downward without inserting above earlier steps.
 import { uiText } from "../../platform/fonts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import {
@@ -24,7 +24,7 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ResourceRef, ModelSelection, Task, Turn, TurnChecklist } from "@suco/protocol";
+import type { ResourceRef, ModelSelection, RuntimeRequestRecord, Task, Turn, TurnChecklist } from "@suco/protocol";
 import {
   PressSurface,
   Chevron,
@@ -55,7 +55,7 @@ import {
   formatElapsed,
   nextEpisodeFollowState,
 } from "../../stores/episodes.ts";
-import type { LiveActivityEntry, LiveEpisodeActivity } from "../../stores/liveActivity.ts";
+import { type LiveActivityEntry, type LiveEpisodeActivity, liveActivityEntryIcon } from "../../stores/liveActivity.ts";
 import { orchestration } from "../../stores/host.ts";
 import { visibleConversation } from "../../stores/workbenchState.ts";
 import { openDelegation } from "../side/side.ts";
@@ -84,7 +84,6 @@ export interface EpisodeRevealTarget {
  * Collapsible work section of a live or settled request episode.
  * Strictly 1 level, flush left with no vertical guide line; header stays a fixed `h-7` across all live/settled
  * transitions with zero unmount/remount, and respects manual expansion (never auto-expanded by `⌘F`).
- * Associated delegations remain persistently visible beneath the work section right above the reply (Scheme A).
  */
 export function EpisodeRow(props: {
   threadId: string;
@@ -95,17 +94,14 @@ export function EpisodeRow(props: {
   liveActivity?: LiveEpisodeActivity;
   outcomes: readonly ToolOutcome[];
   steps: readonly EpisodeStep[];
-  delegations?: readonly EpisodeDelegation[];
   images: readonly ResourceRef[];
   innerKeys: readonly string[];
   checklists?: readonly TurnChecklist[];
   checklistFailed?: number;
   revealTarget?: EpisodeRevealTarget | null;
-  highlightedTaskId?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const checklists = () => props.checklists ?? [];
-  const delegations = () => props.delegations ?? [];
   const canExpand = () => props.steps.length > 0 || checklists().length > 0;
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
   const liveActivity = () => (props.live ? props.liveActivity : undefined);
@@ -196,60 +192,69 @@ export function EpisodeRow(props: {
           )}
         </Each>
       </If>
-      {/* Scheme A: delegations stay persistently anchored right above the answer whether work is collapsed or expanded. */}
-      <If when={delegations().length > 0}>
-        <EpisodeDelegations
-          episodeId={props.episodeId}
-          delegations={delegations()}
-          highlightedTaskId={props.highlightedTaskId ?? null}
-        />
-      </If>
     </View>
   );
 }
 
-/** Persistent delegation list below the work header/timeline, folding overflow beyond 3 with priority ordering. */
-function EpisodeDelegations(props: {
-  episodeId: string;
+/** Chronological delegation wave row, folding overflow beyond 3 with priority ordering. */
+export function DelegationsRow(props: {
+  threadId: string;
+  groupId: string;
   delegations: readonly EpisodeDelegation[];
-  highlightedTaskId: string | null;
+  images?: readonly ResourceRef[];
+  approvals?: readonly RuntimeRequestRecord[];
+  highlightedTaskId?: string | null;
 }) {
   const ordered = computed(() => orderEpisodeDelegations(props.delegations));
   const hasOverflow = () => ordered().length > EPISODE_DELEGATION_PREVIEW_LIMIT;
-  const expanded = () => !hasOverflow() || isEpisodeDelegationsExpanded(props.episodeId);
+  const expanded = () => !hasOverflow() || isEpisodeDelegationsExpanded(props.groupId);
   const shown = () => (expanded() ? ordered() : ordered().slice(0, EPISODE_DELEGATION_PREVIEW_LIMIT));
   const hiddenCount = () => Math.max(0, ordered().length - EPISODE_DELEGATION_PREVIEW_LIMIT);
+  const images = () => props.images ?? [];
+  const approvals = () => props.approvals ?? [];
 
   return (
-    <View class="gap-0.5">
-      <Each of={shown()} key={(entry) => entry.key}>
-        {(entry) => (
-          <CompactAgentRow
-            task={entry().task}
-            superseded={entry().superseded}
-            followups={entry().followups}
-            highlighted={props.highlightedTaskId === entry().task.id}
-          />
-        )}
-      </Each>
-      <If when={hasOverflow()}>
-        <BaseButton
-          accessibilityLabel={
-            expanded()
-              ? t("conversation.collapseDelegations")
-              : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())
-          }
-          expanded={expanded()}
-          onPress={() => setEpisodeDelegationsOpen(props.episodeId, !expanded())}
-          class={`group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start ${RADIUS.md} px-1.5 hover:bg-accent`}
-        >
-          <Text class={`${uiText("xs")} tabular-nums text-faint group-hover:text-foreground`}>
-            {expanded()
-              ? t("conversation.collapseDelegations")
-              : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())}
-          </Text>
-          <Chevron open={expanded()} size={12} tint="text-faint group-hover:text-foreground" />
-        </BaseButton>
+    <View class="gap-1.5">
+      <View class="gap-0.5">
+        <Each of={shown()} key={(entry) => entry.key}>
+          {(entry) => (
+            <CompactAgentRow
+              task={entry().task}
+              superseded={entry().superseded}
+              followups={entry().followups}
+              highlighted={(props.highlightedTaskId ?? null) === entry().task.id}
+            />
+          )}
+        </Each>
+        <If when={hasOverflow()}>
+          <BaseButton
+            accessibilityLabel={
+              expanded()
+                ? t("conversation.collapseDelegations")
+                : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())
+            }
+            expanded={expanded()}
+            onPress={() => setEpisodeDelegationsOpen(props.groupId, !expanded())}
+            class={`group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start ${RADIUS.md} px-1.5 hover:bg-accent`}
+          >
+            <Text class={`${uiText("xs")} tabular-nums text-faint group-hover:text-foreground`}>
+              {expanded()
+                ? t("conversation.collapseDelegations")
+                : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())}
+            </Text>
+            <Chevron open={expanded()} size={12} tint="text-faint group-hover:text-foreground" />
+          </BaseButton>
+        </If>
+      </View>
+      <If when={approvals().length > 0}>
+        <View class="gap-1.5">
+          <Each of={approvals()} key={(record) => record.id}>
+            {(record) => <RequestCard record={record()} />}
+          </Each>
+        </View>
+      </If>
+      <If when={images().length > 0}>
+        <MessageImages threadId={props.threadId} tool images={images()} align="start" />
       </If>
     </View>
   );
@@ -262,13 +267,7 @@ function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
           destroying/recreating native views or toggling compositing opacity layers on every step. */}
       <Each of={props.entries} key="index">
         {(entry) => {
-          const iconName = () => {
-            const e = entry();
-            if (e.status === "running") return e.icon;
-            if (e.status === "completed") return "check" as const;
-            if (e.status === "failed") return "close" as const;
-            return "info" as const;
-          };
+          const iconName = () => liveActivityEntryIcon(entry());
           const tone = () => {
             const s = entry().status;
             if (s === "running") return "text-muted-foreground";
@@ -436,7 +435,6 @@ function EpisodeStepView(props: {
       <If when={asStep("tool")}>
         {(s) => <ToolCallRow item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
       </If>
-      <If when={asStep("task")}>{(s) => <DelegationTimelineStep task={s().task} />}</If>
       <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
       <If when={asStep("wake")}>
         {(s) => (
@@ -454,23 +452,8 @@ function EpisodeStepView(props: {
   );
 }
 
-/** Calm chronological milestone inside the expanded work timeline (no duplicate interactive card). */
-function DelegationTimelineStep(props: { task: Task }) {
-  return (
-    <View class="flex-row items-center gap-2 py-1">
-      <Icon name="delegate" size={16} class="shrink-0 text-faint" />
-      <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13)} text-muted-foreground`}>
-        {t("conversation.delegatedStep", { model: modelLabelOf(props.task.target), title: props.task.title })}
-      </Text>
-      <If when={props.task.number > 0}>
-        <Text class={`shrink-0 ${uiText("xs")} tabular-nums text-faint`}>{`#${props.task.number}`}</Text>
-      </If>
-    </View>
-  );
-}
-
 /**
- * Borderless single-line delegation row persistently anchored between the work fold and the answer:
+ * Borderless single-line delegation row in a chronological delegation wave:
  * `[ProviderIcon] <model>  <title>  [续接 N 次]   #N   <status> <duration>  ›`
  * Clicking opens the child conversation directly in the right workbench; hovering/pressing prefetches its history.
  */

@@ -89,11 +89,11 @@ export function isDelegationExpanded(taskId: string): boolean {
   return !isToggled(`delegation:${taskId}`);
 }
 
-/** Whether an episode's `> 3` delegation overflow list is currently expanded (shared by EpisodeRow and ⌘F). */
-export function isEpisodeDelegationsExpanded(episodeId: string): boolean {
-  return isToggled(`episodeDelegations:${episodeId}`);
+/** Whether a delegation wave's `> 3` overflow list is currently expanded (shared by DelegationsRow and ⌘F). */
+export function isEpisodeDelegationsExpanded(groupId: string): boolean {
+  return isToggled(`episodeDelegations:${groupId}`);
 }
 
-export function setEpisodeDelegationsOpen(episodeId: string, open: boolean): void {
-  setToggled(`episodeDelegations:${episodeId}`, open);
+export function setEpisodeDelegationsOpen(groupId: string, open: boolean): void {
+  setToggled(`episodeDelegations:${groupId}`, open);
 }

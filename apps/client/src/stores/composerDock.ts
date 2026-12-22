@@ -188,6 +188,8 @@ export interface ComposerDockInput {
   activeTurn: Turn | undefined;
   liveSession: LiveSession | undefined;
   now: number;
+  /** Number of shared composer stashes currently stored (shown above progress even on Home or idle threads). */
+  stashCount?: number;
   /** Reserved for Track 2: pending interactive prompt / question card in the `prompt` slot. */
   hasPrompt?: boolean;
   /** True when the active prompt in Layer 4 is blocking (auto-collapses `ChecklistDock`); defaults to `hasPrompt`. */
@@ -210,6 +212,8 @@ export interface ComposerDockProgress {
 export interface ComposerDockSlots {
   /** Layer 1 (`ambient`): active goal matching the thread's current provider. */
   ambient: ThreadGoal | null;
+  /** Shared composer stash drawer (mounted inside the attached shell above `progress`, hidden when empty). */
+  hasStash: boolean;
   /** Layer 2 (`progress`): live checklist of the currently active (`pending`/`running`) turn when non-empty. */
   progress: ComposerDockProgress | null;
   /** Layer 3 (`alert`): unconfirmed stop / forced-stop escalation notice. */
@@ -222,16 +226,18 @@ export interface ComposerDockSlots {
   hasAny: boolean;
 }
 
-/** Resolves all four `ComposerDock` layers (`ambient` -> `progress` -> `alert` -> `prompt`) for one composer. */
+/** Resolves all `ComposerDock` layers (`ambient` -> `stash` -> `progress` -> `alert` -> `prompt`) for one composer. */
 export function resolveComposerDock(input: ComposerDockInput): ComposerDockSlots {
+  const hasStash = (input.stashCount ?? 0) > 0;
   if (!input.thread) {
     return {
       ambient: null,
+      hasStash,
       progress: null,
       alert: null,
       prompt: false,
       hasBlockingOverlay: false,
-      hasAny: false,
+      hasAny: hasStash,
     };
   }
 
@@ -260,9 +266,40 @@ export function resolveComposerDock(input: ComposerDockInput): ComposerDockSlots
   const prompt = input.hasPrompt === true;
   const blockingPrompt = input.hasBlockingPrompt ?? prompt;
   const hasBlockingOverlay = alert !== null || blockingPrompt;
-  const hasAny = ambient !== null || progress !== null || alert !== null || prompt;
+  const hasAny = ambient !== null || hasStash || progress !== null || alert !== null || prompt;
 
-  return { ambient, progress, alert, prompt, hasBlockingOverlay, hasAny };
+  return { ambient, hasStash, progress, alert, prompt, hasBlockingOverlay, hasAny };
+}
+
+/** Whether the stash drawer for `pane` is expanded (default `false`: collapsed). */
+export function isStashDockOpen(openPanes: ReadonlySet<string>, pane: string): boolean {
+  return openPanes.has(pane);
+}
+
+/** Toggles the stash drawer open/collapsed state for `pane` independently of other panes and checklists. */
+export function toggleStashDockOpen(openPanes: ReadonlySet<string>, pane: string): ReadonlySet<string> {
+  const next = new Set(openPanes);
+  if (!next.delete(pane)) next.add(pane);
+  return next;
+}
+
+/** Closes the stash drawer for `pane` (e.g. when the stash list becomes empty). */
+export function closeStashDock(openPanes: ReadonlySet<string>, pane: string): ReadonlySet<string> {
+  if (!openPanes.has(pane)) return openPanes;
+  const next = new Set(openPanes);
+  next.delete(pane);
+  return next;
+}
+
+/** Auto-collapses the stash drawer on the rising edge of a blocking overlay (`alert` or blocking `prompt`). */
+export function applyStashBlockingTransition(
+  openPanes: ReadonlySet<string>,
+  pane: string,
+  wasBlocking: boolean,
+  isBlocking: boolean,
+): ReadonlySet<string> {
+  if (!wasBlocking && isBlocking) return closeStashDock(openPanes, pane);
+  return openPanes;
 }
 
 /** Expansion state key isolated per `(pane, turnId)`. */
@@ -297,6 +334,127 @@ export function toggleChecklistDockCollapsed(
   const next = new Map(collapsed);
   if (!next.delete(key)) next.set(key, "manual");
   return next;
+}
+
+/** Ensures `(pane, turnId)` is expanded (used when clicking Steps while Stash is open in Option A shared header). */
+export function openChecklistDock(
+  collapsed: ReadonlyMap<string, ChecklistCollapseReason>,
+  pane: string,
+  turnId: string,
+): ReadonlyMap<string, ChecklistCollapseReason> {
+  const key = checklistDockKey(pane, turnId);
+  if (!collapsed.has(key)) return collapsed;
+  const next = new Map(collapsed);
+  next.delete(key);
+  return next;
+}
+
+/**
+ * Active expanded body when Steps and Stash share one header row (Option A):
+ * - Opening Stash temporarily hides Steps without altering the user's Steps preference (`checklistOpen`).
+ * - Closing Stash restores Steps if `checklistOpen` is still `true`, or stays `"none"` if Steps was collapsed.
+ */
+export type ActiveDockDrawer = "steps" | "stash" | "none";
+
+export function resolveActiveDockDrawer(input: {
+  hasProgress: boolean;
+  hasStash: boolean;
+  checklistOpen: boolean;
+  stashOpen: boolean;
+}): ActiveDockDrawer {
+  if (input.hasStash && input.stashOpen) return "stash";
+  if (input.hasProgress && input.checklistOpen) return "steps";
+  return "none";
+}
+
+export const DOCK_DRAWER_MAIN_MAX_HEIGHT = 184;
+export const DOCK_DRAWER_SIDE_MAX_HEIGHT = 132;
+export const DOCK_DRAWER_MIN_HEIGHT = 36;
+export const DOCK_DRAWER_WINDOW_RATIO = 0.28;
+
+const DOCK_BODY_BORDER_PX = 1;
+const DOCK_SCROLL_PADDING_Y = 12; // py-1.5 (6 + 6)
+const DOCK_ROW_GAP = 2; // gap-0.5
+const CHECKLIST_STEP_PADDING_Y = 8; // py-1 (4 + 4)
+const CHECKLIST_STEP_LINE_HEIGHT = 18; // uiText(13, ..., 18)
+const CHECKLIST_EXPLANATION_LINE_HEIGHT = 17; // uiText("xs", 400, 17)
+const CHECKLIST_EXPLANATION_CHROME_Y = 6; // pb-0.5 (2) + gap-1 (4)
+const STASH_ROW_HEIGHT = 48; // py-1.5 (12) + preview (18) + gap-0.5 (2) + source (16)
+
+/** Responsive max height for an expanded ComposerDock drawer body in `pane`. */
+export function dockDrawerMaxHeight(pane: "main" | "side", windowHeight: number): number {
+  const cap = pane === "side" ? DOCK_DRAWER_SIDE_MAX_HEIGHT : DOCK_DRAWER_MAIN_MAX_HEIGHT;
+  const byWindow = Math.round(windowHeight * DOCK_DRAWER_WINDOW_RATIO);
+  return Math.max(DOCK_DRAWER_MIN_HEIGHT, Math.min(cap, byWindow > 0 ? byWindow : cap));
+}
+
+function visualTextUnits(text: string): number {
+  let units = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    // Count CJK / fullwidth glyphs as 2 narrow units, ASCII/Latin as 1.
+    units += code >= 0x2e80 ? 2 : 1;
+  }
+  return units;
+}
+
+function estimateWrappedLines(text: string, unitsPerLine: number, maxLines: number): number {
+  let lines = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const units = visualTextUnits(rawLine.trim());
+    lines += Math.max(1, Math.ceil(units / unitsPerLine));
+    if (lines >= maxLines) return maxLines;
+  }
+  return Math.max(1, Math.min(maxLines, lines));
+}
+
+/** Deterministic natural body height for the Checklist drawer (including optional explanation and wrapped rows). */
+export function estimateChecklistBodyHeight(checklist: TurnChecklist, pane: "main" | "side"): number {
+  const explanationUnitsPerLine = pane === "side" ? 48 : 80;
+  const stepUnitsPerLine = pane === "side" ? 34 : 68;
+  const explanation = checklist.explanation?.trim() ?? "";
+  const explanationHeight =
+    explanation.length > 0
+      ? CHECKLIST_EXPLANATION_CHROME_Y +
+        estimateWrappedLines(explanation, explanationUnitsPerLine, 2) * CHECKLIST_EXPLANATION_LINE_HEIGHT
+      : 0;
+  let stepsHeight = 0;
+  for (const step of checklist.steps) {
+    const lines = estimateWrappedLines(step.title, stepUnitsPerLine, 3);
+    stepsHeight += CHECKLIST_STEP_PADDING_Y + lines * CHECKLIST_STEP_LINE_HEIGHT;
+  }
+  const gaps = Math.max(0, checklist.steps.length - 1) * DOCK_ROW_GAP;
+  return DOCK_BODY_BORDER_PX + DOCK_SCROLL_PADDING_Y + explanationHeight + stepsHeight + gaps;
+}
+
+/** Deterministic natural body height for the Stash drawer (`stashCount` single-line preview + source rows). */
+export function estimateStashBodyHeight(stashCount: number): number {
+  if (stashCount <= 0) return DOCK_DRAWER_MIN_HEIGHT;
+  return (
+    DOCK_BODY_BORDER_PX +
+    DOCK_SCROLL_PADDING_Y +
+    stashCount * STASH_ROW_HEIGHT +
+    Math.max(0, stashCount - 1) * DOCK_ROW_GAP
+  );
+}
+
+/**
+ * Deterministic shared body height when Steps and Stash coexist (Option A).
+ * Depends strictly on `(pane, windowHeight, checklist, stashCount)` — never on which tab is active —
+ * so toggling between Steps and Stash keeps the body box, header bar, and composer completely stationary.
+ */
+export function computeSharedDrawerBodyHeight(input: {
+  pane: "main" | "side";
+  windowHeight: number;
+  checklist: TurnChecklist;
+  stashCount: number;
+}): number {
+  const maxHeight = dockDrawerMaxHeight(input.pane, input.windowHeight);
+  const needed = Math.max(
+    estimateChecklistBodyHeight(input.checklist, input.pane),
+    estimateStashBodyHeight(input.stashCount),
+  );
+  return Math.max(Math.min(DOCK_DRAWER_MIN_HEIGHT, maxHeight), Math.min(maxHeight, needed));
 }
 
 /**

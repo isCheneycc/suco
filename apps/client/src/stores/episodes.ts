@@ -1,12 +1,13 @@
-// Request episodes (Batch 2, Scheme A + Batch 2b/2c): aggregates a user request and its follow-up delegation wake-up
-// turns into one logical work section. While working (`!settled`), the agent's process commentary and active
-// delegations stay directly visible above the single in-place abstract activity line at the work frontier (keeping
-// pending requests and image-bearing tools visible below). Once the full answer settles (`settled`), everything before
-// the final reply folds chronologically into a `用时 <时长>` header (falling back to a short summary when duration is
-// unavailable).
+// Request episodes (Batch 2 + chronological delegation segmentation): aggregates a user request and its follow-up
+// delegation wake-up turns into one logical timeline.
+// - Episodes without delegations fold into a single `EpisodeRow` (`用时 <时长>` once settled, live activity bar while
+//   working), preserving commentary above and pending requests / screenshots below while live.
+// - Episodes with delegations segment strictly chronologically around delegation waves (`delegations` rows), so work
+//   always appends downward without inserting above earlier steps and each work segment tracks only its own wall time
+//   (never double-counting delegation duration).
 // Pure (no NSH imports) so node:test can cover every path.
 import { imageIdentityOf } from "@suco/protocol";
-import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn } from "@suco/protocol";
+import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn, TurnChecklist } from "@suco/protocol";
 import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
 import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedTaskId } from "./requestSpecs.ts";
 import {
@@ -19,9 +20,9 @@ import {
   type ToolOutcome,
   toolRunning,
 } from "./conversation.ts";
-import { projectLiveEpisodeActivity } from "./liveActivity.ts";
+import { matchesPendingApprovalTool, projectLiveEpisodeActivity } from "./liveActivity.ts";
 import { isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
-import { callStatus, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
+import { callStatus, groupTools, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
 import { tr, trPlural } from "./i18n.ts";
 
 export { liveReasoningLabel, reasoningPreview };
@@ -32,7 +33,6 @@ type ToolRow = ItemRow & { item: Extract<Item, { kind: "tool_call" }> };
 const ACTIVE_TASK_SET = new Set<Task["status"]>(["running", "pending_approval"]);
 const SILENT_DELEGATION_TOOLS = new Set(["task_status", "capabilities"]);
 const FOLLOWUP_TOOLS = new Set(["task_followup", "task_continue"]);
-const SYNTHETIC_DELEGATE_TOOL: ToolCall = { kind: "mcp", server: "suco", tool: "delegate_task", input: {} };
 
 const EPISODE_BODY_MIN_HEIGHT = 180;
 const EPISODE_BODY_MAX_HEIGHT = 400;
@@ -141,6 +141,8 @@ interface EpisodeContext {
   taskTouchCount: ReadonlyMap<string, number>;
   /** Latest episode index containing each turnId (prevents pre-steer segments of a running turn from spinning). */
   lastTurnEpisode: ReadonlyMap<string, number>;
+  /** Single assigned episode index for each unloaded `partialStart` active task (prevents duplicate `active:` rows). */
+  partialTaskOwner: ReadonlyMap<string, number>;
   /** Optional display label formatter hooks (e.g. model display names). */
   labelOptions?: ToolLabelOptions;
 }
@@ -165,49 +167,101 @@ function rowTurnId(row: ConversationRow): string | null {
   }
 }
 
+interface FollowupCallMeta {
+  taskId: string;
+  generation: number | null;
+  running: boolean;
+}
+
+/** Extracts target task id and optional completed generation from a non-failed `suco.task_followup` / `task_continue` item. */
+function inspectFollowupItem(item: Item, tasksById?: ReadonlyMap<string, Task>): FollowupCallMeta | null {
+  if (item.kind !== "tool_call") return null;
+  if (item.tool.kind !== "mcp" || item.tool.server !== "suco" || !FOLLOWUP_TOOLS.has(item.tool.tool)) return null;
+  const ok = item.status === "running" || (item.status === "completed" && !item.output?.startsWith("error:"));
+  if (!ok) return null;
+
+  let outputTaskId: string | null = null;
+  let outputGeneration: number | null = null;
+  if (item.status === "completed" && item.output) {
+    try {
+      const parsed: unknown = JSON.parse(item.output);
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const rec = parsed as { taskId?: unknown; generation?: unknown };
+        if (typeof rec.taskId === "string" && rec.taskId.trim() !== "") outputTaskId = rec.taskId.trim();
+        if (typeof rec.generation === "number" && Number.isInteger(rec.generation) && rec.generation > 0) {
+          outputGeneration = rec.generation;
+        }
+      }
+    } catch {
+      // Ignore non-JSON output and fall back to input/preview inspection below.
+    }
+  }
+
+  const input = item.tool.input;
+  if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as { taskId?: unknown; truncated?: unknown; preview?: unknown };
+    if (typeof rec.taskId === "string" && rec.taskId.trim() !== "") {
+      return {
+        taskId: rec.taskId.trim(),
+        generation: outputGeneration,
+        running: item.status === "running",
+      };
+    }
+    // When Host `capInput` truncated a long follow-up message (>8 KiB), recover `taskId` from the authoritative
+    // completed JSON output first, falling back to a known-task match in the truncated input preview while running.
+    if (outputTaskId !== null) {
+      return { taskId: outputTaskId, generation: outputGeneration, running: false };
+    }
+    if (rec.truncated === true && typeof rec.preview === "string") {
+      const match = /"taskId"\s*:\s*"([^"\\]+)"/.exec(rec.preview);
+      const candidate = match?.[1]?.trim() ?? "";
+      if (candidate !== "" && (!tasksById || tasksById.has(candidate))) {
+        return { taskId: candidate, generation: outputGeneration, running: item.status === "running" };
+      }
+    }
+  } else if (outputTaskId !== null) {
+    return { taskId: outputTaskId, generation: outputGeneration, running: false };
+  }
+  return null;
+}
+
 /** Extracts task ids targeted by non-failed `suco.task_followup` / `task_continue` calls in `row`. */
 function followupTaskIdsOf(row: ConversationRow, tasksById?: ReadonlyMap<string, Task>): string[] {
   const out: string[] = [];
   const inspect = (item: Item) => {
-    if (item.kind !== "tool_call") return;
-    if (item.tool.kind !== "mcp" || item.tool.server !== "suco" || !FOLLOWUP_TOOLS.has(item.tool.tool)) return;
-    const ok = item.status === "running" || (item.status === "completed" && !item.output?.startsWith("error:"));
-    if (!ok) return;
-    const input = item.tool.input;
-    if (input !== null && typeof input === "object" && !Array.isArray(input)) {
-      const rec = input as { taskId?: unknown; truncated?: unknown; preview?: unknown };
-      if (typeof rec.taskId === "string" && rec.taskId.trim() !== "") {
-        out.push(rec.taskId.trim());
-        return;
-      }
-      // When Host `capInput` truncated a long follow-up message (>8 KiB), recover `taskId` from the authoritative
-      // completed JSON output first, falling back to a known-task match in the truncated input preview while running.
-      if (item.status === "completed" && item.output) {
-        try {
-          const parsed: unknown = JSON.parse(item.output);
-          if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-            const outputTaskId = (parsed as { taskId?: unknown }).taskId;
-            if (typeof outputTaskId === "string" && outputTaskId.trim() !== "") {
-              out.push(outputTaskId.trim());
-              return;
-            }
-          }
-        } catch {
-          // Ignore non-JSON output and fall back to preview inspection below.
-        }
-      }
-      if (rec.truncated === true && typeof rec.preview === "string") {
-        const match = /"taskId"\s*:\s*"([^"\\]+)"/.exec(rec.preview);
-        const candidate = match?.[1]?.trim() ?? "";
-        if (candidate !== "" && (!tasksById || tasksById.has(candidate))) out.push(candidate);
-      }
-    }
+    const meta = inspectFollowupItem(item, tasksById);
+    if (meta) out.push(meta.taskId);
   };
   if (row.kind === "item") inspect(row.item);
   else if (row.kind === "tools") {
     for (const inner of row.rows) inspect(inner.item);
   }
   return out;
+}
+
+/** Summarizes highest confirmed completed generation and any in-flight follow-up calls per task in `ep`. */
+function collectFollowupGenerations(
+  ep: RawEpisode,
+  tasksById: ReadonlyMap<string, Task>,
+): { maxCompletedGen: Map<string, number>; runningFollowups: Set<string> } {
+  const maxCompletedGen = new Map<string, number>();
+  const runningFollowups = new Set<string>();
+  const record = (item: Item) => {
+    const meta = inspectFollowupItem(item, tasksById);
+    if (!meta) return;
+    if (meta.running) runningFollowups.add(meta.taskId);
+    if (meta.generation !== null) {
+      const prev = maxCompletedGen.get(meta.taskId) ?? 0;
+      if (meta.generation > prev) maxCompletedGen.set(meta.taskId, meta.generation);
+    }
+  };
+  for (const row of ep.body) {
+    if (row.kind === "item") record(row.item);
+    else if (row.kind === "tools") {
+      for (const inner of row.rows) record(inner.item);
+    }
+  }
+  return { maxCompletedGen, runningFollowups };
 }
 
 function wakeBelongsToEpisode(ep: RawEpisode | null, taskId: string, tasksById: ReadonlyMap<string, Task>): boolean {
@@ -246,12 +300,7 @@ function collectEpisodeTurns(ep: RawEpisode, state: ConversationState): Turn[] {
   return [...map.values()].toSorted((a, b) => a.ordinal - b.ordinal);
 }
 
-function computeEpisodeDurationMs(
-  ep: RawEpisode,
-  turns: readonly Turn[],
-  epTasks: readonly Task[],
-  ctx: EpisodeContext,
-): number | undefined {
+function computeEpisodeDurationMs(ep: RawEpisode, turns: readonly Turn[]): number | undefined {
   if (ep.partialStart) return undefined;
   if (turns.length === 0 || turns.some((t) => t.completedAt === null)) return undefined;
   let startAt = Number.POSITIVE_INFINITY;
@@ -270,49 +319,267 @@ function computeEpisodeDurationMs(
     if (end > endAt) endAt = end;
   }
   if (!Number.isFinite(startAt) || !Number.isFinite(endAt)) return undefined;
-
-  // Include both tasks created in this episode and existing tasks followed up in this episode.
-  const timingTasks: Task[] = [];
-  const seenTaskIds = new Set<string>();
-  for (const task of epTasks) {
-    if (seenTaskIds.has(task.id)) continue;
-    seenTaskIds.add(task.id);
-    timingTasks.push(task);
-  }
-  for (const fid of ep.followupTaskIds) {
-    if (seenTaskIds.has(fid)) continue;
-    const task = ctx.tasksById.get(fid);
-    if (!task) continue;
-    seenTaskIds.add(task.id);
-    timingTasks.push(task);
-  }
-
-  for (const task of timingTasks) {
-    // Only let a task's latest owning episode extend `endAt` with `task.completedAt` so an old request's wall-clock
-    // boundary stays frozen when a later request follows up the same task.
-    const isLastOwner = ctx.lastOwner.get(task.id) === ctx.epIndex;
-    const outsideFollowup =
-      (ctx.taskTouchCount.get(task.id) ?? 0) > 1 ||
-      (task.generation > 1 && task.status !== "cancelled" && !ep.followupTaskIds.has(task.id));
-    const canExtendEnd = isLastOwner && (!outsideFollowup || ep.followupTaskIds.has(task.id));
-    if (canExtendEnd && task.completedAt !== null) {
-      const candidateEnd = ep.endOverride ? Math.min(task.completedAt, ep.endOverride.at) : task.completedAt;
-      if (candidateEnd >= startAt && candidateEnd > endAt) endAt = candidateEnd;
-    }
-  }
-
   return Math.max(0, endAt - startAt);
 }
 
-function aggregateOutcomes(calls: readonly ToolRow[], tasks: readonly Task[]): ToolOutcome[] {
-  const counts: Record<ToolOutcome["status"], number> = { declined: 0, interrupted: 0 };
-  for (const o of toolsOutcome(calls)) counts[o.status] += o.n;
-  for (const t of tasks) {
-    if (t.status === "denied") counts.declined += 1;
-    else if (t.status === "interrupted") counts.interrupted += 1;
+interface WorkChunk {
+  kind: "work";
+  /** `null` for the opening work section before any delegation wave; preceding wave's `anchorKey` otherwise. */
+  precedingWaveAnchor: string | null;
+  steps: EpisodeStep[];
+  allCalls: ToolRow[];
+  images: ResourceRef[];
+  innerKeys: string[];
+  outsideBefore: ConversationRow[];
+  outsideAfter: ConversationRow[];
+  hasStreamingCommentary: boolean;
+  turnIds: Set<string>;
+}
+
+interface DelegationWaveEntry {
+  key: string;
+  task: Task;
+  followups: number;
+  sourceKind: "task" | "followup" | "active";
+}
+
+interface DelegationWave {
+  kind: "wave";
+  /** Thread-unique stable identity (independent of temporary `partialStart` `episodeId` for loaded waves). */
+  stableId: string;
+  entries: DelegationWaveEntry[];
+  /** Turns in which delegations/follow-ups in this wave were launched. */
+  turnIds: Set<string>;
+  /** Earliest launch timestamp in this wave (right boundary for preceding work chunk). */
+  startBoundaryAt: number | null;
+  /** Latest launch timestamp in this wave (left boundary for following work chunk). */
+  endBoundaryAt: number | null;
+  /** Settled `delegation_approval` records linked to tasks in this wave (never split the wave). */
+  settledApprovals: RuntimeRequestRecord[];
+}
+
+type TimelinePiece = WorkChunk | DelegationWave;
+
+/**
+ * Computes wall-clock duration for a single work segment in a delegation-segmented episode by summing each
+ * contributing turn's active interval clipped at adjacent delegation wave boundaries. Never includes idle wait
+ * gaps or delegation execution time, and returns `undefined` (falling back to `summarizeEpisode`) whenever a
+ * required boundary cannot be cleanly determined.
+ */
+function computeChunkDurationMs(
+  ep: RawEpisode,
+  pieces: readonly TimelinePiece[],
+  chunkIdx: number,
+  state: ConversationState,
+): number | undefined {
+  const chunk = pieces[chunkIdx];
+  if (!chunk || chunk.kind !== "work" || chunk.turnIds.size === 0) return undefined;
+
+  const prevPiece = chunkIdx > 0 ? pieces[chunkIdx - 1] : undefined;
+  const nextPiece = chunkIdx + 1 < pieces.length ? pieces[chunkIdx + 1] : undefined;
+  const prevWave = prevPiece?.kind === "wave" ? prevPiece : null;
+  const nextWave = nextPiece?.kind === "wave" ? nextPiece : null;
+
+  const turnsBefore = new Set<string>();
+  for (let i = 0; i < chunkIdx; i++) {
+    for (const tid of pieces[i]!.turnIds) turnsBefore.add(tid);
   }
-  const order: ToolOutcome["status"][] = ["declined", "interrupted"];
-  return order.filter((s) => counts[s] > 0).map((status) => ({ status, n: counts[status] }));
+
+  let earliestEpTurnId: string | null = null;
+  if (ep.partialStart) {
+    let minOrd = Number.POSITIVE_INFINITY;
+    for (const tid of ep.turnIds) {
+      const t = state.turns.get(tid);
+      if (t && t.ordinal < minOrd) {
+        minOrd = t.ordinal;
+        earliestEpTurnId = t.id;
+      }
+    }
+  }
+
+  const intervals: Array<[number, number]> = [];
+  for (const tid of chunk.turnIds) {
+    const t = state.turns.get(tid);
+    if (!t) return undefined;
+    const rawStart = t.startedAt ?? t.createdAt;
+    const rawEnd = t.completedAt;
+    if (!Number.isFinite(rawStart) || (rawEnd !== null && !Number.isFinite(rawEnd))) return undefined;
+
+    const tStart =
+      ep.startOverride !== null && ep.startOverride.turnId === t.id
+        ? Math.max(rawStart, ep.startOverride.at)
+        : rawStart;
+    const tEnd =
+      rawEnd === null
+        ? ep.endOverride !== null && ep.endOverride.turnId === t.id
+          ? ep.endOverride.at
+          : null
+        : ep.endOverride !== null && ep.endOverride.turnId === t.id
+          ? Math.min(rawEnd, ep.endOverride.at)
+          : rawEnd;
+
+    let start: number;
+    if (turnsBefore.has(t.id)) {
+      const bound = prevWave?.endBoundaryAt ?? null;
+      if (bound === null || !Number.isFinite(bound) || bound < tStart || (tEnd !== null && bound > tEnd)) {
+        return undefined;
+      }
+      start = bound;
+    } else {
+      if (ep.partialStart && (chunkIdx === 0 || t.id === earliestEpTurnId)) return undefined;
+      start = tStart;
+    }
+
+    let hasWorkAfter = false;
+    for (let i = chunkIdx + 1; i < pieces.length; i++) {
+      const p = pieces[i]!;
+      if (p.kind === "work" && p.turnIds.has(t.id)) {
+        hasWorkAfter = true;
+        break;
+      }
+    }
+    const launchedNextWave = nextWave !== null && nextWave.turnIds.has(t.id);
+
+    let end: number;
+    if (hasWorkAfter) {
+      const bound = nextWave?.startBoundaryAt ?? null;
+      if (bound === null || !Number.isFinite(bound) || bound < start || (tEnd !== null && bound > tEnd)) {
+        return undefined;
+      }
+      end = bound;
+    } else if (launchedNextWave) {
+      const bound = nextWave.startBoundaryAt;
+      if (bound !== null && Number.isFinite(bound) && bound >= start && (tEnd === null || bound <= tEnd)) {
+        end = bound;
+      } else if (tEnd !== null && tEnd >= start) {
+        end = tEnd;
+      } else {
+        return undefined;
+      }
+    } else {
+      if (tEnd === null || tEnd < start) return undefined;
+      end = tEnd;
+    }
+
+    intervals.push([start, end]);
+  }
+
+  if (intervals.length === 0) return undefined;
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let totalMs = 0;
+  let [curStart, curEnd] = intervals[0]!;
+  for (let i = 1; i < intervals.length; i++) {
+    const [s, e] = intervals[i]!;
+    if (s <= curEnd) {
+      if (e > curEnd) curEnd = e;
+    } else {
+      totalMs += curEnd - curStart;
+      curStart = s;
+      curEnd = e;
+    }
+  }
+  totalMs += curEnd - curStart;
+  return Math.max(0, totalMs);
+}
+
+function makeDelegationEntryKey(
+  taskId: string,
+  sourceKind: DelegationWaveEntry["sourceKind"],
+  itemKey: string,
+): string {
+  if (sourceKind === "task") return `task:${taskId}`;
+  if (sourceKind === "active") return `active:${taskId}`;
+  // Item ids are thread-unique, so follow-up entry keys never collide across waves or episodes (`M3`/`S1`).
+  return `followup:${itemKey}`;
+}
+
+function makeWorkChunk(precedingWaveAnchor: string | null): WorkChunk {
+  return {
+    kind: "work",
+    precedingWaveAnchor,
+    steps: [],
+    allCalls: [],
+    images: [],
+    innerKeys: [],
+    outsideBefore: [],
+    outsideAfter: [],
+    hasStreamingCommentary: false,
+    turnIds: new Set(),
+  };
+}
+
+function isCleanDelegationApproval(record: RuntimeRequestRecord): boolean {
+  return (
+    record.status === "answered" &&
+    record.answer?.kind === "approve" &&
+    record.deliveryStatus !== "failed" &&
+    record.deliveryStatus !== "uncertain"
+  );
+}
+
+/**
+ * Matches episode-level pending `tool_approval` requests ONCE across all live work chunks so a pending approval
+ * for a pre-wave tool can never be reused to suppress an unrelated running tool in a post-wave chunk.
+ */
+function assignPendingApprovalsToChunks(
+  pieces: readonly TimelinePiece[],
+  liveChunkIndices: readonly number[],
+  pendingApprovalTools: readonly ToolCall[],
+): Map<number, ToolCall[]> {
+  const assigned = new Map<number, ToolCall[]>();
+  if (pendingApprovalTools.length === 0 || liveChunkIndices.length === 0) return assigned;
+
+  const candidates: Array<{ chunkIdx: number; step: Extract<EpisodeStep, { kind: "tool" }> }> = [];
+  for (const chunkIdx of liveChunkIndices) {
+    const piece = pieces[chunkIdx];
+    if (!piece || piece.kind !== "work") continue;
+    for (const step of piece.steps) {
+      if (step.kind !== "tool" || !toolRunning(step.item, step.approval)) continue;
+      // Already explicitly approved -> genuinely executing, never consume a pending approval.
+      if (step.approval?.status === "answered" && step.approval.answer?.kind === "approve") continue;
+      candidates.push({ chunkIdx, step });
+    }
+  }
+  if (candidates.length === 0) return assigned;
+
+  const pushApproval = (chunkIdx: number, tool: ToolCall) => {
+    const list = assigned.get(chunkIdx);
+    if (list) list.push(tool);
+    else assigned.set(chunkIdx, [tool]);
+  };
+
+  const matchedCandidateIdx = new Set<number>();
+  const unmatchedApprovals: ToolCall[] = [];
+  // Pass 1: exact structural match (mirrors `liveActivity.ts` exact pass, consuming each tool & approval once).
+  for (const pendingTool of pendingApprovalTools) {
+    const matchIdx = candidates.findIndex(
+      (cand, idx) => !matchedCandidateIdx.has(idx) && matchesPendingApprovalTool(cand.step.item.tool, pendingTool),
+    );
+    if (matchIdx >= 0) {
+      matchedCandidateIdx.add(matchIdx);
+      pushApproval(candidates[matchIdx]!.chunkIdx, pendingTool);
+    } else {
+      unmatchedApprovals.push(pendingTool);
+    }
+  }
+
+  // Pass 2: conservative same-kind fallback only when a single unapproved candidate tool exists across the episode.
+  if (unmatchedApprovals.length > 0) {
+    const remaining = candidates.filter(
+      (cand, idx) => !matchedCandidateIdx.has(idx) && cand.step.approval === undefined,
+    );
+    if (remaining.length === 1) {
+      const only = remaining[0]!;
+      const fallback = unmatchedApprovals.find((pendingTool) => pendingTool.kind === only.step.item.tool.kind);
+      if (fallback) pushApproval(only.chunkIdx, fallback);
+    }
+  }
+
+  return assigned;
+}
+
+function aggregateOutcomes(calls: readonly ToolRow[]): ToolOutcome[] {
+  return toolsOutcome(calls);
 }
 
 /**
@@ -391,8 +658,6 @@ function summarizeEpisode(steps: readonly EpisodeStep[]): string {
         approval: step.approval,
       };
       if (toolCallCounts(row)) tools.push(step.item.tool);
-    } else if (step.kind === "task") {
-      tools.push(SYNTHETIC_DELEGATE_TOOL);
     }
   }
   const summary = toolsSummary(tools);
@@ -434,17 +699,27 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const epTasks: Task[] = [];
   for (const row of ep.body) if (row.kind === "task") epTasks.push(row.task);
 
+  const { maxCompletedGen, runningFollowups } = collectFollowupGenerations(ep, ctx.tasksById);
+
   // Check full thread task state: handles active created/followed-up tasks AND paginated history where an active
-  // delegation row sits on an unloaded older page (`ep.partialStart`).
+  // delegation row sits on an unloaded older page (`ep.partialStart`, assigned to at most one partial episode).
   const activeEpisodeTasks = tasks.filter((t) => {
     if (t.requesterThreadId !== state.threadId || !ACTIVE_TASK_SET.has(t.status)) return false;
     const owner = lastOwner.get(t.id);
     if (owner !== undefined && owner !== epIndex) return false;
+    // Active tasks with `generation > 1` always come from `task.followup`; an earlier non-partial episode that
+    // never followed up this task (or only confirmed an older generation with no in-flight follow-up) must not
+    // re-enter a live waiting state while a newer truncated follow-up call is briefly running (`M8`).
+    if (!ep.partialStart && t.generation > 1) {
+      if (!ep.followupTaskIds.has(t.id)) return false;
+      const confirmedGen = maxCompletedGen.get(t.id);
+      if (!runningFollowups.has(t.id) && confirmedGen !== undefined && confirmedGen < t.generation) return false;
+    }
     if (ep.taskIds.has(t.id)) return true;
     if (ep.waveId !== null && t.waveId === ep.waveId) return true;
     if (ep.seenWaveIds.has(t.waveId)) return true;
     if (ep.partialStart && state.hasMore && state.oldestOrdinal !== null && t.ordinal < state.oldestOrdinal) {
-      return true;
+      return ctx.partialTaskOwner.get(t.id) === epIndex;
     }
     return false;
   });
@@ -493,22 +768,43 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         fallbackSummary: () => tr("conversation.thinking"),
         labelOptions: ctx.labelOptions,
       });
-      out.push({
-        kind: "episode",
-        key: `episode:${ep.episodeId}`,
-        episodeId: ep.episodeId,
-        live: true,
-        spinning: liveActivity.spinning,
-        summary: liveActivity.headline,
-        liveActivity,
-        outcomes: [],
-        steps: [],
-        ...(activeEpisodeTasks.length > 0
-          ? { delegations: activeEpisodeTasks.map((task) => ({ key: `active:${task.id}`, task, followups: 0 })) }
-          : {}),
-        images: [],
-        innerKeys: [],
-      });
+      if (activeEpisodeTasks.length > 0) {
+        const stableId = `${ep.episodeId}:active:${activeEpisodeTasks[0]!.id}`;
+        out.push({
+          kind: "delegations",
+          key: `delegations:${stableId}`,
+          groupId: stableId,
+          delegations: activeEpisodeTasks.map((task) => ({ key: `active:${task.id}`, task, followups: 0 })),
+        });
+        const segId = `after:${stableId}`;
+        out.push({
+          kind: "episode",
+          key: `episode:${segId}`,
+          episodeId: segId,
+          live: true,
+          spinning: liveActivity.spinning,
+          summary: liveActivity.headline,
+          liveActivity,
+          outcomes: [],
+          steps: [],
+          images: [],
+          innerKeys: [],
+        });
+      } else {
+        out.push({
+          kind: "episode",
+          key: `episode:${ep.episodeId}`,
+          episodeId: ep.episodeId,
+          live: true,
+          spinning: liveActivity.spinning,
+          summary: liveActivity.headline,
+          liveActivity,
+          outcomes: [],
+          steps: [],
+          images: [],
+          innerKeys: [],
+        });
+      }
     } else {
       for (const turn of endedChecklistTurns) out.push(makeChecklistSnapshotRow(turn));
     }
@@ -541,18 +837,32 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       ? tailIdx
       : -1;
 
+  // A steered-out episode that contains delegations already had its turn cut off at `endOverride.at`; once its
+  // own delegations/tools/live items finish, keep it cleanly segmented instead of transiently exploding into flat
+  // legacy cards while the shared turn finishes the newer steered request (`M7`). Non-delegated steers stay unchanged.
+  const hasDelegationsInEp = epTasks.length > 0 || ep.followupTaskIds.size > 0;
+  const steeredDelegatedEnded =
+    ep.endOverride !== null &&
+    hasDelegationsInEp &&
+    !hasOwnedActiveTurn &&
+    !hasLive &&
+    !hasRunningTool &&
+    !hasPending &&
+    !hasActiveTask &&
+    !hasAbnormalTurn;
+
   const settled =
     finalReplyIdx >= 0 &&
     !hasLive &&
     !hasRunningTool &&
     !hasActiveTask &&
     !hasPending &&
-    !hasActiveTurn &&
+    (!hasActiveTurn || steeredDelegatedEnded) &&
     !hasAbnormalTurn;
 
   const active = (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool) && !hasAbnormalTurn;
 
-  const endedIdle = !hasActiveTurn && !hasLive && !hasRunningTool && !hasPending;
+  const endedIdle = (!hasActiveTurn || steeredDelegatedEnded) && !hasLive && !hasRunningTool && !hasPending;
   const endedSplitIdx = tailAssistantIdx >= 0 ? tailAssistantIdx : tailIdx + 1;
   // Fold work steps of an ended abnormal (`interrupted`/`failed`) episode or a silent tool-only completed episode
   // into a bounded single-level `EpisodeRow` (instead of falling back to legacy `ToolGroup` + loose reasoning),
@@ -567,22 +877,45 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     !active &&
     endedIdle &&
     !ep.body.slice(0, endedSplitIdx).some(hasRowAbnormalEnd) &&
-    (hasAbnormalTurn || (!hasActiveTask && tailAssistantIdx < 0 && !hasAssistantInBody));
+    (hasAbnormalTurn || steeredDelegatedEnded || (!hasActiveTask && tailAssistantIdx < 0 && !hasAssistantInBody));
 
   const isTaskSuperseded = (task: Task): boolean =>
     lastOwner.get(task.id) !== epIndex ||
     (task.generation > 1 && task.status !== "cancelled" && !ep.followupTaskIds.has(task.id));
 
+  const resolveFollowupTask = (row: ItemRow): Task | null => {
+    if (row.item.kind !== "tool_call" || row.item.resources?.length) return null;
+    const meta = inspectFollowupItem(row.item, ctx.tasksById);
+    if (!meta) return null;
+    return ctx.tasksById.get(meta.taskId) ?? null;
+  };
+
   const emitFlatFallback = () => {
-    // Fallback-protected (earlier abnormal turn / commentary-only / pending on ended turn / delegation-only): keep flat!
+    // Fallback-protected (earlier abnormal turn / commentary-only / pending on ended turn / delegation-only): keep flat,
+    // while still preserving resolved `task_followup` waves (including those batched inside `tools` rows) and marking
+    // earlier occurrences of the same task `superseded` (`M6`).
     const snapshotByTurn = new Map(endedChecklistTurns.map((t) => [t.id, t]));
     const emittedSnapshots = new Set<string>();
     const lastNonEndIndexByTurn = new Map<string, number>();
+    const lastFlatPosForTask = new Map<string, number>();
+    let flatPos = 0;
     for (let i = 0; i < ep.body.length; i++) {
       const row = ep.body[i]!;
-      if (row.kind === "turnEnd") continue;
-      const tid = rowTurnId(row);
-      if (tid && snapshotByTurn.has(tid)) lastNonEndIndexByTurn.set(tid, i);
+      if (row.kind !== "turnEnd") {
+        const tid = rowTurnId(row);
+        if (tid && snapshotByTurn.has(tid)) lastNonEndIndexByTurn.set(tid, i);
+      }
+      if (row.kind === "task") {
+        lastFlatPosForTask.set(row.task.id, flatPos++);
+      } else if (row.kind === "item") {
+        const task = resolveFollowupTask(row);
+        if (task) lastFlatPosForTask.set(task.id, flatPos++);
+      } else if (row.kind === "tools") {
+        for (const inner of row.rows) {
+          const task = resolveFollowupTask(inner);
+          if (task) lastFlatPosForTask.set(task.id, flatPos++);
+        }
+      }
     }
     const hasTurnEndRow = new Set(
       ep.body
@@ -597,6 +930,47 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       out.push(makeChecklistSnapshotRow(turn));
     };
 
+    const emitFlatFollowup = (task: Task, itemKey: string, pos: number) => {
+      const superseded = lastFlatPosForTask.get(task.id) !== pos || isTaskSuperseded(task);
+      const prev = out.at(-1);
+      if (prev?.kind === "delegations") {
+        const existingIdx = prev.delegations.findIndex((d) => d.task.id === task.id);
+        const nextEntries = prev.delegations.slice();
+        if (existingIdx >= 0) {
+          const cur = nextEntries[existingIdx]!;
+          nextEntries[existingIdx] = {
+            ...cur,
+            followups: cur.followups + 1,
+            ...(superseded ? { superseded: true } : { superseded: undefined }),
+          };
+        } else {
+          nextEntries.push({
+            key: `followup:${itemKey}`,
+            task,
+            ...(superseded ? { superseded: true } : {}),
+            followups: 1,
+          });
+        }
+        out[out.length - 1] = { ...prev, delegations: nextEntries };
+        return;
+      }
+      const groupId = `followup:${itemKey}`;
+      out.push({
+        kind: "delegations",
+        key: `delegations:${groupId}`,
+        groupId,
+        delegations: [
+          {
+            key: groupId,
+            task,
+            ...(superseded ? { superseded: true } : {}),
+            followups: 1,
+          },
+        ],
+      });
+    };
+
+    flatPos = 0;
     for (let i = 0; i < ep.body.length; i++) {
       const row = ep.body[i]!;
       const hasLaterWork = ep.body.slice(i + 1).some(isSubstantiveWorkRow);
@@ -622,9 +996,45 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         if (!abnormal && (hasActiveTask || hasLaterWork || hasActiveTurn)) continue;
       }
       if (row.kind === "task") {
-        const superseded = isTaskSuperseded(row.task);
+        const pos = flatPos++;
+        const superseded = lastFlatPosForTask.get(row.task.id) !== pos || isTaskSuperseded(row.task);
         out.push(superseded ? { ...row, superseded: true } : row);
         continue;
+      }
+      if (row.kind === "item") {
+        const task = resolveFollowupTask(row);
+        if (task) {
+          const pos = flatPos++;
+          emitFlatFollowup(task, row.key, pos);
+          const tid = rowTurnId(row);
+          if (tid && !hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) emitSnapshot(tid);
+          continue;
+        }
+      }
+      if (row.kind === "tools") {
+        const hasFollowupInTools = row.rows.some((inner) => resolveFollowupTask(inner) !== null);
+        if (hasFollowupInTools) {
+          let pendingSlice: ItemRow[] = [];
+          const flushSlice = () => {
+            if (pendingSlice.length === 0) return;
+            out.push(...groupTools(pendingSlice));
+            pendingSlice = [];
+          };
+          for (const inner of row.rows) {
+            const task = resolveFollowupTask(inner);
+            if (task) {
+              flushSlice();
+              const pos = flatPos++;
+              emitFlatFollowup(task, inner.key, pos);
+            } else {
+              pendingSlice.push(inner);
+            }
+          }
+          flushSlice();
+          const tid = rowTurnId(row);
+          if (tid && !hasTurnEndRow.has(tid) && lastNonEndIndexByTurn.get(tid) === i) emitSnapshot(tid);
+          continue;
+        }
       }
       out.push(row);
       const tid = rowTurnId(row);
@@ -668,54 +1078,153 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const trailingRows = splitIdx >= 0 ? ep.body.slice(splitIdx) : [];
 
   const hasDelegationContext = epTasks.length > 0 || ep.startedByWake || ep.followupTaskIds.size > 0 || hasActiveTask;
-  const steps: EpisodeStep[] = [];
-  const allCalls: ToolRow[] = [];
-  const images: ResourceRef[] = [];
-  const innerKeys: string[] = [];
-  const outsideBefore: ConversationRow[] = [];
-  let hasStreamingCommentary = false;
-  const outsideAfter: ConversationRow[] = [];
 
-  // Count per-task follow-ups inside this episode's work rows so same-episode follow-ups collapse into one row
-  // with an accurate `续接 N 次` count, and follow-up-only episodes still surface the delegated task persistently.
-  const followupCounts = new Map<string, number>();
-  for (const row of workRows) {
-    for (const fid of followupTaskIdsOf(row, ctx.tasksById)) {
-      followupCounts.set(fid, (followupCounts.get(fid) ?? 0) + 1);
+  // Build alternating chronological timeline pieces: WorkChunks separated by DelegationWaves.
+  const pieces: TimelinePiece[] = [];
+  const lastWaveIdxForTask = new Map<string, number>();
+  // Track silent/skipped turns (`wake`, clean `task_status`/`capabilities`) so existing work chunks account for
+  // their duration and checklists stay anchored to their chronological wave slot without creating empty fold bars (`M4`).
+  const pendingSilentTurns = new Set<string>();
+  const turnLastPieceIdx = new Map<string, number>();
+
+  const noteTurnPiece = (turnId: string | null) => {
+    if (turnId !== null) turnLastPieceIdx.set(turnId, pieces.length - 1);
+  };
+
+  const recordSilentTurn = (turnId: string | null) => {
+    if (turnId === null) return;
+    noteTurnPiece(turnId);
+    const last = pieces.at(-1);
+    if (last?.kind === "work") last.turnIds.add(turnId);
+    else pendingSilentTurns.add(turnId);
+  };
+
+  const ensureWorkChunk = (): WorkChunk => {
+    const last = pieces.at(-1);
+    if (last?.kind === "work") return last;
+    const chunk = makeWorkChunk(last?.kind === "wave" ? last.stableId : null);
+    for (const tid of pendingSilentTurns) chunk.turnIds.add(tid);
+    pendingSilentTurns.clear();
+    pieces.push(chunk);
+    return chunk;
+  };
+
+  const makeWaveStableId = (taskId: string, sourceKind: DelegationWaveEntry["sourceKind"], itemKey: string): string => {
+    if (sourceKind === "task") return `task:${taskId}`;
+    if (sourceKind === "followup") return `followup:${itemKey}`;
+    return `${ep.episodeId}:active:${taskId}`;
+  };
+
+  const recordWaveEntry = (
+    task: Task,
+    sourceKind: DelegationWaveEntry["sourceKind"],
+    itemKey: string,
+    launchTurnId: string | null,
+    boundaryAt: number | null,
+  ) => {
+    pendingSilentTurns.clear();
+    const last = pieces.at(-1);
+    let wave: DelegationWave;
+    let waveIdx: number;
+    if (last?.kind === "wave") {
+      wave = last;
+      waveIdx = pieces.length - 1;
+      const existing = wave.entries.find((e) => e.task.id === task.id);
+      if (existing) {
+        if (sourceKind === "followup") existing.followups += 1;
+        else if (sourceKind === "task" && existing.sourceKind === "active") {
+          existing.key = `task:${task.id}`;
+          existing.sourceKind = "task";
+        }
+      } else {
+        wave.entries.push({
+          key: makeDelegationEntryKey(task.id, sourceKind, itemKey),
+          task,
+          followups: sourceKind === "followup" ? 1 : 0,
+          sourceKind,
+        });
+      }
+    } else {
+      const key = makeDelegationEntryKey(task.id, sourceKind, itemKey);
+      wave = {
+        kind: "wave",
+        stableId: makeWaveStableId(task.id, sourceKind, itemKey),
+        entries: [
+          {
+            key,
+            task,
+            followups: sourceKind === "followup" ? 1 : 0,
+            sourceKind,
+          },
+        ],
+        turnIds: new Set(),
+        startBoundaryAt: null,
+        endBoundaryAt: null,
+        settledApprovals: [],
+      };
+      waveIdx = pieces.length;
+      pieces.push(wave);
+    }
+    if (launchTurnId !== null) wave.turnIds.add(launchTurnId);
+    if (boundaryAt !== null && Number.isFinite(boundaryAt)) {
+      wave.startBoundaryAt = wave.startBoundaryAt === null ? boundaryAt : Math.min(wave.startBoundaryAt, boundaryAt);
+      wave.endBoundaryAt = wave.endBoundaryAt === null ? boundaryAt : Math.max(wave.endBoundaryAt, boundaryAt);
+    }
+    lastWaveIdxForTask.set(task.id, waveIdx);
+    noteTurnPiece(launchTurnId);
+  };
+
+  // For paginated partial episodes whose active delegations live on an unloaded older page, place those
+  // fallback active rows chronologically BEFORE the loaded work rows (without adding `task:` keys so
+  // `locateTask` still loads older pages).
+  if (!settled && activeEpisodeTasks.length > 0) {
+    const seenInWorkRows = new Set<string>();
+    for (const row of workRows) {
+      if (row.kind === "task") seenInWorkRows.add(row.task.id);
+      else {
+        for (const fid of followupTaskIdsOf(row, ctx.tasksById)) seenInWorkRows.add(fid);
+      }
+    }
+    for (const task of activeEpisodeTasks) {
+      if (seenInWorkRows.has(task.id)) continue;
+      recordWaveEntry(task, "active", task.id, null, null);
     }
   }
-  const delegations: EpisodeDelegation[] = [];
-  const seenDelegationIds = new Set<string>();
-  const recordDelegation = (task: Task, key: string, superseded: boolean) => {
-    if (seenDelegationIds.has(task.id)) return;
-    seenDelegationIds.add(task.id);
-    delegations.push({
-      key,
-      task,
-      ...(superseded ? { superseded: true } : {}),
-      followups: followupCounts.get(task.id) ?? 0,
-    });
-  };
-  const recordFollowupDelegations = (row: ConversationRow) => {
-    for (const fid of followupTaskIdsOf(row, ctx.tasksById)) {
-      if (seenDelegationIds.has(fid)) continue;
-      const task = ctx.tasksById.get(fid);
-      if (!task) continue;
-      const superseded = lastOwner.get(task.id) !== epIndex;
-      recordDelegation(task, `followup:${task.id}`, superseded);
-    }
+
+  let currentTurnId: string | null = epTurns[0]?.id ?? null;
+  const noteTurn = (turnId: string | null) => {
+    if (turnId !== null) currentTurnId = turnId;
   };
 
-  const appendToolRow = (toolRow: ToolRow) => {
-    if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) return;
-    // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
-    if (!collapsed && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
-      outsideAfter.push(toolRow);
+  const handleToolRow = (toolRow: ToolRow) => {
+    noteTurn(toolRow.item.turnId);
+    // Non-failed `task_followup` / `task_continue` targeting a known task acts as a chronological delegation wave
+    // milestone rather than a redundant nested tool step (failed/unknown/resource-bearing calls stay visible as tools).
+    if (!toolRow.item.resources?.length) {
+      const fids = followupTaskIdsOf(toolRow, ctx.tasksById);
+      const resolved = fids.map((id) => ctx.tasksById.get(id)).filter((task): task is Task => task !== undefined);
+      if (resolved.length > 0) {
+        for (const task of resolved) {
+          recordWaveEntry(task, "followup", toolRow.key, toolRow.item.turnId, toolRow.item.createdAt);
+        }
+        return;
+      }
+    }
+    if (isSilentDelegationNoise(toolRow, hasDelegationContext, ep, ctx)) {
+      recordSilentTurn(toolRow.item.turnId);
       return;
     }
-    allCalls.push(toolRow);
-    if (collapsed && toolRow.item.resources?.length) images.push(...toolRow.item.resources);
-    steps.push({
+    const chunk = ensureWorkChunk();
+    chunk.turnIds.add(toolRow.item.turnId);
+    noteTurnPiece(toolRow.item.turnId);
+    // While live, completed tools with screenshots stay directly visible outside the single-line activity bar.
+    if (!collapsed && !toolRunning(toolRow.item, toolRow.approval) && toolRow.item.resources?.length) {
+      chunk.outsideAfter.push(toolRow);
+      return;
+    }
+    chunk.allCalls.push(toolRow);
+    if (collapsed && toolRow.item.resources?.length) chunk.images.push(...toolRow.item.resources);
+    chunk.steps.push({
       kind: "tool",
       key: toolRow.key,
       item: toolRow.item,
@@ -723,104 +1232,145 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       approval: toolRow.approval,
       ...(isNativeAgentTool(toolRow.item.tool) ? { nativeAgent: true } : {}),
     });
-    innerKeys.push(toolRow.key);
+    chunk.innerKeys.push(toolRow.key);
   };
 
   for (const row of workRows) {
     switch (row.kind) {
       case "turnEnd":
+        noteTurn(row.turn.id);
+        noteTurnPiece(row.turn.id);
         // Benign intermediate turnEnds are superseded by the episode's live indicator or final reply TurnEnd.
         continue;
       case "live": {
+        noteTurn(row.live.turnId);
+        const chunk = ensureWorkChunk();
+        chunk.turnIds.add(row.live.turnId);
+        noteTurnPiece(row.live.turnId);
         if (row.live.kind === "reasoning") {
-          steps.push({ kind: "live_reasoning", key: row.key, live: row.live });
-          innerKeys.push(row.key);
+          chunk.steps.push({ kind: "live_reasoning", key: row.key, live: row.live });
+          chunk.innerKeys.push(row.key);
         } else if (row.live.kind === "assistant_message") {
           // While working, process commentary streams visibly above the live activity line; folds once settled.
-          outsideBefore.push(row);
-          hasStreamingCommentary = true;
+          chunk.outsideBefore.push(row);
+          chunk.hasStreamingCommentary = true;
         }
         continue;
       }
       case "item": {
         const item = row.item;
+        noteTurn(item.turnId);
         if (item.kind === "user_message" && item.origin === "system" && item.taskId !== null) {
-          // Wake-up for a task already displayed or followed up inside this episode is superseded by that step.
-          if (ep.taskIds.has(item.taskId)) continue;
-          steps.push({ kind: "wake", key: row.key, item });
-          innerKeys.push(row.key);
+          // Wake-up for a task already displayed or followed up inside this episode is superseded by that wave.
+          if (ep.taskIds.has(item.taskId)) {
+            recordSilentTurn(item.turnId);
+            continue;
+          }
+          const chunk = ensureWorkChunk();
+          chunk.turnIds.add(item.turnId);
+          noteTurnPiece(item.turnId);
+          chunk.steps.push({ kind: "wake", key: row.key, item });
+          chunk.innerKeys.push(row.key);
           continue;
         }
         if (item.kind === "assistant_message") {
+          const chunk = ensureWorkChunk();
+          chunk.turnIds.add(item.turnId);
+          noteTurnPiece(item.turnId);
           if (settled || (foldedEnded && tailAssistantIdx >= 0)) {
-            steps.push({ kind: "commentary", key: row.key, item });
-            innerKeys.push(row.key);
+            chunk.steps.push({ kind: "commentary", key: row.key, item });
+            chunk.innerKeys.push(row.key);
           } else {
             // While working, or when an abnormal turn stopped without a trailing reply, keep recorded commentary
-            // visible above the EpisodeRow so text the user may have stopped on never disappears into the fold.
-            outsideBefore.push({ ...row, commentary: true, end: undefined });
+            // visible above its work section so text the user may have stopped on never disappears into the fold.
+            chunk.outsideBefore.push({ ...row, commentary: true, end: undefined });
           }
           continue;
         }
         if (item.kind === "reasoning") {
-          steps.push({ kind: "reasoning", key: row.key, item });
-          innerKeys.push(row.key);
+          const chunk = ensureWorkChunk();
+          chunk.turnIds.add(item.turnId);
+          noteTurnPiece(item.turnId);
+          chunk.steps.push({ kind: "reasoning", key: row.key, item });
+          chunk.innerKeys.push(row.key);
           continue;
         }
         if (item.kind === "tool_call") {
-          recordFollowupDelegations(row);
-          appendToolRow(row as ToolRow);
+          handleToolRow(row as ToolRow);
           continue;
         }
         continue;
       }
       case "tools": {
-        recordFollowupDelegations(row);
-        // Flatten any tool batch into direct single-level steps (zero nested ToolGroups in both live and settled).
+        // Flatten any tool batch into direct single-level steps (splitting at follow-up waves if interleaved).
         for (const inner of row.rows) {
           if (inner.item.kind === "reasoning") {
-            steps.push({ kind: "reasoning", key: inner.key, item: inner.item });
-            innerKeys.push(inner.key);
+            noteTurn(inner.item.turnId);
+            const chunk = ensureWorkChunk();
+            chunk.turnIds.add(inner.item.turnId);
+            noteTurnPiece(inner.item.turnId);
+            chunk.steps.push({ kind: "reasoning", key: inner.key, item: inner.item });
+            chunk.innerKeys.push(inner.key);
           } else if (inner.item.kind === "tool_call") {
-            appendToolRow(inner as ToolRow);
+            handleToolRow(inner as ToolRow);
           }
         }
         continue;
       }
       case "task": {
-        // When a later episode followed up this task, live status/workMs belong to that later generation.
-        const superseded = isTaskSuperseded(row.task);
-        // Keep the delegation persistently visible between the work fold and the answer across live -> settled
-        // (Scheme A), while retaining a calm chronological launch record inside `steps` for expanded timelines.
-        recordDelegation(row.task, row.key, superseded);
-        steps.push({ kind: "task", key: row.key, task: row.task, ...(superseded ? { superseded: true } : {}) });
-        innerKeys.push(row.key);
+        recordWaveEntry(row.task, "task", row.key, currentTurnId, row.task.createdAt);
         continue;
       }
       case "request": {
-        // Pending user requests (approvals, plan confirmation, elicitation, non-blocking input) ALWAYS stay outside below EpisodeRow.
+        noteTurn(row.request.turnId);
+        // Settled `delegation_approval` linked to a task in this episode's delegation waves attaches to its wave
+        // instead of creating a new WorkChunk, so approving one task in a parallel wave never splits the wave or
+        // shifts subsequent work segment keys (`M1`).
+        const linkedTaskId = row.request.status !== "pending" ? requestLinkedTaskId(row.request.request) : null;
+        if (linkedTaskId !== null) {
+          let targetWave: DelegationWave | null = null;
+          for (let w = pieces.length - 1; w >= 0; w--) {
+            const p = pieces[w]!;
+            if (p.kind === "wave" && p.entries.some((e) => e.task.id === linkedTaskId)) {
+              targetWave = p;
+              break;
+            }
+          }
+          if (targetWave) {
+            targetWave.settledApprovals.push(row.request);
+            continue;
+          }
+        }
+        const chunk = ensureWorkChunk();
+        if (row.request.turnId !== null) chunk.turnIds.add(row.request.turnId);
+        noteTurnPiece(row.request.turnId);
+        // Pending user requests (approvals, plan confirmation, elicitation, non-blocking input) stay outside below.
         if (!settled && row.request.status === "pending") {
-          outsideAfter.push(row);
+          chunk.outsideAfter.push(row);
           continue;
         }
-        // Settled `user_input` stays visible ABOVE the active EpisodeRow for immediate confirmation, then folds once ended.
+        // Settled `user_input` stays visible ABOVE the active work section for immediate confirmation, then folds.
         if (!collapsed && requestActiveSettledPlacement(row.request) === "visible_outside") {
-          outsideBefore.push(row);
+          chunk.outsideBefore.push(row);
           continue;
         }
-        steps.push({ kind: "request", key: row.key, request: row.request });
-        innerKeys.push(row.key);
+        chunk.steps.push({ kind: "request", key: row.key, request: row.request });
+        chunk.innerKeys.push(row.key);
         continue;
       }
       case "switch": {
-        steps.push({
+        noteTurn(row.turn.id);
+        const chunk = ensureWorkChunk();
+        chunk.turnIds.add(row.turn.id);
+        noteTurnPiece(row.turn.id);
+        chunk.steps.push({
           kind: "switch",
           key: row.key,
           turn: row.turn,
           from: row.from,
           otherConversation: row.otherConversation,
         });
-        innerKeys.push(row.key);
+        chunk.innerKeys.push(row.key);
         continue;
       }
       default:
@@ -828,55 +1378,94 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
-  // For paginated partial episodes whose running/pending delegations were created on an unloaded older page,
-  // still surface those active tasks persistently (without adding to `innerKeys` so locateTask still loads older pages).
-  if (!settled) {
-    for (const task of activeEpisodeTasks) {
-      if (seenDelegationIds.has(task.id)) continue;
-      recordDelegation(task, `active:${task.id}`, false);
+  // Record trailing turn positions (e.g. final reply in a silent wake turn) so existing trailing work chunks
+  // include that turn's active time and checklists stay in their chronological post-wave slot (`M4`).
+  for (const row of trailingRows) {
+    const tid = rowTurnId(row);
+    if (tid === null) continue;
+    noteTurnPiece(tid);
+    const lastPiece = pieces.at(-1);
+    if (lastPiece?.kind === "work" && ep.turnIds.has(tid)) {
+      lastPiece.turnIds.add(tid);
     }
   }
 
-  // Only attribute terminal task denials/interruptions to the task's latest owning episode (created or followed up).
-  const ownedTaskMap = new Map<string, Task>();
-  for (const t of epTasks) if (lastOwner.get(t.id) === epIndex) ownedTaskMap.set(t.id, t);
-  for (const fid of ep.followupTaskIds) {
-    if (lastOwner.get(fid) !== epIndex || ownedTaskMap.has(fid)) continue;
-    const t = ctx.tasksById.get(fid);
-    if (t) ownedTaskMap.set(t.id, t);
-  }
-  const outcomes = aggregateOutcomes(allCalls, [...ownedTaskMap.values()]);
+  const hasWaves = pieces.some((p) => p.kind === "wave");
 
-  if (collapsed) {
-    // Ended abnormal / silent episodes without non-task work (e.g. delegation-only, checklist-only, or pure-text
-    // interrupted turns) keep flat output so we never wrap a lone delegation or empty work section in a fold bar.
-    if (foldedEnded && !steps.some((s) => s.kind !== "task")) {
-      emitFlatFallback();
-      return;
-    }
+  // Fast path: non-delegated episodes keep a single merged `episode:${ep.episodeId}` row with total turn duration.
+  if (!hasWaves) {
+    const single = pieces[0]?.kind === "work" ? pieces[0] : makeWorkChunk(null);
+    const outcomes = aggregateOutcomes(single.allCalls);
 
-    for (const task of ownedTaskMap.values())
-      for (const ref of task.resources ?? []) if (ref.mime.startsWith("image/")) images.push(ref);
-    const embedded = new Set<string>();
-    for (const row of trailingRows) {
-      if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
-      const item = row.item;
-      for (const [index, ref] of (item.resources ?? []).entries()) {
-        if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
+    if (collapsed) {
+      if (foldedEnded && single.steps.length === 0) {
+        emitFlatFallback();
+        return;
       }
-    }
-    const remaining = images.filter((ref) => {
-      const key = imageIdentityOf(ref);
-      if (embedded.has(key)) return false;
-      embedded.add(key);
-      return true;
-    });
 
-    if (foldedEnded) {
-      for (const row of outsideBefore) out.push(row);
-      const durationMs = computeEpisodeDurationMs(ep, epTurns, epTasks, ctx);
-      const summary =
-        durationMs !== undefined ? formatWorkedLabel(durationMs) : steps.length > 0 ? summarizeEpisode(steps) : "";
+      const embedded = new Set<string>();
+      for (const row of trailingRows) {
+        if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
+        const item = row.item;
+        for (const [index, ref] of (item.resources ?? []).entries()) {
+          if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
+        }
+      }
+      const remaining = single.images.filter((ref) => {
+        const key = imageIdentityOf(ref);
+        if (embedded.has(key)) return false;
+        embedded.add(key);
+        return true;
+      });
+
+      if (foldedEnded) {
+        for (const row of single.outsideBefore) out.push(row);
+        const durationMs = computeEpisodeDurationMs(ep, epTurns);
+        const summary =
+          durationMs !== undefined
+            ? formatWorkedLabel(durationMs)
+            : single.steps.length > 0
+              ? summarizeEpisode(single.steps)
+              : "";
+        out.push({
+          kind: "episode",
+          key: `episode:${ep.episodeId}`,
+          episodeId: ep.episodeId,
+          live: false,
+          spinning: false,
+          summary,
+          outcomes,
+          steps: single.steps,
+          images: remaining,
+          innerKeys: single.innerKeys,
+        });
+        for (const row of single.outsideAfter) out.push(row);
+        for (const turn of endedChecklistTurns) out.push(makeChecklistSnapshotRow(turn));
+        for (const row of trailingRows) {
+          if (row.kind === "turnEnd" && !isAbnormalTurnEnd(row.turn) && hasActiveTask) continue;
+          if (row.kind === "item" && row.item.kind === "assistant_message" && row.item.phase === "commentary") {
+            out.push({ ...row, commentary: true });
+            continue;
+          }
+          out.push(row);
+        }
+        return;
+      }
+
+      const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
+      if (single.steps.length === 0 && settledChecklists.length === 0) {
+        for (const row of trailingRows) out.push(row);
+        return;
+      }
+      const durationMs = computeEpisodeDurationMs(ep, epTurns);
+      const baseSummary =
+        durationMs !== undefined
+          ? formatWorkedLabel(durationMs)
+          : single.steps.length > 0
+            ? summarizeEpisode(single.steps)
+            : "";
+      const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
+      const summary = baseSummary || (annotation?.suffix ?? "");
       out.push({
         kind: "episode",
         key: `episode:${ep.episodeId}`,
@@ -885,12 +1474,264 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         spinning: false,
         summary,
         outcomes,
-        steps,
-        ...(delegations.length > 0 ? { delegations } : {}),
+        steps: single.steps,
         images: remaining,
-        innerKeys,
+        innerKeys: single.innerKeys,
+        ...(settledChecklists.length > 0
+          ? {
+              checklists: settledChecklists,
+              ...(annotation && annotation.failedCount > 0 ? { checklistFailed: annotation.failedCount } : {}),
+            }
+          : {}),
       });
-      for (const row of outsideAfter) out.push(row);
+      for (const row of trailingRows) out.push(row);
+      return;
+    }
+
+    const liveActivity = projectLiveEpisodeActivity(single.steps, {
+      hasActivelyRunningTurn,
+      runningTaskCount,
+      pendingTaskCount,
+      hasStreamingReply: trailingRows.length > 0,
+      hasStreamingCommentary: single.hasStreamingCommentary,
+      hasPendingRequest: hasPending,
+      pendingApprovalTools,
+      fallbackSummary: () => summarizeEpisode(single.steps),
+      labelOptions: ctx.labelOptions,
+    });
+
+    for (const row of single.outsideBefore) out.push(row);
+    if (single.steps.length > 0 || liveActivity.spinning) {
+      out.push({
+        kind: "episode",
+        key: `episode:${ep.episodeId}`,
+        episodeId: ep.episodeId,
+        live: true,
+        spinning: liveActivity.spinning,
+        summary: liveActivity.headline,
+        liveActivity,
+        outcomes,
+        steps: single.steps,
+        images: [],
+        innerKeys: single.innerKeys,
+      });
+    }
+    for (const row of single.outsideAfter) out.push(row);
+    for (const row of trailingRows) {
+      if (row.kind === "turnEnd") continue;
+      out.push(row);
+    }
+    return;
+  }
+
+  // Chronological delegation-segmented episode: work segments and delegation waves interleave strictly top-to-bottom.
+  // Delegation-only abnormal turns (not steered-ended) stay flat (`M2`), while cross-episode follow-up failures
+  // still preserve their delegation wave inside `emitFlatFallback()` (`M6`).
+  if (foldedEnded && !steeredDelegatedEnded && !pieces.some((p) => p.kind === "work" && p.steps.length > 0)) {
+    emitFlatFallback();
+    return;
+  }
+
+  // Attach settled `delegation_approval` records cleanly without splitting parallel waves (`M1`):
+  // - If a post-wave work fold with visible steps immediately follows, prepend the records inside its expanded
+  //   steps (preserving full decision/permission/task history without cluttering collapsed rows).
+  // - Otherwise keep non-clean (denied/cancelled/expired/delivery-error) or repeated approval cards directly on the
+  //   delegation wave so historical approval decisions are never lost.
+  const waveInlineApprovals = new Map<number, RuntimeRequestRecord[]>();
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]!;
+    if (piece.kind !== "wave" || piece.settledApprovals.length === 0) continue;
+    const next = pieces[i + 1];
+    if (next?.kind === "work" && next.steps.length > 0) {
+      const prependedSteps: EpisodeStep[] = piece.settledApprovals.map((request) => ({
+        kind: "request",
+        key: request.id,
+        request,
+      }));
+      next.steps.unshift(...prependedSteps);
+      next.innerKeys.unshift(...piece.settledApprovals.map((request) => request.id));
+    } else {
+      const countByTask = new Map<string, number>();
+      for (const rec of piece.settledApprovals) {
+        const tid = requestLinkedTaskId(rec.request);
+        if (tid !== null) countByTask.set(tid, (countByTask.get(tid) ?? 0) + 1);
+      }
+      const retained = piece.settledApprovals.filter((rec) => {
+        const tid = requestLinkedTaskId(rec.request);
+        return !isCleanDelegationApproval(rec) || (tid !== null && (countByTask.get(tid) ?? 0) > 1);
+      });
+      if (retained.length > 0) waveInlineApprovals.set(i, retained);
+    }
+  }
+
+  const workSegmentId = (chunk: WorkChunk): string =>
+    chunk.precedingWaveAnchor === null ? ep.episodeId : `after:${chunk.precedingWaveAnchor}`;
+
+  const embedded = new Set<string>();
+  if (collapsed) {
+    for (const row of trailingRows) {
+      if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
+      const item = row.item;
+      for (const [index, ref] of (item.resources ?? []).entries()) {
+        if (item.embeddedAssets?.includes(index)) embedded.add(imageIdentityOf(ref));
+      }
+    }
+  }
+  // Collapsed-surface deduplication: prevents repeating identical thumbnails across collapsed work folds,
+  // delegation waves, and embedded final-reply images while leaving expanded `ToolCallRow` attachments intact.
+  const dedupImages = (refs: readonly ResourceRef[]): ResourceRef[] =>
+    refs.filter((ref) => {
+      const key = imageIdentityOf(ref);
+      if (embedded.has(key)) return false;
+      embedded.add(key);
+      return true;
+    });
+
+  const emitWave = (wave: DelegationWave, pieceIdx: number) => {
+    const waveImagesRaw: ResourceRef[] = [];
+    const delegations: EpisodeDelegation[] = wave.entries.map((entry) => {
+      const owner = lastOwner.get(entry.task.id);
+      const superseded =
+        lastWaveIdxForTask.get(entry.task.id) !== pieceIdx ||
+        (entry.sourceKind === "active"
+          ? owner !== undefined && owner !== epIndex
+          : owner !== epIndex ||
+            (entry.task.generation > 1 && entry.task.status !== "cancelled" && !ep.followupTaskIds.has(entry.task.id)));
+      if (collapsed && !superseded) {
+        for (const ref of entry.task.resources ?? []) {
+          if (ref.mime.startsWith("image/")) waveImagesRaw.push(ref);
+        }
+      }
+      return {
+        key: entry.key,
+        task: entry.task,
+        ...(superseded ? { superseded: true } : {}),
+        followups: entry.followups,
+      };
+    });
+    const waveImages = collapsed ? dedupImages(waveImagesRaw) : [];
+    const approvals = waveInlineApprovals.get(pieceIdx) ?? [];
+    out.push({
+      kind: "delegations",
+      key: `delegations:${wave.stableId}`,
+      groupId: wave.stableId,
+      delegations,
+      ...(waveImages.length > 0 ? { images: waveImages } : {}),
+      ...(approvals.length > 0 ? { approvals } : {}),
+    });
+  };
+
+  if (collapsed) {
+    // Assign each settled checklist strictly within its own chronological wave slot (never crossing backwards
+    // across a delegation wave into an earlier work chunk, `M4`).
+    const checklistsByPiece = new Map<number, TurnChecklist[]>();
+    const slotChecklistTurns = new Map<number, Turn[]>();
+    if (settled && endedChecklistTurns.length > 0) {
+      for (const turn of endedChecklistTurns) {
+        let targetIdx = -1;
+        for (let i = pieces.length - 1; i >= 0; i--) {
+          const p = pieces[i]!;
+          if (p.kind === "work" && p.steps.length > 0 && p.turnIds.has(turn.id)) {
+            targetIdx = i;
+            break;
+          }
+        }
+        if (targetIdx < 0) {
+          const anchor = Math.min(turnLastPieceIdx.get(turn.id) ?? pieces.length - 1, pieces.length - 1);
+          let waveBefore = -1;
+          for (let i = anchor; i >= 0; i--) {
+            const p = pieces[i]!;
+            if (p.kind === "wave") {
+              waveBefore = i;
+              break;
+            }
+            if (p.kind === "work" && p.steps.length > 0) {
+              targetIdx = i;
+              break;
+            }
+          }
+          if (targetIdx < 0) {
+            const list = slotChecklistTurns.get(waveBefore);
+            if (list) list.push(turn);
+            else slotChecklistTurns.set(waveBefore, [turn]);
+            continue;
+          }
+        }
+        const list = checklistsByPiece.get(targetIdx);
+        if (list) list.push(turn.checklist!);
+        else checklistsByPiece.set(targetIdx, [turn.checklist!]);
+      }
+    }
+
+    const emitSlotChecklistRow = (waveIdx: number) => {
+      const slotTurns = slotChecklistTurns.get(waveIdx);
+      if (!slotTurns || slotTurns.length === 0) return;
+      const checklists = slotTurns.map((t) => t.checklist!);
+      const annotation = episodeChecklistAnnotation(checklists);
+      const durationMs = computeEpisodeDurationMs(ep, slotTurns);
+      const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : (annotation?.suffix ?? "");
+      const wave = waveIdx >= 0 ? (pieces[waveIdx] as DelegationWave) : null;
+      const segId = wave ? `after:${wave.stableId}` : ep.episodeId;
+      out.push({
+        kind: "episode",
+        key: `episode:${segId}`,
+        episodeId: segId,
+        live: false,
+        spinning: false,
+        summary,
+        outcomes: [],
+        steps: [],
+        images: [],
+        innerKeys: [],
+        checklists,
+        ...(annotation && annotation.failedCount > 0 ? { checklistFailed: annotation.failedCount } : {}),
+      });
+    };
+
+    emitSlotChecklistRow(-1);
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i]!;
+      if (piece.kind === "wave") {
+        emitWave(piece, i);
+        emitSlotChecklistRow(i);
+        continue;
+      }
+      for (const row of piece.outsideBefore) out.push(row);
+      const chunkChecklists = checklistsByPiece.get(i) ?? [];
+      if (piece.steps.length > 0 || chunkChecklists.length > 0) {
+        const durationMs = computeChunkDurationMs(ep, pieces, i, state);
+        const baseSummary =
+          durationMs !== undefined
+            ? formatWorkedLabel(durationMs)
+            : piece.steps.length > 0
+              ? summarizeEpisode(piece.steps)
+              : "";
+        const annotation = chunkChecklists.length > 0 ? episodeChecklistAnnotation(chunkChecklists) : null;
+        const summary = baseSummary || (annotation?.suffix ?? "");
+        const segId = workSegmentId(piece);
+        out.push({
+          kind: "episode",
+          key: `episode:${segId}`,
+          episodeId: segId,
+          live: false,
+          spinning: false,
+          summary,
+          outcomes: aggregateOutcomes(piece.allCalls),
+          steps: piece.steps,
+          images: dedupImages(piece.images),
+          innerKeys: piece.innerKeys,
+          ...(chunkChecklists.length > 0
+            ? {
+                checklists: chunkChecklists,
+                ...(annotation && annotation.failedCount > 0 ? { checklistFailed: annotation.failedCount } : {}),
+              }
+            : {}),
+        });
+      }
+      for (const row of piece.outsideAfter) out.push(row);
+    }
+
+    if (foldedEnded) {
       for (const turn of endedChecklistTurns) out.push(makeChecklistSnapshotRow(turn));
       for (const row of trailingRows) {
         if (row.kind === "turnEnd" && !isAbnormalTurnEnd(row.turn) && hasActiveTask) continue;
@@ -900,81 +1741,146 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         }
         out.push(row);
       }
-      return;
-    }
-
-    const settledChecklists = endedChecklistTurns.map((t) => t.checklist!);
-    // Pure text reply with no work, no delegations, and no checklist (or wake-up episode with only silent status poll): emit zero fold bar!
-    if (steps.length === 0 && settledChecklists.length === 0 && delegations.length === 0) {
+    } else {
       for (const row of trailingRows) out.push(row);
-      return;
     }
-    const durationMs = computeEpisodeDurationMs(ep, epTurns, epTasks, ctx);
-    const baseSummary =
-      durationMs !== undefined ? formatWorkedLabel(durationMs) : steps.length > 0 ? summarizeEpisode(steps) : "";
-    const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
-    // Keep the collapsed work header concise (`用时 xx 秒`) without appending `，步骤 X/Y` counts;
-    // only fall back to the checklist label when neither duration nor work steps exist.
-    const summary = baseSummary || (annotation?.suffix ?? "");
-    out.push({
-      kind: "episode",
-      key: `episode:${ep.episodeId}`,
-      episodeId: ep.episodeId,
-      live: false,
-      spinning: false,
-      summary,
-      outcomes,
-      steps,
-      ...(delegations.length > 0 ? { delegations } : {}),
-      images: remaining,
-      innerKeys,
-      ...(settledChecklists.length > 0
-        ? {
-            checklists: settledChecklists,
-            ...(annotation && annotation.failedCount > 0 ? { checklistFailed: annotation.failedCount } : {}),
-          }
-        : {}),
-    });
-    for (const row of trailingRows) out.push(row);
     return;
   }
 
-  // Active (in-progress) episode: show process commentary and settled visible requests chronologically above the
-  // structured live activity indicator (Scheme 2: ThinkingOrb vs semantic tool icon + compact 1-3 line action tail
-  // when collapsed), with episode delegations anchored persistently right beneath the work section (Scheme A),
-  // followed by pending requests / image-bearing tools and any streaming/final reply.
-  const liveActivity = projectLiveEpisodeActivity(steps, {
-    hasActivelyRunningTurn,
-    runningTaskCount,
-    pendingTaskCount,
-    hasStreamingReply: trailingRows.length > 0,
-    hasStreamingCommentary,
-    hasPendingRequest: hasPending,
-    pendingApprovalTools,
-    fallbackSummary: () => summarizeEpisode(steps),
-    labelOptions: ctx.labelOptions,
-  });
+  // Active (in-progress) segmented episode: ensure a trailing work frontier exists after the final delegation wave.
+  if (pieces.at(-1)?.kind === "wave") {
+    pieces.push(makeWorkChunk((pieces.at(-1) as DelegationWave).stableId));
+  }
+  const lastIdx = pieces.length - 1;
 
-  for (const row of outsideBefore) out.push(row);
+  const liveChunkIndices: number[] = [];
+  const earlierLive = new Set<number>();
+  for (let i = 0; i < lastIdx; i++) {
+    const piece = pieces[i]!;
+    if (piece.kind !== "work") continue;
+    const isLocalLive =
+      piece.hasStreamingCommentary ||
+      piece.steps.some((s) => s.kind === "live_reasoning" || (s.kind === "tool" && toolRunning(s.item, s.approval)));
+    if (isLocalLive) {
+      earlierLive.add(i);
+      liveChunkIndices.push(i);
+    }
+  }
+  liveChunkIndices.push(lastIdx);
 
-  if (steps.length > 0 || liveActivity.spinning || delegations.length > 0) {
-    out.push({
-      kind: "episode",
-      key: `episode:${ep.episodeId}`,
-      episodeId: ep.episodeId,
-      live: true,
-      spinning: liveActivity.spinning,
-      summary: liveActivity.headline,
-      liveActivity,
-      outcomes,
-      steps,
-      ...(delegations.length > 0 ? { delegations } : {}),
-      images: [],
-      innerKeys,
+  // Match pending tool approvals ONCE globally across all live work chunks (`M5`).
+  const assignedApprovals = assignPendingApprovalsToChunks(pieces, liveChunkIndices, pendingApprovalTools);
+
+  // Project non-trailing live chunks up front so `anyEarlierChunkSpinning` reflects actual post-approval activity (`M5`).
+  const earlierActivity = new Map<number, ReturnType<typeof projectLiveEpisodeActivity>>();
+  let anyEarlierChunkSpinning = false;
+  for (const idx of earlierLive) {
+    const piece = pieces[idx] as WorkChunk;
+    const chunkApprovals = assignedApprovals.get(idx) ?? [];
+    const chunkHasPending =
+      chunkApprovals.length > 0 ||
+      piece.outsideAfter.some((r) => r.kind === "request" && isPendingBlockingRequest(r.request));
+    const liveActivity = projectLiveEpisodeActivity(piece.steps, {
+      hasActivelyRunningTurn,
+      runningTaskCount: 0,
+      pendingTaskCount: 0,
+      hasStreamingReply: false,
+      hasStreamingCommentary: piece.hasStreamingCommentary,
+      hasPendingRequest: chunkHasPending,
+      pendingApprovalTools: chunkApprovals,
+      fallbackSummary: () => summarizeEpisode(piece.steps),
+      labelOptions: ctx.labelOptions,
     });
+    earlierActivity.set(idx, liveActivity);
+    if (liveActivity.spinning) anyEarlierChunkSpinning = true;
   }
 
-  for (const row of outsideAfter) out.push(row);
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]!;
+    if (piece.kind === "wave") {
+      emitWave(piece, i);
+      continue;
+    }
+
+    for (const row of piece.outsideBefore) out.push(row);
+    const segId = workSegmentId(piece);
+    const outcomes = aggregateOutcomes(piece.allCalls);
+
+    if (i < lastIdx) {
+      const liveActivity = earlierActivity.get(i);
+      if (liveActivity) {
+        if (piece.steps.length > 0 || liveActivity.spinning) {
+          out.push({
+            kind: "episode",
+            key: `episode:${segId}`,
+            episodeId: segId,
+            live: true,
+            spinning: liveActivity.spinning,
+            summary: liveActivity.headline,
+            liveActivity,
+            outcomes,
+            steps: piece.steps,
+            images: [],
+            innerKeys: piece.innerKeys,
+          });
+        }
+      } else if (piece.steps.length > 0) {
+        const durationMs = computeChunkDurationMs(ep, pieces, i, state);
+        const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(piece.steps);
+        out.push({
+          kind: "episode",
+          key: `episode:${segId}`,
+          episodeId: segId,
+          live: false,
+          spinning: false,
+          summary,
+          outcomes,
+          steps: piece.steps,
+          images: [],
+          innerKeys: piece.innerKeys,
+        });
+      }
+    } else {
+      const suppressEmptyTrailing =
+        anyEarlierChunkSpinning &&
+        piece.steps.length === 0 &&
+        piece.outsideBefore.length === 0 &&
+        piece.outsideAfter.length === 0 &&
+        trailingRows.length === 0;
+      if (!suppressEmptyTrailing) {
+        const trailingApprovals = assignedApprovals.get(i) ?? [];
+        const liveActivity = projectLiveEpisodeActivity(piece.steps, {
+          hasActivelyRunningTurn,
+          runningTaskCount,
+          pendingTaskCount,
+          hasStreamingReply: trailingRows.length > 0,
+          hasStreamingCommentary: piece.hasStreamingCommentary,
+          hasPendingRequest: hasPending,
+          pendingApprovalTools: trailingApprovals,
+          fallbackSummary: () => summarizeEpisode(piece.steps),
+          labelOptions: ctx.labelOptions,
+        });
+        if (piece.steps.length > 0 || liveActivity.spinning) {
+          out.push({
+            kind: "episode",
+            key: `episode:${segId}`,
+            episodeId: segId,
+            live: true,
+            spinning: liveActivity.spinning,
+            summary: liveActivity.headline,
+            liveActivity,
+            outcomes,
+            steps: piece.steps,
+            images: [],
+            innerKeys: piece.innerKeys,
+          });
+        }
+      }
+    }
+
+    for (const row of piece.outsideAfter) out.push(row);
+  }
+
   for (const row of trailingRows) {
     if (row.kind === "turnEnd") continue;
     out.push(row);
@@ -1153,20 +2059,40 @@ export function foldEpisodes(
   }
   commitEp();
 
-  // Pass 2: index each task's latest owning episode, touch count across episodes, and latest episode per turnId.
+  // Pass 2: index each task's latest owning episode, touch count across episodes, latest episode per turnId,
+  // and unique partial-episode ownership for active tasks on unloaded older pages (`M3`).
   const lastOwner = new Map<string, number>();
   const taskTouchCount = new Map<string, number>();
   const lastTurnEpisode = new Map<string, number>();
+  const partialEpisodes: Array<{ idx: number; ep: RawEpisode }> = [];
   let episodeCounter = 0;
   for (const seg of segments) {
     if (seg.kind !== "episode") continue;
     const idx = episodeCounter++;
+    if (seg.ep.partialStart) partialEpisodes.push({ idx, ep: seg.ep });
     for (const taskId of seg.ep.taskIds) {
       lastOwner.set(taskId, idx);
       taskTouchCount.set(taskId, (taskTouchCount.get(taskId) ?? 0) + 1);
     }
     for (const turnId of seg.ep.turnIds) {
       lastTurnEpisode.set(turnId, idx);
+    }
+  }
+
+  const partialTaskOwner = new Map<string, number>();
+  if (state.hasMore && state.oldestOrdinal !== null && partialEpisodes.length > 0) {
+    for (const t of tasks) {
+      if (t.requesterThreadId !== state.threadId || !ACTIVE_TASK_SET.has(t.status)) continue;
+      if (lastOwner.has(t.id) || t.ordinal >= state.oldestOrdinal) continue;
+      const byWave = partialEpisodes.find(
+        ({ ep: candidate }) => candidate.waveId === t.waveId || candidate.seenWaveIds.has(t.waveId),
+      );
+      if (byWave) {
+        partialTaskOwner.set(t.id, byWave.idx);
+        continue;
+      }
+      const neutral = partialEpisodes.find(({ ep: candidate }) => candidate.waveId === null) ?? partialEpisodes[0]!;
+      partialTaskOwner.set(t.id, neutral.idx);
     }
   }
 
@@ -1190,6 +2116,7 @@ export function foldEpisodes(
         lastOwner,
         taskTouchCount,
         lastTurnEpisode,
+        partialTaskOwner,
         labelOptions,
       },
       out,

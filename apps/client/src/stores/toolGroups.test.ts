@@ -279,12 +279,25 @@ describe("toolsSummary", () => {
 
   test("summarizes delegations, mixed local operations, and local + delegation combinations concisely", () => {
     assert.equal(toolsSummary([suco("d1", "delegate_task", { title: "a" }).tool]), "1 个委派");
+    // Native subagents stay local steps and are never merged into Suco delegation counts.
     assert.equal(
       toolsSummary([
         suco("d1", "delegate_task", { title: "a" }).tool,
         { kind: "other", name: "spawn_agent", input: {} },
       ]),
-      "2 个委派",
+      "1 步操作，1 个委派",
+    );
+    assert.equal(
+      toolsSummary([{ kind: "other", name: "invoke_subagent", input: {}, category: "agent" }]),
+      "启动子 Agent",
+    );
+    assert.equal(toolsSummary([{ kind: "other", name: "collab_wait", input: {} }]), "等待子 Agent");
+    assert.equal(
+      toolsSummary([
+        { kind: "other", name: "collab_wait", input: {} },
+        { kind: "other", name: "collab_completed", input: {} },
+      ]),
+      "子 Agent",
     );
     const mixedLocal = [
       command("c1"),
@@ -304,7 +317,7 @@ describe("toolsSummary", () => {
       { kind: "other", name: "gemini_delegate", input: {}, category: "agent" } as ToolCall,
     ];
     const line = toolsSummary(localAndDelegate);
-    assert.equal(line, "4 步操作，2 个委派");
+    assert.equal(line, "5 步操作，1 个委派");
     assert.ok(!line.includes("suco") && !line.includes("·"));
   });
 });
@@ -362,7 +375,7 @@ describe("semantic normalized tool grouping", () => {
           category: "agent",
         },
       ]),
-      "3 步操作，1 个委派",
+      "4 步操作",
     );
   });
 });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ROW_DENSITY } from "./density.ts";
 import { toggleFavorite } from "./favoriteModels.ts";
+import { setModelHidden } from "./hiddenModels.ts";
 import { withFallbackLocale } from "./i18n.ts";
 import { FAVORITES_TAB, resolveModelPickerTab } from "./modelPickerTab.ts";
 import { setProviderEffort } from "./providerEfforts.ts";
@@ -53,6 +54,7 @@ test("ordinary device state saves only the touched layout fields and no product 
     collapsedGroups: ["group:g"],
     expandedThreads: ["t"],
     favoriteModels: toggleFavorite(runtime.favoriteModels, "codex", "m"),
+    hiddenModels: setModelHidden(runtime.hiddenModels, "codex", "legacy-m", true),
     providerEfforts: setProviderEffort(runtime.providerEfforts, "codex", "high"),
   };
   const json = JSON.parse(serializeUiState(overrides, state));
@@ -62,6 +64,7 @@ test("ordinary device state saves only the touched layout fields and no product 
     collapsedGroups: ["group:g"],
     expandedThreads: ["t"],
     favoriteModels: [{ provider: "codex", model: "m" }],
+    hiddenModels: [{ provider: "codex", model: "legacy-m" }],
     providerEfforts: { codex: "high" },
   });
   const restored = parseUiState(json, next);

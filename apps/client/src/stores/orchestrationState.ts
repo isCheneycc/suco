@@ -3,6 +3,7 @@
 // rules mirror apps/agent-host/src/orchestration/projector.ts. Thread history (items, finished turns) is paged
 // per thread and lives elsewhere.
 import {
+  type ComposerStash,
   DEFAULT_SETTINGS,
   type FileConflict,
   type Item,
@@ -40,6 +41,8 @@ export interface OrchestrationState {
   readonly settings: Settings;
   /** Parallel edits of one file by two conversations, by `fileConflictKey`. */
   readonly fileConflicts: ReadonlyMap<string, FileConflict>;
+  /** Shared composer stashes across sessions, side chats, and Home, by id. */
+  readonly composerStashes: ReadonlyMap<string, ComposerStash>;
 }
 
 /** A parallel edit's key: the conversation, the other one and the path (which never holds a NUL). */
@@ -58,6 +61,7 @@ export const EMPTY_STATE: OrchestrationState = {
   tasks: new Map(),
   settings: DEFAULT_SETTINGS,
   fileConflicts: new Map(),
+  composerStashes: new Map(),
 };
 
 export function threadWorkspacePath(state: OrchestrationState, threadId: string): string | null {
@@ -94,6 +98,7 @@ export function fromSnapshot(snapshot: OrchestrationSnapshot): OrchestrationStat
     tasks: new Map(snapshot.tasks.map((t) => [t.id, t])),
     settings: snapshot.settings,
     fileConflicts: new Map(snapshot.fileConflicts.map((c) => [fileConflictKey(c), c])),
+    composerStashes: new Map(snapshot.composerStashes.map((s) => [s.id, s])),
   };
 }
 
@@ -436,5 +441,9 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
       }
       return { ...state, fileConflicts: next };
     }
+    case "stash.created":
+      return { ...state, composerStashes: withKey(state.composerStashes, event.payload.stash.id, event.payload.stash) };
+    case "stash.deleted":
+      return { ...state, composerStashes: withKey(state.composerStashes, event.payload.stashId, undefined) };
   }
 }

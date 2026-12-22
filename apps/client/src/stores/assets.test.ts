@@ -121,3 +121,135 @@ test("tilde worktree paths resolve to workspace-relative targets or forward to H
   );
   assert.deepEqual(calls, ["docs/sample.pdf", "~/.suco/worktrees/env/wt1/docs/guide.pdf"]);
 });
+
+test("silently retries transient resource_io_error with bounded backoff without retrying permanent errors", async () => {
+  let attempts = 0;
+  const port = createClientAssets(
+    async ({ targets }) => {
+      attempts++;
+      return targets.map((t) => {
+        if (t === "missing.png") return { kind: "error", reason: "resource_missing" };
+        if (t === "flaky.png" && attempts < 3) return { kind: "error", reason: "resource_io_error" };
+        return { kind: "resolved", ref, mime: ref.mime };
+      });
+    },
+    0,
+    [1, 1],
+  );
+  const [missing, flaky] = await Promise.all([
+    port.resolve({ threadId: "t", raw: "missing.png" }),
+    port.resolve({ threadId: "t", raw: "flaky.png" }),
+  ]);
+  assert.deepEqual(missing, { kind: "error", reason: "resource_missing" });
+  assert.deepEqual(flaky, { kind: "resolved", ref, mime: ref.mime });
+  assert.equal(attempts, 3);
+
+  // Permanent resource_missing alone never triggers a retry
+  let missingCalls = 0;
+  const missingPort = createClientAssets(
+    async ({ targets }) => {
+      missingCalls++;
+      return targets.map(() => ({ kind: "error", reason: "resource_missing" }));
+    },
+    0,
+    [1, 1],
+  );
+  assert.deepEqual(await missingPort.resolve({ threadId: "t", raw: "gone.png" }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  assert.equal(missingCalls, 1);
+
+  // Exhausted transient retries settle honestly to resource_io_error, and clear() cancels pending retry timers
+  let failCalls = 0;
+  const failingPort = createClientAssets(
+    async () => {
+      failCalls++;
+      throw new Error("temporary disconnect");
+    },
+    0,
+    [1, 1],
+  );
+  assert.deepEqual(await failingPort.resolve({ threadId: "t", raw: "broken.png" }), {
+    kind: "error",
+    reason: "resource_io_error",
+  });
+  assert.equal(failCalls, 3);
+
+  let cancelCalls = 0;
+  const cancelPort = createClientAssets(
+    async ({ targets }) => {
+      cancelCalls++;
+      return targets.map(() => ({ kind: "error", reason: "resource_io_error" }));
+    },
+    0,
+    [500],
+  );
+  const pending = cancelPort.resolve({ threadId: "t", raw: "cancelled.png" });
+  await new Promise((r) => setTimeout(r, 20));
+  cancelPort.clear();
+  assert.equal(await pending, null);
+  assert.equal(cancelCalls, 1);
+
+  // Permanent protocol rejections (command_rejected / invalid_params / forbidden) never retry
+  for (const [error, expectedReason] of [
+    [{ code: "command_rejected", reason: "resource_invalid" }, "resource_io_error"],
+    [{ code: "invalid_params", message: "bad target" }, "resource_io_error"],
+    [{ code: "forbidden", message: "denied" }, "outside_scope"],
+  ] as const) {
+    let calls = 0;
+    const permPort = createClientAssets(
+      async () => {
+        calls++;
+        throw error;
+      },
+      0,
+      [1, 1],
+    );
+    assert.deepEqual(await permPort.resolve({ threadId: "t", raw: "perm.png" }), {
+      kind: "error",
+      reason: expectedReason,
+    });
+    assert.equal(calls, 1);
+  }
+
+  // Stale in-flight retry returning an older revision must NOT overwrite a newer cached resolution
+  let callNum = 0;
+  let releaseSlowRetry!: (res: import("@suco/protocol").ResolvedAssetItem[]) => void;
+  const racePort = createClientAssets(
+    async ({ targets }) => {
+      callNum++;
+      if (callNum === 1) return targets.map(() => ({ kind: "error", reason: "resource_io_error" }));
+      if (callNum === 2) {
+        return new Promise((resolve) => {
+          releaseSlowRetry = resolve;
+        });
+      }
+      return targets.map(() => ({
+        kind: "resolved",
+        ref,
+        mime: ref.mime,
+        revision: "new-rev",
+        grant: { ticket: "t-new", expiresAt: Date.now() + 60_000 },
+      }));
+    },
+    0,
+    [1],
+  );
+  const slowPromise = racePort.resolve({ threadId: "t", raw: "live.png" });
+  await new Promise((r) => setTimeout(r, 15));
+  const fastResult = await racePort.resolve({ threadId: "t", raw: "live.png" });
+  assert.equal(fastResult?.kind === "resolved" ? fastResult.revision : null, "new-rev");
+  releaseSlowRetry([
+    {
+      kind: "resolved",
+      ref,
+      mime: ref.mime,
+      revision: "old-rev",
+      grant: { ticket: "t-old", expiresAt: Date.now() + 60_000 },
+    },
+  ]);
+  await slowPromise;
+  const cachedResult = await racePort.resolve({ threadId: "t", raw: "live.png" });
+  assert.equal(cachedResult?.kind === "resolved" ? cachedResult.revision : null, "new-rev");
+});

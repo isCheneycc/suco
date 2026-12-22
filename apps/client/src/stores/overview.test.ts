@@ -10,6 +10,7 @@ import {
   mergeSameModels,
   sameModelKey,
   nativeAgents,
+  orderOverviewAgents,
   participatingModels,
   withDelegatedModels,
   writableScope,
@@ -326,60 +327,674 @@ describe("context usage", () => {
 });
 
 describe("native sub-agents", () => {
-  test("Claude's Task and Codex's spawn_agent, oldest first; other tools left out", () => {
+  test("Codex spawn_agent, Antigravity invoke_subagent, and legacy Task are projected; run_workflow and other tools are left out", () => {
+    const agyTurn = turn("a", 1, {
+      model: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+      appliedEffort: "high",
+      effortSource: "explicit",
+    });
     const s = state(
-      [],
+      [agyTurn],
       [
-        tool("x", 3, "spawn_agent", { prompt: "Check the tests\nthen report", model: "gpt-6-luna" }, "running"),
+        tool(
+          "x",
+          3,
+          "spawn_agent",
+          { prompt: "Check the tests\nthen report", model: "gpt-6-luna", reasoningEffort: "low" },
+          "running",
+        ),
         tool("y", 1, "Task", { description: "Find callers", subagent_type: "Explore", prompt: "…" }),
         tool("z", 2, "Read", { file_path: "a.ts" }),
+        tool("w", 4, "run_workflow", { Description: "Audit pipeline" }),
+        tool("ag1", 5, "invoke_subagent", {
+          TypeName: "self",
+          Role: "Journal Engineer",
+          Prompt: "Implement M2-A",
+          Model: "inherit",
+        }),
+        tool("ag2", 6, "invoke_subagent", {
+          TypeName: "self",
+          Role: "Snapshot Engineer",
+          Prompt: "Implement M2-B",
+          Model: "Gemini Neon (XHigh)",
+        }),
+        tool("ag3", 7, "invoke_subagent", {
+          TypeName: "research",
+          Role: "Chapter Researcher",
+          Prompt: "Find chapters",
+          Model: "flash",
+        }),
       ],
     );
     assert.deepEqual(nativeAgents(s), [
       {
         itemId: "y",
         name: "Find callers",
+        provider: "claude",
+        model: null,
+        effort: null,
         type: "Explore",
+        prompt: "…",
         status: "completed",
         startedAt: 10,
+        lastActivityAt: 15,
         endedAt: 15,
         output: null,
       },
       {
         itemId: "x",
         name: "Check the tests",
+        provider: "codex",
+        model: "gpt-6-luna",
+        effort: "low",
         type: "gpt-6-luna",
+        prompt: "Check the tests\nthen report",
         status: "running",
         startedAt: 30,
+        lastActivityAt: 35,
+        endedAt: null,
+        output: null,
+      },
+      {
+        itemId: "ag1",
+        name: "Journal Engineer",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        effort: "high",
+        type: "self",
+        prompt: "Implement M2-A",
+        status: "launched",
+        noFollowUpStatus: true,
+        startedAt: 50,
+        lastActivityAt: 55,
+        endedAt: null,
+        output: null,
+      },
+      {
+        itemId: "ag2",
+        name: "Snapshot Engineer",
+        provider: "antigravity",
+        model: "Gemini Neon",
+        effort: "xhigh",
+        type: "self",
+        prompt: "Implement M2-B",
+        status: "launched",
+        noFollowUpStatus: true,
+        startedAt: 60,
+        lastActivityAt: 65,
+        endedAt: null,
+        output: null,
+      },
+      {
+        itemId: "ag3",
+        name: "Chapter Researcher",
+        provider: "antigravity",
+        model: "Flash",
+        effort: null,
+        type: "research",
+        prompt: "Find chapters",
+        status: "launched",
+        noFollowUpStatus: true,
+        startedAt: 70,
+        lastActivityAt: 75,
         endedAt: null,
         output: null,
       },
     ]);
   });
+
+  test("Antigravity invoke_subagent supports failed launches and legacy Subagents batch arrays", () => {
+    const failedItem: Item = {
+      id: "ag-fail",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 1,
+      createdAt: 10,
+      updatedAt: 15,
+      kind: "tool_call",
+      tool: {
+        kind: "other",
+        name: "invoke_subagent",
+        input: { Role: "Broken Worker", Prompt: "Run", Model: "Gemini Carbon (Medium)" },
+        category: "agent",
+      },
+      status: "failed",
+      output: "quota exceeded",
+    };
+    const batchItem = tool("ag-batch", 2, "invoke_subagent", {
+      Subagents: [
+        { Role: "Worker A", Prompt: "Do A", Model: "Gemini Neon (High)" },
+        { Role: "Worker B", Prompt: "Do B", Model: "flash_lite" },
+      ],
+    });
+    const list = nativeAgents(state([], [failedItem, batchItem]));
+    assert.deepEqual(
+      list.map((a) => [a.itemId, a.name, a.model, a.effort, a.status, a.endedAt, a.output]),
+      [
+        ["ag-fail", "Broken Worker", "Gemini Carbon", "medium", "failed", 15, "quota exceeded"],
+        ["ag-batch:0", "Worker A", "Gemini Neon", "high", "launched", null, null],
+        ["ag-batch:1", "Worker B", "Flash Lite", null, "launched", null, null],
+      ],
+    );
+  });
+
+  test("orderOverviewAgents pins confirmed running first, then orders remaining by lastActivityAt descending without pinning launched/unknown", () => {
+    const ordered = orderOverviewAgents([
+      {
+        itemId: "old-launched",
+        name: "Old launched",
+        provider: "antigravity",
+        model: "Gemini Neon",
+        effort: "high",
+        type: "self",
+        prompt: null,
+        status: "launched",
+        startedAt: 10,
+        lastActivityAt: 15,
+        endedAt: null,
+        output: null,
+      },
+      {
+        itemId: "done-recent",
+        name: "Recent done",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "high",
+        type: "gpt-6.3-astra",
+        prompt: null,
+        status: "completed",
+        startedAt: 20,
+        lastActivityAt: 80,
+        endedAt: 80,
+        output: "ok",
+      },
+      {
+        itemId: "running-1",
+        name: "Running",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        effort: "medium",
+        type: "gpt-6.3-astra",
+        prompt: null,
+        status: "running",
+        startedAt: 30,
+        lastActivityAt: 35,
+        endedAt: null,
+        output: null,
+      },
+      {
+        itemId: "unknown-latest",
+        name: "Unknown latest",
+        provider: "codex",
+        model: "gpt-6.2-sol",
+        effort: null,
+        type: "gpt-6.2-sol",
+        prompt: null,
+        status: "unknown",
+        startedAt: 25,
+        lastActivityAt: 95,
+        endedAt: null,
+        output: null,
+      },
+    ]);
+    assert.deepEqual(
+      ordered.map((a) => a.itemId),
+      ["running-1", "unknown-latest", "done-recent", "old-launched"],
+    );
+  });
+
+  test("Antigravity inherit respects unspecified parent turn effort and never fabricates model/effort on Host-truncated input", () => {
+    const unspecifiedTurn = turn("a", 1, {
+      model: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+      appliedEffort: null,
+      effortSource: "unspecified",
+    });
+    const truncatedItem: Item = {
+      id: "ag-trunc",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 2,
+      createdAt: 20,
+      updatedAt: 25,
+      kind: "tool_call",
+      tool: {
+        kind: "other",
+        name: "invoke_subagent",
+        title: "Huge Prompt Worker",
+        input: { truncated: true, preview: '{"TypeName":"self","Model":"flash","Prompt":"..."}' },
+        category: "agent",
+      },
+      status: "completed",
+      output: null,
+    };
+    const list = nativeAgents(
+      state(
+        [unspecifiedTurn],
+        [
+          tool("ag-inh", 1, "invoke_subagent", {
+            TypeName: "self",
+            Role: "Inherited Worker",
+            Prompt: "Check",
+            Model: "inherit",
+          }),
+          truncatedItem,
+        ],
+      ),
+    );
+    assert.deepEqual(
+      list.map((a) => [a.itemId, a.name, a.model, a.effort, a.prompt, a.status]),
+      [
+        ["ag-inh", "Inherited Worker", "gemini-4-neon", null, "Check", "launched"],
+        ["ag-trunc", "Huge Prompt Worker", null, null, null, "launched"],
+      ],
+    );
+  });
 });
 
-const spawn = (id: string, ordinal: number, receiver: string) =>
-  tool(id, ordinal, "spawn_agent", { prompt: "go", model: "luna", receiverThreadIds: [receiver], agentsStates: {} });
-const wait = (id: string, ordinal: number, states: object) =>
-  tool(id, ordinal, "collab_wait", { prompt: null, model: null, receiverThreadIds: [], agentsStates: states });
+const spawn = (id: string, ordinal: number, receiver: string, effort?: string, states: object = {}) =>
+  tool(id, ordinal, "spawn_agent", {
+    prompt: "go",
+    model: "luna",
+    ...(effort ? { reasoningEffort: effort } : {}),
+    receiverThreadIds: [receiver],
+    agentsStates: states,
+  });
+const wait = (id: string, ordinal: number, states: object, updatedAt?: number): Item => ({
+  ...tool(id, ordinal, "collab_wait", { prompt: null, model: null, receiverThreadIds: [], agentsStates: states }),
+  ...(updatedAt !== undefined ? { updatedAt } : {}),
+});
 
-test("Codex: the agent's state comes from the latest call that reported on it; none yet is unknown", () => {
+test("Codex: pendingInit maps to launched, spawn errors are preserved, blank status is ignored, and reports resolve by updatedAt then ordinal", () => {
   const s = state(
     [],
     [
-      spawn("a", 1, "r1"),
-      spawn("b", 2, "r2"),
-      wait("w1", 3, { r1: { status: "running", message: null } }),
-      wait("w2", 4, { r1: { status: "completed", message: "all green" } }),
+      spawn("a", 1, "r1", "high", { r1: { status: "pendingInit", message: null } }),
+      spawn("b", 2, "r2", "low", { r2: { status: "errored", message: "init failed" } }),
+      spawn("c", 3, "r3"),
+      // `w1` started earlier (ordinal 4) but completed LATER (updatedAt: 200) than `send` (ordinal 5, updatedAt: 100).
+      wait(
+        "w1",
+        4,
+        { r1: { status: "completed", message: "all green" }, r3: { status: "notFound", message: null } },
+        200,
+      ),
+      {
+        ...tool("send", 5, "collab_sendInput", {
+          prompt: "follow up",
+          model: null,
+          receiverThreadIds: ["r1"],
+          agentsStates: { r1: { status: "running", message: null } },
+        }),
+        updatedAt: 100,
+      },
+      // Blank/null status must not overwrite an existing valid report.
+      wait("w-blank", 6, { r1: { status: "", message: null }, r2: { status: null, message: null } }, 300),
+      // Equal updatedAt breaks ties by higher ordinal.
+      wait("w-tie-1", 7, { r3: { status: "pendingInit", message: null } }, 250),
+      wait("w-tie-2", 8, { r3: { status: "running", message: null } }, 250),
     ],
   );
   assert.deepEqual(
-    nativeAgents(s).map((a) => [a.itemId, a.status, a.endedAt, a.output]),
+    nativeAgents(s).map((a) => [a.itemId, a.effort, a.status, a.lastActivityAt, a.endedAt, a.output]),
     [
-      ["a", "completed", 45, "all green"],
-      ["b", "unknown", null, null],
+      ["a", "high", "completed", 200, 200, "all green"],
+      ["b", "low", "failed", 25, 25, "init failed"],
+      ["c", null, "running", 250, null, null],
     ],
   );
+
+  // Pure pendingInit with no later report stays `launched` and keeps lastActivityAt while endedAt is null.
+  const onlyPending = nativeAgents(
+    state([], [spawn("p", 1, "rp", "medium", { rp: { status: "pendingInit", message: null } })]),
+  );
+  assert.deepEqual(
+    onlyPending.map((a) => [a.itemId, a.status, a.lastActivityAt, a.endedAt]),
+    [["p", "launched", 15, null]],
+  );
+});
+
+test("Codex 0.179+ subAgentActivity lifecycle: agentPath naming, completion, follow-up interacted, deduplication, and model switching", () => {
+  const codexTurn = turn("turn-codex", 1, {
+    model: { provider: "codex", model: "gpt-6.1-terra", effort: "medium", speed: null, ultracode: false },
+    appliedEffort: "medium",
+    effortSource: "explicit",
+  });
+  const agyTurn = turn("turn-agy", 2, {
+    model: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+    appliedEffort: "high",
+    effortSource: "explicit",
+  });
+  const s = state(
+    [codexTurn, agyTurn],
+    [
+      // subAgentActivity(started) for /root/first & /root/second
+      {
+        ...tool("sa-1", 1, "spawn_agent", {
+          prompt: null,
+          model: "gpt-6.1-terra",
+          reasoningEffort: "medium",
+          agentPath: "/root/first",
+          receiverThreadIds: ["sub-1"],
+          agentsStates: { "sub-1": { status: "running", message: null } },
+        }),
+        turnId: "turn-codex",
+        createdAt: 100,
+        updatedAt: 100,
+      },
+      // Duplicate spawn_agent for same receiverThreadId (e.g. legacy + subAgentActivity both present) merges cleanly.
+      {
+        ...tool("sa-1-dup", 2, "spawn_agent", {
+          prompt: "Say one sentence",
+          model: "gpt-6.1-terra",
+          reasoningEffort: "medium",
+          receiverThreadIds: ["sub-1"],
+          agentsStates: {},
+        }),
+        turnId: "turn-codex",
+        createdAt: 101,
+        updatedAt: 101,
+      },
+      {
+        ...tool("sa-2", 3, "spawn_agent", {
+          prompt: null,
+          model: "gpt-6.1-terra",
+          reasoningEffort: "medium",
+          agentPath: "/root/second",
+          receiverThreadIds: ["sub-2"],
+          agentsStates: { "sub-2": { status: "running", message: null } },
+        }),
+        turnId: "turn-codex",
+        createdAt: 110,
+        updatedAt: 110,
+      },
+      // sub-1 completes with output, then receives ambiguous `interacted` (shared by queued send_message):
+      // M1: must preserve `completed` status and output while bumping `lastActivityAt`.
+      {
+        ...tool("c-1", 4, "collab_completed", {
+          prompt: null,
+          model: null,
+          agentPath: "/root/first",
+          receiverThreadIds: ["sub-1"],
+          agentsStates: { "sub-1": { status: "completed", message: "Sheep in the clouds" } },
+        }),
+        turnId: "turn-codex",
+        updatedAt: 140,
+      },
+      {
+        ...tool("f-1", 5, "collab_interacted", {
+          prompt: null,
+          model: null,
+          agentPath: "/root/first",
+          receiverThreadIds: ["sub-1"],
+          agentsStates: {},
+        }),
+        turnId: "turn-codex",
+        updatedAt: 200,
+      },
+      // sub-2 finishes with a message on collab_wait, followed by message-less collab_completed: message is preserved.
+      {
+        ...tool("w-2", 6, "collab_wait", {
+          prompt: null,
+          model: null,
+          receiverThreadIds: ["sub-2"],
+          agentsStates: { "sub-2": { status: "completed", message: "Cloud like a cat" } },
+        }),
+        turnId: "turn-codex",
+        updatedAt: 150,
+      },
+      {
+        ...tool("c-2", 7, "collab_completed", {
+          prompt: null,
+          model: null,
+          agentPath: "/root/second",
+          receiverThreadIds: ["sub-2"],
+          agentsStates: { "sub-2": { status: "completed", message: null } },
+        }),
+        turnId: "turn-codex",
+        updatedAt: 160,
+      },
+      // Historical Antigravity subagent with generic title "Run invoke_subagent" and truncated input falls back cleanly.
+      {
+        id: "ag-generic",
+        threadId: "t1",
+        turnId: "turn-agy",
+        ordinal: 8,
+        createdAt: 250,
+        updatedAt: 255,
+        kind: "tool_call",
+        tool: {
+          kind: "other",
+          name: "invoke_subagent",
+          title: "Run invoke_subagent",
+          input: { truncated: true, preview: "{...}" },
+          category: "agent",
+        },
+        status: "completed",
+        output: null,
+      },
+    ],
+  );
+
+  // Even after the thread switches active model to Antigravity (or another Codex model), all historical native
+  // sub-agents from previous turns stay visible with their original provider/model/effort.
+  const switchedThread = thread("t1", {
+    model: { provider: "antigravity", model: "gemini-4-neon", effort: "high", speed: null, ultracode: false },
+  });
+  const agents = nativeAgents(s, switchedThread);
+  assert.deepEqual(
+    agents.map((a) => [
+      a.itemId,
+      a.name,
+      a.provider,
+      a.model,
+      a.effort,
+      a.status,
+      a.lastActivityAt,
+      a.endedAt,
+      a.prompt,
+      a.output,
+    ]),
+    [
+      [
+        "sa-1",
+        "first",
+        "codex",
+        "gpt-6.1-terra",
+        "medium",
+        "completed",
+        200,
+        140,
+        "Say one sentence",
+        "Sheep in the clouds",
+      ],
+      ["sa-2", "second", "codex", "gpt-6.1-terra", "medium", "completed", 160, 160, null, "Cloud like a cat"],
+      ["ag-generic", "子 Agent", "antigravity", null, null, "launched", 255, null, null, null],
+    ],
+  );
+  // None are falsely pinned as `running`; ordered by `lastActivityAt` descending.
+  assert.deepEqual(
+    orderOverviewAgents(agents).map((a) => a.itemId),
+    ["ag-generic", "sa-1", "sa-2"],
+  );
+});
+
+test("M3 & S3: Codex startup snapshots never regress terminal states, message retention and legacy/new dedup are order-independent", () => {
+  // 1. Late `pendingInit` or duplicate `started` after `completed` must never regress status or clear output.
+  const lateStartup = nativeAgents(
+    state(
+      [],
+      [
+        {
+          ...tool("s1", 1, "spawn_agent", {
+            prompt: null,
+            model: "gpt-6.1-terra",
+            reasoningEffort: "medium",
+            agentPath: "/root/a",
+            receiverThreadIds: ["r1"],
+            agentsStates: { r1: { status: "running", message: null } },
+          }),
+          updatedAt: 10,
+        },
+        {
+          ...tool("done", 2, "collab_wait", {
+            prompt: null,
+            model: null,
+            receiverThreadIds: ["r1"],
+            agentsStates: { r1: { status: "completed", message: "RESULT" } },
+          }),
+          updatedAt: 20,
+        },
+        {
+          ...tool("late-legacy", 3, "spawn_agent", {
+            prompt: "Do task",
+            model: "gpt-6-requested",
+            reasoningEffort: "low",
+            receiverThreadIds: ["r1"],
+            agentsStates: { r1: { status: "pendingInit", message: null } },
+          }),
+          updatedAt: 50,
+        },
+        {
+          ...tool("late-dup-started", 4, "spawn_agent", {
+            prompt: null,
+            model: "gpt-6.1-terra",
+            reasoningEffort: "medium",
+            agentPath: "/root/a",
+            receiverThreadIds: ["r1"],
+            agentsStates: { r1: { status: "running", message: null } },
+          }),
+          updatedAt: 60,
+        },
+      ],
+    ),
+  );
+  assert.equal(lateStartup.length, 1);
+  assert.equal(lateStartup[0]!.status, "completed");
+  assert.equal(lateStartup[0]!.output, "RESULT");
+
+  // 2. Message-less `completed` (t=40) and message-carrying `completed` (t=30) give identical output in BOTH ordinal orders.
+  const makeMsgCase = (msgFirst: boolean) =>
+    nativeAgents(
+      state(
+        [],
+        [
+          {
+            ...tool("s", 1, "spawn_agent", {
+              prompt: null,
+              model: "gpt-6.1-terra",
+              agentPath: "/root/m",
+              receiverThreadIds: ["rm"],
+              agentsStates: { rm: { status: "running", message: null } },
+            }),
+            updatedAt: 10,
+          },
+          {
+            ...tool("c-a", msgFirst ? 2 : 3, "collab_wait", {
+              prompt: null,
+              model: null,
+              receiverThreadIds: ["rm"],
+              agentsStates: { rm: { status: "completed", message: "RESULT" } },
+            }),
+            updatedAt: 30,
+          },
+          {
+            ...tool("c-b", msgFirst ? 3 : 2, "collab_completed", {
+              prompt: null,
+              model: null,
+              agentPath: "/root/m",
+              receiverThreadIds: ["rm"],
+              agentsStates: { rm: { status: "completed", message: null } },
+            }),
+            updatedAt: 40,
+          },
+        ],
+      ),
+    );
+  assert.equal(makeMsgCase(true)[0]!.output, "RESULT");
+  assert.equal(makeMsgCase(false)[0]!.output, "RESULT");
+
+  // 3. A newer confirmed `running` round does NOT leak an earlier round's completed output into the new round's message-less completion.
+  const multiRound = nativeAgents(
+    state(
+      [],
+      [
+        {
+          ...tool("s", 1, "spawn_agent", {
+            prompt: null,
+            model: "gpt-6.1-terra",
+            agentPath: "/root/r",
+            receiverThreadIds: ["rr"],
+            agentsStates: { rr: { status: "running", message: null } },
+          }),
+          updatedAt: 10,
+        },
+        {
+          ...tool("done-1", 2, "collab_wait", {
+            prompt: null,
+            model: null,
+            receiverThreadIds: ["rr"],
+            agentsStates: { rr: { status: "completed", message: "ROUND 1" } },
+          }),
+          updatedAt: 20,
+        },
+        {
+          ...tool("run-2", 3, "collab_sendInput", {
+            prompt: "Round 2",
+            model: null,
+            receiverThreadIds: ["rr"],
+            agentsStates: { rr: { status: "running", message: null } },
+          }),
+          updatedAt: 50,
+        },
+        {
+          ...tool("done-2", 4, "collab_completed", {
+            prompt: null,
+            model: null,
+            agentPath: "/root/r",
+            receiverThreadIds: ["rr"],
+            agentsStates: { rr: { status: "completed", message: null } },
+          }),
+          updatedAt: 80,
+        },
+      ],
+    ),
+  );
+  assert.equal(multiRound[0]!.status, "completed");
+  assert.equal(multiRound[0]!.output, null);
+
+  // 4. S3: Legacy `collabAgentToolCall(spawnAgent)` and new `subAgentActivity(started)` merge identically regardless of arrival order:
+  // resolved model/effort & agentPath name from subAgentActivity + prompt from legacy spawnAgent.
+  const legacySpawn = (ordinal: number) => ({
+    ...tool("leg", ordinal, "spawn_agent", {
+      prompt: "Inspect storage layer",
+      model: "gpt-6-requested",
+      reasoningEffort: "low",
+      receiverThreadIds: ["rz"],
+      agentsStates: {},
+    }),
+    createdAt: 100,
+    updatedAt: 100,
+  });
+  const activitySpawn = (ordinal: number) => ({
+    ...tool("act", ordinal, "spawn_agent", {
+      prompt: null,
+      model: "gpt-6.1-terra",
+      reasoningEffort: "high",
+      agentPath: "/root/storage_auditor",
+      receiverThreadIds: ["rz"],
+      agentsStates: { rz: { status: "running", message: null } },
+    }),
+    createdAt: 102,
+    updatedAt: 102,
+  });
+  const proj = (items: Item[]) => {
+    const [a] = nativeAgents(state([], items));
+    return [a!.name, a!.model, a!.effort, a!.prompt, a!.status, a!.startedAt];
+  };
+  const orderA = proj([legacySpawn(1), activitySpawn(2)]);
+  const orderB = proj([activitySpawn(1), legacySpawn(2)]);
+  assert.deepEqual(orderA, ["storage_auditor", "gpt-6.1-terra", "high", "Inspect storage layer", "running", 100]);
+  assert.deepEqual(orderB, orderA);
 });
 
 test("writable scope by permission mode", () => {

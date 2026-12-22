@@ -80,7 +80,7 @@ describe("activityClassifier", () => {
     assert.equal(mcp.detailLabel, "figma：get design context");
   });
 
-  test("distinguishes research subagents (Antigravity / Claude) while keeping Codex spawn_agent and general subagents as delegate", () => {
+  test("distinguishes research subagents (Antigravity / Claude) while keeping Codex spawn_agent and general subagents as subagent (separate from Suco delegate)", () => {
     const agyResearch = classifyToolActivity({
       kind: "other",
       name: "invoke_subagent",
@@ -102,19 +102,21 @@ describe("activityClassifier", () => {
     assert.equal(claudeExplore.icon, "search");
     assert.equal(claudeExplore.detailLabel, "调研：Check auth middleware");
 
-    // Matches actual Codex Host `collabInput()` output shape (prompt/model/receiverThreadIds/agentsStates only).
+    // Matches actual Codex Host `collabInput()` output shape (prompt/model/reasoningEffort/receiverThreadIds/agentsStates).
     const codexSpawn = classifyToolActivity({
       kind: "other",
       name: "spawn_agent",
       input: {
         prompt: "Trace SQLite queries",
         model: "gpt-6.2-sol",
+        reasoningEffort: "high",
         receiverThreadIds: [],
         agentsStates: {},
       },
     });
-    assert.equal(codexSpawn.action, "delegate");
-    assert.equal(codexSpawn.icon, "delegate");
+    assert.equal(codexSpawn.action, "subagent");
+    assert.equal(codexSpawn.icon, "subagent");
+    assert.equal(codexSpawn.categoryLabel, "启动子 Agent");
 
     const generalSubagent = classifyToolActivity({
       kind: "other",
@@ -123,7 +125,18 @@ describe("activityClassifier", () => {
       title: "Implementation Worker",
       category: "agent",
     });
-    assert.equal(generalSubagent.action, "delegate");
-    assert.equal(generalSubagent.icon, "delegate");
+    assert.equal(generalSubagent.action, "subagent");
+    assert.equal(generalSubagent.icon, "subagent");
+    assert.equal(generalSubagent.categoryLabel, "启动子 Agent");
+
+    const workflow = classifyToolActivity({
+      kind: "other",
+      name: "run_workflow",
+      input: { Description: "Parallel audit" },
+      title: "Parallel audit",
+      category: "agent",
+    });
+    assert.equal(workflow.action, "workflow");
+    assert.equal(workflow.categoryLabel, "运行工作流");
   });
 });

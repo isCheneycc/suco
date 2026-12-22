@@ -1,4 +1,5 @@
 import type { ContentTarget } from "@suco/protocol";
+import { classifyAssetRpcError } from "../../stores/assets.ts";
 
 export interface ImageRequest {
   asset: string;
@@ -15,6 +16,35 @@ export type CachedImageGrant = GrantedImage & { url: string };
 /** Minimum remaining ticket lifetime (ms) required to reuse a cached grant across mounts (e.g. thumbnail -> preview). */
 export const GRANT_REUSE_MARGIN_MS = 5_000;
 
+/** Silent automatic retry backoff delays (ms) for transient inline image grant/load failures. */
+export const IMAGE_AUTO_RETRY_DELAYS_MS = [300, 900] as const;
+
+/** Returns the delay (ms) before the next silent retry attempt, or `null` when retries are exhausted or non-retryable. */
+export function nextImageAutoRetryDelay(
+  autoRetryAttempt: number,
+  retryable: boolean,
+  delays: readonly number[] = IMAGE_AUTO_RETRY_DELAYS_MS,
+): number | null {
+  if (!retryable || autoRetryAttempt < 0 || autoRetryAttempt >= delays.length) return null;
+  return delays[autoRetryAttempt] ?? null;
+}
+
+/** Whether a failed `resources.grantRead` RPC error is transient and eligible for bounded silent retry. */
+export function isRetryableImageGrantError(error: unknown): boolean {
+  return classifyAssetRpcError(error).retryable;
+}
+
+/** Whether two image requests refer to the exact same asset, endpoint, retry attempt, member path, and live revision. */
+export function sameImageRequestIdentity(a: ImageRequest, b: ImageRequest): boolean {
+  return (
+    a.endpoint === b.endpoint &&
+    a.asset === b.asset &&
+    a.attempt === b.attempt &&
+    a.filePath === b.filePath &&
+    sameLive(a.live, b.live)
+  );
+}
+
 function sameLive(a: ImageRequest["live"], b: ImageRequest["live"]) {
   if (!a || !b) return a === b;
   if (a.revision !== b.revision) return false;
@@ -25,16 +55,7 @@ function sameLive(a: ImageRequest["live"], b: ImageRequest["live"]) {
 
 /** Each welcome publishes a fresh endpoint object, even when the Host keeps its port. */
 export function canKeepImage(previous: GrantedImage, next: ImageRequest, failure: string | null, now: number) {
-  return (
-    failure === null &&
-    previous.valid() &&
-    previous.expiresAt > now &&
-    previous.endpoint === next.endpoint &&
-    previous.asset === next.asset &&
-    previous.attempt === next.attempt &&
-    previous.filePath === next.filePath &&
-    sameLive(previous.live, next.live)
-  );
+  return failure === null && previous.valid() && previous.expiresAt > now && sameImageRequestIdentity(previous, next);
 }
 
 /**

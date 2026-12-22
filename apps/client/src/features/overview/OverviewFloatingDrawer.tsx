@@ -6,14 +6,14 @@ import { cleanup, createMotion, effect, type MotionSpec, signal, untracked, View
 import type { Thread } from "@suco/protocol";
 import { orchestration } from "../../stores/host.ts";
 import { FLOATING_OVERVIEW_WIDTH, floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
-import { overviewFloatingShown, overviewPinnedThreadId, overviewPopoverOpen } from "../../layouts/panels.ts";
+import { closeOverviewPopover, overviewFloatingShown, overviewPinnedThreadId } from "../../layouts/panels.ts";
 import { OverviewPanel } from "./OverviewPanel.tsx";
 import { t } from "../../platform/i18n.ts";
 
 /** Its gap to the conversation's right edge and top (the top bar's border). */
 const INSET = 10;
 
-const close = () => overviewPopoverOpen.set(false);
+const close = closeOverviewPopover;
 /** It comes in a little from the right as it fades in, and goes back quicker as it fades out. Closing (and opening
  * again while it goes) runs on a stiff, critically damped spring from where it is, so a change of mind mid-way does
  * not jump; the card is taken away once its exit has finished. */

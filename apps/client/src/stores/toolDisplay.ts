@@ -6,6 +6,14 @@
 import { type CommandAction, type ModelSelection, ProviderId, type ToolCall, type ToolCategory } from "@suco/protocol";
 import { unwrapShellCommand } from "@suco/shared";
 import { tr, trPlural } from "./i18n.ts";
+import {
+  formatNativeAgentPath,
+  isGenericNativeToolTitle,
+  isNativeSubagentSpawn,
+  isNativeWorkflowTool,
+  nativeAgentToolKind,
+  parseCodexCollabPayload,
+} from "./nativeAgents.ts";
 
 export { unwrapShellCommand };
 
@@ -18,6 +26,7 @@ export type ToolIconKind =
   | "globe"
   | "rules"
   | "delegate"
+  | "subagent"
   | "list"
   | "chat"
   | "back"
@@ -145,7 +154,6 @@ const sucoTool = (tool: ToolCall): SucoTool | undefined =>
 const READS = new Set(["Read", "NotebookRead"]);
 const SEARCHES = new Set(["Grep", "Glob", "LS"]);
 const WEB_FETCHES = new Set(["WebFetch", "open_page", "find_in_page"]);
-const AGENTS = new Set(["Task", "Agent", "spawn_agent"]);
 
 /** Closed provider-agnostic activity categories used for live single-line status and settled episode titles. */
 export type ActivityKind =
@@ -158,6 +166,8 @@ export type ActivityKind =
   | "image"
   | "skill"
   | "delegate"
+  | "subagent"
+  | "workflow"
   | "tool";
 
 export type ToolActivityKind = Exclude<ActivityKind, "thinking">;
@@ -181,6 +191,11 @@ const ACTIVITIES: Record<
   | "imageGen"
   | "skill"
   | "delegate"
+  | "subagent"
+  | "subagentWait"
+  | "subagentContinue"
+  | "subagentCollab"
+  | "workflow"
   | "tool",
   ToolActivity
 > = {
@@ -274,6 +289,51 @@ const ACTIVITIES: Record<
       return tr("tools.activity.delegateSettled");
     },
   },
+  subagent: {
+    kind: "subagent",
+    get liveLabel() {
+      return tr("tools.activity.subagentLive");
+    },
+    get settledLabel() {
+      return tr("tools.activity.subagentSettled");
+    },
+  },
+  subagentWait: {
+    kind: "subagent",
+    get liveLabel() {
+      return tr("tools.activity.subagentWait");
+    },
+    get settledLabel() {
+      return tr("tools.activity.subagentWait");
+    },
+  },
+  subagentContinue: {
+    kind: "subagent",
+    get liveLabel() {
+      return tr("tools.activity.subagentContinue");
+    },
+    get settledLabel() {
+      return tr("tools.activity.subagentContinue");
+    },
+  },
+  subagentCollab: {
+    kind: "subagent",
+    get liveLabel() {
+      return tr("tools.activity.subagentCollab");
+    },
+    get settledLabel() {
+      return tr("tools.activity.subagentCollab");
+    },
+  },
+  workflow: {
+    kind: "workflow",
+    get liveLabel() {
+      return tr("tools.activity.workflowLive");
+    },
+    get settledLabel() {
+      return tr("tools.activity.workflowSettled");
+    },
+  },
   tool: {
     kind: "tool",
     get liveLabel() {
@@ -308,6 +368,19 @@ export function toolActivity(tool: ToolCall): ToolActivity {
     case "mcp":
       return isSuco(tool) && tool.tool === "delegate_task" ? ACTIVITIES.delegate : ACTIVITIES.tool;
     case "other": {
+      if (isNativeWorkflowTool(tool)) return ACTIVITIES.workflow;
+      if (isNativeSubagentSpawn(tool)) return ACTIVITIES.subagent;
+      if (tool.name === "collab_wait") return ACTIVITIES.subagentWait;
+      if (
+        tool.name === "collab_interacted" ||
+        tool.name === "collab_sendInput" ||
+        tool.name === "collab_sendMessage" ||
+        tool.name === "collab_followupTask" ||
+        tool.name === "collab_resumeAgent"
+      ) {
+        return ACTIVITIES.subagentContinue;
+      }
+      if (tool.name.startsWith("collab_")) return ACTIVITIES.subagentCollab;
       switch (tool.category) {
         case "read":
           return ACTIVITIES.read;
@@ -321,7 +394,7 @@ export function toolActivity(tool: ToolCall): ToolActivity {
         case "skill":
           return ACTIVITIES.skill;
         case "agent":
-          return ACTIVITIES.delegate;
+          return ACTIVITIES.subagent;
         case "tool":
           return ACTIVITIES.tool;
       }
@@ -332,7 +405,6 @@ export function toolActivity(tool: ToolCall): ToolActivity {
       if (tool.name === "view_image") return ACTIVITIES.imageView;
       if (tool.name === "image_generation") return ACTIVITIES.imageGen;
       if (tool.name === "Skill") return ACTIVITIES.skill;
-      if (AGENTS.has(tool.name)) return ACTIVITIES.delegate;
       return ACTIVITIES.tool;
     }
   }
@@ -340,7 +412,7 @@ export function toolActivity(tool: ToolCall): ToolActivity {
 
 /** Whether `tool` represents a native provider sub-agent (promoted to a first-class row outside tool batches). */
 export function isNativeAgentTool(tool: ToolCall): boolean {
-  return tool.kind === "other" && (tool.category === "agent" || AGENTS.has(tool.name));
+  return isNativeSubagentSpawn(tool);
 }
 
 function todoProgress(input: unknown): string {
@@ -354,20 +426,71 @@ function todoProgress(input: unknown): string {
 const withPart = (part: string | null, some: (part: string) => string, none: string) =>
   part === null ? none : some(part);
 
+function subAgentDescOf(input: unknown): string | null {
+  const collab = parseCodexCollabPayload(input);
+  return (
+    field(input, "Role", "role", "description", "Description") ??
+    formatNativeAgentPath(collab?.agentPath) ??
+    field(input, "Prompt", "prompt")
+  );
+}
+
 /** Claude's and Codex's built-in tools that have no kind of their own, by what they did. */
-function otherLabel(name: string, input: unknown): string {
+function otherLabel(name: string, input: unknown, category?: ToolCategory): string {
+  const syntheticTool: ToolCall = { kind: "other", name, input, ...(category ? { category } : {}) };
   if (READS.has(name))
     return withPart(
       field(input, "file_path", "notebook_path", "path"),
       (p) => tr("tools.other.readPath", { path: shortPath(p) }),
       tr("tools.other.readFile"),
     );
-  if (AGENTS.has(name))
+  if (isNativeWorkflowTool(syntheticTool))
     return withPart(
-      field(input, "description", "prompt"),
+      field(input, "Description", "description"),
+      (d) => tr("tools.other.workflowDesc", { desc: clip(d) }),
+      tr("tools.other.runWorkflow"),
+    );
+  if (isNativeSubagentSpawn(syntheticTool))
+    return withPart(
+      subAgentDescOf(input),
       (d) => tr("tools.other.subAgentDesc", { desc: clip(d) }),
       tr("tools.other.startSubAgent"),
     );
+  if (nativeAgentToolKind(syntheticTool) === "collab") {
+    const collab = parseCodexCollabPayload(input);
+    const desc = formatNativeAgentPath(collab?.agentPath) ?? collab?.prompt ?? field(input, "prompt");
+    switch (name) {
+      case "collab_wait":
+        return tr("tools.other.waitSubAgent");
+      case "collab_completed":
+        return withPart(
+          desc,
+          (d) => tr("tools.other.subAgentCompletedNamed", { desc: clip(d) }),
+          tr("tools.other.subAgentCompleted"),
+        );
+      case "collab_interrupted":
+        return withPart(
+          desc,
+          (d) => tr("tools.other.subAgentInterruptedNamed", { desc: clip(d) }),
+          tr("tools.other.subAgentInterrupted"),
+        );
+      case "collab_interacted":
+      case "collab_sendInput":
+      case "collab_sendMessage":
+      case "collab_followupTask":
+      case "collab_resumeAgent":
+        return withPart(
+          desc,
+          (d) => tr("tools.other.continueSubAgentNamed", { desc: clip(d) }),
+          tr("tools.other.continueSubAgent"),
+        );
+      case "collab_closeAgent":
+      case "collab_interruptAgent":
+        return tr("tools.other.stopSubAgent");
+      case "collab_listAgents":
+        return tr("tools.other.listSubAgents");
+    }
+  }
   switch (name) {
     case "view_image":
       return withPart(
@@ -481,7 +604,7 @@ const CATEGORY_ICONS: Record<ToolCategory, ToolIconKind> = {
   web: "globe",
   image: "rules",
   skill: "tool",
-  agent: "delegate",
+  agent: "subagent",
   tool: "tool",
 };
 
@@ -535,9 +658,14 @@ export function toolLabel(tool: ToolCall, options: ToolLabelOptions = {}): strin
         : tr("tools.mcpFallback", { server, name: humanizeName(tool.tool) });
     }
     case "other": {
-      const title = tool.title?.replace(/\s+/g, " ").trim();
+      const rawTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
+      const title = rawTitle && !isGenericNativeToolTitle(rawTitle, tool.name) ? rawTitle : null;
+      if (isNativeSubagentSpawn(tool)) {
+        const desc = subAgentDescOf(tool.input) ?? title;
+        return desc !== null ? tr("tools.other.subAgentDesc", { desc: clip(desc) }) : tr("tools.other.startSubAgent");
+      }
       if (title) return title;
-      return otherLabel(tool.name, tool.input);
+      return otherLabel(tool.name, tool.input, tool.category);
     }
   }
 }
@@ -569,7 +697,7 @@ export function toolIconKind(tool: ToolCall): ToolIconKind {
       if (SEARCH_ICONS.has(tool.name)) return "search";
       if (READ_ICONS.has(tool.name)) return "rules";
       if (WEB_FETCHES.has(tool.name)) return "globe";
-      if (AGENTS.has(tool.name) || tool.name.startsWith("collab_")) return "delegate";
+      if (nativeAgentToolKind(tool) === "spawn" || nativeAgentToolKind(tool) === "collab") return "subagent";
       if (tool.name === "TodoWrite") return "list";
       if (tool.name === "NotebookEdit") return "diff";
       if (tool.name === "AskUserQuestion") return "chat";

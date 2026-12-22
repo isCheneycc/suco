@@ -427,6 +427,15 @@ test("settings › 提供方 is searchable in ⌘K by Chinese name and English k
   }
 });
 
+test("settings › 模型 is searchable in ⌘K by Chinese name and English keywords", () => {
+  for (const query of ["模型", "models", "推理强度"]) {
+    const entry = paletteEntries(input({ query })).find((e) => e.id === "settings:models");
+    assert.ok(entry, `matches ${query}`);
+    assert.equal(entry.label, "模型");
+    assert.deepEqual(entry.action, { kind: "settings", section: "models" });
+  }
+});
+
 test("settings › 对话 is searchable in ⌘K by 标题 and title", () => {
   for (const query of ["标题", "title"]) {
     const entry = paletteEntries(input({ query })).find((e) => e.id === "settings:conversation");

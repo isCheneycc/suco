@@ -31,6 +31,20 @@ export interface LiveActivityEntry {
   readonly status: LiveActivityEntryStatus;
 }
 
+/**
+ * Icon rendered beside a `LiveActivityTail` entry:
+ * - running and completed entries keep their own semantic tool icon (`entry.icon`)
+ * - failed entries show `alertCircle` (circled exclamation mark, tinted destructive red)
+ * - declined / interrupted entries show `info`
+ */
+export function liveActivityEntryIcon(
+  entry: Pick<LiveActivityEntry, "icon" | "status">,
+): ToolIconKind | "alertCircle" | "info" {
+  if (entry.status === "running" || entry.status === "completed") return entry.icon;
+  if (entry.status === "failed") return "alertCircle";
+  return "info";
+}
+
 /** Provider-agnostic live activity IR consumed directly by `EpisodeRow`. */
 export interface LiveEpisodeActivity {
   readonly mode: ActivityMode;
@@ -69,7 +83,7 @@ function waitingDelegationsLabel(count: number): string {
 }
 
 /** Structural identity check between a running tool step and a pending ComposerDock `tool_approval` request. */
-function matchesPendingApprovalTool(tool: ToolCall, pendingTool: ToolCall): boolean {
+export function matchesPendingApprovalTool(tool: ToolCall, pendingTool: ToolCall): boolean {
   if (tool.kind !== pendingTool.kind) return false;
   switch (tool.kind) {
     case "command": {

@@ -27,6 +27,7 @@ import {
 } from "nsh/base";
 import {
   ATTACHMENT_MAX_BYTES,
+  type ComposerStash,
   type Item,
   MAX_DELEGATION_DEPTH,
   MESSAGE_MAX_ATTACHMENTS,
@@ -82,6 +83,8 @@ import {
   addBytes,
   addLocalFile,
   addPastedText,
+  appendAttachmentsExact,
+  attachmentSlotCount,
   ComposerImages,
   AttachmentBar,
   attachmentsOf,
@@ -129,10 +132,20 @@ import {
   type SucoAction,
   sucoEntries,
   tagNode,
-  textHoles,
   threadTags,
   turnOverrideFor,
 } from "./composerText.ts";
+import {
+  appendComposerDoc,
+  type ComposerDoc,
+  inView,
+  isComposerDoc,
+  prepareDocForPop,
+  prepareDocForStash,
+  textInView,
+} from "./composerDoc.ts";
+import { buildStashSource, canPopStashAttachments, shouldWarnCrossWorkspaceFiles } from "../../stores/composerStash.ts";
+import { popComposerStash, saveComposerStash } from "./stashActions.ts";
 import { inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
 import { type MessageSegment, pastedSegments, withoutProvider } from "./mentions.ts";
 import {
@@ -160,7 +173,15 @@ import {
   getCommandCatalog,
   getCommandCatalogRevision,
 } from "../../stores/workspaceCommands.ts";
-import { composerSource, conversationWidthClass, favoriteModels, mainView, openHome } from "../../stores/ui.ts";
+import { visibleModelsForProvider } from "../../stores/hiddenModels.ts";
+import {
+  composerSource,
+  conversationWidthClass,
+  favoriteModels,
+  hiddenModels,
+  mainView,
+  openHome,
+} from "../../stores/ui.ts";
 import { quotaOpen } from "../quota/QuotaButton.tsx";
 import { togglePalette } from "../palette/actions.ts";
 import { homeIsolationOf, setHomeIsolation, useComposerBranch, WorkspaceContext } from "./WorkspaceContext.tsx";
@@ -169,6 +190,7 @@ import { openFork } from "./rewindActions.ts";
 import { openSettings } from "../settings/actions.ts";
 import { toggleRightPanel } from "../../layouts/panels.ts";
 import {
+  bulletFont,
   codeFont,
   codeText,
   composerListMarker,
@@ -322,12 +344,12 @@ const markdownPaste = defineExtension({
  * of one width, code in the code font.
  */
 const editorClasses = () => {
-  const marker = `${composerListMarker()} ${readingFont()} text-muted-foreground`;
+  const marker = composerListMarker();
   return {
     content: "px-1 py-1",
     placeholder: "text-faint",
-    bulletMarker: marker,
-    orderedMarker: marker,
+    bulletMarker: `${marker} ${bulletFont()} text-muted-foreground`,
+    orderedMarker: `${marker} ${readingFont()} text-muted-foreground`,
     nodes: {
       bulletList: "pl-4",
       orderedList: `pl-[${composerOrderedListLayout().indent}px]`,
@@ -374,29 +396,6 @@ const pasteCodec: MarkdownCodec = {
   serialize: (doc) => (starter ??= starterSchema()).serialize(doc as RichNodeJSON, "markdown"),
   parse: (text) => (starter ??= starterSchema()).parseMarkdown(text) as DocNode,
 };
-
-/** A composer's document and which composer wrote it (`source`): the other one converts it to show it. */
-interface ComposerDoc {
-  source: boolean;
-  json: DocNode;
-}
-
-const isComposerDoc = (value: unknown): value is ComposerDoc =>
-  typeof value === "object" &&
-  value !== null &&
-  typeof (value as ComposerDoc).source === "boolean" &&
-  typeof (value as ComposerDoc).json === "object";
-
-/** `doc` as the composer showing `source` holds it. */
-function inView(doc: ComposerDoc, source: boolean, codec: MarkdownCodec): DocNode {
-  if (doc.source === source) return doc.json;
-  return source ? sourceDoc(holes(doc.json, codec)) : formattedDoc(holes(doc.json), codec);
-}
-
-/** Markdown text (a message brought back, a suggestion) as the composer showing `source` holds it. */
-function textInView(text: string, source: boolean, codec: MarkdownCodec): DocNode {
-  return source ? sourceDoc(textHoles(text)) : formattedDoc(textHoles(text), codec);
-}
 
 /** The editor and the key plugins whose `capturing` the composer turns on and off. */
 function prepareEditor(source: boolean) {
@@ -681,11 +680,16 @@ const catalogEntry = (provider: ProviderId, model: string) =>
     ?.find((p) => p.provider === provider)
     ?.models?.find((m) => m.id === model);
 
-/** The providers whose models the `@` list (and ⌘K "交给模型") names: enabled, ready (or cached while loading), with models. */
+/** The providers whose visible (non-hidden) models the `@` list, ⌘K "交给模型", and `/model` menu offer. */
 export const mentionableProviders = () =>
   effectiveModelProviders(providers(), providerCache(), orchestration().settings.disabledProviders)
     .filter((p) => p.status.state === "ready" && (p.models?.length ?? 0) > 0)
-    .map((p) => ({ provider: p.provider, name: providerDisplayName(p.provider, [p]), models: p.models ?? [] }));
+    .map((p) => ({
+      provider: p.provider,
+      name: providerDisplayName(p.provider, [p]),
+      models: visibleModelsForProvider(p.models, p.provider, hiddenModels()),
+    }))
+    .filter((p) => p.models.length > 0);
 
 /** Naming a model is for delegating: not in a conversation at the nesting limit; the home page always can. */
 /** Naming a model is for delegating: not at the nesting limit, nor in a side chat (it delegates nothing). */
@@ -771,6 +775,7 @@ const resolvedHomeModel = (homeChoice: ModelSelection | null) => {
     live: providers(),
     cache: providerCache(),
     disabledProviders: settings.disabledProviders,
+    hiddenModels: hiddenModels(),
   });
 };
 
@@ -974,6 +979,8 @@ function TurnModelTag(props: { model: ModelSelection; onCancel: () => void }) {
 
 interface ComposerSessionHandle {
   submit: (steer?: boolean) => Promise<void>;
+  stash: () => Promise<void>;
+  appendStashed: (stash: ComposerStash) => boolean;
   typeAt: () => void;
   focus: () => void;
   blur: () => void;
@@ -1171,6 +1178,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   bindShortcuts(
     {
       quota: () => quotaOpen.set(!quotaOpen()),
+      stashComposer: () => void untracked(activeSession)?.stash(),
       ...menuKeys,
     },
     { when: "always", overFocused: true },
@@ -1242,9 +1250,38 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
     />
   );
 
+  const handlePopStash = (stash: ComposerStash) => {
+    const targetKey = untracked(key);
+    const targetThread = untracked(() => props.thread);
+    const orch = untracked(orchestration);
+    const targetProjectId = targetThread
+      ? targetThread.projectId
+      : untracked(() => homeProjectId(untracked(activeHomeDraftId)));
+    const targetWorkspaceId = targetThread
+      ? targetThread.workspaceId
+      : targetProjectId
+        ? (orch.projects.get(targetProjectId)?.defaultWorkspaceId ?? null)
+        : null;
+    void popComposerStash(stash, {
+      composerKey: targetKey,
+      applyToActiveComposer: (popped) => {
+        const liveSession = untracked(activeSession);
+        if (!liveSession || untracked(key) !== targetKey) return false;
+        return liveSession.appendStashed(popped);
+      },
+      shouldWarnCrossWorkspaceFiles: (popped) =>
+        shouldWarnCrossWorkspaceFiles(
+          popped.source,
+          { projectId: targetProjectId, workspaceId: targetWorkspaceId },
+          popped.doc.json as DocNode,
+          { threads: orch.threads, projects: orch.projects },
+        ),
+    });
+  };
+
   return (
     <View class={`mx-auto w-full ${conversationWidthClass()} px-6 pb-4`}>
-      <ComposerDock thread={props.thread} pane={pane} />
+      <ComposerDock thread={props.thread} pane={pane} onPopStash={handlePopStash} />
       <View class="gap-1.5">
         <View
           class={`relative gap-1 ${SURFACE.composer} px-3 pb-2 pt-2.5 ${
@@ -1468,6 +1505,8 @@ function ComposerEditorSlot(props: {
 
   /** Guards against rapid double-Enter while awaiting fresh workspace skill verification before `startSend`. */
   let verifyingSkills = false;
+  /** Tracks concurrent user edits while a `stash.create` RPC is in flight so newer typing is never wiped. */
+  let activeStashGuard: ComposerSend | null = null;
   let disposed = false;
 
   /** `steer`: into the running turn; ignored when no turn runs here. */
@@ -2196,6 +2235,7 @@ function ComposerEditorSlot(props: {
         goal: goal !== null,
         side: props.thread?.origin === "side",
         worktree: branch.intent() ? "cancel" : branch.enabled() ? "enable" : undefined,
+        currentModel: catalogEntry(current.provider, current.model),
       });
     },
     searchFiles: (query) =>
@@ -2302,6 +2342,7 @@ function ComposerEditorSlot(props: {
   syncStored();
   const recordEdit = () => {
     untracked(pendingSends).get(key)?.onEdit();
+    activeStashGuard?.onEdit();
     if (browsing && JSON.stringify(currentDoc()) !== browsing.doc) setBrowsing(null);
     if (!editor.isEmpty) {
       const s = untracked(suggestion);
@@ -2472,8 +2513,7 @@ function ComposerEditorSlot(props: {
 
   const reselectError = () => {
     const cat = reselectCatalog();
-    if (!cat || cat.error === null) return null;
-    return cat.status === "error" || cat.status === "unavailable" || cat.status === "ready" ? cat.error : null;
+    return cat?.status === "error" || cat?.status === "unavailable" ? cat.error : null;
   };
 
   const reselectEntries = (): Extract<MenuEntry, { kind: "tag" }>[] => {
@@ -2494,6 +2534,85 @@ function ComposerEditorSlot(props: {
       });
     }
   });
+
+  const stash = async () => {
+    if (disposed || sending() || activeStashGuard !== null || editor.composing) return;
+    captureEdit();
+    const doc = currentDoc();
+    const text = hasVisibleContent(doc) ? sendableText(currentDraftText()) : "";
+    const existingAttachments = attachmentsOf(key);
+    if (!text && existingAttachments.length === 0) return;
+    const ready = readyAttachments(key);
+    if ("problem" in ready) {
+      showToast(ready.problem, { tone: "error" });
+      return;
+    }
+    const stashedRev = currentDraftRev();
+    const stashedBrowsing = browsing;
+    const guard = new ComposerSend(stashedRev);
+    activeStashGuard = guard;
+    const workspaceKey = untracked(skillWorkspaceKey);
+    const preparedDoc = prepareDocForStash(doc, workspaceKey);
+    const orch = untracked(orchestration);
+    const thread = props.thread;
+    const ownerThread = thread?.parentThreadId ? (orch.threads.get(thread.parentThreadId) ?? null) : null;
+    const projectId = thread
+      ? thread.projectId
+      : homeDraftId !== null
+        ? untracked(() => homeProjectId(homeDraftId))
+        : null;
+    const project = projectId ? (orch.projects.get(projectId) ?? null) : null;
+    const sourceMeta = buildStashSource({ thread, ownerThread, project, workspaceKey });
+    try {
+      const result = await saveComposerStash({
+        doc: { source, json: preparedDoc },
+        text,
+        resources: ready.resources,
+        source: sourceMeta,
+      });
+      if (!result.ok) return;
+      if (!disposed) captureEdit();
+      if (guard.canClear(currentDraftRev())) {
+        if (homeDraftId !== null) {
+          void updateHomeDraftDoc(homeDraftId, null, "", { immediate: true });
+        } else {
+          const storageKey = threadDraftKey(key as string);
+          const current = draftStore.get(storageKey);
+          if (current) void draftStore.delete(storageKey, { immediate: true, expectedRev: current.rev });
+        }
+        recalledDrafts.delete(key);
+        if (browsing === stashedBrowsing) setBrowsing(null);
+        if (!disposed && !editor.isEmpty) {
+          docSnapshotCache = null;
+          editor.setContent("");
+          syncStored();
+        }
+      }
+      clearSentAttachments(key, ready.resources);
+      if (!disposed && editors.get(key)?.editor === editor && untracked(props.visible) && currentPane() === pane) {
+        editor.focus();
+      }
+    } finally {
+      if (activeStashGuard === guard) activeStashGuard = null;
+    }
+  };
+
+  const appendStashed = (stashed: ComposerStash): boolean => {
+    if (disposed || !untracked(props.visible)) return false;
+    if (!canPopStashAttachments(attachmentSlotCount(key), stashed.resources.length)) return false;
+    captureEdit();
+    const prepared = prepareDocForPop(stashed.doc.json as DocNode, stashed.source.workspaceKey ?? null);
+    if (hasVisibleContent(prepared)) {
+      const current = editor.isEmpty ? null : currentDoc();
+      const merged = appendComposerDoc(current, { source: stashed.doc.source, json: prepared }, source, codec);
+      setTaggedContent(merged);
+      setBrowsing(null);
+      saveDraft();
+    }
+    if (!appendAttachmentsExact(key, stashed.resources)) return false;
+    editor.run(focusAt("end"));
+    return true;
+  };
 
   editors.set(key, {
     editor,
@@ -2532,6 +2651,8 @@ function ComposerEditorSlot(props: {
   };
   const sessionHandle: ComposerSessionHandle = {
     submit,
+    stash,
+    appendStashed,
     typeAt,
     focus: () => editor.focus(),
     blur: () => editor.blur(),
@@ -2692,13 +2813,7 @@ function ComposerEditorSlot(props: {
                                 {t("composerMenu.loadingSkills")}
                               </Text>
                             </If>
-                            <If
-                              when={
-                                reselectCatalog()?.status === "ready" &&
-                                !reselectCatalog()?.error &&
-                                reselectEntries().length === 0
-                              }
-                            >
+                            <If when={reselectCatalog()?.status === "ready" && reselectEntries().length === 0}>
                               <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
                                 {t("composerMenu.emptySkills")}
                               </Text>

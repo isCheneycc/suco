@@ -80,7 +80,7 @@ import {
 } from "../delegations/locate.ts";
 import { DelegationBlock } from "./DelegationBlock.tsx";
 import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
-import { type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
+import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
 import {
   isDelegationExpanded,
   isEpisodeDelegationsExpanded,
@@ -185,6 +185,7 @@ type CellKind =
   | "queued"
   | "queueHeld"
   | "tools"
+  | "delegations"
   | "episode"
   | "checklistSnapshot";
 
@@ -340,6 +341,19 @@ function Row(props: {
             const r = keepWhile(row, (value) => rowOf(value, "tools"));
             return <ToolGroup rows={r().rows} summary={r().summary} outcomes={r().outcomes} />;
           }
+          case "delegations": {
+            const r = keepWhile(row, (value) => rowOf(value, "delegations"));
+            return (
+              <DelegationsRow
+                threadId={props.threadId}
+                groupId={r().groupId}
+                delegations={r().delegations}
+                images={r().images}
+                approvals={r().approvals}
+                highlightedTaskId={props.highlightedTaskId}
+              />
+            );
+          }
           case "episode": {
             const r = keepWhile(row, (value) => rowOf(value, "episode"));
             return (
@@ -352,13 +366,11 @@ function Row(props: {
                 liveActivity={r().liveActivity}
                 outcomes={r().outcomes}
                 steps={r().steps}
-                delegations={r().delegations}
                 images={r().images}
                 innerKeys={r().innerKeys}
                 checklists={r().checklists}
                 checklistFailed={r().checklistFailed}
                 revealTarget={props.revealTarget}
-                highlightedTaskId={props.highlightedTaskId}
                 renderSwitch={(turn, from, otherConversation) => (
                   <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
                 )}
@@ -826,18 +838,17 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       locating.set(null);
       let revealInEpisode = false;
       let delegationHighlightId: string | null = null;
-      if (matched.kind === "episode") {
-        const delegations = matched.delegations ?? [];
+      if (matched.kind === "delegations") {
         const locatedTaskId = target.target.kind === "task" ? target.target.taskId : null;
-        if (locatedTaskId !== null && delegations.some((entry) => entry.task.id === locatedTaskId)) {
-          const ordered = orderEpisodeDelegations(delegations);
+        if (locatedTaskId !== null && matched.delegations.some((entry) => entry.task.id === locatedTaskId)) {
+          const ordered = orderEpisodeDelegations(matched.delegations);
           const pos = ordered.findIndex((entry) => entry.task.id === locatedTaskId);
-          if (pos >= EPISODE_DELEGATION_PREVIEW_LIMIT) setEpisodeDelegationsOpen(matched.episodeId, true);
+          if (pos >= EPISODE_DELEGATION_PREVIEW_LIMIT) setEpisodeDelegationsOpen(matched.groupId, true);
           delegationHighlightId = locatedTaskId;
-        } else {
-          setEpisodeOpen(matched.episodeId, true);
-          revealInEpisode = key !== matched.key;
         }
+      } else if (matched.kind === "episode") {
+        setEpisodeOpen(matched.episodeId, true);
+        revealInEpisode = key !== matched.key;
       } else if (matched.kind === "tools") {
         setToolsExpanded(
           matched.rows.map((r) => r.key),

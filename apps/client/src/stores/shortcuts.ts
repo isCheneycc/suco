@@ -22,6 +22,7 @@ export type ShortcutId =
   | "modelMenu"
   | "permission"
   | "focusComposer"
+  | "stashComposer"
   | "sidebar"
   | "rightPanel"
   | "find"
@@ -86,6 +87,13 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
       return tr("shortcuts.focusComposer");
     },
     defaultKeys: "mod+l",
+  },
+  {
+    id: "stashComposer",
+    get label() {
+      return tr("shortcuts.stashComposer");
+    },
+    defaultKeys: "mod+s",
   },
   {
     id: "sidebar",

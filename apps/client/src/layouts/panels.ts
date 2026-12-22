@@ -19,10 +19,25 @@ export const compact = () => windowSize().width < DRAWER_BELOW;
 export const sidebarShown = () => (narrow() ? drawers().sidebar : layout().sidebarOpen);
 export { panel };
 
+export interface OverviewFocusRequest {
+  readonly threadId: string;
+  readonly section: "subagents";
+  readonly seq: number;
+}
+
+let overviewFocusSeq = 0;
 export const overviewPopoverOpen = signal(false);
 export const overviewPinnedThreadId = signal<string | null>(null);
+export const overviewFocusRequest = signal<OverviewFocusRequest | null>(null);
 export const overviewFloatingShown = () => overviewPopoverOpen() && panel().allowPopover;
 export const dockedOverviewOnly = () => panel().dockedOverview;
+
+export function closeOverviewPopover() {
+  batch(() => {
+    overviewPopoverOpen.set(false);
+    overviewFocusRequest.set(null);
+  });
+}
 
 export function toggleSidebar() {
   if (!narrow()) return updateLayout({ sidebarOpen: !layout().sidebarOpen });
@@ -42,6 +57,7 @@ function takeWorkbenchFocus() {
 function reveal(change: (s: Workbench) => Workbench) {
   batch(() => {
     overviewPopoverOpen.set(false);
+    overviewFocusRequest.set(null);
     if (drawers().sidebar) drawers.set({ sidebar: false });
     updateWorkbench(change);
     const side = visibleConversation();
@@ -72,8 +88,23 @@ export function revealMain() {
 
 export function pressOverview() {
   if (!panel().overviewFloats) return updateLayout({ rightOpen: !layout().rightOpen });
-  if (overviewPopoverOpen()) overviewPopoverOpen.set(false);
+  if (overviewPopoverOpen()) closeOverviewPopover();
   else showOverview();
+}
+
+/** Opens Overview (floating when the right workbench holds a tab, else docked) and scrolls once to Subagents. */
+export function openOverviewToSubagents(threadId: string) {
+  batch(() => {
+    overviewFocusRequest.set({ threadId, section: "subagents", seq: ++overviewFocusSeq });
+    if (!panel().overviewFloats) {
+      updateLayout({ rightOpen: true });
+      return;
+    }
+    overviewPinnedThreadId.set(threadId === ownerId() ? null : threadId);
+    if (compact()) collapseWorkbench();
+    else if (panel().maximized) updateWorkbench(toggleMaximized);
+    overviewPopoverOpen.set(true);
+  });
 }
 
 function showOverview() {
@@ -90,7 +121,7 @@ function showOverview() {
 
 export function toggleRightPanel() {
   if (!untracked(ownerId)) return;
-  if (overviewPopoverOpen()) return overviewPopoverOpen.set(false);
+  if (overviewPopoverOpen()) return closeOverviewPopover();
   if (panel().expanded) return collapseWorkbench();
   const id = workbench()?.activeTabId;
   if (id != null) return selectTab(id);

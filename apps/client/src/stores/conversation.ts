@@ -234,18 +234,11 @@ export type EpisodeStep =
       approval?: RuntimeRequestRecord;
       nativeAgent?: boolean;
     }
-  | {
-      kind: "task";
-      key: string;
-      task: Task;
-      /** Task was later followed up in another episode, so live status/workMs belong to a later generation. */
-      superseded?: boolean;
-    }
   | { kind: "request"; key: string; request: RuntimeRequestRecord }
   | { kind: "wake"; key: string; item: Extract<Item, { kind: "user_message" }> }
   | { kind: "switch"; key: string; turn: Turn; from: ModelSelection | null; otherConversation: boolean };
 
-/** One delegation anchored persistently between an episode's work fold and its answer (Scheme A). */
+/** One delegation entry rendered in a chronological `delegations` timeline wave. */
 export interface EpisodeDelegation {
   readonly key: string;
   readonly task: Task;
@@ -358,10 +351,26 @@ export type ConversationRow =
       outcomes: readonly ToolOutcome[];
     }
   /**
+   * A chronological delegation wave inside a request episode (`foldEpisodes`, stores/episodes.ts):
+   * renders borderless single-line `CompactAgentRow` entries where the delegation(s) occurred in time,
+   * folding overflow beyond `EPISODE_DELEGATION_PREVIEW_LIMIT` with priority ordering.
+   */
+  | {
+      kind: "delegations";
+      key: string;
+      /** Stable id used to persist `> 3` overflow expansion (`episodeDelegations:${groupId}`). */
+      groupId: string;
+      delegations: readonly EpisodeDelegation[];
+      /** Un-embedded image deliverables produced by owned tasks in this wave once settled. */
+      images?: readonly ResourceRef[];
+      /** Preserved settled delegation approval cards when no post-wave work fold holds them. */
+      approvals?: readonly RuntimeRequestRecord[];
+    }
+  /**
    * A request episode's work section (`foldEpisodes`, stores/episodes.ts):
    * - `live: true`: single-line in-place abstract activity indicator while working (expandable to flat 1-level steps)
    * - `live: false`: settled `用时 <时长>` header (falling back to a short activity summary when duration is
-   *   unavailable) right above the final reply, expandable to flat 1-level steps
+   *   unavailable), expandable to flat 1-level steps
    */
   | {
       kind: "episode";
@@ -374,11 +383,9 @@ export type ConversationRow =
       liveActivity?: LiveEpisodeActivity;
       outcomes: readonly ToolOutcome[];
       steps: readonly EpisodeStep[];
-      /** Delegations associated with this episode, kept visible between the work fold and the reply. */
-      delegations?: readonly EpisodeDelegation[];
       images: readonly ResourceRef[];
       innerKeys: readonly string[];
-      /** Settled checklists owned by this episode (rendered at the top of the expanded area). */
+      /** Settled checklists owned by this work section (rendered at the top of the expanded area). */
       checklists?: readonly TurnChecklist[];
       /** Total failed checklist steps across `checklists` (shown in the right-side outcomes column). */
       checklistFailed?: number;
@@ -848,8 +855,8 @@ export const codeBlockKey = (owner: string, block: { language?: string; code: st
 /** Which collapsible regions and inner items are currently expanded (`⌘F` searches only visible text). */
 export interface FindVisibility {
   isEpisodeOpen?: (episodeId: string, innerKeys: readonly string[]) => boolean;
-  /** Whether an episode's `> 3` delegation overflow list is expanded (`false` when omitted). */
-  isEpisodeDelegationsOpen?: (episodeId: string) => boolean;
+  /** Whether a delegation wave's `> 3` overflow list is expanded (`false` when omitted). */
+  isEpisodeDelegationsOpen?: (groupId: string) => boolean;
   isToolsOpen?: (rowKeys: readonly string[]) => boolean;
   isToolOpen?: (itemId: string) => boolean;
   isReasoningOpen?: (itemId: string) => boolean;
@@ -1137,9 +1144,6 @@ function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string 
       return visibility.isToolOpen?.(step.item.id)
         ? toolItemText(step.item, step.liveOutput)
         : toolLabel(step.item.tool);
-    case "task":
-      // CompactAgentRow renders only the task's title on one line (summary/error live in the child panel).
-      return step.task.title;
     case "request":
       return requestSearchableText(step.request);
     default:
@@ -1184,29 +1188,28 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
       return visibility.isToolsOpen?.(row.rows.map((r) => r.key))
         ? [row.summary, ...row.rows.map((inner) => rowText(inner, visibility))].join("\n")
         : row.summary;
+    case "delegations":
+      return visibleEpisodeDelegations(row.delegations, visibility.isEpisodeDelegationsOpen?.(row.groupId) === true)
+        .map((entry) => entry.task.title)
+        .join("\n");
     case "episode": {
       const checklists = row.checklists ?? [];
       const hasBody = row.steps.length > 0 || checklists.length > 0;
       const head = row.checklistFailed
         ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
         : row.summary;
-      const delegationTitles = visibleEpisodeDelegations(
-        row.delegations ?? [],
-        visibility.isEpisodeDelegationsOpen?.(row.episodeId) === true,
-      ).map((entry) => entry.task.title);
       if (hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
         return [
           head,
           ...checklists.map(checklistVisibleText),
           ...row.steps.map((step) => episodeStepText(step, visibility)),
-          ...delegationTitles,
         ].join("\n");
       }
       // While live and collapsed, the Scheme 2 preview tail is visible on screen and stays searchable via ⌘F.
       if (row.live && row.liveActivity && row.liveActivity.tail.length > 0) {
-        return [head, ...row.liveActivity.tail.map((entry) => entry.label), ...delegationTitles].join("\n");
+        return [head, ...row.liveActivity.tail.map((entry) => entry.label)].join("\n");
       }
-      return delegationTitles.length > 0 ? [head, ...delegationTitles].join("\n") : head;
+      return head;
     }
     case "checklistSnapshot": {
       const head = row.failedLabel ? `${row.summary}\n${row.failedLabel}` : row.summary;
@@ -1219,10 +1222,11 @@ export function rowText(row: ConversationRow, visibility: FindVisibility = {}): 
   }
 }
 
-/** Whether `row` is, or contains (inside a tools fold or settled episode), an entry with `key`. */
+/** Whether `row` is, or contains (inside a tools fold, delegation wave, or work episode), an entry with `key`. */
 export function rowContainsKey(row: ConversationRow, key: string): boolean {
   if (row.key === key) return true;
   if (row.kind === "tools") return row.rows.some((inner) => inner.key === key);
+  if (row.kind === "delegations") return row.delegations.some((entry) => entry.key === key);
   if (row.kind === "episode") return row.innerKeys.includes(key);
   return false;
 }

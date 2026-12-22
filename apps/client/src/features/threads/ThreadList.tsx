@@ -144,9 +144,6 @@ function ThreadMenuItems(props: { thread: Thread; topRow: boolean }) {
   return (
     <>
       <MenuRow label={t("sidebar.rename")} icon="edit" onSelect={() => renaming.set(props.thread.id)} />
-      <If when={props.thread.pinnedAt === null}>
-        <MenuRow label={t("sidebar.pin")} icon="pin" onSelect={() => setPinned(props.thread, true)} />
-      </If>
       <If when={props.topRow}>
         <GroupMenuItems thread={props.thread} />
       </If>
@@ -157,7 +154,6 @@ function ThreadMenuItems(props: { thread: Thread; topRow: boolean }) {
           onSelect={() => void setPromoted(props.thread, false)}
         />
       </If>
-      <MenuRow label={t("sidebar.archive")} icon="archive" onSelect={() => void archiveThread(props.thread)} />
       <MenuDivider />
       <MenuRow
         label={t("sidebar.deleteSession")}
@@ -305,7 +301,7 @@ function GroupHeaderRow(props: {
         expanded={!props.collapsed}
         onPress={() => toggleGroup(props.groupKey)}
         class="flex-1 flex-row items-center gap-1 rounded-lg corner-squircle pl-2.5"
-        // Room for the actions at its right ("…" for a project, "+"), so a long name ends before them.
+        // Room for the actions at its right ("…" for a project, new session), so a long name ends before them.
         style={{ minHeight: sidebar().minHeight, paddingRight: props.paddingRight }}
       >
         <Text
@@ -323,7 +319,7 @@ function GroupHeaderRow(props: {
         {props.moreButton}
         <IconButton
           label={props.newLabel}
-          icon="plus"
+          icon="edit"
           size="xs"
           iconSize={16}
           onPress={props.onNew}
@@ -512,23 +508,17 @@ function RenameLineInput(props: { threadId: string; initialTitle: string; compac
   );
 }
 
-/** The status is part of the row hit target. Only the hover menu and unpin have separate actions. */
-function StatusSlot(props: {
-  status: SidebarThreadStatus;
-  hasDraft: boolean;
-  pinned: boolean;
-  hovered: boolean;
-  moreOpen: boolean;
-}) {
+/** The status is part of the row hit target. Only the hover actions (pin/unpin and archive) are separate buttons. */
+function StatusSlot(props: { status: SidebarThreadStatus; hasDraft: boolean; hovered: boolean; menuOpen: boolean }) {
   const isBlocking = () => props.status.kind === "approval" || props.status.kind === "input";
   const approval = () => props.status.kind === "approval";
   const statusTip = () => statusTooltip(props.status);
-  const actionsShown = () => props.hovered || props.moreOpen;
-  // Shift blocking badges left while hover actions show so both the badge and `⋯` remain visible and clickable.
-  const blockingShift = () => (actionsShown() ? (props.pinned ? 52 : 26) : 0);
-  // Reserve room for absolute `RowHoverActions` (`right-1` + 24pt `⋯`, or 50pt with `pinOff`) so idle, draft,
-  // and pinned row titles truncate cleanly before the action buttons instead of overlapping them.
-  const hoverReserve = () => (actionsShown() ? (props.pinned ? 46 : 20) : undefined);
+  const actionsShown = () => props.hovered && !props.menuOpen;
+  // Shift blocking badges left while hover actions show so both the badge and pin/archive remain visible and clickable.
+  const blockingShift = () => (actionsShown() ? 52 : 0);
+  // Reserve room for absolute `RowHoverActions` (`right-1` + two 24pt buttons + 2pt gap = 50pt) so idle, draft,
+  // and active row titles truncate cleanly before the action buttons instead of overlapping them.
+  const hoverReserve = () => (actionsShown() ? 46 : undefined);
 
   return (
     <If
@@ -547,7 +537,7 @@ function StatusSlot(props: {
             </If>
             <If when={props.status.kind !== "idle" || actionsShown()}>
               <View
-                class={`shrink-0 flex-row items-center justify-end gap-1 ${props.status.kind !== "idle" && !props.hasDraft ? "pl-1" : ""} ${actionsShown() ? "opacity-0" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
+                class={`shrink-0 flex-row items-center justify-end gap-1 ${props.status.kind !== "idle" && !props.hasDraft ? "pl-1" : ""} ${actionsShown() ? "opacity-0" : props.menuOpen ? "" : "group-hover:opacity-0"} ${HOVER_REVEAL}`}
                 style={{ minWidth: hoverReserve() }}
                 accessibilityLabel={props.status.kind === "idle" ? undefined : statusTip()}
                 tooltip={
@@ -678,45 +668,42 @@ function isRowSelected(threadId: string): boolean {
 }
 
 /** Brighten title when selected, menu open, blocked, unread failed, or unread completed. */
-function isTitleBright(row: ThreadSidebarRow, selected: boolean, moreOpen: boolean): boolean {
-  if (selected || moreOpen) return true;
+function isTitleBright(row: ThreadSidebarRow, selected: boolean, menuOpen: boolean): boolean {
+  if (selected || menuOpen) return true;
   const k = row.status.kind;
   return k === "approval" || k === "input" || k === "failed" || k === "completed";
 }
 
-function RowHoverActions(props: {
-  thread: Thread;
-  title: string;
-  topRow: boolean;
-  twoLines: boolean;
-  moreOpen: boolean;
-  onMoreOpenChange: (open: boolean) => void;
-}) {
+function RowHoverActions(props: { thread: Thread; title: string; twoLines: boolean; menuOpen: boolean }) {
+  const pinned = () => props.thread.pinnedAt !== null;
   return (
     <View
       // Center on the title, excluding the second line (16pt) and its gap (2pt).
-      style={{ pointerEvents: "box-none", bottom: props.twoLines ? 18 : 0 }}
-      class={`absolute right-1 top-0 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
+      style={{ pointerEvents: props.menuOpen ? "none" : "box-none", bottom: props.twoLines ? 18 : 0 }}
+      class={`absolute right-1 top-0 flex-row items-center gap-0.5 ${props.menuOpen ? "opacity-0" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
     >
-      <If when={props.thread.pinnedAt !== null}>
-        <IconButton
-          label={t("sidebar.unpinSession", { title: props.title })}
-          icon="pinOff"
-          size="xs"
-          iconSize={16}
-          tooltip={props.moreOpen ? undefined : t("sidebar.unpin")}
-          tooltipPlacement="bottom"
-          onPress={() => setPinned(props.thread, false)}
-          class="hover:bg-foreground/10 hover:text-muted-foreground"
-        />
-      </If>
-      <MoreButton
-        label={t("sidebar.sessionMoreActions", { title: props.title })}
-        open={props.moreOpen}
-        onOpenChange={props.onMoreOpenChange}
-      >
-        <ThreadMenuItems thread={props.thread} topRow={props.topRow} />
-      </MoreButton>
+      <IconButton
+        label={
+          pinned() ? t("sidebar.unpinSession", { title: props.title }) : t("sidebar.pinSession", { title: props.title })
+        }
+        icon={pinned() ? "pinOff" : "pin"}
+        size="xs"
+        iconSize={16}
+        tooltip={props.menuOpen ? undefined : pinned() ? t("sidebar.unpin") : t("sidebar.pin")}
+        tooltipPlacement="bottom"
+        onPress={() => setPinned(props.thread, !pinned())}
+        class="hover:bg-foreground/10 hover:text-muted-foreground"
+      />
+      <IconButton
+        label={t("sidebar.archiveSession", { title: props.title })}
+        icon="archive"
+        size="xs"
+        iconSize={16}
+        tooltip={props.menuOpen ? undefined : t("sidebar.archive")}
+        tooltipPlacement="bottom"
+        onPress={() => void archiveThread(props.thread)}
+        class="hover:bg-foreground/10 hover:text-muted-foreground"
+      />
     </View>
   );
 }
@@ -809,8 +796,7 @@ function ThreadCard(props: {
   variant: ThreadRowVariant;
   hovered: boolean;
   onHoveredChange: (next: boolean) => void;
-  moreOpen: boolean;
-  onMoreOpenChange: (open: boolean) => void;
+  menuOpen: boolean;
 }) {
   const thread = () => props.row.thread;
   const title = () => thread().title || untitledSession();
@@ -829,7 +815,7 @@ function ThreadCard(props: {
       .filter(Boolean)
       .join(activeLocale() === "en" ? ", " : "，");
   const cardClass = () =>
-    `justify-center rounded-lg corner-squircle pr-2 ${selected() || props.moreOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+    `justify-center rounded-lg corner-squircle pr-2 ${selected() || props.menuOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
   const cardStyle = () => {
     const density = sidebar();
     const heights = {
@@ -904,14 +890,13 @@ function ThreadCard(props: {
                   projectName={props.row.projectName}
                   child={child()}
                   parentHeader={parent()}
-                  bright={isTitleBright(props.row, selected(), props.moreOpen)}
+                  bright={isTitleBright(props.row, selected(), props.menuOpen)}
                 />
                 <StatusSlot
                   status={props.row.status}
                   hasDraft={hasDraft()}
-                  pinned={thread().pinnedAt !== null}
                   hovered={props.hovered}
-                  moreOpen={props.moreOpen}
+                  menuOpen={props.menuOpen}
                 />
               </View>
               {secondLine(false)}
@@ -919,10 +904,8 @@ function ThreadCard(props: {
             <RowHoverActions
               thread={thread()}
               title={title()}
-              topRow={props.row.level === 0}
               twoLines={props.variant !== "leaf"}
-              moreOpen={props.moreOpen}
-              onMoreOpenChange={props.onMoreOpenChange}
+              menuOpen={props.menuOpen}
             />
           </>
         }
@@ -950,7 +933,7 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
     if (props.row.showModelLine) return "standaloneModel";
     return "leaf";
   });
-  const moreOpen = signal(false);
+  const menuOpen = signal(false);
   const hovered = signal(false);
 
   let lastThreadId = untracked(() => thread().id);
@@ -958,18 +941,18 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
     const nextId = thread().id;
     if (nextId === lastThreadId) return;
     lastThreadId = nextId;
-    if (untracked(moreOpen)) moreOpen.set(false);
+    if (untracked(menuOpen)) menuOpen.set(false);
     if (untracked(hovered)) hovered.set(false);
   });
 
   effect(() => {
-    if (renaming() === thread().id) moreOpen.set(false);
+    if (renaming() === thread().id) menuOpen.set(false);
   });
 
   // NSH Button's onPressDown has no button or modifiers. Leave navigation on
   // the confirmed press so cancelled and context-menu clicks never switch.
   const hoverTarget = computed(() =>
-    hovered() && !isEditing() && !moreOpen() && !isRowSelected(thread().id) ? thread().id : null,
+    hovered() && !isEditing() && !menuOpen() && !isRowSelected(thread().id) ? thread().id : null,
   );
   effect(() => {
     const id = hoverTarget();
@@ -982,6 +965,7 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
     <RowContextMenu
       disabled={isEditing()}
       resetKey={thread().id}
+      onOpenChange={menuOpen.set}
       trigger={
         <View
           class="relative"
@@ -995,8 +979,7 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
             variant={variant()}
             hovered={hovered()}
             onHoveredChange={hovered.set}
-            moreOpen={moreOpen()}
-            onMoreOpenChange={moreOpen.set}
+            menuOpen={menuOpen()}
           />
           <If when={variant() === "parent" && props.row.expanded}>
             <View

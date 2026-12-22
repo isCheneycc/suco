@@ -29,10 +29,12 @@ import {
   type DelegationTally,
   delegationTally,
 } from "../../stores/delegations.ts";
-import { prefetchConversation } from "../../stores/conversations.ts";
+import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
+import { nativeAgents } from "../../stores/overview.ts";
 import { rowDensity } from "../../stores/ui.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
+import { openOverviewToSubagents } from "../../layouts/panels.ts";
 import { relativeTime } from "../home/time.ts";
 import { TASK_STATUS, taskModelLabel } from "../session/DelegationBlock.tsx";
 import { dismissLocate, locatingHere, locateLabel, locateTask, retryLocate } from "./locate.ts";
@@ -120,12 +122,49 @@ export function DelegationsTool(props: { threadId: string; selected: boolean; on
 export function DelegationsPanel(props: { thread: Thread }) {
   const tasks = computed(() => tasksOf(props.thread.id));
   const list = computed(() => buildDelegationRows(orchestration(), tasks(), delegationView(), taskModelLabel));
+  // Only check native sub-agents in the true empty state (0 Suco delegations) without asserting counts while loading/failed.
+  const nativeSubagentInfo = computed(() => {
+    if (tasks().length > 0) return { count: 0, partial: false };
+    const load = conversations().get(props.thread.id);
+    if (load?.status !== "ready") return { count: 0, partial: false };
+    return {
+      count: nativeAgents(load.state, props.thread).length,
+      partial: load.state.hasMore === true,
+    };
+  });
   const empty = () =>
     tasks().length === 0 ? (
-      <Hint
-        text={props.thread.parentThreadId === null ? t("delegations.emptyMain") : t("delegations.emptyChild")}
-        class="px-4 py-6 text-center"
-      />
+      nativeSubagentInfo().count > 0 ? (
+        <View class="items-center gap-1.5 px-4 py-8">
+          <Text class={`${uiText("sm", 500)} text-muted-foreground`}>{t("delegations.emptyNoSuco")}</Text>
+          <Text class={`text-center ${uiText("xs")} text-faint`}>
+            {nativeSubagentInfo().partial
+              ? tp(
+                  "delegations.nativeSubagentsHintPartial.one",
+                  "delegations.nativeSubagentsHintPartial.other",
+                  nativeSubagentInfo().count,
+                )
+              : tp(
+                  "delegations.nativeSubagentsHint.one",
+                  "delegations.nativeSubagentsHint.other",
+                  nativeSubagentInfo().count,
+                )}
+          </Text>
+          <BaseButton
+            accessibilityLabel={t("delegations.viewInOverview")}
+            onPress={() => openOverviewToSubagents(props.thread.id)}
+            class="mt-1 h-7 flex-row items-center gap-1 rounded-md corner-squircle px-2.5 hover:bg-accent"
+          >
+            <Text class={`${uiText("xs", 500)} text-link`}>{t("delegations.viewInOverview")}</Text>
+            <Icon name="chevronRight" size={12} class="text-link" />
+          </BaseButton>
+        </View>
+      ) : (
+        <Hint
+          text={props.thread.parentThreadId === null ? t("delegations.emptyMain") : t("delegations.emptyChild")}
+          class="px-4 py-6 text-center"
+        />
+      )
     ) : (
       <View class="items-center gap-2 px-4 py-6">
         <Hint text={t("delegations.emptyFiltered")} />

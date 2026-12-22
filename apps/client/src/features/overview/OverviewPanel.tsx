@@ -2,8 +2,20 @@
 // plus MCP servers and plugins). Models, context and sub-agents come from the loaded conversation; Git is asked of
 // the Host and asked again when a turn of the thread ends or the repository's `.git` changes.
 import { uiFont, uiText } from "../../platform/fonts.ts";
-import { contentVisible } from "../../platform/visibility.ts";
-import { cleanup, colorScheme, computed, effect, openUrl, Scroll, signal, Text, untracked, View } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  computed,
+  effect,
+  openUrl,
+  reduceMotion,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type ViewRef,
+} from "nsh";
 import { AlertDialog, Button as BaseButton } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
@@ -13,11 +25,12 @@ import {
   type Thread,
   type Turn,
 } from "@suco/protocol";
-import { Chevron, DotMatrix, Icon, ProviderIcon, Tag } from "../../components/index.ts";
+import { Chevron, DotMatrix, Icon, type IconName, ProviderIcon, Tag, TooltipText } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { liveSessions, orchestration, providers, sessionPlugins } from "../../stores/host.ts";
+import { modelDisplayName } from "../../stores/modelNames.ts";
 import { pluginsFor } from "../../stores/sessionPlugins.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -27,6 +40,7 @@ import {
   formatParticipatingEffort,
   type NativeAgent,
   nativeAgents,
+  orderOverviewAgents,
   type ParticipatingModel,
   mergeSameModels,
   sameModelKey,
@@ -37,8 +51,9 @@ import {
 import { browseFiles } from "../workbench/openFile.ts";
 import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
 import { changesOf, clearOverlapScope, loadChanges, watchChanges } from "../changes/data.ts";
-import { showWorkbenchTab } from "../../layouts/panels.ts";
+import { overviewFocusRequest, showWorkbenchTab } from "../../layouts/panels.ts";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
+import { exactTime } from "../home/time.ts";
 import { Line, Section, tokens } from "./parts.tsx";
 import { sendMessage } from "../session/actions.ts";
 import { modelLabelOf } from "../session/DelegationBlock.tsx";
@@ -49,6 +64,8 @@ import { t, tp } from "../../platform/i18n.ts";
 /** Keeps slash commands like `/mcp` together so CoreText does not split `/` onto the previous line. */
 const preventSlashBreak = (text: string) => text.replace(/\/(?=[A-Za-z0-9_-])/g, "/\u2060");
 
+/** How many native sub-agents show before folding behind "查看全部". */
+const AGENT_PREVIEW_LIMIT = 3;
 /** How many plugins show before folding the rest behind "查看更多". */
 const PLUGIN_PREVIEW_LIMIT = 5;
 
@@ -106,7 +123,7 @@ export function OverviewPanel(props: {
     return mergeSameModels(withDel, sameModelName, thread().model);
   });
   const context = computed(() => contextUsage(state(), thread()));
-  const agents = computed(() => nativeAgents(state()));
+  const agents = computed(() => orderOverviewAgents(nativeAgents(state(), thread())));
   const mode = () => liveSessions().get(thread().id)?.appliedPermissionMode ?? thread().permissionMode;
   const goal = () => {
     const g = liveSessions().get(thread().id)?.goal ?? null;
@@ -118,11 +135,43 @@ export function OverviewPanel(props: {
   };
 
   watchChanges(thread);
+  const agentsExpanded = signal(false);
   const pluginsExpanded = signal(false);
+  const subagentsFlash = signal(false);
+  const subagentsEl = signal<ViewRef | undefined>(undefined);
+  let flashTimer: ReturnType<typeof setTimeout> | null = null;
   const threadId = computed(() => thread().id);
+  let lastThreadId = untracked(threadId);
   effect(() => {
-    threadId();
+    const nextId = threadId();
+    if (nextId === lastThreadId) return;
+    lastThreadId = nextId;
+    agentsExpanded.set(false);
     pluginsExpanded.set(false);
+    subagentsFlash.set(false);
+    if (flashTimer !== null) {
+      clearTimeout(flashTimer);
+      flashTimer = null;
+    }
+  });
+  cleanup(() => {
+    if (flashTimer !== null) clearTimeout(flashTimer);
+  });
+  effect(() => {
+    if (unavailable() === null && agents().length === 0) subagentsEl.set(undefined);
+  });
+  effect(() => {
+    const req = overviewFocusRequest();
+    const el = subagentsEl();
+    if (!req || req.section !== "subagents" || req.threadId !== threadId() || agents().length === 0 || !el) return;
+    overviewFocusRequest.set(null);
+    el.reveal({ vertical: "center", animated: !reduceMotion() });
+    subagentsFlash.set(true);
+    if (flashTimer !== null) clearTimeout(flashTimer);
+    flashTimer = setTimeout(() => {
+      flashTimer = null;
+      subagentsFlash.set(false);
+    }, 1200);
   });
 
   const scope = () => {
@@ -281,14 +330,53 @@ export function OverviewPanel(props: {
 
       {/* Only while there are some, or the records load or fail: no section that only says there are none. */}
       <If when={unavailable() !== null || agents().length > 0}>
-        <Section title={t("overview.subAgentsSection")}>
-          <If
-            when={agents().length > 0}
-            else={<Text class={`${uiText("sm")} text-muted-foreground`}>{unavailable()}</Text>}
+        <View
+          ref={(el) => {
+            subagentsEl.set(el);
+          }}
+          class={subagentsFlash() ? "bg-primary/10" : undefined}
+        >
+          <Section
+            title={t("overview.subAgentsSection")}
+            action={
+              agents().length > 0 ? (
+                <View class="min-w-3 shrink-0 items-center">
+                  <Text class={`${uiText("xs")} tabular-nums text-faint`}>{String(agents().length)}</Text>
+                </View>
+              ) : undefined
+            }
+            hint={partial() && agents().length > 0 ? t("overview.partialHistoryNote") : undefined}
           >
-            <Each of={agents()}>{(a) => <AgentRow agent={a()} />}</Each>
-          </If>
-        </Section>
+            <If
+              when={agents().length > 0}
+              else={<Text class={`${uiText("sm")} text-muted-foreground`}>{unavailable()}</Text>}
+            >
+              <>
+                <Each of={agentsExpanded() ? agents() : agents().slice(0, AGENT_PREVIEW_LIMIT)} key={(a) => a.itemId}>
+                  {(a) => <AgentRow agent={a()} />}
+                </Each>
+                <If when={agents().length > AGENT_PREVIEW_LIMIT}>
+                  <BaseButton
+                    accessibilityLabel={
+                      agentsExpanded()
+                        ? t("overview.collapseSubAgents")
+                        : t("overview.expandSubAgents", { count: agents().length })
+                    }
+                    expanded={agentsExpanded()}
+                    onPress={() => agentsExpanded.set(!agentsExpanded())}
+                    class="group -ml-1.5 mt-0.5 h-6 self-start flex-row items-center rounded-md corner-squircle px-1.5 hover:bg-accent"
+                  >
+                    <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
+                      {agentsExpanded()
+                        ? t("overview.collapse")
+                        : t("overview.showAllCount", { count: agents().length })}
+                    </Text>
+                  </BaseButton>
+                </If>
+              </>
+            </If>
+          </Section>
+        </View>
       </If>
 
       <Section
@@ -521,24 +609,40 @@ function GitLine(props: { threadId: string; onNavigate?: () => void }) {
   );
 }
 
+function agentStatusIcon(status: NativeAgent["status"]): { name: IconName; tone: string } {
+  switch (status) {
+    case "running":
+      return { name: "inProgress", tone: "text-primary" };
+    case "launched":
+      return { name: "clock", tone: "text-faint" };
+    case "completed":
+      return { name: "check", tone: "text-success" };
+    case "failed":
+      return { name: "warning", tone: "text-destructive" };
+    case "declined":
+    case "interrupted":
+    case "unknown":
+      return { name: "info", tone: "text-faint" };
+  }
+}
+
 function AgentRow(props: { agent: NativeAgent }) {
-  const visible = contentVisible();
   const agent = () => props.agent;
   const expanded = signal(false);
-  const now = signal(Date.now());
-  effect(() => {
-    if (!visible() || agent().endedAt !== null) return;
-    now.set(Date.now());
-    const timer = setInterval(() => now.set(Date.now()), 1000);
-    cleanup(() => clearInterval(timer));
-  });
-  const status = () => {
+  const fullText = signal(false);
+  const overflow = signal(false);
+
+  const statusText = () => {
     const a = agent();
     switch (a.status) {
       case "running":
-        return t("overview.agentRunning", { elapsed: formatElapsed(now() - a.startedAt) });
+        return t("overview.agentRunning");
+      case "launched":
+        return t("overview.agentLaunched");
       case "completed":
-        return t("overview.agentCompleted", { elapsed: formatElapsed((a.endedAt ?? a.startedAt) - a.startedAt) });
+        return a.endedAt !== null
+          ? t("overview.agentCompleted", { elapsed: formatElapsed(a.endedAt - a.startedAt) })
+          : t("overview.agentCompletedNoElapsed");
       case "failed":
         return t("overview.agentFailed");
       case "declined":
@@ -549,31 +653,130 @@ function AgentRow(props: { agent: NativeAgent }) {
         return t("overview.agentUnknown");
     }
   };
+
+  const statusMark = () => agentStatusIcon(agent().status);
+
+  const modelLabel = () => {
+    const a = agent();
+    if (a.provider && a.model) return modelDisplayName({ provider: a.provider, model: a.model });
+    if (a.model) return a.model;
+    if (a.provider) return providerDisplayName(a.provider, providers());
+    return a.type;
+  };
+
+  const effortLabel = () => {
+    const e = agent().effort;
+    return e !== null ? EFFORT_LABELS[e] : null;
+  };
+
+  const detailKind = (): "output" | "error" | "task" | "empty" => {
+    const a = agent();
+    if (a.output !== null && a.output.trim() !== "") return a.status === "failed" ? "error" : "output";
+    if (a.prompt !== null && a.prompt.trim() !== "") return "task";
+    return "empty";
+  };
+
+  const detailLabel = () => {
+    switch (detailKind()) {
+      case "error":
+        return t("overview.agentErrorLabel");
+      case "output":
+        return t("overview.agentOutputLabel");
+      case "task":
+        return t("overview.agentTaskLabel");
+      case "empty":
+        return null;
+    }
+  };
+
+  const detailText = () => {
+    const a = agent();
+    const kind = detailKind();
+    if (kind === "output" || kind === "error") return a.output!;
+    if (kind === "task") return a.prompt!;
+    return a.status === "running" ? t("overview.agentRunningOutput") : t("overview.agentNoOutput");
+  };
+
+  effect(() => {
+    detailText();
+    fullText.set(false);
+    overflow.set(false);
+  });
+
+  effect(() => {
+    if (!expanded()) overflow.set(false);
+  });
+
+  const footerLine = () => {
+    const started = t("overview.agentStartedAt", { time: exactTime(agent().startedAt, Date.now()) });
+    return `${statusText()} · ${started}`;
+  };
+
   return (
     <View class="gap-1">
       <BaseButton
-        accessibilityLabel={t("overview.agentA11y", { name: agent().name, status: status() })}
+        accessibilityLabel={t("overview.agentA11y", { name: agent().name, status: statusText() })}
+        expanded={expanded()}
         onPress={() => expanded.set(!expanded())}
         class="-mx-2 min-h-7 flex-row items-center gap-2 rounded-md corner-squircle px-2 py-1 hover:bg-accent"
       >
-        <Chevron open={expanded()} size={12} />
-        <View class="flex-1">
+        <View class="self-start pt-1">
+          <Chevron open={expanded()} size={12} />
+        </View>
+        <View class="min-w-0 flex-1 gap-0.5">
           <Text class={`line-clamp-1 ${uiText("sm")} text-foreground`}>{agent().name}</Text>
-          <View class="flex-row gap-2">
-            <If when={agent().type}>
-              {(type) => <Text class={`line-clamp-1 shrink ${uiText("xs")} text-muted-foreground`}>{type()}</Text>}
-            </If>
-            <Text class={`line-clamp-1 ${uiText("xs")} tabular-nums text-muted-foreground`}>{status()}</Text>
-          </View>
+          <If when={modelLabel() || agent().provider}>
+            <View class="flex-row items-center gap-1.5">
+              <If when={agent().provider}>{(p) => <ProviderIcon provider={p()} size={12} />}</If>
+              <If when={modelLabel()}>
+                {(m) => <Text class={`line-clamp-1 min-w-0 shrink ${uiText("xs")} text-muted-foreground`}>{m()}</Text>}
+              </If>
+              <If when={effortLabel()}>{(e) => <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{e()}</Text>}</If>
+            </View>
+          </If>
+        </View>
+        <View
+          class="h-4 w-3 shrink-0 items-center justify-center"
+          tooltip={<TooltipText text={statusText()} placement="left" />}
+        >
+          <Icon name={statusMark().name} size={12} class={statusMark().tone} />
         </View>
       </BaseButton>
       <If when={expanded()}>
-        <View class="ml-5 rounded-md corner-squircle bg-muted px-2.5 py-2">
+        <View class="ml-5 gap-1.5 rounded-md corner-squircle bg-muted px-2.5 py-2">
+          <If when={detailLabel()}>{(lbl) => <Text class={`${uiText(11, 500)} text-faint`}>{lbl()}</Text>}</If>
           <View selectable>
-            <Text class={`${uiText("xs")} text-muted-foreground`}>
-              {agent().output ??
-                (agent().status === "running" ? t("overview.agentRunningOutput") : t("overview.agentNoOutput"))}
+            <Text
+              class={`${fullText() ? "" : "line-clamp-3 "}${uiText("xs", 400, 18)} text-foreground`}
+              onTextLayout={({ lines }) => {
+                if (lines.length === 0) return;
+                if (fullText()) {
+                  overflow.set(lines.length > 3);
+                  return;
+                }
+                const covered = lines.reduce((sum, l) => sum + l.text.length, 0);
+                overflow.set(covered < detailText().trimEnd().length);
+              }}
+            >
+              {detailText()}
             </Text>
+          </View>
+          <If when={fullText() || overflow()}>
+            <BaseButton
+              accessibilityLabel={fullText() ? t("overview.collapse") : t("overview.expandAll")}
+              onPress={() => fullText.set(!fullText())}
+              class="-ml-1 h-5 self-start flex-row items-center rounded px-1 hover:bg-accent"
+            >
+              <Text class={`${uiText(11.5)} text-link`}>
+                {fullText() ? t("overview.collapse") : t("overview.expandAll")}
+              </Text>
+            </BaseButton>
+          </If>
+          <View class="gap-0.5 border-t border-border/70 pt-1.5">
+            <Text class={`${uiText(11.5)} tabular-nums text-muted-foreground`}>{footerLine()}</Text>
+            <If when={agent().noFollowUpStatus}>
+              <Text class={`${uiText(11)} text-faint`}>{t("overview.agentNoFollowUpHint")}</Text>
+            </If>
           </View>
         </View>
       </If>

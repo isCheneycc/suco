@@ -42,6 +42,7 @@ export const CODE_FACES = [katagamiMono, katagamiMonoItalic];
 const DEFAULT_READING_FONT = fontFamilyClass([figtree], "sans-serif");
 const DEFAULT_CODE_FAMILY = `${katagamiMono}, monospace`;
 const DEFAULT_CODE_FONT = fontFamilyClass([katagamiMono], "monospace");
+const SYSTEM_SANS_FONT = "font-[family-name:sans-serif]";
 
 const themeFonts = computed(() => extractThemeTypography(customTheme().theme));
 const textStyle = (role: TextRole) => themedTextStyle(role, typography(), themeFonts());
@@ -53,6 +54,17 @@ export const uiFont = computed(() => {
   const face = fontFamilyClass([themeFonts().uiFont], "sans-serif");
   return face ? `${face} ${fontSmoothingClass()}` : fontSmoothingClass();
 });
+
+/** Explicit UI font class (generic `sans-serif` when no `font-ui` override is set) for resetting inherited fonts. */
+export function uiBodyFont(): string {
+  const face = fontFamilyClass([themeFonts().uiFont], "sans-serif") || SYSTEM_SANS_FONT;
+  return `${face} ${fontSmoothingClass()}`;
+}
+
+/** Bundled Katagami Mono for unordered list markers (`•`, `◦`, `▪`): all three glyphs are native and matched. */
+export function bulletFont(): string {
+  return `${DEFAULT_CODE_FONT} ${fontSmoothingClass()}`;
+}
 
 export function uiText(size: UiSize, weight = 400, leading?: number): string {
   return uiTextClass(uiStyle(), size, weight, leading);

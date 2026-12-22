@@ -312,20 +312,30 @@ export function RowContextMenu(props: {
   disabled?: boolean;
   /** Closes an open context menu when a recycled list cell switches to another item. */
   resetKey?: string;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const localOpen = signal(false);
+  const setOpen = (open: boolean) => {
+    if (open && props.disabled) return;
+    if (untracked(localOpen) === open) return;
+    localOpen.set(open);
+    props.onOpenChange?.(open);
+  };
   let lastReset = untracked(() => props.resetKey);
   effect(() => {
     const next = props.resetKey;
     if (next === lastReset) return;
     lastReset = next;
-    if (untracked(localOpen)) localOpen.set(false);
+    if (untracked(localOpen)) setOpen(false);
   });
-  dismissOnNewModal(localOpen, () => localOpen.set(false));
+  effect(() => {
+    if (props.disabled && untracked(localOpen)) setOpen(false);
+  });
+  dismissOnNewModal(localOpen, () => setOpen(false));
   return (
     <ContextMenu
       open={localOpen()}
-      onOpenChange={({ open }) => localOpen.set(open)}
+      onOpenChange={({ open }) => setOpen(open)}
       trigger={props.trigger}
       disabled={props.disabled}
       offset={2}

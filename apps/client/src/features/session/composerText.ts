@@ -140,7 +140,14 @@ export function shouldTriggerAt(prevChar: string, query: string): boolean {
 export function sucoEntries(
   models: readonly ModelInfo[],
   selection: ModelSelection,
-  options: { inConversation: boolean; goal?: boolean; side?: boolean; worktree?: "enable" | "cancel" } = {
+  options: {
+    inConversation: boolean;
+    goal?: boolean;
+    side?: boolean;
+    worktree?: "enable" | "cancel";
+    /** Full catalog metadata for `selection.model` so `/fast` still works when the active model is hidden from `/model`. */
+    currentModel?: ModelInfo;
+  } = {
     inConversation: false,
   },
 ): MenuEntry[] {
@@ -151,7 +158,7 @@ export function sucoEntries(
     detail: m.id === selection.model ? tr("composerMenu.currentModel") : tr("composerMenu.switchModel"),
     action: { type: "model", model: m.id },
   }));
-  const info = models.find((m) => m.id === selection.model);
+  const info = options.currentModel ?? models.find((m) => m.id === selection.model);
   const current = selection.speed ? info?.speeds.find((t) => t.id === selection.speed) : undefined;
   const tier = info?.speeds.find((t) => t.available !== false);
   if (selection.speed !== null) {
@@ -533,12 +540,41 @@ export function atModelEntries(
   return scored.slice(0, MENU_LIMIT).map((s) => s.entry);
 }
 
+function isSkillEntry(entry: MenuEntry): entry is Extract<MenuEntry, { kind: "tag" }> & { tag: { kind: "skill" } } {
+  return entry.kind === "tag" && entry.tag.kind === "skill";
+}
+
+/** A later occurrence can start a word even when the first one doesn't (e.g. "at" in "cat:atlas"). */
+function skillMatchRank(name: string, query: string): number | null {
+  if (name === query) return 0;
+  if (name.startsWith(query)) return 1;
+  const first = name.indexOf(query);
+  if (first < 0) return fuzzyScore(name, query) === null ? null : 4;
+  for (let i = first; i >= 0; i = name.indexOf(query, i + 1)) {
+    if ("/\\-_. :".includes(name[i - 1]!)) return 2;
+  }
+  return 3;
+}
+
 /**
  * Entries matching what was typed after the trigger, best first. Files come filtered from the Host already. With
  * nothing typed, a list too long to show whole keeps some of every group (60 commands must not hide the skills).
  */
 export function filterEntries(entries: readonly MenuEntry[], query: string): MenuEntry[] {
   if (query === "") return someOfEachGroup(entries, MENU_LIMIT);
+  // The $ menu and skill re-selection search names only, without the display prefix or argument hints.
+  if (entries.every(isSkillEntry)) {
+    const needle = query.replace(/^\$/, "").toLowerCase();
+    if (!needle) return entries.slice(0, MENU_LIMIT);
+    const matches = [];
+    for (const entry of entries) {
+      const name = entry.tag.label.toLowerCase();
+      const rank = skillMatchRank(name, needle);
+      if (rank !== null) matches.push({ entry, rank, length: name.length });
+    }
+    matches.sort((a, b) => a.rank - b.rank || a.length - b.length);
+    return matches.slice(0, MENU_LIMIT).map((match) => match.entry);
+  }
   return fuzzyFilter(entries, query, (e) => (e.kind === "tag" && e.search) || e.label, MENU_LIMIT);
 }
 

@@ -17,7 +17,9 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
 import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
-import { enabledProviders, providerDirectGoalClear, providerDisplayName } from "../../stores/providerMeta.ts";
+import type { HiddenModel } from "../../stores/hiddenModels.ts";
+import { selectAutoDefaultModel } from "../../stores/providerCache.ts";
+import { providerDirectGoalClear, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { rememberSentDoc } from "../../stores/sentDocs.ts";
 import { openFrozenRestore } from "./rewindActions.ts";
@@ -144,17 +146,13 @@ export async function sendMessage(
   return sent;
 }
 
-/** The model a new conversation starts with: the default model of the first ready enabled provider. */
+/** The model a new conversation starts with: prefers a visible model from the first ready enabled provider. */
 export function defaultModel(
   snapshots: readonly ProviderSnapshot[] | null,
   disabledProviders?: readonly ProviderId[] | null,
+  hiddenModels?: readonly HiddenModel[] | null,
 ): ModelSelection | null {
-  for (const snapshot of enabledProviders(snapshots, disabledProviders)) {
-    if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
-    const model = snapshot.models.find((m) => m.isDefault) ?? snapshot.models[0]!;
-    return { provider: snapshot.provider, model: model.id, effort: null, speed: null, ultracode: false };
-  }
-  return null;
+  return selectAutoDefaultModel(snapshots, disabledProviders, hiddenModels);
 }
 
 function isolationFailed(why: string) {

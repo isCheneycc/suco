@@ -1,7 +1,7 @@
 // File paths & links in replies: pressing one opens it in the user's editor. During streaming, inline code
 // spans that read as paths become `suco-file:` links; once finalized, `transformDocument` rewrites local file links and
 // file-path code spans into inline `file-ref` custom nodes (transparent background, category-tinted 12pt icon, muted
-// `:line` suffix, native editor/copy-path context menu) and appends trailing `ext-icon` nodes to external HTTP(S) links.
+// `:line` suffix, native editor/copy-path context menu). Web links retain their Markdown labels.
 // Pure (no NSH imports) so node:test can cover it.
 import { scanMarkdownFences } from "../../stores/conversation.ts";
 
@@ -23,7 +23,6 @@ function assetLink(url: string) {
     )
   );
 }
-export const EXT_ICON_NODE = "ext-icon";
 
 /** Extensions a bare name (no folder) must have to count as a file: `process.env` and `e.g.` are not files. */
 const KNOWN_EXTENSIONS = new Set(
@@ -556,10 +555,6 @@ function makeFileRefNode(
   };
 }
 
-function makeExtIconNode(): Extract<DocInline, { type: "custom" }> {
-  return { type: "custom", name: EXT_ICON_NODE, text: "" };
-}
-
 function fileNameFromUrl(url: string): string {
   const clean = url.split(/[?#]/)[0]!;
   const slash = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
@@ -603,7 +598,7 @@ function makeUserMediaOrLinkChip(url: string, label: string, preferMedia: boolea
     return makeFileRefNode(text, target, isPathLikeLabel(text, codeOnly), url, category);
   }
   if (isExternalWebUrl(url)) {
-    return { type: "link", url, content: [{ type: "text", text }, makeExtIconNode()] };
+    return { type: "link", url, content: [{ type: "text", text }] };
   }
   return { type: "text", text };
 }
@@ -679,17 +674,7 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
           }
         }
 
-        // External HTTP(S) web link: append trailing `↗` icon custom node (zero copyText, not in ⌘C).
-        // Do not convert code spans inside a web link into clickable file-refs.
-        if (isExternalWebUrl(node.url) && node.content.length > 0) {
-          const baseContent =
-            inlineFileLinks && containsImage(node.content) ? flattenImagesToText(node.content) : node.content;
-          const alreadyTagged =
-            baseContent.at(-1)?.type === "custom" &&
-            (baseContent.at(-1) as Extract<DocInline, { type: "custom" }>).name === EXT_ICON_NODE;
-          if (alreadyTagged) return { ...node, content: baseContent };
-          return { ...node, content: [...baseContent, makeExtIconNode()] };
-        }
+        // Preserve link labels, including code spans that would otherwise become file references.
         if (inlineFileLinks && containsImage(node.content)) {
           return { ...node, content: flattenImagesToText(node.content) };
         }
@@ -775,12 +760,12 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFile
  * - When `files` is true (default), converts local file links and file-path inline code spans into `file-ref` / `asset-*` nodes.
  * - When `files` is false and `inlineFileLinks` is true (user message bubbles), converts images and local file/asset links
  *   into compact inline chips without promoting block cards or converting inline code spans.
- * - Appends a trailing `ext-icon` (`↗`) node to external `http:`/`https:` web links (exempting pure-image links in reply mode and `#anchor`).
  * - Leaves `codeBlock`, `math`, `rule`, and ordinary inline code untouched.
  */
 export function transformDocument<D extends MarkdownDocument>(doc: D, options: TransformDocumentOptions = {}): D {
   const files = options.files ?? true;
   const inlineFileLinks = options.inlineFileLinks ?? false;
+  if (!files && !inlineFileLinks) return doc;
   return {
     ...doc,
     blocks: transformBlocks(doc.blocks, files, inlineFileLinks),
