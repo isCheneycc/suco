@@ -3,7 +3,7 @@
 import { effortOverrideKey, type Effort, type ModelInfo, type ProviderId, type ProviderSnapshot } from "@suco/protocol";
 import { signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { Button, Chevron, Choice, ProviderIcon, RADIUS, Toggle } from "../../components/index.ts";
+import { Button, Chevron, Choice, RADIUS, Toggle } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import {
@@ -22,6 +22,7 @@ import { enabledProviders, providerDisplayName } from "../../stores/providerMeta
 import { showToast } from "../../stores/toast.ts";
 import { hiddenModels, setModelVisible } from "../../stores/ui.ts";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
+import { ProviderHeading, ProviderPageHeading } from "./ProviderHeadings.tsx";
 import { openSettings, updateSettings } from "./actions.ts";
 
 const settings = () => orchestration().settings;
@@ -184,10 +185,7 @@ function ProviderModelsSection(props: { snapshot: ProviderSnapshot }) {
 
   return (
     <View class="gap-2.5 border-t border-border py-4">
-      <View class="flex-row items-center gap-3">
-        <ProviderIcon provider={provider()} size={20} />
-        <Text class={`${uiText(15, 600)} text-foreground`}>{name()}</Text>
-      </View>
+      <ProviderHeading provider={provider()} name={name()} />
 
       <If when={loading()}>
         <Text class={`pl-[32px] ${uiText("xs")} text-muted-foreground`}>{t("settings.providers.loadingModels")}</Text>
@@ -307,9 +305,7 @@ const activeModelProviders = () => enabledProviders(providers(), settings().disa
 export function ModelsSettings() {
   return (
     <View class="gap-2">
-      <View class="min-h-10 flex-row items-center justify-between border-b border-border pb-3">
-        <Text class={`${uiText(16, 600)} text-foreground`}>{t("settings.models.title")}</Text>
-      </View>
+      <ProviderPageHeading title={t("settings.models.title")} />
 
       <If
         when={providers()}

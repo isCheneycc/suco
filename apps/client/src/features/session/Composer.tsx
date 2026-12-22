@@ -2884,6 +2884,8 @@ function ComposerEditorSlot(props: {
         // Fill the 56px minimum viewport height so clicking anywhere below line 1 in the empty box focuses the editor.
         styles={{
           content: { boxSizing: "border-box", minHeight: 56 },
+          // Center Katagami's bullet on the first line of text without moving the editing baseline.
+          bulletMarker: { top: -2 },
           orderedMarker: { width: composerOrderedListLayout().markerWidth },
         }}
         bubbleMenu={props.visible() ? menus.bubble() : undefined}

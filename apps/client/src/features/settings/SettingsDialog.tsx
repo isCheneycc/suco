@@ -8,6 +8,7 @@ import {
   runtimeNotice,
   clearRuntimeNotice,
 } from "./runtimeSetup.ts";
+import { ProviderHeading, ProviderPageHeading } from "./ProviderHeadings.tsx";
 import { ModelsSettings } from "./ModelSettings.tsx";
 import {
   ProviderCliSettings,
@@ -50,7 +51,6 @@ import {
   Icon,
   IconButton,
   type IconName,
-  ProviderIcon,
   RADIUS,
   SURFACE,
   Toggle,
@@ -1219,8 +1219,7 @@ function Providers(props: {
 
   return (
     <View class="gap-2">
-      <View class="min-h-10 flex-row items-center justify-between gap-4 border-b border-border pb-3">
-        <Text class={`${uiText(16, 600)} text-foreground`}>{t("settings.providers.title")}</Text>
+      <ProviderPageHeading title={t("settings.providers.title")}>
         <Button
           size="sm"
           variant="secondary"
@@ -1230,7 +1229,7 @@ function Providers(props: {
           disabled={checkLocked()}
           onPress={() => void checkAll()}
         />
-      </View>
+      </ProviderPageHeading>
 
       <If when={checkError()}>
         {(error) => (
@@ -1322,39 +1321,31 @@ function Providers(props: {
                           if (pendingScrollTarget === p()) scrollToProvider(p());
                         }}
                       >
-                        <View class="flex-row items-start gap-3">
-                          <View class="pt-0.5">
-                            <ProviderIcon provider={p()} size={20} dim={disabled()} />
-                          </View>
-                          <View class="min-w-0 flex-1 gap-1">
-                            <Text
-                              class={`${uiText(15, 600)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
-                            >
-                              {name()}
-                            </Text>
-                            <View class="flex-row flex-wrap items-center gap-1.5">
-                              <If when={status().dot}>{(dot) => <View class={`size-1.5 rounded-full ${dot()}`} />}</If>
-                              <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
-                              <If when={version()}>
-                                {(v) => (
-                                  <>
-                                    <Text class={`${uiText("xs")} text-faint`}>·</Text>
-                                    <Text class={`font-mono ${uiText("xs")} text-muted-foreground`}>{`v${v()}`}</Text>
-                                  </>
-                                )}
+                        <View class="gap-1">
+                          <ProviderHeading provider={p()} name={name()} disabled={disabled()}>
+                            <View class="shrink-0 flex-row items-center gap-2">
+                              <If when={!disabled()}>
+                                <ProviderStatusAction snapshot={header()} locked={actionLocked()} />
                               </If>
+                              <Toggle
+                                label={t("settings.providers.enableLabel", { name: name() })}
+                                checked={!disabled()}
+                                disabled={locked()}
+                                onChange={(checked) => toggleProvider(p(), checked)}
+                              />
                             </View>
-                          </View>
-                          <View class="shrink-0 flex-row items-center gap-2 pt-0.5">
-                            <If when={!disabled()}>
-                              <ProviderStatusAction snapshot={header()} locked={actionLocked()} />
+                          </ProviderHeading>
+                          <View class="flex-row flex-wrap items-center gap-1.5 pl-[32px]">
+                            <If when={status().dot}>{(dot) => <View class={`size-1.5 rounded-full ${dot()}`} />}</If>
+                            <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
+                            <If when={version()}>
+                              {(v) => (
+                                <>
+                                  <Text class={`${uiText("xs")} text-faint`}>·</Text>
+                                  <Text class={`font-mono ${uiText("xs")} text-muted-foreground`}>{`v${v()}`}</Text>
+                                </>
+                              )}
                             </If>
-                            <Toggle
-                              label={t("settings.providers.enableLabel", { name: name() })}
-                              checked={!disabled()}
-                              disabled={locked()}
-                              onChange={(checked) => toggleProvider(p(), checked)}
-                            />
                           </View>
                         </View>
 
