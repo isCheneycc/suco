@@ -1,4 +1,5 @@
 import { imageTarget } from "../resources/assets.ts";
+import { fitHistoryPageToBudget, HISTORY_PAGE_BYTES } from "./historyPage.ts";
 import { ResourceIntegrityError } from "../resources/files.ts";
 import { disambiguateBareFilename, resolveWorkspaceFile } from "../files/resolveFile.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
@@ -21,7 +22,6 @@ import {
   type CommandAck,
   INTERNAL_COMMAND_ID_PREFIX,
   CommandEnvelope,
-  MAX_FRAME_BYTES,
   parseAssetLocator,
   RpcMethods,
   type RpcMethod,
@@ -170,8 +170,8 @@ export async function finishClear(orchestrator: Orchestrator, resources: Resourc
 const rollbackCommandId = (threadId: string, operationId: string) =>
   `${INTERNAL_COMMAND_ID_PREFIX}rollback:${createHash("sha256").update(`${threadId}\0${operationId}`).digest("hex").slice(0, 32)}`;
 
-/** A history page above this many bytes is cut to fewer turns, well under the frame limit. */
-const HISTORY_PAGE_BYTES = MAX_FRAME_BYTES / 2;
+/** A history page above this many bytes is cut to fewer entries, well under the frame limit. */
+// Soft cap lives in `historyPage.ts` (`HISTORY_PAGE_BYTES = 1 MiB`).
 
 export interface RpcCallContext {
   setGitWatch?: (threadId: string, subscribe?: (notify: (top: string) => void) => () => void) => void;
@@ -1536,15 +1536,11 @@ export function createRpcHandlers(
       const read = orchestrator.readModel;
       if (!read.thread(threadId)) throw new InvalidRequest(`thread ${threadId} not found`);
       const nativeIds = read.knownNativeThreadIds(threadId);
-      for (let items = limit; ; items = Math.ceil(items / 2)) {
-        const { sequence: _sequence, ...page } = read.history(threadId, beforeOrdinal, items);
-        page.turns = page.turns.map((turn) => viewTurn(turn, nativeIds));
-        // One item always fits: its text is capped at ITEM_TEXT_MAX_LENGTH (≤ 3 MB of UTF-8), tool data far less.
-        if (items === 1 || Buffer.byteLength(JSON.stringify(page)) <= HISTORY_PAGE_BYTES) {
-          resources.validate(page.items);
-          return page;
-        }
-      }
+      const { sequence: _sequence, ...rawPage } = read.history(threadId, beforeOrdinal, limit);
+      rawPage.turns = rawPage.turns.map((turn) => viewTurn(turn, nativeIds));
+      const page = fitHistoryPageToBudget(rawPage, HISTORY_PAGE_BYTES);
+      resources.validate(page.items);
+      return page;
     },
     "turn.forceStop": write("turn.forceStop", async ({ threadId, turnId, restartInterrupting }, ctx) =>
       forceStop(requireThread(orchestrator, threadId), turnId, restartInterrupting, orchestrator, sessions, ctx),
