@@ -52,7 +52,7 @@ export const ScopeCheck = z.object({
 export type ScopeCheck = z.infer<typeof ScopeCheck>;
 
 /**
- * `pending_approval`: waiting for the user to allow a looser permission mode than the requester's.
+ * `pending_approval`: waiting for approval of higher permissions or an extra-billing speed tier.
  * `running`: the child works on it (or on a follow-up), or waits for tasks it delegated itself. The rest are final
  * for the current generation; a follow-up makes it `running` again.
  */
@@ -96,6 +96,8 @@ export const Task = z.object({
   /** Where the child runs (the requester's project unless the agent named another). */
   projectId: Id.nullable(),
   target: ModelSelection,
+  /** Model/speed snapshot for this generation only. Never changes the child setting. */
+  followupModel: ModelSelection.optional(),
   contextMode: TaskContextMode,
   permissionMode: PermissionMode,
   /** Where the child may write (`WriteScope`), `null`: anywhere its permission mode allows. */

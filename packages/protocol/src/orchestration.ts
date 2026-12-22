@@ -579,6 +579,8 @@ const internalCommandSchemas = [
     /** Normalized by the tool (`delegation/writeScope.ts`). */
     writeScope: WriteScope.nullable().optional(),
     needsApproval: z.boolean(),
+    /** Only the Host resolves billing from the target provider's speed catalog. */
+    extraBillingSpeed: z.string().min(1).optional(),
   }),
   /**
    * A child conversation's agent reports to its parent (Suco MCP `report_to_parent`), from turn `turnId`,
@@ -599,6 +601,8 @@ const internalCommandSchemas = [
   /** More work on a task in the same child thread (Suco MCP `task_followup`). */
   z.object({
     type: z.literal("task.followup"),
+    speed: ModelSelection.shape.speed.optional(),
+    extraBillingSpeed: z.string().min(1).optional(),
     taskId: Id,
     messageId: Id,
     message: text().min(1).max(TASK_MAX_LENGTH),

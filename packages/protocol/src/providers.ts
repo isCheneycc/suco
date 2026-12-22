@@ -69,6 +69,8 @@ export const ProviderStatus = z.discriminatedUnion("state", [
 export type ProviderStatus = z.infer<typeof ProviderStatus>;
 
 export const SpeedTier = z.object({
+  /** Short names accepted for an explicit request, supplied by the provider adapter. */
+  aliases: z.array(z.string()).optional(),
   id: z.string(),
   label: z.string(),
   /**

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SpeedPreferences } from "./speed.ts";
 import { EffortOverrides, EffortOverridesPatch, parseEffortOverrideKey } from "./effort.ts";
 import { Id } from "./ids.ts";
 import { Effort, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
@@ -79,6 +80,7 @@ export const Settings = z.object({
   titleModel: StoredTitleModel.default(null),
   /** User-configured default reasoning effort overrides, keyed by `provider` or `provider/model`. */
   effortOverrides: EffortOverrides.default({}),
+  speedPreferences: SpeedPreferences.default({}),
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -137,6 +139,7 @@ export function failSafeSettings(knownProviders: readonly ProviderId[] = DEFAULT
     titleModel: "off",
     disabledProviders: [...known],
     effortOverrides: {},
+    speedPreferences: {},
   };
 }
 
@@ -163,6 +166,7 @@ export function parseStoredSettings(
         providerPermissionModes: { ...DEFAULT_SETTINGS.providerPermissionModes },
         disabledProviders: [...DEFAULT_SETTINGS.disabledProviders],
         effortOverrides: { ...DEFAULT_SETTINGS.effortOverrides },
+        speedPreferences: {},
       },
       raw: null,
       schemaVersion: null,
@@ -365,6 +369,7 @@ export function parseStoredSettings(
     providerRuntimes,
     titleModel,
     effortOverrides,
+    speedPreferences: readField("speedPreferences", SpeedPreferences, {}, {}),
   };
 
   return {
@@ -400,6 +405,7 @@ export const SettingsPatch = z
     titleModel: TitleModel,
     /** By `provider` or `provider/model`; `null` removes the override, omitted keys stay. */
     effortOverrides: EffortOverridesPatch,
+    speedPreferences: SpeedPreferences,
   })
   .partial();
 export type SettingsPatch = z.infer<typeof SettingsPatch>;

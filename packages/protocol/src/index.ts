@@ -14,6 +14,7 @@ export * from "./rpc.ts";
 export * from "./runtime.ts";
 export * from "./resources.ts";
 export * from "./settings.ts";
+export * from "./speed.ts";
 export * from "./stash.ts";
 export * from "./tasks.ts";
 export * from "./text.ts";

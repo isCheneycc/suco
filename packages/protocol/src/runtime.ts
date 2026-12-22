@@ -154,7 +154,7 @@ export const RuntimeRequest = z
     /** Leave plan mode and execute this plan (Claude's ExitPlanMode). */
     z.object({ kind: z.literal("plan_approval"), plan: z.string() }),
     /**
-     * The thread's agent wants to delegate with a looser permission mode than its own while the thread is in `ask`.
+     * The delegation requires higher permissions or an extra-billing speed tier.
      * Asked by Suco itself, not a provider: it outlives the turn and a Host restart.
      */
     z.object({
@@ -165,6 +165,8 @@ export const RuntimeRequest = z
       target: ModelSelection,
       permissionMode: PermissionMode,
       requesterMode: PermissionMode,
+      /** Catalog label captured when the delegation was requested, even across Host restarts. */
+      extraBillingSpeed: z.string().min(1).optional(),
       /** Where the child runs (`null`: a scratch folder). */
       projectId: z.string().nullable().default(null),
       /**
