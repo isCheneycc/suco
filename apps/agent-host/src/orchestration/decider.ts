@@ -338,6 +338,7 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         providerRuntimes: { ...current.providerRuntimes, ...command.patch.providerRuntimes },
         providerPermissionModes: { ...current.providerPermissionModes, ...command.patch.providerPermissionModes },
         effortOverrides: mergedEffortOverrides,
+        speedPreferences: { ...current.speedPreferences, ...command.patch.speedPreferences },
       });
       const next: Settings = {
         ...parsed,

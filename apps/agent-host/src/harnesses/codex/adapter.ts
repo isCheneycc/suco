@@ -2410,6 +2410,7 @@ export function parseCodexModels(modelList: unknown, featureEnabled: ReadonlyMap
           return {
             id,
             label: str(t.name) ?? id,
+            ...(id === "priority" ? { aliases: ["fast"] } : {}),
             available: enabled ?? null,
             disabledReason: enabled === false ? `${feature}_disabled` : null,
             extraBilling: false,

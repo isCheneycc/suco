@@ -102,8 +102,345 @@ async function setup(
     await sessions.idle();
     return result;
   };
-  return { db, orchestrator, read, run, send, sessions, tools, claude, codex, sessionOf, delegate, scratchRoot };
+  return {
+    db,
+    orchestrator,
+    read,
+    run,
+    send,
+    sessions,
+    tools,
+    providers,
+    claude,
+    codex,
+    sessionOf,
+    delegate,
+    scratchRoot,
+  };
 }
+
+async function speedSetup() {
+  const h = await setup("full");
+  const priority = {
+    id: "priority",
+    aliases: ["fast"],
+    label: "Fast",
+    available: true,
+    disabledReason: null,
+    extraBilling: false,
+  };
+  const model = { id: "gpt", label: "GPT", efforts: [], defaultEffort: null, isDefault: true };
+  h.codex.options.discovery = {
+    models: [
+      {
+        ...model,
+        speeds: [
+          priority,
+          { ...priority, id: "ultrafast", available: false, disabledReason: "ultrafast_mode_disabled" },
+        ],
+      },
+      {
+        ...model,
+        id: "other",
+        isDefault: false,
+        speeds: [priority, { ...priority, id: "ultrafast", label: "Ultra Fast", aliases: [] }],
+      },
+    ],
+    commands: [],
+    plugins: null,
+  };
+  h.claude.options.discovery = {
+    models: [{ ...model, id: TEST_MODEL.model, speeds: [{ ...priority, id: "fast", extraBilling: true }] }],
+    commands: [],
+    plugins: null,
+  };
+  await h.providers.refresh("codex");
+  await h.providers.refresh("claude");
+  return h;
+}
+
+describe("delegation speed", () => {
+  test("cross-model preferences survive partial settings edits and an explicit standard override", async () => {
+    const h = await speedSetup();
+    h.run({ type: "settings.update", patch: { speedPreferences: { "codex/other": "ultrafast" } } });
+    h.run({ type: "settings.update", patch: { speedPreferences: { "codex/gpt": null } } });
+    await h.send("start");
+    const target = { provider: "codex", model: "other" };
+    const fast = await h.delegate("p", { task: "inspect", target });
+    const standard = await h.delegate("p", { task: "inspect", target: { ...target, speed: "standard" } });
+    assert.equal(h.sessionOf(fast.childThreadId).selection.speed, "ultrafast");
+    assert.equal(h.sessionOf(standard.childThreadId).selection.speed, null);
+    assert.deepEqual(h.read.settings().speedPreferences, { "codex/other": "ultrafast", "codex/gpt": null });
+  });
+
+  test("explicit follow-up speed is scoped to its generation even when queued", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "inspect",
+      target: { provider: "codex", model: "other", speed: "fast" },
+    });
+    const follow = async (speed?: string) =>
+      h.tools.call("p", "task_followup", { taskId, message: "again", speed }) as Promise<{ speed: string | null }>;
+    await assert.rejects(follow("missing"), /no known speed tier/);
+    assert.equal((await follow("ultrafast")).speed, "ultrafast");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, "priority");
+    h.sessionOf(childThreadId).reply("first");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, "ultrafast");
+    assert.equal(h.sessionOf(childThreadId).selection.speed, "ultrafast");
+    assert.equal(h.read.thread(childThreadId)?.model.speed, "priority");
+    h.sessionOf(childThreadId).reply("second");
+    await h.sessions.idle();
+    assert.equal(h.read.task(taskId)?.resultModel?.speed, "ultrafast");
+    await follow("standard");
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, null);
+    h.sessionOf(childThreadId).reply("third");
+    await h.sessions.idle();
+    await follow();
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, "priority");
+  });
+
+  test("implicit follow-ups check the child's paid tier and keep the approved selection", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: CODEX });
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    const paid = { ...TEST_MODEL, speed: "fast" };
+    h.run({ type: "thread.setModel", threadId: childThreadId, model: paid });
+    const follow = () => h.tools.call("p", "task_followup", { taskId, message: "again" });
+    await follow();
+    const req = h.read.pendingRequests("p")[0]!;
+    assert.ok(req.request.kind === "delegation_approval" && req.request.extraBillingSpeed === "Fast");
+    assert.equal(h.read.activeTurn(childThreadId), undefined);
+    h.run({ type: "thread.setModel", threadId: childThreadId, model: TEST_MODEL });
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: req.id,
+      ...requestTarget(req),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.deepEqual(h.read.activeTurn(childThreadId)?.model, paid);
+    assert.equal(h.read.thread(childThreadId)?.model.speed, null);
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    h.run({ type: "thread.setModel", threadId: childThreadId, model: paid });
+    await follow();
+    assert.equal(h.read.task(taskId)?.status, "pending_approval");
+  });
+
+  test("implicit continuation on the originally approved paid model needs no second prompt", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", {
+      task: "work",
+      target: { provider: "claude", speed: "fast" },
+    });
+    const req = h.read.pendingRequests("p")[0]!;
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: req.id,
+      ...requestTarget(req),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    await h.tools.call("p", "task_followup", { taskId, message: "again" });
+    await h.sessions.idle();
+    assert.equal(h.read.pendingRequests("p").length, 0);
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, "fast");
+  });
+
+  test("paid follow-up waits for one approval, runs once and leaves the child unchanged", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "inspect", target: { provider: "claude" } });
+    h.sessionOf(childThreadId).reply("first");
+    await h.sessions.idle();
+    await h.tools.call("p", "task_followup", { taskId, message: "again", speed: "fast" });
+    const requests = h.read.pendingRequests("p");
+    assert.equal(requests.length, 1);
+    const req = requests[0]!;
+    assert.ok(
+      req.request.kind === "delegation_approval" && req.request.followup && req.request.extraBillingSpeed === "Fast",
+    );
+    assert.equal(req.request.target.speed, "fast");
+    assert.equal(h.read.activeTurn(childThreadId), undefined);
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: req.id,
+      ...requestTarget(req),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.activeTurn(childThreadId)?.model.speed, "fast");
+    assert.equal(h.read.thread(childThreadId)?.model.speed, null);
+  });
+  test("a retry preserves the original speed and rejects conflicting explicit tiers", async () => {
+    const h = await speedSetup();
+    h.run({ type: "thread.setModel", threadId: "p", model: { ...TEST_MODEL, ...CODEX, speed: "priority" } });
+    await h.send("start");
+    const retry = (speed?: string) =>
+      h.delegate("p", { task: "work", target: { ...CODEX, speed }, clientRequestId: "speed-retry" });
+    const first = await retry();
+    h.run({ type: "thread.setModel", threadId: "p", model: { ...TEST_MODEL, ...CODEX } });
+    for (const speed of [undefined, "fast", "priority"]) assert.equal((await retry(speed)).taskId, first.taskId);
+    for (const speed of ["standard", "unknown"]) await assert.rejects(retry(speed), /command_conflict/);
+    assert.equal(h.read.task(first.taskId)?.target.speed, "priority");
+  });
+
+  test("a denied follow-up reports the speed shown for approval even after the child changes again", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const { taskId, childThreadId } = await h.delegate("p", { task: "work", target: { ...CODEX, speed: "fast" } });
+    h.sessionOf("p").reply("waiting");
+    h.sessionOf(childThreadId).reply("done");
+    await h.sessions.idle();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    h.run({ type: "thread.setModel", threadId: childThreadId, model: { ...TEST_MODEL, ...CODEX } });
+    await h.tools.call("p", "task_followup", { taskId, message: "again" });
+    const request = h.read.pendingRequests("p")[0]!;
+    assert.ok(request.request.kind === "delegation_approval" && request.request.followup);
+    assert.equal(request.request.target.speed, null);
+    h.run({ type: "thread.setModel", threadId: childThreadId, model: { ...TEST_MODEL, ...CODEX, speed: "priority" } });
+    const status = async () =>
+      (await h.tools.call("p", "task_status", { taskId })) as { status: string; speed: string | null };
+    assert.equal((await status()).speed, null);
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: request.id,
+      ...requestTarget(request),
+      answer: { kind: "deny", message: null },
+    });
+    await h.sessions.idle();
+    const denied = await status();
+    assert.equal(denied.status, "denied");
+    assert.equal(denied.speed, null);
+    assert.deepEqual(h.read.task(taskId)?.followupModel, request.request.target);
+  });
+
+  test("the same model inherits speed, other targets default to standard, explicit choices win", async () => {
+    const h = await speedSetup();
+    h.run({ type: "thread.setModel", threadId: "p", model: { ...TEST_MODEL, ...CODEX, speed: "priority" } });
+    await h.send("start");
+    for (const [target, expected] of [
+      [{ provider: "codex" }, "priority"],
+      [CODEX, "priority"],
+      [{ ...CODEX, speed: "standard" }, null],
+      [{ ...CODEX, model: "other" }, null],
+      [{ provider: "claude" }, null],
+      [{ ...CODEX, model: "other", speed: "fast" }, "priority"],
+    ] as const) {
+      const created = await h.delegate("p", { task: "work", target });
+      assert.equal(h.read.task(created.taskId)?.target.speed, expected);
+      assert.equal(h.sessionOf(created.childThreadId).selection.speed, expected);
+      const status = (await h.tools.call("p", "task_status", { taskId: created.taskId })) as { speed: string | null };
+      assert.equal(status.speed, expected);
+    }
+    assert.equal(h.read.thread("p")?.model.speed, "priority");
+  });
+
+  test("reports tiers and rejects unavailable or unknown speed without creating a task or changing invite_reply", async () => {
+    const h = await speedSetup();
+    await h.send("start");
+    const caps = (await h.tools.call("p", "capabilities", {})) as {
+      providers: Array<{ provider: string; models: Array<{ speeds: unknown }> }>;
+    };
+    assert.deepEqual(
+      caps.providers.find((p) => p.provider === "codex")?.models[0]?.speeds,
+      h.codex.options.discovery?.models[0]?.speeds,
+    );
+    await assert.rejects(
+      h.delegate("p", { task: "test", target: { ...CODEX, speed: "ultrafast" } }),
+      /ultrafast_mode_disabled/,
+    );
+    await assert.rejects(
+      h.delegate("p", { task: "test", target: { ...CODEX, model: "unlisted", speed: "fast" } }),
+      /no known speed tier/,
+    );
+    await assert.rejects(
+      h.tools.call("p", "invite_reply", { message: "test", target: { ...CODEX, speed: "fast" } }),
+      ToolError,
+    );
+    assert.equal(h.read.tasksRequestedBy("p").length, 0);
+  });
+
+  test("inherited extra billing waits even with full access, a retry reuses the request and denial never spawns", async () => {
+    const h = await speedSetup();
+    h.run({ type: "thread.setModel", threadId: "p", model: { ...TEST_MODEL, speed: "fast" } });
+    await h.send("start");
+    const args = { task: "work", target: { provider: "claude" }, clientRequestId: "retry" };
+    const created = await h.delegate("p", args);
+    assert.equal(h.read.task(created.taskId)?.status, "pending_approval");
+    assert.equal(h.read.thread(created.childThreadId), undefined);
+    assert.equal((await h.delegate("p", args)).taskId, created.taskId);
+    const pending = h.read.pendingRequests("p");
+    assert.equal(pending.length, 1);
+    const req = pending[0]!;
+    assert.ok(req.request.kind === "delegation_approval");
+    assert.equal(req.request.extraBillingSpeed, "Fast");
+    assert.equal(req.request.target.speed, "fast");
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: req.id,
+      ...requestTarget(req),
+      answer: { kind: "deny", message: null },
+    });
+    await h.sessions.idle();
+    assert.equal(h.read.task(created.taskId)?.status, "denied");
+    assert.equal(h.read.thread(created.childThreadId), undefined);
+  });
+
+  test("one approval covers explicit extra billing and elevated permissions, follow-ups use the child speed", async () => {
+    const h = await speedSetup();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "ask" });
+    await h.send("start");
+    const created = await h.delegate("p", {
+      task: "work",
+      target: { provider: "claude", speed: "fast" },
+      permissionMode: "full",
+    });
+    const pending = h.read.pendingRequests("p");
+    assert.equal(pending.length, 1);
+    const req = pending[0]!;
+    assert.ok(
+      req.request.kind === "delegation_approval" &&
+        req.request.permissionMode === "full" &&
+        req.request.extraBillingSpeed === "Fast",
+    );
+    h.run({
+      type: "request.respond",
+      threadId: "p",
+      requestId: req.id,
+      ...requestTarget(req),
+      answer: { kind: "approve", scope: "once" },
+    });
+    await h.sessions.idle();
+    const child = h.sessionOf(created.childThreadId);
+    assert.equal(child.selection.speed, "fast");
+    child.reply("done");
+    await h.sessions.idle();
+    h.run({ type: "thread.setPermissionMode", threadId: "p", permissionMode: "full" });
+    h.run({ type: "thread.setModel", threadId: created.childThreadId, model: TEST_MODEL });
+    const follow = (await h.tools.call("p", "task_followup", { taskId: created.taskId, message: "again" })) as {
+      speed: string | null;
+    };
+    await h.sessions.idle();
+    assert.equal(follow.speed, null);
+    assert.equal(h.sessionOf(created.childThreadId).selection.speed, null);
+  });
+});
 
 describe("delegation", () => {
   test("delegated MCP screenshots reach wake, task_status and image blocks once per native context", async () => {

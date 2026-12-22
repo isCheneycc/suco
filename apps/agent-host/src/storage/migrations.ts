@@ -955,6 +955,8 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE TRIGGER unpin_stash_grace AFTER DELETE ON stash_resource_pins BEGIN ${gracePinRemove} END;
     `);
   },
+  // 45: Keep follow-up selections across queuing, approval and Host restart.
+  "ALTER TABLE tasks ADD COLUMN followup_model TEXT;",
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

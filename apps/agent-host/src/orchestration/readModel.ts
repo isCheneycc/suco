@@ -466,6 +466,7 @@ interface TaskRow {
   wave_id: string | null;
   wave_title: string | null;
   wave_started_at: number | null;
+  followup_model: string | null;
   result_turn_model?: string | null;
   result_applied_effort?: string | null;
   result_effort_source?: string | null;
@@ -483,7 +484,10 @@ const toTask = (r: TaskRow): Task => {
   const hasResultEffort = r.result_effort_source !== undefined && r.result_effort_source !== null;
   const includeResultModel =
     resultModel !== undefined &&
-    (hasResultEffort || resultModel.provider !== target.provider || resultModel.model !== target.model);
+    (hasResultEffort ||
+      resultModel.provider !== target.provider ||
+      resultModel.model !== target.model ||
+      resultModel.speed !== target.speed);
   return {
     ...(r.worktree_id ? { workspaceMode: "worktree", workspaceId: r.worktree_id } : {}),
     id: r.id,
@@ -495,6 +499,7 @@ const toTask = (r: TaskRow): Task => {
     context: r.context,
     projectId: r.project_id,
     target,
+    ...(r.followup_model ? { followupModel: JSON.parse(r.followup_model) as ModelSelection } : {}),
     contextMode: r.context_mode as TaskContextMode,
     permissionMode: r.permission_mode as PermissionMode,
     writeScope: r.write_scope === null ? null : (JSON.parse(r.write_scope) as string[]),
@@ -936,6 +941,26 @@ export class ReadModel {
   request(id: string): RuntimeRequestRecord | undefined {
     const row = this.#db.prepare("SELECT * FROM runtime_requests WHERE id = ?").get(id) as RequestRow | undefined;
     return row && toRequest(row);
+  }
+
+  /** Only the original approval mentions future follow-ups. */
+  initialBillingApproved(task: Task, model: ModelSelection): boolean {
+    const { target } = task;
+    if (target.provider !== model.provider || target.model !== model.model || target.speed !== model.speed)
+      return false;
+    return Boolean(
+      this.#db
+        .prepare(
+          `SELECT 1 FROM runtime_requests
+       WHERE thread_id = ? AND turn_id IS NULL AND status = 'answered'
+         AND json_extract(request, '$.kind') = 'delegation_approval'
+         AND json_extract(request, '$.taskId') = ?
+         AND json_extract(request, '$.followup') IS NULL
+         AND json_extract(request, '$.extraBillingSpeed') IS NOT NULL
+         AND json_extract(answer, '$.kind') = 'approve' LIMIT 1`,
+        )
+        .get(task.requesterThreadId, task.id),
+    );
   }
 
   /** Pending requests, of one thread or of all. */

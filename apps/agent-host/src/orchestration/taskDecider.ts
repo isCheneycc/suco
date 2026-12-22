@@ -129,7 +129,9 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
     projectId: command.projectId,
     writeScope: command.writeScope ?? null,
     source: mentioned(ctx, requester, command.target) ? "user" : "agent",
-    needsApproval: !atLeastAsStrict(permissionMode, requester.permissionMode),
+    needsApproval:
+      command.extraBillingSpeed !== undefined || !atLeastAsStrict(permissionMode, requester.permissionMode),
+    extraBillingSpeed: command.extraBillingSpeed,
     outerTaskId: turn?.taskId ?? null,
     outerGeneration: turn?.taskId ? turn.generation : null,
   });
@@ -149,6 +151,7 @@ interface NewTask {
   writeScope: Task["writeScope"];
   source: Task["source"];
   needsApproval: boolean;
+  extraBillingSpeed: string | undefined;
   outerTaskId: string | null;
   outerGeneration: number | null;
 }
@@ -211,21 +214,22 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
   };
   const events: EventDraft[] = [taskEvent(ctx, task, true)];
   if (input.needsApproval) {
-    events.push(approvalRequest(ctx, task, requester, null));
+    events.push(approvalRequest(ctx, task, requester, null, task.target, input.extraBillingSpeed));
     return events;
   }
   events.push(...spawnChild(ctx, task, requester));
   return events;
 }
 
-/** Asks the user to allow a task (or a follow-up of one) to run looser than its requester. */
+/** Ask once for any extra billing and permission escalation before starting the child. */
 function approvalRequest(
   ctx: DecideContext,
   task: Task,
   requester: Thread,
   pendingFollowup: DelegationRequest["followup"],
   /** The model that will do the work: the child's current one for a follow-up. */
-  target: Task["target"] = task.target,
+  target: Task["target"],
+  extraBillingSpeed?: string,
 ): EventDraft {
   const { now } = ctx;
   return {
@@ -246,6 +250,7 @@ function approvalRequest(
           target,
           permissionMode: task.permissionMode,
           requesterMode: requester.permissionMode,
+          ...(extraBillingSpeed ? { extraBillingSpeed } : {}),
           projectId: task.projectId,
           // A new task's are settled now, as counted: approving passes on just these.
           ...(pendingFollowup ? {} : { references: inheritedReferences(ctx, requester, task.task) }),
@@ -347,6 +352,7 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     );
   }
   const {
+    followupModel: _previousFollowup,
     resources: _prevResources,
     resultModel: _prevModel,
     resultAppliedEffort: _prevEffort,
@@ -355,6 +361,8 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
   } = task;
   const next: Task = {
     ...taskBase,
+    // Keep the approved selection stable across queueing, including implicit follow-ups.
+    followupModel: command.speed === undefined ? child.model : { ...child.model, speed: command.speed },
     generation: task.generation + 1,
     outerTaskId: turn?.taskId ?? null,
     outerGeneration: turn?.taskId ? turn.generation : null,
@@ -367,12 +375,15 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     updatedAt: now,
     completedAt: null,
   };
-  if (!atLeastAsStrict(child.permissionMode, requester.permissionMode)) {
+  if (command.extraBillingSpeed !== undefined || !atLeastAsStrict(child.permissionMode, requester.permissionMode)) {
     const waiting: Task = { ...next, status: "pending_approval", startedAt: null };
     // What it passes on is settled now, as counted: approving later passes on just these.
     const references = inheritedReferences(ctx, requester, command.message);
     const pending = { messageId: command.messageId, message: command.message, references };
-    return [taskEvent(ctx, waiting), approvalRequest(ctx, waiting, requester, pending, child.model)];
+    return [
+      taskEvent(ctx, waiting),
+      approvalRequest(ctx, waiting, requester, pending, next.followupModel ?? child.model, command.extraBillingSpeed),
+    ];
   }
   const references = inheritedReferences(ctx, requester, command.message);
   return queueFollowup(ctx, next, child, command.messageId, command.message, references);
@@ -443,7 +454,7 @@ export function followupNeedsApproval(ctx: DecideContext, entry: QueueEntry): Ev
       waiting,
       requester,
       { messageId: entry.id, message: entry.text, references: entry.references },
-      child.model,
+      task.followupModel ?? child.model,
     ),
   ];
 }
@@ -726,7 +737,8 @@ function settle(
     resultTurn !== undefined &&
     (resultTurn.effortSource !== undefined ||
       resultTurn.model.provider !== task.target.provider ||
-      resultTurn.model.model !== task.target.model);
+      resultTurn.model.model !== task.target.model ||
+      resultTurn.model.speed !== task.target.speed);
   const resources = readModel.outputResources(task.childThreadId, { taskId: task.id, generation: task.generation });
   const done: Task = {
     ...taskBase,
@@ -776,7 +788,7 @@ function pendingWake(ctx: DecideContext, task: Task): QueueEntry | undefined {
   );
 }
 
-/** The user's answer to a delegation (or follow-up) that asked for a looser mode. */
+/** The user's answer to a delegation or follow-up approval. */
 export function answerDelegation(ctx: DecideContext, request: DelegationRequest, approved: boolean): EventDraft[] {
   const { readModel, now } = ctx;
   const task = taskNow(ctx, request.taskId);
@@ -795,7 +807,10 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
             request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt),
         };
         const waiting: Task = { ...task, permissionMode: child.permissionMode, updatedAt: now };
-        return [taskEvent(ctx, waiting), approvalRequest(ctx, waiting, requester, asked, child.model)];
+        return [
+          taskEvent(ctx, waiting),
+          approvalRequest(ctx, waiting, requester, asked, task.followupModel ?? child.model, request.extraBillingSpeed),
+        ];
       }
       // A request from before references were kept: as of when it was asked (the task changed last then).
       const references =

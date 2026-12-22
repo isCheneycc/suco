@@ -30,6 +30,12 @@ import {
   PermissionMode,
   ProviderId,
   type ProviderSnapshot,
+  type SpeedTier,
+  availablePreference,
+  preferredSpeed,
+  requestedTier,
+  resolveSpeed,
+  speedIntent,
   resolveEffectiveDefaultEffort,
   resolveExecutionEffort,
   TASK_MAX_LENGTH,
@@ -64,10 +70,32 @@ const ModelTarget = z.strictObject({
   model: z.string().min(1).optional(),
   effort: Effort.optional(),
 });
+const SpeedArg = z.string().trim().min(1).max(64).optional();
+const speedSchema = {
+  type: "string",
+  description:
+    "Use 'standard' for standard speed, 'fast' for Fast, or a speed id from capabilities. Extra billing requires approval.",
+};
+
+function delegationSpeed(
+  tiers: readonly SpeedTier[],
+  speed: string | undefined,
+  inherited: string | null,
+  model: string,
+) {
+  const result = resolveSpeed(tiers, speedIntent(speed), inherited);
+  if (result.ok) return result;
+  if (result.reason === "unsupported")
+    throw new ToolError(`${model} has no known speed tier "${result.id}". Check capabilities or use 'standard'.`);
+  throw new ToolError(
+    `speed tier "${result.id}" is unavailable for ${model}${result.detail ? `: ${result.detail}` : ""}`,
+  );
+}
+
 const DelegateArgs = z.strictObject({
   workspaceMode: WorkspaceMode.optional(),
   task: z.string().trim().min(1).max(TASK_MAX_LENGTH),
-  target: ModelTarget,
+  target: ModelTarget.extend({ speed: SpeedArg }),
   title: z.string().trim().min(1).max(200).optional(),
   contextMode: TaskContextMode.optional(),
   summary: z.string().trim().min(1).max(TASK_MAX_LENGTH).optional(),
@@ -79,6 +107,7 @@ const DelegateArgs = z.strictObject({
 const TaskArgs = z.strictObject({ taskId: z.string().min(1) });
 const StatusArgs = z.strictObject({ taskId: z.string().min(1), replyId: z.string().min(1).optional() });
 const FollowupArgs = z.strictObject({
+  speed: SpeedArg,
   taskId: z.string().min(1),
   message: z.string().trim().min(1).max(TASK_MAX_LENGTH),
 });
@@ -228,6 +257,12 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
                   "A model id from the capabilities tool; omit to use the current conversation's model on the same provider, or the provider's default on another provider.",
               },
               effort: { type: "string", enum: Effort.options },
+              speed: {
+                ...speedSchema,
+                description:
+                  speedSchema.description +
+                  " Omit to inherit for the same provider and model, otherwise use the target model preference.",
+              },
             },
           },
           title: { type: "string", description: "A short name for the task (default: its first line)." },
@@ -266,7 +301,15 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
         type: "object",
         additionalProperties: false,
         required: ["taskId", "message"],
-        properties: { taskId: { type: "string" }, message: { type: "string" } },
+        properties: {
+          taskId: { type: "string" },
+          message: { type: "string" },
+          speed: {
+            ...speedSchema,
+            description:
+              speedSchema.description + " Applies only to this follow-up. Omit to use the child session’s speed.",
+          },
+        },
       },
     },
     {
@@ -516,7 +559,8 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     },
     {
       name: "capabilities",
-      description: "The models you can delegate to, and whether this conversation may delegate (nesting depth).",
+      description:
+        "The models, efforts and speed tiers you can delegate to, and whether this conversation may delegate (nesting depth).",
       inputSchema: { type: "object", additionalProperties: false, properties: {} },
     },
   ];
@@ -644,6 +688,7 @@ export class SucoTools {
         "- Delegate with delegate_task when the project's rules (AGENTS.md, CLAUDE.md) say so, when the user asks you to have another model do work, review something, give its opinion, or discuss a topic with you, or when the user asks to split/parallelize code changes across multiple agents, act as an orchestrator/coordinator, run independent background delivery work, run an independent review, or isolate work in a git worktree — including same-model child conversations on the current provider.",
         "- Keep internal read-only searches, file reads, and codebase research inside the current workspace on native subagents (even in parallel), and respect any workflow or skill that explicitly requires a provider-native subagent tool.",
         "- When launching multiple independent tasks, dispatch all ready delegate_task calls in the same turn, then end your turn without waiting or polling. Suco sends you a message as each task finishes; call task_status and act on dependencies (continue with task_followup, launch follow-up work, or wait for remaining tasks) before reporting final results (not only status).",
+        "- Leave delegate_task target.speed out unless the user specifies a speed. The same provider and model inherit the conversation’s speed. Other models use their saved speed preference. For task_followup, omit speed to keep the child session setting or pass speed for this follow-up only. For Fast Mode use 'fast', to disable it use 'standard', and for a particular tier use its id from capabilities. Never silently substitute another tier. Extra-billing tiers wait for user approval.",
         "- Same-provider delegations default to the current conversation's model when target.model is omitted; leave target.effort omitted to follow the target model's default unless the user specifies an effort or a heavy subtask needs one.",
         "- For parallel code edits, default to shared workspace with disjoint writeScope (have workers run scoped local checks first, then run full integration verification once edits settle); use workspaceMode worktree only when isolation is needed, authorized, and required baseline changes are committed (worktrees branch from HEAD).",
         "- Rework or a follow-up question on the same task: task_followup. An independent review or re-check: a new delegate_task, so no conversation reviews its own work.",
@@ -1037,7 +1082,6 @@ export class SucoTools {
       const enabled = this.#providers.snapshots().filter((s) => !this.#providers.isDisabled(s.provider));
       throw new ToolError(`contextMode with_summary needs summary. Example: ${exampleFor("delegate_task", enabled)}`);
     }
-    const target = this.#target(thread, args.target);
     const projectId = args.projectId ?? thread.projectId;
     if (args.projectId && !read.project(args.projectId)) throw new ToolError(`no project ${args.projectId}`);
     // Retried with the same clientRequestId: the same task, created once.
@@ -1048,8 +1092,16 @@ export class SucoTools {
     if (existing) {
       if ((existing.workspaceMode ?? "shared") !== (args.workspaceMode ?? "shared") || existing.projectId !== projectId)
         throw new ToolError("command_conflict: task workspace changed");
+      const { provider, speed } = args.target;
+      if (speed !== undefined) {
+        const tiers =
+          this.#providers.snapshot(provider)?.models?.find((m) => m.id === existing.target.model)?.speeds ?? [];
+        const id = speed === "standard" ? null : (requestedTier(tiers, speed)?.id ?? speed);
+        if (id !== existing.target.speed) throw new ToolError("command_conflict: task speed changed");
+      }
       return this.#created(existing);
     }
+    const { selection: target, tier } = this.#target(thread, args.target, true);
     let writeScope: string[] | null = null;
     if (args.writeScope) {
       if (projectId === null) throw new ToolError("writeScope needs a project: this conversation has none");
@@ -1063,7 +1115,7 @@ export class SucoTools {
       if (!current || current.archivedAt !== null)
         throw new ToolError("requesting conversation is no longer available");
       const permissionMode = delegatedMode(current.permissionMode, read.settings(), args.permissionMode ?? null);
-      const needsApproval = !atLeastAsStrict(permissionMode, current.permissionMode);
+      const needsApproval = tier?.extraBilling === true || !atLeastAsStrict(permissionMode, current.permissionMode);
       const title = args.title ?? firstLine(args.task);
       return {
         commandId: `suco:mcp:${this.#newId()}`,
@@ -1083,6 +1135,7 @@ export class SucoTools {
           projectId,
           writeScope,
           needsApproval,
+          ...(tier?.extraBilling ? { extraBillingSpeed: tier.label.trim() || tier.id } : {}),
         },
       };
     };
@@ -1110,7 +1163,7 @@ export class SucoTools {
   }
 
   #created(task: Task) {
-    const { effort, effortSource } = this.#taskExecution(task);
+    const { effort, effortSource, speed } = this.#taskExecution(task);
     return {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -1118,9 +1171,10 @@ export class SucoTools {
       generation: task.generation,
       effort,
       effortSource,
+      speed,
       next:
         task.status === "pending_approval"
-          ? "Waiting for the user to approve the looser permission mode. End your turn once all independent tasks in this batch are dispatched; Suco messages you when they decide."
+          ? "Waiting for the user to approve this delegation. End your turn once all independent tasks in this batch are dispatched; Suco messages you when they decide."
           : "End your turn once all independent tasks in this batch are dispatched; do not wait or poll. Suco messages you when this task finishes.",
     };
   }
@@ -1145,7 +1199,7 @@ export class SucoTools {
       const turn = read.activeTurn(thread.id);
       if (!turn) throw new ToolError("invite_reply works only while your turn runs");
       // Left out: the provider's default, not the model of this conversation (that would be inviting yourself).
-      const target = this.#target(thread, args.target, false);
+      const { selection: target } = this.#target(thread, args.target, false);
       this.#dispatch(
         { type: "thread.invite", threadId: thread.id, messageId, fromTurnId: turn.id, text: args.message, target },
         commandId,
@@ -1211,7 +1265,11 @@ export class SucoTools {
    * The model to delegate to (or invite): checked against what the provider offers, so a guess fails with the list.
    * Left out, the conversation's own model when it is of that provider (`sameAsThread`), else the provider's default.
    */
-  #target(thread: Thread, target: z.infer<typeof ModelTarget>, sameAsThread = true): ModelSelection {
+  #target(
+    thread: Thread,
+    target: z.infer<typeof DelegateArgs>["target"],
+    sameAsThread: boolean,
+  ): { selection: ModelSelection; tier: SpeedTier | undefined } {
     if (this.#providers.isDisabled(target.provider)) {
       throw new ToolError(this.#providers.disabledError(target.provider));
     }
@@ -1245,7 +1303,26 @@ export class SucoTools {
       if (error instanceof UnsupportedEffortError) throw new ToolError(error.message);
       throw error;
     }
-    return { provider: target.provider, model: id, effort: target.effort ?? null, speed: null, ultracode: false };
+    // Invitations never inherit a speed. Match exact provider/model ids, not aliases or display names.
+    const inherited = !sameAsThread
+      ? null
+      : id === sameProvider
+        ? thread.model.speed
+        : availablePreference(
+            model?.speeds ?? [],
+            preferredSpeed(this.#orchestrator.readModel.settings(), target.provider, id),
+          );
+    const { tier } = delegationSpeed(model?.speeds ?? [], target.speed, inherited, `${target.provider}/${id}`);
+    return {
+      selection: {
+        provider: target.provider,
+        model: id,
+        effort: target.effort ?? null,
+        speed: tier?.id ?? null,
+        ultracode: false,
+      },
+      tier,
+    };
   }
 
   #followup(thread: Thread, args: z.infer<typeof FollowupArgs>) {
@@ -1258,8 +1335,20 @@ export class SucoTools {
     if (this.#providers.isUpdating(provider)) {
       throw new ToolError(this.#providers.updatingError(provider));
     }
+    const model = child?.model ?? task.target;
+    const tiers = this.#providers.snapshot(provider)?.models?.find((m) => m.id === model.model)?.speeds ?? [];
+    const requested = delegationSpeed(tiers, args.speed, model.speed, model.model);
+    // An initial approval covers implicit continuation on that exact paid model and tier.
+    // A one-off follow-up approval never grants permission for future generations.
+    const billing =
+      requested.tier?.extraBilling &&
+      (args.speed !== undefined || !this.#orchestrator.readModel.initialBillingApproved(task, model))
+        ? requested.tier.label.trim() || requested.tier.id
+        : undefined;
     this.#dispatch({
       type: "task.followup",
+      speed: requested.speed,
+      ...(billing ? { extraBillingSpeed: billing } : {}),
       taskId: task.id,
       messageId: `msg-${this.#newId()}`,
       message: args.message,
@@ -1283,7 +1372,7 @@ export class SucoTools {
       reply = item.text;
       replyTurnId = item.turnId;
     }
-    const { model, effort, effortSource } = this.#taskExecution(task, replyTurnId);
+    const { model, effort, effortSource, speed } = this.#taskExecution(task, replyTurnId);
     return {
       taskId: task.id,
       title: task.title,
@@ -1292,6 +1381,7 @@ export class SucoTools {
       model,
       effort,
       effortSource,
+      speed,
       childThreadId: task.childThreadId,
       deliverables: (replyTurnId
         ? read.outputResources(task.childThreadId, { turnId: replyTurnId })
@@ -1465,10 +1555,11 @@ export class SucoTools {
     turn: Turn | undefined,
     fallbackSelection: ModelSelection,
     allowExpected = true,
-  ): { model: string; effort: Effort | null; effortSource: EffortSource } {
+  ): { model: string; speed: string | null; effort: Effort | null; effortSource: EffortSource } {
     const selection = turn?.model ?? fallbackSelection;
     return {
       model: this.#formatModel(selection),
+      speed: selection.speed,
       ...this.#effortForTurn(turn, fallbackSelection, allowExpected),
     };
   }
@@ -1476,20 +1567,18 @@ export class SucoTools {
   #taskExecution(
     task: Task,
     replyTurnId?: string,
-  ): { model: string; effort: Effort | null; effortSource: EffortSource } {
+  ): { model: string; speed: string | null; effort: Effort | null; effortSource: EffortSource } {
     const read = this.#orchestrator.readModel;
     if (replyTurnId !== undefined) {
       const replyTurn = read.turn(replyTurnId);
       return this.#executionForTurn(replyTurn, task.target, false);
     }
-    if (task.status === "pending_approval") {
-      return { model: this.#formatModel(task.target), ...this.#expectedEffort(task.target) };
-    }
-    if (task.status === "denied") {
-      return { model: this.#formatModel(task.target), ...this.#historicalEffort(task.target) };
+    if (task.status === "pending_approval" || task.status === "denied") {
+      const target = task.followupModel ?? task.target;
+      return this.#executionForTurn(undefined, target, task.status === "pending_approval");
     }
     const child = read.thread(task.childThreadId);
-    const fallbackSelection = child?.model ?? task.target;
+    const fallbackSelection = task.followupModel ?? child?.model ?? task.target;
     if (task.status === "running") {
       const active = read.activeTurn(task.childThreadId);
       if (active && active.taskId === task.id && active.generation === task.generation) {
@@ -1500,7 +1589,7 @@ export class SucoTools {
         .filter((t) => t.taskId === task.id && t.generation === task.generation)
         .at(-1);
       if (matching) return this.#executionForTurn(matching, matching.model, true);
-      return { model: this.#formatModel(fallbackSelection), ...this.#expectedEffort(fallbackSelection) };
+      return this.#executionForTurn(undefined, fallbackSelection);
     }
     if (task.resultTurnId !== null) {
       const resultTurn = read.turn(task.resultTurnId);
@@ -1511,7 +1600,7 @@ export class SucoTools {
       .filter((t) => t.taskId === task.id && t.generation === task.generation)
       .at(-1);
     if (matching) return this.#executionForTurn(matching, matching.model, false);
-    return { model: this.#formatModel(task.target), ...this.#historicalEffort(task.target) };
+    return this.#executionForTurn(undefined, task.target, false);
   }
 
   #capabilities(thread: Thread) {
@@ -1541,6 +1630,7 @@ export class SucoTools {
               id: m.id,
               label: m.label,
               efforts: m.efforts,
+              speeds: m.speeds,
               default: m.isDefault,
               defaultEffort: m.defaultEffort,
               defaultEffortSource: m.defaultEffortSource ?? null,

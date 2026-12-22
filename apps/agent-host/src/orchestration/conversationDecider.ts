@@ -1335,6 +1335,9 @@ export function requestTurn(
       task = { taskId: outer.id, generation: outer.generation };
     }
   }
+  // A follow-up override stays with its generation, even while queued or waking from a nested task.
+  const delegated = task && taskNow(ctx, task.taskId);
+  if (delegated?.followupModel && delegated.generation === task?.generation) model = delegated.followupModel;
   queueTaken(ctx, message.id);
   const turn: Turn = {
     workspaceId: thread.workspaceId,
