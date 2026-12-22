@@ -430,7 +430,7 @@ export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boo
 
 /**
  * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in semantic `link`
- * color with `link-hover` and underline on hover. List markers match the body size and line height, one weight step
+ * color with `link-hover` and a dotted underline on hover. List markers match the body size and line height, one weight step
  * bolder, with tabular digits (`tabular-nums`, Figtree's `tnum`) so `1.` to `9.` line up; unordered list markers
  * inherit bundled Katagami Mono (`•`, `◦`, `▪`) while ordered lists and prose blocks keep `bodyFont`.
  * Read in a reactive place: it follows the sizes and weights picked.
@@ -442,7 +442,7 @@ export function markdownClasses(bodyFont = uiBodyFont()) {
     listItemContent: replyText(),
     listMarker: replyListMarker(),
     code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "cursor-pointer text-link no-underline decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline",
+    link: "cursor-pointer text-link no-underline decoration-dotted underline-offset-5 decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline",
   };
 }
 
