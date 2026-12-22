@@ -3,5 +3,6 @@
 export * from "./assert.ts";
 export * from "./fuzzy.ts";
 export * from "./shell.ts";
+export * from "./subagent.ts";
 export * from "./title.ts";
 export * from "./wrap.ts";

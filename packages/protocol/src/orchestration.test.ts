@@ -6,6 +6,7 @@ import {
   CHECKLIST_STEPS_MAX,
   Command,
   CommandEnvelope,
+  ComposerStash,
   cutText,
   decodeOrchestrationEvent,
   GROUP_NAME_MAX_LENGTH,
@@ -15,6 +16,8 @@ import {
   RpcMethods,
   RuntimeAnswer,
   RuntimeRequest,
+  STASH_DOC_MAX_BYTES,
+  stashDocHasVisibleContent,
   Thread,
   Turn,
   TurnChecklist,
@@ -136,7 +139,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
 });
 
 test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 41);
+  assert.equal(PROTOCOL_VERSION, 42);
 
   const parsed = TurnChecklist.parse({
     steps: [
@@ -228,7 +231,7 @@ test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limit
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 41);
+  assert.equal(PROTOCOL_VERSION, 42);
 
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",
@@ -441,4 +444,122 @@ test("v24 requires precise stop, approval, environment clear and side targets", 
     !RpcMethods["turn.forceStop"].params.safeParse({ commandId: "stop", threadId: "t", restartInterrupting: null })
       .success,
   );
+});
+
+test("v42 composer stash schemas enforce document structure, byte cap, well-formed Unicode, and visibility", () => {
+  const validDoc = {
+    source: false,
+    json: {
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: "暂存内容" }] }],
+    },
+  };
+  const validSource = {
+    kind: "thread" as const,
+    threadId: "t1",
+    projectId: "p1",
+    title: "修复登录",
+    workspaceKey: "thread:t1:w1:p1",
+  };
+  const stash = ComposerStash.parse({
+    id: "s1",
+    doc: validDoc,
+    text: "暂存内容",
+    resources: [],
+    source: validSource,
+    createdAt: 1000,
+  });
+  assert.equal(stash.id, "s1");
+  assert.equal(stashDocHasVisibleContent(stash.doc.json), true);
+  assert.equal(stashDocHasVisibleContent({ type: "doc", content: [{ type: "paragraph" }] }), false);
+  assert.equal(
+    stashDocHasVisibleContent({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "tag", attrs: { kind: "skill", text: "$review" } }] }],
+    }),
+    true,
+  );
+
+  // Rejects non-doc root, lone surrogates, and oversized doc JSON.
+  assert.equal(
+    CommandEnvelope.safeParse({
+      commandId: "c1",
+      command: {
+        type: "stash.create",
+        stashId: "s1",
+        doc: { source: false, json: { type: "paragraph" } },
+        text: "hi",
+        source: validSource,
+      },
+    }).success,
+    false,
+  );
+  assert.equal(
+    CommandEnvelope.safeParse({
+      commandId: "c2",
+      command: {
+        type: "stash.create",
+        stashId: "s1",
+        doc: {
+          source: true,
+          json: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: "bad\uD800" }] }] },
+        },
+        text: "ok",
+        source: validSource,
+      },
+    }).success,
+    false,
+  );
+  assert.equal(
+    CommandEnvelope.safeParse({
+      commandId: "c3",
+      command: {
+        type: "stash.create",
+        stashId: "s1",
+        doc: {
+          source: true,
+          json: {
+            type: "doc",
+            content: [{ type: "paragraph", content: [{ type: "text", text: "a".repeat(STASH_DOC_MAX_BYTES) }] }],
+          },
+        },
+        text: "a",
+        source: validSource,
+      },
+    }).success,
+    false,
+  );
+
+  // Round-trip create/delete/restore commands and events.
+  assert.equal(
+    CommandEnvelope.safeParse({
+      commandId: "c4",
+      command: { type: "stash.create", stashId: "s1", doc: validDoc, text: "hi", source: validSource },
+    }).success,
+    true,
+  );
+  assert.equal(
+    CommandEnvelope.safeParse({ commandId: "c5", command: { type: "stash.delete", stashId: "s1" } }).success,
+    true,
+  );
+  assert.equal(CommandEnvelope.safeParse({ commandId: "c6", command: { type: "stash.restore", stash } }).success, true);
+  const stashCreated = decodeOrchestrationEvent({
+    sequence: 1,
+    eventId: "e1",
+    occurredAt: 1000,
+    commandId: "c4",
+    type: "stash.created",
+    payload: { stash },
+  });
+  assert.equal(stashCreated?.type, "stash.created");
+  const deleted = decodeOrchestrationEvent({
+    sequence: 2,
+    eventId: "e2",
+    occurredAt: 1001,
+    commandId: "c5",
+    type: "stash.deleted",
+    payload: { stashId: "s1" },
+  });
+  assert.equal(deleted?.type, "stash.deleted");
+  assert.equal(deleted?.type === "stash.deleted" && deleted.payload.preserveResources, true);
 });

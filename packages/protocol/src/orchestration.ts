@@ -24,6 +24,7 @@ import { ClientCommandId, Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
 import { RuntimeAnswer, RuntimeRequest, TokenUsage } from "./runtime.ts";
 import { DEFAULT_SETTINGS, Settings, SettingsChangedPayload, SettingsPatch, UiLocale } from "./settings.ts";
+import { ComposerStash, StashDoc, StashSource } from "./stash.ts";
 import {
   PARENT_REPORT_SUMMARY_MAX_LENGTH,
   SCOPE_PATHS_MAX,
@@ -456,6 +457,25 @@ const clientCommandSchemas = [
   }),
   /** Changes settings; fields left out stay. */
   z.object({ type: z.literal("settings.update"), patch: SettingsPatch }),
+  /** Saves a composer snapshot (document + text + attachments) to the shared stash list. */
+  z.strictObject({
+    type: z.literal("stash.create"),
+    stashId: Id,
+    doc: StashDoc,
+    text: MessageBody,
+    resources: MessageResources.optional(),
+    source: StashSource,
+  }),
+  /** Removes a stash entry (popped into a composer or deleted by the user). */
+  z.strictObject({
+    type: z.literal("stash.delete"),
+    stashId: Id,
+  }),
+  /** Restores a previously deleted stash entry with its original id and timestamp (Undo). */
+  z.strictObject({
+    type: z.literal("stash.restore"),
+    stash: ComposerStash,
+  }),
 ] as const;
 
 /** Commands only the Host dispatches: what the provider sessions report, and recovery after a restart. */
@@ -798,6 +818,8 @@ export const CommandRejectionCode = z.enum([
   "thread_exists",
   "group_not_found",
   "group_exists",
+  "stash_not_found",
+  "stash_exists",
   "thread_archived",
   /** The parent conversation named (a child's, or a new child's) is not there, or the thread has none. */
   "parent_not_found",
@@ -1151,6 +1173,8 @@ const eventSchemas = [
       notifiedAt: Timestamp,
     }),
   ),
+  event("stash.created", z.object({ stash: ComposerStash })),
+  event("stash.deleted", z.object({ stashId: Id, preserveResources: z.boolean().default(true) })),
 ] as const;
 
 export const OrchestrationEvent = z.discriminatedUnion("type", eventSchemas);
@@ -1200,6 +1224,8 @@ export const OrchestrationSnapshot = z.object({
   tasks: z.array(Task).default([]),
   /** Parallel edits still on show (`FILE_CONFLICT_SHOW_MS`) of conversations that exist. */
   fileConflicts: z.array(FileConflict).default([]),
+  /** Shared composer stash entries, newest first. */
+  composerStashes: z.array(ComposerStash).default([]),
   settings: Settings.default(DEFAULT_SETTINGS),
 });
 export type OrchestrationSnapshot = z.infer<typeof OrchestrationSnapshot>;

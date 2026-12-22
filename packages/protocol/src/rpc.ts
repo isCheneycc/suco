@@ -233,6 +233,9 @@ export const CommandScopes = {
   "request.respond": ["approve"],
   "data.clear": ["admin"],
   "settings.update": ["admin"],
+  "stash.create": ["write"],
+  "stash.delete": ["write"],
+  "stash.restore": ["write"],
 } as const satisfies Record<ClientCommand["type"], readonly Scope[]>;
 
 const sessionTarget = z.object({ sessionId: z.uuid() });
