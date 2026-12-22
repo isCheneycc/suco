@@ -8,8 +8,14 @@ import {
   runtimeNotice,
   clearRuntimeNotice,
 } from "./runtimeSetup.ts";
-import { ProviderCliSettings, ProviderStatusAction, ProviderUpdateRow } from "./ProviderCliSettings.tsx";
-import { dismissOnNewModal, ModalMark } from "../../platform/modals.ts";
+import { ModelsSettings } from "./ModelSettings.tsx";
+import {
+  ProviderCliSettings,
+  type ProviderPanel,
+  ProviderStatusAction,
+  ProviderUpdateRow,
+} from "./ProviderCliSettings.tsx";
+import { ModalMark } from "../../platform/modals.ts";
 import {
   cleanup,
   Clipboard,
@@ -17,6 +23,7 @@ import {
   effect,
   keymap,
   Scroll,
+  type ScrollRef,
   signal,
   type Signal,
   Text,
@@ -26,14 +33,11 @@ import {
   type JSX,
   type ViewRef,
 } from "nsh";
-import { Button as BaseButton, Dialog, Input, Select } from "nsh/base";
+import { Button as BaseButton, Dialog, Input } from "nsh/base";
 import { Application } from "nsh/desktop";
 import {
-  effortOverrideKey,
   PROTOCOL_VERSION,
   type Editor,
-  type Effort,
-  type ModelInfo,
   type ModelSelection,
   type PermissionMode,
   type ProviderId,
@@ -42,9 +46,7 @@ import {
 import { Folders } from "suco-native";
 import {
   Button,
-  Chevron,
   Choice,
-  DotMatrix,
   Icon,
   IconButton,
   type IconName,
@@ -54,10 +56,10 @@ import {
   Toggle,
   TooltipText,
 } from "../../components/index.ts";
-import { POPUP_FADE_ENDING, POPUP_FADE_STARTING, POPUP_MOTION, PRESS } from "../../components/motion.ts";
+import { PRESS } from "../../components/motion.ts";
 import { editorName, openWithSystem } from "../../platform/editor.ts";
 import { codeFamily, uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
-import { t, tp } from "../../platform/i18n.ts";
+import { t } from "../../platform/i18n.ts";
 import {
   notificationPermission,
   notificationPrefs,
@@ -130,6 +132,7 @@ import {
   customTheme,
   ensureThemeFile,
   fontAntialiased,
+  hiddenModels,
   languageChoice,
   readThemeFile,
   resetAccent,
@@ -148,38 +151,25 @@ import {
   setTextStyle,
   sidebarDensityChoice,
   themeFilePath,
-  typography,
   typographyCustomized,
   typographyOverrides,
   uiStorageError,
 } from "../../stores/ui.ts";
 import { defaultModel } from "../session/actions.ts";
-import {
-  EFFORT_LABELS,
-  ModelPicker,
-  PERMISSION_HINTS,
-  PERMISSION_LABELS,
-  PERMISSION_ORDER,
-} from "../session/Pickers.tsx";
-import {
-  clearProviderOverridesPatch,
-  describeModelInheritedDefault,
-  modelOverridesForProvider,
-  orphanOverrideProviders,
-  savedEffortSummary,
-  providerSupportedEfforts,
-  unlistedModelOverrides,
-} from "../../stores/effortOverrides.ts";
+import { ModelPicker, PERMISSION_HINTS, PERMISSION_LABELS, PERMISSION_ORDER } from "../session/Pickers.tsx";
 import {
   applyDisabledProviderOverrides,
   enabledProviders,
+  firstUpdateTargetProvider,
   formatProviderUpdateError,
+  hasProviderUpdateAttention,
   isProviderDisabled,
-  isProviderUpToDate,
   providerCurrentVersion,
   providerDisplayName,
   providerNativeModeLabel,
   providerPermissionOverride,
+  summarizeProviderRefresh,
+  summarizeProviderUpdateCheck,
 } from "../../stores/providerMeta.ts";
 import {
   isExplicitTitleModel,
@@ -192,7 +182,11 @@ import {
 } from "../../stores/titleModel.ts";
 import {
   clearEnvironment,
+  closeSettings,
+  consumeProviderUpdateFocus,
   exportAll,
+  openSettings,
+  pendingProviderUpdateFocus,
   replayOnboarding,
   type SettingsSection,
   settingsSection,
@@ -204,6 +198,7 @@ const SECTIONS: readonly { id: SettingsSection; label: () => string; icon: IconN
   { id: "appearance", label: () => t("settings.sections.appearance"), icon: "palette" },
   { id: "conversation", label: () => t("settings.sections.conversation"), icon: "chat" },
   { id: "providers", label: () => t("settings.sections.providers"), icon: "terminal" },
+  { id: "models", label: () => t("settings.sections.models"), icon: "list" },
   { id: "shortcuts", label: () => t("settings.sections.shortcuts"), icon: "keyboard" },
   { id: "permissions", label: () => t("settings.sections.permissions"), icon: "lock" },
   { id: "notifications", label: () => t("settings.sections.notifications"), icon: "bell" },
@@ -246,6 +241,7 @@ export function SettingsDialog() {
         const providersChecking = signal(false);
         const providersRefreshing = signal<ReadonlySet<ProviderId>>(new Set());
         const savingPath = signal(false);
+        let contentScroll: ScrollRef | undefined;
         const dialogAlive = { current: true };
         cleanup(() => {
           dialogAlive.current = false;
@@ -266,12 +262,12 @@ export function SettingsDialog() {
         });
         return (
           <>
-            <ModalMark onClose={() => settingsSection.set(null)} />
+            <ModalMark onClose={closeSettings} />
             <Dialog
               animation="fade"
               accessibilityLabel={t("settings.title")}
               onOpenChange={({ open }) => {
-                if (!open) settingsSection.set(null);
+                if (!open) closeSettings();
               }}
               backdropClass={SURFACE.backdrop}
               class={`h-[640px] max-h-[92%] w-[860px] max-w-[94%] my-auto self-center overflow-hidden ${SURFACE.dialogLarge} ${uiFont()}`}
@@ -280,12 +276,7 @@ export function SettingsDialog() {
                 <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText(15, 600)} text-foreground`}>
                   {t("settings.title")}
                 </Text>
-                <IconButton
-                  icon="close"
-                  size="sm"
-                  label={t("settings.closeLabel")}
-                  onPress={() => settingsSection.set(null)}
-                />
+                <IconButton icon="close" size="sm" label={t("settings.closeLabel")} onPress={closeSettings} />
               </View>
               <View class="flex-1 flex-row">
                 <Scroll
@@ -300,7 +291,7 @@ export function SettingsDialog() {
                         accessibilityLabel={s().label()}
                         role="tab"
                         selected={section() === s().id}
-                        onPress={() => settingsSection.set(s().id)}
+                        onPress={() => openSettings(s().id)}
                         style={rowDensity("list").style}
                         class={`group flex-row items-center ${RADIUS.lg} hover:bg-accent selected:bg-accent ${narrowSettings() ? "gap-2 px-2" : "gap-2.5 px-2.5"}`}
                       >
@@ -313,11 +304,23 @@ export function SettingsDialog() {
                         >
                           {s().label()}
                         </Text>
+                        <If
+                          when={
+                            s().id === "providers" &&
+                            hasProviderUpdateAttention(providers(), settings().disabledProviders)
+                          }
+                        >
+                          <View class="size-1.5 shrink-0 rounded-full bg-primary" />
+                        </If>
                       </BaseButton>
                     )}
                   </Each>
                 </Scroll>
-                <Scroll class="min-w-0 flex-1" contentClass={`gap-7 ${narrowSettings() ? "px-3" : "px-7"} pb-8 pt-4`}>
+                <Scroll
+                  ref={(node) => (contentScroll = node)}
+                  class="min-w-0 flex-1"
+                  contentClass={`gap-7 ${narrowSettings() ? "px-3" : "px-7"} pb-8 pt-4`}
+                >
                   <If when={section() === "general"}>
                     <General />
                   </If>
@@ -334,7 +337,11 @@ export function SettingsDialog() {
                       checkError={providerCheckError}
                       refreshing={providersRefreshing}
                       savingPath={savingPath}
+                      scrollToY={(y) => contentScroll?.scrollTo({ y, animated: false })}
                     />
+                  </If>
+                  <If when={section() === "models"}>
+                    <ModelsSettings />
                   </If>
                   <If when={section() === "shortcuts"}>
                     <Shortcuts notice={shortcutNotice} />
@@ -900,7 +907,7 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
     ) {
       return chosen;
     }
-    return defaultModel(list, disabled);
+    return defaultModel(list, disabled, hiddenModels());
   };
   const allDisabled = () => {
     const list = providers();
@@ -1029,19 +1036,21 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
   );
 }
 
-const stackProviderRows = () => windowSize().width < 660;
-
 function providerStatusText(snapshot: ProviderSnapshot, disabled: boolean, refreshing: boolean) {
-  if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint", dot: "bg-faint" };
+  if (disabled) return { text: t("settings.providers.statusDisabled"), tone: "text-faint", dot: null as string | null };
   switch (refreshing ? "checking" : snapshot.status.state) {
     case "ready":
-      return { text: t("settings.providers.statusReady"), tone: "text-success", dot: "bg-success" };
+      return { text: t("settings.providers.statusReady"), tone: "text-muted-foreground", dot: "bg-success" };
     case "not_logged_in":
       return { text: t("settings.providers.statusNotLoggedIn"), tone: "text-muted-foreground", dot: "bg-warning" };
     case "not_installed":
       return { text: t("settings.providers.statusNotInstalled"), tone: "text-muted-foreground", dot: "bg-warning" };
     case "version_too_old":
-      return { text: t("settings.providers.statusVersionTooOld"), tone: "text-muted-foreground", dot: "bg-warning" };
+      return {
+        text: t("settings.providers.statusVersionTooOldUnavailable"),
+        tone: "text-destructive",
+        dot: "bg-destructive",
+      };
     case "checking":
       return { text: t("settings.providers.statusChecking"), tone: "text-muted-foreground", dot: "bg-faint" };
     case "error":
@@ -1055,17 +1064,50 @@ function Providers(props: {
   checkError: Signal<unknown>;
   refreshing: Signal<ReadonlySet<ProviderId>>;
   savingPath: Signal<boolean>;
+  scrollToY: (y: number) => void;
 }) {
   const { checking, checkError, refreshing, savingPath, dialogAlive } = props;
   /** Pending toggle intents (`true` = enabled, `false` = disabled) serialized so rapid clicks never clobber each other. */
   const desiredToggles = signal<ReadonlyMap<ProviderId, boolean>>(new Map());
+  const openPanels = signal<ReadonlyMap<ProviderId, Exclude<ProviderPanel, null>>>(new Map());
+  const rowOffsets = new Map<ProviderId, number>();
+  let listOffsetY = 0;
+  let pendingScrollTarget: ProviderId | null = null;
   const toggleQueue = new Map<ProviderId, boolean>();
   let committedDisabled: readonly ProviderId[] | null = null;
   let flushingToggles = false;
   let alive = true;
+  let scrollFrame: number | undefined;
   cleanup(() => {
     alive = false;
+    if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
   });
+
+  const panelOf = (provider: ProviderId): ProviderPanel => openPanels().get(provider) ?? null;
+  const setPanel = (provider: ProviderId, next: ProviderPanel) => {
+    const map = new Map(untracked(openPanels));
+    if (next === null) map.delete(provider);
+    else map.set(provider, next);
+    openPanels.set(map);
+  };
+
+  const scrollToProvider = (provider: ProviderId) => {
+    const rowY = rowOffsets.get(provider);
+    if (rowY === undefined) {
+      pendingScrollTarget = provider;
+      return;
+    }
+    pendingScrollTarget = null;
+    const targetY = Math.max(0, listOffsetY + rowY - 8);
+    props.scrollToY(targetY);
+    if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame);
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = undefined;
+      if (!alive) return;
+      const updatedY = rowOffsets.get(provider);
+      if (updatedY !== undefined) props.scrollToY(Math.max(0, listOffsetY + updatedY - 8));
+    });
+  };
 
   effect(clearResolvedRuntimeNotices);
 
@@ -1088,6 +1130,20 @@ function Providers(props: {
   const effectiveDisabled = () =>
     applyDisabledProviderOverrides(committedDisabled ?? settings().disabledProviders, desiredToggles());
 
+  // Handle one-shot request from sidebar update indicator: wait for providers to load, then focus once.
+  effect(() => {
+    if (!pendingProviderUpdateFocus()) return;
+    const list = providers();
+    if (list === null) return;
+    if (!consumeProviderUpdateFocus()) return;
+    const target = firstUpdateTargetProvider(list, untracked(effectiveDisabled));
+    if (!target) return;
+    if (target.expandGuide && !runtimeBusy(target.provider)) {
+      setPanel(target.provider, "how");
+    }
+    scrollToProvider(target.provider);
+  });
+
   const checkLocked = () =>
     checking() ||
     refreshing().size > 0 ||
@@ -1101,7 +1157,11 @@ function Providers(props: {
     checking.set(true);
     checkError.set(null);
     try {
-      await connection.request("providers.checkUpdates", {});
+      const updated = await connection.request("providers.checkUpdates", {});
+      if (dialogAlive.current) {
+        const feedback = summarizeProviderUpdateCheck(updated, untracked(effectiveDisabled));
+        showToast(feedback.message, feedback.tone ? { tone: feedback.tone } : undefined);
+      }
     } catch (error) {
       if (dialogAlive.current) checkError.set(error);
     } finally {
@@ -1149,6 +1209,7 @@ function Providers(props: {
   };
 
   const toggleProvider = (provider: ProviderId, enabled: boolean) => {
+    if (!enabled) setPanel(provider, null);
     toggleQueue.set(provider, enabled);
     const nextDesired = new Map(untracked(desiredToggles));
     nextDesired.set(provider, enabled);
@@ -1157,15 +1218,13 @@ function Providers(props: {
   };
 
   return (
-    <View class="gap-3">
-      <View class={stackProviderRows() ? "items-start gap-2" : "flex-row items-center justify-between gap-4"}>
-        <View class={stackProviderRows() ? "self-stretch gap-0.5" : "flex-1 gap-0.5"}>
-          <Text class={`${uiText("sm", 600)} text-foreground`}>{t("settings.providers.title")}</Text>
-          <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{t("settings.providers.subtitle")}</Text>
-        </View>
+    <View class="gap-2">
+      <View class="min-h-10 flex-row items-center justify-between gap-4 border-b border-border pb-3">
+        <Text class={`${uiText(16, 600)} text-foreground`}>{t("settings.providers.title")}</Text>
         <Button
           size="sm"
           variant="secondary"
+          icon="refresh"
           label={checking() ? t("settings.providers.checkingUpdates") : t("settings.providers.checkUpdates")}
           busy={checking()}
           disabled={checkLocked()}
@@ -1185,456 +1244,194 @@ function Providers(props: {
 
       <If
         when={providers()}
-        else={<Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
+        else={<Text class={`py-4 ${uiText("sm")} text-muted-foreground`}>{t("common.loading")}</Text>}
       >
         {(list) => (
           <>
             <If when={list().length === 0}>
-              <Text class={`py-3 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.empty")}</Text>
+              <Text class={`py-4 ${uiText("sm")} text-muted-foreground`}>{t("settings.providers.empty")}</Text>
             </If>
-            <View>
-              <Each of={list()} key={(s) => s.provider}>
-                {(snapshot) => {
-                  const p = () => snapshot().provider;
-                  const name = () => providerDisplayName(p(), [snapshot()]);
-                  const disabled = () => isProviderDisabled(p(), effectiveDisabled());
-                  const header = () => runtimeHeader(snapshot());
-                  const status = () => providerStatusText(header(), disabled(), isRefreshing());
-                  const version = () => (disabled() ? null : providerCurrentVersion(header()));
-                  const update = () => (disabled() ? null : (snapshot().update ?? null));
-                  const isUpdating = () => runtimeBusy(p());
-                  const isRefreshing = () => refreshing().has(p());
-                  const detecting = () => !disabled() && (isRefreshing() || snapshot().status.state === "checking");
-                  const changingCli = () => savingPath();
-                  const locked = () => checking() || detecting() || isUpdating() || changingCli();
-                  const actionLocked = () => locked() || desiredToggles().has(p());
-                  const refresh = async () => {
-                    if (disabled() || actionLocked()) return;
-                    const provider = p();
-                    refreshing.set(new Set(refreshing()).add(provider));
-                    try {
-                      await connection.request("providers.refresh", { provider });
-                      if (runtimeNotice(provider)?.retry === "refresh") clearRuntimeNotice(provider);
-                    } catch (error) {
-                      showToast(
-                        t("settings.providers.refreshFailed", {
-                          name: providerDisplayName(provider, providers()),
-                          error: describeFailure(error),
-                        }),
-                        { tone: "error" },
-                      );
-                    } finally {
-                      if (dialogAlive.current) {
-                        const next = new Set(refreshing());
-                        next.delete(provider);
-                        refreshing.set(next);
+            <View
+              class="overflow-hidden"
+              onLayout={({ bounds }) => {
+                listOffsetY = bounds.origin.y;
+                if (pendingScrollTarget) scrollToProvider(pendingScrollTarget);
+              }}
+            >
+              <View class="-mt-px">
+                <Each of={list()} key={(s) => s.provider}>
+                  {(snapshot) => {
+                    const p = () => snapshot().provider;
+                    const name = () => providerDisplayName(p(), [snapshot()]);
+                    const disabled = () => isProviderDisabled(p(), effectiveDisabled());
+                    const header = () => runtimeHeader(snapshot());
+                    const isRefreshing = () => refreshing().has(p());
+                    const status = () => providerStatusText(header(), disabled(), isRefreshing());
+                    const version = () => (disabled() ? null : providerCurrentVersion(header()));
+                    const update = () => (disabled() ? null : (snapshot().update ?? null));
+                    const isUpdating = () => runtimeBusy(p());
+                    const detecting = () => !disabled() && (isRefreshing() || snapshot().status.state === "checking");
+                    const changingCli = () => savingPath();
+                    const locked = () => checking() || detecting() || isUpdating() || changingCli();
+                    const actionLocked = () => locked() || desiredToggles().has(p());
+                    const refresh = async () => {
+                      if (disabled() || actionLocked()) return;
+                      const provider = p();
+                      refreshing.set(new Set(refreshing()).add(provider));
+                      try {
+                        const refreshed = await connection.request("providers.refresh", { provider });
+                        if (refreshed.status.state !== "error" && runtimeNotice(provider)?.retry === "refresh") {
+                          clearRuntimeNotice(provider);
+                        }
+                        if (dialogAlive.current) {
+                          const feedback = summarizeProviderRefresh(refreshed);
+                          showToast(feedback.message, feedback.tone ? { tone: feedback.tone } : undefined);
+                        }
+                      } catch (error) {
+                        showToast(
+                          t("settings.providers.refreshFailed", {
+                            name: providerDisplayName(provider, providers()),
+                            error: describeFailure(error),
+                          }),
+                          { tone: "error" },
+                        );
+                      } finally {
+                        if (dialogAlive.current) {
+                          const next = new Set(refreshing());
+                          next.delete(provider);
+                          refreshing.set(next);
+                        }
                       }
-                    }
-                  };
-                  const upToDateVersion = () => {
-                    const info = update();
-                    return isProviderUpToDate(version(), info) ? info!.latestVersion : null;
-                  };
-                  const statusDetail = () => {
-                    if (disabled() || detecting()) return null;
-                    const s = snapshot().status;
-                    if (s.state === "error")
-                      return runtimeNotice(p())?.text === s.message ? null : { text: s.message, error: true };
-                    if (s.state === "not_logged_in" && snapshot().runtime?.loginSupported) return null;
-                    if (s.state === "not_installed" && snapshot().runtime?.managedSupported) return null;
-                    if (s.state === "not_logged_in" || s.state === "not_installed")
-                      return { text: s.message, error: false };
-                    return null;
-                  };
-                  return (
-                    <View class="gap-1 border-t border-border py-3.5">
-                      <View class={stackProviderRows() ? "gap-1" : "flex-row items-center gap-2"}>
-                        <View class={`flex-row items-center gap-3 ${stackProviderRows() ? "" : "min-w-0 flex-1"}`}>
-                          <ProviderIcon provider={p()} size={18} dim={disabled()} />
-                          <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-x-2 gap-y-0.5">
+                    };
+                    const statusDetail = () => {
+                      if (disabled() || detecting()) return null;
+                      const s = snapshot().status;
+                      if (s.state === "error")
+                        return runtimeNotice(p())?.text === s.message ? null : { text: s.message, error: true };
+                      if (s.state === "not_logged_in" && snapshot().runtime?.loginSupported) return null;
+                      if (s.state === "not_installed" && snapshot().runtime?.managedSupported) return null;
+                      if (s.state === "not_logged_in" || s.state === "not_installed")
+                        return { text: s.message, error: false };
+                      return null;
+                    };
+                    return (
+                      <View
+                        class="gap-1.5 border-t border-border py-4"
+                        onLayout={({ bounds }) => {
+                          rowOffsets.set(p(), bounds.origin.y);
+                          if (pendingScrollTarget === p()) scrollToProvider(p());
+                        }}
+                      >
+                        <View class="flex-row items-start gap-3">
+                          <View class="pt-0.5">
+                            <ProviderIcon provider={p()} size={20} dim={disabled()} />
+                          </View>
+                          <View class="min-w-0 flex-1 gap-1">
                             <Text
-                              class={`${uiText("sm", 500)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
+                              class={`${uiText(15, 600)} ${disabled() ? "text-muted-foreground" : "text-foreground"}`}
                             >
                               {name()}
                             </Text>
-                            <If when={version()}>
-                              {(v) => <Text class={`font-mono ${uiText("xs")} text-faint`}>{`v${v()}`}</Text>}
-                            </If>
-                            <If when={upToDateVersion()}>
-                              {(latest) => (
-                                <Text
-                                  tooltip={
-                                    <TooltipText
-                                      text={t("settings.providers.upToDateTooltip", { version: latest() })}
-                                    />
-                                  }
-                                  class={`${uiText("xs")} text-faint`}
-                                >
-                                  {t("settings.providers.upToDate")}
-                                </Text>
-                              )}
-                            </If>
-                          </View>
-                        </View>
-                        <View
-                          class={
-                            narrowSettings()
-                              ? "shrink-0 flex-row items-center justify-end gap-1.5"
-                              : "shrink-0 flex-row items-center justify-end gap-2"
-                          }
-                        >
-                          <View class="flex-row items-center gap-1.5">
-                            <View class={`size-1.5 rounded-full ${status().dot}`} />
-                            <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
-                          </View>
-                          <If when={!disabled()}>
-                            <ProviderStatusAction snapshot={header()} locked={actionLocked()} />
-                          </If>
-                          <View class="h-6 w-6 shrink-0">
-                            <If when={!disabled()}>
-                              <If
-                                when={detecting()}
-                                else={
-                                  <IconButton
-                                    size="xs"
-                                    icon="refresh"
-                                    label={t("settings.providers.refreshTooltip", { name: name() })}
-                                    tooltip
-                                    disabled={actionLocked()}
-                                    onPress={() => void refresh()}
-                                  />
-                                }
-                              >
-                                <View
-                                  class="h-6 w-6 shrink-0 items-center justify-center"
-                                  tooltip={
-                                    <TooltipText text={t("settings.providers.refreshingTooltip", { name: name() })} />
-                                  }
-                                  accessibilityLabel={t("settings.providers.refreshingTooltip", { name: name() })}
-                                >
-                                  <DotMatrix size={12} />
-                                </View>
+                            <View class="flex-row flex-wrap items-center gap-1.5">
+                              <If when={status().dot}>{(dot) => <View class={`size-1.5 rounded-full ${dot()}`} />}</If>
+                              <Text class={`${uiText("xs")} ${status().tone}`}>{status().text}</Text>
+                              <If when={version()}>
+                                {(v) => (
+                                  <>
+                                    <Text class={`${uiText("xs")} text-faint`}>·</Text>
+                                    <Text class={`font-mono ${uiText("xs")} text-muted-foreground`}>{`v${v()}`}</Text>
+                                  </>
+                                )}
                               </If>
+                            </View>
+                          </View>
+                          <View class="shrink-0 flex-row items-center gap-2 pt-0.5">
+                            <If when={!disabled()}>
+                              <ProviderStatusAction snapshot={header()} locked={actionLocked()} />
                             </If>
+                            <Toggle
+                              label={t("settings.providers.enableLabel", { name: name() })}
+                              checked={!disabled()}
+                              disabled={locked()}
+                              onChange={(checked) => toggleProvider(p(), checked)}
+                            />
                           </View>
-                          <Toggle
-                            label={t("settings.providers.enableLabel", { name: name() })}
-                            checked={!disabled()}
-                            disabled={locked()}
-                            onChange={(checked) => toggleProvider(p(), checked)}
-                          />
                         </View>
-                      </View>
-                      <If when={statusDetail()}>
-                        {(d) => (
-                          <View selectable class="pl-[30px]">
-                            <Text
-                              class={`${uiText("xs", 400, 18)} ${d().error ? "font-mono" : ""} text-muted-foreground`}
-                            >
-                              {d().text}
-                            </Text>
-                          </View>
-                        )}
-                      </If>
-                      <If when={formatProviderUpdateError(update(), name())}>
-                        {(err) => (
-                          <View selectable class="pl-[30px]">
-                            <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
-                              {t("settings.providers.checkUpdatesFailed", { error: err() })}
-                            </Text>
-                          </View>
-                        )}
-                      </If>
 
-                      <If when={!disabled()}>
-                        <ProviderUpdateRow refresh={refresh} snapshot={snapshot()} locked={actionLocked()} />
-                        <If when={snapshot().runtime}>
-                          <ProviderCliSettings snapshot={snapshot()} saving={savingPath} locked={actionLocked()} />
+                        <If when={statusDetail()}>
+                          {(d) => (
+                            <View
+                              class={`pl-[32px] ${
+                                d().error && !snapshot().runtime ? "flex-row items-center justify-between gap-2" : ""
+                              }`}
+                            >
+                              <View selectable class="min-w-0 flex-1">
+                                <Text
+                                  class={`${uiText("xs", 400, 18)} ${d().error ? "font-mono text-destructive" : "text-muted-foreground"}`}
+                                >
+                                  {d().text}
+                                </Text>
+                              </View>
+                              <If when={d().error && !snapshot().runtime}>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  label={t("settings.providers.recheck")}
+                                  busy={isRefreshing()}
+                                  disabled={actionLocked()}
+                                  onPress={() => void refresh()}
+                                />
+                              </If>
+                            </View>
+                          )}
                         </If>
-                      </If>
-                      <ProviderEffort snapshot={snapshot()} disabled={disabled()} locked={actionLocked()} />
-                    </View>
-                  );
-                }}
-              </Each>
-              <Each of={readOrphanOverrideProviders()} key={(id) => id}>
-                {(orphan) => <SavedEffort provider={orphan()} orphan />}
-              </Each>
-              <If when={enabledProviders(list(), effectiveDisabled()).some((s) => s.status.state === "ready")}>
-                <Text class={`pt-2 ${uiText("xs", 400, 18)} text-muted-foreground`}>
-                  {t("settings.providers.defaultEffortSubtitle")}
-                </Text>
-              </If>
+
+                        <If when={formatProviderUpdateError(update(), name())}>
+                          {(err) => (
+                            <View selectable class="pl-[32px]">
+                              <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>
+                                {t("settings.providers.checkUpdatesFailed", { error: err() })}
+                              </Text>
+                            </View>
+                          )}
+                        </If>
+
+                        <If when={!disabled()}>
+                          <ProviderUpdateRow
+                            refresh={refresh}
+                            refreshing={isRefreshing()}
+                            snapshot={snapshot()}
+                            locked={actionLocked()}
+                            howOpen={panelOf(p()) === "how"}
+                            onToggleHow={() => {
+                              const next = panelOf(p()) === "how" ? null : "how";
+                              setPanel(p(), next);
+                            }}
+                          />
+                          <If when={snapshot().runtime}>
+                            <ProviderCliSettings
+                              snapshot={snapshot()}
+                              saving={savingPath}
+                              locked={actionLocked()}
+                              refreshing={isRefreshing()}
+                              refresh={refresh}
+                              open={panelOf(p()) === "cli"}
+                              onToggle={() => {
+                                const next = panelOf(p()) === "cli" ? null : "cli";
+                                setPanel(p(), next);
+                              }}
+                            />
+                          </If>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
+              </View>
             </View>
           </>
         )}
       </If>
-    </View>
-  );
-}
-
-const readEffortOverrides = () => settings().effortOverrides;
-const setEffortOverride = (key: string, value: string) => {
-  void updateSettings({ effortOverrides: { [key]: value ? (value as Effort) : null } });
-};
-
-const clearProviderEffortOverrides = (provider: ProviderId) => {
-  const patch = clearProviderOverridesPatch(untracked(readEffortOverrides), provider);
-  if (Object.keys(patch).length > 0) void updateSettings({ effortOverrides: patch });
-};
-
-const readOrphanOverrideProviders = () =>
-  orphanOverrideProviders(
-    readEffortOverrides(),
-    (providers() ?? []).map((s) => s.provider),
-  );
-
-function SavedEffort(props: { provider: ProviderId; orphan?: boolean; locked?: boolean }) {
-  return (
-    <If when={savedEffortSummary(readEffortOverrides(), props.provider)}>
-      {(summary) => (
-        <View
-          class={`${props.orphan ? "border-t border-border py-3" : "min-h-8"} pl-[30px] ${stackProviderRows() ? "items-start gap-1" : "flex-row items-center gap-3"}`}
-        >
-          <View class={`gap-0.5 ${stackProviderRows() ? "self-stretch" : "min-w-0 flex-1"}`}>
-            <If when={props.orphan}>
-              <Text class={`font-mono ${uiText("sm")} text-foreground`}>{props.provider}</Text>
-              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("settings.providers.orphanProviderHint")}</Text>
-            </If>
-            <Text class={`${uiText("xs")} text-muted-foreground`}>{summary()}</Text>
-          </View>
-          <Button
-            size="sm"
-            label={t("settings.providers.clearOverrides")}
-            variant="ghost-destructive"
-            disabled={props.locked}
-            onPress={() => clearProviderEffortOverrides(props.provider)}
-          />
-        </View>
-      )}
-    </If>
-  );
-}
-
-function ProviderEffort(props: { snapshot: ProviderSnapshot; disabled: boolean; locked: boolean }) {
-  const expanded = signal(false);
-  const provider = () => props.snapshot.provider;
-  const name = () => providerDisplayName(provider(), [props.snapshot]);
-  const key = () => effortOverrideKey(provider());
-  const current = () => readEffortOverrides()[key()] ?? null;
-  const count = () => modelOverridesForProvider(readEffortOverrides(), provider()).length;
-  const ready = () => !props.disabled && props.snapshot.status.state === "ready";
-  const loading = () => ready() && props.snapshot.models === null && props.snapshot.discoveryError === null;
-  const loaded = () => ready() && props.snapshot.models !== null && props.snapshot.discoveryError === null;
-  const models = () => (props.snapshot.models ?? []).filter((m) => m.efforts.length > 0);
-  const efforts = () => providerSupportedEfforts(models(), current());
-  const items = () => [
-    { value: "", title: t("settings.providers.followModelDefault") },
-    ...efforts().map((e) => ({ value: e, title: EFFORT_LABELS[e] })),
-  ];
-  const label = () => t("settings.providers.effortProviderLabel", { name: name() });
-  const change = (value: string) => {
-    if (!props.locked) setEffortOverride(key(), value);
-  };
-  const summary = () =>
-    count() > 0
-      ? tp("settings.providers.modelOverrideSummary.one", "settings.providers.modelOverrideSummary.other", count())
-      : tp("settings.providers.modelCount.one", "settings.providers.modelCount.other", models().length);
-  return (
-    <>
-      <If when={ready() && props.snapshot.discoveryError !== null}>
-        <View selectable class="pl-[30px]">
-          <Text class={`${uiText("xs", 400, 18)} text-muted-foreground`}>{props.snapshot.discoveryError}</Text>
-        </View>
-      </If>
-      <If when={loading()}>
-        <Text class={`pl-[30px] ${uiText("xs")} text-muted-foreground`}>{t("settings.providers.loadingModels")}</Text>
-      </If>
-      <If
-        when={
-          !loading() &&
-          (props.disabled || props.snapshot.status.state !== "checking") &&
-          (!loaded() || (models().length === 0 && current() !== null))
-        }
-      >
-        <SavedEffort provider={provider()} locked={props.locked} />
-      </If>
-      <If when={loaded() && (models().length > 0 || count() > 0)}>
-        <View class="pl-[30px] pt-1">
-          <If when={models().length > 0}>
-            <View
-              class={`min-h-10 gap-2 ${stackProviderRows() ? "items-start" : "flex-row items-center justify-between"}`}
-            >
-              <Text class={`${uiText("sm")} text-foreground`}>{t("settings.providers.defaultEffortGroup")}</Text>
-              <If
-                when={!narrowSettings() && efforts().length <= 4 && typography().ui.size <= 14}
-                else={
-                  <Choice
-                    label={label()}
-                    listClass="max-h-64"
-                    items={items()}
-                    value={current() ?? ""}
-                    disabled={props.locked}
-                    onChange={change}
-                  />
-                }
-              >
-                <Segmented
-                  compact
-                  label={label()}
-                  options={items().map(({ value, title }) => ({ value, label: title }))}
-                  value={current() ?? ""}
-                  disabled={props.locked}
-                  onChange={change}
-                />
-              </If>
-            </View>
-          </If>
-          <BaseButton
-            accessibilityLabel={t("settings.providers.toggleModelOverridesA11y", { name: name() })}
-            expanded={expanded()}
-            class="group -ml-[18px] min-h-9 cursor-pointer flex-row items-center gap-1.5"
-            onPress={() => expanded.set(!expanded())}
-          >
-            <Chevron open={expanded()} size={12} tint="text-faint group-hover:text-foreground" />
-            <View
-              class={`min-w-0 flex-1 ${stackProviderRows() ? "gap-0.5 py-1" : "flex-row items-center justify-between gap-2"}`}
-            >
-              <Text class={`${uiText("sm")} text-foreground/80 group-hover:text-foreground`}>
-                {t("settings.providers.modelOverridesToggle")}
-              </Text>
-              <Text
-                class={`${uiText("xs", count() ? 500 : 400)} ${count() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"}`}
-              >
-                {summary()}
-              </Text>
-            </View>
-          </BaseButton>
-          <If when={expanded()}>
-            <View class={stackProviderRows() ? "" : "pl-4"}>
-              <Each of={models()} key={(m) => m.id}>
-                {(model) => <ModelEffort provider={provider()} model={model()} locked={props.locked} />}
-              </Each>
-              <Each
-                of={unlistedModelOverrides(readEffortOverrides(), provider(), props.snapshot.models)}
-                key={(entry) => entry.key}
-              >
-                {(entry) => (
-                  <View
-                    class={`min-h-10 border-t border-border/60 py-1.5 ${stackProviderRows() ? "gap-1" : "flex-row items-center gap-2"}`}
-                  >
-                    <View class={`gap-0.5 ${stackProviderRows() ? "" : "min-w-0 flex-1"}`}>
-                      <Text class={`font-mono ${uiText("xs")} text-foreground`}>{entry().model}</Text>
-                      <Text class={`${uiText("xs")} text-muted-foreground`}>
-                        {t("settings.providers.unlistedModelHint")}
-                      </Text>
-                    </View>
-                    <View class="flex-row items-center justify-end gap-2">
-                      <Text class={`${uiText("xs")} text-muted-foreground`}>{EFFORT_LABELS[entry().effort]}</Text>
-                      <Button
-                        size="sm"
-                        label={t("settings.providers.clearOverrides")}
-                        variant="ghost-destructive"
-                        disabled={props.locked}
-                        onPress={() => setEffortOverride(entry().key, "")}
-                      />
-                    </View>
-                  </View>
-                )}
-              </Each>
-            </View>
-          </If>
-        </View>
-      </If>
-    </>
-  );
-}
-
-const effortMenu = () => rowDensity("menu");
-
-function ModelEffort(props: { provider: ProviderId; model: ModelInfo; locked: boolean }) {
-  const key = () => effortOverrideKey(props.provider, props.model.id);
-  const current = () => readEffortOverrides()[key()] ?? null;
-  const open = signal(false);
-  dismissOnNewModal(open, () => open.set(false));
-  const inherited = () =>
-    describeModelInheritedDefault({
-      provider: props.provider,
-      model: props.model,
-      overrides: readEffortOverrides(),
-    });
-  const defaultTitle = () => {
-    const inh = inherited();
-    if (inh.kind === "provider" && inh.effort) {
-      return t("settings.providers.followProviderEffort", {
-        effort: EFFORT_LABELS[inh.effort],
-      });
-    }
-    if (inh.kind === "model" && inh.effort) {
-      return t("settings.providers.followDefaultEffort", {
-        effort: EFFORT_LABELS[inh.effort],
-      });
-    }
-    return t("settings.providers.followDefault");
-  };
-  const items = () => [
-    { value: "", title: defaultTitle() },
-    ...providerSupportedEfforts([props.model], current()).map((e) => ({
-      value: e,
-      title: EFFORT_LABELS[e],
-    })),
-  ];
-
-  return (
-    <View
-      class={`min-h-[42px] border-t border-border/60 py-1 ${stackProviderRows() ? "gap-0.5" : "flex-row items-center gap-2"}`}
-    >
-      <Text class={`${stackProviderRows() ? "" : "min-w-0 flex-1"} ${uiText("sm")} text-foreground`}>
-        {props.model.label}
-      </Text>
-      <View class="flex-row items-center justify-end gap-1">
-        <If when={current()}>
-          <IconButton
-            icon="undo"
-            size="sm"
-            disabled={props.locked}
-            label={t("settings.providers.resetModelEffortA11y", { name: props.model.label })}
-            tooltip={t("settings.providers.resetModelEffortTooltip")}
-            onPress={() => setEffortOverride(key(), "")}
-          />
-        </If>
-        <Select
-          accessibilityLabel={t("settings.providers.effortModelLabel", { name: props.model.label })}
-          open={open()}
-          onOpenChange={({ open: next }) => open.set(next)}
-          items={items()}
-          value={current() ?? ""}
-          disabled={props.locked}
-          onChange={({ value }) => {
-            if (!props.locked && value !== null && value !== (current() ?? "")) setEffortOverride(key(), value);
-          }}
-          cover={false}
-          align="end"
-          offset={6}
-          margin={8}
-          popupClass={`${SURFACE.menuPopup} px-1 py-[${4 - effortMenu().inset}px] ${POPUP_MOTION} ${uiFont()}`}
-          popupStartingClass={POPUP_FADE_STARTING}
-          popupEndingClass={POPUP_FADE_ENDING}
-          listClass="max-h-64"
-          itemStyle={{ minHeight: effortMenu().choiceHeight, marginVertical: effortMenu().inset }}
-          itemClass={`justify-center ${SURFACE.menuItem} px-2.5 focus:bg-accent ${uiText("sm")} text-popover-foreground selected:${uiEmphasis()}`}
-          trigger={
-            <View class="group min-h-8 cursor-pointer flex-row items-center justify-end gap-1.5 disabled:cursor-default disabled:opacity-50">
-              <Text
-                class={`${uiText("xs", current() ? 600 : 400)} ${current() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"}`}
-              >
-                {current() ? EFFORT_LABELS[current()!] : defaultTitle()}
-              </Text>
-              <Icon name="chevronDown" size={12} class="text-muted-foreground group-hover:text-foreground" />
-            </View>
-          }
-        />
-      </View>
     </View>
   );
 }

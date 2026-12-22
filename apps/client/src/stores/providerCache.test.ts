@@ -11,6 +11,7 @@ import {
   PROVIDER_CACHE_STORAGE_KEY,
   resolveHomeDefaultModel,
   resolveHomeModel,
+  selectAutoDefaultModel,
   serializeProviderCache,
 } from "./providerCache.ts";
 
@@ -376,5 +377,55 @@ describe("providerCache SWR store", () => {
 
     const effective = effectiveModelProviders(null, parsed, []);
     assert.deepEqual(effective[0]?.models?.[0]?.cyberPrograms, ["standard", "daybreakBlue", "daybreakRed"]);
+  });
+
+  test("selectAutoDefaultModel and resolveHomeDefaultModel agree when default is hidden, fall back when all are hidden, and honor explicit settingsDefault", () => {
+    const live = [snapshot("codex", "Codex", READY_STATUS, CODEX_MODELS)];
+    const hideFirst = [{ provider: "codex" as const, model: CODEX_MODELS[0]!.id }];
+    // Hide the provider's default model -> both Settings › Conversation auto-default and Home pick the remaining visible model.
+    const autoVisible = selectAutoDefaultModel(live, [], hideFirst);
+    const homeVisible = resolveHomeDefaultModel({
+      settingsDefault: null,
+      live,
+      cache: EMPTY_PROVIDER_CACHE,
+      disabledProviders: [],
+      hiddenModels: hideFirst,
+    });
+    assert.equal(autoVisible?.model, CODEX_MODELS[1]!.id);
+    assert.deepEqual(homeVisible, autoVisible);
+
+    // Hide all models -> both fall back to catalog default so pickers remain mounted and recoverable.
+    const hideAll = CODEX_MODELS.map((m) => ({ provider: "codex" as const, model: m.id }));
+    const autoAllHidden = selectAutoDefaultModel(live, [], hideAll);
+    const homeAllHidden = resolveHomeDefaultModel({
+      settingsDefault: null,
+      live,
+      cache: EMPTY_PROVIDER_CACHE,
+      disabledProviders: [],
+      hiddenModels: hideAll,
+    });
+    assert.equal(autoAllHidden?.model, CODEX_MODELS[0]!.id);
+    assert.deepEqual(homeAllHidden, autoAllHidden);
+    assert.equal(selectAutoDefaultModel(null, [], hideFirst), null);
+    assert.equal(selectAutoDefaultModel(live, ["codex"], hideFirst), null);
+
+    // Explicit settingsDefault is honored even if hidden (hiding does not disable active/saved models).
+    const explicit = {
+      provider: "codex" as const,
+      model: CODEX_MODELS[0]!.id,
+      effort: "high" as const,
+      speed: null,
+      ultracode: false,
+    };
+    assert.deepEqual(
+      resolveHomeDefaultModel({
+        settingsDefault: explicit,
+        live,
+        cache: EMPTY_PROVIDER_CACHE,
+        disabledProviders: [],
+        hiddenModels: hideFirst,
+      }),
+      explicit,
+    );
   });
 });

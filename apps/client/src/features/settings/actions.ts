@@ -1,5 +1,5 @@
 // Settings: kept by the Host; a change is a command, and the snapshot's settings come back changed.
-import { batch, signal } from "nsh";
+import { batch, signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import type { SettingsPatch } from "@suco/protocol";
 import { connection, describeFailure } from "../../services/host.ts";
@@ -13,16 +13,44 @@ export type SettingsSection = SettingsSectionId;
 /** The open settings dialog's section, `null` while closed. */
 export const settingsSection = signal<SettingsSection | null>(null);
 
+/** One-shot request set by `openProviderUpdates()` so Settings › Providers focuses the first updatable provider once. */
+export const pendingProviderUpdateFocus = signal(false);
+
 export function openSettings(section: SettingsSection = "general"): void {
   batch(() => {
     closeOnboardingReplay();
+    pendingProviderUpdateFocus.set(false);
     settingsSection.set(section);
   });
+}
+
+export function closeSettings(): void {
+  batch(() => {
+    pendingProviderUpdateFocus.set(false);
+    settingsSection.set(null);
+  });
+}
+
+/** Opens Settings › Providers and focuses the first enabled provider that has an update (expanding external guidance). */
+export function openProviderUpdates(): void {
+  batch(() => {
+    closeOnboardingReplay();
+    pendingProviderUpdateFocus.set(true);
+    settingsSection.set("providers");
+  });
+}
+
+/** Consumes a pending provider-update focus request once so remounting or reopening Settings never jumps again. */
+export function consumeProviderUpdateFocus(): boolean {
+  if (!untracked(pendingProviderUpdateFocus)) return false;
+  pendingProviderUpdateFocus.set(false);
+  return true;
 }
 
 /** Closes Settings before opening onboarding from Step 1 in replay mode (no stacked modals, no `onboarded` reset). */
 export function replayOnboarding(): void {
   batch(() => {
+    pendingProviderUpdateFocus.set(false);
     settingsSection.set(null);
     openOnboardingReplay();
   });

@@ -5,6 +5,7 @@ import { withFallbackLocale } from "./i18n.ts";
 import {
   clearProviderOverridesPatch,
   describeModelInheritedDefault,
+  formatModelSettingsSummary,
   modelOverridesForProvider,
   orphanOverrideProviders,
   providerOverrideKeys,
@@ -179,5 +180,19 @@ describe("effortOverrides settings helpers", () => {
       "antigravity/gemini-4-neon": "low" as const,
     };
     assert.deepEqual(orphanOverrideProviders(overrides, ["codex", "claude"]), ["legacy", "antigravity"]);
+  });
+
+  test("formatModelSettingsSummary formats custom effort count and visible model ratio in zh-CN and en", () => {
+    withFallbackLocale("zh-CN", () => {
+      assert.equal(formatModelSettingsSummary(0, 9, 9), "显示 9 / 9 个模型");
+      assert.equal(formatModelSettingsSummary(2, 7, 9), "2 个自定义强度 · 显示 7 / 9 个模型");
+      assert.equal(formatModelSettingsSummary(0, 0, 3), "显示 0 / 3 个模型");
+    });
+    withFallbackLocale("en", () => {
+      assert.equal(formatModelSettingsSummary(0, 1, 1), "Showing 1 / 1 model");
+      assert.equal(formatModelSettingsSummary(0, 4, 4), "Showing 4 / 4 models");
+      assert.equal(formatModelSettingsSummary(1, 3, 4), "1 custom effort · Showing 3 / 4 models");
+      assert.equal(formatModelSettingsSummary(2, 2, 4), "2 custom efforts · Showing 2 / 4 models");
+    });
   });
 });

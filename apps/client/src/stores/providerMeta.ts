@@ -7,7 +7,7 @@ import type {
   ProviderUpdateErrorCode,
   ProviderUpdateInfo,
 } from "@suco/protocol";
-import { currentLocale, tr } from "./i18n.ts";
+import { currentLocale, tr, trPlural } from "./i18n.ts";
 
 export type ProviderCapabilities = ProviderSnapshot["capabilities"];
 export type ProviderAccent = ProviderCapabilities["accent"];
@@ -309,13 +309,135 @@ export function runtimeRetryAction(action: "install" | "login" | "update" | "rol
   // committed snapshot. Refresh first and require an explicit directional choice.
   return action === "rollback" || recheck ? "refresh" : action;
 }
-export function externalUpdatePlacement(
-  source: "custom" | "system" | "managed" | null,
-  hasUpdate: boolean,
-  busy: boolean,
-  hasNotice: boolean,
-) {
-  if (busy || !(source === "custom" || source === "system")) return null;
-  if (!hasUpdate) return "source";
-  return hasNotice ? "retry" : "update";
+export type ProviderUpdateBanner =
+  | { kind: "minimum"; minimum: string; latestVersion: string | null }
+  | { kind: "update"; latestVersion: string };
+
+/**
+ * Classifies whether a provider requires an update banner, distinguishing a blocking minimum-version
+ * requirement (`version_too_old`) from an ordinary available update.
+ */
+export function providerUpdateBanner(snapshot: ProviderSnapshot | null | undefined): ProviderUpdateBanner | null {
+  if (!snapshot) return null;
+  if (snapshot.status.state === "version_too_old") {
+    const latest = snapshot.update && !snapshot.update.error ? snapshot.update.latestVersion?.trim() || null : null;
+    return { kind: "minimum", minimum: snapshot.status.minimum, latestVersion: latest };
+  }
+  const info = snapshot.update;
+  const latestVersion = info?.latestVersion?.trim();
+  if (info && !info.error && info.hasUpdate && latestVersion) {
+    return { kind: "update", latestVersion };
+  }
+  return null;
+}
+
+export function providerNeedsUpdate(snapshot: ProviderSnapshot | null | undefined): boolean {
+  return providerUpdateBanner(snapshot) !== null;
+}
+
+/** True when an external CLI installation has an update banner and is idle (guide stays reachable beside a retry notice). */
+export function canShowExternalUpdateGuide(snapshot: ProviderSnapshot | null | undefined, busy: boolean): boolean {
+  return !busy && snapshot?.runtime?.source !== "managed" && providerNeedsUpdate(snapshot);
+}
+
+/** True when any enabled provider has an update or fails the minimum-version requirement. */
+export function hasProviderUpdateAttention(
+  snapshots: readonly ProviderSnapshot[] | null | undefined,
+  disabledProviders?: readonly ProviderId[] | null,
+): boolean {
+  return enabledProviders(snapshots, disabledProviders).some(providerNeedsUpdate);
+}
+
+/** First enabled provider needing an update (for sidebar shortcut navigation), with whether to expand its external guide. */
+export function firstUpdateTargetProvider(
+  snapshots: readonly ProviderSnapshot[] | null | undefined,
+  disabledProviders?: readonly ProviderId[] | null,
+): { provider: ProviderId; expandGuide: boolean } | null {
+  const target = enabledProviders(snapshots, disabledProviders).find(providerNeedsUpdate);
+  if (!target) return null;
+  return {
+    provider: target.provider,
+    expandGuide: target.runtime?.source !== "managed",
+  };
+}
+
+const OFFICIAL_CLI_GUIDES: Readonly<Record<string, string>> = {
+  codex: "https://developers.openai.com/codex/cli/",
+  antigravity: "https://antigravity.google/cli",
+  claude: "https://code.claude.com/docs/en/setup",
+};
+
+/** Official CLI upgrade/install documentation URL for built-in providers, or `null` for unknown ones. */
+export function providerOfficialGuideUrl(provider: ProviderId): string | null {
+  return Object.hasOwn(OFFICIAL_CLI_GUIDES, provider) ? OFFICIAL_CLI_GUIDES[provider]! : null;
+}
+
+export interface ExternalUpdateInfo {
+  command: string | null;
+  executable: string | null;
+  guideUrl: string | null;
+  managedSupported: boolean;
+}
+
+/** Resolves trusted manual-update guidance for an external (system PATH / custom path) CLI installation. */
+export function resolveExternalUpdateInfo(snapshot: ProviderSnapshot): ExternalUpdateInfo {
+  const command = snapshot.runtime?.updateCommand?.trim() || null;
+  const statusExecutable =
+    snapshot.status.state === "ready" || snapshot.status.state === "version_too_old"
+      ? snapshot.status.executable
+      : null;
+  const executable = snapshot.runtime?.executable ?? snapshot.executable ?? statusExecutable;
+  return {
+    command,
+    executable,
+    guideUrl: providerOfficialGuideUrl(snapshot.provider),
+    managedSupported: Boolean(snapshot.runtime?.managedSupported),
+  };
+}
+
+/** User-facing feedback after manually running "Check for Updates" in Settings › Providers. */
+export function summarizeProviderUpdateCheck(
+  snapshots: readonly ProviderSnapshot[] | null | undefined,
+  disabledProviders?: readonly ProviderId[] | null,
+): { message: string; tone?: "error" } {
+  const enabled = enabledProviders(snapshots, disabledProviders);
+  if (enabled.length === 0) {
+    return { message: tr("settings.providers.checkResultNoEnabled") };
+  }
+  const updateCount = enabled.filter(providerNeedsUpdate).length;
+  if (updateCount > 0) {
+    return {
+      message: trPlural(
+        "settings.providers.checkResultUpdates.one",
+        "settings.providers.checkResultUpdates.other",
+        updateCount,
+      ),
+    };
+  }
+  const hasError = enabled.some((s) => Boolean(s.update?.error) || s.status.state === "error");
+  if (hasError) {
+    return { message: tr("settings.providers.checkResultPartialError"), tone: "error" };
+  }
+  const allConfirmedUpToDate = enabled.every((s) => isProviderUpToDate(providerCurrentVersion(s), s.update));
+  if (allConfirmedUpToDate) {
+    return { message: tr("settings.providers.checkResultAllUpToDate") };
+  }
+  return { message: tr("settings.providers.checkResultNoUpdates") };
+}
+
+/** User-facing feedback after re-checking a single provider via `providers.refresh`. */
+export function summarizeProviderRefresh(snapshot: ProviderSnapshot): { message: string; tone?: "error" } {
+  const display = providerDisplayName(snapshot.provider, [snapshot]);
+  if (snapshot.status.state === "error") {
+    return {
+      message: tr("settings.providers.refreshFailed", { name: display, error: snapshot.status.message }),
+      tone: "error",
+    };
+  }
+  const ver = providerCurrentVersion(snapshot);
+  return {
+    message: ver
+      ? tr("settings.providers.recheckDone", { name: display, version: ver })
+      : tr("settings.providers.recheckDoneNoVersion", { name: display }),
+  };
 }

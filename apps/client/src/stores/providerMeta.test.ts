@@ -5,9 +5,17 @@ import { withFallbackLocale } from "./i18n.ts";
 import {
   runtimeNoticeResolved,
   runtimeRetryAction,
-  externalUpdatePlacement,
+  canShowExternalUpdateGuide,
+  firstUpdateTargetProvider,
+  hasProviderUpdateAttention,
   localVersionAction,
+  providerNeedsUpdate,
+  providerOfficialGuideUrl,
+  providerUpdateBanner,
+  resolveExternalUpdateInfo,
   runtimeSuccessMessage,
+  summarizeProviderRefresh,
+  summarizeProviderUpdateCheck,
   applyDisabledProviderOverrides,
   enabledProviders,
   fallbackProviderName,
@@ -430,11 +438,275 @@ test("retry after losing a rollback response must not exchange the same pointers
   assert.equal(runtimeRetryAction("install", false), "install");
   assert.equal(runtimeRetryAction("login", false), "login");
 });
-test("cancelling takeover leaves the external update menu available beside retry", () => {
+test("canShowExternalUpdateGuide keeps external update guidance reachable while idle and excludes managed or busy providers", () => {
+  const baseRuntime = {
+    mode: "system" as const,
+    source: "system" as const,
+    managedSupported: true,
+    updateCommand: null,
+    loginSupported: false,
+    managedVersion: null,
+    previousVersion: null,
+    executable: "/usr/local/bin/codex",
+    customNames: ["codex"],
+    progress: null,
+  };
+  const update = { latestVersion: "0.180.0", hasUpdate: true, canUpdate: false, checkedAt: 1, error: null };
   for (const source of ["system", "custom"] as const) {
-    assert.equal(externalUpdatePlacement(source, true, false, true), "retry");
-    assert.equal(externalUpdatePlacement(source, true, true, false), null);
-    assert.equal(externalUpdatePlacement(source, false, false, true), "source");
+    const snap: ProviderSnapshot = { ...SNAPSHOTS[1]!, runtime: { ...baseRuntime, mode: source, source }, update };
+    assert.equal(canShowExternalUpdateGuide(snap, false), true);
+    assert.equal(canShowExternalUpdateGuide(snap, true), false);
+    assert.equal(canShowExternalUpdateGuide({ ...snap, update: { ...update, hasUpdate: false } }, false), false);
   }
-  assert.equal(externalUpdatePlacement("managed", true, false, true), null);
+  const managedSnap: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    runtime: { ...baseRuntime, mode: "managed", source: "managed" },
+    update,
+  };
+  assert.equal(canShowExternalUpdateGuide(managedSnap, false), false);
+  // Missing runtime metadata with version_too_old still gets external manual guidance.
+  const noRuntimeTooOld: ProviderSnapshot = {
+    ...SNAPSHOTS[0]!,
+    status: { state: "version_too_old", version: "1.0.0", minimum: "2.0.0", executable: "/usr/local/bin/claude" },
+  };
+  assert.equal(canShowExternalUpdateGuide(noRuntimeTooOld, false), true);
+});
+
+test("providerUpdateBanner, attention dot, and firstUpdateTargetProvider distinguish minimum version from normal update and external vs managed", () => {
+  const baseRuntime = {
+    mode: "system" as const,
+    source: "system" as const,
+    managedSupported: true,
+    updateCommand: null,
+    loginSupported: false,
+    managedVersion: null,
+    previousVersion: null,
+    executable: "/usr/local/bin/codex",
+    customNames: ["codex"],
+    progress: null,
+  };
+  const tooOld: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: { state: "version_too_old", version: "0.161.0", minimum: "0.175.0", executable: "/usr/local/bin/codex" },
+    runtime: baseRuntime,
+    update: { latestVersion: "0.180.0", hasUpdate: true, canUpdate: false, checkedAt: 1, error: null },
+  };
+  const managedUpdate: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    provider: "antigravity",
+    displayName: "Antigravity",
+    runtime: { ...baseRuntime, mode: "managed", source: "managed", executable: "/Users/me/.suco/runtimes/agy" },
+    update: { latestVersion: "1.6.2", hasUpdate: true, canUpdate: true, checkedAt: 1, error: null },
+  };
+  const upToDate: ProviderSnapshot = {
+    ...SNAPSHOTS[0]!,
+    update: { latestVersion: "2.1.80", hasUpdate: false, canUpdate: false, checkedAt: 1, error: null },
+  };
+
+  assert.deepEqual(providerUpdateBanner(tooOld), { kind: "minimum", minimum: "0.175.0", latestVersion: "0.180.0" });
+  assert.deepEqual(providerUpdateBanner(managedUpdate), { kind: "update", latestVersion: "1.6.2" });
+  assert.equal(providerUpdateBanner(upToDate), null);
+  assert.equal(providerNeedsUpdate(tooOld), true);
+  assert.equal(providerNeedsUpdate(upToDate), false);
+
+  assert.equal(hasProviderUpdateAttention([upToDate, tooOld, managedUpdate], []), true);
+  assert.equal(hasProviderUpdateAttention([upToDate, tooOld, managedUpdate], ["codex", "antigravity"]), false);
+
+  // First enabled updatable provider is external -> expandGuide: true
+  assert.deepEqual(firstUpdateTargetProvider([upToDate, tooOld, managedUpdate], []), {
+    provider: "codex",
+    expandGuide: true,
+  });
+  // Disabling codex moves target to managed antigravity -> expandGuide: false
+  assert.deepEqual(firstUpdateTargetProvider([upToDate, tooOld, managedUpdate], ["codex"]), {
+    provider: "antigravity",
+    expandGuide: false,
+  });
+  assert.equal(firstUpdateTargetProvider([upToDate], []), null);
+});
+
+test("resolveExternalUpdateInfo provides trusted command, executable fallback, official guide URL, and managed support without guessing", () => {
+  const codexWithCmd: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    runtime: {
+      mode: "system",
+      source: "system",
+      managedSupported: true,
+      updateCommand: "/opt/node/bin/node /opt/node/npm install --global @openai/codex@latest",
+      loginSupported: false,
+      managedVersion: null,
+      previousVersion: null,
+      executable: "/opt/node/bin/codex",
+      customNames: ["codex"],
+      progress: null,
+    },
+  };
+  assert.deepEqual(resolveExternalUpdateInfo(codexWithCmd), {
+    command: "/opt/node/bin/node /opt/node/npm install --global @openai/codex@latest",
+    executable: "/opt/node/bin/codex",
+    guideUrl: "https://developers.openai.com/codex/cli/",
+    managedSupported: true,
+  });
+
+  // No updateCommand and no managedSupported (e.g. Claude or custom third-party): still exposes path + guide URL (when known).
+  const claudeManual: ProviderSnapshot = {
+    ...SNAPSHOTS[0]!,
+    status: {
+      state: "ready",
+      version: "2.1.70",
+      executable: "/usr/local/bin/claude",
+      account: { label: null, plan: null, billing: "subscription" },
+    },
+    runtime: {
+      mode: "custom",
+      source: "custom",
+      managedSupported: false,
+      updateCommand: null,
+      loginSupported: false,
+      managedVersion: null,
+      previousVersion: null,
+      executable: "/usr/local/bin/claude",
+      customNames: ["claude"],
+      progress: null,
+    },
+  };
+  assert.deepEqual(resolveExternalUpdateInfo(claudeManual), {
+    command: null,
+    executable: "/usr/local/bin/claude",
+    guideUrl: "https://code.claude.com/docs/en/setup",
+    managedSupported: false,
+  });
+
+  assert.equal(providerOfficialGuideUrl("antigravity"), "https://antigravity.google/cli");
+  assert.equal(providerOfficialGuideUrl("unknown-cli"), null);
+});
+
+const readyStatus = (version: string): ProviderSnapshot["status"] => ({
+  state: "ready",
+  version,
+  executable: "/usr/local/bin/cli",
+  account: { label: null, plan: null, billing: "subscription" },
+});
+
+test("summarizeProviderUpdateCheck distinguishes confirmed up-to-date, unknown/unverified versions, updates, errors, and no-enabled", () => {
+  const updated: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: readyStatus("0.179.0"),
+    update: { latestVersion: "0.180.0", hasUpdate: true, canUpdate: false, checkedAt: 1, error: null },
+  };
+  const confirmedCurrent: ProviderSnapshot = {
+    ...SNAPSHOTS[0]!,
+    status: readyStatus("2.1.80"),
+    update: { latestVersion: "2.1.80", hasUpdate: false, canUpdate: false, checkedAt: 1, error: null },
+  };
+  const noUpstreamDriver: ProviderSnapshot = {
+    ...SNAPSHOTS[0]!,
+    status: readyStatus("2.1.80"),
+    update: { latestVersion: null, hasUpdate: false, canUpdate: false, checkedAt: 1, error: null },
+  };
+  const unchecked: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: readyStatus("0.179.0"),
+    update: null,
+  };
+  const uninstalled: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: { state: "not_installed", message: "missing" },
+    update: { latestVersion: "0.180.0", hasUpdate: false, canUpdate: false, checkedAt: 1, error: null },
+  };
+  const failed: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    update: { latestVersion: null, hasUpdate: false, canUpdate: false, checkedAt: 1, error: "network timeout" },
+  };
+  const statusError: ProviderSnapshot = {
+    ...SNAPSHOTS[2]!,
+    status: { state: "error", message: "spawn EACCES", at: 1 },
+    update: null,
+  };
+
+  withFallbackLocale("zh-CN", () => {
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent], ["claude"]), { message: "没有已启用的提供方" });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent], []), {
+      message: "所有已启用的提供方均为最新版本",
+    });
+    // Uninstalled, missing upstream latestVersion (no driver), or update=null must NOT claim "all up to date".
+    assert.deepEqual(summarizeProviderUpdateCheck([uninstalled], []), { message: "检查完成，未发现可用更新" });
+    assert.deepEqual(summarizeProviderUpdateCheck([noUpstreamDriver], []), { message: "检查完成，未发现可用更新" });
+    assert.deepEqual(summarizeProviderUpdateCheck([unchecked], []), { message: "检查完成，未发现可用更新" });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, noUpstreamDriver], []), {
+      message: "检查完成，未发现可用更新",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, updated], []), { message: "1 个提供方有更新" });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, failed], []), {
+      message: "部分提供方检查更新失败",
+      tone: "error",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, statusError], []), {
+      message: "部分提供方检查更新失败",
+      tone: "error",
+    });
+  });
+
+  withFallbackLocale("en", () => {
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent], ["claude"]), { message: "No enabled providers" });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent], []), {
+      message: "All enabled providers are up to date",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([noUpstreamDriver], []), {
+      message: "Check complete. No updates found.",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([uninstalled], []), {
+      message: "Check complete. No updates found.",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([unchecked], []), {
+      message: "Check complete. No updates found.",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, updated], []), {
+      message: "1 provider update available",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([updated, { ...updated, provider: "antigravity" }], []), {
+      message: "2 provider updates available",
+    });
+    assert.deepEqual(summarizeProviderUpdateCheck([confirmedCurrent, failed], []), {
+      message: "Some provider update checks failed",
+      tone: "error",
+    });
+  });
+});
+
+test("summarizeProviderRefresh reports status.error as error rather than a false success", () => {
+  const readySnap: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: {
+      state: "ready",
+      version: "0.180.0",
+      executable: "/usr/local/bin/codex",
+      account: { label: null, plan: null, billing: "subscription" },
+    },
+  };
+  const errSnap: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: { state: "error", message: "exit code 1", at: 1 },
+  };
+  const missingSnap: ProviderSnapshot = {
+    ...SNAPSHOTS[1]!,
+    status: { state: "not_installed", message: "codex not found" },
+  };
+
+  withFallbackLocale("zh-CN", () => {
+    assert.deepEqual(summarizeProviderRefresh(readySnap), { message: "Codex 检测完成 · v0.180.0" });
+    assert.deepEqual(summarizeProviderRefresh(missingSnap), { message: "Codex 检测完成" });
+    assert.deepEqual(summarizeProviderRefresh(errSnap), {
+      message: "检测 Codex 失败：exit code 1",
+      tone: "error",
+    });
+  });
+  withFallbackLocale("en", () => {
+    assert.deepEqual(summarizeProviderRefresh(readySnap), { message: "Codex checked · v0.180.0" });
+    assert.deepEqual(summarizeProviderRefresh(missingSnap), { message: "Codex checked" });
+    assert.deepEqual(summarizeProviderRefresh(errSnap), {
+      message: "Failed to check Codex: exit code 1",
+      tone: "error",
+    });
+  });
 });

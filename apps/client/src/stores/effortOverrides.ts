@@ -110,6 +110,21 @@ export function describeModelInheritedDefault(args: {
   return { kind: "unspecified", effort: null };
 }
 
+/** Collapsed summary for Settings › Models › Per-model settings (`[N custom efforts · ]Showing X / Y models`). */
+export function formatModelSettingsSummary(overrideCount: number, visibleCount: number, totalCount: number): string {
+  const shown = trPlural("settings.models.visibleCount.one", "settings.models.visibleCount.other", totalCount, {
+    visible: visibleCount,
+    total: totalCount,
+  });
+  if (overrideCount <= 0) return shown;
+  const custom = trPlural(
+    "settings.models.customEffortCount.one",
+    "settings.models.customEffortCount.other",
+    overrideCount,
+  );
+  return `${custom} · ${shown}`;
+}
+
 /** Provider ids that appear in `overrides` but are not in the current live provider list. */
 export function orphanOverrideProviders(
   overrides: Readonly<Record<string, Effort>>,

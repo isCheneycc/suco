@@ -9,6 +9,7 @@ import {
   serializeVersionedPayload,
   type StorageInvalidReason,
 } from "./clientStorage.ts";
+import { type HiddenModel, visibleModelsForProvider } from "./hiddenModels.ts";
 import { isProviderDisabled } from "./providerMeta.ts";
 
 export const PROVIDER_CACHE_STORAGE_KEY = CLIENT_STORAGE.providerCache.key;
@@ -135,10 +136,28 @@ export function serializeProviderCache(data: ProviderCacheData): string {
   });
 }
 
-function defaultModelFromReady(
-  snapshots: readonly ProviderSnapshot[],
+/**
+ * Picks the automatic default model from ready enabled providers: prefers a visible (non-hidden) model
+ * (`isDefault` first, else first visible), falling back to the full catalog when every ready model is hidden
+ * so pickers remain mounted and recoverable.
+ */
+export function selectAutoDefaultModel(
+  snapshots: readonly ProviderSnapshot[] | null,
   disabledProviders?: readonly ProviderId[] | null,
+  hiddenModels?: readonly HiddenModel[] | null,
 ): ModelSelection | null {
+  if (!snapshots) return null;
+  const hidden = hiddenModels ?? [];
+  if (hidden.length > 0) {
+    for (const snapshot of snapshots) {
+      if (isProviderDisabled(snapshot.provider, disabledProviders)) continue;
+      if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
+      const visible = visibleModelsForProvider(snapshot.models, snapshot.provider, hidden);
+      if (visible.length === 0) continue;
+      const model = visible.find((m) => m.isDefault) ?? visible[0]!;
+      return { provider: snapshot.provider, model: model.id, effort: null, speed: null, ultracode: false };
+    }
+  }
   for (const snapshot of snapshots) {
     if (isProviderDisabled(snapshot.provider, disabledProviders)) continue;
     if (snapshot.status.state !== "ready" || !snapshot.models?.length) continue;
@@ -188,7 +207,7 @@ export function mergeLiveIntoProviderCache(
     // omits the provider so stale catalogs are evicted immediately.
   }
 
-  const liveDefault = defaultModelFromReady(live, disabledProviders);
+  const liveDefault = selectAutoDefaultModel(live, disabledProviders);
   let nextDefault: ModelSelection | null = liveDefault;
   if (!nextDefault) {
     // Keep previous default while its provider is still cached and not disabled; else pick first enabled cached default.
@@ -300,13 +319,14 @@ export function resolveHomeDefaultModel(args: {
   live: readonly ProviderSnapshot[] | null;
   cache: ProviderCacheData;
   disabledProviders?: readonly ProviderId[] | null;
+  hiddenModels?: readonly HiddenModel[] | null;
 }): ModelSelection | null {
-  const { settingsDefault, live, cache, disabledProviders } = args;
+  const { settingsDefault, live, cache, disabledProviders, hiddenModels } = args;
   if (settingsDefault && !isProviderRejectedByLive(settingsDefault.provider, live, disabledProviders)) {
     return settingsDefault;
   }
   const effective = effectiveModelProviders(live, cache, disabledProviders);
-  const fromEffective = defaultModelFromReady(effective, disabledProviders);
+  const fromEffective = selectAutoDefaultModel(effective, disabledProviders, hiddenModels);
   if (fromEffective) return fromEffective;
   if (cache.defaultModel && !isProviderRejectedByLive(cache.defaultModel.provider, live, disabledProviders)) {
     return cache.defaultModel;
@@ -324,10 +344,11 @@ export function resolveHomeModel(args: {
   live: readonly ProviderSnapshot[] | null;
   cache: ProviderCacheData;
   disabledProviders?: readonly ProviderId[] | null;
+  hiddenModels?: readonly HiddenModel[] | null;
 }): ModelSelection | null {
-  const { homeChoice, settingsDefault, live, cache, disabledProviders } = args;
+  const { homeChoice, settingsDefault, live, cache, disabledProviders, hiddenModels } = args;
   if (homeChoice && !isProviderRejectedByLive(homeChoice.provider, live, disabledProviders)) {
     return homeChoice;
   }
-  return resolveHomeDefaultModel({ settingsDefault, live, cache, disabledProviders });
+  return resolveHomeDefaultModel({ settingsDefault, live, cache, disabledProviders, hiddenModels });
 }

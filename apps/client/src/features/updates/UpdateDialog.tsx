@@ -2,7 +2,7 @@
 // with its error), then the newer version (its notes, Skip, Later, Install and the automatic-updates choice), its
 // download (progress, a failure with its error and Try again) and the install (restart now, or as Suco quits).
 // What it shows is platform/updates.ts's state; services/updateFlow.ts decides it.
-import { uiFont, uiListMarker, uiText } from "../../platform/fonts.ts";
+import { uiBodyFont, uiFont, uiListMarker, uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { cleanup, keymap, reduceMotion, Scroll, Text, View, type JSX } from "nsh";
@@ -21,13 +21,7 @@ import { APP_VERSION } from "../../platform/version.ts";
 import type { UpdateStage } from "../../services/updateFlow.ts";
 import { orchestration } from "../../stores/host.ts";
 import { fontSmoothingClass } from "../../stores/ui.ts";
-import {
-  cachedMarkdownDocument,
-  markdownClasses,
-  MarkdownCustomNode,
-  pressLink,
-  webLinkContextMenu,
-} from "../session/Message.tsx";
+import { cachedMarkdownDocument, markdownClasses, pressLink, webLinkContextMenu } from "../session/Message.tsx";
 
 const MB = 1024 * 1024;
 const mb = (bytes: number) => (bytes / MB).toFixed(1);
@@ -316,12 +310,11 @@ function Notes(props: { notes: string | null }) {
             selectable
             links="report"
             contextMenu={webLinkContextMenu()}
-            renderCustom={(node) => <MarkdownCustomNode node={node} folder={null} />}
             onLinkPress={({ url }) => pressLink(url, null)}
             class={`text-foreground ${fontSmoothingClass()}`}
             classes={{
               ...markdownClasses(),
-              paragraph: uiText("sm", 400, 24),
+              paragraph: `${uiText("sm", 400, 24)} ${uiBodyFont()}`,
               listItemContent: uiText("sm", 400, 24),
               listMarker: uiListMarker("sm", 24),
             }}

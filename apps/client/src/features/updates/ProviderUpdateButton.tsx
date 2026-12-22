@@ -5,7 +5,7 @@ import { Icon, TooltipText } from "../../components/index.ts";
 import { devProviderUpdatePreviewSnapshots } from "../../platform/updates.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { providerUpdateButtonLabel, updatableProviders } from "../../stores/providerMeta.ts";
-import { openSettings } from "../settings/actions.ts";
+import { openProviderUpdates } from "../settings/actions.ts";
 
 const label = () => {
   const effective = devProviderUpdatePreviewSnapshots(providers());
@@ -20,7 +20,7 @@ export function ProviderUpdateButton(props: { compact?: boolean }) {
         <BaseButton
           accessibilityLabel={text()}
           tooltip={<TooltipText text={text()} placement="bottom" align="start" />}
-          onPress={() => openSettings("providers")}
+          onPress={() => openProviderUpdates()}
           class={`h-8 ${props.compact ? "w-7" : "w-8"} shrink-0 items-center justify-center rounded-lg corner-squircle hover:bg-accent`}
         >
           <Icon name="providerUpdate" size={16} class="text-foreground" />
