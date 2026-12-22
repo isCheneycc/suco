@@ -1,7 +1,7 @@
 // Request episodes (Batch 2 + chronological delegation segmentation): aggregates a user request and its follow-up
 // delegation wake-up turns into one logical timeline.
-// - Episodes without delegations fold into a single `EpisodeRow` (`用时 <时长>` once settled, live activity bar while
-//   working), preserving commentary above and pending requests / screenshots below while live.
+// - While working, progress messages separate adjacent work segments. Once settled, those segments and messages
+//   fold back into one `EpisodeRow` per uninterrupted span between delegations.
 // - Episodes with delegations segment strictly chronologically around delegation waves (`delegations` rows), so work
 //   always appends downward without inserting above earlier steps and each work segment tracks only its own wall time
 //   (never double-counting delegation duration).
@@ -324,8 +324,8 @@ function computeEpisodeDurationMs(ep: RawEpisode, turns: readonly Turn[]): numbe
 
 interface WorkChunk {
   kind: "work";
-  /** `null` for the opening work section before any delegation wave; preceding wave's `anchorKey` otherwise. */
-  precedingWaveAnchor: string | null;
+  /** Opening work uses the episode id. Later segments are anchored to a delegation wave or progress message. */
+  precedingAnchor: string | null;
   steps: EpisodeStep[];
   allCalls: ToolRow[];
   images: ResourceRef[];
@@ -493,10 +493,10 @@ function makeDelegationEntryKey(
   return `followup:${itemKey}`;
 }
 
-function makeWorkChunk(precedingWaveAnchor: string | null): WorkChunk {
+function makeWorkChunk(precedingAnchor: string | null): WorkChunk {
   return {
     kind: "work",
-    precedingWaveAnchor,
+    precedingAnchor,
     steps: [],
     allCalls: [],
     images: [],
@@ -1079,7 +1079,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   const hasDelegationContext = epTasks.length > 0 || ep.startedByWake || ep.followupTaskIds.size > 0 || hasActiveTask;
 
-  // Build alternating chronological timeline pieces: WorkChunks separated by DelegationWaves.
+  // Work chunks can be separated by a delegation wave or start with a visible progress message.
   const pieces: TimelinePiece[] = [];
   const lastWaveIdxForTask = new Map<string, number>();
   // Track silent/skipped turns (`wake`, clean `task_status`/`capabilities`) so existing work chunks account for
@@ -1099,10 +1099,16 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     else pendingSilentTurns.add(turnId);
   };
 
-  const ensureWorkChunk = (): WorkChunk => {
+  const ensureWorkChunk = (progressKey?: string): WorkChunk => {
     const last = pieces.at(-1);
-    if (last?.kind === "work") return last;
-    const chunk = makeWorkChunk(last?.kind === "wave" ? last.stableId : null);
+    // Only split visible progress after actual work. Consecutive messages need no empty activity rows,
+    // and rebuilding a settled episode must restore the original single chronological fold.
+    let anchor = last?.kind === "wave" ? last.stableId : null;
+    if (last?.kind === "work") {
+      if (collapsed || progressKey === undefined || (!last.steps.length && !last.outsideAfter.length)) return last;
+      anchor = `message:${progressKey}`;
+    }
+    const chunk = makeWorkChunk(anchor);
     for (const tid of pendingSilentTurns) chunk.turnIds.add(tid);
     pendingSilentTurns.clear();
     pieces.push(chunk);
@@ -1244,7 +1250,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         continue;
       case "live": {
         noteTurn(row.live.turnId);
-        const chunk = ensureWorkChunk();
+        const chunk = ensureWorkChunk(row.live.kind === "assistant_message" ? row.key : undefined);
         chunk.turnIds.add(row.live.turnId);
         noteTurnPiece(row.live.turnId);
         if (row.live.kind === "reasoning") {
@@ -1274,7 +1280,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           continue;
         }
         if (item.kind === "assistant_message") {
-          const chunk = ensureWorkChunk();
+          const chunk = ensureWorkChunk(row.key);
           chunk.turnIds.add(item.turnId);
           noteTurnPiece(item.turnId);
           if (settled || (foldedEnded && tailAssistantIdx >= 0)) {
@@ -1390,10 +1396,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     }
   }
 
-  const hasWaves = pieces.some((p) => p.kind === "wave");
-
-  // Fast path: non-delegated episodes keep a single merged `episode:${ep.episodeId}` row with total turn duration.
-  if (!hasWaves) {
+  // Fast path for one work span, including settled episodes without delegations.
+  if (pieces.length <= 1 && pieces[0]?.kind !== "wave") {
     const single = pieces[0]?.kind === "work" ? pieces[0] : makeWorkChunk(null);
     const outcomes = aggregateOutcomes(single.allCalls);
 
@@ -1524,7 +1528,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     return;
   }
 
-  // Chronological delegation-segmented episode: work segments and delegation waves interleave strictly top-to-bottom.
+  // Segmented episode: emit work and delegation waves in source order.
   // Delegation-only abnormal turns (not steered-ended) stay flat (`M2`), while cross-episode follow-up failures
   // still preserve their delegation wave inside `emitFlatFallback()` (`M6`).
   if (foldedEnded && !steeredDelegatedEnded && !pieces.some((p) => p.kind === "work" && p.steps.length > 0)) {
@@ -1565,7 +1569,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
 
   const workSegmentId = (chunk: WorkChunk): string =>
-    chunk.precedingWaveAnchor === null ? ep.episodeId : `after:${chunk.precedingWaveAnchor}`;
+    chunk.precedingAnchor === null ? ep.episodeId : `after:${chunk.precedingAnchor}`;
 
   const embedded = new Set<string>();
   if (collapsed) {
@@ -1825,7 +1829,11 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           });
         }
       } else if (piece.steps.length > 0) {
-        const durationMs = computeChunkDurationMs(ep, pieces, i, state);
+        // Progress messages are not timing boundaries. Use the action summary for adjacent work spans.
+        const durationMs =
+          pieces[i - 1]?.kind === "work" || pieces[i + 1]?.kind === "work"
+            ? undefined
+            : computeChunkDurationMs(ep, pieces, i, state);
         const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(piece.steps);
         out.push({
           kind: "episode",
@@ -1844,7 +1852,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       const suppressEmptyTrailing =
         anyEarlierChunkSpinning &&
         piece.steps.length === 0 &&
-        piece.outsideBefore.length === 0 &&
+        (piece.outsideBefore.length === 0 || runningTaskCount === 0) &&
         piece.outsideAfter.length === 0 &&
         trailingRows.length === 0;
       if (!suppressEmptyTrailing) {

@@ -413,15 +413,15 @@ describe("foldEpisodes", () => {
     // Pre-delegation commentary & completed work stay above the delegation wave; waiting frontier grows below.
     assert.deepEqual(
       liveRows.map((r) => r.key),
-      ["u1", "m1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
+      ["u1", "episode:u1", "m1", "delegations:task:k1", "episode:after:task:k1", "thinking"],
     );
-    const liveCommentaryRow = liveRows[1]!;
+    const liveCommentaryRow = liveRows[2]!;
     assert.ok(
       liveCommentaryRow.kind === "item" && liveCommentaryRow.commentary === true && liveCommentaryRow.end === undefined,
     );
-    const preEp = liveRows[2]!;
+    const preEp = liveRows[1]!;
     assert.ok(preEp.kind === "episode" && preEp.live === false && preEp.spinning === false);
-    assert.equal(preEp.summary, "用时 18 秒");
+    assert.equal(preEp.summary, "读取文件");
     assert.deepEqual(
       preEp.steps.map((s) => s.key),
       ["c1"],
@@ -857,7 +857,7 @@ describe("foldEpisodes", () => {
     );
   });
 
-  test("R1-5: paginated history starting after a running delegation row stays flat instead of collapsing beside waiting row", () => {
+  test("R1-5: paginated history keeps earlier work before progress and waits for the unloaded delegation", () => {
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 15_000 });
     const runningTask = makeTask("k1", 2, { status: "running", startedAt: 12_000, completedAt: null, workMs: 0 });
     const history: ThreadHistory = {
@@ -881,7 +881,10 @@ describe("foldEpisodes", () => {
       [],
     );
     const partialWave = rows.find((r) => r.kind === "delegations");
-    const partialEp = rows.find((r) => r.kind === "episode");
+    const partialEp = rows.find((r) => r.kind === "episode" && r.live);
+    const prior = rows.find((r) => r.kind === "episode" && !r.live);
+    assert.ok(prior?.kind === "episode" && prior.innerKeys.includes("th1"));
+    assert.ok(rows.indexOf(prior) < rows.findIndex((r) => r.key === "m1"));
     assert.ok(partialWave?.kind === "delegations");
     assert.deepEqual(
       partialWave.delegations.map((d) => [d.key, d.task.id, d.superseded ?? false]),
@@ -1474,6 +1477,81 @@ describe("foldEpisodes", () => {
     const lateEp = lateRows.find((r) => r.kind === "episode" && r.episodeId === "w1");
     assert.ok(lateEp?.kind === "episode" && lateEp.live === false);
     assert.equal(lateEp.summary, "用时 6 秒");
+  });
+
+  test("progress separates live command batches until the final reply settles, including unphased messages", () => {
+    const running = turn("t1", 1, { status: "running", completedAt: null });
+    const command = { kind: "command", command: "pnpm check", cwd: null } as const;
+    const before = [
+      userMsg("u1", "t1", 1),
+      assistant("a", "t1", 2, "检查中"),
+      toolCall("check", "t1", 3, command),
+      toolCall("commit", "t1", 4, command),
+    ];
+    const progress = assistant("b", "t1", 5, "开始打包");
+    const initial = build([running], [...before, progress]);
+    const packing = build(
+      [running],
+      [...before, progress, toolCall("pack", "t1", 6, command, { status: "running", output: null })],
+    );
+    const segments = packing.filter((row) => row.kind === "episode");
+    assert.deepEqual(
+      segments.map((row) => row.steps.map((step) => step.key)),
+      [["check", "commit"], ["pack"]],
+    );
+    assert.equal(segments[0]!.key, initial[2]!.key);
+    assert.equal(segments[0]!.live, false);
+    assert.ok(segments[1]!.spinning);
+    assert.notEqual(segments[0]!.key, segments[1]!.key);
+    assert.deepEqual(
+      packing.map((r) => r.key),
+      ["u1", "a", segments[0]!.key, "b", segments[1]!.key, "thinking"],
+    );
+
+    const settled = build(
+      [turn("t1", 1)],
+      [...before, progress, toolCall("pack", "t1", 6, command), assistant("final", "t1", 7, "已完成")],
+    );
+    assert.deepEqual(
+      settled.map((r) => r.key),
+      ["u1", "episode:u1", "final", "thinking"],
+    );
+    const fold = settled[1]!;
+    assert.ok(fold.kind === "episode" && !fold.live);
+    assert.deepEqual(fold.innerKeys, ["a", "check", "commit", "b", "pack"]);
+  });
+
+  test("a running command stays before streaming and recorded commentary without a duplicate spinner", () => {
+    const running = turn("t1", 1, { status: "running", completedAt: null });
+    const items = [
+      userMsg("u1", "t1", 1),
+      toolCall(
+        "c1",
+        "t1",
+        2,
+        { kind: "command", command: "pnpm check", cwd: null },
+        { status: "running", output: null },
+      ),
+    ];
+    const live: LiveItem = {
+      threadId: "t1",
+      turnId: "t1",
+      itemId: "cm",
+      kind: "assistant_message",
+      phase: "commentary",
+      text: "仍在检查",
+      truncated: false,
+    };
+    for (const rows of [
+      build([running], items, { live: [live] }),
+      build([running], [...items, assistant("cm", "t1", 3, live.text, "commentary")]),
+    ]) {
+      assert.deepEqual(
+        rows.map((r) => r.key),
+        ["u1", "episode:u1", "cm", "thinking"],
+      );
+      assert.ok(rows[1]?.kind === "episode" && rows[1].spinning && rows[1].innerKeys.includes("c1"));
+    }
   });
 
   test("commentary stays visible throughout live work and streaming final reply, folding only once settled", () => {
