@@ -22,16 +22,25 @@ import { orchestration } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import { fileTreePlacement } from "../../stores/workbenchLayout.ts";
-import { reportWorkbenchTabKind } from "../../stores/workbenchMediaState.ts";
+import {
+  classifyPreviewContent,
+  defaultFileModeForKind,
+  fileModeSegments,
+  isHtmlArtifactResource,
+  isLiveWorkspaceFileTab,
+  isMediaPreviewKind,
+} from "../../stores/surfaceSpecs.ts";
+import { reportWorkbenchTabKind, surfaceStateKey } from "../../stores/workbenchSurfaceState.ts";
 import { ownerId, panel, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
 import { changesOf, diffData, fileQuery, loadChanges, readFailure, watchChanges } from "../changes/data.ts";
 import { PatchView } from "../changes/PatchView.tsx";
 import { NotesBar } from "../changes/ChangesPanel.tsx";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { openDelegation, taskOfChild } from "../side/side.ts";
+import { HtmlSandboxSurface } from "./HtmlSandboxSurface.tsx";
 import { MediaViewer } from "./MediaViewer.tsx";
 import { FileTree } from "./FileTree.tsx";
-import { MarkdownViewer, SourceViewer, TableViewer } from "./FileViewers.tsx";
+import { RichTextViewer } from "./FileViewers.tsx";
 import { fileFocus } from "./openFile.ts";
 import type { ViewContext } from "./registry.ts";
 import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
@@ -230,6 +239,9 @@ export function renderFileArea({ tab, owner }: ViewContext) {
         source={{ kind: "external", previewSessionId: initial.previewSessionId }}
       />
     );
+  if ("key" in initial && isHtmlArtifactResource(initial.key.resource)) {
+    return <HtmlSandboxSurface ownerId={initialOwnerId} tab={initial} resource={initial.key.resource} />;
+  }
   if (
     "key" in initial &&
     initial.liveRevision &&
@@ -267,12 +279,7 @@ export function renderFileArea({ tab, owner }: ViewContext) {
   const activeFile = computed<ActiveFile | null>((previous) => {
     const current = tab();
     const thread = orchestration().threads.get(current.sourceThreadId);
-    if (
-      !thread ||
-      current.kind !== "file" ||
-      current.key.resource.kind !== "workspace_file" ||
-      current.key.workspaceId !== thread.workspaceId
-    ) {
+    if (!thread || !isLiveWorkspaceFileTab(current) || current.key.workspaceId !== thread.workspaceId) {
       return null;
     }
     const resource = current.key.resource;
@@ -360,16 +367,29 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
     const s = state();
     return s.status === "ready" ? s.body : null;
   };
+  const contentKind = computed(() => {
+    const data = body();
+    return classifyPreviewContent({
+      name: path(),
+      mime: data?.mime ?? props.resource.mime,
+      resource: props.resource,
+      binary: data?.binary,
+      tabKind: props.tab.kind,
+    });
+  });
   const media = () => {
     const data = body();
-    return data && (data.mime === "application/pdf" || data.mime.startsWith("image/")) ? data : null;
+    return data && isMediaPreviewKind(contentKind()) ? data : null;
   };
   effect(() => {
     const data = body();
     if (!data) return;
-    const kind =
-      data.mime === "application/pdf" || data.mime.startsWith("image/") ? "media" : data.binary ? "binary" : "text";
-    reportWorkbenchTabKind(props.ownerId, props.tab, kind);
+    const kind = contentKind();
+    reportWorkbenchTabKind(
+      props.ownerId,
+      props.tab,
+      isMediaPreviewKind(kind) ? "media" : kind === "binary" ? "binary" : "text",
+    );
   });
   const text = () => {
     const data = body();
@@ -379,10 +399,8 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
     const s = state();
     return s.status === "failed" ? s : null;
   };
-  const markdown = () => /\.(md|markdown)$/i.test(path());
-  const table = () => /\.[ct]sv$/i.test(path());
   const line = () => ("key" in props.tab ? props.tab.line : undefined);
-  const defaultMode = () => ((markdown() || table()) && !line() ? "preview" : "source");
+  const defaultMode = () => defaultFileModeForKind(contentKind(), line());
   const initialMode = () => ("key" in props.tab && (props.tab.manualMode ?? props.tab.mode)) || defaultMode();
   const mode = signal<"preview" | "source" | "diff">(untracked(initialMode));
   const modeKey = computed(() =>
@@ -390,6 +408,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
       threadId(),
       id(),
       path(),
+      contentKind(),
       "key" in props.tab ? (props.tab.manualMode ?? null) : null,
       "key" in props.tab ? (props.tab.mode ?? null) : null,
       line() ?? null,
@@ -410,13 +429,13 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
       ? taskOfChild(tid)
       : null;
   };
-  const segments = computed(() => [
-    ...(markdown() || table()
-      ? [{ id: "preview" as const, label: markdown() ? t("workbench.preview") : t("workbench.table") }]
-      : []),
-    { id: "source" as const, label: media() ? t("workbench.preview") : t("workbench.source") },
-    ...(change.file() ? [{ id: "diff" as const, label: t("workbench.diff") }] : []),
-  ]);
+  const segments = computed(() =>
+    fileModeSegments(contentKind(), { hasDiff: Boolean(change.file()), isMedia: Boolean(media()) }).map((item) => ({
+      id: item.id,
+      label: t(item.labelKey),
+    })),
+  );
+  const viewerStateKey = computed(() => surfaceStateKey(props.ownerId, id(), JSON.stringify([threadId(), path()])));
   const treeKey = () => `${threadId()}\0${props.thread.workspaceId}`;
   const content = () => (
     <View
@@ -479,26 +498,18 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
             </If>
             <If when={text()}>
               {(data) => (
-                <>
-                  <If when={data().truncated}>
-                    <Hint text={t("workbench.fileTruncated512")} class="px-2 py-1" />
-                  </If>
-                  <If
-                    when={data().text !== ""}
-                    else={<Hint text={t("workbench.fileEmpty")} class="py-6 text-center" />}
-                  >
-                    <If
-                      when={mode() === "preview"}
-                      else={
-                        <SourceViewer text={data().text} path={path()} line={line()} threadId={threadId()} pin={pin} />
-                      }
-                    >
-                      <If when={markdown()} else={<TableViewer text={data().text} path={path()} />}>
-                        <MarkdownViewer text={data().text} path={path()} threadId={threadId()} pin={pin} />
-                      </If>
-                    </If>
-                  </If>
-                </>
+                <RichTextViewer
+                  contentKind={contentKind()}
+                  mode={mode() === "preview" ? "preview" : "source"}
+                  text={data().text}
+                  path={path()}
+                  mime={data().mime || props.resource.mime}
+                  threadId={threadId()}
+                  stateKey={viewerStateKey()}
+                  line={line()}
+                  truncated={data().truncated}
+                  pin={pin}
+                />
               )}
             </If>
           </>

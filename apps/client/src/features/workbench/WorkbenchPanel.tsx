@@ -1,7 +1,10 @@
-import { cleanup, computed, effect, type JSX, signal, untracked, View } from "nsh";
+import { cleanup, computed, effect, ErrorBoundary, type JSX, signal, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
+import { ErrorState } from "../../components/index.ts";
+import { t } from "../../platform/i18n.ts";
 import { memoryPressure } from "../../platform/memoryMonitor.ts";
 import { contentVisible } from "../../platform/visibility.ts";
+import { describeFailure } from "../../services/host.ts";
 import {
   addProtectedConversations,
   conversationEpoch,
@@ -13,7 +16,7 @@ import { slotIdleScaleForPressure } from "../../stores/memoryGovernor.ts";
 import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
 import { HIDDEN_SESSION_RECHECK_MS, isSessionBusy, onSessionBusyChange } from "../../stores/sessionLifecycle.ts";
 import { conversationId } from "../../stores/workbench.ts";
-import { getWorkbenchTabKind } from "../../stores/workbenchMediaState.ts";
+import { getWorkbenchTabKind } from "../../stores/workbenchSurfaceState.ts";
 import {
   hasHiddenBusyWorkbenchSlot,
   isSharedWorkbenchSlot,
@@ -34,6 +37,38 @@ const isWorkbenchSlotBusy = (slot: WorkbenchSlot) => {
   const conv = conversationId(slot.tab);
   return conv !== null && isSessionBusy("side", conv);
 };
+
+function SurfaceSlotBody(props: { entry: () => WorkbenchSlot; owner: () => Thread }) {
+  return tabSpec(untracked(props.entry).tab).render({ tab: () => props.entry().tab, owner: props.owner });
+}
+
+function SurfaceErrorFallback(props: {
+  error: unknown;
+  reset: () => void;
+  identity: () => string;
+  slotActive: () => boolean;
+}) {
+  const failedIdentity = untracked(props.identity);
+  let wasHidden = !untracked(props.slotActive);
+  effect(() => {
+    const active = props.slotActive();
+    if (props.identity() !== failedIdentity) {
+      props.reset();
+      return;
+    }
+    if (!active) {
+      wasHidden = true;
+    } else if (wasHidden) {
+      wasHidden = false;
+      props.reset();
+    }
+  });
+  return (
+    <View class="flex-1 items-center justify-center bg-background">
+      <ErrorState title={t("workbench.surfaceCrashed")} error={describeFailure(props.error)} onRetry={props.reset} />
+    </View>
+  );
+}
 
 export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; below?: JSX.Element }) {
   const parentVisible = contentVisible();
@@ -208,9 +243,20 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
               <View class="absolute" accessibilityElementsHidden={!slotActive()} style={frame.style(slotActive())}>
                 <contentVisible.Provider value={slotActive}>
                   <Each of={slot() ? [slot()!] : []} key={(s) => `${s.slotKey}\0${s.epoch}`}>
-                    {(entry) =>
-                      tabSpec(untracked(entry).tab).render({ tab: () => entry().tab, owner: () => props.thread })
-                    }
+                    {(entry) => (
+                      <ErrorBoundary
+                        fallback={(error, reset) => (
+                          <SurfaceErrorFallback
+                            error={error}
+                            reset={reset}
+                            identity={() => `${entry().ownerId}\0${entry().tab.id}`}
+                            slotActive={slotActive}
+                          />
+                        )}
+                      >
+                        <SurfaceSlotBody entry={entry} owner={() => props.thread} />
+                      </ErrorBoundary>
+                    )}
                   </Each>
                 </contentVisible.Provider>
               </View>

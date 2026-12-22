@@ -1,6 +1,9 @@
-import { untracked } from "nsh";
+import { type JSX, untracked, View } from "nsh";
+import type { Thread } from "@suco/protocol/client";
 import { orchestration } from "../../stores/host.ts";
+import type { TabOf } from "../../stores/surfaceSpecs.ts";
 import { ChangesBarTools, ChangesPanel } from "../changes/ChangesPanel.tsx";
+import { ConflictDot } from "../changes/ConflictNotice.tsx";
 import { DelegationsPanel } from "../delegations/DelegationsPanel.tsx";
 import { SideChatPanel, SideThreadPanel } from "../side/SideThreadPanel.tsx";
 import type { ViewContext } from "./registry.ts";
@@ -38,5 +41,13 @@ export function renderChanges({ tab }: ViewContext) {
         </>
       )}
     </If>
+  );
+}
+
+export function renderChangesBadge(tab: TabOf<"changes">, _owner: Thread): JSX.Element {
+  return (
+    <View class="absolute left-[12px] top-0 size-3" style={{ pointerEvents: "none" }}>
+      <ConflictDot threadId={tab.sourceThreadId} />
+    </View>
   );
 }

@@ -88,6 +88,34 @@ describe("workbenchTabRetentionClass", () => {
     assert.equal(workbenchTabRetentionClass(fileTab(8, "notes.md", "t1", { mode: "source" })), "grace-heavy");
     assert.equal(workbenchTabRetentionClass(fileTab(9, "report.pdf", "t1", { kind: "pdf" })), "unmount");
     assert.equal(workbenchTabRetentionClass(fileTab(10, "shot.png", "t1", { kind: "image" })), "unmount");
+    assert.equal(workbenchTabRetentionClass(fileTab(11, "guide.mdx", "t1", { mode: "preview" })), "unmount");
+    assert.equal(workbenchTabRetentionClass(fileTab(12, "guide.mdx", "t1", { mode: "source" })), "grace-heavy");
+    // Workspace .html files stay source code (grace-heavy), while Host HTML artifacts unmount immediately.
+    assert.equal(workbenchTabRetentionClass(fileTab(13, "index.html", "t1", { mime: "text/html" })), "grace-heavy");
+    const htmlArtifactTab: Tab = {
+      id: 14,
+      kind: "file",
+      sourceThreadId: "t1",
+      key: {
+        environmentId: "env-1",
+        workspaceId: "ws-1",
+        checkoutId: null,
+        resource: {
+          kind: "artifact_revision",
+          environmentId: "env-1",
+          artifactId: "11111111-1111-4111-8111-111111111111",
+          revisionId: "22222222-2222-4222-8222-222222222222",
+          manifestId: "33333333-3333-4333-8333-333333333333",
+          entryPath: "preview.html",
+          title: "Preview",
+          artifactKind: "html",
+          mime: "text/html",
+          size: 512,
+        },
+      },
+    };
+    assert.equal(workbenchTabRetentionClass(htmlArtifactTab), "unmount");
+    assert.equal(workbenchTabRetentionClass({ ...htmlArtifactTab, manualMode: "source" }), "unmount");
   });
 });
 

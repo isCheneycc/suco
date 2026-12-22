@@ -3,11 +3,6 @@ import { computed, signal, untracked, windowSize } from "nsh";
 import { addProtectedConversations, scheduleConversationPrune } from "./conversations.ts";
 import { deviceCache } from "./host.ts";
 import { notifyTabClosed } from "./memoryGovernor.ts";
-import {
-  clearAllWorkbenchMediaState,
-  deleteMediaStatesForOwner,
-  deleteMediaStatesForTab,
-} from "./workbenchMediaState.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
 import { layout, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
 import {
@@ -95,7 +90,6 @@ export function updateWorkbench(update: (s: Workbench) => Workbench, owner = unt
     const remainingIds = new Set(next.tabs.map((tab) => tab.id));
     for (const tab of previous.tabs) {
       if (!remainingIds.has(tab.id)) {
-        deleteMediaStatesForTab(owner, tab.id);
         notifyTabClosed(owner, tab.id);
       }
     }
@@ -116,7 +110,6 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
   let changed = false;
   for (const [owner, s] of all) {
     if (!threads.has(owner)) {
-      deleteMediaStatesForOwner(owner);
       for (const tab of s.tabs) notifyTabClosed(owner, tab.id);
       next.delete(owner);
       changed = true;
@@ -127,7 +120,6 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
       const remainingIds = new Set(pruned.tabs.map((tab) => tab.id));
       for (const tab of s.tabs) {
         if (!remainingIds.has(tab.id)) {
-          deleteMediaStatesForTab(owner, tab.id);
           notifyTabClosed(owner, tab.id);
         }
       }
@@ -169,5 +161,4 @@ export function sameWorkbenchFrame(targetThreadId: string): boolean {
 
 deviceCache.onClear(() => {
   stacks.set(new Map());
-  clearAllWorkbenchMediaState();
 });

@@ -18,8 +18,7 @@ import { prefetchConversation } from "../../stores/conversations.ts";
 import { conversationId, pinTab, type Tab } from "../../stores/workbench.ts";
 import { railOverflow } from "../../stores/workbenchLayout.ts";
 import { shownTabOf, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
-import { ConflictDot } from "../changes/ConflictNotice.tsx";
-import { tabSpec } from "./registry.ts";
+import { tabIcon, tabSpec } from "./registry.ts";
 import { PendingRequests, QuickOpen } from "./WorkbenchTools.tsx";
 
 const label = (tab: Tab) => tabSpec(tab).title(tab);
@@ -33,12 +32,13 @@ export function closeTabs(selected: readonly Tab[]) {
   });
 }
 
-function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) => void }) {
+function TabButton(props: { owner: Thread; tab: Tab; measure: (width: number) => void }) {
+  const ownerId = () => props.owner.id;
   const tab = () => props.tab;
   const title = () => label(tab());
-  const active = () => shownTabOf(props.ownerId)?.id === tab().id;
-  const preview = () => workbenchOf(props.ownerId)?.previewTabId === tab().id;
-  const pin = () => updateWorkbench((s) => pinTab(s, tab().id), props.ownerId);
+  const active = () => shownTabOf(ownerId())?.id === tab().id;
+  const preview = () => workbenchOf(ownerId())?.previewTabId === tab().id;
+  const pin = () => updateWorkbench((s) => pinTab(s, tab().id), ownerId());
   return (
     <View
       desktop={{ windowDrag: false }}
@@ -59,12 +59,8 @@ function TabButton(props: { ownerId: string; tab: Tab; measure: (width: number) 
         }}
         class={`h-7 max-w-[198px] flex-row items-center gap-[5px] ${RADIUS.md} pl-2 ${preview() ? "min-w-[128px] pr-[47px]" : "min-w-[88px] pr-[27px]"}`}
       >
-        <Icon name={tabSpec(tab()).icon} size={12} class={active() ? "text-foreground" : "text-muted-foreground"} />
-        <If when={tab().kind === "changes"}>
-          <View class="absolute left-[12px] top-0 size-3" style={{ pointerEvents: "none" }}>
-            <ConflictDot threadId={tab().sourceThreadId} />
-          </View>
-        </If>
+        <Icon name={tabIcon(tab())} size={12} class={active() ? "text-foreground" : "text-muted-foreground"} />
+        {tabSpec(tab()).renderBadge?.(tab(), props.owner) ?? null}
         <Text
           class={`min-w-0 shrink line-clamp-1 ${uiText(12, active() ? 500 : 400)} ${preview() ? "italic" : ""} ${active() ? "text-foreground" : "text-muted-foreground"}`}
         >
@@ -144,7 +140,7 @@ function TabRail(props: { thread: Thread }) {
         }}
       >
         <Each of={tabs()} key={(tab) => String(tab.id)}>
-          {(tab) => <TabButton ownerId={ownerId()} tab={tab()} measure={(w) => measure(tab().id, w)} />}
+          {(tab) => <TabButton owner={props.thread} tab={tab()} measure={(w) => measure(tab().id, w)} />}
         </Each>
       </Scroll>
       <If when={count() > 0}>
@@ -168,7 +164,7 @@ function TabRail(props: { thread: Thread }) {
               {(tab) => (
                 <MenuRow
                   label={label(tab())}
-                  icon={tabSpec(tab()).icon}
+                  icon={tabIcon(tab())}
                   checked={isActive(tab())}
                   radio
                   onSelect={() => selectTab(tab().id)}

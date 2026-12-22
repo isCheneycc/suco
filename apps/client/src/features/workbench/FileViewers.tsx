@@ -24,9 +24,10 @@ import { insertInComposer } from "../../stores/composerPort.ts";
 import { parseCsv } from "../../stores/csv.ts";
 import { formatQuote, markdownQuote, type Quote } from "../../stores/fileQuote.ts";
 import { orchestration } from "../../stores/host.ts";
-import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { markdownCopyText } from "../../stores/mentions.ts";
+import { isRichTextPreviewKind, tableDelimiterFor, type PreviewContentKind } from "../../stores/surfaceSpecs.ts";
 import { matchesSide, sideOwner } from "../../stores/workbench.ts";
+import { getSurfaceState, saveMarkdownScrollY } from "../../stores/workbenchSurfaceState.ts";
 import { ownerId } from "../../stores/workbenchState.ts";
 import { showToast } from "../../stores/toast.ts";
 import { revealMain } from "../../layouts/panels.ts";
@@ -279,30 +280,7 @@ export function SourceViewer(props: ViewerProps) {
   );
 }
 
-const MARKDOWN_SCROLL_CACHE_LIMIT = 16;
-const markdownScrollOffsets = new Map<string, number>();
-
-registerManagedCache({
-  name: "workbench.markdownScrollOffsets",
-  estimatedBytes: () => markdownScrollOffsets.size * 64,
-  onThreadDeleted(threadId) {
-    const prefix = `${threadId}\0`;
-    for (const key of markdownScrollOffsets.keys()) {
-      if (key.startsWith(prefix)) markdownScrollOffsets.delete(key);
-    }
-  },
-  onClear: () => markdownScrollOffsets.clear(),
-});
-
-function saveMarkdownScroll(key: string, y: number) {
-  markdownScrollOffsets.delete(key);
-  markdownScrollOffsets.set(key, Math.max(0, y));
-  if (markdownScrollOffsets.size > MARKDOWN_SCROLL_CACHE_LIMIT) {
-    markdownScrollOffsets.delete(markdownScrollOffsets.keys().next().value!);
-  }
-}
-
-export function MarkdownViewer(props: ViewerProps) {
+export function MarkdownViewer(props: ViewerProps & { stateKey: string }) {
   const shown = contentVisible();
   let scroll: ScrollRef | undefined;
   let restoring = false;
@@ -312,17 +290,17 @@ export function MarkdownViewer(props: ViewerProps) {
   effect(() => {
     if (!shown()) dismiss();
   });
-  const fileId = computed(() => `${props.threadId}\0${props.path}`);
+  const stateKey = () => props.stateKey;
   const document = computed(() => cachedMarkdownDocument(props.text, false));
   const copied = computed(() => markdownCopyText(document()));
-  const restoreScrollFor = (id: string) => {
-    const targetY = markdownScrollOffsets.get(id) ?? 0;
+  const restoreScrollFor = (key: string) => {
+    const targetY = getSurfaceState(key)?.markdownScrollY ?? 0;
     restoring = true;
     scroll?.scrollTo({ y: targetY, animated: false });
     if (restoreFrame !== undefined) cancelAnimationFrame(restoreFrame);
     restoreFrame = requestAnimationFrame(() => {
       restoreFrame = undefined;
-      if (untracked(fileId) === id) scroll?.scrollTo({ y: targetY, animated: false });
+      if (untracked(stateKey) === key) scroll?.scrollTo({ y: targetY, animated: false });
       restoring = false;
     });
   };
@@ -342,25 +320,25 @@ export function MarkdownViewer(props: ViewerProps) {
     lastContentText = nextText;
     dismiss();
   });
-  let lastFileId = untracked(fileId);
+  let lastStateKey = untracked(stateKey);
   effect(() => {
-    const nextFileId = fileId();
-    if (nextFileId === lastFileId) return;
-    lastFileId = nextFileId;
-    restoreScrollFor(nextFileId);
+    const nextKey = stateKey();
+    if (nextKey === lastStateKey) return;
+    lastStateKey = nextKey;
+    restoreScrollFor(nextKey);
   });
   return (
     <Scroll
       ref={(node) => {
         scroll = node;
-        const saved = markdownScrollOffsets.get(untracked(fileId));
-        if (saved && saved > 0) restoreScrollFor(untracked(fileId));
+        const saved = getSurfaceState(untracked(stateKey))?.markdownScrollY;
+        if (saved && saved > 0) restoreScrollFor(untracked(stateKey));
       }}
       class="flex-1"
       contentClass="p-4"
       onScroll={(e) => {
         dismiss();
-        if (!restoring) saveMarkdownScroll(untracked(fileId), e.offset.y);
+        if (!restoring) saveMarkdownScrollY(untracked(stateKey), e.offset.y);
       }}
     >
       <View
@@ -377,8 +355,8 @@ export function MarkdownViewer(props: ViewerProps) {
   );
 }
 
-export function TableViewer(props: { path: string; text: string }) {
-  const table = computed(() => parseCsv(props.text, /\.tsv$/i.test(props.path) ? "\t" : ","));
+export function TableViewer(props: { path: string; text: string; mime?: string | null }) {
+  const table = computed(() => parseCsv(props.text, tableDelimiterFor(props.path, props.mime)));
   return (
     <View class="flex-1">
       <If when={table().truncated}>
@@ -394,5 +372,54 @@ export function TableViewer(props: { path: string; text: string }) {
         fontSize={12}
       />
     </View>
+  );
+}
+
+/** Shared text/Markdown/table renderer used by both `FileArea` and `MediaViewer` (single source of preview dispatch). */
+export function RichTextViewer(props: {
+  contentKind: PreviewContentKind;
+  mode: "preview" | "source";
+  text: string;
+  path: string;
+  mime?: string | null;
+  threadId: string;
+  stateKey: string;
+  line?: number;
+  truncated?: boolean;
+  pin: () => void;
+}) {
+  return (
+    <>
+      <If when={props.truncated}>
+        <Hint text={t("workbench.fileTruncated512")} class="px-2 py-1" />
+      </If>
+      <If when={props.text !== ""} else={<Hint text={t("workbench.fileEmpty")} class="py-6 text-center" />}>
+        <If
+          when={props.mode === "preview" && isRichTextPreviewKind(props.contentKind)}
+          else={
+            <SourceViewer
+              text={props.text}
+              path={props.path}
+              line={props.line}
+              threadId={props.threadId}
+              pin={props.pin}
+            />
+          }
+        >
+          <If
+            when={props.contentKind === "markdown"}
+            else={<TableViewer text={props.text} path={props.path} mime={props.mime} />}
+          >
+            <MarkdownViewer
+              text={props.text}
+              path={props.path}
+              threadId={props.threadId}
+              stateKey={props.stateKey}
+              pin={props.pin}
+            />
+          </If>
+        </If>
+      </If>
+    </>
   );
 }

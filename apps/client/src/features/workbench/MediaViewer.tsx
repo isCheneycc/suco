@@ -29,16 +29,22 @@ import { showToast } from "../../stores/toast.ts";
 import { pdfMessage } from "../../stores/pdfMessage.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import {
-  getMediaViewState,
-  mediaStateKey,
+  classifyTabPreviewContent,
+  fileModeSegments,
+  isHtmlArtifactResource,
+  isRichTextPreviewKind,
+} from "../../stores/surfaceSpecs.ts";
+import {
+  getSurfaceState,
   reportWorkbenchTabKind,
   saveImageZoomScale,
   savePdfReadingPosition,
-} from "../../stores/workbenchMediaState.ts";
+  surfaceStateKey,
+} from "../../stores/workbenchSurfaceState.ts";
 import { ownerId as activeOwnerId, updateWorkbench } from "../../stores/workbenchState.ts";
 import { readFailure } from "../changes/data.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { MarkdownViewer, QuoteCapsule, type Selection, SourceViewer, TableViewer } from "./FileViewers.tsx";
+import { QuoteCapsule, RichTextViewer, type Selection } from "./FileViewers.tsx";
 import { revokeFile } from "./openFile.ts";
 import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.tsx";
 
@@ -56,20 +62,20 @@ export function MediaViewer(props: Props) {
   const version = computed(() => JSON.stringify(props.source));
   // Tracks the actual effective source resolved by `preview.openFile` (including refreshed workspace revisions).
   const resolvedSourceKey = signal<string>(untracked(version));
-  const persistedKey = computed(() => mediaStateKey(owner, tab.id, resolvedSourceKey()));
+  const persistedKey = computed(() => surfaceStateKey(owner, tab.id, resolvedSourceKey()));
   const grant = signal<Grant | null>(null);
   const error = signal<ReturnType<typeof readFailure> | null>(null);
   const missing = signal(false);
   const currentRevision = signal<string | undefined>(undefined);
   const refresh = signal(0);
   const restarting = signal(false);
-  const position = signal<Position | null>(getMediaViewState(untracked(persistedKey))?.pdf ?? null);
+  const position = signal<Position | null>(getSurfaceState(untracked(persistedKey))?.pdf ?? null);
   effect(() => {
     resolvedSourceKey.set(version());
   });
   effect(() => {
     const key = persistedKey();
-    position.set(getMediaViewState(key)?.pdf ?? null);
+    position.set(getSurfaceState(key)?.pdf ?? null);
   });
   const pin = () => updateWorkbench((s) => pinTab(s, tab.id));
   let crashes = 0;
@@ -185,7 +191,13 @@ export function MediaViewer(props: Props) {
         reportWorkbenchTabKind(
           owner,
           tab,
-          result.kind === "pdf" || result.kind === "image" ? "media" : result.kind === "binary" ? "binary" : "text",
+          isHtmlArtifactResource(resource)
+            ? "html_artifact"
+            : result.kind === "pdf" || result.kind === "image"
+              ? "media"
+              : result.kind === "binary"
+                ? "binary"
+                : "text",
         );
         grant.set(result);
       } catch (reason: unknown) {
@@ -198,18 +210,25 @@ export function MediaViewer(props: Props) {
   const mode = signal<"preview" | "source">(
     "manualMode" in tab && (tab.manualMode === "source" || tab.manualMode === "diff") ? "source" : "preview",
   );
-  const markdown = () => /\.(md|markdown)$/i.test(title());
-  const table = () => /\.[ct]sv$/i.test(title());
+  const contentKind = computed(() =>
+    classifyTabPreviewContent(tab, {
+      name: title(),
+      mime: resource?.mime,
+      binary: grant() ? grant()!.kind === "binary" : undefined,
+    }),
+  );
+  const richText = () => isRichTextPreviewKind(contentKind());
   const restart = () => {
     if (++crashes > 2) return fail(deferredError("workbench.pdfLoadFailed"));
     restarting.set(true);
     retry();
   };
-  const modeItems = () =>
-    (["preview", "source"] as const).map((id) => ({
-      id,
-      label: id === "source" ? t("workbench.source") : markdown() ? t("workbench.preview") : t("workbench.table"),
-    }));
+  const modeItems = computed(() =>
+    fileModeSegments(contentKind()).map((item) => ({
+      id: item.id as "preview" | "source",
+      label: t(item.labelKey),
+    })),
+  );
   return (
     <View class="flex-1">
       <If when={props.standalone}>
@@ -217,7 +236,7 @@ export function MediaViewer(props: Props) {
           <View class="min-w-0 flex-1" tooltip={<TooltipText text={title()} />}>
             <Text class="line-clamp-1 text-xs text-muted-foreground">{title()}</Text>
           </View>
-          <If when={grant()?.kind === "text" && (markdown() || table())}>
+          <If when={grant()?.kind === "text" && richText()}>
             <WorkbenchSegmentedControl
               items={modeItems()}
               value={mode()}
@@ -268,13 +287,12 @@ export function MediaViewer(props: Props) {
       <Each of={grant() ? [grant()!] : []} key={(g) => g.id}>
         {(item) => {
           const g = item();
-          const viewer = { path: g.name, threadId, pin };
           if (!g.size) return <Hint text={t("workbench.fileEmpty")} class="py-6 text-center" />;
           if (g.kind === "image")
             return (
               <ImageViewer
                 grant={g}
-                initialScale={getMediaViewState(persistedKey())?.imageScale ?? null}
+                initialScale={getSurfaceState(persistedKey())?.imageScale ?? null}
                 onScaleChange={(nextScale) => saveImageZoomScale(untracked(persistedKey), nextScale)}
                 fail={fail}
               />
@@ -297,21 +315,18 @@ export function MediaViewer(props: Props) {
             );
           if (g.kind !== "text" || g.text === undefined)
             return <Hint text={t("workbench.binaryUnsupported")} class="py-6 text-center" />;
-          const text = g.text;
           return (
-            <>
-              <If when={g.size > FILE_PREVIEW_BYTES}>
-                <Hint text={t("workbench.fileTruncated512")} class="px-2 py-1" />
-              </If>
-              <If
-                when={mode() === "preview" && (markdown() || table())}
-                else={<SourceViewer {...viewer} text={text} />}
-              >
-                <If when={markdown()} else={<TableViewer path={g.name} text={text} />}>
-                  <MarkdownViewer {...viewer} text={text} />
-                </If>
-              </If>
-            </>
+            <RichTextViewer
+              contentKind={contentKind()}
+              mode={mode()}
+              text={g.text}
+              path={g.name}
+              mime={resource?.mime}
+              threadId={threadId}
+              stateKey={persistedKey()}
+              truncated={g.size > FILE_PREVIEW_BYTES}
+              pin={pin}
+            />
           );
         }}
       </Each>

@@ -2335,7 +2335,17 @@
     "delegationsChildTab": "委派 › %{label}",
     "sideChatRunningToast": "旁聊仍在后台运行，可从「+」重新打开查看",
     "changesChildTab": "改动 · #%{number}",
-    "sideChatChildTab": "旁聊 · %{target}"
+    "sideChatChildTab": "旁聊 · %{target}",
+    "surfaceCrashed": "标签页渲染出错",
+    "viewSource": "查看源码",
+    "sandboxUnavailable": "当前环境不支持交互预览",
+    "sandboxUnavailableDetail": "WebView 在当前平台不可用或未授权，可切换到源码查看内容。",
+    "sandboxLoadFailed": "加载交互预览失败",
+    "sandboxLoadFailedWithError": "加载交互预览失败：%{error}",
+    "sandboxExpired": "预览会话已过期，请刷新重试",
+    "sandboxNavigationBlocked": "沙箱预览已拦截外部跳转",
+    "sandboxInlineLimitNotice": "内联脚本或样式超过沙箱上限（32 块），部分样式或交互可能未生效",
+    "sandboxOversizedInlineNotice": "文件超过 2 MiB，已跳过内联脚本与样式摘要扫描，部分内联效果可能未生效"
   },
   "runtime": {
     "signIn": "登录",

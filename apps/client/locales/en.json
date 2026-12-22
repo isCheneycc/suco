@@ -2335,7 +2335,17 @@
     "delegationsChildTab": "Delegations › %{label}",
     "sideChatRunningToast": "Side chat is still running in the background; reopen it from \"+\"",
     "changesChildTab": "Changes · #%{number}",
-    "sideChatChildTab": "Side Chat · %{target}"
+    "sideChatChildTab": "Side Chat · %{target}",
+    "surfaceCrashed": "Tab failed to render",
+    "viewSource": "View Source",
+    "sandboxUnavailable": "Interactive preview is unavailable",
+    "sandboxUnavailableDetail": "WebView is unavailable or not permitted on this platform. Switch to Source to inspect the file.",
+    "sandboxLoadFailed": "Failed to load interactive preview",
+    "sandboxLoadFailedWithError": "Failed to load interactive preview: %{error}",
+    "sandboxExpired": "Preview session expired. Refresh to reload.",
+    "sandboxNavigationBlocked": "External navigation blocked by preview sandbox",
+    "sandboxInlineLimitNotice": "Inline scripts or styles exceed the sandbox limit (32 blocks); some styling or interactivity may not apply",
+    "sandboxOversizedInlineNotice": "File exceeds 2 MiB; skipped inline script/style hashing, so some inline styling or interactivity may not apply"
   },
   "runtime": {
     "signIn": "Sign In",

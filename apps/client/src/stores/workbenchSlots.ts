@@ -1,10 +1,19 @@
-// Tiered bounded slot retention for right-panel workbench views, built on `slotPool.ts`:
+// Tiered bounded slot retention for right-panel workbench views, built on `slotPool.ts` and `surfaceSpecs.ts`:
 // - Side chat / child sessions: retain at most 1 hidden hot conversation for 60s.
 // - Heavy diff / source code viewers (`changes`, diff/source `file`/`external`): brief 8s grace buffer (max 1 hidden).
-// - PDF / WebView / image viewers, markdown/preview files, folder, delegations list: unmount immediately on hide
-//   (they restore from lightweight cached metadata, scroll offsets, or page positions).
-import { resourceName } from "@suco/protocol/client";
-import { conversationId, type Tab } from "./workbench.ts";
+// - PDF / WebView / HTML sandbox / image viewers, markdown preview files, folder, delegations list: unmount
+//   immediately on hide (they restore from lightweight serializable state in `workbenchSurfaceState.ts`).
+import {
+  isSharedWorkbenchSlot,
+  SHARED_CHANGES_SLOT,
+  SHARED_DELEGATIONS_SLOT,
+  SHARED_FILE_SLOT,
+  surfaceRetentionClass,
+  surfaceSlotKey,
+  type Tab,
+  type WorkbenchResolvedKind,
+  type WorkbenchRetentionClass,
+} from "./surfaceSpecs.ts";
 import {
   hasHiddenBusySlot,
   nextSlotExpiryAt,
@@ -14,78 +23,23 @@ import {
   type SlotPoolState,
   type SlotRetentionDecision,
 } from "./slotPool.ts";
-import type { WorkbenchResolvedKind } from "./workbenchMediaState.ts";
 
 /** Maximum physical native slots: 1 active + at most 1 hot hidden conversation + at most 1 grace heavy viewer. */
 export const WORKBENCH_SLOTS = 3;
 export const WORKBENCH_CONVERSATION_IDLE_MS = 60_000;
 export const WORKBENCH_HEAVY_GRACE_MS = 8_000;
 
-export const SHARED_FILE_SLOT = "workspace-file";
-export const SHARED_DELEGATIONS_SLOT = "delegations";
-export const SHARED_CHANGES_SLOT = "changes";
+export {
+  isSharedWorkbenchSlot,
+  SHARED_CHANGES_SLOT,
+  SHARED_DELEGATIONS_SLOT,
+  SHARED_FILE_SLOT,
+  type WorkbenchRetentionClass,
+};
 
-export type WorkbenchRetentionClass = "conversation" | "grace-heavy" | "unmount";
-
-const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdx"]);
-const MEDIA_OR_WEB_EXTENSIONS = new Set([
-  "pdf",
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "ico",
-  "heic",
-  "avif",
-  "html",
-  "htm",
-]);
-
-function lowerExtension(name: string): string {
-  const dot = name.lastIndexOf(".");
-  return dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
-}
-
-function isMediaOrWebPreviewTab(tab: Tab, resolvedKind?: WorkbenchResolvedKind): boolean {
-  if (resolvedKind === "media") return true;
-  if (tab.kind === "pdf" || tab.kind === "image") return true;
-  if (tab.kind === "file") {
-    const mime = tab.key.resource.mime.toLowerCase();
-    if (mime === "application/pdf" || mime.startsWith("image/") || mime === "text/html") return true;
-    const ext = lowerExtension(resourceName(tab.key.resource));
-    if (MEDIA_OR_WEB_EXTENSIONS.has(ext)) return true;
-  }
-  if (tab.kind === "external") {
-    const ext = lowerExtension(tab.name);
-    if (MEDIA_OR_WEB_EXTENSIONS.has(ext)) return true;
-  }
-  return false;
-}
-
-function isMarkdownPreviewTab(tab: Tab): boolean {
-  if (tab.kind !== "file" && tab.kind !== "external") return false;
-  const effectiveMode = tab.manualMode ?? (tab.kind === "file" ? tab.mode : undefined);
-  if (effectiveMode === "source" || effectiveMode === "diff") return false;
-  const name = tab.kind === "external" ? tab.name : resourceName(tab.key.resource);
-  const ext = lowerExtension(name);
-  if (MARKDOWN_EXTENSIONS.has(ext)) return true;
-  if (tab.kind === "file" && tab.key.resource.mime.toLowerCase().includes("markdown")) return true;
-  return false;
-}
-
-/** Classifies a workbench tab into its hidden-slot retention tier (pure, testable policy). */
+/** Classifies a workbench tab into its hidden-slot retention tier by delegating to `SURFACE_SPECS`. */
 export function workbenchTabRetentionClass(tab: Tab, resolvedKind?: WorkbenchResolvedKind): WorkbenchRetentionClass {
-  if (tab.kind === "side" || tab.kind === "child") return "conversation";
-  if (tab.kind === "delegations") return tab.inspectedChildId !== null ? "conversation" : "unmount";
-  if (tab.kind === "folder") return "unmount";
-  if (isMediaOrWebPreviewTab(tab, resolvedKind)) return "unmount";
-  if (tab.kind === "changes") return "grace-heavy";
-  if (isMarkdownPreviewTab(tab)) return "unmount";
-  // Code source editors and file diff viewers get a short grace period to avoid remount stutter on accidental switch.
-  return "grace-heavy";
+  return surfaceRetentionClass(tab, resolvedKind);
 }
 
 export function workbenchTabRetention(
@@ -94,7 +48,7 @@ export function workbenchTabRetention(
   idleScale = 1,
 ): SlotRetentionDecision {
   const scale = Number.isFinite(idleScale) ? Math.max(0, idleScale) : 1;
-  switch (workbenchTabRetentionClass(tab, resolvedKind)) {
+  switch (surfaceRetentionClass(tab, resolvedKind)) {
     case "conversation":
       return {
         retain: true,
@@ -115,30 +69,7 @@ export function workbenchTabRetention(
 }
 
 export function workbenchSlotKey(ownerId: string, tab: Tab): string {
-  if (
-    tab.kind === "file" &&
-    !tab.liveRevision &&
-    tab.key.resource.kind === "workspace_file" &&
-    !tab.key.resource.digest
-  ) {
-    return SHARED_FILE_SLOT;
-  }
-  if (tab.kind === "delegations" && tab.inspectedChildId === null) return SHARED_DELEGATIONS_SLOT;
-  if (tab.kind === "changes") return SHARED_CHANGES_SLOT;
-  return JSON.stringify([
-    ownerId,
-    tab.id,
-    conversationId(tab),
-    tab.sourceThreadId,
-    "key" in tab ? tab.line : null,
-    "key" in tab ? tab.mode : null,
-    "liveRevision" in tab ? (tab.liveRevision ?? null) : null,
-    "key" in tab && tab.key.resource.kind === "artifact_revision" ? tab.key.resource.revisionId : null,
-  ]);
-}
-
-export function isSharedWorkbenchSlot(slotKey: string): boolean {
-  return slotKey === SHARED_FILE_SLOT || slotKey === SHARED_DELEGATIONS_SLOT || slotKey === SHARED_CHANGES_SLOT;
+  return surfaceSlotKey(ownerId, tab);
 }
 
 export interface WorkbenchSlot {
@@ -215,7 +146,7 @@ export interface WorkbenchSlotOptions {
 /**
  * Updates the tiered workbench slot pool for the current `active` tab (`null` when no tab is shown).
  * - Preserves stable native slot indices for hits.
- * - Immediately unmounts closed/foreign/stale tabs and `unmount`-tier views (PDF/WebView/image/markdown/folder).
+ * - Immediately unmounts closed/foreign/stale tabs and `unmount`-tier views (PDF/WebView/HTML sandbox/image/markdown/folder).
  * - Keeps at most 1 hidden hot conversation (60s TTL) and 1 grace heavy viewer (8s TTL).
  */
 export function updateWorkbenchSlots(

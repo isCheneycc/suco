@@ -1,56 +1,35 @@
 // One local stack per main conversation. No mounted views, loaded documents or answers live here.
-import type { ResourceRef, Thread } from "@suco/protocol/client";
+import type { Thread } from "@suco/protocol/client";
 import { initialTree, revealFile, type TreeView } from "./fileTree.ts";
 import type { DelegationView } from "./delegations.ts";
+import {
+  isLiveWorkspaceFileTab,
+  resourceIdentity,
+  surfaceAllowsPreviewTab,
+  surfaceCanReuseInstance,
+  surfaceConversationId,
+  surfaceKeepsFileTree,
+  surfaceMatchesRequest,
+  surfacePruneTargetThreadId,
+  surfaceResetsOnPrune,
+  surfaceSupportsFileMode,
+  type FileMode,
+  type ResourceKey,
+  type ResourceKind,
+  type SavedReadingPosition,
+  type Tab,
+  type TabRequest,
+} from "./surfaceSpecs.ts";
 
-export interface ResourceKey {
-  environmentId: string;
-  workspaceId: string;
-  checkoutId: string | null;
-  resource: ResourceRef;
-}
-
-export function resourceIdentity(key: ResourceKey) {
-  const r = key.resource;
-  const scope = [key.environmentId, key.workspaceId, key.checkoutId, r.environmentId, r.kind];
-  switch (r.kind) {
-    case "artifact_revision":
-      return JSON.stringify([...scope, r.artifactId, r.revisionId, r.manifestId, r.memberPath ?? r.entryPath]);
-    case "user_input":
-      return JSON.stringify([...scope, r.inputId, r.blobDigest]);
-    case "workspace_file":
-      return JSON.stringify([...scope, r.workspaceId, r.repoPath, r.digest]);
-  }
-}
-
-export type ResourceKind = "file" | "image" | "pdf";
-export type FileMode = "source" | "preview" | "diff";
-type Destination =
-  | { kind: "external"; previewSessionId: string; name: string; manualMode?: FileMode }
-  | { kind: "delegations"; inspectedChildId: string | null }
-  | { kind: "child"; targetThreadId: string }
-  | { kind: "side"; targetThreadId: string }
-  | { kind: "changes" }
-  | { kind: "folder"; workspaceId: string; name: string }
-  | {
-      kind: ResourceKind;
-      key: ResourceKey;
-      liveRevision?: string;
-      line?: number;
-      mode?: FileMode;
-      manualMode?: FileMode;
-      tool?: boolean;
-    };
-
-export type TabRequest = Destination & { sourceThreadId: string };
-export type Tab = TabRequest & { id: number };
-export interface SavedReadingPosition {
-  readonly targetThreadId: string;
-  readonly y: number;
-  /** Stable row key + in-row offset captured via `ListRef.measureScrollPosition()` for height-resilient restore. */
-  readonly anchorKey?: string;
-  readonly anchorOffset?: number;
-}
+export {
+  resourceIdentity,
+  type FileMode,
+  type ResourceKey,
+  type ResourceKind,
+  type SavedReadingPosition,
+  type Tab,
+  type TabRequest,
+};
 
 export interface Workbench {
   ownerThreadId: string;
@@ -94,7 +73,7 @@ export function revealActiveFile(previous: Workbench, next: Workbench): Workbenc
   if (!next.open || !next.treeOpen || (previous.open && previous.treeOpen && previous.activeTabId === next.activeTabId))
     return next;
   const tab = activeTab(next);
-  if (tab?.kind !== "file" || tab.key.resource.kind !== "workspace_file" || tab.key.resource.digest) return next;
+  if (!tab || !isLiveWorkspaceFileTab(tab)) return next;
   const { workspaceId, resource } = tab.key;
   const view = next.trees.get(workspaceId) ?? initialTree();
   const revealed = revealFile({ ...view, filter: "" }, resource.repoPath);
@@ -102,8 +81,7 @@ export function revealActiveFile(previous: Workbench, next: Workbench): Workbenc
 }
 
 export function conversationId(tab: Tab | undefined) {
-  if (tab?.kind === "delegations") return tab.inspectedChildId;
-  return tab?.kind === "child" || tab?.kind === "side" ? tab.targetThreadId : null;
+  return surfaceConversationId(tab);
 }
 
 export function activateTab(s: Workbench, id: number): Workbench {
@@ -113,7 +91,7 @@ export function activateTab(s: Workbench, id: number): Workbench {
 export function saveFileMode(s: Workbench, id: number, mode: FileMode): Workbench {
   return {
     ...s,
-    tabs: s.tabs.map((t) => (t.id === id && ("key" in t || t.kind === "external") ? { ...t, manualMode: mode } : t)),
+    tabs: s.tabs.map((t) => (t.id === id && surfaceSupportsFileMode(t) ? { ...t, manualMode: mode } : t)),
   };
 }
 
@@ -167,20 +145,8 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
   if (request.kind === "folder") {
     const file =
       s.tabs.find(
-        (t) =>
-          t.kind === "file" &&
-          t.key.resource.kind === "workspace_file" &&
-          !t.key.resource.digest &&
-          t.key.workspaceId === request.workspaceId &&
-          t.id === s.activeTabId,
-      ) ??
-      s.tabs.find(
-        (t) =>
-          t.kind === "file" &&
-          t.key.resource.kind === "workspace_file" &&
-          !t.key.resource.digest &&
-          t.key.workspaceId === request.workspaceId,
-      );
+        (t) => isLiveWorkspaceFileTab(t) && t.key.workspaceId === request.workspaceId && t.id === s.activeTabId,
+      ) ?? s.tabs.find((t) => isLiveWorkspaceFileTab(t) && t.key.workspaceId === request.workspaceId);
     if (file)
       return {
         ...activateTab(s, file.id),
@@ -188,12 +154,11 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
         tabs: s.tabs.map((t) => (t === file ? { ...t, sourceThreadId: request.sourceThreadId } : t)),
       };
   }
-  if (request.kind === "file" && request.key.resource.kind === "workspace_file" && !request.key.resource.digest) {
+  if (isLiveWorkspaceFileTab(request)) {
     const folder = s.tabs.find((t) => t.kind === "folder" && t.workspaceId === request.key.workspaceId);
     if (folder) s = { ...s, tabs: s.tabs.filter((t) => t !== folder), treeOpen: true };
   }
-  const resource = "key" in request;
-  const transient = resource && preview;
+  const transient = surfaceAllowsPreviewTab(request) && preview;
   if (request.kind === "delegations" && request.inspectedChildId !== null) {
     const independent = s.tabs.find((t) => t.kind === "child" && t.targetThreadId === request.inspectedChildId);
     if (independent) return activateTab(s, independent.id);
@@ -221,19 +186,10 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
         : detached;
     }
   }
-  const existing = s.tabs.find((t) => {
-    if (request.kind !== t.kind) return false;
-    if (request.kind === "external") return t.kind === "external" && t.previewSessionId === request.previewSessionId;
-    if (request.kind === "folder") return t.kind === "folder" && t.workspaceId === request.workspaceId;
-    if (request.kind === "child") return t.kind === "child" && t.targetThreadId === request.targetThreadId;
-    return !resource || ("key" in t && resourceIdentity(t.key) === resourceIdentity(request.key));
-  });
+  const existing = s.tabs.find((t) => surfaceMatchesRequest(t, request));
   const replace = existing ?? (transient ? s.tabs.find((t) => t.id === s.previewTabId) : undefined);
-  // A side tab can be rebound to a new conversation (including a side chat of a child).
-  const reuse =
-    existing &&
-    !(existing.kind === "changes" && existing.sourceThreadId !== request.sourceThreadId) &&
-    !(existing.kind === "side" && request.kind === "side" && existing.targetThreadId !== request.targetThreadId);
+  // A singleton tab like `changes` or `side` retires its old instance when rebound to another target/source.
+  const reuse = existing !== undefined && surfaceCanReuseInstance(existing, request);
   const id = reuse ? existing.id : s.nextId;
   const tab =
     "key" in request && existing && "key" in existing && !request.line && !request.mode && existing.manualMode
@@ -261,7 +217,7 @@ export function closeTab(s: Workbench, id: number): Workbench {
     ...s,
     tabs,
     open: s.open && tabs.length > 0,
-    treeOpen: s.treeOpen && tabs.some((t) => t.kind === "file" || t.kind === "folder"),
+    treeOpen: s.treeOpen && tabs.some(surfaceKeepsFileTree),
     maximized: s.maximized && tabs.length > 0,
     activeTabId: s.activeTabId === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : s.activeTabId,
     previewTabId: s.previewTabId === id ? null : s.previewTabId,
@@ -281,13 +237,10 @@ export function toggleMaximized(s: Workbench): Workbench {
 export function pruneWorkbench(s: Workbench, exists: (id: string) => boolean): Workbench {
   let next = s.lastSide && !exists(s.lastSide.targetThreadId) ? { ...s, lastSide: null } : s;
   for (const tab of s.tabs) {
-    const target =
-      tab.kind === "changes" || "key" in tab || tab.kind === "external" || tab.kind === "folder"
-        ? tab.sourceThreadId
-        : conversationId(tab);
+    const target = surfacePruneTargetThreadId(tab);
     if (target === null || exists(target)) continue;
     next =
-      tab.kind === "delegations"
+      surfaceResetsOnPrune(tab) && tab.kind === "delegations"
         ? {
             ...next,
             tabs: next.tabs.map((t) => (t.id === tab.id ? { ...tab, inspectedChildId: null } : t)),
