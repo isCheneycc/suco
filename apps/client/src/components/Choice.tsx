@@ -15,7 +15,7 @@ const menu = () => rowDensity("menu");
 export function Choice(props: {
   /** What the choice is about, for screen readers. */
   label: string;
-  items: readonly { value: string; title: string }[];
+  items: readonly { value: string; title: string; disabled?: boolean }[];
   value: string | null;
   onChange: (value: string) => void;
   /** Given, a chosen value can be cleared (a button after the trigger): an optional choice back to none. */
@@ -58,7 +58,7 @@ export function Choice(props: {
       popupEndingClass={POPUP_FADE_ENDING}
       listClass={props.listClass ?? "max-h-40"}
       itemStyle={{ minHeight: menu().choiceHeight, marginVertical: menu().inset }}
-      itemClass={`group flex-row items-center ${SURFACE.menuItem} px-2.5 focus:bg-accent`}
+      itemClass={`group flex-row items-center ${SURFACE.menuItem} px-2.5 focus:bg-accent disabled:opacity-50`}
       // One line a row, a long title cut short (a project's name): a row is as tall as the others.
       renderItem={(item) => (
         <Text class={`line-clamp-1 min-w-0 ${uiText("sm")} text-popover-foreground group-selected:${uiEmphasis()}`}>

@@ -13,6 +13,7 @@ import {
   taskElapsedMs,
   taskErrorProvider,
   taskSummaryBinding,
+  taskSelection,
 } from "./delegations.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
@@ -115,6 +116,28 @@ describe("delegations Tab", () => {
     ]);
     const newest = buildDelegationRows(state(TASKS), TASKS, { ...view, sort: "newest" }, label).rows;
     assert.deepEqual(outline(newest).slice(2, 7), ["v wave A (4 1/0/1)", "  #4", "  #1", "    #3", "    #2"]);
+  });
+
+  test("model groups use the selection of the displayed generation, including declined follow-ups", () => {
+    const tasks = [
+      task(1, "p", "A"),
+      task(2, "p", "A", { generation: 2, resultModel: CLAUDE }),
+      task(3, "p", "A", { generation: 2, status: "denied", followupModel: { ...CLAUDE, speed: "fast" } }),
+    ];
+    const snapshot = state(tasks);
+    const { rows } = buildDelegationRows(
+      snapshot,
+      tasks,
+      { ...VIEW, grouping: "model" },
+      (t) => taskSelection(snapshot, t).model,
+    );
+    assert.deepEqual(
+      rows.flatMap((r) => (r.kind === "group" ? [[r.groupKey, r.provider, r.title, r.tally.total]] : [])),
+      [
+        ["model:claude/opus", "claude", "opus", 2],
+        ["model:codex/sol", "codex", "sol", 1],
+      ],
+    );
   });
 
   test("by model: one group a model, its tasks in order", () => {

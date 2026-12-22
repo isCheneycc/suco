@@ -1,3 +1,5 @@
+import { speedKey } from "@suco/protocol";
+import { rememberSpeed } from "./SpeedControl.tsx";
 // The composer: Enter sends, Shift+Enter breaks the line, Enter while an input method composes
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
 // above the box with edit, delete and "send now". Esc stops the turn; a stop the provider does not confirm shows a
@@ -247,6 +249,7 @@ import {
   ModelPickerSkeleton,
   nextPermissionMode,
   PermissionPicker,
+  withPreferredSpeed,
   withModel,
   withSpeed,
 } from "./Pickers.tsx";
@@ -769,7 +772,7 @@ function clearSent(key: string, token: ComposerSend) {
 
 const resolvedHomeModel = (homeChoice: ModelSelection | null) => {
   const settings = orchestration().settings;
-  return resolveHomeModel({
+  const initial = resolveHomeModel({
     homeChoice,
     settingsDefault: settings.defaultModel,
     live: providers(),
@@ -777,6 +780,14 @@ const resolvedHomeModel = (homeChoice: ModelSelection | null) => {
     disabledProviders: settings.disabledProviders,
     hiddenModels: hiddenModels(),
   });
+  // Drafts from before per-model preferences retain their prior selection.
+  if (
+    initial &&
+    initial === homeChoice &&
+    !Object.hasOwn(settings.speedPreferences, speedKey(initial.provider, initial.model))
+  )
+    return initial;
+  return withPreferredSpeed(initial);
 };
 
 /** Whether provider detection or model discovery is still in flight while no model can be chosen yet. */
@@ -2213,7 +2224,9 @@ function ComposerEditorSlot(props: {
       action.type === "model"
         ? withModel(current, current.provider, action.model)
         : await withSpeed(() => untracked(selection), action.speed);
-    if (!disposed && next) void changeModel(next);
+    if (!disposed && next && (await changeModel(next)) !== false && action.type === "speed") {
+      void rememberSpeed(next.provider, next.model, next.speed);
+    }
   };
   const menus = attachMenus(editor, {
     workspaceKey: skillWorkspaceKey,

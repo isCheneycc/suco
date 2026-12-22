@@ -20,7 +20,12 @@ import { modalOpen } from "../../../platform/modals.ts";
 import { prefetchConversation } from "../../../stores/conversations.ts";
 import { orchestration, promptSessions } from "../../../stores/host.ts";
 import { modelDisplayName } from "../../../stores/modelNames.ts";
-import { type DockAction, promptCollapsedSummary, questionBodyMaxHeight } from "../../../stores/promptDock.ts";
+import {
+  delegationApprovalTitle,
+  type DockAction,
+  promptCollapsedSummary,
+  questionBodyMaxHeight,
+} from "../../../stores/promptDock.ts";
 import { showToast } from "../../../stores/toast.ts";
 import { openDelegation } from "../../side/side.ts";
 import { respond } from "../actions.ts";
@@ -615,7 +620,7 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
       record={props.record}
       icon="shield"
       tone="warning"
-      title={props.request.followup ? t("dock.delegationFollowupTitle") : t("dock.delegationTitle")}
+      title={delegationApprovalTitle(props.request)}
       meta={meta()}
       pane={props.pane}
       hasOtherDockLayers={props.hasOtherDockLayers}
@@ -653,21 +658,34 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
           <Text class={`shrink-0 ${uiText(12.5, 500)} text-foreground`}>{modelDisplayName(props.request.target)}</Text>
           <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(12.5)} text-muted-foreground`}>{props.request.title}</Text>
         </View>
-        <PermissionLine request={props.request} />
+        <DelegationTerms request={props.request} />
       </View>
       <ExpandableTaskWell disabled={busy()} id={props.record.id} text={props.request.task} />
     </PromptDockShell>
   );
 }
 
-function PermissionLine(props: { request: DelegationApprovalRequest }) {
+function DelegationTerms(props: { request: DelegationApprovalRequest }) {
   return (
-    <View class="flex-row items-center gap-1">
-      <Text class={`${uiText(11.5)} text-muted-foreground`}>
-        {t("dock.permissionFrom", { mode: PERMISSION_LABELS[props.request.requesterMode] })}
-      </Text>
-      <Text class={`${uiText(11.5)} text-faint`}>→</Text>
-      <Text class={`${uiText(11.5, 500)} text-warning`}>{PERMISSION_LABELS[props.request.permissionMode]}</Text>
+    <View class="gap-1">
+      <If when={props.request.extraBillingSpeed}>
+        {(label) => (
+          <Text class={`${uiText("xs", 500)} text-warning`}>
+            {props.request.followup
+              ? t("dock.followupBillingDetail", { label: label() })
+              : t("dock.delegationBillingDetail", { label: label() })}
+          </Text>
+        )}
+      </If>
+      <View class="flex-row items-center gap-1">
+        <Text class={`${uiText(11.5)} text-muted-foreground`}>
+          {t("dock.permissionFrom", { mode: PERMISSION_LABELS[props.request.requesterMode] })}
+        </Text>
+        <If when={props.request.permissionMode !== props.request.requesterMode}>
+          <Text class={`${uiText(11.5)} text-faint`}>→</Text>
+          <Text class={`${uiText(11.5, 500)} text-warning`}>{PERMISSION_LABELS[props.request.permissionMode]}</Text>
+        </If>
+      </View>
     </View>
   );
 }
@@ -731,9 +749,7 @@ export function SettledDelegationApprovalCard(props: { record: RuntimeRequestRec
           <View class="flex-row items-center justify-between gap-2">
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
               <Icon name="shield" size={12} class="shrink-0 text-muted-foreground" />
-              <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>
-                {r().followup ? t("dock.delegationFollowupTitle") : t("dock.delegationTitle")}
-              </Text>
+              <Text class={`line-clamp-1 ${uiText(13, 500)} text-foreground`}>{delegationApprovalTitle(r())}</Text>
             </View>
             <SettledStatus record={props.record} />
           </View>
@@ -744,7 +760,7 @@ export function SettledDelegationApprovalCard(props: { record: RuntimeRequestRec
             </View>
             <Text class={`line-clamp-1 min-w-0 ${uiText("xs")} text-muted-foreground`}>{r().title}</Text>
           </View>
-          <PermissionLine request={r()} />
+          <DelegationTerms request={r()} />
           <ExpandableTaskWell id={props.record.id} text={r().task} />
         </View>
       )}

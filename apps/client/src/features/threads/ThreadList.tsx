@@ -55,7 +55,6 @@ import {
   untitledSession,
 } from "../../stores/sidebarModel.ts";
 import {
-  expandThreadChildren,
   folds,
   mainView,
   openHomeInProject,
@@ -448,12 +447,12 @@ function foldButtonLabel(row: Extract<SidebarRow, { kind: "thread" }>): string {
     : tp("sidebar.expandChildren.one", "sidebar.expandChildren.other", row.childCount);
 }
 
-/** Tooltip placed 4pt outside the sidebar's right border (16pt row+card right inset + 4pt gap = 20pt offset). */
+/** Tooltip placed 4pt outside the sidebar's right border (8pt row inset + 4pt gap). */
 function SidebarEdgeTooltip(props: { text: string }) {
   return (
     <Tooltip
       placement="right"
-      offset={20}
+      offset={12}
       class={`rounded-md corner-squircle bg-foreground px-2 py-1 ${TOOLTIP_MOTION} ${uiFont()}`}
       startingClass={TOOLTIP_STARTING}
       endingClass={TOOLTIP_ENDING}
@@ -710,7 +709,7 @@ function RowHoverActions(props: { thread: Thread; title: string; twoLines: boole
   );
 }
 
-function ParentSummaryLine(props: { row: ThreadSidebarRow; isEditing: boolean }) {
+function ParentSummaryLine(props: { row: ThreadSidebarRow }) {
   const thread = () => props.row.thread;
   const collapsedRunning = () => (!props.row.expanded ? props.row.childSummary.running : 0);
   const collapsedFailed = () =>
@@ -723,14 +722,9 @@ function ParentSummaryLine(props: { row: ThreadSidebarRow; isEditing: boolean })
       ? props.row.childSummary.unread
       : 0;
   const hasCollapsedBadges = () => collapsedRunning() > 0 || collapsedFailed() > 0 || collapsedUnread() > 0;
-  const foldLabel = () => foldButtonLabel(props.row);
 
   return (
-    <View
-      class="relative mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2"
-      accessibilityLabel={foldLabel()}
-      tooltip={props.isEditing ? undefined : <SidebarEdgeTooltip text={foldLabel()} />}
-    >
+    <View class="mt-0.5 min-h-4 min-w-0 flex-row items-center justify-between gap-2">
       <View class="min-w-0 flex-1 flex-row items-center gap-1">
         <Chevron
           open={props.row.expanded}
@@ -792,7 +786,7 @@ function ParentSummaryLine(props: { row: ThreadSidebarRow; isEditing: boolean })
   );
 }
 
-/** The card is the only navigation button. Its sibling actions never dispatch a press to it. */
+/** Navigation and disclosure share one card background, but own separate presses. */
 function ThreadCard(props: {
   row: ThreadSidebarRow;
   variant: ThreadRowVariant;
@@ -808,16 +802,12 @@ function ThreadCard(props: {
   const child = () => props.variant === "child";
   const compact = () => child() || props.variant === "standaloneModel";
   const primaryLabel = () =>
-    [
-      title(),
-      hasDraft() ? t("sidebar.unsentDraft") : null,
-      props.row.status.badge,
-      parent() ? foldButtonLabel(props.row) : null,
-    ]
+    [title(), hasDraft() ? t("sidebar.unsentDraft") : null, props.row.status.badge]
       .filter(Boolean)
       .join(activeLocale() === "en" ? ", " : "，");
   const cardClass = () =>
-    `justify-center rounded-lg corner-squircle pr-2 ${selected() || props.menuOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+    `group relative rounded-lg corner-squircle ${child() ? "ml-[24px]" : ""} ${selected() || props.menuOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+  const contentInset = () => ({ paddingLeft: child() ? 8 : ROW_START });
   const cardStyle = () => {
     const density = sidebar();
     const heights = {
@@ -826,22 +816,16 @@ function ThreadCard(props: {
       standaloneModel: density.modelHeight,
       leaf: density.minHeight,
     };
-    return { paddingLeft: child() ? 8 : ROW_START, minHeight: heights[props.variant] };
+    return { minHeight: heights[props.variant] };
   };
 
   const activate = () => {
     const id = thread().id;
     const view = untracked(mainView);
     const wasSelected = view.kind === "thread" && view.threadId === id;
-    const fold = parent();
-    const expand = fold && !props.row.expanded;
     const open = () => {
       if (untracked(mainView) !== view || !untracked(orchestration).threads.has(id)) return;
-      batch(() => {
-        openThread(id);
-        if (fold && wasSelected) toggleThreadChildren(id);
-        else if (expand) expandThreadChildren(id);
-      });
+      openThread(id);
     };
     batch(() => {
       pending.cancel();
@@ -850,22 +834,16 @@ function ThreadCard(props: {
     });
   };
 
-  const secondLine = (editing: boolean) => (
-    <If
-      when={parent()}
-      else={
-        <If when={compact()}>
-          <ModelLine thread={thread()} parentArchived={props.row.parentArchived} />
-        </If>
-      }
-    >
-      <ParentSummaryLine row={props.row} isEditing={editing} />
+  const modelLine = () => (
+    <If when={compact()}>
+      <ModelLine thread={thread()} parentArchived={props.row.parentArchived} />
     </If>
   );
 
   return (
     <View
-      class={`group relative ${child() ? "ml-[24px]" : ""}`}
+      class={cardClass()}
+      style={cardStyle()}
       onMouseEnter={() => props.onHoveredChange(true)}
       onMouseLeave={() => props.onHoveredChange(false)}
     >
@@ -877,11 +855,10 @@ function ThreadCard(props: {
             <Button
               accessibilityLabel={primaryLabel()}
               selected={selected()}
-              expanded={parent() ? props.row.expanded : undefined}
               onPressDown={() => prefetchConversation(thread().id)}
               onPress={activate}
-              class={cardClass()}
-              style={cardStyle()}
+              class={parent() ? "grow justify-end pr-2" : "grow justify-center pr-2"}
+              style={contentInset()}
             >
               <View
                 class="min-w-0 flex-row items-center gap-1.5"
@@ -901,8 +878,20 @@ function ThreadCard(props: {
                   menuOpen={props.menuOpen}
                 />
               </View>
-              {secondLine(false)}
+              {modelLine()}
             </Button>
+            <If when={parent()}>
+              <Button
+                class="group grow justify-start pr-2"
+                style={contentInset()}
+                accessibilityLabel={foldButtonLabel(props.row)}
+                expanded={props.row.expanded}
+                tooltip={<SidebarEdgeTooltip text={foldButtonLabel(props.row)} />}
+                onPress={() => toggleThreadChildren(thread().id)}
+              >
+                <ParentSummaryLine row={props.row} />
+              </Button>
+            </If>
             <RowHoverActions
               thread={thread()}
               title={title()}
@@ -912,14 +901,17 @@ function ThreadCard(props: {
           </>
         }
       >
-        <View class={cardClass()} style={cardStyle()}>
+        <View class="grow justify-center pr-2" style={contentInset()}>
           <View
             class="flex-row items-center"
             style={{ minHeight: compact() ? 20 : parent() ? 24 : sidebar().minHeight }}
           >
             <RenameLineInput threadId={thread().id} initialTitle={thread().title} compact={compact()} />
           </View>
-          {secondLine(true)}
+          {modelLine()}
+          <If when={parent()}>
+            <ParentSummaryLine row={props.row} />
+          </If>
         </View>
       </If>
     </View>

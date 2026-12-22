@@ -1,6 +1,7 @@
 {
   "common": {
     "ok": "OK",
+    "done": "Done",
     "cancel": "Cancel",
     "close": "Close",
     "clear": "Clear",
@@ -32,6 +33,7 @@
   },
   "menu": {
     "checkUpdates": "Check for Updates…",
+    "releaseNotes": "Release Notes…",
     "settings": "Settings…",
     "file": "File",
     "newSession": "New Session",
@@ -149,10 +151,21 @@
     }
   },
   "home": {
-    "greetingMorning": "Good morning",
-    "greetingNoon": "Good afternoon",
-    "greetingAfternoon": "Good afternoon",
-    "greetingEvening": "Good evening",
+    "greetingMorning": "Good morning.",
+    "greetingNoon": "Good afternoon.",
+    "greetingAfternoon": "Good afternoon.",
+    "greetingEvening": "Good evening.",
+    "encouragement": {
+      "capable": "You can do more than you think.",
+      "surprise": "You might surprise yourself.",
+      "worthMaking": "Some ideas are worth bringing to life.",
+      "nextIdea": "I’m looking forward to your next idea.",
+      "together": "Think big. Let’s build it together.",
+      "today": "Let’s bring an idea to life today.",
+      "more": "We can do so much more together.",
+      "imagination": "Beyond imagination, yet within reach.",
+      "possible": "Anything is possible."
+    },
     "recent": "Recent"
   },
   "projects": {
@@ -288,6 +301,7 @@
     "actionAppearanceSystem": "Appearance: System Default",
     "actionAppearanceLight": "Appearance: Light",
     "actionAppearanceDark": "Appearance: Dark",
+    "actionReleaseNotes": "View Release Notes",
     "settingsDataLabel": "Data & Privacy"
   },
   "shortcuts": {
@@ -711,10 +725,10 @@
         "one": "Showing %{visible} / %{total} model",
         "other": "Showing %{visible} / %{total} models"
       },
-      "hiddenNote": "Hidden models remain usable in existing sessions, and their reasoning effort settings are kept.",
+      "hiddenNote": "Hidden models remain available in existing sessions and keep their reasoning effort and speed preferences.",
       "columnModel": "Model",
       "columnEffort": "Reasoning Effort",
-      "columnShowInPicker": "Show in Model Picker",
+      "columnShowInPicker": "Show",
       "showInPickerA11y": "Show %{name} in model picker",
       "effortUnsupported": "Not supported",
       "effortFooterHint": "Applies to new sessions, @ mentions, and delegations when no effort is specified; per-model settings take precedence."
@@ -803,6 +817,7 @@
       "copyVersion": "Copy Version Info",
       "versionCopied": "Version info copied",
       "versionCopyFailed": "Failed to copy: %{error}",
+      "releaseNotes": "Release Notes",
       "checkUpdates": "Check for Updates…",
       "autoUpdate": "Automatic Updates",
       "autoUpdateHint": "Download updates in the background and install when quitting Suco",
@@ -831,10 +846,10 @@
     "upToDateTitle": "You're Up to Date",
     "upToDateDesc": "Suco %{version} is the latest version.",
     "checkFailedTitle": "Update Check Failed",
-    "restartHint": "Restart Suco to finish installing, or install when you quit.",
+    "restartFallback": "Restart Suco to finish installing.",
     "runningTurnsWarning": {
-      "one": "%{count} session is currently running. Restarting now will interrupt it.",
-      "other": "%{count} sessions are currently running. Restarting now will interrupt them."
+      "one": "Restarting will interrupt %{count} running session.",
+      "other": "Restarting will interrupt %{count} running sessions."
     },
     "availableTitle": "Update Available",
     "skipVersion": "Skip This Version",
@@ -849,16 +864,17 @@
     "downloadFailedTitle": "Download Failed",
     "downloadFailedDesc": "Suco %{version} could not finish downloading.",
     "downloadedTitle": "Suco %{version} Downloaded",
-    "installOnQuit": "Install on Quit",
     "installAndRestart": "Restart to Install",
     "installFailed": "Installation failed",
-    "queuedTitle": "Suco %{version} Will Install on Quit",
-    "queuedDesc": "The new version will be ready next time you open Suco.",
+    "releaseNotesTitle": "Suco %{version} Release Notes",
+    "allReleases": "All Releases",
+    "updatedToast": "Updated to %{version}",
+    "viewNotes": "View",
     "autoInstallChoice": "Automatically download and install future updates",
     "prefsUnsaved": "Update preferences could not be saved: %{error}",
     "openDownloadNoApp": "Could not open download page: no app available",
     "openDownloadFailed": "Could not open download page: %{error}",
-    "devPreviewNotes": "Preview release notes for verifying the sidebar update indicator and restart confirmation dialog.",
+    "devPreviewNotes": "## Added\n- Stash unsent text and attachments in the composer and restore them anytime.\n- Manage models and default reasoning effort per provider in Settings › Models.\n\n## Improved\n- Paginate sidebar sessions in batches of 10 with Show More.\n\n## Fixed\n- Fixed work activity steps appearing out of order around progress messages.\n- Fixed the rollback button briefly flashing when switching sessions.",
     "tooltipAvailable": "Suco %{version} available — click to download",
     "tooltipDownloadingPercent": "Downloading Suco %{version} (%{percent}%)",
     "tooltipDownloadingMb": "Downloading Suco %{version} (%{mb} MB)",
@@ -1821,6 +1837,8 @@
   "picker": {
     "standard": "Standard",
     "default": "Default",
+    "speed": "Speed",
+    "speedForModel": "Speed for %{name}",
     "speedUnavailable": {
       "extra_usage_disabled": "Extra usage not enabled",
       "fast_mode_disabled": "Not available on this account",
@@ -2047,6 +2065,10 @@
     "collapseTaskText": "Collapse full task",
     "expandTaskText": "Expand full task",
     "expandFull": "Show more",
+    "delegationPermissionBillingTitle": "Confirm Delegation Permissions and Extra Charges",
+    "delegationBillingTitle": "Confirm Extra Charges for Delegation",
+    "followupBillingDetail": "This follow-up will use %{label}, billed separately based on usage. The child session’s speed setting will stay unchanged.",
+    "delegationBillingDetail": "The child session will use %{label}, billed separately based on usage. Follow-ups use the child session’s speed setting.",
     "delegationFollowupTitle": "Follow-Up Delegation Requests Higher Permissions",
     "delegationTitle": "Delegation Requests Higher Permissions",
     "permissionFrom": "Permissions: %{mode}",

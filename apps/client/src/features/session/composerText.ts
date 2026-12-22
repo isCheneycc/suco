@@ -132,8 +132,8 @@ export function shouldTriggerAt(prevChar: string, query: string): boolean {
 }
 
 /**
- * Suco's commands: `/model <name>` for each of the provider's models, `/fast` to turn the model's first speed
- * tier the account can use on or off, `/goal` (both providers write it as Claude Code does), and in a conversation
+ * Suco's commands: `/model <name>` for each of the provider's models, `/fast` to choose among the model's
+ * available speed tiers, `/goal` (both providers write it as Claude Code does), and in a conversation
  * that exists `/compact`, `/clear`, `/fork`, `/side` with `/btw`, and `/goal clear` while it has a goal. A side
  * chat (`side`) has the model's alone.
  */
@@ -160,20 +160,23 @@ export function sucoEntries(
   }));
   const info = options.currentModel ?? models.find((m) => m.id === selection.model);
   const current = selection.speed ? info?.speeds.find((t) => t.id === selection.speed) : undefined;
-  const tier = info?.speeds.find((t) => t.available !== false);
+  const tiers = info?.speeds ?? [];
+  const multi = tiers.length > 1;
   if (selection.speed !== null) {
     entries.push({
       kind: "suco",
       key: "suco:fast",
-      label: "/fast",
+      label: multi ? `/fast ${tr("picker.standard")}` : "/fast",
       detail: tr("composerMenu.turnOffSpeed", { label: current?.label ?? selection.speed }),
       action: { type: "speed", speed: null },
     });
-  } else if (tier) {
+  }
+  for (const tier of tiers) {
+    if (tier.available === false || tier.id === selection.speed) continue;
     entries.push({
       kind: "suco",
-      key: "suco:fast",
-      label: "/fast",
+      key: multi ? `suco:fast:${tier.id}` : "suco:fast",
+      label: multi ? `/fast ${tier.label}` : "/fast",
       detail: tr("composerMenu.turnOnSpeed", { label: tier.label }),
       action: { type: "speed", speed: tier.id },
     });
@@ -395,7 +398,10 @@ export function carrySelection(
     model,
     effort: selection.effort && info?.efforts.includes(selection.effort) ? selection.effort : null,
     speed:
-      selection.speed && info?.speeds.some((x) => x.id === selection.speed && x.available !== false)
+      selection.provider === provider &&
+      selection.model === model &&
+      selection.speed &&
+      info?.speeds.some((x) => x.id === selection.speed && x.available !== false)
         ? selection.speed
         : null,
     ultracode: supportsUltracode ? selection.ultracode : false,

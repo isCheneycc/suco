@@ -36,7 +36,7 @@ import { rowDensity } from "../../stores/ui.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { openOverviewToSubagents } from "../../layouts/panels.ts";
 import { relativeTime } from "../home/time.ts";
-import { TASK_STATUS, taskModelLabel } from "../session/DelegationBlock.tsx";
+import { TASK_STATUS, taskModel, TaskSpeed, taskModelLabel } from "../session/DelegationBlock.tsx";
 import { dismissLocate, locatingHere, locateLabel, locateTask, retryLocate } from "./locate.ts";
 import {
   clearNarrowing,
@@ -427,7 +427,8 @@ function TaskRow(props: { entry: DelegationEntry }) {
           <StatusMark entry={props.entry} />
         </View>
         <View class="flex-row items-center gap-1.5 pl-[42px]">
-          <ProviderIcon provider={task().target.provider} size={12} />
+          <ProviderIcon provider={taskModel(task()).provider} size={12} />
+          <TaskSpeed selection={taskModel(task())} />
           <Text class={`line-clamp-1 shrink ${uiText("xs")} text-muted-foreground`}>{taskModelLabel(task())}</Text>
           <Text class={`${uiText("xs")} text-faint`}>{detail()}</Text>
           <If when={props.entry.chatted}>

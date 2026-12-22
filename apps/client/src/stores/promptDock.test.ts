@@ -785,6 +785,14 @@ describe("promptDock collapsible Layer 4 state & summary", () => {
       title: "委派申请更高权限 · 审查抽屉",
     });
 
+    assert.ok(delRec.request.kind === "delegation_approval");
+    const billed = { ...delRec.request, extraBillingSpeed: "Fast" };
+    assert.equal(promptCollapsedSummary({ request: billed }).title, "确认委派权限与额外计费 · 审查抽屉");
+    assert.equal(
+      promptCollapsedSummary({ request: { ...billed, permissionMode: billed.requesterMode } }).title,
+      "确认委派额外计费 · 审查抽屉",
+    );
+
     const eliRec: Pick<RuntimeRequestRecord, "request"> = {
       request: {
         kind: "elicitation",

@@ -60,7 +60,7 @@ import { orchestration } from "../../stores/host.ts";
 import { visibleConversation } from "../../stores/workbenchState.ts";
 import { openDelegation } from "../side/side.ts";
 import { cancelTask } from "./actions.ts";
-import { modelLabelOf, TASK_STATUS } from "./DelegationBlock.tsx";
+import { modelLabelOf, taskModel, TaskSpeed, TASK_STATUS } from "./DelegationBlock.tsx";
 import {
   isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
@@ -464,6 +464,7 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: n
   const childDeleted = () => !childExists() && childWasMade(task());
   // When superseded by a follow-up in a later episode, live status & cumulative workMs belong to that later generation.
   const showOutcome = () => props.superseded !== true;
+  const selection = () => (showOutcome() ? taskModel(task()) : task().target);
   const isRunning = () => showOutcome() && task().status === "running";
   const canStop = () => showOutcome() && (task().status === "running" || task().status === "pending_approval");
   const isSelected = () => visibleConversation()?.threadId === task().childThreadId;
@@ -521,10 +522,10 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: n
       <PressSurface
         accessibilityLabel={[
           childExists()
-            ? t("session.openChildSessionWithModel", { model: modelLabelOf(task().target), title: task().title })
+            ? t("session.openChildSessionWithModel", { model: modelLabelOf(selection()), title: task().title })
             : childDeleted()
-              ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(task().target), title: task().title })
-              : `${modelLabelOf(task().target)} ${task().title}`,
+              ? t("session.childSessionDeletedSuffix", { model: modelLabelOf(selection()), title: task().title })
+              : `${modelLabelOf(selection())} ${task().title}`,
           task().number > 0 ? `#${task().number}` : null,
           followupLabel(),
           showOutcome() ? status().label : null,
@@ -545,9 +546,13 @@ function CompactAgentRow(props: { task: Task; superseded?: boolean; followups: n
         } ${childExists() ? "hover:bg-accent selected:bg-accent/70" : "opacity-75"}`}
       >
         <View class="w-4 shrink-0 items-center justify-center">
-          <ProviderIcon provider={task().target.provider} size={15} />
+          <ProviderIcon provider={selection().provider} size={15} />
         </View>
-        <Text class={`shrink-0 ${uiText(13.5, 500)} text-foreground`}>{modelLabelOf(task().target)}</Text>
+        <Text class={`shrink-0 ${uiText(13.5, 500)} text-foreground`}>{modelLabelOf(selection())}</Text>
+        {/* Only the original target and latest generation have reliable speed snapshots. */}
+        <If when={showOutcome() || props.followups === 0}>
+          <TaskSpeed selection={selection()} />
+        </If>
         <Text
           class={`line-clamp-1 min-w-0 flex-1 ${uiText(13.5)} text-muted-foreground ${
             childExists() ? "group-hover:text-foreground group-selected:text-foreground" : ""

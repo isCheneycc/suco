@@ -17,7 +17,14 @@ import {
   ThinkingOrb,
 } from "../../components/index.ts";
 import { conversations, prefetchConversation } from "../../stores/conversations.ts";
-import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryBinding } from "../../stores/delegations.ts";
+import { speedIconFor } from "./SpeedControl.tsx";
+import {
+  taskSelection,
+  childWasMade,
+  taskElapsedMs,
+  taskErrorProvider,
+  taskSummaryBinding,
+} from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -88,12 +95,38 @@ export function modelName(selection: ModelSelection): string {
 
 /** The task's model, after its provider. */
 export function taskModelLabel(task: Task): string {
-  return modelName(task.target);
+  return modelName(taskModel(task));
+}
+
+export const taskModel = (task: Task) => taskSelection(orchestration(), task);
+export function TaskSpeed(props: { selection: ModelSelection }) {
+  const selection = () => props.selection;
+  const icon = () => speedIconFor(selection().speed ?? "");
+  const label = () => {
+    const { provider, model, speed } = selection();
+    return (
+      providers()
+        ?.find((p) => p.provider === provider)
+        ?.models?.find((m) => m.id === model)
+        ?.speeds.find((tier) => tier.id === speed)?.label ?? speed
+    );
+  };
+  return (
+    <If when={selection().speed}>
+      <If
+        when={icon()}
+        else={<Text class={`line-clamp-1 max-w-24 ${uiText("xs")} text-muted-foreground`}>{label()}</Text>}
+      >
+        {(name) => <Icon name={name()} size={12} class="shrink-0 text-primary" />}
+      </If>
+    </If>
+  );
 }
 
 export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
   const task = () => props.task;
   const showOutcome = () => props.superseded !== true;
+  const selection = () => (showOutcome() ? taskModel(task()) : task().target);
   const binding = computed(() => taskSummaryBinding(orchestration(), task()));
   const active = () => showOutcome() && (task().status === "running" || task().status === "pending_approval");
   const childExists = () => orchestration().threads.has(task().childThreadId);
@@ -161,13 +194,14 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
           }`}
         >
           <View class="min-h-6 flex-row items-center gap-2">
-            <ProviderIcon provider={task().target.provider} size={16} />
+            <ProviderIcon provider={selection().provider} size={16} />
             <View class="min-w-0 flex-1 flex-row items-center gap-2">
               <Text
-                class={`line-clamp-1 ${uiText("sm", 500)} ${providerAccent(task().target.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
+                class={`line-clamp-1 ${uiText("sm", 500)} ${providerAccent(selection().provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
               >
-                {modelLabelOf(task().target)}
+                {modelLabelOf(selection())}
               </Text>
+              <TaskSpeed selection={selection()} />
               <Text class={`line-clamp-1 ${uiText(13)} text-faint`}>
                 {task().source === "user" ? t("delegations.sourceUser") : t("delegations.sourceAgent")}
               </Text>

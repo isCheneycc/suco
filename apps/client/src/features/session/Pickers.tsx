@@ -13,13 +13,12 @@ import {
   reduceMotion,
   Scroll,
   signal,
-  Storage,
   Text,
   untracked,
   View,
   type ViewRef,
 } from "nsh";
-import { AlertDialog, Button, Slider } from "nsh/base";
+import { Button, Slider } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
   type EffectiveDefaultEffortSource,
@@ -54,7 +53,7 @@ import {
   shouldShowUnlistedCurrentModel,
   visibleModelsForProvider,
 } from "../../stores/hiddenModels.ts";
-import { confirmExtraBillingWithStorage } from "../../stores/clientStorage.ts";
+import { confirmExtraBilling, rememberSpeed, SpeedRow, speedIconFor, savedSpeed } from "./SpeedControl.tsx";
 import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import { FAVORITES_TAB, resolveModelPickerTab } from "../../stores/modelPickerTab.ts";
@@ -101,21 +100,6 @@ import {
   visibleCyberPrograms,
 } from "./effortPalette.ts";
 import { t } from "../../platform/i18n.ts";
-
-/** Why a speed tier is not available, by the code the provider reports; unknown codes show as they are. */
-function speedUnavailableReason(code: string | null | undefined): string {
-  if (!code) return t("picker.speedUnavailable.fallback");
-  switch (code) {
-    case "extra_usage_disabled":
-      return t("picker.speedUnavailable.extra_usage_disabled");
-    case "fast_mode_disabled":
-      return t("picker.speedUnavailable.fast_mode_disabled");
-    case "ultrafast_mode_disabled":
-      return t("picker.speedUnavailable.ultrafast_mode_disabled");
-    default:
-      return code;
-  }
-}
 
 export const EFFORT_LABELS: Record<Effort, string> = {
   get low() {
@@ -169,10 +153,6 @@ function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | und
     ?.models?.find((m) => m.id === selection.model);
 }
 
-/** Speed tiers drawn as an icon before the model's name: Claude's `fast` and Codex's `priority` one bolt, Codex's
- * `ultrafast` two. Other tiers keep their label in the detail. */
-const SPEED_ICONS: Record<string, IconName> = { fast: "bolt", priority: "bolt", ultrafast: "bolts" };
-
 function effectiveDefaultFor(
   provider: ProviderId,
   info: ModelInfo | undefined,
@@ -216,7 +196,7 @@ export function modelLabelParts(
       independentEffort ? {} : orchestration().settings.effortOverrides,
       independentEffort,
     ).effort;
-  const speedIcon = selection.speed ? (SPEED_ICONS[selection.speed] ?? null) : null;
+  const speedIcon = selection.speed ? speedIconFor(selection.speed) : null;
   const speed =
     selection.speed && !speedIcon
       ? (info?.speeds.find((s) => s.id === selection.speed)?.label ?? selection.speed)
@@ -238,20 +218,12 @@ export function modelLabelParts(
   };
 }
 
-/** Speed tiers billed beyond subscription ask once before turning on. */
-async function confirmExtraBilling(label: string): Promise<boolean> {
-  return confirmExtraBillingWithStorage(Storage, async () => {
-    const { action } = await AlertDialog.show({
-      title: t("picker.enableExtraBillingTitle", { label }),
-      description: t("picker.enableExtraBillingDesc", { label }),
-      actions: [
-        { id: "on", label: t("picker.enable") },
-        { id: "cancel", label: t("common.cancel"), role: "cancel" },
-      ],
-      closeOnEscape: true,
-    });
-    return action === "on";
-  });
+export function withPreferredSpeed(selection: ModelSelection | null, liveOnly = false) {
+  if (!selection) return null;
+  const info = modelInfo(selection, liveOnly);
+  if (!info) return selection;
+  const speed = savedSpeed(selection.provider, info);
+  return selection.speed === speed ? selection : { ...selection, speed };
 }
 
 /** Another model of a provider: effort follows settings overrides, per-provider memory and cross-provider inheritance; speed/cyber fit target. */
@@ -287,7 +259,8 @@ export function withModel(
   const previewEffort = commitPreviewEffort(preview?.effort, next, targetDefault);
   const effort = previewEffort ?? switched.effort;
   const effortInherited = previewEffort !== undefined ? false : switched.effortInherited;
-  let speed = carried.speed;
+  let speed =
+    (s.provider === provider && s.model === model) || independentEffort ? carried.speed : savedSpeed(provider, next);
   if (
     preview?.speed !== undefined &&
     (preview.speed === null || next.speeds.some((x) => x.id === preview.speed && x.available !== false))
@@ -311,7 +284,7 @@ export function withModel(
 /** Asks once before turning on an extra-billing speed tier; `false` when the user declined. */
 async function confirmSpeed(s: ModelSelection, speed: string | null, liveOnly = false): Promise<boolean> {
   const tier = speed ? modelInfo(s, liveOnly)?.speeds.find((x) => x.id === speed) : null;
-  return !tier?.extraBilling || (await confirmExtraBilling(tier.label));
+  return !tier?.extraBilling || tier.available === false || (await confirmExtraBilling(s.provider, tier));
 }
 
 /** Another speed tier (`null`: standard); a tier billed extra asks first. `null` when declined or the model changed. */
@@ -385,7 +358,7 @@ function PickerTrigger(props: {
   open?: boolean;
   provider?: ProviderId;
   icon?: IconName;
-  /** Right before the text: a model's speed tier (`SPEED_ICONS`). */
+  /** Right before the text: a model's speed tier. */
   badge?: IconName | null;
   /** Model catalog still loading on first launch: show pulsing placeholder bars until the name arrives. */
   loading?: boolean;
@@ -758,57 +731,6 @@ function EffortSlider(props: {
   );
 }
 
-/** Standard and the model's other speed tiers side by side (`Fast Mode`). */
-function FastModeRow(props: { model: ModelInfo; speed: string | null; onChoose: (speed: string | null) => void }) {
-  const tiers = () => [
-    {
-      id: null as string | null,
-      label: t("picker.standard"),
-      available: true,
-      reason: undefined as string | undefined,
-    },
-    ...props.model.speeds.map((s) => ({
-      id: s.id as string | null,
-      label: s.label,
-      available: s.available !== false,
-      reason: s.available === false ? speedUnavailableReason(s.disabledReason) : undefined,
-    })),
-  ];
-  return (
-    <View class="flex-row items-center gap-2 px-2.5 py-1">
-      <View class="flex-1 flex-row items-center gap-1.5">
-        <Icon name="bolt" size={12} class={props.speed ? "text-primary" : "text-muted-foreground"} />
-        <Text class="text-[13px] text-popover-foreground">Fast Mode</Text>
-      </View>
-      <View class={SURFACE.segmentTrack}>
-        <Each of={tiers()}>
-          {(tier) => (
-            <Button
-              accessibilityLabel={
-                tier().reason
-                  ? t("picker.speedOptionWithReason", { label: tier().label, reason: tier().reason! })
-                  : tier().label
-              }
-              role="radio"
-              selected={props.speed === tier().id}
-              disabled={!tier().available}
-              tooltip={tier().reason ? <TooltipText text={tier().reason!} /> : undefined}
-              onPress={() => props.onChoose(tier().id)}
-              class={`${SURFACE.segmentItem} px-2 py-1 disabled:opacity-40 ${props.speed === tier().id ? "bg-control-active shadow-sm" : "hover:bg-accent"}`}
-            >
-              <Text
-                class={`text-xs ${props.speed === tier().id ? "font-medium text-foreground" : "text-muted-foreground"}`}
-              >
-                {tier().label}
-              </Text>
-            </Button>
-          )}
-        </Each>
-      </View>
-    </View>
-  );
-}
-
 /** Cyber access program selector (shown only when the model offers more than one tier). */
 function CyberRow(props: {
   programs: readonly string[];
@@ -882,6 +804,7 @@ function ModelList(props: { scrollPanel: boolean; children: JSX.Element }) {
 
 const newPickerSession = () => ({
   previewEfforts: signal<Readonly<Record<string, Effort>>>({}),
+  // Temporary intent for this tab. Validate against the final model before saving its preference.
   previewSpeeds: signal<Readonly<Record<string, string | null>>>({}),
   previewCybers: signal<Readonly<Record<string, string>>>({}),
 });
@@ -970,7 +893,7 @@ export function ModelPicker(props: {
     if (!tab || tab === FAVORITES_TAB) return null;
     return pickerProviders().find((s) => s.provider === tab) ?? null;
   };
-  const chooseModel = (provider: ProviderId, model: string) => {
+  const chooseModel = async (provider: ProviderId, model: string) => {
     const efforts = untracked(requestedSession.previewEfforts);
     const speeds = untracked(requestedSession.previewSpeeds);
     const cybers = untracked(requestedSession.previewCybers);
@@ -986,12 +909,19 @@ export function ModelPicker(props: {
             ...(allowCyber && Object.hasOwn(cybers, provider) ? { cyber: cybers[provider] } : {}),
           }
         : undefined;
+    if (preview?.speed) {
+      const selection = { ...props.selection, provider, model };
+      const epoch = scopeEpoch;
+      if (!(await confirmSpeed(selection, preview.speed, liveOnly())) || disposed || epoch !== scopeEpoch) return;
+    }
+    let appliedPreview = false;
     let backfill: { provider: ProviderId; effort: Effort } | null = null;
     void enqueue((current) => {
       const next = withModel(current, provider, model, liveOnly(), preview, {
         independentEffort: props.independentEffort,
       });
       if (next) {
+        appliedPreview = preview?.speed === next.speed;
         if (!props.independentEffort) {
           const snapshots = liveOnly() ? liveActiveProviders() : activeProviders();
           const entry = snapshots.find((p) => p.provider === provider)?.models?.find((m) => m.id === model);
@@ -1017,6 +947,9 @@ export function ModelPicker(props: {
       }
       return next;
     }).then((status) => {
+      if (status === "applied" && appliedPreview && preview?.speed !== undefined && !props.independentEffort) {
+        void rememberSpeed(provider, model, preview.speed);
+      }
       if (status === "applied" && backfill && !props.independentEffort) {
         rememberProviderEffortIfMissing(backfill.provider, backfill.effort);
       }
@@ -1060,13 +993,14 @@ export function ModelPicker(props: {
         return null;
       }
       return speed === current.speed ? null : { ...current, speed };
+    }).then((status) => {
+      if (status === "applied" && !props.independentEffort) void rememberSpeed(started.provider, started.model, speed);
     });
   };
-  const choosePreviewSpeed = async (provider: ProviderId, model: ModelInfo, speed: string | null) => {
+  const choosePreviewSpeed = (provider: ProviderId, model: ModelInfo, speed: string | null) => {
     const session = untracked(displayed);
     const tier = speed ? model.speeds.find((x) => x.id === speed) : null;
     if (tier?.available === false) return;
-    if (tier?.extraBilling && !(await confirmExtraBilling(tier.label))) return;
     if (disposed || !untracked(open) || session !== requestedSession) return;
     session.previewSpeeds.set({ ...untracked(session.previewSpeeds), [provider]: speed });
   };
@@ -1145,6 +1079,14 @@ export function ModelPicker(props: {
   };
   const targetCyberPrograms = () => visibleCyberPrograms(panelTarget()?.model.cyberPrograms);
   const hasEffort = () => (panelTarget()?.model.efforts.length ?? 0) > 0;
+  const previewSpeed = (provider: ProviderId, model: ModelInfo) => {
+    const previews = displayed().previewSpeeds();
+    return Object.hasOwn(previews, provider)
+      ? (previews[provider] ?? null)
+      : props.independentEffort
+        ? null
+        : savedSpeed(provider, model);
+  };
   const hasSpeeds = () => (panelTarget()?.model.speeds.length ?? 0) > 0;
   const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
   const hasUltracode = () => {
@@ -1198,7 +1140,7 @@ export function ModelPicker(props: {
             if (!untracked(open)) return;
             const f = untracked(pickerFavorites).find((x) => x.key === i + 1);
             if (!f) return;
-            chooseModel(f.favorite.provider, f.model.id);
+            void chooseModel(f.favorite.provider, f.model.id);
             setOpen(false);
           },
         ]),
@@ -1317,7 +1259,7 @@ export function ModelPicker(props: {
                       radio
                       checked={isCurrent(f().favorite.provider, f().model.id)}
                       onSelect={() => {
-                        chooseModel(f().favorite.provider, f().model.id);
+                        void chooseModel(f().favorite.provider, f().model.id);
                         setOpen(false);
                       }}
                     />
@@ -1374,7 +1316,7 @@ export function ModelPicker(props: {
                                 radio
                                 checked={selected()}
                                 onSelect={() => {
-                                  chooseModel(snapshot().provider, m().id);
+                                  void chooseModel(snapshot().provider, m().id);
                                   setOpen(false);
                                 }}
                                 action={{
@@ -1459,18 +1401,18 @@ export function ModelPicker(props: {
               <PanelDivider />
               <View class="gap-0.5 py-0.5">
                 <If when={hasSpeeds()}>
-                  <FastModeRow
+                  <SpeedRow
                     model={target().model}
                     speed={
                       target().kind === "current"
                         ? props.selection.speed
-                        : (displayed().previewSpeeds()[target().provider] ?? null)
+                        : previewSpeed(target().provider, target().model)
                     }
                     onChoose={(speed) => {
                       const currentTarget = panelTarget();
                       if (!currentTarget) return;
                       if (currentTarget.kind === "preview") {
-                        void choosePreviewSpeed(currentTarget.provider, currentTarget.model, speed);
+                        choosePreviewSpeed(currentTarget.provider, currentTarget.model, speed);
                       } else {
                         void chooseSpeed(speed);
                       }

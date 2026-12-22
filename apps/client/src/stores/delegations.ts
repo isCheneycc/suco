@@ -32,6 +32,22 @@ export function taskSummaryBinding(state: OrchestrationState, task: Task) {
   };
 }
 
+/** Active and completed turns retain their executed tier even after the child changes its next selection. */
+export function taskSelection(state: OrchestrationState, task: Task) {
+  const active = state.activeTurns.get(task.childThreadId);
+  if (active?.taskId === task.id && active.generation === task.generation) return active.model;
+  if (task.resultModel) return task.resultModel;
+  if (task.followupModel) return task.followupModel;
+  if (task.status === "pending_approval") {
+    for (const { request } of state.pendingRequests.get(task.requesterThreadId) ?? []) {
+      if (request.kind === "delegation_approval" && request.taskId === task.id) return request.target;
+    }
+  }
+  if (task.status === "running" && task.generation > 1)
+    return state.threads.get(task.childThreadId)?.model ?? task.target;
+  return task.target;
+}
+
 export type DelegationSort = "newest" | "oldest";
 export type DelegationGrouping = "wave" | "model";
 export type DelegationFilter = "all" | "running" | "failed" | "chatted";
@@ -246,13 +262,13 @@ export function buildDelegationRows(
   >();
   for (const e of entries) {
     const t = e.task;
-    const key = view.grouping === "wave" ? `wave:${t.waveId}` : `model:${t.target.provider}/${t.target.model}`;
+    const selection = view.grouping === "model" ? taskSelection(state, t) : null;
+    const key = selection ? `model:${selection.provider}/${selection.model}` : `wave:${t.waveId}`;
     let group = groups.get(key);
     if (!group) {
-      group =
-        view.grouping === "wave"
-          ? { title: t.waveTitle, provider: null, startedAt: t.waveStartedAt, entries: [] }
-          : { title: modelLabel(t), provider: t.target.provider, startedAt: null, entries: [] };
+      group = selection
+        ? { title: modelLabel(t), provider: selection.provider, startedAt: null, entries: [] }
+        : { title: t.waveTitle, provider: null, startedAt: t.waveStartedAt, entries: [] };
       groups.set(key, group);
     }
     group.entries.push(e);

@@ -71,6 +71,8 @@ import fileMedia12 from "../../assets/icons/ui/12/file-media.svg";
 import fileMedia16 from "../../assets/icons/ui/16/file-media.svg";
 import fileText12 from "../../assets/icons/ui/12/file-text.svg";
 import fileText16 from "../../assets/icons/ui/16/file-text.svg";
+import finder12 from "../../assets/icons/ui/12/finder.svg";
+import finder16 from "../../assets/icons/ui/16/finder.svg";
 import folder12 from "../../assets/icons/ui/12/folder.svg";
 import folder16 from "../../assets/icons/ui/16/folder.svg";
 import folderOpen12 from "../../assets/icons/ui/12/folder-open.svg";
@@ -101,7 +103,9 @@ import keyboard12 from "../../assets/icons/ui/12/keyboard.svg";
 import keyboard16 from "../../assets/icons/ui/16/keyboard.svg";
 import laptop12 from "../../assets/icons/ui/12/laptop.svg";
 import laptop16 from "../../assets/icons/ui/16/laptop.svg";
+import cube12 from "../../assets/icons/ui/12/cube.svg";
 import list12 from "../../assets/icons/ui/12/list.svg";
+import cube16 from "../../assets/icons/ui/16/cube.svg";
 import list16 from "../../assets/icons/ui/16/list.svg";
 import lock12 from "../../assets/icons/ui/12/lock.svg";
 import lock16 from "../../assets/icons/ui/16/lock.svg";
@@ -215,6 +219,7 @@ const ICONS_12 = {
   fileJson: fileJson12,
   fileMedia: fileMedia12,
   fileText: fileText12,
+  finder: finder12,
   folder: folder12,
   folderOpen: folderOpen12,
   folderPlus: folderPlus12,
@@ -230,6 +235,7 @@ const ICONS_12 = {
   juiceReady: juiceReady12,
   keyboard: keyboard12,
   laptop: laptop12,
+  cube: cube12,
   list: list12,
   lock: lock12,
   maximize: maximize12,
@@ -306,6 +312,7 @@ const ICONS_16 = {
   fileJson: fileJson16,
   fileMedia: fileMedia16,
   fileText: fileText16,
+  finder: finder16,
   folder: folder16,
   folderOpen: folderOpen16,
   folderPlus: folderPlus16,
@@ -321,6 +328,7 @@ const ICONS_16 = {
   juiceReady: juiceReady16,
   keyboard: keyboard16,
   laptop: laptop16,
+  cube: cube16,
   list: list16,
   lock: lock16,
   maximize: maximize16,

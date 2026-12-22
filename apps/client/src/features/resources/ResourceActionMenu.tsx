@@ -8,7 +8,7 @@ import { rowTarget, type WorkspaceSource } from "./registry.ts";
 import type { ResolvedResourceAction } from "./registry.ts";
 
 const icons = {
-  folder: "folder",
+  folder: "finder",
   external: "openExternal",
   editor: "edit",
   copy: "copy",
@@ -36,6 +36,7 @@ export function ResourceActionMenu(props: {
 }) {
   const busy = signal(false);
   const preview = () => props.surface === "image_preview" || props.surface === "tool_image";
+  const messageFile = () => props.surface === "message_file";
   const target = (): ResourceTarget => ({
     ref: props.resource,
     surface: props.surface,
@@ -58,8 +59,14 @@ export function ResourceActionMenu(props: {
       placement={preview() ? "top" : "bottom"}
       open={props.open}
       onOpenChange={props.onOpenChange}
-      class={preview() ? "text-white hover:bg-white/15 hover:text-white" : undefined}
-      openClass={preview() ? "bg-white/15 text-white" : undefined}
+      class={
+        preview()
+          ? "text-white hover:bg-white/15 hover:text-white"
+          : messageFile()
+            ? "hover:bg-transparent selected:bg-transparent"
+            : undefined
+      }
+      openClass={preview() ? "bg-white/15 text-white" : messageFile() ? "text-foreground" : undefined}
     >
       <Each of={actionsFor(target())} key={(action) => action.id}>
         {(action) => (

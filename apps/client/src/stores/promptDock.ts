@@ -148,6 +148,15 @@ function toolApprovalSummary(request: Extract<RuntimeRequest, { kind: "tool_appr
   }
 }
 
+export function delegationApprovalTitle(request: Extract<RuntimeRequest, { kind: "delegation_approval" }>): string {
+  if (request.extraBillingSpeed) {
+    return request.permissionMode === request.requesterMode
+      ? tr("dock.delegationBillingTitle")
+      : tr("dock.delegationPermissionBillingTitle");
+  }
+  return request.followup ? tr("dock.delegationFollowupTitle") : tr("dock.delegationTitle");
+}
+
 /** Concise high-visibility summary rendered when the user temporarily collapses a Layer 4 dock card. */
 export function promptCollapsedSummary(
   record: Pick<RuntimeRequestRecord, "request">,
@@ -166,7 +175,7 @@ export function promptCollapsedSummary(
     case "plan_approval":
       return { tone: "warning", badge: tr("dock.collapsedBadge.approval"), title: tr("dock.confirmPlanTitle") };
     case "delegation_approval": {
-      const base = req.followup ? tr("dock.delegationFollowupTitle") : tr("dock.delegationTitle");
+      const base = delegationApprovalTitle(req);
       const detail = req.title.trim();
       return {
         tone: "warning",

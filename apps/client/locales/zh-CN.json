@@ -1,6 +1,7 @@
 {
   "common": {
     "ok": "好",
+    "done": "完成",
     "cancel": "取消",
     "close": "关闭",
     "clear": "清除",
@@ -32,6 +33,7 @@
   },
   "menu": {
     "checkUpdates": "检查更新…",
+    "releaseNotes": "更新日志…",
     "settings": "设置…",
     "file": "文件",
     "newSession": "新对话",
@@ -149,10 +151,21 @@
     }
   },
   "home": {
-    "greetingMorning": "早上好",
-    "greetingNoon": "中午好",
-    "greetingAfternoon": "下午好",
-    "greetingEvening": "晚上好",
+    "greetingMorning": "早上好，",
+    "greetingNoon": "中午好，",
+    "greetingAfternoon": "下午好，",
+    "greetingEvening": "晚上好，",
+    "encouragement": {
+      "capable": "你能做到的，远比想象中更多。",
+      "surprise": "也许你会给自己一个惊喜。",
+      "worthMaking": "有些想法，值得成为现实。",
+      "nextIdea": "你的下一个想法，值得期待。",
+      "together": "大胆想，我们一起做。",
+      "today": "今天，让想法成为现实。",
+      "more": "我们能做的，远不止这些。",
+      "imagination": "想象之外，亦是之内。",
+      "possible": "一切皆有可能。"
+    },
     "recent": "最近"
   },
   "projects": {
@@ -288,6 +301,7 @@
     "actionAppearanceSystem": "外观跟随系统",
     "actionAppearanceLight": "浅色外观",
     "actionAppearanceDark": "深色外观",
+    "actionReleaseNotes": "查看更新日志",
     "settingsDataLabel": "数据与隐私"
   },
   "shortcuts": {
@@ -711,10 +725,10 @@
         "one": "显示 %{visible} / %{total} 个模型",
         "other": "显示 %{visible} / %{total} 个模型"
       },
-      "hiddenNote": "隐藏后，已有对话仍可使用该模型，推理强度设置也会保留。",
+      "hiddenNote": "隐藏后，已有对话仍可使用该模型，推理强度和速度偏好也会保留。",
       "columnModel": "模型",
       "columnEffort": "推理强度",
-      "columnShowInPicker": "在模型选择器中显示",
+      "columnShowInPicker": "显示",
       "showInPickerA11y": "在模型选择器中显示 %{name}",
       "effortUnsupported": "不支持",
       "effortFooterHint": "新对话、@ 提及和委派未指定推理强度时，优先使用单个模型的设置。"
@@ -803,6 +817,7 @@
       "copyVersion": "复制版本信息",
       "versionCopied": "已复制版本信息",
       "versionCopyFailed": "复制失败：%{error}",
+      "releaseNotes": "更新日志",
       "checkUpdates": "检查更新…",
       "autoUpdate": "自动更新",
       "autoUpdateHint": "发现新版本时在后台下载，退出 Suco 时安装",
@@ -831,10 +846,10 @@
     "upToDateTitle": "已是最新版本",
     "upToDateDesc": "Suco %{version} 是当前最新版本。",
     "checkFailedTitle": "检查更新失败",
-    "restartHint": "重启 Suco 即可完成安装，也可以在退出时安装。",
+    "restartFallback": "重启 Suco 即可完成安装。",
     "runningTurnsWarning": {
-      "one": "当前有 %{count} 个会话正在运行，立即重启会中断这些任务。",
-      "other": "当前有 %{count} 个会话正在运行，立即重启会中断这些任务。"
+      "one": "重启将中断 %{count} 个正在运行的会话。",
+      "other": "重启将中断 %{count} 个正在运行的会话。"
     },
     "availableTitle": "发现新版本",
     "skipVersion": "跳过这个版本",
@@ -849,16 +864,17 @@
     "downloadFailedTitle": "下载失败",
     "downloadFailedDesc": "Suco %{version} 没有下载完成。",
     "downloadedTitle": "Suco %{version} 已下载",
-    "installOnQuit": "退出时安装",
     "installAndRestart": "立即重启安装",
     "installFailed": "安装失败",
-    "queuedTitle": "Suco %{version} 将在退出时安装",
-    "queuedDesc": "下次打开 Suco 就是新版本。",
+    "releaseNotesTitle": "Suco %{version} 更新内容",
+    "allReleases": "全部版本",
+    "updatedToast": "已更新至 %{version}",
+    "viewNotes": "查看",
     "autoInstallChoice": "以后自动下载并安装更新",
     "prefsUnsaved": "更新设置没有保存：%{error}",
     "openDownloadNoApp": "打不开下载页面：没有可以打开它的应用",
     "openDownloadFailed": "打不开下载页面：%{error}",
-    "devPreviewNotes": "预览发布说明：用于验证侧栏果汁杯更新状态与重启提醒弹窗。",
+    "devPreviewNotes": "## 新增\n- 输入框里的文字和附件可以一起暂存，稍后接着写。\n- 在「设置 › 模型」中集中管理各提供方的模型。\n\n## 改进\n- 侧栏会话分批显示，点「显示更多」可展开较早的会话。\n\n## 修复\n- 修复了时间线中操作步骤与对应消息错位的问题。\n- 切换会话时，回滚按钮不再短暂闪现。",
     "tooltipAvailable": "发现 Suco %{version}，点击下载更新",
     "tooltipDownloadingPercent": "正在下载 Suco %{version}（%{percent}%）",
     "tooltipDownloadingMb": "正在下载 Suco %{version}（已下载 %{mb} MB）",
@@ -1821,6 +1837,8 @@
   "picker": {
     "standard": "标准",
     "default": "默认",
+    "speed": "速度",
+    "speedForModel": "%{name} 的速度",
     "speedUnavailable": {
       "extra_usage_disabled": "未开启额外用量",
       "fast_mode_disabled": "当前账号未开通",
@@ -2047,6 +2065,10 @@
     "collapseTaskText": "收起任务全文",
     "expandTaskText": "展开任务全文",
     "expandFull": "展开全文",
+    "delegationPermissionBillingTitle": "确认委派权限与额外计费",
+    "delegationBillingTitle": "确认委派额外计费",
+    "followupBillingDetail": "本次追加任务将使用 %{label}，按用量额外计费。子会话的速度设置保持不变。",
+    "delegationBillingDetail": "子会话将开启 %{label}，按用量额外计费。后续追加任务沿用子会话的速度设置。",
     "delegationFollowupTitle": "追加委派申请更高权限",
     "delegationTitle": "委派申请更高权限",
     "permissionFrom": "权限：%{mode}",

@@ -1,6 +1,13 @@
 // Settings › Models: per-provider default reasoning effort, per-model effort overrides, and
 // per-model "Show in Model Picker" visibility toggles (persisted in suco.ui; hiding never disables models).
-import { effortOverrideKey, type Effort, type ModelInfo, type ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import {
+  preferredSpeed,
+  effortOverrideKey,
+  type Effort,
+  type ModelInfo,
+  type ProviderId,
+  type ProviderSnapshot,
+} from "@suco/protocol";
 import { signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Button, Chevron, Choice, RADIUS, Toggle } from "../../components/index.ts";
@@ -21,13 +28,14 @@ import { orchestration, providers } from "../../stores/host.ts";
 import { enabledProviders, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { hiddenModels, setModelVisible } from "../../stores/ui.ts";
+import { confirmExtraBilling, rememberSpeed, SpeedChoice } from "../session/SpeedControl.tsx";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
 import { ProviderHeading, ProviderPageHeading } from "./ProviderHeadings.tsx";
 import { openSettings, updateSettings } from "./actions.ts";
 
 const settings = () => orchestration().settings;
 const readEffortOverrides = () => settings().effortOverrides;
-const stackModelRows = () => windowSize().width < 700;
+const stackModelRows = () => windowSize().width < 820;
 
 const unsaved = (error: unknown): void => {
   showToast(t("settings.unsaved", { error: error instanceof Error ? error.message : String(error) }), {
@@ -93,7 +101,15 @@ function SavedEffort(props: { provider: ProviderId; orphan?: boolean }) {
   );
 }
 
-function ModelRow(props: { provider: ProviderId; model: ModelInfo }) {
+function ModelRow(props: { provider: ProviderId; model: ModelInfo; showSpeed: boolean }) {
+  const chooseSpeed = async (speed: string | null) => {
+    const model = props.model;
+    const provider = props.provider;
+    const tier = model.speeds.find((option) => option.id === speed);
+    if (tier?.extraBilling && !(await confirmExtraBilling(provider, tier))) return;
+    if (speed && !props.model.speeds.some((option) => option.id === speed && option.available !== false)) return;
+    await rememberSpeed(provider, model.id, speed);
+  };
   const key = () => effortOverrideKey(props.provider, props.model.id);
   const current = () => readEffortOverrides()[key()] ?? null;
   const visible = () => !isModelHidden(hiddenModels(), props.provider, props.model.id);
@@ -148,7 +164,18 @@ function ModelRow(props: { provider: ProviderId; model: ModelInfo }) {
             />
           </If>
         </View>
-        <View class={stackModelRows() ? "shrink-0 flex-row justify-end" : "w-[128px] shrink-0 flex-row justify-end"}>
+        <If when={props.showSpeed}>
+          <View class={stackModelRows() ? "min-w-0 flex-1" : "w-36 shrink-0"}>
+            <If when={props.model.speeds.length > 0} else={<Text class={`${uiText("xs")} text-faint`}>—</Text>}>
+              <SpeedChoice
+                model={props.model}
+                speed={preferredSpeed(settings(), props.provider, props.model.id)}
+                onChoose={(speed) => void chooseSpeed(speed)}
+              />
+            </If>
+          </View>
+        </If>
+        <View class="w-10 shrink-0 flex-row justify-end">
           <Toggle
             label={t("settings.models.showInPickerA11y", { name: props.model.label })}
             checked={visible()}
@@ -173,6 +200,7 @@ function ProviderModelsSection(props: { snapshot: ProviderSnapshot }) {
     (ready() && props.snapshot.models === null && props.snapshot.discoveryError === null);
   const loaded = () => ready() && props.snapshot.models !== null && props.snapshot.discoveryError === null;
   const allModels = () => props.snapshot.models ?? [];
+  const showSpeed = () => allModels().some((m) => m.speeds.length > 0);
   const effortModels = () => allModels().filter((m) => m.efforts.length > 0);
   const visibleCount = () => countVisibleModels(allModels(), provider(), hiddenModels());
   const efforts = () => providerSupportedEfforts(effortModels(), current());
@@ -254,7 +282,10 @@ function ProviderModelsSection(props: { snapshot: ProviderSnapshot }) {
                     <Text class={`w-40 shrink-0 ${uiText("xs")} text-muted-foreground`}>
                       {t("settings.models.columnEffort")}
                     </Text>
-                    <Text class={`w-[128px] shrink-0 text-right ${uiText("xs")} text-muted-foreground`}>
+                    <If when={showSpeed()}>
+                      <Text class={`w-36 shrink-0 ${uiText("xs")} text-muted-foreground`}>{t("picker.speed")}</Text>
+                    </If>
+                    <Text class={`w-10 shrink-0 text-right ${uiText("xs")} text-muted-foreground`}>
                       {t("settings.models.columnShowInPicker")}
                     </Text>
                   </View>
@@ -262,7 +293,7 @@ function ProviderModelsSection(props: { snapshot: ProviderSnapshot }) {
                 <View class="overflow-hidden">
                   <View class="-mt-px">
                     <Each of={allModels()} key={(m) => m.id}>
-                      {(model) => <ModelRow provider={provider()} model={model()} />}
+                      {(model) => <ModelRow provider={provider()} model={model()} showSpeed={showSpeed()} />}
                     </Each>
                     <Each of={unlisted()} key={(entry) => entry.key}>
                       {(entry) => (

@@ -1,6 +1,6 @@
 // The new-conversation page: greeting, the composer that starts a conversation, recent sessions.
 import { uiText } from "../../platform/fonts.ts";
-import { t } from "../../platform/i18n.ts";
+import { activeLocale, t } from "../../platform/i18n.ts";
 import { computed, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, SucoMark } from "../../components/index.ts";
@@ -8,19 +8,12 @@ import { prefetchConversation } from "../../stores/conversations.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { needsHomeProviderConnect } from "../../stores/onboarding.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
-import { conversationWidthClass, openThread, rowDensity } from "../../stores/ui.ts";
+import { conversationWidthClass, homeGreeting, openThread, rowDensity } from "../../stores/ui.ts";
 import { openOnboardingConnect } from "../onboarding/actions.ts";
 import { Composer } from "../session/Composer.tsx";
 import { relativeTime } from "./time.ts";
 
 const RECENT = 5;
-
-function greeting(hour: number) {
-  if (hour < 11) return t("home.greetingMorning");
-  if (hour < 14) return t("home.greetingNoon");
-  if (hour < 18) return t("home.greetingAfternoon");
-  return t("home.greetingEvening");
-}
 
 const recent = computed(() =>
   [...orchestration().threads.values()]
@@ -37,10 +30,28 @@ export function HomeView() {
   return (
     <View class="flex-1 items-center justify-center pb-16">
       <View class={`w-full ${conversationWidthClass()} gap-8`}>
-        <View class="flex-row items-center justify-center gap-3.5 px-6">
-          <SucoMark height={34} />
-          <Text class={`${uiText(38)} text-foreground`}>{greeting(new Date().getHours())}</Text>
-        </View>
+        <If
+          when={activeLocale() === "en"}
+          else={
+            <View class="flex-row items-center justify-center gap-3.5 px-6">
+              <SucoMark height={30} />
+              {/* Keep both clauses in one text run so the first comma retains its full advance. */}
+              <Text class={`min-w-0 shrink text-center ${uiText(34)} text-foreground`}>
+                {t(homeGreeting().greeting) + t(homeGreeting().message)}
+              </Text>
+            </View>
+          }
+        >
+          <View class="flex-row flex-wrap items-center justify-center gap-y-1 gap-x-2 px-6">
+            <View class="flex-row items-center gap-3.5">
+              <SucoMark height={34} />
+              <Text class={`${uiText(38)} text-foreground`}>{t(homeGreeting().greeting)}</Text>
+            </View>
+            <Text class={`min-w-0 shrink text-center ${uiText(28, 300)} text-muted-foreground`}>
+              {t(homeGreeting().message)}
+            </Text>
+          </View>
+        </If>
         <View class="gap-3">
           <If when={showConnectBanner()}>
             <View class="px-6">
