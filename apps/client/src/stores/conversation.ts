@@ -1,9 +1,4 @@
-import { resourceName } from "@suco/protocol/client";
-// One thread's conversation as the session view shows it: the turns, items and requests of the history
-// pages loaded so far, kept current by the orchestration events after the page's sequence, plus the rows the
-// message list renders. Pure (no NSH imports) so node:test can cover it.
 import {
-  type ResourceRef,
   type Item,
   type LiveItem,
   MAX_CLIENT_FRAME_BYTES,
@@ -13,8 +8,8 @@ import {
   type QueueEntry,
   QUEUE_RESTORE_MAX,
   type QueueRestoreEntry,
+  type ResourceRef,
   type RuntimeRequestRecord,
-  shownText,
   type Task,
   type ThreadHistory,
   type ToolCall,
@@ -23,10 +18,44 @@ import {
   type UnknownEvent,
 } from "@suco/protocol/client";
 import type { LiveEpisodeActivity } from "./liveActivity.ts";
-import { displayCommand, toolLabel } from "./toolDisplay.ts";
-import { isPendingBlockingRequest, requestPendingSurface, requestSearchableText } from "./requestSpecs.ts";
+import { isPendingBlockingRequest, requestPendingSurface } from "./requestSpecs.ts";
+import {
+  CODE_FOLD_LINES,
+  codeBlockKey,
+  EPISODE_CHECKLIST_REVEAL_KEY,
+  EPISODE_DELEGATION_PREVIEW_LIMIT,
+  findEpisodeMatchKey,
+  findRows,
+  type FindVisibility,
+  liveReasoningLabel,
+  type MarkdownSegment,
+  orderEpisodeDelegations,
+  reasoningPreview,
+  rowContainsKey,
+  rowSearchableText,
+  sameModel,
+  scanMarkdownFences,
+  visibleEpisodeDelegations,
+} from "./rowSpecs.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
-import { tr, trPlural } from "./i18n.ts";
+
+export {
+  CODE_FOLD_LINES,
+  codeBlockKey,
+  EPISODE_CHECKLIST_REVEAL_KEY,
+  EPISODE_DELEGATION_PREVIEW_LIMIT,
+  findEpisodeMatchKey,
+  findRows,
+  type FindVisibility,
+  liveReasoningLabel,
+  type MarkdownSegment,
+  orderEpisodeDelegations,
+  reasoningPreview,
+  rowContainsKey,
+  sameModel,
+  scanMarkdownFences,
+  visibleEpisodeDelegations,
+};
 
 export interface ConversationState {
   readonly threadId: string;
@@ -290,49 +319,6 @@ export interface EpisodeDelegation {
   readonly superseded?: boolean;
   /** Number of non-failed `task_followup` / `task_continue` calls targeting this task within this episode. */
   readonly followups: number;
-}
-
-/** Maximum delegations shown before collapsing the remainder behind `另有 N 个委派`. */
-export const EPISODE_DELEGATION_PREVIEW_LIMIT = 3;
-
-function episodeDelegationPriority(entry: EpisodeDelegation): number {
-  if (entry.superseded) return 2;
-  switch (entry.task.status) {
-    case "failed":
-    case "pending_approval":
-    case "denied":
-    case "interrupted":
-      return 0;
-    case "running":
-      return 1;
-    case "completed":
-    case "cancelled":
-      return 2;
-  }
-}
-
-/**
- * Orders an episode's delegations when overflowing `EPISODE_DELEGATION_PREVIEW_LIMIT` so attention-needed and running
- * tasks surface first while preserving chronological order within each tier. Keeps pure chronological order when all
- * delegations already fit within the preview limit.
- */
-export function orderEpisodeDelegations(delegations: readonly EpisodeDelegation[]): readonly EpisodeDelegation[] {
-  if (delegations.length <= EPISODE_DELEGATION_PREVIEW_LIMIT) return delegations;
-  return delegations
-    .map((entry, index) => ({ entry, index, priority: episodeDelegationPriority(entry) }))
-    .toSorted((a, b) => a.priority - b.priority || a.index - b.index)
-    .map((item) => item.entry);
-}
-
-/** Delegations currently visible outside the episode fold, respecting the `> 3` overflow toggle. */
-export function visibleEpisodeDelegations(
-  delegations: readonly EpisodeDelegation[],
-  expanded: boolean,
-): readonly EpisodeDelegation[] {
-  const ordered = orderEpisodeDelegations(delegations);
-  return !expanded && ordered.length > EPISODE_DELEGATION_PREVIEW_LIMIT
-    ? ordered.slice(0, EPISODE_DELEGATION_PREVIEW_LIMIT)
-    : ordered;
 }
 
 /** What the message list shows, oldest first. Keys stay the same when a streaming item is recorded. */
@@ -701,7 +687,10 @@ export function conversationRows(
     // Recorded empty when it started: its live text until the full text is recorded. One cut off before its text
     // came (a Host restart) has nothing to show.
     if (item.kind !== "user_message") flushHeader();
-    if ((item.kind === "assistant_message" || item.kind === "reasoning") && item.text === "") {
+    if (
+      (item.kind === "assistant_message" && !hasAssistantContent(item)) ||
+      (item.kind === "reasoning" && item.text === "")
+    ) {
       const text = streaming.get(item.id);
       if (text) rows.push({ kind: "live", key: item.id, live: text });
       continue;
@@ -725,6 +714,16 @@ export function conversationRows(
     for (const item of items) rows.push({ kind: "live", key: item.itemId, live: item });
   }
   return rows;
+}
+
+/** True when a recorded `assistant_message` holds any displayable text or structured `blocks` (R2-M1). */
+export function hasAssistantContent(item: Extract<Item, { kind: "assistant_message" }>): boolean {
+  return item.text !== "" || (item.blocks?.length ?? 0) > 0;
+}
+
+/** True when a recorded `assistant_message` holds non-whitespace text or structured `blocks` (R2-M1). */
+export function hasSubstantiveAssistantContent(item: Extract<Item, { kind: "assistant_message" }>): boolean {
+  return item.text.trim() !== "" || (item.blocks?.length ?? 0) > 0;
 }
 
 /**
@@ -812,509 +811,9 @@ function conversationOf(turn: Turn): string {
   return turn.guest ? `guest:${turn.guest.model.provider}/${turn.guest.model.model}` : "own";
 }
 
-/** Same provider and model; effort and speed changes are not a switch. */
-export function sameModel(a: ModelSelection, b: ModelSelection): boolean {
-  return a.provider === b.provider && a.model === b.model;
-}
-
-/** Strips leading Markdown headings/lists/quotes and inline bold/italic/code markers from a single reasoning line. */
-function cleanReasoningLine(raw: string): string {
-  let line = raw.trim();
-  if (line === "") return "";
-  // Pure code fences, thematic breaks, or punctuation-only lines carry no summary meaning.
-  if (/^[\s`~*#\-_=|>]+$/.test(line)) return "";
-  // Strip repeated leading heading / quote / bullet / numbered-list markers.
-  let prev = "";
-  while (line !== prev) {
-    prev = line;
-    line = line
-      .replace(/^#{1,6}\s+/, "")
-      .replace(/^>\s*/, "")
-      .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
-      .trim();
-  }
-  // Unwrap inline bold, italic, and code spans.
-  line = line
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1");
-  // Strip unmatched leading/trailing emphasis or heading characters (common while streaming).
-  line = line.replace(/^[*_#`~-]+\s*/, "").replace(/\s*[*_#`~]+$/, "");
-  line = line.replace(/\s+/g, " ").trim();
-  if (/^[\s`~*#\-_=|>]+$/.test(line)) return "";
-  return line;
-}
-
-function latestReasoningLine(text: string): string | null {
-  const lines = text.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const cleaned = cleanReasoningLine(lines[i]!);
-    if (cleaned !== "") return cleaned;
-  }
-  return null;
-}
-
-/**
- * Single-line summary for `Reasoning`:
- * - `streaming`: latest meaningful non-empty line (or `"正在思考…"` before any text arrives)
- * - settled: first meaningful non-empty line (or `"思考过程"` when empty)
- */
-export function reasoningPreview(text: string, streaming = false): string {
-  if (streaming) return latestReasoningLine(text) ?? tr("conversation.thinkingEllipsis");
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const cleaned = cleanReasoningLine(lines[i]!);
-    if (cleaned !== "") return cleaned;
-  }
-  return tr("conversation.reasoningProcess");
-}
-
-/** Single-line live activity label while reasoning streams: `思考：<latest non-empty line>` or `正在思考`. */
-export function liveReasoningLabel(text: string): string {
-  const line = latestReasoningLine(text);
-  return line === null ? tr("conversation.thinking") : tr("conversation.thinkingWithLine", { line });
-}
-
-/** Longer code blocks show their first lines until expanded (`CodeBlock`, `Message.tsx`). */
-export const CODE_FOLD_LINES = 50;
-
-/** A short hash of a text (FNV-1a), to tell code blocks apart without keeping their text twice. */
-function hashCode(text: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return (h >>> 0).toString(36);
-}
-
-/**
- * A code block's key in a message: which message, and the block's language and code (two blocks the same in one
- * message open together; no others do). Shared by `CodeBlock` (`Message.tsx`) and `⌘F` visibility filtering.
- */
-export const codeBlockKey = (owner: string, block: { language?: string; code: string }): string =>
-  `code:${owner}:${block.language ?? ""}:${block.code.length}:${hashCode(block.code)}`;
-
-/** Which collapsible regions and inner items are currently expanded (`⌘F` searches only visible text). */
-export interface FindVisibility {
-  isEpisodeOpen?: (episodeId: string, innerKeys: readonly string[]) => boolean;
-  /** Whether a delegation wave's `> 3` overflow list is expanded (`false` when omitted). */
-  isEpisodeDelegationsOpen?: (groupId: string) => boolean;
-  isToolsOpen?: (rowKeys: readonly string[]) => boolean;
-  isToolOpen?: (itemId: string) => boolean;
-  isReasoningOpen?: (itemId: string) => boolean;
-  isCodeBlockOpen?: (key: string) => boolean;
-  /** Standalone `DelegationBlock` cards default to open until folded (`true` when omitted). */
-  isDelegationOpen?: (taskId: string) => boolean;
-  /** Standalone `checklistSnapshot` rows default to collapsed (`false` when omitted). */
-  isChecklistSnapshotOpen?: (turnId: string) => boolean;
-}
-
-type ContainerFrame = { kind: "quote" } | { kind: "list"; indent: number };
-
-interface OpenFence {
-  depth: number;
-  fenceChar: "`" | "~";
-  fenceLen: number;
-  fenceIndent: number;
-  language: string | undefined;
-  rawLines: string[];
-  body: string[];
-}
-
-export type MarkdownSegment =
-  | { kind: "text"; raw: string }
-  | { kind: "fence"; rawLines: readonly string[]; language: string | undefined; body: readonly string[] };
-
-/** Strips up to `maxCols` leading indentation columns (4-column tab stops per CommonMark §2.2). */
-function stripIndentColumns(line: string, maxCols: number): { consumed: number; rest: string } {
-  let col = 0;
-  let idx = 0;
-  while (idx < line.length && col < maxCols) {
-    const ch = line[idx]!;
-    if (ch === " ") {
-      col += 1;
-      idx += 1;
-    } else if (ch === "\t") {
-      const tabWidth = 4 - (col % 4);
-      if (col + tabWidth > maxCols) {
-        const remaining = col + tabWidth - maxCols;
-        return { consumed: maxCols, rest: " ".repeat(remaining) + line.slice(idx + 1) };
-      }
-      col += tabWidth;
-      idx += 1;
-    } else {
-      break;
-    }
-  }
-  return { consumed: col, rest: line.slice(idx) };
-}
-
-/** Matches a blockquote marker (`0..3` spaces, `>`, optional 1 column of space/tab) per CommonMark §5.1. */
-function matchQuoteMarker(line: string): string | null {
-  const lead = stripIndentColumns(line, 3);
-  if (!lead.rest.startsWith(">")) return null;
-  const after = lead.rest.slice(1);
-  if (after.startsWith(" ")) return after.slice(1);
-  if (after.startsWith("\t")) {
-    // Tab after `>` expands to the next 4-col stop; `>` consumes 1 of those columns (at col = lead.consumed + 1).
-    const tabWidth = 4 - ((lead.consumed + 1) % 4);
-    return " ".repeat(Math.max(0, tabWidth - 1)) + after.slice(1);
-  }
-  return after;
-}
-
-/** Whether `line` is a CommonMark thematic break (`---`, `***`, `___`) rather than a list item. */
-function isThematicBreak(line: string): boolean {
-  const lead = stripIndentColumns(line, 3);
-  return /^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(lead.rest);
-}
-
-/** Matches a CommonMark list item marker (`-`, `*`, `+`, or `1.`/`1)`) and computes its content indent. */
-function matchListMarker(line: string): { indent: number; rest: string } | null {
-  if (isThematicBreak(line)) return null;
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return null;
-  const m = /^([-*+]|\d{1,9}[.)])(.*)$/.exec(lead.rest);
-  if (!m) return null;
-  const marker = m[1]!;
-  const afterMarker = m[2]!;
-  if (afterMarker !== "" && afterMarker[0] !== " " && afterMarker[0] !== "\t") return null;
-  const markerEnd = lead.consumed + marker.length;
-  // Measure whitespace immediately following the marker.
-  let spacesCol = 0;
-  let idx = 0;
-  while (idx < afterMarker.length) {
-    const ch = afterMarker[idx]!;
-    if (ch === " ") {
-      spacesCol += 1;
-      idx += 1;
-    } else if (ch === "\t") {
-      spacesCol += 4 - ((markerEnd + spacesCol) % 4);
-      idx += 1;
-    } else {
-      break;
-    }
-  }
-  const trailing = afterMarker.slice(idx);
-  if (trailing === "") return { indent: markerEnd + 1, rest: "" };
-  // CommonMark §5.2: >= 5 spaces after marker starts an indented code block inside the item; indent is marker + 1.
-  if (spacesCol >= 5) {
-    return { indent: markerEnd + 1, rest: " ".repeat(spacesCol - 1) + trailing };
-  }
-  return { indent: markerEnd + spacesCol, rest: trailing };
-}
-
-function matchFenceOpener(line: string): {
-  fenceChar: "`" | "~";
-  fenceLen: number;
-  fenceIndent: number;
-  language: string | undefined;
-} | null {
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return null;
-  const m = /^(`{3,}|~{3,})(.*)$/.exec(lead.rest);
-  if (!m) return null;
-  const fenceChar = m[1]![0] as "`" | "~";
-  const info = m[2]!;
-  if (fenceChar === "`" && info.includes("`")) return null;
-  const trimmed = info.trim();
-  return {
-    fenceChar,
-    fenceLen: m[1]!.length,
-    fenceIndent: lead.consumed,
-    language: trimmed === "" ? undefined : trimmed.split(/\s+/)[0],
-  };
-}
-
-function isFenceCloser(line: string, fenceChar: "`" | "~", fenceLen: number): boolean {
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return false;
-  const m = /^(`{3,}|~{3,})[ \t]*$/.exec(lead.rest);
-  return m !== null && m[1]![0] === fenceChar && m[1]!.length >= fenceLen;
-}
-
-/**
- * Splits Markdown into plain lines and CommonMark fenced code blocks (at top level or nested inside blockquotes /
- * list items). Shared by `visibleMarkdownText` (`⌘F`) and `linkFilePaths` (`fileLinks.ts`) so rendered code blocks
- * and find visibility always agree on fence boundaries and `codeBlockKey`.
- */
-export function scanMarkdownFences(text: string): MarkdownSegment[] {
-  const lines = text.split("\n");
-  const out: MarkdownSegment[] = [];
-  const stack: ContainerFrame[] = [];
-  let openFence: OpenFence | null = null;
-
-  const flushFence = (fence: OpenFence) => {
-    out.push({ kind: "fence", rawLines: fence.rawLines, language: fence.language, body: fence.body });
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
-    const cleanLine = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    let rest = cleanLine;
-    let matched = 0;
-    for (const frame of stack) {
-      if (frame.kind === "quote") {
-        const next = matchQuoteMarker(rest);
-        if (next === null) break;
-        rest = next;
-        matched += 1;
-      } else {
-        if (/^[ \t]*$/.test(rest)) {
-          rest = "";
-          matched += 1;
-        } else {
-          const stripped = stripIndentColumns(rest, frame.indent);
-          if (stripped.consumed < frame.indent) break;
-          rest = stripped.rest;
-          matched += 1;
-        }
-      }
-    }
-
-    if (openFence !== null) {
-      if (matched < openFence.depth) {
-        // Enclosing blockquote or list item ended: close the fence and re-evaluate this line outside it.
-        flushFence(openFence);
-        openFence = null;
-        stack.length = matched;
-      } else {
-        openFence.rawLines.push(rawLine);
-        if (isFenceCloser(rest, openFence.fenceChar, openFence.fenceLen)) {
-          flushFence(openFence);
-          openFence = null;
-        } else {
-          openFence.body.push(stripIndentColumns(rest, openFence.fenceIndent).rest);
-        }
-        continue;
-      }
-    } else {
-      stack.length = matched;
-    }
-
-    // Open any new nested blockquote / list containers starting on this line.
-    while (true) {
-      const q = matchQuoteMarker(rest);
-      if (q !== null) {
-        stack.push({ kind: "quote" });
-        rest = q;
-        continue;
-      }
-      const l = matchListMarker(rest);
-      if (l !== null) {
-        stack.push({ kind: "list", indent: l.indent });
-        rest = l.rest;
-        continue;
-      }
-      break;
-    }
-
-    const opener = matchFenceOpener(rest);
-    if (opener) {
-      openFence = {
-        depth: stack.length,
-        fenceChar: opener.fenceChar,
-        fenceLen: opener.fenceLen,
-        fenceIndent: opener.fenceIndent,
-        language: opener.language,
-        rawLines: [rawLine],
-        body: [],
-      };
-      continue;
-    }
-
-    out.push({ kind: "text", raw: rawLine });
-  }
-
-  if (openFence !== null) flushFence(openFence);
-  return out;
-}
-
-/**
- * Returns the currently visible text of Markdown rendered with `CodeBlock` folding: fenced code blocks (at top level
- * or nested inside blockquotes / list items) longer than `CODE_FOLD_LINES` include only their first `CODE_FOLD_LINES`
- * lines unless expanded (`visibility.isCodeBlockOpen`).
- */
-function visibleMarkdownText(text: string, owner: string, visibility: FindVisibility): string {
-  if (!text.includes("```") && !text.includes("~~~")) return text;
-  const out: string[] = [];
-  for (const seg of scanMarkdownFences(text)) {
-    if (seg.kind === "text") {
-      out.push(seg.raw.endsWith("\r") ? seg.raw.slice(0, -1) : seg.raw);
-      continue;
-    }
-    const code = seg.body.join("\n");
-    const key = codeBlockKey(owner, { language: seg.language, code });
-    const folded = seg.body.length > CODE_FOLD_LINES && !visibility.isCodeBlockOpen?.(key);
-    if (seg.language) out.push(seg.language);
-    out.push(folded ? seg.body.slice(0, CODE_FOLD_LINES).join("\n") : code);
-  }
-  return out.join("\n");
-}
-
-function toolItemText(item: Extract<Item, { kind: "tool_call" }>, liveOutput?: string | null): string {
-  const parts = [toolLabel(item.tool)];
-  if (item.tool.kind === "command") {
-    const shown = displayCommand(item.tool);
-    if (shown !== "") parts.push(shown);
-    if (item.tool.command.trim() !== "" && item.tool.command.trim() !== shown) parts.push(item.tool.command);
-  }
-  if (item.tool.kind === "file_change") parts.push(...item.tool.changes.map((c) => c.path));
-  const output = liveOutput ?? item.output;
-  if (output) parts.push(output);
-  return parts.join("\n");
-}
-
-function reasoningVisibleText(id: string, text: string, streaming: boolean, visibility: FindVisibility): string {
-  const preview = reasoningPreview(text, streaming);
-  return visibility.isReasoningOpen?.(id) ? [preview, text].join("\n") : preview;
-}
-
-function checklistVisibleText(checklist: TurnChecklist): string {
-  return [...(checklist.explanation ? [checklist.explanation] : []), ...checklist.steps.map((s) => s.title)].join("\n");
-}
-
-function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string {
-  switch (step.kind) {
-    case "commentary":
-      return visibleMarkdownText(step.item.text, step.item.id, visibility);
-    case "reasoning":
-      return reasoningVisibleText(step.item.id, step.item.text, false, visibility);
-    case "live_reasoning":
-      return reasoningVisibleText(step.live.itemId, step.live.text, true, visibility);
-    case "tool":
-      return visibility.isToolOpen?.(step.item.id)
-        ? toolItemText(step.item, step.liveOutput)
-        : toolLabel(step.item.tool);
-    case "request":
-      return requestSearchableText(step.request);
-    default:
-      return "";
-  }
-}
-
-/** The currently visible text a row shows, for find in conversation (`⌘F`). Collapsed bodies are excluded. */
+/** The currently visible text a row shows, for find in conversation (`⌘F`). Delegates to `ROW_SPECS`. */
 export function rowText(row: ConversationRow, visibility: FindVisibility = {}): string {
-  switch (row.kind) {
-    case "item": {
-      const item = row.item;
-      if (item.kind === "tool_call") {
-        return visibility.isToolOpen?.(item.id) ? toolItemText(item, row.liveOutput) : toolLabel(item.tool);
-      }
-      if (item.kind === "reasoning") {
-        return reasoningVisibleText(item.id, item.text, false, visibility);
-      }
-      if (item.kind === "user_message") {
-        // `@` markers (models, the conversations the user referenced) are not part of what they see.
-        return [
-          visibleMarkdownText(shownText(item.text, item.references), item.id, visibility),
-          ...item.resources.map(resourceName),
-        ].join(" ");
-      }
-      return visibleMarkdownText(item.text, item.id, visibility);
-    }
-    case "live":
-      if (row.live.kind === "reasoning") {
-        return reasoningVisibleText(row.live.itemId, row.live.text, true, visibility);
-      }
-      return row.live.kind === "assistant_message" ? row.live.text : "";
-    case "request":
-      return requestSearchableText(row.request);
-    case "task":
-      if (row.superseded) return row.task.title;
-      return (visibility.isDelegationOpen?.(row.task.id) ?? true)
-        ? [row.task.title, row.task.summary ?? "", row.task.error ?? ""].filter(Boolean).join("\n")
-        : row.task.title;
-    // Its line, plus each call's currently visible text ONLY when the fold is expanded.
-    case "tools":
-      return visibility.isToolsOpen?.(row.rows.map((r) => r.key))
-        ? [row.summary, ...row.rows.map((inner) => rowText(inner, visibility))].join("\n")
-        : row.summary;
-    case "delegations":
-      return visibleEpisodeDelegations(row.delegations, visibility.isEpisodeDelegationsOpen?.(row.groupId) === true)
-        .map((entry) => entry.task.title)
-        .join("\n");
-    case "episode": {
-      const checklists = row.checklists ?? [];
-      const hasBody = row.steps.length > 0 || checklists.length > 0;
-      const head = row.checklistFailed
-        ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
-        : row.summary;
-      if (hasBody && visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
-        return [
-          head,
-          ...checklists.map(checklistVisibleText),
-          ...row.steps.map((step) => episodeStepText(step, visibility)),
-        ].join("\n");
-      }
-      // While live and collapsed, the Scheme 2 preview tail is visible on screen and stays searchable via ⌘F.
-      if (row.live && row.liveActivity && row.liveActivity.tail.length > 0) {
-        return [head, ...row.liveActivity.tail.map((entry) => entry.label)].join("\n");
-      }
-      return head;
-    }
-    case "checklistSnapshot": {
-      const head = row.failedLabel ? `${row.summary}\n${row.failedLabel}` : row.summary;
-      return visibility.isChecklistSnapshotOpen?.(row.turnId)
-        ? [head, checklistVisibleText(row.checklist)].join("\n")
-        : head;
-    }
-    default:
-      return "";
-  }
-}
-
-/** Whether `row` is, or contains (inside a tools fold, delegation wave, or work episode), an entry with `key`. */
-export function rowContainsKey(row: ConversationRow, key: string): boolean {
-  if (row.key === key) return true;
-  if (row.kind === "tools") return row.rows.some((inner) => inner.key === key);
-  if (row.kind === "delegations") return row.delegations.some((entry) => entry.key === key);
-  if (row.kind === "episode") return row.innerKeys.includes(key);
-  return false;
-}
-
-/** Synthetic reveal key for matching checklist snapshots rendered at the top of an expanded episode. */
-export const EPISODE_CHECKLIST_REVEAL_KEY = "__episode_checklist__";
-
-/**
- * For an expanded `episode` row matching a `⌘F` query, returns the inner reveal key (`step.key`, or
- * `EPISODE_CHECKLIST_REVEAL_KEY` when a checklist matches) so the internal scroll view can bring it into view.
- * Returns `null` when collapsed, unmatched, or only the header matches.
- */
-export function findEpisodeMatchKey(
-  row: Extract<ConversationRow, { kind: "episode" }>,
-  query: string,
-  visibility: FindVisibility = {},
-): string | null {
-  const q = query.trim().toLowerCase();
-  if (q === "") return null;
-  const checklists = row.checklists ?? [];
-  if (
-    (row.steps.length === 0 && checklists.length === 0) ||
-    !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)
-  ) {
-    return null;
-  }
-  for (const checklist of checklists) {
-    if (checklistVisibleText(checklist).toLowerCase().includes(q)) return EPISODE_CHECKLIST_REVEAL_KEY;
-  }
-  for (const step of row.steps) {
-    if (episodeStepText(step, visibility).toLowerCase().includes(q)) return step.key;
-  }
-  return null;
-}
-
-/** The positions in `rows` whose currently visible text contains `query`, ignoring case; none for an empty query. */
-export function findRows(rows: readonly ConversationRow[], query: string, visibility: FindVisibility = {}): number[] {
-  const q = query.trim().toLowerCase();
-  if (q === "") return [];
-  const found: number[] = [];
-  rows.forEach((row, i) => {
-    if (rowText(row, visibility).toLowerCase().includes(q)) found.push(i);
-  });
-  return found;
+  return rowSearchableText(row, visibility);
 }
 
 export interface QueueHeldPresentation {

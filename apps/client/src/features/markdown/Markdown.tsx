@@ -1,14 +1,15 @@
-// Shared Markdown renderer, code block view, link handling, and inline file-reference nodes.
-// Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, or `Message`.
-import { cleanup, computed, type JSX, openUrl, type PressEvent, Text, View } from "nsh";
+// Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
+// Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `NativeUiBlock`.
+import { computed, effect, type JSX, openUrl, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   TextView,
   type TextViewCodeBlock,
   type TextViewCustomNode,
   type TextViewMenuItem,
+  type TextViewRange,
 } from "nsh/base";
-import { Icon, RADIUS, TooltipText } from "../../components/index.ts";
+import { RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
   bulletFont,
@@ -22,30 +23,28 @@ import {
   uiText,
 } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
-import { contentVisible } from "../../platform/visibility.ts";
 import { connection } from "../../services/host.ts";
 import { CODE_FOLD_LINES } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
-import {
-  ASSET_CARD_NODE,
-  ASSET_CHIP_NODE,
-  FILE_CATEGORY_META,
-  FILE_REF_NODE,
-  type FileCategory,
-  formatFileTargetPath,
-  linkTarget,
-} from "../../stores/fileLinks.ts";
+import { linkTarget, type MarkdownDocument } from "../../stores/fileLinks.ts";
 import { orchestration } from "../../stores/host.ts";
 import { CODE_CHUNK_LINES } from "../../stores/mentions.ts";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
+import { createStreamingFenceIndexTracker } from "../../stores/rowSpecs.ts";
+import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { showToast } from "../../stores/toast.ts";
 import { markdownListFontClasses } from "../../stores/typography.ts";
 import { codeBlockKey, isToggled, setToggled } from "../session/expanded.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
-import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
-import { cachedMarkdownDocument } from "./documentCache.ts";
+import { cachedMarkdownDocument, documentIdentity } from "./documentCache.ts";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
+import {
+  getMarkdownBlockExtensions,
+  type MarkdownNodeContext,
+  renderMarkdownCodeBlock,
+  renderMarkdownCustomNode,
+} from "./nodeRegistry.tsx";
 
 export const CODE_ACTIONS = [{ id: "copy" }];
 
@@ -137,7 +136,7 @@ export function pressLink(url: string, folder: string | null, threadId?: string)
   );
 }
 
-/** Renders inline file references produced by `transformDocument`. */
+/** Backwards-compatible wrapper rendering inline file/custom nodes through the unified `nodeRegistry`. */
 export function MarkdownCustomNode(props: {
   node: TextViewCustomNode;
   folder: string | null;
@@ -145,91 +144,12 @@ export function MarkdownCustomNode(props: {
   /** Compact bordered chip styling used inside user message bubbles. */
   inBubble?: boolean;
 }) {
-  if (props.node.name === FILE_REF_NODE) {
-    const active = contentVisible();
-    let mounted = true;
-    cleanup(() => {
-      mounted = false;
-    });
-    const attrs = props.node.attributes ?? {};
-    const path = attrs.path ?? props.node.text ?? "";
-    const line = attrs.line && attrs.line !== "" ? Number(attrs.line) : undefined;
-    const category = (
-      attrs.category && Object.hasOwn(FILE_CATEGORY_META, attrs.category) ? attrs.category : "file"
-    ) as FileCategory;
-    const meta = FILE_CATEGORY_META[category];
-    const base = attrs.base ?? props.node.text ?? path;
-    const lineSuffix = attrs.lineSuffix ?? "";
-    const mono = attrs.mono === "1";
-    const rawUrl = attrs.rawUrl;
-    const displayLabel = `${base}${lineSuffix}`;
-    const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
-    const open = (event?: PressEvent, pinned = false) => {
-      if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
-        openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
-        return;
-      }
-      if (props.threadId) {
-        void openResolvedFile(props.threadId, path, { event, line, pinned });
-        return;
-      }
-      if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
-      else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
-    };
-    const openContextMenu = (pagePosition: { x: number; y: number }) =>
-      openInlineFileContextMenu({
-        path,
-        line,
-        folder: props.folder,
-        threadId: props.threadId,
-        pagePosition,
-        isCurrent: () => mounted && active(),
-      });
-    return (
-      <View
-        focusable
-        role="link"
-        copyText={displayLabel}
-        accessibilityLabel={copyPath}
-        tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
-        class={
-          props.inBubble
-            ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
-            : "group cursor-pointer flex-row items-center px-[2px]"
-        }
-        style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
-        onMouseUp={(e) => {
-          if (e.button === "left" && e.modifiers.shift) open(undefined, true);
-        }}
-        onPress={(e) => {
-          if (!e.modifiers.shift || !e.clickCount) open(e);
-        }}
-        onContextMenu={(e) => {
-          void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
-        }}
-      >
-        <Icon
-          name={meta.icon}
-          size={12}
-          class={`${meta.color} align-middle ${props.inBubble ? "shrink-0" : "mr-[3px]"}`}
-        />
-        <Text
-          style={{ userSelect: "none" }}
-          class={`cursor-pointer ${
-            props.inBubble
-              ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-              : `text-file group-hover:text-file-hover ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-          }`}
-        >
-          {base}
-          <If when={lineSuffix !== ""}>
-            <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
-          </If>
-        </Text>
-      </View>
-    );
-  }
-  return <Text>{props.node.text ?? ""}</Text>;
+  return renderMarkdownCustomNode(props.node, {
+    folder: () => props.folder,
+    threadId: () => props.threadId,
+    owner: () => undefined,
+    inBubble: props.inBubble,
+  });
 }
 
 /**
@@ -256,7 +176,11 @@ export interface MarkdownProps extends MarkdownContext {
   owner?: string;
   inCard?: boolean;
   folder?: string | null;
-  /** Optional custom-node override hook; return a non-null element to intercept before default rendering. */
+  /** Active ⌘F query (passed only when find is open AND this row matched, so closed find has zero overhead). */
+  searchQuery?: string | null;
+  /** True when this row is the currently focused ⌘F match. */
+  searchActive?: boolean;
+  /** Optional custom-node override hook; return a non-null element to intercept before registry dispatch. */
   renderCustomNode?: (node: TextViewCustomNode) => JSX.Element | null;
 }
 
@@ -287,6 +211,63 @@ export function Markdown(props: MarkdownProps) {
   });
 
   const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
+  const searchMatches = computed<TextViewRange[] | undefined>(() => {
+    const query = props.searchQuery?.trim();
+    if (!query || props.streaming) return undefined;
+    const doc = finalizedDoc();
+    if (!doc) return undefined;
+    // M6: filter to drawable prose spans before allocating the 128-match highlight quota.
+    const ranges = findDocumentSearchRanges(TextView.plainText(doc), doc as MarkdownDocument, query);
+    return ranges.length > 0 ? ranges : undefined;
+  });
+  const currentSearchMatch = () => {
+    const matches = searchMatches();
+    return props.searchActive && matches && matches.length > 0 ? 0 : null;
+  };
+
+  // M4/M5/R2-M5: track live mounted fence occurrence slots during streaming so identical fences get distinct indices
+  // and unresolved fences return `-1` rather than defaulting to `0`.
+  const streamingTracker = createStreamingFenceIndexTracker();
+  let lastClaimOwner = untracked(() => props.owner);
+  effect(() => {
+    const nextOwner = props.owner;
+    const isStreaming = props.streaming === true;
+    if (!isStreaming || nextOwner !== lastClaimOwner) {
+      lastClaimOwner = nextOwner;
+      streamingTracker.clear();
+    }
+  });
+  const claimOccurrenceIndex = (language: string, code: string) =>
+    streamingTracker.claim(
+      untracked(() => props.text),
+      language,
+      code,
+    );
+
+  // M4/M5: single live reactive context object — custom/fence renderers read accessors on demand,
+  // preventing stale turn/workspace leakage on `<TextView>` reuse and enabling reactive streaming closure.
+  const nodeContext: MarkdownNodeContext = {
+    folder,
+    threadId: () => props.threadId,
+    owner: () => props.owner,
+    inCard: () => props.inCard === true,
+    streaming: () => props.streaming === true,
+    sourceText: () => props.text,
+    assetContext: context,
+    external,
+    claimOccurrenceIndex,
+  };
+
+  // M6: when search highlighting is active on a finalized document, isolate `<TextView>` by document identity
+  // so cell recycling across two documents with identical `[start, end)` match ranges still rebinds highlights;
+  // outside active search, the key stays constant `"steady"` for zero rebuild overhead.
+  const searchRenderKey = () => {
+    const query = props.searchQuery?.trim();
+    if (!query || props.streaming) return "steady";
+    const doc = finalizedDoc();
+    return doc ? `search:${props.owner ?? ""}:${documentIdentity(doc)}` : "steady";
+  };
+
   const replyClasses = () => {
     const reading = readingFont();
     const parts = replyParts();
@@ -298,52 +279,42 @@ export function Markdown(props: MarkdownProps) {
     };
   };
   return (
-    <TextView
-      markdown={props.streaming ? props.text : undefined}
-      document={finalizedDoc()}
-      options={{ streaming: props.streaming ?? false }}
-      selectable
-      links="report"
-      contextMenu={webLinkContextMenu()}
-      onLinkPress={({ url }) =>
-        // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
-        isImageUrl(url) && previewable(url)
-          ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-          : pressLink(url, folder(), props.threadId)
-      }
-      renderImage={(image) => (
-        <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
+    <Each of={[searchRenderKey()]} key={(k) => k}>
+      {() => (
+        <TextView
+          markdown={props.streaming ? props.text : undefined}
+          document={finalizedDoc()}
+          options={{ streaming: props.streaming ?? false }}
+          extensions={props.streaming ? getMarkdownBlockExtensions() : undefined}
+          searchMatches={searchMatches()}
+          currentSearchMatch={currentSearchMatch()}
+          selectable
+          links="report"
+          contextMenu={webLinkContextMenu()}
+          onLinkPress={({ url }) =>
+            // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
+            isImageUrl(url) && previewable(url)
+              ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
+              : pressLink(url, folder(), props.threadId)
+          }
+          renderImage={(image) => (
+            <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
+          )}
+          renderCustom={(node) => {
+            const custom = props.renderCustomNode?.(node);
+            if (custom !== null && custom !== undefined) return custom;
+            return renderMarkdownCustomNode(node, nodeContext);
+          }}
+          codeBlockActions={CODE_ACTIONS}
+          renderCodeBlock={(block) =>
+            renderMarkdownCodeBlock(block, nodeContext) ?? (
+              <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={props.threadId} />
+            )
+          }
+          class={`text-foreground ${readingFont()}`}
+          classes={replyClasses()}
+        />
       )}
-      renderCustom={(node) => {
-        const custom = props.renderCustomNode?.(node);
-        if (custom !== null && custom !== undefined) return custom;
-        return node.name === ASSET_CARD_NODE ? (
-          <View class={readingFont()}>
-            <MarkdownAsset
-              raw={node.attributes?.rawUrl ?? ""}
-              label={node.text}
-              context={context()}
-              external={external}
-            />
-          </View>
-        ) : node.name === ASSET_CHIP_NODE ? (
-          <MarkdownAsset
-            raw={node.attributes?.rawUrl ?? ""}
-            label={node.text}
-            chip
-            context={context()}
-            external={external}
-          />
-        ) : (
-          <MarkdownCustomNode node={node} folder={folder()} threadId={props.threadId} />
-        );
-      }}
-      codeBlockActions={CODE_ACTIONS}
-      renderCodeBlock={(block) => (
-        <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={props.threadId} />
-      )}
-      class={`text-foreground ${readingFont()}`}
-      classes={replyClasses()}
-    />
+    </Each>
   );
 }

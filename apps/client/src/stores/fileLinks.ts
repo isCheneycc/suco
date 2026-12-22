@@ -828,3 +828,28 @@ export function markdownSummary(document: MarkdownDocument): string {
   visit(document.blocks);
   return lines.filter(Boolean).join("\n");
 }
+
+/**
+ * Counts block-level custom extension nodes named `name` inside a finalized `MarkdownDocument` AST (R2-M5),
+ * walking `blocks`, `blockquote`, `list`, `details`, `custom.children`, and `footnotes` in document order.
+ */
+export function countDocumentCustomBlocks(document: MarkdownDocument, name: string): number {
+  let count = 0;
+  const walk = (blocks: readonly DocBlock[]) => {
+    for (const block of blocks) {
+      if (block.type === "custom") {
+        if (block.name === name) count += 1;
+        if (block.children) walk(block.children);
+      } else if (block.type === "blockquote" || block.type === "details") {
+        walk(block.children);
+      } else if (block.type === "list") {
+        for (const item of block.items) walk(item.children);
+      }
+    }
+  };
+  walk(document.blocks);
+  if (document.footnotes) {
+    for (const fn of document.footnotes) walk(fn.children);
+  }
+  return count;
+}

@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { ArtifactRef, Item, LiveItem, RuntimeRequestRecord, Task, ThreadHistory, Turn } from "@suco/protocol";
 import {
+  type ArtifactRef,
+  type Item,
+  ItemContent,
+  type LiveItem,
+  type RuntimeRequestRecord,
+  type Task,
+  type ThreadHistory,
+  type Turn,
+} from "@suco/protocol";
+import {
+  attachEnds,
   CODE_FOLD_LINES,
   codeBlockKey,
+  conversationRows,
   EPISODE_CHECKLIST_REVEAL_KEY,
   findEpisodeMatchKey,
   findRows,
@@ -11,6 +22,7 @@ import {
   orderEpisodeDelegations,
   orderedEntries,
   rowContainsKey,
+  rowText,
   visibleEpisodeDelegations,
 } from "./conversation.ts";
 import {
@@ -23,7 +35,8 @@ import {
   nextEpisodeFollowState,
   reasoningPreview,
 } from "./episodes.ts";
-import { buildRows, type RowInputs } from "./messageRows.ts";
+import { buildRows, liveShape, type RowInputs } from "./messageRows.ts";
+import { groupTools } from "./toolGroups.ts";
 
 const CODEX = { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false } as const;
 const ASTRA = { provider: "codex", model: "gpt-6.2-astra", effort: null, speed: null, ultracode: false } as const;
@@ -3694,5 +3707,89 @@ describe("foldEpisodes", () => {
     const liveEpisodes = rows.filter((r) => r.kind === "episode" && r.live);
     assert.equal(liveEpisodes.length, 1, "only u3 is live; neither u1 nor u2 re-enters waiting state");
     assert.equal(liveEpisodes[0]?.kind === "episode" && liveEpisodes[0].episodeId, "u3");
+  });
+
+  test("R2-M1: pure structured blocks assistant_message (text: '') survives ItemContent.parse -> conversationRows -> liveShape -> foldEpisodes -> rowText", () => {
+    const parsedContent = ItemContent.parse({
+      kind: "assistant_message",
+      text: "",
+      blocks: [
+        {
+          type: "suco.ui",
+          version: 1,
+          payload: {
+            version: 1,
+            title: "Release Dashboard",
+            root: {
+              type: "card",
+              title: "Canary Summary",
+              children: [{ type: "metric", label: "Throughput", value: "120 req/s" }],
+            },
+          },
+          fallbackText: "Throughput 120 req/s",
+        },
+      ],
+    });
+    assert.equal(parsedContent.kind, "assistant_message");
+    assert.equal(parsedContent.text, "");
+    assert.equal(parsedContent.blocks?.length, 1);
+
+    const t1 = turn("t1", 1, { status: "completed", startedAt: 10_000, completedAt: 15_000 });
+    const blockReply: Item = {
+      id: "reply-blocks-only",
+      threadId: "t1",
+      turnId: "t1",
+      ordinal: 3,
+      createdAt: 15_000,
+      updatedAt: 15_000,
+      ...parsedContent,
+    };
+    const state = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1],
+      items: [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 2, { kind: "command", command: "pnpm check", cwd: null }),
+        blockReply,
+      ],
+      requests: [],
+      hasMore: false,
+    });
+
+    // 1) liveShape treats a recorded pure-blocks assistant_message as recorded (shows=false, NOT live-only).
+    const liveGhost: LiveItem = {
+      threadId: "t1",
+      turnId: "t1",
+      itemId: "reply-blocks-only",
+      kind: "assistant_message",
+      text: "stale-live",
+      truncated: false,
+    };
+    assert.equal(liveShape(state, [liveGhost]), "assistant_message:reply-blocks-only:t1:false:|");
+
+    // 2) conversationRows preserves the recorded pure-blocks item instead of skipping or substituting live text.
+    const rawRows = conversationRows(state, [liveGhost]);
+    const rawReply = rawRows.find((r) => r.key === "reply-blocks-only");
+    assert.ok(rawReply?.kind === "item" && rawReply.item.kind === "assistant_message");
+    assert.equal(rawReply.item.blocks?.length, 1);
+
+    // 3) foldEpisodes settles cleanly with the pure-blocks reply OUTSIDE the episode fold as the final reply!
+    const folded = foldEpisodes(groupTools(attachEnds(rawRows)), state, [], []);
+    assert.deepEqual(
+      folded.map((r) => r.key),
+      ["u1", "episode:u1", "reply-blocks-only"],
+    );
+    const ep = folded[1]!;
+    const finalRow = folded[2]!;
+    assert.ok(ep.kind === "episode" && ep.live === false);
+    assert.ok(finalRow.kind === "item" && finalRow.item.kind === "assistant_message");
+
+    // 4) rowText extracts searchable text from the structured block even though `text === ""`.
+    const searchable = rowText(finalRow);
+    assert.ok(searchable.includes("Release Dashboard"));
+    assert.ok(searchable.includes("Canary Summary"));
+    assert.ok(searchable.includes("Throughput"));
+    assert.deepEqual(findRows(folded, "Throughput"), [2]);
   });
 });

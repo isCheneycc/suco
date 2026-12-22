@@ -17,28 +17,18 @@ import {
   View,
 } from "nsh";
 import { Input } from "nsh/base";
+import { Button, ErrorState, Hint, Icon, IconButton, TooltipText } from "../../components/index.ts";
+import { type ModelSelection, type Task, THREAD_SEARCH_QUERY_MAX } from "@suco/protocol/client";
+import { connection, describeFailure } from "../../services/host.ts";
 import {
-  Button,
-  ErrorState,
-  Hint,
-  IconButton,
-  ProviderIcon,
-  ShimmerText,
-  ThinkingOrb,
-  TooltipText,
-} from "../../components/index.ts";
-import { type ModelSelection, type Task, type Turn } from "@suco/protocol/client";
-import { describeFailure } from "../../services/host.ts";
-import {
-  type ConversationRow,
   EPISODE_DELEGATION_PREVIEW_LIMIT,
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
   orderEpisodeDelegations,
   rowContainsKey,
-  sameModel,
 } from "../../stores/conversation.ts";
+import { rowOrdinal } from "../../stores/rowSpecs.ts";
 import { collectPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
 import { createMessageScrollTracker, FOLLOW_WITHIN, STALE_GROWTH_DEFER_MS } from "../../stores/messageScroll.ts";
 import {
@@ -62,6 +52,29 @@ import {
 } from "../../stores/conversations.ts";
 import { liveItemsOf, watchLive, orchestration } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import {
+  activeFindIndex,
+  beginRemoteFind,
+  completeRemoteFind,
+  createFindNavState,
+  EMPTY_REMOTE_FIND_STATE,
+  failRemoteFind,
+  type FindNavState,
+  isRemoteQueryTooLong,
+  type LocalFindMatch,
+  type MergedThreadFindResult,
+  mergeThreadFindMatches,
+  nextRemotePageParams,
+  reconcileFindAfterRemoteLoad,
+  type RemoteFindState,
+  resetRemoteFind,
+  resumePendingFindStep,
+  shouldQueryRemoteHistory,
+  stepThreadFind,
+  THREAD_FIND_DEBOUNCE_MS,
+  THREAD_FIND_REMOTE_LIMIT,
+  type ThreadFindStepAction,
+} from "../../stores/threadFind.ts";
 import { registerMainList } from "./listActivity.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { locateStep } from "../../stores/delegations.ts";
@@ -77,9 +90,7 @@ import {
   retryLocate,
   rowKeyOf,
 } from "../delegations/locate.ts";
-import { DelegationBlock } from "./DelegationBlock.tsx";
-import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
-import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
+import type { EpisodeRevealTarget } from "./EpisodeRow.tsx";
 import {
   isDelegationExpanded,
   isEpisodeDelegationsExpanded,
@@ -93,428 +104,33 @@ import {
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { cachedMarkdownDocument, hasCachedMarkdownDocument } from "../markdown/index.ts";
 import { invalidateFileMenu } from "../workbench/fileMenu.ts";
-import { AssistantRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
-import { ToolGroup } from "./ToolGroup.tsx";
-import { QueuedMessage, QueueHeld } from "./Queued.tsx";
-import { RequestCard } from "./RequestCard.tsx";
 import { bindFocusedFindKeys, type Pane, registerPaneList } from "./panes.ts";
+import { ConversationRowHost } from "./rowRegistry.tsx";
 import { activeLocale, t } from "../../platform/i18n.ts";
 
 const EPISODE_LABEL_OPTIONS = {
   modelName: (selection: Pick<ModelSelection, "provider" | "model">) => untracked(() => modelDisplayName(selection)),
 };
 
-const rowOf = <K extends ConversationRow["kind"]>(row: ConversationRow, kind: K) =>
-  row.kind === kind ? (row as Extract<ConversationRow, { kind: K }>) : null;
-
-type AssistantRowData = {
-  id: string;
-  threadId: string;
-  text: string;
-  streaming: boolean;
-  commentary: boolean;
-  end?: Turn;
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
+const EMPTY_MERGED_FIND: MergedThreadFindResult = {
+  entries: [],
+  localCount: 0,
+  remoteCount: 0,
+  hasMoreMatches: false,
+  canFetchNextRemotePage: false,
+  queryTooLong: false,
+  remoteStatus: "idle",
+  remoteError: null,
 };
 
-/**
- * Unifies streaming (`live`) and recorded (`item`) assistant messages under one persistent `<AssistantRow>` branch
- * so finishing a streamed commentary or reply never unmounts/remounts its native `<Markdown>` view.
- */
-function assistantRowOf(row: ConversationRow): AssistantRowData | null {
-  if (row.kind === "live" && row.live.kind === "assistant_message") {
-    return {
-      id: row.live.itemId,
-      threadId: row.live.threadId,
-      text: row.live.text,
-      streaming: true,
-      commentary: row.live.phase === "commentary",
-      end: undefined,
-    };
-  }
-  if (row.kind === "item" && row.item.kind === "assistant_message") {
-    return {
-      id: row.item.id,
-      threadId: row.item.threadId,
-      text: row.item.text,
-      streaming: false,
-      commentary: row.commentary === true,
-      end: row.end,
-    };
-  }
-  return null;
-}
-
-type ReasoningRowData = {
-  id: string;
-  text: string;
-  streaming: boolean;
-};
-
-function reasoningRowOf(row: ConversationRow): ReasoningRowData | null {
-  if (row.kind === "live" && row.live.kind === "reasoning") {
-    return { id: row.live.itemId, text: row.live.text, streaming: true };
-  }
-  if (row.kind === "item" && row.item.kind === "reasoning") {
-    return { id: row.item.id, text: row.item.text, streaming: false };
-  }
-  return null;
-}
-
-type CellKind =
-  | "assistant"
-  | "user"
-  | "reasoning"
-  | "tool_call"
-  | "live"
-  | "request"
-  | "turnEnd"
-  | "divider"
-  | "switch"
-  | "guest"
-  | "task"
-  | "waiting"
-  | "thinking"
-  | "queued"
-  | "queueHeld"
-  | "tools"
-  | "delegations"
-  | "episode"
-  | "checklistSnapshot";
-
-function cellKindOf(row: ConversationRow): CellKind {
-  if (assistantRowOf(row) !== null) return "assistant";
-  if (reasoningRowOf(row) !== null) return "reasoning";
-  if (row.kind === "item") {
-    return row.item.kind === "user_message" ? "user" : "tool_call";
-  }
-  return row.kind;
-}
-
-/** Keeps the last matched projection while a recycled cell's branch is disposing on a kind transition. */
-function keepWhile<T, R>(source: () => T, extract: (value: T) => R | null): () => R {
-  let last: R = extract(untracked(source))!;
-  return () => {
-    const next = extract(source());
-    if (next !== null) last = next;
-    return last;
-  };
-}
-
-/**
- * One row, recycled natively in place across rows of the same structural kind (per NSH `<List>` rules).
- * Stateful settled request cards remain key-isolated inside their own branch.
- */
-function Row(props: {
-  threadId: string;
-  row: ConversationRow;
-  found: boolean;
-  revealTarget?: EpisodeRevealTarget | null;
-  highlightedTaskId?: string | null;
-}) {
-  const row = () => props.row;
-  const kind = computed(() => cellKindOf(props.row));
-  // The row for the model at work when nothing is, or a same-model normal handoff with nothing to announce: of no height.
-  const empty = () => {
-    const r = row();
-    if (r.kind === "thinking") return r.turn === null;
-    if (r.kind === "switch") return switchNoticeContent(r.turn, r.from, r.otherConversation) === null;
-    return false;
-  };
-  return (
-    <View
-      class={`mx-auto w-full ${conversationWidthClass()} rounded-lg corner-squircle px-6 ${empty() ? "" : "py-1.5"} ${props.found ? "bg-primary/10" : ""}`}
-    >
-      {(() => {
-        switch (kind()) {
-          case "assistant": {
-            const a = keepWhile(row, assistantRowOf);
-            return (
-              <AssistantRow
-                id={a().id}
-                threadId={a().threadId}
-                text={a().text}
-                streaming={a().streaming}
-                commentary={a().commentary}
-                end={a().end}
-              />
-            );
-          }
-          case "reasoning": {
-            const r = keepWhile(row, reasoningRowOf);
-            return <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />;
-          }
-          case "user": {
-            const r = keepWhile(row, (value) => {
-              const item = rowOf(value, "item");
-              return item && item.item.kind === "user_message" ? item : null;
-            });
-            return (
-              <ItemRow
-                item={r().item}
-                liveOutput={r().liveOutput}
-                end={r().end}
-                commentary={r().commentary}
-                steeredInto={r().steered ? r().turn : undefined}
-                approval={r().approval}
-                turn={r().turn}
-                steered={r().steered === true}
-              />
-            );
-          }
-          case "tool_call": {
-            const r = keepWhile(row, (value) => {
-              const item = rowOf(value, "item");
-              return item && item.item.kind === "tool_call" ? item : null;
-            });
-            return (
-              <ItemRow
-                item={r().item}
-                liveOutput={r().liveOutput}
-                end={r().end}
-                commentary={r().commentary}
-                steeredInto={r().steered ? r().turn : undefined}
-                approval={r().approval}
-                turn={r().turn}
-                steered={r().steered === true}
-              />
-            );
-          }
-          case "live": {
-            const r = keepWhile(row, (value) => rowOf(value, "live"));
-            return <LiveRow live={r().live} />;
-          }
-          case "request": {
-            const r = keepWhile(row, (value) => rowOf(value, "request"));
-            return (
-              <Each of={[r().key]} key={(key) => key}>
-                {() => <RequestCard record={r().request} />}
-              </Each>
-            );
-          }
-          case "turnEnd": {
-            const r = keepWhile(row, (value) => rowOf(value, "turnEnd"));
-            return <TurnEnd turn={r().turn} />;
-          }
-          case "divider":
-            return <Divider />;
-          case "switch": {
-            const r = keepWhile(row, (value) => rowOf(value, "switch"));
-            return <SwitchNotice turn={r().turn} from={r().from} otherConversation={r().otherConversation} />;
-          }
-          case "guest": {
-            const r = keepWhile(row, (value) => rowOf(value, "guest"));
-            return <GuestHeader turn={r().turn} />;
-          }
-          case "task": {
-            const r = keepWhile(row, (value) => rowOf(value, "task"));
-            return <DelegationBlock task={r().task} superseded={r().superseded} />;
-          }
-          case "waiting": {
-            const r = keepWhile(row, (value) => rowOf(value, "waiting"));
-            return <WaitingDelegationsRow count={r().count} />;
-          }
-          case "thinking": {
-            const r = keepWhile(row, (value) => rowOf(value, "thinking"));
-            return (
-              <If when={r().turn}>
-                <Thinking />
-              </If>
-            );
-          }
-          case "queued": {
-            const r = keepWhile(row, (value) => rowOf(value, "queued"));
-            return <QueuedMessage entry={r().entry} status={r().status} />;
-          }
-          case "queueHeld": {
-            const r = keepWhile(row, (value) => rowOf(value, "queueHeld"));
-            return <QueueHeld threadId={r().threadId} held={r().held} />;
-          }
-          case "tools": {
-            const r = keepWhile(row, (value) => rowOf(value, "tools"));
-            return <ToolGroup rows={r().rows} summary={r().summary} outcomes={r().outcomes} />;
-          }
-          case "delegations": {
-            const r = keepWhile(row, (value) => rowOf(value, "delegations"));
-            return (
-              <DelegationsRow
-                threadId={props.threadId}
-                groupId={r().groupId}
-                delegations={r().delegations}
-                images={r().images}
-                approvals={r().approvals}
-                highlightedTaskId={props.highlightedTaskId}
-              />
-            );
-          }
-          case "episode": {
-            const r = keepWhile(row, (value) => rowOf(value, "episode"));
-            return (
-              <EpisodeRow
-                threadId={props.threadId}
-                episodeId={r().episodeId}
-                live={r().live}
-                spinning={r().spinning}
-                summary={r().summary}
-                liveActivity={r().liveActivity}
-                outcomes={r().outcomes}
-                steps={r().steps}
-                images={r().images}
-                innerKeys={r().innerKeys}
-                checklists={r().checklists}
-                checklistFailed={r().checklistFailed}
-                revealTarget={props.revealTarget}
-                renderSwitch={(turn, from, otherConversation) => (
-                  <SwitchNotice turn={turn} from={from} otherConversation={otherConversation} />
-                )}
-              />
-            );
-          }
-          case "checklistSnapshot": {
-            const r = keepWhile(row, (value) => rowOf(value, "checklistSnapshot"));
-            return (
-              <ChecklistSnapshotRow
-                threadId={props.threadId}
-                turnId={r().turnId}
-                summary={r().summary}
-                failedLabel={r().failedLabel}
-                checklist={r().checklist}
-              />
-            );
-          }
-        }
-      })()}
-    </View>
-  );
-}
-
-/**
- * The model at work before anything shows: the orb and a light sweeping across the words (the words alone with
- * reduced motion), as streaming reasoning's line (`Reasoning`), which takes its place.
- */
-function Thinking() {
-  return (
-    <View class="h-7 flex-row items-center gap-2">
-      <View class="w-4 shrink-0 items-center justify-center">
-        <ThinkingOrb size={16} />
-      </View>
-      <If
-        when={!reduceMotion()}
-        else={<Text class={`${uiText("sm", 400, 20)} text-faint`}>{t("conversation.thinking")}</Text>}
-      >
-        <ShimmerText
-          text={t("conversation.thinking")}
-          class={`${uiText("sm", 400, 20)} text-faint`}
-          lightClass={`${uiText("sm", 400, 20)} text-foreground`}
-        />
-      </If>
-    </View>
-  );
-}
-
-/** Where `/clear` started a new provider conversation. */
-function Divider() {
-  return (
-    <View class="flex-row items-center gap-3 py-2">
-      <View class="h-px flex-1 bg-border" />
-      <Text class={`${uiText("xs")} text-faint`}>{t("messageList.contextClearedDivider")}</Text>
-      <View class="h-px flex-1 bg-border" />
-    </View>
-  );
-}
-
-interface SwitchNoticeContent {
-  moved: boolean;
-  rest: string;
-}
-
-/** Content for `SwitchNotice`: whether the model changed, plus any non-routine handoff note. */
-function switchNoticeContent(
-  turn: Turn,
-  from: ModelSelection | null,
-  otherConversation: boolean,
-): SwitchNoticeContent | null {
-  const moved = from !== null && !sameModel(from, turn.model);
-  const handoff = turn.handoff;
-  let rest = "";
-  if (handoff?.uncertain) {
-    // Being handed over, or never confirmed: the next message starts over with the whole conversation.
-    rest = t("messageList.handoffUncertain");
-  } else if (handoff?.fromParent) {
-    // The first turn of a child conversation started with its parent's summary.
-    rest = t("messageList.handoffFromParent");
-  } else if (!moved && handoff?.mode === "full" && !otherConversation) {
-    // The same model starting over: its conversation could not go on (gone, or too full for what it missed). Not
-    // a model speaking as a guest (or back from one) in a conversation of its own: that one is just new.
-    rest = t("messageList.contextRebuilt", { model: modelLabel(turn.model) });
-  }
-  if (!moved && rest === "") return null;
-  return { moved, rest };
-}
-
-/** A model switch, and any non-routine handoff note. */
-function SwitchNotice(props: { turn: Turn; from: ModelSelection | null; otherConversation: boolean }) {
-  const content = () => switchNoticeContent(props.turn, props.from, props.otherConversation);
-  return (
-    <If when={content()}>
-      {(notice) => (
-        <View class="flex-row items-center gap-3 py-2">
-          <View class="h-px flex-1 bg-border" />
-          {/* The model switched to with its provider's logo: sibling flex nodes keep icon, text, and lines centered. */}
-          <View class="min-w-0 shrink flex-row flex-wrap items-center justify-center gap-x-1 gap-y-0.5">
-            <If when={notice().moved}>
-              <Text class={`shrink-0 ${uiText("xs")} text-faint`}>{t("messageList.switchedToPrefix").trim()}</Text>
-              <View class="min-w-0 shrink flex-row items-center gap-1">
-                <View class="shrink-0">
-                  <ProviderIcon provider={props.turn.model.provider} size={12} />
-                </View>
-                <Text class={`min-w-0 shrink ${uiText("xs")} text-faint`}>
-                  {`${modelLabel(props.turn.model)}${notice().rest ? t("checklist.listJoiner").trimEnd() : ""}`}
-                </Text>
-              </View>
-            </If>
-            <If when={notice().rest !== ""}>
-              <Text class={`min-w-0 shrink text-center ${uiText("xs")} text-faint`}>{notice().rest}</Text>
-            </If>
-          </View>
-          <View class="h-px flex-1 bg-border" />
-        </View>
-      )}
-    </If>
-  );
-}
-
-const modelLabel = (selection: ModelSelection) => modelDisplayName(selection);
-
-/** Abnormal handoff note for a guest turn; normal handoffs stay quiet so the header stays light. */
-function guestHandoffText(turn: Turn): string | null {
-  return turn.handoff?.uncertain ? t("messageList.handoffUncertain") : null;
-}
-
-/**
- * Who speaks in a guest's turn, above what it says: its logo and name, and whether the user sent it the
- * message ("仅本轮发言") or a model invited it. The conversation's model stays as it was, so no "已切换至".
- */
-function GuestHeader(props: { turn: Turn }) {
-  const guest = () => props.turn.guest!;
-  const how = () => {
-    const g = guest();
-    if (g.invitedBy === "user") return t("messageList.guestOnceOnly");
-    return g.inviter
-      ? t("messageList.guestInvitedBy", { inviter: modelLabel(g.inviter) })
-      : t("messageList.guestInvited");
-  };
-  return (
-    <View class="flex-row flex-wrap items-center gap-x-2 gap-y-0.5 pt-1">
-      <View class="flex-row items-center gap-1.5">
-        <ProviderIcon provider={guest().model.provider} size={16} />
-        <Text class={`${uiText(13, 500)} text-foreground`}>{modelLabel(guest().model)}</Text>
-      </View>
-      <Text class={`${uiText("xs")} text-muted-foreground`}>{how()}</Text>
-      <If when={guestHandoffText(props.turn)}>
-        {(text) => <Text class={`${uiText("xs")} text-faint`}>{text()}</Text>}
-      </If>
-    </View>
-  );
+interface PendingRemoteJump {
+  readonly threadId: string;
+  readonly itemId: string;
+  readonly ordinal: number;
+  readonly query: string;
+  readonly seq: number;
+  readonly error: unknown | null;
 }
 
 const rowCache = createMessageRowCache();
@@ -597,12 +213,25 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   });
   const rows = () => rowSource().rows;
 
-  // ⌘F: find in the currently visible text of the loaded conversation, newest match first. Collapsed
-  // work sections, tool outputs, and reasoning bodies are skipped unless manually expanded by the user.
+  // ⌘F: searches loaded visible rows synchronously (0 ms, preserving collapsed/expanded visibility semantics)
+  // and queries Host `thread.search` (debounced + paginated) for unloaded older history instead of eagerly loading
+  // all pages. Older history pages are fetched on demand ONLY when the user explicitly steps to an unloaded remote hit.
   let list: ListRef | undefined;
   let revealSeq = 0;
   const nextRevealSeq = () => ++revealSeq;
-  const finding = signal<{ query: string; at: number; seq: number } | null>(null);
+  const finding = signal<{ query: string; seq: number } | null>(null);
+  const findNav = signal<FindNavState>(createFindNavState());
+  const remoteFind = signal<RemoteFindState>(EMPTY_REMOTE_FIND_STATE);
+  const pendingRemoteJump = signal<PendingRemoteJump | null>(null);
+  let remoteJumpScrollTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearRemoteJumpScroll = () => {
+    if (remoteJumpScrollTimer !== undefined) {
+      clearTimeout(remoteJumpScrollTimer);
+      remoteJumpScrollTimer = undefined;
+    }
+  };
+  cleanup(clearRemoteJumpScroll);
+
   const findVisibility: FindVisibility = {
     isEpisodeOpen: isEpisodeExpanded,
     isEpisodeDelegationsOpen: isEpisodeDelegationsExpanded,
@@ -613,44 +242,290 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     isDelegationOpen: isDelegationExpanded,
     isChecklistSnapshotOpen: (turnId) => isToggled(`checklist:${turnId}`),
   };
-  const newestFirst = (query: string) => findRows(rows(), query, findVisibility).toReversed();
-  const matches = computed(() => {
+  const computeLocalMatches = (query: string): LocalFindMatch[] => {
+    const all = rows();
+    const turns = state()?.turns;
+    return findRows(all, query, findVisibility)
+      .toReversed()
+      .map((rowIndex) => {
+        const row = all[rowIndex]!;
+        const ordinal = rowOrdinal(row, turns);
+        return {
+          kind: "local",
+          rowIndex,
+          rowKey: row.key,
+          ...(ordinal !== undefined ? { ordinal } : {}),
+        };
+      });
+  };
+  const localMatches = computed<readonly LocalFindMatch[]>(() => {
     const f = finding();
-    return f ? newestFirst(f.query) : [];
+    if (!f || f.query.trim() === "") return [];
+    return computeLocalMatches(f.query);
+  });
+  const matchedLocalKeys = computed<ReadonlySet<string>>(() => {
+    const matches = localMatches();
+    if (matches.length === 0) return EMPTY_KEY_SET;
+    return new Set(matches.map((entry) => entry.rowKey));
+  });
+  const activeFindQuery = computed<string | null>(() => {
+    const f = finding();
+    const q = f?.query.trim() ?? "";
+    return q === "" ? null : q;
+  });
+  const mergedFind = computed<MergedThreadFindResult>(() => {
+    const f = finding();
+    const current = state();
+    if (!f || !current || f.query.trim() === "") return EMPTY_MERGED_FIND;
+    return mergeThreadFindMatches({
+      query: f.query,
+      localMatches: localMatches(),
+      remote: remoteFind(),
+      hasMoreHistory: current.hasMore,
+      oldestLoadedOrdinal: current.oldestOrdinal,
+      loadedItemIds: current.items,
+      dismissedRemoteIds: findNav().dismissedRemoteIds,
+    });
   });
   const activeAt = () => {
     const f = finding();
-    const n = matches().length;
-    if (!f || n === 0) return null;
-    return Math.min(f.at, n - 1);
+    if (!f) return null;
+    return activeFindIndex(findNav(), mergedFind().entries);
+  };
+  const activeEntry = () => {
+    const at = activeAt();
+    return at === null ? null : (mergedFind().entries[at] ?? null);
   };
   const foundKey = () => {
-    const at = activeAt();
-    if (at === null) return null;
-    const index = matches()[at];
-    return index === undefined ? null : (rows()[index]?.key ?? null);
+    const entry = activeEntry();
+    return entry?.kind === "local" ? entry.rowKey : null;
   };
   const foundEpisodeTarget = computed<{ rowKey: string; target: EpisodeRevealTarget } | null>(() => {
     const f = finding();
-    const at = activeAt();
-    if (!f || at === null) return null;
-    const index = matches()[at];
-    const row = index === undefined ? undefined : rows()[index];
+    const entry = activeEntry();
+    if (!f || !entry || entry.kind !== "local") return null;
+    const row = rows()[entry.rowIndex];
     if (!row || row.kind !== "episode") return null;
     const key = findEpisodeMatchKey(row, f.query, findVisibility);
     return key === null ? null : { rowKey: row.key, target: { key, seq: f.seq } };
   });
-  const go = (step: number) => {
-    const f = finding();
-    const n = matches().length;
-    if (!f || n === 0) return;
-    const current = Math.min(f.at, n - 1);
-    const at = (current + step + n) % n;
-    finding.set({ ...f, at, seq: nextRevealSeq() });
-    clearDeferredScroll();
-    scrollTracker.release();
-    list?.scrollToIndex({ index: matches()[at]!, animated: false, viewPosition: 0.5 });
+
+  const dispatchRemoteSearch = (params: { query: string; beforeOrdinal: number | undefined }) => {
+    const targetThreadId = untracked(() => props.threadId);
+    const started = beginRemoteFind(untracked(remoteFind), params.query, params.beforeOrdinal);
+    remoteFind.set(started);
+    void connection
+      .request("thread.search", {
+        threadId: targetThreadId,
+        query: params.query,
+        ...(params.beforeOrdinal !== undefined ? { beforeOrdinal: params.beforeOrdinal } : {}),
+        limit: THREAD_FIND_REMOTE_LIMIT,
+      })
+      .then(
+        (result) => {
+          if (untracked(() => props.threadId) !== targetThreadId) return;
+          remoteFind.set(completeRemoteFind(untracked(remoteFind), started.seq, params.query, result));
+        },
+        (error: unknown) => {
+          if (untracked(() => props.threadId) !== targetThreadId) return;
+          remoteFind.set(failRemoteFind(untracked(remoteFind), started.seq, params.query, error));
+        },
+      );
   };
+
+  const executeFindAction = (
+    f: { query: string; seq: number },
+    nextNav: FindNavState,
+    action: ThreadFindStepAction,
+  ) => {
+    // M9: every navigation immediately cancels any pending async landing timer before updating state.
+    clearRemoteJumpScroll();
+    const seq = nextRevealSeq();
+    findNav.set(nextNav);
+    finding.set({ query: f.query, seq });
+    if (action.kind === "none") {
+      pendingRemoteJump.set(null);
+      return;
+    }
+    if (action.kind === "focus_local") {
+      pendingRemoteJump.set(null);
+      clearDeferredScroll();
+      scrollTracker.release();
+      list?.scrollToIndex({ index: action.entry.rowIndex, animated: false, viewPosition: 0.5 });
+      return;
+    }
+    if (action.kind === "jump_remote") {
+      recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
+      pendingRemoteJump.set({
+        threadId: props.threadId,
+        itemId: action.entry.itemId,
+        ordinal: action.entry.ordinal,
+        query: f.query,
+        seq,
+        error: null,
+      });
+      return;
+    }
+    // M9: at tail of current remote page while more pages exist -> fetch next page without wrapping modulo.
+    pendingRemoteJump.set(null);
+    const current = untracked(state);
+    if (!current) {
+      findNav.set({ ...nextNav, pendingStep: null });
+      return;
+    }
+    const nextParams = nextRemotePageParams({
+      remote: untracked(remoteFind),
+      query: f.query,
+      hasMoreHistory: current.hasMore,
+      oldestLoadedOrdinal: current.oldestOrdinal,
+    });
+    if (nextParams) {
+      dispatchRemoteSearch(nextParams);
+    } else {
+      findNav.set({ ...nextNav, pendingStep: null });
+    }
+  };
+
+  const go = (step: 1 | -1) => {
+    const f = untracked(finding);
+    if (!f || f.query.trim() === "") return;
+    const outcome = stepThreadFind(untracked(findNav), untracked(mergedFind), step);
+    executeFindAction(f, outcome.nav, outcome.action);
+  };
+
+  // Debounced initial Host `thread.search` for unloaded older history: runs once per query when `hasMore` is true
+  // and `query.length <= THREAD_SEARCH_QUERY_MAX` (S3), discarding stale responses via monotonic sequence tracking.
+  const hasMoreHistory = computed(() => state()?.hasMore === true);
+  effect(() => {
+    if (!active()) return;
+    const query = activeFindQuery();
+    const hasMore = hasMoreHistory();
+    if (!query || !hasMore || isRemoteQueryTooLong(query)) {
+      untracked(() => {
+        if (remoteFind().status !== "idle" || remoteFind().query !== "") {
+          remoteFind.set(resetRemoteFind(remoteFind()));
+        }
+      });
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled || !untracked(active)) return;
+      const current = untracked(state);
+      const currentFinding = untracked(finding);
+      if (!current || !currentFinding) return;
+      const requestParams = shouldQueryRemoteHistory({
+        query: currentFinding.query,
+        hasMore: current.hasMore,
+        oldestLoadedOrdinal: current.oldestOrdinal,
+      });
+      if (!requestParams) {
+        remoteFind.set(resetRemoteFind(untracked(remoteFind)));
+        return;
+      }
+      // Avoid duplicating an initial request already dispatched immediately by a user `go()` step.
+      const curRemote = untracked(remoteFind);
+      if (curRemote.query === requestParams.query && curRemote.hasRequested) return;
+      dispatchRemoteSearch(requestParams);
+    }, THREAD_FIND_DEBOUNCE_MS);
+    cleanup(() => {
+      cancelled = true;
+      clearTimeout(timer);
+    });
+  });
+
+  // M9 / M8 Scenario 3 & 5: resume a saved navigation step as soon as an in-flight remote page settles
+  // (advances into newly fetched hits, wraps only when confirmed exhausted, or clears intent on error without looping).
+  effect(() => {
+    if (!active()) return;
+    const f = finding();
+    if (!f) return;
+    const nav = findNav();
+    if (nav.pendingStep === null) return;
+    const merged = mergedFind();
+    if (merged.remoteStatus === "loading") return;
+    untracked(() => {
+      const outcome = resumePendingFindStep(untracked(findNav), merged);
+      if (!outcome) return;
+      executeFindAction(f, outcome.nav, outcome.action);
+    });
+  });
+
+  // On-demand loader for an explicitly chosen remote `⌘F` match: fetches only up to `pending.ordinal`,
+  // expands its enclosing fold if needed, validates `threadId + query + seq` on async landing, and reconciles
+  // the stable key/ordinal cursor (M8 #1/#2 + M9).
+  effect(() => {
+    if (!active()) return;
+    const pending = pendingRemoteJump();
+    if (!pending || pending.error !== null) return;
+    const currentFinding = finding();
+    if (
+      !currentFinding ||
+      currentFinding.query !== pending.query ||
+      currentFinding.seq !== pending.seq ||
+      props.threadId !== pending.threadId
+    ) {
+      untracked(() => pendingRemoteJump.set(null));
+      return;
+    }
+    const step = locateStep(load(), pending.ordinal);
+    if (step.kind === "wait") return;
+    untracked(() => {
+      if (step.kind === "loadOlder") {
+        recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
+        void loadOlder(props.threadId);
+        return;
+      }
+      if (step.kind === "failed") {
+        pendingRemoteJump.set({ ...pending, error: step.error });
+        return;
+      }
+      const all = rows();
+      const matched = all.find((r) => rowContainsKey(r, pending.itemId));
+      pendingRemoteJump.set(null);
+      if (matched) {
+        if (matched.kind === "episode" && matched.key !== pending.itemId) {
+          setEpisodeOpen(matched.episodeId, true, props.threadId);
+        } else if (matched.kind === "tools" && matched.key !== pending.itemId) {
+          setToolsExpanded(
+            matched.rows.map((r) => r.key),
+            true,
+            props.threadId,
+          );
+        }
+      }
+      const targetRowKey = matched?.key ?? null;
+      clearRemoteJumpScroll();
+      remoteJumpScrollTimer = setTimeout(() => {
+        remoteJumpScrollTimer = undefined;
+        if (!untracked(active)) return;
+        if (untracked(() => props.threadId) !== pending.threadId) return;
+        const latestFinding = untracked(finding);
+        if (!latestFinding || latestFinding.query !== pending.query || latestFinding.seq !== pending.seq) return;
+        const reconciled = reconcileFindAfterRemoteLoad(untracked(findNav), untracked(mergedFind), {
+          targetItemId: pending.itemId,
+          targetOrdinal: pending.ordinal,
+          resolvedRowKey: targetRowKey,
+        });
+        findNav.set(reconciled.nav);
+        if (targetRowKey !== null) {
+          if (reconciled.landedIndex < 0) {
+            // Target row holds its match inside a collapsed/folded region; briefly highlight it after jumping.
+            highlighted.set(targetRowKey);
+            if (unhighlight) clearTimeout(unhighlight);
+            unhighlight = setTimeout(() => highlighted.set(null), 2000);
+          }
+          const rowIndex = untracked(rows).findIndex((r) => r.key === targetRowKey);
+          if (rowIndex >= 0) {
+            clearDeferredScroll();
+            scrollTracker.release();
+            list?.scrollToIndex({ index: rowIndex, animated: false, viewPosition: 0.5 });
+          }
+        }
+      }, 0);
+    });
+  });
+
   // Store only the last reading offset & row anchor, never answer fields or a list instance. The owner and tab id
   // are captured before teardown so a late unmount cannot write into another owner's stack.
   const stack = props.pane === "side" ? untracked(workbench) : null;
@@ -681,6 +556,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
   const closeFind = () => {
     const hadFind = untracked(finding) !== null;
     if (!hadFind) return false;
+    clearRemoteJumpScroll();
+    pendingRemoteJump.set(null);
+    findNav.set(createFindNavState());
+    remoteFind.set(resetRemoteFind(untracked(remoteFind)));
     finding.set(null);
     if (!untracked(away) || (!untracked(active) && props.pane === "main")) {
       flushTrimIfSafe();
@@ -710,7 +589,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         find: () => {
           if (untracked(finding) === null) {
             recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
-            finding.set({ query: "", at: 0, seq: nextRevealSeq() });
+            remoteFind.set(resetRemoteFind(untracked(remoteFind)));
+            pendingRemoteJump.set(null);
+            findNav.set(createFindNavState());
+            finding.set({ query: "", seq: nextRevealSeq() });
           } else findField?.focus();
         },
         findOpen: () => finding() !== null,
@@ -842,9 +724,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     for (const turn of current.turns.values()) if (turn.status === "pending" || turn.status === "running") return true;
     return false;
   });
-  // The content grows below what the user reads without a scroll, so `far` is as of the last scroll: away from the
-  // end when a turn finishes, the reply grew past where the user stopped, and the way back stays (the next scroll
-  // measures again).
   let wasAtWork = false;
   effect(() => {
     const working = atWork();
@@ -875,7 +754,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     if (!active()) {
       clearDeferredScroll();
       scrollTracker.deactivate();
-      // Reset retained main-pane indicators while hidden so revisiting never plays a fade-out flash.
       if (props.pane === "main") {
         away.set(false);
         far.set(false);
@@ -886,8 +764,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       cancelLocate();
       invalidateFileMenu();
     });
-    // New lists already use initialScrollAtEnd. Only a retained main list resets to the end on revisit;
-    // retained side/child tabs keep their live reading position across tab switches.
     if (props.pane === "main" && opened && untracked(locating)?.threadId !== props.threadId) {
       jumpToEnd();
     }
@@ -947,7 +823,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         locatedEpisodeTarget.set(null);
         locatedDelegation.set(null);
       }, 2000);
-      // After the list has the pages just loaded.
       const mine = generation;
       scroll = setTimeout(() => {
         if (!active() || mine !== generation) return;
@@ -978,24 +853,47 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     lastAutoBackfillCursor = cursor;
     untracked(() => void loadOlder(props.threadId));
   });
-  // Finding covers the whole conversation: older pages load until there are none, before "no results" shows.
-  // A page that failed stops it there: the bar says so (with the error) and offers to go on.
-  const older = (): OlderPages => {
-    const current = load();
-    if (finding() === null || current?.status !== "ready" || !current.state.hasMore) return { state: "done" };
-    return current.olderError !== null
-      ? { state: "failed", error: describeFailure(current.olderError) }
-      : { state: "loading" };
-  };
-  effect(() => {
-    if (!active()) return;
-    const f = finding();
-    const current = load();
-    if (!f || f.query.trim() === "" || current?.status !== "ready") return;
-    if (current.state.hasMore && !current.loadingOlder && current.olderError === null) {
-      untracked(() => void loadOlder(props.threadId));
+
+  const findStatus = (): FindRemoteStatus => {
+    const jump = pendingRemoteJump();
+    if (jump) {
+      return jump.error !== null ? { state: "jump_failed", error: describeFailure(jump.error) } : { state: "jumping" };
     }
-  });
+    const merged = mergedFind();
+    if (merged.queryTooLong) {
+      return { state: "query_too_long" };
+    }
+    if (merged.remoteError !== null) {
+      return { state: "remote_failed", error: describeFailure(merged.remoteError) };
+    }
+    if (merged.hasMoreMatches && (merged.remoteStatus === "idle" || merged.remoteStatus === "loading")) {
+      return { state: "searching" };
+    }
+    return { state: "ready", hasMore: merged.hasMoreMatches };
+  };
+
+  const retryFind = () => {
+    const jump = untracked(pendingRemoteJump);
+    if (jump !== null && jump.error !== null) {
+      pendingRemoteJump.set({ ...jump, error: null });
+      void loadOlder(props.threadId);
+      return;
+    }
+    const f = untracked(finding);
+    const current = untracked(state);
+    if (!f || !current) return;
+    const retryParams = nextRemotePageParams({
+      remote: untracked(remoteFind),
+      query: f.query,
+      hasMoreHistory: current.hasMore,
+      oldestLoadedOrdinal: current.oldestOrdinal,
+      retry: true,
+    });
+    if (retryParams) {
+      dispatchRemoteSearch(retryParams);
+    }
+  };
+
   return (
     <View class="flex-1">
       <If when={failure()}>
@@ -1023,16 +921,20 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
               fieldRef={(node) => (findField = node)}
               query={f().query}
               position={activeAt() === null ? null : activeAt()! + 1}
-              total={matches().length}
-              older={older()}
-              onRetry={() => void loadOlder(props.threadId)}
+              total={mergedFind().entries.length}
+              status={findStatus()}
+              onRetry={retryFind}
               onQuery={(query) => {
-                finding.set({ query, at: 0, seq: nextRevealSeq() });
-                const first = newestFirst(query)[0];
+                clearRemoteJumpScroll();
+                pendingRemoteJump.set(null);
+                const local = query.trim() === "" ? [] : computeLocalMatches(query);
+                findNav.set(createFindNavState(local[0]));
+                finding.set({ query, seq: nextRevealSeq() });
+                const first = local[0];
                 if (first !== undefined) {
                   clearDeferredScroll();
                   scrollTracker.release();
-                  list?.scrollToIndex({ index: first, animated: false, viewPosition: 0.5 });
+                  list?.scrollToIndex({ index: first.rowIndex, animated: false, viewPosition: 0.5 });
                 }
               }}
               onStep={go}
@@ -1128,11 +1030,16 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
               const loc = locatedDelegation();
               return loc?.rowKey === row().key ? loc.taskId : null;
             };
+            const rowSearchQuery = () => {
+              const q = activeFindQuery();
+              return q !== null && matchedLocalKeys().has(row().key) ? q : null;
+            };
             return (
-              <Row
+              <ConversationRowHost
                 threadId={props.threadId}
                 row={row()}
                 found={row().key === foundKey() || row().key === highlighted()}
+                searchQuery={rowSearchQuery()}
                 revealTarget={revealTarget()}
                 highlightedTaskId={highlightedTaskId()}
               />
@@ -1147,9 +1054,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
 
 /** Where going to a message ⌘K found stands, while it is under way or when it could not get there. */
 function MessageLocateStatus(props: { threadId: string }) {
-  // Only over the conversation it is in: not over the side panel's while the main one locates.
   const here = () => {
-    // Keep loading, errors and retry visible after uncovering main closes the delegations drawer.
     const tab = shownTab();
     const listShown = tab?.kind === "delegations" && tab.inspectedChildId === null;
     const l = locatingHere("item") ?? (listShown ? null : locatingHere("task"));
@@ -1181,8 +1086,13 @@ function MessageLocateStatus(props: { threadId: string }) {
   );
 }
 
-/** Whether older pages are still to be searched: loading, stopped by a failure, or all searched. */
-type OlderPages = { state: "loading" } | { state: "failed"; error: string } | { state: "done" };
+type FindRemoteStatus =
+  | { state: "searching" }
+  | { state: "jumping" }
+  | { state: "query_too_long" }
+  | { state: "remote_failed"; error: string }
+  | { state: "jump_failed"; error: string }
+  | { state: "ready"; hasMore: boolean };
 
 /**
  * The find bar over the conversation: Enter goes to the next (older) match, ⇧Enter back, Esc closes (through the
@@ -1194,15 +1104,12 @@ function FindBar(props: {
   query: string;
   position: number | null;
   total: number;
-  /** While older pages are not all searched, no result (or the count) is not final yet. */
-  older: OlderPages;
+  status: FindRemoteStatus;
   onRetry: () => void;
   onQuery: (query: string) => void;
-  onStep: (step: number) => void;
+  onStep: (step: 1 | -1) => void;
   onClose: () => void;
 }) {
-  // The query field keeps Escape and ⇧Tab to itself: while it has the focus (and no input method composes in it),
-  // they go to this pane's router; ⇧Enter goes back a match.
   const focused = signal(false);
   const composing = signal(false);
   const active = () => focused() && !composing();
@@ -1214,47 +1121,79 @@ function FindBar(props: {
     if (!active()) return;
     cleanup(keymap.bind("shift+enter", () => props.onStep(-1), { when: "always", overFocused: true }));
   });
+  const isError = () => props.status.state === "remote_failed" || props.status.state === "jump_failed";
+  const statusTooltip = () => {
+    if (props.status.state === "jump_failed") {
+      return t("messageList.olderLoadFailed", { error: props.status.error });
+    }
+    if (props.status.state === "remote_failed") {
+      return t("messageList.remoteSearchFailed", { error: props.status.error });
+    }
+    if (props.status.state === "query_too_long") {
+      return t("messageList.findQueryTooLong", { max: THREAD_SEARCH_QUERY_MAX });
+    }
+    return null;
+  };
+  const counterText = () => {
+    if (props.query.trim() === "") return "";
+    if (props.status.state === "jumping") return t("messageList.searching");
+    if (props.total > 0) {
+      const plus =
+        props.status.state === "searching" ||
+        props.status.state === "remote_failed" ||
+        props.status.state === "query_too_long" ||
+        (props.status.state === "ready" && props.status.hasMore)
+          ? "+"
+          : "";
+      return `${props.position ?? 0}/${props.total}${plus}`;
+    }
+    if (props.status.state === "searching") return t("messageList.searching");
+    if (props.status.state === "jump_failed") return t("messageList.loadFailed");
+    if (props.status.state === "remote_failed") return t("messageList.searchFailed");
+    return t("messageList.noResults");
+  };
   return (
-    <View class="absolute right-6 top-2 z-10 flex-row items-center gap-1 rounded-lg corner-squircle border border-border bg-popover px-2 py-1 shadow-md">
-      <Input
-        ref={props.fieldRef}
-        accessibilityLabel={t("messageList.findInSessionA11y")}
-        placeholder={t("messageList.findPlaceholder")}
-        autoFocus
-        value={props.query}
-        onChange={({ value }) => props.onQuery(value)}
-        onSubmit={() => props.onStep(1)}
-        onFocus={() => focused.set(true)}
-        onBlur={() => {
-          focused.set(false);
-          composing.set(false);
-        }}
-        onCompositionChange={({ composing: on }) => composing.set(on)}
-        class={`h-7 w-56 rounded-md corner-squircle px-2 ${uiText("sm")} text-foreground`}
-      />
-      <Text
-        class={`w-14 text-center ${uiText("xs")} ${props.older.state === "failed" ? "text-destructive" : "text-faint"}`}
-        tooltip={
-          props.older.state === "failed" ? (
-            <TooltipText text={t("messageList.olderLoadFailed", { error: props.older.error })} />
-          ) : undefined
-        }
-      >
-        {props.query.trim() === ""
-          ? ""
-          : props.position !== null
-            ? `${props.position}/${props.total}${props.older.state === "done" ? "" : "+"}`
-            : props.older.state === "loading"
-              ? t("messageList.searching")
-              : props.older.state === "failed"
-                ? t("messageList.loadFailed")
-                : t("messageList.noResults")}
-      </Text>
-      <If when={props.older.state === "failed" && props.query.trim() !== ""}>
-        <Button label={t("common.retry")} variant="ghost" onPress={props.onRetry} />
+    <View class="absolute right-6 top-2 z-10 max-w-[420px] gap-1 rounded-lg corner-squircle border border-border bg-popover px-2 py-1 shadow-md">
+      <View class="flex-row items-center gap-1">
+        <Input
+          ref={props.fieldRef}
+          accessibilityLabel={t("messageList.findInSessionA11y")}
+          placeholder={t("messageList.findPlaceholder")}
+          autoFocus
+          value={props.query}
+          onChange={({ value }) => props.onQuery(value)}
+          onSubmit={() => props.onStep(1)}
+          onFocus={() => focused.set(true)}
+          onBlur={() => {
+            focused.set(false);
+            composing.set(false);
+          }}
+          onCompositionChange={({ composing: on }) => composing.set(on)}
+          class={`h-7 w-56 rounded-md corner-squircle px-2 ${uiText("sm")} text-foreground`}
+        />
+        <Text
+          class={`w-14 text-center ${uiText("xs")} tabular-nums ${isError() ? "text-destructive" : "text-faint"}`}
+          tooltip={(() => {
+            const tip = statusTooltip();
+            return tip ? <TooltipText text={tip} /> : undefined;
+          })()}
+        >
+          {counterText()}
+        </Text>
+        <If when={isError() && props.query.trim() !== ""}>
+          <Button label={t("common.retry")} variant="ghost" onPress={props.onRetry} />
+        </If>
+        <Button label={t("messageList.nextMatch")} variant="ghost" onPress={() => props.onStep(1)} />
+        <IconButton icon="close" label={t("messageList.closeFind")} size="sm" onPress={props.onClose} />
+      </View>
+      <If when={props.status.state === "query_too_long"}>
+        <View class="flex-row items-center gap-1.5 border-t border-border/70 px-1.5 pb-0.5 pt-1">
+          <Icon name="info" size={12} class="shrink-0 text-warning" />
+          <Text class={`min-w-0 flex-1 ${uiText("xs")} text-muted-foreground`}>
+            {t("messageList.findQueryTooLong", { max: THREAD_SEARCH_QUERY_MAX })}
+          </Text>
+        </View>
       </If>
-      <Button label={t("messageList.nextMatch")} variant="ghost" onPress={() => props.onStep(1)} />
-      <IconButton icon="close" label={t("messageList.closeFind")} size="sm" onPress={props.onClose} />
     </View>
   );
 }

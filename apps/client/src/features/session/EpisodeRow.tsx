@@ -24,13 +24,14 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type {
-  ResourceRef,
-  ModelSelection,
-  RuntimeRequestRecord,
-  Task,
-  Turn,
-  TurnChecklist,
+import {
+  type ResourceRef,
+  type ModelSelection,
+  type RuntimeRequestRecord,
+  type Task,
+  type Turn,
+  type TurnChecklist,
+  UI_BLOCK_FENCE_LANGUAGE,
 } from "@suco/protocol/client";
 import {
   PressSurface,
@@ -76,7 +77,8 @@ import {
   setEpisodeOpen,
 } from "./expanded.ts";
 import { MessageImages } from "./Images.tsx";
-import { Markdown } from "../markdown/index.ts";
+import { cachedDocumentExtensionCount, Markdown } from "../markdown/index.ts";
+import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
 import { Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
@@ -108,6 +110,7 @@ export function EpisodeRow(props: {
   checklists?: readonly TurnChecklist[];
   checklistFailed?: number;
   revealTarget?: EpisodeRevealTarget | null;
+  searchQuery?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const checklists = () => props.checklists ?? [];
@@ -197,6 +200,7 @@ export function EpisodeRow(props: {
               checklists={checklists()}
               steps={props.steps}
               revealTarget={props.revealTarget ?? null}
+              searchQuery={props.searchQuery}
               renderSwitch={props.renderSwitch}
             />
           )}
@@ -304,6 +308,7 @@ function EpisodeBodyScroll(props: {
   checklists: readonly TurnChecklist[];
   steps: readonly EpisodeStep[];
   revealTarget: EpisodeRevealTarget | null;
+  searchQuery?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   let follow: EpisodeFollowState = { pinned: untracked(() => props.live), lastOffsetY: 0 };
@@ -413,7 +418,13 @@ function EpisodeBodyScroll(props: {
                 }
               }}
             >
-              <EpisodeStepView threadId={props.threadId} step={step()} renderSwitch={props.renderSwitch} />
+              <EpisodeStepView
+                threadId={props.threadId}
+                step={step()}
+                searchQuery={props.searchQuery}
+                searchActive={props.revealTarget?.key === step().key}
+                renderSwitch={props.renderSwitch}
+              />
             </View>
           );
         }}
@@ -425,6 +436,8 @@ function EpisodeBodyScroll(props: {
 function EpisodeStepView(props: {
   threadId: string;
   step: EpisodeStep;
+  searchQuery?: string | null;
+  searchActive?: boolean;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const asStep = <K extends EpisodeStep["kind"]>(kind: K) =>
@@ -441,7 +454,32 @@ function EpisodeStepView(props: {
   return (
     <>
       <If when={asStep("commentary")}>
-        {(s) => <Markdown text={s().item.text} threadId={s().item.threadId} owner={s().item.id} />}
+        {(s) => (
+          <View class="w-full">
+            <Markdown
+              text={s().item.text}
+              threadId={s().item.threadId}
+              owner={s().item.id}
+              searchQuery={props.searchQuery}
+              searchActive={props.searchActive}
+            />
+            <If
+              when={(() => {
+                const blocks = s().item.blocks;
+                return blocks && blocks.length > 0 ? blocks : null;
+              })()}
+            >
+              {(blocks) => (
+                <AssistantContentBlocks
+                  threadId={s().item.threadId}
+                  owner={s().item.id}
+                  blocks={blocks()}
+                  fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
+                />
+              )}
+            </If>
+          </View>
+        )}
       </If>
       <If when={reasoningStep()}>
         {(r) => <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />}

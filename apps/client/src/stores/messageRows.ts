@@ -9,6 +9,7 @@ import {
   type ConversationRow,
   type ConversationState,
   conversationRows,
+  hasAssistantContent,
   orderedEntries,
   queueRows,
   rowContainsKey,
@@ -138,8 +139,15 @@ export function liveShape(state: ConversationState, live: readonly LiveItem[]): 
   for (const item of live) {
     if (item.threadId !== state.threadId) continue;
     const recorded = state.items.get(item.itemId);
-    // A recorded item shows its live text only while its own text is empty (`conversationRows`).
-    const shows = recorded === undefined ? "new" : "text" in recorded ? recorded.text === "" : recorded.kind;
+    // A recorded item shows its live text only while it has no recorded content (`conversationRows`, R2-M1).
+    const shows =
+      recorded === undefined
+        ? "new"
+        : recorded.kind === "assistant_message"
+          ? !hasAssistantContent(recorded)
+          : "text" in recorded
+            ? recorded.text === ""
+            : recorded.kind;
     shape += `${item.kind}:${item.itemId}:${item.turnId}:${shows}:${item.phase ?? ""}|`;
   }
   return shape;

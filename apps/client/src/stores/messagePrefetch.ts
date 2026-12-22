@@ -3,6 +3,7 @@
 // Pure (no NSH imports) so node:test covers every edge case.
 import { DOCUMENT_CACHE_MAX_ITEM_CHARS } from "./boundedCache.ts";
 import type { ConversationRow, ConversationState } from "./conversation.ts";
+import { rowPrefetchMarkdown } from "./rowSpecs.ts";
 
 export const PREFETCH_MAX_ROWS = 12;
 export const PREFETCH_MAX_CHARS = 48_000;
@@ -47,9 +48,8 @@ export function collectPrefetchMarkdown(
 
   for (let i = start; i <= end && visited < maxRows; i++) {
     visited++;
-    const row = rows.at(i);
-    if (row.kind !== "item" || row.item.kind !== "assistant_message") continue;
-    const text = row.item.text;
+    const text = rowPrefetchMarkdown(rows.at(i));
+    if (text === null) continue;
     const len = text.length;
     if (len > 0 && len <= maxItemChars && charTotal + len <= maxChars && !seenTexts.has(text)) {
       seenTexts.add(text);

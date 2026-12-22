@@ -18,7 +18,7 @@ const other = "51a87d63-8a5b-4353-8532-5e6aebfdf6e3";
 const welcome = Welcome.parse({
   ...ready,
   type: "welcome",
-  protocolVersion: 43,
+  protocolVersion: 44,
   hostPid: ready.pid,
   capabilities: {
     mode: "hosted",
@@ -197,14 +197,14 @@ test("S-01: suco.hostedEnvironment persists schemaVersion:1 envelope and fails c
   assert.equal(uncheckedWrites, 0);
 });
 
-test("a v42 Host is rejected before the v43 credential exchange", async () => {
+test("a v43 Host is rejected before the v44 credential exchange", async () => {
   const binding = new EnvironmentBinding({ mode: "hosted" });
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 42, maxProtocolVersion: 42 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 43, maxProtocolVersion: 43 }, ready.pid),
     "host_too_old",
   );
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 44, maxProtocolVersion: 44 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 45, maxProtocolVersion: 45 }, ready.pid),
     "client_too_old",
   );
 });

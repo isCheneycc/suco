@@ -1,0 +1,384 @@
+// Unified registry for `<TextView>` custom nodes and fenced-block extensions (DIP).
+// Built-in inline/asset/message nodes (`file-ref`, `asset-card`, `asset-chip`, `skill`, `model`, `command`)
+// live here with zero imports from `features/session/Message.tsx` or `NativeUiBlock.tsx`; higher-layer L4 block
+// renderers (e.g. `suco-ui`) register at startup from `App.tsx`.
+import { cleanup, type JSX, type PressEvent, Text, View } from "nsh";
+import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode } from "nsh/base";
+import type { ProviderId } from "@suco/protocol/client";
+import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
+import { openInEditor } from "../../platform/editor.ts";
+import { codeFont, codeText, readingFont } from "../../platform/fonts.ts";
+import { t } from "../../platform/i18n.ts";
+import { contentVisible } from "../../platform/visibility.ts";
+import { connection } from "../../services/host.ts";
+import {
+  ASSET_CARD_NODE,
+  ASSET_CHIP_NODE,
+  FILE_CATEGORY_META,
+  FILE_REF_NODE,
+  type FileCategory,
+  formatFileTargetPath,
+} from "../../stores/fileLinks.ts";
+import { providers } from "../../stores/host.ts";
+import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts";
+import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
+import { showToast } from "../../stores/toast.ts";
+import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
+import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
+import { openResolvedFile } from "../workbench/openFile.ts";
+import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
+
+/** Internal custom-node attribute stamped by `documentCache` with the 0-based occurrence index per extension. */
+export const BLOCK_OCCURRENCE_ATTR = "__sucoBlockIndex";
+
+export interface MarkdownOccurrenceClaim {
+  readonly index: number;
+  readonly release: () => void;
+}
+
+export interface MarkdownNodeContext {
+  readonly folder: () => string | null;
+  readonly threadId: () => string | undefined;
+  readonly owner: () => string | undefined;
+  readonly inCard?: () => boolean;
+  /** Compact bordered chip styling used inside user message bubbles. */
+  readonly inBubble?: boolean;
+  /** Reactive streaming state of the owning reply (M4). */
+  readonly streaming?: () => boolean;
+  /** Reactive full Markdown source of the owning reply (M4: detects trailing unclosed fences while streaming). */
+  readonly sourceText?: () => string;
+  /** Known plain provider slash/dollar commands for user-message highlighting. */
+  readonly commands?: () => ReadonlySet<string>;
+  /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
+  readonly assetContext?: () => MarkdownContext;
+  readonly external?: (url: string) => void;
+  /** Claims a 0-based sequential occurrence index for streaming fenced blocks lacking AST-stamped attributes. */
+  readonly claimOccurrenceIndex?: (language: string, code: string) => MarkdownOccurrenceClaim;
+}
+
+export type MarkdownCustomNodeRenderer = (node: TextViewCustomNode, ctx: MarkdownNodeContext) => JSX.Element | null;
+
+export interface MarkdownFenceBlockInput {
+  readonly language: string;
+  readonly code: string;
+  readonly meta?: string;
+  /** 0-based occurrence index among fenced blocks of the same language within the owning message (M2/M4/M5). */
+  readonly occurrenceIndex: number;
+}
+
+export type MarkdownFenceRenderer = (block: MarkdownFenceBlockInput, ctx: MarkdownNodeContext) => JSX.Element | null;
+
+export interface MarkdownFenceExtensionSpec {
+  readonly name: string;
+  readonly language: string;
+  readonly render: MarkdownFenceRenderer;
+}
+
+const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
+const commandTagClass = () => `rounded-sm bg-primary/10 px-1 ${codeFont()} ${codeText()} text-primary`;
+
+/** Renders inline file references produced by `transformDocument`, reading live thread/folder context (M5). */
+function FileRefNodeView(props: {
+  node: TextViewCustomNode;
+  folder: () => string | null;
+  threadId: () => string | undefined;
+  inBubble?: boolean;
+}) {
+  const active = contentVisible();
+  let mounted = true;
+  cleanup(() => {
+    mounted = false;
+  });
+  const attrs = props.node.attributes ?? {};
+  const path = attrs.path ?? props.node.text ?? "";
+  const line = attrs.line && attrs.line !== "" ? Number(attrs.line) : undefined;
+  const category = (
+    attrs.category && Object.hasOwn(FILE_CATEGORY_META, attrs.category) ? attrs.category : "file"
+  ) as FileCategory;
+  const meta = FILE_CATEGORY_META[category];
+  const base = attrs.base ?? props.node.text ?? path;
+  const lineSuffix = attrs.lineSuffix ?? "";
+  const mono = attrs.mono === "1";
+  const rawUrl = attrs.rawUrl;
+  const displayLabel = `${base}${lineSuffix}`;
+  const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
+  const open = (event?: PressEvent, pinned = false) => {
+    if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
+      openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
+      return;
+    }
+    const tid = props.threadId();
+    if (tid) {
+      void openResolvedFile(tid, path, { event, line, pinned });
+      return;
+    }
+    if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder(), line);
+    else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
+  };
+  const openContextMenu = (pagePosition: { x: number; y: number }) =>
+    openInlineFileContextMenu({
+      path,
+      line,
+      folder: props.folder(),
+      threadId: props.threadId(),
+      pagePosition,
+      isCurrent: () => mounted && active(),
+    });
+  return (
+    <View
+      focusable
+      role="link"
+      copyText={displayLabel}
+      accessibilityLabel={copyPath}
+      tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
+      class={
+        props.inBubble
+          ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
+          : "group cursor-pointer flex-row items-center px-[2px]"
+      }
+      style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
+      onMouseUp={(e) => {
+        if (e.button === "left" && e.modifiers.shift) open(undefined, true);
+      }}
+      onPress={(e) => {
+        if (!e.modifiers.shift || !e.clickCount) open(e);
+      }}
+      onContextMenu={(e) => {
+        void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
+      }}
+    >
+      <Icon
+        name={meta.icon}
+        size={12}
+        class={`${meta.color} align-middle ${props.inBubble ? "shrink-0" : "mr-[3px]"}`}
+      />
+      <Text
+        style={{ userSelect: "none" }}
+        class={`cursor-pointer ${
+          props.inBubble
+            ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
+            : `text-file group-hover:text-file-hover ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
+        }`}
+      >
+        {base}
+        <If when={lineSuffix !== ""}>
+          <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
+        </If>
+      </Text>
+    </View>
+  );
+}
+
+/** A picked model in a sent message: its provider's mark and its name. */
+function ModelPiece(props: { provider: ProviderId; label: string }) {
+  const short = () => withoutProvider(props.label, providerDisplayName(props.provider, providers()));
+  return (
+    <Text
+      copyText={short()}
+      class={`font-medium ${providerAccent(props.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
+      style={{
+        textDecorationLine: "underline",
+        textDecorationStyle: "dotted",
+        textDecorationThickness: 1.5,
+        textUnderlineOffset: 4,
+      }}
+      accessibilityLabel={props.label}
+    >
+      <ProviderIcon provider={props.provider} size={14} /> {short()}
+    </Text>
+  );
+}
+
+/** Renders provider slash/dollar commands reactively against the live command catalog (M5). */
+function CommandPiece(props: { raw: string; prefix: string; token: string; commands?: () => ReadonlySet<string> }) {
+  const found = () => (props.commands ? commandIn(props.token, props.commands()) : null);
+  return (
+    <Text copyText={props.raw}>
+      <If when={found()} else={props.raw}>
+        {(match) => (
+          <>
+            {props.prefix}
+            <Text class={commandTagClass()}>{match().command}</Text>
+            {match().rest}
+          </>
+        )}
+      </If>
+    </Text>
+  );
+}
+
+const customNodeRenderers = new Map<string, MarkdownCustomNodeRenderer>();
+const fenceRenderers = new Map<string, MarkdownFenceRenderer>();
+const fenceExtensions = new Map<string, MarkdownExtension>();
+let cachedExtensions: MarkdownExtension[] = [];
+let extensionsVersion = 0;
+
+function rebuildExtensions(): void {
+  cachedExtensions = [...fenceExtensions.values()];
+  extensionsVersion += 1;
+}
+
+/** Registers a custom `<TextView>` node renderer by node name; returns an unregister callback. */
+export function registerMarkdownCustomNode(name: string, renderer: MarkdownCustomNodeRenderer): () => void {
+  customNodeRenderers.set(name, renderer);
+  return () => {
+    if (customNodeRenderers.get(name) === renderer) customNodeRenderers.delete(name);
+  };
+}
+
+function resolveBlockOccurrence(
+  language: string,
+  code: string,
+  attributes: Record<string, string> | undefined,
+  ctx: MarkdownNodeContext,
+): number {
+  const rawIdx = attributes?.[BLOCK_OCCURRENCE_ATTR];
+  if (rawIdx !== undefined && /^\d+$/.test(rawIdx)) {
+    return Number(rawIdx);
+  }
+  if (ctx.claimOccurrenceIndex) {
+    const claimed = ctx.claimOccurrenceIndex(language, code);
+    if (claimed.index >= 0) cleanup(claimed.release);
+    return claimed.index;
+  }
+  // R2-M5: never fall back to `0` (which would grant native block budget eligibility to an unresolved fence).
+  return -1;
+}
+
+/**
+ * Registers a fenced-block Markdown extension (`language`) with both `TextView`'s `extensions` pipeline
+ * (`renderCustom`) and a `renderCodeBlock` fallback for streaming/unextended documents.
+ */
+export function registerMarkdownFenceExtension(spec: MarkdownFenceExtensionSpec): () => void {
+  const langKey = spec.language.toLowerCase();
+  const ext: MarkdownExtension = { name: spec.name, language: spec.language };
+  const customRenderer: MarkdownCustomNodeRenderer = (node, ctx) => {
+    const code = node.text ?? "";
+    const occurrenceIndex = resolveBlockOccurrence(spec.language, code, node.attributes, ctx);
+    return spec.render(
+      {
+        language: spec.language,
+        code,
+        ...(node.attributes?.meta !== undefined ? { meta: node.attributes.meta } : {}),
+        occurrenceIndex,
+      },
+      ctx,
+    );
+  };
+
+  fenceExtensions.set(spec.name, ext);
+  fenceRenderers.set(langKey, spec.render);
+  customNodeRenderers.set(spec.name, customRenderer);
+  rebuildExtensions();
+
+  return () => {
+    let changed = false;
+    if (fenceExtensions.get(spec.name) === ext) {
+      fenceExtensions.delete(spec.name);
+      changed = true;
+    }
+    if (fenceRenderers.get(langKey) === spec.render) fenceRenderers.delete(langKey);
+    if (customNodeRenderers.get(spec.name) === customRenderer) customNodeRenderers.delete(spec.name);
+    if (changed) rebuildExtensions();
+  };
+}
+
+/** Returns the active list of registered block-level `<TextView>` Markdown extensions. */
+export function getMarkdownBlockExtensions(): MarkdownExtension[] {
+  return cachedExtensions;
+}
+
+/** Monotonic version counter bumped whenever block extensions are added or removed (for cache-key safety). */
+export function markdownExtensionsVersion(): number {
+  return extensionsVersion;
+}
+
+/** Dispatches a `TextViewCustomNode` through the unified node registry. */
+export function renderMarkdownCustomNode(node: TextViewCustomNode, ctx: MarkdownNodeContext): JSX.Element {
+  const renderer = customNodeRenderers.get(node.name);
+  if (renderer) {
+    const rendered = renderer(node, ctx);
+    if (rendered !== null) return rendered;
+  }
+  return <Text copyText={node.text ?? ""}>{node.text ?? ""}</Text>;
+}
+
+/**
+ * Dispatches a fenced `TextViewCodeBlock` to a registered fence renderer ONLY during streaming fallback
+ * (matching exact ASCII lowercase language without trimming non-breaking spaces). Finalized documents render
+ * registered fence extensions exclusively through AST-indexed `renderCustom` so per-message native budgets stay
+ * strictly synchronized with `countDocumentCustomBlocks` (R3-M2).
+ */
+export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownNodeContext): JSX.Element | null {
+  if (!ctx.streaming?.()) return null;
+  const lang = block.language?.toLowerCase();
+  if (!lang) return null;
+  const renderer = fenceRenderers.get(lang);
+  if (!renderer) return null;
+  const occurrenceIndex = resolveBlockOccurrence(lang, block.code, undefined, ctx);
+  return renderer(
+    {
+      language: lang,
+      code: block.code,
+      ...(block.meta !== undefined ? { meta: block.meta } : {}),
+      occurrenceIndex,
+    },
+    ctx,
+  );
+}
+
+// Built-in core custom node registrations (all read live accessors so `<TextView>` reuse never leaks stale context).
+registerMarkdownCustomNode(FILE_REF_NODE, (node, ctx) => (
+  <FileRefNodeView node={node} folder={ctx.folder} threadId={ctx.threadId} inBubble={ctx.inBubble} />
+));
+
+registerMarkdownCustomNode(ASSET_CARD_NODE, (node, ctx) => {
+  if (!ctx.assetContext || !ctx.external) return null;
+  const getContext = ctx.assetContext;
+  const openExternal = ctx.external;
+  return (
+    <View class={readingFont()}>
+      <MarkdownAsset
+        raw={node.attributes?.rawUrl ?? ""}
+        label={node.text}
+        context={getContext()}
+        external={openExternal}
+      />
+    </View>
+  );
+});
+
+registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
+  if (!ctx.assetContext || !ctx.external) return null;
+  const getContext = ctx.assetContext;
+  const openExternal = ctx.external;
+  return (
+    <MarkdownAsset
+      raw={node.attributes?.rawUrl ?? ""}
+      label={node.text}
+      chip
+      inBubble={ctx.inBubble}
+      context={getContext()}
+      external={openExternal}
+    />
+  );
+});
+
+registerMarkdownCustomNode(SKILL_NODE, (node) => {
+  const raw = node.text ?? "";
+  const name = node.attributes?.name ?? "";
+  if (!name) return <Text copyText={raw}>{raw}</Text>;
+  return <SkillChip name={name} description={node.attributes?.description || undefined} copyText={raw} inMessage />;
+});
+
+registerMarkdownCustomNode("model", (node) => {
+  const attr = (i: string) => node.attributes?.[i] ?? "";
+  const provider = attr("2") as ProviderId;
+  return <ModelPiece provider={provider} label={attr("1").trim() || attr("3")} />;
+});
+
+registerMarkdownCustomNode("command", (node, ctx) => {
+  const raw = node.text ?? "";
+  const attr = (i: string) => node.attributes?.[i] ?? "";
+  return <CommandPiece raw={raw} prefix={attr("1")} token={attr("2")} commands={ctx.commands} />;
+});

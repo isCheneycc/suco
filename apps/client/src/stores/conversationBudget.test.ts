@@ -16,6 +16,12 @@ import {
   type ConversationProtectionTier,
 } from "./conversationBudget.ts";
 
+function makeDeepZeros(count: number, nesting: number): unknown {
+  let node: unknown = Array.from({ length: count }, () => 0);
+  for (let d = 0; d < nesting; d++) node = [node];
+  return node;
+}
+
 function makeTurn(id: string, ordinal: number, status: Turn["status"] = "completed"): Turn {
   return {
     id,
@@ -376,5 +382,68 @@ describe("M1 & S2 regression coverage", () => {
     assert.deepEqual(tracker.request("t-1", undefined, true), { mode: "defer", minOrdinal: 501 });
     assert.equal(tracker.takeArmed("t-1"), 501);
     assert.equal(tracker.baselineOf("t-1"), null);
+  });
+
+  test("M13: estimateConversationBytes accounts for structured assistant_message.blocks payloads", () => {
+    const baseState = makeConversation("t-1", 2, 100);
+    const baseBytes = estimateConversationBytes(baseState);
+
+    const heavyPayload = {
+      rows: Array.from({ length: 100 }, (_, i) => ({ name: `item-${i}`, value: "v".repeat(80) })),
+    };
+    const itemWithBlocks: Item = {
+      id: "t-1-i-2",
+      threadId: "t-1",
+      turnId: "t-1-turn-2",
+      ordinal: 2,
+      kind: "assistant_message",
+      text: "a".repeat(100),
+      blocks: [
+        {
+          type: "suco.ui",
+          version: 1,
+          payload: heavyPayload,
+          fallbackText: "Summary fallback ".repeat(20),
+        },
+      ],
+      createdAt: 2000,
+      updatedAt: 2000,
+    };
+    const nextItems = new Map(baseState.items);
+    nextItems.set(itemWithBlocks.id, itemWithBlocks);
+    const withBlocksState: ConversationState = { ...baseState, items: nextItems };
+    const withBlocksBytes = estimateConversationBytes(withBlocksState);
+
+    assert.ok(
+      withBlocksBytes - baseBytes > 16_000,
+      `expected structured blocks bytes delta > 16 KB, got ${withBlocksBytes - baseBytes}`,
+    );
+  });
+
+  test("R2-M4: unknownPayloadBytes accounts for deep structured block payloads up to protocol depth 32", () => {
+    // Wrap an 8,000-element zero array inside 15 nested arrays (depth 16 > old depth-5 cutoff) across 8 blocks
+    // (64,000 zero numbers total -> ~512 KiB of numeric payload, NOT truncated to ~2.7 KiB).
+    const baseState = makeConversation("t-1", 1, 10);
+    const baseBytes = estimateConversationBytes(baseState);
+    const deepItem: Item = {
+      id: "t-1-i-1",
+      threadId: "t-1",
+      turnId: "t-1-turn-1",
+      ordinal: 1,
+      kind: "assistant_message",
+      text: "a".repeat(10),
+      blocks: Array.from({ length: 8 }, (_, idx) => ({
+        type: "vendor.matrix",
+        version: 1,
+        payload: makeDeepZeros(8_000, 15),
+        fallbackText: `Matrix ${idx}`,
+      })),
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const nextItems = new Map(baseState.items);
+    nextItems.set(deepItem.id, deepItem);
+    const delta = estimateConversationBytes({ ...baseState, items: nextItems }) - baseBytes;
+    assert.ok(delta > 500_000, `expected deep 8-block zero payload > 500 KiB, got ${delta}`);
   });
 });

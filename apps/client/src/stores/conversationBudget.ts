@@ -48,23 +48,58 @@ function stringBytes(value: string | null | undefined): number {
   return value ? value.length * 2 : 0;
 }
 
-function unknownPayloadBytes(value: unknown, depth = 0): number {
-  if (value === null || value === undefined || depth > 5) return 0;
-  if (typeof value === "string") return value.length * 2;
-  if (typeof value === "number" || typeof value === "boolean") return 8;
-  if (Array.isArray(value)) {
-    let total = 32;
-    for (const entry of value) total += unknownPayloadBytes(entry, depth + 1);
-    return total;
-  }
-  if (typeof value === "object") {
-    let total = 48;
-    for (const [k, v] of Object.entries(value)) {
-      total += k.length * 2 + unknownPayloadBytes(v, depth + 1);
+const MAX_UNKNOWN_PAYLOAD_DEPTH = 32;
+
+function unknownPayloadBytes(root: unknown): number {
+  if (root === null || root === undefined) return 0;
+  if (typeof root === "string") return root.length * 2;
+  if (typeof root === "number" || typeof root === "boolean") return 8;
+  if (typeof root !== "object") return 0;
+
+  let total = 0;
+  const active = new Set<object>();
+  const stack: ({ kind: "enter"; value: object; depth: number } | { kind: "exit"; obj: object })[] = [
+    { kind: "enter", value: root, depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === "exit") {
+      active.delete(frame.obj);
+      continue;
     }
-    return total;
+    const { value, depth } = frame;
+    if (depth > MAX_UNKNOWN_PAYLOAD_DEPTH || active.has(value)) continue;
+    active.add(value);
+    stack.push({ kind: "exit", obj: value });
+    if (Array.isArray(value)) {
+      total += 32;
+      for (let i = value.length - 1; i >= 0; i--) {
+        const entry = value[i];
+        if (entry === null || entry === undefined) continue;
+        if (typeof entry === "string") total += entry.length * 2;
+        else if (typeof entry === "number" || typeof entry === "boolean") total += 8;
+        else if (typeof entry === "object" && depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
+          stack.push({ kind: "enter", value: entry, depth: depth + 1 });
+        }
+      }
+    } else {
+      total += 48;
+      const keys = Object.keys(value);
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]!;
+        total += k.length * 2;
+        const v = (value as Record<string, unknown>)[k];
+        if (v === null || v === undefined) continue;
+        if (typeof v === "string") total += v.length * 2;
+        else if (typeof v === "number" || typeof v === "boolean") total += 8;
+        else if (typeof v === "object" && depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
+          stack.push({ kind: "enter", value: v, depth: depth + 1 });
+        }
+      }
+    }
   }
-  return 0;
+  return total;
 }
 
 export function estimateItemBytes(item: Item): number {
@@ -83,6 +118,11 @@ export function estimateItemBytes(item: Item): number {
       if (item.resources && item.resources.length > 0) bytes += unknownPayloadBytes(item.resources);
       if (item.assetTargets && item.assetTargets.length > 0) {
         for (const target of item.assetTargets) bytes += stringBytes(target);
+      }
+      if (item.blocks && item.blocks.length > 0) {
+        for (const block of item.blocks) {
+          bytes += 96 + stringBytes(block.type) + stringBytes(block.fallbackText) + unknownPayloadBytes(block.payload);
+        }
       }
       break;
     case "reasoning":

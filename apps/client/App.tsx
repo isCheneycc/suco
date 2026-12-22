@@ -1,7 +1,22 @@
 import { effect, lifecycle, mount, untracked, wakeCount } from "nsh";
 import { Application, Window } from "nsh/desktop";
+import { UI_BLOCK_FENCE_LANGUAGE } from "@suco/protocol/client";
+import { extractRawUiBlockFallbackText } from "@suco/shared";
 import { z } from "zod";
-import { initMarkdownPrefetch } from "./src/features/markdown/index.ts";
+import {
+  initMarkdownPrefetch,
+  type MarkdownFenceBlockInput,
+  type MarkdownNodeContext,
+  registerMarkdownFenceExtension,
+} from "./src/features/markdown/index.ts";
+import {
+  NativeUiBlock,
+  UiBlockFallbackCard,
+  UiBlockStreamingPlaceholder,
+} from "./src/features/session/blocks/NativeUiBlock.tsx";
+import { isNativeFenceBudgetEligible, isTrailingUnclosedFence } from "./src/stores/rowSpecs.ts";
+import { UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE } from "./src/stores/uiBlockRuntime.ts";
+import { t } from "./src/platform/i18n.ts";
 import { openOnboardingConnect, openOnboardingReplay } from "./src/features/onboarding/actions.ts";
 import { openPalette } from "./src/features/palette/actions.ts";
 import { openAddProject } from "./src/features/projects/actions.ts";
@@ -43,8 +58,56 @@ import { startSidebarActivity } from "./src/features/threads/activity.ts";
 // development builds on the same code path.
 z.config({ jitless: true });
 
+/**
+ * Reactive wrapper for fenced ```` ```suco-ui ```` blocks (M2/M4/M5):
+ * reads live `ctx.streaming()` / `ctx.sourceText()` so appending closing backticks flips directly from the
+ * streaming placeholder to `<NativeUiBlock>` without waiting for a full document reparse, enforces the shared
+ * 4-block native budget per message, and passes thread/owner/occurrenceIndex for state isolation.
+ */
+function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNodeContext }) {
+  const isUnclosed = () =>
+    props.ctx.streaming?.() === true &&
+    isTrailingUnclosedFence(
+      props.ctx.sourceText?.(),
+      UI_BLOCK_FENCE_LANGUAGE,
+      props.block.code,
+      props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
+    );
+  const eligible = () => isNativeFenceBudgetEligible(props.block.occurrenceIndex);
+  return (
+    <If when={!isUnclosed()} else={<UiBlockStreamingPlaceholder />}>
+      <If
+        when={eligible()}
+        else={
+          <UiBlockFallbackCard
+            fallbackText={extractRawUiBlockFallbackText(props.block.code)}
+            raw={props.block.code}
+            detail={
+              props.block.occurrenceIndex < 0
+                ? t("uiBlock.invalidReason", { reason: "unmatched_fence" })
+                : t("uiBlock.budgetExceeded", { max: UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE })
+            }
+          />
+        }
+      >
+        <NativeUiBlock
+          input={props.block.code}
+          threadId={props.ctx.threadId()}
+          owner={props.ctx.owner()}
+          blockIndex={props.block.occurrenceIndex}
+        />
+      </If>
+    </If>
+  );
+}
+
 async function main() {
   startSidebarActivity();
+  registerMarkdownFenceExtension({
+    name: UI_BLOCK_FENCE_LANGUAGE,
+    language: UI_BLOCK_FENCE_LANGUAGE,
+    render: (block, ctx) => <UiFenceBlock block={block} ctx={ctx} />,
+  });
   initMarkdownPrefetch();
   registerCommands({
     openSettings,

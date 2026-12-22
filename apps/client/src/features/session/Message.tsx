@@ -15,8 +15,9 @@ import {
   untracked,
   View,
 } from "nsh";
-import { Button as BaseButton, TextView, type TextViewCustomNode, type TextViewDocument } from "nsh/base";
+import { Button as BaseButton, TextView, type TextViewDocument, type TextViewRange } from "nsh/base";
 import {
+  type ContentBlockEnvelope,
   type ResourceRef,
   HOST_STOP_REASONS,
   type Item,
@@ -27,16 +28,15 @@ import {
   shownText,
   type ToolCall,
   type Turn,
+  UI_BLOCK_FENCE_LANGUAGE,
 } from "@suco/protocol/client";
 import {
   Chevron,
   HOVER_REVEAL,
   Icon,
   type IconName,
-  ProviderIcon,
   RADIUS,
   ShimmerText,
-  SkillChip,
   ThinkingOrb,
   TooltipText,
 } from "../../components/index.ts";
@@ -50,7 +50,6 @@ import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import {
-  commandIn,
   copyContent,
   documentSelectionSegments,
   hydrateSkillNodes,
@@ -60,9 +59,9 @@ import {
   messageSegments,
   persistedSkillMentions,
   prepareSkillMarkdown,
-  SKILL_NODE,
   withoutProvider,
 } from "../../stores/mentions.ts";
+import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "../../stores/composerText.ts";
 import { followUpWith } from "../../stores/composerPort.ts";
@@ -84,28 +83,31 @@ import { markdownListFontClasses } from "../../stores/typography.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
 import { openFork, openRollback } from "./rewindActions.ts";
 import { bringBackToMain } from "../side/sideChat.ts";
-import { ASSET_CHIP_NODE, FILE_REF_NODE, type MarkdownDocument, transformDocument } from "../../stores/fileLinks.ts";
+import { type MarkdownDocument, transformDocument } from "../../stores/fileLinks.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
 import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
-import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
+import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
 import {
   cachedDocument,
+  cachedDocumentExtensionCount,
   CODE_ACTIONS,
   CodeBlock,
+  documentIdentity,
   fileNameOf,
   Markdown,
-  MarkdownAsset,
   markdownClasses,
   type MarkdownContext,
-  MarkdownCustomNode,
+  type MarkdownNodeContext,
   pressLink,
+  renderMarkdownCustomNode,
   threadFolder,
   webLinkContextMenu,
 } from "../markdown/index.ts";
+import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
 
 const sideTargetFor = (threadId: string) => {
   const view = mainView();
@@ -158,75 +160,6 @@ function legacyKnownSkills(
     .map((c) => ({ name: c.name, ...(c.description ? { description: c.description } : {}) }));
 }
 
-/** A picked model in a sent message: its provider's mark and its name. */
-function ModelPiece(props: { provider: ProviderId; label: string }) {
-  const short = () => withoutProvider(props.label, providerDisplayName(props.provider, providers()));
-  return (
-    <Text
-      copyText={short()}
-      class={`font-medium ${providerAccent(props.provider, providers()) === "primary" ? "text-primary" : "text-foreground"}`}
-      style={{
-        textDecorationLine: "underline",
-        textDecorationStyle: "dotted",
-        textDecorationThickness: 1.5,
-        textUnderlineOffset: 4,
-      }}
-      accessibilityLabel={props.label}
-    >
-      <ProviderIcon provider={props.provider} size={14} /> {short()}
-    </Text>
-  );
-}
-
-const commandTagClass = () => `rounded-sm bg-primary/10 px-1 ${codeFont()} ${codeText()} text-primary`;
-
-/** A sent message's inline file/asset chip, picked model, skill, or command. */
-function MessagePiece(props: {
-  node: TextViewCustomNode;
-  commands: ReadonlySet<string>;
-  threadId: string;
-  folder: string | null;
-  context: MarkdownContext;
-}) {
-  if (props.node.name === FILE_REF_NODE) {
-    return <MarkdownCustomNode node={props.node} folder={props.folder} threadId={props.threadId} inBubble />;
-  }
-  if (props.node.name === ASSET_CHIP_NODE) {
-    return (
-      <MarkdownAsset
-        raw={props.node.attributes?.rawUrl ?? ""}
-        label={props.node.text}
-        chip
-        inBubble
-        context={props.context}
-        external={external}
-      />
-    );
-  }
-  const attr = (i: string) => props.node.attributes?.[i] ?? "";
-  if (props.node.name === "model") {
-    const provider = attr("2") as ProviderId;
-    return <ModelPiece provider={provider} label={attr("1").trim() || attr("3")} />;
-  }
-  const raw = props.node.text ?? "";
-  if (props.node.name === SKILL_NODE) {
-    const name = props.node.attributes?.name ?? "";
-    if (!name) return <Text copyText={raw}>{raw}</Text>;
-    return (
-      <SkillChip name={name} description={props.node.attributes?.description || undefined} copyText={raw} inMessage />
-    );
-  }
-  const found = commandIn(attr("2"), props.commands);
-  if (!found) return <Text copyText={raw}>{raw}</Text>;
-  return (
-    <Text copyText={raw}>
-      {attr("1")}
-      <Text class={commandTagClass()}>{found.command}</Text>
-      {found.rest}
-    </Text>
-  );
-}
-
 /**
  * A sent message, as Markdown: picked models as their mark and name, skills and commands as tags, handwritten
  * Markdown images and local file links as compact inline chips, external HTTP(S) links as written
@@ -240,40 +173,71 @@ function MessageText(props: {
   commands: ReadonlySet<string>;
   threadId: string;
   context: MarkdownContext;
+  searchQuery?: string | null;
+  searchActive?: boolean;
 }) {
   const folder = () => threadFolder(props.threadId);
+  const searchMatches = computed<TextViewRange[] | undefined>(() => {
+    const query = props.searchQuery?.trim();
+    if (!query) return undefined;
+    // M6: filter to drawable prose spans before allocating the 128-match highlight quota.
+    const ranges = findDocumentSearchRanges(
+      TextView.plainText(props.document),
+      props.document as MarkdownDocument,
+      query,
+    );
+    return ranges.length > 0 ? ranges : undefined;
+  });
+  const currentSearchMatch = () => {
+    const matches = searchMatches();
+    return props.searchActive && matches && matches.length > 0 ? 0 : null;
+  };
+  // M5: live reactive context so `<TextView>` reuse never leaks stale thread/workspace/command context.
+  const nodeContext: MarkdownNodeContext = {
+    folder,
+    threadId: () => props.threadId,
+    owner: () => props.owner,
+    inBubble: true,
+    commands: () => props.commands,
+    assetContext: () => props.context,
+    external,
+  };
+  // M6: isolate `<TextView>` by document identity only during active search; constant key otherwise.
+  const searchRenderKey = () => {
+    const query = props.searchQuery?.trim();
+    if (!query) return "steady";
+    return `search:${props.owner}:${documentIdentity(props.document)}`;
+  };
   return (
-    <TextView
-      document={props.document}
-      options={{ html: false, math: false, images: true }}
-      renderCustom={(node) => (
-        <MessagePiece
-          node={node}
-          commands={props.commands}
-          threadId={props.threadId}
-          folder={folder()}
-          context={props.context}
+    <Each of={[searchRenderKey()]} key={(k) => k}>
+      {() => (
+        <TextView
+          document={props.document}
+          options={{ html: false, math: false, images: true }}
+          searchMatches={searchMatches()}
+          currentSearchMatch={currentSearchMatch()}
+          renderCustom={(node) => renderMarkdownCustomNode(node, nodeContext)}
+          links="report"
+          contextMenu={webLinkContextMenu()}
+          onLinkPress={({ url }) =>
+            isImageUrl(url) && previewable(url)
+              ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
+              : pressLink(url, folder(), props.threadId)
+          }
+          codeBlockActions={CODE_ACTIONS}
+          renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
+          class={`text-foreground ${readingFont()}`}
+          classes={{
+            ...markdownListFontClasses(readingFont(), bulletFont()),
+            paragraph: `${messageText()} ${readingFont()}`,
+            listItemContent: messageText(),
+            listMarker: messageListMarker(),
+            code: `${codeFont()} ${codeText()}`,
+            link: markdownClasses().link,
+          }}
         />
       )}
-      links="report"
-      contextMenu={webLinkContextMenu()}
-      onLinkPress={({ url }) =>
-        isImageUrl(url) && previewable(url)
-          ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-          : pressLink(url, folder(), props.threadId)
-      }
-      codeBlockActions={CODE_ACTIONS}
-      renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
-      class={`text-foreground ${readingFont()}`}
-      classes={{
-        ...markdownListFontClasses(readingFont(), bulletFont()),
-        paragraph: `${messageText()} ${readingFont()}`,
-        listItemContent: messageText(),
-        listMarker: messageListMarker(),
-        code: `${codeFont()} ${codeText()}`,
-        link: markdownClasses().link,
-      }}
-    />
+    </Each>
   );
 }
 
@@ -290,6 +254,8 @@ export function UserMessage(props: {
   /** Queued, not sent yet: dimmed. */
   waiting?: boolean;
   fromParent?: boolean;
+  searchQuery?: string | null;
+  searchActive?: boolean;
 }) {
   const active = contentVisible();
   // Only legacy messages (`skills === undefined`) that may contain a legacy skill token consult workspace commands.
@@ -416,6 +382,8 @@ export function UserMessage(props: {
                 commands={commands()}
                 threadId={props.threadId}
                 context={assetContext()}
+                searchQuery={props.searchQuery}
+                searchActive={props.searchActive}
               />
             </View>
           </If>
@@ -712,13 +680,36 @@ export function AssistantRow(props: {
   id: string;
   threadId: string;
   text: string;
+  blocks?: readonly ContentBlockEnvelope[];
   streaming?: boolean;
   commentary?: boolean;
   end?: Turn;
+  searchQuery?: string | null;
+  searchActive?: boolean;
 }) {
+  const fencedUiCount = computed(() =>
+    !props.streaming && props.blocks?.length ? cachedDocumentExtensionCount(props.text, UI_BLOCK_FENCE_LANGUAGE) : 0,
+  );
   return (
     <View class="group">
-      <Markdown text={props.text} threadId={props.threadId} owner={props.id} streaming={props.streaming} />
+      <Markdown
+        text={props.text}
+        threadId={props.threadId}
+        owner={props.id}
+        streaming={props.streaming}
+        searchQuery={props.searchQuery}
+        searchActive={props.searchActive}
+      />
+      <If when={!props.streaming && props.blocks && props.blocks.length > 0 ? props.blocks : null}>
+        {(blocks) => (
+          <AssistantContentBlocks
+            threadId={props.threadId}
+            owner={props.id}
+            blocks={blocks()}
+            fencedUiCount={fencedUiCount()}
+          />
+        )}
+      </If>
       <If when={!props.streaming}>
         <If
           when={props.commentary}
@@ -750,6 +741,8 @@ export function ItemRow(props: {
   turn?: Turn;
   /** A user message that joined its turn while it ran, not the one that started it. */
   steered?: boolean;
+  searchQuery?: string | null;
+  searchActive?: boolean;
 }) {
   return (
     <View class="group">
@@ -777,6 +770,8 @@ export function ItemRow(props: {
                 resources={m().resources}
                 skills={m().skills}
                 provider={turnProvider(m().threadId, m().turnId)}
+                searchQuery={props.searchQuery}
+                searchActive={props.searchActive}
               />
               <If when={props.steeredInto}>
                 {(turn) => (
@@ -827,8 +822,11 @@ export function ItemRow(props: {
             id={m().id}
             threadId={m().threadId}
             text={m().text}
+            blocks={m().blocks}
             commentary={props.commentary}
             end={props.end}
+            searchQuery={props.searchQuery}
+            searchActive={props.searchActive}
           />
         )}
       </If>

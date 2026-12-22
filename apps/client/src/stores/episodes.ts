@@ -23,6 +23,7 @@ import {
   type ConversationState,
   type EpisodeDelegation,
   type EpisodeStep,
+  hasSubstantiveAssistantContent,
   liveReasoningLabel,
   reasoningPreview,
   type ToolOutcome,
@@ -828,7 +829,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     tail.kind === "item" &&
     tail.item.kind === "assistant_message" &&
     tail.item.phase !== "commentary" &&
-    tail.item.text.trim() !== ""
+    hasSubstantiveAssistantContent(tail.item)
       ? tailIdx
       : -1;
 
@@ -841,7 +842,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     tail &&
     tail.kind === "item" &&
     tail.item.kind === "assistant_message" &&
-    (tail.item.text.trim() !== "" || (tail.end !== undefined && isAbnormalTurnEnd(tail.end)))
+    (hasSubstantiveAssistantContent(tail.item) || (tail.end !== undefined && isAbnormalTurnEnd(tail.end)))
       ? tailIdx
       : -1;
 
@@ -878,7 +879,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   // outside the fold. Multi-turn episodes with an earlier failed/interrupted/undone turn inside `workRows` stay flat
   // so earlier errors are never hidden (`R1-1`).
   const hasAssistantInBody = ep.body.some(
-    (r) => r.kind === "item" && r.item.kind === "assistant_message" && r.item.text.trim() !== "",
+    (r) => r.kind === "item" && r.item.kind === "assistant_message" && hasSubstantiveAssistantContent(r.item),
   );
   const foldedEnded =
     !settled &&
