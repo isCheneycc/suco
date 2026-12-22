@@ -24,7 +24,7 @@ import {
   type ModelSelection,
   type Thread,
   type Turn,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { Chevron, DotMatrix, Icon, type IconName, ProviderIcon, Tag, TooltipText } from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";

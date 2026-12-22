@@ -3,7 +3,7 @@
 import { uiText } from "../../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ChecklistStep, ChecklistStepStatus, TurnChecklist } from "@suco/protocol";
+import type { ChecklistStep, ChecklistStepStatus, TurnChecklist } from "@suco/protocol/client";
 import { Chevron, Icon, SURFACE } from "../../../components/index.ts";
 import { stepAccessibilityLabel } from "../../../stores/composerDock.ts";
 import { isToggled, setToggled } from "../expanded.ts";

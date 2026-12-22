@@ -15,7 +15,7 @@ import {
   type OrchestrationEvent,
   type OrchestrationSnapshot,
   type UnknownEvent,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 
 type Event = OrchestrationEvent | UnknownEvent;
 type Batch = Extract<HostMessage, { type: "eventBatch" }>;

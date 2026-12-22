@@ -8,7 +8,7 @@ import type {
   ThreadGoal,
   Turn,
   TurnChecklist,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { tr, trPlural } from "./i18n.ts";
 
 /** How long after "stop" the dock offers "force stop" without waiting out the Host's own deadline. */

@@ -1,6 +1,6 @@
 // Pure client-side translation of stable Host RPC & connection error codes.
 // Preserves raw third-party and diagnostic messages for unknown errors.
-import { HOST_TURN_ERROR_CODES, parseHostTurnError, type ProviderId } from "@suco/protocol";
+import { HOST_TURN_ERROR_CODES, parseHostTurnError, type ProviderId } from "@suco/protocol/client";
 import { formatConnectionError, isConnectionErrorDescriptor } from "../services/connectionErrors.ts";
 import { tr, trPlural } from "./i18n.ts";
 

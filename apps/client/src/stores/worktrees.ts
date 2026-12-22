@@ -8,7 +8,7 @@ import type {
   Workspace,
   WorktreeBlock,
   WorktreeStatus,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import type { DeviceCache } from "../services/streams.ts";
 import { suggestedSlug, validSlug } from "./worktreeNaming.ts";

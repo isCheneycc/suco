@@ -1,14 +1,17 @@
 import { cleanup } from "nsh";
-import { addProtectedConversations } from "../../stores/conversations.ts";
+import { addProtectedConversations, scheduleConversationPrune } from "../../stores/conversations.ts";
 
 const mounted = new Map<string, object>();
-addProtectedConversations(() => mounted.keys());
+addProtectedConversations(() => mounted.keys(), "hot");
 
 export function registerMainList(id: string) {
   const instance = {};
   mounted.set(id, instance);
   cleanup(() => {
-    if (mounted.get(id) === instance) mounted.delete(id);
+    if (mounted.get(id) === instance) {
+      mounted.delete(id);
+      scheduleConversationPrune();
+    }
   });
 }
 

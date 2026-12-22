@@ -5,7 +5,7 @@
 // their own child conversations indented under them (one level at most), and on each row a 7-state status machine
 // (approval > input > running > failed > waiting > completed > idle) with informational labels for blocking states.
 // Pure, for node:test.
-import type { ModelSelection, Project, RuntimeRequestRecord, Task, Thread, ThreadGroup } from "@suco/protocol";
+import type { ModelSelection, Project, RuntimeRequestRecord, Task, Thread, ThreadGroup } from "@suco/protocol/client";
 import { childWasMade } from "./delegations.ts";
 import { tr } from "./i18n.ts";
 import { failureKey } from "./liveStrip.ts";

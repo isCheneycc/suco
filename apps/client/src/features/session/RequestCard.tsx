@@ -3,7 +3,7 @@
 // line under its tool (or joins the tool's row in `conversationRows`) while other kinds render compact settled cards.
 import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
-import type { RuntimeRequestRecord } from "@suco/protocol";
+import type { RuntimeRequestRecord } from "@suco/protocol/client";
 import { requestPendingSurface } from "../../stores/requestSpecs.ts";
 import { SettledStatus, toolDisplayText } from "./dock/ApprovalDock.tsx";
 import { renderSettledPrompt } from "./dock/promptRegistry.tsx";

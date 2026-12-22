@@ -6,7 +6,7 @@ import {
   type Effort,
   type ModelInfo,
   type ProviderId,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { EFFORT_ORDER } from "./providerEfforts.ts";
 import { tr, trPlural } from "./i18n.ts";
 

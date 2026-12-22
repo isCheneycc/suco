@@ -13,7 +13,7 @@ import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle
 import { openReleaseNotes } from "../../platform/updates.ts";
 import { shortcuts } from "../../platform/shortcuts.ts";
 import { Command, type CommandEntry, type CommandItem, type CommandRef, Dialog } from "nsh/base";
-import type { ProviderId } from "@suco/protocol";
+import type { ProviderId } from "@suco/protocol/client";
 import { Icon, type IconName, ProviderIcon, SURFACE, Tag } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";

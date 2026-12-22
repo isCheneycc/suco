@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
-import type { WorktreeStatus } from "@suco/protocol";
+import type { WorktreeStatus } from "@suco/protocol/client";
 import { Button, Icon, IconButton, Tag, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";

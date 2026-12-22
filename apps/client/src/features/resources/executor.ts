@@ -1,6 +1,6 @@
 import { Clipboard, openUrl, platform, signal } from "nsh";
 import { Files } from "suco-native";
-import { LocalResourceFailure, type ResourceActionId } from "@suco/protocol";
+import { LocalResourceFailure, type ResourceActionId } from "@suco/protocol/client";
 import { openInEditor } from "../../platform/editor.ts";
 import { t } from "../../platform/i18n.ts";
 import { RequestError } from "../../services/connection.ts";

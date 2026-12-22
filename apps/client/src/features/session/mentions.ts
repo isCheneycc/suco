@@ -11,7 +11,7 @@ import {
   shownText,
   THREAD_REFERENCE_PATTERN,
   validateMessageSkillMentions,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import type { DocBlock, DocInline, MarkdownDocument } from "./fileLinks.ts";
 import { tr } from "../../stores/i18n.ts";
 

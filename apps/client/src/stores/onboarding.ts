@@ -1,7 +1,7 @@
 // Pure state derivation, bridge validation, and lifecycle helpers for the 3-step onboarding & connect flow.
 // Zero NSH/Node imports so both QuickJS client and node:test execute the exact same rules.
 import { z } from "zod";
-import { ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import { ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
 import { isProviderDisabled, providerDisplayName } from "./providerMeta.ts";
 import { currentLocale, tr } from "./i18n.ts";
 

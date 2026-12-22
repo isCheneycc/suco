@@ -15,7 +15,7 @@ import {
   SKILL_DESCRIPTION_MAX_LENGTH,
   threadReference,
   validateMessageSkillMentions,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { fuzzyFilter, fuzzyScore } from "@suco/shared";
 import type { FavoriteModel } from "../../stores/favoriteModels.ts";
 import { tr } from "../../stores/i18n.ts";

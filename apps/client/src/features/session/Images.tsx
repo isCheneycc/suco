@@ -23,7 +23,7 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Dialog, Popover } from "nsh/base";
-import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol";
+import { type ContentTarget, type ResourceRef, assetIdentityOf, resourceName } from "@suco/protocol/client";
 import {
   PressSurface,
   RADIUS,

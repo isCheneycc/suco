@@ -1,7 +1,7 @@
 // Layer 3 registry: maps dock-capable `RuntimeRequest["kind"]` values to their Layer 4 dock & settled timeline renderers.
 // New interactive prompt kinds plug in here + `stores/requestSpecs.ts` without touching ComposerDock or MessageList.
 import type { JSX } from "nsh";
-import type { RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol/client";
 import type { Pane } from "../panes.ts";
 import {
   DelegationApprovalDock,

@@ -6,7 +6,7 @@ import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { effect, keymap, signal, Text, untracked, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
-import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol";
+import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol/client";
 import { Button, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { groupNameError } from "../../stores/groups.ts";
 import { orchestration } from "../../stores/host.ts";

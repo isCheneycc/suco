@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isWellFormedText, PREVIEW_MESSAGE_MAX_BYTES } from "@suco/protocol";
+import { isWellFormedText, PREVIEW_MESSAGE_MAX_BYTES } from "@suco/protocol/client";
 
 const proof = z.string().length(43);
 const page = z.int().positive();

@@ -12,7 +12,13 @@ import {
   WebView,
   type WebViewRef,
 } from "nsh";
-import { ATTACHMENT_MAX_BYTES, FILE_PREVIEW_BYTES, resourceName, type RpcParams, type RpcResult } from "@suco/protocol";
+import {
+  ATTACHMENT_MAX_BYTES,
+  FILE_PREVIEW_BYTES,
+  resourceName,
+  type RpcParams,
+  type RpcResult,
+} from "@suco/protocol/client";
 import { ErrorState, Hint, IconButton, PressSurface, TooltipText } from "../../components/index.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
@@ -22,7 +28,14 @@ import { onOrchestrationEvent, onOrchestrationReset, orchestration } from "../..
 import { showToast } from "../../stores/toast.ts";
 import { pdfMessage } from "../../stores/pdfMessage.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
-import { updateWorkbench } from "../../stores/workbenchState.ts";
+import {
+  getMediaViewState,
+  mediaStateKey,
+  reportWorkbenchTabKind,
+  saveImageZoomScale,
+  savePdfReadingPosition,
+} from "../../stores/workbenchMediaState.ts";
+import { ownerId as activeOwnerId, updateWorkbench } from "../../stores/workbenchState.ts";
 import { readFailure } from "../changes/data.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { MarkdownViewer, QuoteCapsule, type Selection, SourceViewer, TableViewer } from "./FileViewers.tsx";
@@ -31,22 +44,33 @@ import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.ts
 
 type Grant = NonNullable<RpcResult<"preview.openFile">>;
 type Position = { page: number; total: number; zoom: number };
-type Props = { tab: Tab; source: RpcParams<"preview.openFile">["source"]; standalone?: boolean };
+type Props = { tab: Tab; ownerId?: string; source: RpcParams<"preview.openFile">["source"]; standalone?: boolean };
 const base = (grant: Grant) => grant.origin + "/p/" + grant.id + "/";
 const headers = (grant: Grant) => ({ Authorization: "Bearer " + grant.nonce });
 
 export function MediaViewer(props: Props) {
   const tab = props.tab;
   const threadId = tab.sourceThreadId;
+  const owner = props.ownerId ?? untracked(activeOwnerId) ?? threadId;
   const resource = "key" in tab ? tab.key.resource : null;
   const version = computed(() => JSON.stringify(props.source));
+  // Tracks the actual effective source resolved by `preview.openFile` (including refreshed workspace revisions).
+  const resolvedSourceKey = signal<string>(untracked(version));
+  const persistedKey = computed(() => mediaStateKey(owner, tab.id, resolvedSourceKey()));
   const grant = signal<Grant | null>(null);
   const error = signal<ReturnType<typeof readFailure> | null>(null);
   const missing = signal(false);
   const currentRevision = signal<string | undefined>(undefined);
   const refresh = signal(0);
   const restarting = signal(false);
-  const position = signal<Position | null>(null);
+  const position = signal<Position | null>(getMediaViewState(untracked(persistedKey))?.pdf ?? null);
+  effect(() => {
+    resolvedSourceKey.set(version());
+  });
+  effect(() => {
+    const key = persistedKey();
+    position.set(getMediaViewState(key)?.pdf ?? null);
+  });
   const pin = () => updateWorkbench((s) => pinTab(s, tab.id));
   let crashes = 0;
   const retry = () => refresh.set(untracked(refresh) + 1);
@@ -157,6 +181,12 @@ export function MediaViewer(props: Props) {
           },
           Math.max(0, result.expiresAt - Date.now() - (external || result.expiresAt - Date.now() < 5000 ? 0 : 1000)),
         );
+        resolvedSourceKey.set(JSON.stringify(effectiveSource));
+        reportWorkbenchTabKind(
+          owner,
+          tab,
+          result.kind === "pdf" || result.kind === "image" ? "media" : result.kind === "binary" ? "binary" : "text",
+        );
         grant.set(result);
       } catch (reason: unknown) {
         if (active) fail(reason);
@@ -240,7 +270,15 @@ export function MediaViewer(props: Props) {
           const g = item();
           const viewer = { path: g.name, threadId, pin };
           if (!g.size) return <Hint text={t("workbench.fileEmpty")} class="py-6 text-center" />;
-          if (g.kind === "image") return <ImageViewer grant={g} fail={fail} />;
+          if (g.kind === "image")
+            return (
+              <ImageViewer
+                grant={g}
+                initialScale={getMediaViewState(persistedKey())?.imageScale ?? null}
+                onScaleChange={(nextScale) => saveImageZoomScale(untracked(persistedKey), nextScale)}
+                fail={fail}
+              />
+            );
           if (g.kind === "pdf")
             return (
               <PdfViewer
@@ -250,6 +288,7 @@ export function MediaViewer(props: Props) {
                 threadId={threadId}
                 onReady={(next) => {
                   position.set(next);
+                  savePdfReadingPosition(untracked(persistedKey), next);
                   restarting.set(false);
                 }}
                 onRestart={restart}
@@ -294,7 +333,12 @@ function ZoomButton(props: { label: string; text: string; press: () => void; dis
     </PressSurface>
   );
 }
-function ImageViewer(props: { grant: Grant; fail: Failure }) {
+function ImageViewer(props: {
+  grant: Grant;
+  initialScale?: number | null;
+  onScaleChange?: (scale: number) => void;
+  fail: Failure;
+}) {
   let scroll: ScrollRef | undefined;
   const size = signal({ width: 0, height: 0 });
   const viewport = signal({ width: 0, height: 0 });
@@ -302,6 +346,7 @@ function ImageViewer(props: { grant: Grant; fail: Failure }) {
   const url = signal<string | null>(null);
   const grant = props.grant;
   let active = true;
+  let initialized = false;
   let objectUrl: string | undefined;
   cleanup(() => {
     active = false;
@@ -325,7 +370,11 @@ function ImageViewer(props: { grant: Grant; fail: Failure }) {
   effect(() => {
     const target = fit();
     if (size().width && viewport().width && viewport().height) {
-      const timer = setTimeout(() => zoom(target), 0);
+      const timer = setTimeout(() => {
+        const nextScale = !initialized && props.initialScale ? props.initialScale : target;
+        initialized = true;
+        zoom(nextScale);
+      }, 0);
       cleanup(() => clearTimeout(timer));
     }
   });
@@ -345,7 +394,10 @@ function ImageViewer(props: { grant: Grant; fail: Failure }) {
           maximumZoomScale={12}
           centerContent
           zoomable
-          onScroll={(event) => scale.set(event.zoomScale)}
+          onScroll={(event) => {
+            scale.set(event.zoomScale);
+            if (initialized) props.onScaleChange?.(event.zoomScale);
+          }}
         >
           <If when={url()}>
             {(src) => (

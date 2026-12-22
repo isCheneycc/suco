@@ -3,7 +3,7 @@
 import { randomUUID } from "crypto";
 import { signal } from "nsh";
 import { AlertDialog } from "nsh/base";
-import type { ClientCommand, Project, Thread, ThreadGroup } from "@suco/protocol";
+import type { ClientCommand, Project, Thread, ThreadGroup } from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";

@@ -4,7 +4,7 @@
 // together with their model, reasoning effort, permission mode, and project in `suco.homeDrafts` (`schemaVersion: 1`).
 // Pure (no NSH imports) so node:test covers every transition, LRU eviction, lossless undo, CAS send reset,
 // live catalog reconciliation, and storage write-protection rule.
-import { ModelSelection, PermissionMode, type ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import { ModelSelection, PermissionMode, type ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
 import { visibleCyberPrograms } from "../features/session/effortPalette.ts";
 import {
   CLIENT_STORAGE,

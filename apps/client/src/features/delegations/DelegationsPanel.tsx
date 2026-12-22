@@ -5,7 +5,7 @@
 import { uiEmphasis, uiText } from "../../platform/fonts.ts";
 import { cleanup, computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import type { Task, Thread } from "@suco/protocol";
+import type { Task, Thread } from "@suco/protocol/client";
 import {
   PressSurface,
   Button,

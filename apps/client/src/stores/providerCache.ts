@@ -1,7 +1,13 @@
 // Stale-while-revalidate (SWR) cache of ready provider model catalogs and last resolved default model.
 // Pure (no NSH imports) so node:test covers corruption recovery, live override, disabled filtering,
 // and immediate withdrawal when live detection reports any failure or sign-out.
-import { ModelInfo, ModelSelection, ProviderCapabilities, ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import {
+  ModelInfo,
+  ModelSelection,
+  ProviderCapabilities,
+  ProviderId,
+  type ProviderSnapshot,
+} from "@suco/protocol/client";
 import { z } from "zod";
 import {
   CLIENT_STORAGE,

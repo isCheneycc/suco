@@ -5,16 +5,23 @@ import {
   type RpcResult,
   type Thread,
   type WorkspaceFileRef,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { ErrorState, Hint, IconButton, PressSurface, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
+import {
+  ByteBudgetLruCache,
+  FILE_CACHE_MAX_BYTES,
+  FILE_CACHE_MAX_ENTRIES,
+  FILE_CACHE_MAX_ITEM_BYTES,
+} from "../../stores/boundedCache.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import { fileTreePlacement } from "../../stores/workbenchLayout.ts";
+import { reportWorkbenchTabKind } from "../../stores/workbenchMediaState.ts";
 import { ownerId, panel, updateWorkbench, workbenchOf } from "../../stores/workbenchState.ts";
 import { changesOf, diffData, fileQuery, loadChanges, readFailure, watchChanges } from "../changes/data.ts";
 import { PatchView } from "../changes/PatchView.tsx";
@@ -31,11 +38,19 @@ import { WorkbenchSegmentedControl, WorkbenchSubBar } from "./WorkbenchSubBar.ts
 type Body = Extract<RpcResult<"files.read">, { revision: string }>;
 type Failure = ReturnType<typeof readFailure>;
 type Load = { status: "loading" | "missing" } | Failure | { status: "ready"; body: Body };
-// A small cache of bytes bound to the current authenticated resource session (cleared on disconnect/reset).
-// Same-session hits render immediately so tab/thread switches avoid a loading flash, while every mount or
-// change still revalidates immediately via `files.read({ ifRevision })` and clears on missing/error.
-const cache = new Map<string, { identity: object; body: Body }>();
+// A byte-budgeted cache bound to the current authenticated resource session (cleared on disconnect/reset).
+// Same-session hits render immediately so tab/thread switches avoid a loading flash, while oversized files
+// bypass caching and every mount or change still revalidates immediately via `files.read({ ifRevision })`.
+const cache = new ByteBudgetLruCache<{ identity: object; body: Body }>({
+  maxEntries: FILE_CACHE_MAX_ENTRIES,
+  maxBytes: FILE_CACHE_MAX_BYTES,
+  maxItemBytes: FILE_CACHE_MAX_ITEM_BYTES,
+});
 deviceCache.onClear(() => cache.clear());
+
+function estimateFileBodyBytes(body: Body): number {
+  return body.binary ? 256 : 256 + body.text.length * 2;
+}
 
 function cachedBodyFor(id: string): Body | undefined {
   const session = connection.resourceSession();
@@ -113,8 +128,7 @@ function useFile(thread: () => Thread, path: () => string, refresh: () => number
             state.set({ status: "failed", error: deferredError("workbench.fileUnavailable"), forbidden: false });
             return;
           }
-          cache.set(id, { identity: session.identity, body });
-          if (cache.size > 8) cache.delete(cache.keys().next().value!);
+          cache.set(id, { identity: session.identity, body }, estimateFileBodyBytes(body));
           const old = untracked(state);
           if (old.status !== "ready" || old.body !== body) state.set({ status: "ready", body });
         },
@@ -186,9 +200,15 @@ function useChange(thread: () => Thread, path: () => string) {
 
 export function renderFileArea({ tab, owner }: ViewContext) {
   const initial = untracked(tab);
+  const initialOwnerId = untracked(owner).id;
   if (initial.kind === "external")
     return (
-      <MediaViewer standalone tab={initial} source={{ kind: "external", previewSessionId: initial.previewSessionId }} />
+      <MediaViewer
+        standalone
+        ownerId={initialOwnerId}
+        tab={initial}
+        source={{ kind: "external", previewSessionId: initial.previewSessionId }}
+      />
     );
   if (
     "key" in initial &&
@@ -199,6 +219,7 @@ export function renderFileArea({ tab, owner }: ViewContext) {
     return (
       <MediaViewer
         standalone
+        ownerId={initialOwnerId}
         tab={initial}
         source={{
           kind: "workspace",
@@ -209,7 +230,14 @@ export function renderFileArea({ tab, owner }: ViewContext) {
       />
     );
   if ("key" in initial && (initial.key.resource.kind !== "workspace_file" || initial.key.resource.digest))
-    return <MediaViewer standalone tab={initial} source={{ kind: "resource", resource: initial.key.resource }} />;
+    return (
+      <MediaViewer
+        standalone
+        ownerId={initialOwnerId}
+        tab={initial}
+        source={{ kind: "resource", resource: initial.key.resource }}
+      />
+    );
   if (initial.kind === "folder") {
     return (
       <If when={orchestration().threads.get(initial.sourceThreadId)}>{(thread) => <Folder thread={thread()} />}</If>
@@ -316,6 +344,13 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
     const data = body();
     return data && (data.mime === "application/pdf" || data.mime.startsWith("image/")) ? data : null;
   };
+  effect(() => {
+    const data = body();
+    if (!data) return;
+    const kind =
+      data.mime === "application/pdf" || data.mime.startsWith("image/") ? "media" : data.binary ? "binary" : "text";
+    reportWorkbenchTabKind(props.ownerId, props.tab, kind);
+  });
   const text = () => {
     const data = body();
     return data && !media() && !data.binary ? data : null;
@@ -406,6 +441,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
                 <Each of={[`${threadId()}\0${id()}\0${path()}`]} key={(k) => k}>
                   {() => (
                     <MediaViewer
+                      ownerId={props.ownerId}
                       tab={props.tab}
                       source={{
                         kind: "workspace",

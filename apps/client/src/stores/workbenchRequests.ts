@@ -1,4 +1,4 @@
-import type { Task } from "@suco/protocol";
+import type { Task } from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 
 export type RequestLink =

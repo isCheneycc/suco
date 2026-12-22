@@ -1,5 +1,5 @@
 // What became of a request the agent waited on the user for, in the app's words. Pure, for node:test.
-import type { RuntimeRequestRecord, ToolItemStatus } from "@suco/protocol";
+import type { RuntimeRequestRecord, ToolItemStatus } from "@suco/protocol/client";
 import { requestClosedLabel } from "../../stores/requestSpecs.ts";
 import { tr } from "../../stores/i18n.ts";
 

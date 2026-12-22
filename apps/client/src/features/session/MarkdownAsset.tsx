@@ -7,7 +7,7 @@ import {
   assetIdentityOf,
   type ResolvedAssetItem,
   type ResourceRef,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { connection } from "../../services/host.ts";
 import { deviceCache } from "../../stores/host.ts";
 import { createClientAssets } from "../../stores/assets.ts";

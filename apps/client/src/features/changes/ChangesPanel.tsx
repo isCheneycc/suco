@@ -3,7 +3,7 @@
 // diff lines that go to the agent as one message.
 import { computed, effect, List, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ChangedFile, Thread } from "@suco/protocol";
+import type { ChangedFile, Thread } from "@suco/protocol/client";
 import {
   Button,
   PressSurface,

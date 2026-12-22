@@ -1,4 +1,4 @@
-import { assetIdentityOf, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol";
+import { assetIdentityOf, WorkspaceFileRef, type Workspace, type Turn } from "@suco/protocol/client";
 import { workspaceAbsolutePath } from "../../stores/filePaths.ts";
 import { tr } from "../../stores/i18n.ts";
 export { workspaceAbsolutePath };
@@ -10,7 +10,7 @@ import type {
   ResourceActionIntent,
   ResourceRef,
   Scope,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 
 export const reasons = {
   get remote_environment() {

@@ -1,6 +1,6 @@
 // Single source of truth for identifying provider-native sub-agent tools and parsing their model/effort metadata.
 // Pure (no NSH imports) so node:test covers every path.
-import { Effort, type ToolCall } from "@suco/protocol";
+import { Effort, type ToolCall } from "@suco/protocol/client";
 export {
   type CodexAgentStateEntry,
   type CodexCollabPayload,

@@ -9,7 +9,7 @@
 //    4. prompt (`PromptDockHost`, all Layer 4 cards default expanded & collapsible).
 import { batch, cleanup, computed, effect, type JSX, Scroll, signal, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ComposerStash, Thread } from "@suco/protocol";
+import type { ComposerStash, Thread } from "@suco/protocol/client";
 import {
   applyBlockingOverlayTransition,
   applyStashBlockingTransition,

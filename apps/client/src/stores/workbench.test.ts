@@ -338,3 +338,13 @@ test("directory selection dismisses overlays including a pinned open or a resele
   assert.notEqual(pinned.activeTabId, pinned.previewTabId);
   assert.equal(pinned.previewTabId, opened.activeTabId);
 });
+
+test("detaching an inspected child from delegations preserves both scroll offset and row anchor", () => {
+  let w = createWorkbench("owner");
+  w = openTab(w, { kind: "delegations", sourceThreadId: "owner", inspectedChildId: "child-1" });
+  const delTabId = w.activeTabId!;
+  w = savePosition(w, delTabId, "child-1", 420, { key: "item:m-5", offset: 18 });
+  const detached = openTab(w, { kind: "child", sourceThreadId: "owner", targetThreadId: "child-1" });
+  const childPos = detached.positions.get(detached.activeTabId!);
+  assert.deepEqual(childPos, { targetThreadId: "child-1", y: 420, anchorKey: "item:m-5", anchorOffset: 18 });
+});

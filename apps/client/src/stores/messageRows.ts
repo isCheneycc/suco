@@ -2,7 +2,7 @@
 // streamed text changes (every frame of a reply), patched: the streaming rows take the new text and the rest stay as
 // they were. Built in full every frame, a long loaded history costs the frame more than it has (QuickJS: 2000 items
 // about 6 ms, 4000 about 14 ms). Pure (no NSH imports) so node:test can cover it.
-import type { LiveItem, QueueEntry, RuntimeRequestRecord, Task } from "@suco/protocol";
+import type { LiveItem, QueueEntry, RuntimeRequestRecord, Task } from "@suco/protocol/client";
 import {
   attachEnds,
   type ConversationEntry,

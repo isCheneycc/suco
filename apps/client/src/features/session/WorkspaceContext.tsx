@@ -1,7 +1,7 @@
 import { randomUUID } from "crypto";
 import { lifecycle, cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
-import type { RpcResult, Thread } from "@suco/protocol";
+import type { RpcResult, Thread } from "@suco/protocol/client";
 import {
   Button,
   Icon,

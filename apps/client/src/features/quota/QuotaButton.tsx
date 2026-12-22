@@ -5,7 +5,7 @@ import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { cleanup, computed, reduceMotion, signal, Text, View } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
-import type { ProviderId, ProviderSnapshot } from "@suco/protocol";
+import type { ProviderId, ProviderSnapshot } from "@suco/protocol/client";
 import {
   HOVER_REVEAL,
   Icon,

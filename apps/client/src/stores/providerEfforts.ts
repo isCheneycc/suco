@@ -7,7 +7,7 @@ import {
   type ModelInfo,
   ProviderId,
   resolveEffectiveDefaultEffort,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 
 export type ProviderEfforts = Readonly<Record<ProviderId, Effort>>;
 

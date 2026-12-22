@@ -2,7 +2,7 @@
 import { uiText } from "../../../platform/fonts.ts";
 import { signal, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { Thread, ThreadGoal } from "@suco/protocol";
+import type { Thread, ThreadGoal } from "@suco/protocol/client";
 import { TooltipText } from "../../../components/index.ts";
 import { orchestration } from "../../../stores/host.ts";
 import { endGoal } from "../actions.ts";

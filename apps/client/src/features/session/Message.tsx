@@ -42,7 +42,7 @@ import {
   shownText,
   type ToolCall,
   type Turn,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import {
   Chevron,
   HOVER_REVEAL,

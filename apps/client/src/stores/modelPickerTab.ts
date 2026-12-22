@@ -1,4 +1,4 @@
-import { ProviderId } from "@suco/protocol";
+import { ProviderId } from "@suco/protocol/client";
 
 // The leading underscore keeps this value outside the protocol's provider ID namespace.
 export const FAVORITES_TAB = "__favorites__";

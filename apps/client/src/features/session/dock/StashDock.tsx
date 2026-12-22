@@ -3,7 +3,7 @@
 // newest-first summary, source, attachment count, click-to-pop, and single-item delete (with Undo toast).
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ComposerStash } from "@suco/protocol";
+import type { ComposerStash } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, RADIUS } from "../../../components/index.ts";
 import { uiText } from "../../../platform/fonts.ts";
 import { t, tp } from "../../../platform/i18n.ts";

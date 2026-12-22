@@ -12,7 +12,7 @@ import {
   type StashSource,
   STASH_SOURCE_TITLE_MAX_LENGTH,
   type Thread,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { hasFileTags } from "../features/session/composerDoc.ts";
 import type { DocNode } from "../features/session/composerText.ts";
 import { tr, trPlural } from "./i18n.ts";

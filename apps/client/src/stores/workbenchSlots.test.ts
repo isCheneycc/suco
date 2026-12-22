@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Tab } from "./workbench.ts";
-import { updateWorkbenchSlots, workbenchSlotKey, type WorkbenchSlot, type WorkbenchSlots } from "./workbenchSlots.ts";
+import {
+  nextWorkbenchSlotExpiryAt,
+  updateWorkbenchSlots,
+  WORKBENCH_CONVERSATION_IDLE_MS,
+  WORKBENCH_HEAVY_GRACE_MS,
+  workbenchSlotKey,
+  workbenchTabRetentionClass,
+  type WorkbenchSlot,
+  type WorkbenchSlots,
+} from "./workbenchSlots.ts";
 
 const keepAll = () => true;
 
@@ -9,11 +18,26 @@ function fileTab(
   id: number,
   path: string,
   sourceThreadId = "t1",
-  options: { kind?: "file" | "image" | "pdf"; liveRevision?: string } = {},
+  options: {
+    kind?: "file" | "image" | "pdf";
+    liveRevision?: string;
+    mode?: "source" | "preview" | "diff";
+    mime?: string;
+  } = {},
 ): Tab {
+  const kind = options.kind ?? "file";
+  const mime =
+    options.mime ??
+    (kind === "pdf"
+      ? "application/pdf"
+      : kind === "image"
+        ? "image/png"
+        : path.endsWith(".md")
+          ? "text/markdown"
+          : "text/typescript");
   return {
     id,
-    kind: options.kind ?? "file",
+    kind,
     sourceThreadId,
     ...(options.liveRevision ? { liveRevision: options.liveRevision } : {}),
     key: {
@@ -26,11 +50,11 @@ function fileTab(
         workspaceId: "ws-1",
         repoPath: path,
         name: path.split("/").at(-1) ?? path,
-        mime: options.kind === "pdf" ? "application/pdf" : "text/markdown",
+        mime,
         size: 128,
       },
     },
-    mode: "preview",
+    mode: options.mode ?? (path.endsWith(".md") ? "preview" : "source"),
   };
 }
 
@@ -46,79 +70,103 @@ function childTab(id: number, targetThreadId: string, sourceThreadId = "t1"): Ta
   return { id, kind: "child", sourceThreadId, targetThreadId };
 }
 
+describe("workbenchTabRetentionClass", () => {
+  test("classifies tabs into conversation, grace-heavy, and immediate-unmount tiers", () => {
+    assert.equal(workbenchTabRetentionClass(sideTab(1, "s1")), "conversation");
+    assert.equal(workbenchTabRetentionClass(childTab(2, "c1")), "conversation");
+    assert.equal(
+      workbenchTabRetentionClass({ id: 3, kind: "delegations", sourceThreadId: "t1", inspectedChildId: "c1" }),
+      "conversation",
+    );
+    assert.equal(
+      workbenchTabRetentionClass({ id: 4, kind: "delegations", sourceThreadId: "t1", inspectedChildId: null }),
+      "unmount",
+    );
+    assert.equal(workbenchTabRetentionClass(changesTab(5)), "grace-heavy");
+    assert.equal(workbenchTabRetentionClass(fileTab(6, "app.ts")), "grace-heavy");
+    assert.equal(workbenchTabRetentionClass(fileTab(7, "notes.md")), "unmount");
+    assert.equal(workbenchTabRetentionClass(fileTab(8, "notes.md", "t1", { mode: "source" })), "grace-heavy");
+    assert.equal(workbenchTabRetentionClass(fileTab(9, "report.pdf", "t1", { kind: "pdf" })), "unmount");
+    assert.equal(workbenchTabRetentionClass(fileTab(10, "shot.png", "t1", { kind: "image" })), "unmount");
+  });
+});
+
 describe("updateWorkbenchSlots", () => {
-  test("keeps shared file/changes shells and side chat mounted across tab switches", () => {
+  test("keeps at most 1 hidden conversation (60s) and 1 grace heavy viewer (8s), and unmounts media/markdown immediately", () => {
     let state: WorkbenchSlots | undefined;
 
-    const f1 = fileTab(1, "notes.md");
-    const s1 = sideTab(2, "side-1");
-    const c1 = changesTab(3);
-    const f2 = fileTab(4, "README.md");
+    const md = fileTab(1, "notes.md");
+    const ts = fileTab(2, "app.ts");
+    const s1 = sideTab(3, "side-1");
+    const ch1 = childTab(4, "child-1");
+    const c1 = changesTab(5);
+    const pdf = fileTab(6, "report.pdf", "t1", { kind: "pdf" });
 
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: f1 }, 1, keepAll);
-    assert.equal(state.active, 0);
-    assert.equal(state.slots[0]?.slotKey, "workspace-file");
+    // Markdown preview unmounts immediately when hidden.
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: md }, 1, keepAll, { now: 1_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 1, keepAll, { now: 2_000 });
+    assert.equal(state.slots.filter(Boolean).length, 1);
+    assert.equal(state.slots[state.active]?.tab, s1);
 
-    // Switch to side chat: file stays hot in slot 0, side mounts in slot 1.
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 1, keepAll);
-    assert.equal(state.active, 1);
-    assert.equal(state.slots[0]?.slotKey, "workspace-file");
-    assert.equal(state.slots[1]?.tab, s1);
+    // Switch to changes: side-1 stays hot in hidden conversation bucket (60s TTL).
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: c1 }, 1, keepAll, { now: 3_000 });
+    assert.equal(state.slots.filter(Boolean).length, 2);
+    assert.equal(nextWorkbenchSlotExpiryAt(state), 3_000 + WORKBENCH_CONVERSATION_IDLE_MS);
 
-    // Switch to changes: mounts in slot 2, slots 0 and 1 stay intact.
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: c1 }, 1, keepAll);
-    assert.equal(state.active, 2);
-    assert.equal(state.slots[0]?.slotKey, "workspace-file");
-    assert.equal(state.slots[1]?.tab, s1);
-    assert.equal(state.slots[2]?.slotKey, "changes");
+    // Switch to code file: changes enters grace-heavy bucket (8s TTL), side-1 stays in conversation bucket.
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: ts }, 1, keepAll, { now: 4_000 });
+    assert.equal(state.slots.filter(Boolean).length, 3);
+    assert.equal(nextWorkbenchSlotExpiryAt(state), 4_000 + WORKBENCH_HEAVY_GRACE_MS);
 
-    // Switch to another workspace file: reuses slot 0 in place with updated tab ref!
-    const sideSlotBefore = state.slots[1];
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: f2 }, 1, keepAll);
-    assert.equal(state.active, 0);
-    assert.equal(state.slots[0]?.tab, f2);
-    assert.equal(state.slots[1], sideSlotBefore);
+    // After 8s grace expires: changes unmounts while side-1 remains warm.
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: ts }, 1, keepAll, {
+      now: 4_000 + WORKBENCH_HEAVY_GRACE_MS,
+    });
+    assert.equal(state.slots.filter(Boolean).length, 2);
+    assert.ok(state.slots.some((s) => s?.tab === s1));
+    assert.ok(!state.slots.some((s) => s?.tab === c1));
 
-    // Switch to a 4th distinct view (child session): evicts LRU (slot 1: side chat) while keeping slot 0 & slot 2.
-    const ch1 = childTab(5, "child-1");
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: ch1 }, 1, keepAll);
-    assert.equal(state.active, 1);
-    assert.equal(state.slots[0]?.tab, f2);
-    assert.equal(state.slots[1]?.tab, ch1);
-    assert.equal(state.slots[2]?.slotKey, "changes");
+    // Opening PDF then switching to child-1 unmounts PDF immediately and enforces max 1 hidden conversation.
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: pdf }, 1, keepAll, { now: 15_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: ch1 }, 1, keepAll, { now: 16_000 });
+    assert.ok(!state.slots.some((s) => s?.tab === pdf));
+    // Now switching to md makes ch1 hidden; side-1 (older hidden conversation) must be evicted so max 1 hidden conv stays.
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: md }, 1, keepAll, { now: 17_000 });
+    assert.ok(state.slots.some((s) => s?.tab === ch1));
+    assert.ok(!state.slots.some((s) => s?.tab === s1));
   });
 
   test("prunes closed tabs, foreign-owner side tabs, and stale epochs immediately", () => {
-    const f1 = fileTab(1, "notes.md");
+    const ts = fileTab(1, "app.ts");
     const s1 = sideTab(2, "side-1");
-    let state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: f1 }, 1, () => true);
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 1, () => true);
+    let state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: ts }, 1, () => true, { now: 1_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 1, () => true, { now: 2_000 });
     assert.equal(state.slots.filter(Boolean).length, 2);
 
     // Switch back to file while side tab was closed (no longer resident).
-    const openKeys = new Set([workbenchSlotKey("t1", f1)]);
+    const openKeys = new Set([workbenchSlotKey("t1", ts)]);
     const isResident = (slot: WorkbenchSlot) => openKeys.has(slot.slotKey);
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: f1 }, 1, isResident);
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: ts }, 1, isResident, { now: 3_000 });
     assert.equal(state.active, 0);
     assert.equal(state.slots[1], null);
 
     // No active tab + nothing resident empties the pool cleanly.
-    state = updateWorkbenchSlots(state, null, 1, () => false);
+    state = updateWorkbenchSlots(state, null, 1, () => false, { now: 4_000 });
     assert.equal(state.active, -1);
     assert.deepEqual(state.slots, [null, null, null]);
 
     // Epoch bump discards previous slots even if resident would return true.
-    state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: f1 }, 1, () => true);
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 2, () => true);
+    state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: ts }, 1, () => true, { now: 5_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: s1 }, 2, () => true, { now: 6_000 });
     assert.equal(state.active, 0);
     assert.equal(state.slots[0]?.tab, s1);
     assert.equal(state.slots[1], null);
   });
 
   test("returns previous reference unchanged when active tab and resident slots are identical", () => {
-    const f1 = fileTab(1, "notes.md");
-    const first = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: f1 }, 1, () => true);
-    const second = updateWorkbenchSlots(first, { ownerId: "t1", tab: f1 }, 1, () => true);
+    const ts = fileTab(1, "app.ts");
+    const first = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: ts }, 1, () => true, { now: 1_000 });
+    const second = updateWorkbenchSlots(first, { ownerId: "t1", tab: ts }, 1, () => true, { now: 2_000 });
     assert.equal(second, first);
   });
 
@@ -127,12 +175,29 @@ describe("updateWorkbenchSlots", () => {
     const rev2 = fileTab(1, "report.pdf", "t1", { kind: "pdf", liveRevision: "rev-2" });
     assert.notEqual(workbenchSlotKey("t1", rev1), workbenchSlotKey("t1", rev2));
 
-    let state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: rev1 }, 1, () => true);
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: changesTab(2) }, 1, () => true);
-    // Reopening the same tab id with a newer liveRevision evicts the stale rev-1 slot (no longer open) and mounts rev-2.
+    let state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: rev1 }, 1, () => true, { now: 1_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: changesTab(2) }, 1, () => true, { now: 2_000 });
+    // Switching away from PDF already unmounted rev-1 immediately; reopening rev-2 mounts fresh.
     const openKeys = new Set([workbenchSlotKey("t1", rev2), workbenchSlotKey("t1", changesTab(2))]);
-    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: rev2 }, 1, (s) => openKeys.has(s.slotKey));
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: rev2 }, 1, (s) => openKeys.has(s.slotKey), {
+      now: 3_000,
+    });
     assert.equal(state.slots[state.active]?.slotKey, workbenchSlotKey("t1", rev2));
     assert.equal(state.slots.filter((s) => s?.slotKey === workbenchSlotKey("t1", rev1)).length, 0);
+  });
+
+  test("S3: classifies workspace/external PDF and image tabs as unmount via extension or resolvedKind", () => {
+    // Workspace files opened via `workspaceTarget` default to application/octet-stream before `files.read`.
+    const wsPdf = fileTab(1, "spec.pdf", "t1", { mime: "application/octet-stream" });
+    const wsPng = fileTab(2, "diagram.png", "t1", { mime: "application/octet-stream" });
+    const extPdf: Tab = { kind: "external", id: 3, sourceThreadId: "t1", previewSessionId: "ps-1", name: "report.PDF" };
+    const extensionlessFile = fileTab(4, "blob", "t1", { mime: "application/octet-stream" });
+
+    assert.equal(workbenchTabRetentionClass(wsPdf), "unmount");
+    assert.equal(workbenchTabRetentionClass(wsPng), "unmount");
+    assert.equal(workbenchTabRetentionClass(extPdf), "unmount");
+    // Extensionless unknown file stays grace-heavy until runtime resolution identifies it as media.
+    assert.equal(workbenchTabRetentionClass(extensionlessFile), "grace-heavy");
+    assert.equal(workbenchTabRetentionClass(extensionlessFile, "media"), "unmount");
   });
 });

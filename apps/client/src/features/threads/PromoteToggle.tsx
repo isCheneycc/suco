@@ -2,7 +2,7 @@
 // in the conversation, its own top bar. Nothing for a thread that is not there (not made yet, or deleted), the user's
 // own, or archived and not brought in.
 import type { JSX } from "nsh";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import { IconButton } from "../../components/index.ts";
 import { t } from "../../platform/i18n.ts";
 import { orchestration } from "../../stores/host.ts";

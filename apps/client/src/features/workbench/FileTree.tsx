@@ -1,6 +1,6 @@
 import { batch, cleanup, computed, effect, List, type ListRef, signal, Text, untracked, View } from "nsh";
 import { Input } from "nsh/base";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import { Chevron, Hint, Icon, PressSurface, TooltipText } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";

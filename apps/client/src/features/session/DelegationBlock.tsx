@@ -3,7 +3,7 @@
 import { contentVisible } from "../../platform/visibility.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, DiffView } from "nsh/base";
-import type { ModelSelection, RpcResult, Task } from "@suco/protocol";
+import type { ModelSelection, RpcResult, Task } from "@suco/protocol/client";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import {

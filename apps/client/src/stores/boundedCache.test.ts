@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
+  ByteBudgetLruCache,
   CHANGES_CACHE_LIMIT,
   CharBudgetLruCache,
   CONVERSATION_CACHE_LIMIT,
@@ -137,7 +138,7 @@ describe("ProtectedLruOrder", () => {
 describe("CharBudgetLruCache", () => {
   test("enforces default budget constants sensibly", () => {
     assert.equal(DOCUMENT_CACHE_MAX_ENTRIES, 128);
-    assert.equal(DOCUMENT_CACHE_MAX_CHARS, 512_000);
+    assert.equal(DOCUMENT_CACHE_MAX_CHARS, 256_000);
     assert.equal(DOCUMENT_CACHE_MAX_ITEM_CHARS, 128_000);
   });
 
@@ -226,5 +227,24 @@ describe("CharBudgetLruCache", () => {
     cache.getOrCreate("doc-3", 20, () => ({ id: ++builds }));
     assert.equal(cache.get("doc-2"), undefined);
     assert.equal(cache.get("doc-1"), first);
+  });
+});
+
+describe("ByteBudgetLruCache", () => {
+  test("enforces byte budget and oversized bypass cleanly", () => {
+    const cache = new ByteBudgetLruCache<string>({ maxEntries: 4, maxBytes: 1_000, maxItemBytes: 600 });
+    assert.equal(cache.set("a", "A", 400), true);
+    assert.equal(cache.set("b", "B", 400), true);
+    assert.equal(cache.totalBytes, 800);
+    // Oversized item bypasses without evicting warm entries.
+    assert.equal(cache.set("huge", "H", 700), false);
+    assert.equal(cache.size, 2);
+    assert.equal(cache.totalBytes, 800);
+    // Adding 400B evicts oldest ("a").
+    assert.equal(cache.set("c", "C", 400), true);
+    assert.equal(cache.get("a"), undefined);
+    assert.equal(cache.get("b"), "B");
+    assert.equal(cache.get("c"), "C");
+    assert.equal(cache.totalBytes, 800);
   });
 });

@@ -12,7 +12,7 @@ import type {
   Thread,
   ToolItemStatus,
   Turn,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import type { ConversationState } from "./conversation.ts";
 import { tr } from "./i18n.ts";
 import {

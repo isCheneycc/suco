@@ -7,7 +7,7 @@ import {
   type ResolvedAssetItem,
   type ResourceRef,
   type RpcParams,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 
 export interface AssetRequest {
   threadId: string;

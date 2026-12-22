@@ -3,7 +3,7 @@
 // with model, reasoning effort, permission mode, and project in `suco.homeDrafts` (`schemaVersion: 1`).
 import { randomUUID } from "crypto";
 import { computed, effect, signal, Storage, untracked } from "nsh";
-import type { ModelSelection, PermissionMode } from "@suco/protocol";
+import type { ModelSelection, PermissionMode } from "@suco/protocol/client";
 import type { StoredDraft, StoredDraftDoc } from "../stores/drafts.ts";
 import {
   activeHomeDraftOf,

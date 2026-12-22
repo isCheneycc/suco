@@ -2203,7 +2203,8 @@
     "closeFind": "关闭查找",
     "backToBottomFresh": "回到底部，有新消息",
     "backToBottom": "回到底部",
-    "loadingOlder": "正在加载更早的消息…"
+    "loadingOlder": "正在加载更早的消息…",
+    "loadOlder": "加载更早的消息"
   },
   "message": {
     "copyLink": "复制链接",

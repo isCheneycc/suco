@@ -1,7 +1,7 @@
 // The delegations Tab: every task a conversation and everything below it
 // delegated, by wave (default) or by model, newest or oldest first, searched and filtered; and the steps "locate in
 // the conversation" goes through. Pure, for node:test: the panel passes the model labels in.
-import type { ProviderId, Task } from "@suco/protocol";
+import type { ProviderId, Task } from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 

@@ -1,4 +1,4 @@
-import type { FileEntry, RpcResult } from "@suco/protocol";
+import type { FileEntry, RpcResult } from "@suco/protocol/client";
 import { describeError } from "./errors.ts";
 import { tr } from "./i18n.ts";
 

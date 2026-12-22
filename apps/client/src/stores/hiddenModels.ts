@@ -1,7 +1,7 @@
 // Hidden models: per-(provider, model) visibility preferences for model pickers and `@`/`/model` candidate lists.
 // Default is all models shown (empty list). Hiding a model only affects selection lists — existing sessions,
 // capabilities, effort overrides, and CLIs remain intact. Kept per device with `suco.ui` (stores/ui.ts).
-import { ProviderId, type ProviderSnapshot } from "@suco/protocol";
+import { ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
 
 export interface HiddenModel {
   provider: ProviderId;

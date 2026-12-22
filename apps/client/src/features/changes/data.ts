@@ -1,6 +1,6 @@
 // One live subscription per visible conversation, shared by the overview, changes tab and file viewers.
 import { cleanup, computed, effect, signal, untracked } from "nsh";
-import type { GitChanges, Thread } from "@suco/protocol";
+import type { GitChanges, Thread } from "@suco/protocol/client";
 import { contentVisible } from "../../platform/visibility.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";

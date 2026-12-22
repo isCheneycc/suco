@@ -1,4 +1,4 @@
-import { type FileResolution, type ResourceRef } from "@suco/protocol";
+import { type FileResolution, type ResourceRef } from "@suco/protocol/client";
 import { connection, describeFailure } from "../../services/host.ts";
 import { batch, signal, untracked, type PressEvent } from "nsh";
 import { showWorkbenchTab } from "../../layouts/panels.ts";

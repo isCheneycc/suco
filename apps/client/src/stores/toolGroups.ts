@@ -4,7 +4,7 @@
 // calls. A call still running, one that showed an image, a request waiting on the user, the reasoning before the first
 // call and after the last one, and anything the agent says stay out of it, where they are. Pure (no NSH imports) so
 // node:test can cover it.
-import type { Item, ToolCall, ToolStatus } from "@suco/protocol";
+import type { Item, ToolCall, ToolStatus } from "@suco/protocol/client";
 import { type ConversationRow, type ToolOutcome, toolRunning } from "./conversation.ts";
 import { isNativeAgentTool, type ToolActivity, toolActivity } from "./toolDisplay.ts";
 import { tr, trPlural } from "./i18n.ts";

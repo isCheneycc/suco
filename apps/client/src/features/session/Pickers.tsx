@@ -28,7 +28,7 @@ import {
   type PermissionMode,
   type ProviderId,
   type ProviderSnapshot,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import {
   Icon,
   type IconName,

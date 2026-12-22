@@ -9,7 +9,7 @@ import type {
   OrchestrationEvent,
   ProviderSnapshot,
   UnknownEvent,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { DeviceCache } from "../services/streams.ts";
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";

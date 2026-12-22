@@ -1,7 +1,7 @@
 // Each model's name as the providers last listed it, remembered across launches (Storage, per device): a provider's
 // catalog comes seconds after a start, and until then labels show the name a model had, not its id ("opus").
 import { effect, signal, Storage, untracked } from "nsh";
-import type { ModelSelection } from "@suco/protocol";
+import type { ModelSelection } from "@suco/protocol/client";
 import { CLIENT_STORAGE, readModelNamesStorage, serializeModelNames } from "./clientStorage.ts";
 import { providers } from "./host.ts";
 

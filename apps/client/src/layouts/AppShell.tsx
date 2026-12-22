@@ -4,8 +4,8 @@
 // widths are remembered.
 import { uiFont, uiText } from "../platform/fonts.ts";
 import { t } from "../platform/i18n.ts";
-import { cleanup, computed, effect, Text, untracked, View, windowSize } from "nsh";
-import type { Thread } from "@suco/protocol";
+import { cleanup, computed, effect, signal, Text, untracked, View, windowSize } from "nsh";
+import type { Thread } from "@suco/protocol/client";
 import { ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Drawer, IconButton, ToastHost } from "../components/index.ts";
 import { AddProjectDialog } from "../features/projects/AddProjectDialog.tsx";
@@ -22,6 +22,7 @@ import { HomeView } from "../features/home/HomeView.tsx";
 import { SessionBody, SessionTopBar } from "../features/session/SessionView.tsx";
 import { OverviewFloatingDrawer } from "../features/overview/OverviewFloatingDrawer.tsx";
 import { onMcpLogin, orchestration, orchestrationSync } from "../stores/host.ts";
+import { scheduleConversationPrune } from "../stores/conversations.ts";
 import { connection } from "../services/host.ts";
 import { showToast } from "../stores/toast.ts";
 import { drawers, layout, mainView, openHome, SIDE_PANEL, SIDEBAR, updateLayout } from "../stores/ui.ts";
@@ -38,6 +39,11 @@ import { controlsInset } from "../platform/windowControls.ts";
 import { ModalMark, modalOpen } from "../platform/modals.ts";
 import { contentVisible } from "../platform/visibility.ts";
 import { createRetainedSlotHost } from "../stores/retainedSlot.ts";
+import {
+  canReleaseHiddenSession,
+  HIDDEN_SESSION_RECHECK_MS,
+  HOME_HIDDEN_SESSION_IDLE_MS,
+} from "../stores/sessionLifecycle.ts";
 import {
   collapseWorkbench,
   compact,
@@ -63,12 +69,14 @@ const currentThread = () => {
 };
 
 const sessionShown = computed(() => currentThread() !== undefined);
-// Keep the last viewed session mounted while on Home or Archived so returning reuses the warm
-// message list pool and composer shell. Drop immediately on thread deletion, recreation, or reset.
+const hiddenSessionReleased = signal(false);
+// Keep the last viewed session mounted briefly while on Home or Archived so quick returns reuse the warm
+// message list pool and composer shell. Release after `HOME_HIDDEN_SESSION_IDLE_MS` (unless guarded by a busy
+// composer send/stash/IME), or immediately on thread deletion, recreation, or reset.
 const sessionThread = computed<Thread | undefined>((previous) => {
   const active = currentThread();
   if (active) return active;
-  if (!orchestrationSync().loaded || !previous) return undefined;
+  if (hiddenSessionReleased() || !orchestrationSync().loaded || !previous) return undefined;
   const kept = orchestration().threads.get(previous.id);
   return kept && kept.createdAt === previous.createdAt ? kept : undefined;
 });
@@ -184,6 +192,32 @@ export function AppShell() {
   effect(() => {
     const view = mainView();
     if (view.kind === "thread" && orchestrationSync().loaded && !orchestration().threads.has(view.threadId)) openHome();
+  });
+
+  // Unmount the hidden session shell after sitting on Home / Archived for `HOME_HIDDEN_SESSION_IDLE_MS`,
+  // deferring while any registered guard (e.g. in-flight send, stash RPC, or IME composition) is busy.
+  effect(() => {
+    if (sessionShown()) {
+      if (untracked(hiddenSessionReleased)) untracked(() => hiddenSessionReleased.set(false));
+      return;
+    }
+    scheduleConversationPrune();
+    if (!untracked(sessionThread)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tryRelease = () => {
+      timer = undefined;
+      if (untracked(sessionShown)) return;
+      if (canReleaseHiddenSession()) {
+        hiddenSessionReleased.set(true);
+        scheduleConversationPrune();
+        return;
+      }
+      timer = setTimeout(tryRelease, HIDDEN_SESSION_RECHECK_MS);
+    };
+    timer = setTimeout(tryRelease, HOME_HIDDEN_SESSION_IDLE_MS);
+    cleanup(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
   });
 
   const main = () => (

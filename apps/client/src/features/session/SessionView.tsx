@@ -1,8 +1,8 @@
 // A conversation: top bar with the title and the side-panel tools (on the docked overview's own bar while
 // that is the right column), the message stream, the composer.
 import { uiText } from "../../platform/fonts.ts";
-import { computed, Text, View } from "nsh";
-import type { Thread } from "@suco/protocol";
+import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
+import type { Thread } from "@suco/protocol/client";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
@@ -26,8 +26,8 @@ import {
   toggleRightPanel,
 } from "../../layouts/panels.ts";
 import { Composer } from "./Composer.tsx";
-import { conversations, conversationEpoch } from "../../stores/conversations.ts";
-import { mainLists, MAIN_LIST_SLOTS, type MainLists } from "../../stores/threadSwitch.ts";
+import { conversations, conversationEpoch, onConversationInvalidated } from "../../stores/conversations.ts";
+import { mainLists, MAIN_LIST_SLOTS, nextMainSlotExpiryAt, type MainLists } from "../../stores/threadSwitch.ts";
 import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { MessageList } from "./MessageList.tsx";
@@ -148,14 +148,70 @@ const MAIN_SLOT_INDICES = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => 
 function MainMessages(props: { thread: Thread }) {
   const parentVisible = contentVisible();
   const slotHost = createRetainedSlotHost();
-  const lists = computed<MainLists>((previous) =>
-    mainLists(
-      previous,
-      props.thread,
-      conversationEpoch(),
-      (id, createdAt) => orchestration().threads.get(id)?.createdAt === createdAt && conversations().has(id),
-    ),
+  const expiryTick = signal(0);
+  const pruneTick = signal(0);
+  const pendingPrunedHidden = new Set<string>();
+  let latestLists: MainLists | undefined;
+
+  cleanup(
+    onConversationInvalidated(({ evicted, trimmed }) => {
+      if (!latestLists) return;
+      const activeIdx = untracked(parentVisible) ? latestLists.active : -1;
+      const hiddenIds = new Set<string>();
+      for (let i = 0; i < latestLists.slots.length; i++) {
+        if (i === activeIdx) continue;
+        const entry = latestLists.slots[i];
+        if (entry) hiddenIds.add(entry.id);
+      }
+      if (hiddenIds.size === 0) return;
+      let changed = false;
+      for (const id of evicted) {
+        if (hiddenIds.has(id) && !pendingPrunedHidden.has(id)) {
+          pendingPrunedHidden.add(id);
+          changed = true;
+        }
+      }
+      for (const id of trimmed) {
+        if (hiddenIds.has(id) && !pendingPrunedHidden.has(id)) {
+          pendingPrunedHidden.add(id);
+          changed = true;
+        }
+      }
+      if (changed) pruneTick.set(untracked(pruneTick) + 1);
+    }),
   );
+
+  const lists = computed<MainLists>((previous) => {
+    expiryTick();
+    pruneTick();
+    const visible = parentVisible();
+    const current = props.thread;
+    const epoch = conversationEpoch();
+    const prunedNow = pendingPrunedHidden.size > 0 ? new Set(pendingPrunedHidden) : null;
+    pendingPrunedHidden.clear();
+    if (visible) prunedNow?.delete(current.id);
+    const next = mainLists(
+      previous,
+      visible ? current : null,
+      epoch,
+      (id, createdAt) =>
+        !(prunedNow?.has(id) ?? false) &&
+        orchestration().threads.get(id)?.createdAt === createdAt &&
+        conversations().has(id),
+      { capacity: MAIN_LIST_SLOTS, now: Date.now() },
+    );
+    latestLists = next;
+    return next;
+  });
+
+  effect(() => {
+    const deadline = nextMainSlotExpiryAt(lists());
+    if (deadline === null) return;
+    const delay = Math.max(16, deadline - Date.now() + 16);
+    const timer = setTimeout(() => expiryTick.set(untracked(expiryTick) + 1), delay);
+    cleanup(() => clearTimeout(timer));
+  });
+
   return (
     <View class="relative flex-1" onLayout={({ bounds }) => slotHost.recordSize(bounds.size)}>
       <Each of={MAIN_SLOT_INDICES}>
@@ -166,7 +222,9 @@ function MainMessages(props: { thread: Thread }) {
           return (
             <View class="absolute" accessibilityElementsHidden={!active()} style={frame.style(active())}>
               <contentVisible.Provider value={active}>
-                <Each of={slot() ? [slot()!] : []}>{(entry) => <MessageList threadId={entry().id} pane="main" />}</Each>
+                <Each of={slot() ? [slot()!] : []} key={(s) => `${s.id}\0${s.createdAt}\0${s.epoch}`}>
+                  {(entry) => <MessageList threadId={entry().id} pane="main" />}
+                </Each>
               </contentVisible.Provider>
             </View>
           );

@@ -1,6 +1,6 @@
 // Layer 1 of the extensible interactive-request architecture: compile-time exhaustive semantic descriptors
 // (`REQUEST_SPECS`) for every `RuntimeRequest["kind"]`. Pure (no NSH imports) so node:test covers every rule.
-import type { RuntimeRequest, RuntimeRequestRecord, UserInputQuestion } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, UserInputQuestion } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 
 /** Localized display text for a `user_input` question: translates only Host-synthesized fallbacks, preserving model text verbatim. */

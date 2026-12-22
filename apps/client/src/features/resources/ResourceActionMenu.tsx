@@ -1,5 +1,5 @@
 import { signal } from "nsh";
-import type { ResourceActionIcon, ResourceRef } from "@suco/protocol";
+import type { ResourceActionIcon, ResourceRef } from "@suco/protocol/client";
 import { type IconButtonSize, IconMenuButton, type IconName, MenuRow } from "../../components/index.ts";
 import { t } from "../../platform/i18n.ts";
 import { canRetryResource, retryResource, actionsFor, executeResourceAction, type ResourceTarget } from "./executor.ts";

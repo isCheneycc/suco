@@ -2,9 +2,18 @@
 // No NSH imports so `node:test` covers every eviction and protection invariant directly.
 
 export const CONVERSATION_CACHE_LIMIT = 12;
+export const CONVERSATION_BUDGET_BYTES = 16 * 1024 * 1024;
+export const CONVERSATION_TAIL_MAX_ENTRIES = 100;
+export const CONVERSATION_TAIL_MAX_BYTES = 1024 * 1024;
 export const CHANGES_CACHE_LIMIT = 16;
+export const FILE_CACHE_MAX_ENTRIES = 8;
+export const FILE_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+export const FILE_CACHE_MAX_ITEM_BYTES = 256 * 1024;
+export const DIFF_CACHE_MAX_ENTRIES = 16;
+export const DIFF_CACHE_MAX_BYTES = 4 * 1024 * 1024;
+export const DIFF_CACHE_MAX_ITEM_BYTES = 512 * 1024;
 export const DOCUMENT_CACHE_MAX_ENTRIES = 128;
-export const DOCUMENT_CACHE_MAX_CHARS = 512_000;
+export const DOCUMENT_CACHE_MAX_CHARS = 256_000;
 export const DOCUMENT_CACHE_MAX_ITEM_CHARS = 128_000;
 
 export interface PruneResult<T> {
@@ -164,5 +173,56 @@ export class CharBudgetLruCache<V> {
   clear(): void {
     this.#entries.clear();
     this.#totalChars = 0;
+  }
+}
+
+export interface ByteBudgetLruOptions {
+  maxEntries: number;
+  maxBytes: number;
+  /** Single entries larger than this bypass caching so one giant payload cannot wipe warm entries. */
+  maxItemBytes?: number;
+}
+
+/**
+ * Bounded LRU cache constrained by both entry count and cumulative byte budget.
+ * Reuses the same eviction invariants as `CharBudgetLruCache` with explicit byte semantics.
+ */
+export class ByteBudgetLruCache<V> {
+  readonly #inner: CharBudgetLruCache<V>;
+
+  constructor(options: ByteBudgetLruOptions) {
+    this.#inner = new CharBudgetLruCache<V>({
+      maxEntries: options.maxEntries,
+      maxChars: options.maxBytes,
+      maxItemChars: options.maxItemBytes ?? options.maxBytes,
+    });
+  }
+
+  get size(): number {
+    return this.#inner.size;
+  }
+
+  get totalBytes(): number {
+    return this.#inner.totalChars;
+  }
+
+  has(key: string): boolean {
+    return this.#inner.has(key);
+  }
+
+  get(key: string): V | undefined {
+    return this.#inner.get(key);
+  }
+
+  set(key: string, value: V, bytes: number): boolean {
+    return this.#inner.set(key, value, bytes);
+  }
+
+  delete(key: string): boolean {
+    return this.#inner.delete(key);
+  }
+
+  clear(): void {
+    this.#inner.clear();
   }
 }

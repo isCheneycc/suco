@@ -5,7 +5,7 @@ import { deviceCache } from "./host.ts";
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { batch, untracked, computed, setColorScheme, setTheme, signal, Storage } from "nsh";
-import type { Effort, ProviderId } from "@suco/protocol";
+import type { Effort, ProviderId } from "@suco/protocol/client";
 import { resolveHostCommand } from "../services/hostCommand.ts";
 import { createLastThreadStorageController } from "./clientStorage.ts";
 import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";

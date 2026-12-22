@@ -41,7 +41,7 @@ import {
   tagNode,
   withMentionMode,
 } from "./composerText.ts";
-import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams } from "@suco/protocol";
+import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams } from "@suco/protocol/client";
 import { t } from "../../platform/i18n.ts";
 
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };

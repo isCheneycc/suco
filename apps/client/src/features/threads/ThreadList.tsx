@@ -18,7 +18,7 @@ import {
   type JSX,
 } from "nsh";
 import { Button, Input, Tooltip } from "nsh/base";
-import type { Project, Thread, ThreadGroup } from "@suco/protocol";
+import type { Project, Thread, ThreadGroup } from "@suco/protocol/client";
 import {
   Chevron,
   DotMatrix,

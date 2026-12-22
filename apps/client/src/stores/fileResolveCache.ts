@@ -1,4 +1,4 @@
-import type { FileResolution } from "@suco/protocol";
+import type { FileResolution } from "@suco/protocol/client";
 
 export const RESOLVED_FILE_CACHE_TTL_MS = 2_000;
 export const RESOLVED_FILE_CACHE_MAX_ENTRIES = 64;

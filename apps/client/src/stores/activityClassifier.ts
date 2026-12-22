@@ -1,7 +1,7 @@
 // Provider-agnostic tool activity classification: maps any `ToolCall` onto the closed `ActivityActionKind`
 // vocabulary (`ActivityKind | "research"`), keeping `liveActivity.ts` and `EpisodeRow.tsx` decoupled from
 // raw provider tool names. Pure (no NSH imports) so `node:test` covers every classification path.
-import type { ToolCall } from "@suco/protocol";
+import type { ToolCall } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 import { formatNativeAgentPath, isGenericNativeToolTitle } from "./nativeAgents.ts";
 import {

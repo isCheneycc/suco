@@ -14,7 +14,7 @@ import {
   type UserInputRef,
   MESSAGE_MAX_ATTACHMENTS,
   PASTE_ATTACHMENT_BYTES,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { openAttachment } from "../workbench/openFile.ts";
 import { PressSurface, HOVER_REVEAL, Icon, IconButton, TooltipText } from "../../components/index.ts";
 import { RequestError } from "../../services/connection.ts";

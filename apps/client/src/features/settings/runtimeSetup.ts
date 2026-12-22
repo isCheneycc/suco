@@ -1,4 +1,4 @@
-import type { ProviderSnapshot } from "@suco/protocol";
+import type { ProviderSnapshot } from "@suco/protocol/client";
 import { randomUUID } from "crypto";
 import { computed, signal } from "nsh";
 import { t } from "../../platform/i18n.ts";

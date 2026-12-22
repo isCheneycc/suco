@@ -1,6 +1,6 @@
 // Favorite models: the user's own short list at the top of the model menu,
 // the first nine picked with the keys 1–9. Kept per device with the interface state (stores/ui.ts).
-import { ProviderId } from "@suco/protocol";
+import { ProviderId } from "@suco/protocol/client";
 
 export interface FavoriteModel {
   provider: ProviderId;

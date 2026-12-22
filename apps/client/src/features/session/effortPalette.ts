@@ -1,6 +1,6 @@
 // Quiet Luxury mineral palette ("冷峻矿物系") and pure slider/Cyber helpers for the model picker.
 // Kept pure (no NSH imports) so node:test covers every tier, mode, clamping edge case, and Cyber visibility rule.
-import type { Effort } from "@suco/protocol";
+import type { Effort } from "@suco/protocol/client";
 import { tr } from "../../stores/i18n.ts";
 
 export type PaletteMode = "light" | "dark";

@@ -3,7 +3,13 @@
 // with the file, the pattern or the page they were given; another server's tool by its server and its name in words.
 // The line a fold of calls shows (`toolGroups.ts`) takes its wording for Suco's tools from here too. Pure (no NSH
 // imports) so node:test can cover it; the model names come from the caller.
-import { type CommandAction, type ModelSelection, ProviderId, type ToolCall, type ToolCategory } from "@suco/protocol";
+import {
+  type CommandAction,
+  type ModelSelection,
+  ProviderId,
+  type ToolCall,
+  type ToolCategory,
+} from "@suco/protocol/client";
 import { unwrapShellCommand } from "@suco/shared";
 import { tr, trPlural } from "./i18n.ts";
 import {

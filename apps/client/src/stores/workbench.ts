@@ -1,5 +1,5 @@
 // One local stack per main conversation. No mounted views, loaded documents or answers live here.
-import type { ResourceRef, Thread } from "@suco/protocol";
+import type { ResourceRef, Thread } from "@suco/protocol/client";
 import { initialTree, revealFile, type TreeView } from "./fileTree.ts";
 import type { DelegationView } from "./delegations.ts";
 
@@ -10,7 +10,7 @@ export interface ResourceKey {
   resource: ResourceRef;
 }
 
-function resourceIdentity(key: ResourceKey) {
+export function resourceIdentity(key: ResourceKey) {
   const r = key.resource;
   const scope = [key.environmentId, key.workspaceId, key.checkoutId, r.environmentId, r.kind];
   switch (r.kind) {
@@ -44,6 +44,14 @@ type Destination =
 
 export type TabRequest = Destination & { sourceThreadId: string };
 export type Tab = TabRequest & { id: number };
+export interface SavedReadingPosition {
+  readonly targetThreadId: string;
+  readonly y: number;
+  /** Stable row key + in-row offset captured via `ListRef.measureScrollPosition()` for height-resilient restore. */
+  readonly anchorKey?: string;
+  readonly anchorOffset?: number;
+}
+
 export interface Workbench {
   ownerThreadId: string;
   tabs: readonly Tab[];
@@ -58,7 +66,7 @@ export interface Workbench {
   lastSide: Extract<TabRequest, { kind: "side" }> | null;
   delegations: DelegationView;
   // Only the conversation currently bound to an instance may restore its reading position.
-  positions: ReadonlyMap<number, { targetThreadId: string; y: number }>;
+  positions: ReadonlyMap<number, SavedReadingPosition>;
 }
 
 export function createWorkbench(ownerThreadId: string): Workbench {
@@ -120,9 +128,22 @@ function withoutPosition(s: Workbench, id: number) {
   return positions;
 }
 
-export function savePosition(s: Workbench, id: number, targetThreadId: string, y: number | null): Workbench {
+export function savePosition(
+  s: Workbench,
+  id: number,
+  targetThreadId: string,
+  y: number | null,
+  anchor?: { key: string; offset: number } | null,
+): Workbench {
   if (conversationId(s.tabs.find((t) => t.id === id)) !== targetThreadId) return s;
-  const positions = y === null ? withoutPosition(s, id) : new Map(s.positions).set(id, { targetThreadId, y });
+  const positions =
+    y === null
+      ? withoutPosition(s, id)
+      : new Map(s.positions).set(id, {
+          targetThreadId,
+          y,
+          ...(anchor ? { anchorKey: anchor.key, anchorOffset: anchor.offset } : {}),
+        });
   return positions === s.positions ? s : { ...s, positions };
 }
 
@@ -189,7 +210,15 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
         },
         request,
       );
-      return position ? savePosition(detached, detached.activeTabId!, position.targetThreadId, position.y) : detached;
+      return position
+        ? savePosition(
+            detached,
+            detached.activeTabId!,
+            position.targetThreadId,
+            position.y,
+            position.anchorKey !== undefined ? { key: position.anchorKey, offset: position.anchorOffset ?? 0 } : null,
+          )
+        : detached;
     }
   }
   const existing = s.tabs.find((t) => {

@@ -2203,7 +2203,8 @@
     "closeFind": "Close find",
     "backToBottomFresh": "Jump to bottom — new messages",
     "backToBottom": "Jump to bottom",
-    "loadingOlder": "Loading older messages…"
+    "loadingOlder": "Loading older messages…",
+    "loadOlder": "Load earlier messages"
   },
   "message": {
     "copyLink": "Copy Link",

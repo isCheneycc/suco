@@ -3,7 +3,7 @@ import { visibleConversation } from "../../stores/workbenchState.ts";
 // the top bar's overview tool opens it as a small drawer at the conversation's right edge, the right column left as
 // it is. No dimming: a press anywhere else in the conversation closes it, as do Esc, the tool again, another Tab.
 import { cleanup, createMotion, effect, type MotionSpec, signal, untracked, View, windowSize } from "nsh";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import { orchestration } from "../../stores/host.ts";
 import { FLOATING_OVERVIEW_WIDTH, floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
 import { closeOverviewPopover, overviewFloatingShown, overviewPinnedThreadId } from "../../layouts/panels.ts";

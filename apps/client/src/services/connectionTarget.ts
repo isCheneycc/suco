@@ -7,7 +7,7 @@ import {
   type SessionResponse,
   SUPPORTED_PROTOCOLS,
   type Welcome,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { CLIENT_STORAGE, readStorageEnvelope, serializeVersionedPayload } from "../stores/clientStorage.ts";
 
 export type ConnectionTarget =

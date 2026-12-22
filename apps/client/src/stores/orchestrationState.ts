@@ -19,7 +19,7 @@ import {
   type ThreadGroup,
   type Turn,
   type UnknownEvent,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 
 export interface OrchestrationState {
   /** Device-local projection order. Never used to resume a subscription. */

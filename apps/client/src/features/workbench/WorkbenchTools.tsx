@@ -1,5 +1,5 @@
 import { computed, Text, View } from "nsh";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import { Icon, MenuDivider, IconMenuButton, MenuRow, PopupMenu, TooltipText } from "../../components/index.ts";
 import { showTab, panel, showWorkbenchTab } from "../../layouts/panels.ts";
 import { uiText } from "../../platform/fonts.ts";

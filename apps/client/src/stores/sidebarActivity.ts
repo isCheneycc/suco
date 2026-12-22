@@ -10,7 +10,7 @@
 // `bootstrapped = false` until initial `orchestrationSync().loaded` catch-up finishes (including the final replayed
 // event at `sequence === head`), silencing historical completions; once bootstrapped, brief-disconnect incremental
 // replays consume events past `readSeq` normally.
-import type { OrchestrationEvent, Thread, UnknownEvent } from "@suco/protocol";
+import type { OrchestrationEvent, Thread, UnknownEvent } from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isSide, isThreadWaiting, listed } from "./sidebarModel.ts";
 

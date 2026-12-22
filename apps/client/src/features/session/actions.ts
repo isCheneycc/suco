@@ -11,11 +11,11 @@ import type {
   ProviderSnapshot,
   QueueEntry,
   RuntimeAnswer,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
-import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol";
+import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol/client";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
 import type { HiddenModel } from "../../stores/hiddenModels.ts";
 import { selectAutoDefaultModel } from "../../stores/providerCache.ts";

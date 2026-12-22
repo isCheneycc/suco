@@ -9,7 +9,7 @@ import {
   type Task,
   type Thread,
   type Turn,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import {
   CLIENT_STORAGE,
   parseStorageEnvelope,

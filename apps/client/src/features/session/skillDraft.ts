@@ -8,7 +8,7 @@ import {
   type ProviderId,
   type RpcResult,
   type Thread,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { parseSideCommand } from "../../stores/sideChat.ts";
 import {
   type ComposerTag,

@@ -1,7 +1,7 @@
 // Alert dock layer (Layer 3): unconfirmed stop / force-stop escalation notice, migrated from Composer.tsx.
 import { uiText } from "../../../platform/fonts.ts";
 import { signal, Text, View } from "nsh";
-import type { LiveSession, Thread } from "@suco/protocol";
+import type { LiveSession, Thread } from "@suco/protocol/client";
 import { Button, Icon } from "../../../components/index.ts";
 import type { ComposerDockAlert } from "../../../stores/composerDock.ts";
 import { providers } from "../../../stores/host.ts";

@@ -4,7 +4,7 @@
 // - Separates visual `mode` (`"thinking"` -> ThinkingOrb, `"working"` -> semantic tool icon, `"waiting"` -> ThinkingOrb)
 //   from the coarse header `headline` and compact non-interactive 1-3 line live `tail`.
 // Pure (no NSH imports) so `node:test` covers every state transition.
-import type { ToolCall } from "@suco/protocol";
+import type { ToolCall } from "@suco/protocol/client";
 import { unwrapShellCommand } from "@suco/shared";
 import {
   type ActivityActionKind,

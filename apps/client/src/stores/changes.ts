@@ -7,7 +7,7 @@ import {
   FILE_CONFLICT_SHOW_MS,
   type FileToucher,
   type FileConflict,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { tr } from "./i18n.ts";
 

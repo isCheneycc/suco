@@ -1,6 +1,6 @@
 // Sidebar groups: what the name field accepts, as the Host checks it (`group.create`,
 // `group.rename`), and what a group holds. Pure, for node:test.
-import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol";
+import { GROUP_NAME_MAX_LENGTH } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 

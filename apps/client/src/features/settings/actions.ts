@@ -1,7 +1,7 @@
 // Settings: kept by the Host; a change is a command, and the snapshot's settings come back changed.
 import { batch, signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
-import type { SettingsPatch } from "@suco/protocol";
+import type { SettingsPatch } from "@suco/protocol/client";
 import { connection, describeFailure } from "../../services/host.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
 import { orchestration } from "../../stores/host.ts";

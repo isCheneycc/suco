@@ -2,7 +2,7 @@
 import { uiText } from "../../platform/fonts.ts";
 import { Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { QueueEntry } from "@suco/protocol";
+import type { QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
 import { classifyHeldQueue, type QueuedStatus } from "../../stores/conversation.ts";

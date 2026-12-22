@@ -20,7 +20,7 @@ import {
   windowSize,
 } from "nsh";
 import { Dialog } from "nsh/base";
-import type { ProviderId, ProviderSnapshot } from "@suco/protocol";
+import type { ProviderId, ProviderSnapshot } from "@suco/protocol/client";
 import { Button, ProviderIcon, ToastHost } from "../../components/index.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { activeLocale, t } from "../../platform/i18n.ts";

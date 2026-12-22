@@ -17,13 +17,16 @@ import {
   type ClientMessage,
   CloseCode,
   type ThreadHistory,
+  type ViewHistory,
   type HostBootstrap,
-  HostMessage,
+  type HostMessage,
   HttpError,
   type LiveDelta,
   type LiveSession,
   type McpLoginResult,
+  parseHostMessage,
   parseHostReadyLine,
+  parseRpcResult,
   LAUNCH_PROTOCOL_VERSION,
   LAUNCH_MISMATCH_EXIT_CODE,
   type HostReady,
@@ -34,7 +37,6 @@ import {
   ReadinessResponse,
   type RpcErrorCode,
   type RpcMethod,
-  RpcMethods,
   type RpcParams,
   type RpcResult,
   SESSION_PATH,
@@ -42,7 +44,7 @@ import {
   TicketResponse,
   WS_PATH,
   WS_TICKET_PATH,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { type ConnectionErrorDescriptor, formatConnectionError } from "./connectionErrors.ts";
 import { EnvironmentBinding, type HandshakeFailure } from "./connectionTarget.ts";
 import type { HostCommand } from "./hostCommand.ts";
@@ -296,8 +298,10 @@ export class HostConnection {
     // History is read synchronously on the same socket as all committed batches.
     // Stamp its local order at delivery, before waiting consumers can be overtaken.
     const { value, position } = await result;
-    const parsed = RpcMethods[method].result.parse(value);
-    return (method === "thread.history" ? { ...parsed, sequence: position } : parsed) as ClientResult<M>;
+    const parsed = parseRpcResult(method, value);
+    return (
+      method === "thread.history" ? { ...(parsed as ViewHistory), sequence: position } : parsed
+    ) as ClientResult<M>;
   }
 
   /**
@@ -623,7 +627,7 @@ export class HostConnection {
     if (!this.#connecting && !this.#welcome()) return;
     let parsed: HostMessage;
     try {
-      parsed = HostMessage.parse(JSON.parse(data));
+      parsed = parseHostMessage(JSON.parse(data));
     } catch (error) {
       if (this.#connecting) return this.#incompatible("protocol");
       return this.#resync(`undecodable Host message: ${describe(error)}`);

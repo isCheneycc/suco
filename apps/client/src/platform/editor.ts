@@ -2,7 +2,7 @@
 // settings: the app macOS opens the file type with (Suco's native `Files.open`, as NSH's `openUrl` takes no `file:`
 // URL), or an editor by its URL scheme (granted in nsh.json `capabilities.openUrl`).
 import { openUrl } from "nsh";
-import type { Editor } from "@suco/protocol";
+import type { Editor } from "@suco/protocol/client";
 import { Files } from "suco-native";
 import { orchestration } from "../stores/host.ts";
 import { showToast } from "../stores/toast.ts";

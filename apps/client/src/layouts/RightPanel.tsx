@@ -1,5 +1,5 @@
 import { View } from "nsh";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import { OverviewPanel } from "../features/overview/OverviewPanel.tsx";
 import { SessionTools } from "../features/session/SessionView.tsx";
 

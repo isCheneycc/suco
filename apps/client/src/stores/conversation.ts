@@ -1,4 +1,4 @@
-import { resourceName } from "@suco/protocol";
+import { resourceName } from "@suco/protocol/client";
 // One thread's conversation as the session view shows it: the turns, items and requests of the history
 // pages loaded so far, kept current by the orchestration events after the page's sequence, plus the rows the
 // message list renders. Pure (no NSH imports) so node:test can cover it.
@@ -21,7 +21,7 @@ import {
   type Turn,
   type TurnChecklist,
   type UnknownEvent,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import type { LiveEpisodeActivity } from "./liveActivity.ts";
 import { displayCommand, toolLabel } from "./toolDisplay.ts";
 import { isPendingBlockingRequest, requestPendingSurface, requestSearchableText } from "./requestSpecs.ts";
@@ -75,6 +75,26 @@ export function prependHistory(state: ConversationState, page: ThreadHistory): C
     hasMore: page.hasMore,
     oldestOrdinal: lowest(page, state.oldestOrdinal),
   };
+}
+
+/**
+ * Merges an older history page and replays any orchestration events that arrived for this thread while
+ * `loadOlder` was in flight after `page.sequence`. Preserves both latest item mutations inside the newly
+ * loaded page and the contiguous-suffix invariant for items still older than the new `oldestOrdinal`.
+ */
+export function prependHistoryWithBufferedEvents(
+  state: ConversationState,
+  page: ThreadHistory,
+  bufferedEvents: readonly (OrchestrationEvent | UnknownEvent)[],
+): ConversationState {
+  const merged = prependHistory(state, page);
+  if (bufferedEvents.length === 0) return merged;
+  let replayed: ConversationState = { ...merged, sequence: page.sequence };
+  for (const event of bufferedEvents) {
+    if (event.sequence <= page.sequence) continue;
+    replayed = applyConversationEvent(replayed, event);
+  }
+  return replayed.sequence >= state.sequence ? replayed : { ...replayed, sequence: state.sequence };
 }
 
 const withEntry = <T>(map: ReadonlyMap<string, T>, id: string, value: T) => new Map(map).set(id, value);
@@ -159,12 +179,36 @@ export function applyConversationEvent(
       const { status, error, usage, completedAt } = event.payload;
       return { ...advanced, turns: withEntry(state.turns, turn.id, { ...turn, status, error, usage, completedAt }) };
     }
-    case "item.recorded":
-      return { ...advanced, items: withEntry(state.items, event.payload.item.id, event.payload.item) };
+    case "item.recorded": {
+      const recorded = event.payload.item;
+      // Maintain the contiguous-suffix invariant `[oldestOrdinal .. latest]`: when older pages remain unloaded,
+      // an out-of-window update (e.g. a late subagent tool result on an earlier turn) must not create a hole.
+      // Host storage already has the updated row and future `loadOlder` will read it (and in-flight `loadOlder`
+      // replays buffered events once the page arrives).
+      if (
+        state.hasMore &&
+        state.oldestOrdinal !== null &&
+        recorded.ordinal < state.oldestOrdinal &&
+        !state.items.has(recorded.id)
+      ) {
+        return advanced;
+      }
+      return { ...advanced, items: withEntry(state.items, recorded.id, recorded) };
+    }
     case "thread.rolledBack":
       return rolledBack(advanced, event.payload.fromTurnOrdinal, event.payload.fromOrdinal);
-    case "request.opened":
-      return { ...advanced, requests: withEntry(state.requests, event.payload.request.id, event.payload.request) };
+    case "request.opened": {
+      const opened = event.payload.request;
+      if (
+        state.hasMore &&
+        state.oldestOrdinal !== null &&
+        opened.ordinal < state.oldestOrdinal &&
+        !state.requests.has(opened.id)
+      ) {
+        return advanced;
+      }
+      return { ...advanced, requests: withEntry(state.requests, opened.id, opened) };
+    }
     case "request.answered": {
       const request = state.requests.get(event.payload.requestId);
       if (!request) return advanced;

@@ -76,3 +76,49 @@ test("undo belongs to one thread instance across snapshots, workspace changes an
   bindings.reconcile(new Map([["t", { ...old, createdAt: 2 }]]));
   assert.deepEqual(forgotten, ["t", "t", "t"]);
 });
+
+test("enforces byte budget on cached diffs and bypasses caching oversized diffs while keeping in-flight dedup", async () => {
+  let reads = 0;
+  let releaseOversized!: () => void;
+  const data = createDiffData(
+    {
+      change: async () => null,
+      diff: async (q) => {
+        reads++;
+        if (q.path === "huge.ts") {
+          await new Promise<void>((resolve) => {
+            releaseOversized = resolve;
+          });
+          return { path: q.path, patch: "x".repeat(600), truncated: false, binary: false };
+        }
+        return { path: q.path, patch: "a".repeat(200), truncated: false, binary: false };
+      },
+    },
+    { maxDiffEntries: 10, maxDiffBytes: 1_500, maxSingleDiffBytes: 1_000 },
+  );
+
+  // Two ~660B diffs fit inside 1500B budget.
+  const d1 = data.diff({ ...query, path: "a.ts" });
+  const d2 = data.diff({ ...query, path: "b.ts" });
+  await Promise.all([d1, d2]);
+  assert.equal(data.diff({ ...query, path: "a.ts" }), d1);
+  // Adding a third ~660B diff evicts LRU ("b.ts") because "a.ts" was just touched.
+  const d3 = data.diff({ ...query, path: "c.ts" });
+  await d3;
+  assert.equal(data.diff({ ...query, path: "a.ts" }), d1);
+  assert.notEqual(data.diff({ ...query, path: "b.ts" }), d2);
+
+  // Oversized diff (~1456B > 1000B): concurrent callers share the in-flight promise, then it bypasses warm cache.
+  const beforeHuge = reads;
+  const h1 = data.diff({ ...query, path: "huge.ts" });
+  const h2 = data.diff({ ...query, path: "huge.ts" });
+  assert.equal(h1, h2);
+  releaseOversized();
+  await h1;
+  assert.equal(reads, beforeHuge + 1);
+  const h3 = data.diff({ ...query, path: "huge.ts" });
+  assert.notEqual(h3, h1);
+  releaseOversized();
+  await h3;
+  assert.equal(reads, beforeHuge + 2);
+});

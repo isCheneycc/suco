@@ -1,4 +1,4 @@
-import { preferredSpeed, availablePreference, speedKey, type ModelInfo, type ProviderId } from "@suco/protocol";
+import { preferredSpeed, availablePreference, speedKey, type ModelInfo, type ProviderId } from "@suco/protocol/client";
 import { Storage, Text, View } from "nsh";
 import { AlertDialog, Button } from "nsh/base";
 import { Choice, Icon, type IconName, SURFACE, TooltipText } from "../../components/index.ts";

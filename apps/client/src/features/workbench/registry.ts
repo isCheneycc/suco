@@ -1,5 +1,5 @@
 import type { JSX } from "nsh";
-import { resourceName, type Thread } from "@suco/protocol";
+import { resourceName, type Thread } from "@suco/protocol/client";
 import type { IconName } from "../../components/index.ts";
 import { t } from "../../platform/i18n.ts";
 import { orchestration } from "../../stores/host.ts";

@@ -6,8 +6,16 @@
 //   always appends downward without inserting above earlier steps and each work segment tracks only its own wall time
 //   (never double-counting delegation duration).
 // Pure (no NSH imports) so node:test can cover every path.
-import { imageIdentityOf } from "@suco/protocol";
-import type { ResourceRef, Item, RuntimeRequestRecord, Task, ToolCall, Turn, TurnChecklist } from "@suco/protocol";
+import { imageIdentityOf } from "@suco/protocol/client";
+import type {
+  ResourceRef,
+  Item,
+  RuntimeRequestRecord,
+  Task,
+  ToolCall,
+  Turn,
+  TurnChecklist,
+} from "@suco/protocol/client";
 import { episodeChecklistAnnotation, flatChecklistHeader } from "./composerDock.ts";
 import { isPendingBlockingRequest, requestActiveSettledPlacement, requestLinkedTaskId } from "./requestSpecs.ts";
 import {

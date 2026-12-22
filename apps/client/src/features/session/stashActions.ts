@@ -11,7 +11,7 @@ import {
   stashDocByteLength,
   type StashDoc,
   type StashSource,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { t } from "../../platform/i18n.ts";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";

@@ -1,6 +1,6 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Checkbox, Dialog, Radio, RadioGroup } from "nsh/base";
-import type { WorktreeStatus } from "@suco/protocol";
+import type { WorktreeStatus } from "@suco/protocol/client";
 import { Button, Icon, RADIUS, SURFACE } from "../../components/index.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";

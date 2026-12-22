@@ -1,7 +1,12 @@
 // NSH bridge. Selection follows the main view synchronously, including before effects run on an owner change.
 import { computed, signal, untracked, windowSize } from "nsh";
-import { addProtectedConversations } from "./conversations.ts";
+import { addProtectedConversations, scheduleConversationPrune } from "./conversations.ts";
 import { deviceCache } from "./host.ts";
+import {
+  clearAllWorkbenchMediaState,
+  deleteMediaStatesForOwner,
+  deleteMediaStatesForTab,
+} from "./workbenchMediaState.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
 import { layout, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
 import {
@@ -10,8 +15,43 @@ import {
   createWorkbench,
   pruneWorkbench,
   revealActiveFile,
+  savePosition,
   type Workbench,
 } from "./workbench.ts";
+
+export interface LiveReadingSnapshot {
+  readonly targetThreadId: string;
+  readonly y: number | null;
+  readonly anchor: { readonly key: string; readonly offset: number } | null;
+}
+
+const liveReadingSnapshots = new Map<string, () => LiveReadingSnapshot>();
+const snapshotKey = (owner: string, tabId: number) => `${owner}\0${tabId}`;
+
+/**
+ * Registers a synchronous reader for a live side/child MessageList's current reading position (DIP).
+ * Lets tab detachment (`openDelegation(..., true)`) flush the latest scroll anchor into workbench state
+ * before `openTab` rebinds the inspecting tab and unmounts the old view.
+ */
+export function registerWorkbenchReadingSnapshot(
+  owner: string,
+  tabId: number,
+  read: () => LiveReadingSnapshot,
+): () => void {
+  const key = snapshotKey(owner, tabId);
+  liveReadingSnapshots.set(key, read);
+  return () => {
+    if (liveReadingSnapshots.get(key) === read) liveReadingSnapshots.delete(key);
+  };
+}
+
+/** Flushes any registered live reading snapshot for `(owner, tabId)` into workbench state immediately. */
+export function flushWorkbenchReadingSnapshot(owner: string, tabId: number): void {
+  const read = liveReadingSnapshots.get(snapshotKey(owner, tabId));
+  if (!read) return;
+  const snap = read();
+  updateWorkbench((s) => savePosition(s, tabId, snap.targetThreadId, snap.y, snap.anchor), owner);
+}
 
 const stacks = signal<ReadonlyMap<string, Workbench>>(new Map());
 export const ownerId = computed(() => {
@@ -50,7 +90,20 @@ export function updateWorkbench(update: (s: Workbench) => Workbench, owner = unt
   const all = untracked(stacks);
   const previous = all.get(owner) ?? createWorkbench(owner);
   const next = update(previous);
-  if (previous !== next) stacks.set(new Map(all).set(owner, revealActiveFile(previous, next)));
+  if (previous !== next) {
+    const remainingIds = new Set(next.tabs.map((tab) => tab.id));
+    for (const tab of previous.tabs) {
+      if (!remainingIds.has(tab.id)) deleteMediaStatesForTab(owner, tab.id);
+    }
+    stacks.set(new Map(all).set(owner, revealActiveFile(previous, next)));
+    if (
+      previous.activeTabId !== next.activeTabId ||
+      previous.open !== next.open ||
+      remainingIds.size < previous.tabs.length
+    ) {
+      scheduleConversationPrune();
+    }
+  }
 }
 
 export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
@@ -59,35 +112,37 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
   let changed = false;
   for (const [owner, s] of all) {
     if (!threads.has(owner)) {
+      deleteMediaStatesForOwner(owner);
       next.delete(owner);
       changed = true;
       continue;
     }
     const pruned = pruneWorkbench(s, (id) => threads.has(id));
     if (pruned !== s) {
+      const remainingIds = new Set(pruned.tabs.map((tab) => tab.id));
+      for (const tab of s.tabs) {
+        if (!remainingIds.has(tab.id)) deleteMediaStatesForTab(owner, tab.id);
+      }
       next.set(owner, revealActiveFile(s, pruned));
       changed = true;
     }
   }
-  if (changed) stacks.set(next);
+  if (changed) {
+    stacks.set(next);
+    scheduleConversationPrune();
+  }
 }
 
-// Protect the main view conversation and any open side chat / delegation conversation tabs from LRU eviction.
+// Protect only the currently visible main & side/delegation conversations as `active` (never evicted or trimmed).
+// Hidden warm workbench conversation slots are registered as `hot` directly by `WorkbenchPanel` only while resident.
 addProtectedConversations(() => {
   const ids: string[] = [];
   const main = untracked(ownerId);
   if (main !== null) ids.push(main);
   const visible = untracked(visibleConversation);
   if (visible) ids.push(visible.threadId);
-  const current = untracked(workbench);
-  if (current?.open) {
-    for (const tab of current.tabs) {
-      const id = conversationId(tab);
-      if (id) ids.push(id);
-    }
-  }
   return ids;
-});
+}, "active");
 
 export function sameWorkbenchFrame(targetThreadId: string): boolean {
   const l = untracked(layout);
@@ -104,4 +159,7 @@ export function sameWorkbenchFrame(targetThreadId: string): boolean {
   );
 }
 
-deviceCache.onClear(() => stacks.set(new Map()));
+deviceCache.onClear(() => {
+  stacks.set(new Map());
+  clearAllWorkbenchMediaState();
+});

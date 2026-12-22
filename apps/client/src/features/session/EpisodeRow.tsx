@@ -24,7 +24,14 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { ResourceRef, ModelSelection, RuntimeRequestRecord, Task, Turn, TurnChecklist } from "@suco/protocol";
+import type {
+  ResourceRef,
+  ModelSelection,
+  RuntimeRequestRecord,
+  Task,
+  Turn,
+  TurnChecklist,
+} from "@suco/protocol/client";
 import {
   PressSurface,
   Chevron,

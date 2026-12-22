@@ -1,4 +1,10 @@
-import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol";
+import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol/client";
+import {
+  ByteBudgetLruCache,
+  DIFF_CACHE_MAX_BYTES,
+  DIFF_CACHE_MAX_ENTRIES,
+  DIFF_CACHE_MAX_ITEM_BYTES,
+} from "./boundedCache.ts";
 
 export interface FileQuery {
   threadId: string;
@@ -15,7 +21,17 @@ interface Reads {
   diff: (query: DiffQuery) => Promise<GitFileDiff>;
 }
 
-// Bound retained data even across many workspaces. A failed request may be retried immediately.
+export interface DiffCacheOptions {
+  maxDiffEntries?: number;
+  maxDiffBytes?: number;
+  maxSingleDiffBytes?: number;
+}
+
+export function estimateDiffBytes(diff: GitFileDiff): number {
+  return 256 + (diff.path.length + diff.patch.length) * 2;
+}
+
+// Bound retained metadata even across many workspaces. A failed request may be retried immediately.
 function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Promise<T>) {
   const known = cache.get(key);
   if (known) return known;
@@ -31,17 +47,48 @@ function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Prom
 const identity = (q: FileQuery) => [q.threadId, q.workspaceId, q.path, q.revision];
 
 /** Shared by list rows and file tabs. Ownership belongs to the asking thread, even on the same checkout. */
-export function createDiffData(reads: Reads) {
+export function createDiffData(reads: Reads, options: DiffCacheOptions = {}) {
   const changes = new Map<string, Promise<ChangedFile | null>>();
-  const diffs = new Map<string, Promise<GitFileDiff>>();
+  const settledDiffs = new ByteBudgetLruCache<Promise<GitFileDiff>>({
+    maxEntries: options.maxDiffEntries ?? DIFF_CACHE_MAX_ENTRIES,
+    maxBytes: options.maxDiffBytes ?? DIFF_CACHE_MAX_BYTES,
+    maxItemBytes: options.maxSingleDiffBytes ?? DIFF_CACHE_MAX_ITEM_BYTES,
+  });
+  const inFlightDiffs = new Map<string, Promise<GitFileDiff>>();
+  let generation = 0;
+
   const change = (q: FileQuery) => cached(changes, JSON.stringify(identity(q)), () => reads.change(q));
-  const diff = (q: DiffQuery) => cached(diffs, JSON.stringify([...identity(q), q.oldPath]), () => reads.diff(q));
+  const diff = (q: DiffQuery) => {
+    const key = JSON.stringify([...identity(q), q.oldPath]);
+    const warm = settledDiffs.get(key);
+    if (warm) return warm;
+    const inflight = inFlightDiffs.get(key);
+    if (inflight) return inflight;
+
+    const mine = generation;
+    const pending = reads.diff(q);
+    inFlightDiffs.set(key, pending);
+    void pending.then(
+      (result) => {
+        if (inFlightDiffs.get(key) === pending) inFlightDiffs.delete(key);
+        if (mine !== generation) return;
+        // Oversized diffs bypass the warm cache automatically via `maxItemBytes` while keeping in-flight dedup intact.
+        settledDiffs.set(key, pending, estimateDiffBytes(result));
+      },
+      () => {
+        if (inFlightDiffs.get(key) === pending) inFlightDiffs.delete(key);
+      },
+    );
+    return pending;
+  };
   return {
     change,
     diff,
     clear() {
+      generation++;
       changes.clear();
-      diffs.clear();
+      inFlightDiffs.clear();
+      settledDiffs.clear();
     },
   };
 }

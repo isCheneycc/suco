@@ -4,7 +4,7 @@
 // brought back to its owner conversation as the user's message, or the whole side chat turned into a child
 // conversation in the sidebar.
 import { randomUUID } from "crypto";
-import type { MessageSkillMention, ProviderId, ResourceRef } from "@suco/protocol";
+import type { MessageSkillMention, ProviderId, ResourceRef } from "@suco/protocol/client";
 import { untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import { RequestError } from "../../services/connection.ts";

@@ -1,7 +1,7 @@
 // The ⌘K palette: what it lists for a query, in which groups and order,
 // and the search of every conversation's messages it asks the Host for (only the latest query's answer counts).
 // Pure (no NSH imports) so node:test covers it; the palette passes the state in and runs the actions.
-import type { MessageSearchHit, Project, Workspace, ProviderId, Task, Thread } from "@suco/protocol";
+import type { MessageSearchHit, Project, Workspace, ProviderId, Task, Thread } from "@suco/protocol/client";
 import { fuzzyScore } from "@suco/shared";
 import { currentLocale, tr } from "./i18n.ts";
 import { type Bindings, DEFAULT_BINDINGS } from "./shortcuts.ts";

@@ -1,4 +1,4 @@
-import type { ProviderId } from "@suco/protocol";
+import type { ProviderId } from "@suco/protocol/client";
 import { type JSX, Text, View } from "nsh";
 import { ProviderIcon } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";

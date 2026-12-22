@@ -2,12 +2,27 @@
 // orchestration events after them. A thread loads its latest page when first opened; events
 // that arrive while a page loads are held and applied on top of it. A snapshot reset reloads the threads that
 // were loaded and still exist. A failed load stays failed until the user retries.
+import type { OrchestrationEvent, UnknownEvent } from "@suco/protocol/client";
 import { signal, untracked } from "nsh";
-import { CONVERSATION_CACHE_LIMIT, ProtectedLruOrder } from "./boundedCache.ts";
+import {
+  CONVERSATION_BUDGET_BYTES,
+  CONVERSATION_CACHE_LIMIT,
+  CONVERSATION_TAIL_MAX_BYTES,
+  CONVERSATION_TAIL_MAX_ENTRIES,
+  ProtectedLruOrder,
+} from "./boundedCache.ts";
 import { createHistoryLoader } from "./historyLoader.ts";
 import { RequestError } from "../services/connection.ts";
 import { connection } from "../services/host.ts";
-import { applyConversationEvent, type ConversationState, prependHistory } from "./conversation.ts";
+import { applyConversationEvent, type ConversationState, prependHistoryWithBufferedEvents } from "./conversation.ts";
+import {
+  type ConversationProtectionTier,
+  pruneConversationsWithBudget,
+  strongerProtectionTier,
+  TrimBaselineTracker,
+  trimConversationToTail,
+  type TrimHistoryOptions,
+} from "./conversationBudget.ts";
 import { deviceCache, liveSessions, onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
 
 const PAGE = 100;
@@ -18,21 +33,43 @@ export type ConversationLoad =
   | { status: "failed"; error: unknown; forbidden: boolean }
   | { status: "ready"; state: ConversationState; loadingOlder: boolean; olderError: unknown | null };
 
+export interface ConversationInvalidationEvent {
+  readonly evicted: readonly string[];
+  readonly trimmed: readonly string[];
+}
+
 /** By thread id. */
 export const conversations = signal<ReadonlyMap<string, ConversationLoad>>(new Map());
 
 /** A snapshot may replace even a thread with the same id and creation time. */
 export const conversationEpoch = signal(0);
 const olderRequests = new Map<string, object>();
+const olderBuffers = new Map<string, (OrchestrationEvent | UnknownEvent)[]>();
+/** Separates persisted pre-search/locate baselines from armed deferred trims waiting on `loadOlder`. */
+const trimBaselines = new TrimBaselineTracker();
+let pruneScheduled = false;
 
 const cacheOrder = new ProtectedLruOrder();
-const protectedSources = new Set<() => Iterable<string>>();
+const protectedSources = new Set<{
+  source: () => Iterable<string>;
+  tier: Exclude<ConversationProtectionTier, "cold">;
+}>();
 const warmListeners = new Set<(state: ConversationState) => void>();
+const invalidationListeners = new Set<(event: ConversationInvalidationEvent) => void>();
 
-/** Registers a provider of thread IDs currently visible in UI views (main view, side chat, workbench) that must never be evicted. */
-export function addProtectedConversations(source: () => Iterable<string>): () => void {
-  protectedSources.add(source);
-  return () => protectedSources.delete(source);
+/**
+ * Registers a provider of thread IDs held by UI views or active features (DIP: avoids importing view modules).
+ * - `active`: currently visible/interactive (never evicted or trimmed).
+ * - `hot`: mounted in a hidden warm slot (never evicted while mounted, may trim old pages under byte pressure).
+ * - `background`: non-visible live activity (never evicted, may trim old pages under byte pressure).
+ */
+export function addProtectedConversations(
+  source: () => Iterable<string>,
+  tier: Exclude<ConversationProtectionTier, "cold"> = "hot",
+): () => void {
+  const entry = { source, tier };
+  protectedSources.add(entry);
+  return () => protectedSources.delete(entry);
 }
 
 /** Subscribes to speculative prefetch completions (used to pre-warm tail Markdown parse caches before click). */
@@ -41,46 +78,87 @@ export function onConversationWarmed(listener: (state: ConversationState) => voi
   return () => warmListeners.delete(listener);
 }
 
-function collectProtectedIds(extraId?: string): Set<string> {
-  const ids = new Set<string>();
-  if (extraId) ids.add(extraId);
-  for (const source of protectedSources) {
-    for (const id of source()) ids.add(id);
-  }
-  for (const [id, session] of untracked(liveSessions)) {
-    if (session.state !== "closed" || session.stop !== null || session.goal?.status === "active") ids.add(id);
-  }
-  const state = untracked(orchestration);
-  for (const id of state.activeTurns.keys()) ids.add(id);
-  for (const [id, requests] of state.pendingRequests) {
-    if (requests.length > 0) ids.add(id);
-  }
-  for (const [id, entries] of state.queues) {
-    if (entries.length > 0) ids.add(id);
-  }
-  return ids;
+/**
+ * Subscribes to conversation cache evictions and history trims (DIP: lets derived caches like `messageRows`
+ * and hidden retained slots drop stale references without introducing circular imports).
+ */
+export function onConversationInvalidated(listener: (event: ConversationInvalidationEvent) => void): () => void {
+  invalidationListeners.add(listener);
+  return () => invalidationListeners.delete(listener);
 }
 
-function isProtectedLoad(id: string, load: ConversationLoad, protectedIds: ReadonlySet<string>): boolean {
-  return protectedIds.has(id) || load.status === "loading" || (load.status === "ready" && load.loadingOlder);
+function notifyInvalidated(evicted: readonly string[], trimmed: readonly string[]): void {
+  // Drop stored search/locate baselines for evicted threads while keeping paused baselines for trimmed ones (R3-S2).
+  for (const id of evicted) trimBaselines.delete(id);
+  if (evicted.length === 0 && trimmed.length === 0) return;
+  const event: ConversationInvalidationEvent = { evicted, trimmed };
+  for (const listener of invalidationListeners) listener(event);
+}
+
+function collectProtectionTiers(extraActiveId?: string): Map<string, ConversationProtectionTier> {
+  const tiers = new Map<string, ConversationProtectionTier>();
+  const raise = (id: string, tier: ConversationProtectionTier) => {
+    const prev = tiers.get(id);
+    tiers.set(id, prev ? strongerProtectionTier(prev, tier) : tier);
+  };
+  if (extraActiveId) raise(extraActiveId, "active");
+  for (const { source, tier } of protectedSources) {
+    for (const id of source()) raise(id, tier);
+  }
+  for (const [id, session] of untracked(liveSessions)) {
+    if (session.state !== "closed" || session.stop !== null || session.goal?.status === "active") {
+      raise(id, "background");
+    }
+  }
+  const state = untracked(orchestration);
+  for (const id of state.activeTurns.keys()) raise(id, "background");
+  for (const [id, requests] of state.pendingRequests) {
+    if (requests.length > 0) raise(id, "background");
+  }
+  for (const [id, entries] of state.queues) {
+    if (entries.length > 0) raise(id, "background");
+  }
+  return tiers;
+}
+
+function classifyLoad(
+  id: string,
+  load: ConversationLoad,
+  tiers: ReadonlyMap<string, ConversationProtectionTier>,
+): ConversationProtectionTier {
+  if (load.status === "loading" || (load.status === "ready" && load.loadingOlder)) return "active";
+  return tiers.get(id) ?? "cold";
 }
 
 function pruneMap(
   entries: ReadonlyMap<string, ConversationLoad>,
-  extraProtectedId?: string,
-): ReadonlyMap<string, ConversationLoad> {
-  const protectedIds = collectProtectedIds(extraProtectedId);
-  return cacheOrder.prune(entries, (id, value) => isProtectedLoad(id, value, protectedIds), CONVERSATION_CACHE_LIMIT)
-    .next;
+  extraActiveId?: string,
+): { next: ReadonlyMap<string, ConversationLoad>; evicted: string[]; trimmed: string[] } {
+  const tiers = collectProtectionTiers(extraActiveId);
+  return pruneConversationsWithBudget(entries, cacheOrder, {
+    classify: (id, value) => classifyLoad(id, value, tiers),
+    replaceState: (value, nextState) =>
+      value.status === "ready" ? { ...value, state: nextState, olderError: null } : value,
+    maxUnprotected: CONVERSATION_CACHE_LIMIT,
+    maxTotalBytes: CONVERSATION_BUDGET_BYTES,
+    tailMaxEntries: CONVERSATION_TAIL_MAX_ENTRIES,
+    tailMaxBytes: CONVERSATION_TAIL_MAX_BYTES,
+  });
 }
 
 const history = createHistoryLoader(
   (threadId) => connection.request("thread.history", { threadId, beforeOrdinal: null, limit: PAGE }),
   {
     loading: (id) => set(id, { status: "loading" }),
-    ready: (id, state) => set(id, { status: "ready", state, loadingOlder: false, olderError: null }),
-    failed: (id, error) =>
-      set(id, { status: "failed", error, forbidden: error instanceof RequestError && error.code === "forbidden" }),
+    ready: (id, state) => {
+      set(id, { status: "ready", state, loadingOlder: false, olderError: null });
+      // Re-evaluate without temporary `extraActiveId` in case the caller unmounted while initial load was in flight.
+      scheduleConversationPrune();
+    },
+    failed: (id, error) => {
+      set(id, { status: "failed", error, forbidden: error instanceof RequestError && error.code === "forbidden" });
+      scheduleConversationPrune();
+    },
     warmed: (_id, state) => {
       for (const listener of warmListeners) listener(state);
     },
@@ -92,12 +170,84 @@ function set(threadId: string, value: ConversationLoad | null, touch = true) {
   if (value) {
     if (touch) cacheOrder.touch(threadId);
     next.set(threadId, value);
-    conversations.set(pruneMap(next, threadId));
+    const pruned = pruneMap(next, threadId);
+    conversations.set(pruned.next);
+    notifyInvalidated(pruned.evicted, pruned.trimmed);
   } else {
     cacheOrder.delete(threadId);
-    next.delete(threadId);
+    const existed = next.delete(threadId);
     conversations.set(next);
+    if (existed) notifyInvalidated([threadId], []);
   }
+}
+
+export type TrimConversationOutcome = "trimmed" | "noop" | "deferred";
+
+/**
+ * Records (or strengthens via `max`) the pre-search / pre-locate baseline ordinal for `threadId`
+ * and disarms any in-flight deferred trim so active search or locate is never truncated mid-operation.
+ */
+export function recordConversationTrimBaseline(threadId: string, minOrdinal: number | null): void {
+  if (minOrdinal !== null && minOrdinal > 0) {
+    trimBaselines.record(threadId, minOrdinal);
+  } else {
+    trimBaselines.pause(threadId);
+  }
+}
+
+/**
+ * Pauses (disarms) any armed deferred trim for `threadId` WITHOUT forgetting its stored baseline floor
+ * (e.g. when the user starts a `locate()`, scrolls up to read older messages, or re-opens `⌘F`).
+ */
+export function pauseConversationTrim(threadId: string): void {
+  trimBaselines.pause(threadId);
+}
+
+/** Returns whether `threadId` currently has a stored pre-search/locate baseline waiting to be restored. */
+export function hasConversationTrimBaseline(threadId: string): boolean {
+  return trimBaselines.baselineOf(threadId) !== null;
+}
+
+/**
+ * Schedules a coalesced budget re-evaluation (e.g. after a retained slot unmounts or a protection tier drops)
+ * so downgraded sessions actively shed history memory without waiting for an unrelated write.
+ */
+export function scheduleConversationPrune(): void {
+  if (pruneScheduled) return;
+  pruneScheduled = true;
+  queueMicrotask(() => {
+    pruneScheduled = false;
+    const current = untracked(conversations);
+    if (current.size === 0) return;
+    const pruned = pruneMap(current);
+    if (pruned.next !== current) {
+      conversations.set(pruned.next);
+      notifyInvalidated(pruned.evicted, pruned.trimmed);
+    }
+  });
+}
+
+/**
+ * Explicitly trims older pages from a loaded conversation (e.g. after closing `⌘F` or leaving a search-expanded thread).
+ * If `loadOlder` is currently in flight, merges with any stored baseline via `max` and arms deferred execution
+ * until `loadOlder` settles (unless paused by a newer `locate()`, `⌘F`, or scroll-up).
+ */
+export function trimConversation(threadId: string, options: TrimHistoryOptions = {}): TrimConversationOutcome {
+  const current = untracked(conversations);
+  const load = current.get(threadId);
+  if (load?.status !== "ready") return "noop";
+  const decision = trimBaselines.request(threadId, options.minOrdinal, load.loadingOlder);
+  if (decision.mode === "defer") return "deferred";
+  const trimmedState = trimConversationToTail(load.state, {
+    ...options,
+    ...(decision.minOrdinal !== null ? { minOrdinal: decision.minOrdinal } : {}),
+  });
+  if (trimmedState === load.state) return "noop";
+  const next = new Map(current);
+  next.set(threadId, { ...load, state: trimmedState, olderError: null });
+  conversations.set(next);
+  notifyInvalidated([], [threadId]);
+  return "trimmed";
 }
 
 /** Loads the thread's latest page the first time it is opened. A failed load waits for `retryConversation`. */
@@ -109,7 +259,10 @@ export function openConversation(threadId: string): void {
     return;
   }
   const pruned = pruneMap(current, threadId);
-  if (pruned !== current) conversations.set(pruned);
+  if (pruned.next !== current) {
+    conversations.set(pruned.next);
+    notifyInvalidated(pruned.evicted, pruned.trimmed);
+  }
 }
 
 export function retryConversation(threadId: string): void {
@@ -130,7 +283,9 @@ export async function loadOlder(threadId: string): Promise<void> {
   const current = conversations().get(threadId);
   if (current?.status !== "ready" || current.loadingOlder || !current.state.hasMore) return;
   const request = {};
+  const buffered: (OrchestrationEvent | UnknownEvent)[] = [];
   olderRequests.set(threadId, request);
+  olderBuffers.set(threadId, buffered);
   const before = current.state.oldestOrdinal;
   set(threadId, { ...current, loadingOlder: true, olderError: null });
   try {
@@ -138,13 +293,26 @@ export async function loadOlder(threadId: string): Promise<void> {
     if (olderRequests.get(threadId) !== request) return;
     const now = conversations().get(threadId);
     if (now?.status !== "ready") return;
-    set(threadId, { ...now, state: prependHistory(now.state, page), loadingOlder: false });
+    set(threadId, {
+      ...now,
+      state: prependHistoryWithBufferedEvents(now.state, page, buffered),
+      loadingOlder: false,
+    });
   } catch (error) {
     if (olderRequests.get(threadId) !== request) return;
     const now = conversations().get(threadId);
     if (now?.status === "ready") set(threadId, { ...now, loadingOlder: false, olderError: error });
   } finally {
-    if (olderRequests.get(threadId) === request) olderRequests.delete(threadId);
+    if (olderRequests.get(threadId) === request) {
+      olderRequests.delete(threadId);
+      olderBuffers.delete(threadId);
+      const armedFloor = trimBaselines.takeArmed(threadId);
+      if (armedFloor !== null) {
+        trimConversation(threadId, armedFloor > 0 ? { minOrdinal: armedFloor } : {});
+      }
+      // Re-evaluate global budget without temporary `loadingOlder` / `extraActiveId` protection (R2-S1).
+      scheduleConversationPrune();
+    }
   }
 }
 
@@ -152,7 +320,21 @@ onOrchestrationEvent((event) => {
   history.event(event);
   if (event.type === "thread.deleted") {
     olderRequests.delete(event.payload.threadId);
+    olderBuffers.delete(event.payload.threadId);
+    trimBaselines.delete(event.payload.threadId);
     set(event.payload.threadId, null);
+  }
+  for (const [threadId, buffer] of olderBuffers) {
+    const payload = event.type === "unknown" ? null : (event.payload as { threadId?: string });
+    const target =
+      event.type === "turn.requested"
+        ? event.payload.turn.threadId
+        : event.type === "item.recorded"
+          ? event.payload.item.threadId
+          : event.type === "request.opened"
+            ? event.payload.request.threadId
+            : payload?.threadId;
+    if (target === threadId) buffer.push(event);
   }
   let changed: Map<string, ConversationLoad> | null = null;
   for (const [threadId, value] of conversations()) {
@@ -162,13 +344,19 @@ onOrchestrationEvent((event) => {
     changed ??= new Map(untracked(conversations));
     changed.set(threadId, { ...value, state });
   }
-  if (changed) conversations.set(pruneMap(changed));
+  if (changed) {
+    const pruned = pruneMap(changed);
+    conversations.set(pruned.next);
+    notifyInvalidated(pruned.evicted, pruned.trimmed);
+  }
 });
 
 // Events may have been skipped: what is loaded can no longer be trusted. Threads the snapshot still has reload;
 // the others are gone.
 function resetConversations() {
   olderRequests.clear();
+  olderBuffers.clear();
+  trimBaselines.clear();
   conversationEpoch.set(untracked(conversationEpoch) + 1);
   cacheOrder.clear();
   conversations.set(new Map());

@@ -1,6 +1,6 @@
 // The plugins each thread's sessions loaded (`LiveSession.plugins`), kept apart from the sessions: a closed session
 // leaves the live sessions, while what it loaded still tells the rules tab what the thread's project brings.
-import type { LiveSession, Plugin, ProviderId } from "@suco/protocol";
+import type { LiveSession, Plugin, ProviderId } from "@suco/protocol/client";
 
 export type SessionPlugins = ReadonlyMap<string, NonNullable<LiveSession["plugins"]>>;
 

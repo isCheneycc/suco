@@ -27,7 +27,7 @@ import {
   ThinkingOrb,
   TooltipText,
 } from "../../components/index.ts";
-import { type ModelSelection, type Task, type Turn } from "@suco/protocol";
+import { type ModelSelection, type Task, type Turn } from "@suco/protocol/client";
 import { describeFailure } from "../../services/host.ts";
 import {
   type ConversationRow,
@@ -51,9 +51,14 @@ import {
 import {
   type ConversationLoad,
   conversations,
+  hasConversationTrimBaseline,
   loadOlder,
+  onConversationInvalidated,
   openConversation,
+  pauseConversationTrim,
+  recordConversationTrimBaseline,
   retryConversation,
+  trimConversation,
 } from "../../stores/conversations.ts";
 import {
   deviceCache,
@@ -67,7 +72,7 @@ import { registerMainList } from "./listActivity.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { locateStep } from "../../stores/delegations.ts";
 import { savePosition } from "../../stores/workbench.ts";
-import { shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
+import { registerWorkbenchReadingSnapshot, shownTab, updateWorkbench, workbench } from "../../stores/workbenchState.ts";
 import { conversationWidthClass } from "../../stores/ui.ts";
 import {
   dismissLocate,
@@ -530,6 +535,10 @@ deviceCache.onClear(rowCache.clear);
 onOrchestrationEvent((event) => {
   if (event.type === "thread.deleted") rowCache.forget(event.payload.threadId);
 });
+onConversationInvalidated(({ evicted, trimmed }) => {
+  for (const id of evicted) rowCache.forget(id);
+  for (const id of trimmed) rowCache.forget(id);
+});
 
 /** `pane`: where it shows (the main view, or the side panel); its find bar and keys are its own. */
 export function MessageList(props: { threadId: string; pane: Pane }) {
@@ -648,11 +657,55 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     scrollTracker.release();
     list?.scrollToIndex({ index: matches()[at]!, animated: false, viewPosition: 0.5 });
   };
+  // Store only the last reading offset & row anchor, never answer fields or a list instance. The owner and tab id
+  // are captured before teardown so a late unmount cannot write into another owner's stack.
+  const stack = props.pane === "side" ? untracked(workbench) : null;
+  const id = stack?.activeTabId;
+  const readingThread = props.threadId;
+  const previous = id != null ? stack?.positions.get(id) : undefined;
+  let reading: number | null = previous?.targetThreadId === readingThread ? previous.y : null;
+  let readingAnchor: { key: string; offset: number } | null =
+    previous?.targetThreadId === readingThread && previous.anchorKey !== undefined
+      ? { key: previous.anchorKey, offset: previous.anchorOffset ?? 0 }
+      : null;
+  const restoreY = reading;
+  const restoreAnchor = readingAnchor;
+  let restored = restoreY === null;
+
+  // Start `away` as `true` when restoring a saved scrolled-up side-chat reading position so the initial
+  // baseline effect never trims the anchor away before `scrollToIndex` runs (R3-S1).
+  const away = signal(restoreY !== null);
+  const far = signal(false);
+  // Pre-search / pre-locate baselines live in `conversations.ts` (`TrimBaselineTracker`) so re-opening `⌘F`,
+  // locating an already-loaded message, or unmounting mid-`loadOlder` all share one source of truth.
+  const flushTrimIfSafe = () => {
+    if (!restored) return;
+    if (!hasConversationTrimBaseline(props.threadId)) return;
+    if (untracked(locating)?.threadId === props.threadId) return;
+    trimConversation(props.threadId);
+  };
+  const closeFind = () => {
+    const hadFind = untracked(finding) !== null;
+    if (!hadFind) return false;
+    finding.set(null);
+    if (!untracked(away) || (!untracked(active) && props.pane === "main")) {
+      flushTrimIfSafe();
+    }
+    return true;
+  };
+  effect(() => {
+    if (away()) {
+      untracked(() => pauseConversationTrim(props.threadId));
+    } else if (untracked(finding) === null) {
+      untracked(flushTrimIfSafe);
+    }
+  });
   // ⌘F and Esc reach the find bar through the pane router (`panes.ts`): the side panel's bar is not the main one's.
   let findField: InputRef | undefined;
   effect(() => {
     if (!active()) {
-      finding.set(null);
+      closeFind();
+      if (props.pane === "main") untracked(flushTrimIfSafe);
       if (untracked(locating)?.threadId === props.threadId) locating.set(null);
       list?.clearSelection();
       return;
@@ -661,15 +714,13 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
       untracked(() => props.pane),
       {
         find: () => {
-          if (untracked(finding) === null) finding.set({ query: "", at: 0, seq: nextRevealSeq() });
-          else findField?.focus();
+          if (untracked(finding) === null) {
+            recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
+            finding.set({ query: "", at: 0, seq: nextRevealSeq() });
+          } else findField?.focus();
         },
         findOpen: () => finding() !== null,
-        dismissFind: () => {
-          if (untracked(finding) === null) return false;
-          finding.set(null);
-          return true;
-        },
+        dismissFind: () => closeFind(),
         toEnd: (threadId) => {
           if (threadId === props.threadId) jumpToEnd();
         },
@@ -679,8 +730,6 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
 
   // Away from the end: past `FOLLOW_WITHIN` the list keeps what the user reads where it is instead of following (its
   // `maintainVisibleContentPosition`), and the way back shows; `far` is past `FAR` (where it shows with nothing at work).
-  const away = signal(false);
-  const far = signal(false);
   const scrollTracker = createMessageScrollTracker();
   let deferredScroll: ReturnType<typeof setTimeout> | null = null;
   const clearDeferredScroll = () => {
@@ -698,31 +747,60 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     scrollTracker.expectEnd();
     list.scrollToEnd({ animated: false });
   };
-  // Store only the last reading offset, never answer fields or a list instance. The owner and tab id
-  // are captured before teardown so a late unmount cannot write into another owner's stack.
-  const stack = props.pane === "side" ? untracked(workbench) : null;
-  const id = stack?.activeTabId;
-  const readingThread = props.threadId;
-  const previous = id != null ? stack?.positions.get(id) : undefined;
-  let reading = previous?.targetThreadId === readingThread ? previous.y : null;
+  let measureSeq = 0;
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+    measureSeq++;
+  });
   if (stack && id != null) {
     const owner = stack.ownerThreadId;
-    cleanup(() => updateWorkbench((s) => savePosition(s, id, readingThread, reading), owner));
+    cleanup(
+      registerWorkbenchReadingSnapshot(owner, id, () => ({
+        targetThreadId: readingThread,
+        y: reading,
+        anchor: readingAnchor,
+      })),
+    );
+    cleanup(() => updateWorkbench((s) => savePosition(s, id, readingThread, reading, readingAnchor), owner));
   }
-  const restoreY = reading;
-  let restored = restoreY === null;
   effect(() => {
     if (restored || restoreY === null || !state() || !rows().length) return;
     const timer = setTimeout(() => {
       restored = true;
       clearDeferredScroll();
       scrollTracker.release();
+      if (restoreAnchor) {
+        const index = untracked(rows).findIndex((r) => r.key === restoreAnchor.key);
+        if (index >= 0) {
+          list?.scrollToIndex({ index, viewPosition: 0, viewOffset: -restoreAnchor.offset, animated: false });
+          return;
+        }
+      }
       list?.scrollToOffset({ offset: restoreY, animated: false });
     }, 0);
     cleanup(() => clearTimeout(timer));
   });
   const applyScrollState = (isAway: boolean, isFar: boolean, offsetY: number) => {
-    if (restored) reading = isAway ? offsetY : null;
+    if (restored) {
+      reading = isAway ? offsetY : null;
+      measureSeq++;
+      // Drop any stale anchor immediately so a fast tab switch never pairs a new Y offset with an old anchor.
+      readingAnchor = null;
+      if (isAway && props.pane === "side" && list) {
+        const seq = measureSeq;
+        const snapshotRows = untracked(rows);
+        void list.measureScrollPosition().then(
+          (pos) => {
+            if (disposed || seq !== measureSeq || !pos) return;
+            if (untracked(rows) !== snapshotRows) return;
+            const row = snapshotRows[pos.index];
+            if (row) readingAnchor = { key: row.key, offset: pos.offset };
+          },
+          () => {},
+        );
+      }
+    }
     if (isAway !== untracked(away)) away.set(isAway);
     if (isFar !== untracked(far)) far.set(isFar);
   };
@@ -829,7 +907,10 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     const step = locateStep(load(), target.ordinal);
     if (step.kind === "wait") return;
     untracked(() => {
-      if (step.kind === "loadOlder") return void loadOlder(props.threadId);
+      if (step.kind === "loadOlder") {
+        recordConversationTrimBaseline(props.threadId, untracked(state)?.oldestOrdinal ?? null);
+        return void loadOlder(props.threadId);
+      }
       if (step.kind === "failed")
         return locating.set({ ...target, phase: "failed", error: step.error, retry: step.retry });
       const key = rowKeyOf(target.target);
@@ -881,6 +962,24 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         }
       }, 50);
     });
+  });
+  // Auto-backfill when the latest page has older history (`hasMore`) but zero visible list rows
+  // (e.g. only a dock-rendered pending approval after a tight 1 MiB page or rollback). Monotonic cursor guard
+  // prevents infinite loops if a degenerate page fails to lower `oldestOrdinal`.
+  let lastAutoBackfillCursor: number | null | undefined = undefined;
+  effect(() => {
+    if (!active()) return;
+    const current = load();
+    if (current?.status !== "ready") return;
+    if (rows().length > 0 || !current.state.hasMore) {
+      lastAutoBackfillCursor = undefined;
+      return;
+    }
+    if (current.loadingOlder || current.olderError !== null) return;
+    const cursor = current.state.oldestOrdinal;
+    if (cursor === lastAutoBackfillCursor) return;
+    lastAutoBackfillCursor = cursor;
+    untracked(() => void loadOlder(props.threadId));
   });
   // Finding covers the whole conversation: older pages load until there are none, before "no results" shows.
   // A page that failed stops it there: the bar says so (with the error) and offers to go on.
@@ -940,7 +1039,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
                 }
               }}
               onStep={go}
-              onClose={() => finding.set(null)}
+              onClose={() => closeFind()}
             />
           )}
         </If>
@@ -973,8 +1072,48 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
             if (active()) void loadOlder(props.threadId);
           }}
           empty={
-            <If when={orchestration().threads.get(props.threadId)?.origin === "side"}>
-              <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
+            <If
+              when={!state()?.hasMore}
+              else={
+                <View class="items-center gap-2 px-6 py-8">
+                  <If
+                    when={
+                      load()?.status === "ready" &&
+                      (load() as Extract<ConversationLoad, { status: "ready" }>).olderError !== null
+                    }
+                  >
+                    <Text class={`${uiText("xs")} text-destructive`}>
+                      {t("messageList.olderLoadFailed", {
+                        error: describeFailure(
+                          load()?.status === "ready"
+                            ? (load() as Extract<ConversationLoad, { status: "ready" }>).olderError
+                            : null,
+                        ),
+                      })}
+                    </Text>
+                    <Button label={t("common.retry")} variant="ghost" onPress={() => void loadOlder(props.threadId)} />
+                  </If>
+                  <If
+                    when={
+                      load()?.status === "ready" &&
+                      (load() as Extract<ConversationLoad, { status: "ready" }>).olderError === null
+                    }
+                  >
+                    <Hint text={t("messageList.loadingOlder")} class="text-center" />
+                    <If when={!(load() as Extract<ConversationLoad, { status: "ready" }>).loadingOlder}>
+                      <Button
+                        label={t("common.retry")}
+                        variant="ghost"
+                        onPress={() => void loadOlder(props.threadId)}
+                      />
+                    </If>
+                  </If>
+                </View>
+              }
+            >
+              <If when={orchestration().threads.get(props.threadId)?.origin === "side"}>
+                <Hint text={t("messageList.sideEmptyHint")} class="px-6 py-8 text-center" />
+              </If>
             </If>
           }
           header={<OlderStatus threadId={props.threadId} />}
@@ -1159,10 +1298,16 @@ function OlderStatus(props: { threadId: string }) {
       <If when={load()?.loadingOlder}>
         <Text class={`${uiText("xs")} text-faint`}>{t("messageList.loadingOlder")}</Text>
       </If>
+      <If when={load()?.state.hasMore && !load()?.loadingOlder && load()?.olderError === null}>
+        <Button label={t("messageList.loadOlder")} variant="ghost" onPress={() => void loadOlder(props.threadId)} />
+      </If>
       <If when={load()?.olderError !== null && load()?.olderError !== undefined}>
-        <Text class={`${uiText("xs")} text-destructive`}>
-          {t("messageList.olderLoadFailed", { error: describeFailure(load()?.olderError) })}
-        </Text>
+        <View class="flex-row items-center gap-2">
+          <Text class={`${uiText("xs")} text-destructive`}>
+            {t("messageList.olderLoadFailed", { error: describeFailure(load()?.olderError) })}
+          </Text>
+          <Button label={t("common.retry")} variant="ghost" onPress={() => void loadOlder(props.threadId)} />
+        </View>
       </If>
     </View>
   );

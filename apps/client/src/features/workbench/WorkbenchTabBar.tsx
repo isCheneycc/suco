@@ -1,5 +1,5 @@
 import { batch, computed, effect, type JSX, Scroll, type ScrollRef, signal, Text, untracked, View } from "nsh";
-import type { Thread } from "@suco/protocol";
+import type { Thread } from "@suco/protocol/client";
 import {
   Icon,
   IconButton,

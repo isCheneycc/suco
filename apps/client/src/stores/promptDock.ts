@@ -8,7 +8,7 @@ import type {
   Task,
   UserInputQuestion,
   UserInputQuestionAnswer,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { activeReturnRootOf, delegatedRequestTask } from "./sidebarModel.ts";

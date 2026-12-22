@@ -1,7 +1,7 @@
 // The socket registers watches under a thread id, but sends changes by repository.
 // Keep a single owner for each workspace across view changes. Each visible thread
 // still fetches its own inventory (ownership and conflicts are thread-specific).
-import type { RpcParams, RpcResult } from "@suco/protocol";
+import type { RpcParams, RpcResult } from "@suco/protocol/client";
 
 interface Watch {
   owner: string;

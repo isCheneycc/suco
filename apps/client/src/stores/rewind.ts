@@ -1,7 +1,7 @@
 // Rollback, "编辑并重发" and fork: what the actions offer and say, apart from the dialogs that ask.
 // Pure (no NSH imports) so node:test can cover it.
-import type { Scope, FrozenRestore, FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol";
-import { ACTIVE_TURN_STATUSES } from "@suco/protocol";
+import type { Scope, FrozenRestore, FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol/client";
+import { ACTIVE_TURN_STATUSES } from "@suco/protocol/client";
 import { describeError } from "./errors.ts";
 import { tr, trPlural } from "./i18n.ts";
 

@@ -1,7 +1,7 @@
 // Packaged releases check GitHub Releases through NSH and verify the manifest with the public key in nsh.json.
 // Development runs and verification builds have no production update feed. Suco asks the user in its own dialog
 // (features/updates/UpdateDialog.tsx): NSH's built-in prompt (`promptForUpdate`) is in English only.
-import type { ProviderSnapshot, ProviderUpdateInfo } from "@suco/protocol";
+import type { ProviderSnapshot, ProviderUpdateInfo } from "@suco/protocol/client";
 import { effect, openUrl, signal, Storage } from "nsh";
 import {
   type AppUpdate,

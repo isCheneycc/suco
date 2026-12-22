@@ -4,7 +4,7 @@
 import { codeFont, uiText } from "../../../platform/fonts.ts";
 import { cleanup, effect, type JSX, keymap, Scroll, signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { RuntimeAnswer, RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
+import type { RuntimeAnswer, RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol/client";
 import {
   Button,
   Icon,

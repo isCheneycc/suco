@@ -5,7 +5,7 @@ import { uiFont, uiText } from "../../platform/fonts.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { effect, Scroll, signal, Text, View } from "nsh";
 import { Checkbox, Dialog, Input, Radio, RadioGroup } from "nsh/base";
-import type { FrozenRestore } from "@suco/protocol";
+import type { FrozenRestore } from "@suco/protocol/client";
 import { forkTitle } from "@suco/shared";
 import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { connection } from "../../services/host.ts";

@@ -1,4 +1,4 @@
-import { RuntimePath, type ProviderSnapshot, type ProviderRuntimePreference } from "@suco/protocol";
+import { RuntimePath, type ProviderSnapshot, type ProviderRuntimePreference } from "@suco/protocol/client";
 import { Clipboard, cleanup, effect, keymap, openUrl, signal, type Signal, Text, View } from "nsh";
 import { Button as BaseButton, Input, Progress } from "nsh/base";
 import { homedir } from "os";

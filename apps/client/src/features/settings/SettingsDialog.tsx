@@ -43,7 +43,7 @@ import {
   type PermissionMode,
   type ProviderId,
   type ProviderSnapshot,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { Folders } from "suco-native";
 import {
   Button,

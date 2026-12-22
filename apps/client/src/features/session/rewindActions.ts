@@ -3,7 +3,7 @@ import { visibleConversation } from "../../stores/workbenchState.ts";
 // dialogs' state. What they offer and say is `stores/rewind.ts`.
 import { randomUUID } from "crypto";
 import { signal } from "nsh";
-import type { FrozenRestore, Item, ModelSelection, RpcResult, UiLocale } from "@suco/protocol";
+import type { FrozenRestore, Item, ModelSelection, RpcResult, UiLocale } from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { deviceCache, orchestration } from "../../stores/host.ts";

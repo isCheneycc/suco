@@ -1,5 +1,12 @@
 // Pure helpers for Settings › 对话 › 标题 (no NSH imports so node:test covers them).
-import type { Effort, ModelInfo, ModelSelection, ProviderId, ProviderSnapshot, TitleModel } from "@suco/protocol";
+import type {
+  Effort,
+  ModelInfo,
+  ModelSelection,
+  ProviderId,
+  ProviderSnapshot,
+  TitleModel,
+} from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 import { enabledProviders, isProviderDisabled } from "./providerMeta.ts";
 

@@ -1,6 +1,6 @@
 // Side chats ("旁聊", `/side` and `/btw`): the composer's command, the reply "带回主对话" takes, what the
 // main conversation gets, writable-side auto-send confirmation rules, receiver resolution, and promote draft transfer. Pure.
-import type { Item, PermissionMode, Task, Thread } from "@suco/protocol";
+import type { Item, PermissionMode, Task, Thread } from "@suco/protocol/client";
 import type { DocNode } from "../features/session/composerText.ts";
 import type { StoredDraft } from "./drafts.ts";
 import { untitledSession } from "./sidebarModel.ts";

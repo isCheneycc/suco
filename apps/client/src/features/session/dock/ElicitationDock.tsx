@@ -4,7 +4,7 @@
 import { uiText } from "../../../platform/fonts.ts";
 import { cleanup, effect, type InputRef, keymap, openUrl, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import type { RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol";
+import type { RuntimeRequest, RuntimeRequestRecord, Task } from "@suco/protocol/client";
 import { Choice, Icon, Toggle } from "../../../components/index.ts";
 import { showToast } from "../../../stores/toast.ts";
 import { type Field, fieldsOf, type FieldValue, formContent, valueIn } from "../elicitation.ts";

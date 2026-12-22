@@ -1,4 +1,4 @@
-import type { ContentTarget } from "@suco/protocol";
+import type { ContentTarget } from "@suco/protocol/client";
 import { classifyAssetRpcError } from "../../stores/assets.ts";
 
 export interface ImageRequest {

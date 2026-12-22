@@ -1,6 +1,6 @@
 // One speculative page outside the reactive conversation map. Never replay hover-only
 // requests on reconnect or publish speculative failures as opened conversations.
-import type { OrchestrationEvent, ThreadHistory, UnknownEvent } from "@suco/protocol";
+import type { OrchestrationEvent, ThreadHistory, UnknownEvent } from "@suco/protocol/client";
 import { applyConversationEvent, type ConversationState, fromHistory } from "./conversation.ts";
 
 type Event = OrchestrationEvent | UnknownEvent;

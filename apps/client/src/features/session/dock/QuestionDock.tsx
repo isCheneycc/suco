@@ -16,7 +16,7 @@ import {
   windowSize,
 } from "nsh";
 import { Button as BaseButton, Input } from "nsh/base";
-import type { RuntimeRequestRecord, Task, UserInputQuestion } from "@suco/protocol";
+import type { RuntimeRequestRecord, Task, UserInputQuestion } from "@suco/protocol/client";
 import { Icon, IconButton, RADIUS, SURFACE, TooltipText } from "../../../components/index.ts";
 import { modalOpen } from "../../../platform/modals.ts";
 import { onOrchestrationReset, orchestrationSync } from "../../../stores/host.ts";

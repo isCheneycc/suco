@@ -5,7 +5,7 @@
 // without tags; sent unchanged, it still goes as it went the first time (the composer sends the message's own text
 // and references).
 
-import type { MessageSkillMention } from "@suco/protocol";
+import type { MessageSkillMention } from "@suco/protocol/client";
 
 /** Messages remembered at most: ↑ goes back through the loaded part of a conversation, not its whole history. */
 export const SENT_DOCS_MAX = 200;

@@ -7,7 +7,7 @@ import {
   type ModelInfo,
   type ProviderId,
   type ProviderSnapshot,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { signal, Text, untracked, View, windowSize } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Button, Chevron, Choice, RADIUS, Toggle } from "../../components/index.ts";

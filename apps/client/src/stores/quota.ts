@@ -1,6 +1,6 @@
 // How quota reads in the app: window names, reset times and how close to the limit the closest window
 // is. Pure (no NSH imports) so node:test can cover it.
-import type { ProviderSnapshot, QuotaWindow } from "@suco/protocol";
+import type { ProviderSnapshot, QuotaWindow } from "@suco/protocol/client";
 import { tr, trPlural } from "./i18n.ts";
 
 /** A window at or past this share is shown in the warning color, at `QUOTA_DANGER` in the danger color. */

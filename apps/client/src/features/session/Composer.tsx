@@ -1,4 +1,4 @@
-import { speedKey } from "@suco/protocol";
+import { speedKey } from "@suco/protocol/client";
 import { rememberSpeed } from "./SpeedControl.tsx";
 // The composer: Enter sends, Shift+Enter breaks the line, Enter while an input method composes
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
@@ -45,10 +45,24 @@ import {
   parseGoalCommand,
   type Thread,
   validateMessageSkillMentions,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { orderedEntries } from "../../stores/conversation.ts";
 import { conversations, conversationEpoch } from "../../stores/conversations.ts";
-import { mainLists, MAIN_LIST_SLOTS, type MainLists } from "../../stores/threadSwitch.ts";
+import {
+  hasHiddenBusyMainSlot,
+  MAIN_EDITOR_SLOTS,
+  MAIN_SLOT_IDLE_MS,
+  mainLists,
+  nextMainSlotExpiryAt,
+  type MainLists,
+} from "../../stores/threadSwitch.ts";
+import {
+  HIDDEN_SESSION_RECHECK_MS,
+  isSessionBusy,
+  notifySessionBusyChanged,
+  onSessionBusyChange,
+  registerSessionBusyGuard,
+} from "../../stores/sessionLifecycle.ts";
 import { conversationId } from "../../stores/workbench.ts";
 import { workbenchOf } from "../../stores/workbenchState.ts";
 import {
@@ -741,9 +755,40 @@ export function followUpWith(threadId: string, model: ModelSelection): void {
   if (shown && untracked(shown.visible)) shown.editor.focus();
 }
 
+/** In-flight submit preparation (e.g. skill resolution before `startSend`) and stash RPCs, keyed by thread/home key so ownership survives slot unmounts. */
+const preparingSends = new Map<ComposerKey, ComposerSend>();
+const activeStashGuards = new Map<ComposerKey, ComposerSend>();
+
+function startPrepare(key: ComposerKey, rev: number | null) {
+  const token = new ComposerSend(rev);
+  preparingSends.set(key, token);
+  notifySessionBusyChanged();
+  return token;
+}
+
+function finishPrepare(key: ComposerKey, token: ComposerSend) {
+  if (preparingSends.get(key) !== token) return;
+  preparingSends.delete(key);
+  notifySessionBusyChanged();
+}
+
+function startStashGuard(key: ComposerKey, rev: number | null) {
+  const token = new ComposerSend(rev);
+  activeStashGuards.set(key, token);
+  notifySessionBusyChanged();
+  return token;
+}
+
+function finishStashGuard(key: ComposerKey, token: ComposerSend) {
+  if (activeStashGuards.get(key) !== token) return;
+  activeStashGuards.delete(key);
+  notifySessionBusyChanged();
+}
+
 function startSend(key: ComposerKey, rev: number | null) {
   const token = new ComposerSend(rev);
   pendingSends.set(new Map(untracked(pendingSends)).set(key, token));
+  notifySessionBusyChanged();
   return token;
 }
 
@@ -753,6 +798,7 @@ function finishSend(key: ComposerKey, token: ComposerSend) {
   const next = new Map(pending);
   next.delete(key);
   pendingSends.set(next);
+  notifySessionBusyChanged();
 }
 
 function clearSent(key: string, token: ComposerSend) {
@@ -999,7 +1045,11 @@ interface ComposerSessionHandle {
   hasText: () => boolean;
 }
 
-const MAIN_EDITOR_SLOTS = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => index);
+const isMainEditorBusy = (threadId: string) =>
+  untracked(pendingSends).has(threadId) ||
+  preparingSends.has(threadId) ||
+  activeStashGuards.has(threadId) ||
+  isSessionBusy("main", threadId);
 
 /** `pane`: where it shows (the main view, the home page's, or the side panel); its keys act on its own conversation. */
 export function Composer(props: { thread: Thread | null; pane?: Pane }) {
@@ -1206,18 +1256,67 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   const blockingHint = () => (running() ? blockingPromptComposerHint(props.thread?.id ?? null, pane) : null);
   const softYield = () => blockingHint() !== null && shownSuggestion() === null && !editorFocused();
 
-  // Retain up to 3 active main-pane RichEditor slots (matching MainMessages's 3-slot LRU) using native
-  // `display: none` so switching among recent threads avoids tearing down/remounting ProseMirror and
-  // preserves each thread's undo history. Never retain a thread concurrently open in the active workbench.
+  // Retain up to 2 main-pane RichEditor slots (active + 1 warm background slot, decoupled from MainMessages)
+  // using native `display: none` to preserve per-thread undo history and IME state across quick switches,
+  // expiring the hidden slot after `MAIN_SLOT_IDLE_MS` unless guarded by an in-flight send, stash, skill check, or IME.
+  // Temporary busy overflow guarantees an in-flight editor is never evicted when all steady-state slots are busy.
+  const editorBusyTick = signal(0);
+  const editorExpiryTick = signal(0);
+  cleanup(onSessionBusyChange(() => editorBusyTick.set(untracked(editorBusyTick) + 1)));
+
   const mainSlots = computed<MainLists | null>((previous) => {
+    editorExpiryTick();
+    editorBusyTick();
+    // Subscribe to `pendingSends` so a hidden editor slot pinned by an in-flight send expires once sending ends.
+    pendingSends();
     const current = props.thread;
     if (pane !== "main" || !current) return null;
     const ownerStack = workbenchOf(current.id);
-    return mainLists(previous ?? undefined, current, conversationEpoch(), (id, createdAt) => {
-      if (orchestration().threads.get(id)?.createdAt !== createdAt || !conversations().has(id)) return false;
-      if (ownerStack?.open && ownerStack.tabs.some((tab) => conversationId(tab) === id)) return false;
-      return true;
+    return mainLists(
+      previous ?? undefined,
+      visible() ? current : null,
+      conversationEpoch(),
+      // Structural residency: never evict an editor merely because history messages dropped,
+      // but enforce single editor ownership per thread when the same thread is open in the right workbench
+      // (in-flight submit preparation, sends, and stashes survive unmount cleanly via module-level tokens).
+      (id, createdAt) => {
+        if (orchestration().threads.get(id)?.createdAt !== createdAt) return false;
+        if (ownerStack?.open && ownerStack.tabs.some((tab) => conversationId(tab) === id)) return false;
+        return true;
+      },
+      {
+        capacity: MAIN_EDITOR_SLOTS,
+        idleMs: MAIN_SLOT_IDLE_MS,
+        now: Date.now(),
+        isBusy: (id) => isMainEditorBusy(id),
+        allowBusyOverflow: true,
+      },
+    );
+  });
+
+  const editorSlotIndices = computed(() =>
+    Array.from({ length: Math.max(MAIN_EDITOR_SLOTS, mainSlots()?.slots.length ?? MAIN_EDITOR_SLOTS) }, (_, i) => i),
+  );
+
+  effect(() => {
+    editorBusyTick();
+    editorExpiryTick();
+    pendingSends();
+    const currentSlots = mainSlots();
+    const deadline = nextMainSlotExpiryAt(currentSlots, {
+      idleMs: MAIN_SLOT_IDLE_MS,
+      isBusy: (id) => isMainEditorBusy(id),
     });
+    if (deadline !== null) {
+      const delay = Math.max(16, deadline - Date.now() + 16);
+      const timer = setTimeout(() => editorExpiryTick.set(untracked(editorExpiryTick) + 1), delay);
+      cleanup(() => clearTimeout(timer));
+      return;
+    }
+    if (hasHiddenBusyMainSlot(currentSlots, (id) => isMainEditorBusy(id))) {
+      const timer = setTimeout(() => editorExpiryTick.set(untracked(editorExpiryTick) + 1), HIDDEN_SESSION_RECHECK_MS);
+      cleanup(() => clearTimeout(timer));
+    }
   });
 
   const bindSession = (handle: ComposerSessionHandle) => {
@@ -1329,7 +1428,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
               </Each>
             }
           >
-            <Each of={MAIN_EDITOR_SLOTS}>
+            <Each of={editorSlotIndices()} key={(index) => index}>
               {(index) => {
                 const slotEntry = () => {
                   const lists = mainSlots();
@@ -1514,347 +1613,403 @@ function ComposerEditorSlot(props: {
     browsingVersion.set(untracked(browsingVersion) + 1);
   };
 
-  /** Guards against rapid double-Enter while awaiting fresh workspace skill verification before `startSend`. */
-  let verifyingSkills = false;
-  /** Tracks concurrent user edits while a `stash.create` RPC is in flight so newer typing is never wiped. */
-  let activeStashGuard: ComposerSend | null = null;
   let disposed = false;
 
   /** `steer`: into the running turn; ignored when no turn runs here. */
   const submit = async (steer = false) => {
-    if (disposed || sending() || verifyingSkills) return;
+    if (disposed || sending() || preparingSends.has(key)) return;
     captureEdit();
     let doc = editor.getJSON() as DocNode;
     const submittedRev = currentDraftRev();
-    if (hasSkillTags(doc)) {
-      const skillCount = countSkillTags(doc);
-      if (skillCount > MESSAGE_SKILLS_MAX) {
-        showToast(t("composer.skillTooMany", { count: skillCount, max: MESSAGE_SKILLS_MAX }), { tone: "error" });
-        return;
+    // Freeze the complete submission context before any `await` so switching to another parked home draft
+    // or mutating target project/model/permission mid-check can never cross-contaminate or bypass validation.
+    const initialModel = untracked(selection);
+    const initialMode = untracked(mode);
+    const initialHomeDraft = homeDraftId !== null ? getHomeDraft(homeDraftId) : null;
+    const initialProjectId =
+      homeDraftId !== null ? untracked(() => homeProjectId(homeDraftId)) : (props.thread?.projectId ?? null);
+    const initialIsolation = homeDraftId !== null ? untracked(() => homeIsolationOf(homeDraftId)) : null;
+    const initialModelRev = initialHomeDraft?.modelRev ?? 0;
+    const initialModeRev = initialHomeDraft?.modeRev ?? 0;
+    const initialProvider = untracked(effectiveProvider);
+    const initialTarget = untracked(effectiveCommandTarget);
+    const initialWorkspaceKey = untracked(skillWorkspaceKey);
+    const initialSameWorkspace = draftWorkspaceKey === untracked(effectiveWorkspaceKey);
+    const initialTurnOverride = props.thread ? (untracked(turnOverrides).get(props.thread.id) ?? null) : null;
+    const initialSideChat = props.thread ? untracked(activeSideChat) : null;
+    const initialSideId = initialSideChat?.id ?? null;
+    const initialSideProvider = initialSideChat?.model.provider ?? null;
+    const initialSideWorkspaceId = initialSideChat?.workspaceId ?? null;
+
+    const prep = startPrepare(key, submittedRev);
+    const isSubmitContextValid = (): boolean => {
+      if (!prep.canClear(currentDraftRev())) return false;
+      if (homeDraftId !== null) {
+        const liveDraft = getHomeDraft(homeDraftId);
+        if (!liveDraft) return false;
+        if (liveDraft.modelRev !== initialModelRev || liveDraft.modeRev !== initialModeRev) return false;
+        if (untracked(() => homeProjectId(homeDraftId)) !== initialProjectId) return false;
+        if (untracked(() => homeIsolationOf(homeDraftId)) !== initialIsolation) return false;
+        return true;
       }
-      const target = untracked(effectiveCommandTarget);
-      if (target) {
-        verifyingSkills = true;
-        try {
-          await ensureWorkspaceCommands(target, {
+      const thread = props.thread;
+      if (!thread) return false;
+      const liveThread = untracked(orchestration).threads.get(thread.id);
+      if (!liveThread || liveThread.createdAt !== thread.createdAt) return false;
+      if (liveThread.workspaceId !== thread.workspaceId) return false;
+      if (liveThread.model.provider !== initialModel?.provider) return false;
+      if ((untracked(turnOverrides).get(thread.id) ?? null) !== initialTurnOverride) return false;
+      const liveSide = untracked(activeSideChat);
+      if (
+        (liveSide?.id ?? null) !== initialSideId ||
+        (liveSide?.model.provider ?? null) !== initialSideProvider ||
+        (liveSide?.workspaceId ?? null) !== initialSideWorkspaceId
+      ) {
+        return false;
+      }
+      return true;
+    };
+    try {
+      if (hasSkillTags(doc)) {
+        const skillCount = countSkillTags(doc);
+        if (skillCount > MESSAGE_SKILLS_MAX) {
+          showToast(t("composer.skillTooMany", { count: skillCount, max: MESSAGE_SKILLS_MAX }), { tone: "error" });
+          return;
+        }
+        let submitResolution: { key: string; state: DraftResolutionState } | null | undefined;
+        if (initialTarget) {
+          await ensureWorkspaceCommands(initialTarget, {
             refresh: true,
             disabledProviders: orchestration().settings.disabledProviders,
           });
-          if (disposed) return;
-          captureEdit();
-          if (currentDraftRev() !== submittedRev) return;
-          await resolveDraftNow(editor.getJSON() as DocNode, target);
-        } finally {
-          verifyingSkills = false;
+          if (!disposed) captureEdit();
+          if (!isSubmitContextValid()) return;
+          if (!disposed) doc = editor.getJSON() as DocNode;
+          submitResolution = await resolveDraftNow(doc, initialTarget, initialWorkspaceKey);
+          if (!disposed) captureEdit();
+          if (!isSubmitContextValid()) return;
+          if (!disposed) doc = editor.getJSON() as DocNode;
         }
-        if (disposed) return;
-        captureEdit();
-        if (currentDraftRev() !== submittedRev) return;
-        doc = editor.getJSON() as DocNode;
-      }
-      const status = untracked(evaluateSkillStatus);
-      if (status && (status.kind !== "checked" || status.result.issues.length > 0)) {
-        const currentCount = countSkillTags(doc);
-        showToast(
-          currentCount > MESSAGE_SKILLS_MAX
-            ? t("composer.skillTooMany", { count: currentCount, max: MESSAGE_SKILLS_MAX })
-            : t("composer.skillSendBlocked"),
-          { tone: "error" },
+        const status = untracked(() =>
+          evaluateSkillStatus({
+            doc,
+            provider: initialProvider,
+            target: initialTarget,
+            workspaceKey: initialWorkspaceKey,
+            sameWorkspace: initialSameWorkspace,
+            resolution: submitResolution,
+          }),
         );
+        if (status && (status.kind !== "checked" || status.result.issues.length > 0)) {
+          const currentCount = countSkillTags(doc);
+          showToast(
+            currentCount > MESSAGE_SKILLS_MAX
+              ? t("composer.skillTooMany", { count: currentCount, max: MESSAGE_SKILLS_MAX })
+              : t("composer.skillSendBlocked"),
+            { tone: "error" },
+          );
+          return;
+        }
+        if (status?.kind === "checked" && status.result.updatedDoc) {
+          doc = status.result.updatedDoc;
+        }
+      }
+      /** What the editor says: the draft and the editor are cleared once a send of it was accepted. */
+      const serialized = hasVisibleContent(doc)
+        ? serializeMessage(doc, source ? undefined : codec)
+        : { text: "", skills: [] as MessageSkillMention[], skillTagCount: 0 };
+      if (serialized.skillTagCount > MESSAGE_SKILLS_MAX) {
+        showToast(t("composer.skillTooMany", { count: serialized.skillTagCount, max: MESSAGE_SKILLS_MAX }), {
+          tone: "error",
+        });
         return;
       }
-      if (status?.kind === "checked" && status.result.updatedDoc) {
-        doc = status.result.updatedDoc;
+      const shown = serialized.text;
+      // A message brought back with ↑ and sent unchanged goes as it went the first time: its text, references, and
+      // skills — provided it already satisfies v38 canonical `$name` syntax and targets the same provider.
+      // Legacy v37 `/name` or `@.../SKILL.md` messages re-send using normalized canonical `$name` (`serialized`).
+      // If an unchanged recalled message carried explicit skills that could not be recovered into valid tags, block
+      // sending with an actionable error instead of dropping explicit skill semantics or sending invalid legacy syntax.
+      const recalled = browsing;
+      const targetInfo = untracked(() => resolveTargetFor(doc, shown, initialModel));
+      const recalledSkills = recalled?.message?.skills;
+      const recalledHasSkills = (recalledSkills?.length ?? 0) > 0;
+      const recalledSameProvider = recalled?.message?.originProvider === targetInfo.model?.provider;
+      const recalledValidV38 =
+        !recalledHasSkills || validateMessageSkillMentions(recalled!.message!.text, recalledSkills!) === null;
+      const again =
+        recalled?.message && recalledValidV38 && (!recalledHasSkills || recalledSameProvider)
+          ? recalled.message
+          : undefined;
+      if (recalledHasSkills && !again) {
+        const missingSkill = firstUnrecoveredRecalledSkill(recalledSkills!, serialized.skills, {
+          sameProvider: recalledSameProvider,
+        });
+        if (missingSkill !== null) {
+          showToast(t("composer.skillAmbiguous", { name: missingSkill }), { tone: "error" });
+          return;
+        }
       }
-    }
-    /** What the editor says: the draft and the editor are cleared once a send of it was accepted. */
-    const serialized = hasVisibleContent(doc)
-      ? serializeMessage(doc, source ? undefined : codec)
-      : { text: "", skills: [] as MessageSkillMention[], skillTagCount: 0 };
-    if (serialized.skillTagCount > MESSAGE_SKILLS_MAX) {
-      showToast(t("composer.skillTooMany", { count: serialized.skillTagCount, max: MESSAGE_SKILLS_MAX }), {
-        tone: "error",
-      });
-      return;
-    }
-    const shown = serialized.text;
-    // A message brought back with ↑ and sent unchanged goes as it went the first time: its text, references, and
-    // skills — provided it already satisfies v38 canonical `$name` syntax and targets the same provider.
-    // Legacy v37 `/name` or `@.../SKILL.md` messages re-send using normalized canonical `$name` (`serialized`).
-    // If an unchanged recalled message carried explicit skills that could not be recovered into valid tags, block
-    // sending with an actionable error instead of dropping explicit skill semantics or sending invalid legacy syntax.
-    const recalled = browsing;
-    const targetInfo = untracked(() => resolveTargetFor(doc, shown));
-    const recalledSkills = recalled?.message?.skills;
-    const recalledHasSkills = (recalledSkills?.length ?? 0) > 0;
-    const recalledSameProvider = recalled?.message?.originProvider === targetInfo.model?.provider;
-    const recalledValidV38 =
-      !recalledHasSkills || validateMessageSkillMentions(recalled!.message!.text, recalledSkills!) === null;
-    const again =
-      recalled?.message && recalledValidV38 && (!recalledHasSkills || recalledSameProvider)
-        ? recalled.message
-        : undefined;
-    if (recalledHasSkills && !again) {
-      const missingSkill = firstUnrecoveredRecalledSkill(recalledSkills!, serialized.skills, {
-        sameProvider: recalledSameProvider,
-      });
-      if (missingSkill !== null) {
-        showToast(t("composer.skillAmbiguous", { name: missingSkill }), { tone: "error" });
+      const references = again ? [...again.references] : threadTags(doc);
+      // Remembered for ↑ only when it has tags: plain text comes back from the text itself.
+      const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
+      const text = again ? again.text : shown;
+      const skills: MessageSkillMention[] = again ? [...(again.skills ?? [])] : serialized.skills;
+      if ((!text && attachmentsOf(key).length === 0) || sending()) return;
+      if (!props.thread) {
+        const rest = consumeWorktreeCommand(doc);
+        if (rest) {
+          if (!disposed) {
+            editor.setContent(rest as RichNodeJSON);
+            saveDraft();
+            editor.focus();
+          }
+          branch.toggle();
+          return;
+        }
+      }
+      // `/side 问题` or `/btw 问题`: the side chat opens and takes the question with its resources; nothing
+      // goes to this one. The draft stays until the question went.
+      const sideParts = props.thread && props.thread.origin !== "side" ? parseSideCommandParts(text) : null;
+      if (props.thread && sideParts !== null) {
+        const ready = readyAttachments(key);
+        if ("problem" in ready) {
+          showToast(ready.problem, { tone: "error" });
+          return;
+        }
+        const { resources } = ready;
+        const sideSkills = sliceSkillMentions(sideParts.question, skills, sideParts.offset);
+        const token = startSend(key, submittedRev);
+        try {
+          const { opened, sent } = await openSideChat(props.thread.id, {
+            question: sideParts.question,
+            resources,
+            skills: sideSkills,
+          });
+          if (opened && sent && browsing === recalled) {
+            setBrowsing(null);
+            clearSent(props.thread.id, token);
+            clearSentAttachments(key, resources);
+          }
+        } finally {
+          finishSend(key, token);
+        }
         return;
       }
-    }
-    const references = again ? [...again.references] : threadTags(doc);
-    // Remembered for ↑ only when it has tags: plain text comes back from the text itself.
-    const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
-    const text = again ? again.text : shown;
-    const skills: MessageSkillMention[] = again ? [...(again.skills ?? [])] : serialized.skills;
-    if ((!text && attachmentsOf(key).length === 0) || sending()) return;
-    if (!props.thread) {
-      const rest = consumeWorktreeCommand(doc);
-      if (rest) {
-        editor.setContent(rest as RichNodeJSON);
-        saveDraft();
-        branch.toggle();
-        editor.focus();
+      // `/goal` reads the same for both providers: alone it says how to write it (the line above the box
+      // shows a goal there is); ending one stops a run that would otherwise go on before a queued message.
+      const goalCommand = attachmentsOf(key).length === 0 ? parseGoalCommand(text) : null;
+      if (goalCommand?.kind === "status") {
+        if (!props.thread) {
+          showToast(t("composer.goalUsageHint"));
+          return;
+        }
+        const token = startSend(key, submittedRev);
+        try {
+          const res = await readGoal(props.thread.id);
+          if (res.ok) {
+            setBrowsing(null);
+            clearSent(props.thread.id, token);
+            showToast(
+              res.goal ? t("composer.currentGoalToast", { condition: res.goal.condition }) : t("composer.noGoalToast"),
+            );
+          }
+        } finally {
+          finishSend(key, token);
+        }
         return;
       }
-    }
-    // `/side 问题` or `/btw 问题`: the side chat opens and takes the question with its resources; nothing
-    // goes to this one. The draft stays until the question went.
-    const sideParts = props.thread && props.thread.origin !== "side" ? parseSideCommandParts(text) : null;
-    if (props.thread && sideParts !== null) {
+      const goal = props.thread ? liveSessions().get(props.thread.id)?.goal : null;
+      if (
+        goalCommand?.kind === "clear" &&
+        props.thread &&
+        (providerDirectGoalClear(props.thread.model.provider, providers()) ||
+          (goal && goal.provider === props.thread.model.provider))
+      ) {
+        const token = startSend(key, submittedRev);
+        try {
+          if (await endGoal(props.thread.id, props.thread.model.provider, running())) {
+            setBrowsing(null);
+            clearSent(props.thread.id, token);
+          }
+        } finally {
+          finishSend(key, token);
+        }
+        return;
+      }
+      if (text.length > MESSAGE_MAX_LENGTH) {
+        showToast(t("composer.messageTooLong", { max: MESSAGE_MAX_LENGTH }), { tone: "error" });
+        return;
+      }
       const ready = readyAttachments(key);
       if ("problem" in ready) {
         showToast(ready.problem, { tone: "error" });
         return;
       }
       const { resources } = ready;
-      const sideSkills = sliceSkillMentions(sideParts.question, skills, sideParts.offset);
-      const token = startSend(key, submittedRev);
-      try {
-        const { opened, sent } = await openSideChat(props.thread.id, {
-          question: sideParts.question,
-          resources,
-          skills: sideSkills,
-        });
-        if (opened && sent && browsing === recalled) {
-          setBrowsing(null);
-          clearSent(props.thread.id, token);
-          clearSentAttachments(key, resources);
-        }
-      } finally {
-        finishSend(key, token);
-      }
-      return;
-    }
-    // `/goal` reads the same for both providers: alone it says how to write it (the line above the box
-    // shows a goal there is); ending one stops a run that would otherwise go on before a queued message.
-    const goalCommand = attachmentsOf(key).length === 0 ? parseGoalCommand(text) : null;
-    if (goalCommand?.kind === "status") {
-      if (!props.thread) {
-        showToast(t("composer.goalUsageHint"));
-        return;
-      }
-      const token = startSend(key, submittedRev);
-      try {
-        const res = await readGoal(props.thread.id);
-        if (res.ok) {
-          setBrowsing(null);
-          clearSent(props.thread.id, token);
-          showToast(
-            res.goal ? t("composer.currentGoalToast", { condition: res.goal.condition }) : t("composer.noGoalToast"),
-          );
-        }
-      } finally {
-        finishSend(key, token);
-      }
-      return;
-    }
-    const goal = props.thread ? liveSessions().get(props.thread.id)?.goal : null;
-    if (
-      goalCommand?.kind === "clear" &&
-      props.thread &&
-      (providerDirectGoalClear(props.thread.model.provider, providers()) ||
-        (goal && goal.provider === props.thread.model.provider))
-    ) {
-      const token = startSend(key, submittedRev);
-      try {
-        if (await endGoal(props.thread.id, props.thread.model.provider, running())) {
-          setBrowsing(null);
-          clearSent(props.thread.id, token);
-        }
-      } finally {
-        finishSend(key, token);
-      }
-      return;
-    }
-    if (text.length > MESSAGE_MAX_LENGTH) {
-      showToast(t("composer.messageTooLong", { max: MESSAGE_MAX_LENGTH }), { tone: "error" });
-      return;
-    }
-    const ready = readyAttachments(key);
-    if ("problem" in ready) {
-      showToast(ready.problem, { tone: "error" });
-      return;
-    }
-    const { resources } = ready;
-    if (props.thread) {
-      const thread = props.thread;
-      // "本轮 → X", or a single `@` tag locked to reply in place: that model answers it, the conversation's stays.
-      const record = turnOverrides().get(thread.id) ?? null;
-      const override = targetInfo.override;
-      const token = startSend(key, submittedRev);
-      try {
-        if (
-          await sendMessage(
-            thread.id,
-            text,
-            resources,
-            references,
-            tagged,
-            steer && running(),
-            override,
-            undefined,
-            skills,
-          )
-        ) {
-          // Read further up, the user sees where the message went (and the conversation follows again).
-          scrollPaneToEnd(pane, thread.id);
-          // Only what this send was: a recall made while it was on its way stays, draft and all.
-          if (browsing === recalled) {
-            setBrowsing(null);
-            clearSent(thread.id, token);
+      if (props.thread) {
+        if (!isSubmitContextValid()) return;
+        const thread = props.thread;
+        // "本轮 → X", or a single `@` tag locked to reply in place: that model answers it, the conversation's stays.
+        const record = initialTurnOverride;
+        const override = targetInfo.override;
+        const token = startSend(key, submittedRev);
+        try {
+          if (
+            await sendMessage(
+              thread.id,
+              text,
+              resources,
+              references,
+              tagged,
+              steer && running(),
+              override,
+              undefined,
+              skills,
+            )
+          ) {
+            // Read further up, the user sees where the message went (and the conversation follows again).
+            scrollPaneToEnd(pane, thread.id);
+            // Only what this send was: a recall made while it was on its way stays, draft and all.
+            if (browsing === recalled) {
+              setBrowsing(null);
+              clearSent(thread.id, token);
+            }
+            clearSentAttachments(key, resources);
+            // Sent: back to the conversation's model, unless another was set meanwhile. Also one that was the
+            // conversation's own model by then: it must not come back once the conversation's model changes again.
+            consumeTurnOverride(thread.id, record);
           }
-          clearSentAttachments(key, resources);
-          // Sent: back to the conversation's model, unless another was set meanwhile. Also one that was the
-          // conversation's own model by then: it must not come back once the conversation's model changes again.
-          consumeTurnOverride(thread.id, record);
+        } finally {
+          finishSend(key, token);
         }
-      } finally {
-        finishSend(key, token);
-      }
-    } else {
-      const model = selection();
-      if (!model) {
-        const active = enabledProviders(providers(), orchestration().settings.disabledProviders);
-        if ((providers()?.length ?? 0) > 0 && active.length === 0) {
-          showToast(t("picker.noAvailableProviders"), { tone: "error" });
+      } else {
+        if (!isSubmitContextValid()) return;
+        const model = initialModel;
+        if (!model) {
+          const active = enabledProviders(providers(), orchestration().settings.disabledProviders);
+          if ((providers()?.length ?? 0) > 0 && active.length === 0) {
+            showToast(t("picker.noAvailableProviders"), { tone: "error" });
+            return;
+          }
+          const names = active.map((p) => providerDisplayName(p.provider, providers()));
+          showToast(
+            names.length > 0
+              ? t("composer.noModelInstallNames", { names: names.join(t("composer.orJoiner")) })
+              : t("composer.noModelInstallGeneric"),
+            { tone: "error" },
+          );
           return;
         }
-        const names = active.map((p) => providerDisplayName(p.provider, providers()));
-        showToast(
-          names.length > 0
-            ? t("composer.noModelInstallNames", { names: names.join(t("composer.orJoiner")) })
-            : t("composer.noModelInstallGeneric"),
-          { tone: "error" },
-        );
-        return;
-      }
-      // A single `@` tag locked to reply in place: the new conversation's first message goes to that model. (No ↑ on
-      // the home page: nothing is brought back here.)
-      const { model: override } = oneTurnModel(
-        model,
-        null,
-        text,
-        modelTagTexts(doc),
-        catalogEntry,
-        (p) => providerCapabilities(p, providers()).ultracode,
-      );
-      const draftId = homeDraftId!;
-      const draftKeySym = key;
-      const submittedDraft = getHomeDraft(draftId);
-      const submittedDoc: StoredDraftDoc | null = hasVisibleContent(doc) ? { source, json: doc } : null;
-      const submittedText = text;
-      const submittedModelRev = submittedDraft?.modelRev ?? 0;
-      const submittedModeRev = submittedDraft?.modeRev ?? 0;
-      const projectId = untracked(() => homeProjectId(draftId));
-      const isolation = untracked(() => homeIsolationOf(draftId));
-      const token = startSend(draftKeySym, submittedRev);
-      const sendHandle = beginHomeDraftSend(draftId);
-      let created: string | null = null;
-      let threadSend: ComposerSend | null = null;
-      let draftMoved = false;
-      let threadDraftSeeded = false;
-      try {
-        // The draft and the pending send go with the new conversation: if sending fails there, the draft is
-        // still there to edit. If the user edited Home (even a trailing newline on an attachment-only send) while
-        // `thread.create` was in flight, keep their new Home edit intact instead of wiping it (R1-5), while
-        // seeding the newly created thread with the originally submitted copy so a failed first send can retry (P2-03).
-        const threadId = await startConversation(
-          text,
-          resources,
+        // A single `@` tag locked to reply in place: the new conversation's first message goes to that model. (No ↑ on
+        // the home page: nothing is brought back here.)
+        const { model: override } = oneTurnModel(
           model,
-          mode(),
-          (id) => {
-            if (
-              isolation &&
-              (homeIsolationOf(draftId) !== isolation ||
-                homeProjectId(draftId) !== isolation.projectId ||
-                pendingSends().has(id) ||
-                draftStore.get(threadDraftKey(id)) ||
-                attachmentsOf(id).length > 0 ||
-                editors.has(id))
-            )
-              return false;
-            const homeEditor = editors.get(draftKeySym);
-            homeEditor?.captureEdit();
-            const latestDraft = getHomeDraft(draftId);
-            const latestDocRev = latestDraft?.docRev ?? 0;
-            let movedThreadRev: number | null = null;
-            if (token.canClear(latestDocRev)) {
-              if (latestDraft?.doc) {
+          null,
+          text,
+          modelTagTexts(doc),
+          catalogEntry,
+          (p) => providerCapabilities(p, providers()).ultracode,
+        );
+        const draftId = homeDraftId!;
+        const draftKeySym = key;
+        const submittedDoc: StoredDraftDoc | null = hasVisibleContent(doc) ? { source, json: doc } : null;
+        const submittedText = text;
+        const submittedModelRev = initialModelRev;
+        const submittedModeRev = initialModeRev;
+        const projectId = initialProjectId;
+        const isolation = initialIsolation;
+        const token = startSend(draftKeySym, submittedRev);
+        const sendHandle = beginHomeDraftSend(draftId);
+        let created: string | null = null;
+        let threadSend: ComposerSend | null = null;
+        let draftMoved = false;
+        let threadDraftSeeded = false;
+        try {
+          // The draft and the pending send go with the new conversation: if sending fails there, the draft is
+          // still there to edit. If the user edited Home (even a trailing newline on an attachment-only send) while
+          // `thread.create` was in flight, keep their new Home edit intact instead of wiping it (R1-5), while
+          // seeding the newly created thread with the originally submitted copy so a failed first send can retry (P2-03).
+          const threadId = await startConversation(
+            text,
+            resources,
+            model,
+            initialMode,
+            (id) => {
+              if (
+                isolation &&
+                (homeIsolationOf(draftId) !== isolation ||
+                  homeProjectId(draftId) !== isolation.projectId ||
+                  pendingSends().has(id) ||
+                  draftStore.get(threadDraftKey(id)) ||
+                  attachmentsOf(id).length > 0 ||
+                  editors.has(id))
+              )
+                return false;
+              const homeEditor = editors.get(draftKeySym);
+              homeEditor?.captureEdit();
+              const latestDraft = getHomeDraft(draftId);
+              const latestDocRev = latestDraft?.docRev ?? 0;
+              let movedThreadRev: number | null = null;
+              if (token.canClear(latestDocRev)) {
+                if (latestDraft?.doc) {
+                  if (draftStore.get(threadDraftKey(id))) return false;
+                  void draftStore.set(threadDraftKey(id), latestDraft.doc, latestDraft.text, { immediate: true });
+                  movedThreadRev = draftStore.get(threadDraftKey(id))?.rev ?? null;
+                  threadDraftSeeded = true;
+                }
+                draftMoved = true;
+                recalledDrafts.delete(draftKeySym);
+                homeEditor?.editor.setContent("");
+                homeEditor?.syncStored();
+              } else if (submittedDoc) {
                 if (draftStore.get(threadDraftKey(id))) return false;
-                void draftStore.set(threadDraftKey(id), latestDraft.doc, latestDraft.text, { immediate: true });
+                void draftStore.set(threadDraftKey(id), submittedDoc, submittedText, { immediate: true });
                 movedThreadRev = draftStore.get(threadDraftKey(id))?.rev ?? null;
                 threadDraftSeeded = true;
               }
-              draftMoved = true;
-              recalledDrafts.delete(draftKeySym);
-              homeEditor?.editor.setContent("");
-              homeEditor?.syncStored();
-            } else if (submittedDoc) {
-              if (draftStore.get(threadDraftKey(id))) return false;
-              void draftStore.set(threadDraftKey(id), submittedDoc, submittedText, { immediate: true });
-              movedThreadRev = draftStore.get(threadDraftKey(id))?.rev ?? null;
-              threadDraftSeeded = true;
-            }
-            if (homeIsolationOf(draftId) === isolation) setHomeIsolation(draftId, null);
-            moveSentAttachments(draftKeySym, id, resources);
-            const hasRemainingAttachments = attachmentsOf(draftKeySym).length > 0;
-            finishSentHomeDraft(sendHandle, {
-              textMoved: draftMoved,
-              hasRemainingAttachments,
-              modelRev: submittedModelRev,
-              modeRev: submittedModeRev,
-            });
-            // Creation is committed; clear the Home sending flag and settle `sendHandle` right here before
-            // `openThread` runs `onLeaveHome()`, so residual edits/attachments park cleanly AND this send's
-            // later `finally` cannot touch a newer overlapping send of the same draft (P1-02).
-            finishSend(draftKeySym, token);
-            settleHomeDraftSend(sendHandle);
-            created = id;
-            threadSend = startSend(id, movedThreadRev);
-            return true;
-          },
-          references,
-          projectId,
-          tagged,
-          override,
-          isolation,
-          skills,
-          () => untracked(mainView).kind === "home" && untracked(activeHomeDraftId) === draftId,
-        );
-        if (threadId) {
-          if (threadDraftSeeded && threadSend) clearSent(threadId, threadSend);
-          clearSentAttachments(threadId, resources);
+              if (homeIsolationOf(draftId) === isolation) setHomeIsolation(draftId, null);
+              moveSentAttachments(draftKeySym, id, resources);
+              const hasRemainingAttachments = attachmentsOf(draftKeySym).length > 0;
+              finishSentHomeDraft(sendHandle, {
+                textMoved: draftMoved,
+                hasRemainingAttachments,
+                modelRev: submittedModelRev,
+                modeRev: submittedModeRev,
+              });
+              // Creation is committed; clear the Home sending flag and settle `sendHandle` right here before
+              // `openThread` runs `onLeaveHome()`, so residual edits/attachments park cleanly AND this send's
+              // later `finally` cannot touch a newer overlapping send of the same draft (P1-02).
+              finishSend(draftKeySym, token);
+              settleHomeDraftSend(sendHandle);
+              created = id;
+              threadSend = startSend(id, movedThreadRev);
+              return true;
+            },
+            references,
+            projectId,
+            tagged,
+            override,
+            isolation,
+            skills,
+            () => untracked(mainView).kind === "home" && untracked(activeHomeDraftId) === draftId,
+          );
+          if (threadId) {
+            if (threadDraftSeeded && threadSend) clearSent(threadId, threadSend);
+            clearSentAttachments(threadId, resources);
+          }
+        } finally {
+          finishSend(draftKeySym, token);
+          settleHomeDraftSend(sendHandle);
+          if (created !== null && threadSend) finishSend(created, threadSend);
         }
-      } finally {
-        finishSend(draftKeySym, token);
-        settleHomeDraftSend(sendHandle);
-        if (created !== null && threadSend) finishSend(created, threadSend);
       }
+      if (!disposed && editors.get(key)?.editor === editor && untracked(props.visible) && currentPane() === pane) {
+        editor.focus();
+      }
+    } finally {
+      finishPrepare(key, prep);
     }
-    if (editors.get(key)?.editor === editor && untracked(props.visible) && currentPane() === pane) editor.focus();
   };
   /** The messages sent here before, oldest first, for ↑ / ↓ (the loaded part of the conversation), as sent. */
   const sentBefore = (): SentBefore[] => {
@@ -2014,8 +2169,8 @@ function ComposerEditorSlot(props: {
     return undefined;
   };
 
-  const resolveTargetFor = (doc: DocNode, currentText: string) => {
-    const own = selection();
+  const resolveTargetFor = (doc: DocNode, currentText: string, ownOverride?: ModelSelection | null) => {
+    const own = ownOverride !== undefined ? ownOverride : selection();
     const thread = props.thread;
     const set = thread ? turnOverrideOf(thread) : null;
     const recalled = browsing;
@@ -2082,6 +2237,7 @@ function ComposerEditorSlot(props: {
     doc: DocNode,
     target: ReturnType<typeof effectiveCommandTarget>,
     catalogRevision: string,
+    workspaceKey = skillWorkspaceKey(),
   ): string => {
     const queries = extractDraftSkillQueries(doc);
     const targetStr = target
@@ -2089,22 +2245,23 @@ function ComposerEditorSlot(props: {
         ? `${target.provider}:t:${target.threadId}`
         : `${target.provider}:p:${target.projectId ?? ""}`
       : "none";
-    return `${targetStr}|${skillWorkspaceKey()}|${catalogRevision}|${JSON.stringify(queries)}`;
+    return `${targetStr}|${workspaceKey}|${catalogRevision}|${JSON.stringify(queries)}`;
   };
 
   const resolveDraftNow = async (
     doc: DocNode,
     target: NonNullable<ReturnType<typeof effectiveCommandTarget>>,
-  ): Promise<void> => {
+    workspaceKey?: string,
+  ): Promise<{ key: string; state: DraftResolutionState } | null> => {
     const queries = extractDraftSkillQueries(doc);
     if (queries.length === 0) {
       draftResolveSeq++;
       draftResolution.set(null);
-      return;
+      return null;
     }
     const disabled = untracked(() => orchestration().settings.disabledProviders);
     const catRev = untracked(() => getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled }));
-    const resKey = untracked(() => draftResolutionKeyFor(doc, target, catRev));
+    const resKey = untracked(() => draftResolutionKeyFor(doc, target, catRev, workspaceKey));
     const seq = ++draftResolveSeq;
     const epoch = deviceCache.capture();
     draftResolution.set({ key: resKey, state: { kind: "loading" } });
@@ -2113,21 +2270,20 @@ function ComposerEditorSlot(props: {
         ...target,
         mentions: queries,
       });
-      if (seq !== draftResolveSeq || !epoch()) return;
-      draftResolution.set({
-        key: resKey,
-        state: { kind: "ready", results: result.results, error: result.error },
-      });
-    } catch (error: unknown) {
-      if (seq !== draftResolveSeq || !epoch()) return;
-      if (error instanceof RequestError && error.reason === "project_required") {
-        draftResolution.set({ key: resKey, state: { kind: "fallback" } });
-        return;
+      const resolved: DraftResolutionState = { kind: "ready", results: result.results, error: result.error };
+      if (seq === draftResolveSeq && epoch()) {
+        draftResolution.set({ key: resKey, state: resolved });
       }
-      draftResolution.set({
-        key: resKey,
-        state: { kind: "error", error: describeFailure(error) },
-      });
+      return epoch() ? { key: resKey, state: resolved } : null;
+    } catch (error: unknown) {
+      if (error instanceof RequestError && error.reason === "project_required") {
+        const fallback: DraftResolutionState = { kind: "fallback" };
+        if (seq === draftResolveSeq && epoch()) draftResolution.set({ key: resKey, state: fallback });
+        return epoch() ? { key: resKey, state: fallback } : null;
+      }
+      const failed: DraftResolutionState = { kind: "error", error: describeFailure(error) };
+      if (seq === draftResolveSeq && epoch()) draftResolution.set({ key: resKey, state: failed });
+      return epoch() ? { key: resKey, state: failed } : null;
     }
   };
 
@@ -2138,14 +2294,27 @@ function ComposerEditorSlot(props: {
     | { kind: "error"; error: string }
     | { kind: "checked"; result: ReturnType<typeof reconcileDraftSkills>; catalogError: string | null };
 
-  const evaluateSkillStatus = (): DraftSkillStatus | null => {
-    docVersion();
-    browsingVersion();
-    if (!draftHasSkills()) return null;
-    const provider = effectiveProvider();
+  const evaluateSkillStatus = (override?: {
+    doc: DocNode;
+    provider: ProviderId | null;
+    target: ReturnType<typeof effectiveCommandTarget>;
+    workspaceKey: string;
+    sameWorkspace: boolean;
+    resolution?: { key: string; state: DraftResolutionState } | null;
+  }): DraftSkillStatus | null => {
+    if (!override) {
+      docVersion();
+      browsingVersion();
+      if (!draftHasSkills()) return null;
+    } else if (!hasSkillTags(override.doc)) {
+      return null;
+    }
+    const provider = override ? override.provider : effectiveProvider();
     if (!provider) return { kind: "unavailable", error: t("picker.noAvailableProviders") };
     const disabled = orchestration().settings.disabledProviders;
-    const target = effectiveCommandTarget();
+    const target = override ? override.target : effectiveCommandTarget();
+    const workspaceKey = override ? override.workspaceKey : skillWorkspaceKey();
+    const sameWorkspace = override ? override.sameWorkspace : draftWorkspaceKey === effectiveWorkspaceKey();
     const catalog = getCommandCatalog(provider, target, {
       disabledProviders: disabled,
     });
@@ -2153,30 +2322,31 @@ function ComposerEditorSlot(props: {
     if (catalog.status === "unauthorized") return { kind: "unauthorized", error: catalog.error };
     if (catalog.status === "unavailable") return { kind: "unavailable", error: catalog.error };
     if (catalog.status === "error") return { kind: "error", error: catalog.error };
-    const doc = currentDoc();
+    const doc = override ? override.doc : currentDoc();
     if (target) {
       const catRev = getCommandCatalogRevision(provider, target, { disabledProviders: disabled });
-      const expectedKey = draftResolutionKeyFor(doc, target, catRev);
-      const res = draftResolution();
-      if (!res || res.key !== expectedKey || res.state.kind === "loading") {
+      const expectedKey = draftResolutionKeyFor(doc, target, catRev, workspaceKey);
+      const res = override && override.resolution !== undefined ? override.resolution : draftResolution();
+      const state = res && res.key === expectedKey ? res.state : null;
+      if (!state || state.kind === "loading") {
         return { kind: "loading" };
       }
-      if (res.state.kind === "error") {
-        return { kind: "error", error: res.state.error };
+      if (state.kind === "error") {
+        return { kind: "error", error: state.error };
       }
       const result = reconcileDraftSkills(doc, {
         provider,
-        sameWorkspace: draftWorkspaceKey === effectiveWorkspaceKey(),
-        workspaceKey: skillWorkspaceKey(),
-        resolutions: res.state.kind === "ready" ? res.state.results : null,
+        sameWorkspace,
+        workspaceKey,
+        resolutions: state.kind === "ready" ? state.results : null,
         commands: catalog.commands,
       });
-      return { kind: "checked", result, catalogError: res.state.kind === "ready" ? res.state.error : catalog.error };
+      return { kind: "checked", result, catalogError: state.kind === "ready" ? state.error : catalog.error };
     }
     const result = reconcileDraftSkills(doc, {
       provider,
-      sameWorkspace: draftWorkspaceKey === effectiveWorkspaceKey(),
-      workspaceKey: skillWorkspaceKey(),
+      sameWorkspace,
+      workspaceKey,
       commands: catalog.commands,
     });
     return { kind: "checked", result, catalogError: catalog.error };
@@ -2355,7 +2525,8 @@ function ComposerEditorSlot(props: {
   syncStored();
   const recordEdit = () => {
     untracked(pendingSends).get(key)?.onEdit();
-    activeStashGuard?.onEdit();
+    preparingSends.get(key)?.onEdit();
+    activeStashGuards.get(key)?.onEdit();
     if (browsing && JSON.stringify(currentDoc()) !== browsing.doc) setBrowsing(null);
     if (!editor.isEmpty) {
       const s = untracked(suggestion);
@@ -2549,7 +2720,7 @@ function ComposerEditorSlot(props: {
   });
 
   const stash = async () => {
-    if (disposed || sending() || activeStashGuard !== null || editor.composing) return;
+    if (disposed || sending() || preparingSends.has(key) || activeStashGuards.has(key) || editor.composing) return;
     captureEdit();
     const doc = currentDoc();
     const text = hasVisibleContent(doc) ? sendableText(currentDraftText()) : "";
@@ -2562,8 +2733,7 @@ function ComposerEditorSlot(props: {
     }
     const stashedRev = currentDraftRev();
     const stashedBrowsing = browsing;
-    const guard = new ComposerSend(stashedRev);
-    activeStashGuard = guard;
+    const guard = startStashGuard(key, stashedRev);
     const workspaceKey = untracked(skillWorkspaceKey);
     const preparedDoc = prepareDocForStash(doc, workspaceKey);
     const orch = untracked(orchestration);
@@ -2584,7 +2754,9 @@ function ComposerEditorSlot(props: {
         source: sourceMeta,
       });
       if (!result.ok) return;
-      if (!disposed) captureEdit();
+      const liveOwner = editors.get(key);
+      if (liveOwner) liveOwner.captureEdit();
+      else if (!disposed) captureEdit();
       if (guard.canClear(currentDraftRev())) {
         if (homeDraftId !== null) {
           void updateHomeDraftDoc(homeDraftId, null, "", { immediate: true });
@@ -2595,10 +2767,10 @@ function ComposerEditorSlot(props: {
         }
         recalledDrafts.delete(key);
         if (browsing === stashedBrowsing) setBrowsing(null);
-        if (!disposed && !editor.isEmpty) {
-          docSnapshotCache = null;
-          editor.setContent("");
-          syncStored();
+        if (liveOwner && !liveOwner.editor.isEmpty) {
+          if (liveOwner.editor === editor) docSnapshotCache = null;
+          liveOwner.editor.setContent("");
+          liveOwner.syncStored();
         }
       }
       clearSentAttachments(key, ready.resources);
@@ -2606,7 +2778,7 @@ function ComposerEditorSlot(props: {
         editor.focus();
       }
     } finally {
-      if (activeStashGuard === guard) activeStashGuard = null;
+      finishStashGuard(key, guard);
     }
   };
 
@@ -2649,6 +2821,11 @@ function ComposerEditorSlot(props: {
       }
     },
   });
+  const isSlotBusy = () =>
+    untracked(pendingSends).has(key) || preparingSends.has(key) || activeStashGuards.has(key) || editor.composing;
+  if (props.thread) {
+    cleanup(registerSessionBusyGuard(props.pane, props.thread.id, isSlotBusy));
+  }
   cleanup(() => {
     disposed = true;
     draftResolveSeq++;
@@ -2906,6 +3083,7 @@ function ComposerEditorSlot(props: {
         bubbleMenuOffset={8}
         onFocus={props.onFocus}
         onBlur={props.onBlur}
+        onCompositionChange={() => notifySessionBusyChanged()}
       />
     </>
   );
@@ -2914,6 +3092,8 @@ function ComposerEditorSlot(props: {
 deviceCache.onClear(() => {
   tagClipboard.clear();
   pendingSends.set(new Map());
+  preparingSends.clear();
+  activeStashGuards.clear();
   recalledDrafts.clear();
   turnOverrides.set(new Map());
 });

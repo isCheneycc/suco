@@ -1,6 +1,6 @@
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, DiffView, type DiffLineRange, Input } from "nsh/base";
-import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol";
+import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol/client";
 import { Button, Hint, Icon, IconButton, RADIUS, TooltipText } from "../../components/index.ts";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";

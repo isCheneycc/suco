@@ -6,7 +6,7 @@ import type {
   ProviderSnapshot,
   ProviderUpdateErrorCode,
   ProviderUpdateInfo,
-} from "@suco/protocol";
+} from "@suco/protocol/client";
 import { currentLocale, tr, trPlural } from "./i18n.ts";
 
 export type ProviderCapabilities = ProviderSnapshot["capabilities"];

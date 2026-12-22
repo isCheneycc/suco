@@ -2,7 +2,7 @@
 // a report its agent sent (`report_to_parent`), or a sync from before reports replaced it. Their text is for the
 // parent's agent, so only the child's name shows.
 import type { QueuedStatus } from "./conversation.ts";
-import { isParentReport, type Task } from "@suco/protocol";
+import { isParentReport, type Task } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 
 /** `childTitle`: the child's name as the list shows it; `undefined` when it is gone or not known. */

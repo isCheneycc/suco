@@ -4,7 +4,7 @@
 // Pure reads (`getCommandCatalog`) never mutate signals; `ensureWorkspaceCommands` deduplicates in-flight
 // requests, supports background stale-while-revalidate refresh, and discards late responses.
 import { signal, untracked } from "nsh";
-import type { NativeCommand, ProviderId, ProviderSnapshot, RpcParams } from "@suco/protocol";
+import type { NativeCommand, ProviderId, ProviderSnapshot, RpcParams } from "@suco/protocol/client";
 import { RequestError } from "../services/connection.ts";
 import { connection, describeFailure } from "../services/host.ts";
 import { deviceCache, orchestration, providers, sessionCommands } from "./host.ts";

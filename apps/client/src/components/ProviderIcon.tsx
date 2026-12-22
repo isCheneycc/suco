@@ -1,6 +1,6 @@
 // A provider's logo: known brand marks when bundled (Antigravity's and Anthropic's in their own brand colors,
 // OpenAI's tinted to text), gracefully falling back to a generic tinted terminal mark for future or uninstalled providers.
-import type { ProviderId } from "@suco/protocol";
+import type { ProviderId } from "@suco/protocol/client";
 import { Image } from "nsh";
 import antigravity from "../../assets/icons/providers/antigravity.svg";
 import claude from "../../assets/icons/providers/claude.svg";
