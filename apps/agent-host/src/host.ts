@@ -413,7 +413,9 @@ async function wire(
     cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
   });
   const auth = new LocalAuth(options.secret, options.now, db);
-  const previews = new PreviewServer(db, auth, identity, resources);
+  const previews = new PreviewServer(db, auth, identity, resources, {
+    isConnectionOpen: (connectionId) => gateway.isConnectionOpen(connectionId),
+  });
   const http = createHostServer(auth, () => port, resources, identity);
   registerSucoMcp(http, sucoTools);
   const gateway = new WsGateway({
@@ -424,6 +426,7 @@ async function wire(
     orchestrator,
     providers,
     sessions,
+    previews,
     handlers: createRpcHandlers(orchestrator, providers, sessions, {
       auth,
       previews,

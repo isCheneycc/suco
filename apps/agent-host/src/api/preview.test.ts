@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { statSync, realpathSync, mkdirSync, chmodSync, rmSync, writeFileSync } from "node:fs";
-import { get } from "node:http";
+import { createServer, get, type Server } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -21,7 +22,7 @@ import {
   type Scope,
   type ArtifactRef,
 } from "@suco/protocol";
-import { PreviewServer } from "./previewServer.ts";
+import { PreviewServer, type PreviewServerOptions } from "./previewServer.ts";
 import { LocalAuth } from "./auth.ts";
 import { selectedFile } from "../resources/previewFile.ts";
 import { startHost } from "../host.ts";
@@ -961,4 +962,182 @@ test("assets.resolve expands ~/ workspace paths and disambiguates unique bare fi
       { kind: "error", reason: "outside_scope" },
     ]);
   }
+});
+
+test("websocket disconnect immediately revokes active previews for that connection only", async (t) => {
+  const { admin, token, create, preview, host } = await setup(t);
+  const ref = await create(html("<h1>live</h1>"));
+  const largeRef = await create([index, "text/html", Buffer.alloc(12 * 1024 * 1024, 65)]);
+  const second = await TestSocket.resume(host.port, token);
+
+  const htmlGrant = await preview(ref, second);
+  const streamGrant = await preview(largeRef, second);
+  const fileGrant = await rpc(second, "preview.openFile", {
+    threadId: "t",
+    source: { kind: "resource", resource: ref },
+  });
+  assert.ok(fileGrant);
+  const keepGrant = await preview(ref, admin);
+
+  const fileUrl = fileGrant.origin + "/p/" + fileGrant.id + "/content";
+  const fileHeaders = { authorization: "Bearer " + fileGrant.nonce };
+  assert.equal((await fetch(htmlGrant.entryUrl)).status, 200);
+  assert.equal((await fetch(fileUrl, { headers: fileHeaders })).status, 200);
+  assert.equal((await fetch(keepGrant.entryUrl)).status, 200);
+  assert.equal(
+    host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(htmlGrant.session.id)?.revoked_at,
+    null,
+  );
+
+  const streamRes = await fetch(streamGrant.entryUrl);
+  assert.equal(streamRes.status, 200);
+  const streamReader = streamRes.body!.getReader();
+  assert.equal((await streamReader.read()).done, false);
+
+  second.close();
+  await second.closed;
+
+  await assert.rejects(async () => {
+    while (!(await streamReader.read()).done) {
+      /* drain */
+    }
+  }, /terminated|reset|aborted/i);
+
+  // Wait briefly if the server's close callback runs on the tick after client close resolves.
+  const deadline = Date.now() + 1000;
+  while (
+    host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(htmlGrant.session.id)?.revoked_at ===
+      null &&
+    Date.now() < deadline
+  ) {
+    await delay(5);
+  }
+  assert.equal(
+    typeof host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(htmlGrant.session.id)?.revoked_at,
+    "number",
+  );
+  assert.equal(
+    typeof host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(streamGrant.session.id)
+      ?.revoked_at,
+    "number",
+  );
+
+  await assert.rejects(fetch(htmlGrant.entryUrl));
+  await assert.rejects(fetch(streamGrant.entryUrl));
+  await assert.rejects(fetch(fileUrl, { headers: fileHeaders }));
+  await assert.rejects(rpc(admin, "preview.bridgeAction", envelope(htmlGrant)), /forbidden/);
+
+  // Another open connection on the same device session keeps its preview intact.
+  const keepRes = await fetch(keepGrant.entryUrl);
+  assert.equal(keepRes.status, 200);
+  assert.equal(await keepRes.text(), "<h1>live</h1>");
+  assert.equal(
+    host.db.prepare("SELECT revoked_at FROM preview_sessions WHERE id=?").get(keepGrant.session.id)?.revoked_at,
+    null,
+  );
+});
+
+test("disconnecting while preview creation is awaiting listen leaves no active server or DB row", async (t) => {
+  const { host, create } = await setup(t);
+  const ref = await create(html("<h1>race</h1>"));
+  const auth = new LocalAuth(newSecret(), Date.now, host.db);
+  const device = auth.createSession();
+  const owner = auth.device(device.sessionId, device.authVersion)!;
+  const identity = { environmentId: host.environmentId, hostInstanceId: host.hostInstanceId, mode: "hosted" as const };
+  const openConnections = new Set(["conn-race", "conn-closing", "conn-file"]);
+
+  type ObservedServer = { server: Server; port: number | null; closed: Promise<unknown> };
+  const observed: ObservedServer[] = [];
+  const spyCreateServer: NonNullable<PreviewServerOptions["createServer"]> = (listener) => {
+    const server = createServer(listener);
+    const record: ObservedServer = { server, port: null, closed: once(server, "close") };
+    server.once("listening", () => {
+      const addr = server.address();
+      if (addr && typeof addr !== "string") record.port = addr.port;
+    });
+    observed.push(record);
+    return server;
+  };
+  const sessionRowCount = () =>
+    Number(
+      host.db.prepare("SELECT COUNT(*) AS count FROM preview_sessions WHERE artifact_id=?").get(ref.artifactId)
+        ?.count ?? 0,
+    );
+
+  const previews = new PreviewServer(host.db, auth, identity, host.resources, {
+    isConnectionOpen: (connectionId) => openConnections.has(connectionId),
+    createServer: spyCreateServer,
+  });
+  t.after(() => previews.close());
+
+  // 1. Both isConnectionOpen -> false and revokeConnection fire before `listening` completes.
+  const raceCreate = previews.create({ artifactId: ref.artifactId, revisionId: ref.revisionId }, owner, "conn-race");
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0]!.server.listening, false);
+  openConnections.delete("conn-race");
+  previews.revokeConnection("conn-race");
+  await assert.rejects(raceCreate, /client disconnected/);
+  await observed[0]!.closed;
+  assert.equal(observed[0]!.server.listening, false);
+  assert.notEqual(observed[0]!.port, null);
+  await assert.rejects(fetch(`http://127.0.0.1:${observed[0]!.port}/`));
+  assert.equal(sessionRowCount(), 0);
+
+  // 2. Socket transitions out of OPEN before `listening` completes (even before `close` fires revokeConnection).
+  const closingCreate = previews.create(
+    { artifactId: ref.artifactId, revisionId: ref.revisionId },
+    owner,
+    "conn-closing",
+  );
+  assert.equal(observed.length, 2);
+  assert.equal(observed[1]!.server.listening, false);
+  openConnections.delete("conn-closing");
+  await assert.rejects(closingCreate, /client disconnected/);
+  await observed[1]!.closed;
+  assert.equal(observed[1]!.server.listening, false);
+  assert.equal(sessionRowCount(), 0);
+
+  // 3. Standalone PreviewServer without isConnectionOpen still closes pending servers on revokeConnection.
+  const standalone = new PreviewServer(host.db, auth, identity, host.resources, {
+    createServer: spyCreateServer,
+  });
+  t.after(() => standalone.close());
+  const standaloneCreate = standalone.create(
+    { artifactId: ref.artifactId, revisionId: ref.revisionId },
+    owner,
+    "conn-standalone",
+  );
+  assert.equal(observed.length, 3);
+  assert.equal(observed[2]!.server.listening, false);
+  standalone.revokeConnection("conn-standalone");
+  await assert.rejects(standaloneCreate, /client disconnected/);
+  await observed[2]!.closed;
+  assert.equal(observed[2]!.server.listening, false);
+  assert.equal(sessionRowCount(), 0);
+
+  // 4. Connection already closed before create() starts never binds a server at all.
+  await assert.rejects(
+    previews.create({ artifactId: ref.artifactId, revisionId: ref.revisionId }, owner, "conn-gone"),
+    /client disconnected/,
+  );
+  assert.equal(observed.length, 3);
+  assert.equal(sessionRowCount(), 0);
+
+  // 5. File preview creation also closes its temporary server on pre-listening disconnect.
+  const dir = makeTempDir("suco-preview-race-file-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "sample.txt");
+  writeFileSync(filePath, "hello");
+  const info = statSync(filePath, { bigint: true });
+  const file = selectedFile(realpathSync.native(filePath), String(info.dev), String(info.ino), [host.resources.root]);
+  const raceFile = previews.openFile(file, "t", owner, "conn-file");
+  assert.equal(observed.length, 4);
+  assert.equal(observed[3]!.server.listening, false);
+  openConnections.delete("conn-file");
+  previews.revokeConnection("conn-file");
+  await assert.rejects(raceFile, /client disconnected/);
+  await observed[3]!.closed;
+  assert.equal(observed[3]!.server.listening, false);
+  assert.notEqual(observed[3]!.port, null);
+  await assert.rejects(fetch(`http://127.0.0.1:${observed[3]!.port}/`));
 });

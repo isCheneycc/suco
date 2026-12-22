@@ -34,6 +34,7 @@ import type { LiveMessage, SessionManager } from "../sessions/manager.ts";
 import { ViewAuthorizer, Forbidden } from "./view.ts";
 import type { LocalAuth } from "./auth.ts";
 import { isTrustedRequest } from "./http.ts";
+import type { PreviewServer } from "./previewServer.ts";
 import { InvalidRequest, type RpcCallContext, type RpcHandlers } from "./rpc.ts";
 
 export interface WsGatewayOptions {
@@ -44,6 +45,7 @@ export interface WsGatewayOptions {
   orchestrator: Orchestrator;
   providers: ProviderRegistry;
   sessions: SessionManager;
+  previews?: Pick<PreviewServer, "revokeConnection">;
   handlers: RpcHandlers;
   log: Log;
   /** A subscriber further behind than this many events gets a snapshot instead of a replay. */
@@ -79,7 +81,7 @@ class FrameTooLarge extends Error {}
 export class WsGateway {
   readonly #options: WsGatewayOptions;
   readonly #wss: WebSocketServer;
-  readonly #connections = new Set<Connection>();
+  readonly #connections = new Map<string, Connection>();
   readonly #replayLimit: number;
   readonly #checkpointTimer: NodeJS.Timeout;
   readonly #unsubscribeAuth: () => void;
@@ -96,7 +98,7 @@ export class WsGateway {
     this.#wss = new WebSocketServer({ noServer: true, maxPayload: MAX_CLIENT_FRAME_BYTES });
     options.server.on("upgrade", this.#onUpgrade);
     this.#unsubscribeAuth = options.auth.onInvalidated((id) => {
-      for (const c of this.#connections) if (c.view.session.sessionId === id) this.#expire(c, true);
+      for (const c of this.#connections.values()) if (c.view.session.sessionId === id) this.#expire(c, true);
     });
     // A fixed cadence even when idle prevents a restricted view from counting hidden commits.
     this.#checkpointTimer = setInterval(() => this.#checkpoint(), 1000);
@@ -105,6 +107,11 @@ export class WsGateway {
     this.#unsubscribe = options.orchestrator.onCommitted((events) => this.#broadcast(events));
     this.#unsubscribeProviders = options.providers.onChange(() => this.#broadcastProviders());
     this.#unsubscribeLive = options.sessions.onLive((message) => this.#broadcastLive(message));
+  }
+
+  isConnectionOpen(connectionId: string): boolean {
+    const connection = this.#connections.get(connectionId);
+    return connection !== undefined && connection.ws.readyState === WebSocket.OPEN;
   }
 
   close(): void {
@@ -116,7 +123,7 @@ export class WsGateway {
     this.#unsubscribeLive();
 
     this.#options.server.off("upgrade", this.#onUpgrade);
-    for (const c of this.#connections) c.ws.close(CloseCode.shuttingDown, "host shutting down");
+    for (const c of this.#connections.values()) c.ws.close(CloseCode.shuttingDown, "host shutting down");
     this.#wss.close();
   }
 
@@ -172,7 +179,7 @@ export class WsGateway {
       watchesLive: false,
       gitWatches: new Map(),
     };
-    this.#connections.add(connection);
+    this.#connections.set(connection.id, connection);
     ws.on("message", (data, isBinary) => {
       if (isBinary) return this.#sendError(connection, { code: "bad_message", message: "binary frames are not used" });
       this.#onMessage(connection, String(data));
@@ -180,9 +187,10 @@ export class WsGateway {
     ws.on("close", () => {
       clearTimeout(connection.expiryTimer);
       this.#stopGit(connection);
-      this.#connections.delete(connection);
+      this.#connections.delete(connection.id);
       this.#options.providers.disconnectSetup(connection.id);
       this.#options.sessions.onClientDisconnected(connection.id);
+      this.#options.previews?.revokeConnection(connection.id);
     });
     ws.on("error", (error) => this.#options.log("ws error", error));
   }
@@ -548,7 +556,7 @@ export class WsGateway {
 
   #broadcastProviders(): void {
     let snapshots: ReturnType<ProviderRegistry["snapshots"]> | null = null;
-    for (const connection of this.#connections) {
+    for (const connection of this.#connections.values()) {
       if (!connection.watchesProviders || !this.#sessionAlive(connection) || !this.#canRead(connection)) continue;
       snapshots ??= this.#options.providers.snapshots();
       this.#sendOrClose(connection, { type: "providers", snapshots });
@@ -563,7 +571,7 @@ export class WsGateway {
   #broadcastLive(message: LiveMessage): void {
     if (message.type === "live.delta") {
       let hasWatcher = false;
-      for (const connection of this.#connections) {
+      for (const connection of this.#connections.values()) {
         if (connection.watchesLive) {
           hasWatcher = true;
           break;
@@ -578,7 +586,7 @@ export class WsGateway {
   }
 
   #sendLive(message: LiveMessage): void {
-    for (const connection of this.#connections) {
+    for (const connection of this.#connections.values()) {
       if (!connection.watchesLive || !this.#sessionAlive(connection) || !this.#canRead(connection)) continue;
       this.#sendOrClose(connection, message);
     }
@@ -586,6 +594,7 @@ export class WsGateway {
 
   #expire(connection: Connection, revoked = false): void {
     this.#options.providers.disconnectSetup(connection.id);
+    this.#options.previews?.revokeConnection(connection.id);
     this.#stopGit(connection);
     connection.watchesProviders = false;
     connection.watchesLive = false;
@@ -595,7 +604,7 @@ export class WsGateway {
   }
 
   #checkpoint(): void {
-    for (const connection of this.#connections) {
+    for (const connection of this.#connections.values()) {
       if (!connection.orchestrationCursor || !connection.view.excludedType) continue;
       this.#guardStream(connection, "orchestration", () => {
         if (!this.#sessionAlive(connection) || !this.#canRead(connection)) return;
@@ -609,7 +618,7 @@ export class WsGateway {
   #broadcast(events: readonly OrchestrationEvent[]): void {
     // Keep streaming deltas strictly ordered before any persisted orchestration commit (e.g. item.recorded, turn.completed).
     this.#liveDeltas.flush();
-    for (const connection of this.#connections) {
+    for (const connection of this.#connections.values()) {
       if (connection.gitWatches.size)
         for (const event of events) {
           if (event.type !== "thread.deleted") continue;

@@ -92,6 +92,16 @@ const types = new Set([
 ]);
 const media = (mime: string) => mime.split(";", 1)[0]!.trim().toLowerCase();
 
+type Pending = {
+  server: Server;
+  connectionId: string;
+  disconnected: boolean;
+};
+export interface PreviewServerOptions {
+  isConnectionOpen?: (connectionId: string) => boolean;
+  createServer?: (listener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
+}
+
 // A port belongs to exactly one live revision. Even two untrusted previews with identical paths
 // cannot share script origins, storage or a URL namespace. No control routes or upgrade handler.
 export class PreviewServer {
@@ -99,15 +109,19 @@ export class PreviewServer {
   readonly #auth: LocalAuth;
   readonly #host: HostIdentity;
   readonly #store: ResourceStore;
+  readonly #isConnectionOpen?: (connectionId: string) => boolean;
+  readonly #createServer: (listener: (req: IncomingMessage, res: ServerResponse) => void) => Server;
   readonly #active = new Map<string, Active>();
-  readonly #pending = new Set<Server>();
+  readonly #pending = new Set<Pending>();
   readonly #off: () => void;
   #closed = false;
-  constructor(db: Database, auth: LocalAuth, host: HostIdentity, store: ResourceStore) {
+  constructor(db: Database, auth: LocalAuth, host: HostIdentity, store: ResourceStore, options?: PreviewServerOptions) {
     this.#db = db;
     this.#auth = auth;
     this.#host = host;
     this.#store = store;
+    this.#isConnectionOpen = options?.isConnectionOpen;
+    this.#createServer = options?.createServer ?? createServer;
     db.prepare("UPDATE preview_sessions SET revoked_at=? WHERE revoked_at IS NULL AND host_instance_id<>?").run(
       auth.now(),
       host.hostInstanceId,
@@ -224,14 +238,19 @@ export class PreviewServer {
   ): Promise<T> {
     this.#auth.authorize(view, ["read"]);
     if (this.#closed || this.#active.size + this.#pending.size >= 128) throw new Forbidden("preview unavailable");
+    if (this.#isConnectionOpen && !this.#isConnectionOpen(connectionId)) throw new Forbidden("client disconnected");
     const id = randomUUID();
-    const server = createServer((req, res) => this.#serve(id, req, res));
+    const server = this.#createServer((req, res) => this.#serve(id, req, res));
     server.on("upgrade", (_req, socket) => socket.destroy());
-    this.#pending.add(server);
+    const pending: Pending = { server, connectionId, disconnected: false };
+    this.#pending.add(pending);
     try {
       server.listen(0, "127.0.0.1");
       await once(server, "listening");
       if (this.#closed) throw new Forbidden("host closed");
+      if (pending.disconnected || (this.#isConnectionOpen && !this.#isConnectionOpen(connectionId))) {
+        throw new Forbidden("client disconnected");
+      }
       const addr = server.address();
       if (!addr || typeof addr === "string") throw new Error("preview bind failed");
       const origin = "http://127.0.0.1:" + addr.port;
@@ -275,16 +294,17 @@ export class PreviewServer {
         throw error;
       }
     } catch (error) {
-      server.close();
+      if (server.listening) server.close();
       server.closeAllConnections();
       throw error;
     } finally {
-      this.#pending.delete(server);
+      this.#pending.delete(pending);
     }
   }
   #valid(entry: Active) {
     const { session: s, authVersion } = entry;
     if (this.#closed || this.#active.get(s.id) !== entry || s.expiresAt <= this.#auth.now()) return false;
+    if (this.#isConnectionOpen && !this.#isConnectionOpen(entry.connectionId)) return false;
     const view = this.#auth.device(s.sessionId, authVersion);
     if (!view?.allows("read")) return false;
     if (entry.file) return (!entry.parent || this.#active.has(entry.parent)) && entry.file.valid();
@@ -326,10 +346,18 @@ export class PreviewServer {
       throw new Forbidden("not preview owner");
     this.#end(entry);
   }
+  revokeConnection(connectionId: string): void {
+    for (const pending of this.#pending) {
+      if (pending.connectionId === connectionId) pending.disconnected = true;
+    }
+    for (const entry of this.#active.values()) {
+      if (entry.connectionId === connectionId) this.#end(entry);
+    }
+  }
   #end(entry: Active) {
-    this.#active.delete(entry.session.id);
+    if (!this.#active.delete(entry.session.id)) return;
     clearTimeout(entry.timer);
-    entry.server.close();
+    if (entry.server.listening) entry.server.close();
     entry.server.closeAllConnections();
     if (entry.file) {
       if (entry.picked)
@@ -345,7 +373,10 @@ export class PreviewServer {
     this.#closed = true;
     this.#off();
     for (const entry of this.#active.values()) this.#end(entry);
-    for (const server of this.#pending) server.closeAllConnections();
+    for (const pending of this.#pending) {
+      pending.disconnected = true;
+      pending.server.closeAllConnections();
+    }
   }
   #serve(id: string, req: IncomingMessage, res: ServerResponse) {
     const entry = this.#active.get(id);
