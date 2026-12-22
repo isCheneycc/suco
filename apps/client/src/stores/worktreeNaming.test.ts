@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { consumeWorktreeCommand, type DocNode } from "../features/session/composerText.ts";
+import { consumeWorktreeCommand, type DocNode } from "./composerText.ts";
 import { suggestedSlug, validSlug } from "./worktreeNaming.ts";
 import { thread } from "./testFixtures.ts";
 import { acceptsFirstDraft, createWorktreeIntent } from "./worktrees.ts";

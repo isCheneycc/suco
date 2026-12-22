@@ -1,4 +1,4 @@
-import { formatFileTargetPath } from "../features/session/fileLinks.ts";
+import { formatFileTargetPath } from "./fileLinks.ts";
 import { relativePosixPath, resolveEditorPath, workspaceAbsolutePath } from "./filePaths.ts";
 import { tr } from "./i18n.ts";
 

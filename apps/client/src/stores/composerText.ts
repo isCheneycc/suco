@@ -17,8 +17,8 @@ import {
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
 import { fuzzyFilter, fuzzyScore } from "@suco/shared";
-import type { FavoriteModel } from "../../stores/favoriteModels.ts";
-import { tr } from "../../stores/i18n.ts";
+import type { FavoriteModel } from "./favoriteModels.ts";
+import { tr } from "./i18n.ts";
 import { withoutProvider } from "./mentions.ts";
 
 /**

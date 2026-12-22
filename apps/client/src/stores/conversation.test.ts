@@ -694,7 +694,7 @@ test("R3-2 & R4-1: folded code blocks inside blockquotes and list items hide lin
 });
 
 test("R5-1: blockquote JS fence with backtick path keeps identical codeBlockKey after linkFilePaths", async () => {
-  const { linkFilePaths } = await import("../features/session/fileLinks.ts");
+  const { linkFilePaths } = await import("./fileLinks.ts");
   const lines = Array.from({ length: CODE_FOLD_LINES + 2 }, (_, i) =>
     i === 0
       ? "const p = `src/app.ts`;"

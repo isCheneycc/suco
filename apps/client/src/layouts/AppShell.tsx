@@ -36,8 +36,10 @@ import { UpdateDialog } from "../features/updates/UpdateDialog.tsx";
 import { OnboardingDialog, onboardingOpen } from "../features/onboarding/OnboardingDialog.tsx";
 import { bindShortcuts, withShortcut } from "../platform/shortcuts.ts";
 import { controlsInset } from "../platform/windowControls.ts";
+import { memoryPressure } from "../platform/memoryMonitor.ts";
 import { ModalMark, modalOpen } from "../platform/modals.ts";
 import { contentVisible } from "../platform/visibility.ts";
+import { effectiveSlotIdleMs } from "../stores/memoryGovernor.ts";
 import { createRetainedSlotHost } from "../stores/retainedSlot.ts";
 import {
   canReleaseHiddenSession,
@@ -194,15 +196,22 @@ export function AppShell() {
     if (view.kind === "thread" && orchestrationSync().loaded && !orchestration().threads.has(view.threadId)) openHome();
   });
 
-  // Unmount the hidden session shell after sitting on Home / Archived for `HOME_HIDDEN_SESSION_IDLE_MS`,
+  // Unmount the hidden session shell after sitting on Home / Archived for the pressure-scaled idle timeout,
   // deferring while any registered guard (e.g. in-flight send, stash RPC, or IME composition) is busy.
+  let hiddenSessionSince: number | null = null;
   effect(() => {
-    if (sessionShown()) {
+    const shown = sessionShown();
+    if (shown) {
+      hiddenSessionSince = null;
       if (untracked(hiddenSessionReleased)) untracked(() => hiddenSessionReleased.set(false));
       return;
     }
+    const level = memoryPressure();
     scheduleConversationPrune();
     if (!untracked(sessionThread)) return;
+    hiddenSessionSince ??= Date.now();
+    const idleMs = effectiveSlotIdleMs(HOME_HIDDEN_SESSION_IDLE_MS, level);
+    const remaining = Math.max(0, hiddenSessionSince + idleMs - Date.now());
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tryRelease = () => {
       timer = undefined;
@@ -214,7 +223,7 @@ export function AppShell() {
       }
       timer = setTimeout(tryRelease, HIDDEN_SESSION_RECHECK_MS);
     };
-    timer = setTimeout(tryRelease, HOME_HIDDEN_SESSION_IDLE_MS);
+    timer = setTimeout(tryRelease, remaining);
     cleanup(() => {
       if (timer !== undefined) clearTimeout(timer);
     });

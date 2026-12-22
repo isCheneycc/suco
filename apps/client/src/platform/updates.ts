@@ -11,7 +11,7 @@ import {
   installOnQuit,
   shellInfo,
 } from "nsh/updater";
-import { onboardingOpen } from "../features/onboarding/actions.ts";
+import { onboardingOpen } from "../stores/onboardingState.ts";
 import {
   cachedNotesForVersion,
   createUpdatePrefsPersistence,

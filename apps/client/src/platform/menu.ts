@@ -2,12 +2,9 @@
 // under File, and the standard Edit and Window roles so custom menus do not drop platform editing or window keys.
 import { effect, untracked } from "nsh";
 import { Menu, Window } from "nsh/desktop";
-import { onboardingOpen } from "../features/onboarding/actions.ts";
-import { openPalette } from "../features/palette/actions.ts";
-import { openAddProject } from "../features/projects/actions.ts";
-import { openSettings } from "../features/settings/actions.ts";
-import { openNewGroup } from "../features/threads/actions.ts";
-import { openHome, windowOpen } from "../stores/ui.ts";
+import { dispatchCommand } from "../stores/commandBus.ts";
+import { onboardingOpen } from "../stores/onboardingState.ts";
+import { windowOpen } from "../stores/ui.ts";
 import { t } from "./i18n.ts";
 import { recordingShortcut, shortcuts } from "./shortcuts.ts";
 import { checkForUpdatesNow, openReleaseNotes, updatesConfigured } from "./updates.ts";
@@ -66,7 +63,7 @@ export function startApplicationMenu(): void {
             label: t("menu.settings"),
             disabled: onboarding,
             ...(settingsShortcut ? { shortcut: settingsShortcut } : {}),
-            onSelect: runWhenReady(() => openSettings()),
+            onSelect: runWhenReady(() => dispatchCommand("openSettings")),
           },
           { type: "separator" },
           { role: "hide" },
@@ -83,12 +80,24 @@ export function startApplicationMenu(): void {
             label: t("menu.newSession"),
             disabled: onboarding,
             ...(newChatShortcut ? { shortcut: newChatShortcut } : {}),
-            onSelect: runWhenReady(openHome),
+            onSelect: runWhenReady(() => dispatchCommand("newChat")),
           },
-          { label: t("menu.commandPalette"), disabled: onboarding, onSelect: runWhenReady(openPalette) },
+          {
+            label: t("menu.commandPalette"),
+            disabled: onboarding,
+            onSelect: runWhenReady(() => dispatchCommand("openPalette")),
+          },
           { type: "separator" },
-          { label: t("menu.addProject"), disabled: onboarding, onSelect: runWhenReady(() => openAddProject()) },
-          { label: t("menu.newGroup"), disabled: onboarding, onSelect: runWhenReady(() => openNewGroup()) },
+          {
+            label: t("menu.addProject"),
+            disabled: onboarding,
+            onSelect: runWhenReady(() => dispatchCommand("openAddProject")),
+          },
+          {
+            label: t("menu.newGroup"),
+            disabled: onboarding,
+            onSelect: runWhenReady(() => dispatchCommand("openNewGroup")),
+          },
           { type: "separator" },
           { role: "close" },
         ],

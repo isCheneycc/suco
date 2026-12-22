@@ -18,24 +18,20 @@ import {
 } from "../../components/index.ts";
 import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { speedIconFor } from "./SpeedControl.tsx";
-import {
-  taskSelection,
-  childWasMade,
-  taskElapsedMs,
-  taskErrorProvider,
-  taskSummaryBinding,
-} from "../../stores/delegations.ts";
+import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryBinding } from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
-import { modelDisplayName } from "../../stores/modelNames.ts";
-import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
+import { modelLabelOf, modelName, taskModel, taskModelLabel } from "../../stores/modelNames.ts";
+import { providerAccent } from "../../stores/providerMeta.ts";
 import { fontSmoothingClass } from "../../stores/ui.ts";
 import { openDelegation } from "../side/side.ts";
 import { cancelTask } from "./actions.ts";
-import { Markdown } from "./Message.tsx";
+import { Markdown } from "../markdown/index.ts";
 import { isDelegationExpanded, setToggled } from "./expanded.ts";
 import { t, tp } from "../../platform/i18n.ts";
+
+export { modelLabelOf, modelName, taskModel, taskModelLabel };
 
 export const TASK_STATUS: Record<Task["status"], { readonly label: string; tone: TagTone }> = {
   pending_approval: {
@@ -82,23 +78,6 @@ export const TASK_STATUS: Record<Task["status"], { readonly label: string; tone:
   },
 };
 
-/** A model's name as its provider lists it (remembered from an earlier start until the catalog comes; its id when
- * neither has it). */
-export function modelLabelOf(selection: ModelSelection): string {
-  return modelDisplayName(selection);
-}
-
-/** A model's name after its provider's. */
-export function modelName(selection: ModelSelection): string {
-  return `${providerDisplayName(selection.provider, providers())} ${modelLabelOf(selection)}`;
-}
-
-/** The task's model, after its provider. */
-export function taskModelLabel(task: Task): string {
-  return modelName(taskModel(task));
-}
-
-export const taskModel = (task: Task) => taskSelection(orchestration(), task);
 export function TaskSpeed(props: { selection: ModelSelection }) {
   const selection = () => props.selection;
   const icon = () => speedIconFor(selection().speed ?? "");
@@ -239,7 +218,7 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
           <BaseButton
             accessibilityLabel={folded() ? t("delegationBlock.expandBlock") : t("delegationBlock.collapseBlock")}
             expanded={!folded()}
-            onPress={() => setToggled(`delegation:${task().id}`, !folded())}
+            onPress={() => setToggled(`delegation:${task().id}`, !folded(), task().requesterThreadId)}
             class="group absolute right-3.5 top-2.5 h-6 w-6 items-center justify-center rounded-md corner-squircle hover:bg-accent"
           >
             <Chevron open={!folded()} size={12} tint="text-faint group-hover:text-foreground" />

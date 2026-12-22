@@ -5,7 +5,7 @@
 // Pure (no NSH imports) so node:test covers every transition, LRU eviction, lossless undo, CAS send reset,
 // live catalog reconciliation, and storage write-protection rule.
 import { ModelSelection, PermissionMode, type ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
-import { visibleCyberPrograms } from "../features/session/effortPalette.ts";
+import { visibleCyberPrograms } from "./effortPalette.ts";
 import {
   CLIENT_STORAGE,
   formatStorageBlockedReason,

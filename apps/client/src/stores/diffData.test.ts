@@ -122,3 +122,67 @@ test("enforces byte budget on cached diffs and bypasses caching oversized diffs 
   await h3;
   assert.equal(reads, beforeHuge + 2);
 });
+
+test("forgetThread and pressure trim evict targeted or excess diffs without breaking healthy entries", async () => {
+  let reads = 0;
+  const data = createDiffData(
+    {
+      change: async () => null,
+      diff: async (q) => ({ path: q.path, patch: `${++reads}:${"a".repeat(200)}`, truncated: false, binary: false }),
+    },
+    { maxDiffEntries: 4, maxDiffBytes: 4_000, maxSingleDiffBytes: 2_000 },
+  );
+
+  const t1a = data.diff({ ...query, threadId: "t1", path: "a.ts" });
+  const t2a = data.diff({ ...query, threadId: "t2", path: "a.ts" });
+  const t2b = data.diff({ ...query, threadId: "t2", path: "b.ts" });
+  await Promise.all([t1a, t2a, t2b]);
+  assert.ok(data.estimatedBytes() > 0);
+
+  // forgetThread removes only t1 entries, preserving t2.
+  data.forgetThread("t1");
+  assert.notEqual(data.diff({ ...query, threadId: "t1", path: "a.ts" }), t1a);
+  assert.equal(data.diff({ ...query, threadId: "t2", path: "a.ts" }), t2a);
+  assert.equal(data.diff({ ...query, threadId: "t2", path: "b.ts" }), t2b);
+
+  // trim("high") halves capacity (4 -> 2), evicting oldest while keeping newest.
+  data.trim("high");
+  assert.equal(data.diff({ ...query, threadId: "t2", path: "b.ts" }), t2b);
+
+  // trim("critical") clears all settled diffs.
+  data.trim("critical");
+  assert.equal(data.estimatedBytes(), 0);
+  assert.notEqual(data.diff({ ...query, threadId: "t2", path: "b.ts" }), t2b);
+});
+
+test("forgetThread cancels in-flight diff caching so late resolution cannot pollute settledDiffs or supersede retries", async () => {
+  let resolveStale!: (value: { path: string; patch: string; truncated: boolean; binary: boolean }) => void;
+  let calls = 0;
+  const data = createDiffData({
+    change: async () => null,
+    diff: (q) => {
+      calls++;
+      if (calls === 1) {
+        return new Promise((resolve) => {
+          resolveStale = resolve;
+        });
+      }
+      return Promise.resolve({ path: q.path, patch: `fresh-${calls}`, truncated: false, binary: false });
+    },
+  });
+
+  const stale = data.diff({ ...query, threadId: "t1", path: "race.ts" });
+  // Thread deleted while diff read is still in flight.
+  data.forgetThread("t1");
+
+  // Late resolution of the stale promise must NOT populate settledDiffs.
+  resolveStale({ path: "race.ts", patch: "stale", truncated: false, binary: false });
+  assert.equal((await stale).patch, "stale");
+  assert.equal(data.estimatedBytes(), 0);
+
+  // Subsequent request for the same key issues a fresh read instead of returning the stale promise.
+  const fresh = data.diff({ ...query, threadId: "t1", path: "race.ts" });
+  assert.notEqual(fresh, stale);
+  assert.equal((await fresh).patch, "fresh-2");
+  assert.equal(calls, 2);
+});

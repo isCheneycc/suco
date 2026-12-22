@@ -60,14 +60,8 @@ import {
   retryConversation,
   trimConversation,
 } from "../../stores/conversations.ts";
-import {
-  deviceCache,
-  liveItemsOf,
-  onOrchestrationEvent,
-  onOrchestrationReset,
-  watchLive,
-  orchestration,
-} from "../../stores/host.ts";
+import { liveItemsOf, watchLive, orchestration } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { registerMainList } from "./listActivity.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { locateStep } from "../../stores/delegations.ts";
@@ -97,16 +91,9 @@ import {
   setToolsExpanded,
 } from "./expanded.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
-import {
-  AssistantRow,
-  cachedMarkdownDocument,
-  hasCachedMarkdownDocument,
-  invalidateFileMenu,
-  ItemRow,
-  LiveRow,
-  Reasoning,
-  TurnEnd,
-} from "./Message.tsx";
+import { cachedMarkdownDocument, hasCachedMarkdownDocument } from "../markdown/index.ts";
+import { invalidateFileMenu } from "../workbench/fileMenu.ts";
+import { AssistantRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
 import { ToolGroup } from "./ToolGroup.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
@@ -254,7 +241,7 @@ function Row(props: {
           }
           case "reasoning": {
             const r = keepWhile(row, reasoningRowOf);
-            return <Reasoning id={r().id} text={r().text} streaming={r().streaming} />;
+            return <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />;
           }
           case "user": {
             const r = keepWhile(row, (value) => {
@@ -386,6 +373,7 @@ function Row(props: {
             const r = keepWhile(row, (value) => rowOf(value, "checklistSnapshot"));
             return (
               <ChecklistSnapshotRow
+                threadId={props.threadId}
                 turnId={r().turnId}
                 summary={r().summary}
                 failedLabel={r().failedLabel}
@@ -530,10 +518,16 @@ function GuestHeader(props: { turn: Turn }) {
 }
 
 const rowCache = createMessageRowCache();
-onOrchestrationReset(rowCache.clear);
-deviceCache.onClear(rowCache.clear);
-onOrchestrationEvent((event) => {
-  if (event.type === "thread.deleted") rowCache.forget(event.payload.threadId);
+registerManagedCache({
+  name: "session.messageRows",
+  estimatedBytes: () => rowCache.size() * 64 * 1024,
+  onThreadDeleted: (threadId) => rowCache.forget(threadId),
+  onReset: rowCache.clear,
+  onClear: rowCache.clear,
+  trim(level) {
+    if (level === "critical") rowCache.trim(1);
+    else if (level === "high") rowCache.trim(2);
+  },
 });
 onConversationInvalidated(({ evicted, trimmed }) => {
   for (const id of evicted) rowCache.forget(id);
@@ -924,16 +918,19 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
         if (locatedTaskId !== null && matched.delegations.some((entry) => entry.task.id === locatedTaskId)) {
           const ordered = orderEpisodeDelegations(matched.delegations);
           const pos = ordered.findIndex((entry) => entry.task.id === locatedTaskId);
-          if (pos >= EPISODE_DELEGATION_PREVIEW_LIMIT) setEpisodeDelegationsOpen(matched.groupId, true);
+          if (pos >= EPISODE_DELEGATION_PREVIEW_LIMIT) {
+            setEpisodeDelegationsOpen(matched.groupId, true, props.threadId);
+          }
           delegationHighlightId = locatedTaskId;
         }
       } else if (matched.kind === "episode") {
-        setEpisodeOpen(matched.episodeId, true);
+        setEpisodeOpen(matched.episodeId, true, props.threadId);
         revealInEpisode = key !== matched.key;
       } else if (matched.kind === "tools") {
         setToolsExpanded(
           matched.rows.map((r) => r.key),
           true,
+          props.threadId,
         );
       }
       highlighted.set(delegationHighlightId === null ? matched.key : null);

@@ -1,5 +1,6 @@
 import { cleanup, computed, effect, type JSX, signal, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
+import { memoryPressure } from "../../platform/memoryMonitor.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import {
   addProtectedConversations,
@@ -8,6 +9,7 @@ import {
   scheduleConversationPrune,
 } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
+import { slotIdleScaleForPressure } from "../../stores/memoryGovernor.ts";
 import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
 import { HIDDEN_SESSION_RECHECK_MS, isSessionBusy, onSessionBusyChange } from "../../stores/sessionLifecycle.ts";
 import { conversationId } from "../../stores/workbench.ts";
@@ -89,6 +91,7 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
     expiryTick();
     pruneTick();
     busyTick();
+    const idleScale = slotIdleScaleForPressure(memoryPressure());
     const visible = parentVisible();
     const owner = props.thread.id;
     const stack = workbenchOf(owner);
@@ -118,6 +121,7 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
       },
       {
         now: Date.now(),
+        idleScale,
         isBusy: isWorkbenchSlotBusy,
         allowBusyOverflow: true,
         resolvedKind: getWorkbenchTabKind,
@@ -160,8 +164,10 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
   effect(() => {
     busyTick();
     expiryTick();
+    const idleScale = slotIdleScaleForPressure(memoryPressure());
     const current = slots();
     const deadline = nextWorkbenchSlotExpiryAt(current, {
+      idleScale,
       isBusy: isWorkbenchSlotBusy,
       resolvedKind: getWorkbenchTabKind,
       retainSlot: (slot) => {

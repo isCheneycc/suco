@@ -25,7 +25,7 @@ import { APP_VERSION } from "../../platform/version.ts";
 import type { UpdateStage } from "../../services/updateFlow.ts";
 import { orchestration } from "../../stores/host.ts";
 import { fontSmoothingClass } from "../../stores/ui.ts";
-import { cachedMarkdownDocument, markdownClasses, pressLink, webLinkContextMenu } from "../session/Message.tsx";
+import { cachedMarkdownDocument, markdownClasses, pressLink, webLinkContextMenu } from "../markdown/index.ts";
 
 const MB = 1024 * 1024;
 const mb = (bytes: number) => (bytes / MB).toFixed(1);

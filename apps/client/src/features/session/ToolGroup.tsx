@@ -33,7 +33,7 @@ export function ToolGroup(props: { rows: readonly Row[]; summary: string; outcom
       <BaseButton
         accessibilityLabel={[props.summary, ...outcomes().map((o) => o.text)].join(t("checklist.listJoiner"))}
         expanded={open()}
-        onPress={() => setToolsExpanded(rowKeys(props.rows), !open())}
+        onPress={() => setToolsExpanded(rowKeys(props.rows), !open(), props.rows[0]?.item.threadId)}
         class="group h-7 max-w-full flex-row items-center gap-1.5 self-start"
       >
         <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" />

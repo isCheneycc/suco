@@ -1,6 +1,6 @@
 // NSH renders copy/cut from a static schema. Bind each trusted tag as it enters the editor, before
 // it can be copied. Only the opaque reference and the visible fields travel through HTML.
-import { type DocNode, type DocSlice, TAG_NODE } from "./composerText.ts";
+import { type DocNode, type DocSlice, TAG_NODE } from "../../stores/composerText.ts";
 
 type Attrs = Record<string, unknown>;
 const MAX_REFERENCES = 4096;

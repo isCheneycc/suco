@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { ModelInfo, ModelSelection, ProviderSnapshot } from "@suco/protocol";
-import type { DocNode } from "../features/session/composerText.ts";
+import type { DocNode } from "./composerText.ts";
 import {
   createDraftPersistence,
   type DraftStorage,

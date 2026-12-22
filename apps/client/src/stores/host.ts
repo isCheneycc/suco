@@ -11,6 +11,7 @@ import type {
   UnknownEvent,
 } from "@suco/protocol/client";
 import { DeviceCache } from "../services/streams.ts";
+import { notifyClear, notifyReset, notifyThreadDeleted } from "./memoryGovernor.ts";
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";
 import { applyEventWithChange, EMPTY_STATE, fromSnapshot, type OrchestrationState } from "./orchestrationState.ts";
@@ -170,6 +171,7 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
   }
   if (changed) orchestration.set(state);
   for (const listener of eventListeners) listener(event);
+  if (event.type === "thread.deleted") notifyThreadDeleted(event.payload.threadId);
 }
 
 export const deviceCache = new DeviceCache();
@@ -179,6 +181,7 @@ deviceCache.onClear(() => {
   liveFlush = null;
   touched.clear();
   liveVersions.clear();
+  notifyClear();
 });
 
 export const streamHandlers: StreamHandlers = {
@@ -201,6 +204,7 @@ export const streamHandlers: StreamHandlers = {
           generation: untracked(orchestrationSync).generation + 1,
         });
         for (const listener of resetListeners) listener();
+        notifyReset();
       });
     },
     reset(snapshot, cursor) {
@@ -221,6 +225,7 @@ export const streamHandlers: StreamHandlers = {
           generation: sync.generation + 1,
         });
         for (const listener of resetListeners) listener();
+        notifyReset(new Set(state.threads.keys()));
       });
     },
     apply(events, cursor) {

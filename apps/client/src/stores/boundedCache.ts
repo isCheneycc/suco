@@ -170,6 +170,32 @@ export class CharBudgetLruCache<V> {
     return true;
   }
 
+  deleteWhere(predicate: (key: string) => boolean): number {
+    let removed = 0;
+    for (const [key, entry] of this.#entries) {
+      if (!predicate(key)) continue;
+      this.#entries.delete(key);
+      this.#totalChars -= entry.chars;
+      removed++;
+    }
+    return removed;
+  }
+
+  trimTo(maxEntries: number, maxChars: number): number {
+    const entryLimit = Math.max(0, Math.floor(maxEntries));
+    const charLimit = Math.max(0, Math.floor(maxChars));
+    let evicted = 0;
+    while (this.#entries.size > entryLimit || this.#totalChars > charLimit) {
+      const oldestKey = this.#entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.#entries.get(oldestKey)!;
+      this.#entries.delete(oldestKey);
+      this.#totalChars -= oldest.chars;
+      evicted++;
+    }
+    return evicted;
+  }
+
   clear(): void {
     this.#entries.clear();
     this.#totalChars = 0;
@@ -222,7 +248,59 @@ export class ByteBudgetLruCache<V> {
     return this.#inner.delete(key);
   }
 
+  deleteWhere(predicate: (key: string) => boolean): number {
+    return this.#inner.deleteWhere(predicate);
+  }
+
+  trimTo(maxEntries: number, maxBytes: number): number {
+    return this.#inner.trimTo(maxEntries, maxBytes);
+  }
+
   clear(): void {
     this.#inner.clear();
   }
+}
+
+/** Inserts/refreshes `key` at MRU position in `map` and evicts oldest entries above `maxEntries`. Returns evicted keys. */
+export function touchMapLru<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): K[] {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  map.delete(key);
+  if (limit === 0) return [];
+  map.set(key, value);
+  return trimMapLru(map, limit);
+}
+
+/** Evicts oldest entries from `map` until `map.size <= maxEntries`. Returns evicted keys. */
+export function trimMapLru<K, V>(map: Map<K, V>, maxEntries: number): K[] {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  const evicted: K[] = [];
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
+}
+
+/** Inserts/refreshes `key` at MRU position in `set` and evicts oldest entries above `maxEntries`. Returns evicted keys. */
+export function touchSetLru<K>(set: Set<K>, key: K, maxEntries: number): K[] {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  set.delete(key);
+  if (limit === 0) return [];
+  set.add(key);
+  return trimSetLru(set, limit);
+}
+
+/** Evicts oldest entries from `set` until `set.size <= maxEntries`. Returns evicted keys. */
+export function trimSetLru<K>(set: Set<K>, maxEntries: number): K[] {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  const evicted: K[] = [];
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+    evicted.push(oldest);
+  }
+  return evicted;
 }

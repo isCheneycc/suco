@@ -200,4 +200,31 @@ describe("updateWorkbenchSlots", () => {
     assert.equal(workbenchTabRetentionClass(extensionlessFile), "grace-heavy");
     assert.equal(workbenchTabRetentionClass(extensionlessFile, "media"), "unmount");
   });
+
+  test("scales hidden-slot TTL under memory pressure while never evicting active or busy slots", () => {
+    const s1 = sideTab(1, "side-1");
+    const c1 = changesTab(2);
+    let state = updateWorkbenchSlots(undefined, { ownerId: "t1", tab: s1 }, 1, keepAll, { now: 1_000 });
+    state = updateWorkbenchSlots(state, { ownerId: "t1", tab: c1 }, 1, keepAll, { now: 2_000 });
+
+    // Under high pressure (0.25x): 60s conversation TTL shrinks to 15s.
+    assert.equal(nextWorkbenchSlotExpiryAt(state, { idleScale: 0.25 }), 2_000 + WORKBENCH_CONVERSATION_IDLE_MS * 0.25);
+
+    // Under critical pressure (0x): non-busy hidden slot evicts immediately, active stays.
+    const evicted = updateWorkbenchSlots(state, { ownerId: "t1", tab: c1 }, 1, keepAll, {
+      now: 2_500,
+      idleScale: 0,
+    });
+    assert.equal(evicted.slots.filter(Boolean).length, 1);
+    assert.equal(evicted.slots[evicted.active]?.tab, c1);
+
+    // Under critical pressure (0x), a busy hidden side chat stays pinned.
+    const busyPinned = updateWorkbenchSlots(state, { ownerId: "t1", tab: c1 }, 1, keepAll, {
+      now: 2_500,
+      idleScale: 0,
+      isBusy: (slot) => slot.tab === s1,
+    });
+    assert.equal(busyPinned.slots.filter(Boolean).length, 2);
+    assert.ok(busyPinned.slots.some((s) => s?.tab === s1));
+  });
 });

@@ -9,6 +9,10 @@ import {
   DOCUMENT_CACHE_MAX_ENTRIES,
   DOCUMENT_CACHE_MAX_ITEM_CHARS,
   ProtectedLruOrder,
+  touchMapLru,
+  touchSetLru,
+  trimMapLru,
+  trimSetLru,
 } from "./boundedCache.ts";
 
 describe("ProtectedLruOrder", () => {
@@ -246,5 +250,50 @@ describe("ByteBudgetLruCache", () => {
     assert.equal(cache.get("b"), "B");
     assert.equal(cache.get("c"), "C");
     assert.equal(cache.totalBytes, 800);
+
+    // trimTo shrinks oldest-first to fit new bounds.
+    assert.equal(cache.trimTo(1, 500), 1);
+    assert.equal(cache.get("b"), undefined);
+    assert.equal(cache.get("c"), "C");
+    assert.equal(cache.totalBytes, 400);
+
+    // deleteWhere removes matching keys and updates byte accounting.
+    cache.set("t1:a", "A", 100);
+    cache.set("t2:b", "B", 150);
+    assert.equal(
+      cache.deleteWhere((k) => k.startsWith("t1:")),
+      1,
+    );
+    assert.equal(cache.get("t1:a"), undefined);
+    assert.equal(cache.get("t2:b"), "B");
+    assert.equal(cache.totalBytes, 550);
+  });
+});
+
+describe("Map/Set LRU helpers", () => {
+  test("touchMapLru / trimMapLru and touchSetLru / trimSetLru enforce capacity oldest-first", () => {
+    const map = new Map<string, number>();
+    touchMapLru(map, "a", 1, 2);
+    touchMapLru(map, "b", 2, 2);
+    touchMapLru(map, "a", 10, 2);
+    assert.deepEqual(touchMapLru(map, "c", 3, 2), ["b"]);
+    assert.deepEqual(
+      [...map.entries()],
+      [
+        ["a", 10],
+        ["c", 3],
+      ],
+    );
+    assert.deepEqual(trimMapLru(map, 1), ["a"]);
+    assert.deepEqual([...map.keys()], ["c"]);
+
+    const set = new Set<string>();
+    touchSetLru(set, "x", 2);
+    touchSetLru(set, "y", 2);
+    touchSetLru(set, "x", 2);
+    assert.deepEqual(touchSetLru(set, "z", 2), ["y"]);
+    assert.deepEqual([...set], ["x", "z"]);
+    assert.deepEqual(trimSetLru(set, 1), ["x"]);
+    assert.deepEqual([...set], ["z"]);
   });
 });

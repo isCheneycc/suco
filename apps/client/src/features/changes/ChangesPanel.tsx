@@ -37,11 +37,13 @@ import {
   scopeFiles,
   threadConflicts,
 } from "../../stores/changes.ts";
+import { touchMapLru, touchSetLru } from "../../stores/boundedCache.ts";
 import { restoreNotes, clearNotes, type DiffNote, notesMarkdown, notesOf } from "../../stores/diffNotes.ts";
-import { deviceCache, orchestration } from "../../stores/host.ts";
+import { orchestration } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { rowDensity } from "../../stores/ui.ts";
 import { showToast } from "../../stores/toast.ts";
-import { insertInComposer } from "../session/Composer.tsx";
+import { insertInComposer } from "../../stores/composerPort.ts";
 import { sendMessage } from "../session/actions.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import {
@@ -64,14 +66,28 @@ const TONE_CLASS = {
 
 const titleOf = (threadId: string) => orchestration().threads.get(threadId)?.title || untitledSession();
 
+const OPEN_FILES_MAX_THREADS = 64;
+const OPEN_FILES_MAX_PATHS_PER_THREAD = 128;
+
 // Kept while the panel shows other conversations or Tabs (going there and back keeps what was open).
 const openFiles = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map());
 
 const isOpen = (threadId: string, path: string) => openFiles().get(threadId)?.has(path) ?? false;
 function toggleFile(threadId: string, path: string) {
-  const next = new Set(openFiles().get(threadId) ?? []);
-  if (!next.delete(path)) next.add(path);
-  openFiles.set(new Map(openFiles()).set(threadId, next));
+  const current = untracked(openFiles);
+  const nextPaths = new Set(current.get(threadId) ?? []);
+  const nextMap = new Map(current);
+  if (nextPaths.delete(path)) {
+    if (nextPaths.size === 0) {
+      nextMap.delete(threadId);
+    } else {
+      touchMapLru(nextMap, threadId, nextPaths, OPEN_FILES_MAX_THREADS);
+    }
+  } else {
+    touchSetLru(nextPaths, path, OPEN_FILES_MAX_PATHS_PER_THREAD);
+    touchMapLru(nextMap, threadId, nextPaths, OPEN_FILES_MAX_THREADS);
+  }
+  openFiles.set(nextMap);
 }
 
 /**
@@ -593,7 +609,80 @@ export function NotesBar(props: { threadId: string }) {
   );
 }
 
-deviceCache.onClear(() => {
-  openFiles.set(new Map());
-  sendingNotes.set(new Set());
+registerManagedCache({
+  name: "changes.openFiles",
+  estimatedBytes: () => {
+    let entries = 0;
+    for (const set of untracked(openFiles).values()) entries += set.size;
+    return entries * 96;
+  },
+  onThreadDeleted(threadId) {
+    const current = untracked(openFiles);
+    if (current.has(threadId)) {
+      const next = new Map(current);
+      next.delete(threadId);
+      openFiles.set(next);
+    }
+    const sending = untracked(sendingNotes);
+    if (sending.has(threadId)) {
+      const nextSending = new Set(sending);
+      nextSending.delete(threadId);
+      sendingNotes.set(nextSending);
+    }
+  },
+  onReset(liveThreadIds) {
+    if (!liveThreadIds) {
+      openFiles.set(new Map());
+      sendingNotes.set(new Set());
+      return;
+    }
+    const current = untracked(openFiles);
+    if (current.size > 0) {
+      let changed = false;
+      const next = new Map(current);
+      for (const id of current.keys()) {
+        if (!liveThreadIds.has(id)) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) openFiles.set(next);
+    }
+    const sending = untracked(sendingNotes);
+    if (sending.size > 0) {
+      let changed = false;
+      const nextSending = new Set(sending);
+      for (const id of sending) {
+        if (!liveThreadIds.has(id)) {
+          nextSending.delete(id);
+          changed = true;
+        }
+      }
+      if (changed) sendingNotes.set(nextSending);
+    }
+  },
+  onClear() {
+    openFiles.set(new Map());
+    sendingNotes.set(new Set());
+  },
+  trim(level) {
+    const current = untracked(openFiles);
+    if (current.size === 0) return;
+    const activeOwner = untracked(ownerId);
+    if (level === "critical") {
+      const kept =
+        activeOwner && current.has(activeOwner) ? new Map([[activeOwner, current.get(activeOwner)!]]) : new Map();
+      if (kept.size !== current.size) openFiles.set(kept);
+      return;
+    }
+    if (level === "high" && current.size > 4) {
+      const next = new Map<string, ReadonlySet<string>>();
+      const entries = [...current.entries()];
+      for (const [id, paths] of entries.slice(-4)) next.set(id, paths);
+      if (activeOwner && current.has(activeOwner) && !next.has(activeOwner)) {
+        next.set(activeOwner, current.get(activeOwner)!);
+      }
+      if (next.size < current.size) openFiles.set(next);
+    }
+  },
 });

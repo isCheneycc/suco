@@ -2,7 +2,9 @@ import { contentVisible } from "../../platform/visibility.ts";
 import { actionsFor, executeResourceAction } from "../resources/executor.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
+import { touchMapLru, trimMapLru } from "../../stores/boundedCache.ts";
 import { deviceCache } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 // Images in a conversation: thumbnails, and the preview a
 // thumbnail opens, the picture on a dark backdrop with its name under it, its size behind an info button, and the
 // other images of the same message a step away.
@@ -88,15 +90,58 @@ export const showsAsImage = (attachment: ResourceRef) => IMAGE_TYPES.has(attachm
 const keyOf = (image: PreviewImage) => ("attachment" in image ? assetIdentityOf(image.attachment) : image.src);
 const nameOf = (image: PreviewImage) => ("attachment" in image ? resourceName(image.attachment) : image.name);
 
-/** Loads asked again by attachment: each a URL of its own, so that no failure the image cache kept answers it. */
-const attempts = new Map<string, Signal<number>>();
-function attemptFor(id: string) {
-  let value = attempts.get(id);
-  if (!value) {
-    value = signal(0);
-    attempts.set(id, value);
+const MAX_IMAGE_ATTEMPTS = 256;
+const MAX_IMAGE_SIZES = 256;
+
+interface AttemptEntry {
+  readonly value: Signal<number>;
+  refs: number;
+}
+
+/** Loads asked again by attachment: each a URL of its own, so that no failure the image cache kept answers it.
+ * Entries with active subscribers (`refs > 0`) are pinned against LRU eviction / pressure trimming so retry
+ * clicks always notify the exact signal mounted effects are subscribed to. */
+const attempts = new Map<string, AttemptEntry>();
+
+function evictIdleAttempts(limit: number): void {
+  const cap = Math.max(0, Math.floor(limit));
+  if (attempts.size <= cap) return;
+  for (const [id, entry] of attempts) {
+    if (attempts.size <= cap) break;
+    if (entry.refs === 0) attempts.delete(id);
   }
-  return value;
+}
+
+function acquireAttempt(id: string): AttemptEntry {
+  let entry = attempts.get(id);
+  if (entry) {
+    attempts.delete(id);
+  } else {
+    entry = { value: signal(0), refs: 0 };
+  }
+  entry.refs++;
+  attempts.set(id, entry);
+  evictIdleAttempts(MAX_IMAGE_ATTEMPTS);
+  return entry;
+}
+
+function releaseAttempt(id: string, entry: AttemptEntry): void {
+  entry.refs = Math.max(0, entry.refs - 1);
+  if (attempts.get(id) === entry && attempts.size > MAX_IMAGE_ATTEMPTS) {
+    evictIdleAttempts(MAX_IMAGE_ATTEMPTS);
+  }
+}
+
+function bumpAttempt(id: string): void {
+  let entry = attempts.get(id);
+  if (entry) {
+    attempts.delete(id);
+  } else {
+    entry = { value: signal(0), refs: 0 };
+  }
+  attempts.set(id, entry);
+  evictIdleAttempts(MAX_IMAGE_ATTEMPTS);
+  entry.value.set(untracked(entry.value) + 1);
 }
 
 const recentGrants = createImageGrantCache();
@@ -158,7 +203,9 @@ function imageSource(current: () => PreviewImage) {
     }
     const ref = image.attachment;
     const asset = assetIdentityOf(ref);
-    const attempt = attemptFor(asset)();
+    const attemptEntry = acquireAttempt(asset);
+    cleanup(() => releaseAttempt(asset, attemptEntry));
+    const attempt = attemptEntry.value();
     const endpoint = connection.contentEndpoint();
     if (image.localUrl) {
       reusedUrl = null;
@@ -343,9 +390,12 @@ const sizes = signal<ReadonlyMap<string, Size>>(new Map());
 const failures = signal<ReadonlyMap<string, string>>(new Map());
 
 function rememberSize(key: string, size: Size) {
-  const known = sizes().get(key);
+  const current = untracked(sizes);
+  const known = current.get(key);
   if (known?.width === size.width && known.height === size.height) return;
-  sizes.set(new Map(sizes()).set(key, size));
+  const next = new Map(current);
+  touchMapLru(next, key, size, MAX_IMAGE_SIZES);
+  sizes.set(next);
 }
 const MAX_REMEMBERED_FAILURES = 128;
 
@@ -378,9 +428,7 @@ const failureOf = (url: string | null) => (url === null ? null : (failures().get
 function retry(image: PreviewImage, failedUrl: string | null) {
   failures.set(clearImageFailure(failures(), failedUrl));
   if ("attachment" in image) {
-    const id = assetIdentityOf(image.attachment);
-    const attempt = attemptFor(id);
-    attempt.set(attempt() + 1);
+    bumpAttempt(assetIdentityOf(image.attachment));
   }
 }
 
@@ -429,11 +477,23 @@ export function ImageThumb(props: {
   // window's real size, `takeFlight` rotates the marker in the same commit as assigning the preview image's
   // `sharedElement` key, keeping the thumbnail Image mounted while preventing any reverse pairing on close or page.
   const markerKey = signal(newFlightKey());
+  // Keep this mounted image's measured natural dimensions locally so global LRU trimming of `sizes` never collapses
+  // an already-loaded thumbnail; `sizes` serves only as initial warm-up for newly mounted instances.
+  const localSize = signal<{ key: string; size: Size } | null>(null);
   let mounted = true;
   cleanup(() => {
     mounted = false;
   });
-  const natural = () => sizeOf(key());
+  effect(() => {
+    const k = key();
+    const warm = sizeOf(k);
+    if (warm && untracked(localSize)?.key !== k) localSize.set({ key: k, size: warm });
+  });
+  const natural = () => {
+    const k = key();
+    const local = localSize();
+    return local?.key === k ? local.size : sizeOf(k);
+  };
   const box = () =>
     props.full
       ? inlineImageSize(natural(), { maxHeight: props.height })
@@ -531,7 +591,10 @@ export function ImageThumb(props: {
               src={src()}
               fadeDuration={0}
               onLoad={({ size }) => {
-                if (valid()) rememberSize(key(), size);
+                if (!valid()) return;
+                const k = untracked(key);
+                localSize.set({ key: k, size });
+                rememberSize(k, size);
               }}
               onError={({ message }) => {
                 if (valid()) onImageError(src(), message);
@@ -672,6 +735,18 @@ function PreviewBody(props: {
   const current = () => props.images[props.index]!;
   const { url, failure, onImageError } = imageSource(current);
   const key = () => keyOf(current());
+  const localSizes = signal<ReadonlyMap<string, Size>>(new Map());
+  const naturalOf = (k: string) => localSizes().get(k) ?? sizeOf(k);
+  const recordLocalSize = (k: string, size: Size) => {
+    const prev = untracked(localSizes).get(k);
+    if (prev?.width === size.width && prev.height === size.height) return;
+    localSizes.set(new Map(untracked(localSizes)).set(k, size));
+  };
+  effect(() => {
+    const k = key();
+    const warm = sizeOf(k);
+    if (warm) untracked(() => recordLocalSize(k, warm));
+  });
   const many = () => props.images.length > 1;
   const flightKey = signal<string | null>(null);
   const settled = signal(false);
@@ -730,7 +805,7 @@ function PreviewBody(props: {
   /** The room the picture has: estimated synchronously from `windowSize()` on frame 1 so the image starts decoding at
    * its real size bucket, then locked to the real `onLayout` bounds once macOS attaches the Dialog to its `<Window>`. */
   const room = () => measuredRoom() ?? estimatedPreviewRoom(windowSize());
-  const drawn = () => previewDrawnSize(room(), sizeOf(key()));
+  const drawn = () => previewDrawnSize(room(), naturalOf(key()));
   // Fallback in case the window resized mid-open so `onLayout` never matched `estimatedPreviewRoom(windowSize())`:
   // once Dialog reports `onOpen`, reveal using the latest measured layout so the preview never stays hidden.
   effect(() => {
@@ -738,7 +813,7 @@ function PreviewBody(props: {
   });
   /** What the info button shows: the image's size in pixels once loaded, and in bytes for an attachment. */
   const info = () => {
-    const size = sizeOf(key());
+    const size = naturalOf(key());
     const image = current();
     return [
       size ? `${size.width} × ${size.height}` : null,
@@ -824,6 +899,7 @@ function PreviewBody(props: {
                 drawn={drawn()}
                 flightKey={flightKey()}
                 settled={settled()}
+                onMeasured={recordLocalSize}
                 onImageError={onImageError}
               />
             }
@@ -907,6 +983,7 @@ function PreviewPicture(props: {
   drawn: PreviewDrawn | null;
   flightKey: string | null;
   settled: boolean;
+  onMeasured: (key: string, size: Size) => void;
   onImageError: (url: string, message: string) => void;
 }) {
   const valid = deviceCache.capture();
@@ -946,7 +1023,9 @@ function PreviewPicture(props: {
                   accessibilityLabel={nameOf(props.image)}
                   onLoad={({ size }) => {
                     if (!valid()) return;
-                    rememberSize(key(), size);
+                    const k = untracked(key);
+                    props.onMeasured(k, size);
+                    rememberSize(k, size);
                     shown.set(true);
                     shownSrc.set(url());
                   }}
@@ -975,12 +1054,44 @@ function PreviewPicture(props: {
   );
 }
 
-deviceCache.onClear(() => {
-  batch(() => {
-    preview.set(null);
-    attempts.clear();
-    recentGrants.clear();
-    sizes.set(new Map());
-    failures.set(new Map());
-  });
+registerManagedCache({
+  name: "session.images",
+  estimatedBytes: () => (attempts.size + untracked(sizes).size + untracked(failures).size) * 128,
+  onClear() {
+    batch(() => {
+      preview.set(null);
+      attempts.clear();
+      recentGrants.clear();
+      sizes.set(new Map());
+      failures.set(new Map());
+    });
+  },
+  trim(level) {
+    if (level === "critical") {
+      batch(() => {
+        evictIdleAttempts(0);
+        recentGrants.clear();
+        if (untracked(sizes).size > 0) sizes.set(new Map());
+        if (untracked(failures).size > 0) failures.set(new Map());
+      });
+      return;
+    }
+    if (level === "high") {
+      batch(() => {
+        evictIdleAttempts(Math.floor(MAX_IMAGE_ATTEMPTS / 2));
+        const currentSizes = untracked(sizes);
+        if (currentSizes.size > Math.floor(MAX_IMAGE_SIZES / 2)) {
+          const next = new Map(currentSizes);
+          trimMapLru(next, Math.floor(MAX_IMAGE_SIZES / 2));
+          sizes.set(next);
+        }
+        const currentFailures = untracked(failures);
+        if (currentFailures.size > Math.floor(MAX_REMEMBERED_FAILURES / 2)) {
+          const next = new Map(currentFailures);
+          trimMapLru(next, Math.floor(MAX_REMEMBERED_FAILURES / 2));
+          failures.set(next);
+        }
+      });
+    }
+  },
 });

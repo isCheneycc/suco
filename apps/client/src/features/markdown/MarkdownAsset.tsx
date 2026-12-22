@@ -26,11 +26,17 @@ import {
   formatFileTargetPath,
   linkTarget,
   resourceMetaPath,
-} from "./fileLinks.ts";
-import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "./Images.tsx";
+} from "../../stores/fileLinks.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
-deviceCache.onClear(() => assets.clear());
+// `createClientAssets` already caps its metadata cache at 128 lightweight entries; keep `clear()` strictly for
+// disconnect/environment reset so memory pressure never aborts in-flight asset resolutions.
+registerManagedCache({
+  name: "markdown.assets",
+  onClear: () => assets.clear(),
+});
 export interface MarkdownContext {
   sourceThreadId?: string;
   previewThreadId?: string;

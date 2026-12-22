@@ -1,9 +1,11 @@
 // Each model's name as the providers last listed it, remembered across launches (Storage, per device): a provider's
 // catalog comes seconds after a start, and until then labels show the name a model had, not its id ("opus").
 import { effect, signal, Storage, untracked } from "nsh";
-import type { ModelSelection } from "@suco/protocol/client";
+import type { ModelSelection, Task } from "@suco/protocol/client";
 import { CLIENT_STORAGE, readModelNamesStorage, serializeModelNames } from "./clientStorage.ts";
-import { providers } from "./host.ts";
+import { taskSelection } from "./delegations.ts";
+import { orchestration, providers } from "./host.ts";
+import { providerDisplayName } from "./providerMeta.ts";
 
 const KEY = CLIENT_STORAGE.modelNames.key;
 const remembered = signal<Record<string, string>>({});
@@ -60,4 +62,24 @@ export function modelDisplayName(selection: Pick<ModelSelection, "provider" | "m
  * rather than flashing the id. */
 export function modelNamePending(selection: Pick<ModelSelection, "provider" | "model">): boolean {
   return catalogPending(selection.provider) && remembered()[keyOf(selection)] === undefined;
+}
+
+/** A model's name as its provider lists it (remembered from an earlier start until the catalog comes; its id when neither has it). */
+export function modelLabelOf(selection: ModelSelection): string {
+  return modelDisplayName(selection);
+}
+
+/** A model's name after its provider's. */
+export function modelName(selection: ModelSelection): string {
+  return `${providerDisplayName(selection.provider, providers())} ${modelLabelOf(selection)}`;
+}
+
+/** The active/executed model selection for a delegated task. */
+export function taskModel(task: Task): ModelSelection {
+  return taskSelection(orchestration(), task);
+}
+
+/** The task's model, after its provider. */
+export function taskModelLabel(task: Task): string {
+  return modelName(taskModel(task));
 }

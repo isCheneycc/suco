@@ -30,8 +30,8 @@ import { showToast } from "../../../stores/toast.ts";
 import { openDelegation } from "../../side/side.ts";
 import { respond } from "../actions.ts";
 import { isToggled, setToggled } from "../expanded.ts";
-import { markdownSummary } from "../fileLinks.ts";
-import { cachedMarkdownDocument, Markdown } from "../Message.tsx";
+import { markdownSummary } from "../../../stores/fileLinks.ts";
+import { cachedMarkdownDocument, Markdown } from "../../markdown/index.ts";
 import { ownsKeys, type Pane, paneFindOpen } from "../panes.ts";
 import { PERMISSION_LABELS } from "../Pickers.tsx";
 import { closedLabel, deliveryTone } from "../requests.ts";
@@ -570,7 +570,13 @@ export function PlanApprovalDock(props: ApprovalDockProps<PlanApprovalRequest>) 
   );
 }
 
-function ExpandableTaskWell(props: { id: string; text: string; clampLines?: number; disabled?: boolean }) {
+function ExpandableTaskWell(props: {
+  id: string;
+  threadId?: string;
+  text: string;
+  clampLines?: number;
+  disabled?: boolean;
+}) {
   const full = () => isToggled(`request:${props.id}`);
   const limit = () => props.clampLines ?? 4;
   const long = () => props.text.split("\n").length > limit() || props.text.length > 280;
@@ -585,7 +591,7 @@ function ExpandableTaskWell(props: { id: string; text: string; clampLines?: numb
         <BaseButton
           disabled={props.disabled}
           accessibilityLabel={full() ? t("dock.collapseTaskText") : t("dock.expandTaskText")}
-          onPress={() => setToggled(`request:${props.id}`, !full())}
+          onPress={() => setToggled(`request:${props.id}`, !full(), props.threadId)}
           class={`self-start ${RADIUS.md} px-1.5 py-0.5 hover:bg-accent`}
         >
           <Text class={`${uiText("xs")} text-muted-foreground`}>
@@ -660,7 +666,12 @@ export function DelegationApprovalDock(props: ApprovalDockProps<DelegationApprov
         </View>
         <DelegationTerms request={props.request} />
       </View>
-      <ExpandableTaskWell disabled={busy()} id={props.record.id} text={props.request.task} />
+      <ExpandableTaskWell
+        disabled={busy()}
+        id={props.record.id}
+        threadId={props.record.threadId}
+        text={props.request.task}
+      />
     </PromptDockShell>
   );
 }
@@ -724,7 +735,7 @@ export function SettledPlanCard(props: { record: RuntimeRequestRecord }) {
             <If when={long()}>
               <BaseButton
                 accessibilityLabel={full() ? t("dock.collapsePlanText") : t("dock.expandPlanText")}
-                onPress={() => setToggled(`request:${props.record.id}`, !full())}
+                onPress={() => setToggled(`request:${props.record.id}`, !full(), props.record.threadId)}
                 class="self-start py-0.5 hover:opacity-75"
               >
                 <Text class={`${uiText("xs")} text-muted-foreground`}>
@@ -761,7 +772,7 @@ export function SettledDelegationApprovalCard(props: { record: RuntimeRequestRec
             <Text class={`line-clamp-1 min-w-0 ${uiText("xs")} text-muted-foreground`}>{r().title}</Text>
           </View>
           <DelegationTerms request={r()} />
-          <ExpandableTaskWell id={props.record.id} text={r().task} />
+          <ExpandableTaskWell id={props.record.id} threadId={props.record.threadId} text={r().task} />
         </View>
       )}
     </If>

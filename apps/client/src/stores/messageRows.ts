@@ -303,6 +303,15 @@ export function createMessageRowCache(capacity = 6) {
       if (recent.size > capacity) recent.delete(recent.keys().next().value!);
       return entry;
     },
+    size: () => recent.size,
+    trim(maxEntries: number) {
+      const limit = Math.max(0, Math.floor(maxEntries));
+      while (recent.size > limit) {
+        const oldest = recent.keys().next().value;
+        if (oldest === undefined) break;
+        recent.delete(oldest);
+      }
+    },
     forget: (id: string) => recent.delete(id),
     clear: () => recent.clear(),
   };

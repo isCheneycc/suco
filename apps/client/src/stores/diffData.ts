@@ -4,7 +4,9 @@ import {
   DIFF_CACHE_MAX_BYTES,
   DIFF_CACHE_MAX_ENTRIES,
   DIFF_CACHE_MAX_ITEM_BYTES,
+  trimMapLru,
 } from "./boundedCache.ts";
+import type { MemoryPressureLevel } from "./memoryGovernor.ts";
 
 export interface FileQuery {
   threadId: string;
@@ -45,14 +47,18 @@ function cached<T>(cache: Map<string, Promise<T>>, key: string, read: () => Prom
 }
 
 const identity = (q: FileQuery) => [q.threadId, q.workspaceId, q.path, q.revision];
+const threadPrefix = (threadId: string) => `[${JSON.stringify(threadId)},`;
 
 /** Shared by list rows and file tabs. Ownership belongs to the asking thread, even on the same checkout. */
 export function createDiffData(reads: Reads, options: DiffCacheOptions = {}) {
+  const maxEntries = options.maxDiffEntries ?? DIFF_CACHE_MAX_ENTRIES;
+  const maxBytes = options.maxDiffBytes ?? DIFF_CACHE_MAX_BYTES;
+  const maxItemBytes = options.maxSingleDiffBytes ?? DIFF_CACHE_MAX_ITEM_BYTES;
   const changes = new Map<string, Promise<ChangedFile | null>>();
   const settledDiffs = new ByteBudgetLruCache<Promise<GitFileDiff>>({
-    maxEntries: options.maxDiffEntries ?? DIFF_CACHE_MAX_ENTRIES,
-    maxBytes: options.maxDiffBytes ?? DIFF_CACHE_MAX_BYTES,
-    maxItemBytes: options.maxSingleDiffBytes ?? DIFF_CACHE_MAX_ITEM_BYTES,
+    maxEntries,
+    maxBytes,
+    maxItemBytes,
   });
   const inFlightDiffs = new Map<string, Promise<GitFileDiff>>();
   let generation = 0;
@@ -70,7 +76,8 @@ export function createDiffData(reads: Reads, options: DiffCacheOptions = {}) {
     inFlightDiffs.set(key, pending);
     void pending.then(
       (result) => {
-        if (inFlightDiffs.get(key) === pending) inFlightDiffs.delete(key);
+        if (inFlightDiffs.get(key) !== pending) return;
+        inFlightDiffs.delete(key);
         if (mine !== generation) return;
         // Oversized diffs bypass the warm cache automatically via `maxItemBytes` while keeping in-flight dedup intact.
         settledDiffs.set(key, pending, estimateDiffBytes(result));
@@ -84,6 +91,29 @@ export function createDiffData(reads: Reads, options: DiffCacheOptions = {}) {
   return {
     change,
     diff,
+    estimatedBytes: () => settledDiffs.totalBytes + changes.size * 256,
+    forgetThread(threadId: string) {
+      const prefix = threadPrefix(threadId);
+      for (const key of changes.keys()) {
+        if (key.startsWith(prefix)) changes.delete(key);
+      }
+      for (const key of inFlightDiffs.keys()) {
+        if (key.startsWith(prefix)) inFlightDiffs.delete(key);
+      }
+      settledDiffs.deleteWhere((key) => key.startsWith(prefix));
+    },
+    trim(level: MemoryPressureLevel) {
+      if (level === "critical") {
+        generation++;
+        changes.clear();
+        settledDiffs.clear();
+        return;
+      }
+      if (level === "high") {
+        trimMapLru(changes, 16);
+        settledDiffs.trimTo(Math.max(1, Math.floor(maxEntries / 2)), Math.max(1, Math.floor(maxBytes / 2)));
+      }
+    },
     clear() {
       generation++;
       changes.clear();

@@ -3,7 +3,7 @@
 // file-path code spans into inline `file-ref` custom nodes (transparent background, category-tinted 12pt icon, muted
 // `:line` suffix, native editor/copy-path context menu). Web links retain their Markdown labels.
 // Pure (no NSH imports) so node:test can cover it.
-import { scanMarkdownFences } from "../../stores/conversation.ts";
+import { scanMarkdownFences } from "./conversation.ts";
 
 /** The scheme of the links made for code spans during streaming: never a real site's. */
 export const FILE_LINK_SCHEME = "suco-file:";

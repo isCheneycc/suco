@@ -1,7 +1,7 @@
 // Unsent composer drafts persisted across restarts (one ComposerDoc per conversation + "home").
 // Pure (no NSH imports) so node:test covers serialization, corruption recovery, LRU eviction, byte caps,
 // quota fallback, orphan pruning, and debounced/immediate persistence.
-import { type DocNode, hasVisibleContent } from "../features/session/composerText.ts";
+import { type DocNode, hasVisibleContent } from "./composerText.ts";
 import {
   CLIENT_STORAGE,
   formatStorageBlockedReason,

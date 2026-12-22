@@ -31,7 +31,6 @@ import {
   ATTACHMENT_MAX_BYTES,
   type ComposerStash,
   type Item,
-  MAX_DELEGATION_DEPTH,
   MESSAGE_MAX_ATTACHMENTS,
   MESSAGE_MAX_LENGTH,
   MESSAGE_SKILLS_MAX,
@@ -48,6 +47,8 @@ import {
 } from "@suco/protocol/client";
 import { orderedEntries } from "../../stores/conversation.ts";
 import { conversations, conversationEpoch } from "../../stores/conversations.ts";
+import { canNameModels, registerComposerPort } from "../../stores/composerPort.ts";
+import { effectiveSlotIdleMs, registerManagedCache } from "../../stores/memoryGovernor.ts";
 import {
   hasHiddenBusyMainSlot,
   MAIN_EDITOR_SLOTS,
@@ -150,7 +151,7 @@ import {
   tagNode,
   threadTags,
   turnOverrideFor,
-} from "./composerText.ts";
+} from "../../stores/composerText.ts";
 import {
   appendComposerDoc,
   type ComposerDoc,
@@ -159,11 +160,11 @@ import {
   prepareDocForPop,
   prepareDocForStash,
   textInView,
-} from "./composerDoc.ts";
+} from "../../stores/composerDoc.ts";
 import { buildStashSource, canPopStashAttachments, shouldWarnCrossWorkspaceFiles } from "../../stores/composerStash.ts";
 import { popComposerStash, saveComposerStash } from "./stashActions.ts";
 import { inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
-import { type MessageSegment, pastedSegments, withoutProvider } from "./mentions.ts";
+import { type MessageSegment, pastedSegments, withoutProvider } from "../../stores/mentions.ts";
 import {
   type DraftResolutionItem,
   extractDraftSkillQueries,
@@ -234,6 +235,7 @@ import {
 } from "../../platform/homeDrafts.ts";
 import { reconcileHomeModel } from "../../stores/homeDrafts.ts";
 import { providerCache } from "../../platform/providerCache.ts";
+import { memoryPressure } from "../../platform/memoryMonitor.ts";
 import { modalOpen } from "../../platform/modals.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { bindShortcuts, composerFocusRequest, recordingShortcut, shortcuts } from "../../platform/shortcuts.ts";
@@ -708,10 +710,8 @@ export const mentionableProviders = () =>
     }))
     .filter((p) => p.models.length > 0);
 
-/** Naming a model is for delegating: not in a conversation at the nesting limit; the home page always can. */
 /** Naming a model is for delegating: not at the nesting limit, nor in a side chat (it delegates nothing). */
-export const canNameModels = (thread: Thread | null) =>
-  (thread?.depth ?? 0) < MAX_DELEGATION_DEPTH && thread?.origin !== "side";
+export { canNameModels };
 
 /**
  * ⌘K "交给模型": the model's tag (an `@` list entry's, `modelEntries`) where the caret is in the composer of
@@ -1269,6 +1269,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
     editorBusyTick();
     // Subscribe to `pendingSends` so a hidden editor slot pinned by an in-flight send expires once sending ends.
     pendingSends();
+    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
     const current = props.thread;
     if (pane !== "main" || !current) return null;
     const ownerStack = workbenchOf(current.id);
@@ -1286,7 +1287,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
       },
       {
         capacity: MAIN_EDITOR_SLOTS,
-        idleMs: MAIN_SLOT_IDLE_MS,
+        idleMs,
         now: Date.now(),
         isBusy: (id) => isMainEditorBusy(id),
         allowBusyOverflow: true,
@@ -1302,9 +1303,10 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
     editorBusyTick();
     editorExpiryTick();
     pendingSends();
+    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
     const currentSlots = mainSlots();
     const deadline = nextMainSlotExpiryAt(currentSlots, {
-      idleMs: MAIN_SLOT_IDLE_MS,
+      idleMs,
       isBusy: (id) => isMainEditorBusy(id),
     });
     if (deadline !== null) {
@@ -3089,11 +3091,55 @@ function ComposerEditorSlot(props: {
   );
 }
 
-deviceCache.onClear(() => {
-  tagClipboard.clear();
-  pendingSends.set(new Map());
-  preparingSends.clear();
-  activeStashGuards.clear();
-  recalledDrafts.clear();
-  turnOverrides.set(new Map());
+registerComposerPort({
+  insertInComposer,
+  focusComposer,
+  insertModelTag,
+  followUpWith,
+  transferComposerDraft,
+  pendingPromoteConflictIds,
+  editQueuedInComposer,
+  editSentInComposer,
+  putBackSentInComposer,
+  mentionableProviders,
+});
+
+registerManagedCache({
+  name: "session.composer",
+  estimatedBytes: () => recalledDrafts.size * 512 + untracked(turnOverrides).size * 128,
+  onThreadDeleted(threadId) {
+    recalledDrafts.delete(threadId);
+    if (untracked(turnOverrides).has(threadId)) setTurnOverride(threadId, null);
+  },
+  onReset(liveThreadIds) {
+    if (!liveThreadIds) {
+      recalledDrafts.clear();
+      turnOverrides.set(new Map());
+      return;
+    }
+    for (const k of recalledDrafts.keys()) {
+      if (typeof k === "string" && !liveThreadIds.has(k)) {
+        recalledDrafts.delete(k);
+      }
+    }
+    const currentOverrides = untracked(turnOverrides);
+    if (currentOverrides.size === 0) return;
+    let changed = false;
+    const next = new Map(currentOverrides);
+    for (const id of currentOverrides.keys()) {
+      if (!liveThreadIds.has(id)) {
+        next.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) turnOverrides.set(next);
+  },
+  onClear() {
+    tagClipboard.clear();
+    pendingSends.set(new Map());
+    preparingSends.clear();
+    activeStashGuards.clear();
+    recalledDrafts.clear();
+    turnOverrides.set(new Map());
+  },
 });

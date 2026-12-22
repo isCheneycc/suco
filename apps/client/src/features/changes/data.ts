@@ -16,6 +16,7 @@ import {
   onOrchestrationReset,
   orchestration,
 } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { showToast } from "../../stores/toast.ts";
 
 export interface ReadFailure {
@@ -220,7 +221,7 @@ const bindings = changeBindings((id) => {
   changesLoads.set(next);
   const nextScopes = new Map(untracked(scopes));
   if (nextScopes.delete(id)) scopes.set(nextScopes);
-  diffData.clear();
+  diffData.forgetThread(id);
   noteState.set(forgetNotes(untracked(noteState), id));
 });
 export const captureChanges = bindings.capture;
@@ -228,6 +229,15 @@ onOrchestrationEvent((event) => {
   if (event.type === "thread.deleted") bindings.forget(event.payload.threadId);
 });
 onOrchestrationReset(() => bindings.reconcile(untracked(orchestration).threads));
+
+registerManagedCache({
+  name: "changes.diffData",
+  estimatedBytes: () => diffData.estimatedBytes(),
+  onThreadDeleted: (threadId) => diffData.forgetThread(threadId),
+  onReset: () => diffData.clear(),
+  onClear: () => diffData.clear(),
+  trim: (level) => diffData.trim(level),
+});
 
 deviceCache.onClear(() => {
   watches.clear();

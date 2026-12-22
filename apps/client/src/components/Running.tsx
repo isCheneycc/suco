@@ -1,8 +1,9 @@
 // Running marks: `DotMatrix` (running conversations in the sidebar and busy indicators) draws an accent-tinted ring
 // with a smoothly orbiting, stretching foreground arc driven natively by shared `AnimatedValue`s (zero JS ticks);
-// `ThinkingOrb` (a model at work: thinking before anything shows, a running delegation) is a dotted sphere of particles
-// running on tilted orbits; `ShimmerText` (a running tool's command) has a light sweep across it. All loops pause when
-// offscreen, when the window is closed or inactive, or with reduced motion.
+// `ThinkingOrb` (a model at work: thinking before anything shows, a running delegation) renders dotted tilted orbits
+// and orbiting particles driven natively by a shared `AnimatedValue` (zero JS ticks); `ShimmerText` (a running tool's
+// command) has a light sweep across it. All loops pause when offscreen, when the window is closed or inactive, or with
+// reduced motion.
 import {
   Animated,
   AnimatedValue,
@@ -31,7 +32,7 @@ import {
   RING_TRACK_ALPHA,
   runningRingGeometry,
 } from "./runningRing.ts";
-import { ORB_STILL_SECONDS, projectThinkingOrb } from "./thinkingOrb.ts";
+import { ORB_CYCLE_MS, ORB_STILL_SECONDS, projectThinkingOrb, thinkingOrbRings } from "./thinkingOrb.ts";
 
 /** The active accent color (`primary` in the built/selected theme), light and dark. */
 const accent = () => {
@@ -41,35 +42,6 @@ const accent = () => {
 
 /** Whether the app window is open and active in the foreground. */
 const appForeground = () => windowOpen() && lifecycle() === "active";
-
-/** A clock shared by every mark that uses it, so marks shown later join in step. It ticks every `frameMs` while a
- * mark shows, the window is active, and motion is allowed. */
-function sharedClock(frameMs: number) {
-  const now = signal(0);
-  let users = 0;
-  let timer: ReturnType<typeof setInterval> | null = null;
-  const use = () => {
-    const visible = contentVisible();
-    effect(() => {
-      if (!visible() || !appForeground() || reduceMotion()) return;
-      users++;
-      if (timer === null) {
-        // The first mark starts from now, not from when the clock last stopped.
-        now.set(Date.now());
-        timer = setInterval(() => now.set(Date.now()), frameMs);
-      }
-      cleanup(() => {
-        users--;
-        if (users === 0 && timer !== null) {
-          clearInterval(timer);
-          timer = null;
-        }
-      });
-    });
-    return visible;
-  };
-  return { now, use };
-}
 
 const TAU = Math.PI * 2;
 const RING_STRETCH_EASING = Easing.bezier(0.42, 0, 0.58, 1);
@@ -243,29 +215,114 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
   );
 }
 
-/** ~30fps clock shared by mounted thinking orbs. */
-const orbs = sharedClock(33);
-const ORB_EPOCH = Date.now();
+const orbCycle = new AnimatedValue(0);
+const orbWobble = orbCycle.interpolate({
+  inputRange: [0, 0.5, 1],
+  outputRange: [-0.12, 0.12, -0.12],
+});
 
-/** A model thinking before anything shows: particles running on tilted orbits around a dotted sphere. */
+let orbUsers = 0;
+let orbLoop: { start(): Promise<unknown>; stop(): void } | null = null;
+
+function useOrbAnimation() {
+  const visible = contentVisible();
+  effect(() => {
+    if (!visible() || !appForeground() || reduceMotion()) return;
+    orbUsers++;
+    if (orbLoop === null) {
+      orbCycle.set(0);
+      orbLoop = Animated.loop(
+        Animated.timing(orbCycle, {
+          toValue: 1,
+          duration: ORB_CYCLE_MS,
+          easing: "linear",
+          frameRate: 30,
+        }),
+        { resetBeforeIteration: true },
+      );
+      void orbLoop.start();
+    }
+    cleanup(() => {
+      orbUsers--;
+      if (orbUsers === 0 && orbLoop !== null) {
+        orbLoop.stop();
+        orbLoop = null;
+      }
+    });
+  });
+  return visible;
+}
+
+const orbTone = (dark: boolean, ink: number) => {
+  const tone = Math.round(dark ? 88 + ink * 158 : 20 + (1 - ink) * 182);
+  return `rgb(${tone}, ${tone}, ${tone})`;
+};
+
+/** A model thinking before anything shows: particles running on tilted orbits around a dotted sphere (zero JS ticks). */
 export function ThinkingOrb(props: { size?: number }) {
-  const visible = orbs.use();
+  const visible = useOrbAnimation();
   const size = () => props.size ?? 24;
   return (
     <Canvas
       style={{ width: size(), height: size() }}
       draw={(cx, { width }) => {
         if (!visible()) return;
-        const elapsed = reduceMotion() ? ORB_STILL_SECONDS : (orbs.now() - ORB_EPOCH) / 1000;
         const dark = colorScheme() === "dark";
-        for (const p of projectThinkingOrb(width, elapsed)) {
-          // Harmonize monochrome ink with Suco's foreground/background tones in both themes.
-          const tone = Math.round(dark ? 88 + p.ink * 158 : 20 + (1 - p.ink) * 182);
-          cx.fillStyle = `rgb(${tone}, ${tone}, ${tone})`;
-          cx.globalAlpha = p.alpha;
+        if (reduceMotion()) {
+          for (const p of projectThinkingOrb(width, ORB_STILL_SECONDS)) {
+            cx.fillStyle = orbTone(dark, p.ink);
+            cx.globalAlpha = p.alpha;
+            cx.beginPath();
+            cx.arc(p.x, p.y, p.radius, 0, TAU);
+            cx.fill();
+          }
+          return;
+        }
+        const center = width / 2;
+        const traceColor = orbTone(dark, 0.46);
+        for (const ring of thinkingOrbRings(width)) {
+          const tilt = orbWobble.add(ring.tilt);
+          cx.save();
+          cx.translate(center, center);
+          cx.rotate(tilt);
+          cx.scale(1, ring.aspect);
+          cx.strokeStyle = traceColor;
+          cx.lineWidth = ring.traceWidth;
+          cx.lineCap = "round";
+          cx.setLineDash([...ring.traceDash]);
+          cx.globalAlpha = ring.traceAlpha;
           cx.beginPath();
-          cx.arc(p.x, p.y, p.radius, 0, TAU);
-          cx.fill();
+          cx.arc(0, 0, ring.radius, 0, TAU);
+          cx.stroke();
+          cx.restore();
+
+          const fillColor = orbTone(dark, ring.ink);
+          for (let m = 0; m < ring.particleCount; m++) {
+            const basePhase = ring.phaseOffset + (m / ring.particleCount) * TAU;
+            const angle = orbCycle.mul(ring.turns * TAU).add(basePhase);
+            const phaseNorm = orbCycle
+              .mul(ring.turns)
+              .add(basePhase / TAU)
+              .mod(1);
+            const depthAlpha = phaseNorm.interpolate({
+              inputRange: [0, 0.25, 0.5, 0.75, 1],
+              outputRange: [0.68, 1, 0.68, 0.34, 0.68],
+            });
+            cx.save();
+            cx.translate(center, center);
+            cx.rotate(tilt);
+            cx.scale(1, ring.aspect);
+            cx.rotate(angle);
+            cx.translate(ring.radius, 0);
+            cx.rotate(angle.mul(-1));
+            cx.scale(1, 1 / ring.aspect);
+            cx.fillStyle = fillColor;
+            cx.globalAlpha = depthAlpha;
+            cx.beginPath();
+            cx.arc(0, 0, ring.particleRadius, 0, TAU);
+            cx.fill();
+            cx.restore();
+          }
         }
       }}
     />

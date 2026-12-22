@@ -1,39 +1,60 @@
 // What the user opened (or folded) in the message stream, by a key of its own: a reasoning, a tool's output, a long
 // code block, a delegation, or a settled work episode. The list recycles a row's cell as it scrolls away, which makes
 // its content again: kept here, a block opened stays open when the user scrolls back, so its height does not jump
-// under them.
-import { signal } from "nsh";
+// under them. Bounded by LRU and managed by `MemoryGovernor` so state never grows unbounded across sessions.
+import { batch, signal, untracked } from "nsh";
+import { touchMapLru, touchSetLru } from "../../stores/boundedCache.ts";
 import { codeBlockKey } from "../../stores/conversation.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 
 export { codeBlockKey };
+
+const EXPANDED_MAX_ENTRIES = 512;
 
 const toggled = signal<ReadonlySet<string>>(new Set());
 /** Explicit user open/close choice on a settled episode fold (`undefined` = follow default/inner-expanded). */
 const episodeOpen = signal<ReadonlyMap<string, boolean>>(new Map());
+/** Optional thread ownership metadata so deleted threads release their fold overrides cleanly. */
+const toggledOwners = new Map<string, string>();
+const episodeOwners = new Map<string, string>();
 
 /** Whether the block under `key` is toggled from its default (opened, or folded where open is the default). */
 export const isToggled = (key: string): boolean => toggled().has(key);
 
-export function setToggled(key: string, on: boolean): void {
-  const current = toggled();
-  if (current.has(key) === on) return;
+export function setToggled(key: string, on: boolean, threadId?: string): void {
+  const current = untracked(toggled);
+  if (current.has(key) === on) {
+    if (on && threadId) toggledOwners.set(key, threadId);
+    return;
+  }
   const next = new Set(current);
-  if (on) next.add(key);
-  else next.delete(key);
+  if (on) {
+    const evicted = touchSetLru(next, key, EXPANDED_MAX_ENTRIES);
+    for (const old of evicted) toggledOwners.delete(old);
+    if (threadId) toggledOwners.set(key, threadId);
+  } else {
+    next.delete(key);
+    toggledOwners.delete(key);
+  }
   toggled.set(next);
 }
 
-export function setManyToggled(keys: readonly string[], on: boolean): void {
-  const current = toggled();
+export function setManyToggled(keys: readonly string[], on: boolean, threadId?: string): void {
+  const current = untracked(toggled);
   let changed = false;
   const next = new Set(current);
   for (const key of keys) {
     if (on && !next.has(key)) {
-      next.add(key);
+      const evicted = touchSetLru(next, key, EXPANDED_MAX_ENTRIES);
+      for (const old of evicted) toggledOwners.delete(old);
+      if (threadId) toggledOwners.set(key, threadId);
       changed = true;
     } else if (!on && next.has(key)) {
       next.delete(key);
+      toggledOwners.delete(key);
       changed = true;
+    } else if (on && threadId) {
+      toggledOwners.set(key, threadId);
     }
   }
   if (changed) toggled.set(next);
@@ -42,11 +63,16 @@ export function setManyToggled(keys: readonly string[], on: boolean): void {
 /** Explicit user open/close state for a settled episode, or `undefined` when untouched. */
 export const episodeOpenOverride = (episodeId: string): boolean | undefined => episodeOpen().get(episodeId);
 
-export function setEpisodeOpen(episodeId: string, open: boolean): void {
-  const current = episodeOpen();
-  if (current.get(episodeId) === open) return;
+export function setEpisodeOpen(episodeId: string, open: boolean, threadId?: string): void {
+  const current = untracked(episodeOpen);
+  if (current.get(episodeId) === open) {
+    if (threadId) episodeOwners.set(episodeId, threadId);
+    return;
+  }
   const next = new Map(current);
-  next.set(episodeId, open);
+  const evicted = touchMapLru(next, episodeId, open, EXPANDED_MAX_ENTRIES);
+  for (const old of evicted) episodeOwners.delete(old);
+  if (threadId) episodeOwners.set(episodeId, threadId);
   episodeOpen.set(next);
 }
 
@@ -77,10 +103,11 @@ export function isToolsExpanded(rowKeys: readonly string[]): boolean {
   return rowKeys.some((key) => isToggled(`tools:${key}`));
 }
 
-export function setToolsExpanded(rowKeys: readonly string[], open: boolean): void {
+export function setToolsExpanded(rowKeys: readonly string[], open: boolean, threadId?: string): void {
   setManyToggled(
     rowKeys.map((key) => `tools:${key}`),
     open,
+    threadId,
   );
 }
 
@@ -94,6 +121,45 @@ export function isEpisodeDelegationsExpanded(groupId: string): boolean {
   return isToggled(`episodeDelegations:${groupId}`);
 }
 
-export function setEpisodeDelegationsOpen(groupId: string, open: boolean): void {
-  setToggled(`episodeDelegations:${groupId}`, open);
+export function setEpisodeDelegationsOpen(groupId: string, open: boolean, threadId?: string): void {
+  setToggled(`episodeDelegations:${groupId}`, open, threadId);
 }
+
+function clearExpanded(): void {
+  batch(() => {
+    toggledOwners.clear();
+    episodeOwners.clear();
+    if (untracked(toggled).size > 0) toggled.set(new Set());
+    if (untracked(episodeOpen).size > 0) episodeOpen.set(new Map());
+  });
+}
+
+registerManagedCache({
+  name: "session.expanded",
+  estimatedBytes: () => (untracked(toggled).size + untracked(episodeOpen).size) * 80,
+  onThreadDeleted(threadId) {
+    batch(() => {
+      const currentToggled = untracked(toggled);
+      let toggledChanged = false;
+      const nextToggled = new Set(currentToggled);
+      for (const [key, owner] of toggledOwners) {
+        if (owner !== threadId) continue;
+        toggledOwners.delete(key);
+        if (nextToggled.delete(key)) toggledChanged = true;
+      }
+      if (toggledChanged) toggled.set(nextToggled);
+
+      const currentEpisode = untracked(episodeOpen);
+      let episodeChanged = false;
+      const nextEpisode = new Map(currentEpisode);
+      for (const [key, owner] of episodeOwners) {
+        if (owner !== threadId) continue;
+        episodeOwners.delete(key);
+        if (nextEpisode.delete(key)) episodeChanged = true;
+      }
+      if (episodeChanged) episodeOpen.set(nextEpisode);
+    });
+  },
+  onReset: clearExpanded,
+  onClear: clearExpanded,
+});

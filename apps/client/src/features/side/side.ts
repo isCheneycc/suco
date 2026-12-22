@@ -12,7 +12,7 @@ import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { drawers, mainView, openThread } from "../../stores/ui.ts";
 import { locateTask } from "../delegations/locate.ts";
 import { delegationView } from "../delegations/view.ts";
-import { taskModelLabel } from "../session/DelegationBlock.tsx";
+import { taskModelLabel } from "../../stores/modelNames.ts";
 import {
   flushWorkbenchReadingSnapshot,
   reconcileWorkbenches,

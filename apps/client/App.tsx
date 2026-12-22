@@ -1,6 +1,12 @@
-import { effect, lifecycle, mount, untracked } from "nsh";
+import { effect, lifecycle, mount, untracked, wakeCount } from "nsh";
 import { Application, Window } from "nsh/desktop";
 import { z } from "zod";
+import { initMarkdownPrefetch } from "./src/features/markdown/index.ts";
+import { openOnboardingConnect, openOnboardingReplay } from "./src/features/onboarding/actions.ts";
+import { openPalette } from "./src/features/palette/actions.ts";
+import { openAddProject } from "./src/features/projects/actions.ts";
+import { openSettings } from "./src/features/settings/actions.ts";
+import { openNewGroup } from "./src/features/threads/actions.ts";
 import { fileFocus } from "./src/features/workbench/openFile.ts";
 import { openRequestThread } from "./src/features/workbench/requests.ts";
 import { revealMain } from "./src/layouts/panels.ts";
@@ -14,10 +20,11 @@ import {
   threadDraftKey,
 } from "./src/platform/drafts.ts";
 import { clearLegacyHomeMigrationMarker, loadHomeDrafts, migrateLegacyHomeDraft } from "./src/platform/homeDrafts.ts";
-import { pendingPromoteConflictIds, transferComposerDraft } from "./src/features/session/Composer.tsx";
+import { pendingPromoteConflictIds, transferComposerDraft } from "./src/stores/composerPort.ts";
 import { attachmentsOf } from "./src/features/session/ComposerAttachments.tsx";
 import { liveThreadIdsForDraftPrune, reconcilePromotedDrafts } from "./src/stores/sideChat.ts";
 import { initLocaleSync } from "./src/platform/i18n.ts";
+import { startMemoryMonitor } from "./src/platform/memoryMonitor.ts";
 import { loadProviderCache } from "./src/platform/providerCache.ts";
 import { startApplicationMenu } from "./src/platform/menu.ts";
 import { startNotifications } from "./src/platform/notifications.ts";
@@ -26,8 +33,9 @@ import { showTray } from "./src/platform/tray.ts";
 import { quotaOpen } from "./src/features/quota/QuotaButton.tsx";
 import { startUpdates } from "./src/platform/updates.ts";
 import { connection } from "./src/services/host.ts";
+import { registerCommands } from "./src/stores/commandBus.ts";
 import { onOrchestrationEvent, orchestration, orchestrationSync } from "./src/stores/host.ts";
-import { lastThread, loadUiState, mainView, openThread, windowOpen } from "./src/stores/ui.ts";
+import { lastThread, loadUiState, mainView, openHome, openThread, windowOpen } from "./src/stores/ui.ts";
 import { loadModelNames } from "./src/stores/modelNames.ts";
 import { startSidebarActivity } from "./src/features/threads/activity.ts";
 
@@ -37,10 +45,30 @@ z.config({ jitless: true });
 
 async function main() {
   startSidebarActivity();
+  initMarkdownPrefetch();
+  registerCommands({
+    openSettings,
+    openPalette,
+    openAddProject,
+    openNewGroup,
+    newChat: openHome,
+    openOnboarding: (mode) => {
+      if (mode === "connect") openOnboardingConnect();
+      else openOnboardingReplay();
+    },
+  });
   // Load language preference and activate NSH locale before theme parsing and Host startup.
   await loadUiState(initLocaleSync);
   initLocaleSync();
+  startMemoryMonitor();
   connection.start();
+  let lastWakeCount = untracked(wakeCount);
+  effect(() => {
+    const wakes = wakeCount();
+    if (wakes === lastWakeCount) return;
+    lastWakeCount = wakes;
+    untracked(() => connection.probeHealth());
+  });
   const lastThreadPromise = lastThread();
   await Promise.all([loadShortcuts(), loadModelNames(), loadProviderCache(), loadDrafts(), loadHomeDrafts()]);
   const legacyHome = draftStore.get(HOME_DRAFT_KEY);

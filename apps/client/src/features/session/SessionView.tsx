@@ -27,8 +27,18 @@ import {
 } from "../../layouts/panels.ts";
 import { Composer } from "./Composer.tsx";
 import { conversations, conversationEpoch, onConversationInvalidated } from "../../stores/conversations.ts";
-import { mainLists, MAIN_LIST_SLOTS, nextMainSlotExpiryAt, type MainLists } from "../../stores/threadSwitch.ts";
+import { effectiveSlotIdleMs } from "../../stores/memoryGovernor.ts";
+import { HIDDEN_SESSION_RECHECK_MS, isSessionBusy, onSessionBusyChange } from "../../stores/sessionLifecycle.ts";
+import {
+  hasHiddenBusyMainSlot,
+  mainLists,
+  MAIN_LIST_SLOTS,
+  MAIN_SLOT_IDLE_MS,
+  nextMainSlotExpiryAt,
+  type MainLists,
+} from "../../stores/threadSwitch.ts";
 import { createRetainedSlotHost } from "../../stores/retainedSlot.ts";
+import { memoryPressure } from "../../platform/memoryMonitor.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { MessageList } from "./MessageList.tsx";
 import type { Pane } from "./panes.ts";
@@ -144,14 +154,21 @@ function SessionTitle(props: { thread: Thread }) {
 }
 
 const MAIN_SLOT_INDICES = Array.from({ length: MAIN_LIST_SLOTS }, (_, index) => index);
+// Main message lists are rebuildable and hard-capped at `MAIN_LIST_SLOTS` (no busy overflow): `isMainSlotBusy` defers
+// idle-TTL eviction and prefers evicting non-busy lists when full, while full capacity or conversation budget pruning
+// may still unmount a hidden list; in-flight sends, drafts, and IME are protected independently by `Composer`.
+const isMainSlotBusy = (id: string) => isSessionBusy("main", id);
 
 function MainMessages(props: { thread: Thread }) {
   const parentVisible = contentVisible();
   const slotHost = createRetainedSlotHost();
   const expiryTick = signal(0);
   const pruneTick = signal(0);
+  const busyTick = signal(0);
   const pendingPrunedHidden = new Set<string>();
   let latestLists: MainLists | undefined;
+
+  cleanup(onSessionBusyChange(() => busyTick.set(untracked(busyTick) + 1)));
 
   cleanup(
     onConversationInvalidated(({ evicted, trimmed }) => {
@@ -184,6 +201,8 @@ function MainMessages(props: { thread: Thread }) {
   const lists = computed<MainLists>((previous) => {
     expiryTick();
     pruneTick();
+    busyTick();
+    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
     const visible = parentVisible();
     const current = props.thread;
     const epoch = conversationEpoch();
@@ -198,18 +217,28 @@ function MainMessages(props: { thread: Thread }) {
         !(prunedNow?.has(id) ?? false) &&
         orchestration().threads.get(id)?.createdAt === createdAt &&
         conversations().has(id),
-      { capacity: MAIN_LIST_SLOTS, now: Date.now() },
+      { capacity: MAIN_LIST_SLOTS, idleMs, now: Date.now(), isBusy: isMainSlotBusy },
     );
     latestLists = next;
     return next;
   });
 
   effect(() => {
-    const deadline = nextMainSlotExpiryAt(lists());
-    if (deadline === null) return;
-    const delay = Math.max(16, deadline - Date.now() + 16);
-    const timer = setTimeout(() => expiryTick.set(untracked(expiryTick) + 1), delay);
-    cleanup(() => clearTimeout(timer));
+    busyTick();
+    expiryTick();
+    const idleMs = effectiveSlotIdleMs(MAIN_SLOT_IDLE_MS, memoryPressure());
+    const current = lists();
+    const deadline = nextMainSlotExpiryAt(current, { idleMs, isBusy: isMainSlotBusy });
+    if (deadline !== null) {
+      const delay = Math.max(16, deadline - Date.now() + 16);
+      const timer = setTimeout(() => expiryTick.set(untracked(expiryTick) + 1), delay);
+      cleanup(() => clearTimeout(timer));
+      return;
+    }
+    if (hasHiddenBusyMainSlot(current, isMainSlotBusy)) {
+      const timer = setTimeout(() => expiryTick.set(untracked(expiryTick) + 1), HIDDEN_SESSION_RECHECK_MS);
+      cleanup(() => clearTimeout(timer));
+    }
   });
 
   return (

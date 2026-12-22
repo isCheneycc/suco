@@ -17,6 +17,7 @@ import { connection } from "../services/host.ts";
 import { applyConversationEvent, type ConversationState, prependHistoryWithBufferedEvents } from "./conversation.ts";
 import {
   type ConversationProtectionTier,
+  estimateConversationBytes,
   pruneConversationsWithBudget,
   strongerProtectionTier,
   TrimBaselineTracker,
@@ -24,6 +25,12 @@ import {
   type TrimHistoryOptions,
 } from "./conversationBudget.ts";
 import { deviceCache, liveSessions, onOrchestrationEvent, onOrchestrationReset, orchestration } from "./host.ts";
+import {
+  conversationBudgetScaleForPressure,
+  getMemoryPressureLevel,
+  type MemoryPressureLevel,
+  registerManagedCache,
+} from "./memoryGovernor.ts";
 
 const PAGE = 100;
 
@@ -133,16 +140,18 @@ function classifyLoad(
 function pruneMap(
   entries: ReadonlyMap<string, ConversationLoad>,
   extraActiveId?: string,
+  pressure: MemoryPressureLevel = getMemoryPressureLevel(),
 ): { next: ReadonlyMap<string, ConversationLoad>; evicted: string[]; trimmed: string[] } {
   const tiers = collectProtectionTiers(extraActiveId);
+  const scale = conversationBudgetScaleForPressure(pressure);
   return pruneConversationsWithBudget(entries, cacheOrder, {
     classify: (id, value) => classifyLoad(id, value, tiers),
     replaceState: (value, nextState) =>
       value.status === "ready" ? { ...value, state: nextState, olderError: null } : value,
-    maxUnprotected: CONVERSATION_CACHE_LIMIT,
-    maxTotalBytes: CONVERSATION_BUDGET_BYTES,
-    tailMaxEntries: CONVERSATION_TAIL_MAX_ENTRIES,
-    tailMaxBytes: CONVERSATION_TAIL_MAX_BYTES,
+    maxUnprotected: Math.max(1, Math.floor(CONVERSATION_CACHE_LIMIT * scale)),
+    maxTotalBytes: Math.max(CONVERSATION_TAIL_MAX_BYTES, Math.floor(CONVERSATION_BUDGET_BYTES * scale)),
+    tailMaxEntries: Math.max(25, Math.floor(CONVERSATION_TAIL_MAX_ENTRIES * scale)),
+    tailMaxBytes: Math.max(256 * 1024, Math.floor(CONVERSATION_TAIL_MAX_BYTES * scale)),
   });
 }
 
@@ -371,3 +380,24 @@ onOrchestrationReset(() => {
 });
 
 deviceCache.onClear(resetConversations);
+
+registerManagedCache({
+  name: "stores.conversations",
+  estimatedBytes() {
+    let total = 0;
+    for (const load of untracked(conversations).values()) {
+      if (load.status === "ready") total += estimateConversationBytes(load.state);
+    }
+    return total;
+  },
+  trim(level) {
+    if (level === "normal") return;
+    const current = untracked(conversations);
+    if (current.size === 0) return;
+    const pruned = pruneMap(current, undefined, level);
+    if (pruned.next !== current) {
+      conversations.set(pruned.next);
+      notifyInvalidated(pruned.evicted, pruned.trimmed);
+    }
+  },
+});

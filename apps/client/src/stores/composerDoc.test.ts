@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import type { NativeCommand } from "@suco/protocol";
 import { appendComposerDoc, inView, prepareDocForPop, prepareDocForStash } from "./composerDoc.ts";
 import { type DocNode, type MarkdownCodec, messageText, tagNode } from "./composerText.ts";
-import { reconcileDraftSkills } from "./skillDraft.ts";
+import { reconcileDraftSkills } from "../features/session/skillDraft.ts";
 
 /** Minimal round-trip codec for unit testing view conversions without NSH runtime. */
 const fakeCodec: MarkdownCodec = {

@@ -80,7 +80,7 @@ import {
   rememberProviderEffortIfMissing,
   toggleFavoriteModel,
 } from "../../stores/ui.ts";
-import { carrySelection } from "./composerText.ts";
+import { carrySelection } from "../../stores/composerText.ts";
 import { MODEL_PICKER_PREFERRED_HEIGHT, scrollWholePicker } from "../../components/popupLayout.ts";
 import {
   activeCyberProgram,
@@ -98,7 +98,7 @@ import {
   effortTone,
   resolvedEffortForDisplay,
   visibleCyberPrograms,
-} from "./effortPalette.ts";
+} from "../../stores/effortPalette.ts";
 import { t } from "../../platform/i18n.ts";
 
 export const EFFORT_LABELS: Record<Effort, string> = {

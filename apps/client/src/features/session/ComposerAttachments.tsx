@@ -22,7 +22,7 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import { folderName, isFolderUrl } from "../projects/paths.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { FILE_CATEGORY_META, fileCategory } from "./fileLinks.ts";
+import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type TakeFlight } from "./Images.tsx";
 import { canPopStashAttachments } from "../../stores/composerStash.ts";
 import { t, tp } from "../../platform/i18n.ts";

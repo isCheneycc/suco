@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { createTagClipboard, inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
-import { countSkillTags, type DocNode, serializeMessage, TAG_NODE, tagNode } from "./composerText.ts";
+import { countSkillTags, type DocNode, serializeMessage, TAG_NODE, tagNode } from "../../stores/composerText.ts";
 import {
   reconcileDraftSkills,
   resolveEffectiveTurnTarget,

@@ -65,9 +65,10 @@ import {
 import { type LiveActivityEntry, type LiveEpisodeActivity, liveActivityEntryIcon } from "../../stores/liveActivity.ts";
 import { orchestration } from "../../stores/host.ts";
 import { visibleConversation } from "../../stores/workbenchState.ts";
+import { modelLabelOf, taskModel } from "../../stores/modelNames.ts";
 import { openDelegation } from "../side/side.ts";
 import { cancelTask } from "./actions.ts";
-import { modelLabelOf, taskModel, TaskSpeed, TASK_STATUS } from "./DelegationBlock.tsx";
+import { TaskSpeed, TASK_STATUS } from "./DelegationBlock.tsx";
 import {
   isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
@@ -75,7 +76,8 @@ import {
   setEpisodeOpen,
 } from "./expanded.ts";
 import { MessageImages } from "./Images.tsx";
-import { Markdown, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
+import { Markdown } from "../markdown/index.ts";
+import { Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
@@ -137,7 +139,7 @@ export function EpisodeRow(props: {
         disabled={!canExpand()}
         expanded={canExpand() ? open() : undefined}
         onPress={() => {
-          if (canExpand()) setEpisodeOpen(props.episodeId, !open());
+          if (canExpand()) setEpisodeOpen(props.episodeId, !open(), props.threadId);
         }}
         class={`group h-7 max-w-full flex-row items-center gap-2 self-start ${canExpand() ? "cursor-pointer" : ""}`}
       >
@@ -190,6 +192,7 @@ export function EpisodeRow(props: {
         <Each of={[props.episodeId]} key={(id) => id}>
           {() => (
             <EpisodeBodyScroll
+              threadId={props.threadId}
               live={props.live}
               checklists={checklists()}
               steps={props.steps}
@@ -241,7 +244,7 @@ export function DelegationsRow(props: {
                 : tp("conversation.moreDelegations.one", "conversation.moreDelegations.other", hiddenCount())
             }
             expanded={expanded()}
-            onPress={() => setEpisodeDelegationsOpen(props.groupId, !expanded())}
+            onPress={() => setEpisodeDelegationsOpen(props.groupId, !expanded(), props.threadId)}
             class={`group -mx-1.5 h-6 cursor-pointer flex-row items-center gap-1 self-start ${RADIUS.md} px-1.5 hover:bg-accent`}
           >
             <Text class={`${uiText("xs")} tabular-nums text-faint group-hover:text-foreground`}>
@@ -296,6 +299,7 @@ function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
 }
 
 function EpisodeBodyScroll(props: {
+  threadId: string;
   live: boolean;
   checklists: readonly TurnChecklist[];
   steps: readonly EpisodeStep[];
@@ -409,7 +413,7 @@ function EpisodeBodyScroll(props: {
                 }
               }}
             >
-              <EpisodeStepView step={step()} renderSwitch={props.renderSwitch} />
+              <EpisodeStepView threadId={props.threadId} step={step()} renderSwitch={props.renderSwitch} />
             </View>
           );
         }}
@@ -419,6 +423,7 @@ function EpisodeBodyScroll(props: {
 }
 
 function EpisodeStepView(props: {
+  threadId: string;
   step: EpisodeStep;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
@@ -438,7 +443,9 @@ function EpisodeStepView(props: {
       <If when={asStep("commentary")}>
         {(s) => <Markdown text={s().item.text} threadId={s().item.threadId} owner={s().item.id} />}
       </If>
-      <If when={reasoningStep()}>{(r) => <Reasoning id={r().id} text={r().text} streaming={r().streaming} />}</If>
+      <If when={reasoningStep()}>
+        {(r) => <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />}
+      </If>
       <If when={asStep("tool")}>
         {(s) => <ToolCallRow item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
       </If>

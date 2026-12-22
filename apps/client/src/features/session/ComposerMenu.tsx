@@ -40,7 +40,7 @@ import {
   TAG_NODE,
   tagNode,
   withMentionMode,
-} from "./composerText.ts";
+} from "../../stores/composerText.ts";
 import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams } from "@suco/protocol/client";
 import { t } from "../../platform/i18n.ts";
 

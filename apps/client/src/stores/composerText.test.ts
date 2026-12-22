@@ -653,7 +653,7 @@ test("serializeMessage tracks exact UTF-16 canonical $name skill spans with emoj
 });
 
 test("serializeMessage keeps identity and sliceSkillMentions shifts /side $foo cleanly", async () => {
-  const { parseSideCommandParts } = await import("../../stores/sideChat.ts");
+  const { parseSideCommandParts } = await import("./sideChat.ts");
   const id = `file:${"a".repeat(32)}`;
   const foo = tagNode({
     kind: "skill",

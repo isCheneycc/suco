@@ -20,17 +20,18 @@ import { t } from "../../platform/i18n.ts";
 import { bindShortcuts } from "../../platform/shortcuts.ts";
 import { modalOpen } from "../../platform/modals.ts";
 import { contentVisible } from "../../platform/visibility.ts";
+import { insertInComposer } from "../../stores/composerPort.ts";
 import { parseCsv } from "../../stores/csv.ts";
 import { formatQuote, markdownQuote, type Quote } from "../../stores/fileQuote.ts";
-import { deviceCache, orchestration } from "../../stores/host.ts";
+import { orchestration } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { markdownCopyText } from "../../stores/mentions.ts";
 import { matchesSide, sideOwner } from "../../stores/workbench.ts";
 import { ownerId } from "../../stores/workbenchState.ts";
 import { showToast } from "../../stores/toast.ts";
 import { revealMain } from "../../layouts/panels.ts";
+import { cachedMarkdownDocument, markdownClasses } from "../markdown/index.ts";
 import { currentPane } from "../session/panes.ts";
-import { markdownCopyText } from "../session/mentions.ts";
-import { insertInComposer } from "../session/Composer.tsx";
-import { cachedMarkdownDocument, markdownClasses } from "../session/Message.tsx";
 import { openDelegation, taskOfChild } from "../side/side.ts";
 import { openSideChat } from "../side/sideChat.ts";
 
@@ -280,7 +281,18 @@ export function SourceViewer(props: ViewerProps) {
 
 const MARKDOWN_SCROLL_CACHE_LIMIT = 16;
 const markdownScrollOffsets = new Map<string, number>();
-deviceCache.onClear(() => markdownScrollOffsets.clear());
+
+registerManagedCache({
+  name: "workbench.markdownScrollOffsets",
+  estimatedBytes: () => markdownScrollOffsets.size * 64,
+  onThreadDeleted(threadId) {
+    const prefix = `${threadId}\0`;
+    for (const key of markdownScrollOffsets.keys()) {
+      if (key.startsWith(prefix)) markdownScrollOffsets.delete(key);
+    }
+  },
+  onClear: () => markdownScrollOffsets.clear(),
+});
 
 function saveMarkdownScroll(key: string, y: number) {
   markdownScrollOffsets.delete(key);

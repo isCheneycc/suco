@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ORB_STILL_SECONDS, projectThinkingOrb } from "./thinkingOrb.ts";
+import { ORB_CYCLE_MS, ORB_STILL_SECONDS, projectThinkingOrb, thinkingOrbRings } from "./thinkingOrb.ts";
 
 describe("projectThinkingOrb", () => {
   it("returns empty for non-positive or non-finite sizes", () => {
@@ -61,5 +61,27 @@ describe("projectThinkingOrb", () => {
     assert.equal(a.length, b.length);
     const moved = a.some((p, i) => Math.hypot(p.x - b[i]!.x, p.y - b[i]!.y) > 0.5);
     assert.ok(moved);
+  });
+});
+
+describe("thinkingOrbRings (native AnimatedValue geometry)", () => {
+  it("returns empty for invalid sizes and keeps all orbits and particles within canvas bounds", () => {
+    assert.deepEqual(thinkingOrbRings(0), []);
+    assert.deepEqual(thinkingOrbRings(-8), []);
+    assert.deepEqual(thinkingOrbRings(Number.NaN), []);
+    assert.ok(ORB_CYCLE_MS > 0);
+
+    for (const size of [13, 14, 16, 24, 64]) {
+      const rings = thinkingOrbRings(size);
+      assert.ok(rings.length >= 4);
+      for (const ring of rings) {
+        assert.ok(ring.radius > 0 && ring.radius + ring.particleRadius < size / 2);
+        assert.ok(ring.aspect > 0 && ring.aspect <= 1);
+        assert.ok(Number.isInteger(ring.turns) && ring.turns !== 0);
+        assert.ok(ring.particleCount >= 2);
+        assert.ok(ring.traceAlpha > 0 && ring.traceAlpha <= 1);
+        assert.ok(ring.ink >= 0 && ring.ink <= 1);
+      }
+    }
   });
 });

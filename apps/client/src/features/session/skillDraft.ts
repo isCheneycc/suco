@@ -18,7 +18,7 @@ import {
   TAG_NODE,
   tagNode,
   turnOverrideFor,
-} from "./composerText.ts";
+} from "../../stores/composerText.ts";
 
 export interface EffectiveTurnTargetInput {
   /** Conversation's own model (or resolved home model). */

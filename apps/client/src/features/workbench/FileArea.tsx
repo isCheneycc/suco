@@ -18,7 +18,8 @@ import {
   FILE_CACHE_MAX_ENTRIES,
   FILE_CACHE_MAX_ITEM_BYTES,
 } from "../../stores/boundedCache.ts";
-import { deviceCache, orchestration } from "../../stores/host.ts";
+import { orchestration } from "../../stores/host.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { pinTab, saveFileMode, type Tab } from "../../stores/workbench.ts";
 import { fileTreePlacement } from "../../stores/workbenchLayout.ts";
 import { reportWorkbenchTabKind } from "../../stores/workbenchMediaState.ts";
@@ -46,7 +47,26 @@ const cache = new ByteBudgetLruCache<{ identity: object; body: Body }>({
   maxBytes: FILE_CACHE_MAX_BYTES,
   maxItemBytes: FILE_CACHE_MAX_ITEM_BYTES,
 });
-deviceCache.onClear(() => cache.clear());
+registerManagedCache({
+  name: "workbench.fileArea",
+  estimatedBytes: () => cache.totalBytes,
+  onThreadDeleted(threadId) {
+    const prefix = `[${JSON.stringify(threadId)},`;
+    cache.deleteWhere((key) => key.startsWith(prefix));
+  },
+  onReset: () => cache.clear(),
+  onClear: () => cache.clear(),
+  trim(level) {
+    if (level === "critical") {
+      cache.clear();
+    } else if (level === "high") {
+      cache.trimTo(
+        Math.max(1, Math.floor(FILE_CACHE_MAX_ENTRIES / 2)),
+        Math.max(1, Math.floor(FILE_CACHE_MAX_BYTES / 2)),
+      );
+    }
+  },
+});
 
 function estimateFileBodyBytes(body: Body): number {
   return body.binary ? 256 : 256 + body.text.length * 2;

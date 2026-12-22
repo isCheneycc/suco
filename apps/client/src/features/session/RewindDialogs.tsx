@@ -20,7 +20,7 @@ import {
 import { showToast } from "../../stores/toast.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
-import { editSentInComposer, putBackSentInComposer } from "./Composer.tsx";
+import { editSentInComposer, putBackSentInComposer } from "../../stores/composerPort.ts";
 import {
   applyCommittedEditOnce,
   type EditedMessage,

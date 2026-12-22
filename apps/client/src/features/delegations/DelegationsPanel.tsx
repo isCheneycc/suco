@@ -36,7 +36,8 @@ import { rowDensity } from "../../stores/ui.ts";
 import { tasksUnder } from "../../stores/sidebarModel.ts";
 import { openOverviewToSubagents } from "../../layouts/panels.ts";
 import { relativeTime } from "../home/time.ts";
-import { TASK_STATUS, taskModel, TaskSpeed, taskModelLabel } from "../session/DelegationBlock.tsx";
+import { taskModel, taskModelLabel } from "../../stores/modelNames.ts";
+import { TASK_STATUS, TaskSpeed } from "../session/DelegationBlock.tsx";
 import { dismissLocate, locatingHere, locateLabel, locateTask, retryLocate } from "./locate.ts";
 import {
   clearNarrowing,

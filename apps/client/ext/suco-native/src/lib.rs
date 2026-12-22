@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 fn native(registry: &mut Registry) {
     registry.module::<Folders>();
     registry.module::<Files>();
+    registry.module::<Memory>();
 }
 
 /// Folders on this computer.
@@ -69,6 +70,43 @@ impl Files {
         .await
         .map_err(|error| format!("resource task failed: {error}"))?
     }
+}
+
+/// Process memory telemetry.
+#[module]
+pub struct Memory;
+
+#[module]
+impl Memory {
+    /// Returns this process's physical memory footprint in bytes (macOS `ri_phys_footprint`),
+    /// or `null` on platforms where it is unavailable.
+    pub fn footprint() -> Result<Option<f64>, String> {
+        read_phys_footprint()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_phys_footprint() -> Result<Option<f64>, String> {
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return Err(format!(
+            "proc_pid_rusage failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(Some(info.ri_phys_footprint as f64))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_phys_footprint() -> Result<Option<f64>, String> {
+    Ok(None)
 }
 
 async fn open_target(path: String, reveal: bool) -> Result<(), String> {
@@ -174,5 +212,15 @@ mod tests {
         assert!(validate_open_target("relative/path.md", true).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn memory_footprint_returns_positive_bytes_on_macos() {
+        let bytes = Memory::footprint().expect("proc_pid_rusage should succeed on macOS");
+        assert!(
+            matches!(bytes, Some(value) if value.is_finite() && value > 0.0),
+            "expected Some(bytes > 0), got {bytes:?}"
+        );
     }
 }

@@ -30,7 +30,7 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { liveSessions, orchestration, providers, sessionPlugins } from "../../stores/host.ts";
-import { modelDisplayName } from "../../stores/modelNames.ts";
+import { modelDisplayName, modelLabelOf } from "../../stores/modelNames.ts";
 import { pluginsFor } from "../../stores/sessionPlugins.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -56,7 +56,6 @@ import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { exactTime } from "../home/time.ts";
 import { Line, Section, tokens } from "./parts.tsx";
 import { sendMessage } from "../session/actions.ts";
-import { modelLabelOf } from "../session/DelegationBlock.tsx";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
 import { providerDisplayName, providerMcpStatusCapability } from "../../stores/providerMeta.ts";
 import { t, tp } from "../../platform/i18n.ts";

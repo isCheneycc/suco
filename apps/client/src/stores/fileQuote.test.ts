@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { markdownCopyText } from "../features/session/mentions.ts";
+import { markdownCopyText } from "./mentions.ts";
 import { formatQuote, markdownQuote } from "./fileQuote.ts";
 
 test("quote includes location and uses fences longer than selected ticks", () => {

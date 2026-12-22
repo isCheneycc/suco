@@ -13,7 +13,7 @@ import {
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
 import type { DocBlock, DocInline, MarkdownDocument } from "./fileLinks.ts";
-import { tr } from "../../stores/i18n.ts";
+import { tr } from "./i18n.ts";
 
 export const SKILL_NODE = "skill";
 

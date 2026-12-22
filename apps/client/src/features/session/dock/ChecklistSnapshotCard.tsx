@@ -98,6 +98,7 @@ export function ChecklistSnapshotCard(props: { checklist: TurnChecklist; active?
 
 /** Standalone single-line collapsible snapshot row for interrupted/failed/unsettled flat turns. */
 export function ChecklistSnapshotRow(props: {
+  threadId?: string;
   turnId: string;
   summary: string;
   failedLabel: string | null;
@@ -112,7 +113,7 @@ export function ChecklistSnapshotRow(props: {
           props.failedLabel ? `${props.summary}${t("checklist.listJoiner")}${props.failedLabel}` : props.summary
         }
         expanded={open()}
-        onPress={() => setToggled(key(), !open())}
+        onPress={() => setToggled(key(), !open(), props.threadId)}
         class="group h-7 max-w-full flex-row items-center gap-1.5 self-start"
       >
         <Text

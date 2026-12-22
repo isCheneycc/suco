@@ -88,19 +88,24 @@ export function workbenchTabRetentionClass(tab: Tab, resolvedKind?: WorkbenchRes
   return "grace-heavy";
 }
 
-export function workbenchTabRetention(tab: Tab, resolvedKind?: WorkbenchResolvedKind): SlotRetentionDecision {
+export function workbenchTabRetention(
+  tab: Tab,
+  resolvedKind?: WorkbenchResolvedKind,
+  idleScale = 1,
+): SlotRetentionDecision {
+  const scale = Number.isFinite(idleScale) ? Math.max(0, idleScale) : 1;
   switch (workbenchTabRetentionClass(tab, resolvedKind)) {
     case "conversation":
       return {
         retain: true,
-        idleMs: WORKBENCH_CONVERSATION_IDLE_MS,
+        idleMs: Math.max(0, Math.round(WORKBENCH_CONVERSATION_IDLE_MS * scale)),
         bucket: "conversation",
         bucketMaxHidden: 1,
       };
     case "grace-heavy":
       return {
         retain: true,
-        idleMs: WORKBENCH_HEAVY_GRACE_MS,
+        idleMs: Math.max(0, Math.round(WORKBENCH_HEAVY_GRACE_MS * scale)),
         bucket: "grace-heavy",
         bucketMaxHidden: 1,
       };
@@ -196,6 +201,8 @@ function toWorkbenchSlot(entry: SlotEntry<WorkbenchValue>): WorkbenchSlot {
 export interface WorkbenchSlotOptions {
   readonly now?: number;
   readonly capacity?: number;
+  /** Optional multiplier applied to hidden-slot idle TTLs (e.g. `slotIdleScaleForPressure`). */
+  readonly idleScale?: number;
   readonly isBusy?: (slot: WorkbenchSlot) => boolean;
   /** Optional DIP lookup returning runtime-resolved viewer kind keyed by `(ownerId, tab)` resource identity. */
   readonly resolvedKind?: (ownerId: string, tab: Tab) => WorkbenchResolvedKind | undefined;
@@ -220,7 +227,7 @@ export function updateWorkbenchSlots(
 ): WorkbenchSlots {
   const capacity = Math.max(1, Math.floor(options.capacity ?? WORKBENCH_SLOTS));
   const now = options.now ?? Date.now();
-  const { isBusy, resolvedKind, retainSlot, allowBusyOverflow } = options;
+  const { isBusy, resolvedKind, retainSlot, allowBusyOverflow, idleScale = 1 } = options;
 
   const policy: SlotPoolPolicy<WorkbenchValue> = {
     capacity,
@@ -228,7 +235,7 @@ export function updateWorkbenchSlots(
     retention: (entry) => {
       const slot = toWorkbenchSlot(entry);
       if (retainSlot && !retainSlot(slot)) return { retain: false };
-      return workbenchTabRetention(entry.value.tab, resolvedKind?.(entry.value.ownerId, entry.value.tab));
+      return workbenchTabRetention(entry.value.tab, resolvedKind?.(entry.value.ownerId, entry.value.tab), idleScale);
     },
     ...(isBusy ? { isBusy: (entry) => isBusy(toWorkbenchSlot(entry)) } : {}),
     ...(allowBusyOverflow ? { allowBusyOverflow: true } : {}),
@@ -277,15 +284,15 @@ export function updateWorkbenchSlots(
 /** Earliest timestamp (ms) when a hidden, non-busy workbench slot expires, or `null` if none. */
 export function nextWorkbenchSlotExpiryAt(
   state: WorkbenchSlots | null | undefined,
-  options: Pick<WorkbenchSlotOptions, "isBusy" | "resolvedKind" | "retainSlot"> = {},
+  options: Pick<WorkbenchSlotOptions, "isBusy" | "resolvedKind" | "retainSlot" | "idleScale"> = {},
 ): number | null {
   if (!state) return null;
-  const { isBusy, resolvedKind, retainSlot } = options;
+  const { isBusy, resolvedKind, retainSlot, idleScale = 1 } = options;
   return nextSlotExpiryAt(toPoolState(state), {
     retention: (entry) => {
       const slot = toWorkbenchSlot(entry);
       if (retainSlot && !retainSlot(slot)) return { retain: false };
-      return workbenchTabRetention(entry.value.tab, resolvedKind?.(entry.value.ownerId, entry.value.tab));
+      return workbenchTabRetention(entry.value.tab, resolvedKind?.(entry.value.ownerId, entry.value.tab), idleScale);
     },
     ...(isBusy ? { isBusy: (entry) => isBusy(toWorkbenchSlot(entry)) } : {}),
   });

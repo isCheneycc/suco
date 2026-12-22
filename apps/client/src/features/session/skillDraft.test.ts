@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ModelSelection, NativeCommand } from "@suco/protocol";
-import { type DocNode, tagNode } from "./composerText.ts";
+import { type DocNode, tagNode } from "../../stores/composerText.ts";
 import {
   extractDraftSkillQueries,
   reconcileDraftSkills,

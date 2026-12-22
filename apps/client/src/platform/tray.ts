@@ -3,8 +3,8 @@
 import { effect, untracked } from "nsh";
 import { Application, Tray } from "nsh/desktop";
 import menuIcon from "../../assets/icons/SucoMenuTemplate.svg";
-import { onboardingOpen } from "../features/onboarding/actions.ts";
-import { openSettings } from "../features/settings/actions.ts";
+import { dispatchCommand } from "../stores/commandBus.ts";
+import { onboardingOpen } from "../stores/onboardingState.ts";
 import { flushDrafts } from "./drafts.ts";
 import { t } from "./i18n.ts";
 import { revealWindow } from "./menu.ts";
@@ -25,7 +25,7 @@ export function showTray() {
           label: t("tray.settings"),
           disabled: onboarding,
           onSelect: () => {
-            if (!untracked(onboardingOpen)) revealWindow(() => openSettings());
+            if (!untracked(onboardingOpen)) revealWindow(() => dispatchCommand("openSettings"));
           },
         },
         { type: "separator" },

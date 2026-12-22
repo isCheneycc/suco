@@ -20,6 +20,63 @@ const COS_ROLL = Math.cos(CAMERA_ROLL);
 /** Static timestamp (seconds) rendered when reduced motion is enabled. */
 export const ORB_STILL_SECONDS = 0.85;
 
+/** Seamless full-cycle period (ms) for native `AnimatedValue`-driven orb motion (zero JS ticks). */
+export const ORB_CYCLE_MS = 6_000;
+
+export interface NativeOrbRing {
+  readonly radius: number;
+  readonly aspect: number;
+  readonly tilt: number;
+  /** Signed integer revolutions per cycle so wrapping `1 -> 0` is seamless. */
+  readonly turns: number;
+  readonly phaseOffset: number;
+  readonly particleCount: number;
+  readonly particleRadius: number;
+  readonly traceWidth: number;
+  readonly traceDash: readonly [number, number];
+  readonly traceAlpha: number;
+  readonly ink: number;
+}
+
+const NATIVE_RING_SPECS = [
+  { shellFrac: 0.14, aspect: 0.72, tilt: -0.45, turns: 2, particleCount: 2, ink: 0.84 },
+  { shellFrac: 0.34, aspect: 0.42, tilt: 0.62, turns: -2, particleCount: 2, ink: 0.9 },
+  { shellFrac: 0.54, aspect: 0.56, tilt: 1.52, turns: 1, particleCount: 3, ink: 0.94 },
+  { shellFrac: 0.72, aspect: 0.36, tilt: 2.38, turns: -1, particleCount: 3, ink: 0.98 },
+  { shellFrac: 0.88, aspect: 0.64, tilt: 0.12, turns: 1, particleCount: 3, ink: 0.92 },
+  { shellFrac: 1.0, aspect: 0.48, tilt: -1.18, turns: -1, particleCount: 2, ink: 0.86 },
+] as const;
+
+/**
+ * Pure geometry for the native zero-JS-tick `AnimatedValue`-driven `<Canvas>` `ThinkingOrb`.
+ * Produces interwoven tilted orbital ellipses and satellite parameters guaranteed to stay within `[0, size]`.
+ */
+export function thinkingOrbRings(size: number): NativeOrbRing[] {
+  if (!Number.isFinite(size) || size <= 0) return [];
+  const dotScale = Math.sqrt(size / 16);
+  const traceWidth = Math.max(0.32, 0.38 * dotScale);
+  const dashDot = Math.max(0.45, 0.5 * dotScale);
+  const dashGap = Math.max(1.25, 1.65 * dotScale);
+
+  return NATIVE_RING_SPECS.map((spec, idx) => {
+    const radius = (0.24 + 0.18 * spec.shellFrac) * size;
+    const particleRadius = Math.max(0.35, Math.min(size * 0.055, (0.4 + 0.2 * (1 - spec.shellFrac)) * dotScale));
+    return {
+      radius,
+      aspect: spec.aspect,
+      tilt: spec.tilt,
+      turns: spec.turns,
+      phaseOffset: idx * GOLDEN_ANGLE + 0.4,
+      particleCount: spec.particleCount,
+      particleRadius,
+      traceWidth,
+      traceDash: [dashDot, dashGap] as const,
+      traceAlpha: 0.24 + 0.12 * spec.shellFrac,
+      ink: spec.ink,
+    };
+  });
+}
+
 interface OrbitRing {
   /** Radius in normalized sphere units [0.44, 0.95]. */
   radius: number;

@@ -12,7 +12,7 @@ import { openSideChat } from "../side/sideChat.ts";
 import { connection } from "../../services/host.ts";
 import { browseFiles, openFile, pickExternal } from "./openFile.ts";
 import { changesOf, watchChanges } from "../changes/data.ts";
-import { FILE_CATEGORY_META, fileCategory } from "../session/fileLinks.ts";
+import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
 import { openRequestThread } from "./requests.ts";
 
 function quickOpenFileIcon(path: string) {

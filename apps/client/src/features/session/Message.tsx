@@ -1,36 +1,21 @@
+// The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's end.
 import { iconButtonClass } from "../../components/IconButton.tsx";
 import { contentVisible } from "../../platform/visibility.ts";
-import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
-import { ASSET_CARD_NODE, ASSET_CHIP_NODE } from "./fileLinks.ts";
-// The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's
-// end. Code blocks use Suco's own renderer (the built-in highlighting costs a native node per token).
-import { openResolvedFile } from "../workbench/openFile.ts";
-import { invalidateFileMenu, openInlineFileContextMenu } from "../workbench/fileMenu.ts";
-import { connection } from "../../services/host.ts";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
 import {
-  type PressEvent,
   cleanup,
   Clipboard,
   computed,
   effect,
   keymap,
-  openUrl,
+  lifecycle,
   reduceMotion,
   signal,
   Text,
   untracked,
   View,
 } from "nsh";
-import {
-  Button as BaseButton,
-  TextView,
-  type TextViewCodeBlock,
-  type TextViewCustomNode,
-  type TextViewDocument,
-  type TextViewMenuItem,
-} from "nsh/base";
+import { Button as BaseButton, TextView, type TextViewCustomNode, type TextViewDocument } from "nsh/base";
 import {
   type ResourceRef,
   HOST_STOP_REASONS,
@@ -56,23 +41,15 @@ import {
   TooltipText,
 } from "../../components/index.ts";
 import { formatTurnError } from "../../stores/errors.ts";
-import { modelDisplayName } from "../../stores/modelNames.ts";
+import { modelDisplayName, modelName, taskModelLabel } from "../../stores/modelNames.ts";
 import { childNoticeText } from "../../stores/childNotice.ts";
 import { displayCommand, toolIconKind, toolIsMono, toolLabel } from "../../stores/toolDisplay.ts";
 import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
-import {
-  CharBudgetLruCache,
-  DOCUMENT_CACHE_MAX_CHARS,
-  DOCUMENT_CACHE_MAX_ENTRIES,
-  DOCUMENT_CACHE_MAX_ITEM_CHARS,
-} from "../../stores/boundedCache.ts";
-import { conversations, onConversationWarmed } from "../../stores/conversations.ts";
-import { collectTailPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
+import { conversations } from "../../stores/conversations.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
-import { deviceCache, orchestration, providers } from "../../stores/host.ts";
+import { orchestration, providers } from "../../stores/host.ts";
 import {
-  CODE_CHUNK_LINES,
   commandIn,
   copyContent,
   documentSelectionSegments,
@@ -85,13 +62,13 @@ import {
   prepareSkillMarkdown,
   SKILL_NODE,
   withoutProvider,
-} from "./mentions.ts";
+} from "../../stores/mentions.ts";
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
-import { displayMarkdown } from "./composerText.ts";
+import { displayMarkdown } from "../../stores/composerText.ts";
+import { followUpWith } from "../../stores/composerPort.ts";
 import { showToast } from "../../stores/toast.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
-import { openInEditor } from "../../platform/editor.ts";
 import {
   bulletFont,
   codeFont,
@@ -99,9 +76,6 @@ import {
   messageListMarker,
   messageText,
   readingFont,
-  replyListMarker,
-  replyParts,
-  replyText,
   uiBodyFont,
   uiListMarker,
   uiText,
@@ -109,342 +83,36 @@ import {
 import { markdownListFontClasses } from "../../stores/typography.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
 import { openFork, openRollback } from "./rewindActions.ts";
-import { followUpWith } from "./Composer.tsx";
 import { bringBackToMain } from "../side/sideChat.ts";
-import {
-  FILE_CATEGORY_META,
-  FILE_REF_NODE,
-  type FileCategory,
-  formatFileTargetPath,
-  linkTarget,
-  type MarkdownDocument,
-  transformDocument,
-} from "./fileLinks.ts";
+import { ASSET_CHIP_NODE, FILE_REF_NODE, type MarkdownDocument, transformDocument } from "../../stores/fileLinks.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
-import { modelName, taskModelLabel } from "./DelegationBlock.tsx";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
 import { isImageUrl, MessageImages, openPreview, previewable, showsAsImage } from "./Images.tsx";
 import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
 import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
+import {
+  cachedDocument,
+  CODE_ACTIONS,
+  CodeBlock,
+  fileNameOf,
+  Markdown,
+  MarkdownAsset,
+  markdownClasses,
+  type MarkdownContext,
+  MarkdownCustomNode,
+  pressLink,
+  threadFolder,
+  webLinkContextMenu,
+} from "../markdown/index.ts";
 
 const sideTargetFor = (threadId: string) => {
   const view = mainView();
   return resolveSideTarget(orchestration(), threadId, view.kind === "thread" ? view.threadId : null);
 };
 
-function chunks(lines: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < lines.length; i += CODE_CHUNK_LINES) out.push(lines.slice(i, i + CODE_CHUNK_LINES).join("\n"));
-  return out;
-}
-
-/** `owner`: the message it is in, so it stays expanded while the list recycles the message's row. */
-export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; owner?: string }) {
-  const key = () => codeBlockKey(props.owner ?? "", props.block);
-  const expanded = () => isToggled(key());
-  const lines = () => props.block.code.split("\n");
-  const folded = () => !expanded() && lines().length > CODE_FOLD_LINES;
-  const shown = () => (folded() ? lines().slice(0, CODE_FOLD_LINES) : lines());
-  return (
-    <View
-      class={
-        props.inCard
-          ? "gap-1 border-t border-border/70 py-2"
-          : `gap-1 ${RADIUS.lg} border border-border bg-muted px-3 py-2`
-      }
-    >
-      <If when={props.block.language}>
-        {(language) => <Text class={`${uiText("xs")} text-faint`}>{language()}</Text>}
-      </If>
-      <Each of={chunks(shown())}>
-        {(chunk) => <Text class={`${codeFont()} ${codeText()} text-foreground`}>{chunk()}</Text>}
-      </Each>
-      <If when={lines().length > CODE_FOLD_LINES}>
-        <BaseButton
-          accessibilityLabel={
-            folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
-          }
-          onPress={() => setToggled(key(), !expanded())}
-          class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
-        >
-          <Text class={`${uiText("xs")} text-muted-foreground`}>
-            {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
-          </Text>
-        </BaseButton>
-      </If>
-    </View>
-  );
-}
-
-const CODE_ACTIONS = [{ id: "copy" }];
-
-/** Localized context menu for web links and selections inside `TextView`. */
-export function webLinkContextMenu(): TextViewMenuItem[] {
-  return [
-    { id: "openLink", label: t("dock.openLink") },
-    { id: "copyLink", label: t("message.copyLink") },
-    { id: "copy", label: t("message.copy") },
-  ];
-}
-
-/** Bounded memo cache of parsed + transformed `TextViewDocument` instances constrained by entry count and total character budget. */
-const documentCache = new CharBudgetLruCache<TextViewDocument>({
-  maxEntries: DOCUMENT_CACHE_MAX_ENTRIES,
-  maxChars: DOCUMENT_CACHE_MAX_CHARS,
-  maxItemChars: DOCUMENT_CACHE_MAX_ITEM_CHARS,
-});
-
-export function hasCachedMarkdownDocument(text: string, files: boolean): boolean {
-  return documentCache.has(`${files ? "1" : "0"}\0${text}`);
-}
-
-export function cachedMarkdownDocument(text: string, files: boolean): TextViewDocument {
-  const key = `${files ? "1" : "0"}\0${text}`;
-  return cachedDocument(key, () => transformDocument(TextView.parse(text), { files }));
-}
-
-onConversationWarmed((state) => {
-  for (const text of collectTailPrefetchMarkdown(state)) {
-    if (!hasCachedMarkdownDocument(text, true)) cachedMarkdownDocument(text, true);
-  }
-});
-
-function cachedDocument(key: string, parse: () => TextViewDocument): TextViewDocument {
-  return documentCache.getOrCreate(key, key.length, parse);
-}
-
-export { invalidateFileMenu };
-
-/** Renders inline file references produced by `transformDocument`. */
-function MarkdownCustomNode(props: {
-  node: TextViewCustomNode;
-  folder: string | null;
-  threadId?: string;
-  /** Compact bordered chip styling used inside user message bubbles. */
-  inBubble?: boolean;
-}) {
-  if (props.node.name === FILE_REF_NODE) {
-    const active = contentVisible();
-    let mounted = true;
-    cleanup(() => {
-      mounted = false;
-    });
-    const attrs = props.node.attributes ?? {};
-    const path = attrs.path ?? props.node.text ?? "";
-    const line = attrs.line && attrs.line !== "" ? Number(attrs.line) : undefined;
-    const category = (
-      attrs.category && Object.hasOwn(FILE_CATEGORY_META, attrs.category) ? attrs.category : "file"
-    ) as FileCategory;
-    const meta = FILE_CATEGORY_META[category];
-    const base = attrs.base ?? props.node.text ?? path;
-    const lineSuffix = attrs.lineSuffix ?? "";
-    const mono = attrs.mono === "1";
-    const rawUrl = attrs.rawUrl;
-    const displayLabel = `${base}${lineSuffix}`;
-    const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
-    const open = (event?: PressEvent, pinned = false) => {
-      if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
-        openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
-        return;
-      }
-      if (props.threadId) {
-        void openResolvedFile(props.threadId, path, { event, line, pinned });
-        return;
-      }
-      if (connection.resourceSession()?.sameMachine) void openInEditor(path, props.folder, line);
-      else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
-    };
-    const openContextMenu = (pagePosition: { x: number; y: number }) =>
-      openInlineFileContextMenu({
-        path,
-        line,
-        folder: props.folder,
-        threadId: props.threadId,
-        pagePosition,
-        isCurrent: () => mounted && active(),
-      });
-    return (
-      <View
-        focusable
-        role="link"
-        copyText={displayLabel}
-        accessibilityLabel={copyPath}
-        tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
-        class={
-          props.inBubble
-            ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
-            : "group cursor-pointer flex-row items-center px-[2px]"
-        }
-        style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
-        onMouseUp={(e) => {
-          if (e.button === "left" && e.modifiers.shift) open(undefined, true);
-        }}
-        onPress={(e) => {
-          if (!e.modifiers.shift || !e.clickCount) open(e);
-        }}
-        onContextMenu={(e) => {
-          void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
-        }}
-      >
-        <Icon
-          name={meta.icon}
-          size={12}
-          class={`${meta.color} align-middle ${props.inBubble ? "shrink-0" : "mr-[3px]"}`}
-        />
-        <Text
-          style={{ userSelect: "none" }}
-          class={`cursor-pointer ${
-            props.inBubble
-              ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-              : `text-file group-hover:text-file-hover ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-          }`}
-        >
-          {base}
-          <If when={lineSuffix !== ""}>
-            <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
-          </If>
-        </Text>
-      </View>
-    );
-  }
-  return <Text>{props.node.text ?? ""}</Text>;
-}
-
-/** A reply in Markdown. While it streams, code blocks show as plain text and the view only re-reads the tail. */
-/**
- * A press on a reply's link: a file (a path in code, or a link to one) opens in the user's editor, relative paths
- * from `folder` (the project the text was written in); anything else opens as a URL.
- */
-export function pressLink(url: string, folder: string | null, threadId?: string): void {
-  if (/^suco:/i.test(url)) return;
-  const file = linkTarget(url);
-  if (file) {
-    if (threadId) {
-      void openResolvedFile(threadId, file.path, { line: file.line });
-      return;
-    }
-    if (connection.resourceSession()?.sameMachine) void openInEditor(file.path, folder, file.line);
-    else showToast(t("message.cannotLocateWorkspace"), { tone: "error" });
-    return;
-  }
-  if (/^file:/i.test(url)) return;
-  openUrl(url).then(
-    ({ opened }) => {
-      if (!opened) showToast(t("message.openLinkNoApp"), { tone: "error" });
-    },
-    (error: unknown) =>
-      showToast(t("dock.openLinkFailed", { error: error instanceof Error ? error.message : String(error) }), {
-        tone: "error",
-      }),
-  );
-}
-
-/** The file name at the end of a URL's path, to name an image by. */
-const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
-
 const external = (url: string) => pressLink(url, null);
-export function Markdown(props: MarkdownContext & { owner?: string; inCard?: boolean; folder?: string | null }) {
-  const folder = () =>
-    props.folder !== undefined ? props.folder : props.threadId === undefined ? null : threadFolder(props.threadId);
-  const context = computed(() => {
-    const load = props.threadId && props.owner ? conversations().get(props.threadId) : null;
-    const item = load?.status === "ready" && props.owner ? load.state.items.get(props.owner) : undefined;
-    const message = item?.kind === "assistant_message" ? item : undefined;
-    const turnId = props.turnId ?? message?.turnId;
-    const workspaceId = turnId && load?.status === "ready" ? load.state.turns.get(turnId)?.workspaceId : undefined;
-    return {
-      sourceThreadId: props.threadId,
-      threadId: props.threadId ?? props.previewThreadId,
-      turnId,
-      assetWorkspaceId: props.assetWorkspaceId,
-      previewThreadId: props.previewThreadId,
-      workspacePath:
-        props.workspacePath ?? (workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder()),
-      recordedOnly: props.recordedOnly,
-      text: props.text,
-      streaming: props.streaming,
-      resources: props.resources ?? message?.resources,
-      assetTargets: props.assetTargets ?? message?.assetTargets,
-    };
-  });
-
-  const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
-  const replyClasses = () => {
-    const reading = readingFont();
-    const parts = replyParts();
-    return {
-      ...markdownClasses(reading),
-      ...parts,
-      ...(props.inCard ? { code: `${codeFont()} ${codeText()}` } : {}),
-      table: `${parts.table} ${reading}`,
-    };
-  };
-  return (
-    <TextView
-      markdown={props.streaming ? props.text : undefined}
-      document={finalizedDoc()}
-      options={{ streaming: props.streaming ?? false }}
-      selectable
-      links="report"
-      contextMenu={webLinkContextMenu()}
-      onLinkPress={({ url }) =>
-        // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
-        isImageUrl(url) && previewable(url)
-          ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
-          : pressLink(url, folder(), props.threadId)
-      }
-      renderImage={(image) => (
-        <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
-      )}
-      renderCustom={(node) =>
-        node.name === ASSET_CARD_NODE ? (
-          <View class={readingFont()}>
-            <MarkdownAsset
-              raw={node.attributes?.rawUrl ?? ""}
-              label={node.text}
-              context={context()}
-              external={external}
-            />
-          </View>
-        ) : node.name === ASSET_CHIP_NODE ? (
-          <MarkdownAsset
-            raw={node.attributes?.rawUrl ?? ""}
-            label={node.text}
-            chip
-            context={context()}
-            external={external}
-          />
-        ) : (
-          <MarkdownCustomNode node={node} folder={folder()} threadId={props.threadId} />
-        )
-      }
-      codeBlockActions={CODE_ACTIONS}
-      renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard={props.inCard} />}
-      class={`text-foreground ${readingFont()}`}
-      classes={replyClasses()}
-    />
-  );
-}
-
-/**
- * Body text (in the size and weight picked for replies), inline code as a grey chip, web links in semantic `link`
- * color with `link-hover` and a dotted underline on hover. List markers match the body size and line height, one weight step
- * bolder, with tabular digits (`tabular-nums`, Figtree's `tnum`) so `1.` to `9.` line up; unordered list markers
- * inherit bundled Katagami Mono (`•`, `◦`, `▪`) while ordered lists and prose blocks keep `bodyFont`.
- * Read in a reactive place: it follows the sizes and weights picked.
- */
-export function markdownClasses(bodyFont = uiBodyFont()) {
-  return {
-    ...markdownListFontClasses(bodyFont, bulletFont()),
-    paragraph: `${replyText()} ${bodyFont}`,
-    listItemContent: replyText(),
-    listMarker: replyListMarker(),
-    code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "cursor-pointer text-link no-underline decoration-dotted underline-offset-5 decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline",
-  };
-}
 
 /** Plain non-skill provider commands (`/review`, `/compact`), as a message writes them. */
 function plainCommandNames(provider: ProviderId | undefined, threadId: string): ReadonlySet<string> {
@@ -595,7 +263,7 @@ function MessageText(props: {
           : pressLink(url, folder(), props.threadId)
       }
       codeBlockActions={CODE_ACTIONS}
-      renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard />}
+      renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
       class={`text-foreground ${readingFont()}`}
       classes={{
         ...markdownListFontClasses(readingFont(), bulletFont()),
@@ -763,7 +431,7 @@ export function UserMessage(props: {
 /**
  * `id`: its item's, so it stays open while the list recycles its row (live or recorded, the same id).
  */
-export function Reasoning(props: { id: string; text: string; streaming?: boolean }) {
+export function Reasoning(props: { id: string; text: string; streaming?: boolean; threadId?: string }) {
   const open = () => isToggled(`reasoning:${props.id}`);
   const preview = () => reasoningPreview(props.text, props.streaming === true);
   return (
@@ -775,7 +443,7 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
             : t("message.expandReasoning", { preview: preview() })
         }
         expanded={open()}
-        onPress={() => setToggled(`reasoning:${props.id}`, !open())}
+        onPress={() => setToggled(`reasoning:${props.id}`, !open(), props.threadId)}
         class={`group -mx-1.5 max-w-full flex-row items-center gap-2 self-start ${RADIUS.md} px-1.5 py-[3px] hover:bg-accent`}
       >
         <View class="w-4 shrink-0 items-center justify-center">
@@ -831,10 +499,6 @@ const toolIcon = (tool: ToolCall): IconName => toolIconKind(tool);
 
 const changeLabel = (change: "add" | "modify" | "delete" | "rename") => t(`tools.change.${change}`);
 
-export function threadFolder(threadId: string): string | null {
-  return threadWorkspacePath(orchestration(), threadId);
-}
-
 /** The provider of the turn a message went in with (the conversation's may have switched since). */
 function turnProvider(threadId: string, turnId: string): ProviderId | undefined {
   const load = conversations().get(threadId);
@@ -877,7 +541,7 @@ export function ToolCallRow(props: {
           .filter(Boolean)
           .join(t("checklist.listJoiner"))}
         expanded={open()}
-        onPress={() => setToggled(`tool:${props.item.id}`, !open())}
+        onPress={() => setToggled(`tool:${props.item.id}`, !open(), props.item.threadId)}
         class={`group -mx-1.5 flex-row items-center gap-2 ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
       >
         {/* What kind of tool it is, running or not (the orb is the model thinking's); running, a light sweeping across
@@ -1168,7 +832,9 @@ export function ItemRow(props: {
           />
         )}
       </If>
-      <If when={asKind(props.item, "reasoning")}>{(m) => <Reasoning id={m().id} text={m().text} />}</If>
+      <If when={asKind(props.item, "reasoning")}>
+        {(m) => <Reasoning id={m().id} text={m().text} threadId={m().threadId} />}
+      </If>
       <If when={asKind(props.item, "tool_call")}>
         {(m) => <ToolCallRow item={m()} liveOutput={props.liveOutput} approval={props.approval} />}
       </If>
@@ -1241,7 +907,7 @@ export function LiveRow(props: { live: LiveItem }) {
       when={props.live.kind === "reasoning"}
       else={<Markdown text={props.live.text} threadId={props.live.threadId} owner={props.live.itemId} streaming />}
     >
-      <Reasoning id={props.live.itemId} text={props.live.text} streaming />
+      <Reasoning id={props.live.itemId} text={props.live.text} streaming threadId={props.live.threadId} />
     </If>
   );
 }
@@ -1357,12 +1023,37 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
   );
 }
 
-/** Now, to the half minute: what "3 分钟前" counts from. */
-const now = signal(Date.now());
-setInterval(() => now.set(Date.now()), 30_000);
+/** Reference-counted 30s relative-time clock: ticks only while at least one visible `Ago` is mounted and app is active. */
+const RELATIVE_TIME_TICK_MS = 30_000;
+const relativeTimeNow = signal(Date.now());
+let relativeTimeUsers = 0;
+let relativeTimeTimer: ReturnType<typeof setInterval> | null = null;
+
+function useRelativeTimeNow(): () => number {
+  const visible = contentVisible();
+  effect(() => {
+    if (!visible() || lifecycle() !== "active") return;
+    relativeTimeUsers++;
+    if (relativeTimeTimer === null) {
+      untracked(() => relativeTimeNow.set(Date.now()));
+      relativeTimeTimer = setInterval(() => {
+        relativeTimeNow.set(Date.now());
+      }, RELATIVE_TIME_TICK_MS);
+    }
+    cleanup(() => {
+      relativeTimeUsers--;
+      if (relativeTimeUsers === 0 && relativeTimeTimer !== null) {
+        clearInterval(relativeTimeTimer);
+        relativeTimeTimer = null;
+      }
+    });
+  });
+  return relativeTimeNow;
+}
 
 /** When something happened, as the lists say it ("3 分钟前"); the date and time on hover and for screen readers. */
 function Ago(props: { at: number }) {
+  const now = useRelativeTimeNow();
   return (
     <Text
       accessibilityLabel={exactTime(props.at, now())}
@@ -1373,7 +1064,3 @@ function Ago(props: { at: number }) {
     </Text>
   );
 }
-
-deviceCache.onClear(() => {
-  documentCache.clear();
-});

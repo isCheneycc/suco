@@ -253,7 +253,8 @@ export class HostConnection {
 
   /** Skips the backoff wait and tries again now. */
   retryNow(): void {
-    if (this.#stopped || this.status().phase === "ready" || this.status().phase === "incompatible") return;
+    if (this.#stopped || this.status().phase === "incompatible") return;
+    if (this.status().phase === "ready") return;
     this.#restarts = 0;
     this.#clearTimer();
     const run = this.#run;
@@ -267,6 +268,18 @@ export class HostConnection {
     } else {
       this.#spawn();
     }
+  }
+
+  /** Immediately probes Host liveness (e.g. after system sleep/wake when sockets or timers may have gone stale). */
+  probeHealth(): void {
+    if (this.#stopped || this.status().phase === "incompatible") return;
+    if (this.status().phase !== "ready") {
+      if (this.#timer !== null) this.retryNow();
+      return;
+    }
+    const run = this.#run;
+    if (!run || this.#pinging) return;
+    this.#pingHost(run, PING_TIMEOUT_MS / 1000);
   }
 
   async request<M extends RpcMethod>(
@@ -740,6 +753,24 @@ export class HostConnection {
     this.#socket?.close(4000, "client resync");
   }
 
+  #pingHost(run: HostRun, timeoutSeconds: number): void {
+    if (this.#pinging || this.#run !== run || this.status().phase !== "ready") return;
+    this.#pinging = true;
+    this.request("host.ping", {}, { timeoutMs: PING_TIMEOUT_MS })
+      .catch((error: unknown) => {
+        // A hung Host keeps its socket open; restarting it loses nothing (its state is transactional).
+        if (error instanceof RequestError && error.code === "timeout") {
+          this.#failRun(run, {
+            kind: "heartbeat_timeout",
+            seconds: timeoutSeconds,
+          });
+        }
+      })
+      .finally(() => {
+        this.#pinging = false;
+      });
+  }
+
   #startHeartbeat(): void {
     this.#stopHeartbeat();
     this.#lastMessageAt = Date.now();
@@ -747,20 +778,7 @@ export class HostConnection {
     this.#heartbeat = setInterval(() => {
       if (this.#pinging || !run || this.#run !== run || this.status().phase !== "ready") return;
       if (Date.now() - this.#lastMessageAt < QUIET_BEFORE_PING_MS) return;
-      this.#pinging = true;
-      this.request("host.ping", {}, { timeoutMs: PING_TIMEOUT_MS })
-        .catch((error: unknown) => {
-          // A hung Host keeps its socket open; restarting it loses nothing (its state is transactional).
-          if (error instanceof RequestError && error.code === "timeout") {
-            this.#failRun(run, {
-              kind: "heartbeat_timeout",
-              seconds: (QUIET_BEFORE_PING_MS + PING_TIMEOUT_MS) / 1000,
-            });
-          }
-        })
-        .finally(() => {
-          this.#pinging = false;
-        });
+      this.#pingHost(run, (QUIET_BEFORE_PING_MS + PING_TIMEOUT_MS) / 1000);
     }, HEARTBEAT_CHECK_MS);
   }
 

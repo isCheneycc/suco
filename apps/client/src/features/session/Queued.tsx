@@ -10,8 +10,8 @@ import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { showToast } from "../../stores/toast.ts";
 import { removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
-import { editQueuedInComposer } from "./Composer.tsx";
-import { isSlashCommand } from "./composerText.ts";
+import { editQueuedInComposer } from "../../stores/composerPort.ts";
+import { isSlashCommand } from "../../stores/composerText.ts";
 import { ACTION_ICON, childNotice, UserMessage } from "./Message.tsx";
 import { t, tp } from "../../platform/i18n.ts";
 

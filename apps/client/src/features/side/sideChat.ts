@@ -16,7 +16,7 @@ import { matchesSide } from "../../stores/workbench.ts";
 import { shownTab } from "../../stores/workbenchState.ts";
 import { mainView } from "../../stores/ui.ts";
 import { sendMessage } from "../session/actions.ts";
-import { transferComposerDraft } from "../session/Composer.tsx";
+import { transferComposerDraft } from "../../stores/composerPort.ts";
 import { hasUploadingAttachments } from "../session/ComposerAttachments.tsx";
 import { PERMISSION_HINTS, PERMISSION_LABELS } from "../session/Pickers.tsx";
 import { revealChildConversation } from "../threads/actions.ts";
