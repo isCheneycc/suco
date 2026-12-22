@@ -6,10 +6,15 @@ import { test } from "node:test";
 import { CLIENT_STORAGE, type WritableStorage } from "../stores/clientStorage.ts";
 import { withFallbackLocale } from "../stores/i18n.ts";
 import {
+  cachedNotesForVersion,
   createUpdatePrefsPersistence,
   DEFAULT_UPDATE_PREFS,
   loadUpdatePrefs,
+  MAX_CACHED_NOTES_CHARS,
+  normalizeReleaseNotes,
   parseUpdatePrefsStorage,
+  pendingUpdateAnnouncement,
+  releasesPageUrl,
   serializeUpdatePrefs,
   showsUpdateButton,
   updateButtonMeta,
@@ -20,7 +25,12 @@ import {
   type UpdateState,
 } from "./updateFlow.ts";
 
-const v = (version: string, canInstall = true): UpdateInfo => ({ version, canInstall, url: `https://x/${version}` });
+const v = (version: string, canInstall = true, notes?: string | null): UpdateInfo => ({
+  version,
+  canInstall,
+  url: `https://x/${version}`,
+  ...(notes !== undefined ? { notes } : {}),
+});
 
 interface Deferred {
   resolve: (value?: unknown) => void;
@@ -28,7 +38,7 @@ interface Deferred {
 }
 
 /** A flow whose NSH calls settle when the test says, recording them in order. */
-function harness() {
+function harness(options: { currentVersion?: string } = {}) {
   const log: string[] = [];
   const checks: Deferred[] = [];
   const downloads: (Deferred & { progress: (received: number, total: number | null) => void })[] = [];
@@ -38,6 +48,7 @@ function harness() {
   const pending = <T>(list: Deferred[], extra: object = {}) =>
     new Promise<T>((resolve, reject) => list.push({ resolve: resolve as (value?: unknown) => void, reject, ...extra }));
   const deps: UpdateFlowDeps<UpdateInfo> = {
+    currentVersion: options.currentVersion,
     check: () => {
       log.push("check");
       return pending<UpdateInfo | null>(checks);
@@ -55,7 +66,9 @@ function harness() {
       return pending<void>(installs);
     },
     openUrl: (url) => log.push(`open:${url}`),
-    savePrefs: (prefs) => saved.push(prefs),
+    savePrefs: (prefs) => {
+      saved.push(prefs);
+    },
     changed: (state) => (last = state),
     failed: (what) => log.push(`failed:${what}`),
   };
@@ -250,7 +263,7 @@ test("a version withdrawn since takes the button and its dialog away", async () 
   assert.equal(showsUpdateButton(h.state()), null);
 });
 
-test("install: progress, a failed download keeps its error and tries again, then restart or install on quit", async () => {
+test("install: progress, a failed download keeps its error and tries again, then restart", async () => {
   const h = harness();
   const now = h.flow.checkNow();
   h.checks[0]!.resolve(v("0.2.0"));
@@ -271,22 +284,18 @@ test("install: progress, a failed download keeps its error and tries again, then
   assert.deepEqual(h.state().stage, { kind: "downloaded", update: v("0.2.0"), error: null });
 
   const restarting = h.flow.restart();
+  await settle();
   h.installs[0]!.reject(new Error("read-only volume"));
   await restarting;
   assert.deepEqual(h.state().stage, { kind: "downloaded", update: v("0.2.0"), error: "read-only volume" });
 
-  const later = h.flow.installOnQuit();
-  h.installs[1]!.resolve();
-  await later;
-  assert.equal(h.state().stage.kind, "queued");
-  assert.equal(h.state().dialog, null);
-  assert.equal(showsUpdateButton(h.state())?.version, "0.2.0");
-  // Waiting for the quit: no more looks; the button shows where it stands, with Restart.
+  // Downloaded update stays pinned; no more looks, and retrying restart runs installAndRestart again.
   await h.flow.tick();
   await h.flow.checkNow();
   assert.equal(h.checks.length, 1);
   assert.deepEqual(h.state().dialog, { kind: "update" });
   void h.flow.restart();
+  await settle();
   assert.deepEqual(h.log.slice(-1), ["installAndRestart"]);
 });
 
@@ -623,7 +632,7 @@ test("R1-5 (R1-10): user edit before delayed initial load merges with disk prefs
     const persistence = createUpdatePrefsPersistence(storage, {
       onSaveError: (msg) => saveErrors.push(msg),
     });
-    let pendingSave: Promise<void> = Promise.resolve();
+    let pendingSave: Promise<unknown> = Promise.resolve();
     const flow = updateFlow<UpdateInfo>({
       check: async () => v("0.2.0"),
       download: async () => {},
@@ -685,7 +694,7 @@ test("R1-5 (R1-10): user edit before delayed initial load merges with disk prefs
     const persistence = createUpdatePrefsPersistence(storage, {
       onSaveError: (msg) => saveErrors.push(msg),
     });
-    let pendingSave: Promise<void> = Promise.resolve();
+    let pendingSave: Promise<unknown> = Promise.resolve();
     const flow = updateFlow<UpdateInfo>({
       check: async () => null,
       download: async () => {},
@@ -714,4 +723,304 @@ test("R1-5 (R1-10): user edit before delayed initial load merges with disk prefs
     assert.equal(saveErrors.length, 1);
     assert.match(saveErrors[0]!, /v2.*v1/);
   }
+});
+
+test("release notes cache: round-trips, validates, bounds size, and matches only the installed version", () => {
+  assert.equal(releasesPageUrl("isCheneycc/suco"), "https://github.com/isCheneycc/suco/releases");
+  assert.equal(normalizeReleaseNotes(null), null);
+  assert.equal(normalizeReleaseNotes("   \n\t "), null);
+  assert.equal(normalizeReleaseNotes("  ## 新增\n- 暂存  "), "## 新增\n- 暂存");
+  const overlong = "a".repeat(MAX_CACHED_NOTES_CHARS + 500);
+  assert.equal(normalizeReleaseNotes(overlong)?.length, MAX_CACHED_NOTES_CHARS);
+
+  const prefs: UpdatePrefs = {
+    skipped: null,
+    auto: true,
+    cachedNotes: { version: "0.3.10", notes: "## 新增\n- 暂存" },
+    announcedVersion: "0.3.9",
+  };
+  const serialized = serializeUpdatePrefs(prefs);
+  assert.deepEqual(JSON.parse(serialized), {
+    schemaVersion: 1,
+    skipped: null,
+    auto: true,
+    cachedNotes: { version: "0.3.10", notes: "## 新增\n- 暂存" },
+    announcedVersion: "0.3.9",
+  });
+  assert.deepEqual(parseUpdatePrefsStorage(serialized), { status: "ok", prefs });
+
+  // Malformed cachedNotes / empty announcedVersion are ignored without failing valid skipped/auto fields.
+  const malformed = parseUpdatePrefsStorage(
+    JSON.stringify({
+      schemaVersion: 1,
+      skipped: "0.3.8",
+      auto: false,
+      cachedNotes: { version: "", notes: "   " },
+      announcedVersion: "   ",
+    }),
+  );
+  assert.deepEqual(malformed, { status: "ok", prefs: { skipped: "0.3.8", auto: false } });
+
+  const state: UpdateState<UpdateInfo> = { stage: { kind: "none" }, dialog: null, prefs };
+  assert.deepEqual(cachedNotesForVersion(state, "0.3.10"), { version: "0.3.10", notes: "## 新增\n- 暂存" });
+  assert.equal(cachedNotesForVersion(state, "0.3.9"), null);
+  assert.deepEqual(pendingUpdateAnnouncement(prefs, "0.3.10"), { version: "0.3.10", notes: "## 新增\n- 暂存" });
+  assert.equal(pendingUpdateAnnouncement(prefs, "0.3.9"), null);
+  assert.equal(pendingUpdateAnnouncement({ ...prefs, announcedVersion: "0.3.10" }, "0.3.10"), null);
+});
+
+test("release notes cache: download stages pendingNotes, restart awaits in-flight save, and failed silent writes retry without user toasts", async () => {
+  // 1. M1 regression (no hydrate() reset): immediate restart() while download's cache write is still in-flight
+  // must await that in-flight save before calling installAndRestart().
+  {
+    const order: string[] = [];
+    let releaseSave!: () => void;
+    const flow = updateFlow<UpdateInfo>({
+      currentVersion: "0.3.9",
+      check: async () => v("0.3.10", true, "  ## 修复\n- 修复错位  "),
+      download: async () => {
+        order.push("download");
+      },
+      installAndRestart: async () => {
+        order.push("installAndRestart");
+      },
+      installOnQuit: async () => {
+        order.push("installOnQuit");
+      },
+      openUrl: () => {},
+      savePrefs: async (_prefs, patch, options) => {
+        order.push(`save-start:${options?.silent ? "silent" : "loud"}:${patch?.pendingNotes?.version ?? "none"}`);
+        await new Promise<void>((resolve) => {
+          releaseSave = resolve;
+        });
+        order.push("save-end");
+        return true;
+      },
+      changed: () => {},
+      failed: (what) => order.push(`failed:${what}`),
+    });
+
+    await flow.start({ skipped: null, auto: false, announcedVersion: "0.3.10" });
+    const installing = flow.install();
+    await settle();
+    assert.equal(flow.state().stage.kind, "downloaded");
+    assert.deepEqual(flow.state().prefs.pendingNotes, { version: "0.3.10", notes: "## 修复\n- 修复错位" });
+    assert.equal(flow.state().prefs.announcedVersion, undefined, "re-downloading same version resets announcement");
+
+    // User immediately clicks Restart while download's cache save is still pending.
+    const restarting = flow.restart();
+    await settle();
+    assert.ok(!order.includes("installAndRestart"), "installAndRestart must wait for in-flight notes save");
+
+    releaseSave();
+    await Promise.all([installing, restarting]);
+    assert.deepEqual(order, ["download", "save-start:silent:0.3.10", "save-end", "installAndRestart"]);
+  }
+
+  // 2. S1 regression: transient silent storage write failure logs diagnostic, leaves currentPrefs untouched,
+  // retries once on restart(), and never raises a user-facing save error toast or blocks installation.
+  {
+    const data = new Map<string, string>();
+    let failFirstWrite = true;
+    const saveErrors: string[] = [];
+    const silentErrors: string[] = [];
+    const flowFailed: string[] = [];
+    let restarted = false;
+
+    const persistence = createUpdatePrefsPersistence(
+      {
+        getItem: async (k) => data.get(k) ?? null,
+        setItem: async (k, val) => {
+          if (failFirstWrite) {
+            failFirstWrite = false;
+            throw new Error("ENOSPC");
+          }
+          data.set(k, val);
+        },
+      },
+      {
+        onSaveError: (msg) => saveErrors.push(msg),
+        onSilentSaveError: (msg) => silentErrors.push(msg),
+      },
+    );
+
+    const flow = updateFlow<UpdateInfo>({
+      currentVersion: "0.3.9",
+      check: async () => v("0.3.10", true, "## 新增\n- 暂存"),
+      download: async () => {},
+      installAndRestart: async () => {
+        restarted = true;
+      },
+      installOnQuit: async () => {},
+      openUrl: () => {},
+      savePrefs: (p, patch, opts) => persistence.save(p, patch, opts),
+      changed: () => {},
+      failed: (what) => flowFailed.push(what),
+    });
+
+    await flow.start(await persistence.load());
+    await flow.install();
+    assert.equal(saveErrors.length, 0, "silent failure must not show user toast");
+    assert.deepEqual(silentErrors, ["ENOSPC"]);
+    assert.deepEqual(flowFailed, ["cacheNotes"]);
+    assert.equal(data.has(CLIENT_STORAGE.updates.key), false, "disk untouched after failed write");
+
+    // Restart retries caching and succeeds before installAndRestart.
+    await flow.restart();
+    assert.equal(restarted, true);
+    assert.equal(saveErrors.length, 0);
+    assert.deepEqual(JSON.parse(data.get(CLIENT_STORAGE.updates.key)!).pendingNotes, {
+      version: "0.3.10",
+      notes: "## 新增\n- 暂存",
+    });
+  }
+
+  // 3. Blocked v2 storage: silent cache save keeps disk untouched, raises zero user toasts, and still allows restart.
+  {
+    const futureRaw = JSON.stringify({ schemaVersion: 2, skipped: null, auto: true });
+    const data = new Map<string, string>([[CLIENT_STORAGE.updates.key, futureRaw]]);
+    let writes = 0;
+    let restarted = false;
+    const saveErrors: string[] = [];
+    const persistence = createUpdatePrefsPersistence(
+      {
+        getItem: async (k) => data.get(k) ?? null,
+        setItem: async (k, val) => {
+          writes++;
+          data.set(k, val);
+        },
+      },
+      { onSaveError: (msg) => saveErrors.push(msg) },
+    );
+    const blockedFlow = updateFlow<UpdateInfo>({
+      currentVersion: "0.3.9",
+      check: async () => v("0.3.10", true, "## 新增\n- 暂存"),
+      download: async () => {},
+      installAndRestart: async () => {
+        restarted = true;
+      },
+      installOnQuit: async () => {},
+      openUrl: () => {},
+      savePrefs: (p, patch, opts) => persistence.save(p, patch, opts),
+      changed: () => {},
+      failed: () => {},
+    });
+    await blockedFlow.start(await persistence.load());
+    await blockedFlow.install();
+    await blockedFlow.restart();
+    assert.equal(writes, 0);
+    assert.equal(restarted, true, "blocked notes cache must never block installAndRestart");
+    assert.equal(saveErrors.length, 0, "silent background cache save must not fire user save-error toast");
+    assert.equal(data.get(CLIENT_STORAGE.updates.key), futureRaw);
+  }
+});
+
+test("M2: downloading next version preserves current cachedNotes and open releaseNotes dialog; next launch promotes pendingNotes", async () => {
+  // 1. Running 0.3.10 with cached notes open while 0.3.11 downloads in background -> 0.3.10 notes stay intact.
+  const h = harness({ currentVersion: "0.3.10" });
+  const started = h.flow.start({
+    skipped: null,
+    auto: false,
+    cachedNotes: { version: "0.3.10", notes: "## 修复\n- 当前版本日志" },
+  });
+  h.checks[0]!.resolve(v("0.3.11", true, "## 新增\n- 下个版本日志"));
+  await started;
+
+  assert.equal(h.flow.openReleaseNotes(), true);
+  assert.deepEqual(h.state().dialog, { kind: "releaseNotes" });
+
+  const downloading = h.flow.install();
+  await settle();
+  h.downloads[0]!.resolve();
+  await downloading;
+
+  assert.deepEqual(cachedNotesForVersion(h.state(), "0.3.10"), { version: "0.3.10", notes: "## 修复\n- 当前版本日志" });
+  assert.deepEqual(h.state().prefs.pendingNotes, { version: "0.3.11", notes: "## 新增\n- 下个版本日志" });
+  assert.deepEqual(h.state().dialog, { kind: "releaseNotes" });
+
+  // 2. After upgrading to 0.3.11, hydrate promotes pendingNotes -> cachedNotes in memory first even if disk write fails.
+  const promotedSaves: Array<Partial<UpdatePrefs> | undefined> = [];
+  const upgraded = updateFlow<UpdateInfo>({
+    currentVersion: "0.3.11",
+    check: async () => null,
+    download: async () => {},
+    installAndRestart: async () => {},
+    installOnQuit: async () => {},
+    openUrl: () => {},
+    savePrefs: async (_prefs, patch) => {
+      promotedSaves.push(patch);
+      return false; // simulate disk write failure during promotion
+    },
+    changed: () => {},
+    failed: () => {},
+  });
+  upgraded.hydrate({
+    skipped: null,
+    auto: false,
+    cachedNotes: { version: "0.3.10", notes: "## 修复\n- 当前版本日志" },
+    pendingNotes: { version: "0.3.11", notes: "## 新增\n- 下个版本日志" },
+  });
+  assert.deepEqual(upgraded.state().prefs.cachedNotes, { version: "0.3.11", notes: "## 新增\n- 下个版本日志" });
+  assert.equal(upgraded.state().prefs.pendingNotes, undefined);
+  assert.deepEqual(cachedNotesForVersion(upgraded.state(), "0.3.11"), {
+    version: "0.3.11",
+    notes: "## 新增\n- 下个版本日志",
+  });
+  assert.deepEqual(pendingUpdateAnnouncement(upgraded.state().prefs, "0.3.11"), {
+    version: "0.3.11",
+    notes: "## 新增\n- 下个版本日志",
+  });
+  assert.equal(upgraded.openReleaseNotes(), true);
+  assert.equal(promotedSaves.length, 1);
+  assert.deepEqual(promotedSaves[0], {
+    cachedNotes: { version: "0.3.11", notes: "## 新增\n- 下个版本日志" },
+    pendingNotes: null,
+  });
+});
+
+test("release notes dialog: hydrate, openReleaseNotes, markNotesAnnounced, and transitions with checkNow/downloadNow", async () => {
+  const h = harness({ currentVersion: "0.3.10" });
+  h.flow.hydrate({
+    skipped: null,
+    auto: false,
+    cachedNotes: { version: "0.3.10", notes: "## 修复\n- 回滚按钮不再闪现" },
+  });
+  assert.deepEqual(h.log, [], "hydrate never calls check()");
+  assert.equal(h.flow.openReleaseNotes(), true);
+  assert.deepEqual(h.state().dialog, { kind: "releaseNotes" });
+
+  // Marking announced persists silently and is idempotent.
+  await h.flow.markNotesAnnounced("0.3.10");
+  assert.equal(h.state().prefs.announcedVersion, "0.3.10");
+  const savesAfterFirst = h.saved.length;
+  await h.flow.markNotesAnnounced("0.3.10");
+  assert.equal(h.saved.length, savesAfterFirst);
+
+  // checkNow() can transition directly from releaseNotes dialog.
+  const checking = h.flow.checkNow();
+  assert.deepEqual(h.state().dialog, { kind: "checking" });
+  h.checks[0]!.resolve(v("0.3.11", true, "## 新增\n- 新功能"));
+  await checking;
+  assert.deepEqual(h.state().dialog, { kind: "update" });
+
+  // Close, open releaseNotes, then click sidebar downloadNow() -> closes releaseNotes and begins download.
+  h.flow.close();
+  assert.equal(h.flow.openReleaseNotes(), true);
+  const dl = h.flow.downloadNow();
+  assert.equal(h.state().dialog, null);
+  h.checks[1]!.resolve(v("0.3.11", true, "## 新增\n- 新功能"));
+  await settle();
+  h.downloads[0]!.resolve();
+  await dl;
+  assert.equal(h.state().stage.kind, "downloaded");
+
+  // Missing or mismatched version cannot open in-app dialog.
+  const fresh = harness({ currentVersion: "0.3.10" });
+  fresh.flow.hydrate({
+    skipped: null,
+    auto: false,
+    cachedNotes: { version: "0.3.9", notes: "## 旧版" },
+  });
+  assert.equal(fresh.flow.openReleaseNotes(), false);
+  assert.equal(fresh.state().dialog, null);
 });

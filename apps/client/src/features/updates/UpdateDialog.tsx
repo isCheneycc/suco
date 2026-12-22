@@ -1,19 +1,23 @@
-// The update dialog, in place of NSH's built-in prompt (English only): a check's outcome (checking, up to date, failed
-// with its error), then the newer version (its notes, Skip, Later, Install and the automatic-updates choice), its
-// download (progress, a failure with its error and Try again) and the install (restart now, or as Suco quits).
-// What it shows is platform/updates.ts's state; services/updateFlow.ts decides it.
+// The update and release-notes dialog, in place of NSH's built-in prompt (English only):
+// - update checks (checking, up to date, failed with error)
+// - newer version states (available, downloading, downloadFailed, downloaded/queued ready to restart)
+// - cached release notes for the currently installed version
+// Notes render directly on the dialog surface between full-bleed hairlines (no card-inside-dialog).
 import { uiBodyFont, uiFont, uiListMarker, uiText } from "../../platform/fonts.ts";
 import { t, tp } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { cleanup, keymap, reduceMotion, Scroll, Text, View, type JSX } from "nsh";
-import { Checkbox, Dialog, Progress, TextView } from "nsh/base";
+import { Button as BaseButton, Checkbox, Dialog, Progress, TextView } from "nsh/base";
 import type { AppUpdate } from "nsh/updater";
 import { Button, DotMatrix, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
+import { PRESS } from "../../components/motion.ts";
 import {
   checkForUpdatesNow,
   closeUpdateDialog,
+  currentReleaseNotes,
   devPreviewRunningTurns,
   isDevUpdatePreviewAllowed,
+  openReleasesPage,
   updateActions,
   updates,
 } from "../../platform/updates.ts";
@@ -42,6 +46,17 @@ const shown = () => {
   const s = updates().stage;
   return dialogKind() === "update" && s.kind !== "none" ? s.update : null;
 };
+/** Cached release notes shown in the "What's New" dialog for the installed version. */
+const shownReleaseNotes = () => (dialogKind() === "releaseNotes" ? currentReleaseNotes() : null);
+/** Ensures the outer dialog never stays mounted with an empty body if underlying state changes. */
+const dialogVisible = () => {
+  const kind = dialogKind();
+  if (!kind) return false;
+  if (kind === "update") return shown() !== null;
+  if (kind === "releaseNotes") return shownReleaseNotes() !== null;
+  if (kind === "checkFailed") return checkError() !== null;
+  return true;
+};
 
 /**
  * Escape closes it. The composer binds Escape for the whole window (it stops a turn), which a dialog's own
@@ -54,7 +69,7 @@ function CloseOnEscape() {
 
 export function UpdateDialog() {
   return (
-    <If when={dialogKind()}>
+    <If when={dialogVisible()}>
       <ModalMark onClose={closeUpdateDialog} />
       <CloseOnEscape />
       <Dialog
@@ -64,29 +79,29 @@ export function UpdateDialog() {
           if (!open) closeUpdateDialog();
         }}
         backdropClass={SURFACE.backdrop}
-        class={`max-h-[88%] w-[460px] max-w-[94%] my-auto self-center gap-4 ${SURFACE.dialog} p-5 ${uiFont()}`}
+        class={`max-h-[88%] w-[460px] max-w-[94%] my-auto self-center overflow-hidden ${SURFACE.dialog} ${uiFont()}`}
       >
         <If when={dialogKind() === "checking"}>
-          <Frame title={t("updates.checkTitle")}>
+          <CompactFrame title={t("updates.checkTitle")}>
             <View class="flex-row items-center gap-2.5 py-2">
               <DotMatrix size={14} />
               <Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.checking")}</Text>
             </View>
-          </Frame>
+          </CompactFrame>
         </If>
         <If when={dialogKind() === "upToDate"}>
-          <Frame
+          <CompactFrame
             title={t("updates.upToDateTitle")}
             footer={<Button label={t("common.ok")} variant="primary" onPress={closeUpdateDialog} />}
           >
             <Text class={`${uiText("sm")} text-muted-foreground`}>
               {t("updates.upToDateDesc", { version: APP_VERSION })}
             </Text>
-          </Frame>
+          </CompactFrame>
         </If>
         <If when={checkError()}>
           {(error) => (
-            <Frame
+            <CompactFrame
               title={t("updates.checkFailedTitle")}
               footer={
                 <>
@@ -103,19 +118,34 @@ export function UpdateDialog() {
               }
             >
               <ErrorText text={error()} />
-            </Frame>
+            </CompactFrame>
           )}
         </If>
         <If when={shown()}>{(update) => <StageView update={update()} />}</If>
+        <If when={shownReleaseNotes()}>
+          {(cached) => (
+            <NotesFrame
+              title={t("updates.releaseNotesTitle", { version: cached().version })}
+              notes={cached().notes}
+              footerStart={<ReleasesLink />}
+              footer={<Button label={t("common.done")} variant="primary" onPress={closeUpdateDialog} />}
+            />
+          )}
+        </If>
       </Dialog>
     </If>
   );
 }
 
-/** A title with the close button, the content, and the buttons at the bottom right. */
-function Frame(props: { title: string; children: JSX.Element; footer?: JSX.Element; footerStart?: JSX.Element }) {
+/** Compact padded frame for short status, progress, and error dialogs. */
+function CompactFrame(props: {
+  title: string;
+  children: JSX.Element;
+  footer?: JSX.Element;
+  footerStart?: JSX.Element;
+}) {
   return (
-    <>
+    <View class="gap-4 p-5">
       <View class="flex-row items-center justify-between gap-3">
         <Text class={`flex-1 ${uiText("base", 600)} text-foreground`}>{props.title}</Text>
         <IconButton icon="close" size="sm" label={t("common.close")} onPress={closeUpdateDialog} />
@@ -124,12 +154,95 @@ function Frame(props: { title: string; children: JSX.Element; footer?: JSX.Eleme
       <If when={props.footer}>
         {(footer) => (
           <View class="flex-row items-center gap-2">
-            <View class="flex-1 flex-row">{props.footerStart}</View>
+            <View class="flex-1 flex-row items-center">{props.footerStart}</View>
             {footer()}
           </View>
         )}
       </If>
-    </>
+    </View>
+  );
+}
+
+/**
+ * Full-bleed divided frame for release-notes dialogs: notes sit directly on the dialog surface
+ * between two subtle hairlines rather than inside a nested bordered card.
+ */
+function NotesFrame(props: {
+  title: string;
+  subtitle?: string;
+  notes: string | null;
+  emptyBody?: JSX.Element;
+  aboveFooter?: JSX.Element;
+  footerStart?: JSX.Element;
+  footer: JSX.Element;
+}) {
+  const trimmedNotes = () => props.notes?.trim() ?? "";
+  return (
+    <View class="shrink">
+      <View class="border-b border-border px-5 py-3.5">
+        <View class="flex-row items-center justify-between gap-3">
+          <Text class={`flex-1 ${uiText("base", 600)} text-foreground`}>{props.title}</Text>
+          <IconButton icon="close" size="sm" label={t("common.close")} onPress={closeUpdateDialog} />
+        </View>
+        <If when={props.subtitle}>
+          {(subtitle) => <Text class={`mt-1 ${uiText("xs")} text-muted-foreground`}>{subtitle()}</Text>}
+        </If>
+      </View>
+      <If
+        when={trimmedNotes()}
+        else={<If when={props.emptyBody}>{(body) => <View class="px-5 py-4">{body()}</View>}</If>}
+      >
+        {(notes) => (
+          <Scroll class="max-h-[340px] shrink" contentClass="px-5 py-4">
+            <NotesMarkdown notes={notes()} />
+          </Scroll>
+        )}
+      </If>
+      <If when={props.aboveFooter}>
+        {(extra) => <View class={`gap-2.5 px-5 pb-4 ${trimmedNotes() ? "" : "pt-4"}`}>{extra()}</View>}
+      </If>
+      <View class="flex-row items-center gap-2 border-t border-border px-5 py-3.5">
+        <View class="flex-1 flex-row items-center">{props.footerStart}</View>
+        {props.footer}
+      </View>
+    </View>
+  );
+}
+
+/** Pure Markdown release notes styled to match Suco's compact dialog typography. */
+function NotesMarkdown(props: { notes: string }) {
+  return (
+    <TextView
+      document={cachedMarkdownDocument(props.notes, false)}
+      selectable
+      links="report"
+      contextMenu={webLinkContextMenu()}
+      onLinkPress={({ url }) => pressLink(url, null)}
+      class={`text-foreground ${fontSmoothingClass()}`}
+      classes={{
+        ...markdownClasses(),
+        heading1: `${uiText("sm", 600, 22)} text-foreground`,
+        heading2: `${uiText("sm", 600, 22)} text-foreground`,
+        heading3: `${uiText("sm", 600, 22)} text-foreground`,
+        paragraph: `${uiText("sm", 400, 24)} ${uiBodyFont()}`,
+        listItemContent: uiText("sm", 400, 24),
+        listMarker: uiListMarker("sm", 24),
+      }}
+    />
+  );
+}
+
+/** Quiet footer link to GitHub Releases, optically flush with the left margin. */
+function ReleasesLink() {
+  return (
+    <BaseButton
+      accessibilityLabel={t("updates.allReleases")}
+      onPress={openReleasesPage}
+      class={`-ml-2 min-h-7 flex-row items-center gap-1 ${RADIUS.md} px-2 text-muted-foreground hover:bg-accent hover:text-foreground ${PRESS}`}
+    >
+      <Text class={uiText("xs", 500)}>{t("updates.allReleases")}</Text>
+      <Icon name="externalLink" size={12} />
+    </BaseButton>
   );
 }
 
@@ -145,31 +258,33 @@ function ErrorText(props: { text: string }) {
 const activeRestartTurns = () =>
   orchestration().activeTurns.size + (isDevUpdatePreviewAllowed() ? devPreviewRunningTurns() : 0);
 
-/** Dynamic notice for the restart confirmation dialog, warning clearly when sessions are running. */
-function RestartNotice() {
+/** Shown in the restart dialog only when active turns would be interrupted. */
+function RestartWarning() {
   return (
-    <If
-      when={activeRestartTurns() > 0}
-      else={<Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.restartHint")}</Text>}
-    >
-      <View class={`flex-row items-start gap-2.5 ${RADIUS.lg} border border-warning/30 bg-warning/10 px-3 py-2.5`}>
-        <Icon name="warning" size={16} class="mt-0.5 shrink-0 text-warning" />
-        <Text class={`flex-1 ${uiText("sm", 400, 20)} text-foreground`}>
-          {tp("updates.runningTurnsWarning.one", "updates.runningTurnsWarning.other", activeRestartTurns())}
-        </Text>
-      </View>
-    </If>
+    <View class={`flex-row items-center gap-2.5 ${RADIUS.lg} border border-warning/30 bg-warning/10 px-3 py-2.5`}>
+      <Icon name="warning" size={16} class="shrink-0 text-warning" />
+      <Text class={`flex-1 ${uiText("sm", 400, 20)} text-foreground`}>
+        {tp("updates.runningTurnsWarning.one", "updates.runningTurnsWarning.other", activeRestartTurns())}
+      </Text>
+    </View>
   );
 }
 
-/** The newer version: found, downloading, downloaded, being installed or waiting for the quit. */
+/** The newer version: found, downloading, downloadFailed, or ready to restart and install. */
 function StageView(props: { update: AppUpdate }) {
   const installing = () => stageOf("installing");
+  const ready = () => stageOf("downloaded") ?? stageOf("queued") ?? installing();
+  const installError = () => stageOf("downloaded")?.error ?? null;
+  const hasReadyExtras = () => activeRestartTurns() > 0 || installError() !== null;
+
   return (
     <>
       <If when={stageOf("available")}>
-        <Frame
+        <NotesFrame
           title={t("updates.availableTitle")}
+          subtitle={t("updates.availableDesc", { latest: props.update.version, current: APP_VERSION })}
+          notes={props.update.notes ?? null}
+          aboveFooter={props.update.canInstall ? <AutoChoice /> : undefined}
           footerStart={<Button label={t("updates.skipVersion")} variant="ghost" onPress={updateActions.skip} />}
           footer={
             <>
@@ -181,15 +296,7 @@ function StageView(props: { update: AppUpdate }) {
               />
             </>
           }
-        >
-          <Text class={`${uiText("sm")} text-muted-foreground`}>
-            {t("updates.availableDesc", { latest: props.update.version, current: APP_VERSION })}
-          </Text>
-          <Notes notes={props.update.notes ?? null} />
-          <If when={props.update.canInstall}>
-            <AutoChoice />
-          </If>
-        </Frame>
+        />
       </If>
       <If when={stageOf("downloading")}>
         {(d) => {
@@ -198,7 +305,7 @@ function StageView(props: { update: AppUpdate }) {
             return total ? Math.min(100, (d().received / total) * 100) : null;
           };
           return (
-            <Frame
+            <CompactFrame
               title={t("updates.downloadingTitle", { version: props.update.version })}
               footer={<Button label={t("updates.downloadInBackground")} onPress={closeUpdateDialog} />}
             >
@@ -219,13 +326,13 @@ function StageView(props: { update: AppUpdate }) {
                     : t("updates.downloadedBytes", { received: mb(d().received) })}
                 </Text>
               </View>
-            </Frame>
+            </CompactFrame>
           );
         }}
       </If>
       <If when={stageOf("downloadFailed")}>
         {(failed) => (
-          <Frame
+          <CompactFrame
             title={t("updates.downloadFailedTitle")}
             footer={
               <>
@@ -238,90 +345,48 @@ function StageView(props: { update: AppUpdate }) {
               {t("updates.downloadFailedDesc", { version: props.update.version })}
             </Text>
             <ErrorText text={failed().error} />
-          </Frame>
+          </CompactFrame>
         )}
       </If>
-      <If when={stageOf("downloaded") ?? installing()}>
-        <Frame
+      <If when={ready()}>
+        <NotesFrame
           title={t("updates.downloadedTitle", { version: props.update.version })}
-          footer={
-            <>
-              <Button
-                label={t("updates.installOnQuit")}
-                busy={installing()?.restart === false}
-                disabled={installing() !== null}
-                onPress={() => void updateActions.installOnQuit()}
-              />
-              <Button
-                label={t("updates.installAndRestart")}
-                variant="primary"
-                busy={installing()?.restart === true}
-                disabled={installing() !== null}
-                onPress={() => void updateActions.restart()}
-              />
-            </>
+          notes={props.update.notes ?? null}
+          emptyBody={
+            hasReadyExtras() ? undefined : (
+              <Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.restartFallback")}</Text>
+            )
           }
-        >
-          <RestartNotice />
-          <If when={stageOf("downloaded")?.error}>
-            {(error) => (
-              <View class="gap-1.5">
-                <Text class={`${uiText("sm")} text-destructive`}>{t("updates.installFailed")}</Text>
-                <ErrorText text={error()} />
-              </View>
-            )}
-          </If>
-        </Frame>
-      </If>
-      <If when={stageOf("queued")}>
-        <Frame
-          title={t("updates.queuedTitle", { version: props.update.version })}
-          footer={
-            <>
-              <Button label={t("common.ok")} onPress={closeUpdateDialog} />
-              <Button
-                label={t("updates.installAndRestart")}
-                variant="primary"
-                onPress={() => void updateActions.restart()}
-              />
-            </>
+          aboveFooter={
+            hasReadyExtras() ? (
+              <>
+                <If when={activeRestartTurns() > 0}>
+                  <RestartWarning />
+                </If>
+                <If when={installError()}>
+                  {(error) => (
+                    <View class="gap-1.5">
+                      <Text class={`${uiText("sm")} text-destructive`}>{t("updates.installFailed")}</Text>
+                      <ErrorText text={error()} />
+                    </View>
+                  )}
+                </If>
+              </>
+            ) : undefined
           }
-        >
-          <Text class={`${uiText("sm")} text-muted-foreground`}>{t("updates.queuedDesc")}</Text>
-          <If
-            when={orchestration().activeTurns.size + (isDevUpdatePreviewAllowed() ? devPreviewRunningTurns() : 0) > 0}
-          >
-            <RestartNotice />
-          </If>
-        </Frame>
+          footerStart={<ReleasesLink />}
+          footer={
+            <Button
+              label={t("updates.installAndRestart")}
+              variant="primary"
+              busy={installing()?.restart === true}
+              disabled={installing() !== null}
+              onPress={() => void updateActions.restart()}
+            />
+          }
+        />
       </If>
     </>
-  );
-}
-
-/** The release notes, as Markdown; long ones scroll inside the dialog. */
-function Notes(props: { notes: string | null }) {
-  return (
-    <If when={props.notes?.trim()}>
-      {(notes) => (
-        <Scroll class={`max-h-[280px] shrink ${RADIUS.lg} border border-border`} contentClass="px-3.5 py-3">
-          <TextView
-            document={cachedMarkdownDocument(notes(), false)}
-            selectable
-            links="report"
-            contextMenu={webLinkContextMenu()}
-            onLinkPress={({ url }) => pressLink(url, null)}
-            class={`text-foreground ${fontSmoothingClass()}`}
-            classes={{
-              ...markdownClasses(),
-              paragraph: `${uiText("sm", 400, 24)} ${uiBodyFont()}`,
-              listItemContent: uiText("sm", 400, 24),
-              listMarker: uiListMarker("sm", 24),
-            }}
-          />
-        </Scroll>
-      )}
-    </If>
   );
 }
 

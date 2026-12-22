@@ -465,3 +465,13 @@ test("workbench commands follow the active stack, visibility and thread eligibil
   assert.ok(!labels({ rightPanel: false, tabCount: 2 }).includes("浏览项目文件"));
   assert.ok(labels({ query: "folder" }).includes("浏览项目文件"));
 });
+
+test("release notes command is searchable in ⌘K by Chinese and English keywords", () => {
+  for (const query of ["更新日志", "更新内容", "changelog", "release notes"]) {
+    const entry = paletteEntries(input({ query })).find((e) => e.id === "actions:releaseNotes");
+    assert.ok(entry, `matches ${query}`);
+    assert.equal(entry.label, "查看更新日志");
+    assert.equal(entry.row.icon, "fileText");
+    assert.deepEqual(entry.action, { kind: "command", command: "releaseNotes" });
+  }
+});

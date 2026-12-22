@@ -137,7 +137,8 @@ export type PaletteCommand =
   | "sidebarByProject"
   | "appearanceSystem"
   | "appearanceLight"
-  | "appearanceDark";
+  | "appearanceDark"
+  | "releaseNotes";
 
 export type PaletteAction =
   | { kind: "openThread"; threadId: string }
@@ -644,6 +645,23 @@ function actionList(input: PaletteInput): Fixed[] {
       icon: "moon",
       checked: input.appearance === "dark",
       action: command("appearanceDark"),
+    },
+    {
+      id: "releaseNotes",
+      label: tr("search.actionReleaseNotes"),
+      keywords: [
+        "changelog",
+        "release notes",
+        "release",
+        "notes",
+        "whats new",
+        "updates",
+        "更新日志",
+        "更新内容",
+        "版本说明",
+      ],
+      icon: "fileText",
+      action: command("releaseNotes"),
     },
   );
   return list;

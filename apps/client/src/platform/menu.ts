@@ -10,7 +10,7 @@ import { openNewGroup } from "../features/threads/actions.ts";
 import { openHome, windowOpen } from "../stores/ui.ts";
 import { t } from "./i18n.ts";
 import { recordingShortcut, shortcuts } from "./shortcuts.ts";
-import { checkForUpdatesNow, updatesConfigured } from "./updates.ts";
+import { checkForUpdatesNow, openReleaseNotes, updatesConfigured } from "./updates.ts";
 
 /** Brings the main window forward (reopening it when closed to the menu bar) and runs `action` once it is open. */
 export function revealWindow(action?: () => void): void {
@@ -56,6 +56,11 @@ export function startApplicationMenu(): void {
                 },
               ]
             : []),
+          {
+            label: t("menu.releaseNotes"),
+            disabled: onboarding,
+            onSelect: runWhenReady(openReleaseNotes),
+          },
           { type: "separator" },
           {
             label: t("menu.settings"),

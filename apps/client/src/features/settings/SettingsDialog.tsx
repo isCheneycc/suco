@@ -71,12 +71,14 @@ import { recordingShortcut, setShortcuts, shortcuts, summonState } from "../../p
 import { LANGUAGE_FIXED_LABELS, type LanguagePreference } from "../../stores/locale.ts";
 import {
   checkForUpdatesNow,
+  currentReleaseNotes,
   devPreviewRunningTurns,
   devProviderUpdatePreviewMode,
   type DevProviderUpdatePreviewMode,
   devUpdatePreviewMode,
   type DevUpdatePreviewMode,
   isDevUpdatePreviewAllowed,
+  openReleaseNotes,
   setDevProviderUpdatePreview,
   setDevUpdatePreview,
   updateActions,
@@ -156,7 +158,13 @@ import {
   uiStorageError,
 } from "../../stores/ui.ts";
 import { defaultModel } from "../session/actions.ts";
-import { ModelPicker, PERMISSION_HINTS, PERMISSION_LABELS, PERMISSION_ORDER } from "../session/Pickers.tsx";
+import {
+  withPreferredSpeed,
+  ModelPicker,
+  PERMISSION_HINTS,
+  PERMISSION_LABELS,
+  PERMISSION_ORDER,
+} from "../session/Pickers.tsx";
 import {
   applyDisabledProviderOverrides,
   enabledProviders,
@@ -198,7 +206,7 @@ const SECTIONS: readonly { id: SettingsSection; label: () => string; icon: IconN
   { id: "appearance", label: () => t("settings.sections.appearance"), icon: "palette" },
   { id: "conversation", label: () => t("settings.sections.conversation"), icon: "chat" },
   { id: "providers", label: () => t("settings.sections.providers"), icon: "terminal" },
-  { id: "models", label: () => t("settings.sections.models"), icon: "list" },
+  { id: "models", label: () => t("settings.sections.models"), icon: "cube" },
   { id: "shortcuts", label: () => t("settings.sections.shortcuts"), icon: "keyboard" },
   { id: "permissions", label: () => t("settings.sections.permissions"), icon: "lock" },
   { id: "notifications", label: () => t("settings.sections.notifications"), icon: "bell" },
@@ -905,9 +913,9 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
       !isProviderDisabled(chosen.provider, disabled) &&
       (!list || list.some((p) => p.provider === chosen.provider))
     ) {
-      return chosen;
+      return withPreferredSpeed(chosen, true);
     }
-    return defaultModel(list, disabled, hiddenModels());
+    return withPreferredSpeed(defaultModel(list, disabled, hiddenModels()), true);
   };
   const allDisabled = () => {
     const list = providers();
@@ -1638,6 +1646,16 @@ function About() {
             >
               <Icon name="copy" size={12} />
               <Text class={uiText(12, 500)}>{t("settings.about.copyShort")}</Text>
+            </BaseButton>
+            <BaseButton
+              accessibilityLabel={t("settings.about.releaseNotes")}
+              onPress={openReleaseNotes}
+              class={`min-h-8 shrink-0 flex-row items-center justify-center gap-1.5 ${RADIUS.lg} bg-secondary px-3 text-foreground hover:bg-foreground/10 dark:bg-foreground/10 dark:hover:bg-foreground/20 ${PRESS}`}
+            >
+              <Text class={uiText("sm", 500)}>{t("settings.about.releaseNotes")}</Text>
+              <If when={!currentReleaseNotes()}>
+                <Icon name="externalLink" size={12} class="text-muted-foreground" />
+              </If>
             </BaseButton>
             <If when={updatesConfigured()}>
               <Button label={t("settings.about.checkUpdates")} onPress={checkForUpdatesNow} />

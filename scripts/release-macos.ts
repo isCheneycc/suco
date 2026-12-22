@@ -4,8 +4,10 @@ import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { PROTOCOL_VERSION } from "@suco/protocol";
 import config from "../apps/client/nsh.json" with { type: "json" };
 import { createReleaseDmg, releaseArch, releaseBaseUrl, releaseTag, releaseZipName } from "./macos-distribution.ts";
+import { prepareReleaseNotes } from "./release-notes.ts";
 import {
   formatPublishCommand,
   formatVerificationIssues,
@@ -71,8 +73,19 @@ const dir = mkdtempSync(join(out, `release-${tag}-`));
 const zip = releaseZipName(manifest.name, manifest.version, arch);
 copyFileSync(join(out, zip), join(dir, zip));
 const dmg = createReleaseDmg({ zip: join(dir, zip), name: manifest.name, profile });
+const preparedNotes = prepareReleaseNotes({
+  rawNotes: notes,
+  dmgName: basename(dmg),
+  arch,
+  protocolVersion: PROTOCOL_VERSION,
+  repo,
+  tag,
+  previousTag: prebuildCheck.previousTag,
+});
+const appNotesFile = "app-notes.md";
 const notesFile = "release-notes.md";
-writeFileSync(join(dir, notesFile), notes);
+writeFileSync(join(dir, appNotesFile), preparedNotes.appNotes);
+writeFileSync(join(dir, notesFile), preparedNotes.githubNotes);
 execFileSync(
   "nsh",
   [
@@ -83,7 +96,7 @@ execFileSync(
     "--key",
     key,
     "--notes",
-    notesFile,
+    appNotesFile,
     "--base-url",
     releaseBaseUrl(repo, tag),
   ],

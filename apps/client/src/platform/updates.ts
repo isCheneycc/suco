@@ -2,7 +2,7 @@
 // Development runs and verification builds have no production update feed. Suco asks the user in its own dialog
 // (features/updates/UpdateDialog.tsx): NSH's built-in prompt (`promptForUpdate`) is in English only.
 import type { ProviderSnapshot, ProviderUpdateInfo } from "@suco/protocol";
-import { openUrl, signal, Storage } from "nsh";
+import { effect, openUrl, signal, Storage } from "nsh";
 import {
   type AppUpdate,
   checkForUpdate,
@@ -11,17 +11,24 @@ import {
   installOnQuit,
   shellInfo,
 } from "nsh/updater";
+import { onboardingOpen } from "../features/onboarding/actions.ts";
 import {
+  cachedNotesForVersion,
   createUpdatePrefsPersistence,
   DEFAULT_UPDATE_PREFS,
+  pendingUpdateAnnouncement,
+  RELEASES_URL,
   showsUpdateButton,
   updateFlow,
   type UpdateState,
 } from "../services/updateFlow.ts";
+import { orchestrationSync } from "../stores/host.ts";
 import { showToast } from "../stores/toast.ts";
+import { windowOpen } from "../stores/ui.ts";
 import { resolveHostCommand } from "../services/hostCommand.ts";
 import { resolveUpdateLocale } from "../stores/locale.ts";
 import { activeLocale, t } from "./i18n.ts";
+import { APP_VERSION } from "./version.ts";
 
 /** How often a running app looks for a newer version. */
 const CHECK_EVERY_MS = 60 * 60 * 1000;
@@ -114,10 +121,10 @@ export function isDevUpdatePreviewAllowed(): boolean {
 }
 
 const previewUpdate = (): AppUpdate => ({
-  version: "0.2.0",
+  version: "0.3.10",
   shell: true,
   canInstall: true,
-  url: "https://github.com/isCheneycc/suco/releases",
+  url: RELEASES_URL,
   notes: t("updates.devPreviewNotes"),
 });
 
@@ -168,6 +175,9 @@ export function setDevUpdatePreview(mode: DevUpdatePreviewMode): void {
 /** The newer version the top bar's update button offers, `null` while there is none to offer. */
 export const availableUpdate = () => showsUpdateButton(updates());
 
+/** Cached release notes matching the installed version, or `null` when unavailable (e.g. fresh DMG install). */
+export const currentReleaseNotes = () => cachedNotesForVersion(updates(), APP_VERSION);
+
 /** Whether this build checks for updates: packaged with an `"updater"` in nsh.json. */
 export function updatesConfigured(): boolean {
   try {
@@ -179,35 +189,69 @@ export function updatesConfigured(): boolean {
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
+function openExternalUrl(url: string): void {
+  openUrl(url).then(
+    ({ opened }) => {
+      if (!opened) showToast(t("updates.openDownloadNoApp"), { tone: "error" });
+    },
+    (error: unknown) => showToast(t("updates.openDownloadFailed", { error: errorText(error) }), { tone: "error" }),
+  );
+}
+
+/** Opens the GitHub Releases archive in the default browser. */
+export function openReleasesPage(): void {
+  openExternalUrl(RELEASES_URL);
+}
+
 const prefsPersistence = createUpdatePrefsPersistence(Storage, {
   onLoadError: (error) => console.warn("update choices unreadable:", error),
   onSaveError: (error) => showToast(t("updates.prefsUnsaved", { error }), { tone: "error" }),
+  onSilentSaveError: (error) => console.warn("update notes cache unsaved:", error),
 });
 
 export const updateActions = updateFlow<AppUpdate>({
+  currentVersion: APP_VERSION,
   check: () => checkForUpdate({ locale: resolveUpdateLocale(activeLocale()) }),
   download: (onProgress) => downloadUpdate(({ received, total }) => onProgress(received, total ?? null)),
   installAndRestart,
   installOnQuit,
-  openUrl: (url) => {
-    openUrl(url).then(
-      ({ opened }) => {
-        if (!opened) showToast(t("updates.openDownloadNoApp"), { tone: "error" });
-      },
-      (error: unknown) => showToast(t("updates.openDownloadFailed", { error: errorText(error) }), { tone: "error" }),
-    );
-  },
-  savePrefs: (prefs, patch) => void prefsPersistence.save(prefs, patch),
+  openUrl: openExternalUrl,
+  savePrefs: (prefs, patch, options) => prefsPersistence.save(prefs, patch, options),
   changed: (state) => updates.set(state),
   failed: (what, error) => console.warn(`update ${what} failed:`, error),
 });
 
+let postUpdateWatcherStarted = false;
+let postUpdateAnnounced = false;
+
+/** Shows a single quiet toast once the main window is visible after upgrading into a cached release. */
+function watchPostUpdateToast(): void {
+  if (postUpdateWatcherStarted) return;
+  postUpdateWatcherStarted = true;
+  effect(() => {
+    if (postUpdateAnnounced) return;
+    if (!orchestrationSync().loaded || onboardingOpen() || !windowOpen()) return;
+    const pending = pendingUpdateAnnouncement(updates().prefs, APP_VERSION);
+    if (!pending) return;
+    postUpdateAnnounced = true;
+    void updateActions.markNotesAnnounced(APP_VERSION);
+    showToast(t("updates.updatedToast", { version: pending.version }), {
+      durationMs: 8000,
+      action: { label: t("updates.viewNotes"), run: openReleaseNotes },
+    });
+  });
+}
+
 /**
- * At launch: a quiet look (a newer version the user did not skip reveals the sidebar button, or downloads and installs
- * as the app quits once the user chose that), then one every hour while the dialog is closed.
+ * At launch: hydrates cached release notes (showing the one-time post-update toast once the window is ready),
+ * and for packaged builds runs a quiet look plus hourly checks while the dialog is closed.
  */
 export function startUpdates(): void {
-  if (!updatesConfigured()) return;
+  watchPostUpdateToast();
+  if (!updatesConfigured()) {
+    void prefsPersistence.load().then((prefs) => updateActions.hydrate(prefs));
+    return;
+  }
   void prefsPersistence
     .load()
     .then((prefs) => updateActions.start(prefs))
@@ -219,6 +263,11 @@ export function startUpdates(): void {
 /** "Check for updates…" in Settings › About: the dialog, where the user hears every outcome. */
 export function checkForUpdatesNow(): void {
   void updateActions.checkNow();
+}
+
+/** Opens the cached release notes dialog for the current version, falling back to GitHub Releases when uncached. */
+export function openReleaseNotes(): void {
+  if (!updateActions.openReleaseNotes()) openReleasesPage();
 }
 
 /** Sidebar juice-cup button click: starts background download directly when available, else opens the dialog. */

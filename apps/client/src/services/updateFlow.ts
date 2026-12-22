@@ -5,9 +5,11 @@
 // none once a download has started (a newer find would replace the version being installed), and a download only
 // after the look under way has settled. Pure (no NSH imports) so node:test can cover it.
 
+import nshConfig from "../../nsh.json" with { type: "json" };
 import {
   CLIENT_STORAGE,
   formatStorageBlockedReason,
+  isPlainObject,
   parseStorageEnvelope,
   readStorageEnvelope,
   serializeVersionedPayload,
@@ -18,20 +20,45 @@ import {
 } from "../stores/clientStorage.ts";
 import { tr } from "../stores/i18n.ts";
 
+/** Maximum cached release notes length kept in device-local Storage (65,536 UTF-16 code units). */
+export const MAX_CACHED_NOTES_CHARS = 65_536;
+
+/** Builds the GitHub Releases page URL for a `owner/repo` slug. */
+export function releasesPageUrl(githubRepo: string): string {
+  return `https://github.com/${githubRepo}/releases`;
+}
+
+/** GitHub Releases URL derived from `apps/client/nsh.json`. */
+export const RELEASES_URL: string = releasesPageUrl(nshConfig.updater.github);
+
+/** Release notes cached right before installing an update so the new version can display them offline. */
+export interface CachedReleaseNotes {
+  version: string;
+  notes: string;
+}
+
 /** What a check finds: `AppUpdate`'s fields the flow reads. */
 export interface UpdateInfo {
   version: string;
   /** Whether this app can download and install it itself; else Install opens `url`. */
   canInstall: boolean;
   url: string;
+  /** Markdown release notes from the update manifest, if present. */
+  notes?: string | null;
 }
 
-/** What the user chose, kept per device. */
+/** What the user chose (plus cached post-update notes), kept per device in `suco.updates`. */
 export interface UpdatePrefs {
   /** The version the user skipped: quiet checks say nothing about it. */
   skipped: string | null;
   /** Download a newer version found by a quiet check and install it as the app quits, without asking. */
   auto: boolean;
+  /** Cached release notes for the currently installed version. */
+  cachedNotes?: CachedReleaseNotes | null;
+  /** Release notes staged for a downloaded/pending next version (promoted to `cachedNotes` after upgrading). */
+  pendingNotes?: CachedReleaseNotes | null;
+  /** Version for which the post-update toast has already been shown on this device. */
+  announcedVersion?: string | null;
 }
 
 export const DEFAULT_UPDATE_PREFS: UpdatePrefs = { skipped: null, auto: false };
@@ -42,7 +69,48 @@ export type UpdatePrefsStorageResult =
   | { status: "invalid_format"; reason: StorageInvalidReason; prefs: UpdatePrefs }
   | { status: "unsupported_version"; found: number; supported: number; prefs: UpdatePrefs };
 
-/** Parses versioned `suco.updates` storage (`{ schemaVersion: 1, skipped, auto }`). */
+/** Trims and bounds release notes text; returns `null` when absent or whitespace-only. */
+export function normalizeReleaseNotes(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (trimmed.length <= MAX_CACHED_NOTES_CHARS) return trimmed;
+  return trimmed.slice(0, MAX_CACHED_NOTES_CHARS).trimEnd();
+}
+
+function parseCachedReleaseNotes(raw: unknown): CachedReleaseNotes | null {
+  if (!isPlainObject(raw)) return null;
+  const version = typeof raw.version === "string" ? raw.version.trim() : "";
+  const notes = normalizeReleaseNotes(raw.notes);
+  if (!version || notes === null) return null;
+  return { version, notes };
+}
+
+function normalizeUpdatePrefs(prefs: UpdatePrefs): UpdatePrefs {
+  const out: UpdatePrefs = {
+    skipped: typeof prefs.skipped === "string" && prefs.skipped ? prefs.skipped : null,
+    auto: prefs.auto === true,
+  };
+  const cachedNotes = parseCachedReleaseNotes(prefs.cachedNotes);
+  if (cachedNotes) out.cachedNotes = cachedNotes;
+  const pendingNotes = parseCachedReleaseNotes(prefs.pendingNotes);
+  if (pendingNotes) out.pendingNotes = pendingNotes;
+  const announced = typeof prefs.announcedVersion === "string" ? prefs.announcedVersion.trim() : "";
+  if (announced) out.announcedVersion = announced;
+  return out;
+}
+
+function extractUpdatePrefs(payload: Record<string, unknown>): UpdatePrefs {
+  return normalizeUpdatePrefs({
+    skipped: typeof payload.skipped === "string" && payload.skipped ? payload.skipped : null,
+    auto: payload.auto === true,
+    cachedNotes: parseCachedReleaseNotes(payload.cachedNotes),
+    pendingNotes: parseCachedReleaseNotes(payload.pendingNotes),
+    announcedVersion: typeof payload.announcedVersion === "string" ? payload.announcedVersion : null,
+  });
+}
+
+/** Parses versioned `suco.updates` storage (`{ schemaVersion: 1, skipped, auto, cachedNotes?, pendingNotes?, announcedVersion? }`). */
 export function parseUpdatePrefsStorage(raw: string | null): UpdatePrefsStorageResult {
   const envelope = parseStorageEnvelope(raw, CLIENT_STORAGE.updates.version);
   if (envelope.status === "missing") return { status: "missing", prefs: DEFAULT_UPDATE_PREFS };
@@ -50,18 +118,22 @@ export function parseUpdatePrefsStorage(raw: string | null): UpdatePrefsStorageR
   if (envelope.status === "invalid_format") {
     return { status: "invalid_format", reason: envelope.reason, prefs: DEFAULT_UPDATE_PREFS };
   }
-  const { skipped, auto } = envelope.payload;
   return {
     status: "ok",
-    prefs: { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: auto === true },
+    prefs: extractUpdatePrefs(envelope.payload),
   };
 }
 
 export function serializeUpdatePrefs(prefs: UpdatePrefs): string {
-  return serializeVersionedPayload(CLIENT_STORAGE.updates.version, {
-    skipped: prefs.skipped,
-    auto: prefs.auto,
-  });
+  const normalized = normalizeUpdatePrefs(prefs);
+  const payload: Record<string, unknown> = {
+    skipped: normalized.skipped,
+    auto: normalized.auto,
+  };
+  if (normalized.cachedNotes) payload.cachedNotes = normalized.cachedNotes;
+  if (normalized.pendingNotes) payload.pendingNotes = normalized.pendingNotes;
+  if (normalized.announcedVersion) payload.announcedVersion = normalized.announcedVersion;
+  return serializeVersionedPayload(CLIENT_STORAGE.updates.version, payload);
 }
 
 /**
@@ -94,21 +166,29 @@ export async function loadUpdatePrefs(
   if (read.status === "missing") {
     return { prefs: DEFAULT_UPDATE_PREFS, blocked: false };
   }
-  const { skipped, auto } = read.payload;
   return {
-    prefs: { skipped: typeof skipped === "string" && skipped ? skipped : null, auto: auto === true },
+    prefs: extractUpdatePrefs(read.payload),
     blocked: false,
   };
+}
+
+export interface SaveUpdatePrefsOptions {
+  /** Internal background saves (caching release notes, marking post-update toast seen) never raise user toasts. */
+  silent?: boolean;
 }
 
 /**
  * Serializes `suco.updates` writes behind the initial storage probe so saving before `load()` finishes can never
  * overwrite unsupported or unreadable storage or clobber untouched persisted fields, and notifies `onSaveError` with
- * a localized reason when write-protected.
+ * a localized reason when write-protected (unless `silent` is set).
  */
 export function createUpdatePrefsPersistence(
   storage: WritableStorage,
-  options: { onLoadError?: (error: string) => void; onSaveError?: (error: string) => void } = {},
+  options: {
+    onLoadError?: (error: string) => void;
+    onSaveError?: (error: string) => void;
+    onSilentSaveError?: (error: string) => void;
+  } = {},
 ) {
   let probe: Promise<{
     prefs: UpdatePrefs;
@@ -118,7 +198,7 @@ export function createUpdatePrefsPersistence(
   }> | null = null;
   let currentPrefs: UpdatePrefs = DEFAULT_UPDATE_PREFS;
   let pendingPatch: Partial<UpdatePrefs> | null = null;
-  let writeChain: Promise<void> = Promise.resolve();
+  let writeChain: Promise<boolean> = Promise.resolve(true);
 
   const init = () => {
     if (!probe) {
@@ -134,25 +214,32 @@ export function createUpdatePrefsPersistence(
   return {
     async load(): Promise<UpdatePrefs> {
       const state = await init();
-      return pendingPatch ? { ...state.prefs, ...pendingPatch } : state.prefs;
+      return pendingPatch ? normalizeUpdatePrefs({ ...state.prefs, ...pendingPatch }) : state.prefs;
     },
-    save(prefs: UpdatePrefs, patch?: Partial<UpdatePrefs>): Promise<void> {
+    save(prefs: UpdatePrefs, patch?: Partial<UpdatePrefs>, saveOptions?: SaveUpdatePrefsOptions): Promise<boolean> {
       pendingPatch = { ...pendingPatch, ...(patch ?? prefs) };
-      const next = writeChain.then(async () => {
+      const silent = saveOptions?.silent === true;
+      const next = writeChain.then(async (): Promise<boolean> => {
         const state = await init();
         if (state.blocked) {
-          const reason = state.blockedReason
-            ? formatStorageBlockedReason(state.blockedReason)
-            : (state.error ?? "storage write blocked");
-          options.onSaveError?.(reason);
-          return;
+          if (!silent) {
+            const reason = state.blockedReason
+              ? formatStorageBlockedReason(state.blockedReason)
+              : (state.error ?? "storage write blocked");
+            options.onSaveError?.(reason);
+          }
+          return false;
         }
-        const merged = patch ? { ...currentPrefs, ...patch } : prefs;
-        currentPrefs = merged;
+        const merged = normalizeUpdatePrefs(patch ? { ...currentPrefs, ...patch } : prefs);
         try {
           await storage.setItem(CLIENT_STORAGE.updates.key, serializeUpdatePrefs(merged));
+          currentPrefs = merged;
+          return true;
         } catch (error) {
-          options.onSaveError?.(error instanceof Error ? error.message : String(error));
+          const reason = error instanceof Error ? error.message : String(error);
+          if (silent) options.onSilentSaveError?.(reason);
+          else options.onSaveError?.(reason);
+          return false;
         }
       });
       writeChain = next;
@@ -172,12 +259,13 @@ export type UpdateStage<U> =
   | { kind: "installing"; update: U; restart: boolean }
   | { kind: "queued"; update: U };
 
-/** What the dialog shows: the user's check, its outcome, or the newer version's stage. `null`: closed. */
+/** What the dialog shows: a check, its outcome, the newer version, or cached notes for this version. `null`: closed. */
 export type UpdateDialog =
   | { kind: "checking" }
   | { kind: "upToDate" }
   | { kind: "checkFailed"; error: string }
-  | { kind: "update" };
+  | { kind: "update" }
+  | { kind: "releaseNotes" };
 
 export interface UpdateState<U> {
   stage: UpdateStage<U>;
@@ -186,25 +274,53 @@ export interface UpdateState<U> {
 }
 
 export interface UpdateFlowDeps<U extends UpdateInfo> {
+  /** Currently installed app version; matches cached release notes and post-update announcements. */
+  currentVersion?: string;
   /** Asks the update source (`checkForUpdate`). */
   check: () => Promise<U | null>;
   /** Downloads what the last check found (`downloadUpdate`). */
   download: (onProgress: (received: number, total: number | null) => void) => Promise<void>;
   /** Installs the download and restarts; settles only on failure (`installAndRestart`). */
   installAndRestart: () => Promise<void>;
-  /** Installs the download as the app quits (`installOnQuit`). */
+  /** Installs the download as the app quits (`installOnQuit`, used by automatic updates). */
   installOnQuit: () => Promise<void>;
   /** Opens the update's page, where the app cannot install it itself. */
   openUrl: (url: string) => void;
   /** Keeps the prefs (per device), receiving the changed field patch so pre-load edits can merge safely. */
-  savePrefs: (prefs: UpdatePrefs, patch?: Partial<UpdatePrefs>) => void;
+  savePrefs: (
+    prefs: UpdatePrefs,
+    patch?: Partial<UpdatePrefs>,
+    options?: SaveUpdatePrefsOptions,
+  ) => void | boolean | Promise<void | boolean>;
   /** The state changed. */
   changed: (state: UpdateState<U>) => void;
   /** A quiet look, download or install that failed: logged (the user's own see it in the dialog). */
   failed: (what: string, error: unknown) => void;
 }
 
+function matchingNotes(prefs: UpdatePrefs, currentVersion: string): CachedReleaseNotes | null {
+  if (prefs.cachedNotes?.version === currentVersion && normalizeReleaseNotes(prefs.cachedNotes.notes)) {
+    return prefs.cachedNotes;
+  }
+  if (prefs.pendingNotes?.version === currentVersion && normalizeReleaseNotes(prefs.pendingNotes.notes)) {
+    return prefs.pendingNotes;
+  }
+  return null;
+}
+
+/** Returns cached release notes iff they belong to `currentVersion` and are non-empty. */
+export function cachedNotesForVersion(state: UpdateState<unknown>, currentVersion: string): CachedReleaseNotes | null {
+  return matchingNotes(state.prefs, currentVersion);
+}
+
+/** Returns the cached notes that should trigger a one-time post-update toast for `currentVersion`, or `null`. */
+export function pendingUpdateAnnouncement(prefs: UpdatePrefs, currentVersion: string): CachedReleaseNotes | null {
+  if (prefs.announcedVersion === currentVersion) return null;
+  return matchingNotes(prefs, currentVersion);
+}
+
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const pendingKeyOf = (version: string, notes: string | null): string => `${version}\0${notes ?? ""}`;
 
 /** Stages a look may run in: once a download has started, the version it installs stays the last one found. */
 const canLook = (stage: UpdateStage<unknown>) =>
@@ -364,6 +480,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
       return;
     }
     set({ stage: { kind: "downloaded", update, error: null } });
+    await cacheUpdateNotes(update);
     if (quietly) await installLater(true);
   };
 
@@ -383,30 +500,97 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
 
   let started = false;
   let pendingPatch: Partial<UpdatePrefs> = {};
+  /** Tracks what pendingNotes value was confirmed persisted on disk, and any in-flight write for reuse/retry. */
+  let persistedPendingKey: string | null = null;
+  let inFlightPendingSave: { key: string; promise: Promise<boolean> } | null = null;
 
-  const applyPrefsPatch = (patch: Partial<UpdatePrefs>) => {
+  const applyPrefsPatch = async (patch: Partial<UpdatePrefs>, options?: SaveUpdatePrefsOptions): Promise<boolean> => {
     if (!started) pendingPatch = { ...pendingPatch, ...patch };
-    const prefs = { ...state.prefs, ...patch };
+    const prefs = normalizeUpdatePrefs({ ...state.prefs, ...patch });
     set({ prefs });
-    deps.savePrefs(prefs, patch);
+    const result = await Promise.resolve(deps.savePrefs(prefs, patch, options));
+    return result !== false;
+  };
+
+  const cacheUpdateNotes = async (update: UpdateInfo): Promise<void> => {
+    const notes = normalizeReleaseNotes(update.notes);
+    const existing = state.prefs.pendingNotes ?? null;
+    const sameAnnouncement = state.prefs.announcedVersion === update.version;
+    const desiredKey = pendingKeyOf(update.version, notes);
+
+    // Reuse an in-flight save for the exact same pending payload (prevents restart() from racing ahead of disk flush).
+    if (inFlightPendingSave?.key === desiredKey) {
+      const ok = await inFlightPendingSave.promise;
+      if (ok && state.prefs.announcedVersion !== update.version) return;
+    }
+
+    if (notes === null && existing?.version !== update.version && !sameAnnouncement) return;
+    if (persistedPendingKey === desiredKey && !sameAnnouncement) return;
+
+    const patch: Partial<UpdatePrefs> = {
+      ...(notes !== null
+        ? { pendingNotes: { version: update.version, notes } }
+        : existing?.version === update.version
+          ? { pendingNotes: null }
+          : {}),
+      ...(sameAnnouncement ? { announcedVersion: null } : {}),
+    };
+
+    const run = (async (): Promise<boolean> => {
+      try {
+        const saved = await applyPrefsPatch(patch, { silent: true });
+        if (saved) persistedPendingKey = desiredKey;
+        else deps.failed("cacheNotes", new Error("failed to persist release notes"));
+        return saved;
+      } catch (error) {
+        deps.failed("cacheNotes", error);
+        return false;
+      }
+    })();
+
+    inFlightPendingSave = { key: desiredKey, promise: run };
+    try {
+      await run;
+    } finally {
+      if (inFlightPendingSave?.promise === run) inFlightPendingSave = null;
+    }
+  };
+
+  const hydrate = (prefs: UpdatePrefs): void => {
+    started = true;
+    persistedPendingKey = null;
+    let merged = normalizeUpdatePrefs({ ...prefs, ...pendingPatch });
+    pendingPatch = {};
+    // Promote staged pendingNotes to cachedNotes in memory first once running that version, then persist silently.
+    const current = deps.currentVersion;
+    let promotedPatch: Partial<UpdatePrefs> | null = null;
+    if (current && merged.pendingNotes?.version === current) {
+      promotedPatch = { cachedNotes: merged.pendingNotes, pendingNotes: null };
+      merged = normalizeUpdatePrefs({ ...merged, ...promotedPatch });
+    }
+    set({ prefs: merged });
+    if (promotedPatch) {
+      void Promise.resolve(deps.savePrefs(merged, promotedPatch, { silent: true })).catch((error) =>
+        deps.failed("promoteNotes", error),
+      );
+    }
   };
 
   return {
     state: () => state,
+    /** Hydrates saved prefs (including cached release notes) without querying the update feed. */
+    hydrate,
     /** At launch, with the saved prefs: a quiet look that reveals the sidebar button without opening the dialog, or
      * downloads and installs as the app quits once the user chose that. */
     start: (prefs: UpdatePrefs): Promise<void> => {
-      started = true;
-      const merged: UpdatePrefs = { ...prefs, ...pendingPatch };
-      pendingPatch = {};
-      set({ prefs: merged });
+      hydrate(prefs);
       return look("quiet");
     },
-    /** Now and then: a quiet look (the button follows it), unless the dialog is open or a download has started. */
+    /** Now and then: a quiet look (the button follows it), unless a dialog is open or a download has started. */
     tick: (): Promise<void> => (state.dialog !== null || !canLook(state.stage) ? Promise.resolve() : look("quiet")),
     /** "Check for updates…" in Settings › About: the dialog, with a look first unless a download has started. */
     checkNow: (): Promise<void> => {
-      if (state.dialog !== null) return looking ?? Promise.resolve();
+      if (state.dialog !== null && state.dialog.kind !== "releaseNotes") return looking ?? Promise.resolve();
       if (!canLook(state.stage)) {
         set({ dialog: { kind: "update" } });
         return Promise.resolve();
@@ -422,9 +606,24 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     downloadNow: (): Promise<void> => {
       const s = state.stage;
       if (s.kind === "none") return Promise.resolve();
-      if (s.kind === "available") return look("download");
+      if (s.kind === "available") {
+        if (state.dialog?.kind === "releaseNotes") set({ dialog: null });
+        return look("download");
+      }
       set({ dialog: { kind: "update" } });
       return Promise.resolve();
+    },
+    /** Opens the cached release notes dialog for the current version; returns `false` when no cached notes match. */
+    openReleaseNotes: (): boolean => {
+      if (!deps.currentVersion || !cachedNotesForVersion(state, deps.currentVersion)) return false;
+      set({ dialog: { kind: "releaseNotes" } });
+      return true;
+    },
+    /** Marks the post-update toast as shown for `version` so subsequent launches stay quiet. */
+    markNotesAnnounced: async (version: string): Promise<void> => {
+      const trimmed = version.trim();
+      if (!trimmed || state.prefs.announcedVersion === trimmed) return;
+      await applyPrefsPatch({ announcedVersion: trimmed }, { silent: true });
     },
     /** Closes the dialog; a download goes on. */
     close: (): void => set({ dialog: null }),
@@ -432,25 +631,24 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
     skip: (): void => {
       const s = state.stage;
       if (s.kind !== "available" && s.kind !== "downloadFailed") return;
-      applyPrefsPatch({ skipped: s.update.version });
+      void applyPrefsPatch({ skipped: s.update.version });
       set({ stage: { kind: "available", update: s.update }, dialog: null });
     },
     /** "Install update" and, after a failed download, "Try again". */
     install: (): Promise<void> => install(false),
-    /** Installs the download now and restarts. */
+    /** Persists cached release notes, then installs the download now and restarts. */
     restart: async (): Promise<void> => {
       const s = state.stage;
       if (s.kind !== "downloaded" && s.kind !== "queued") return;
       set({ stage: { kind: "installing", update: s.update, restart: true } });
+      await cacheUpdateNotes(s.update);
       try {
         await deps.installAndRestart();
       } catch (error) {
         set({ stage: { kind: "downloaded", update: s.update, error: message(error) } });
       }
     },
-    /** Installs the download as the app quits. */
-    installOnQuit: (): Promise<void> => installLater(),
     /** "Automatically download and install updates". */
-    setAuto: (auto: boolean): void => applyPrefsPatch({ auto }),
+    setAuto: (auto: boolean): void => void applyPrefsPatch({ auto }),
   };
 }

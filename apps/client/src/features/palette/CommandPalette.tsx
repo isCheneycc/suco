@@ -10,6 +10,7 @@ import { uiEmphasis, uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { computed, effect, keymap, signal, Text, untracked, View, type ViewStyle, windowSize } from "nsh";
+import { openReleaseNotes } from "../../platform/updates.ts";
 import { shortcuts } from "../../platform/shortcuts.ts";
 import { Command, type CommandEntry, type CommandItem, type CommandRef, Dialog } from "nsh/base";
 import type { ProviderId } from "@suco/protocol";
@@ -140,6 +141,7 @@ const COMMANDS: Record<PaletteCommand, () => void> = {
   appearanceSystem: () => void changeAppearance("system"),
   appearanceLight: () => void changeAppearance("light"),
   appearanceDark: () => void changeAppearance("dark"),
+  releaseNotes: openReleaseNotes,
 };
 
 function changeAppearance(value: "system" | "light" | "dark") {

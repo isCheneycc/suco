@@ -31,9 +31,12 @@ let remainingMs = 0;
 let startedAt = 0;
 
 /** Shows a toast in place of the current one; returns its id (for `dismissToast`). */
-export function showToast(text: string, options: { tone?: "neutral" | "error"; action?: ToastAction } = {}): number {
+export function showToast(
+  text: string,
+  options: { tone?: "neutral" | "error"; action?: ToastAction; durationMs?: number } = {},
+): number {
   const message: ToastMessage = { id: ++nextId, text, tone: options.tone ?? "neutral", action: options.action ?? null };
-  const duration = message.tone === "error" ? ERROR_SHOW_MS : SHOW_MS;
+  const duration = options.durationMs ?? (message.tone === "error" ? ERROR_SHOW_MS : SHOW_MS);
   toast.set(message);
   toastLeaving.set(false);
   pausedId = null;

@@ -11,6 +11,7 @@ import { createLastThreadStorageController } from "./clientStorage.ts";
 import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
 import { type FavoriteModel, toggleFavorite } from "./favoriteModels.ts";
 import { type HiddenModel, setModelHidden } from "./hiddenModels.ts";
+import { pickHomeGreeting } from "./homeGreeting.ts";
 import { tr } from "./i18n.ts";
 import type { AppLocale, LanguagePreference } from "./locale.ts";
 import type { ModelPickerTab } from "./modelPickerTab.ts";
@@ -60,6 +61,7 @@ export { SIDE_PANEL };
 export const SIDEBAR_DRAWER_BELOW = 720;
 
 export const mainView = signal<MainView>({ kind: "home" });
+export const homeGreeting = signal(pickHomeGreeting());
 const layoutChanges = signal<Partial<Layout>>({});
 export const layout = computed(() => resolveLayout(layoutChanges()));
 export const folds = signal<ListFolds>({ collapsedGroups: new Set(), expandedThreads: new Set() });
@@ -552,18 +554,18 @@ export function openArchived() {
 }
 
 export function openHome() {
-  const onHome = untracked(mainView).kind === "home";
-  batch(() => {
-    homeNavigation?.onOpenBlankHome(onHome);
-    if (!onHome) mainView.set({ kind: "home" });
-    drawers.set({ ...untracked(drawers), sidebar: false });
-  });
+  openBlankHome();
 }
 
 export function openHomeInProject(projectId: string | null) {
+  openBlankHome(projectId);
+}
+
+function openBlankHome(projectId?: string | null) {
   const onHome = untracked(mainView).kind === "home";
   batch(() => {
     homeNavigation?.onOpenBlankHome(onHome, projectId);
+    homeGreeting.set(pickHomeGreeting());
     if (!onHome) mainView.set({ kind: "home" });
     drawers.set({ ...untracked(drawers), sidebar: false });
   });
@@ -588,5 +590,6 @@ export function showHomeView() {
 
 deviceCache.onClear(() => {
   mainView.set({ kind: "home" });
+  homeGreeting.set(pickHomeGreeting());
   drawers.set({ sidebar: false });
 });
