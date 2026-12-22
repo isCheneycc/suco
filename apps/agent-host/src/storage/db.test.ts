@@ -1438,3 +1438,48 @@ test("migration 43 backfills items_fts for existing v42 messages and keeps trigg
     db.close();
   }
 });
+
+test("migration 44 adds composer_stashes and stash_resource_pins while preserving existing resource_pins triggers", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 43));
+    const itemRef = { kind: "user_input", environmentId: "env", inputId: "item-file" };
+    const stashRef = { kind: "user_input", environmentId: "env", inputId: "stash-file" };
+    db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('i1','t','u',1,'user_message',?,1,1)",
+    ).run(JSON.stringify({ resources: [itemRef] }));
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='item'").get()?.n, 1);
+
+    migrate(db, MIGRATIONS);
+
+    // Existing row survived rebuild, and existing triggers on `items` still target `resource_pins`.
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='item'").get()?.n, 1);
+    db.prepare("DELETE FROM items WHERE id = 'i1'").run();
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='item'").get()?.n, 0);
+
+    // Stash and grace pin triggers maintain `resource_pins` with owner_kind 'stash' / 'stash_grace'.
+    db.prepare(
+      `INSERT INTO composer_stashes (id, doc_json, text, resources, source_kind, source_thread_id, source_project_id,
+        source_title, source_workspace_key, created_at)
+       VALUES ('s1', '{"source":false,"json":{"type":"doc"}}', 'hello', ?, 'thread', 't', NULL, 'T', NULL, 10)`,
+    ).run(JSON.stringify([stashRef]));
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='stash' AND owner_id='s1'").get()?.n,
+      1,
+    );
+    db.prepare("DELETE FROM composer_stashes WHERE id = 's1'").run();
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='stash'").get()?.n, 0);
+
+    db.prepare("INSERT INTO stash_resource_pins (resource_key, ref, expires_at) VALUES ('k1', ?, 100)").run(
+      JSON.stringify(stashRef),
+    );
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='stash_grace' AND owner_id='k1'").get()?.n,
+      1,
+    );
+    db.prepare("DELETE FROM stash_resource_pins WHERE resource_key = 'k1'").run();
+    assert.equal(db.prepare("SELECT count(*) n FROM resource_pins WHERE owner_kind='stash_grace'").get()?.n, 0);
+  } finally {
+    db.close();
+  }
+});

@@ -205,10 +205,237 @@ test("Codex's own sub-agents come through as spawn_agent tool calls", () => {
     assert.deepEqual("tool" in e && e.tool, {
       kind: "other",
       name: "spawn_agent",
-      input: { prompt: "Check the tests", model: "gpt-6-luna", receiverThreadIds: ["t2"], agentsStates: {} },
+      input: {
+        prompt: "Check the tests",
+        model: "gpt-6-luna",
+        reasoningEffort: "low",
+        receiverThreadIds: ["t2"],
+        agentsStates: {},
+      },
     });
   }
   assert.equal(tools[1]!.type === "tool.completed" && tools[1]!.status, "completed");
+});
+
+test("Codex 0.179+ subAgentActivity events map started, interacted, completed, and interrupted lifecycles", () => {
+  const mapper = new CodexThreadMapper("t1");
+  mapper.expectTurn("input-1");
+  mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-1" } } } as never);
+
+  const started = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "call_start_1",
+        kind: "started",
+        agentThreadId: "sub-1",
+        agentPath: "/root/first",
+        model: "gpt-6.1-terra",
+        reasoningEffort: "medium",
+      },
+    },
+  } as never);
+  assert.equal(started.length, 1);
+  assert.deepEqual(started[0], {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "call_start_1",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "spawn_agent",
+      input: {
+        prompt: null,
+        model: "gpt-6.1-terra",
+        reasoningEffort: "medium",
+        agentPath: "/root/first",
+        receiverThreadIds: ["sub-1"],
+        agentsStates: { "sub-1": { status: "running", message: null } },
+      },
+    },
+  });
+
+  const interacted = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "call_follow_1",
+        kind: "interacted",
+        agentThreadId: "sub-1",
+        agentPath: "/root/first",
+        model: null,
+        reasoningEffort: null,
+        completedAtMs: 123456,
+      },
+    },
+  } as never);
+  // M1: `interacted` is shared by queued `send_message` and `followup_task`, so it must not fabricate `running`.
+  assert.deepEqual(interacted[0], {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "call_follow_1",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "collab_interacted",
+      input: {
+        prompt: null,
+        model: null,
+        agentPath: "/root/first",
+        eventAt: 123456,
+        receiverThreadIds: ["sub-1"],
+        agentsStates: {},
+      },
+    },
+  });
+
+  // Paired item/started + item/completed on `started` produces matching tool.started & tool.completed events.
+  const startedPairBegin = mapper.map({
+    method: "item/started",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "call_start_2",
+        kind: "started",
+        agentThreadId: "sub-2",
+        agentPath: "/root/second",
+        model: "gpt-6.1-terra",
+        reasoningEffort: "low",
+      },
+    },
+  } as never);
+  assert.equal(startedPairBegin[0]?.type, "tool.started");
+  const startedPairEnd = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "call_start_2",
+        kind: "started",
+        agentThreadId: "sub-2",
+        agentPath: "/root/second",
+        model: "gpt-6.1-terra",
+        reasoningEffort: "low",
+      },
+    },
+  } as never);
+  assert.equal(startedPairEnd[0]?.type === "tool.completed" && startedPairEnd[0].status, "completed");
+
+  const completed = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "subagent-completed-1",
+        kind: "completed",
+        agentThreadId: "sub-1",
+        agentPath: "/root/first",
+        model: null,
+        reasoningEffort: null,
+      },
+    },
+  } as never);
+  assert.deepEqual(completed[0], {
+    type: "tool.completed",
+    turnId: "turn-1",
+    itemId: "subagent-completed-1",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "collab_completed",
+      input: {
+        prompt: null,
+        model: null,
+        agentPath: "/root/first",
+        receiverThreadIds: ["sub-1"],
+        agentsStates: { "sub-1": { status: "completed", message: null } },
+      },
+    },
+  });
+
+  // M2: After turn-1 completes and turn-2 starts, an async subAgentActivity(completed|interrupted) tagged with turn-1
+  // passes through on `item/completed` with its original turnId (while cross-turn `item/started` and normal tools stay blocked).
+  mapper.map({
+    method: "turn/completed",
+    params: { threadId: "t1", turn: { id: "turn-1", status: "completed" } },
+  } as never);
+  mapper.expectTurn("input-2");
+  mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-2" } } } as never);
+
+  const crossTurnStart = mapper.map({
+    method: "item/started",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "subagent-int-1",
+        kind: "interrupted",
+        agentThreadId: "sub-2",
+        agentPath: "/root/second",
+        model: null,
+        reasoningEffort: null,
+      },
+    },
+  } as never);
+  assert.deepEqual(crossTurnStart, []);
+
+  const crossTurnCmd = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: { type: "commandExecution", id: "old-cmd", command: "ls", status: "completed", exitCode: 0 },
+    },
+  } as never);
+  assert.deepEqual(crossTurnCmd, []);
+
+  const interrupted = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "subagent-int-1",
+        kind: "interrupted",
+        agentThreadId: "sub-2",
+        agentPath: "/root/second",
+        model: null,
+        reasoningEffort: null,
+        completedAtMs: 999999,
+      },
+    },
+  } as never);
+  assert.equal(interrupted[0]?.type === "tool.completed" && interrupted[0].turnId, "turn-1");
+  assert.equal(interrupted[0]?.type === "tool.completed" && interrupted[0].status, "interrupted");
+  assert.deepEqual(interrupted[0]?.type === "tool.completed" && interrupted[0].tool, {
+    kind: "other",
+    name: "collab_interrupted",
+    input: {
+      prompt: null,
+      model: null,
+      agentPath: "/root/second",
+      eventAt: 999999,
+      receiverThreadIds: ["sub-2"],
+      agentsStates: { "sub-2": { status: "interrupted", message: null } },
+    },
+  });
 });
 
 test("a long Codex agent report keeps its state within the stored input's size", () => {
@@ -650,5 +877,50 @@ test("turn/plan/updated maps checklist steps, supports explicit clear, drops mal
       params: { threadId: "t1", turnId: "turn-1", item: { type: "plan", id: "p1", text: "# Plan" } },
     } as never),
     [],
+  );
+});
+
+test("out-of-turn async subAgentActivity completion bypasses active turn #openTools state even on colliding itemId", () => {
+  const mapper = new CodexThreadMapper("t1", null);
+  mapper.expectTurn("in-2");
+  mapper.map({ method: "turn/started", params: { threadId: "t1", turn: { id: "turn-2" } } } as never);
+  // Active turn opens a tool with id "shared-id"
+  mapper.map({
+    method: "item/started",
+    params: {
+      threadId: "t1",
+      turnId: "turn-2",
+      item: { type: "commandExecution", id: "shared-id", command: "sleep 10", cwd: "/repo" },
+    },
+  } as never);
+  // Old turn-1 emits an async subAgentActivity terminal with the same itemId
+  const late = mapper.map({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: {
+        type: "subAgentActivity",
+        id: "shared-id",
+        kind: "completed",
+        agentThreadId: "sub-1",
+        agentPath: "/root/first",
+        status: "completed",
+        completedAtMs: 5000,
+      },
+    },
+  } as never);
+  assert.equal(late.length, 1);
+  assert.equal(late[0]?.type, "tool.completed");
+  if (late[0]?.type === "tool.completed") assert.equal(late[0].turnId, "turn-1");
+
+  // Interrupting turn-2 must STILL flush tool.completed(interrupted) for turn-2's open command
+  const ended = mapper.map({
+    method: "turn/completed",
+    params: { threadId: "t1", turn: { id: "turn-2", status: "interrupted" } },
+  } as never);
+  assert.ok(
+    ended.some((e) => e.type === "tool.completed" && e.itemId === "shared-id" && e.status === "interrupted"),
+    "active turn open tool must not be evicted by out-of-turn subAgentActivity completion",
   );
 });

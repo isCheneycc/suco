@@ -269,17 +269,53 @@ export class ResourceCatalog {
     }
     return refs;
   }
-  artifact(id: string) {
+  findArtifact(id: string): Artifact | null {
     const row = this.db
       .prepare("SELECT " + fields + " FROM artifacts WHERE id=? AND environment_id=?")
       .get(id, this.environmentId);
-    return row ? Artifact.parse(row) : invalid("unknown artifact");
+    return row ? Artifact.parse(row) : null;
   }
-  revision(artifactId: string, id: string) {
+  artifact(id: string) {
+    return this.findArtifact(id) ?? invalid("unknown artifact");
+  }
+  findRevision(artifactId: string, id: string): ArtifactRevision | null {
     const row = this.db
       .prepare("SELECT " + revisions + " FROM artifact_revisions WHERE artifact_id=? AND id=? AND environment_id=?")
       .get(artifactId, id, this.environmentId);
-    return row ? ArtifactRevision.parse(row) : invalid("unknown artifact revision");
+    return row ? ArtifactRevision.parse(row) : null;
+  }
+  findRevisionById(id: string): ArtifactRevision | null {
+    const row = this.db
+      .prepare("SELECT " + revisions + " FROM artifact_revisions WHERE id=? AND environment_id=?")
+      .get(id, this.environmentId);
+    return row ? ArtifactRevision.parse(row) : null;
+  }
+  /**
+   * Whether `threadId` owns `artifactId` or holds a non-`turn_origin` pin to `revisionId` of `artifactId`.
+   * Mirrors `listAccessiblePage`'s ownership/pin authorization boundary.
+   */
+  isRevisionAccessible(threadId: string, artifactId: string, revisionId: string): boolean {
+    const artifact = this.findArtifact(artifactId);
+    if (!artifact) return false;
+    if (artifact.threadId === threadId) return true;
+    return this.pinnedRevisionIds(threadId, artifactId).includes(revisionId);
+  }
+  /** Revisions of `artifactId` accessible to `threadId` (all revisions if owned, otherwise only pinned revisions). */
+  accessibleRevisionsOf(threadId: string, artifactId: string): ArtifactRevision[] {
+    const artifact = this.findArtifact(artifactId);
+    if (!artifact) return [];
+    const all = this.db
+      .prepare(
+        "SELECT " + revisions + " FROM artifact_revisions WHERE artifact_id=? AND environment_id=? ORDER BY rowid DESC",
+      )
+      .all(artifactId, this.environmentId)
+      .map((r) => ArtifactRevision.parse(r));
+    if (artifact.threadId === threadId) return all;
+    const pinned = new Set(this.pinnedRevisionIds(threadId, artifactId));
+    return all.filter((rev) => pinned.has(rev.id));
+  }
+  revision(artifactId: string, id: string) {
+    return this.findRevision(artifactId, id) ?? invalid("unknown artifact revision");
   }
   get(id: string) {
     const artifact = this.artifact(id);

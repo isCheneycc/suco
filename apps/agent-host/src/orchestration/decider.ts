@@ -6,6 +6,7 @@ import {
   DEFAULT_SETTINGS,
   Settings,
   type SettingsPatch,
+  stashDocHasVisibleContent,
   type Thread,
 } from "@suco/protocol";
 import { assertNever } from "@suco/shared";
@@ -398,10 +399,54 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         ...readModel.projects().map((p) => ({ type: "project.deleted", payload: { projectId: p.id } }) as const),
         ...readModel.workspaces().map((w) => ({ type: "workspace.removed", payload: { workspaceId: w.id } }) as const),
         ...readModel.groups().map((g) => ({ type: "group.deleted", payload: { groupId: g.id } }) as const),
+        ...readModel
+          .composerStashes()
+          .map((s) => ({ type: "stash.deleted", payload: { stashId: s.id, preserveResources: false } }) as const),
         ...(shouldResetSettings
           ? [{ type: "settings.changed", payload: { settings: DEFAULT_SETTINGS } } as const]
           : []),
       ];
+    }
+    case "stash.create": {
+      if (readModel.stash(command.stashId)) {
+        throw new CommandRejected("stash_exists", `stash ${command.stashId} already exists`);
+      }
+      const resources = command.resources ?? [];
+      if (command.text.trim() === "" && !stashDocHasVisibleContent(command.doc.json) && resources.length === 0) {
+        throw new CommandRejected("empty_message", "a stash needs text or an attachment");
+      }
+      return [
+        {
+          type: "stash.created",
+          payload: {
+            stash: {
+              id: command.stashId,
+              doc: command.doc,
+              text: command.text,
+              resources,
+              source: command.source,
+              createdAt: now,
+            },
+          },
+        },
+      ];
+    }
+    case "stash.delete": {
+      if (!readModel.stash(command.stashId)) {
+        throw new CommandRejected("stash_not_found", `stash ${command.stashId} does not exist`);
+      }
+      return [{ type: "stash.deleted", payload: { stashId: command.stashId, preserveResources: true } }];
+    }
+    case "stash.restore": {
+      if (readModel.stash(command.stash.id)) return [];
+      if (
+        command.stash.text.trim() === "" &&
+        !stashDocHasVisibleContent(command.stash.doc.json) &&
+        command.stash.resources.length === 0
+      ) {
+        throw new CommandRejected("empty_message", "a stash needs text or an attachment");
+      }
+      return [{ type: "stash.created", payload: { stash: command.stash } }];
     }
     case "threads.archiveIdle": {
       const { retention } = readModel.settings();

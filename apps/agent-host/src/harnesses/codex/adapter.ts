@@ -1315,6 +1315,8 @@ export class CodexSession implements SessionRuntime {
   #mode: PermissionMode;
   /** The mode of the turn handed over and not yet completed; `null` when none is. */
   #turnMode: PermissionMode | null = null;
+  /** The `#turnEpoch` captured when `#turnMode` was armed; mismatching `#turnEpoch` means stop/reset intervened. */
+  #turnModeEpoch: number | null = null;
   /** Optional live Host projection read so queued permission tightenings block auto-approval immediately. */
   readonly #currentPermissionMode: (() => PermissionMode | null) | undefined;
   /** True while this session was opened only for read-only inspection (e.g. MCP status) and has not started a turn. */
@@ -1524,6 +1526,7 @@ export class CodexSession implements SessionRuntime {
         if (event.turnId === this.#stopping) {
           this.#stopping = null;
           this.#turnMode = null;
+          this.#turnModeEpoch = null;
           if (this.#goalStopping && !this.#goalPauseDone) {
             // Pause has not been confirmed yet: hold this completion until `#stopGoalWait` finishes verifying pause.
             this.#goalStoppedEvent = withAnchor;
@@ -1538,6 +1541,7 @@ export class CodexSession implements SessionRuntime {
           continue;
         }
         this.#turnMode = null;
+        this.#turnModeEpoch = null;
         this.#emitAndTrack(withAnchor);
         continue;
       }
@@ -1560,6 +1564,7 @@ export class CodexSession implements SessionRuntime {
     clearTimeout(held.timer);
     this.#goalEnd = null;
     this.#turnMode = null;
+    this.#turnModeEpoch = null;
     if (!this.#closed) this.#emitAndTrack(status ? { ...held.event, status, error: null } : held.event);
   }
 
@@ -1601,6 +1606,7 @@ export class CodexSession implements SessionRuntime {
   #emptyTurn(inputId: string, status: "completed" | "interrupted" = "completed"): void {
     this.#mapper.cancelTurn();
     this.#turnMode = null;
+    this.#turnModeEpoch = null;
     this.#handedOver = null;
     const turnId = `${SYNTHETIC_GOAL_TURN_PREFIX}${inputId}`;
     this.#emitAndTrack({ type: "turn.started", turnId, inputIds: [inputId] });
@@ -1732,6 +1738,7 @@ export class CodexSession implements SessionRuntime {
       this.#goalStoppedEvent = null;
       this.#stopping = null;
       this.#turnMode = null;
+      this.#turnModeEpoch = null;
       this.#handedOver = null;
       if (emptyInputId !== undefined) this.#emptyTurn(emptyInputId, "interrupted");
       else this.#emitAndTrack({ ...fallback, status: "interrupted", error: null });
@@ -1782,7 +1789,7 @@ export class CodexSession implements SessionRuntime {
     const runtime = this.#mapper.request(request, now, this.#nonBlockingTimeoutMs);
     // Request kinds Suco does not show yet (or invalid/stale user_input) are refused rather than left hanging.
     if (!runtime) return Promise.reject(new Error(`Suco does not support ${request.method} yet`));
-    if (this.#shouldAutoApproveMcpToolCall(request, runtime)) {
+    if (this.#shouldAutoApproveInFullMode(request, runtime)) {
       return Promise.resolve(codexAnswer(request, { kind: "approve", scope: "once" }));
     }
     const requestId = this.#mapper.requestId(request.id);
@@ -1810,11 +1817,17 @@ export class CodexSession implements SessionRuntime {
   }
 
   /**
-   * Auto-accepts Codex MCP tool-call approval elicitations (`codex_approval_kind === "mcp_tool_call"`) only when
-   * `full` access is actively in effect. Plain form/URL elicitations and `user_input` always remain interactive.
+   * Auto-accepts Codex tool approvals that `granular` still forwards during an active `full`-access turn:
+   * - plain MCP tool-call approval elicitations (`codex_approval_kind === "mcp_tool_call"`), and
+   * - non-managed command execution approvals (`item/commandExecution/requestApproval`, e.g. Codex's `rm -f`
+   *   heuristic), excluding `humanCommand` checkpoints, managed-network prompts, and prompts that omit `"accept"`.
+   * Plain form/URL elicitations, `user_input`, and `fileChange` approvals always remain interactive.
    */
-  #shouldAutoApproveMcpToolCall(request: ServerRequest, runtime: RuntimeRequest): boolean {
-    if (request.method !== "mcpServer/elicitation/request" || runtime.kind !== "tool_approval") return false;
+  #shouldAutoApproveInFullMode(request: ServerRequest, runtime: RuntimeRequest): boolean {
+    if (runtime.kind !== "tool_approval") return false;
+    const isMcpToolCall = request.method === "mcpServer/elicitation/request";
+    const isCommandApproval = request.method === "item/commandExecution/requestApproval";
+    if (!isMcpToolCall && !isCommandApproval) return false;
     if (
       this.#closed ||
       this.#readOnlyOpen ||
@@ -1828,11 +1841,31 @@ export class CodexSession implements SessionRuntime {
     // Require an active turn started in `full`, current session mode `full`, and live Host projection `full`:
     // - tightening mid-turn (`full` -> stricter) stops auto-approving immediately even while queued behind steer/RPC;
     // - loosening mid-turn (stricter -> `full`) keeps the running turn stricter until the next turn starts;
+    // - stopping before native `turnId` arrives bumps `#turnEpoch`, blocking auto-approval immediately;
     // - idle gaps between turns (`#turnMode === null`) never auto-approve late requests from older turns.
     if (this.#mode !== "full" || this.#turnMode !== "full") return false;
+    if (this.#turnModeEpoch === null || this.#turnModeEpoch !== this.#turnEpoch) return false;
     if (this.#currentPermissionMode && this.#currentPermissionMode() !== "full") return false;
     const activeTurnId = this.#mapper.turnId ?? this.#handedOver?.turnId ?? null;
     if (activeTurnId === null) return false;
+    if (isCommandApproval) {
+      const kind = request.params.kind;
+      if (kind !== undefined && kind !== "command" && kind !== "writeStdin") return false;
+      if (request.params.networkApprovalContext !== undefined && request.params.networkApprovalContext !== null) {
+        return false;
+      }
+      const decisions = request.params.availableDecisions;
+      if (
+        decisions !== undefined &&
+        decisions !== null &&
+        (!Array.isArray(decisions) || !decisions.includes("accept"))
+      ) {
+        return false;
+      }
+      const requestTurnId = str(request.params.turnId);
+      if (!requestTurnId || requestTurnId !== activeTurnId) return false;
+      return true;
+    }
     if (request.params.turnId !== undefined && request.params.turnId !== null) {
       const requestTurnId = str(request.params.turnId);
       if (!requestTurnId || requestTurnId !== activeTurnId) return false;
@@ -1975,6 +2008,7 @@ export class CodexSession implements SessionRuntime {
     this.#mapper.expectTurn(input.inputId);
     this.#readOnlyOpen = false;
     this.#turnMode = this.#mode;
+    this.#turnModeEpoch = epoch;
     this.#goalStopped = false;
     this.#goalStopping = false;
     this.#goalPauseDone = false;
@@ -2018,6 +2052,7 @@ export class CodexSession implements SessionRuntime {
       if (dispatched && !(error instanceof RpcError)) throw new TurnDeliveryUnknown(message(error), { cause: error });
       this.#mapper.cancelTurn();
       this.#turnMode = null;
+      this.#turnModeEpoch = null;
       if (this.#handedOver === handedOver) this.#handedOver = null;
       throw error;
     }

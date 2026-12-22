@@ -22,6 +22,14 @@ function pinForEdit(db: Database, threadId: string, rows: Record<string, unknown
     pin.run(threadId, resourceKey(ref), JSON.stringify(ref), now + 86_400_000);
   }
 }
+function pinForStashGrace(db: Database, rows: Record<string, unknown>[], now: number) {
+  if (!rows.length) return;
+  const pin = db.prepare("INSERT OR REPLACE INTO stash_resource_pins (resource_key, ref, expires_at) VALUES (?, ?, ?)");
+  for (const row of rows) {
+    const ref = ResourceRef.parse(JSON.parse(String(row.ref)));
+    pin.run(resourceKey(ref), JSON.stringify(ref), now + 86_400_000);
+  }
+}
 function releaseEditPins(db: Database, threadId: string, refs: readonly ResourceRef[]) {
   if (!refs.length) return;
   const release = db.prepare("DELETE FROM resource_edit_pins WHERE thread_id=? AND resource_key=?");
@@ -923,6 +931,40 @@ export function project(db: Database, event: OrchestrationEvent): void {
       for (const c of event.payload.conflicts) {
         notified.run(event.payload.notifiedAt, event.payload.threadId, c.otherThreadId, c.path);
       }
+      return;
+    }
+    case "stash.created": {
+      const s = event.payload.stash;
+      db.prepare(
+        `INSERT OR REPLACE INTO composer_stashes
+           (id, doc_json, text, resources, source_kind, source_thread_id, source_project_id, source_title,
+            source_workspace_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        s.id,
+        JSON.stringify(s.doc),
+        s.text,
+        JSON.stringify(s.resources),
+        s.source.kind,
+        s.source.threadId,
+        s.source.projectId,
+        s.source.title,
+        s.source.workspaceKey ?? null,
+        s.createdAt,
+      );
+      return;
+    }
+    case "stash.deleted": {
+      if (event.payload.preserveResources !== false) {
+        pinForStashGrace(
+          db,
+          db
+            .prepare("SELECT r.value ref FROM composer_stashes s, json_each(s.resources) r WHERE s.id = ?")
+            .all(event.payload.stashId),
+          event.occurredAt,
+        );
+      }
+      db.prepare("DELETE FROM composer_stashes WHERE id = ?").run(event.payload.stashId);
       return;
     }
     default:

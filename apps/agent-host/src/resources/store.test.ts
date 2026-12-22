@@ -1657,3 +1657,164 @@ test("manifest members stay distinct for preview, local access, download and del
   assert.deepEqual(o.readModel.outputResources("t", { turnId }).map(formatAssetUri), [formatAssetUri(root), uri]);
   assert.throws(() => s.read({ ...shot, memberPath: "index.html" } as ResourceRef));
 });
+
+function flipUuidHex(id: string, positions: number[]) {
+  const chars = [...id];
+  for (const pos of positions) {
+    const ch = chars[pos]!;
+    chars[pos] = ch === "a" ? "b" : "a";
+  }
+  return chars.join("");
+}
+
+test("artifact URI resolution returns resource_missing for nonexistent targets and safely recovers 1-2 char UUID typos within thread scope", async (t) => {
+  const { formatAssetUri } = await import("@suco/protocol");
+  const { recordAssets, summaryWithAssetUris } = await import("../sessions/recordAssets.ts");
+  const { s, run, o, rpc, db } = setup(t);
+  run({
+    type: "thread.create",
+    threadId: "other",
+    projectId: null,
+    title: "other",
+    model: { provider: "codex", model: "m", effort: null, speed: null, ultracode: false },
+    permissionMode: "ask",
+  });
+  run({ type: "thread.sendMessage", threadId: "t", messageId: "m1", text: "publish" });
+  const turnId = o.readModel.activeTurn("t")!.id;
+
+  const v1 = await rpc["artifacts.create"]({
+    threadId: "t",
+    commandId: randomUUID(),
+    kind: "image",
+    title: "shot",
+    draft: {
+      entryPath: "shot.png",
+      entries: [{ path: "shot.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
+    },
+  });
+  const v2 = await rpc["artifacts.revise"]({
+    artifactId: v1.artifactId,
+    expectedHeadRevisionId: v1.revisionId,
+    commandId: randomUUID(),
+    draft: {
+      entryPath: "shot.png",
+      entries: [{ path: "shot.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
+    },
+  });
+  const artB = await rpc["artifacts.create"]({
+    threadId: "t",
+    commandId: randomUUID(),
+    kind: "image",
+    title: "other-shot",
+    draft: {
+      entryPath: "b.png",
+      entries: [{ path: "b.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
+    },
+  });
+
+  // Nonexistent artifact / revision / member path -> resource_missing (never resource_io_error)
+  assert.deepEqual(s.assets.resolve(`suco://artifact/${randomUUID()}/${randomUUID()}`, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  assert.deepEqual(s.assets.resolve(`suco://artifact/${v1.artifactId}/${randomUUID()}`, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  assert.deepEqual(s.assets.resolve(`${formatAssetUri(v1)}/missing.png`, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+
+  // 1-char typo in artifactId (the exact failure mode from LLM transcription) recovers owned revision
+  const typo1ArtUri = `suco://artifact/${flipUuidHex(v1.artifactId, [0])}/${v1.revisionId}`;
+  const recoveredArt = s.assets.resolve(typo1ArtUri, { threadId: "t", turnId });
+  assert.equal(recoveredArt.kind, "resolved");
+  if (recoveredArt.kind === "resolved") assert.deepEqual(recoveredArt.ref, v1);
+
+  // 2-char typo in revisionId recovers owned revision when unambiguous
+  const typo2RevUri = `suco://artifact/${v1.artifactId}/${flipUuidHex(v1.revisionId, [0, 1])}`;
+  const recoveredRev = s.assets.resolve(typo2RevUri, { threadId: "t", turnId });
+  assert.equal(recoveredRev.kind, "resolved");
+  if (recoveredRev.kind === "resolved") assert.deepEqual(recoveredRev.ref, v1);
+
+  // recordAssets pins the canonical ArtifactRef, and summaryWithAssetUris rewrites markdown links, images, bare URIs, and autolinks
+  const mixedText = `![shot](${typo1ArtUri})\n[open](${typo1ArtUri})\n${typo1ArtUri}\n<${typo1ArtUri}>`;
+  const rec = recordAssets(s.assets, "t", turnId, mixedText);
+  assert.equal(rec.resources?.length, 1);
+  assert.deepEqual(rec.resources?.[0], v1);
+  assert.deepEqual(rec.assetTargets, [typo1ArtUri]);
+  const canonicalV1 = formatAssetUri(v1);
+  assert.equal(
+    summaryWithAssetUris({ text: mixedText, ...rec }),
+    `![shot](${canonicalV1})\n[open](${canonicalV1})\n${canonicalV1}\n<${canonicalV1}>`,
+  );
+
+  // Security boundaries:
+  // 1) Cross-thread access is forbidden for BOTH exact URIs and typo URIs when neither owned nor pinned
+  assert.deepEqual(s.assets.resolve(formatAssetUri(v1), { threadId: "other" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  assert.deepEqual(s.assets.resolve(typo1ArtUri, { threadId: "other" }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  // recordAssets on an unrelated thread must never create a pin from an unauthorized exact URI
+  run({ type: "thread.sendMessage", threadId: "other", messageId: "m-other-unauth", text: "probe" });
+  const otherTurnId = o.readModel.activeTurn("other")!.id;
+  assert.deepEqual(recordAssets(s.assets, "other", otherTurnId, `![leak](${formatAssetUri(v1)})`), {});
+  // 2) Cross-artifact pairing (artB.artifactId + v1.revisionId) is rejected
+  assert.deepEqual(s.assets.resolve(`suco://artifact/${artB.artifactId}/${v1.revisionId}`, { threadId: "t", turnId }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  // 3) Distance > 2 is rejected
+  assert.deepEqual(
+    s.assets.resolve(`suco://artifact/${flipUuidHex(v1.artifactId, [0, 1, 2])}/${v1.revisionId}`, {
+      threadId: "t",
+      turnId,
+    }),
+    { kind: "error", reason: "resource_missing" },
+  );
+  // 4) Non-owner thread with v1 pinned can resolve/recover v1, but NEVER exact or typo v2
+  run({ type: "thread.sendMessage", threadId: "other", messageId: "m-other", text: "pin v1", resources: [v1] });
+  const pinnedExact = s.assets.resolve(formatAssetUri(v1), { threadId: "other" });
+  assert.equal(pinnedExact.kind, "resolved");
+  const pinnedRecovery = s.assets.resolve(typo1ArtUri, { threadId: "other" });
+  assert.equal(pinnedRecovery.kind, "resolved");
+  assert.deepEqual(s.assets.resolve(formatAssetUri(v2), { threadId: "other" }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  const unpinnedV2Typo = `suco://artifact/${flipUuidHex(v2.artifactId, [0])}/${v2.revisionId}`;
+  assert.deepEqual(s.assets.resolve(unpinnedV2Typo, { threadId: "other" }), {
+    kind: "error",
+    reason: "resource_missing",
+  });
+  // 5) Materialized disk path does NOT use typo recovery and enforces thread authorization
+  const badMaterialized = join(s.root, "artifacts", flipUuidHex(v1.artifactId, [0]), v1.revisionId, "shot.png");
+  assert.deepEqual(s.assets.resolve(badMaterialized, { threadId: "t", turnId, record: true }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  const v2Materialized = join(s.root, "artifacts", v2.artifactId, v2.revisionId, "shot.png");
+  assert.deepEqual(s.assets.resolve(v2Materialized, { threadId: "other", record: true }), {
+    kind: "error",
+    reason: "outside_scope",
+  });
+  // 6) Corrupt manifest metadata maps to deterministic outside_scope (non-retryable) and invokes onError
+  db.prepare("UPDATE manifests SET digest = ? WHERE id = ?").run("0".repeat(64), v2.manifestId);
+  let loggedError: unknown = null;
+  assert.deepEqual(
+    s.assets.resolve(formatAssetUri(v2), {
+      threadId: "t",
+      turnId,
+      onError: (err) => {
+        loggedError = err;
+      },
+    }),
+    { kind: "error", reason: "outside_scope" },
+  );
+  assert.ok(loggedError !== null);
+});

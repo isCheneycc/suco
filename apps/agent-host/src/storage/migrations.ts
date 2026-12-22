@@ -876,6 +876,85 @@ export const MIGRATIONS: readonly Migration[] = [
        ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
     ).run(JSON.stringify({ cursor: 0, target: stats.max_rowid }));
   },
+  // 44: Shared composer stashes and 24h grace pins for popped/deleted stash attachments.
+  // Rebuilds resource_pins without renaming the old table so existing triggers on other tables keep referencing
+  // resource_pins unchanged, while expanding owner_kind to include 'stash' and 'stash_grace'.
+  function migrateComposerStashes(db: DatabaseSync) {
+    const savedTriggers = db
+      .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND sql LIKE '%resource_pins%'")
+      .all() as { name: string; sql: string }[];
+    for (const { name } of savedTriggers) {
+      db.exec(`DROP TRIGGER ${name};`);
+    }
+    db.exec(`
+      CREATE TABLE composer_stashes (
+        id TEXT PRIMARY KEY,
+        doc_json TEXT NOT NULL CHECK(json_type(doc_json) = 'object'),
+        text TEXT NOT NULL,
+        resources TEXT NOT NULL DEFAULT '[]' CHECK(json_type(resources) = 'array'),
+        source_kind TEXT NOT NULL CHECK(source_kind IN ('thread', 'side', 'home')),
+        source_thread_id TEXT,
+        source_project_id TEXT,
+        source_title TEXT NOT NULL,
+        source_workspace_key TEXT,
+        created_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX composer_stashes_created ON composer_stashes (created_at DESC, id DESC);
+
+      CREATE TABLE stash_resource_pins (
+        resource_key TEXT PRIMARY KEY,
+        ref TEXT NOT NULL CHECK(json_type(ref) = 'object'),
+        expires_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE INDEX stash_resource_pins_expiry ON stash_resource_pins (expires_at);
+
+      CREATE TABLE resource_pins_new (
+        environment_id TEXT NOT NULL,
+        owner_kind TEXT NOT NULL CHECK(owner_kind IN ('item','queue','task','edit_pin','turn_origin','stash','stash_grace')),
+        owner_id TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        resource_key TEXT NOT NULL,
+        artifact_id TEXT,
+        ref_json TEXT NOT NULL CHECK(json_type(ref_json) = 'object'),
+        PRIMARY KEY(owner_kind, owner_id, thread_id, resource_key)
+      ) STRICT;
+      INSERT INTO resource_pins_new
+        SELECT environment_id, owner_kind, owner_id, thread_id, resource_key, artifact_id, ref_json
+        FROM resource_pins;
+      DROP TABLE resource_pins;
+      ALTER TABLE resource_pins_new RENAME TO resource_pins;
+      CREATE INDEX pins_environment ON resource_pins(environment_id, resource_key);
+      CREATE INDEX pins_artifact ON resource_pins(artifact_id);
+      CREATE INDEX pins_thread ON resource_pins(thread_id, owner_kind);
+    `);
+    for (const { sql } of savedTriggers) {
+      db.exec(sql);
+    }
+    const stashPinInsert = `INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId', 'stash', s.id, '',
+        json_array(j.value->>'environmentId', j.value->>'kind', coalesce(j.value->>'revisionId', j.value->>'inputId',
+          json_array(j.value->>'workspaceId', j.value->>'repoPath', j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM composer_stashes s, json_each(s.resources) j
+      WHERE s.id = NEW.id ON CONFLICT DO NOTHING;`;
+    const stashPinRemove = `DELETE FROM resource_pins WHERE owner_kind = 'stash' AND owner_id = OLD.id AND thread_id = '';`;
+    const gracePinInsert = `INSERT INTO resource_pins
+      SELECT DISTINCT j.value->>'environmentId', 'stash_grace', s.resource_key, '',
+        json_array(j.value->>'environmentId', j.value->>'kind', coalesce(j.value->>'revisionId', j.value->>'inputId',
+          json_array(j.value->>'workspaceId', j.value->>'repoPath', j.value->>'digest'))),
+        j.value->>'artifactId', j.value
+      FROM stash_resource_pins s, json_each(json_array(json(s.ref))) j
+      WHERE s.resource_key = NEW.resource_key ON CONFLICT DO NOTHING;`;
+    const gracePinRemove = `DELETE FROM resource_pins WHERE owner_kind = 'stash_grace' AND owner_id = OLD.resource_key AND thread_id = '';`;
+    db.exec(`
+      CREATE TRIGGER pin_stash AFTER INSERT ON composer_stashes BEGIN ${stashPinInsert} END;
+      CREATE TRIGGER repin_stash AFTER UPDATE OF resources ON composer_stashes BEGIN ${stashPinRemove} ${stashPinInsert} END;
+      CREATE TRIGGER unpin_stash AFTER DELETE ON composer_stashes BEGIN ${stashPinRemove} END;
+      CREATE TRIGGER pin_stash_grace AFTER INSERT ON stash_resource_pins BEGIN ${gracePinInsert} END;
+      CREATE TRIGGER repin_stash_grace AFTER UPDATE OF ref ON stash_resource_pins BEGIN ${gracePinRemove} ${gracePinInsert} END;
+      CREATE TRIGGER unpin_stash_grace AFTER DELETE ON stash_resource_pins BEGIN ${gracePinRemove} END;
+    `);
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

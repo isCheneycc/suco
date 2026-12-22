@@ -9,6 +9,7 @@ import {
 } from "@suco/protocol";
 import { VisualDelivery } from "../harnesses/visualDelivery.ts";
 import { decodePreview } from "../files/workspaceFileAccess.ts";
+import { authorizeArtifactAccess } from "../resources/artifactAccess.ts";
 import {
   ArtifactImportError,
   INLINE_ARTIFACT_MAX_FILES,
@@ -185,7 +186,7 @@ function exampleFor(tool: string, snapshots: readonly ProviderSnapshot[]): strin
   if (tool === "invite_reply") {
     return JSON.stringify({
       target: exampleTarget(snapshots, false),
-      message: "What do you think of the plan above? Point out the riskiest step.",
+      message: "The user wants to hear your take directly on the plan above — point out the riskiest step.",
     });
   }
   return STATIC_EXAMPLES[tool] ?? "{}";
@@ -204,7 +205,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "delegate_task",
       description:
-        "Hand a task to another model, which works on it in a child conversation of this one. Returns at once; do not wait or poll: end your turn. Suco messages you when it finishes. " +
+        "Hand a task, question, or discussion to a child conversation (same model or another model; use this by default for parallel code changes, orchestration, work, reviews, asking another model's opinion, or discussing a plan before reporting a converged answer to the user). You may call delegate_task multiple times in one turn to launch independent tasks in parallel; once the batch is dispatched, do not wait or poll: end your turn. Suco messages you when each task finishes. " +
         `Example: ${exampleFor("delegate_task", snapshots)}`,
       inputSchema: {
         type: "object",
@@ -223,7 +224,8 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
               provider: providerSchema,
               model: {
                 type: "string",
-                description: "A model id from the capabilities tool; default: the provider's default.",
+                description:
+                  "A model id from the capabilities tool; omit to use the current conversation's model on the same provider, or the provider's default on another provider.",
               },
               effort: { type: "string", enum: Effort.options },
             },
@@ -444,7 +446,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "invite_reply",
       description:
-        "Hand another model the floor in this conversation for one reply: it is queued and answers once your turn ends (after any message queued before it), here in the main conversation, in its own words, with what was said so far (no child conversation, and this conversation's model stays yours). For its view, an answer or a comment the user should see from it directly. Work in the background or a review that must not see this conversation: delegate_task. Returns at once: end your turn and do not repeat or summarize its reply. " +
+        "Hand another model the floor in this conversation for one reply: it is queued and answers once your turn ends (after any message queued before it), here in the main conversation, in its own words, with what was said so far (no child conversation, and this conversation's model stays yours). A locked suco-model-reply always takes precedence, regardless of wording; otherwise use only when the user explicitly asks that model to speak or reply directly here in this conversation, and do not use it to discuss with, consult, or get opinions from another model — use delegate_task (and task_followup) when available instead. Returns at once: end your turn and do not repeat or summarize its reply. " +
         `Example: ${exampleFor("invite_reply", snapshots)}`,
       inputSchema: {
         type: "object",
@@ -639,14 +641,17 @@ export class SucoTools {
     }
     if (this.canDelegate(thread)) {
       lines.push(
-        "- Delegate with delegate_task when the project's rules (AGENTS.md, CLAUDE.md) say so, or when the user asks another model to do something.",
-        "- After delegate_task returns, do not wait or poll: end your turn. Suco sends you a message when the task finishes; then call task_status and report the result itself, not only its status.",
+        "- Delegate with delegate_task when the project's rules (AGENTS.md, CLAUDE.md) say so, when the user asks you to have another model do work, review something, give its opinion, or discuss a topic with you, or when the user asks to split/parallelize code changes across multiple agents, act as an orchestrator/coordinator, run independent background delivery work, run an independent review, or isolate work in a git worktree — including same-model child conversations on the current provider.",
+        "- Keep internal read-only searches, file reads, and codebase research inside the current workspace on native subagents (even in parallel), and respect any workflow or skill that explicitly requires a provider-native subagent tool.",
+        "- When launching multiple independent tasks, dispatch all ready delegate_task calls in the same turn, then end your turn without waiting or polling. Suco sends you a message as each task finishes; call task_status and act on dependencies (continue with task_followup, launch follow-up work, or wait for remaining tasks) before reporting final results (not only status).",
+        "- Same-provider delegations default to the current conversation's model when target.model is omitted; leave target.effort omitted to follow the target model's default unless the user specifies an effort or a heavy subtask needs one.",
+        "- For parallel code edits, default to shared workspace with disjoint writeScope (have workers run scoped local checks first, then run full integration verification once edits settle); use workspaceMode worktree only when isolation is needed, authorized, and required baseline changes are committed (worktrees branch from HEAD).",
         "- Rework or a follow-up question on the same task: task_followup. An independent review or re-check: a new delegate_task, so no conversation reviews its own work.",
         '- capabilities lists the models you can delegate to. Users name models and effort loosely ("Luna", "Opus", "高一点"): match them to the ids and effort values yourself, and ask only when a name fits several models.',
         "- The task text must be self-contained: the child does not see this conversation. When the child needs what was discussed here, pass contextMode with_summary with a summary of it.",
-        '- A user message may name a model as @<name>{suco-model:<provider>/<model id>}. The message is still addressed to you: the user wants you to involve that model, with exactly that provider and model id, in the order and the roles the message gives. Work for it (implement, research, a review that should not see this conversation): delegate_task. Its view, an answer or a comment here ("what do you think", "你怎么看"): invite_reply, and do not answer for it. One message may ask for both: call both tools in the same turn (for example: delegate the implementation to one model and invite another to comment on the plan). Use the effort the user writes for it; otherwise leave effort out. Do not involve a model in other work just because it was mentioned.',
+        '- A user message may name a model as @<name>{suco-model:<provider>/<model id>}. The message is still addressed to you: the user wants you to involve that model, with exactly that provider and model id, in the order and the roles the message gives. Default to delegate_task — for work (implement, research, review) as well as asking its opinion or discussing a plan with it so you can converge and report back. Use invite_reply only when the user explicitly asks that model to reply or speak directly here in this conversation (e.g. "让它直接回复", "我想听它自己说", "have it reply here directly"), and in that case do not answer for it. One message may ask for both: call both tools in the same turn (for example: delegate the implementation to one model and invite another to reply directly here). Use the effort the user writes for it; otherwise leave effort out. Do not involve a model in other work just because it was mentioned.',
         "- The marker may be named suco-model-reply or suco-model-delegate (@<name>{suco-model-reply:<provider>/<model id>}): the user locked how to involve that model. suco-model-reply: invite_reply only, never delegate_task, whatever the wording; when that model is you, answer yourself instead. suco-model-delegate: delegate_task only, never invite_reply. Plain suco-model: decide from the wording as above.",
-        "- To discuss something with a model in this conversation: invite_reply, and invite again when its reply raises something for you or another model to answer. For a back-and-forth in the background: delegate the question with your own view, then answer each result with task_followup until you agree or 5 rounds pass (unless the user says otherwise); then report where you ended up and any disagreement.",
+        '- When the user asks you to discuss something with or get opinions from another model ("和 XX 讨论一下", "去问问 XX 的意见", "discuss with X", "ask X what it thinks"): use delegate_task by default — send the question, the relevant context (via contextMode with_summary when needed), and your own view; then exchange views with task_followup until you agree or 5 rounds pass (unless the user says otherwise), and finally present the converged conclusion or plan and any remaining disagreement to the user. Use invite_reply for in-thread discussion only when the user explicitly asks for the models to speak directly here in this conversation (or locked suco-model-reply).',
         "- To let a child read a conversation the user named as [suco-thread:<id>], keep that marker in the task text.",
         '- When the project\'s rules or the user limit where a child may write, pass writeScope. Users say this in plain words ("只改文档", "don\'t touch the tests"): turn it into the project\'s paths yourself, looking at the project if needed; never ask the user for paths. When it is done, tell the user about any files task_status lists in outsideWriteScope without being asked.',
       );
@@ -654,7 +659,7 @@ export class SucoTools {
       lines.push("- This conversation is at the nesting limit and cannot delegate further.");
     }
     lines.push(
-      `- invite_reply hands another model the floor here for one reply, queued after your turn: several calls reply in the order you make them. At most ${MAX_GUEST_CHAIN} invited replies until the user writes again, side by side or passed on; never invite the model you are, and not from a turn that works on a delegated task (report to its requester instead).`,
+      `- invite_reply hands another model the floor here for one reply, queued after your turn: several calls reply in the order you make them. Use it only when the user explicitly wants that model to reply directly here (or locked suco-model-reply). At most ${MAX_GUEST_CHAIN} invited replies until the user writes again, side by side or passed on; never invite the model you are, and not from a turn that works on a delegated task (report to its requester instead).`,
     );
     if (this.canReport(thread)) {
       lines.push(
@@ -860,34 +865,8 @@ export class SucoTools {
     };
   }
 
-  #authorizeArtifactAccess(
-    thread: Thread,
-    artifact: Artifact,
-  ):
-    | { mode: "owner"; canRevise: true; visibleHeadRevisionId: string }
-    | { mode: "tree"; canRevise: false; visibleHeadRevisionId: string }
-    | { mode: "pinned"; canRevise: false; visibleHeadRevisionId: string; allowedRevisionIds: ReadonlySet<string> }
-    | null {
-    if (artifact.threadId === thread.id) {
-      return { mode: "owner", canRevise: true, visibleHeadRevisionId: artifact.headRevisionId };
-    }
-    const owner = this.#orchestrator.readModel.thread(artifact.threadId);
-    if (
-      owner &&
-      (owner.rootThreadId === thread.rootThreadId || this.#orchestrator.readModel.referencedThread(thread.id, owner.id))
-    ) {
-      return { mode: "tree", canRevise: false, visibleHeadRevisionId: artifact.headRevisionId };
-    }
-    const pinnedRevisions = this.#orchestrator.resources.pinnedRevisionIds(thread.id, artifact.id);
-    if (pinnedRevisions.length > 0) {
-      return {
-        mode: "pinned",
-        canRevise: false,
-        visibleHeadRevisionId: pinnedRevisions[0]!,
-        allowedRevisionIds: new Set(pinnedRevisions),
-      };
-    }
-    return null;
+  #authorizeArtifactAccess(thread: Thread, artifact: Artifact) {
+    return authorizeArtifactAccess(this.#orchestrator.readModel, this.#orchestrator.resources, thread, artifact);
   }
 
   #readArtifact(thread: Thread, args: z.infer<typeof ReadArtifactArgs>) {
@@ -1141,8 +1120,8 @@ export class SucoTools {
       effortSource,
       next:
         task.status === "pending_approval"
-          ? "Waiting for the user to approve the looser permission mode. End your turn now; Suco messages you when they decide."
-          : "End your turn now; do not wait or poll. Suco messages you when the task finishes.",
+          ? "Waiting for the user to approve the looser permission mode. End your turn once all independent tasks in this batch are dispatched; Suco messages you when they decide."
+          : "End your turn once all independent tasks in this batch are dispatched; do not wait or poll. Suco messages you when this task finishes.",
     };
   }
 

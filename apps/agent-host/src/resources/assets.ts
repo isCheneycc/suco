@@ -1,5 +1,6 @@
 import { basename, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
+import { ZodError } from "zod";
 import {
   parseAssetLocator,
   ResourceRef,
@@ -8,7 +9,9 @@ import {
   type AssetLocator,
   type ResolvedAssetItem,
   type ContentTarget,
+  type Thread,
 } from "@suco/protocol";
+import { CommandRejected } from "../orchestration/types.ts";
 import {
   disambiguateBareFilename,
   extractWorkspaceRelativePath,
@@ -19,6 +22,7 @@ import {
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import type { Database } from "../storage/db.ts";
+import { isArtifactRevisionAuthorized } from "./artifactAccess.ts";
 import { inferArtifactKind, inferArtifactMime, payloadFingerprint, publishPreparedArtifact } from "./artifactImport.ts";
 import { matchesDirectoryIdentity } from "./sessionDrafts.ts";
 import type { ResourceStore } from "./store.ts";
@@ -37,7 +41,25 @@ import { invalid, reference } from "./model.ts";
 type Resolved = Extract<ResolvedAssetItem, { kind: "resolved" }>;
 const authorized = Symbol("authorized");
 export type AuthorizedAsset = Resolved & { readonly [authorized]: true };
-type Context = { threadId: string; turnId?: string; record?: boolean; homeDir?: string };
+type Context = {
+  threadId: string;
+  turnId?: string;
+  record?: boolean;
+  homeDir?: string;
+  onError?: (error: unknown) => void;
+};
+const MAX_UUID_TYPO_DISTANCE = 2;
+
+function uuidHammingDistance(a: string, b: string): number {
+  const left = a.toLowerCase();
+  const right = b.toLowerCase();
+  if (left.length !== right.length) return Number.POSITIVE_INFINITY;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) diff++;
+  }
+  return diff;
+}
 export function imageTarget(asset: AuthorizedAsset): ContentTarget {
   const { ref, revision, filePath } = asset;
   return {
@@ -76,12 +98,52 @@ export class AssetResolutionPipeline {
       ...(row.mode == null ? {} : { mode: row.mode }),
     });
   }
-  #managed(loc: AssetLocator) {
+  #resolveArtifact(
+    loc: Extract<AssetLocator, { kind: "suco_artifact" }>,
+    thread: Thread,
+    allowTypoRecovery = false,
+  ): AuthorizedAsset | Exclude<ResolvedAssetItem, Resolved> {
+    const store = this.#store;
+    let artifact = store.findArtifact(loc.artifactId);
+    let revision = artifact ? store.findRevision(artifact.id, loc.revisionId) : null;
+
+    // Models transcribing 72-character `<artifactId>/<revisionId>` URIs can occasionally flip 1–2 hex characters.
+    // Supported conservative scope: exactly one UUID is exact while the other differs by Hamming distance <= 2
+    // (collision probability < 10^-33 on UUIDv4), strictly within the current thread's owned or pinned revisions.
+    // Typos across both UUIDs or malformed UUID syntax are intentionally left unrecovered.
+    if ((!artifact || !revision) && allowTypoRecovery) {
+      const revById = store.findRevisionById(loc.revisionId);
+      if (
+        revById &&
+        uuidHammingDistance(loc.artifactId, revById.artifactId) <= MAX_UUID_TYPO_DISTANCE &&
+        store.isRevisionAccessible(thread.id, revById.artifactId, revById.id)
+      ) {
+        artifact = store.findArtifact(revById.artifactId);
+        revision = revById;
+      } else if (artifact && !revision) {
+        const matches = store
+          .accessibleRevisionsOf(thread.id, artifact.id)
+          .filter((cand) => uuidHammingDistance(loc.revisionId, cand.id) <= MAX_UUID_TYPO_DISTANCE);
+        if (matches.length === 1) revision = matches[0]!;
+      }
+    }
+
+    if (!artifact || !revision) return { kind: "error", reason: "resource_missing" };
+    // Enforce thread-level artifact/revision authorization uniformly on exact hits, typo recoveries, and materialized paths.
+    if (!isArtifactRevisionAuthorized(this.#model, store, thread, artifact, revision.id)) {
+      return refused;
+    }
+    const manifest = store.manifest(revision.manifestId);
+    const targetPath = loc.path ?? manifest.entryPath;
+    if (!manifest.entries.some((entry) => entry.path === targetPath)) {
+      return { kind: "error", reason: "resource_missing" };
+    }
+    return this.authorize(reference(artifact, revision, manifest, loc.path));
+  }
+  #managed(loc: AssetLocator, thread: Thread, allowTypoRecovery = false) {
     const store = this.#store;
     if (loc.kind === "suco_artifact") {
-      const a = store.artifact(loc.artifactId),
-        r = store.revision(a.id, loc.revisionId);
-      return this.authorize(reference(a, r, store.manifest(r.manifestId), loc.path));
+      return this.#resolveArtifact(loc, thread, allowTypoRecovery);
     }
     if (loc.kind === "suco_input") {
       const row = this.#db
@@ -102,20 +164,20 @@ export class AssetResolutionPipeline {
     }
     return null;
   }
-  #materialized(path: string) {
+  #materialized(path: string, thread: Thread) {
     const store = this.#store;
     const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
     const [area, id, revision, ...parts] = relative(storeRoot, path).split("/");
     if (!id || !revision) return refused;
     if (area === "artifacts") {
       const entry = ResourcePath.parse(parts.join("/"));
-      const asset = this.#managed({ kind: "suco_artifact", artifactId: id, revisionId: revision, path: entry });
+      const asset = this.#managed({ kind: "suco_artifact", artifactId: id, revisionId: revision, path: entry }, thread);
       if (asset?.kind !== "resolved") return refused;
       store.materialize(asset.ref);
       return asset;
     }
     if (area === "inputs") {
-      const asset = this.#managed({ kind: "suco_input", inputId: id });
+      const asset = this.#managed({ kind: "suco_input", inputId: id }, thread);
       if (asset?.kind === "resolved" && normalizeDarwinPath(tryRealpath(store.pathOf(asset.ref))) === path)
         return asset;
     }
@@ -188,7 +250,7 @@ export class AssetResolutionPipeline {
     let loc = parseAssetLocator(raw);
     try {
       if (loc.kind === "host_path_candidate" && loc.path.split("/").includes("..")) return refused;
-      const managed = this.#managed(loc);
+      const managed = this.#managed(loc, thread, true);
       if (managed) return managed;
       if (loc.kind === "external_url") return loc;
       const workspaceId = loc.kind === "suco_workspace" ? loc.workspaceId : (turn?.workspaceId ?? thread.workspaceId);
@@ -203,7 +265,7 @@ export class AssetResolutionPipeline {
         const normalized = normalizeDarwinPath(resolve(expanded));
         const storeRoot = normalizeDarwinPath(tryRealpath(store.root));
         if (inside(storeRoot, normalized)) {
-          return ctx.record ? this.#materialized(normalized) : refused;
+          return ctx.record ? this.#materialized(normalized, thread) : refused;
         }
         if (this.#host?.drafts.containsPath(normalized, ctx.homeDir)) {
           return ctx.record ? this.#ingestDraft(normalized, ctx) : refused;
@@ -267,10 +329,14 @@ export class AssetResolutionPipeline {
         ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")
       )
         return refused;
-      return {
-        kind: "error",
-        reason: (error as NodeJS.ErrnoException).code === "ENOENT" ? "resource_missing" : "resource_io_error",
-      };
+      // Corrupt manifest/schema or resource metadata integrity mismatch is deterministic (non-retryable), not transient I/O.
+      if ((error instanceof CommandRejected && error.code === "resource_invalid") || error instanceof ZodError) {
+        ctx.onError?.(error);
+        return refused;
+      }
+      const reason = (error as NodeJS.ErrnoException).code === "ENOENT" ? "resource_missing" : "resource_io_error";
+      if (reason === "resource_io_error") ctx.onError?.(error);
+      return { kind: "error", reason };
     }
   }
 }

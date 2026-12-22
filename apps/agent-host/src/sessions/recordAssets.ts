@@ -10,7 +10,14 @@ export function summaryWithAssetUris(message: { text: string; resources?: Resour
   const replacements = new Map<string, string>();
   for (const [i, raw] of (assetTargets ?? []).entries()) {
     const ref = resources?.[i];
-    if (ref && parseAssetLocator(raw).kind === "host_path_candidate") replacements.set(raw, formatAssetUri(ref));
+    if (!ref) continue;
+    const kind = parseAssetLocator(raw).kind;
+    if (kind === "host_path_candidate") {
+      replacements.set(raw, formatAssetUri(ref));
+    } else if (kind === "suco_artifact") {
+      const canonical = formatAssetUri(ref);
+      if (canonical !== raw) replacements.set(raw, canonical);
+    }
   }
   if (!replacements.size) return text;
   const edits: Destination[] = [];
@@ -22,7 +29,7 @@ export function summaryWithAssetUris(message: { text: string; resources?: Resour
       edits.push({ url: uri, start: offset, end: offset + url.length });
   });
   let result = text;
-  for (const { url, start, end } of edits.sort((a, b) => b.start - a.start))
+  for (const { url, start, end } of edits.toSorted((a, b) => b.start - a.start))
     result = result.slice(0, start) + url + result.slice(end);
   return result;
 }
@@ -54,7 +61,17 @@ export function markdownTargets(text: string, onDestination?: (target: Destinati
         if (start !== undefined && end !== undefined) {
           const marker = node.type === "definition" ? "]:" : "](";
           const index = text.indexOf(marker, start);
-          if (index >= start && index < end) onDestination({ url: node.url, start: index + 2, end });
+          if (index >= start && index < end) {
+            onDestination({ url: node.url, start: index + 2, end });
+          } else if (
+            node.type === "link" &&
+            node.position.start.offset !== undefined &&
+            text[node.position.start.offset] === "<" &&
+            text[end - 1] === ">"
+          ) {
+            // Markdown autolink (`<suco://...>`) has no `](` marker; destination spans inside `<...>`.
+            onDestination({ url: node.url, start: node.position.start.offset + 1, end: end - 1 });
+          }
         }
       }
       if ((node.type === "image" || node.type === "link") && node.url)
@@ -63,8 +80,15 @@ export function markdownTargets(text: string, onDestination?: (target: Destinati
         const url = defs.get(node.identifier);
         if (url) add(url, node.type === "imageReference" || standalone);
       }
-      if (node.type === "text" && node.value)
-        for (const match of node.value.matchAll(/suco:\/\/[^\s<>()[\]`]+/g)) add(match[0], false);
+      if (node.type === "text" && node.value) {
+        const base = node.position?.start.offset;
+        for (const match of node.value.matchAll(/suco:\/\/[^\s<>()[\]`]+/g)) {
+          add(match[0], false);
+          if (onDestination && base !== undefined && match.index !== undefined) {
+            onDestination({ url: match[0], start: base + match.index, end: base + match.index + match[0].length });
+          }
+        }
+      }
     }
     for (const child of node.children ?? [])
       visit(child, collect, node.type === "paragraph" && node.children?.length === 1);
@@ -73,7 +97,13 @@ export function markdownTargets(text: string, onDestination?: (target: Destinati
   visit(root, true);
   return urls;
 }
-export function recordAssets(port: AssetResolutionPipeline, threadId: string, turnId: string, text: string) {
+export function recordAssets(
+  port: AssetResolutionPipeline,
+  threadId: string,
+  turnId: string,
+  text: string,
+  onError?: (error: unknown) => void,
+) {
   const resources: ResourceRef[] = [];
   const assetTargets: string[] = [];
   const embeddedAssets: number[] = [];
@@ -81,7 +111,7 @@ export function recordAssets(port: AssetResolutionPipeline, threadId: string, tu
   for (const [raw, embedded] of markdownTargets(text)) {
     if (raw.length > 8192 || /^https?:/i.test(raw)) continue;
     if (++count > 64 || resources.length >= 32) break;
-    const result = port.resolve(raw, { threadId, turnId, record: true });
+    const result = port.resolve(raw, { threadId, turnId, record: true, ...(onError ? { onError } : {}) });
     if (result.kind !== "resolved" || result.revision) continue;
     if (embedded && result.mime.startsWith("image/")) embeddedAssets.push(resources.length);
     resources.push(result.ref);

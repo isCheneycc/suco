@@ -163,10 +163,57 @@ describe("delegation", () => {
     const h = await setup();
     await h.send("please get codex to do it");
     const parent = h.sessionOf("p");
-    assert.ok(parent.input.suco?.instructions.includes("delegate_task"));
-    assert.ok(
-      parent.input.suco?.instructions.includes("suco-model-reply: invite_reply only"),
-      "a locked @ is explained",
+    const instructions = parent.input.suco?.instructions ?? "";
+    assert.ok(instructions.includes("delegate_task"));
+    assert.ok(instructions.includes("suco-model-reply: invite_reply only"), "locked reply @ is explained");
+    assert.ok(instructions.includes("suco-model-delegate: delegate_task only"), "locked delegate @ is explained");
+    const discussLine = instructions
+      .split("\n")
+      .find((line) => line.includes("discuss something with or get opinions from another model"));
+    assert.ok(discussLine, "discussion routing rule is present");
+    assert.match(discussLine, /delegate_task/, "discussions default to delegate_task");
+    assert.match(discussLine, /task_followup/, "discussions continue with task_followup");
+    assert.match(discussLine, /disagreement/, "discussions report converged outcome and remaining disagreement");
+    const listedTools = h.tools.list("p");
+    const delegateTool = listedTools.find((t) => t.name === "delegate_task");
+    assert.match(
+      delegateTool?.description ?? "",
+      /multiple times in one turn.*parallel/i,
+      "delegate_task description allows parallel batch dispatch",
+    );
+    const modelProp = (
+      delegateTool?.inputSchema as { properties?: { target?: { properties?: { model?: { description?: string } } } } }
+    )?.properties?.target?.properties?.model?.description;
+    assert.match(
+      modelProp ?? "",
+      /current conversation's model on the same provider/i,
+      "delegate_task target.model description matches same-provider fallback behavior",
+    );
+    assert.match(
+      instructions,
+      /split\/parallelize code changes[\s\S]*same-model child conversations/i,
+      "instructions route same-model parallel implementation to delegate_task",
+    );
+    assert.match(
+      instructions,
+      /read-only searches, file reads, and codebase research[\s\S]*native subagents/i,
+      "instructions keep internal read-only research on native subagents",
+    );
+    assert.match(
+      instructions,
+      /dispatch all ready delegate_task calls in the same turn/i,
+      "instructions support dispatching all ready parallel tasks before ending the turn",
+    );
+    const inviteTool = listedTools.find((t) => t.name === "invite_reply");
+    assert.match(
+      inviteTool?.description ?? "",
+      /locked suco-model-reply always takes precedence/i,
+      "invite_reply description preserves locked suco-model-reply precedence",
+    );
+    assert.match(
+      inviteTool?.description ?? "",
+      /otherwise use only when the user explicitly asks[\s\S]*delegate_task \(and task_followup\) when available/i,
+      "invite_reply description routes ordinary consultation/discussion to delegate_task when available",
     );
     const { taskId, childThreadId } = await h.delegate("p", { task: "Do the thing", target: CODEX });
     parent.reply("Delegated.");

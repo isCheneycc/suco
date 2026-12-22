@@ -3524,3 +3524,99 @@ test("R1-4: revoking effortOverrides during checkpoint save reopens side chat ru
   sideSession2.reply("side answer 2");
   await h.sessions.idle();
 });
+
+test("SessionManager updates originating turn spawn_agent in place when async subAgentActivity completion arrives after turn ends", async () => {
+  const h = await setup();
+  await h.send("m1", "spawn background subagent");
+  const session = h.session(0);
+  const turn1 = h.read.activeTurn("t1")!;
+  const nativeTurn1 = turn1.nativeTurnId!;
+  assert.ok(nativeTurn1);
+
+  session.emit({
+    type: "tool.completed",
+    turnId: nativeTurn1,
+    itemId: "spawn-1",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "spawn_agent",
+      input: {
+        prompt: null,
+        model: "gpt-6.1-terra",
+        reasoningEffort: "medium",
+        agentPath: "/root/bg",
+        receiverThreadIds: ["sub-bg-1"],
+        agentsStates: { "sub-bg-1": { status: "running", message: null } },
+      },
+    },
+  });
+  const beforeTools = h.read.turnToolItems(turn1.id);
+  assert.equal(beforeTools.length, 1);
+  const originalOrdinal = beforeTools[0]!.ordinal;
+
+  // Complete turn 1 and start turn 2.
+  session.reply("launched background worker");
+  await h.sessions.idle();
+  assert.equal(h.read.turn(turn1.id)?.status, "completed");
+
+  await h.send("m2", "follow-up turn while subagent completes");
+  const turn2 = h.read.activeTurn("t1")!;
+  assert.notEqual(turn2.id, turn1.id);
+
+  // Async completion for turn 1 arrives while turn 2 is active: updates turn 1's spawn_agent in place,
+  // preserves ordinal, and adds zero items to turn 2.
+  session.emit({
+    type: "tool.completed",
+    turnId: nativeTurn1,
+    itemId: "subagent-completed-bg-1",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "collab_completed",
+      input: {
+        prompt: null,
+        model: null,
+        agentPath: "/root/bg",
+        eventAt: 555_000,
+        receiverThreadIds: ["sub-bg-1"],
+        agentsStates: { "sub-bg-1": { status: "completed", message: null } },
+      },
+    },
+  });
+
+  const afterTurn1Tools = h.read.turnToolItems(turn1.id);
+  assert.equal(afterTurn1Tools.length, 1);
+  assert.equal(afterTurn1Tools[0]!.ordinal, originalOrdinal);
+  const updatedInput =
+    afterTurn1Tools[0]!.tool.kind === "other" ? (afterTurn1Tools[0]!.tool.input as Record<string, unknown>) : {};
+  assert.deepEqual(updatedInput.agentsStates, {
+    "sub-bg-1": { status: "completed", message: null, eventAt: 555_000 },
+  });
+  assert.equal(h.read.turnToolItems(turn2.id).length, 0, "async completion must never attach to turn 2");
+
+  // Unknown nativeTurnId is safely dropped (also never leaks into turn 2).
+  session.emit({
+    type: "tool.completed",
+    turnId: "native-turn-does-not-exist",
+    itemId: "subagent-completed-unknown",
+    status: "completed",
+    output: null,
+    tool: {
+      kind: "other",
+      name: "collab_completed",
+      input: {
+        prompt: null,
+        model: null,
+        receiverThreadIds: ["sub-bg-1"],
+        agentsStates: { "sub-bg-1": { status: "interrupted", message: null } },
+      },
+    },
+  });
+  assert.equal(h.read.turnToolItems(turn2.id).length, 0);
+
+  session.reply("done turn 2");
+  await h.sessions.idle();
+});

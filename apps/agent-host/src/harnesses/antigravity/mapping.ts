@@ -550,6 +550,82 @@ function categoryFromAcpKind(kind: string | null): ToolCategory | undefined {
   }
 }
 
+const SUBAGENT_INPUT_BUDGET = 7 * 1024;
+const SUBAGENT_BATCH_MAX = 16;
+
+function clipUtf16(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  if (limit <= 1) return text.slice(0, Math.max(0, limit));
+  let cut = limit - 1;
+  const code = text.charCodeAt(cut - 1);
+  if (code >= 0xd800 && code <= 0xdbff) cut--;
+  return `${text.slice(0, cut)}…`;
+}
+
+/** Filters generic ACP placeholder titles like `"Run invoke_subagent"` so structured `Role`/`Description` wins. */
+function nonGenericAgentTitle(raw: string | null, toolName: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.toLowerCase();
+  const target = toolName.toLowerCase();
+  if (normalized === target || normalized === `run ${target}`) return null;
+  return trimmed;
+}
+
+/**
+ * Keeps Antigravity `invoke_subagent` input safely below Host's 8192-char `capInput()` threshold without losing
+ * structured metadata (`TypeName`, `Role`, `Model`, `Description`, `Workspace`) when `Prompt` is very long.
+ * Short inputs pass through untouched.
+ */
+export function capSubagentInput(args: Obj): Obj {
+  if ((JSON.stringify(args)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return args;
+
+  const compactEntry = (entry: Obj, promptLimit: number): Obj => {
+    const out: Obj = {};
+    for (const [k, v] of Object.entries(entry)) {
+      if ((k === "Prompt" || k === "prompt") && typeof v === "string") {
+        if (promptLimit > 0) out[k] = clipUtf16(v, promptLimit);
+      } else if (typeof v === "string") {
+        out[k] = clipUtf16(v, Math.min(256, Math.max(64, promptLimit)));
+      } else if (typeof v === "boolean" || typeof v === "number" || v === null) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
+  const minimalEntry = (entry: Obj): Obj => {
+    const role = str(entry.Role) ?? str(entry.role);
+    const model = str(entry.Model) ?? str(entry.model);
+    const typeName = str(entry.TypeName) ?? str(entry.typeName);
+    return {
+      ...(typeName ? { TypeName: clipUtf16(typeName, 64) } : {}),
+      ...(role ? { Role: clipUtf16(role, 128) } : {}),
+      ...(model ? { Model: clipUtf16(model, 128) } : {}),
+    };
+  };
+
+  const build = (promptLimit: number): Obj => {
+    if (Array.isArray(args.Subagents)) {
+      const entries = args.Subagents.slice(0, SUBAGENT_BATCH_MAX).map((e) => compactEntry(obj(e), promptLimit));
+      return { Subagents: entries };
+    }
+    return compactEntry(args, promptLimit);
+  };
+
+  for (let limit = 4096; limit >= 64; limit = Math.floor(limit / 2)) {
+    const candidate = build(limit);
+    if ((JSON.stringify(candidate)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return candidate;
+  }
+  const minimal = build(0);
+  if ((JSON.stringify(minimal)?.length ?? 0) <= SUBAGENT_INPUT_BUDGET) return minimal;
+  if (Array.isArray(args.Subagents)) {
+    return { Subagents: args.Subagents.slice(0, SUBAGENT_BATCH_MAX).map((e) => minimalEntry(obj(e))) };
+  }
+  return minimalEntry(args);
+}
+
 /** Maps an ACP `tool_call` / `tool_call_update` / `request_permission.toolCall` to a normalized Suco `ToolCall`. */
 export function mapAcpToolCall(payload: AcpToolCallPayload): ToolCall {
   const name = str(payload.name) ?? "";
@@ -674,11 +750,11 @@ export function mapAcpToolCall(payload: AcpToolCallPayload): ToolCall {
   }
   // Native subagent / workflow
   if (name === "invoke_subagent" || name === "run_workflow") {
-    const title = str(payload.title) ?? str(args.Role) ?? str(args.Description);
+    const title = nonGenericAgentTitle(str(payload.title), name) ?? str(args.Role) ?? str(args.Description);
     return {
       kind: "other",
       name,
-      input: args,
+      input: name === "invoke_subagent" ? capSubagentInput(args) : args,
       ...(title ? { title } : {}),
       category: "agent",
     };
@@ -762,23 +838,46 @@ export function mergeAcpToolCall(existing: ToolCall, payload: AcpToolCallPayload
         const next = mapAcpToolCall(payload);
         // Allow an initially unknown/fallback `other` tool to upgrade into a richer structured kind once args arrive.
         if (next.kind !== "other") return next;
-        const mergedInput =
+        const explicitNextName = str(payload.name)?.trim() || "";
+        const mergedName = explicitNextName
+          ? next.name && next.name !== "tool"
+            ? next.name
+            : existing.name
+          : existing.name;
+        const rawMergedInput =
           isObjectRecord(existing.input) && isObjectRecord(next.input)
             ? { ...existing.input, ...next.input }
             : hasNonEmptyInput(next.input)
               ? next.input
               : existing.input;
-        const title = next.title ?? existing.title;
+        const mergedInput =
+          mergedName === "invoke_subagent" && isObjectRecord(rawMergedInput)
+            ? capSubagentInput(rawMergedInput)
+            : rawMergedInput;
+        const isNativeAgentOrWorkflow = mergedName === "invoke_subagent" || mergedName === "run_workflow";
+        const nextTitle = isNativeAgentOrWorkflow ? nonGenericAgentTitle(next.title ?? null, mergedName) : next.title;
+        const existingTitle = isNativeAgentOrWorkflow
+          ? nonGenericAgentTitle(existing.title ?? null, mergedName)
+          : existing.title;
+        const fallbackTitle =
+          isNativeAgentOrWorkflow && isObjectRecord(mergedInput)
+            ? (str(mergedInput.Role) ?? str(mergedInput.Description))
+            : null;
+        const title = nextTitle ?? existingTitle ?? fallbackTitle;
         const category = next.category ?? existing.category;
         return {
           kind: "other",
-          name: next.name && next.name !== "tool" ? next.name : existing.name,
+          name: mergedName,
           input: mergedInput,
           ...(title ? { title } : {}),
           ...(category ? { category } : {}),
         };
       }
-      const title = str(payload.title) ?? existing.title;
+      const isNativeAgentOrWorkflow = existing.name === "invoke_subagent" || existing.name === "run_workflow";
+      const nextTitle = isNativeAgentOrWorkflow
+        ? nonGenericAgentTitle(str(payload.title), existing.name)
+        : str(payload.title);
+      const title = nextTitle ?? existing.title;
       return title === existing.title ? existing : { ...existing, title };
     }
   }

@@ -3,10 +3,12 @@ import { describe, test } from "node:test";
 import {
   acpModeForPermission,
   AntigravitySessionMapper,
+  capSubagentInput,
   isAuthError,
   isResumeUnavailableError,
   isSucoMcpToolCall,
   mapAcpToolCall,
+  mergeAcpToolCall,
   mergeAcpUsage,
   parseAntigravityElicitation,
   parseAvailableCommands,
@@ -449,6 +451,53 @@ describe("AntigravitySessionMapper", () => {
       category: "agent",
     });
 
+    // Generic ACP placeholder titles like "Run invoke_subagent" must not shadow structured Role/Description.
+    const genericTitledAgent = mapAcpToolCall({
+      name: "invoke_subagent",
+      title: "Run invoke_subagent",
+      args: { TypeName: "research", Role: "Calc Logic Reviewer", Prompt: "Inspect calc.ts" },
+    });
+    assert.equal(genericTitledAgent.kind === "other" && genericTitledAgent.title, "Calc Logic Reviewer");
+
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sub-generic-title-1",
+      name: "invoke_subagent",
+      title: "Run invoke_subagent",
+      status: "in_progress",
+      args: { TypeName: "research", Role: "Readme Inspector", Prompt: "Read README" },
+    });
+    const genericDone = mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "sub-generic-title-1",
+      title: "Run invoke_subagent",
+      status: "completed",
+      rawOutput: { output: "Launched" },
+    });
+    assert.equal(
+      genericDone[0]?.type === "tool.completed" && genericDone[0].tool.kind === "other" && genericDone[0].tool.title,
+      "Readme Inspector",
+    );
+
+    // S2: Incremental update omitting `name` with `kind: "other"` must preserve `invoke_subagent` identity and metadata.
+    mapper.mapUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "sub-kind-only-1",
+      name: "invoke_subagent",
+      status: "in_progress",
+      args: { TypeName: "research", Role: "Flash Worker", Model: "flash", Prompt: "Check" },
+    });
+    const kindOnlyDone = mapper.mapUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "sub-kind-only-1",
+      kind: "other",
+      status: "completed",
+      rawOutput: { output: "Launched" },
+    });
+    assert.equal(kindOnlyDone[0]?.type, "tool.completed");
+    assert.equal(kindOnlyDone[0].tool.kind === "other" && kindOnlyDone[0].tool.name, "invoke_subagent");
+    assert.equal(kindOnlyDone[0].tool.kind === "other" && kindOnlyDone[0].tool.title, "Flash Worker");
+
     // Partial completion `tool_call_update` frames (name/kind/status/output only) preserve initial tool semantics.
     mapper.mapUpdate({
       sessionUpdate: "tool_call",
@@ -725,5 +774,65 @@ describe("AntigravitySessionMapper", () => {
     assert.deepEqual(mapped.runtime.questions[2]?.questionFallback, { kind: "reply_prompt" });
     assert.equal(mapped.runtime.questions[3]?.questionFallback, undefined);
     assert.equal(mapped.runtime.questions[3]?.question, "请输入回复");
+  });
+
+  test("capSubagentInput preserves structured metadata for oversized invoke_subagent prompts while leaving short inputs untouched", () => {
+    const shortInput = {
+      TypeName: "research",
+      Role: "Codebase Researcher",
+      Model: "Gemini Neon (High)",
+      Prompt: "Inspect auth flow",
+    };
+    assert.equal(capSubagentInput(shortInput), shortInput);
+
+    const hugePrompt = "请检查模块状态。".repeat(1500); // > 12,000 UTF-16 chars (> Host 8192 capInput threshold)
+    const mapped = mapAcpToolCall({
+      name: "invoke_subagent",
+      args: {
+        TypeName: "self",
+        Role: "Journal Engineer",
+        Model: "Gemini Neon (XHigh)",
+        Prompt: hugePrompt,
+      },
+    });
+    assert.equal(mapped.kind, "other");
+    assert.equal(mapped.name, "invoke_subagent");
+    assert.ok(JSON.stringify(mapped.input).length <= 7 * 1024);
+    const rec = mapped.input as Record<string, unknown>;
+    assert.equal(rec.TypeName, "self");
+    assert.equal(rec.Role, "Journal Engineer");
+    assert.equal(rec.Model, "Gemini Neon (XHigh)");
+    assert.equal(typeof rec.Prompt, "string");
+    assert.ok((rec.Prompt as string).endsWith("…"));
+
+    // Incremental update arriving with a huge Prompt also stays under budget after mergeAcpToolCall.
+    const initial = mapAcpToolCall({
+      name: "invoke_subagent",
+      args: { TypeName: "self", Role: "Snapshot Engineer", Model: "flash" },
+    });
+    const merged = mergeAcpToolCall(initial, {
+      args: { Prompt: hugePrompt },
+    });
+    assert.equal(merged.kind, "other");
+    assert.ok(JSON.stringify(merged.input).length <= 7 * 1024);
+    const mergedRec = merged.input as Record<string, unknown>;
+    assert.equal(mergedRec.TypeName, "self");
+    assert.equal(mergedRec.Role, "Snapshot Engineer");
+    assert.equal(mergedRec.Model, "flash");
+
+    // Batch Subagents arrays also stay under budget while preserving Role/Model per entry.
+    const batchCapped = capSubagentInput({
+      Subagents: Array.from({ length: 6 }, (_, i) => ({
+        TypeName: "self",
+        Role: `Worker ${i}`,
+        Model: "Gemini Carbon (Medium)",
+        Prompt: "x".repeat(3000),
+      })),
+    });
+    assert.ok(JSON.stringify(batchCapped).length <= 7 * 1024);
+    const entries = (batchCapped as { Subagents: Array<Record<string, unknown>> }).Subagents;
+    assert.equal(entries.length, 6);
+    assert.equal(entries[0]?.Role, "Worker 0");
+    assert.equal(entries[5]?.Model, "Gemini Carbon (Medium)");
   });
 });

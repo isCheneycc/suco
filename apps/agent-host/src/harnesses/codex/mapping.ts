@@ -16,6 +16,7 @@ import {
   type UserInputQuestion,
   USER_INPUT_QUESTIONS_MAX,
 } from "@suco/protocol";
+import type { CodexCollabPayload } from "@suco/shared";
 import { type HarnessEvent, type HarnessGoal, tail, type ToolImage, toolImages } from "../contract.ts";
 import type { Notification, ServerRequest } from "./protocol.ts";
 
@@ -82,16 +83,20 @@ function clip(text: string | null, limit: number): string | null {
   return limit <= 1 ? null : `${text.slice(0, limit - 1)}…`;
 }
 
-export function collabInput(item: Obj): Record<string, unknown> {
+export function collabInput(item: Obj): CodexCollabPayload {
   const states = Object.entries(obj(item.agentsStates))
     .slice(0, MAX_AGENTS)
     .map(([id, state]) => ({ id, status: str(obj(state).status), message: str(obj(state).message) }));
   const receivers = (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds : [])
     .filter((id): id is string => typeof id === "string")
     .slice(0, MAX_AGENTS);
-  const build = (limit: number) => ({
+  const reasoningEffort = str(item.reasoningEffort);
+  const eventAt = num(item.completedAtMs) ?? num(item.startedAtMs);
+  const build = (limit: number): CodexCollabPayload => ({
     prompt: clip(str(item.prompt), limit),
     model: str(item.model),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(eventAt !== null && eventAt > 0 ? { eventAt } : {}),
     receiverThreadIds: receivers,
     agentsStates: Object.fromEntries(states.map((s) => [s.id, { status: s.status, message: clip(s.message, limit) }])),
   });
@@ -100,6 +105,37 @@ export function collabInput(item: Obj): Record<string, unknown> {
     if (JSON.stringify(input).length <= INPUT_BUDGET) return input;
   }
   return build(0);
+}
+
+const SUBAGENT_ACTIVITY_STATUS: Record<string, string> = {
+  started: "running",
+  completed: "completed",
+  interrupted: "interrupted",
+};
+
+/**
+ * Normalizes Codex 0.179+ `subAgentActivity` items into the same `CodexCollabPayload` shape that the overview
+ * reads (`receiverThreadIds`, `agentsStates`, `model`, `reasoningEffort`, `agentPath`, and optional `eventAt`).
+ * Note: `interacted` is shared by both queued `send_message` (which does not wake an idle agent) and `followup_task`,
+ * so it deliberately leaves `agentsStates` empty rather than fabricating `running`.
+ */
+export function subAgentActivityInput(item: Obj): CodexCollabPayload {
+  const kind = str(item.kind) ?? "unknown";
+  const agentThreadId = str(item.agentThreadId);
+  const agentPath = str(item.agentPath);
+  const model = str(item.model);
+  const reasoningEffort = str(item.reasoningEffort);
+  const eventAt = num(item.completedAtMs) ?? num(item.startedAtMs);
+  const status = SUBAGENT_ACTIVITY_STATUS[kind] ?? null;
+  return {
+    prompt: null,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(agentPath ? { agentPath } : {}),
+    ...(eventAt !== null && eventAt > 0 ? { eventAt } : {}),
+    receiverThreadIds: agentThreadId ? [agentThreadId] : [],
+    agentsStates: agentThreadId && status ? { [agentThreadId]: { status, message: null } } : {},
+  };
 }
 
 /** Normalizes Codex `commandActions` into provider-agnostic `CommandAction[]`; returns `undefined` when absent or empty. */
@@ -200,6 +236,16 @@ export function toolOf(item: Obj): ToolCall | null {
         input: collabInput(item),
       };
     }
+    // Codex 0.179+ native sub-agent lifecycle events (`started` creates the sub-agent; `interacted` / `completed` /
+    // `interrupted` report follow-up and terminal updates for the same `agentThreadId`).
+    case "subAgentActivity": {
+      const kind = str(item.kind) ?? "unknown";
+      return {
+        kind: "other",
+        name: kind === "started" ? "spawn_agent" : `collab_${kind}`,
+        input: subAgentActivityInput(item),
+      };
+    }
     default:
       return null;
   }
@@ -207,6 +253,7 @@ export function toolOf(item: Obj): ToolCall | null {
 
 function toolStatus(item: Obj): ToolStatus {
   if (item.type === "imageView") return "completed"; // it has no status: done once it is there
+  if (item.type === "subAgentActivity") return item.kind === "interrupted" ? "interrupted" : "completed";
   if (item.type === "imageGeneration") return item.failure ? "failed" : "completed";
   switch (item.status) {
     case "completed":
@@ -366,7 +413,35 @@ export class CodexThreadMapper {
     // Also while a turn/start is in flight and Codex has not reported the new turn yet.
     const about = str(p.turnId) ?? str(obj(p.turn).id);
     const awaiting = this.#turnId !== null || this.#pendingInputIds.length > 0;
-    if (n.method !== "turn/started" && about && awaiting && about !== this.#turnId) return [];
+    // Codex 0.179+ reports async sub-agent completion/interruption tagged with the originating parent turnId,
+    // which may already have ended while a newer turn runs. Allow only atomic `item/completed` terminal events
+    // through with their original `turnId` so SessionManager can update the originating turn's spawn item in place.
+    const completedSubAgent = n.method === "item/completed" ? obj(p.item) : null;
+    const isAsyncSubAgentTerminal =
+      completedSubAgent !== null &&
+      about !== null &&
+      completedSubAgent.type === "subAgentActivity" &&
+      (completedSubAgent.kind === "completed" || completedSubAgent.kind === "interrupted");
+    // Out-of-turn async sub-agent terminal notifications must bypass `#itemCompleted()` completely so they can
+    // never collide with or delete `#openTools` / `#fileChanges` entries belonging to the active turn.
+    if (isAsyncSubAgentTerminal && about !== this.#turnId) {
+      const itemId = str(completedSubAgent.id);
+      const tool = toolOf(completedSubAgent);
+      if (!itemId || !tool) return [];
+      return [
+        {
+          type: "tool.completed",
+          turnId: about,
+          itemId,
+          tool,
+          status: toolStatus(completedSubAgent),
+          output: null,
+        },
+      ];
+    }
+    if (n.method !== "turn/started" && about && awaiting && about !== this.#turnId) {
+      return [];
+    }
     switch (n.method) {
       case "turn/started": {
         const turnId = str(obj(p.turn).id);

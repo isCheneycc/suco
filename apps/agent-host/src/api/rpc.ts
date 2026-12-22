@@ -1,4 +1,5 @@
 import { imageTarget } from "../resources/assets.ts";
+import { ResourceIntegrityError } from "../resources/files.ts";
 import { disambiguateBareFilename, resolveWorkspaceFile } from "../files/resolveFile.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
 import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
@@ -1009,7 +1010,11 @@ export function createRpcHandlers(
       auth.authorize(view, ["read"]);
       return Promise.all(
         targets.map(async (raw) => {
-          let result = resources.assets.resolve(raw, { threadId, turnId });
+          let result = resources.assets.resolve(raw, {
+            threadId,
+            turnId,
+            onError: (error) => log("assets.resolve", error),
+          });
           if (result.kind === "error" && result.reason === "resource_missing" && files) {
             const loc = parseAssetLocator(raw);
             const bare =
@@ -1058,6 +1063,7 @@ export function createRpcHandlers(
                       result = resources.assets.resolve(workspaceAssetUri(targetWorkspaceId, hits[0]!.repoPath), {
                         threadId,
                         turnId,
+                        onError: (error) => log("assets.resolve", error),
                       });
                     }
                   } catch (error) {
@@ -1071,7 +1077,14 @@ export function createRpcHandlers(
           const target = imageTarget(result);
           try {
             resources.content(target);
-          } catch {
+          } catch (error) {
+            log("assets.resolve content", error);
+            if (
+              error instanceof ResourceIntegrityError ||
+              (error instanceof CommandRejected && error.code === "resource_invalid")
+            ) {
+              return { kind: "error" as const, reason: "outside_scope" as const };
+            }
             return { kind: "error" as const, reason: "resource_io_error" as const };
           }
           return { ...result, grant: auth.grantRead(view, target) };
@@ -1718,14 +1731,23 @@ async function prepare(
       ? (command.resources ?? [])
       : command.type === "queue.restore"
         ? command.entries.flatMap((e) => e.resources)
-        : [];
+        : command.type === "stash.create"
+          ? (command.resources ?? [])
+          : command.type === "stash.restore"
+            ? command.stash.resources
+            : [];
   for (const attachment of pointedAt) {
     if (attachment.kind === "workspace_file" && !attachment.digest) ctx?.authorize?.(["read", "mount"]);
     else if (attachment.kind !== "user_input" || !resources.staged(attachment)) ctx?.authorize?.(["read"]);
-    const workspaceId =
+    const sourceThreadId =
       "threadId" in command && command.threadId
-        ? orchestrator.readModel.thread(command.threadId)?.workspaceId
-        : undefined;
+        ? command.threadId
+        : command.type === "stash.create"
+          ? command.source.threadId
+          : command.type === "stash.restore"
+            ? command.stash.source.threadId
+            : null;
+    const workspaceId = sourceThreadId ? orchestrator.readModel.thread(sourceThreadId)?.workspaceId : undefined;
     if (!(await resources.verify(attachment, actorId, workspaceId))) {
       throw new CommandRejected("resource_invalid", "resource is unavailable or does not match its snapshot");
     }

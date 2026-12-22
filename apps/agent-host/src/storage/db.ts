@@ -81,6 +81,8 @@ const PERSISTED_DATA_TABLES = [
   "workspace_snapshots",
   "resource_pins",
   "resource_edit_pins",
+  "composer_stashes",
+  "stash_resource_pins",
   "annotations",
   "preview_sessions",
 ] as const;

@@ -271,6 +271,15 @@ export class Orchestrator {
           this.resources.commit(ref, identity.actorId, thread.workspaceId, thread.id),
         );
     }
+    if (command.type === "stash.create" && command.resources?.length) {
+      const sourceThread = command.source.threadId ? this.readModel.thread(command.source.threadId) : undefined;
+      command.resources = command.resources.map((ref) =>
+        this.resources.commit(ref, identity.actorId, sourceThread?.workspaceId ?? "", sourceThread?.id),
+      );
+    }
+    if (command.type === "stash.restore" && command.stash.resources.length) {
+      for (const ref of command.stash.resources) this.resources.read(ref);
+    }
     const drafts = decide(command, {
       environmentId: this.environmentId,
       scratchRoot: this.#scratchRoot,

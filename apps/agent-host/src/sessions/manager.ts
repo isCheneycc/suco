@@ -42,6 +42,7 @@ import {
   type ToolCall,
   toWellFormedText,
 } from "@suco/protocol";
+import { extractCodexAsyncTerminalUpdate, mergeCodexAgentStateIntoSpawnInput } from "@suco/shared";
 import {
   type ForceStopResult,
   HandoffDeliveryUnknown,
@@ -2545,6 +2546,7 @@ export class SessionManager {
           text: capText(event.text),
         });
       case "tool.started":
+        if (this.#handleAsyncSubAgentTerminal(state, event.turnId, event.tool, false)) return;
         return this.#record(state, event.turnId, event.itemId, {
           kind: "tool_call",
           tool: capTool(event.tool),
@@ -2552,6 +2554,7 @@ export class SessionManager {
           output: null,
         });
       case "tool.completed": {
+        if (this.#handleAsyncSubAgentTerminal(state, event.turnId, event.tool, true)) return;
         const keep = event.tool.kind === "mcp" && event.tool.server === "suco" ? null : this.#keepToolImage;
         const turnId = this.#turnOf(state, event.turnId);
         const images =
@@ -2694,6 +2697,50 @@ export class SessionManager {
       default:
         return;
     }
+  }
+
+  /**
+   * Handles async sub-agent terminal notifications (`collab_completed` / `collab_interrupted`) that arrive
+   * after their originating parent turn has already ended: updates the originating turn's existing `spawn_agent`
+   * item in place (preserving its ordinal so conversation chronology is never disrupted) and never falls back to
+   * a newer active turn. Returns `true` when the event was intercepted (updated or safely dropped).
+   */
+  #handleAsyncSubAgentTerminal(
+    state: ThreadState,
+    nativeTurnId: string,
+    tool: ToolCall,
+    applyUpdate: boolean,
+  ): boolean {
+    if (tool.kind !== "other" || (tool.name !== "collab_completed" && tool.name !== "collab_interrupted")) {
+      return false;
+    }
+    if (state.turnsByNative.has(nativeTurnId)) return false;
+    if (!applyUpdate || !nativeTurnId || state.abandoned.includes(nativeTurnId)) return true;
+    const originTurn = this.#orchestrator.readModel.turnByNativeId(state.threadId, nativeTurnId);
+    if (!originTurn) return true;
+    const update = extractCodexAsyncTerminalUpdate(tool.name, tool.input);
+    if (!update) return true;
+
+    for (const item of this.#orchestrator.readModel.turnToolItems(originTurn.id)) {
+      if (item.tool.kind !== "other" || item.tool.name !== "spawn_agent") continue;
+      const mergedInput = mergeCodexAgentStateIntoSpawnInput(item.tool.input, update, Date.now());
+      if (!mergedInput) continue;
+      const updatedTool: ToolCall = { ...item.tool, input: mergedInput };
+      this.#dispatch({
+        type: "item.record",
+        threadId: state.threadId,
+        turnId: originTurn.id,
+        itemId: item.id,
+        content: {
+          kind: "tool_call",
+          tool: capTool(updatedTool),
+          status: item.status,
+          output: item.output,
+          ...(item.resources ? { resources: item.resources } : {}),
+        },
+      });
+    }
+    return true;
   }
 
   #turnOf(state: ThreadState, nativeTurnId: string): string | null {
@@ -3008,7 +3055,13 @@ export class SessionManager {
                 assetTargets: previous.assetTargets,
                 embeddedAssets: previous.embeddedAssets,
               }
-            : recordAssets(this.#orchestrator.resources.assets, command.threadId, command.turnId, command.content.text);
+            : recordAssets(
+                this.#orchestrator.resources.assets,
+                command.threadId,
+                command.turnId,
+                command.content.text,
+                (error) => this.#log("recording message asset failed", error),
+              );
         command = { ...command, content: { ...command.content, ...assets } };
       } catch (error) {
         this.#log("recording message assets failed", error);

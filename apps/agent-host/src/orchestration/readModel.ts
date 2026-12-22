@@ -1,6 +1,7 @@
 import { extractMentionedPaths } from "../files/resolveFile.ts";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
+  ComposerStash,
   Effort,
   EffortSource,
   ResourceRef,
@@ -43,6 +44,7 @@ import type {
 } from "@suco/protocol";
 import {
   assetIdentityOf,
+  ComposerStash as ComposerStashSchema,
   ResourceRef as RefSchema,
   TurnCapture,
   cutText,
@@ -131,6 +133,35 @@ interface ProjectRow {
   created_at: number;
   updated_at: number;
 }
+
+interface ComposerStashRow {
+  id: string;
+  doc_json: string;
+  text: string;
+  resources: string;
+  source_kind: "thread" | "side" | "home";
+  source_thread_id: string | null;
+  source_project_id: string | null;
+  source_title: string;
+  source_workspace_key: string | null;
+  created_at: number;
+}
+
+const toComposerStash = (r: ComposerStashRow): ComposerStash =>
+  ComposerStashSchema.parse({
+    id: r.id,
+    doc: JSON.parse(r.doc_json),
+    text: r.text,
+    resources: JSON.parse(r.resources),
+    source: {
+      kind: r.source_kind,
+      threadId: r.source_thread_id,
+      projectId: r.source_project_id,
+      title: r.source_title,
+      ...(r.source_workspace_key !== null ? { workspaceKey: r.source_workspace_key } : {}),
+    },
+    createdAt: r.created_at,
+  });
 
 interface GroupRow {
   id: string;
@@ -675,6 +706,25 @@ export class ReadModel {
       .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY ordinal DESC LIMIT 1")
       .get(threadId) as TurnRow | undefined;
     return row && toTurn(row);
+  }
+
+  /** The thread's most recent turn matching `nativeTurnId`, finished or not. */
+  turnByNativeId(threadId: string, nativeTurnId: string): Turn | undefined {
+    const row = this.#db
+      .prepare("SELECT * FROM turns WHERE thread_id = ? AND native_turn_id = ? ORDER BY ordinal DESC LIMIT 1")
+      .get(threadId, nativeTurnId) as TurnRow | undefined;
+    return row && toTurn(row);
+  }
+
+  /** All `tool_call` items recorded on `turnId`, in thread ordinal order. */
+  turnToolItems(turnId: string): Array<Extract<Item, { kind: "tool_call" }>> {
+    return (
+      this.#db
+        .prepare("SELECT * FROM items WHERE turn_id = ? AND kind = 'tool_call' ORDER BY ordinal")
+        .all(turnId) as unknown as ItemRow[]
+    )
+      .map(toItem)
+      .filter((i): i is Extract<Item, { kind: "tool_call" }> => i.kind === "tool_call");
   }
 
   /** The thread's turns from `fromOrdinal` on (all of them for 1), in order. */
@@ -1734,6 +1784,19 @@ export class ReadModel {
     ).map(toFileConflict);
   }
 
+  stash(id: string): ComposerStash | undefined {
+    const row = this.#db.prepare("SELECT * FROM composer_stashes WHERE id = ?").get(id) as ComposerStashRow | undefined;
+    return row && toComposerStash(row);
+  }
+
+  composerStashes(): ComposerStash[] {
+    return (
+      this.#db
+        .prepare("SELECT * FROM composer_stashes ORDER BY created_at DESC, id DESC")
+        .all() as unknown as ComposerStashRow[]
+    ).map(toComposerStash);
+  }
+
   /** `now`: what parallel edits are still on show (`FILE_CONFLICT_SHOW_MS`). */
   snapshot(now: number = Date.now()): OrchestrationSnapshot {
     return {
@@ -1751,6 +1814,7 @@ export class ReadModel {
       pendingRequests: this.pendingRequests(),
       tasks: this.tasks(),
       fileConflicts: this.fileConflictsSince(now - FILE_CONFLICT_SHOW_MS),
+      composerStashes: this.composerStashes(),
       settings: this.settings(),
     };
   }

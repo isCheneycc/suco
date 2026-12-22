@@ -201,7 +201,7 @@ export function clearPendingResourceRemovals(db: Database, delta: PendingResourc
 }
 
 export function resetResources(db: Database) {
-  db.exec(`DELETE FROM resource_edit_pins; DELETE FROM artifact_uploads; DELETE FROM preview_sessions; DELETE FROM annotations; DELETE FROM artifacts;
+  db.exec(`DELETE FROM resource_edit_pins; DELETE FROM stash_resource_pins; DELETE FROM artifact_uploads; DELETE FROM preview_sessions; DELETE FROM annotations; DELETE FROM artifacts;
   DELETE FROM manifests; DELETE FROM workspace_snapshots; DELETE FROM user_inputs; DELETE FROM blobs;`);
 }
 
@@ -464,6 +464,7 @@ export function collectDetails(
   let deleted = 0;
   let deletedCommitted = 0;
   deleted += Number(db.prepare("DELETE FROM resource_edit_pins WHERE expires_at<=?").run(now).changes);
+  deleted += Number(db.prepare("DELETE FROM stash_resource_pins WHERE expires_at<=?").run(now).changes);
   const roots = readActiveReferences(db);
   const ids = new Set([...roots, ...leased].map(resourceKey));
   const artifacts = new Set(
