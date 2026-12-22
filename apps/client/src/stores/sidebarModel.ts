@@ -16,6 +16,8 @@ import { isApprovalRequest, isInputRequest, isPendingBlockingRequest, requestLin
 export const UNTITLED = "新对话";
 export const untitledSession = () => tr("session.untitled");
 
+export const SIDEBAR_PAGE_SIZE = 10;
+
 /** Group keys: a project id, a user group's `groupKey`, or these two. */
 export const PINNED_GROUP = "pinned";
 export const NO_PROJECT_GROUP = "no-project";
@@ -57,6 +59,7 @@ export interface CollapsedChildSummary {
 }
 
 export type SidebarRow =
+  | { kind: "more"; key: string; groupKey: string; limit: number }
   | { kind: "pinnedHeader"; key: string }
   | { kind: "groupHeader"; key: string; group: ThreadGroup; collapsed: boolean }
   | { kind: "projectHeader"; key: string; project: Project; collapsed: boolean }
@@ -115,6 +118,9 @@ export const isSide = (thread: Pick<Thread, "origin">) => thread.origin === "sid
 export interface SidebarOptions {
   /** Group keys (project ids, `groupKey`s, `NO_PROJECT_GROUP`) the user folded. */
   collapsedGroups: ReadonlySet<string>;
+  /** Top-level rows requested per unpinned group. */
+  limits?: ReadonlyMap<string, number>;
+  selectedId?: string | null;
   /** Threads whose children are shown. */
   expandedThreads: ReadonlySet<string>;
   /** `grouped` when not given. */
@@ -845,6 +851,23 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     for (const thread of pinned) pushThread(thread, 0, thread.projectId);
   }
 
+  // Keep a family together, including an older selection from search or a session needing attention.
+  const keepVisible = new Set<string>();
+  for (const [id, self] of selfStatusById) {
+    if (id === options.selectedId || (self.status.kind !== "idle" && self.status.kind !== "completed")) {
+      keepVisible.add(listedAnchorById.get(id) ?? id);
+    }
+  }
+  const pushPage = (key: string, threads: Thread[], inUserGroup = false) => {
+    const limit = options.limits?.get(key) ?? SIDEBAR_PAGE_SIZE;
+    let firstHidden: number | undefined;
+    for (const [index, thread] of threads.entries()) {
+      if (index < limit || keepVisible.has(thread.id)) pushThread(thread, 0, thread.projectId, inUserGroup);
+      else firstHidden ??= index;
+    }
+    if (firstHidden !== undefined) rows.push({ kind: "more", key: `more:${key}`, groupKey: key, limit: firstHidden });
+  };
+
   // A top row in a group the client knows; one whose group is gone stays with its project.
   const groups = options.mode === "byProject" ? new Map<string, ThreadGroup>() : state.groups;
   const grouped = (t: Thread) => t.groupId !== null && groups.has(t.groupId);
@@ -860,7 +883,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     if (collapsed) continue;
     const threads = inGroups.filter((t) => t.groupId === group.id).toSorted(newestFirst);
     if (!occupied.has(group.id)) rows.push({ kind: "groupEmpty", key: `empty:${key}`, groupKey: key });
-    for (const thread of threads) pushThread(thread, 0, thread.projectId, true);
+    pushPage(key, threads, true);
   }
 
   const projects = [...state.projects.values()].toSorted((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
@@ -870,7 +893,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
     if (collapsed) continue;
     const threads = unpinned.filter((t) => t.projectId === project.id).toSorted(newestFirst);
     if (threads.length === 0) rows.push({ kind: "empty", key: `empty:${project.id}`, groupKey: project.id });
-    for (const thread of threads) pushThread(thread, 0, project.id);
+    pushPage(project.id, threads);
   }
 
   // Threads without a project, plus any whose project the client does not know (should not happen).
@@ -878,7 +901,7 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
   if (loose.length > 0) {
     const collapsed = options.collapsedGroups.has(NO_PROJECT_GROUP);
     rows.push({ kind: "noProjectHeader", key: `header:${NO_PROJECT_GROUP}`, collapsed });
-    if (!collapsed) for (const thread of loose) pushThread(thread, 0, null);
+    if (!collapsed) pushPage(NO_PROJECT_GROUP, loose);
   }
   return rows;
 }

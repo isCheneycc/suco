@@ -123,6 +123,8 @@ const withGroups = (s: OrchestrationState, groups: ThreadGroup[]): Orchestration
 function outline(rows: SidebarRow[]): string[] {
   return rows.map((row) => {
     switch (row.kind) {
+      case "more":
+        return `more ${row.groupKey}`;
       case "pinnedHeader":
         return "# pinned";
       case "groupHeader":
@@ -147,6 +149,56 @@ function outline(rows: SidebarRow[]): string[] {
 const none = { collapsedGroups: new Set<string>(), expandedThreads: new Set<string>() };
 
 describe("sidebar model", () => {
+  test("pages by top-level sessions independently, leaving pinned rows and children outside the limit", () => {
+    const a = Array.from({ length: 11 }, (_, i) => thread("a" + i, { projectId: "a", createdAt: 11 - i }));
+    const b = Array.from({ length: 11 }, (_, i) => thread("b" + i, { projectId: "b", createdAt: 11 - i }));
+    const data = state(
+      [...a, ...b, child("kid", a[9]!, { origin: "user" }), thread("pin", { projectId: "a", pinnedAt: 1 })],
+      [project("a", 1), project("b", 2)],
+    );
+    const opts = { ...none, expandedThreads: new Set(["a9"]) };
+    const first = outline(buildSidebar(data, opts));
+    assert.deepEqual(first.slice(0, 4), ["# pinned", "  pin", "# a", "  a0"]);
+    assert.deepEqual(first.slice(12, 16), ["  a9 v", "    kid", "more a", "# b"]);
+    assert.deepEqual(first.slice(-2), ["  b9", "more b"]);
+    const next = outline(buildSidebar(data, { ...opts, limits: new Map([["a", 20]]) }));
+    assert.deepEqual(next.slice(12, 16), ["  a9 v", "    kid", "  a10", "# b"]);
+    assert.deepEqual(next.slice(-2), ["  b9", "more b"]);
+    assert.deepEqual(outline(buildSidebar(data, { ...opts, collapsedGroups: new Set(["a"]) })).slice(2, 4), [
+      "# a (collapsed)",
+      "# b",
+    ]);
+  });
+
+  test("older selected children and running sessions stay reachable without revealing all history", () => {
+    const parent = thread("parent", { createdAt: 2 });
+    const data = state(
+      [
+        thread("new", { createdAt: 4 }),
+        thread("hidden", { createdAt: 3 }),
+        parent,
+        child("kid", parent, { origin: "user" }),
+        thread("busy", { createdAt: 1 }),
+      ],
+      [],
+      ["busy"],
+    );
+    const opts = {
+      limits: new Map([[NO_PROJECT_GROUP, 1]]),
+      collapsedGroups: new Set<string>(),
+      expandedThreads: new Set(["parent"]),
+      selectedId: "kid",
+    };
+    assert.deepEqual(outline(buildSidebar(data, opts)), [
+      "# none",
+      "  new",
+      "  parent v",
+      "    kid",
+      "  busy *",
+      "more no-project",
+    ]);
+  });
+
   test("pinned first, then projects in the order added, then no project; newest threads first", () => {
     const rows = buildSidebar(
       state(

@@ -10,6 +10,7 @@ import {
   keymap,
   List,
   type ListRef,
+  Scroll,
   signal,
   Text,
   untracked,
@@ -47,6 +48,7 @@ import {
   groupKey,
   isDelegated,
   NO_PROJECT_GROUP,
+  SIDEBAR_PAGE_SIZE,
   type SidebarRow,
   type SidebarThreadStatus,
   UNTITLED,
@@ -1027,7 +1029,7 @@ function narrowRow<K extends SidebarRow["kind"]>(
   };
 }
 
-function Row(props: { row: SidebarRow; first: boolean }) {
+function Row(props: { row: SidebarRow; first: boolean; showMore: (key: string, limit: number) => void }) {
   const row = () => props.row;
   // Recycle cells in place across items of the same kind; per-row transient menu/hover state resets on id change.
   const kind = computed(() => props.row.kind);
@@ -1035,6 +1037,20 @@ function Row(props: { row: SidebarRow; first: boolean }) {
     <View class="px-2">
       {(() => {
         switch (kind()) {
+          case "more": {
+            const r = narrowRow(row, "more");
+            return (
+              <Button
+                accessibilityLabel={t("sidebar.showMore")}
+                class="flex-row items-center gap-1 rounded-lg corner-squircle px-2.5 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                style={sidebar().style}
+                onPress={() => props.showMore(r().groupKey, r().limit)}
+              >
+                <Text class={uiText("xs")}>{t("sidebar.showMore")}</Text>
+                <Icon name="chevronDown" size={12} />
+              </Button>
+            );
+          }
           case "pinnedHeader":
             return (
               <View style={headerStyle(props.first)} class="flex-row items-center gap-1 px-2.5">
@@ -1094,9 +1110,24 @@ export function ThreadList() {
   // A read cursor advance keeps both collections by reference.
   const completed = computed(() => sidebarActivity().unreadCompleted);
   const failed = computed(() => sidebarActivity().unreadFailed);
-  const rows = computed(() => {
+  const limits = signal(new Map<string, number>());
+  const showMore = (key: string, limit: number) => {
+    limits.set(new Map(limits()).set(key, limit + SIDEBAR_PAGE_SIZE));
+  };
+  effect(() => {
+    const collapsed = folds().collapsedGroups;
+    const current = untracked(limits);
+    if (current.size && [...current.keys()].some((key) => collapsed.has(key))) {
+      limits.set(new Map([...current].filter(([key]) => !collapsed.has(key))));
+    }
+  });
+  cleanup(deviceCache.onClear(() => limits.set(new Map())));
+  const sections = computed(() => {
+    const view = mainView();
     const unreadFailed = failed().size > 0 ? new Set(failed().keys()) : undefined;
-    return buildSidebar(orchestration(), {
+    const all = buildSidebar(orchestration(), {
+      limits: limits(),
+      selectedId: view.kind === "thread" ? view.threadId : null,
       ...folds(),
       mode: sidebarMode(),
       unreadCompleted: completed(),
@@ -1104,12 +1135,18 @@ export function ThreadList() {
       seenFailures: seenFailures(),
       seenSince: SEEN_SINCE,
     });
+    let end = 0;
+    if (all[0]?.kind === "pinnedHeader") {
+      end = 1;
+      while (all[end]?.kind === "thread") end++;
+    }
+    return { header: end ? all[0] : undefined, pinned: all.slice(1, end), rows: all.slice(end) };
   });
   let list: ListRef | undefined;
   // A row asked for (`revealRow`) is scrolled to the top once it is listed.
   effect(() => {
     const key = revealRow();
-    const index = key === null ? -1 : rows().findIndex((row) => row.key === key);
+    const index = key === null ? -1 : sections().rows.findIndex((row) => row.key === key);
     if (index < 0 || !list) return;
     untracked(() => {
       revealRow.set(null);
@@ -1117,14 +1154,30 @@ export function ThreadList() {
     });
   });
   return (
-    <List
-      ref={(r) => (list = r)}
-      each={rows()}
-      keyExtractor={(row) => row.key}
-      estimatedItemSize={sidebar().itemSize}
-      style={{ flex: 1 }}
-    >
-      {(row, index) => <Row row={row()} first={index() === 0} />}
-    </List>
+    <View class="min-h-0 flex-1">
+      <If when={sections().header}>
+        {(header) => (
+          <View class="max-h-[40%] shrink-0">
+            <Row row={header()} first showMore={showMore} />
+            <Scroll class="min-h-0 shrink">
+              <Each of={sections().pinned} key={(row) => row.key}>
+                {(row) => <Row row={row()} first={false} showMore={showMore} />}
+              </Each>
+            </Scroll>
+          </View>
+        )}
+      </If>
+      <List
+        ref={(r) => (list = r)}
+        each={sections().rows}
+        keyExtractor={(row) => row.key}
+        estimatedItemSize={sidebar().itemSize}
+        style={{ flex: 1 }}
+      >
+        {(row, index) => (
+          <Row row={row()} first={index() === 0 && sections().pinned.length === 0} showMore={showMore} />
+        )}
+      </List>
+    </View>
   );
 }
