@@ -1,5 +1,6 @@
 import { ResourceRef, ArtifactRef } from "./resources.ts";
 import { z } from "zod";
+import { CONTENT_BLOCKS_MAX_PER_MESSAGE, getContentBlockEnvelopeSchema } from "./contentBlocks.ts";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
@@ -476,6 +477,8 @@ const AssistantMessageContent = z.object({
   kind: z.literal("assistant_message"),
   text: text(),
   phase: AssistantMessagePhase.optional(),
+  /** Optional structured content blocks (e.g. Intelligent UI envelopes); unknown types/versions degrade to `fallbackText`. */
+  blocks: z.array(getContentBlockEnvelopeSchema()).max(CONTENT_BLOCKS_MAX_PER_MESSAGE).optional(),
 });
 const ReasoningContent = z.object({ kind: z.literal("reasoning"), text: text() });
 /** At most this many images of a tool's result are kept (the rest are left out). */

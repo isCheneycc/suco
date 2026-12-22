@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { after, describe, test } from "node:test";
 import {
   type Command,
+  IN_THREAD_SEARCH_MAX_RESULTS,
   modelMention,
   RpcMethods,
   THREAD_SEARCH_MAX_RESULTS,
@@ -10,14 +11,21 @@ import {
   threadReference,
 } from "@suco/protocol";
 import { makeTempDir } from "../temp.ts";
-import { createRpcHandlers } from "../api/rpc.ts";
+import { createRpcHandlers, InvalidRequest } from "../api/rpc.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
+import { project as projectHostEvent } from "../orchestration/projector.ts";
 import { SessionManager } from "../sessions/manager.ts";
 import { openDatabase } from "../storage/db.ts";
 import { THREAD_DEFAULTS } from "../testing/fixtures.ts";
 import { isItemsFtsReady, ITEMS_FTS_BACKFILL_META_KEY, runItemsFtsBackfillStep } from "./ftsBackfill.ts";
-import { likeLiteral, searchMessages, snippetOf } from "./messages.ts";
+import {
+  buildThreadSearchCandidateQuery,
+  likeLiteral,
+  searchMessages,
+  searchThreadMessages,
+  snippetOf,
+} from "./messages.ts";
 
 const scratch = makeTempDir("suco-search-");
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -333,5 +341,308 @@ describe("snippetOf", () => {
     assert.ok(!/[\uD800-\uDBFF]$|^…?[\uDC00-\uDFFF]/.test(cut.snippet.replace(/…$/, "")));
     assert.equal(cut.snippet.slice(cut.match!.start, cut.match!.start + 2), "找我");
     assert.equal(snippetOf("abc", "zzz"), null);
+  });
+});
+
+describe("thread.search (in-thread ⌘F)", () => {
+  test("searches only the requested thread, ordered by ordinal DESC, with beforeOrdinal pagination and hasMore", async () => {
+    const s = setup();
+    await s.thread("t1");
+    await s.thread("t2");
+    const m1 = s.user("t1", "第一次提到 内存优化 指标");
+    s.reply("t2", "另一个会话的 内存优化 不应出现");
+    const m2 = s.reply("t1", "第二次分析 内存优化 方案");
+    const m3 = s.user("t1", "第三次确认 内存优化 完成");
+
+    const all = searchThreadMessages(s.db, "t1", "内存优化");
+    assert.deepEqual(
+      all.hits.map((h) => h.itemId),
+      [m3, m2, m1],
+    );
+    assert.equal(all.hasMore, false);
+    assert.ok(all.hits[0]!.ordinal > all.hits[1]!.ordinal && all.hits[1]!.ordinal > all.hits[2]!.ordinal);
+
+    // Paginate newest-first using limit + beforeOrdinal.
+    const page1 = searchThreadMessages(s.db, "t1", "内存优化", { limit: 2 });
+    assert.deepEqual(
+      page1.hits.map((h) => h.itemId),
+      [m3, m2],
+    );
+    assert.equal(page1.hasMore, true);
+
+    const page2 = searchThreadMessages(s.db, "t1", "内存优化", {
+      beforeOrdinal: page1.hits.at(-1)!.ordinal,
+      limit: 2,
+    });
+    assert.deepEqual(
+      page2.hits.map((h) => h.itemId),
+      [m1],
+    );
+    assert.equal(page2.hasMore, false);
+
+    // No match returns empty hits with hasMore=false.
+    assert.deepEqual(searchThreadMessages(s.db, "t1", "完全不存在的词"), { hits: [], hasMore: false });
+  });
+
+  test("excludes rolled-back items while keeping pre-rollback surviving items (< ordinal_floor) and post-rollback items", async () => {
+    const s = setup();
+    await s.thread("t1");
+    const insertTurn = (id: string, ordinal: number) =>
+      s.db
+        .prepare(
+          `INSERT INTO turns (workspace_id, workspace_version, id, thread_id, ordinal, status, requested_by, model, created_at)
+           VALUES ('w', 1, ?, 't1', ?, 'completed', 'user', ?, 1000)`,
+        )
+        .run(id, ordinal, JSON.stringify(THREAD_DEFAULTS.model));
+    const insertItem = (id: string, turnId: string, ordinal: number, kind: string, text: string) =>
+      s.db
+        .prepare(
+          `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
+           VALUES (?, 't1', ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          turnId,
+          ordinal,
+          kind,
+          JSON.stringify(
+            kind === "user_message"
+              ? { kind, text, resources: [], origin: "user", taskId: null, references: [] }
+              : { kind, text },
+          ),
+          1000 + ordinal,
+          1000 + ordinal,
+        );
+
+    insertTurn("turn-1", 1);
+    insertItem("keep-1", "turn-1", 1, "user_message", "保留历史 keyword alpha");
+    insertTurn("turn-2", 2);
+    insertItem("drop-2", "turn-2", 4, "assistant_message", "已回滚幽灵 keyword beta");
+
+    // Project a real rollback of turn 2: raises threads.ordinal_floor to 4 and deletes turn-2 items + items_fts rows.
+    projectHostEvent(s.db, {
+      sequence: 10,
+      eventId: "e-rb",
+      occurredAt: 2000,
+      commandId: null,
+      type: "thread.rolledBack",
+      payload: {
+        threadId: "t1",
+        fromTurnOrdinal: 2,
+        fromOrdinal: 4,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        rolledBackAt: 2000,
+      },
+    });
+    const floor = (s.db.prepare("SELECT ordinal_floor FROM threads WHERE id = 't1'").get() as { ordinal_floor: number })
+      .ordinal_floor;
+    assert.equal(floor, 4);
+
+    // Post-rollback turn gets ordinal > ordinal_floor.
+    insertTurn("turn-3", 3);
+    insertItem("after-3", "turn-3", 5, "assistant_message", "回滚后新增 keyword gamma");
+
+    const res = searchThreadMessages(s.db, "t1", "keyword");
+    assert.deepEqual(
+      res.hits.map((h) => h.itemId),
+      ["after-3", "keep-1"],
+    );
+    assert.deepEqual(searchThreadMessages(s.db, "t1", "已回滚幽灵").hits, []);
+  });
+
+  test("supports side chats, child threads, short queries, hidden markers, and suco-ui fenced blocks", async () => {
+    const s = setup();
+    await s.thread("main");
+    // Create a side chat directly via projector/table to mirror origin = 'side'.
+    s.db
+      .prepare(
+        `INSERT INTO threads (id, project_id, workspace_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('side-1', NULL, 'w', 'side', 'main', 'main', 1, 'side', ?, 'ask', 1000, 1000)`,
+      )
+      .run(JSON.stringify(THREAD_DEFAULTS.model));
+    const sideMsg = s.user("side-1", "旁聊短词 OK 与 @Codex Sol" + modelMention("codex", "sol") + "，确认");
+    const uiMsg = s.reply(
+      "side-1",
+      '```suco-ui\n{"version":1,"title":"Q4 内存看板","root":{"type":"metric","label":"RSS","value":"59 MB"}}\n```',
+    );
+
+    // Global threads.search skips side chats, while in-thread searchThreadMessages finds them.
+    assert.deepEqual(searchMessages(s.db, "Q4 内存看板").hits, []);
+    assert.deepEqual(
+      searchThreadMessages(s.db, "side-1", "Q4 内存看板").hits.map((h) => h.itemId),
+      [uiMsg],
+    );
+    // Short (<3 code point) query uses single-thread LIKE path and finds ASCII case-insensitively.
+    assert.deepEqual(
+      searchThreadMessages(s.db, "side-1", "ok").hits.map((h) => h.itemId),
+      [sideMsg],
+    );
+    // Hidden markers never leak into matches, while visible text across markers still matches.
+    assert.deepEqual(searchThreadMessages(s.db, "side-1", "suco-model").hits, []);
+    assert.deepEqual(
+      searchThreadMessages(s.db, "side-1", "Sol，").hits.map((h) => h.itemId),
+      [sideMsg],
+    );
+  });
+
+  test("M8 + M10: projects suco-ui interpolated titles, structured blocks fallbackText, and non-ASCII short queries accurately", async () => {
+    const s = setup();
+    await s.thread("t1");
+    const uiFenceId = s.reply(
+      "t1",
+      [
+        "Below is the dashboard:",
+        "```suco-ui",
+        JSON.stringify({
+          initialState: { mode: "compact", showSecret: false },
+          title: "Footprint ({{mode}})",
+          root: {
+            type: "stack",
+            children: [
+              { type: "metric", label: "RSS", value: "59 MB" },
+              { type: "text", content: "HiddenBranchOnly", visibleWhen: { stateKey: "showSecret", equals: true } },
+            ],
+          },
+        }),
+        "```",
+      ].join("\n"),
+    );
+    const blockMsgId = s.item("t1", {
+      kind: "assistant_message",
+      text: "Check attachment:",
+      blocks: [
+        {
+          type: "vendor.future_map",
+          version: 9,
+          payload: { internalGeoHash: "wx4g0b" },
+          fallbackText: "Beijing 39.9N 116.4E",
+        },
+      ],
+    });
+    const frenchId = s.reply("t1", "Bienvenue à ÉCOLE normale");
+
+    // suco-ui interpolated title matches, while raw JSON key `initialState` and hidden branch never match.
+    assert.deepEqual(
+      searchThreadMessages(s.db, "t1", "Footprint (compact)").hits.map((h) => h.itemId),
+      [uiFenceId],
+    );
+    assert.deepEqual(searchThreadMessages(s.db, "t1", "initialState").hits, []);
+    assert.deepEqual(searchThreadMessages(s.db, "t1", "HiddenBranchOnly").hits, []);
+
+    // Unknown block type matches via fallbackText, never via opaque payload keys.
+    assert.deepEqual(
+      searchThreadMessages(s.db, "t1", "Beijing 39.9N").hits.map((h) => h.itemId),
+      [blockMsgId],
+    );
+    assert.deepEqual(searchThreadMessages(s.db, "t1", "wx4g0b").hits, []);
+
+    // ASCII short query (<3 code points) still reaches suco-ui / blocks supplemental candidates.
+    assert.deepEqual(
+      searchThreadMessages(s.db, "t1", "59").hits.map((h) => h.itemId),
+      [uiFenceId],
+    );
+
+    // Non-ASCII short query (`é` against `ÉCOLE`) matches case-insensitively via JS toLowerCase().
+    const accentHit = searchThreadMessages(s.db, "t1", "é");
+    assert.deepEqual(
+      accentHit.hits.map((h) => h.itemId),
+      [frenchId],
+    );
+    assert.ok(accentHit.hits[0]!.match !== null);
+  });
+
+  test("M10: production candidate query plans avoid full-table SCAN, exclude i.content from sorting, and handle large corpus limit=1", async () => {
+    const s = setup();
+    await s.thread("t1");
+    await s.thread("t2");
+    const bigPad = "padding ".repeat(800);
+    let newestId = "";
+    for (let i = 0; i < 60; i++) {
+      s.reply("t2", `other thread needle ${i} ${bigPad}`);
+      newestId = s.reply("t1", `target thread needle ${i} ${bigPad}`);
+    }
+
+    // Verify actual production SQL plans across all 3 query modes (fts, short_ascii, short_non_ascii).
+    const ftsQuery = buildThreadSearchCandidateQuery("t1", Number.MAX_SAFE_INTEGER, ["needle"], true);
+    assert.equal(ftsQuery.mode, "fts");
+    assert.equal(ftsQuery.sql.toLowerCase().includes("select i.ordinal as ord, i.rowid as rid"), true);
+    const ftsPlan = s.db.prepare(`EXPLAIN QUERY PLAN ${ftsQuery.sql}`).all(...ftsQuery.params) as { detail: string }[];
+    assert.ok(ftsPlan.some((p) => p.detail.includes("items_fts")));
+    assert.ok(ftsPlan.some((p) => p.detail.includes("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)")));
+    assert.ok(
+      ftsPlan.some((p) => p.detail.includes("SEARCH i USING INDEX") && p.detail.includes("thread_id=?")),
+      `FTS supplemental branch must use thread_id index: ${JSON.stringify(ftsPlan)}`,
+    );
+    assert.ok(!ftsPlan.some((p) => p.detail === "SCAN items" || p.detail.includes("items_search_order")));
+
+    // Verify SQLite VM SorterInsert in FTS mode sorts ONLY the 2 lightweight columns (ord, rid), never i.content.
+    const ftsBytecode = s.db.prepare(`EXPLAIN ${ftsQuery.sql}`).all(...ftsQuery.params) as {
+      opcode: string;
+      p4: string | null;
+    }[];
+    const sorterInserts = ftsBytecode.filter((op) => op.opcode === "SorterInsert");
+    assert.ok(sorterInserts.length >= 1);
+    for (const op of sorterInserts) {
+      assert.equal(op.p4, "2", `SorterInsert must carry only (ord, rid), got ${op.p4}`);
+    }
+
+    for (const [terms, expectedMode] of [
+      [["ok"], "short_ascii"],
+      [["é"], "short_non_ascii"],
+    ] as const) {
+      const q = buildThreadSearchCandidateQuery("t1", Number.MAX_SAFE_INTEGER, terms, true);
+      assert.equal(q.mode, expectedMode);
+      const plan = s.db.prepare(`EXPLAIN QUERY PLAN ${q.sql}`).all(...q.params) as { detail: string }[];
+      assert.ok(
+        plan.some((p) => p.detail.includes("SEARCH i USING INDEX") && p.detail.includes("thread_id=?")),
+        `${expectedMode} plan must use (thread_id, ordinal) index: ${JSON.stringify(plan)}`,
+      );
+      assert.ok(
+        !plan.some(
+          (p) => p.detail.includes("TEMP B-TREE") || p.detail === "SCAN i" || p.detail.includes("items_search_order"),
+        ),
+      );
+    }
+
+    // Large corpus with limit=1 returns only the newest hit in t1 and signals hasMore=true cleanly.
+    const one = searchThreadMessages(s.db, "t1", "needle", { limit: 1 });
+    assert.equal(one.hits.length, 1);
+    assert.equal(one.hits[0]!.itemId, newestId);
+    assert.equal(one.hasMore, true);
+  });
+
+  test("RPC handler enforces read scope, params schema, and requireThread existence check", async () => {
+    const s = setup();
+    await s.thread("t1");
+    const msgId = s.reply("t1", "RPC thread.search smoke hit");
+
+    assert.equal(RpcMethods["thread.search"].scope, "read");
+    const params = RpcMethods["thread.search"].params;
+    assert.equal(params.parse({ threadId: "t1", query: "  smoke  " }).query, "smoke");
+    assert.equal(params.safeParse({ threadId: "t1", query: "   " }).success, false);
+    assert.equal(params.safeParse({ threadId: "t1", query: "x".repeat(201) }).success, false);
+    assert.equal(params.safeParse({ threadId: "t1", query: "\uD800" }).success, false);
+    assert.equal(params.safeParse({ threadId: "t1", query: "x", beforeOrdinal: 0 }).success, false);
+    assert.equal(params.safeParse({ threadId: "t1", query: "x", limit: 0 }).success, false);
+    assert.equal(
+      params.safeParse({ threadId: "t1", query: "x", limit: IN_THREAD_SEARCH_MAX_RESULTS + 1 }).success,
+      false,
+    );
+    assert.equal(params.safeParse({ threadId: "t1", query: "x", extraField: 1 }).success, false);
+
+    const res = await s.handlers["thread.search"]({ threadId: "t1", query: "smoke" });
+    assert.equal(res.hasMore, false);
+    assert.deepEqual(
+      res.hits.map((h) => h.itemId),
+      [msgId],
+    );
+
+    await assert.rejects(
+      () => s.handlers["thread.search"]({ threadId: "missing-thread", query: "smoke" }),
+      InvalidRequest,
+    );
   });
 });

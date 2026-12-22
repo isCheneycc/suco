@@ -237,13 +237,19 @@ export function renderConversation(r: ConversationRecord): string {
         });
         break;
       }
-      case "assistant_message":
-        if (item.text.trim())
+      case "assistant_message": {
+        const blockFallbacks = (item.blocks ?? []).map((b) => b.fallbackText.trim()).filter((t) => t !== "");
+        if (item.text.trim() || blockFallbacks.length > 0) {
+          const parts: string[] = [];
+          if (item.text.trim()) parts.push(item.text);
+          parts.push(...blockFallbacks, ...(item.resources ?? []).map(formatAssetUri));
           entries.push({
             ordinal: item.ordinal,
-            text: [`## ${model}\n\n${item.text}`, ...(item.resources ?? []).map(formatAssetUri)].join("\n\n"),
+            text: `## ${model}\n\n${parts.join("\n\n")}`,
           });
+        }
         break;
+      }
       case "tool_call": {
         const tool = item.tool;
         const what =

@@ -43,8 +43,11 @@ import {
   getResolvedFilePathSchema,
   getRpcResultSchema,
   getRuleFileSchema,
+  getThreadSearchHitSchema,
   getWorktreeBlockSchema,
   getWorktreeStatusSchema,
+  IN_THREAD_SEARCH_DEFAULT_RESULTS,
+  IN_THREAD_SEARCH_MAX_RESULTS,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
   parseHostMessage,
@@ -74,6 +77,8 @@ export {
   FILE_SEARCH_MAX_RESULTS,
   getHostMessageVariantSchema,
   getRpcResultSchema,
+  IN_THREAD_SEARCH_DEFAULT_RESULTS,
+  IN_THREAD_SEARCH_MAX_RESULTS,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
   parseHostMessage,
@@ -112,6 +117,9 @@ export type FileResolution = z.infer<typeof FileResolution>;
 
 export const MessageSearchHit = getMessageSearchHitSchema();
 export type MessageSearchHit = z.infer<typeof MessageSearchHit>;
+
+export const ThreadSearchHit = getThreadSearchHitSchema();
+export type ThreadSearchHit = z.infer<typeof ThreadSearchHit>;
 
 export const FileUndo = getFileUndoSchema();
 export type FileUndo = z.infer<typeof FileUndo>;
@@ -276,6 +284,26 @@ export const RpcMethods = {
       limit: z.number().int().positive().max(THREAD_HISTORY_MAX_ITEMS),
     }),
     result: getRpcResultSchema("thread.history"),
+  },
+  /**
+   * One conversation's messages searched for `query` (in-thread ⌘F), newest ordinal first: the user's own messages
+   * and the replies (including side chats and child threads), as the conversation shows them. Optional `beforeOrdinal`
+   * restricts hits to `ordinal < beforeOrdinal` for paginating older matches without loading full history.
+   */
+  "thread.search": {
+    scope: "read",
+    params: z.strictObject({
+      threadId: Id,
+      query: z
+        .string()
+        .trim()
+        .min(1)
+        .max(THREAD_SEARCH_QUERY_MAX)
+        .refine(isWellFormedText, "must be well-formed Unicode (no lone surrogates)"),
+      beforeOrdinal: z.number().int().positive().optional(),
+      limit: z.number().int().min(1).max(IN_THREAD_SEARCH_MAX_RESULTS).optional(),
+    }),
+    result: getRpcResultSchema("thread.search"),
   },
   /**
    * "Force stop": stops the thread's running turn without waiting for the provider to confirm. When only

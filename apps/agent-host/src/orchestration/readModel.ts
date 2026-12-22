@@ -59,7 +59,12 @@ import {
   TASK_WAVE_TITLE_MAX_LENGTH,
   TurnChecklist as TurnChecklistSchema,
 } from "@suco/protocol";
-import { type MessageSearchOptions, searchMessages } from "../search/messages.ts";
+import {
+  type MessageSearchOptions,
+  searchMessages,
+  searchThreadMessages,
+  type ThreadMessageSearchOptions,
+} from "../search/messages.ts";
 import type { Database } from "../storage/db.ts";
 
 // The captured_touches view uses turn completion for display. A conflict window must
@@ -1364,6 +1369,11 @@ export class ReadModel {
   /** Every conversation's messages matching `query`, as the conversations show them (`search/messages.ts`). */
   searchMessages(query: string, options: MessageSearchOptions = {}) {
     return searchMessages(this.#db, query, options);
+  }
+
+  /** One conversation's messages matching `query` (`thread.search`, ⌘F), newest ordinal first. */
+  searchThreadMessages(threadId: string, query: string, options: ThreadMessageSearchOptions = {}) {
+    return searchThreadMessages(this.#db, threadId, query, options);
   }
 
   headSequence(): number {

@@ -1542,6 +1542,11 @@ export function createRpcHandlers(
       resources.validate(page.items);
       return page;
     },
+    "thread.search": async ({ threadId, query, beforeOrdinal, limit }) =>
+      orchestrator.readModel.searchThreadMessages(requireThread(orchestrator, threadId), query, {
+        beforeOrdinal,
+        limit,
+      }),
     "turn.forceStop": write("turn.forceStop", async ({ threadId, turnId, restartInterrupting }, ctx) =>
       forceStop(requireThread(orchestrator, threadId), turnId, restartInterrupting, orchestrator, sessions, ctx),
     ),

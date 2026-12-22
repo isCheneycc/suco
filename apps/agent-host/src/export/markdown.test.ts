@@ -672,3 +672,106 @@ test("exportConversations resolves failed delegation error provider from the act
     db.close();
   }
 });
+
+test("M13: markdown export appends fallbackText for assistant_message.blocks including blocks-only messages", () => {
+  const at = Date.UTC(2026, 11, 23, 1, 0);
+  const thread = Thread.parse({
+    id: "t-blocks",
+    rootThreadId: "t-blocks",
+    workspaceId: "w1",
+    workspaceVersion: 1,
+    projectId: null,
+    parentThreadId: null,
+    origin: "user",
+    depth: 0,
+    title: "Blocks Export",
+    model: { provider: "codex", model: "gpt-6.3-astra", effort: null, speed: null, ultracode: false },
+    permissionMode: "ask",
+    groupId: null,
+    pinnedAt: null,
+    promotedAt: null,
+    archivedAt: null,
+    contextClearPending: false,
+    parentSummaryAfter: null,
+    parentSummaryThrough: null,
+    createdAt: at,
+    updatedAt: at,
+  });
+  const turn = {
+    id: "turn-b",
+    threadId: "t-blocks",
+    workspaceId: "w1",
+    workspaceVersion: 1,
+    ordinal: 1,
+    status: "completed" as const,
+    requestedBy: "user" as const,
+    model: thread.model,
+    freshContext: false,
+    undoneAt: null,
+    handoff: null,
+    checklist: null,
+    taskId: null,
+    generation: null,
+    guest: null,
+    nativeTurnId: null,
+    interruptRequestedAt: null,
+    error: null,
+    usage: null,
+    createdAt: at,
+    startedAt: at,
+    completedAt: at,
+  };
+  const md = renderConversation({
+    thread,
+    project: undefined,
+    parent: undefined,
+    turns: [turn],
+    items: [
+      {
+        id: "i-1",
+        threadId: "t-blocks",
+        turnId: "turn-b",
+        ordinal: 1,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "正文摘要",
+        blocks: [
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: { root: { type: "text", content: "hi" } },
+            fallbackText: "内存基线：59 MB",
+          },
+          {
+            type: "vendor.future",
+            version: 3,
+            payload: { opaque: true },
+            fallbackText: "未知块降级文本",
+          },
+        ],
+      },
+      {
+        id: "i-2",
+        threadId: "t-blocks",
+        turnId: "turn-b",
+        ordinal: 2,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "",
+        blocks: [
+          {
+            type: "vendor.chart",
+            version: 1,
+            payload: {},
+            fallbackText: "纯结构化块摘要",
+          },
+        ],
+      },
+    ],
+    tasks: [],
+  });
+  assert.ok(md.includes("## Codex gpt-6.3-astra\n\n正文摘要\n\n内存基线：59 MB\n\n未知块降级文本"));
+  assert.ok(md.includes("## Codex gpt-6.3-astra\n\n纯结构化块摘要"));
+});

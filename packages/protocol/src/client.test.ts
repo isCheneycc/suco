@@ -61,10 +61,31 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
       RpcMethods["files.read"].result.parse({ notModified: true }),
     );
     assert.deepEqual(parseRpcResult("git.status", null), RpcMethods["git.status"].result.parse(null));
+    const searchSample = {
+      hits: [
+        {
+          itemId: "i1",
+          ordinal: 7,
+          kind: "assistant_message",
+          snippet: "hello world",
+          match: { start: 0, length: 5 },
+          createdAt: 1000,
+        },
+      ],
+      hasMore: false,
+    };
+    assert.deepEqual(
+      parseRpcResult("thread.search", searchSample),
+      RpcMethods["thread.search"].result.parse(searchSample),
+    );
 
     assert.throws(() => parseRpcResult("files.read", { notModified: true, extra: 1 }), z.ZodError);
     assert.throws(() => parseRpcResult("orchestration.dispatch", { duplicate: "no" }), z.ZodError);
     assert.throws(() => parseRpcResult("thread.history", { threadId: "t1" }), z.ZodError);
+    assert.throws(
+      () => parseRpcResult("thread.search", { hits: [{ itemId: "i1", ordinal: 0 }], hasMore: false }),
+      z.ZodError,
+    );
   });
 
   test("parseHostMessage matches HostMessage.parse across variants, defaults, refinements, and errors", () => {
@@ -74,7 +95,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
         mode: "hosted",
         environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
         hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-        protocolVersion: 43,
+        protocolVersion: 44,
         hostPid: 1234,
         capabilities: {
           mode: "hosted",
@@ -117,7 +138,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
       mode: "hosted",
       environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
       hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-      protocolVersion: 43,
+      protocolVersion: 44,
       hostPid: 1234,
       capabilities: {
         mode: "daemon",

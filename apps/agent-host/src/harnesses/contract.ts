@@ -3,6 +3,7 @@ import type { DetectionResult } from "./detection.ts";
 import type {
   AssistantMessagePhase,
   ChecklistStep,
+  ContentBlockEnvelope,
   Effort,
   EffortSource,
   McpLoginStart,
@@ -533,7 +534,14 @@ export type HarnessEvent =
       anchor?: string | null;
     }
   | { type: "message.delta"; turnId: string; itemId: string; text: string; phase?: AssistantMessagePhase }
-  | { type: "message.completed"; turnId: string; itemId: string; text: string; phase?: AssistantMessagePhase }
+  | {
+      type: "message.completed";
+      turnId: string;
+      itemId: string;
+      text: string;
+      phase?: AssistantMessagePhase;
+      blocks?: ContentBlockEnvelope[];
+    }
   | { type: "reasoning.delta"; turnId: string; itemId: string; text: string }
   | { type: "reasoning.completed"; turnId: string; itemId: string; text: string }
   | { type: "tool.started"; turnId: string; itemId: string; tool: ToolCall }

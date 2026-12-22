@@ -654,6 +654,129 @@ describe("session manager", () => {
     );
   });
 
+  test("R2-M1: message.completed forwards structured blocks on direct, blocks-only, and steer-split completion paths", async () => {
+    const h = await setup();
+    await h.send("m1");
+    const turnId = h.session().turnId!;
+    const steer = async (id: string) => {
+      h.run({ type: "thread.sendMessage", threadId: "t1", messageId: id, text: id, steer: true });
+      await h.sessions.idle();
+      h.session().emit({ type: "input.steered", turnId, inputId: id });
+      await h.sessions.idle();
+    };
+
+    const uiBlock = {
+      type: "suco.ui",
+      version: 1,
+      payload: { root: { type: "text", content: "Widget" } },
+      fallbackText: "Widget fallback",
+    };
+    const unknownBlock = {
+      type: "vendor.future_card",
+      version: 3,
+      payload: { opaque: true },
+      fallbackText: "Future card fallback",
+    };
+
+    // 1. Direct message.completed with text + blocks (including unknown block type and lone surrogate sanitization).
+    h.session().emit({
+      type: "message.completed",
+      turnId,
+      itemId: "b-direct",
+      text: "Summary",
+      blocks: [uiBlock, { ...unknownBlock, fallbackText: "Bad \uD800 fallback" }],
+    });
+
+    // 2. Blocks-only message (text === "" and blocks.length > 0, no prior delta) must not be dropped.
+    h.session().emit({
+      type: "message.completed",
+      turnId,
+      itemId: "b-only",
+      text: "",
+      blocks: [unknownBlock],
+    });
+
+    // 3. Steer-split message completing with empty post-steer text and blocks must record the tail segment with blocks.
+    h.session().emit({ type: "message.delta", turnId, itemId: "b-steer", text: "Before steer" });
+    await steer("m2");
+    h.session().emit({
+      type: "message.completed",
+      turnId,
+      itemId: "b-steer",
+      text: "Before steer",
+      phase: "final",
+      blocks: [uiBlock],
+    });
+    await h.sessions.idle();
+
+    const replies = h
+      .items()
+      .filter((i): i is Extract<typeof i, { kind: "assistant_message" }> => i.kind === "assistant_message");
+    assert.deepEqual(
+      replies.map((r) => ({ text: r.text, phase: r.phase, blocks: r.blocks })),
+      [
+        {
+          text: "Summary",
+          phase: undefined,
+          blocks: [uiBlock, { ...unknownBlock, fallbackText: "Bad \uFFFD fallback" }],
+        },
+        {
+          text: "",
+          phase: undefined,
+          blocks: [unknownBlock],
+        },
+        {
+          text: "Before steer",
+          phase: "final",
+          blocks: undefined,
+        },
+        {
+          text: "",
+          phase: "final",
+          blocks: [uiBlock],
+        },
+      ],
+    );
+
+    // 4. R3-S1 + R4-M1 + R4-S1: deeply nested (6,000 levels) or circular payloads drop safely without RangeError,
+    //    `__proto__` own keys stay intact as own properties (never stripped or mutating prototype), and 64 KiB
+    //    boundary arrays (32,767 zeros) pass while sibling valid blocks survive.
+    let deep: unknown = 1;
+    for (let i = 0; i < 6_000; i++) deep = [deep];
+    const cyclic: unknown[] = [];
+    cyclic.push(cyclic);
+    const protoPayload = JSON.parse('{"__proto__":{"x":1},"ok":true}') as unknown;
+    const maxLegalZeros = Array.from({ length: 32_767 }, () => 0);
+    h.session().emit({
+      type: "message.completed",
+      turnId,
+      itemId: "b-malicious",
+      text: "Safe sibling",
+      blocks: [
+        { type: "vendor.deep", version: 1, payload: deep, fallbackText: "too deep" },
+        { type: "vendor.cycle", version: 1, payload: cyclic, fallbackText: "cyclic" },
+        { type: "vendor.proto", version: 1, payload: protoPayload, fallbackText: "proto preserved" },
+        { type: "vendor.max64k", version: 1, payload: maxLegalZeros, fallbackText: "64k legal" },
+        uiBlock,
+      ],
+    });
+    await h.sessions.idle();
+    const safeReply = h
+      .items()
+      .find(
+        (i): i is Extract<typeof i, { kind: "assistant_message" }> =>
+          i.kind === "assistant_message" && i.text === "Safe sibling",
+      );
+    assert.ok(safeReply?.blocks);
+    assert.equal(safeReply.blocks.length, 3);
+    assert.equal(safeReply.blocks[0]?.type, "vendor.proto");
+    assert.equal(Object.hasOwn(safeReply.blocks[0]?.payload as object, "__proto__"), true);
+    assert.equal(Object.getPrototypeOf(safeReply.blocks[0]?.payload), Object.prototype);
+    assert.equal(safeReply.blocks[1]?.type, "vendor.max64k");
+    assert.equal((safeReply.blocks[1]!.payload as number[]).length, 32_767);
+    assert.deepEqual(safeReply.blocks[2], uiBlock);
+  });
+
   test("streaming message.delta phase propagates to live.delta, liveState snapshot, and empty placeholder item", async () => {
     const h = await setup();
     await h.send("m1");

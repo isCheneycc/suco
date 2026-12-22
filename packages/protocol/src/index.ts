@@ -3,6 +3,7 @@
 export * from "./assets.ts";
 export * from "./auth.ts";
 export * from "./changes.ts";
+export * from "./contentBlocks.ts";
 export * from "./conversation.ts";
 export * from "./effort.ts";
 export * from "./host.ts";

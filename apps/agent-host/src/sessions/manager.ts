@@ -8,6 +8,8 @@ import { fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutId
 import { isDeepStrictEqual } from "node:util";
 import {
   type AssistantMessagePhase,
+  CONTENT_BLOCKS_MAX_PER_MESSAGE,
+  type ContentBlockEnvelope,
   type Effort,
   type EffortSource,
   HOST_STOP_REASONS,
@@ -29,6 +31,7 @@ import {
   type McpServer,
   type ModelSelection,
   type OrchestrationEvent,
+  parseContentBlockEnvelope,
   type PermissionMode,
   type Plugin,
   type ProviderId,
@@ -2534,12 +2537,15 @@ export class SessionManager {
         return this.#delta(state, event.turnId, event.itemId, "reasoning", event.text);
       case "tool.output.delta":
         return this.#delta(state, event.turnId, event.itemId, "tool_output", event.text);
-      case "message.completed":
+      case "message.completed": {
+        const blocks = capBlocks(event.blocks);
         return this.#record(state, event.turnId, event.itemId, {
           kind: "assistant_message",
           text: capText(event.text),
           ...(event.phase ? { phase: event.phase } : {}),
+          ...(blocks ? { blocks } : {}),
         });
+      }
       case "reasoning.completed":
         return this.#record(state, event.turnId, event.itemId, {
           kind: "reasoning",
@@ -2821,6 +2827,7 @@ export class SessionManager {
       const live = state.live.get(segment.itemId);
       state.live.delete(segment.itemId);
       const phase = content.kind === "assistant_message" ? content.phase : undefined;
+      const blocks = content.kind === "assistant_message" ? content.blocks : undefined;
       if (phase) {
         for (const prevId of segment.recordedIds) {
           const prev = this.#orchestrator.readModel.item(prevId);
@@ -2830,20 +2837,30 @@ export class SessionManager {
               threadId: state.threadId,
               turnId,
               itemId: prevId,
-              content: { kind: "assistant_message", text: prev.text, phase },
+              content: {
+                kind: "assistant_message",
+                text: prev.text,
+                phase,
+                ...(prev.blocks ? { blocks: prev.blocks } : {}),
+              },
             });
           }
         }
       }
-      if (!live && !this.#orchestrator.readModel.item(segment.itemId)) return;
+      if (!live && !blocks?.length && !this.#orchestrator.readModel.item(segment.itemId)) return;
       this.#dispatch({
         type: "item.record",
         threadId: state.threadId,
         turnId,
         itemId: segment.itemId,
         content:
-          content.kind === "assistant_message" && phase
-            ? { kind: "assistant_message", text: live ? streamedText(live) : "", phase }
+          content.kind === "assistant_message"
+            ? {
+                kind: "assistant_message",
+                text: live ? streamedText(live) : "",
+                ...(phase ? { phase } : {}),
+                ...(blocks ? { blocks } : {}),
+              }
             : { kind: content.kind, text: live ? streamedText(live) : "" },
       });
       return;
@@ -3470,6 +3487,71 @@ function capTool(tool: ToolCall): ToolCall {
     default:
       return tool;
   }
+}
+
+const CAP_BLOCK_MAX_DEPTH = 33; // 1 for ContentBlockEnvelope root + 32 for protocol payload depth limit
+// 32,768 covers a legal 64 KiB compact JSON array (`[0,0,...]`), plus 4 nodes for envelope root/type/version/fallbackText.
+const CAP_BLOCK_MAX_NODES = 32_768 + 4;
+
+function capBlocks(raw: readonly ContentBlockEnvelope[] | undefined): ContentBlockEnvelope[] | undefined {
+  if (!raw || raw.length === 0) return undefined;
+  const out: ContentBlockEnvelope[] = [];
+  for (const entry of raw) {
+    if (out.length >= CONTENT_BLOCKS_MAX_PER_MESSAGE) break;
+    const sanitized = wellFormedBounded(entry, CAP_BLOCK_MAX_DEPTH, CAP_BLOCK_MAX_NODES);
+    if (!sanitized.ok) continue;
+    const normalized = parseContentBlockEnvelope(sanitized.value);
+    if (normalized) out.push(normalized);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Bounded, cycle-safe lone-surrogate sanitizer for untrusted structured block envelopes (R3-S1).
+ * Prevents stack overflow or huge allocations before protocol validation runs.
+ */
+function wellFormedBounded(
+  root: unknown,
+  maxDepth: number,
+  maxNodes: number,
+): { ok: true; value: unknown } | { ok: false } {
+  const seen = new Set<object>();
+  let visited = 0;
+
+  const visit = (value: unknown, depth: number): { ok: true; value: unknown } | { ok: false } => {
+    if (++visited > maxNodes) return { ok: false };
+    if (typeof value === "string") return { ok: true, value: toWellFormedText(value) };
+    if (value === null || typeof value !== "object") return { ok: true, value };
+    if (depth > maxDepth || seen.has(value)) return { ok: false };
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        const copy: unknown[] = [];
+        for (let i = 0; i < value.length; i++) {
+          const item = visit(value[i], depth + 1);
+          if (!item.ok) return item;
+          copy.push(item.value);
+        }
+        return { ok: true, value: copy };
+      }
+      const copy: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) {
+        const item = visit(v, depth + 1);
+        if (!item.ok) return item;
+        Object.defineProperty(copy, toWellFormedText(k), {
+          value: item.value,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return { ok: true, value: copy };
+    } finally {
+      seen.delete(value);
+    }
+  };
+
+  return visit(root, 0);
 }
 
 /** Provider text is stored as is, except lone surrogates (SQLite would rewrite them, S-R1-7). */

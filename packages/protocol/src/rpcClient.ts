@@ -62,6 +62,9 @@ export const UNDO_PREVIEW_MAX_FILES = 1000;
 export const THREAD_SEARCH_QUERY_MAX = 200;
 export const THREAD_SEARCH_MAX_RESULTS = 50;
 export const THREAD_SEARCH_DEFAULT_RESULTS = 20;
+/** `thread.search` (in-thread ⌘F): how many hits one response carries at most and by default. */
+export const IN_THREAD_SEARCH_MAX_RESULTS = 200;
+export const IN_THREAD_SEARCH_DEFAULT_RESULTS = 50;
 /** The most of a message a hit shows around its match, an ellipsis at a cut end included. */
 export const THREAD_SEARCH_SNIPPET_MAX = 200;
 
@@ -210,6 +213,19 @@ const buildMessageSearchHitSchema = () =>
 export const getMessageSearchHitSchema = lazy(buildMessageSearchHitSchema);
 export type MessageSearchHit = z.infer<ReturnType<typeof buildMessageSearchHitSchema>>;
 
+const buildThreadSearchHitSchema = () =>
+  z.object({
+    itemId: Id,
+    ordinal: z.number().int().positive(),
+    kind: z.enum(["user_message", "assistant_message"]),
+    snippet: z.string(),
+    match: z.object({ start: z.number().int().nonnegative(), length: z.number().int().positive() }).nullable(),
+    createdAt: Timestamp,
+  });
+/** One matching message inside a single conversation (`thread.search`, ⌘F), newest ordinal first. */
+export const getThreadSearchHitSchema = lazy(buildThreadSearchHitSchema);
+export type ThreadSearchHit = z.infer<ReturnType<typeof buildThreadSearchHitSchema>>;
+
 const buildFileUndoSchema = () => z.object({ path: z.string(), action: z.enum(["restore", "remove"]) });
 /** What undoing a turn does to one file: put back its earlier content, or remove a file it added. */
 export const getFileUndoSchema = lazy(buildFileUndoSchema);
@@ -280,6 +296,7 @@ export const rpcResultFactories = {
       restart: z.object({ provider: ProviderId, othersRunning: z.number().int().nonnegative() }).nullable(),
     }),
   "thread.history": () => getViewHistorySchema(),
+  "thread.search": () => z.object({ hits: z.array(getThreadSearchHitSchema()), hasMore: z.boolean() }),
   "turn.forceStop": () =>
     z.discriminatedUnion("outcome", [
       z.object({ outcome: z.literal("stopped") }),

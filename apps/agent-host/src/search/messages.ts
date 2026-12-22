@@ -3,14 +3,19 @@
 // escaped, the values bound); the text as shown is then checked here, so a hidden marker (`{suco-model:…}`,
 // `[suco-thread:…]`) or a message the conversation does not show never matches.
 import {
+  type ContentBlockEnvelope,
   cutText,
+  IN_THREAD_SEARCH_DEFAULT_RESULTS,
+  isContentBlockEnvelope,
   MessageResources,
   resourceName,
   type MessageSearchHit,
   shownText,
   THREAD_SEARCH_DEFAULT_RESULTS,
   THREAD_SEARCH_SNIPPET_MAX,
+  type ThreadSearchHit,
 } from "@suco/protocol";
+import { projectAssistantSearchText } from "@suco/shared";
 import type { Database } from "../storage/db.ts";
 import { isItemsFtsReady } from "./ftsBackfill.ts";
 
@@ -178,6 +183,189 @@ export function searchMessages(
       itemId: row.id,
       ordinal: row.ordinal,
       kind: row.kind as MessageSearchHit["kind"],
+      ...found,
+      createdAt: row.created_at,
+    });
+  }
+  return { hits, hasMore };
+}
+
+export interface ThreadMessageSearchOptions {
+  beforeOrdinal?: number;
+  limit?: number;
+}
+
+export interface ThreadSearchCandidateQuery {
+  readonly mode: "fts" | "short_non_ascii" | "short_ascii";
+  readonly sql: string;
+  readonly params: readonly (string | number)[];
+}
+
+interface CandidateRow {
+  ord: number;
+  rid: number;
+}
+
+interface HydratedThreadItemRow {
+  id: string;
+  ordinal: number;
+  kind: string;
+  content: string;
+  created_at: number;
+}
+
+function hasNonAscii(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Projects one item's initially visible text for single-thread `⌘F` search (`thread.search`):
+ * assistant messages go through the shared `projectAssistantSearchText` (replacing `suco-ui` fences with
+ * compiled visible text and appending `blocks` search/fallback text); user messages reuse `shownMessageText`.
+ */
+export function shownThreadMessageText(kind: string, content: unknown): string | null {
+  if (typeof content !== "object" || content === null) return null;
+  if (kind === "assistant_message") {
+    const c = content as Record<string, unknown>;
+    const rawText = typeof c.text === "string" ? c.text : "";
+    const blocks = Array.isArray(c.blocks)
+      ? (c.blocks.filter((entry) => isContentBlockEnvelope(entry)) as ContentBlockEnvelope[])
+      : undefined;
+    if (rawText === "" && (!blocks || blocks.length === 0)) return null;
+    return projectAssistantSearchText(shownText(rawText, []), blocks);
+  }
+  return shownMessageText(kind, content);
+}
+
+/**
+ * Builds the Stage-1 lightweight `(ord, rid)` candidate query for `thread.search`:
+ * - Always binds `i.thread_id = ?` and `i.ordinal < ?` before any union or sort (never materializes global FTS rows).
+ * - Projects ONLY `(i.ordinal AS ord, i.rowid AS rid)` so no large `i.content` payload ever enters a temp B-tree.
+ * - Includes thread-scoped supplemental candidates (hidden markers, `suco-ui` fences, and structured `blocks`)
+ *   so interpolated UI titles and block `fallbackText` are always found.
+ */
+export function buildThreadSearchCandidateQuery(
+  threadId: string,
+  before: number,
+  terms: readonly string[],
+  ftsReady: boolean,
+): ThreadSearchCandidateQuery {
+  const ftsTerms = terms.filter((t) => codePointCount(t) >= FTS_TRIGRAM_MIN_CODEPOINTS);
+  const supplementalPredicate = `(
+      instr(i.content, '{suco-model') > 0
+      OR instr(i.content, '[suco-thread:') > 0
+      OR (i.kind = 'assistant_message' AND (i.content LIKE '%suco-ui%' OR instr(i.content, '"blocks"') > 0))
+    )`;
+
+  if (ftsTerms.length > 0 && ftsReady) {
+    const matchExpr = ftsTerms.map(ftsPhrase).join(" AND ");
+    return {
+      mode: "fts",
+      sql: `SELECT i.ordinal AS ord, i.rowid AS rid
+            FROM items_fts
+            CROSS JOIN items i ON i.rowid = items_fts.rowid
+            WHERE items_fts MATCH ?
+              AND i.thread_id = ?
+              AND i.ordinal < ?
+              AND i.kind IN ('user_message', 'assistant_message')
+            UNION
+            SELECT i.ordinal AS ord, i.rowid AS rid
+            FROM items i
+            WHERE i.thread_id = ?
+              AND i.ordinal < ?
+              AND i.kind IN ('user_message', 'assistant_message')
+              AND ${supplementalPredicate}
+            ORDER BY ord DESC`,
+      params: [matchExpr, threadId, before, threadId, before],
+    };
+  }
+
+  // SQLite LIKE is ASCII case-insensitive only (`'ÉCOLE' LIKE '%é%'` is false), so non-ASCII short/fallback
+  // queries stream the thread's `(thread_id, ordinal DESC)` index slice and let JS `toLowerCase()` match accurately.
+  if (terms.some(hasNonAscii)) {
+    return {
+      mode: "short_non_ascii",
+      sql: `SELECT i.ordinal AS ord, i.rowid AS rid
+            FROM items i
+            WHERE i.thread_id = ?
+              AND i.ordinal < ?
+              AND i.kind IN ('user_message', 'assistant_message')
+            ORDER BY i.ordinal DESC`,
+      params: [threadId, before],
+    };
+  }
+
+  const like = terms.map(() => "json_extract(i.content, '$.text') LIKE ? ESCAPE '\\'").join(" AND ");
+  return {
+    mode: "short_ascii",
+    sql: `SELECT i.ordinal AS ord, i.rowid AS rid
+          FROM items i
+          WHERE i.thread_id = ?
+            AND i.ordinal < ?
+            AND i.kind IN ('user_message', 'assistant_message')
+            AND ((${like}) OR json_array_length(i.content, '$.resources') > 0 OR ${supplementalPredicate})
+          ORDER BY i.ordinal DESC`,
+    params: [threadId, before, ...terms.map((t) => `%${likeLiteral(t)}%`)],
+  };
+}
+
+/**
+ * Single-conversation messages matching `query` (in-thread ⌘F), newest ordinal first (`ORDER BY ordinal DESC`),
+ * at most `limit`; `hasMore` when older matching messages remain.
+ * Two-stage execution:
+ * 1. Lightweight thread-scoped `(ord, rid)` candidate stream (`ORDER BY ord DESC`, never sorting `i.content`).
+ * 2. Primary-key `WHERE rowid = ?` hydration + shared visible projection, stopping immediately once `limit + 1`
+ *    true hits are found.
+ * Searches all thread origins (including side chats, child threads, and archived threads).
+ * Note: rolled-back turns/items are physically deleted from `items` and `items_fts` by the projector while
+ * `threads.ordinal_floor` only prevents reusing discarded ordinals for future writes, so pre-rollback surviving
+ * items (`ordinal < ordinal_floor`) remain searchable and rolled-back items never reappear.
+ */
+export function searchThreadMessages(
+  db: Database,
+  threadId: string,
+  query: string,
+  options: ThreadMessageSearchOptions = {},
+): { hits: ThreadSearchHit[]; hasMore: boolean } {
+  const limit = options.limit ?? IN_THREAD_SEARCH_DEFAULT_RESULTS;
+  const before = options.beforeOrdinal ?? Number.MAX_SAFE_INTEGER;
+  const terms = [...new Set(flatten(query).split(" "))].filter((t) => t !== "").slice(0, MAX_SEARCH_TERMS);
+  if (terms.length === 0) return { hits: [], hasMore: false };
+
+  if (db.prepare("SELECT 1 FROM threads WHERE id = ?").get(threadId) === undefined) {
+    return { hits: [], hasMore: false };
+  }
+
+  const candidateQuery = buildThreadSearchCandidateQuery(threadId, before, terms, isItemsFtsReady(db));
+  const candidateRows = db.prepare(candidateQuery.sql).iterate(...candidateQuery.params);
+  const fetchByRowid = db.prepare("SELECT id, ordinal, kind, content, created_at FROM items WHERE rowid = ?");
+
+  const hits: ThreadSearchHit[] = [];
+  let hasMore = false;
+  for (const rawCandidate of candidateRows) {
+    const candidate = rawCandidate as unknown as CandidateRow;
+    const row = fetchByRowid.get(candidate.rid) as HydratedThreadItemRow | undefined;
+    if (!row) continue;
+    let content: unknown;
+    try {
+      content = JSON.parse(row.content);
+    } catch {
+      continue;
+    }
+    const shown = shownThreadMessageText(row.kind, content);
+    const found = shown === null ? null : snippetOf(shown, query);
+    if (!found) continue;
+    if (hits.length === limit) {
+      hasMore = true;
+      break;
+    }
+    hits.push({
+      itemId: row.id,
+      ordinal: row.ordinal,
+      kind: row.kind as ThreadSearchHit["kind"],
       ...found,
       createdAt: row.created_at,
     });
