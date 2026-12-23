@@ -19,6 +19,7 @@ import {
   getGenUiReference,
   supportsGenerativeUiProvider,
 } from "./uiPrompt.ts";
+import { estimateTokens } from "../sessions/handoff.ts";
 
 function extractSucoUiFences(markdown: string): string[] {
   const blocks: string[] = [];
@@ -76,10 +77,14 @@ describe("Generative UI prompt & reference documentation", () => {
     assert.equal(supportsGenerativeUiProvider("gemini"), false);
   });
 
-  test("buildGenUiInstructions stays compact (~350-450 tokens), positive, and covers core nodes & reference pointer", () => {
+  test("buildGenUiInstructions stays compact (~500-680 tokens), positive, and documents exact fields, style tokens, and reference reminder", () => {
     const text = buildGenUiInstructions();
-    // Concise ~350-450 token budget (~1350-1900 chars).
-    assert.ok(text.length >= 1200 && text.length <= 1900, `unexpected instructions length: ${text.length} chars`);
+    const estTokens = estimateTokens(text);
+    // Concise ~500-680 token budget (~2000-2750 chars).
+    assert.ok(
+      estTokens >= 500 && estTokens <= 680,
+      `unexpected instructions token estimate: ${estTokens} (${text.length} chars)`,
+    );
     assert.match(text, /first-class communication medium alongside Markdown/i);
     assert.match(text, /cognitive effort/i);
     assert.match(text, /publish_artifact/);
@@ -111,6 +116,22 @@ describe("Generative UI prompt & reference documentation", () => {
     ]) {
       assert.ok(text.includes(`\`${nodeType}\``), `instructions should mention node type ${nodeType}`);
     }
+    // Explicit high-frequency field names & valid style tokens to eliminate 0-tool guessing errors.
+    for (const snippet of [
+      'content:"..."',
+      'label:"..."',
+      'value:"..."',
+      'text:"..."',
+      '"none"|"sm"|"md"|"lg"|"xl"|"full"',
+      '"none"|"sm"|"md"|"lg"',
+      "`borderWidth`(`0|1|2`)",
+      "edges:[{from,to,label?}]",
+      'action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}',
+      'reject CSS named colors like `"red"`',
+      "validates on the first try",
+    ]) {
+      assert.ok(text.includes(snippet), `instructions should include ${snippet}`);
+    }
   });
 
   test("getGenUiReference covers every topic, defaults to overview, and documents exact compiler constraints", () => {
@@ -120,9 +141,9 @@ describe("Generative UI prompt & reference documentation", () => {
       assert.ok(ref.length > 200, `topic ${topic} should have substantive reference text`);
     }
 
-    // S7.1: metric.value explicitly documented as string/template (bare numbers rejected).
+    // S7.1: metric.value recommends formatted string/template while noting finite numbers are normalized.
     const layoutRef = getGenUiReference("layout");
-    assert.match(layoutRef, /metric.*value: string.*bare numbers are rejected/i);
+    assert.match(layoutRef, /metric.*value: string.*prefer a formatted string or "\{\{expr\}\}" template/i);
 
     // S7.2: charts and flowchart color guidance explicitly lists supported formats and rejects CSS named colors.
     const chartsRef = getGenUiReference("charts");

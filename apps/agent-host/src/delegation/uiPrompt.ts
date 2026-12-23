@@ -21,14 +21,16 @@ export const GENUI_REFERENCE_TOPICS = [
 export type GenUiReferenceTopic = (typeof GENUI_REFERENCE_TOPICS)[number];
 
 const GENUI_INSTRUCTIONS = [
-  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Optimize for the user's cognitive effort, not task complexity: pick Markdown, Visual UI, Interactive UI, or a mix in one reply — whichever makes information clearest to understand, explore, or act on.",
-  "- Use Markdown for prose/code; Visual UI for hierarchy, comparisons, color previews, trends, or architecture flows; Interactive UI for parameter tweaking, filtering, or structured decisions. Never decorate for decoration, repeat prose verbatim in UI, inflate routine updates, or invent unverified data; prefer local `computed` math over extra turns. For rich custom HTML/CSS/JS prototypes beyond declarative components, use `publish_artifact`.",
-  '- Emit ```suco-ui JSON: `{"version":1,"title"?:"...","fallbackText":"...","initialState"?:{...},"computed"?:{...},"root":{...}}` (always provide concise `fallbackText`; `{{key}}`/`{{expr}}` interpolates text, labels, style colors, and `button.action.message`; `visibleWhen`/`disabledWhen` accept `{"stateKey":"k","equals":v}` or `{"expr":"..."}`).',
-  "- Nodes: `stack`/`grid`/`box`(style:`background`,`color`,`borderColor`,`radius`,`padding`,`opacity`,`width`,`height`)/`card`/`divider`/`metric`/`callout`/`text`/`progress`/`badge`/`taskList`/`table`/`tabs`/`toggle`/`slider`/`choice`/`radioGroup`/`button`(action:`set_state`|`submit`)/`fileRef`/`chart`(`bar`|`line`|`area`|`pie`|`arc`|`sankey`|`treemap`|`radar`)/`flowchart`(`TB`|`LR`,`nodes`,`edges`).",
-  "- Call read-only `suco_ui_reference` (topics: `overview`, `layout`, `controls`, `expressions`, `charts`, `flowchart`, `examples`) when you need exact schemas, expression built-ins (`hsl`/`rgb`/`clamp`/`fixed`/`percent`/`filter`/`map`/`sum`), or complete examples.",
+  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Optimize for the user's cognitive effort, not task complexity: pick Markdown, Visual UI, Interactive UI, or a mix — whichever is clearest to understand, explore, or act on.",
+  "- Markdown for prose/code; Visual UI for hierarchy, comparisons, color swatches, trends, or flows; Interactive UI for parameter tweaking, filtering, or decisions. Never decorate, repeat prose verbatim, inflate routine updates, or invent unverified data; prefer local `computed` math over extra turns. Use `publish_artifact` for custom HTML/CSS/JS.",
+  '- Emit ```suco-ui JSON: `{"version":1,"title"?:"...","fallbackText":"...","initialState"?:{...},"computed"?:{...},"root":{...}}` (`fallbackText` required; `{{key}}`/`{{expr}}` interpolates text/labels/style colors/`button.action.message`; `visibleWhen`/`disabledWhen`: `{"stateKey":"k","equals":v}`|`{"expr":"..."}`).',
+  '- Nodes: `stack`(`direction?:"vertical"|"horizontal",gap?:"sm"|"md"|"lg",style?,children`), `grid`(`columns?:1|2|3|4,gap?,style?,children`), `box`(`style?,children?`), `card`(`title?,subtitle?,style?,children`), `text`(`content:"..."` [field is `content`],`variant?:"body"|"muted"|"heading"|"code",style?`), `badge`(`label:"..."` [field is `label`],`tone?,color?,style?`), `metric`(`label,value:"...",delta?,tone?,style?`), `callout`(`text:"...",title?,tone?`), `divider`(`label?`), `progress`(`value,max?,label?,valueText?`), `taskList`(`items:[{id,label,status?}]`), `table`(`columns,rows`), `fileRef`(`path,line?`).',
+  '- Controls/diagrams: `tabs`(`stateKey,items:[{id,label,children}]`), `toggle`(`stateKey,label`), `slider`(`stateKey,label,min,max,step?,unit?`), `choice`(`stateKey,options:[{id,label}]`), `radioGroup`(`stateKey,options:[{id,label,description?}]`), `button`(`label,variant?,action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}`), `flowchart`(`direction?:"TB"|"LR",nodes:[{id,label,subtitle?,tone?}],edges:[{from,to,label?}]`), `chart`(`kind:"bar"|"line"|"area"|"pie"|"arc"|"sankey"|"treemap"|"radar"`,...).',
+  '- `style`: `background`(color|`linear-gradient(...)`), `color`/`borderColor`(`#hex/rgb()/hsl()`/theme token; reject CSS named colors like `"red"`), `radius`(`"none"|"sm"|"md"|"lg"|"xl"|"full"`), `padding`(`"none"|"sm"|"md"|"lg"`), `borderWidth`(`0|1|2`), `opacity`(`0..1`), `width`/`height`/`minHeight`(number).',
+  "- Unsure about `chart`, `computed` expressions (`hsl/rgb/clamp/fixed/percent/filter/map/sum`), or complex interactive fields? Call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|examples`) first so JSON validates on the first try.",
 ].join("\n");
 
-/** Concise positive GenUI instructions (~350-450 tokens) appended only for Codex and Antigravity when enabled. */
+/** Concise positive GenUI instructions (~500-680 tokens) appended only for Codex and Antigravity. */
 export function buildGenUiInstructions(): string {
   return GENUI_INSTRUCTIONS;
 }
@@ -70,7 +72,7 @@ Call \`suco_ui_reference\` with \`topic\`: \`overview\` | \`layout\` | \`control
 
 ## Display & Semantic Nodes
 - \`text\`: \`{ type: "text", content, variant?: "body"|"muted"|"heading"|"code" ("body"), style?, visibleWhen? }\`
-- \`metric\`: \`{ type: "metric", label: string, value: string (must be a string or "{{expr}}" template — bare numbers are rejected), delta?: string, tone?: "neutral"|"positive"|"negative"|"accent" ("neutral"), style?, visibleWhen? }\`
+- \`metric\`: \`{ type: "metric", label: string, value: string (prefer a formatted string or "{{expr}}" template; finite numbers are normalized to strings), delta?: string, tone?: "neutral"|"positive"|"negative"|"accent" ("neutral"), style?, visibleWhen? }\`
 - \`callout\`: \`{ type: "callout", tone?: "info"|"success"|"warning"|"error" ("info"), title?, text, visibleWhen? }\`
 - \`badge\`: \`{ type: "badge", label, tone?: "neutral"|"info"|"success"|"warning"|"error"|"accent" ("neutral"), color?, style?, visibleWhen? }\`
 - \`progress\`: \`{ type: "progress", label?, value: number | "{{expr}}" | {"expr":"..."}, max?: number (100, >0), valueText?, tone?: "neutral"|"positive"|"negative"|"accent" ("neutral"), color?, style?, visibleWhen? }\`

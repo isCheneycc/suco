@@ -1655,6 +1655,39 @@ function compileNumericSpec(
   fail(reason);
 }
 
+const UI_STYLE_MAX_NUMERIC_RADIUS = 9999;
+const UI_STYLE_MAX_NUMERIC_PADDING = 128;
+
+function normalizeStyleRadius(raw: unknown): UiStyleRadius {
+  if (typeof raw === "string") {
+    if (STYLE_RADII.has(raw as UiStyleRadius)) return raw as UiStyleRadius;
+    fail("invalid_style_radius");
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= UI_STYLE_MAX_NUMERIC_RADIUS) {
+    if (raw === 0) return "none";
+    if (raw <= 4) return "sm";
+    if (raw <= 8) return "md";
+    if (raw <= 12) return "lg";
+    if (raw <= 20) return "xl";
+    return "full";
+  }
+  fail("invalid_style_radius");
+}
+
+function normalizeStylePadding(raw: unknown): UiStylePadding {
+  if (typeof raw === "string") {
+    if (STYLE_PADDINGS.has(raw as UiStylePadding)) return raw as UiStylePadding;
+    fail("invalid_style_padding");
+  }
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0 && raw <= UI_STYLE_MAX_NUMERIC_PADDING) {
+    if (raw === 0) return "none";
+    if (raw <= 6) return "sm";
+    if (raw <= 12) return "md";
+    return "lg";
+  }
+  fail("invalid_style_padding");
+}
+
 function compileStyleOverride(raw: unknown): UiStyleOverride | undefined {
   if (raw === undefined) return undefined;
   if (!isPlainObject(raw) || hasForbiddenOwnKey(raw)) fail("invalid_style");
@@ -1700,18 +1733,12 @@ function compileStyleOverride(raw: unknown): UiStyleOverride | undefined {
   }
   const rawRadius = own(raw, "radius");
   if (rawRadius !== undefined) {
-    if (typeof rawRadius !== "string" || !STYLE_RADII.has(rawRadius as UiStyleRadius)) {
-      fail("invalid_style_radius");
-    }
-    out.radius = rawRadius as UiStyleRadius;
+    out.radius = normalizeStyleRadius(rawRadius);
     hasAny = true;
   }
   const rawPadding = own(raw, "padding");
   if (rawPadding !== undefined) {
-    if (typeof rawPadding !== "string" || !STYLE_PADDINGS.has(rawPadding as UiStylePadding)) {
-      fail("invalid_style_padding");
-    }
-    out.padding = rawPadding as UiStylePadding;
+    out.padding = normalizeStylePadding(rawPadding);
     hasAny = true;
   }
   const rawOpacity = own(raw, "opacity");
@@ -2023,7 +2050,10 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
 
     case "metric": {
       const label = readString(own(raw, "label"), "invalid_metric_label", MAX_SHORT_TEXT_LENGTH);
-      const value = readString(own(raw, "value"), "invalid_metric_value", MAX_SHORT_TEXT_LENGTH, true);
+      const rawValue = own(raw, "value");
+      const normalizedValue =
+        typeof rawValue === "number" && Number.isFinite(rawValue) ? String(rawValue === 0 ? 0 : rawValue) : rawValue;
+      const value = readString(normalizedValue, "invalid_metric_value", MAX_SHORT_TEXT_LENGTH, true);
       const delta = readOptionalString(own(raw, "delta"), "invalid_metric_delta", MAX_SHORT_TEXT_LENGTH);
       const rawTone = own(raw, "tone");
       const tone: UiMetricTone = rawTone === undefined ? "neutral" : (rawTone as UiMetricTone);
@@ -2045,7 +2075,12 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       const tone: UiCalloutTone = rawTone === undefined ? "info" : (rawTone as UiCalloutTone);
       if (typeof tone !== "string" || !CALLOUT_TONES.has(tone)) fail("invalid_callout_tone");
       const title = readOptionalString(own(raw, "title"), "invalid_callout_title", MAX_SHORT_TEXT_LENGTH);
-      const text = readString(own(raw, "text"), "invalid_callout_text", MAX_TEXT_LENGTH);
+      const rawText = own(raw, "text");
+      const text = readString(
+        rawText !== undefined ? rawText : own(raw, "content"),
+        "invalid_callout_text",
+        MAX_TEXT_LENGTH,
+      );
       return {
         type: "callout",
         tone,
@@ -2056,7 +2091,13 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
     }
 
     case "text": {
-      const content = readString(own(raw, "content"), "invalid_text_content", MAX_TEXT_LENGTH, true);
+      const rawContent = own(raw, "content");
+      const content = readString(
+        rawContent !== undefined ? rawContent : own(raw, "text"),
+        "invalid_text_content",
+        MAX_TEXT_LENGTH,
+        true,
+      );
       const rawVariant = own(raw, "variant");
       const variant: UiTextVariant = rawVariant === undefined ? "body" : (rawVariant as UiTextVariant);
       if (typeof variant !== "string" || !TEXT_VARIANTS.has(variant)) fail("invalid_text_variant");
@@ -2097,7 +2138,12 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
     }
 
     case "badge": {
-      const label = readString(own(raw, "label"), "invalid_badge_label", MAX_SHORT_TEXT_LENGTH);
+      const rawLabel = own(raw, "label");
+      const label = readString(
+        rawLabel !== undefined ? rawLabel : own(raw, "text"),
+        "invalid_badge_label",
+        MAX_SHORT_TEXT_LENGTH,
+      );
       const rawTone = own(raw, "tone");
       const tone: UiSemanticTone = rawTone === undefined ? "neutral" : (rawTone as UiSemanticTone);
       if (typeof tone !== "string" || !SEMANTIC_TONES.has(tone)) fail("invalid_badge_tone");
@@ -2844,8 +2890,18 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         if (ctx.totalFlowchartEdges > UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES) fail("max_total_flowchart_edges_exceeded");
         for (const entry of rawEdges) {
           if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_flowchart_edge");
-          const from = readString(own(entry, "from"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
-          const to = readString(own(entry, "to"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
+          const rawFrom = own(entry, "from");
+          const rawTo = own(entry, "to");
+          const from = readString(
+            rawFrom !== undefined ? rawFrom : own(entry, "source"),
+            "invalid_flowchart_edge",
+            MAX_SHORT_TEXT_LENGTH,
+          );
+          const to = readString(
+            rawTo !== undefined ? rawTo : own(entry, "target"),
+            "invalid_flowchart_edge",
+            MAX_SHORT_TEXT_LENGTH,
+          );
           if (!seenIds.has(from) || !seenIds.has(to)) fail("invalid_flowchart_edge_ref");
           const label = readOptionalString(own(entry, "label"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
           const rawDashed = own(entry, "dashed");

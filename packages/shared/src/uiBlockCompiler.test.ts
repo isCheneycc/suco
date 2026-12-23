@@ -3183,4 +3183,291 @@ describe("uiBlockCompiler", () => {
     crafted.result.doc.root.children[1]!.action.actionId = "confirm";
     assert.equal(isValidPrecompiledUiEntry(crafted), false);
   });
+
+  test("Stage 4a: compileUiBlock normalizes unambiguous high-frequency model aliases into canonical IR while rejecting invalid inputs and keeping wire guard strict", () => {
+    // 1. text.text -> content, badge.text -> label, callout.content -> text, metric numeric value -> string,
+    // numeric style.radius/padding -> enum tokens, flowchart edge source/target -> from/to.
+    const normalizedInput = {
+      version: 1,
+      fallbackText: "Normalized alias summary",
+      initialState: { env: "prod" },
+      root: {
+        type: "stack",
+        style: { radius: 8, padding: 12 },
+        children: [
+          { type: "text", text: "Deploy {{env}}" },
+          { type: "badge", text: "Live {{env}}", style: { radius: 999, padding: 4 } },
+          { type: "callout", tone: "warning", title: "Notice", content: "Check {{env}} quota" },
+          { type: "metric", label: "Count", value: 42 },
+          { type: "metric", label: "Zero", value: -0 },
+          { type: "metric", label: "Delta", value: -12.5 },
+          {
+            type: "flowchart",
+            direction: "LR",
+            nodes: [
+              { id: "a", label: "API" },
+              { id: "b", label: "DB" },
+            ],
+            edges: [
+              { source: "a", target: "b", label: "write" },
+              { from: "b", target: "a", label: "ack" },
+              { source: "a", to: "b", label: "retry" },
+            ],
+          },
+        ],
+      },
+    };
+
+    const res = compileUiBlock(normalizedInput);
+    assert.equal(res.ok, true);
+    if (!res.ok || res.doc.root.type !== "stack") assert.fail("expected compiled stack");
+
+    assert.deepEqual(res.doc.root.style, { radius: "md", padding: "md" });
+    const [textNode, badgeNode, calloutNode, metricInt, metricZero, metricFloat, flowNode] = res.doc.root.children;
+
+    assert.equal(textNode?.type, "text");
+    if (textNode?.type === "text") {
+      assert.equal(textNode.content, "Deploy {{env}}");
+      assert.equal(Object.hasOwn(textNode, "text"), false);
+    }
+    assert.equal(badgeNode?.type, "badge");
+    if (badgeNode?.type === "badge") {
+      assert.equal(badgeNode.label, "Live {{env}}");
+      assert.deepEqual(badgeNode.style, { radius: "full", padding: "sm" });
+      assert.equal(Object.hasOwn(badgeNode, "text"), false);
+    }
+    assert.equal(calloutNode?.type, "callout");
+    if (calloutNode?.type === "callout") {
+      assert.equal(calloutNode.text, "Check {{env}} quota");
+      assert.equal(Object.hasOwn(calloutNode, "content"), false);
+    }
+    assert.equal(metricInt?.type, "metric");
+    if (metricInt?.type === "metric") assert.equal(metricInt.value, "42");
+    assert.equal(metricZero?.type, "metric");
+    if (metricZero?.type === "metric") assert.equal(metricZero.value, "0");
+    assert.equal(metricFloat?.type, "metric");
+    if (metricFloat?.type === "metric") assert.equal(metricFloat.value, "-12.5");
+    assert.equal(flowNode?.type, "flowchart");
+    if (flowNode?.type === "flowchart") {
+      assert.deepEqual(flowNode.edges, [
+        { from: "a", to: "b", label: "write" },
+        { from: "b", to: "a", label: "ack" },
+        { from: "a", to: "b", label: "retry" },
+      ]);
+      for (const edge of flowNode.edges) {
+        assert.equal(Object.hasOwn(edge, "source"), false);
+        assert.equal(Object.hasOwn(edge, "target"), false);
+      }
+      assert.equal(flowNode.layout.edges.length, 3);
+    }
+    assert.ok(res.searchText.includes("Deploy prod"));
+    assert.ok(res.searchText.includes("Live prod"));
+    assert.ok(res.searchText.includes("Check prod quota"));
+    assert.ok(res.searchText.includes("-12.5"));
+
+    // 2. Canonical fields always take precedence when both canonical and alias keys are supplied.
+    const precedence = compileUiBlock({
+      root: {
+        type: "stack",
+        children: [
+          { type: "text", content: "Canonical text", text: "Ignored alias" },
+          { type: "text", content: "", text: "Ignored when empty canonical" },
+          { type: "badge", label: "Canonical badge", text: "Ignored alias" },
+          { type: "callout", text: "Canonical callout", content: "Ignored alias" },
+          {
+            type: "flowchart",
+            nodes: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+            edges: [{ from: "a", source: "missing", to: "b", target: "missing" }],
+          },
+        ],
+      },
+    });
+    assert.equal(precedence.ok, true);
+    if (!precedence.ok || precedence.doc.root.type !== "stack") assert.fail("expected canonical precedence to compile");
+    const [pText, pEmptyText, pBadge, pCallout, pFlow] = precedence.doc.root.children;
+    assert.equal(pText?.type === "text" && pText.content, "Canonical text");
+    assert.equal(pEmptyText?.type === "text" && pEmptyText.content, "");
+    assert.equal(pBadge?.type === "badge" && pBadge.label, "Canonical badge");
+    assert.equal(pCallout?.type === "callout" && pCallout.text, "Canonical callout");
+    assert.deepEqual(pFlow?.type === "flowchart" ? pFlow.edges : null, [{ from: "a", to: "b" }]);
+
+    // Invalid canonical value does NOT silently fall back to alias.
+    const badCanonicalText = compileUiBlock({ root: { type: "text", content: 123, text: "Fallback" } });
+    assert.equal(badCanonicalText.ok, false);
+    if (!badCanonicalText.ok) assert.equal(badCanonicalText.reason, "invalid_text_content");
+    const badCanonicalBadge = compileUiBlock({ root: { type: "badge", label: "", text: "Fallback" } });
+    assert.equal(badCanonicalBadge.ok, false);
+    if (!badCanonicalBadge.ok) assert.equal(badCanonicalBadge.reason, "invalid_badge_label");
+    const badCanonicalCallout = compileUiBlock({ root: { type: "callout", text: "   ", content: "Fallback" } });
+    assert.equal(badCanonicalCallout.ok, false);
+    if (!badCanonicalCallout.ok) assert.equal(badCanonicalCallout.reason, "invalid_callout_text");
+
+    // 3. Exact quantization boundaries for numeric style.radius and style.padding.
+    for (const [inputRadius, expected] of [
+      [0, "none"],
+      [-0, "none"],
+      [0.5, "sm"],
+      [4, "sm"],
+      [4.1, "md"],
+      [8, "md"],
+      [8.1, "lg"],
+      [12, "lg"],
+      [12.1, "xl"],
+      [20, "xl"],
+      [20.1, "full"],
+      [9999, "full"],
+      ["none", "none"],
+      ["full", "full"],
+    ] as const) {
+      const r = compileUiBlock({ root: { type: "box", style: { radius: inputRadius } } });
+      assert.equal(r.ok, true, `radius=${String(inputRadius)} should compile`);
+      if (r.ok && r.doc.root.type === "box") assert.equal(r.doc.root.style?.radius, expected);
+    }
+
+    for (const [inputPadding, expected] of [
+      [0, "none"],
+      [-0, "none"],
+      [0.5, "sm"],
+      [6, "sm"],
+      [6.1, "md"],
+      [12, "md"],
+      [12.1, "lg"],
+      [16, "lg"],
+      [128, "lg"],
+      ["none", "none"],
+      ["lg", "lg"],
+    ] as const) {
+      const r = compileUiBlock({ root: { type: "box", style: { padding: inputPadding } } });
+      assert.equal(r.ok, true, `padding=${String(inputPadding)} should compile`);
+      if (r.ok && r.doc.root.type === "box") assert.equal(r.doc.root.style?.padding, expected);
+    }
+
+    // 4. Reject invalid / out-of-range / non-finite values across all 7 normalized fields.
+    for (const badRadius of [
+      -1,
+      -0.01,
+      9999.1,
+      10000,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "8px",
+      true,
+      null,
+    ]) {
+      const r = compileUiBlock({ root: { type: "box", style: { radius: badRadius } } });
+      assert.equal(r.ok, false, `radius=${String(badRadius)} must fail`);
+      if (!r.ok) assert.equal(r.reason, "invalid_style_radius");
+    }
+    for (const badPadding of [
+      -1,
+      -0.01,
+      128.1,
+      129,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      "12px",
+      "xl",
+      true,
+      null,
+    ]) {
+      const r = compileUiBlock({ root: { type: "box", style: { padding: badPadding } } });
+      assert.equal(r.ok, false, `padding=${String(badPadding)} must fail`);
+      if (!r.ok) assert.equal(r.reason, "invalid_style_padding");
+    }
+    for (const badMetric of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      true,
+      false,
+      {},
+      null,
+      undefined,
+    ]) {
+      const r = compileUiBlock({ root: { type: "metric", label: "M", value: badMetric } });
+      assert.equal(r.ok, false, `metric.value=${String(badMetric)} must fail`);
+      if (!r.ok) assert.equal(r.reason, "invalid_metric_value");
+    }
+    for (const [node, expectedReason] of [
+      [{ type: "text", text: 42 }, "invalid_text_content"],
+      [{ type: "badge", text: "   " }, "invalid_badge_label"],
+      [{ type: "badge", text: 42 }, "invalid_badge_label"],
+      [{ type: "callout", content: "   " }, "invalid_callout_text"],
+      [{ type: "callout", content: 42 }, "invalid_callout_text"],
+      [
+        {
+          type: "flowchart",
+          nodes: [{ id: "a", label: "A" }],
+          edges: [{ source: "a", target: "missing" }],
+        },
+        "invalid_flowchart_edge_ref",
+      ],
+      [
+        {
+          type: "flowchart",
+          nodes: [{ id: "a", label: "A" }],
+          edges: [{ source: 123, target: "a" }],
+        },
+        "invalid_flowchart_edge",
+      ],
+    ] as const) {
+      const r = compileUiBlock({ root: node });
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.reason, expectedReason);
+    }
+
+    // 5. Wire guard (`isValidPrecompiledUiEntry` / `isValidCompiledUiBlock`) accepts the canonical compiled IR
+    // and strictly rejects every non-canonical alias or numeric style/metric form when injected on the wire.
+    const precompiled = precompileAssistantUiBlocks(`\`\`\`suco-ui\n${JSON.stringify(normalizedInput)}\n\`\`\``);
+    assert.equal(precompiled.length, 1);
+    const baseEntry = precompiled[0]!;
+    assert.equal(baseEntry.result.ok, true);
+    assert.equal(isValidPrecompiledUiEntry(baseEntry), true);
+
+    const cloneEntry = () => JSON.parse(JSON.stringify(baseEntry)) as Record<string, unknown>;
+    const mutateAndReject = (label: string, mutator: (doc: Record<string, unknown>) => void) => {
+      const copy = cloneEntry();
+      mutator((copy.result as Record<string, unknown>).doc as Record<string, unknown>);
+      assert.equal(isValidPrecompiledUiEntry(copy), false, `wire guard must reject ${label}`);
+    };
+
+    mutateAndReject("numeric style.radius", (doc) => {
+      ((doc.root as Record<string, unknown>).style as Record<string, unknown>).radius = 8;
+    });
+    mutateAndReject("numeric style.padding", (doc) => {
+      ((doc.root as Record<string, unknown>).style as Record<string, unknown>).padding = 12;
+    });
+    mutateAndReject("text.text alias without content", (doc) => {
+      const children = (doc.root as { children: Record<string, unknown>[] }).children;
+      delete children[0]!.content;
+      children[0]!.text = "Deploy {{env}}";
+    });
+    mutateAndReject("badge.text alias without label", (doc) => {
+      const children = (doc.root as { children: Record<string, unknown>[] }).children;
+      delete children[1]!.label;
+      children[1]!.text = "Live {{env}}";
+    });
+    mutateAndReject("callout.content alias without text", (doc) => {
+      const children = (doc.root as { children: Record<string, unknown>[] }).children;
+      delete children[2]!.text;
+      children[2]!.content = "Check {{env}} quota";
+    });
+    mutateAndReject("numeric metric.value", (doc) => {
+      const children = (doc.root as { children: Record<string, unknown>[] }).children;
+      children[3]!.value = 42;
+    });
+    mutateAndReject("flowchart edge source/target alias without from/to", (doc) => {
+      const children = (doc.root as { children: Record<string, unknown>[] }).children;
+      const flow = children[6] as { edges: Record<string, unknown>[] };
+      delete flow.edges[0]!.from;
+      delete flow.edges[0]!.to;
+      flow.edges[0]!.source = "a";
+      flow.edges[0]!.target = "b";
+    });
+  });
 });

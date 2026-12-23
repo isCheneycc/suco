@@ -1008,15 +1008,6 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
           </Row>
         </If>
       </Group>
-      <Group title={t("settings.conversation.replyGroup")}>
-        <Row label={t("settings.conversation.generativeUi")} hint={t("settings.conversation.generativeUiHint")}>
-          <Toggle
-            label={t("settings.conversation.generativeUi")}
-            checked={settings().generativeUi}
-            onChange={(generativeUi) => void updateSettings({ generativeUi })}
-          />
-        </Row>
-      </Group>
       <Group title={t("settings.conversation.composerGroup")}>
         <Row label={t("settings.conversation.sendKey")} hint={t("settings.conversation.sendKeyHint")}>
           <Segmented

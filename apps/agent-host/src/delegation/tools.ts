@@ -702,9 +702,9 @@ export class SucoTools {
     return thread.parentThreadId !== null && thread.origin !== "side";
   }
 
-  /** True when Generative UI instructions / reference tool are enabled for `provider`. */
+  /** True when Generative UI instructions / reference tool are supported for `provider`. */
   #genUiEnabledFor(provider: ProviderId): boolean {
-    return this.#orchestrator.readModel.settings().generativeUi === true && supportsGenerativeUiProvider(provider);
+    return supportsGenerativeUiProvider(provider);
   }
 
   list(threadId: string, provider?: ProviderId | null): McpTool[] {
@@ -741,7 +741,7 @@ export class SucoTools {
       `- For small text/HTML/multi-file deliverables, pass content or files directly to publish_artifact / revise_artifact. When generating binary files, charts, screenshots, or large multi-file outputs on disk, stage temporary drafts under this conversation's draft folder (${draftDir}) and publish with publish_artifact (path or dir); Suco deletes this draft folder automatically when the conversation is deleted.`,
       "- Use read_artifact to list or inspect this conversation's artifacts, or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact.",
     ];
-    if (this.#genUiEnabledFor(provider)) {
+    if (supportsGenerativeUiProvider(provider)) {
       lines.push(buildGenUiInstructions());
     }
     if (guest) {
@@ -792,12 +792,11 @@ export class SucoTools {
     if (!thread) throw new ToolError("this conversation no longer exists");
     if (!this.list(threadId, provider).some((t) => t.name === name)) {
       if (name === "suco_ui_reference") {
-        const reason = !read.settings().generativeUi
-          ? "Generative UI is disabled in settings"
-          : provider === null || provider === undefined
-            ? "missing trusted session provider"
-            : `not supported for provider ${provider}`;
-        throw new ToolError(`suco_ui_reference is unavailable (${reason})`);
+        throw new ToolError(
+          provider === null || provider === undefined
+            ? "suco_ui_reference is not available for this provider (missing trusted session provider)"
+            : `suco_ui_reference is not available for provider ${provider}`,
+        );
       }
       throw new ToolError(`unknown tool ${name}${DELEGATING.has(name) ? " (this conversation cannot delegate)" : ""}`);
     }

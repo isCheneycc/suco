@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { DEFAULT_SETTINGS, failSafeSettings, parseStoredSettings, Settings, SettingsPatch } from "./settings.ts";
+import { DEFAULT_SETTINGS, parseStoredSettings, Settings, SettingsChangedPayload, SettingsPatch } from "./settings.ts";
 
 describe("settings effortOverrides schema and parseStoredSettings", () => {
   test("defaults effortOverrides to empty object and accepts valid provider/model overrides", () => {
@@ -113,48 +113,39 @@ describe("provider runtimes", () => {
   });
 });
 
-describe("generativeUi setting", () => {
-  test("defaults to true in Settings/DEFAULT_SETTINGS and missing legacy rows, and false in failSafeSettings", () => {
-    assert.equal(DEFAULT_SETTINGS.generativeUi, true);
-    assert.equal(Settings.parse({}).generativeUi, true);
-    assert.equal(Settings.parse({ generativeUi: false }).generativeUi, false);
-    assert.equal(failSafeSettings().generativeUi, false);
-
-    const missingRow = parseStoredSettings(null);
-    assert.equal(missingRow.status, "missing");
-    assert.equal(missingRow.settings.generativeUi, true);
-
-    const legacyRow = parseStoredSettings(JSON.stringify({ schemaVersion: 1, sendKey: "mod+enter" }));
-    assert.equal(legacyRow.status, "ok");
-    assert.deepEqual(legacyRow.invalidFields, []);
-    assert.equal(legacyRow.settings.generativeUi, true);
-    assert.equal(legacyRow.settings.sendKey, "mod+enter");
-
-    const explicitOff = parseStoredSettings(JSON.stringify({ schemaVersion: 1, generativeUi: false }));
-    assert.equal(explicitOff.status, "ok");
-    assert.equal(explicitOff.settings.generativeUi, false);
-  });
-
-  test("isolates non-boolean generativeUi to conservative false fallback and validates SettingsPatch", () => {
-    for (const bad of ["true", "false", 1, 0, null, {}, []]) {
+describe("removed legacy setting fields", () => {
+  test("parseStoredSettings ignores removed extra boolean or non-boolean fields with status ok", () => {
+    for (const legacyValue of [true, false, "true", 1, null, {}, []]) {
       const inspected = parseStoredSettings(
         JSON.stringify({
           schemaVersion: 1,
+          sendKey: "mod+enter",
           defaultPermissionMode: "auto",
           disabledProviders: [],
-          generativeUi: bad,
+          legacyUiToggle: legacyValue,
         }),
       );
-      assert.equal(inspected.status, "partial", `expected partial for ${JSON.stringify(bad)}`);
-      assert.deepEqual(inspected.invalidFields, ["generativeUi"]);
-      assert.equal(inspected.settings.generativeUi, false);
+      assert.equal(inspected.status, "ok", `expected ok for legacy value ${JSON.stringify(legacyValue)}`);
+      assert.deepEqual(inspected.invalidFields, []);
+      assert.equal(inspected.settings.sendKey, "mod+enter");
       assert.equal(inspected.settings.defaultPermissionMode, "auto");
       assert.deepEqual(inspected.settings.disabledProviders, []);
-      assert.equal(SettingsPatch.safeParse({ generativeUi: bad }).success, false);
+      assert.equal(Object.hasOwn(inspected.settings, "legacyUiToggle"), false);
     }
 
-    assert.deepEqual(SettingsPatch.parse({ generativeUi: false }), { generativeUi: false });
-    assert.deepEqual(SettingsPatch.parse({ generativeUi: true }), { generativeUi: true });
-    assert.deepEqual(SettingsPatch.parse({}), {});
+    // Historical events and payloads containing removed fields strip them cleanly on parse.
+    const parsedSettings = Settings.parse({ sendKey: "mod+enter", legacyUiToggle: false });
+    assert.equal(parsedSettings.sendKey, "mod+enter");
+    assert.equal(Object.hasOwn(parsedSettings, "legacyUiToggle"), false);
+
+    const parsedPatch = SettingsPatch.parse({ sendKey: "mod+enter", legacyUiToggle: false });
+    assert.deepEqual(parsedPatch, { sendKey: "mod+enter" });
+
+    const parsedEvent = SettingsChangedPayload.parse({
+      settings: { ...DEFAULT_SETTINGS, legacyUiToggle: false },
+      patch: { sendKey: "mod+enter", legacyUiToggle: false },
+    });
+    assert.equal(Object.hasOwn(parsedEvent.settings, "legacyUiToggle"), false);
+    assert.deepEqual(parsedEvent.patch, { sendKey: "mod+enter" });
   });
 });

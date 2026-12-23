@@ -556,37 +556,37 @@ test("one CLI preference migrates the old path and preserves unrecognized siblin
   assert.equal(Object.hasOwn(raw.raw, "antigravityCliPath"), false);
 });
 
-test("generativeUi setting defaults to true, persists across restart, and isolates invalid types without tightening permissions", () => {
+test("existing settings row containing removed legacy UI toggle loads cleanly without loss or error", () => {
   const db = openDatabase(":memory:");
   try {
-    const o1 = new Orchestrator(db, { now: () => 1_000 });
-    assert.equal(o1.readModel.settings().generativeUi, true);
-    assert.equal(o1.readModel.snapshot().settings.generativeUi, true);
+    for (const legacyValue of [false, true, "not-a-boolean"]) {
+      db.prepare("INSERT OR REPLACE INTO settings (id, value) VALUES (1, ?)").run(
+        JSON.stringify({
+          schemaVersion: SETTINGS_SCHEMA_VERSION,
+          sendKey: "mod+enter",
+          defaultPermissionMode: "auto",
+          disabledProviders: [],
+          legacyUiToggle: legacyValue,
+        }),
+      );
+      const orchestrator = new Orchestrator(db, { now: () => 1_000 });
+      const inspected = orchestrator.readModel.inspectSettings();
+      assert.equal(inspected.status, "ok");
+      assert.deepEqual(inspected.invalidFields, []);
+      assert.equal(inspected.settings.sendKey, "mod+enter");
+      assert.equal(inspected.settings.defaultPermissionMode, "auto");
+      assert.deepEqual(inspected.settings.disabledProviders, []);
+      assert.equal(Object.hasOwn(orchestrator.readModel.settings(), "legacyUiToggle"), false);
+      assert.equal(Object.hasOwn(orchestrator.readModel.snapshot().settings, "legacyUiToggle"), false);
+    }
 
-    o1.dispatch({ commandId: "genui-off", command: { type: "settings.update", patch: { generativeUi: false } } });
-    assert.equal(o1.readModel.settings().generativeUi, false);
-    assert.equal(o1.readModel.snapshot().settings.generativeUi, false);
-
-    // Survives reload
-    const o2 = new Orchestrator(db, { now: () => 2_000 });
-    assert.equal(o2.readModel.settings().generativeUi, false);
-
-    // Corrupt non-boolean value isolates to conservative false without affecting defaultPermissionMode
-    db.prepare("UPDATE settings SET value = ? WHERE id = 1").run(
-      JSON.stringify({
-        schemaVersion: SETTINGS_SCHEMA_VERSION,
-        defaultPermissionMode: "auto",
-        disabledProviders: [],
-        generativeUi: "not-a-boolean",
-      }),
-    );
-    const inspected = o2.readModel.inspectSettings();
-    assert.equal(inspected.status, "partial");
-    assert.deepEqual(inspected.invalidFields, ["generativeUi"]);
-    assert.equal(inspected.settings.generativeUi, false);
-    assert.equal(inspected.settings.defaultPermissionMode, "auto");
-    assert.deepEqual(inspected.settings.disabledProviders, []);
-    assert.equal(failSafeSettings(DEFAULT_KNOWN_PROVIDERS).generativeUi, false);
+    // Subsequent unrelated settings.update succeeds cleanly and persists across restart.
+    const o1 = new Orchestrator(db, { now: () => 2_000 });
+    o1.dispatch({ commandId: "upd-retention", command: { type: "settings.update", patch: { retention: "30" } } });
+    const o2 = new Orchestrator(db, { now: () => 3_000 });
+    assert.equal(o2.readModel.inspectSettings().status, "ok");
+    assert.equal(o2.readModel.settings().retention, "30");
+    assert.equal(o2.readModel.settings().sendKey, "mod+enter");
   } finally {
     db.close();
   }

@@ -27,6 +27,7 @@ import { PRODUCT_VERSION } from "../version.ts";
 import { openDatabase } from "../storage/db.ts";
 import { TEST_MODEL } from "../testing/fixtures.ts";
 import { SucoTools, ToolError } from "./tools.ts";
+import { buildGenUiInstructions } from "./uiPrompt.ts";
 import { renderHandoff } from "../harnesses/contract.ts";
 import { estimateTokens } from "../sessions/handoff.ts";
 import { endCheckpoint } from "../checkpoints/checkpoints.ts";
@@ -3336,7 +3337,7 @@ describe("report_to_parent (DESIGN §3)", () => {
     assert.equal(invited.effortSource, "known_default");
   });
 
-  test("Generative UI prompt injection and suco_ui_reference MCP tool are strictly gated to codex + antigravity and settings.generativeUi (never claude)", async () => {
+  test("Generative UI prompt injection and suco_ui_reference MCP tool are strictly gated to codex + antigravity (never claude)", async () => {
     const db = openDatabase(":memory:");
     const scratchRoot = makeTempDir("suco-genui-gate-");
     const orchestrator = new Orchestrator(db, { scratchRoot });
@@ -3456,13 +3457,13 @@ describe("report_to_parent (DESIGN §3)", () => {
       permissionMode: "auto",
     });
 
-    // 1. Default (generativeUi = true): Codex & Antigravity get GenUI instructions & suco_ui_reference; Claude gets neither; missing provider fails closed.
-    assert.equal(read.settings().generativeUi, true);
+    // 1. Always on for Codex & Antigravity; Claude gets neither; missing provider fails closed.
     for (const [tid, provider] of [
       ["t-codex", "codex"],
       ["t-agy", "antigravity"],
     ] as const) {
       const instr = tools.instructions(read.thread(tid)!, provider);
+      assert.ok(instr.includes(buildGenUiInstructions()), `${tid} should receive GenUI instructions`);
       assert.ok(instr.includes("```suco-ui"), `${tid} should receive suco-ui instructions`);
       assert.ok(instr.includes("suco_ui_reference"), `${tid} should mention suco_ui_reference`);
       assert.ok(
@@ -3512,7 +3513,7 @@ describe("report_to_parent (DESIGN §3)", () => {
     );
     await assert.rejects(
       tools.call("t-claude", "suco_ui_reference", {}, "claude"),
-      (err: unknown) => err instanceof ToolError && /unavailable/i.test(err.message) && /claude/i.test(err.message),
+      (err: unknown) => err instanceof ToolError && /not available/i.test(err.message) && /claude/i.test(err.message),
     );
 
     // 2. Codex thread inviting a Claude guest (M2): BOTH during the active guest turn AND right after it completes while
@@ -3617,48 +3618,6 @@ describe("report_to_parent (DESIGN §3)", () => {
     assert.equal(guestRef.result.isError, undefined);
     assert.ok(guestRef.result.content[0]!.text.includes("```suco-ui"));
     codexGuestSession.reply("Visualized.");
-    await sessions.idle();
-
-    // 5. Turning settings.generativeUi off removes GenUI from Codex & Antigravity (including guests) and refreshes idle Codex sessions on next turn.
-    run({ type: "thread.sendMessage", threadId: "t-codex", messageId: "m-codex-on", text: "Turn with GenUI on" });
-    await sessions.idle();
-    const codexSessionOn = codex.sessions.findLast((s) => s.input.threadId === "t-codex")!;
-    assert.ok(codexSessionOn.input.suco!.instructions.includes("```suco-ui"));
-    codexSessionOn.reply("Done with UI.");
-    await sessions.idle();
-
-    run({ type: "settings.update", patch: { generativeUi: false } });
-    for (const [tid, provider] of [
-      ["t-codex", "codex"],
-      ["t-agy", "antigravity"],
-      ["t-claude", "claude"],
-    ] as const) {
-      const instr = tools.instructions(read.thread(tid)!, provider);
-      assert.equal(instr.includes("suco-ui"), false, `${tid} must not get suco-ui when disabled`);
-      assert.equal(
-        instr.includes("suco_ui_reference"),
-        false,
-        `${tid} must not mention suco_ui_reference when disabled`,
-      );
-      assert.equal(
-        tools.list(tid, provider).some((t) => t.name === "suco_ui_reference"),
-        false,
-      );
-      await assert.rejects(
-        tools.call(tid, "suco_ui_reference", {}, provider),
-        (err: unknown) => err instanceof ToolError && /disabled/i.test(err.message),
-      );
-    }
-    assert.equal(tools.instructions(read.thread("t-claude")!, "codex", codexModel).includes("suco-ui"), false);
-
-    // Next turn on t-codex reopens the idle Codex session with updated (GenUI-free) instructions.
-    run({ type: "thread.sendMessage", threadId: "t-codex", messageId: "m-codex-off", text: "Turn with GenUI off" });
-    await sessions.idle();
-    const codexSessionOff = codex.sessions.findLast((s) => s.input.threadId === "t-codex")!;
-    assert.notEqual(codexSessionOff, codexSessionOn, "idle Codex session should reopen after generativeUi toggle");
-    assert.equal(codexSessionOff.input.suco!.instructions.includes("suco-ui"), false);
-    assert.equal(codexSessionOff.input.suco!.instructions.includes("suco_ui_reference"), false);
-    codexSessionOff.reply("Plain markdown reply.");
     await sessions.idle();
   });
 
