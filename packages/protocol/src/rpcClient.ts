@@ -3,7 +3,7 @@ import { z } from "zod";
 import { EnvironmentId, HostCapabilities, HostIdentity } from "./host.ts";
 import { DeviceSession } from "./auth.ts";
 import { Id, Timestamp } from "./ids.ts";
-import { LiveDelta, LiveItem, LiveSession, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
+import { LiveDelta, LiveItem, LiveSession, LiveUiUpdate, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
 import {
   DeletionDigest,
   getDispatchResultSchema,
@@ -543,6 +543,7 @@ export const hostMessageVariantFactories = {
     }),
   "live.session": () => z.object({ type: z.literal("live.session"), session: LiveSession }),
   "live.delta": () => z.object({ type: z.literal("live.delta"), delta: LiveDelta }),
+  "live.ui": () => z.object({ type: z.literal("live.ui"), ui: LiveUiUpdate }),
   "live.mcpLogin": () => z.object({ type: z.literal("live.mcpLogin"), result: McpLoginResult }),
   /** A subscribed workspace or its Git metadata changed. Refetch the inventory. */
   "live.gitChanged": () => z.object({ type: z.literal("live.gitChanged"), top: z.string() }),

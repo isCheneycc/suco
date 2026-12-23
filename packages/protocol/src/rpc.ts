@@ -815,7 +815,7 @@ export const ClientMessage = z.discriminatedUnion("type", [
   /**
    * `orchestration`: a missing or null cursor requests a snapshot. Otherwise resume if valid,
    * then stream live batches. `providers`: sends all provider snapshots now and again whenever one changes.
-   * `live`: sends the current live state (`live`), then `live.session`, `live.delta` and `live.mcpLogin` as they
+   * `live`: sends the current live state (`live`), then `live.session`, `live.delta`, `live.ui` and `live.mcpLogin` as they
    * happen.
    */
   z.strictObject({ type: z.literal("subscribe"), stream: Stream, cursor: SyncCursor.nullish() }),

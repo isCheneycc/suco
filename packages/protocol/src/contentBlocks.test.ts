@@ -20,11 +20,14 @@ import {
   isValidContentBlockType,
   Item,
   ItemContent,
+  LiveUiUpdate,
   parseContentBlockEnvelope,
+  parseHostMessage,
   parseRpcResult,
   PersistedAssistantMessageContent,
   PRECOMPILED_UI_MAX_PER_MESSAGE,
   PRECOMPILED_UI_RAW_HASH_MAX_LENGTH,
+  PROTOCOL_VERSION,
   ProviderItemContent,
   QueueEntry,
   UI_BLOCK_FENCE_LANGUAGE,
@@ -601,5 +604,98 @@ describe("contentBlocks open envelope contract", () => {
         : null,
       ["q1", "q2"],
     );
+  });
+
+  test("Stage 5.1 (v46): PrecompiledUiEntry.partial and transient live.ui message validate bounds and stay client/Host symmetric", () => {
+    assert.equal(PROTOCOL_VERSION, 46);
+    const entrySchema = getPrecompiledUiEntrySchema();
+
+    const partialEntry = {
+      source: "fence" as const,
+      index: 0,
+      rawHash: "f:5:0123456789abcdef",
+      result: { ok: true, doc: { version: 1 }, searchText: "hi", estimatedBytes: 128 },
+      partial: true,
+    };
+    assert.equal(isPrecompiledUiEntry(partialEntry), true);
+    assert.deepEqual(entrySchema.parse(partialEntry), partialEntry);
+
+    // Rejects non-boolean partial, partial: true on failed result, or partial: true on non-fence source (S4).
+    for (const bad of [
+      { ...partialEntry, partial: "yes" },
+      { ...partialEntry, partial: 1 },
+      { ...partialEntry, source: "block" },
+      {
+        source: "fence",
+        index: 0,
+        rawHash: "f:5:0123456789abcdef",
+        result: { ok: false, reason: "invalid_json", fallbackText: "" },
+        partial: true,
+      },
+    ]) {
+      assert.equal(isPrecompiledUiEntry(bad), false, `guard should reject ${JSON.stringify(bad)}`);
+      assert.equal(entrySchema.safeParse(bad).success, false, `zod should reject ${JSON.stringify(bad)}`);
+    }
+
+    // PersistedAssistantMessageContent still strips precompiledUi even when entries carry partial: true.
+    const persisted = PersistedAssistantMessageContent.parse({
+      kind: "assistant_message",
+      text: "streaming",
+      precompiledUi: [partialEntry],
+    });
+    assert.equal("precompiledUi" in persisted, false);
+
+    // LiveUiUpdate accepts 0..4 entries with strictly increasing fence indices and at most one trailing partial.
+    const closedEntry0 = {
+      source: "fence" as const,
+      index: 0,
+      rawHash: "f:5:0123456789abcdef",
+      result: { ok: true, doc: { version: 1 }, searchText: "a", estimatedBytes: 128 },
+    };
+    const closedEntry1 = {
+      source: "fence" as const,
+      index: 1,
+      rawHash: "f:6:fedcba9876543210",
+      result: { ok: true, doc: { version: 1 }, searchText: "b", estimatedBytes: 128 },
+    };
+    const partialEntry2 = { ...partialEntry, index: 2 };
+
+    const validUpdate = {
+      threadId: "t1",
+      turnId: "turn-1",
+      itemId: "item-1",
+      entries: [partialEntry],
+    };
+    assert.deepEqual(LiveUiUpdate.parse(validUpdate), validUpdate);
+    assert.deepEqual(LiveUiUpdate.parse({ ...validUpdate, entries: [] }), { ...validUpdate, entries: [] });
+    assert.deepEqual(LiveUiUpdate.parse({ ...validUpdate, entries: [closedEntry0, closedEntry1, partialEntry2] }), {
+      ...validUpdate,
+      entries: [closedEntry0, closedEntry1, partialEntry2],
+    });
+
+    // S4 batch invariants: reject source:"block", duplicate/descending/out-of-range indices, non-last partial, >4 entries.
+    for (const badEntries of [
+      [{ ...closedEntry0, source: "block" }],
+      [closedEntry0, closedEntry0],
+      [closedEntry1, closedEntry0],
+      [{ ...closedEntry0, index: 4 }],
+      [partialEntry, closedEntry1],
+      [partialEntry, { ...partialEntry, index: 1 }],
+      Array.from({ length: PRECOMPILED_UI_MAX_PER_MESSAGE + 1 }, (_, i) => ({
+        ...closedEntry0,
+        index: i % PRECOMPILED_UI_MAX_PER_MESSAGE,
+      })),
+    ]) {
+      assert.equal(
+        LiveUiUpdate.safeParse({ ...validUpdate, entries: badEntries }).success,
+        false,
+        `LiveUiUpdate should reject ${JSON.stringify(badEntries)}`,
+      );
+    }
+    assert.equal(LiveUiUpdate.safeParse({ ...validUpdate, threadId: "" }).success, false);
+
+    // live.ui HostMessage parses identically on client lazy decoder.
+    const liveUiFrame = { type: "live.ui" as const, ui: validUpdate };
+    assert.deepEqual(parseHostMessage(liveUiFrame), liveUiFrame);
   });
 });

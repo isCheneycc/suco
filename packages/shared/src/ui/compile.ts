@@ -23,6 +23,20 @@ import {
   type UiFlowNodeTone,
 } from "../uiFlowchartLayout.ts";
 import {
+  isValidCanvasDash,
+  isValidCanvasFillRule,
+  isValidCanvasHeight,
+  isValidCanvasOpacity,
+  isValidCanvasStrokeWidth,
+  isValidCanvasTextAlign,
+  isValidCanvasTextBaseline,
+  isValidCanvasTextMaxWidth,
+  isValidCanvasTextSize,
+  isValidCanvasTextWeight,
+  isValidCanvasWidth,
+  validateSvgPathData,
+} from "./canvas.ts";
+import {
   compileUiTemplate,
   extractUiBlockSearchText,
   MAX_TEMPLATE_EXPR_RAW_LEN,
@@ -55,6 +69,7 @@ import {
 import {
   BUTTON_VARIANTS,
   CALLOUT_TONES,
+  CANVAS_PRIMITIVE_KINDS,
   CHART_KINDS,
   FLOW_DIRECTIONS,
   FLOW_NODE_SHAPES,
@@ -86,6 +101,7 @@ import {
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS,
   UI_BLOCK_MAX_BUTTON_UPDATES,
+  UI_BLOCK_MAX_CANVASES,
   UI_BLOCK_MAX_CHART_POINTS,
   UI_BLOCK_MAX_CHART_SERIES,
   UI_BLOCK_MAX_COMPILED_TEMPLATES,
@@ -115,6 +131,10 @@ import {
   UI_BLOCK_MIN_SANKEY_NODES,
   UI_BLOCK_SLIDER_MAX_ABS,
   UI_BLOCK_SLIDER_MAX_STEPS,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_POLY_POINTS,
+  UI_CANVAS_MAX_PRIMITIVES,
+  UI_CANVAS_MAX_TOTAL_PRIMITIVES,
   UI_STYLE_MAX_HEIGHT,
   UI_STYLE_MAX_MIN_HEIGHT,
   UI_STYLE_MAX_WIDTH,
@@ -129,6 +149,9 @@ import {
   type UiButtonStateUpdateValue,
   type UiButtonVariant,
   type UiCalloutTone,
+  type UiCanvasPoint,
+  type UiCanvasPrimitive,
+  type UiCanvasPrimitiveKind,
   type UiChartKind,
   type UiChartSeries,
   type UiChartStateFilter,
@@ -227,13 +250,14 @@ function compileColorSpec(raw: unknown, allowGradient: boolean, reason: string):
 function compileNumericSpec(
   raw: unknown,
   reason: string,
-  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean } = {},
+  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean; readonly maxAbs?: number } = {},
 ): UiNumericSpec {
   if (typeof raw === "number") {
     const num = normalizeZero(readFiniteNumber(raw, reason));
+    const maxAbs = options.maxAbs ?? UI_BLOCK_CHART_MAX_ABS;
     if (options.safeChartNumber) {
       if (!isSafeChartNumber(num)) fail(reason);
-    } else if (Math.abs(num) > UI_BLOCK_CHART_MAX_ABS) {
+    } else if (Math.abs(num) > maxAbs) {
       fail(reason);
     }
     if (options.nonNegative && num < 0) fail(reason);
@@ -481,6 +505,8 @@ interface CompileContext {
   totalFlowcharts: number;
   totalFlowchartNodes: number;
   totalFlowchartEdges: number;
+  totalCanvases: number;
+  totalCanvasPrimitives: number;
   state: UiStateRecord;
   stateKeyCount: number;
   selectorOptions: Map<string, Set<string>>;
@@ -562,6 +588,275 @@ function validateLinearChartRowsDomain(
   const domainMin = kind === "bar" || kind === "radar" ? Math.min(0, minY) : minY;
   const domainMax = kind === "bar" || kind === "radar" ? Math.max(0, maxY) : maxY;
   if (!isSafeLinearDomain(domainMin, domainMax)) fail("unsafe_chart_domain");
+}
+
+function compileCanvasNum(raw: unknown, nonNegative = false): UiNumericSpec {
+  return compileNumericSpec(raw, "invalid_canvas_number", { nonNegative, maxAbs: UI_CANVAS_MAX_COORD });
+}
+
+function compileCanvasPoints(raw: unknown, minPoints: number): UiCanvasPoint[] {
+  if (!Array.isArray(raw) || raw.length < minPoints || raw.length > UI_CANVAS_MAX_POLY_POINTS) {
+    fail("invalid_canvas_points");
+  }
+  const points: UiCanvasPoint[] = [];
+  for (const entry of raw) {
+    if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_canvas_points");
+    points.push({
+      x: compileCanvasNum(own(entry, "x")),
+      y: compileCanvasNum(own(entry, "y")),
+    });
+  }
+  return points;
+}
+
+function compileCanvasPaint(raw: Record<string, unknown>): {
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+} {
+  const rawFill = own(raw, "fill");
+  const fill = rawFill !== undefined ? compileColorSpec(rawFill, false, "invalid_canvas_color") : undefined;
+  const rawStroke = own(raw, "stroke");
+  const stroke = rawStroke !== undefined ? compileColorSpec(rawStroke, false, "invalid_canvas_color") : undefined;
+  const rawStrokeWidth = own(raw, "strokeWidth");
+  let strokeWidth: number | undefined;
+  if (rawStrokeWidth !== undefined) {
+    if (!isValidCanvasStrokeWidth(rawStrokeWidth)) fail("invalid_canvas_stroke_width");
+    strokeWidth = normalizeZero(rawStrokeWidth);
+  }
+  const rawDash = own(raw, "dash");
+  let dash: number[] | undefined;
+  if (rawDash !== undefined) {
+    if (!isValidCanvasDash(rawDash)) fail("invalid_canvas_dash");
+    dash = rawDash.map(normalizeZero);
+  }
+  return {
+    ...(fill !== undefined ? { fill } : {}),
+    ...(stroke !== undefined ? { stroke } : {}),
+    ...(strokeWidth !== undefined ? { strokeWidth } : {}),
+    ...(dash !== undefined ? { dash } : {}),
+  };
+}
+
+function compileCanvasPrimitive(raw: unknown): UiCanvasPrimitive {
+  if (!isPlainObject(raw) || hasForbiddenOwnKey(raw)) fail("invalid_canvas_primitive");
+  const rawKind = own(raw, "kind");
+  if (typeof rawKind !== "string" || !CANVAS_PRIMITIVE_KINDS.has(rawKind as UiCanvasPrimitiveKind)) {
+    fail("invalid_canvas_primitive_kind");
+  }
+  const kind = rawKind as UiCanvasPrimitiveKind;
+
+  const rawOpacity = own(raw, "opacity");
+  let opacity: number | undefined;
+  if (rawOpacity !== undefined) {
+    if (!isValidCanvasOpacity(rawOpacity)) fail("invalid_canvas_opacity");
+    opacity = normalizeZero(rawOpacity);
+  }
+  const visibleWhen = compileCondition(own(raw, "visibleWhen"));
+  const base = {
+    ...(opacity !== undefined ? { opacity } : {}),
+    ...(visibleWhen ? { visibleWhen } : {}),
+  };
+
+  switch (kind) {
+    case "rect": {
+      const x = compileCanvasNum(own(raw, "x"));
+      const y = compileCanvasNum(own(raw, "y"));
+      const width = compileCanvasNum(own(raw, "width"), true);
+      const height = compileCanvasNum(own(raw, "height"), true);
+      const rawRadius = own(raw, "radius");
+      const radius = rawRadius !== undefined ? compileCanvasNum(rawRadius, true) : undefined;
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "rect",
+        x,
+        y,
+        width,
+        height,
+        ...(radius !== undefined ? { radius } : {}),
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "circle": {
+      const cx = compileCanvasNum(own(raw, "cx"));
+      const cy = compileCanvasNum(own(raw, "cy"));
+      const r = compileCanvasNum(own(raw, "r"), true);
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "circle",
+        cx,
+        cy,
+        r,
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "ellipse": {
+      const cx = compileCanvasNum(own(raw, "cx"));
+      const cy = compileCanvasNum(own(raw, "cy"));
+      const rx = compileCanvasNum(own(raw, "rx"), true);
+      const ry = compileCanvasNum(own(raw, "ry"), true);
+      const rawRot = own(raw, "rotation");
+      const rotation = rawRot !== undefined ? compileCanvasNum(rawRot) : undefined;
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "ellipse",
+        cx,
+        cy,
+        rx,
+        ry,
+        ...(rotation !== undefined ? { rotation } : {}),
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "line": {
+      const x1 = compileCanvasNum(own(raw, "x1"));
+      const y1 = compileCanvasNum(own(raw, "y1"));
+      const x2 = compileCanvasNum(own(raw, "x2"));
+      const y2 = compileCanvasNum(own(raw, "y2"));
+      const rawStroke = own(raw, "stroke");
+      if (rawStroke === undefined) fail("missing_canvas_line_stroke");
+      const stroke = compileColorSpec(rawStroke, false, "invalid_canvas_color");
+      const rawStrokeWidth = own(raw, "strokeWidth");
+      let strokeWidth: number | undefined;
+      if (rawStrokeWidth !== undefined) {
+        if (!isValidCanvasStrokeWidth(rawStrokeWidth)) fail("invalid_canvas_stroke_width");
+        strokeWidth = normalizeZero(rawStrokeWidth);
+      }
+      const rawDash = own(raw, "dash");
+      let dash: number[] | undefined;
+      if (rawDash !== undefined) {
+        if (!isValidCanvasDash(rawDash)) fail("invalid_canvas_dash");
+        dash = rawDash.map(normalizeZero);
+      }
+      const rawArrowStart = own(raw, "arrowStart");
+      if (rawArrowStart !== undefined && typeof rawArrowStart !== "boolean") fail("invalid_canvas_arrow");
+      const rawArrowEnd = own(raw, "arrowEnd");
+      if (rawArrowEnd !== undefined && typeof rawArrowEnd !== "boolean") fail("invalid_canvas_arrow");
+      const rawArrow = own(raw, "arrow");
+      if (rawArrow !== undefined && typeof rawArrow !== "boolean") fail("invalid_canvas_arrow");
+      const arrowEnd = rawArrowEnd !== undefined ? rawArrowEnd : rawArrow;
+      return {
+        kind: "line",
+        x1,
+        y1,
+        x2,
+        y2,
+        stroke,
+        ...(strokeWidth !== undefined ? { strokeWidth } : {}),
+        ...(dash !== undefined ? { dash } : {}),
+        ...(rawArrowStart !== undefined ? { arrowStart: rawArrowStart } : {}),
+        ...(arrowEnd !== undefined ? { arrowEnd } : {}),
+        ...base,
+      };
+    }
+
+    case "polyline": {
+      const points = compileCanvasPoints(own(raw, "points"), 2);
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      const rawArrowEnd = own(raw, "arrowEnd");
+      if (rawArrowEnd !== undefined && typeof rawArrowEnd !== "boolean") fail("invalid_canvas_arrow");
+      return {
+        kind: "polyline",
+        points,
+        ...paint,
+        ...(rawArrowEnd !== undefined ? { arrowEnd: rawArrowEnd } : {}),
+        ...base,
+      };
+    }
+
+    case "polygon": {
+      const points = compileCanvasPoints(own(raw, "points"), 3);
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "polygon",
+        points,
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "path": {
+      const rawD = own(raw, "d");
+      if (typeof rawD !== "string" || !validateSvgPathData(rawD).ok) fail("invalid_canvas_path");
+      const rawFillRule = own(raw, "fillRule");
+      if (rawFillRule !== undefined && !isValidCanvasFillRule(rawFillRule)) fail("invalid_canvas_fill_rule");
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "path",
+        d: rawD,
+        ...(rawFillRule !== undefined ? { fillRule: rawFillRule } : {}),
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "arc": {
+      const cx = compileCanvasNum(own(raw, "cx"));
+      const cy = compileCanvasNum(own(raw, "cy"));
+      const r = compileCanvasNum(own(raw, "r"), true);
+      const startAngle = compileCanvasNum(own(raw, "startAngle"));
+      const endAngle = compileCanvasNum(own(raw, "endAngle"));
+      const rawCcw = own(raw, "counterclockwise");
+      if (rawCcw !== undefined && typeof rawCcw !== "boolean") fail("invalid_canvas_arc");
+      const paint = compileCanvasPaint(raw);
+      if (paint.fill === undefined && paint.stroke === undefined) fail("missing_canvas_paint");
+      return {
+        kind: "arc",
+        cx,
+        cy,
+        r,
+        startAngle,
+        endAngle,
+        ...(rawCcw !== undefined ? { counterclockwise: rawCcw } : {}),
+        ...paint,
+        ...base,
+      };
+    }
+
+    case "text": {
+      const x = compileCanvasNum(own(raw, "x"));
+      const y = compileCanvasNum(own(raw, "y"));
+      const content = readString(own(raw, "content"), "invalid_canvas_text", MAX_TEXT_LENGTH, false);
+      const rawSize = own(raw, "size");
+      if (rawSize !== undefined && !isValidCanvasTextSize(rawSize)) fail("invalid_canvas_text_size");
+      const rawWeight = own(raw, "weight");
+      if (rawWeight !== undefined && !isValidCanvasTextWeight(rawWeight)) fail("invalid_canvas_text_weight");
+      const rawAlign = own(raw, "align");
+      if (rawAlign !== undefined && !isValidCanvasTextAlign(rawAlign)) fail("invalid_canvas_text_align");
+      const rawBaseline = own(raw, "baseline");
+      if (rawBaseline !== undefined && !isValidCanvasTextBaseline(rawBaseline)) fail("invalid_canvas_text_baseline");
+      const rawColor = own(raw, "color");
+      const color = rawColor !== undefined ? compileColorSpec(rawColor, false, "invalid_canvas_color") : undefined;
+      const rawMaxWidth = own(raw, "maxWidth");
+      if (rawMaxWidth !== undefined && !isValidCanvasTextMaxWidth(rawMaxWidth)) fail("invalid_canvas_text_max_width");
+      return {
+        kind: "text",
+        x,
+        y,
+        content,
+        ...(rawSize !== undefined ? { size: normalizeZero(rawSize) } : {}),
+        ...(rawWeight !== undefined ? { weight: rawWeight } : {}),
+        ...(rawAlign !== undefined ? { align: rawAlign } : {}),
+        ...(rawBaseline !== undefined ? { baseline: rawBaseline } : {}),
+        ...(color !== undefined ? { color } : {}),
+        ...(rawMaxWidth !== undefined ? { maxWidth: normalizeZero(rawMaxWidth) } : {}),
+        ...base,
+      };
+    }
+  }
 }
 
 function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockNode {
@@ -1544,6 +1839,40 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       };
     }
 
+    case "canvas": {
+      ctx.totalCanvases += 1;
+      if (ctx.totalCanvases > UI_BLOCK_MAX_CANVASES) fail("max_canvases_exceeded");
+      const title = readOptionalString(own(raw, "title"), "invalid_canvas_title", MAX_SHORT_TEXT_LENGTH);
+      const rawWidth = own(raw, "width");
+      const rawHeight = own(raw, "height");
+      if (!isValidCanvasWidth(rawWidth) || !isValidCanvasHeight(rawHeight)) fail("invalid_canvas_dimensions");
+      const rawBg = own(raw, "background");
+      const background = rawBg !== undefined ? compileColorSpec(rawBg, false, "invalid_canvas_background") : undefined;
+      const rawPrimitives = own(raw, "primitives");
+      if (
+        !Array.isArray(rawPrimitives) ||
+        rawPrimitives.length === 0 ||
+        rawPrimitives.length > UI_CANVAS_MAX_PRIMITIVES
+      ) {
+        fail("invalid_canvas_primitives");
+      }
+      ctx.totalCanvasPrimitives += rawPrimitives.length;
+      if (ctx.totalCanvasPrimitives > UI_CANVAS_MAX_TOTAL_PRIMITIVES) fail("max_total_canvas_primitives_exceeded");
+      const primitives: UiCanvasPrimitive[] = [];
+      for (const entry of rawPrimitives) {
+        primitives.push(compileCanvasPrimitive(entry));
+      }
+      return {
+        type: "canvas",
+        ...(title !== undefined ? { title } : {}),
+        width: normalizeZero(rawWidth),
+        height: normalizeZero(rawHeight),
+        ...(background !== undefined ? { background } : {}),
+        primitives,
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
     default:
       fail("unsupported_node_type");
   }
@@ -1590,6 +1919,7 @@ function validateButtonUpdateKeys(
       case "fileRef":
       case "chart":
       case "flowchart":
+      case "canvas":
         break;
       default: {
         const exhaustive: never = node;
@@ -1969,6 +2299,94 @@ export function estimateCompiledUiBlockBytes(doc: CompiledUiBlock): number {
             24;
         }
         break;
+      case "canvas":
+        bytes += strMemBytes(node.title) + colorSpecBytes(node.background) + ARRAY_OVERHEAD_BYTES + 24;
+        for (const prim of node.primitives) {
+          bytes += RECORD_OVERHEAD_BYTES + conditionBytes(prim.visibleWhen) + 24;
+          switch (prim.kind) {
+            case "rect":
+              bytes +=
+                numericSpecBytes(prim.x) +
+                numericSpecBytes(prim.y) +
+                numericSpecBytes(prim.width) +
+                numericSpecBytes(prim.height) +
+                (prim.radius !== undefined ? numericSpecBytes(prim.radius) : 0) +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "circle":
+              bytes +=
+                numericSpecBytes(prim.cx) +
+                numericSpecBytes(prim.cy) +
+                numericSpecBytes(prim.r) +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "ellipse":
+              bytes +=
+                numericSpecBytes(prim.cx) +
+                numericSpecBytes(prim.cy) +
+                numericSpecBytes(prim.rx) +
+                numericSpecBytes(prim.ry) +
+                (prim.rotation !== undefined ? numericSpecBytes(prim.rotation) : 0) +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "line":
+              bytes +=
+                numericSpecBytes(prim.x1) +
+                numericSpecBytes(prim.y1) +
+                numericSpecBytes(prim.x2) +
+                numericSpecBytes(prim.y2) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "polyline":
+            case "polygon":
+              bytes +=
+                ARRAY_OVERHEAD_BYTES +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              for (const pt of prim.points) {
+                bytes += RECORD_OVERHEAD_BYTES + numericSpecBytes(pt.x) + numericSpecBytes(pt.y);
+              }
+              break;
+            case "path":
+              bytes +=
+                strMemBytes(prim.d) +
+                strMemBytes(prim.fillRule) +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "arc":
+              bytes +=
+                numericSpecBytes(prim.cx) +
+                numericSpecBytes(prim.cy) +
+                numericSpecBytes(prim.r) +
+                numericSpecBytes(prim.startAngle) +
+                numericSpecBytes(prim.endAngle) +
+                colorSpecBytes(prim.fill) +
+                colorSpecBytes(prim.stroke) +
+                (prim.dash ? ARRAY_OVERHEAD_BYTES + prim.dash.length * 8 : 0);
+              break;
+            case "text":
+              bytes +=
+                numericSpecBytes(prim.x) +
+                numericSpecBytes(prim.y) +
+                strMemBytes(prim.content) +
+                strMemBytes(prim.align) +
+                strMemBytes(prim.baseline) +
+                colorSpecBytes(prim.color) +
+                24;
+              break;
+          }
+        }
+        break;
       default: {
         const exhaustive: never = node;
         return exhaustive;
@@ -2108,6 +2526,8 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
       totalFlowcharts: 0,
       totalFlowchartNodes: 0,
       totalFlowchartEdges: 0,
+      totalCanvases: 0,
+      totalCanvasPrimitives: 0,
       state,
       stateKeyCount,
       selectorOptions: new Map(),

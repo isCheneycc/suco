@@ -180,7 +180,18 @@ export interface FindVisibility {
   isChecklistSnapshotOpen?: (turnId: string) => boolean;
 }
 
-const normalizeFenceCode = (value: string): string => value.replace(/\r\n/g, "\n").replace(/\n$/, "");
+const normalizeLineEndings = (value: string): string => value.replace(/\r\n/g, "\n");
+const stripOneTrailingNewline = (value: string): string => (value.endsWith("\n") ? value.slice(0, -1) : value);
+
+/**
+ * Matches a scanned fence body against NSH's streaming `node.text` / `block.code` (`incremental.rs:1304-1315`),
+ * which strips at most one trailing `\n`. Comparing exact normalized text or stripping at most one trailing `\n`
+ * keeps 0/1/2/3+ trailing blank lines aligned without losing extra newlines on either side.
+ */
+function matchesBodyText(candidate: string, normalizedTarget: string): boolean {
+  const normalized = normalizeLineEndings(candidate);
+  return normalized === normalizedTarget || stripOneTrailingNewline(normalized) === normalizedTarget;
+}
 
 /** True when a trailing line looks like an incomplete closing fence (e.g. `` ` `` or `` `` `` for ```` ``` ````). */
 function isPartialClosingFenceLine(line: string, fenceChar: "`" | "~", fenceLen: number): boolean {
@@ -200,21 +211,20 @@ function openerMarkerOf(seg: Extract<MarkdownFenceSegment, { kind: "fence" }>): 
 
 /**
  * Matches an unclosed trailing fence's body against NSH's streaming `node.text` / `block.code`, tolerating
- * partial closing backtick/tilde tails (`0`, `1`, or `2` trailing fence chars) that NSH auto-closes during streaming (M4).
+ * NSH's single trailing-newline strip as well as partial closing backtick/tilde tails (`0`, `1`, or `2` chars)
+ * that NSH auto-closes during streaming (M4 / M2-R2).
  */
 export function matchesStreamingFenceBody(
   seg: Extract<MarkdownFenceSegment, { kind: "fence" }>,
   code: string,
 ): boolean {
-  const normalizedTarget = normalizeFenceCode(code);
-  const fullBody = normalizeFenceCode(seg.body.join("\n"));
-  if (fullBody === normalizedTarget) return true;
+  const normalizedTarget = normalizeLineEndings(code);
+  if (matchesBodyText(seg.body.join("\n"), normalizedTarget)) return true;
   if (seg.closed || seg.body.length === 0) return false;
   const { fenceChar, fenceLen } = openerMarkerOf(seg);
   const lastLine = seg.body.at(-1)!;
   if (!isPartialClosingFenceLine(lastLine, fenceChar, fenceLen)) return false;
-  const withoutPartial = normalizeFenceCode(seg.body.slice(0, -1).join("\n"));
-  return withoutPartial === normalizedTarget;
+  return matchesBodyText(seg.body.slice(0, -1).join("\n"), normalizedTarget);
 }
 
 /** Counts total fenced blocks of `language` (default `suco-ui`) in `text`, for shared per-message native budget (M2/M13). */
@@ -250,13 +260,13 @@ export function isTrailingUnclosedFence(
 
   let targetFencesCount = 0;
   let earlierMatchingClosed = false;
-  const normalizedTarget = normalizeFenceCode(code);
+  const normalizedTarget = normalizeLineEndings(code);
 
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
     if (seg.kind !== "fence" || seg.language?.toLowerCase() !== targetLang) continue;
     const isLast = i === segments.length - 1;
-    if (!isLast && seg.closed && normalizeFenceCode(seg.body.join("\n")) === normalizedTarget) {
+    if (!isLast && seg.closed && matchesBodyText(seg.body.join("\n"), normalizedTarget)) {
       earlierMatchingClosed = true;
     }
     targetFencesCount += 1;
@@ -286,6 +296,10 @@ export function isNativeFenceBudgetEligible(occurrenceIndex: number): boolean {
 export interface StreamingFenceClaim {
   /** Resolved 0-based fence occurrence index, or `-1` when the fence cannot be reliably matched to source (R2-M5). */
   readonly index: number;
+  /** False once released, cleared, or synchronously revoked by a replacement claim on the same slot (M2-R2). */
+  readonly isActive: () => boolean;
+  /** Subscribes to synchronous revocation; returns an idempotent unsubscribe callback (no-op if already inactive). */
+  readonly subscribeRevoke: (listener: () => void) => () => void;
   readonly release: () => void;
 }
 
@@ -294,15 +308,44 @@ export interface StreamingFenceIndexTracker {
   clear(): void;
 }
 
+const NOOP = () => {};
+
+const INACTIVE_STREAMING_FENCE_CLAIM: StreamingFenceClaim = {
+  index: -1,
+  isActive: () => false,
+  subscribeRevoke: () => NOOP,
+  release: NOOP,
+};
+
+interface StreamingFenceClaimEntry {
+  readonly token: symbol;
+  readonly normalizedCode: string;
+  readonly wasUnclosed: boolean;
+  readonly sourceLength: number;
+  active: boolean;
+  readonly revokeListeners: Set<() => void>;
+}
+
+function revokeStreamingClaimEntry(entry: StreamingFenceClaimEntry): void {
+  if (!entry.active) return;
+  entry.active = false;
+  if (entry.revokeListeners.size === 0) return;
+  const listeners = Array.from(entry.revokeListeners);
+  entry.revokeListeners.clear();
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
 /**
- * Pure per-message streaming fence occurrence tracker (M4 / M5 / R2-M5):
- * matches mounted streaming fenced blocks to their 0-based position in `sourceText` using token-ref-counted claims
- * (supporting duplicate payloads and in-place replacement mounted before old cleanup). When a block cannot be
- * reliably matched to any fence in `sourceText`, returns `{ index: -1 }` rather than defaulting to `0` so it never
- * bypasses the per-message native block budget.
+ * Pure per-message revocable streaming fence occurrence tracker (M4 / M5 / R2-M5 / M2-R2):
+ * matches mounted streaming fenced blocks to their 0-based position in `sourceText` while enforcing at most one
+ * active claim per slot (hard 4-block native budget). When an unclosed slot grows and a replacement claim takes over,
+ * every displaced claim is synchronously revoked (`isActive() -> false` + `subscribeRevoke` callbacks) before the new
+ * claim is returned, and any delayed `release()` on the revoked claim is strictly idempotent.
  */
 export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
-  const claimsByLang = new Map<string, Map<number, Set<symbol>>>();
+  const claimsByLang = new Map<string, Map<number, Map<symbol, StreamingFenceClaimEntry>>>();
 
   return {
     claim(sourceText, language, code) {
@@ -312,7 +355,7 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
           seg.kind === "fence" && seg.language?.toLowerCase() === langKey,
       );
       if (matchingFences.length === 0) {
-        return { index: -1, release: () => {} };
+        return INACTIVE_STREAMING_FENCE_CLAIM;
       }
 
       let claims = claimsByLang.get(langKey);
@@ -321,41 +364,111 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
         claimsByLang.set(langKey, claims);
       }
 
-      // 1. First unclaimed fence whose body matches `code` (handles sequential mount & duplicate blocks).
-      // R3-M2: never let two live nodes share the same claimed slot; unresolved or over-claimed nodes return -1
-      // so the per-message 4-block native budget and per-block state isolation can never be bypassed.
+      // 1. Stale unclosed-slot takeover FIRST: if fence `i` matches `code` and every existing claim on slot `i`
+      // was unclosed in a strictly shorter snapshot whose old body no longer matches fence `i`, synchronously revoke
+      // the displaced claim(s) and hand slot `i` to the new claim so at most one active claim owns slot `i`.
       let chosen = -1;
+      let displaced: StreamingFenceClaimEntry[] | null = null;
       for (let i = 0; i < matchingFences.length; i++) {
-        if ((claims.get(i)?.size ?? 0) === 0 && matchesStreamingFenceBody(matchingFences[i]!, code)) {
+        const existing = claims.get(i);
+        if (!existing || existing.size === 0) continue;
+        const seg = matchingFences[i]!;
+        if (!matchesStreamingFenceBody(seg, code)) continue;
+        let allStale = true;
+        for (const entry of existing.values()) {
+          if (
+            sourceText.length <= entry.sourceLength ||
+            !entry.wasUnclosed ||
+            matchesStreamingFenceBody(seg, entry.normalizedCode)
+          ) {
+            allStale = false;
+            break;
+          }
+        }
+        if (allStale) {
           chosen = i;
+          displaced = Array.from(existing.values());
           break;
         }
       }
+
+      // 2. Otherwise assign the first unclaimed fence matching `code` (handles sequential mount & duplicate blocks).
       if (chosen < 0) {
-        return { index: -1, release: () => {} };
+        for (let i = 0; i < matchingFences.length; i++) {
+          if ((claims.get(i)?.size ?? 0) === 0 && matchesStreamingFenceBody(matchingFences[i]!, code)) {
+            chosen = i;
+            break;
+          }
+        }
+      }
+
+      if (chosen < 0) {
+        return INACTIVE_STREAMING_FENCE_CLAIM;
       }
 
       const token = Symbol();
-      let set = claims.get(chosen);
-      if (!set) {
-        set = new Set();
-        claims.set(chosen, set);
+      const entry: StreamingFenceClaimEntry = {
+        token,
+        normalizedCode: normalizeLineEndings(code),
+        wasUnclosed: !matchingFences[chosen]!.closed,
+        sourceLength: sourceText.length,
+        active: true,
+        revokeListeners: new Set(),
+      };
+      let map = claims.get(chosen);
+      if (!map || displaced !== null) {
+        map = new Map();
+        claims.set(chosen, map);
       }
-      set.add(token);
+      map.set(token, entry);
+
+      // Invariant 1: synchronously revoke displaced claims before returning the new claim.
+      if (displaced !== null) {
+        for (const stale of displaced) {
+          revokeStreamingClaimEntry(stale);
+        }
+      }
+
       const claimedIndex = chosen;
       const claimedMap = claims;
       return {
         index: claimedIndex,
+        isActive: () => entry.active,
+        subscribeRevoke: (listener) => {
+          if (!entry.active) return NOOP;
+          entry.revokeListeners.add(listener);
+          return () => {
+            entry.revokeListeners.delete(listener);
+          };
+        },
         release: () => {
-          const s = claimedMap.get(claimedIndex);
-          if (!s) return;
-          s.delete(token);
-          if (s.size === 0) claimedMap.delete(claimedIndex);
+          // Invariant 2: delayed release on an already-revoked or released claim is strictly idempotent.
+          if (!entry.active) {
+            entry.revokeListeners.clear();
+            return;
+          }
+          entry.active = false;
+          entry.revokeListeners.clear();
+          const m = claimedMap.get(claimedIndex);
+          if (!m) return;
+          m.delete(token);
+          if (m.size === 0) claimedMap.delete(claimedIndex);
         },
       };
     },
     clear() {
+      const toRevoke: StreamingFenceClaimEntry[] = [];
+      for (const claims of claimsByLang.values()) {
+        for (const map of claims.values()) {
+          for (const entry of map.values()) {
+            toRevoke.push(entry);
+          }
+        }
+      }
       claimsByLang.clear();
+      for (const entry of toRevoke) {
+        revokeStreamingClaimEntry(entry);
+      }
     },
   };
 }

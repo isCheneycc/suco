@@ -19,6 +19,20 @@ import {
   type UiFlowNodeShape,
   type UiFlowNodeTone,
 } from "../uiFlowchartLayout.ts";
+import {
+  isValidCanvasDash,
+  isValidCanvasFillRule,
+  isValidCanvasHeight,
+  isValidCanvasOpacity,
+  isValidCanvasStrokeWidth,
+  isValidCanvasTextAlign,
+  isValidCanvasTextBaseline,
+  isValidCanvasTextMaxWidth,
+  isValidCanvasTextSize,
+  isValidCanvasTextWeight,
+  isValidCanvasWidth,
+  validateSvgPathData,
+} from "./canvas.ts";
 import { MAX_TEMPLATE_EXPR_RAW_LEN, verifyCompiledTemplateExpansionBudget } from "./eval.ts";
 import {
   hasControlChar,
@@ -42,6 +56,7 @@ import {
 import {
   BUTTON_VARIANTS,
   CALLOUT_TONES,
+  CANVAS_PRIMITIVE_KINDS,
   CHART_KINDS,
   FLOW_DIRECTIONS,
   FLOW_NODE_SHAPES,
@@ -74,6 +89,7 @@ import {
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS,
   UI_BLOCK_MAX_BUTTON_UPDATES,
+  UI_BLOCK_MAX_CANVASES,
   UI_BLOCK_MAX_CHART_POINTS,
   UI_BLOCK_MAX_CHART_SERIES,
   UI_BLOCK_MAX_COMPILED_TEMPLATES,
@@ -105,6 +121,10 @@ import {
   UI_BLOCK_MIN_SANKEY_NODES,
   UI_BLOCK_SLIDER_MAX_ABS,
   UI_BLOCK_SLIDER_MAX_STEPS,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_POLY_POINTS,
+  UI_CANVAS_MAX_PRIMITIVES,
+  UI_CANVAS_MAX_TOTAL_PRIMITIVES,
   UI_STYLE_MAX_HEIGHT,
   UI_STYLE_MAX_MIN_HEIGHT,
   UI_STYLE_MAX_WIDTH,
@@ -115,6 +135,7 @@ import {
   type UiBorderWidth,
   type UiButtonVariant,
   type UiCalloutTone,
+  type UiCanvasPrimitiveKind,
   type UiChartKind,
   type UiChartSeries,
   type UiCompiledExprRef,
@@ -162,19 +183,242 @@ function isValidCompiledColorSpec(value: unknown, allowGradient: boolean): boole
 
 function isValidCompiledNumericSpec(
   value: unknown,
-  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean } = {},
+  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean; readonly maxAbs?: number } = {},
 ): boolean {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return false;
+    const maxAbs = options.maxAbs ?? UI_BLOCK_CHART_MAX_ABS;
     if (options.safeChartNumber) {
       if (!isSafeChartNumber(value)) return false;
-    } else if (Math.abs(value) > UI_BLOCK_CHART_MAX_ABS) {
+    } else if (Math.abs(value) > maxAbs) {
       return false;
     }
     if (options.nonNegative && value < 0) return false;
     return true;
   }
   return isValidCompiledExprRef(value);
+}
+
+const CANVAS_PRIMITIVE_ALLOWED_KEYS: Readonly<Record<UiCanvasPrimitiveKind, ReadonlySet<string>>> = {
+  rect: new Set([
+    "kind",
+    "x",
+    "y",
+    "width",
+    "height",
+    "radius",
+    "fill",
+    "stroke",
+    "strokeWidth",
+    "dash",
+    "opacity",
+    "visibleWhen",
+  ]),
+  circle: new Set(["kind", "cx", "cy", "r", "fill", "stroke", "strokeWidth", "dash", "opacity", "visibleWhen"]),
+  ellipse: new Set([
+    "kind",
+    "cx",
+    "cy",
+    "rx",
+    "ry",
+    "rotation",
+    "fill",
+    "stroke",
+    "strokeWidth",
+    "dash",
+    "opacity",
+    "visibleWhen",
+  ]),
+  line: new Set([
+    "kind",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "stroke",
+    "strokeWidth",
+    "dash",
+    "arrowStart",
+    "arrowEnd",
+    "opacity",
+    "visibleWhen",
+  ]),
+  polyline: new Set(["kind", "points", "fill", "stroke", "strokeWidth", "dash", "arrowEnd", "opacity", "visibleWhen"]),
+  polygon: new Set(["kind", "points", "fill", "stroke", "strokeWidth", "dash", "opacity", "visibleWhen"]),
+  path: new Set(["kind", "d", "fill", "fillRule", "stroke", "strokeWidth", "dash", "opacity", "visibleWhen"]),
+  arc: new Set([
+    "kind",
+    "cx",
+    "cy",
+    "r",
+    "startAngle",
+    "endAngle",
+    "counterclockwise",
+    "fill",
+    "stroke",
+    "strokeWidth",
+    "dash",
+    "opacity",
+    "visibleWhen",
+  ]),
+  text: new Set([
+    "kind",
+    "x",
+    "y",
+    "content",
+    "size",
+    "weight",
+    "align",
+    "baseline",
+    "color",
+    "maxWidth",
+    "opacity",
+    "visibleWhen",
+  ]),
+};
+
+function isValidCanvasNumericSpec(value: unknown, nonNegative = false): boolean {
+  return isValidCompiledNumericSpec(value, { nonNegative, maxAbs: UI_CANVAS_MAX_COORD });
+}
+
+function isValidCompiledCanvasPoints(value: unknown, minPoints: number): boolean {
+  if (!Array.isArray(value) || value.length < minPoints || value.length > UI_CANVAS_MAX_POLY_POINTS) return false;
+  return value.every((pt) => {
+    if (!isPlainObject(pt) || hasForbiddenOwnKey(pt)) return false;
+    const keys = Object.keys(pt);
+    if (keys.length !== 2) return false;
+    return isValidCanvasNumericSpec(own(pt, "x")) && isValidCanvasNumericSpec(own(pt, "y"));
+  });
+}
+
+function isValidCompiledCanvasPaint(prim: Record<string, unknown>, requireFillOrStroke: boolean): boolean {
+  const fill = own(prim, "fill");
+  const stroke = own(prim, "stroke");
+  const strokeWidth = own(prim, "strokeWidth");
+  const dash = own(prim, "dash");
+  if (requireFillOrStroke && fill === undefined && stroke === undefined) return false;
+  if (fill !== undefined && !isValidCompiledColorSpec(fill, false)) return false;
+  if (stroke !== undefined && !isValidCompiledColorSpec(stroke, false)) return false;
+  if (strokeWidth !== undefined && !isValidCanvasStrokeWidth(strokeWidth)) return false;
+  if (dash !== undefined && !isValidCanvasDash(dash)) return false;
+  return true;
+}
+
+function isValidCompiledCanvasPrimitive(value: unknown): boolean {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  const rawKind = own(value, "kind");
+  if (typeof rawKind !== "string" || !CANVAS_PRIMITIVE_KINDS.has(rawKind as UiCanvasPrimitiveKind)) return false;
+  const kind = rawKind as UiCanvasPrimitiveKind;
+  const allowedKeys = CANVAS_PRIMITIVE_ALLOWED_KEYS[kind];
+  for (const key of Object.keys(value)) {
+    if (!allowedKeys.has(key)) return false;
+  }
+
+  const opacity = own(value, "opacity");
+  if (opacity !== undefined && !isValidCanvasOpacity(opacity)) return false;
+  if (!isValidCompiledCondition(own(value, "visibleWhen"))) return false;
+
+  switch (kind) {
+    case "rect": {
+      const radius = own(value, "radius");
+      return (
+        isValidCanvasNumericSpec(own(value, "x")) &&
+        isValidCanvasNumericSpec(own(value, "y")) &&
+        isValidCanvasNumericSpec(own(value, "width"), true) &&
+        isValidCanvasNumericSpec(own(value, "height"), true) &&
+        (radius === undefined || isValidCanvasNumericSpec(radius, true)) &&
+        isValidCompiledCanvasPaint(value, true)
+      );
+    }
+    case "circle":
+      return (
+        isValidCanvasNumericSpec(own(value, "cx")) &&
+        isValidCanvasNumericSpec(own(value, "cy")) &&
+        isValidCanvasNumericSpec(own(value, "r"), true) &&
+        isValidCompiledCanvasPaint(value, true)
+      );
+    case "ellipse": {
+      const rotation = own(value, "rotation");
+      return (
+        isValidCanvasNumericSpec(own(value, "cx")) &&
+        isValidCanvasNumericSpec(own(value, "cy")) &&
+        isValidCanvasNumericSpec(own(value, "rx"), true) &&
+        isValidCanvasNumericSpec(own(value, "ry"), true) &&
+        (rotation === undefined || isValidCanvasNumericSpec(rotation)) &&
+        isValidCompiledCanvasPaint(value, true)
+      );
+    }
+    case "line": {
+      const stroke = own(value, "stroke");
+      const strokeWidth = own(value, "strokeWidth");
+      const dash = own(value, "dash");
+      const arrowStart = own(value, "arrowStart");
+      const arrowEnd = own(value, "arrowEnd");
+      return (
+        isValidCanvasNumericSpec(own(value, "x1")) &&
+        isValidCanvasNumericSpec(own(value, "y1")) &&
+        isValidCanvasNumericSpec(own(value, "x2")) &&
+        isValidCanvasNumericSpec(own(value, "y2")) &&
+        stroke !== undefined &&
+        isValidCompiledColorSpec(stroke, false) &&
+        (strokeWidth === undefined || isValidCanvasStrokeWidth(strokeWidth)) &&
+        (dash === undefined || isValidCanvasDash(dash)) &&
+        (arrowStart === undefined || typeof arrowStart === "boolean") &&
+        (arrowEnd === undefined || typeof arrowEnd === "boolean")
+      );
+    }
+    case "polyline": {
+      const arrowEnd = own(value, "arrowEnd");
+      return (
+        isValidCompiledCanvasPoints(own(value, "points"), 2) &&
+        isValidCompiledCanvasPaint(value, true) &&
+        (arrowEnd === undefined || typeof arrowEnd === "boolean")
+      );
+    }
+    case "polygon":
+      return isValidCompiledCanvasPoints(own(value, "points"), 3) && isValidCompiledCanvasPaint(value, true);
+    case "path": {
+      const d = own(value, "d");
+      const fillRule = own(value, "fillRule");
+      return (
+        typeof d === "string" &&
+        validateSvgPathData(d).ok &&
+        (fillRule === undefined || isValidCanvasFillRule(fillRule)) &&
+        isValidCompiledCanvasPaint(value, true)
+      );
+    }
+    case "arc": {
+      const ccw = own(value, "counterclockwise");
+      return (
+        isValidCanvasNumericSpec(own(value, "cx")) &&
+        isValidCanvasNumericSpec(own(value, "cy")) &&
+        isValidCanvasNumericSpec(own(value, "r"), true) &&
+        isValidCanvasNumericSpec(own(value, "startAngle")) &&
+        isValidCanvasNumericSpec(own(value, "endAngle")) &&
+        (ccw === undefined || typeof ccw === "boolean") &&
+        isValidCompiledCanvasPaint(value, true)
+      );
+    }
+    case "text": {
+      const size = own(value, "size");
+      const weight = own(value, "weight");
+      const align = own(value, "align");
+      const baseline = own(value, "baseline");
+      const color = own(value, "color");
+      const maxWidth = own(value, "maxWidth");
+      return (
+        isValidCanvasNumericSpec(own(value, "x")) &&
+        isValidCanvasNumericSpec(own(value, "y")) &&
+        isValidShortString(own(value, "content"), false, MAX_TEXT_LENGTH) &&
+        (size === undefined || isValidCanvasTextSize(size)) &&
+        (weight === undefined || isValidCanvasTextWeight(weight)) &&
+        (align === undefined || isValidCanvasTextAlign(align)) &&
+        (baseline === undefined || isValidCanvasTextBaseline(baseline)) &&
+        (color === undefined || isValidCompiledColorSpec(color, false)) &&
+        (maxWidth === undefined || isValidCanvasTextMaxWidth(maxWidth))
+      );
+    }
+  }
 }
 
 function isValidCompiledStyleOverride(value: unknown): boolean {
@@ -383,6 +627,8 @@ export function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock
   let totalFlowcharts = 0;
   let totalFlowchartNodes = 0;
   let totalFlowchartEdges = 0;
+  let totalCanvases = 0;
+  let totalCanvasPrimitives = 0;
   const selectorOptions = new Map<string, Set<string>>();
   const seenSubmitActionIds = new Set<string>();
 
@@ -1127,6 +1373,27 @@ export function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock
         }
         break;
       }
+      case "canvas": {
+        totalCanvases += 1;
+        if (totalCanvases > UI_BLOCK_MAX_CANVASES) break;
+        const background = own(node, "background");
+        const primitives = own(node, "primitives");
+        if (
+          isValidOptionalShortString(own(node, "title")) &&
+          isValidCanvasWidth(own(node, "width")) &&
+          isValidCanvasHeight(own(node, "height")) &&
+          (background === undefined || isValidCompiledColorSpec(background, false)) &&
+          Array.isArray(primitives) &&
+          primitives.length > 0 &&
+          primitives.length <= UI_CANVAS_MAX_PRIMITIVES
+        ) {
+          totalCanvasPrimitives += primitives.length;
+          if (totalCanvasPrimitives <= UI_CANVAS_MAX_TOTAL_PRIMITIVES) {
+            ok = primitives.every(isValidCompiledCanvasPrimitive);
+          }
+        }
+        break;
+      }
       default:
         ok = false;
     }
@@ -1160,12 +1427,17 @@ export function isValidPrecompiledUiEntry(value: unknown): value is PrecompiledU
     return false;
   }
 
+  const partial = own(value, "partial");
+  if (partial !== undefined && typeof partial !== "boolean") return false;
+  if (partial === true && source !== "fence") return false;
+
   const result = own(value, "result");
   if (!isPlainObject(result) || hasForbiddenOwnKey(result)) return false;
   const okFlag = own(result, "ok");
   if (typeof okFlag !== "boolean") return false;
 
   if (!okFlag) {
+    if (partial === true) return false;
     return (
       isValidShortString(own(result, "reason"), false, 128) &&
       isValidShortString(own(result, "fallbackText"), true, MAX_FALLBACK_LENGTH)

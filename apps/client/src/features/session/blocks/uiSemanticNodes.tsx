@@ -179,10 +179,11 @@ function UiFileRefView(props: { node: UiFileRefNode; ctx: UiNodeRenderContext })
     </>
   );
 
-  // M2: degrade to a non-interactive read-only chip whenever no live source thread / `onOpenFile` is available.
+  // M2 + M1/S1 + M3-R2: degrade to a non-interactive read-only chip in read-only mode (partial or truncated live snapshot) or when `onOpenFile` is absent.
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   return (
     <If
-      when={props.ctx.onOpenFile}
+      when={!isReadOnly() && props.ctx.onOpenFile}
       else={
         <View
           selectable
@@ -195,7 +196,9 @@ function UiFileRefView(props: { node: UiFileRefNode; ctx: UiNodeRenderContext })
       {() => (
         <BaseButton
           accessibilityLabel={t("uiBlock.fileRefOpenA11y", { path: fullTarget() })}
-          onPress={() => props.ctx.onOpenFile?.(props.node.path, props.node.line, props.node.endLine)}
+          onPress={() => {
+            if (!isReadOnly()) props.ctx.onOpenFile?.(props.node.path, props.node.line, props.node.endLine);
+          }}
           class={`group self-start max-w-full cursor-pointer flex-row items-start gap-2 ${RADIUS.lg} border border-border/80 bg-muted/40 px-2.5 py-1.5 transition-colors duration-150 hover:border-foreground/20 hover:bg-accent motion-safe:active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-ring`}
         >
           {chipBody()}

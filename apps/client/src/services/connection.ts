@@ -23,6 +23,7 @@ import {
   HttpError,
   type LiveDelta,
   type LiveSession,
+  type LiveUiUpdate,
   type McpLoginResult,
   parseHostMessage,
   parseHostReadyLine,
@@ -88,6 +89,7 @@ export interface StreamHandlers {
     reset(state: LiveState): void;
     session(session: LiveSession): void;
     delta(delta: LiveDelta): void;
+    ui(update: LiveUiUpdate): void;
     mcpLogin(result: McpLoginResult): void;
     /** A repository's `.git` changed (its top folder). */
     gitChanged(top: string): void;
@@ -684,6 +686,8 @@ export class HostConnection {
         return this.#handlers.live.session(parsed.session);
       case "live.delta":
         return this.#handlers.live.delta(parsed.delta);
+      case "live.ui":
+        return this.#handlers.live.ui(parsed.ui);
       case "live.mcpLogin":
         return this.#handlers.live.mcpLogin(parsed.result);
       case "live.gitChanged":

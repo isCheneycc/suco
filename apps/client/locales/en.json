@@ -2441,6 +2441,7 @@
     "progressA11y": "Progress",
     "chartA11y": "Data chart",
     "flowchartA11y": "Flowchart",
+    "canvasA11y": "Vector canvas",
     "fileRefOpenA11y": "Open file %{path}",
     "actionSubmittedLabel": "%{label} (Submitted)",
     "chartEmpty": "No data for the current filter",

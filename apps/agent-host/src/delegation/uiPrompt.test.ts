@@ -99,6 +99,7 @@ describe("Generative UI prompt & reference documentation", () => {
       "fileRef",
       "chart",
       "flowchart",
+      "canvas",
     ]) {
       assert.ok(text.includes(`\`${nodeType}\``), `instructions should mention node type ${nodeType}`);
     }
@@ -138,6 +139,14 @@ describe("Generative UI prompt & reference documentation", () => {
     const flowRef = getGenUiReference("flowchart");
     assert.match(flowRef, /#hex.*rgb\(\).*hsl\(\)/i);
     assert.match(flowRef, /CSS named colors like `"red"` are rejected/i);
+
+    // Stage 5.1: canvas reference documents all 9 primitives, SVG path whitelist, and color constraints.
+    const canvasRef = getGenUiReference("canvas");
+    for (const kind of ["rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "arc", "text"]) {
+      assert.ok(canvasRef.includes(`\`${kind}\``), `canvas reference should document primitive kind ${kind}`);
+    }
+    assert.match(canvasRef, /M\/m\/L\/l\/H\/h\/V\/v\/C\/c\/S\/s\/Q\/q\/T\/t\/A\/a\/Z\/z/);
+    assert.match(canvasRef, /CSS named colors like `"red"` are rejected/i);
 
     // S7.4: slider documents minimum span `max - min >= 1e-12`.
     const controlsRef = getGenUiReference("controls");

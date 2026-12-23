@@ -806,6 +806,10 @@ export function own(obj: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
+export function isForbiddenKey(key: string): boolean {
+  return FORBIDDEN_KEYS.has(key);
+}
+
 export function hasForbiddenOwnKey(obj: Record<string, unknown>): boolean {
   for (const key of Object.keys(obj)) {
     if (FORBIDDEN_KEYS.has(key)) return true;
@@ -1001,6 +1005,7 @@ export function hasValidInteractiveOpacity(root: UiBlockNode): boolean {
       case "fileRef":
       case "chart":
       case "flowchart":
+      case "canvas":
         return true;
       default: {
         const exhaustive: never = node;

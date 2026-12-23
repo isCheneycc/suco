@@ -127,7 +127,17 @@ describe("ui modular boundary guard", () => {
     const uiFiles = listUiRuntimeFiles();
     assert.deepEqual(
       uiFiles.map((f) => path.basename(f)),
-      ["compile.ts", "eval.ts", "fence.ts", "primitives.ts", "search.ts", "types.ts", "wireGuard.ts"],
+      [
+        "canvas.ts",
+        "compile.ts",
+        "eval.ts",
+        "fence.ts",
+        "primitives.ts",
+        "search.ts",
+        "streaming.ts",
+        "types.ts",
+        "wireGuard.ts",
+      ],
     );
 
     const topLevelSharedFiles = fs
@@ -221,6 +231,7 @@ describe("ui modular boundary guard", () => {
       "UI_BLOCK_CHART_MIN_NONZERO_ABS",
       "UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS",
       "UI_BLOCK_MAX_BUTTON_UPDATES",
+      "UI_BLOCK_MAX_CANVASES",
       "UI_BLOCK_MAX_CHART_POINTS",
       "UI_BLOCK_MAX_CHART_SERIES",
       "UI_BLOCK_MAX_COMPILED_TEMPLATES",
@@ -255,6 +266,17 @@ describe("ui modular boundary guard", () => {
       "UI_BLOCK_MIN_SANKEY_NODES",
       "UI_BLOCK_SLIDER_MAX_ABS",
       "UI_BLOCK_SLIDER_MAX_STEPS",
+      "UI_CANVAS_MAX_COORD",
+      "UI_CANVAS_MAX_DASH_SEGMENTS",
+      "UI_CANVAS_MAX_HEIGHT",
+      "UI_CANVAS_MAX_PATH_COMMANDS",
+      "UI_CANVAS_MAX_PATH_LENGTH",
+      "UI_CANVAS_MAX_POLY_POINTS",
+      "UI_CANVAS_MAX_PRIMITIVES",
+      "UI_CANVAS_MAX_TOTAL_PRIMITIVES",
+      "UI_CANVAS_MAX_WIDTH",
+      "UI_CANVAS_MIN_HEIGHT",
+      "UI_CANVAS_MIN_WIDTH",
       "UI_COLOR_TOKEN_KEYS",
       "UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY",
       "UI_STYLE_MAX_GRADIENT_STOPS",
@@ -262,6 +284,7 @@ describe("ui modular boundary guard", () => {
       "UI_STYLE_MAX_MIN_HEIGHT",
       "UI_STYLE_MAX_WIDTH",
       "checkUiChartPlotable",
+      "compilePartialUiBlock",
       "compileUiBlock",
       "compileUiTemplate",
       "computeUiPercent",
@@ -292,11 +315,14 @@ describe("ui modular boundary guard", () => {
       "normalizeUiBackgroundValue",
       "normalizeUiColorValue",
       "precompileAssistantUiBlocks",
+      "precompileStreamingAssistantUiBlocks",
       "projectAssistantSearchText",
+      "repairPartialUiJson",
       "resolveUiColorSpec",
       "resolveUiNumericValue",
       "scanMarkdownFences",
       "snapSliderValue",
+      "validateSvgPathData",
     ];
     assert.deepEqual(actual, expected);
   });

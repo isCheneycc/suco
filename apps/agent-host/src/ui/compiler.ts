@@ -29,13 +29,16 @@ function detachString(value: string): string {
   return value.length === 0 ? "" : Buffer.from(value, "utf8").toString("utf8");
 }
 
-function detachPrecompiledEntry(entry: PrecompiledUiBlockEntry): PrecompiledUiBlockEntry {
+/** Detaches string slices from parent Markdown buffers so cached/streamed entries never retain V8 `SlicedString`s (M4). */
+export function detachPrecompiledUiEntry(entry: PrecompiledUiBlockEntry): PrecompiledUiBlockEntry {
   const rawHash = detachString(entry.rawHash);
+  const partialProp = entry.partial !== undefined ? { partial: entry.partial } : {};
   if (!entry.result.ok) {
     return {
       source: entry.source,
       index: entry.index,
       rawHash,
+      ...partialProp,
       result: {
         ok: false,
         reason: detachString(entry.result.reason),
@@ -48,6 +51,7 @@ function detachPrecompiledEntry(entry: PrecompiledUiBlockEntry): PrecompiledUiBl
     source: entry.source,
     index: entry.index,
     rawHash,
+    ...partialProp,
     result: {
       ok: true,
       searchText: detachString(entry.result.searchText),
@@ -147,7 +151,7 @@ export function createHostUiPrecompileCache(options: HostUiPrecompileCacheOption
 
       const compiled = precompileAssistantUiBlocks(text, blocks);
       // Detach cached strings from large parent Markdown buffers before LRU storage (M4).
-      const detached = compiled.map(detachPrecompiledEntry);
+      const detached = compiled.map(detachPrecompiledUiEntry);
       const wireBytes =
         detached.length === 0 ? 0 : Buffer.byteLength(JSON.stringify(detached)) + WIRE_FIELD_OVERHEAD_BYTES;
       const memBytes = estimateBatchMemBytes(detached);

@@ -2,7 +2,7 @@
 // Built-in inline/asset/message nodes (`file-ref`, `asset-card`, `asset-chip`, `skill`, `model`, `command`)
 // live here with zero imports from `features/session/Message.tsx` or `NativeUiBlock.tsx`; higher-layer L4 block
 // renderers (e.g. `suco-ui`) register at startup from `App.tsx`.
-import { cleanup, type JSX, type PressEvent, Text, View } from "nsh";
+import { cleanup, type JSX, type PressEvent, signal, Text, View } from "nsh";
 import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode } from "nsh/base";
 import type { PrecompiledUiEntry, ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
@@ -34,6 +34,8 @@ export const BLOCK_OCCURRENCE_ATTR = "__sucoBlockIndex";
 
 export interface MarkdownOccurrenceClaim {
   readonly index: number;
+  readonly isActive: () => boolean;
+  readonly subscribeRevoke: (listener: () => void) => () => void;
   readonly release: () => void;
 }
 
@@ -48,6 +50,8 @@ export interface MarkdownNodeContext {
   readonly inBubble?: boolean;
   /** Reactive streaming state of the owning reply (M4). */
   readonly streaming?: () => boolean;
+  /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, requiring anonymous read-only UI rendering (M3-R2). */
+  readonly liveTruncated?: () => boolean;
   /** Reactive full Markdown source of the owning reply (M4: detects trailing unclosed fences while streaming). */
   readonly sourceText?: () => string;
   /** Known plain provider slash/dollar commands for user-message highlighting. */
@@ -73,6 +77,8 @@ export interface MarkdownFenceBlockInput {
   readonly meta?: string;
   /** 0-based occurrence index among fenced blocks of the same language within the owning message (M2/M4/M5). */
   readonly occurrenceIndex: number;
+  /** Reactive streaming claim validity; omitted for authoritative AST-indexed finalized blocks (M2-R2). */
+  readonly isClaimActive?: () => boolean;
 }
 
 export type MarkdownFenceRenderer = (block: MarkdownFenceBlockInput, ctx: MarkdownNodeContext) => JSX.Element | null;
@@ -235,23 +241,34 @@ export function registerMarkdownCustomNode(name: string, renderer: MarkdownCusto
   };
 }
 
+interface ResolvedBlockOccurrence {
+  readonly index: number;
+  readonly isClaimActive?: () => boolean;
+}
+
 function resolveBlockOccurrence(
   language: string,
   code: string,
   attributes: Record<string, string> | undefined,
   ctx: MarkdownNodeContext,
-): number {
+): ResolvedBlockOccurrence {
   const rawIdx = attributes?.[BLOCK_OCCURRENCE_ATTR];
   if (rawIdx !== undefined && /^\d+$/.test(rawIdx)) {
-    return Number(rawIdx);
+    return { index: Number(rawIdx), isClaimActive: undefined };
   }
   if (ctx.claimOccurrenceIndex) {
     const claimed = ctx.claimOccurrenceIndex(language, code);
-    if (claimed.index >= 0) cleanup(claimed.release);
-    return claimed.index;
+    if (claimed.index < 0) return { index: -1, isClaimActive: undefined };
+    const active = signal(claimed.isActive());
+    const unsubscribe = claimed.subscribeRevoke(() => active.set(false));
+    cleanup(() => {
+      unsubscribe();
+      claimed.release();
+    });
+    return { index: claimed.index, isClaimActive: active };
   }
   // R2-M5: never fall back to `0` (which would grant native block budget eligibility to an unresolved fence).
-  return -1;
+  return { index: -1, isClaimActive: undefined };
 }
 
 /**
@@ -263,13 +280,14 @@ export function registerMarkdownFenceExtension(spec: MarkdownFenceExtensionSpec)
   const ext: MarkdownExtension = { name: spec.name, language: spec.language };
   const customRenderer: MarkdownCustomNodeRenderer = (node, ctx) => {
     const code = node.text ?? "";
-    const occurrenceIndex = resolveBlockOccurrence(spec.language, code, node.attributes, ctx);
+    const resolved = resolveBlockOccurrence(spec.language, code, node.attributes, ctx);
     return spec.render(
       {
         language: spec.language,
         code,
         ...(node.attributes?.meta !== undefined ? { meta: node.attributes.meta } : {}),
-        occurrenceIndex,
+        occurrenceIndex: resolved.index,
+        ...(resolved.isClaimActive ? { isClaimActive: resolved.isClaimActive } : {}),
       },
       ctx,
     );
@@ -324,13 +342,14 @@ export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownN
   if (!lang) return null;
   const renderer = fenceRenderers.get(lang);
   if (!renderer) return null;
-  const occurrenceIndex = resolveBlockOccurrence(lang, block.code, undefined, ctx);
+  const resolved = resolveBlockOccurrence(lang, block.code, undefined, ctx);
   return renderer(
     {
       language: lang,
       code: block.code,
       ...(block.meta !== undefined ? { meta: block.meta } : {}),
-      occurrenceIndex,
+      occurrenceIndex: resolved.index,
+      ...(resolved.isClaimActive ? { isClaimActive: resolved.isClaimActive } : {}),
     },
     ctx,
   );

@@ -565,7 +565,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
     {
       name: "suco_ui_reference",
       description:
-        "Read-only reference for Suco Generative UI (`suco-ui` JSON fences): component schemas, style overrides, interactive controls, safe expression built-ins, charts, flowcharts, and complete working examples. " +
+        "Read-only reference for Suco Generative UI (`suco-ui` JSON fences): component schemas, style overrides, interactive controls, safe expression built-ins, charts, flowcharts, vector canvas primitives, and complete working examples. " +
         `Example: ${STATIC_EXAMPLES.suco_ui_reference}`,
       inputSchema: {
         type: "object",
@@ -575,7 +575,7 @@ function buildTools(snapshots: readonly ProviderSnapshot[]): McpTool[] {
             type: "string",
             enum: [...GENUI_REFERENCE_TOPICS],
             description:
-              "Reference topic: overview (default), layout, controls, expressions, charts, flowchart, or examples.",
+              "Reference topic: overview (default), layout, controls, expressions, charts, flowchart, canvas, or examples.",
           },
         },
       },

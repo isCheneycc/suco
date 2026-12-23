@@ -3371,5 +3371,28 @@ describe("report_to_parent (DESIGN §3)", () => {
     const parsed = JSON.parse(callBody.result.content[0]!.text) as { topic: string; reference: string };
     assert.equal(parsed.topic, "flowchart");
     assert.match(parsed.reference, /"type": "flowchart"/);
+
+    const canvasRes = await app.inject({
+      method: "POST",
+      url: SUCO_MCP_PATH,
+      headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
+      payload: {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "suco_ui_reference", arguments: { topic: "canvas" } },
+      },
+    });
+    assert.equal(canvasRes.statusCode, 200);
+    const canvasBody = canvasRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    assert.equal(canvasBody.result.isError, undefined);
+    const parsedCanvas = JSON.parse(canvasBody.result.content[0]!.text) as {
+      topic: string;
+      availableTopics: string[];
+      reference: string;
+    };
+    assert.equal(parsedCanvas.topic, "canvas");
+    assert.ok(parsedCanvas.availableTopics.includes("canvas"));
+    assert.match(parsedCanvas.reference, /"type": "canvas"/);
   });
 });

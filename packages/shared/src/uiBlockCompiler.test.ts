@@ -1140,7 +1140,12 @@ describe("uiBlockCompiler", () => {
       assert.equal(scope.divZero, null);
       assert.equal(scope.overflowStr, null);
       assert.equal(scope.healthy, 30);
-      assert.equal(isolated.searchText, "H=30 D=N/A O=clip");
+      // Stage 5b-1 (S3): divZero is a legitimate null (falls back via ??), whereas overflowStr failed evaluation
+      // (entered failedComputed) and therefore propagates failure cleanly to empty template output instead of `clip`.
+      const snap = evaluateUiDocumentRender(isolated.doc, isolated.doc.initialState);
+      assert.equal(snap.failedComputed.has("divZero"), false);
+      assert.equal(snap.failedComputed.has("overflowStr"), true);
+      assert.equal(isolated.searchText, "H=30 D=N/A O=");
     }
   });
 

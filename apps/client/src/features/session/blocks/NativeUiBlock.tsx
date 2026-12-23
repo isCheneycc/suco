@@ -90,7 +90,7 @@ function UiBlockErrorFallback(props: {
   error: unknown;
   reset: () => void;
   stateKey: () => string | null;
-  compiled: () => UiBlockCompileResult;
+  compiled: () => UiBlockCompileResult | null;
   input: () => string | ContentBlockEnvelope;
   fallbackText: string;
 }) {
@@ -122,42 +122,59 @@ function UiBlockErrorFallback(props: {
 function CompiledUiBlockView(props: {
   doc: CompiledUiBlock;
   stateKey: string | null;
+  isPartial?: boolean;
+  readOnly?: boolean;
   onOpenFile?: (path: string, line?: number, endLine?: number) => void;
   onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
   isActionSubmitted?: (actionId: string) => boolean;
   isActionPending?: (actionId: string) => boolean;
 }) {
+  const isReadOnly = () => props.isPartial === true || props.readOnly === true;
   const initialKey = untracked(() => props.stateKey);
   const initialDoc = untracked(() => props.doc);
+  const initialPartial = untracked(() => props.isPartial === true);
+  const initialReadOnly = untracked(isReadOnly);
   const initialSnap =
     initialKey !== null
-      ? loadUiBlockStateSnapshot(initialKey, initialDoc)
-      : reconcileUiBlockStateSnapshot(undefined, initialDoc);
+      ? loadUiBlockStateSnapshot(initialKey, initialDoc, { preserveUnknownTouched: initialPartial })
+      : reconcileUiBlockStateSnapshot(undefined, initialDoc, undefined, { preserveUnknownTouched: initialPartial });
   const localState = signal<Readonly<UiStateRecord>>(initialSnap.state);
   let touchedKeys = new Set<string>(initialSnap.touched);
 
   let lastKey = initialKey;
   let lastDoc = initialDoc;
+  let lastPartial = initialPartial;
+  let lastReadOnly = initialReadOnly;
   effect(() => {
     const nextKey = props.stateKey;
     const nextDoc = props.doc;
-    if (nextKey === lastKey && nextDoc === lastDoc) return;
+    const nextPartial = props.isPartial === true;
+    const nextReadOnly = isReadOnly();
+    if (nextKey === lastKey && nextDoc === lastDoc && nextPartial === lastPartial && nextReadOnly === lastReadOnly) {
+      return;
+    }
     const sameBlock = nextKey === lastKey;
     lastKey = nextKey;
     lastDoc = nextDoc;
+    lastPartial = nextPartial;
+    lastReadOnly = nextReadOnly;
+    const reconcileOptions = { preserveUnknownTouched: nextPartial };
     if (sameBlock) {
       const current = untracked(localState);
-      const snap = reconcileUiBlockStateSnapshot(current, nextDoc, touchedKeys);
+      const snap = reconcileUiBlockStateSnapshot(current, nextDoc, touchedKeys, reconcileOptions);
       touchedKeys = snap.touched;
       localState.set(snap.state);
-      if (nextKey !== null) {
+      // M4 + M3-R2: never mutate or prune shared state cache while rendering read-only/partial previews.
+      if (!nextReadOnly && nextKey !== null) {
         if (snap.touched.size > 0) saveUiBlockState(nextKey, snap.state, snap.touched);
         else deleteUiBlockState(nextKey);
       }
       return;
     }
     const snap =
-      nextKey !== null ? loadUiBlockStateSnapshot(nextKey, nextDoc) : reconcileUiBlockStateSnapshot(undefined, nextDoc);
+      nextKey !== null
+        ? loadUiBlockStateSnapshot(nextKey, nextDoc, reconcileOptions)
+        : reconcileUiBlockStateSnapshot(undefined, nextDoc, undefined, reconcileOptions);
     touchedKeys = snap.touched;
     localState.set(snap.state);
   });
@@ -167,6 +184,8 @@ function CompiledUiBlockView(props: {
   const renderSnapshot = computed<UiDocumentRenderSnapshot>(() => evaluateUiRenderSnapshot(props.doc, localState()));
 
   const setKey: UiNodeRenderContext["setKey"] = (key, value) => {
+    // M1/S1 + M3-R2: partial and truncated-snapshot previews are strictly read-only and never mutate state or shared cache.
+    if (untracked(isReadOnly)) return;
     if (!isSafeUiKey(key)) return;
     if (typeof value === "number" && !Number.isFinite(value)) return;
     const current = untracked(localState);
@@ -183,6 +202,8 @@ function CompiledUiBlockView(props: {
   };
 
   const setKeys: UiNodeRenderContext["setKeys"] = (updates) => {
+    // M1/S1 + M3-R2: partial and truncated-snapshot previews are strictly read-only and never mutate state or shared cache.
+    if (untracked(isReadOnly)) return;
     const current = untracked(localState);
     let next: UiStateRecord | null = null;
     const changed: string[] = [];
@@ -221,6 +242,12 @@ function CompiledUiBlockView(props: {
       renderSnapshot,
       scope: () => renderSnapshot().scope,
       effectiveOpacity,
+      get isPartial() {
+        return props.isPartial === true;
+      },
+      get readOnly() {
+        return isReadOnly();
+      },
       setKey,
       setKeys,
       formatText,
@@ -232,20 +259,24 @@ function CompiledUiBlockView(props: {
         return <If when={childCtx.isVisible(node.visibleWhen)}>{renderRegisteredUiNode(node, childCtx)}</If>;
       },
       get onOpenFile() {
+        if (isReadOnly()) return undefined;
         const fn = props.onOpenFile;
         return fn ? (path: string, line?: number, endLine?: number) => fn(path, line, endLine) : undefined;
       },
       get onSubmitAction() {
+        if (isReadOnly()) return undefined;
         const fn = props.onSubmitAction;
         return fn
           ? (action: UiButtonSubmitAction, formattedMessage: string) => fn(action, formattedMessage)
           : undefined;
       },
       get isActionSubmitted() {
+        if (isReadOnly()) return undefined;
         const fn = props.isActionSubmitted;
         return fn ? (actionId: string) => fn(actionId) : undefined;
       },
       get isActionPending() {
+        if (isReadOnly()) return undefined;
         const fn = props.isActionPending;
         return fn ? (actionId: string) => fn(actionId) : undefined;
       },
@@ -281,6 +312,12 @@ export function NativeUiBlock(props: {
   source?: PrecompiledUiSource;
   blockIndex?: number;
   precompiledUi?: readonly PrecompiledUiEntry[];
+  /** True while rendering an unclosed streaming fence via Host-precompiled `partial` IR (never falls back to strict parse). */
+  streamingUnclosed?: boolean;
+  /** Pre-validated streaming partial compile result provided when `streamingUnclosed` is true. */
+  streamingPartialResult?: UiBlockCompileResult | null;
+  /** True when interactive controls, state mutations, file links, and submit actions must stay read-only (`isUnclosed || liveTruncated`, M3-R2). */
+  readOnly?: boolean;
   onOpenFile?: (path: string, line?: number, endLine?: number) => void;
   actionPort?: UiBlockActionPort;
   onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
@@ -289,14 +326,43 @@ export function NativeUiBlock(props: {
 }) {
   const source = (): PrecompiledUiSource => props.source ?? (typeof props.input === "string" ? "fence" : "block");
   const blockIndex = () => props.blockIndex ?? 0;
-  const compiled = computed<UiBlockCompileResult>(
-    () =>
-      resolvePrecompiledUiResult(props.precompiledUi, source(), blockIndex(), props.input) ??
-      compileUiBlockCached(props.input),
-  );
+  const isUnclosedPartial = () => props.streamingUnclosed === true;
+  const isReadOnly = () => isUnclosedPartial() || props.readOnly === true;
+  let hasClosedCache = false;
+  let cachedClosedSource: PrecompiledUiSource = "fence";
+  let cachedClosedIndex = -1;
+  let cachedClosedInput: string | ContentBlockEnvelope | undefined;
+  let cachedClosedResult: UiBlockCompileResult | null = null;
+  const compiled = computed<UiBlockCompileResult | null>(() => {
+    if (isUnclosedPartial()) {
+      hasClosedCache = false;
+      cachedClosedInput = undefined;
+      cachedClosedResult = null;
+      return props.streamingPartialResult ?? null;
+    }
+    const src = source();
+    const idx = blockIndex();
+    const input = props.input;
+    if (
+      hasClosedCache &&
+      src === cachedClosedSource &&
+      idx === cachedClosedIndex &&
+      Object.is(input, cachedClosedInput)
+    ) {
+      return cachedClosedResult;
+    }
+    const result = resolvePrecompiledUiResult(props.precompiledUi, src, idx, input) ?? compileUiBlockCached(input);
+    hasClosedCache = true;
+    cachedClosedSource = src;
+    cachedClosedIndex = idx;
+    cachedClosedInput = input;
+    cachedClosedResult = result;
+    return result;
+  });
   const stateKey = computed(() => uiBlockStateKey(props.threadId, props.owner, source(), blockIndex()));
   // Block-scoped submit binding anchored to exact `(owner, source, blockIndex)` so sibling fences/blocks never collide.
   const boundAction = computed(() => {
+    if (isReadOnly()) return null;
     const port = props.actionPort;
     if (!port) return null;
     const probe = buildUiSubmittedActionRef({
@@ -339,18 +405,18 @@ export function NativeUiBlock(props: {
   });
   const okDoc = computed(() => {
     const result = compiled();
-    return result.ok ? result.doc : null;
+    return result !== null && result.ok ? result.doc : null;
   });
   const failedResult = computed(() => {
     const result = compiled();
-    return result.ok ? null : result;
+    return result !== null && !result.ok ? result : null;
   });
 
   return (
     <ErrorBoundary
       fallback={(error, reset) => {
         const current = untracked(compiled);
-        const fallbackText = current.ok ? current.doc.fallbackText : current.fallbackText;
+        const fallbackText = current === null ? "" : current.ok ? current.doc.fallbackText : current.fallbackText;
         return (
           <UiBlockErrorFallback
             error={error}
@@ -384,15 +450,24 @@ export function NativeUiBlock(props: {
             <CompiledUiBlockView
               doc={doc()}
               stateKey={stateKey()}
-              onOpenFile={props.onOpenFile}
+              isPartial={isUnclosedPartial()}
+              readOnly={isReadOnly()}
+              onOpenFile={isReadOnly() ? undefined : props.onOpenFile}
               onSubmitAction={
-                boundAction()?.submit ?? (props.actionPort === undefined ? props.onSubmitAction : undefined)
+                isReadOnly()
+                  ? undefined
+                  : (boundAction()?.submit ?? (props.actionPort === undefined ? props.onSubmitAction : undefined))
               }
               isActionSubmitted={
-                boundAction()?.isSubmitted ?? (props.actionPort === undefined ? props.isActionSubmitted : undefined)
+                isReadOnly()
+                  ? undefined
+                  : (boundAction()?.isSubmitted ??
+                    (props.actionPort === undefined ? props.isActionSubmitted : undefined))
               }
               isActionPending={
-                boundAction()?.isPending ?? (props.actionPort === undefined ? props.isActionPending : undefined)
+                isReadOnly()
+                  ? undefined
+                  : (boundAction()?.isPending ?? (props.actionPort === undefined ? props.isActionPending : undefined))
               }
             />
           )}

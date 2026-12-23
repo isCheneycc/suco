@@ -8,6 +8,7 @@ export {
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS,
   UI_BLOCK_MAX_BUTTON_UPDATES,
+  UI_BLOCK_MAX_CANVASES,
   UI_BLOCK_MAX_CHART_POINTS,
   UI_BLOCK_MAX_CHART_SERIES,
   UI_BLOCK_MAX_COMPILED_TEMPLATES,
@@ -42,6 +43,17 @@ export {
   UI_BLOCK_MIN_SANKEY_NODES,
   UI_BLOCK_SLIDER_MAX_ABS,
   UI_BLOCK_SLIDER_MAX_STEPS,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_DASH_SEGMENTS,
+  UI_CANVAS_MAX_HEIGHT,
+  UI_CANVAS_MAX_PATH_COMMANDS,
+  UI_CANVAS_MAX_PATH_LENGTH,
+  UI_CANVAS_MAX_POLY_POINTS,
+  UI_CANVAS_MAX_PRIMITIVES,
+  UI_CANVAS_MAX_TOTAL_PRIMITIVES,
+  UI_CANVAS_MAX_WIDTH,
+  UI_CANVAS_MIN_HEIGHT,
+  UI_CANVAS_MIN_WIDTH,
   UI_COLOR_TOKEN_KEYS,
   UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
   UI_STYLE_MAX_GRADIENT_STOPS,
@@ -58,6 +70,7 @@ export {
   type PrecompiledUiBlockEntry,
   type PrecompiledUiBlockSource,
   type ProjectAssistantSearchTextOptions,
+  type SvgPathValidationResult,
   type UiArcChartNode,
   type UiBadgeNode,
   type UiBlockCompileResult,
@@ -75,6 +88,24 @@ export {
   type UiButtonVariant,
   type UiCalloutNode,
   type UiCalloutTone,
+  type UiCanvasArcPrimitive,
+  type UiCanvasCirclePrimitive,
+  type UiCanvasEllipsePrimitive,
+  type UiCanvasFillRule,
+  type UiCanvasLinePrimitive,
+  type UiCanvasNode,
+  type UiCanvasPathPrimitive,
+  type UiCanvasPoint,
+  type UiCanvasPolygonPrimitive,
+  type UiCanvasPolylinePrimitive,
+  type UiCanvasPrimitive,
+  type UiCanvasPrimitiveBase,
+  type UiCanvasPrimitiveKind,
+  type UiCanvasRectPrimitive,
+  type UiCanvasTextAlign,
+  type UiCanvasTextBaseline,
+  type UiCanvasTextPrimitive,
+  type UiCanvasTextWeight,
   type UiCardNode,
   type UiChartBaseNode,
   type UiChartKind,
@@ -97,6 +128,7 @@ export {
   type UiMetricNode,
   type UiMetricTone,
   type UiNumericSpec,
+  type UiPartialBlockCompileResult,
   type UiProgressNode,
   type UiRadioGroupNode,
   type UiRadioOption,
@@ -166,6 +198,8 @@ export {
   interpolateUiTemplate,
 } from "./ui/eval.ts";
 
+export { validateSvgPathData } from "./ui/canvas.ts";
+
 export { compileUiBlock, estimateCompiledUiBlockBytes, estimateUiBlockBytes } from "./ui/compile.ts";
 
 export {
@@ -175,6 +209,8 @@ export {
   precompileAssistantUiBlocks,
   scanMarkdownFences,
 } from "./ui/fence.ts";
+
+export { compilePartialUiBlock, precompileStreamingAssistantUiBlocks, repairPartialUiJson } from "./ui/streaming.ts";
 
 export { extractUiBlockSearchText, projectAssistantSearchText } from "./ui/search.ts";
 

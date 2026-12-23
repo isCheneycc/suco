@@ -1,7 +1,7 @@
-import { effect, lifecycle, mount, untracked, wakeCount } from "nsh";
+import { computed, effect, lifecycle, mount, untracked, wakeCount } from "nsh";
 import { Application, Window } from "nsh/desktop";
 import { UI_BLOCK_FENCE_LANGUAGE } from "@suco/protocol/client";
-import { extractRawUiBlockFallbackText } from "@suco/shared";
+import { extractRawUiBlockFallbackText, type UiBlockCompileResult } from "@suco/shared";
 import { z } from "zod";
 import {
   initMarkdownPrefetch,
@@ -11,7 +11,11 @@ import {
 } from "./src/features/markdown/index.ts";
 import { NativeUiBlock, UiBlockFallbackCard } from "./src/features/session/blocks/NativeUiBlock.tsx";
 import { isNativeFenceBudgetEligible, isTrailingUnclosedFence } from "./src/stores/rowSpecs.ts";
-import { UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE } from "./src/stores/uiBlockRuntime.ts";
+import {
+  resolveStreamingPartialUiResult,
+  resolveUiFenceRenderMode,
+  UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+} from "./src/stores/uiBlockRuntime.ts";
 import { openOnboardingConnect, openOnboardingReplay } from "./src/features/onboarding/actions.ts";
 import { openPalette } from "./src/features/palette/actions.ts";
 import { openAddProject } from "./src/features/projects/actions.ts";
@@ -54,13 +58,16 @@ import { startSidebarActivity } from "./src/features/threads/activity.ts";
 z.config({ jitless: true });
 
 /**
- * Reactive wrapper for fenced ```` ```suco-ui ```` blocks (M2/M4/M5):
- * reads live `ctx.streaming()` / `ctx.sourceText()` so unclosed streaming fences stay silent until closing
- * backticks arrive (then mount `<NativeUiBlock>` without waiting for a full document reparse), enforces the shared
- * 4-block native budget per message, and passes thread/owner/occurrenceIndex for state isolation.
+ * Reactive wrapper for fenced ```` ```suco-ui ```` blocks (M2/M4/M5 + Stage 5.2/5b-2):
+ * reads live `ctx.streaming()` / `ctx.sourceText()` and Host-precompiled `live.ui` partials so unclosed streaming
+ * fences render progressively in read-only preview mode once valid partial IR arrives (silent with zero grey
+ * placeholder / error flash before then), honor immediate Host revocation (`entries: []` / omitted partial, M1),
+ * switch seamlessly to strict interactive closed compilation with zero unmount/remount on closing backticks,
+ * enforce the 4-block native budget, and anchor state consistently by `owner`.
  */
 function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNodeContext }) {
   const isStreaming = () => props.ctx.streaming?.() === true;
+  const isLiveTruncated = () => props.ctx.liveTruncated?.() === true;
   const isUnclosed = () =>
     isStreaming() &&
     isTrailingUnclosedFence(
@@ -69,16 +76,31 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
       props.block.code,
       props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
     );
-  const eligible = () => isNativeFenceBudgetEligible(props.block.occurrenceIndex);
+  const claimActive = () => props.block.isClaimActive?.() !== false;
+  const eligible = () => claimActive() && isNativeFenceBudgetEligible(props.block.occurrenceIndex);
   const isRecordedOnly = () => props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true;
+  const renderMode = () =>
+    resolveUiFenceRenderMode({
+      isUnclosed: isUnclosed(),
+      liveTruncated: isLiveTruncated(),
+      owner: props.ctx.owner(),
+    });
   // M2: only expose file opening when a live source thread is bound and the surface is not `recordedOnly`.
   const fileSourceThreadId = () => {
     if (isRecordedOnly()) return undefined;
     const tid = props.ctx.threadId()?.trim();
     return tid && tid !== "" ? tid : undefined;
   };
+
+  // M1: read Host-authoritative streaming partial directly without local closure retention so explicit Host
+  // revocations (`entries: []` or omitted tail partial on security/gate failure) unmount immediately.
+  const activePartial = computed<UiBlockCompileResult | null>(() => {
+    if (!isUnclosed() || !eligible()) return null;
+    return resolveStreamingPartialUiResult(props.ctx.precompiledUi?.(), props.block.occurrenceIndex);
+  });
+
   return (
-    <If when={!isUnclosed()}>
+    <If when={!isUnclosed() || activePartial() !== null}>
       <If
         when={eligible()}
         else={
@@ -86,7 +108,7 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
             fallbackText={extractRawUiBlockFallbackText(props.block.code)}
             raw={props.block.code}
             detail={
-              props.block.occurrenceIndex < 0
+              !claimActive() || props.block.occurrenceIndex < 0
                 ? "unmatched_fence"
                 : `budget_exceeded:${UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE}`
             }
@@ -96,13 +118,18 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
         <NativeUiBlock
           input={props.block.code}
           threadId={props.ctx.stateThreadId ? props.ctx.stateThreadId() : props.ctx.threadId()}
-          owner={isStreaming() ? undefined : props.ctx.owner()}
+          owner={renderMode().owner}
           source="fence"
           blockIndex={props.block.occurrenceIndex}
           precompiledUi={props.ctx.precompiledUi?.()}
-          actionPort={isStreaming() || isRecordedOnly() ? undefined : props.ctx.uiActionPort?.()}
+          streamingUnclosed={renderMode().usePartialIR}
+          streamingPartialResult={activePartial()}
+          readOnly={renderMode().readOnly}
+          actionPort={
+            isStreaming() || isRecordedOnly() || renderMode().readOnly ? undefined : props.ctx.uiActionPort?.()
+          }
           onOpenFile={
-            fileSourceThreadId()
+            !renderMode().readOnly && fileSourceThreadId()
               ? (path, line) => {
                   const tid = fileSourceThreadId();
                   if (!tid) return;

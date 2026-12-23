@@ -123,7 +123,7 @@ const OWN_RECORDS_HEADER =
 
 export type LiveMessage =
   | { type: "live.session"; session: LiveSession }
-  | { type: "live.delta"; delta: LiveDelta }
+  | { type: "live.delta"; delta: LiveDelta; isFirstDelta?: boolean }
   | { type: "live.mcpLogin"; result: McpLoginResult };
 
 export interface SessionManagerOptions {
@@ -2806,6 +2806,7 @@ export class SessionManager {
         text: clean,
         ...(resolvedPhase ? { phase: resolvedPhase } : {}),
       },
+      isFirstDelta: existing === undefined,
     });
   }
 

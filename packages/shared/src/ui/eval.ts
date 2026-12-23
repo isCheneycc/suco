@@ -260,17 +260,22 @@ export function evaluateUiTemplate(
     ),
   );
 
+  const failedComputed = options?.failedComputed;
   let out = "";
   for (const part of compiled.parts) {
     let chunk: string;
     if (part.kind === "text") {
       chunk = part.value;
     } else if (part.kind === "key") {
-      if (hasScope && isSafeUiKey(part.key) && Object.hasOwn(scope, part.key)) {
+      if (failedComputed?.has(part.key)) {
+        chunk = "";
+      } else if (hasScope && isSafeUiKey(part.key) && Object.hasOwn(scope, part.key)) {
         chunk = formatTemplateValue(scope[part.key]);
       } else {
         chunk = part.raw;
       }
+    } else if (failedComputed && hasFailedComputedDep(part.ast, failedComputed)) {
+      chunk = "";
     } else {
       const res = evaluateUiExpression(part.ast, hasScope ? scope : {}, options);
       chunk = res.ok ? formatTemplateValue(res.value) : "";
@@ -413,6 +418,21 @@ export function visitDocTemplateStrings(
         }
         for (const e of node.edges) emit(e.label);
         break;
+      case "canvas":
+        emit(node.title);
+        emitColorTemplate(node.background);
+        for (const prim of node.primitives) {
+          if (prim.kind === "text") {
+            emit(prim.content);
+            emitColorTemplate(prim.color);
+          } else if (prim.kind === "line") {
+            emitColorTemplate(prim.stroke);
+          } else {
+            emitColorTemplate(prim.fill);
+            emitColorTemplate(prim.stroke);
+          }
+        }
+        break;
       default: {
         const exhaustive: never = node;
         return exhaustive;
@@ -510,6 +530,13 @@ function visitDocExprConditions(root: UiBlockNode, visit: (cond: UiBlockExprCond
           visit(node.disabledWhen);
         }
         break;
+      case "canvas":
+        for (const prim of node.primitives) {
+          if (prim.visibleWhen && "expr" in prim.visibleWhen) {
+            visit(prim.visibleWhen);
+          }
+        }
+        break;
       case "divider":
       case "metric":
       case "callout":
@@ -581,6 +608,72 @@ function visitDocExprRefs(root: UiBlockNode, visit: (ref: UiCompiledExprRef) => 
         if (node.kind === "arc") {
           emitNumeric(node.value);
           emitColor(node.color);
+        }
+        break;
+      case "canvas":
+        emitColor(node.background);
+        for (const prim of node.primitives) {
+          switch (prim.kind) {
+            case "rect":
+              emitNumeric(prim.x);
+              emitNumeric(prim.y);
+              emitNumeric(prim.width);
+              emitNumeric(prim.height);
+              emitNumeric(prim.radius);
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "circle":
+              emitNumeric(prim.cx);
+              emitNumeric(prim.cy);
+              emitNumeric(prim.r);
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "ellipse":
+              emitNumeric(prim.cx);
+              emitNumeric(prim.cy);
+              emitNumeric(prim.rx);
+              emitNumeric(prim.ry);
+              emitNumeric(prim.rotation);
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "line":
+              emitNumeric(prim.x1);
+              emitNumeric(prim.y1);
+              emitNumeric(prim.x2);
+              emitNumeric(prim.y2);
+              emitColor(prim.stroke);
+              break;
+            case "polyline":
+            case "polygon":
+              for (const pt of prim.points) {
+                emitNumeric(pt.x);
+                emitNumeric(pt.y);
+              }
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "path":
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "arc":
+              emitNumeric(prim.cx);
+              emitNumeric(prim.cy);
+              emitNumeric(prim.r);
+              emitNumeric(prim.startAngle);
+              emitNumeric(prim.endAngle);
+              emitColor(prim.fill);
+              emitColor(prim.stroke);
+              break;
+            case "text":
+              emitNumeric(prim.x);
+              emitNumeric(prim.y);
+              emitColor(prim.color);
+              break;
+          }
         }
         break;
       case "divider":
@@ -667,6 +760,9 @@ export function evaluateUiDocumentRender(
       exprValues.set(expr, null);
       continue;
     }
+    if (hasFailedComputedDep(ast, failedComputed)) {
+      continue;
+    }
     const res = evaluateUiExpression(ast, scope, { state, budget });
     if (budget.exceeded) {
       budgetExceeded = true;
@@ -706,6 +802,7 @@ export function evaluateUiDocumentRender(
     const rendered = evaluateUiTemplate(compiled, scope, {
       state,
       budget,
+      failedComputed,
       maxLength: UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
     });
     if (budget.exceeded) budgetExceeded = true;
@@ -811,6 +908,7 @@ function collectControlConstraints(root: UiBlockNode | undefined): InternalContr
       case "fileRef":
       case "chart":
       case "flowchart":
+      case "canvas":
         break;
       default: {
         const exhaustive: never = node;
@@ -861,7 +959,7 @@ export function evaluateUiButtonUpdates(
 ): UiStateRecord {
   if (!action || action.kind !== "set_state") return {};
   const budget = options?.budget ?? createUiEvalBudget();
-  const { scope } = evaluateUiDocumentScopeWithBudget(doc, state, budget);
+  const { scope, failedComputed } = evaluateUiDocumentScopeWithBudget(doc, state, budget);
   if (budget.exceeded) return {};
 
   const constraints = collectControlConstraints(doc.root);
@@ -877,6 +975,7 @@ export function evaluateUiButtonUpdates(
 
     let rawVal: unknown;
     if (typeof entry === "object" && entry !== null && "ast" in entry) {
+      if (hasFailedComputedDep(entry.ast, failedComputed)) continue;
       const res = evaluateUiExpression(entry.ast, scope, { state, budget });
       if (budget.exceeded) return {};
       if (!res.ok) continue;
@@ -1050,6 +1149,7 @@ function collectStateKeyMaxLengths(
       case "fileRef":
       case "chart":
       case "flowchart":
+      case "canvas":
         break;
       default: {
         const exhaustive: never = node;
@@ -1350,6 +1450,14 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
           push(n.subtitle);
         }
         for (const e of node.edges) push(e.label);
+        break;
+      case "canvas":
+        push(node.title);
+        for (const prim of node.primitives) {
+          if (prim.kind === "text" && evaluateUiSnapshotCondition(prim.visibleWhen, render, "visible")) {
+            push(prim.content);
+          }
+        }
         break;
       default: {
         const exhaustive: never = node;

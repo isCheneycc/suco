@@ -9,6 +9,8 @@ import {
   type HostIdentity,
   CloseCode,
   type HostMessage,
+  type LiveItem,
+  type LiveUiUpdate,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
   type OrchestrationEvent,
@@ -37,6 +39,7 @@ import { isTrustedRequest } from "./http.ts";
 import type { PreviewServer } from "./previewServer.ts";
 import { InvalidRequest, type RpcCallContext, type RpcHandlers } from "./rpc.ts";
 import { enrichAssistantItemWithPrecompiledUi } from "../ui/compiler.ts";
+import { StreamUiPrecompiler } from "../ui/streamCompiler.ts";
 
 export interface WsGatewayOptions {
   identity: HostIdentity;
@@ -90,6 +93,7 @@ export class WsGateway {
   readonly #unsubscribeProviders: () => void;
   readonly #unsubscribeLive: () => void;
   readonly #liveDeltas: LiveDeltaCoalescer;
+  readonly #streamUi: StreamUiPrecompiler;
 
   readonly #onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => this.#upgrade(req, socket, head);
 
@@ -105,6 +109,10 @@ export class WsGateway {
     this.#checkpointTimer = setInterval(() => this.#checkpoint(), 1000);
     this.#checkpointTimer.unref();
     this.#liveDeltas = new LiveDeltaCoalescer((delta) => this.#sendLive({ type: "live.delta", delta }));
+    this.#streamUi = new StreamUiPrecompiler((ui) => {
+      this.#liveDeltas.flush();
+      this.#sendLive({ type: "live.ui", ui });
+    });
     this.#unsubscribe = options.orchestrator.onCommitted((events) => this.#broadcast(events));
     this.#unsubscribeProviders = options.providers.onChange(() => this.#broadcastProviders());
     this.#unsubscribeLive = options.sessions.onLive((message) => this.#broadcastLive(message));
@@ -118,6 +126,7 @@ export class WsGateway {
   close(): void {
     clearInterval(this.#checkpointTimer);
     this.#liveDeltas.clear();
+    this.#streamUi.clearAll();
     this.#unsubscribeAuth();
     this.#unsubscribe();
     this.#unsubscribeProviders();
@@ -189,6 +198,7 @@ export class WsGateway {
       clearTimeout(connection.expiryTimer);
       this.#stopGit(connection);
       this.#connections.delete(connection.id);
+      this.#clearStreamUiIfNoLiveWatchers();
       this.#options.providers.disconnectSetup(connection.id);
       this.#options.sessions.onClientDisconnected(connection.id);
       this.#options.previews?.revokeConnection(connection.id);
@@ -280,12 +290,20 @@ export class WsGateway {
             // Flush buffered deltas to existing subscribers first so this snapshot reflects the exact live
             // state and no already-included delta is replayed right after subscribing.
             this.#liveDeltas.flush();
+            // Keep `watchesLive = false` until snapshot + hydration finish so a dirty `syncSnapshot` flush
+            // broadcasts only to existing watchers and this socket receives at most one unicast frame.
+            connection.watchesLive = false;
             const { sessions, items } = this.#options.sessions.liveState();
-            connection.watchesLive = this.#sendInFrames(connection, { sessions, items }, (part, final) => ({
+            const sentSnapshot = this.#sendInFrames(connection, { sessions, items }, (part, final) => ({
               type: "live",
               ...part,
               final,
             }));
+            if (!sentSnapshot || !this.#hydrateLiveUi(connection, items)) {
+              this.#clearStreamUiIfNoLiveWatchers();
+              return;
+            }
+            connection.watchesLive = true;
           });
           return;
         }
@@ -296,6 +314,7 @@ export class WsGateway {
         else if (message.stream === "live") {
           connection.watchesLive = false;
           this.#stopGit(connection);
+          this.#clearStreamUiIfNoLiveWatchers();
         } else connection.orchestrationCursor = null;
         return;
     }
@@ -522,6 +541,7 @@ export class WsGateway {
       this.#options.log(`subscribing to ${stream} failed`, error);
       connection.orchestrationCursor = null;
       connection.watchesLive = false;
+      this.#clearStreamUiIfNoLiveWatchers();
       connection.ws.close(CloseCode.streamFailed, "stream failed");
     }
   }
@@ -582,24 +602,60 @@ export class WsGateway {
     connection.gitWatches.clear();
   }
 
+  #hasLiveWatchers(): boolean {
+    for (const connection of this.#connections.values()) {
+      if (connection.watchesLive) return true;
+    }
+    return false;
+  }
+
+  #clearStreamUiIfNoLiveWatchers(): void {
+    if (!this.#hasLiveWatchers()) {
+      this.#streamUi.clearAll();
+    }
+  }
+
+  #hydrateLiveUi(connection: Connection, items: readonly LiveItem[]): boolean {
+    const hydrated: LiveUiUpdate[] = [];
+    for (const item of items) {
+      if (item.kind !== "assistant_message") continue;
+      if (item.truncated) {
+        this.#streamUi.markTruncatedIfAbsent(item.itemId, item.threadId, item.turnId);
+        continue;
+      }
+      const ui = this.#streamUi.syncSnapshot(item);
+      if (ui !== null) hydrated.push(ui);
+    }
+    // Only unicast entries that survived LRU capacity after the full snapshot batch finished syncing (S1-R3),
+    // so an item evicted mid-batch is never handed to the new subscriber without a future revocation path.
+    for (const ui of hydrated) {
+      if (!this.#streamUi.hasActiveItem(ui.itemId)) continue;
+      if (!this.#sendOrClose(connection, { type: "live.ui", ui })) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   #broadcastLive(message: LiveMessage): void {
     if (message.type === "live.delta") {
-      let hasWatcher = false;
-      for (const connection of this.#connections.values()) {
-        if (connection.watchesLive) {
-          hasWatcher = true;
-          break;
-        }
-      }
-      if (!hasWatcher) return;
+      if (!this.#hasLiveWatchers()) return;
       this.#liveDeltas.push(message.delta);
+      if (message.delta.kind === "assistant_message") {
+        this.#streamUi.onDelta(message.delta, { isFirstDelta: message.isFirstDelta });
+      }
       return;
+    }
+    if (message.type === "live.session" && message.session.state === "closed") {
+      this.#streamUi.clearThread(message.session.threadId);
     }
     this.#liveDeltas.flush();
     this.#sendLive(message);
   }
 
-  #sendLive(message: LiveMessage): void {
+  #sendLive(
+    message: Extract<HostMessage, { type: "live.session" | "live.delta" | "live.mcpLogin" | "live.ui" }>,
+  ): void {
     for (const connection of this.#connections.values()) {
       if (!connection.watchesLive || !this.#sessionAlive(connection) || !this.#canRead(connection)) continue;
       this.#sendOrClose(connection, message);
@@ -613,6 +669,7 @@ export class WsGateway {
     connection.watchesProviders = false;
     connection.watchesLive = false;
     connection.orchestrationCursor = null;
+    this.#clearStreamUiIfNoLiveWatchers();
     if (revoked) connection.ws.close(CloseCode.sessionRevoked, "session invalidated");
     else connection.ws.close(CloseCode.sessionExpired, "session expired");
   }
@@ -632,6 +689,15 @@ export class WsGateway {
   #broadcast(events: readonly OrchestrationEvent[]): void {
     // Keep streaming deltas strictly ordered before any persisted orchestration commit (e.g. item.recorded, turn.completed).
     this.#liveDeltas.flush();
+    for (const event of events) {
+      if (event.type === "item.recorded") {
+        this.#streamUi.clearItem(event.payload.item.id);
+      } else if (event.type === "turn.completed") {
+        this.#streamUi.clearTurn(event.payload.turnId);
+      } else if (event.type === "thread.deleted" || event.type === "thread.rolledBack") {
+        this.#streamUi.clearThread(event.payload.threadId);
+      }
+    }
     for (const connection of this.#connections.values()) {
       if (connection.gitWatches.size)
         for (const event of events) {
@@ -657,6 +723,7 @@ export class WsGateway {
       this.#options.log(`closing connection: ${error.message}`);
       connection.orchestrationCursor = null;
       connection.watchesLive = false;
+      this.#clearStreamUiIfNoLiveWatchers();
       connection.ws.close(CloseCode.frameTooLarge, "frame too large");
       return false;
     }

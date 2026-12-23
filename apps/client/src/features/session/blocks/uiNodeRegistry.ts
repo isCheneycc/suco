@@ -1,8 +1,9 @@
-// Compile-time exhaustive DIP renderer registry for all 21 compiled `UiBlockNode` types.
+// Compile-time exhaustive DIP renderer registry for all 22 compiled `UiBlockNode` types.
 // Unidirectionally depends on leaf node modules; node modules only depend on `uiNodeContext.ts` + `uiStyle.ts` (0 cycles).
 import type { JSX } from "nsh";
 import type { UiBlockNode } from "@suco/shared";
 import { isInteractiveOpacityAllowed, UI_INTERACTIVE_NODE_TYPES } from "../../../stores/uiBlockRuntime.ts";
+import { renderUiCanvasNode } from "./uiCanvasNode.tsx";
 import { renderUiChartNode } from "./uiChartNode.tsx";
 import {
   renderUiButtonNode,
@@ -55,6 +56,7 @@ export const UI_NODE_REGISTRY: UiNodeRegistry = {
   fileRef: renderUiFileRefNode,
   chart: renderUiChartNode,
   flowchart: renderUiFlowchartNode,
+  canvas: renderUiCanvasNode,
 };
 
 /** Dispatches a validated `UiBlockNode` directly through `UI_NODE_REGISTRY` (zero monolithic `switch`). */

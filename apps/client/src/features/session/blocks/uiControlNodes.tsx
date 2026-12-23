@@ -29,6 +29,7 @@ const CHOICE_INLINE_LIMIT = 5;
 const EMPTY_TOUCHED: ReadonlySet<string> = new Set();
 
 function UiTabsView(props: { node: UiTabsNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const activeId = () => {
     const raw = props.ctx.state()[props.node.stateKey];
     const match = typeof raw === "string" ? props.node.items.find((item) => item.id === raw) : undefined;
@@ -49,8 +50,11 @@ function UiTabsView(props: { node: UiTabsNode; ctx: UiNodeRenderContext }) {
             return (
               <Tab
                 selected={selected()}
-                onPress={() => props.ctx.setKey(props.node.stateKey, item().id)}
-                class={`group cursor-pointer ${RADIUS.md} px-2.5 py-1 transition-colors duration-150 hover:bg-foreground/6 selected:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-ring`}
+                disabled={isReadOnly()}
+                onPress={() => {
+                  if (!isReadOnly()) props.ctx.setKey(props.node.stateKey, item().id);
+                }}
+                class={`group cursor-pointer ${RADIUS.md} px-2.5 py-1 transition-colors duration-150 hover:bg-foreground/6 selected:hover:bg-transparent disabled:cursor-default disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-ring`}
               >
                 <Text
                   class={`${uiText("xs", 500)} transition-colors duration-150 ${
@@ -72,6 +76,7 @@ function UiTabsView(props: { node: UiTabsNode; ctx: UiNodeRenderContext }) {
 }
 
 function UiToggleView(props: { node: UiToggleNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const label = () => props.ctx.formatText(props.node.label);
   const description = () => (props.node.description ? props.ctx.formatText(props.node.description) : "");
   const checked = () => Boolean(props.ctx.state()[props.node.stateKey]);
@@ -85,12 +90,20 @@ function UiToggleView(props: { node: UiToggleNode; ctx: UiNodeRenderContext }) {
           <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{description()}</Text>
         </If>
       </View>
-      <Toggle label={label()} checked={checked()} onChange={(next) => props.ctx.setKey(props.node.stateKey, next)} />
+      <Toggle
+        label={label()}
+        checked={checked()}
+        disabled={isReadOnly()}
+        onChange={(next) => {
+          if (!isReadOnly()) props.ctx.setKey(props.node.stateKey, next);
+        }}
+      />
     </View>
   );
 }
 
 function UiSliderView(props: { node: UiSliderNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const label = () => props.ctx.formatText(props.node.label);
   const unit = () => (props.node.unit ? props.ctx.formatText(props.node.unit) : undefined);
   // M12: initial/missing state snaps via `@suco/shared` `snapSliderValue` (keeping `max` reachable);
@@ -117,11 +130,13 @@ function UiSliderView(props: { node: UiSliderNode; ctx: UiNodeRenderContext }) {
         max={props.node.max}
         step={step}
         value={value()}
-        trackClass="h-6 w-full cursor-pointer justify-center"
+        disabled={isReadOnly()}
+        trackClass="h-6 w-full cursor-pointer justify-center disabled:cursor-default disabled:opacity-60"
         indicatorClass="h-1.5 w-full rounded-full bg-muted-foreground/25 transition-colors duration-150 group-hover:bg-muted-foreground/38"
         rangeClass="h-1.5 rounded-full bg-primary transition-colors duration-150 group-hover:bg-action-hover"
-        thumbClass="size-4 cursor-grab rounded-full border-2 border-primary/80 bg-card shadow-sm transition duration-150 ease-out-strong group-hover:border-primary group-hover:outline-4 group-hover:outline-primary/15 hover:border-primary hover:outline-4 hover:outline-primary/20 hover:shadow-md motion-safe:hover:scale-[1.15] active:cursor-grabbing active:border-primary data-dragging:cursor-grabbing data-dragging:border-primary data-dragging:outline-4 data-dragging:outline-primary/25 data-dragging:shadow-md motion-safe:data-dragging:scale-[1.2] focus-visible:outline-2 focus-visible:outline-ring"
+        thumbClass="size-4 cursor-grab rounded-full border-2 border-primary/80 bg-card shadow-sm transition duration-150 ease-out-strong group-hover:border-primary group-hover:outline-4 group-hover:outline-primary/15 hover:border-primary hover:outline-4 hover:outline-primary/20 hover:shadow-md motion-safe:hover:scale-[1.15] active:cursor-grabbing active:border-primary data-dragging:cursor-grabbing data-dragging:border-primary data-dragging:outline-4 data-dragging:outline-primary/25 data-dragging:shadow-md motion-safe:data-dragging:scale-[1.2] disabled:cursor-default focus-visible:outline-2 focus-visible:outline-ring"
         onChange={({ value: raw }) => {
+          if (isReadOnly()) return;
           const numeric = Array.isArray(raw) ? raw[0] : raw;
           props.ctx.setKey(props.node.stateKey, clampSliderBounds(numeric, props.node.min, props.node.max));
         }}
@@ -131,6 +146,7 @@ function UiSliderView(props: { node: UiSliderNode; ctx: UiNodeRenderContext }) {
 }
 
 function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const label = () => (props.node.label ? props.ctx.formatText(props.node.label) : "");
   const activeId = () => {
     const current = props.ctx.state()[props.node.stateKey];
@@ -153,7 +169,10 @@ function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
               title: props.ctx.formatText(opt.label),
             }))}
             value={activeId()}
-            onChange={(next) => props.ctx.setKey(props.node.stateKey, next)}
+            disabled={isReadOnly()}
+            onChange={(next) => {
+              if (!isReadOnly()) props.ctx.setKey(props.node.stateKey, next);
+            }}
           />
         }
       >
@@ -165,8 +184,11 @@ function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
                 <BaseButton
                   accessibilityLabel={props.ctx.formatText(opt().label)}
                   selected={selected()}
-                  onPress={() => props.ctx.setKey(props.node.stateKey, opt().id)}
-                  class={`cursor-pointer ${RADIUS.md} border px-2.5 py-1 transition-colors duration-150 motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-ring ${
+                  disabled={isReadOnly()}
+                  onPress={() => {
+                    if (!isReadOnly()) props.ctx.setKey(props.node.stateKey, opt().id);
+                  }}
+                  class={`cursor-pointer ${RADIUS.md} border px-2.5 py-1 transition-colors duration-150 motion-safe:active:scale-[0.97] disabled:cursor-default disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-ring ${
                     selected()
                       ? "border-primary/45 bg-primary/12 text-foreground hover:border-primary/65 hover:bg-primary/18"
                       : "border-border bg-muted/40 text-muted-foreground hover:border-foreground/20 hover:bg-accent hover:text-foreground"
@@ -184,6 +206,7 @@ function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
 }
 
 function UiRadioGroupView(props: { node: UiRadioGroupNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const label = () => (props.node.label ? props.ctx.formatText(props.node.label) : "");
   const horizontal = props.node.direction === "horizontal";
   const activeId = () => {
@@ -209,10 +232,11 @@ function UiRadioGroupView(props: { node: UiRadioGroupNode; ctx: UiNodeRenderCont
             return (
               <Radio
                 checked={activeId() === opt().id}
+                disabled={isReadOnly()}
                 onChange={({ checked }) => {
-                  if (checked) props.ctx.setKey(props.node.stateKey, opt().id);
+                  if (checked && !isReadOnly()) props.ctx.setKey(props.node.stateKey, opt().id);
                 }}
-                class={`group cursor-pointer flex-row items-start gap-2.5 ${RADIUS.lg} border border-border/80 bg-muted/25 px-3 py-2 transition-colors duration-150 hover:border-foreground/20 hover:bg-accent checked:border-primary checked:bg-primary/8 checked:hover:border-primary checked:hover:bg-primary/14 focus-visible:outline-2 focus-visible:outline-ring ${
+                class={`group cursor-pointer flex-row items-start gap-2.5 ${RADIUS.lg} border border-border/80 bg-muted/25 px-3 py-2 transition-colors duration-150 hover:border-foreground/20 hover:bg-accent checked:border-primary checked:bg-primary/8 checked:hover:border-primary checked:hover:bg-primary/14 disabled:cursor-default disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-ring ${
                   horizontal ? "min-w-[140px] flex-1" : "w-full"
                 }`}
               >
@@ -235,6 +259,7 @@ function UiRadioGroupView(props: { node: UiRadioGroupNode; ctx: UiNodeRenderCont
 }
 
 function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
+  const isReadOnly = () => props.ctx.readOnly === true || props.ctx.isPartial === true;
   const baseLabel = () => props.ctx.formatText(props.node.label);
   const submitted = () =>
     props.node.action.kind === "submit" && props.ctx.isActionSubmitted?.(props.node.action.actionId) === true;
@@ -247,8 +272,9 @@ function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
       : "";
   const invalidSubmitText = () =>
     props.node.action.kind === "submit" && validateUiActionMessageText(strictMessage()) !== "ok";
-  // M1 + M3 + M4: read disabled display and click guard from the same render snapshot (fail-closed on blank/slash/null/error/budget).
+  // M1 + M3 + M4 + S1 + M3-R2: disable all buttons in read-only mode (partial or truncated live snapshot) and read disabled display/guard from same snapshot.
   const disabled = () =>
+    isReadOnly() ||
     submitted() ||
     pending() ||
     unavailable() ||
@@ -257,6 +283,7 @@ function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
   const displayLabel = () => (submitted() ? t("uiBlock.actionSubmittedLabel", { label: baseLabel() }) : baseLabel());
 
   const handlePress = () => {
+    if (isReadOnly()) return;
     const snap = props.ctx.snapshot();
     if (submitted() || pending() || unavailable() || evaluateUiDisabled(props.node.disabledWhen, snap)) return;
     const action = props.node.action;

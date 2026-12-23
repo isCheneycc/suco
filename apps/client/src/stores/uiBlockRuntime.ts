@@ -28,6 +28,11 @@ import {
   snapSliderValue,
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_HEIGHT,
+  UI_CANVAS_MAX_WIDTH,
+  UI_CANVAS_MIN_HEIGHT,
+  UI_CANVAS_MIN_WIDTH,
   UI_FLOWCHART_MAX_CANVAS_HEIGHT,
   UI_FLOWCHART_MAX_CANVAS_WIDTH,
   UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
@@ -40,6 +45,8 @@ import {
   type UiBlockNode,
   type UiButtonAction,
   type UiButtonSubmitAction,
+  type UiCanvasNode,
+  type UiCanvasPrimitive,
   type UiChartNode,
   type UiChartPlotability,
   type UiColorSpec,
@@ -60,6 +67,7 @@ import {
   type UiTreemapChartNode,
 } from "@suco/shared";
 import { ByteBudgetLruCache, touchMapLru, trimMapLru } from "./boundedCache.ts";
+import { isVerifiedLiveUiEntry } from "./liveUi.ts";
 import { type MemoryPressureLevel, registerManagedCache } from "./memoryGovernor.ts";
 
 export {
@@ -78,6 +86,11 @@ export {
   resolveUiNumericValue,
   snapSliderValue,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_HEIGHT,
+  UI_CANVAS_MAX_WIDTH,
+  UI_CANVAS_MIN_HEIGHT,
+  UI_CANVAS_MIN_WIDTH,
   UI_FLOWCHART_MAX_CANVAS_HEIGHT,
   UI_FLOWCHART_MAX_CANVAS_WIDTH,
   UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
@@ -150,11 +163,42 @@ export function resolvePrecompiledUiResult(
     const record = entry as Record<string, unknown>;
     if (!Object.hasOwn(record, "source") || !Object.hasOwn(record, "index")) continue;
     if (record.source !== source || record.index !== index) continue;
+    if (Object.hasOwn(record, "partial") && record.partial === true) return null;
     if (!Object.hasOwn(record, "rawHash") || typeof record.rawHash !== "string") return null;
     const expectedHash =
       source === "fence" ? fingerprintUiFenceBody(input as string) : fingerprintUiBlockEnvelope(input);
     if (record.rawHash !== expectedHash) return null;
+    if (isVerifiedLiveUiEntry(entry)) return entry.result;
     return isValidPrecompiledUiEntry(entry) ? entry.result : null;
+  }
+  return null;
+}
+
+/**
+ * Looks up a Host-precompiled streaming partial UI result (`source: "fence"`, `partial: true`, `result.ok: true`)
+ * matching `index`, strictly verified via `isVerifiedLiveUiEntry` fast-path (for `liveUi`-ingested entries) or
+ * `@suco/shared`'s zero-Zod `isValidPrecompiledUiEntry` guard (for unverified external inputs).
+ * Intentionally does not require `rawHash` parity against rapidly growing 16ms `block.code` because Host `live.ui`
+ * updates are throttled at 100ms; never runs `compilePartialUiBlock` on the client thread.
+ */
+export function resolveStreamingPartialUiResult(
+  entries: readonly unknown[] | undefined,
+  index: number,
+): UiBlockCompileResult | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (!Number.isInteger(index) || index < 0 || index >= UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE) return null;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    if (!Object.hasOwn(record, "source") || !Object.hasOwn(record, "index") || !Object.hasOwn(record, "partial")) {
+      continue;
+    }
+    if (record.source !== "fence" || record.index !== index || record.partial !== true) continue;
+    if (isVerifiedLiveUiEntry(entry)) return entry.result.ok ? entry.result : null;
+    if (!isValidPrecompiledUiEntry(entry)) return null;
+    return entry.result.ok ? entry.result : null;
   }
   return null;
 }
@@ -483,6 +527,31 @@ export function uiBlockStateKey(
   return `${tid}\0${oid}\0${source}\0${safeIndex}`;
 }
 
+export interface UiFenceRenderMode {
+  /** True only for unclosed streaming fences sourcing Host `partial` IR (`streamingUnclosed`). */
+  readonly usePartialIR: boolean;
+  /** True when controls, state writes, file links, and submit actions must stay read-only (`isUnclosed || liveTruncated`). */
+  readonly readOnly: boolean;
+  /** Effective `owner` passed to `<NativeUiBlock>`: forced `undefined` (anonymous `stateKey = null`) when `liveTruncated` (M3-R2). */
+  readonly owner: string | undefined;
+}
+
+/**
+ * Independently separates compilation source (`usePartialIR`) from interactive read-only permissions (`readOnly`)
+ * and state ownership (`owner`) for fenced `suco-ui` blocks across all 4 streaming/truncation/finalized states (M3-R2).
+ */
+export function resolveUiFenceRenderMode(params: {
+  readonly isUnclosed: boolean;
+  readonly liveTruncated: boolean;
+  readonly owner: string | undefined;
+}): UiFenceRenderMode {
+  return {
+    usePartialIR: params.isUnclosed,
+    readOnly: params.isUnclosed || params.liveTruncated,
+    owner: params.liveTruncated ? undefined : params.owner,
+  };
+}
+
 function isValidStateStoreKey(key: string | null | undefined): key is string {
   if (!key) return false;
   const firstSep = key.indexOf("\0");
@@ -582,6 +651,7 @@ function collectUiControlConstraints(root: UiBlockNode | undefined): UiControlCo
       case "fileRef":
       case "chart":
       case "flowchart":
+      case "canvas":
         break;
       default: {
         const exhaustive: never = node;
@@ -601,23 +671,35 @@ export interface UiBlockStateSnapshot {
   readonly touched: Set<string>;
 }
 
+export interface ReconcileUiBlockStateOptions {
+  /**
+   * When `true` (partial streaming preview, M4), preserves previously `touched` keys and their values even if
+   * temporarily omitted from the partial document (e.g. a control pruned while its `visibleWhen` is still streaming),
+   * deferring destructive removal, retype reset, and domain normalization until the authoritative closed document arrives.
+   */
+  readonly preserveUnknownTouched?: boolean;
+}
+
 /**
- * Unified non-overwriting state reconciliation with control-domain normalization (S1):
+ * Unified non-overwriting state reconciliation with control-domain normalization (S1 + M4):
  * - Preserves existing/user-touched keys whose primitive type still matches `doc.initialState`.
  * - For `slider` keys: clamps & snaps retained numbers to the new `[min, max, step]` via `snapSliderValue`
  *   so rendered slider positions and `computed` expressions observe the exact same value.
  * - For `choice` / `tabs` keys: if the retained ID is no longer in the new options/tabs set, falls back to
  *   `doc.initialState[key]` and clears that key's stale `touched` mark.
  * - When `touched` is provided, untouched keys adopt updated defaults from `doc.initialState`.
- * - Adds new `initialState` keys, drops removed keys, and resets keys whose primitive type changed.
+ * - When `options.preserveUnknownTouched === true`, retains previously touched keys missing from a partial document
+ *   and avoids destructive domain dropping until the authoritative document arrives.
  */
 export function reconcileUiBlockStateSnapshot(
   saved: Readonly<UiStateRecord> | undefined,
   doc: ReconcileUiBlockDoc,
   touched?: ReadonlySet<string>,
+  options?: ReconcileUiBlockStateOptions,
 ): UiBlockStateSnapshot {
   const { initialState } = doc;
-  const constraints = collectUiControlConstraints(doc.root);
+  const preserveUnknownTouched = options?.preserveUnknownTouched === true;
+  const constraints = preserveUnknownTouched ? null : collectUiControlConstraints(doc.root);
   const next: UiStateRecord = {};
   const nextTouched = new Set<string>();
 
@@ -656,6 +738,17 @@ export function reconcileUiBlockStateSnapshot(
       }
     }
     next[key] = resolved;
+  }
+
+  if (preserveUnknownTouched && saved !== undefined) {
+    for (const key of Object.keys(saved)) {
+      if (!isSafeUiKey(key) || Object.hasOwn(next, key)) continue;
+      if (touched !== undefined && !touched.has(key)) continue;
+      const prevVal = saved[key];
+      if (!isValidUiPrimitive(prevVal)) continue;
+      next[key] = typeof prevVal === "number" && prevVal === 0 ? 0 : prevVal;
+      nextTouched.add(key);
+    }
   }
 
   return { state: next, touched: nextTouched };
@@ -735,8 +828,12 @@ function estimateStateEntryBytes(key: string, entry: StoredUiBlockStateEntry): n
 export interface UiBlockStateStore {
   get(key: string | null): Readonly<UiStateRecord> | undefined;
   getTouched(key: string | null): ReadonlySet<string> | undefined;
-  load(key: string | null, doc: ReconcileUiBlockDoc): Readonly<UiStateRecord>;
-  loadSnapshot(key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot;
+  load(key: string | null, doc: ReconcileUiBlockDoc, options?: ReconcileUiBlockStateOptions): Readonly<UiStateRecord>;
+  loadSnapshot(
+    key: string | null,
+    doc: ReconcileUiBlockDoc,
+    options?: ReconcileUiBlockStateOptions,
+  ): UiBlockStateSnapshot;
   set(key: string | null, state: Readonly<UiStateRecord>, touched?: ReadonlySet<string>): void;
   delete(key: string | null): boolean;
   deleteThread(threadId: string): number;
@@ -760,10 +857,15 @@ export function createUiBlockStateStore(maxEntries = UI_BLOCK_STATE_MAX_ENTRIES)
     return entry;
   };
 
-  const loadSnapshot = (key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot => {
+  const loadSnapshot = (
+    key: string | null,
+    doc: ReconcileUiBlockDoc,
+    options?: ReconcileUiBlockStateOptions,
+  ): UiBlockStateSnapshot => {
     const entry = getEntry(key);
-    const snap = reconcileUiBlockStateSnapshot(entry?.state, doc, entry?.touched);
-    if (entry !== undefined && isValidStateStoreKey(key)) {
+    const snap = reconcileUiBlockStateSnapshot(entry?.state, doc, entry?.touched, options);
+    // M4: never prune or mutate shared state cache when reconciling against a partial preview document.
+    if (!options?.preserveUnknownTouched && entry !== undefined && isValidStateStoreKey(key)) {
       const changed = !sameUiStateRecord(entry.state, snap.state) || !sameKeySet(entry.touched, snap.touched);
       if (changed) {
         if (snap.touched.size === 0) {
@@ -783,8 +885,8 @@ export function createUiBlockStateStore(maxEntries = UI_BLOCK_STATE_MAX_ENTRIES)
     getTouched(key) {
       return getEntry(key)?.touched;
     },
-    load(key, doc) {
-      return loadSnapshot(key, doc).state;
+    load(key, doc, options) {
+      return loadSnapshot(key, doc, options).state;
     },
     loadSnapshot,
     set(key, state, touched) {
@@ -850,12 +952,20 @@ registerManagedCache({
   trim: (level) => defaultUiBlockStateStore.trim(level),
 });
 
-export function loadUiBlockState(key: string | null, doc: ReconcileUiBlockDoc): Readonly<UiStateRecord> {
-  return defaultUiBlockStateStore.load(key, doc);
+export function loadUiBlockState(
+  key: string | null,
+  doc: ReconcileUiBlockDoc,
+  options?: ReconcileUiBlockStateOptions,
+): Readonly<UiStateRecord> {
+  return defaultUiBlockStateStore.load(key, doc, options);
 }
 
-export function loadUiBlockStateSnapshot(key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot {
-  return defaultUiBlockStateStore.loadSnapshot(key, doc);
+export function loadUiBlockStateSnapshot(
+  key: string | null,
+  doc: ReconcileUiBlockDoc,
+  options?: ReconcileUiBlockStateOptions,
+): UiBlockStateSnapshot {
+  return defaultUiBlockStateStore.loadSnapshot(key, doc, options);
 }
 
 export function loadUiBlockTouchedKeys(key: string | null): ReadonlySet<string> | undefined {
@@ -2915,4 +3025,274 @@ export function hasDynamicFlowchartEdgeLabels(edges: readonly Pick<UiFlowEdge, "
     if (open !== -1 && label.indexOf("}}", open + 2) !== -1) return true;
   }
   return false;
+}
+
+// ---------- Stage 5.2: L3 vector canvas pure helpers (zero NSH dependency) ----------
+
+export const UI_CANVAS_DEFAULT_STROKE_WIDTH = 1.5;
+export const UI_CANVAS_MIN_STROKE_WIDTH = 0.5;
+export const UI_CANVAS_MAX_STROKE_WIDTH = 16;
+export const UI_CANVAS_DEFAULT_TEXT_SIZE = 12;
+
+function hasTemplatePlaceholder(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const open = value.indexOf("{{");
+  return open !== -1 && value.indexOf("}}", open + 2) !== -1;
+}
+
+function isDynamicColorSpec(spec: UiColorSpec | undefined): boolean {
+  if (spec === undefined) return false;
+  if (typeof spec !== "string") return true;
+  return hasTemplatePlaceholder(spec);
+}
+
+function isDynamicNumericSpec(spec: UiNumericSpec | undefined): boolean {
+  return spec !== undefined && typeof spec !== "number";
+}
+
+function isDynamicCanvasPrimitive(prim: UiCanvasPrimitive): boolean {
+  if (prim.visibleWhen !== undefined) return true;
+  switch (prim.kind) {
+    case "rect":
+      return (
+        isDynamicNumericSpec(prim.x) ||
+        isDynamicNumericSpec(prim.y) ||
+        isDynamicNumericSpec(prim.width) ||
+        isDynamicNumericSpec(prim.height) ||
+        isDynamicNumericSpec(prim.radius) ||
+        isDynamicColorSpec(prim.fill) ||
+        isDynamicColorSpec(prim.stroke)
+      );
+    case "circle":
+      return (
+        isDynamicNumericSpec(prim.cx) ||
+        isDynamicNumericSpec(prim.cy) ||
+        isDynamicNumericSpec(prim.r) ||
+        isDynamicColorSpec(prim.fill) ||
+        isDynamicColorSpec(prim.stroke)
+      );
+    case "ellipse":
+      return (
+        isDynamicNumericSpec(prim.cx) ||
+        isDynamicNumericSpec(prim.cy) ||
+        isDynamicNumericSpec(prim.rx) ||
+        isDynamicNumericSpec(prim.ry) ||
+        isDynamicNumericSpec(prim.rotation) ||
+        isDynamicColorSpec(prim.fill) ||
+        isDynamicColorSpec(prim.stroke)
+      );
+    case "line":
+      return (
+        isDynamicNumericSpec(prim.x1) ||
+        isDynamicNumericSpec(prim.y1) ||
+        isDynamicNumericSpec(prim.x2) ||
+        isDynamicNumericSpec(prim.y2) ||
+        isDynamicColorSpec(prim.stroke)
+      );
+    case "polyline":
+    case "polygon":
+      if (isDynamicColorSpec(prim.fill) || isDynamicColorSpec(prim.stroke)) return true;
+      for (const pt of prim.points) {
+        if (isDynamicNumericSpec(pt.x) || isDynamicNumericSpec(pt.y)) return true;
+      }
+      return false;
+    case "path":
+      return isDynamicColorSpec(prim.fill) || isDynamicColorSpec(prim.stroke);
+    case "arc":
+      return (
+        isDynamicNumericSpec(prim.cx) ||
+        isDynamicNumericSpec(prim.cy) ||
+        isDynamicNumericSpec(prim.r) ||
+        isDynamicNumericSpec(prim.startAngle) ||
+        isDynamicNumericSpec(prim.endAngle) ||
+        isDynamicColorSpec(prim.fill) ||
+        isDynamicColorSpec(prim.stroke)
+      );
+    case "text":
+      return (
+        isDynamicNumericSpec(prim.x) ||
+        isDynamicNumericSpec(prim.y) ||
+        hasTemplatePlaceholder(prim.content) ||
+        isDynamicColorSpec(prim.color)
+      );
+    default: {
+      const exhaustive: never = prim;
+      return exhaustive;
+    }
+  }
+}
+
+/**
+ * True when a `canvas` node contains any dynamic `{{...}}` template, `{ expr, ast }` numeric/color spec,
+ * or primitive `visibleWhen` condition requiring `<Canvas draw>` to subscribe to `ctx.snapshot()`.
+ */
+export function hasDynamicCanvasSpecs(node: UiCanvasNode): boolean {
+  if (hasTemplatePlaceholder(node.title)) return true;
+  if (isDynamicColorSpec(node.background)) return true;
+  for (const prim of node.primitives) {
+    if (isDynamicCanvasPrimitive(prim)) return true;
+  }
+  return false;
+}
+
+/** Clamps L3 canvas stage dimensions into `[UI_CANVAS_MIN_WIDTH, UI_CANVAS_MAX_WIDTH] × [UI_CANVAS_MIN_HEIGHT, UI_CANVAS_MAX_HEIGHT]`. */
+export function clampCanvasDimensions(
+  width: number,
+  height: number,
+): { readonly width: number; readonly height: number } {
+  const w = Number.isFinite(width) ? Math.round(width) : UI_CANVAS_MIN_WIDTH;
+  const h = Number.isFinite(height) ? Math.round(height) : UI_CANVAS_MIN_HEIGHT;
+  return {
+    width: Math.min(UI_CANVAS_MAX_WIDTH, Math.max(UI_CANVAS_MIN_WIDTH, w)),
+    height: Math.min(UI_CANVAS_MAX_HEIGHT, Math.max(UI_CANVAS_MIN_HEIGHT, h)),
+  };
+}
+
+/** Clamps primitive opacity into `[0, 1]` (defaults to `1` when omitted or non-finite). */
+export function clampCanvasOpacity(opacity: number | undefined): number {
+  if (opacity === undefined || !Number.isFinite(opacity)) return 1;
+  const clamped = Math.min(1, Math.max(0, opacity));
+  return clamped === 0 ? 0 : clamped;
+}
+
+/** Clamps primitive stroke width into `[0.5, 16]` (defaults to `1.5` when omitted or non-finite). */
+export function clampCanvasStrokeWidth(width: number | undefined): number {
+  if (width === undefined || !Number.isFinite(width)) return UI_CANVAS_DEFAULT_STROKE_WIDTH;
+  return Math.min(UI_CANVAS_MAX_STROKE_WIDTH, Math.max(UI_CANVAS_MIN_STROKE_WIDTH, width));
+}
+
+export interface ResolveCanvasNumericOptions {
+  readonly nonNegative?: boolean;
+}
+
+/**
+ * Evaluates a `UiNumericSpec` against the active render snapshot and validates that it is finite,
+ * within `|v| <= UI_CANVAS_MAX_COORD`, and optionally `>= 0` (for widths, heights, and radii).
+ * Returns `null` on any missing, invalid, or out-of-range value so the primitive fails closed safely.
+ */
+export function resolveCanvasNumeric(
+  spec: UiNumericSpec | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "exprValues">,
+  options?: ResolveCanvasNumericOptions,
+): number | null {
+  if (spec === undefined) return null;
+  const val = resolveUiNumericValue(spec, snapshot);
+  if (val === undefined || !Number.isFinite(val) || Math.abs(val) > UI_CANVAS_MAX_COORD) {
+    return null;
+  }
+  if (options?.nonNegative && val < 0) return null;
+  return val === 0 ? 0 : val;
+}
+
+/** Converts degrees to radians safely (non-finite inputs map to `0`). */
+export function degToRad(degrees: number): number {
+  if (!Number.isFinite(degrees)) return 0;
+  const rad = (degrees * Math.PI) / 180;
+  return rad === 0 ? 0 : rad;
+}
+
+/**
+ * Computes an arbitrary-angle sleek open V chevron `[wingA, apex, wingB]` pointing from `from` toward `to`,
+ * matching the refined open-V aesthetic used in `flowchart`. Returns `null` for degenerate segments.
+ */
+export function computeCanvasOpenChevron(
+  from: UiFlowPoint,
+  to: UiFlowPoint,
+  strokeWidth = UI_CANVAS_DEFAULT_STROKE_WIDTH,
+): readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint] | null {
+  if (!Number.isFinite(from.x) || !Number.isFinite(from.y) || !Number.isFinite(to.x) || !Number.isFinite(to.y)) {
+    return null;
+  }
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const len = Math.hypot(dx, dy);
+  if (!Number.isFinite(len) || len < 2) return null;
+
+  const safeW = clampCanvasStrokeWidth(strokeWidth);
+  const desiredSize = Math.max(6, Math.min(16, 4 + safeW * 2));
+  const size = len < desiredSize * 2 ? Math.min(desiredSize, len * 0.45) : desiredSize;
+  const halfW = size * 0.68;
+
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+  const baseX = to.x - ux * size;
+  const baseY = to.y - uy * size;
+
+  return [
+    { x: baseX + px * halfW, y: baseY + py * halfW },
+    { x: to.x, y: to.y },
+    { x: baseX - px * halfW, y: baseY - py * halfW },
+  ];
+}
+
+export interface TrimCanvasSegmentOptions {
+  readonly arrowStart?: boolean;
+  readonly arrowEnd?: boolean;
+  readonly strokeWidth?: number;
+}
+
+/**
+ * Slightly retracts arrowed endpoints of a segment so round-capped strokes end cleanly inside the open V apex
+ * without protruding past the tip or inverting short double-headed arrows.
+ */
+export function trimCanvasSegmentForArrows(
+  start: UiFlowPoint,
+  end: UiFlowPoint,
+  options: TrimCanvasSegmentOptions = {},
+): { readonly start: UiFlowPoint; readonly end: UiFlowPoint } {
+  const arrowStart = options.arrowStart === true;
+  const arrowEnd = options.arrowEnd === true;
+  if (!arrowStart && !arrowEnd) return { start, end };
+  if (!Number.isFinite(start.x) || !Number.isFinite(start.y) || !Number.isFinite(end.x) || !Number.isFinite(end.y)) {
+    return { start, end };
+  }
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.hypot(dx, dy);
+  if (!Number.isFinite(len) || len <= 1e-6) return { start, end };
+
+  const safeW = clampCanvasStrokeWidth(options.strokeWidth);
+  const maxRatio = arrowStart && arrowEnd ? 0.2 : 0.25;
+  const pullBack = Math.min(safeW * 0.6, len * maxRatio);
+  if (pullBack <= 0) return { start, end };
+
+  const ux = dx / len;
+  const uy = dy / len;
+  return {
+    start: arrowStart ? { x: start.x + ux * pullBack, y: start.y + uy * pullBack } : start,
+    end: arrowEnd ? { x: end.x - ux * pullBack, y: end.y - uy * pullBack } : end,
+  };
+}
+
+/**
+ * Retracts the terminal point of a polyline along its last non-degenerate segment and computes the corresponding
+ * open V chevron for `polyline.arrowEnd`.
+ */
+export function trimCanvasPolylineForArrowEnd(
+  points: readonly UiFlowPoint[],
+  strokeWidth = UI_CANVAS_DEFAULT_STROKE_WIDTH,
+): {
+  readonly points: readonly UiFlowPoint[];
+  readonly chevron: readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint] | null;
+} {
+  if (points.length < 2) return { points, chevron: null };
+  const last = points[points.length - 1]!;
+  let prevIdx = points.length - 2;
+  while (prevIdx >= 0) {
+    const candidate = points[prevIdx]!;
+    if (Math.hypot(last.x - candidate.x, last.y - candidate.y) > 1e-6) break;
+    prevIdx -= 1;
+  }
+  if (prevIdx < 0) return { points, chevron: null };
+
+  const prev = points[prevIdx]!;
+  const chevron = computeCanvasOpenChevron(prev, last, strokeWidth);
+  if (!chevron) return { points, chevron: null };
+
+  const trimmed = trimCanvasSegmentForArrows(prev, last, { arrowEnd: true, strokeWidth });
+  const nextPoints = points.slice(0, prevIdx + 1);
+  nextPoints.push(trimmed.end);
+  return { points: nextPoints, chevron };
 }

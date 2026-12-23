@@ -1583,4 +1583,45 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
       },
     );
   });
+
+  test("Stage 5c-2 (M3-R2): conversationRows preserves live.truncated on streaming assistant rows until recorded completion", () => {
+    const state = fromHistory(page({ turns: [turn("a", { status: "running", completedAt: null })], items: [] }));
+    const truncatedLive: LiveItem = {
+      threadId: "t1",
+      turnId: "a",
+      itemId: "live-trunc-1",
+      kind: "assistant_message",
+      text: '```suco-ui\n{"version":1,"fallbackText":"B","root":{"type":"text","content":"B"}}\n```',
+      truncated: true,
+    };
+
+    const liveRows = conversationRows(state, [truncatedLive]);
+    const liveRow = liveRows.find((r) => r.kind === "live" && r.live.itemId === "live-trunc-1");
+    assert.ok(liveRow && liveRow.kind === "live");
+    assert.equal(liveRow.live.truncated, true);
+
+    const recordedItem: Item = {
+      id: "live-trunc-1",
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 1,
+      createdAt: 1,
+      updatedAt: 2,
+      kind: "assistant_message",
+      text: [
+        '```suco-ui\n{"version":1,"fallbackText":"A","root":{"type":"text","content":"A"}}\n```',
+        '```suco-ui\n{"version":1,"fallbackText":"B","root":{"type":"text","content":"B"}}\n```',
+      ].join("\n\n"),
+    };
+    const recordedState = fromHistory(
+      page({ turns: [turn("a", { status: "completed", completedAt: 2 })], items: [recordedItem] }),
+    );
+    const finalizedRows = conversationRows(recordedState, []);
+    const itemRow = finalizedRows.find((r) => r.kind === "item" && r.item.id === "live-trunc-1");
+    assert.ok(itemRow && itemRow.kind === "item" && itemRow.item.kind === "assistant_message");
+    assert.equal(
+      finalizedRows.some((r) => r.kind === "live"),
+      false,
+    );
+  });
 });

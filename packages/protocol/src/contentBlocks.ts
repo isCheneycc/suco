@@ -250,6 +250,8 @@ export interface PrecompiledUiEntry {
   index: number;
   rawHash: string;
   result: unknown;
+  /** True only when produced by streaming partial compilation of an unclosed `suco-ui` fence; never persisted. */
+  partial?: boolean;
 }
 
 function hasForbiddenOuterKey(obj: Record<string, unknown>): boolean {
@@ -285,9 +287,13 @@ export function isPrecompiledUiEntry(value: unknown): value is PrecompiledUiEntr
   ) {
     return false;
   }
+  const partial = Object.hasOwn(value, "partial") ? value.partial : undefined;
+  if (partial !== undefined && typeof partial !== "boolean") return false;
   const result = value.result;
   if (!isPlainRecord(result) || hasForbiddenOuterKey(result)) return false;
-  return Object.hasOwn(result, "ok") && typeof result.ok === "boolean";
+  if (!Object.hasOwn(result, "ok") || typeof result.ok !== "boolean") return false;
+  if (partial === true && (result.ok !== true || source !== "fence")) return false;
+  return true;
 }
 
 const buildPrecompiledUiEntrySchema = (): z.ZodType<PrecompiledUiEntry> =>
@@ -301,6 +307,7 @@ const buildPrecompiledUiEntrySchema = (): z.ZodType<PrecompiledUiEntry> =>
         .max(CONTENT_BLOCKS_MAX_PER_MESSAGE - 1),
       rawHash: text().min(1).max(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH),
       result: z.unknown(),
+      partial: z.boolean().optional(),
     })
     .refine(isPrecompiledUiEntry, "must be a valid precompiled UI entry") as z.ZodType<PrecompiledUiEntry>;
 

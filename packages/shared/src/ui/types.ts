@@ -59,6 +59,18 @@ export const UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY = 0.05;
 export const UI_BLOCK_MAX_FLOWCHARTS = 2;
 export const UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES = 32;
 export const UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES = 64;
+export const UI_BLOCK_MAX_CANVASES = 4;
+export const UI_CANVAS_MIN_WIDTH = 60;
+export const UI_CANVAS_MAX_WIDTH = 1120;
+export const UI_CANVAS_MIN_HEIGHT = 40;
+export const UI_CANVAS_MAX_HEIGHT = 760;
+export const UI_CANVAS_MAX_PRIMITIVES = 96;
+export const UI_CANVAS_MAX_TOTAL_PRIMITIVES = 192;
+export const UI_CANVAS_MAX_COORD = 10_000;
+export const UI_CANVAS_MAX_PATH_LENGTH = 4096;
+export const UI_CANVAS_MAX_PATH_COMMANDS = 256;
+export const UI_CANVAS_MAX_POLY_POINTS = 64;
+export const UI_CANVAS_MAX_DASH_SEGMENTS = 8;
 
 /** Curated Suco design theme token keys allowed in L2 style overrides and chart/node colors. */
 export const UI_COLOR_TOKEN_KEYS: ReadonlySet<string> = new Set([
@@ -156,6 +168,7 @@ export const NODE_TYPES = new Set([
   "fileRef",
   "chart",
   "flowchart",
+  "canvas",
 ]);
 
 export const STACK_DIRECTIONS = new Set<UiStackDirection>(["vertical", "horizontal"]);
@@ -171,6 +184,21 @@ export const TABULAR_CHART_KINDS = new Set<UiTabularChartKind>(["bar", "line", "
 export const CHART_KINDS = new Set<UiChartKind>(["bar", "line", "area", "pie", "radar", "arc", "sankey", "treemap"]);
 export const FLOW_DIRECTIONS = new Set<UiFlowDirection>(["TB", "LR"]);
 export const FLOW_NODE_SHAPES = new Set<UiFlowNodeShape>(["rect", "rounded", "diamond", "pill"]);
+export const CANVAS_PRIMITIVE_KINDS = new Set<UiCanvasPrimitiveKind>([
+  "rect",
+  "circle",
+  "ellipse",
+  "line",
+  "polyline",
+  "polygon",
+  "path",
+  "arc",
+  "text",
+]);
+export const CANVAS_FILL_RULES = new Set<UiCanvasFillRule>(["nonzero", "evenodd"]);
+export const CANVAS_TEXT_WEIGHTS = new Set<UiCanvasTextWeight>([400, 500, 600, 700]);
+export const CANVAS_TEXT_ALIGNS = new Set<UiCanvasTextAlign>(["left", "center", "right"]);
+export const CANVAS_TEXT_BASELINES = new Set<UiCanvasTextBaseline>(["top", "middle", "bottom", "alphabetic"]);
 
 export const STYLE_ALLOWED_KEYS = new Set([
   "background",
@@ -296,6 +324,7 @@ export interface PrecompiledUiBlockEntry {
   readonly index: number;
   readonly rawHash: string;
   readonly result: UiBlockCompileResult;
+  readonly partial?: boolean;
 }
 
 export interface UiStackNode {
@@ -581,6 +610,163 @@ export interface UiFlowchartNode {
   readonly visibleWhen?: UiBlockCondition;
 }
 
+export type UiCanvasPrimitiveKind =
+  | "rect"
+  | "circle"
+  | "ellipse"
+  | "line"
+  | "polyline"
+  | "polygon"
+  | "path"
+  | "arc"
+  | "text";
+export type UiCanvasFillRule = "nonzero" | "evenodd";
+export type UiCanvasTextWeight = 400 | 500 | 600 | 700;
+export type UiCanvasTextAlign = "left" | "center" | "right";
+export type UiCanvasTextBaseline = "top" | "middle" | "bottom" | "alphabetic";
+
+export interface UiCanvasPoint {
+  readonly x: UiNumericSpec;
+  readonly y: UiNumericSpec;
+}
+
+export interface UiCanvasPrimitiveBase {
+  readonly opacity?: number;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiCanvasRectPrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "rect";
+  readonly x: UiNumericSpec;
+  readonly y: UiNumericSpec;
+  readonly width: UiNumericSpec;
+  readonly height: UiNumericSpec;
+  readonly radius?: UiNumericSpec;
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasCirclePrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "circle";
+  readonly cx: UiNumericSpec;
+  readonly cy: UiNumericSpec;
+  readonly r: UiNumericSpec;
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasEllipsePrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "ellipse";
+  readonly cx: UiNumericSpec;
+  readonly cy: UiNumericSpec;
+  readonly rx: UiNumericSpec;
+  readonly ry: UiNumericSpec;
+  readonly rotation?: UiNumericSpec;
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasLinePrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "line";
+  readonly x1: UiNumericSpec;
+  readonly y1: UiNumericSpec;
+  readonly x2: UiNumericSpec;
+  readonly y2: UiNumericSpec;
+  readonly stroke: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+  readonly arrowStart?: boolean;
+  readonly arrowEnd?: boolean;
+}
+
+export interface UiCanvasPolylinePrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "polyline";
+  readonly points: readonly UiCanvasPoint[];
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+  readonly arrowEnd?: boolean;
+}
+
+export interface UiCanvasPolygonPrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "polygon";
+  readonly points: readonly UiCanvasPoint[];
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasPathPrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "path";
+  readonly d: string;
+  readonly fill?: UiColorSpec;
+  readonly fillRule?: UiCanvasFillRule;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasArcPrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "arc";
+  readonly cx: UiNumericSpec;
+  readonly cy: UiNumericSpec;
+  readonly r: UiNumericSpec;
+  readonly startAngle: UiNumericSpec;
+  readonly endAngle: UiNumericSpec;
+  readonly counterclockwise?: boolean;
+  readonly fill?: UiColorSpec;
+  readonly stroke?: UiColorSpec;
+  readonly strokeWidth?: number;
+  readonly dash?: readonly number[];
+}
+
+export interface UiCanvasTextPrimitive extends UiCanvasPrimitiveBase {
+  readonly kind: "text";
+  readonly x: UiNumericSpec;
+  readonly y: UiNumericSpec;
+  readonly content: string;
+  /** Font size in px (`9..48`, defaults to `12` at render time when omitted). */
+  readonly size?: number;
+  readonly weight?: UiCanvasTextWeight;
+  readonly align?: UiCanvasTextAlign;
+  readonly baseline?: UiCanvasTextBaseline;
+  readonly color?: UiColorSpec;
+  readonly maxWidth?: number;
+}
+
+export type UiCanvasPrimitive =
+  | UiCanvasRectPrimitive
+  | UiCanvasCirclePrimitive
+  | UiCanvasEllipsePrimitive
+  | UiCanvasLinePrimitive
+  | UiCanvasPolylinePrimitive
+  | UiCanvasPolygonPrimitive
+  | UiCanvasPathPrimitive
+  | UiCanvasArcPrimitive
+  | UiCanvasTextPrimitive;
+
+export interface UiCanvasNode {
+  readonly type: "canvas";
+  readonly title?: string;
+  readonly width: number;
+  readonly height: number;
+  readonly background?: UiColorSpec;
+  readonly primitives: readonly UiCanvasPrimitive[];
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export type SvgPathValidationResult =
+  | { readonly ok: true; readonly commandCount: number }
+  | { readonly ok: false; readonly reason: string };
+
 export type UiBlockNode =
   | UiStackNode
   | UiGridNode
@@ -602,7 +788,8 @@ export type UiBlockNode =
   | UiButtonNode
   | UiFileRefNode
   | UiChartNode
-  | UiFlowchartNode;
+  | UiFlowchartNode
+  | UiCanvasNode;
 
 export interface CompiledUiBlock {
   readonly version: 1;
@@ -630,6 +817,20 @@ export type UiBlockCompileResult =
       readonly fallbackText: string;
     };
 
+export type UiPartialBlockCompileResult =
+  | {
+      readonly ok: true;
+      readonly doc: CompiledUiBlock;
+      readonly searchText: string;
+      readonly estimatedBytes: number;
+      readonly partial: true;
+    }
+  | {
+      readonly ok: false;
+      readonly incomplete: true;
+      readonly revokePrevious?: boolean;
+    };
+
 export type UiChartPlotability =
   | {
       readonly plotable: true;
@@ -652,6 +853,7 @@ export type UiChartPlotableInput =
 
 export interface EvaluateUiTemplateOptions extends EvaluateUiExpressionOptions {
   readonly maxLength?: number;
+  readonly failedComputed?: ReadonlySet<string>;
 }
 
 export interface InterpolateUiTemplateOptions extends EvaluateUiTemplateOptions {

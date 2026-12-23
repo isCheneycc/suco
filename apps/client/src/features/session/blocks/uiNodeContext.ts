@@ -25,6 +25,10 @@ export interface UiNodeRenderContext {
   readonly scope: () => Readonly<UiScopeRecord>;
   /** Cumulative effective opacity inherited from ancestor containers (`1` at document root, M3). */
   readonly effectiveOpacity: number;
+  /** True only while rendering an unclosed streaming `partial: true` preview (M1/S1). */
+  readonly isPartial?: boolean;
+  /** True when controls, state writes, file links, and submit actions must stay read-only (`isPartial || liveTruncated`, M3-R2). */
+  readonly readOnly?: boolean;
   /** Updates one interactive state key and persists it when the block has a non-anonymous state key. */
   readonly setKey: (key: string, value: UiStatePrimitive) => void;
   /** Atomically applies a batch of validated interactive state key updates in one signal & persistence pass. */

@@ -4,8 +4,10 @@ import {
   compileUiBlock,
   layoutUiFlowchart,
   precompileAssistantUiBlocks,
+  precompileStreamingAssistantUiBlocks,
   type UiArcChartNode,
   type UiButtonNode,
+  type UiCanvasNode,
   type UiFlowchartNode,
   type UiProgressNode,
   type UiSankeyChartNode,
@@ -13,6 +15,7 @@ import {
   type UiTabularChartNode,
   type UiTreemapChartNode,
 } from "@suco/shared";
+import { createLiveUiStore, isVerifiedLiveUiEntry } from "./liveUi.ts";
 import { getMemoryGovernorSnapshot, notifyClear, notifyThreadDeleted } from "./memoryGovernor.ts";
 import {
   applyUiButtonStateUpdates,
@@ -21,6 +24,9 @@ import {
   buildSinglePointPlotSpec,
   buildTreemapPlotSpec,
   checkUiChartPlotable,
+  clampCanvasDimensions,
+  clampCanvasOpacity,
+  clampCanvasStrokeWidth,
   clampFlowchartCanvasSize,
   clampFlowchartLabelBox,
   clampFlowchartNodeRect,
@@ -28,6 +34,7 @@ import {
   clampSliderBounds,
   clampSliderValue,
   compileUiBlockCached,
+  computeCanvasOpenChevron,
   computeChildEffectiveOpacity,
   computeFlowchartArrowTipGap,
   computeFlowchartArrowTriangle,
@@ -39,6 +46,7 @@ import {
   createUiBlockCache,
   createUiBlockStateStore,
   cssColorToHex,
+  degToRad,
   deleteUiBlockState,
   evaluateUiDisabled,
   evaluateUiRenderSnapshot,
@@ -56,6 +64,7 @@ import {
   formatUiDefaultPercent,
   formatUiTableCell,
   formatUiText,
+  hasDynamicCanvasSpecs,
   hasDynamicFlowchartEdgeLabels,
   hashUiBlockContent,
   hashUiBlockInput,
@@ -70,6 +79,7 @@ import {
   reconcileUiBlockState,
   reconcileUiBlockStateSnapshot,
   resolveArcGaugeMetrics,
+  resolveCanvasNumeric,
   resolveChartHeight,
   resolveChartSeriesColor,
   resolveFlowchartEdgeLabelPlacement,
@@ -77,14 +87,23 @@ import {
   resolveProgressPercent,
   resolveSankeyLayoutParams,
   resolveSankeyNodeFillClass,
+  resolveStreamingPartialUiResult,
   resolveUiColorForClient,
   resolveUiFallbackDisplayText,
+  resolveUiFenceRenderMode,
   resolveUiStyleProps,
   saveUiBlockState,
   snapSliderValue,
+  trimCanvasPolylineForArrowEnd,
+  trimCanvasSegmentForArrows,
   trimPolylineForArrowhead,
   trimPolylineForOpenChevron,
   truncateCanvasLabelText,
+  UI_CANVAS_MAX_COORD,
+  UI_CANVAS_MAX_HEIGHT,
+  UI_CANVAS_MAX_WIDTH,
+  UI_CANVAS_MIN_HEIGHT,
+  UI_CANVAS_MIN_WIDTH,
   UI_CHART_DEFAULT_HEIGHT,
   UI_CHART_MAX_HEIGHT,
   UI_CHART_MIN_HEIGHT,
@@ -2592,5 +2611,420 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
       "本轮共完成 18 个任务，还有 2 个任务待处理。",
     );
     assert.equal(resolveUiFallbackDisplayText("  [Summary]: 18 tasks completed  "), "[Summary]: 18 tasks completed");
+  });
+});
+
+describe("Stage 5.2: streaming partial resolution and L3 vector canvas runtime helpers", () => {
+  test("resolvePrecompiledUiResult rejects partial entries while resolveStreamingPartialUiResult validates and hits partial fences", () => {
+    const partialBody =
+      '{"version":1,"title":"Stream","root":{"type":"card","title":"Live","children":[{"type":"text","content":"Hello"}]';
+    const streamingMd = `\`\`\`suco-ui\n${partialBody}`;
+    const entries = precompileStreamingAssistantUiBlocks(streamingMd);
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0]!.partial, true);
+    assert.equal(entries[0]!.result.ok, true);
+
+    // Closed/final resolver MUST reject partial === true even if rawHash happens to match!
+    assert.equal(resolvePrecompiledUiResult(entries, "fence", 0, partialBody), null);
+
+    // Streaming partial resolver hits index 0 without checking rawHash against fast-growing block.code.
+    const hit = resolveStreamingPartialUiResult(entries, 0);
+    assert.ok(hit !== null && hit.ok === true);
+    assert.equal(hit.doc.title, "Stream");
+
+    // Out-of-range or mismatched index returns null.
+    assert.equal(resolveStreamingPartialUiResult(entries, 1), null);
+    assert.equal(resolveStreamingPartialUiResult(entries, -1), null);
+    assert.equal(resolveStreamingPartialUiResult(entries, 4), null);
+    assert.equal(resolveStreamingPartialUiResult(entries, 0.5), null);
+
+    // Non-partial closed entry is NOT returned by resolveStreamingPartialUiResult.
+    const closedMd = `\`\`\`suco-ui\n{"version":1,"fallbackText":"ok","root":{"type":"text","content":"Final"}}\n\`\`\``;
+    const closedEntries = precompileStreamingAssistantUiBlocks(closedMd);
+    assert.equal(closedEntries.length, 1);
+    assert.equal(closedEntries[0]!.partial, undefined);
+    assert.equal(resolveStreamingPartialUiResult(closedEntries, 0), null);
+
+    // Tampered partial entry (bad nodeCount, non-fence source, ok: false, prototype pollution) MUST be rejected.
+    const tamperedNodeCount = structuredClone(entries);
+    if (tamperedNodeCount[0]!.result.ok) {
+      (tamperedNodeCount[0]!.result.doc as { nodeCount: number }).nodeCount = 999;
+    }
+    assert.equal(resolveStreamingPartialUiResult(tamperedNodeCount, 0), null);
+
+    const wrongSource = [{ ...structuredClone(entries[0]!), source: "block" }];
+    assert.equal(resolveStreamingPartialUiResult(wrongSource, 0), null);
+
+    const failedPartial = [
+      {
+        source: "fence",
+        index: 0,
+        rawHash: entries[0]!.rawHash,
+        partial: true,
+        result: { ok: false, reason: "bad", fallbackText: "x" },
+      },
+    ];
+    assert.equal(resolveStreamingPartialUiResult(failedPartial, 0), null);
+  });
+
+  test("hasDynamicCanvasSpecs distinguishes purely static 9-primitive canvases from dynamic templates, expressions, and visibleWhen", () => {
+    const staticCompile = compileUiBlock(
+      JSON.stringify({
+        version: 1,
+        fallbackText: "Static vector diagram",
+        root: {
+          type: "canvas",
+          title: "Static Diagram",
+          width: 400,
+          height: 240,
+          background: "card",
+          primitives: [
+            { kind: "rect", x: 10, y: 10, width: 80, height: 40, radius: 6, fill: "primary", stroke: "border" },
+            { kind: "circle", cx: 140, cy: 40, r: 20, fill: "#3b82f6" },
+            { kind: "ellipse", cx: 220, cy: 40, rx: 30, ry: 18, rotation: 30, stroke: "chart-2" },
+            { kind: "line", x1: 20, y1: 100, x2: 180, y2: 100, stroke: "foreground", arrowStart: true, arrowEnd: true },
+            {
+              kind: "polyline",
+              points: [
+                { x: 20, y: 140 },
+                { x: 90, y: 120 },
+                { x: 160, y: 140 },
+              ],
+              stroke: "success",
+              arrowEnd: true,
+            },
+            {
+              kind: "polygon",
+              points: [
+                { x: 220, y: 100 },
+                { x: 260, y: 140 },
+                { x: 200, y: 150 },
+              ],
+              fill: "warning",
+            },
+            { kind: "path", d: "M 280 80 L 340 80 Q 360 110 340 140 Z", fill: "chart-4", fillRule: "evenodd" },
+            { kind: "arc", cx: 320, cy: 190, r: 24, startAngle: 0, endAngle: 270, stroke: "link" },
+            { kind: "text", x: 20, y: 210, content: "Static Label", weight: 600, align: "left", baseline: "middle" },
+          ],
+        },
+      }),
+    );
+    assert.equal(staticCompile.ok, true);
+    const staticCanvas = staticCompile.doc.root as UiCanvasNode;
+    assert.equal(hasDynamicCanvasSpecs(staticCanvas), false);
+
+    // Dynamic title template -> true
+    assert.equal(hasDynamicCanvasSpecs({ ...staticCanvas, title: "Angle {{deg}}°" }), true);
+    // Dynamic background template -> true
+    assert.equal(hasDynamicCanvasSpecs({ ...staticCanvas, background: "{{bg}}" }), true);
+    // Dynamic text content template -> true
+    const withDynText = compileUiBlock(
+      JSON.stringify({
+        version: 1,
+        initialState: { v: 42 },
+        fallbackText: "dyn text",
+        root: {
+          type: "canvas",
+          width: 200,
+          height: 100,
+          primitives: [{ kind: "text", x: 10, y: 20, content: "Val={{v}}" }],
+        },
+      }),
+    );
+    assert.equal(withDynText.ok, true);
+    assert.equal(hasDynamicCanvasSpecs(withDynText.doc.root as UiCanvasNode), true);
+
+    // Dynamic numeric expr + visibleWhen + dynamic color expr -> true
+    const withDynExpr = compileUiBlock(
+      JSON.stringify({
+        version: 1,
+        initialState: { radius: 24, show: true },
+        fallbackText: "dyn circle",
+        root: {
+          type: "canvas",
+          width: 240,
+          height: 160,
+          primitives: [
+            {
+              kind: "circle",
+              cx: 120,
+              cy: 80,
+              r: { expr: "radius * 1.5" },
+              fill: { expr: "show ? 'primary' : 'muted'" },
+              visibleWhen: { stateKey: "show", equals: true },
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(withDynExpr.ok, true);
+    const dynCanvas = withDynExpr.doc.root as UiCanvasNode;
+    assert.equal(hasDynamicCanvasSpecs(dynCanvas), true);
+
+    const snap = evaluateUiRenderSnapshot(withDynExpr.doc, { radius: 24, show: true });
+    const circle = dynCanvas.primitives[0]!;
+    assert.equal(circle.kind, "circle");
+    assert.equal(resolveCanvasNumeric(circle.r, snap, { nonNegative: true }), 36);
+    assert.equal(
+      resolveUiColorForClient(circle.fill, snap, (tok) => (tok === "primary" ? "#ff5500" : undefined)),
+      "#ff5500",
+    );
+  });
+
+  test("canvas numeric validation, clamping, degToRad, and arbitrary-angle open V chevron geometry", () => {
+    const emptySnap = { exprValues: new Map<string, never>() };
+
+    // Dimensions, opacity, strokeWidth clamping.
+    assert.deepEqual(clampCanvasDimensions(10, 10), { width: UI_CANVAS_MIN_WIDTH, height: UI_CANVAS_MIN_HEIGHT });
+    assert.deepEqual(clampCanvasDimensions(9999, 9999), { width: UI_CANVAS_MAX_WIDTH, height: UI_CANVAS_MAX_HEIGHT });
+    assert.deepEqual(clampCanvasDimensions(Number.NaN, Number.POSITIVE_INFINITY), {
+      width: UI_CANVAS_MIN_WIDTH,
+      height: UI_CANVAS_MIN_HEIGHT,
+    });
+    assert.equal(clampCanvasOpacity(undefined), 1);
+    assert.equal(clampCanvasOpacity(-0.2), 0);
+    assert.equal(clampCanvasOpacity(1.5), 1);
+    assert.equal(clampCanvasOpacity(0.45), 0.45);
+    assert.equal(clampCanvasStrokeWidth(undefined), 1.5);
+    assert.equal(clampCanvasStrokeWidth(0.1), 0.5);
+    assert.equal(clampCanvasStrokeWidth(30), 16);
+
+    // Numeric safety checks (finite, <= UI_CANVAS_MAX_COORD, optional nonNegative).
+    assert.equal(resolveCanvasNumeric(-0, emptySnap), 0);
+    assert.equal(Object.is(resolveCanvasNumeric(-0, emptySnap), 0), true);
+    assert.equal(resolveCanvasNumeric(UI_CANVAS_MAX_COORD, emptySnap), UI_CANVAS_MAX_COORD);
+    assert.equal(resolveCanvasNumeric(UI_CANVAS_MAX_COORD + 1, emptySnap), null);
+    assert.equal(resolveCanvasNumeric(-UI_CANVAS_MAX_COORD - 1, emptySnap), null);
+    assert.equal(resolveCanvasNumeric(Number.NaN, emptySnap), null);
+    assert.equal(resolveCanvasNumeric(-5, emptySnap), -5);
+    assert.equal(resolveCanvasNumeric(-5, emptySnap, { nonNegative: true }), null);
+    assert.equal(resolveCanvasNumeric(0, emptySnap, { nonNegative: true }), 0);
+
+    // degToRad conversions.
+    assert.equal(degToRad(0), 0);
+    assert.equal(degToRad(Number.NaN), 0);
+    assert.ok(Math.abs(degToRad(90) - Math.PI / 2) < 1e-12);
+    assert.ok(Math.abs(degToRad(-180) + Math.PI) < 1e-12);
+
+    // Arbitrary-angle open V chevron geometry (horizontal right + 45° diagonal + degenerate).
+    const rightChevron = computeCanvasOpenChevron({ x: 0, y: 50 }, { x: 100, y: 50 }, 1.5);
+    assert.ok(rightChevron !== null);
+    assert.deepEqual(rightChevron[1], { x: 100, y: 50 });
+    assert.ok(rightChevron[0].x < 100 && rightChevron[2].x < 100);
+    assert.ok(Math.abs((rightChevron[0].y + rightChevron[2].y) / 2 - 50) < 1e-9);
+    assert.ok(rightChevron[0].y > 50 && rightChevron[2].y < 50);
+
+    const diagChevron = computeCanvasOpenChevron({ x: 0, y: 0 }, { x: 100, y: 100 }, 2);
+    assert.ok(diagChevron !== null);
+    assert.deepEqual(diagChevron[1], { x: 100, y: 100 });
+    // Both wings should sit equidistant from the apex and behind the tip along (1, 1).
+    const d0 = Math.hypot(diagChevron[0].x - 100, diagChevron[0].y - 100);
+    const d2 = Math.hypot(diagChevron[2].x - 100, diagChevron[2].y - 100);
+    assert.ok(Math.abs(d0 - d2) < 1e-9);
+    assert.ok(diagChevron[0].x + diagChevron[0].y < 200);
+    assert.ok(diagChevron[2].x + diagChevron[2].y < 200);
+
+    // Degenerate zero-length / tiny segment produces null chevron.
+    assert.equal(computeCanvasOpenChevron({ x: 10, y: 10 }, { x: 10, y: 10 }), null);
+    assert.equal(computeCanvasOpenChevron({ x: 10, y: 10 }, { x: 11, y: 10 }), null);
+
+    // Segment trimming for arrows preserves direction and never inverts short double-headed arrows.
+    const unchanged = trimCanvasSegmentForArrows({ x: 0, y: 0 }, { x: 100, y: 0 });
+    assert.deepEqual(unchanged, { start: { x: 0, y: 0 }, end: { x: 100, y: 0 } });
+
+    const bothShort = trimCanvasSegmentForArrows(
+      { x: 0, y: 0 },
+      { x: 4, y: 0 },
+      { arrowStart: true, arrowEnd: true, strokeWidth: 8 },
+    );
+    assert.ok(bothShort.start.x > 0 && bothShort.start.x < bothShort.end.x && bothShort.end.x < 4);
+
+    // Polyline arrow trimming skips trailing duplicate points to compute true terminal direction.
+    const polyRes = trimCanvasPolylineForArrowEnd(
+      [
+        { x: 0, y: 0 },
+        { x: 0, y: 50 },
+        { x: 60, y: 50 },
+        { x: 60, y: 50 },
+      ],
+      1.5,
+    );
+    assert.ok(polyRes.chevron !== null);
+    assert.deepEqual(polyRes.chevron[1], { x: 60, y: 50 });
+    assert.ok(polyRes.points[polyRes.points.length - 1]!.x < 60);
+    assert.equal(polyRes.points[polyRes.points.length - 1]!.y, 50);
+
+    // All-identical polyline degrades cleanly with no chevron.
+    const degPoly = trimCanvasPolylineForArrowEnd([
+      { x: 5, y: 5 },
+      { x: 5, y: 5 },
+    ]);
+    assert.equal(degPoly.chevron, null);
+  });
+
+  test("Stage 5b-2 (M4): preserveUnknownTouched retains user-touched keys pruned during partial streaming until authoritative doc arrives", () => {
+    const store = createUiBlockStateStore(8);
+    const key = uiBlockStateKey("t-m4", "item-m4", "fence", 0)!;
+
+    // 1. User toggled `keep = true` (stored as touched in shared cache).
+    store.set(key, { keep: true, mode: "fast" }, new Set(["keep"]));
+
+    // 2. Partial streaming doc temporarily prunes `keep` (e.g. its toggle/visibleWhen wasn't finished streaming yet).
+    const partialDoc = {
+      initialState: { mode: "slow", extra: 1 },
+    };
+    const partialSnap = store.loadSnapshot(key, partialDoc, { preserveUnknownTouched: true });
+    assert.equal(partialSnap.state.keep, true, "touched key pruned from partial doc must survive in state");
+    assert.equal(partialSnap.state.mode, "slow", "untouched key adopts partial doc default");
+    assert.equal(partialSnap.state.extra, 1);
+    assert.deepEqual([...partialSnap.touched], ["keep"]);
+    // Shared store must NOT be mutated or pruned during partial load.
+    assert.deepEqual(store.get(key), { keep: true, mode: "fast" });
+    assert.deepEqual([...(store.getTouched(key) ?? [])], ["keep"]);
+
+    // 3. Subsequent partial update still omitting `keep` keeps `keep: true` in component-local reconciliation too.
+    const partialSnap2 = reconcileUiBlockStateSnapshot(
+      partialSnap.state,
+      { initialState: { mode: "medium", extra: 2 } },
+      partialSnap.touched,
+      { preserveUnknownTouched: true },
+    );
+    assert.equal(partialSnap2.state.keep, true);
+    assert.deepEqual([...partialSnap2.touched], ["keep"]);
+
+    // 4. Final authoritative closed doc restores `keep` with default `false`: user's `keep = true` survives!
+    const finalDoc = {
+      initialState: { keep: false, mode: "medium", extra: 2 },
+    };
+    const finalSnap = reconcileUiBlockStateSnapshot(partialSnap2.state, finalDoc, partialSnap2.touched);
+    assert.equal(finalSnap.state.keep, true);
+    assert.equal(finalSnap.state.mode, "medium");
+    assert.deepEqual([...finalSnap.touched], ["keep"]);
+
+    // 5. Conversely, when an authoritative closed doc genuinely removes `keep`, default mode drops it cleanly.
+    const removedFinal = reconcileUiBlockStateSnapshot(
+      partialSnap2.state,
+      { initialState: { mode: "medium" } },
+      partialSnap2.touched,
+    );
+    assert.equal(Object.hasOwn(removedFinal.state, "keep"), false);
+    assert.equal(removedFinal.touched.size, 0);
+  });
+
+  test("Stage 5b-2 (S3 + S6): failedComputed dynamic rect.radius returns null (fail-closed) and verified liveUi entries hit fast path safely", () => {
+    // S3: dynamic rect.radius referencing a failed computed expression evaluates to null (not 0).
+    const compiled = compileUiBlock(
+      JSON.stringify({
+        version: 1,
+        initialState: { denom: 0 },
+        computed: { badRadius: "10 / denom" },
+        fallbackText: "rect fallback",
+        root: {
+          type: "canvas",
+          width: 200,
+          height: 120,
+          primitives: [
+            {
+              kind: "rect",
+              x: 10,
+              y: 10,
+              width: 80,
+              height: 40,
+              radius: { expr: "badRadius" },
+              fill: "primary",
+            },
+          ],
+        },
+      }),
+    );
+    assert.equal(compiled.ok, true);
+    const snap = evaluateUiRenderSnapshot(compiled.doc, { denom: 0 });
+    const rectPrim = (compiled.doc.root as UiCanvasNode).primitives[0]!;
+    assert.equal(rectPrim.kind, "rect");
+    assert.equal(resolveCanvasNumeric(rectPrim.radius, snap, { nonNegative: true }), null);
+
+    // S6: verified entries ingested via liveUi store resolve cleanly; cloned/tampered entries still fail closed.
+    const liveStore = createLiveUiStore();
+    const partialRaw =
+      '```suco-ui\n{"version":1,"title":"Fast","root":{"type":"card","title":"Fast","children":[{"type":"text","content":"OK"}]';
+    const closedBody = '{"version":1,"fallbackText":"ok","root":{"type":"text","content":"Done"}}';
+    const closedRaw = `\`\`\`suco-ui\n${closedBody}\n\`\`\``;
+    liveStore.set({
+      threadId: "t-s6",
+      turnId: "turn-s6",
+      itemId: "item-p",
+      entries: [...precompileStreamingAssistantUiBlocks(partialRaw)],
+    });
+    liveStore.set({
+      threadId: "t-s6",
+      turnId: "turn-s6",
+      itemId: "item-c",
+      entries: [...precompileStreamingAssistantUiBlocks(closedRaw)],
+    });
+
+    const verifiedPartial = liveStore.get("item-p")!;
+    const verifiedClosed = liveStore.get("item-c")!;
+    assert.equal(isVerifiedLiveUiEntry(verifiedPartial[0]), true);
+    assert.equal(isVerifiedLiveUiEntry(verifiedClosed[0]), true);
+
+    const partialRes = resolveStreamingPartialUiResult(verifiedPartial, 0);
+    assert.ok(partialRes !== null && partialRes.ok && partialRes.doc.title === "Fast");
+    const closedRes = resolvePrecompiledUiResult(verifiedClosed, "fence", 0, closedBody);
+    assert.ok(closedRes !== null && closedRes.ok);
+
+    // Tampered unverified clone still triggers deep validation and fails closed.
+    const tamperedClone = structuredClone(verifiedPartial);
+    assert.equal(isVerifiedLiveUiEntry(tamperedClone[0]), false);
+    if (tamperedClone[0] && (tamperedClone[0].result as { ok: boolean }).ok) {
+      (tamperedClone[0].result as { doc: { nodeCount: number } }).doc.nodeCount = 999;
+    }
+    assert.equal(resolveStreamingPartialUiResult(tamperedClone, 0), null);
+  });
+
+  test("Stage 5c-2 (M3-R2): separates usePartialIR from readOnly across all 4 states and forces anonymous stateKey for liveTruncated snapshots", () => {
+    // 1. Normal unclosed streaming fence: partial IR + read-only + stable owner.
+    assert.deepEqual(resolveUiFenceRenderMode({ isUnclosed: true, liveTruncated: false, owner: "item-1" }), {
+      usePartialIR: true,
+      readOnly: true,
+      owner: "item-1",
+    });
+
+    // 2. Normal closed streaming fence: strict compile + interactive + stable owner.
+    assert.deepEqual(resolveUiFenceRenderMode({ isUnclosed: false, liveTruncated: false, owner: "item-1" }), {
+      usePartialIR: false,
+      readOnly: false,
+      owner: "item-1",
+    });
+
+    // 3. Truncated streaming snapshot, closed fence: strict compile (shows full card!) + read-only + anonymous owner.
+    const truncatedMode = resolveUiFenceRenderMode({ isUnclosed: false, liveTruncated: true, owner: "item-1" });
+    assert.deepEqual(truncatedMode, {
+      usePartialIR: false,
+      readOnly: true,
+      owner: undefined,
+    });
+    const truncatedKey = uiBlockStateKey("t-m3", truncatedMode.owner, "fence", 0);
+    assert.equal(truncatedKey, null, "truncated live fence MUST produce anonymous null stateKey");
+
+    // 4. Authoritative finalized message: strict compile + interactive + real owner, zero cross-block state pollution.
+    const store = createUiBlockStateStore(8);
+    // Any attempted write from truncated anonymous preview is strictly refused by S2 store guard.
+    store.set(truncatedKey, { flag: true }, new Set(["flag"]));
+    assert.equal(store.size(), 0);
+
+    const finalizedA = resolveUiFenceRenderMode({ isUnclosed: false, liveTruncated: false, owner: "item-1" });
+    const keyA = uiBlockStateKey("t-m3", finalizedA.owner, "fence", 0)!;
+    const keyB = uiBlockStateKey("t-m3", finalizedA.owner, "fence", 1)!;
+    assert.notEqual(keyA, keyB);
+
+    const docA = { initialState: { flag: false } };
+    const docB = { initialState: { flag: false } };
+    assert.deepEqual(store.load(keyA, docA), { flag: false });
+    assert.deepEqual(store.load(keyB, docB), { flag: false });
+
+    // User interacts with Fence B (index 1); Fence A (index 0) remains completely isolated.
+    store.set(keyB, { flag: true }, new Set(["flag"]));
+    assert.deepEqual(store.load(keyA, docA), { flag: false });
+    assert.deepEqual(store.load(keyB, docB), { flag: true });
   });
 });

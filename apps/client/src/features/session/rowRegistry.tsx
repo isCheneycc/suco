@@ -41,6 +41,7 @@ type AssistantRowData = {
   precompiledUi?: readonly PrecompiledUiEntry[];
   partialSnapshot?: true;
   streaming: boolean;
+  liveTruncated?: boolean;
   commentary: boolean;
   end?: Turn;
 };
@@ -59,6 +60,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       precompiledUi: undefined,
       partialSnapshot: undefined,
       streaming: true,
+      liveTruncated: row.live.truncated === true,
       commentary: row.live.phase === "commentary",
       end: undefined,
     };
@@ -72,6 +74,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       precompiledUi: row.item.precompiledUi,
       partialSnapshot: row.item.partialSnapshot,
       streaming: false,
+      liveTruncated: undefined,
       commentary: row.commentary === true,
       end: row.end,
     };
@@ -243,6 +246,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         precompiledUi={a().precompiledUi}
         partialSnapshot={a().partialSnapshot}
         streaming={a().streaming}
+        liveTruncated={a().liveTruncated}
         commentary={a().commentary}
         end={a().end}
         searchQuery={ctx.searchQuery()}

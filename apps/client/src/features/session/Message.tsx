@@ -687,6 +687,7 @@ export function AssistantRow(props: {
   precompiledUi?: readonly PrecompiledUiEntry[];
   partialSnapshot?: true;
   streaming?: boolean;
+  liveTruncated?: boolean;
   commentary?: boolean;
   end?: Turn;
   searchQuery?: string | null;
@@ -706,6 +707,7 @@ export function AssistantRow(props: {
         owner={props.id}
         precompiledUi={props.streaming ? undefined : props.precompiledUi}
         streaming={props.streaming}
+        liveTruncated={props.streaming ? props.liveTruncated : undefined}
         uiActionPort={actionPort()}
         searchQuery={props.searchQuery}
         searchActive={props.searchActive}
@@ -926,7 +928,15 @@ export function LiveRow(props: { live: LiveItem }) {
   return (
     <If
       when={props.live.kind === "reasoning"}
-      else={<Markdown text={props.live.text} threadId={props.live.threadId} owner={props.live.itemId} streaming />}
+      else={
+        <Markdown
+          text={props.live.text}
+          threadId={props.live.threadId}
+          owner={props.live.itemId}
+          streaming
+          liveTruncated={props.live.truncated === true}
+        />
+      }
     >
       <Reasoning id={props.live.itemId} text={props.live.text} streaming threadId={props.live.threadId} />
     </If>

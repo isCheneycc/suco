@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { getPrecompiledUiEntrySchema, PRECOMPILED_UI_MAX_PER_MESSAGE } from "./contentBlocks.ts";
 import { AssistantMessagePhase } from "./conversation.ts";
 import { RuntimeInstanceId } from "./runtime.ts";
 import { Id } from "./ids.ts";
@@ -123,6 +124,52 @@ export const LiveDelta = z.object({
   phase: AssistantMessagePhase.optional(),
 });
 export type LiveDelta = z.infer<typeof LiveDelta>;
+
+/** Transient Host-precompiled UI entries pushed on the `live` stream while an assistant message is streaming. */
+export const LiveUiUpdate = z.object({
+  threadId: Id,
+  turnId: Id,
+  itemId: Id,
+  entries: z
+    .array(getPrecompiledUiEntrySchema())
+    .max(PRECOMPILED_UI_MAX_PER_MESSAGE)
+    .superRefine((entries, ctx) => {
+      let prevIndex = -1;
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i]!;
+        if (entry.source !== "fence") {
+          ctx.addIssue({
+            code: "custom",
+            path: [i, "source"],
+            message: 'live.ui entries must have source "fence"',
+          });
+        }
+        if (entry.index >= PRECOMPILED_UI_MAX_PER_MESSAGE) {
+          ctx.addIssue({
+            code: "custom",
+            path: [i, "index"],
+            message: `live.ui entry index must be < ${PRECOMPILED_UI_MAX_PER_MESSAGE}`,
+          });
+        }
+        if (entry.index <= prevIndex) {
+          ctx.addIssue({
+            code: "custom",
+            path: [i, "index"],
+            message: "live.ui entries must have strictly increasing unique indices",
+          });
+        }
+        prevIndex = entry.index;
+        if (entry.partial === true && i !== entries.length - 1) {
+          ctx.addIssue({
+            code: "custom",
+            path: [i, "partial"],
+            message: "only the final live.ui entry may be partial",
+          });
+        }
+      }
+    }),
+});
+export type LiveUiUpdate = z.infer<typeof LiveUiUpdate>;
 
 /**
  * How an MCP sign-in started: open `authorizationUrl` in the browser, then paste the page it lands on back

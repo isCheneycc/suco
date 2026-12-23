@@ -28,7 +28,7 @@ import { connection } from "../../services/host.ts";
 import { CODE_FOLD_LINES } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { linkTarget, type MarkdownDocument } from "../../stores/fileLinks.ts";
-import { orchestration } from "../../stores/host.ts";
+import { liveUiOf, orchestration } from "../../stores/host.ts";
 import { CODE_CHUNK_LINES } from "../../stores/mentions.ts";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
 import { createStreamingFenceIndexTracker } from "../../stores/rowSpecs.ts";
@@ -182,6 +182,8 @@ export interface MarkdownProps extends MarkdownContext {
   folder?: string | null;
   /** Transient Host-precompiled UI entries for this message (consumed once finalized). */
   precompiledUi?: readonly PrecompiledUiEntry[];
+  /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, enforcing anonymous read-only UI cards (M3-R2). */
+  liveTruncated?: boolean;
   /** Optional DIP port for Mode A Generative UI card submit buttons (ignored while streaming or recorded-only). */
   uiActionPort?: UiBlockActionPort;
   /** Active ⌘F query (passed only when find is open AND this row matched, so closed find has zero overhead). */
@@ -262,10 +264,16 @@ export function Markdown(props: MarkdownProps) {
     owner: () => props.owner,
     inCard: () => props.inCard === true,
     streaming: () => props.streaming === true,
+    liveTruncated: () => props.streaming === true && props.liveTruncated === true,
     sourceText: () => props.text,
     assetContext: context,
     recordedOnly: () => props.recordedOnly === true,
-    precompiledUi: () => (props.streaming === true ? undefined : props.precompiledUi),
+    precompiledUi: () =>
+      props.streaming === true
+        ? props.liveTruncated === true
+          ? undefined
+          : liveUiOf(props.owner)
+        : props.precompiledUi,
     uiActionPort: () => (props.streaming === true || props.recordedOnly === true ? undefined : props.uiActionPort),
     external,
     claimOccurrenceIndex,

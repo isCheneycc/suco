@@ -8,18 +8,19 @@ export const GENUI_REFERENCE_TOPICS = [
   "expressions",
   "charts",
   "flowchart",
+  "canvas",
   "examples",
 ] as const;
 export type GenUiReferenceTopic = (typeof GENUI_REFERENCE_TOPICS)[number];
 
 const GENUI_INSTRUCTIONS = [
-  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Optimize for the user's cognitive effort, not task complexity: pick Markdown, Visual UI, Interactive UI, or a mix — whichever is clearest to understand, explore, or act on.",
-  "- Markdown for prose/code; Visual UI for hierarchy, comparisons, color swatches, trends, or flows; Interactive UI for parameter tweaking, filtering, or decisions. Never decorate, repeat prose verbatim, inflate routine updates, or invent unverified data; prefer local `computed` math over extra turns. Use `publish_artifact` for custom HTML/CSS/JS.",
+  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Optimize for cognitive effort, not task complexity: pick Markdown, Visual UI, Interactive UI, or a mix — whichever is clearest.",
+  "- Markdown for prose/code; Visual UI for comparisons, swatches, trends, flows, or vector diagrams; Interactive UI for tweaking, filtering, or decisions. Never decorate, repeat prose, or invent data; prefer local `computed` math. Use `publish_artifact` for custom HTML/CSS/JS.",
   '- Emit ```suco-ui JSON: `{"version":1,"title"?:"...","fallbackText":"...","initialState"?:{...},"computed"?:{...},"root":{...}}` (`fallbackText` required; `{{key}}`/`{{expr}}` interpolates text/labels/style colors/`button.action.message`; `visibleWhen`/`disabledWhen`: `{"stateKey":"k","equals":v}`|`{"expr":"..."}`).',
   '- Nodes: `stack`(`direction?:"vertical"|"horizontal",gap?:"sm"|"md"|"lg",style?,children`), `grid`(`columns?:1|2|3|4,gap?,style?,children`), `box`(`style?,children?`), `card`(`title?,subtitle?,style?,children`), `text`(`content:"..."` [field is `content`],`variant?:"body"|"muted"|"heading"|"code",style?`), `badge`(`label:"..."` [field is `label`],`tone?,color?,style?`), `metric`(`label,value:"...",delta?,tone?,style?`), `callout`(`text:"...",title?,tone?`), `divider`(`label?`), `progress`(`value,max?,label?,valueText?`), `taskList`(`items:[{id,label,status?}]`), `table`(`columns,rows`), `fileRef`(`path,line?`).',
-  '- Controls/diagrams: `tabs`(`stateKey,items:[{id,label,children}]`), `toggle`(`stateKey,label`), `slider`(`stateKey,label,min,max,step?,unit?`), `choice`(`stateKey,options:[{id,label}]`), `radioGroup`(`stateKey,options:[{id,label,description?}]`), `button`(`label,variant?,action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}`), `flowchart`(`direction?:"TB"|"LR",nodes:[{id,label,subtitle?,tone?}],edges:[{from,to,label?}]`), `chart`(`kind:"bar"|"line"|"area"|"pie"|"arc"|"sankey"|"treemap"|"radar"`,...).',
+  '- Controls/diagrams: `tabs`(`stateKey,items:[{id,label,children}]`), `toggle`(`stateKey,label`), `slider`(`stateKey,label,min,max,step?,unit?`), `choice`(`stateKey,options:[{id,label}]`), `radioGroup`(`stateKey,options:[{id,label,description?}]`), `button`(`label,variant?,action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}`), `flowchart`(`direction?:"TB"|"LR",nodes:[{id,label,subtitle?,tone?}],edges:[{from,to,label?}]`), `chart`(`kind:"bar"|"line"|"area"|"pie"|"arc"|"sankey"|"treemap"|"radar"`,...), `canvas`(`width,height,primitives:[rect|circle|ellipse|line|polyline|polygon|path|arc|text]`).',
   '- `style`: `background`(color|`linear-gradient(...)`), `color`/`borderColor`(`#hex/rgb()/hsl()`/theme token; reject CSS named colors like `"red"`), `radius`(`"none"|"sm"|"md"|"lg"|"xl"|"full"`), `padding`(`"none"|"sm"|"md"|"lg"`), `borderWidth`(`0|1|2`), `opacity`(`0..1`), `width`/`height`/`minHeight`(number).',
-  "- Unsure about `chart`, `computed` expressions (`hsl/rgb/clamp/fixed/percent/filter/map/sum`), or complex interactive fields? Call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|examples`) first so JSON validates on the first try.",
+  "- Unsure about `chart`, `canvas`, `computed` expressions (`hsl/rgb/clamp/fixed/percent/filter/map/sum`), or interactive fields? Call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|canvas|examples`) first so JSON validates on the first try.",
 ].join("\n");
 
 /** Concise positive GenUI instructions (~500-680 tokens) appended uniformly for Suco MCP sessions. */
@@ -48,10 +49,10 @@ Emit a \`\`\`suco-ui fenced block containing strict JSON:
 - Max 128 unique \`{{...}}\` templates per block; max 4,096 chars per rendered string; 32,768 total rendered UTF-16 chars per block.
 - Safe keys (\`stateKey\`, \`computed\` keys, \`actionId\`, \`xKey\`, \`series[].key\`, \`payloadKeys\`): \`/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/\` (no prototype keys like \`__proto__\`, \`constructor\`, \`prototype\`).
 - Conditions (\`visibleWhen\` on any node, \`disabledWhen\` on \`button\`): \`{"stateKey":"k","equals":primitive}\` or \`{"expr":"..."}\`. Failed expressions/deps fail closed (\`visibleWhen\` hides; \`disabledWhen\` disables).
-- For rich custom HTML/CSS/JS prototypes or canvas/SVG animations beyond these 21 native components, use \`publish_artifact\`.
+- For rich custom HTML/CSS/JS prototypes or complex interactive animations beyond these 22 native components, use \`publish_artifact\`.
 
 ## Available Topics
-Call \`suco_ui_reference\` with \`topic\`: \`overview\` | \`layout\` | \`controls\` | \`expressions\` | \`charts\` | \`flowchart\` | \`examples\`.`,
+Call \`suco_ui_reference\` with \`topic\`: \`overview\` | \`layout\` | \`controls\` | \`expressions\` | \`charts\` | \`flowchart\` | \`canvas\` | \`examples\`.`,
 
   layout: `# Suco Generative UI Reference — Layout, Display & Style
 
@@ -220,6 +221,78 @@ Deterministic layered auto-layout computed at compile time (supports DAGs, back-
 - \`color\`: optional semantic theme token, \`#hex\`, \`rgb()\`/\`rgba()\`, or \`hsl()\`/\`hsla()\` — CSS named colors like \`"red"\` are rejected.
 - Per flowchart: 1..24 nodes, 0..48 edges; all \`edges[].from\` and \`edges[].to\` must reference declared \`nodes[].id\`.
 - Per \`suco-ui\` block: max 2 flowcharts, max 32 total flowchart nodes, max 64 total flowchart edges.`,
+
+  canvas: `# Suco Generative UI Reference — Vector Canvas (\`type: "canvas"\`)
+
+Free-form 2D vector drawing surface rendered natively via \`<Canvas>\` + \`Path2D\`, ideal for geometric diagrams, physics/mechanics illustrations, custom annotations, and state-driven interactive sketches:
+
+{
+  "type": "canvas",
+  "title": "Optional header",
+  "width": 440,
+  "height": 220,
+  "background": "optional color spec (theme token, #hex, rgb()/rgba(), hsl()/hsla(), transparent, {{expr}}, or { expr })",
+  "primitives": [ ... ],
+  "visibleWhen": { ... }
+}
+
+## Hard Limits
+- Dimensions: \`width\` \`60..1120\`, \`height\` \`40..760\`.
+- Per canvas: \`1..96\` primitives; per \`suco-ui\` block: max \`4\` canvases, max \`192\` total primitives.
+- Numeric coordinates/radii/angles (\`UiNumericSpec\`: finite number, \`"{{expr}}"\`, or \`{"expr":"..."}\`): static numbers bounded by \`|v| <= 10000\` (non-negative for \`width\`/\`height\`/\`radius\`/\`r\`/\`rx\`/\`ry\`).
+- Colors (\`fill\`/\`stroke\`/\`color\`/\`background\`): theme tokens (\`card\`, \`foreground\`, \`primary\`, \`border\`, \`chart-1\`..\`chart-6\`, etc.), \`#hex\`, \`rgb()\`/\`rgba()\`, \`hsl()\`/\`hsla()\`, \`"transparent"\`, \`{{expr}}\`, or \`{"expr":"..."}\` — CSS named colors like \`"red"\` are rejected.
+- Every primitive accepts optional \`opacity?: 0..1\` and \`visibleWhen?: Condition\`. Shape primitives accept \`strokeWidth?: 0.5..16\` and \`dash?: number[]\` (\`1..8\` numbers in \`0.5..64\`).
+
+## 9 Primitive Kinds (\`kind\`)
+1. \`rect\`: \`x, y, width, height, radius?, fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+2. \`circle\`: \`cx, cy, r, fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+3. \`ellipse\`: \`cx, cy, rx, ry, rotation? (deg), fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+4. \`line\`: \`x1, y1, x2, y2, stroke (required), strokeWidth?, dash?, arrowStart?: boolean, arrowEnd?: boolean\`
+5. \`polyline\`: \`points: [{ x, y }] (2..64), fill?, stroke?, strokeWidth?, dash?, arrowEnd?: boolean\` (requires \`fill\` or \`stroke\`)
+6. \`polygon\`: \`points: [{ x, y }] (3..64), fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+7. \`path\`: \`d: string (1..4096 chars, <=256 commands, whitelist M/m/L/l/H/h/V/v/C/c/S/s/Q/q/T/t/A/a/Z/z, coords |v|<=10000, no control chars), fill?, fillRule?: "nonzero"|"evenodd", stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+8. \`arc\`: \`cx, cy, r, startAngle (deg), endAngle (deg), counterclockwise?: boolean, fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
+9. \`text\`: \`x, y, content (supports {{expr}}), size?: 9..48 (default 12), weight?: 400|500|600|700, align?: "left"|"center"|"right", baseline?: "top"|"middle"|"bottom"|"alphabetic", color?, maxWidth?: 12..1120\`
+
+## Working Interactive Vector Example
+\`\`\`suco-ui
+{
+  "version": 1,
+  "title": "Interactive Vector Force Diagram",
+  "fallbackText": "Interactive force vector canvas with adjustable angle showing resultant force and horizontal/vertical components.",
+  "initialState": { "angle": 35 },
+  "computed": {
+    "rad": "angle * 3.14159265 / 180",
+    "tipX": "round(100 + 130 * (1 - rad * rad / 2 + rad * rad * rad * rad / 24), 1)",
+    "tipY": "round(150 - 130 * (rad - rad * rad * rad / 6), 1)"
+  },
+  "root": {
+    "type": "stack",
+    "direction": "vertical",
+    "gap": "sm",
+    "children": [
+      { "type": "slider", "stateKey": "angle", "label": "Launch Angle", "min": 10, "max": 75, "step": 5, "unit": "deg" },
+      {
+        "type": "canvas",
+        "title": "Force Decomposition ({{angle}} deg)",
+        "width": 360,
+        "height": 190,
+        "background": "card",
+        "primitives": [
+          { "kind": "rect", "x": 60, "y": 134, "width": 40, "height": 32, "radius": 6, "fill": "muted", "stroke": "border", "strokeWidth": 1.5 },
+          { "kind": "line", "x1": 100, "y1": 150, "x2": 280, "y2": 150, "stroke": "border", "strokeWidth": 1, "dash": [4, 4] },
+          { "kind": "arc", "cx": 100, "cy": 150, "r": 34, "startAngle": 0, "endAngle": { "expr": "-angle" }, "counterclockwise": true, "stroke": "chart-2", "strokeWidth": 1.5 },
+          { "kind": "line", "x1": 100, "y1": 150, "x2": { "expr": "tipX" }, "y2": { "expr": "tipY" }, "stroke": "primary", "strokeWidth": 2.5, "arrowEnd": true },
+          { "kind": "line", "x1": { "expr": "tipX" }, "y1": 150, "x2": { "expr": "tipX" }, "y2": { "expr": "tipY" }, "stroke": "chart-3", "strokeWidth": 1.5, "dash": [3, 3] },
+          { "kind": "circle", "cx": { "expr": "tipX" }, "cy": { "expr": "tipY" }, "r": 4, "fill": "primary" },
+          { "kind": "path", "d": "M 32 166 L 328 166", "stroke": "muted-foreground", "strokeWidth": 1 },
+          { "kind": "text", "x": { "expr": "tipX + 10" }, "y": { "expr": "tipY - 6" }, "content": "F ({{angle}}°)", "size": 12, "weight": 600, "color": "primary", "align": "left", "baseline": "middle" }
+        ]
+      }
+    ]
+  }
+}
+\`\`\``,
 
   examples: `# Suco Generative UI Reference — Complete Working Examples
 
