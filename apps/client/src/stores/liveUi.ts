@@ -1,9 +1,8 @@
 // Pure TS MemoryGovernor-managed bounded LRU cache for transient streaming `live.ui` entries.
-// Zero NSH imports so `node:test` verifies LRU eviction, byte budgets, canonical S5 projection,
-// S6 verified-entry fast path, M3 truncated-item guard, lifecycle cleanup, and pressure trimming directly.
+// Zero NSH imports so `node:test` verifies LRU eviction, byte budgets, batch invariants,
+// M3 truncated-item guard, lifecycle cleanup, and pressure trimming directly.
 import type { LiveItem, LiveUiUpdate, PrecompiledUiEntry } from "@suco/protocol/client";
 import {
-  estimateCompiledUiBlockBytes,
   isValidPrecompiledUiEntry,
   type PrecompiledUiBlockEntry,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
@@ -18,123 +17,24 @@ export const LIVE_UI_MAX_BYTES = 4 * 1024 * 1024;
 
 const RECORD_OVERHEAD_BYTES = 128;
 const ENTRY_OVERHEAD_BYTES = 128;
-const MAX_UNKNOWN_DEPTH = 32;
-const DEPTH_TRUNCATION_PENALTY_BYTES = 1024;
-
-const ENTRY_CANONICAL_KEYS = new Set(["source", "index", "rawHash", "result", "partial"]);
-const RESULT_OK_CANONICAL_KEYS = new Set(["ok", "doc", "searchText", "estimatedBytes"]);
-const RESULT_ERR_CANONICAL_KEYS = new Set(["ok", "reason", "fallbackText"]);
-
-const verifiedLiveUiEntries = new WeakSet<object>();
-
-/**
- * True iff `entry` was deeply validated by `isValidPrecompiledUiEntry` and canonically projected by `liveUi`
- * on ingest (S5/S6), allowing downstream resolvers to skip redundant deep AST validation on every render tick.
- */
-export function isVerifiedLiveUiEntry(entry: unknown): entry is PrecompiledUiBlockEntry {
-  return typeof entry === "object" && entry !== null && verifiedLiveUiEntries.has(entry);
-}
 
 function stringBytes(value: string | null | undefined): number {
   return value ? value.length * 2 : 0;
 }
 
-function unknownPayloadBytes(root: unknown): number {
-  if (root === null || root === undefined) return 0;
-  if (typeof root === "string") return root.length * 2;
-  if (typeof root === "number" || typeof root === "boolean") return 8;
-  if (typeof root !== "object") return 0;
-
-  let total = 0;
-  const active = new Set<object>();
-  const stack: ({ kind: "enter"; value: object; depth: number } | { kind: "exit"; obj: object })[] = [
-    { kind: "enter", value: root, depth: 0 },
-  ];
-
-  while (stack.length > 0) {
-    const frame = stack.pop()!;
-    if (frame.kind === "exit") {
-      active.delete(frame.obj);
-      continue;
-    }
-    const { value, depth } = frame;
-    if (active.has(value)) continue;
-    if (depth > MAX_UNKNOWN_DEPTH) {
-      total += DEPTH_TRUNCATION_PENALTY_BYTES;
-      continue;
-    }
-    active.add(value);
-    stack.push({ kind: "exit", obj: value });
-    if (Array.isArray(value)) {
-      total += 32;
-      for (let i = value.length - 1; i >= 0; i--) {
-        const item = value[i];
-        if (item === null || item === undefined) continue;
-        if (typeof item === "string") total += item.length * 2;
-        else if (typeof item === "number" || typeof item === "boolean") total += 8;
-        else if (typeof item === "object") {
-          if (depth < MAX_UNKNOWN_DEPTH) stack.push({ kind: "enter", value: item, depth: depth + 1 });
-          else total += DEPTH_TRUNCATION_PENALTY_BYTES;
-        }
-      }
-    } else {
-      total += 48;
-      const keys = Object.keys(value);
-      for (let i = keys.length - 1; i >= 0; i--) {
-        const k = keys[i]!;
-        total += k.length * 2;
-        const v = (value as Record<string, unknown>)[k];
-        if (v === null || v === undefined) continue;
-        if (typeof v === "string") total += v.length * 2;
-        else if (typeof v === "number" || typeof v === "boolean") total += 8;
-        else if (typeof v === "object") {
-          if (depth < MAX_UNKNOWN_DEPTH) stack.push({ kind: "enter", value: v, depth: depth + 1 });
-          else total += DEPTH_TRUNCATION_PENALTY_BYTES;
-        }
-      }
-    }
-  }
-  return total;
-}
-
-function extraFieldsBytes(obj: Record<string, unknown>, allowedKeys: ReadonlySet<string>): number {
-  let extra = 0;
-  for (const key of Object.keys(obj)) {
-    if (allowedKeys.has(key)) continue;
-    extra += key.length * 2 + unknownPayloadBytes(obj[key]);
-  }
-  return extra;
-}
-
-function estimateCanonicalEntryBytes(entry: PrecompiledUiBlockEntry): number {
+function estimateValidatedEntryBytes(entry: PrecompiledUiBlockEntry): number {
   const base = ENTRY_OVERHEAD_BYTES + stringBytes(entry.rawHash);
   if (entry.result.ok) {
-    return base + estimateCompiledUiBlockBytes(entry.result.doc) + stringBytes(entry.result.searchText);
+    return base + entry.result.estimatedBytes + stringBytes(entry.result.searchText);
   }
   return base + 128 + stringBytes(entry.result.reason) + stringBytes(entry.result.fallbackText);
 }
 
-function estimatePrecompiledUiEntryBytes(entry: unknown): number {
-  if (isVerifiedLiveUiEntry(entry)) {
-    return estimateCanonicalEntryBytes(entry);
-  }
-  if (isValidPrecompiledUiEntry(entry)) {
-    const rawEntry = entry as unknown as Record<string, unknown>;
-    const rawResult = entry.result as unknown as Record<string, unknown>;
-    const extra =
-      extraFieldsBytes(rawEntry, ENTRY_CANONICAL_KEYS) +
-      extraFieldsBytes(rawResult, entry.result.ok ? RESULT_OK_CANONICAL_KEYS : RESULT_ERR_CANONICAL_KEYS);
-    return estimateCanonicalEntryBytes(entry) + extra;
-  }
-  return ENTRY_OVERHEAD_BYTES + unknownPayloadBytes(entry);
-}
-
 /**
  * Validates streaming batch invariants (`source === "fence"`, strictly increasing `index < 4`, at most trailing
- * `partial: true`, and deep `isValidPrecompiledUiEntry`), projecting every accepted entry & `result` onto a minimal
- * frozen whitelist object so unknown wire fields (e.g. oversized padding) are never retained (S5/S6).
+ * `partial: true`, and O(1) `isValidPrecompiledUiEntry`).
  */
-function sanitizeAndProjectLiveUiEntries(entries: readonly unknown[]): readonly PrecompiledUiBlockEntry[] {
+function sanitizeLiveUiEntries(entries: readonly unknown[]): readonly PrecompiledUiBlockEntry[] {
   if (!Array.isArray(entries) || entries.length === 0) return [];
   const out: PrecompiledUiBlockEntry[] = [];
   let lastIndex = -1;
@@ -146,51 +46,20 @@ function sanitizeAndProjectLiveUiEntries(entries: readonly unknown[]): readonly 
     if (raw.index >= UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE || raw.index <= lastIndex) continue;
     // Batch invariant: only the final entry in a streaming batch may carry `partial: true`.
     if (raw.partial === true && i !== entries.length - 1) continue;
-
-    const projectedResult = raw.result.ok
-      ? Object.freeze({
-          ok: true as const,
-          doc: raw.result.doc,
-          searchText: raw.result.searchText,
-          estimatedBytes: raw.result.estimatedBytes,
-        })
-      : Object.freeze({
-          ok: false as const,
-          reason: raw.result.reason,
-          fallbackText: raw.result.fallbackText,
-        });
-
-    const projected: PrecompiledUiBlockEntry = Object.freeze(
-      raw.partial === true
-        ? {
-            source: "fence" as const,
-            index: raw.index,
-            rawHash: raw.rawHash,
-            result: projectedResult,
-            partial: true as const,
-          }
-        : {
-            source: "fence" as const,
-            index: raw.index,
-            rawHash: raw.rawHash,
-            result: projectedResult,
-          },
-    );
-
-    verifiedLiveUiEntries.add(projected);
-    out.push(projected);
+    out.push(raw);
     lastIndex = raw.index;
   }
 
-  return out.length > 0 ? Object.freeze(out) : [];
+  return out;
 }
 
-/** Estimates in-memory JS footprint of one `LiveUiUpdate` batch. */
+/** Estimates in-memory JS footprint of one `LiveUiUpdate` batch in O(entries). */
 export function estimateLiveUiUpdateBytes(update: LiveUiUpdate): number {
   let total =
     RECORD_OVERHEAD_BYTES + stringBytes(update.threadId) + stringBytes(update.turnId) + stringBytes(update.itemId);
   for (let i = 0; i < update.entries.length; i++) {
-    total += estimatePrecompiledUiEntryBytes(update.entries[i]);
+    const entry = update.entries[i];
+    total += isValidPrecompiledUiEntry(entry) ? estimateValidatedEntryBytes(entry) : ENTRY_OVERHEAD_BYTES;
   }
   return total;
 }
@@ -205,7 +74,7 @@ interface StoredLiveUiRecord {
 
 /**
  * Callback notified on actual store mutations: receives the exact affected `itemId`s,
- * or `null` when a bulk clear/reset invalidated all items (S6).
+ * or `null` when a bulk clear/reset invalidated all items.
  */
 export type LiveUiChangeListener = (affectedItemIds: readonly string[] | null) => void;
 
@@ -217,11 +86,11 @@ export interface LiveUiStoreOptions {
 
 export interface LiveUiStore {
   /**
-   * Validates, canonically projects, and stores a streaming item's precompiled UI batch.
+   * Validates and stores a streaming item's precompiled UI batch.
    * Empty or all-invalid `entries` deletes the item. Returns true iff the store mutated.
    */
   set(update: LiveUiUpdate): boolean;
-  /** Reads the cached canonical entries for `itemId` and refreshes LRU recency. */
+  /** Reads the cached entries for `itemId` and refreshes LRU recency. */
   get(itemId: string): readonly PrecompiledUiEntry[] | undefined;
   deleteItem(itemId: string): boolean;
   deleteTurn(threadId: string, turnId: string): number;
@@ -279,12 +148,33 @@ export function createLiveUiStore(options: LiveUiStoreOptions = {}): LiveUiStore
     return evicted;
   };
 
+  const deleteWhere = (predicate: (record: StoredLiveUiRecord) => boolean): number => {
+    const removed: string[] = [];
+    for (const [itemId, record] of Array.from(records.entries())) {
+      if (predicate(record)) {
+        removeRecord(itemId);
+        removed.push(itemId);
+      }
+    }
+    if (removed.length > 0) notifyMutated(removed);
+    return removed.length;
+  };
+
+  const clearAll = (): number => {
+    const removed = records.size;
+    if (removed === 0) return 0;
+    records.clear();
+    totalBytes = 0;
+    notifyMutated(null);
+    return removed;
+  };
+
   return {
     set(update) {
       if (!update.itemId) return false;
-      const projected = sanitizeAndProjectLiveUiEntries(update.entries);
+      const validated = sanitizeLiveUiEntries(update.entries);
       // Empty or all-invalid `entries` explicitly clears stale `partial` state for this item.
-      if (projected.length === 0) {
+      if (validated.length === 0) {
         if (!removeRecord(update.itemId)) return false;
         notifyMutated([update.itemId]);
         return true;
@@ -292,8 +182,8 @@ export function createLiveUiStore(options: LiveUiStoreOptions = {}): LiveUiStore
 
       let bytes =
         RECORD_OVERHEAD_BYTES + stringBytes(update.threadId) + stringBytes(update.turnId) + stringBytes(update.itemId);
-      for (let i = 0; i < projected.length; i++) {
-        bytes += estimateCanonicalEntryBytes(projected[i]!);
+      for (let i = 0; i < validated.length; i++) {
+        bytes += estimateValidatedEntryBytes(validated[i]!);
       }
       bytes = Math.max(1, Math.floor(bytes));
 
@@ -308,7 +198,7 @@ export function createLiveUiStore(options: LiveUiStoreOptions = {}): LiveUiStore
         threadId: update.threadId,
         turnId: update.turnId,
         itemId: update.itemId,
-        entries: projected,
+        entries: validated,
         bytes,
       });
       totalBytes += bytes;
@@ -334,68 +224,23 @@ export function createLiveUiStore(options: LiveUiStoreOptions = {}): LiveUiStore
 
     deleteTurn(threadId, turnId) {
       if (!threadId || !turnId) return 0;
-      const removed: string[] = [];
-      for (const [itemId, record] of Array.from(records.entries())) {
-        if (record.threadId === threadId && record.turnId === turnId) {
-          removeRecord(itemId);
-          removed.push(itemId);
-        }
-      }
-      if (removed.length > 0) notifyMutated(removed);
-      return removed.length;
+      return deleteWhere((r) => r.threadId === threadId && r.turnId === turnId);
     },
 
     deleteThread(threadId) {
       if (!threadId) return 0;
-      const removed: string[] = [];
-      for (const [itemId, record] of Array.from(records.entries())) {
-        if (record.threadId === threadId) {
-          removeRecord(itemId);
-          removed.push(itemId);
-        }
-      }
-      if (removed.length > 0) notifyMutated(removed);
-      return removed.length;
+      return deleteWhere((r) => r.threadId === threadId);
     },
 
     reset(liveThreadIds) {
-      if (!liveThreadIds) {
-        const removed = records.size;
-        if (removed === 0) return 0;
-        records.clear();
-        totalBytes = 0;
-        notifyMutated(null);
-        return removed;
-      }
-      const removed: string[] = [];
-      for (const [itemId, record] of Array.from(records.entries())) {
-        if (!liveThreadIds.has(record.threadId)) {
-          removeRecord(itemId);
-          removed.push(itemId);
-        }
-      }
-      if (removed.length > 0) notifyMutated(removed);
-      return removed.length;
+      if (!liveThreadIds) return clearAll();
+      return deleteWhere((r) => !liveThreadIds.has(r.threadId));
     },
 
-    clear() {
-      const removed = records.size;
-      if (removed === 0) return 0;
-      records.clear();
-      totalBytes = 0;
-      notifyMutated(null);
-      return removed;
-    },
+    clear: clearAll,
 
     trim(level) {
-      if (level === "critical") {
-        const removed = records.size;
-        if (removed === 0) return 0;
-        records.clear();
-        totalBytes = 0;
-        notifyMutated(null);
-        return removed;
-      }
+      if (level === "critical") return clearAll();
       if (level === "high") {
         const evicted = evictTo(Math.max(1, Math.floor(maxEntries / 2)), Math.max(1024, Math.floor(maxBytes / 2)));
         if (evicted.length > 0) notifyMutated(evicted);

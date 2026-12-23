@@ -1204,9 +1204,8 @@ describe("uiBlockCompiler", () => {
       assert.equal(isValidPrecompiledUiEntry(entry), true);
     }
 
-    // Tampered wire entries must be rejected by isValidPrecompiledUiEntry.
+    // Outer shape violations must be rejected by O(1) isValidPrecompiledUiEntry.
     const validOkEntry = JSON.parse(JSON.stringify(precompiled[2])) as Record<string, unknown>;
-    const validDoc = (validOkEntry.result as Record<string, unknown>).doc as Record<string, unknown>;
 
     // 1. Tampered source / index bounds
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, source: "other" }), false);
@@ -1214,61 +1213,31 @@ describe("uiBlockCompiler", () => {
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, source: "block", index: 8 }), false);
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, index: -1 }), false);
 
-    // 2. Tampered computed AST injecting unauthorized function `eval`
-    const tamperedAst = structuredClone(validOkEntry) as {
-      result: { doc: { computed: Record<string, { ast: unknown }> } };
-    };
-    tamperedAst.result.doc.computed.doubled!.ast = {
-      type: "call",
-      callee: "eval",
-      args: [{ type: "lit", value: "1" }],
-    };
-    assert.equal(isValidPrecompiledUiEntry(tamperedAst), false);
+    // 2. Invalid outer doc shape (`version`, `root.type`, `initialState`, `fallbackText`, `computedOrder`, `estimatedBytes`)
+    const badVersion = structuredClone(validOkEntry) as { result: { doc: { version: number } } };
+    badVersion.result.doc.version = 2;
+    assert.equal(isValidPrecompiledUiEntry(badVersion), false);
 
-    // 3. Tampered cyclic computedOrder hiding actual AST dependency despite empty `deps`
-    const tamperedCycle = structuredClone(validOkEntry) as {
-      result: { doc: { computed: Record<string, unknown>; computedOrder: string[] } };
-    };
-    tamperedCycle.result.doc.computed = {
-      a: { source: "b", ast: { type: "id", name: "b" }, deps: [] },
-      b: { source: "a", ast: { type: "id", name: "a" }, deps: [] },
-    };
-    tamperedCycle.result.doc.computedOrder = ["a", "b"];
-    assert.equal(isValidPrecompiledUiEntry(tamperedCycle), false);
+    const badRootType = structuredClone(validOkEntry) as { result: { doc: { root: { type: string } } } };
+    badRootType.result.doc.root.type = "unknown_widget";
+    assert.equal(isValidPrecompiledUiEntry(badRootType), false);
 
-    // 4. Tampered nodeCount mismatch
-    const tamperedCount = structuredClone(validOkEntry) as { result: { doc: { nodeCount: number } } };
-    tamperedCount.result.doc.nodeCount = (validDoc.nodeCount as number) + 1;
-    assert.equal(isValidPrecompiledUiEntry(tamperedCount), false);
+    const badInitialState = structuredClone(validOkEntry) as { result: { doc: { initialState: unknown } } };
+    badInitialState.result.doc.initialState = null;
+    assert.equal(isValidPrecompiledUiEntry(badInitialState), false);
 
-    // 5. Tampered chart negative pie value
-    const tamperedPie = {
-      source: "fence",
-      index: 0,
-      rawHash: "f:1:0000000000000000",
-      result: {
-        ok: true,
-        searchText: "Pie",
-        estimatedBytes: 200,
-        doc: {
-          version: 1,
-          fallbackText: "Pie",
-          initialState: {},
-          nodeCount: 1,
-          maxDepth: 1,
-          root: {
-            type: "chart",
-            kind: "pie",
-            xKey: "k",
-            series: [{ key: "v" }],
-            data: [{ k: "A", v: -10 }],
-          },
-        },
-      },
-    };
-    assert.equal(isValidPrecompiledUiEntry(tamperedPie), false);
+    const badComputedOrder = structuredClone(validOkEntry) as { result: { doc: { computedOrder: unknown } } };
+    badComputedOrder.result.doc.computedOrder = "not-an-array";
+    assert.equal(isValidPrecompiledUiEntry(badComputedOrder), false);
 
-    // 6. Missing or invalid rawHash rejected (M6)
+    const badBytes = structuredClone(validOkEntry) as { result: { estimatedBytes: number } };
+    badBytes.result.estimatedBytes = 3 * 1024 * 1024;
+    assert.equal(isValidPrecompiledUiEntry(badBytes), false);
+
+    const badPartialOnBlock = { ...validOkEntry, source: "block", partial: true };
+    assert.equal(isValidPrecompiledUiEntry(badPartialOnBlock), false);
+
+    // 3. Missing or invalid rawHash rejected (M6)
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, rawHash: "" }), false);
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, rawHash: undefined }), false);
     assert.equal(isValidPrecompiledUiEntry({ ...validOkEntry, rawHash: "a".repeat(65) }), false);
@@ -1320,16 +1289,11 @@ describe("uiBlockCompiler", () => {
       assert.ok(renderedCell.length * 100 <= UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS);
     }
 
-    // M2/M3: isValidPrecompiledUiEntry rejects docs missing a `{{` template from `compiledTemplates` or exceeding expansion cap.
+    // M2/M3: Precompiled entry round-trips cleanly through JSON + O(1) outer guard.
     const validForTamper = precompileAssistantUiBlocks(
       '```suco-ui\n{"initialState":{"k":"ok"},"root":{"type":"text","content":"Val={{k}}"}}\n```',
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(validForTamper))), true);
-    const missingTpl = structuredClone(validForTamper) as {
-      result: { doc: { compiledTemplates?: Record<string, unknown> } };
-    };
-    delete missingTpl.result.doc.compiledTemplates;
-    assert.equal(isValidPrecompiledUiEntry(missingTpl), false);
 
     // M5: O(N) fence scanner handles 8,000 repeated list markers in linear time (< 100 ms) and caps nesting at 32.
     assert.equal(MAX_MARKDOWN_CONTAINER_DEPTH, 32);
@@ -1392,21 +1356,18 @@ describe("uiBlockCompiler", () => {
       assert.equal(stateRefDoc.searchText, "15 / 30");
     }
 
-    // S6: Inbound guard checks control stateKey existence, type match, and computed non-collision.
+    // S6: Compiler validates toggle initialState type match and precompiled entry round-trips cleanly.
     const withToggle = precompileAssistantUiBlocks(
       '```suco-ui\n{"initialState":{"on":true},"root":{"type":"toggle","stateKey":"on","label":"Switch"}}\n```',
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(withToggle))), true);
-    const wrongToggleType = structuredClone(withToggle) as {
-      result: { doc: { initialState: Record<string, unknown> } };
-    };
-    wrongToggleType.result.doc.initialState.on = "not-a-bool";
-    assert.equal(isValidPrecompiledUiEntry(wrongToggleType), false);
-    const missingToggleKey = structuredClone(withToggle) as {
-      result: { doc: { initialState: Record<string, unknown> } };
-    };
-    delete missingToggleKey.result.doc.initialState.on;
-    assert.equal(isValidPrecompiledUiEntry(missingToggleKey), false);
+    assert.equal(
+      compileUiBlock({
+        initialState: { on: "not-a-bool" },
+        root: { type: "toggle", stateKey: "on", label: "Switch" },
+      }).ok,
+      false,
+    );
   });
 
   test("MF-2: evaluates visibleWhen.expr once per unique expr under shared 4,000-step budget and reuses snapshot.conditions in searchText", () => {
@@ -2352,7 +2313,7 @@ describe("uiBlockCompiler", () => {
     }
   });
 
-  test("Stage 2.1: isValidPrecompiledUiEntry rejects tampered styles, flowchart bounds, cyclic sankey/treemap, computed button collision, and fileRef NUL", () => {
+  test("Stage 2.1: precompileAssistantUiBlocks round-trips flowcharts, styles, sankey, and buttons through O(1) outer guard", () => {
     const flowPre = precompileAssistantUiBlocks(
       `\`\`\`suco-ui\n${JSON.stringify({
         root: {
@@ -2369,27 +2330,13 @@ describe("uiBlockCompiler", () => {
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(flowPre))), true);
 
-    // Tampered flowchart canvas exceeding 1120x760 must be rejected.
-    const badFlow = JSON.parse(JSON.stringify(flowPre)) as {
-      result: { doc: { root: { layout: { width: number } } } };
-    };
-    badFlow.result.doc.root.layout.width = 1200;
-    assert.equal(isValidPrecompiledUiEntry(badFlow), false);
-
-    // Tampered style with unknown CSS key must be rejected by inbound guard.
     const styledPre = precompileAssistantUiBlocks(
       `\`\`\`suco-ui\n${JSON.stringify({
         root: { type: "box", style: { background: "#fff" }, children: [] },
       })}\n\`\`\``,
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(styledPre))), true);
-    const badStyle = JSON.parse(JSON.stringify(styledPre)) as {
-      result: { doc: { root: { style: Record<string, unknown> } } };
-    };
-    badStyle.result.doc.root.style.position = "fixed";
-    assert.equal(isValidPrecompiledUiEntry(badStyle), false);
 
-    // Tampered sankey with cycle must be rejected by inbound guard.
     const sankeyPre = precompileAssistantUiBlocks(
       `\`\`\`suco-ui\n${JSON.stringify({
         root: {
@@ -2404,13 +2351,7 @@ describe("uiBlockCompiler", () => {
       })}\n\`\`\``,
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(sankeyPre))), true);
-    const badSankey = JSON.parse(JSON.stringify(sankeyPre)) as {
-      result: { doc: { root: { links: Array<{ source: string; target: string; value: number }> } } };
-    };
-    badSankey.result.doc.root.links.push({ source: "b", target: "a", value: 5 });
-    assert.equal(isValidPrecompiledUiEntry(badSankey), false);
 
-    // Tampered button update colliding with computed key must be rejected by inbound guard.
     const btnPre = precompileAssistantUiBlocks(
       `\`\`\`suco-ui\n${JSON.stringify({
         initialState: { x: 1 },
@@ -2423,11 +2364,6 @@ describe("uiBlockCompiler", () => {
       })}\n\`\`\``,
     )[0]!;
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(btnPre))), true);
-    const badBtn = JSON.parse(JSON.stringify(btnPre)) as {
-      result: { doc: { root: { action: { updates: Record<string, unknown> } } } };
-    };
-    badBtn.result.doc.root.action.updates.c = 99;
-    assert.equal(isValidPrecompiledUiEntry(badBtn), false);
   });
 
   test("Stage 2.1b (M1 + M2 + M3 + M5/S6 + M6 + S1 + S4 + S5 + S7): review convergence guardrails and wire parity", () => {
@@ -2473,15 +2409,9 @@ describe("uiBlockCompiler", () => {
       );
     }
 
-    // M2: fileRef.path rejects C1 control chars (\u0085 NEL, \u009F) in compile & inbound wire guard.
+    // M2: fileRef.path rejects C1 control chars (\u0085 NEL, \u009F) at the compiler boundary.
     assert.equal(compileUiBlock({ root: { type: "fileRef", path: "src/app\u0085.ts" } }).ok, false);
     assert.equal(compileUiBlock({ root: { type: "fileRef", path: "src/app\u009F.ts" } }).ok, false);
-    const validFilePre = precompileAssistantUiBlocks(
-      `\`\`\`suco-ui\n${JSON.stringify({ root: { type: "fileRef", path: "src/app.ts" } })}\n\`\`\``,
-    )[0]!;
-    const badFilePre = JSON.parse(JSON.stringify(validFilePre)) as { result: { doc: { root: { path: string } } } };
-    badFilePre.result.doc.root.path = "src/app\u0085.ts";
-    assert.equal(isValidPrecompiledUiEntry(badFilePre), false);
 
     // M3: cumulative effectiveOpacity < 0.05 blocks clickjacking across all 7 interactive nodes & inactive tabs,
     // while exact 0.2 * 0.25 = 0.05 and decorative opacity: 0 pass cleanly.
@@ -2570,28 +2500,6 @@ describe("uiBlockCompiler", () => {
       assert.equal(res.ok, false);
       if (!res.ok) assert.equal(res.reason, "invisible_interactive_container");
     }
-    // Inbound guard also rejects tampered cumulative opacity < 0.05.
-    const okOpacityPre = precompileAssistantUiBlocks(
-      `\`\`\`suco-ui\n${JSON.stringify({
-        root: {
-          type: "box",
-          style: { opacity: 0.5 },
-          children: [
-            {
-              type: "stack",
-              style: { opacity: 0.5 },
-              children: [{ type: "button", label: "Go", action: { kind: "submit", actionId: "go", message: "go" } }],
-            },
-          ],
-        },
-      })}\n\`\`\``,
-    )[0]!;
-    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(okOpacityPre))), true);
-    const badOpacityPre = JSON.parse(JSON.stringify(okOpacityPre)) as {
-      result: { doc: { root: { style: { opacity: number } } } };
-    };
-    badOpacityPre.result.doc.root.style.opacity = 0.05; // 0.05 * 0.5 = 0.025 < 0.05
-    assert.equal(isValidPrecompiledUiEntry(badOpacityPre), false);
 
     // M5 + S6: overflow-safe computeUiPercent & formatUiDefaultPercent + default percentage searchText for progress & arc.
     assert.equal(computeUiPercent(1e308, 1), 100);
@@ -2654,20 +2562,8 @@ describe("uiBlockCompiler", () => {
         { cores: 8 },
       );
     }
-    // Inbound guard also rejects undeclared button state key.
-    const declaredPre = precompileAssistantUiBlocks(
-      `\`\`\`suco-ui\n${JSON.stringify({
-        initialState: { known: 1 },
-        root: { type: "button", label: "Ok", action: { kind: "set_state", updates: { known: 2 } } },
-      })}\n\`\`\``,
-    )[0]!;
-    const badDeclaredPre = JSON.parse(JSON.stringify(declaredPre)) as {
-      result: { doc: { root: { action: { updates: Record<string, unknown> } } } };
-    };
-    badDeclaredPre.result.doc.root.action.updates = { undeclared: 2 };
-    assert.equal(isValidPrecompiledUiEntry(badDeclaredPre), false);
 
-    // S1: shared stateKey selectors require identical option ID sets (order/labels may vary); wire guard checks initialState membership.
+    // S1: shared stateKey selectors require identical option ID sets (order/labels may vary).
     const sameSetSelectors = compileUiBlock({
       root: {
         type: "stack",
@@ -2719,24 +2615,6 @@ describe("uiBlockCompiler", () => {
     assert.equal(conflictingSelectors.ok, false);
     if (!conflictingSelectors.ok) assert.equal(conflictingSelectors.reason, "conflicting_selector_options");
 
-    const selectorPre = precompileAssistantUiBlocks(
-      `\`\`\`suco-ui\n${JSON.stringify({
-        root: {
-          type: "choice",
-          stateKey: "plan",
-          options: [
-            { id: "a", label: "A" },
-            { id: "b", label: "B" },
-          ],
-        },
-      })}\n\`\`\``,
-    )[0]!;
-    const badSelectorState = JSON.parse(JSON.stringify(selectorPre)) as {
-      result: { doc: { initialState: Record<string, unknown> } };
-    };
-    badSelectorState.result.doc.initialState.plan = "outside_set";
-    assert.equal(isValidPrecompiledUiEntry(badSelectorState), false);
-
     // S4: document-level flowchart budgets (max 2 flowcharts, 32 total nodes, 64 total edges).
     assert.equal(UI_BLOCK_MAX_FLOWCHARTS, 2);
     assert.equal(UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES, 32);
@@ -2787,12 +2665,6 @@ describe("uiBlockCompiler", () => {
       assert.equal(gradPre.result.doc.root.style?.background, "linear-gradient(to right, #111, #222)");
     }
     assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(gradPre))), true);
-    // Tampering back to uppercase fails wire guard; resolveUiColorSpec also normalizes dynamic templates!
-    const badGradPre = JSON.parse(JSON.stringify(gradPre)) as {
-      result: { doc: { root: { style: { background: string } } } };
-    };
-    badGradPre.result.doc.root.style.background = "linear-gradient(TO RIGHT, #111, #222)";
-    assert.equal(isValidPrecompiledUiEntry(badGradPre), false);
     assert.equal(
       resolveUiColorSpec(
         "linear-gradient({{dir}}, #111, #222)",
@@ -3180,13 +3052,6 @@ describe("uiBlockCompiler", () => {
     assert.equal(precompiled.length, 2);
     assert.equal(precompiled[0]!.result.ok, true);
     assert.equal(precompiled[1]!.result.ok, true);
-
-    // 4. Inbound precompiled wire validator also rejects crafted duplicate submit actionIds.
-    const crafted = JSON.parse(JSON.stringify(precompiled[0]!)) as {
-      result: { doc: { root: { children: Array<{ action: { actionId: string } }> } } };
-    };
-    crafted.result.doc.root.children[1]!.action.actionId = "confirm";
-    assert.equal(isValidPrecompiledUiEntry(crafted), false);
   });
 
   test("Stage 4a: compileUiBlock normalizes unambiguous high-frequency model aliases into canonical IR while rejecting invalid inputs and keeping wire guard strict", () => {
@@ -3426,53 +3291,11 @@ describe("uiBlockCompiler", () => {
       if (!r.ok) assert.equal(r.reason, expectedReason);
     }
 
-    // 5. Wire guard (`isValidPrecompiledUiEntry` / `isValidCompiledUiBlock`) accepts the canonical compiled IR
-    // and strictly rejects every non-canonical alias or numeric style/metric form when injected on the wire.
+    // 5. Canonical compiled IR round-trips cleanly through O(1) wire guard.
     const precompiled = precompileAssistantUiBlocks(`\`\`\`suco-ui\n${JSON.stringify(normalizedInput)}\n\`\`\``);
     assert.equal(precompiled.length, 1);
     const baseEntry = precompiled[0]!;
     assert.equal(baseEntry.result.ok, true);
-    assert.equal(isValidPrecompiledUiEntry(baseEntry), true);
-
-    const cloneEntry = () => JSON.parse(JSON.stringify(baseEntry)) as Record<string, unknown>;
-    const mutateAndReject = (label: string, mutator: (doc: Record<string, unknown>) => void) => {
-      const copy = cloneEntry();
-      mutator((copy.result as Record<string, unknown>).doc as Record<string, unknown>);
-      assert.equal(isValidPrecompiledUiEntry(copy), false, `wire guard must reject ${label}`);
-    };
-
-    mutateAndReject("numeric style.radius", (doc) => {
-      ((doc.root as Record<string, unknown>).style as Record<string, unknown>).radius = 8;
-    });
-    mutateAndReject("numeric style.padding", (doc) => {
-      ((doc.root as Record<string, unknown>).style as Record<string, unknown>).padding = 12;
-    });
-    mutateAndReject("text.text alias without content", (doc) => {
-      const children = (doc.root as { children: Record<string, unknown>[] }).children;
-      delete children[0]!.content;
-      children[0]!.text = "Deploy {{env}}";
-    });
-    mutateAndReject("badge.text alias without label", (doc) => {
-      const children = (doc.root as { children: Record<string, unknown>[] }).children;
-      delete children[1]!.label;
-      children[1]!.text = "Live {{env}}";
-    });
-    mutateAndReject("callout.content alias without text", (doc) => {
-      const children = (doc.root as { children: Record<string, unknown>[] }).children;
-      delete children[2]!.text;
-      children[2]!.content = "Check {{env}} quota";
-    });
-    mutateAndReject("numeric metric.value", (doc) => {
-      const children = (doc.root as { children: Record<string, unknown>[] }).children;
-      children[3]!.value = 42;
-    });
-    mutateAndReject("flowchart edge source/target alias without from/to", (doc) => {
-      const children = (doc.root as { children: Record<string, unknown>[] }).children;
-      const flow = children[6] as { edges: Record<string, unknown>[] };
-      delete flow.edges[0]!.from;
-      delete flow.edges[0]!.to;
-      flow.edges[0]!.source = "a";
-      flow.edges[0]!.target = "b";
-    });
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(baseEntry))), true);
   });
 });

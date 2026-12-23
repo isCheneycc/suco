@@ -1,26 +1,36 @@
-// Foundational guards, UTF-8/JSON byte accounting, color/gradient normalization, percent & slider math,
+// Foundational guards, UTF-8/JSON byte accounting, O(1) wire entry shape check, percent & slider math,
 // and chart data filtering / DAG / hierarchy / plotability checks for Suco Intelligent UI blocks.
 // Pure TS: no Node built-ins, no DOM, no dynamic code evaluation.
 
+import {
+  isUiColorToken,
+  isValidUiBackgroundValue,
+  isValidUiColorValue,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
+} from "./color.ts";
 import {
   MAX_FALLBACK_LENGTH,
   MAX_OBJECT_MEASURE_DEPTH,
   MAX_SHORT_TEXT_LENGTH,
   MAX_STATE_STRING_LENGTH,
+  NODE_TYPES,
+  SUPPORTED_BLOCK_VERSION,
   UI_BLOCK_CHART_MAX_ABS,
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_CHART_POINTS,
+  UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
   UI_BLOCK_MAX_RADAR_AXES,
   UI_BLOCK_MAX_RADAR_SERIES,
   UI_BLOCK_MAX_SANKEY_LINKS,
   UI_BLOCK_MAX_SANKEY_NODES,
+  UI_BLOCK_MAX_SEARCH_TEXT_CHARS,
   UI_BLOCK_MAX_TREEMAP_ITEMS,
   UI_BLOCK_MIN_RADAR_AXES,
   UI_BLOCK_MIN_SANKEY_LINKS,
   UI_BLOCK_MIN_SANKEY_NODES,
-  UI_COLOR_TOKEN_KEYS,
   UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
-  UI_STYLE_MAX_GRADIENT_STOPS,
+  type PrecompiledUiBlockEntry,
   type UiBlockNode,
   type UiChartNode,
   type UiChartPlotability,
@@ -35,21 +45,21 @@ import {
   type UiTreemapItem,
 } from "./types.ts";
 
+export {
+  isUiColorToken,
+  isValidUiBackgroundValue,
+  isValidUiColorValue,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
+};
+
 const MAX_LINEAR_TICKS_PER_SPAN = 1000;
 const MAX_DOMAIN_PRECISION_RATIO = 1e12;
-const MAX_COLOR_VALUE_LEN = 96;
-const MAX_BACKGROUND_VALUE_LEN = 320;
+const MAX_STRUCTURED_BLOCKS_PER_MESSAGE = 8;
+const MAX_PRECOMPILED_ESTIMATED_BYTES = 2 * 1024 * 1024;
+const RAW_HASH_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 
 const SAFE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-
-const HEX_COLOR_VALUE_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-const NON_NEGATIVE_NUM_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
-const NON_NEGATIVE_PCT_RE = /^(?:\d+(?:\.\d+)?|\.\d+)%$/;
-const HUE_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|turn|rad|grad)?$/i;
-const GRADIENT_ANGLE_RE = /^(?:0|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|turn|rad|grad))$/i;
-const GRADIENT_DIR_RE =
-  /^to\s+(?:top|bottom|left|right|(?:top|bottom)\s+(?:left|right)|(?:left|right)\s+(?:top|bottom))$/i;
-const GRADIENT_STOP_PCT_RE = /^(.*?)\s+((?:\d+(?:\.\d+)?|\.\d+)%)$/;
 
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const UNICODE_CONTROL_CHAR_RE = /\p{Cc}/u;
@@ -160,204 +170,6 @@ function jsonEscapedStringBytes(value: string, budget: number): number {
 /** True when `key` is safe for literal lookup and cannot touch prototype chain properties. */
 export function isSafeUiKey(key: unknown): key is string {
   return typeof key === "string" && SAFE_KEY_RE.test(key) && !FORBIDDEN_KEYS.has(key);
-}
-
-/** True when `value` is a whitelisted Suco design theme color token key (e.g. `"primary"`, `"chart-1"`). */
-export function isUiColorToken(value: string): boolean {
-  return UI_COLOR_TOKEN_KEYS.has(value);
-}
-
-function isValidRgbChannelToken(token: string): boolean {
-  if (NON_NEGATIVE_PCT_RE.test(token)) {
-    const n = Number(token.slice(0, -1));
-    return Number.isFinite(n) && n >= 0 && n <= 100;
-  }
-  if (NON_NEGATIVE_NUM_RE.test(token)) {
-    const n = Number(token);
-    return Number.isFinite(n) && n >= 0 && n <= 255;
-  }
-  return false;
-}
-
-function isValidAlphaToken(token: string): boolean {
-  if (NON_NEGATIVE_PCT_RE.test(token)) {
-    const n = Number(token.slice(0, -1));
-    return Number.isFinite(n) && n >= 0 && n <= 100;
-  }
-  if (NON_NEGATIVE_NUM_RE.test(token)) {
-    const n = Number(token);
-    return Number.isFinite(n) && n >= 0 && n <= 1;
-  }
-  return false;
-}
-
-function isValidPctRange(token: string, lo: number, hi: number): boolean {
-  if (!NON_NEGATIVE_PCT_RE.test(token)) return false;
-  const n = Number(token.slice(0, -1));
-  return Number.isFinite(n) && n >= lo && n <= hi;
-}
-
-function isValidHueToken(token: string): boolean {
-  if (!HUE_TOKEN_RE.test(token)) return false;
-  const numPart = token.replace(/(?:deg|turn|rad|grad)$/i, "");
-  const n = Number(numPart);
-  return Number.isFinite(n) && Math.abs(n) <= 3600;
-}
-
-function parseColorFnArgs(body: string): { readonly parts: readonly string[]; readonly alpha?: string } | null {
-  if (body === "") return null;
-  if (body.includes(",")) {
-    if (body.includes("/")) return null;
-    const rawParts = body.split(",").map((p) => p.trim());
-    if (rawParts.some((p) => p === "")) return null;
-    if (rawParts.length === 3) return { parts: rawParts };
-    if (rawParts.length === 4) return { parts: rawParts.slice(0, 3), alpha: rawParts[3]! };
-    return null;
-  }
-  const slashParts = body.split("/");
-  if (slashParts.length > 2) return null;
-  const parts = slashParts[0]!.trim().split(/\s+/).filter(Boolean);
-  if (parts.length !== 3) return null;
-  if (slashParts.length === 2) {
-    const alpha = slashParts[1]!.trim();
-    if (alpha === "") return null;
-    return { parts, alpha };
-  }
-  return { parts };
-}
-
-/**
- * Normalizes a valid single CSS color value (lowercasing `rgb`/`rgba`/`hsl`/`hsla` function names and
- * hue angle units) or returns `null` if invalid.
- */
-export function normalizeUiColorValue(raw: string): string | null {
-  if (typeof raw !== "string" || !isWellFormedUnicode(raw) || hasControlChar(raw)) return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_COLOR_VALUE_LEN) return null;
-  if (trimmed === "transparent" || UI_COLOR_TOKEN_KEYS.has(trimmed)) return trimmed;
-  if (HEX_COLOR_VALUE_RE.test(trimmed)) return trimmed;
-
-  const fnMatch = /^(rgba?|hsla?)\(([^()]+)\)$/i.exec(trimmed);
-  if (!fnMatch) return null;
-  const fn = fnMatch[1]!.toLowerCase();
-  const rawBody = fnMatch[2]!.trim();
-  const parsed = parseColorFnArgs(rawBody);
-  if (!parsed) return null;
-  if (parsed.alpha !== undefined && !isValidAlphaToken(parsed.alpha)) return null;
-
-  if (fn === "rgb" || fn === "rgba") {
-    if (
-      !isValidRgbChannelToken(parsed.parts[0]!) ||
-      !isValidRgbChannelToken(parsed.parts[1]!) ||
-      !isValidRgbChannelToken(parsed.parts[2]!)
-    ) {
-      return null;
-    }
-    return `${fn}(${rawBody})`;
-  }
-  if (
-    !isValidHueToken(parsed.parts[0]!) ||
-    !isValidPctRange(parsed.parts[1]!, 0, 100) ||
-    !isValidPctRange(parsed.parts[2]!, 0, 100)
-  ) {
-    return null;
-  }
-  const normalizedBody = rawBody.replace(/(deg|turn|rad|grad)\b/gi, (u) => u.toLowerCase());
-  return `${fn}(${normalizedBody})`;
-}
-
-/**
- * Strictly validates a single CSS color value (no gradients, no `url()`, no `var()`, no semicolons/quotes/arbitrary CSS):
- * accepts whitelisted Suco theme token keys, `"transparent"`, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`,
- * and canonical `rgb(...)`/`rgba(...)`/`hsl(...)`/`hsla(...)`.
- */
-export function isValidUiColorValue(raw: string): boolean {
-  return normalizeUiColorValue(raw) !== null;
-}
-
-function splitTopLevelCommas(body: string): string[] | null {
-  const out: string[] = [];
-  let depth = 0;
-  let start = 0;
-  for (let i = 0; i < body.length; i++) {
-    const ch = body.charCodeAt(i);
-    if (ch === 0x28 /* ( */) {
-      depth += 1;
-      if (depth > 1) return null;
-    } else if (ch === 0x29 /* ) */) {
-      depth -= 1;
-      if (depth < 0) return null;
-    } else if (ch === 0x2c /* , */ && depth === 0) {
-      out.push(body.slice(start, i).trim());
-      start = i + 1;
-    }
-  }
-  if (depth !== 0) return null;
-  out.push(body.slice(start).trim());
-  return out;
-}
-
-function isValidGradientDirectionOrAngle(arg: string): boolean {
-  if (GRADIENT_DIR_RE.test(arg)) return true;
-  if (!GRADIENT_ANGLE_RE.test(arg)) return false;
-  const numPart = arg.replace(/(?:deg|turn|rad|grad)$/i, "");
-  const n = Number(numPart);
-  return Number.isFinite(n) && Math.abs(n) <= 3600;
-}
-
-function normalizeGradientStop(stop: string): string | null {
-  if (stop === "") return null;
-  const pctMatch = GRADIENT_STOP_PCT_RE.exec(stop);
-  if (pctMatch) {
-    const colorPart = pctMatch[1]!.trim();
-    const pctPart = pctMatch[2]!;
-    if (!isValidPctRange(pctPart, 0, 100)) return null;
-    const normColor = normalizeUiColorValue(colorPart);
-    return normColor !== null ? `${normColor} ${pctPart}` : null;
-  }
-  return normalizeUiColorValue(stop);
-}
-
-/**
- * Validates and normalizes an L2 background value (single color or controlled `linear-gradient(...)`),
- * lowercasing `linear-gradient`, direction keywords (`TO RIGHT` -> `to right`), and angle units (`45DEG` -> `45deg`)
- * to match NSH `css.rs`. Returns `null` if invalid.
- */
-export function normalizeUiBackgroundValue(raw: string): string | null {
-  if (typeof raw !== "string" || !isWellFormedUnicode(raw) || hasControlChar(raw)) return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > MAX_BACKGROUND_VALUE_LEN) return null;
-  const directColor = normalizeUiColorValue(trimmed);
-  if (directColor !== null) return directColor;
-
-  const gradMatch = /^linear-gradient\((.*)\)$/i.exec(trimmed);
-  if (!gradMatch) return null;
-  const args = splitTopLevelCommas(gradMatch[1]!.trim());
-  if (!args || args.some((a) => a === "")) return null;
-
-  const hasDirOrAngle = isValidGradientDirectionOrAngle(args[0]!);
-  const rawStops = hasDirOrAngle ? args.slice(1) : args;
-  if (rawStops.length < 2 || rawStops.length > UI_STYLE_MAX_GRADIENT_STOPS) return null;
-
-  const normalizedArgs: string[] = [];
-  if (hasDirOrAngle) {
-    normalizedArgs.push(args[0]!.replace(/\s+/g, " ").toLowerCase());
-  }
-  for (const stop of rawStops) {
-    const normStop = normalizeGradientStop(stop);
-    if (normStop === null) return null;
-    normalizedArgs.push(normStop);
-  }
-  const normalized = `linear-gradient(${normalizedArgs.join(", ")})`;
-  return normalized.length <= MAX_BACKGROUND_VALUE_LEN ? normalized : null;
-}
-
-/**
- * Strictly validates an L2 background value: accepts any valid `isValidUiColorValue` OR a controlled
- * `linear-gradient([angle|dir,] stop1, stop2[, ...up to 5 stops])`. Rejects `url()`, quotes, semicolons, etc.
- */
-export function isValidUiBackgroundValue(raw: string): boolean {
-  return normalizeUiBackgroundValue(raw) !== null;
 }
 
 export function hasTemplatePlaceholder(value: string): boolean {
@@ -922,28 +734,71 @@ export function readTopLevelFallback(obj: unknown, rawStringFallback: string): s
   return rawStringFallback;
 }
 
-export function isValidShortString(
-  value: unknown,
-  allowEmpty = false,
-  maxLen = MAX_SHORT_TEXT_LENGTH,
-): value is string {
-  return (
-    typeof value === "string" &&
-    value.length <= maxLen &&
-    isWellFormedUnicode(value) &&
-    (allowEmpty || value.trim() !== "")
-  );
-}
-
-export function isValidOptionalShortString(value: unknown, maxLen = MAX_SHORT_TEXT_LENGTH): boolean {
-  return value === undefined || isValidShortString(value, true, maxLen);
-}
-
 export function isValidStatePrimitive(value: unknown): value is UiStatePrimitive {
   if (typeof value === "boolean") return true;
   if (typeof value === "number") return Number.isFinite(value);
   if (typeof value === "string") return value.length <= MAX_STATE_STRING_LENGTH && isWellFormedUnicode(value);
   return false;
+}
+
+/**
+ * Lightweight O(1) outer shape guard for wire `PrecompiledUiBlockEntry` payloads exchanged with the
+ * same-version local Host. All untrusted LLM input validation runs at `compileUiBlock` /
+ * `compilePartialUiBlock`; this guard verifies outer framing and top-level IR shape only.
+ */
+export function isValidPrecompiledUiEntry(value: unknown): value is PrecompiledUiBlockEntry {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  const source = own(value, "source");
+  const index = own(value, "index");
+  const rawHash = own(value, "rawHash");
+  if (source !== "fence" && source !== "block") return false;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return false;
+  if (source === "fence" && index >= UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE) return false;
+  if (source === "block" && index >= MAX_STRUCTURED_BLOCKS_PER_MESSAGE) return false;
+  if (typeof rawHash !== "string" || !RAW_HASH_RE.test(rawHash)) return false;
+
+  const partial = own(value, "partial");
+  if (partial !== undefined && typeof partial !== "boolean") return false;
+  if (partial === true && source !== "fence") return false;
+
+  const result = own(value, "result");
+  if (!isPlainObject(result) || hasForbiddenOwnKey(result)) return false;
+  const okFlag = own(result, "ok");
+  if (typeof okFlag !== "boolean") return false;
+
+  if (!okFlag) {
+    if (partial === true) return false;
+    const reason = own(result, "reason");
+    const fallbackText = own(result, "fallbackText");
+    return typeof reason === "string" && reason.trim() !== "" && typeof fallbackText === "string";
+  }
+
+  const searchText = own(result, "searchText");
+  const estimatedBytes = own(result, "estimatedBytes");
+  if (
+    typeof searchText !== "string" ||
+    searchText.length > UI_BLOCK_MAX_SEARCH_TEXT_CHARS ||
+    typeof estimatedBytes !== "number" ||
+    !Number.isFinite(estimatedBytes) ||
+    estimatedBytes < 0 ||
+    estimatedBytes > MAX_PRECOMPILED_ESTIMATED_BYTES
+  ) {
+    return false;
+  }
+
+  const doc = own(result, "doc");
+  if (!isPlainObject(doc) || hasForbiddenOwnKey(doc)) return false;
+  if (own(doc, "version") !== SUPPORTED_BLOCK_VERSION) return false;
+  const root = own(doc, "root");
+  if (!isPlainObject(root) || hasForbiddenOwnKey(root)) return false;
+  const rootType = own(root, "type");
+  if (typeof rootType !== "string" || !NODE_TYPES.has(rootType)) return false;
+  const initialState = own(doc, "initialState");
+  if (!isPlainObject(initialState) || hasForbiddenOwnKey(initialState)) return false;
+  if (typeof own(doc, "fallbackText") !== "string") return false;
+  const computedOrder = own(doc, "computedOrder");
+  if (computedOrder !== undefined && !Array.isArray(computedOrder)) return false;
+  return true;
 }
 
 const INTERACTIVE_NODE_TYPES = new Set<UiBlockNode["type"]>([

@@ -54,7 +54,6 @@ export const UI_BLOCK_MAX_RADAR_SERIES = 4;
 export const UI_STYLE_MAX_WIDTH = 1200;
 export const UI_STYLE_MAX_HEIGHT = 600;
 export const UI_STYLE_MAX_MIN_HEIGHT = 600;
-export const UI_STYLE_MAX_GRADIENT_STOPS = 5;
 export const UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY = 0.05;
 export const UI_BLOCK_MAX_FLOWCHARTS = 2;
 export const UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES = 32;
@@ -71,60 +70,6 @@ export const UI_CANVAS_MAX_PATH_LENGTH = 4096;
 export const UI_CANVAS_MAX_PATH_COMMANDS = 256;
 export const UI_CANVAS_MAX_POLY_POINTS = 64;
 export const UI_CANVAS_MAX_DASH_SEGMENTS = 8;
-
-/** Curated Suco design theme token keys allowed in L2 style overrides and chart/node colors. */
-export const UI_COLOR_TOKEN_KEYS: ReadonlySet<string> = new Set([
-  "background",
-  "foreground",
-  "card",
-  "card-foreground",
-  "popover",
-  "popover-foreground",
-  "action",
-  "action-hover",
-  "action-foreground",
-  "primary",
-  "primary-foreground",
-  "secondary",
-  "secondary-foreground",
-  "muted",
-  "muted-foreground",
-  "accent",
-  "accent-foreground",
-  "destructive",
-  "destructive-hover",
-  "destructive-foreground",
-  "caution",
-  "control-track",
-  "control-active",
-  "scrim",
-  "skill-chip",
-  "skill-chip-selected",
-  "border",
-  "input",
-  "ring",
-  "chart-1",
-  "chart-2",
-  "chart-3",
-  "chart-4",
-  "chart-5",
-  "chart-6",
-  "sidebar",
-  "sidebar-foreground",
-  "sidebar-primary",
-  "sidebar-primary-foreground",
-  "sidebar-accent",
-  "sidebar-accent-foreground",
-  "sidebar-border",
-  "sidebar-ring",
-  "faint",
-  "success",
-  "warning",
-  "link",
-  "link-hover",
-  "file",
-  "file-hover",
-]);
 
 export const SUPPORTED_BLOCK_TYPE = "suco.ui";
 export const SUPPORTED_BLOCK_VERSION = 1;
@@ -200,20 +145,6 @@ export const CANVAS_TEXT_WEIGHTS = new Set<UiCanvasTextWeight>([400, 500, 600, 7
 export const CANVAS_TEXT_ALIGNS = new Set<UiCanvasTextAlign>(["left", "center", "right"]);
 export const CANVAS_TEXT_BASELINES = new Set<UiCanvasTextBaseline>(["top", "middle", "bottom", "alphabetic"]);
 
-export const STYLE_ALLOWED_KEYS = new Set([
-  "background",
-  "color",
-  "borderColor",
-  "borderWidth",
-  "radius",
-  "padding",
-  "opacity",
-  "width",
-  "height",
-  "minHeight",
-  "align",
-  "justify",
-]);
 export const STYLE_BORDER_WIDTHS = new Set<UiBorderWidth>([0, 1, 2]);
 export const STYLE_RADII = new Set<UiStyleRadius>(["none", "sm", "md", "lg", "xl", "full"]);
 export const STYLE_PADDINGS = new Set<UiStylePadding>(["none", "sm", "md", "lg"]);

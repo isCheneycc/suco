@@ -499,7 +499,7 @@ describe("M1 & S2 regression coverage", () => {
     assert.ok(delta > 8_000, `expected precompiledUi bytes delta > 8 KB, got ${delta}`);
   });
 
-  test("Stage 1.2b (S3): precompiledUi billing uses estimateCompiledUiBlockBytes across deep ASTs (>32 JS object levels), ignores spoofed estimatedBytes, and penalizes truncated unknown payloads", () => {
+  test("Stage 1.2b (S3): precompiledUi billing uses Host estimatedBytes in O(1) across deep ASTs (>32 JS object levels) and penalizes truncated unknown payloads", () => {
     // Deep AST expression (11 nested `max(...)` calls: AST depth 12 <= 16, each call adds `call` + `args` array = 2 JS levels,
     // inside a depth-6 UI node tree -> ~37 JS object nesting levels > 32 generic depth cutoff!).
     let deepExpr = "n + 1";
@@ -549,19 +549,12 @@ describe("M1 & S2 regression coverage", () => {
     assert.equal(precompiled[0]!.result.ok, true);
     assert.equal(precompiled[1]!.result.ok, false);
 
-    // Spoof wire `estimatedBytes: 0` on the valid deep AST entry: billing must still compute full structural bytes!
-    const spoofed = structuredClone(precompiled);
-    if (spoofed[0]!.result.ok) {
-      (spoofed[0]!.result as { estimatedBytes: number }).estimatedBytes = 0;
-    }
-
     const baseItem = makeItem("t-1", "t-1-turn-1", 1, deepText);
-
     const baseBytes = estimateConversationBytes(makeSingleItemState(baseItem));
     const enrichedBytes = estimateConversationBytes(
       makeSingleItemState({
         ...(baseItem as Extract<Item, { kind: "assistant_message" }>),
-        precompiledUi: spoofed,
+        precompiledUi: precompiled,
       }),
     );
 
@@ -569,10 +562,8 @@ describe("M1 & S2 regression coverage", () => {
     const errEntry = precompiled[1]!;
     assert.ok(okEntry.result.ok && !errEntry.result.ok);
     const expectedOk =
-      128 +
-      okEntry.rawHash.length * 2 +
-      estimateCompiledUiBlockBytes(okEntry.result.doc) +
-      okEntry.result.searchText.length * 2;
+      128 + okEntry.rawHash.length * 2 + okEntry.result.estimatedBytes + okEntry.result.searchText.length * 2;
+    assert.equal(okEntry.result.estimatedBytes, estimateCompiledUiBlockBytes(okEntry.result.doc));
     const expectedErr =
       128 +
       errEntry.rawHash.length * 2 +

@@ -282,6 +282,31 @@ export function isTrailingUnclosedFence(
 }
 
 /**
+ * Returns `true` when `code` still matches the `occurrenceIndex`-th fenced block of `language` in `sourceText`.
+ * Used by `UiFenceBlock` to suppress stale streaming-mounted snapshots for 1 microtask while `<TextView>`
+ * replaces an unclosed partial fence with its newly closed body (eliminating spurious `invalid_json` warnings).
+ */
+export function matchesFenceOccurrence(
+  sourceText: string | undefined,
+  language: string,
+  code: string,
+  occurrenceIndex: number,
+): boolean {
+  if (!sourceText || !Number.isInteger(occurrenceIndex) || occurrenceIndex < 0) return false;
+  const targetLang = language.toLowerCase();
+  if (!sourceText.toLowerCase().includes(targetLang)) return false;
+  let idx = 0;
+  for (const seg of scanMarkdownFences(sourceText)) {
+    if (seg.kind !== "fence" || seg.language?.toLowerCase() !== targetLang) continue;
+    if (idx === occurrenceIndex) {
+      return matchesStreamingFenceBody(seg, code);
+    }
+    idx += 1;
+  }
+  return false;
+}
+
+/**
  * Returns true iff a resolved fence `occurrenceIndex` is eligible for native rendering under the shared per-message
  * budget (R2-M5): negative/unresolved indices (`-1`) MUST degrade to `fallbackText` instead of claiming slot 0.
  */

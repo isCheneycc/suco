@@ -46,14 +46,10 @@ import { renderRegisteredUiNode } from "./uiNodeRegistry.ts";
 /** Graceful plain-text degradation when a `suco-ui` / content block fails validation, exceeds budget, or hits a render error. */
 export function UiBlockFallbackCard(props: {
   fallbackText: string;
-  /** Retained for caller compatibility; raw payloads stay out of chat UI. */
+  /** Raw fenced source string used only to suppress compiler-generated raw JSON snippets from chat prose. */
   raw?: string;
-  /** Retained for caller compatibility; raw payloads stay out of chat UI. */
-  rawValue?: unknown;
   /** Diagnostic reason logged via `console.warn` without exposing internal codes in the chat UI. */
   detail?: string;
-  /** Retained for caller compatibility. */
-  onRetry?: () => void;
 }) {
   let lastLoggedDetail: string | undefined;
   effect(() => {
@@ -109,12 +105,7 @@ function UiBlockErrorFallback(props: {
         const v = props.input();
         return typeof v === "string" ? v : undefined;
       })()}
-      rawValue={(() => {
-        const v = props.input();
-        return typeof v === "string" ? undefined : v;
-      })()}
       detail={describeFailure(props.error)}
-      onRetry={props.reset}
     />
   );
 }
@@ -132,49 +123,48 @@ function CompiledUiBlockView(props: {
   const isReadOnly = () => props.isPartial === true || props.readOnly === true;
   const initialKey = untracked(() => props.stateKey);
   const initialDoc = untracked(() => props.doc);
-  const initialPartial = untracked(() => props.isPartial === true);
   const initialReadOnly = untracked(isReadOnly);
+  // Read-only/partial previews never read or mutate the shared state cache.
   const initialSnap =
-    initialKey !== null
-      ? loadUiBlockStateSnapshot(initialKey, initialDoc, { preserveUnknownTouched: initialPartial })
-      : reconcileUiBlockStateSnapshot(undefined, initialDoc, undefined, { preserveUnknownTouched: initialPartial });
+    !initialReadOnly && initialKey !== null
+      ? loadUiBlockStateSnapshot(initialKey, initialDoc)
+      : reconcileUiBlockStateSnapshot(undefined, initialDoc);
   const localState = signal<Readonly<UiStateRecord>>(initialSnap.state);
   let touchedKeys = new Set<string>(initialSnap.touched);
 
   let lastKey = initialKey;
   let lastDoc = initialDoc;
-  let lastPartial = initialPartial;
   let lastReadOnly = initialReadOnly;
   effect(() => {
     const nextKey = props.stateKey;
     const nextDoc = props.doc;
-    const nextPartial = props.isPartial === true;
     const nextReadOnly = isReadOnly();
-    if (nextKey === lastKey && nextDoc === lastDoc && nextPartial === lastPartial && nextReadOnly === lastReadOnly) {
+    if (nextKey === lastKey && nextDoc === lastDoc && nextReadOnly === lastReadOnly) {
       return;
     }
-    const sameBlock = nextKey === lastKey;
+    const sameInteractiveBlock = nextKey === lastKey && !lastReadOnly && !nextReadOnly;
     lastKey = nextKey;
     lastDoc = nextDoc;
-    lastPartial = nextPartial;
     lastReadOnly = nextReadOnly;
-    const reconcileOptions = { preserveUnknownTouched: nextPartial };
-    if (sameBlock) {
-      const current = untracked(localState);
-      const snap = reconcileUiBlockStateSnapshot(current, nextDoc, touchedKeys, reconcileOptions);
+    if (nextReadOnly) {
+      const snap = reconcileUiBlockStateSnapshot(undefined, nextDoc);
       touchedKeys = snap.touched;
       localState.set(snap.state);
-      // M4 + M3-R2: never mutate or prune shared state cache while rendering read-only/partial previews.
-      if (!nextReadOnly && nextKey !== null) {
+      return;
+    }
+    if (sameInteractiveBlock) {
+      const current = untracked(localState);
+      const snap = reconcileUiBlockStateSnapshot(current, nextDoc, touchedKeys);
+      touchedKeys = snap.touched;
+      localState.set(snap.state);
+      if (nextKey !== null) {
         if (snap.touched.size > 0) saveUiBlockState(nextKey, snap.state, snap.touched);
         else deleteUiBlockState(nextKey);
       }
       return;
     }
     const snap =
-      nextKey !== null
-        ? loadUiBlockStateSnapshot(nextKey, nextDoc, reconcileOptions)
-        : reconcileUiBlockStateSnapshot(undefined, nextDoc, undefined, reconcileOptions);
+      nextKey !== null ? loadUiBlockStateSnapshot(nextKey, nextDoc) : reconcileUiBlockStateSnapshot(undefined, nextDoc);
     touchedKeys = snap.touched;
     localState.set(snap.state);
   });
@@ -439,7 +429,6 @@ export function NativeUiBlock(props: {
                 <UiBlockFallbackCard
                   fallbackText={err().fallbackText}
                   raw={typeof props.input === "string" ? props.input : undefined}
-                  rawValue={typeof props.input === "string" ? undefined : props.input}
                   detail={err().reason}
                 />
               )}
@@ -547,7 +536,7 @@ export function AssistantContentBlocks(props: {
                 : item.kind === "unsupported_version"
                   ? `unsupported_version:${item.block.version}`
                   : `budget_exceeded:${UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE}`;
-            return <UiBlockFallbackCard fallbackText={item.block.fallbackText} rawValue={item.block} detail={detail} />;
+            return <UiBlockFallbackCard fallbackText={item.block.fallbackText} detail={detail} />;
           }}
         </Each>
       </View>

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  isValidUiFlowchartLayout,
   layoutUiFlowchart,
   UI_FLOWCHART_MAX_CANVAS_HEIGHT,
   UI_FLOWCHART_MAX_CANVAS_WIDTH,
@@ -52,7 +51,7 @@ function assertLayoutValidAndRoundTrips(
     }
   }
   const roundTripped = JSON.parse(JSON.stringify(layout)) as unknown;
-  assert.equal(isValidUiFlowchartLayout(roundTripped, nodes, edges), true);
+  assert.deepEqual(roundTripped, layout);
 }
 
 describe("uiFlowchartLayout", () => {
@@ -202,71 +201,6 @@ describe("uiFlowchartLayout", () => {
     }
     assertLayoutValidAndRoundTrips(layoutUiFlowchart("TB", chainNodes, denseEdges), chainNodes, denseEdges);
     assertLayoutValidAndRoundTrips(layoutUiFlowchart("LR", chainNodes, denseEdges), chainNodes, denseEdges);
-  });
-
-  test("isValidUiFlowchartLayout rejects oversized canvases, non-finite coordinates, mismatched graphs, and forged fields", () => {
-    const nodes = [makeNode("a", "Start"), makeNode("b", "End")];
-    const edges: UiFlowEdge[] = [{ from: "a", to: "b", label: "next" }];
-    const valid = layoutUiFlowchart("TB", nodes, edges);
-    assert.equal(isValidUiFlowchartLayout(valid, nodes, edges), true);
-
-    assert.equal(isValidUiFlowchartLayout({ ...valid, width: UI_FLOWCHART_MAX_CANVAS_WIDTH + 1 }, nodes, edges), false);
-    assert.equal(
-      isValidUiFlowchartLayout({ ...valid, height: UI_FLOWCHART_MAX_CANVAS_HEIGHT + 1 }, nodes, edges),
-      false,
-    );
-    assert.equal(isValidUiFlowchartLayout({ ...valid, width: Number.NaN }, nodes, edges), false);
-    assert.equal(isValidUiFlowchartLayout({ ...valid, extra: 1 }, nodes, edges), false);
-
-    // Out-of-bounds node rect
-    assert.equal(
-      isValidUiFlowchartLayout(
-        {
-          ...valid,
-          nodes: [{ ...valid.nodes[0]!, x: valid.width }, valid.nodes[1]!],
-        },
-        nodes,
-        edges,
-      ),
-      false,
-    );
-
-    // Forged edge point outside canvas
-    assert.equal(
-      isValidUiFlowchartLayout(
-        {
-          ...valid,
-          edges: [
-            {
-              ...valid.edges[0]!,
-              points: [
-                { x: 0, y: 0 },
-                { x: valid.width + 5, y: 10 },
-              ],
-            },
-          ],
-        },
-        nodes,
-        edges,
-      ),
-      false,
-    );
-
-    // Bad arrowDirection
-    assert.equal(
-      isValidUiFlowchartLayout(
-        {
-          ...valid,
-          edges: [{ ...valid.edges[0]!, arrowDirection: "diagonal" }],
-        },
-        nodes,
-        edges,
-      ),
-      false,
-    );
-
-    // Mismatched node count
-    assert.equal(isValidUiFlowchartLayout({ ...valid, nodes: [valid.nodes[0]!] }, nodes, edges), false);
   });
 
   test("Stage 2.1b (S2): back-edges, skip-edges, and multiple self-loops never cut through unrelated node interiors or share gutter lanes", () => {

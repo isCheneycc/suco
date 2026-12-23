@@ -10,7 +10,6 @@ import {
   type UiExprNode,
 } from "../uiExpression.ts";
 import {
-  isValidUiFlowchartLayout,
   layoutUiFlowchart,
   UI_FLOWCHART_MAX_CANVAS_HEIGHT,
   UI_FLOWCHART_MAX_CANVAS_WIDTH,
@@ -1821,9 +1820,12 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
 
       const layout = layoutUiFlowchart(direction, nodes, edges);
       if (
+        !Number.isFinite(layout.width) ||
+        !Number.isFinite(layout.height) ||
+        layout.width <= 0 ||
+        layout.height <= 0 ||
         layout.width > UI_FLOWCHART_MAX_CANVAS_WIDTH ||
-        layout.height > UI_FLOWCHART_MAX_CANVAS_HEIGHT ||
-        !isValidUiFlowchartLayout(layout, nodes, edges)
+        layout.height > UI_FLOWCHART_MAX_CANVAS_HEIGHT
       ) {
         fail("invalid_flowchart_layout");
       }

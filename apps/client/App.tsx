@@ -10,7 +10,7 @@ import {
   registerMarkdownFenceExtension,
 } from "./src/features/markdown/index.ts";
 import { NativeUiBlock, UiBlockFallbackCard } from "./src/features/session/blocks/NativeUiBlock.tsx";
-import { isNativeFenceBudgetEligible, isTrailingUnclosedFence } from "./src/stores/rowSpecs.ts";
+import { isNativeFenceBudgetEligible, isTrailingUnclosedFence, matchesFenceOccurrence } from "./src/stores/rowSpecs.ts";
 import {
   resolveStreamingPartialUiResult,
   resolveUiFenceRenderMode,
@@ -76,7 +76,22 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
       props.block.code,
       props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
     );
+  const hasStreamingClaim = props.block.isClaimActive !== undefined;
   const claimActive = () => props.block.isClaimActive?.() !== false;
+  // Suppress displaced streaming snapshots for 1 microtask while `<TextView>` unmounts them on takeover,
+  // stream end, or when the fence body has already advanced/closed past this stale `block.code` snapshot.
+  const isStaleStreamingSnapshot = () =>
+    hasStreamingClaim &&
+    (!claimActive() ||
+      !isStreaming() ||
+      (!isUnclosed() &&
+        props.block.occurrenceIndex >= 0 &&
+        !matchesFenceOccurrence(
+          props.ctx.sourceText?.(),
+          UI_BLOCK_FENCE_LANGUAGE,
+          props.block.code,
+          props.block.occurrenceIndex,
+        )));
   const eligible = () => claimActive() && isNativeFenceBudgetEligible(props.block.occurrenceIndex);
   const isRecordedOnly = () => props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true;
   const renderMode = () =>
@@ -100,7 +115,7 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
   });
 
   return (
-    <If when={!isUnclosed() || activePartial() !== null}>
+    <If when={!isStaleStreamingSnapshot() && (!isUnclosed() || activePartial() !== null)}>
       <If
         when={eligible()}
         else={
@@ -108,7 +123,7 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
             fallbackText={extractRawUiBlockFallbackText(props.block.code)}
             raw={props.block.code}
             detail={
-              !claimActive() || props.block.occurrenceIndex < 0
+              props.block.occurrenceIndex < 0
                 ? "unmatched_fence"
                 : `budget_exceeded:${UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE}`
             }

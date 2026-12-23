@@ -315,7 +315,7 @@ describe("StreamUiPrecompiler", () => {
     assert.equal(mfEmitted.length, 1, "multi-fence transient truncation must retain fence 1 without flashing");
 
     mfClock.advance(120);
-    mf.onDelta(makeDelta("i-mf", 'me}}","disabledWhen":'));
+    mf.onDelta(makeDelta("i-mf", 'me}}","visibleWhen":'));
     assert.equal(mfEmitted.length, 2, "security gate failure on fence 1 must revoke fence 1 while keeping fence 0");
     assert.equal(mfEmitted[1]!.entries.length, 1);
     assert.equal(mfEmitted[1]!.entries[0]!.index, 0);

@@ -15,7 +15,7 @@ import {
   type UiTabularChartNode,
   type UiTreemapChartNode,
 } from "@suco/shared";
-import { createLiveUiStore, isVerifiedLiveUiEntry } from "./liveUi.ts";
+import { createLiveUiStore } from "./liveUi.ts";
 import { getMemoryGovernorSnapshot, notifyClear, notifyThreadDeleted } from "./memoryGovernor.ts";
 import {
   applyUiButtonStateUpdates,
@@ -37,12 +37,10 @@ import {
   computeCanvasOpenChevron,
   computeChildEffectiveOpacity,
   computeFlowchartArrowTipGap,
-  computeFlowchartArrowTriangle,
   computeFlowchartOpenChevron,
   computeRadarMetrics,
   computeRadarSpokeLabels,
   computeUiPercent,
-  createInitialUiState,
   createUiBlockCache,
   createUiBlockStateStore,
   cssColorToHex,
@@ -50,33 +48,24 @@ import {
   deleteUiBlockState,
   evaluateUiDisabled,
   evaluateUiRenderSnapshot,
-  evaluateUiScope,
   evaluateUiVisible,
   filterChartData,
-  filterCompatibleTouchedKeys,
   FLOWCHART_ARROW_TIP_GAP,
   FLOWCHART_CHEVRON_SIZE,
-  formatBoundedJsonPreview,
   formatCompactChartNumber,
   formatFileRefDisplay,
   formatSliderValue,
   formatUiButtonSubmitMessage,
   formatUiDefaultPercent,
   formatUiTableCell,
-  formatUiText,
   hasDynamicCanvasSpecs,
   hasDynamicFlowchartEdgeLabels,
-  hashUiBlockContent,
-  hashUiBlockInput,
   hexWithAlpha,
   insetFlowchartArrowTip,
   isInteractiveOpacityAllowed,
   isLinearGradientColor,
-  loadUiBlockState,
   loadUiBlockStateSnapshot,
-  loadUiBlockTouchedKeys,
   readUiRenderedText,
-  reconcileUiBlockState,
   reconcileUiBlockStateSnapshot,
   resolveArcGaugeMetrics,
   resolveCanvasNumeric,
@@ -96,7 +85,6 @@ import {
   snapSliderValue,
   trimCanvasPolylineForArrowEnd,
   trimCanvasSegmentForArrows,
-  trimPolylineForArrowhead,
   trimPolylineForOpenChevron,
   truncateCanvasLabelText,
   UI_CANVAS_MAX_COORD,
@@ -256,7 +244,7 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     assert.equal(resolvePrecompiledUiResult(precompiled, "fence", 0, structuredBlocks[1]), null);
     assert.equal(resolvePrecompiledUiResult(precompiled, "block", 1, SAMPLE_BLOCK), null);
 
-    // Tampering with AST/nodeCount/rawHash/forbidden keys causes rejection -> null fallback.
+    // Invalid rawHash, outer doc shape, or forbidden keys cause rejection -> null fallback.
     const tamperedHash = structuredClone(precompiled);
     (tamperedHash[0] as { rawHash: string }).rawHash = "f:0:0000000000000000";
     assert.equal(resolvePrecompiledUiResult(tamperedHash, "fence", 0, SAMPLE_BLOCK), null);
@@ -264,21 +252,17 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     const missingHash = [{ source: "fence", index: 0, result: precompiled[0]!.result }];
     assert.equal(resolvePrecompiledUiResult(missingHash, "fence", 0, SAMPLE_BLOCK), null);
 
-    const tamperedNodeCount = structuredClone(precompiled);
-    if (tamperedNodeCount[0]!.result.ok) {
-      (tamperedNodeCount[0]!.result.doc as { nodeCount: number }).nodeCount = 99;
+    const badDocVersion = structuredClone(precompiled);
+    if (badDocVersion[0]!.result.ok) {
+      (badDocVersion[0]!.result.doc as { version: number }).version = 2;
     }
-    assert.equal(resolvePrecompiledUiResult(tamperedNodeCount, "fence", 0, SAMPLE_BLOCK), null);
+    assert.equal(resolvePrecompiledUiResult(badDocVersion, "fence", 0, SAMPLE_BLOCK), null);
 
-    const tamperedExpr = structuredClone(precompiled);
-    if (tamperedExpr[2]!.result.ok && tamperedExpr[2]!.result.doc.computed?.doubled) {
-      (tamperedExpr[2]!.result.doc.computed.doubled as { ast: unknown }).ast = {
-        type: "call",
-        callee: "eval",
-        args: [],
-      };
+    const badRootType = structuredClone(precompiled);
+    if (badRootType[2]!.result.ok) {
+      (badRootType[2]!.result.doc.root as { type: string }).type = "bogus";
     }
-    assert.equal(resolvePrecompiledUiResult(tamperedExpr, "block", 1, structuredBlocks[1]), null);
+    assert.equal(resolvePrecompiledUiResult(badRootType, "block", 1, structuredBlocks[1]), null);
 
     const tamperedProto = [
       Object.defineProperty(
@@ -414,12 +398,13 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     notifyClear();
     saveUiBlockState(null, { tab: "b", n: 9 }, new Set(["tab"]));
     assert.equal(getMemoryGovernorSnapshot().caches.find((c) => c.name === "uiBlock.state")?.estimatedBytes, 0);
-    assert.deepEqual(loadUiBlockState(null, doc), { tab: "a", n: 5 });
-    assert.equal(loadUiBlockTouchedKeys(null), undefined);
+    const anonSnap = loadUiBlockStateSnapshot(null, doc);
+    assert.deepEqual(anonSnap.state, { tab: "a", n: 5 });
+    assert.equal(anonSnap.touched.size, 0);
     assert.equal(deleteUiBlockState(null), false);
   });
 
-  test("Stage 1.2b (S1): reconcileUiBlockState normalizes slider bounds/step and resets removed choice/tabs IDs while pruning stale touched keys", () => {
+  test("Stage 1.2b (S1): reconcileUiBlockStateSnapshot normalizes slider bounds/step and resets removed choice/tabs IDs while pruning stale touched keys", () => {
     const newCompiled = compileUiBlock({
       version: 1,
       initialState: {
@@ -511,13 +496,6 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     );
     assert.deepEqual(validSnap.state, { limit: 4, level: 2, region: "eu", activeTab: "details" });
     assert.deepEqual([...validSnap.touched].toSorted(), ["activeTab", "region"]);
-
-    // 4. Pure helper overloads with optional `doc` stay in sync.
-    assert.deepEqual(reconcileUiBlockState(prevSaved, doc.initialState, prevTouched, doc), incSnap.state);
-    assert.deepEqual([...filterCompatibleTouchedKeys(prevTouched, prevSaved, doc.initialState, doc)].toSorted(), [
-      "level",
-      "limit",
-    ]);
   });
 
   test("SF-1: loadSnapshot syncs normalized state back to LRU and deletes emptied entries so stale values never resurrect", () => {
@@ -569,7 +547,7 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     assert.deepEqual([...afterPartial.touched], ["limit"]);
   });
 
-  test("reconcileUiBlockState and filterCompatibleTouchedKeys handle type changes, removals, additions, and unsafe keys", () => {
+  test("reconcileUiBlockStateSnapshot handles type changes, removals, additions, and unsafe keys", () => {
     const saved = {
       slider: 72,
       tab: "perf",
@@ -587,16 +565,17 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     // With explicit touched set: touched compatible key (`slider`) kept, untouched (`tab`) adopts new default,
     // type-changed (`retyped`) resets, removed (`removed`) dropped, new (`added`) seeded.
     const touched = new Set(["slider", "removed", "retyped", "__proto__"]);
-    assert.deepEqual(reconcileUiBlockState(saved, nextInitial, touched), {
+    const withTouched = reconcileUiBlockStateSnapshot(saved, { initialState: nextInitial }, touched);
+    assert.deepEqual(withTouched.state, {
       slider: 72,
       tab: "overview",
       retyped: 100,
       added: false,
     });
-    assert.deepEqual([...filterCompatibleTouchedKeys(touched, saved, nextInitial)], ["slider"]);
+    assert.deepEqual([...withTouched.touched], ["slider"]);
 
     // Without touched set: all compatible saved keys kept.
-    assert.deepEqual(reconcileUiBlockState(saved, nextInitial), {
+    assert.deepEqual(reconcileUiBlockStateSnapshot(saved, { initialState: nextInitial }).state, {
       slider: 72,
       tab: "perf",
       retyped: 100,
@@ -604,7 +583,10 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     });
 
     // Undefined saved state seeds straight from initialState.
-    assert.deepEqual(reconcileUiBlockState(undefined, nextInitial, new Set(["slider"])), nextInitial);
+    assert.deepEqual(
+      reconcileUiBlockStateSnapshot(undefined, { initialState: nextInitial }, new Set(["slider"])).state,
+      nextInitial,
+    );
   });
 
   test("registers compiled & state caches (including touchedKeys) with MemoryGovernor and cleans up on notifyThreadDeleted / notifyClear", () => {
@@ -615,8 +597,9 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     const stateKey = uiBlockStateKey("thread-alpha", "msg-1", "fence", 0);
     assert.ok(stateKey);
     saveUiBlockState(stateKey, { region: "eu", threshold: 75, showDelta: false }, new Set(["region", "threshold"]));
-    assert.equal(loadUiBlockState(stateKey, compiled.doc).region, "eu");
-    assert.deepEqual([...(loadUiBlockTouchedKeys(stateKey) ?? [])], ["region", "threshold"]);
+    const loaded = loadUiBlockStateSnapshot(stateKey, compiled.doc);
+    assert.equal(loaded.state.region, "eu");
+    assert.deepEqual([...loaded.touched], ["region", "threshold"]);
 
     const before = getMemoryGovernorSnapshot();
     assert.ok((before.caches.find((c) => c.name === "uiBlock.compiled")?.estimatedBytes ?? 0) > 0);
@@ -627,11 +610,11 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     assert.equal(snap.touched.has("region"), true);
 
     assert.equal(deleteUiBlockState(stateKey), true);
-    assert.equal(loadUiBlockTouchedKeys(stateKey), undefined);
+    assert.equal(loadUiBlockStateSnapshot(stateKey, compiled.doc).touched.size, 0);
 
     saveUiBlockState(stateKey, { region: "ap", threshold: 90, showDelta: true }, new Set(["region"]));
     notifyThreadDeleted("thread-alpha");
-    assert.equal(loadUiBlockState(stateKey, compiled.doc).region, "all");
+    assert.equal(loadUiBlockStateSnapshot(stateKey, compiled.doc).state.region, "all");
 
     notifyClear();
     const after = getMemoryGovernorSnapshot();
@@ -647,7 +630,7 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     assert.strictEqual(bad, bad2);
   });
 
-  test("R2-M4: object compilations share the same bounded byte LRU (maxEntries: 2 across 12 objects -> size <= 2) and bounded JSON preview stops early", () => {
+  test("R2-M4: object compilations share the same bounded byte LRU (maxEntries: 2 across 12 objects -> size <= 2)", () => {
     const cache = createUiBlockCache({ maxEntries: 2, maxBytes: 128 * 1024 });
     const envelopes = Array.from({ length: 12 }, (_, i) => ({
       type: "suco.ui",
@@ -667,26 +650,6 @@ describe("uiBlockRuntime precompiledUi resolution (M6), cache, stable state stor
     cache.clear();
     assert.equal(cache.size(), 0);
     assert.equal(cache.estimatedBytes(), 0);
-
-    // Bounded preview truncates huge nested objects cleanly at maxChars without building a multi-MB string.
-    const huge = {
-      type: "vendor.big",
-      version: 1,
-      payload: { data: Array.from({ length: 10_000 }, (_, i) => `entry-${i}-payload`) },
-      fallbackText: "big",
-    };
-    const preview = formatBoundedJsonPreview(huge, 256);
-    assert.ok(preview.endsWith("\n…"));
-    assert.ok(preview.length <= 258);
-    assert.ok(preview.startsWith('{"type":"vendor.big"'));
-
-    // Streaming zero-alloc hash is deterministic and distinct across different payloads.
-    const h1 = hashUiBlockInput(envelopes[0]);
-    const h1Repeat = hashUiBlockInput(envelopes[0]);
-    const h2 = hashUiBlockInput(envelopes[1]);
-    assert.equal(h1, h1Repeat);
-    assert.notEqual(h1, h2);
-    assert.equal(hashUiBlockContent(SAMPLE_BLOCK), hashUiBlockInput(SAMPLE_BLOCK));
   });
 
   test("R3-M1: raw string keys and structured object keys use disjoint cache namespaces (no obj:1 collision)", () => {
@@ -786,7 +749,7 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     assert.equal(doc.root.type, "card");
 
     // 1. Initial state via unified `evaluateUiRenderSnapshot` (M2 + M3).
-    const state1 = createInitialUiState(doc);
+    const state1 = { ...doc.initialState };
     const snap1 = evaluateUiRenderSnapshot(doc, state1);
     const scope1 = snap1.scope;
     assert.equal(snap1.budgetExceeded, false);
@@ -795,7 +758,6 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     assert.equal(scope1.swatchHex, "hsl(210, 80%, 50%)");
     assert.equal(scope1.tintHex, "#8cbff2");
     assert.equal(scope1.effectiveRegion, "eu");
-    assert.deepEqual(evaluateUiScope(doc, state1), scope1);
 
     const metric = doc.root.children[0]!;
     const callout = doc.root.children[1]!;
@@ -814,7 +776,6 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     assert.equal(readUiRenderedText(snap1, metric.value), "2.50x");
     assert.equal(readUiRenderedText(snap1, metric.delta!), "Efficiency 62.5%");
     assert.equal(readUiRenderedText(snap1, table.rows[0]![1] as string), "2.50x");
-    assert.equal(formatUiText(doc, metric.value, scope1, state1), "2.50x");
     assert.equal(evaluateUiVisible(callout.visibleWhen, snap1), false);
 
     // Chart filtered by `computed` key `effectiveRegion` ("auto" -> "eu").
@@ -863,7 +824,7 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     assert.equal(compiled.ok, true);
     if (!compiled.ok || compiled.doc.root.type !== "stack") return;
 
-    const snap = evaluateUiRenderSnapshot(compiled.doc, createInitialUiState(compiled.doc));
+    const snap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
     assert.equal(snap.budgetExceeded, true);
 
     const stateNode = compiled.doc.root.children[0]!;
@@ -908,7 +869,7 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     assert.equal(compiled.ok, true);
     const { doc } = compiled;
 
-    const initialSnap = evaluateUiRenderSnapshot(doc, createInitialUiState(doc));
+    const initialSnap = evaluateUiRenderSnapshot(doc, doc.initialState);
     assert.equal(initialSnap.budgetExceeded, false);
     assert.equal(readUiRenderedText(initialSnap, "{{cellVal}}"), "ok");
 
@@ -920,10 +881,10 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
 });
 
 describe("uiBlockRuntime state, slider (M12), chart plotability (M1/S2), pie scale (M11), color, and table helpers", () => {
-  test("createInitialUiState isolates mutations and updateUiStateKey guards unsafe keys & NaN", () => {
+  test("updateUiStateKey isolates mutations and guards unsafe keys & NaN", () => {
     const compiled = compileUiBlock(SAMPLE_BLOCK);
     assert.equal(compiled.ok, true);
-    const state = createInitialUiState(compiled.doc);
+    const state = { ...compiled.doc.initialState };
     assert.deepEqual(state, { region: "all", threshold: 50, showDelta: true });
 
     const next = updateUiStateKey(state, "region", "eu");
@@ -1174,7 +1135,7 @@ describe("Stage 2.2: radioGroup/grid/box reconciliation, button batch updates, L
     const invalidBtn = compiled.doc.root.children[3] as UiButtonNode;
     const submitBtn = compiled.doc.root.children[4] as UiButtonNode;
 
-    const initialState = createInitialUiState(compiled.doc);
+    const initialState = { ...compiled.doc.initialState };
     const initialTouched = new Set<string>();
 
     // Disabled condition reads snapshot accurately.
@@ -1493,54 +1454,6 @@ describe("Stage 2.2: radioGroup/grid/box reconciliation, button batch updates, L
       height: 30,
     });
 
-    // Arrowhead triangles for all 4 directions.
-    const down = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "down", 10);
-    assert.deepEqual(down, [
-      { x: 100, y: 80 },
-      { x: 94.8, y: 70 },
-      { x: 105.2, y: 70 },
-    ]);
-
-    const up = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "up", 10);
-    assert.deepEqual(up, [
-      { x: 100, y: 80 },
-      { x: 94.8, y: 90 },
-      { x: 105.2, y: 90 },
-    ]);
-
-    const right = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "right", 10);
-    assert.deepEqual(right, [
-      { x: 100, y: 80 },
-      { x: 90, y: 74.8 },
-      { x: 90, y: 85.2 },
-    ]);
-
-    const left = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "left", 10);
-    assert.deepEqual(left, [
-      { x: 100, y: 80 },
-      { x: 110, y: 74.8 },
-      { x: 110, y: 85.2 },
-    ]);
-
-    // Clamped arrowhead near canvas boundary stays inside bounds.
-    const clampedArrow = computeFlowchartArrowTriangle({ x: 2, y: 2 }, "down", 10, { width: 100, height: 100 });
-    for (const pt of clampedArrow) {
-      assert.ok(pt.x >= 0 && pt.x <= 100 && pt.y >= 0 && pt.y <= 100);
-    }
-
-    // Polyline trim pulls back only the final endpoint along its incoming vector.
-    const trimmedDown = trimPolylineForArrowhead(
-      [
-        { x: 50, y: 10 },
-        { x: 50, y: 60 },
-      ],
-      8,
-    );
-    assert.equal(trimmedDown.length, 2);
-    assert.deepEqual(trimmedDown[0], { x: 50, y: 10 });
-    assert.equal(trimmedDown[1]!.x, 50);
-    assert.ok(trimmedDown[1]!.y < 60 && trimmedDown[1]!.y > 50);
-
     // Label pill clamping near top-left & bottom-right corners.
     const topLeftPill = clampFlowchartLabelBox({ x: 0, y: 0 }, 60, 18, 200, 120, 2);
     assert.equal(topLeftPill.x, 2);
@@ -1855,7 +1768,7 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(compiled.ok, true);
     if (!compiled.ok || compiled.doc.root.type !== "stack") return;
 
-    const snap = evaluateUiRenderSnapshot(compiled.doc, createInitialUiState(compiled.doc));
+    const snap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
     assert.equal(snap.budgetExceeded, false);
     assert.deepEqual([...snap.failedComputed].toSorted(), ["broken", "leaf", "mid"]);
 
@@ -2645,12 +2558,12 @@ describe("Stage 5.2: streaming partial resolution and L3 vector canvas runtime h
     assert.equal(closedEntries[0]!.partial, undefined);
     assert.equal(resolveStreamingPartialUiResult(closedEntries, 0), null);
 
-    // Tampered partial entry (bad nodeCount, non-fence source, ok: false, prototype pollution) MUST be rejected.
-    const tamperedNodeCount = structuredClone(entries);
-    if (tamperedNodeCount[0]!.result.ok) {
-      (tamperedNodeCount[0]!.result.doc as { nodeCount: number }).nodeCount = 999;
+    // Invalid partial entry (bad outer doc shape, non-fence source, ok: false) MUST be rejected.
+    const badDocVersion = structuredClone(entries);
+    if (badDocVersion[0]!.result.ok) {
+      (badDocVersion[0]!.result.doc as { version: number }).version = 99;
     }
-    assert.equal(resolveStreamingPartialUiResult(tamperedNodeCount, 0), null);
+    assert.equal(resolveStreamingPartialUiResult(badDocVersion, 0), null);
 
     const wrongSource = [{ ...structuredClone(entries[0]!), source: "block" }];
     assert.equal(resolveStreamingPartialUiResult(wrongSource, 0), null);
@@ -2862,56 +2775,7 @@ describe("Stage 5.2: streaming partial resolution and L3 vector canvas runtime h
     assert.equal(degPoly.chevron, null);
   });
 
-  test("Stage 5b-2 (M4): preserveUnknownTouched retains user-touched keys pruned during partial streaming until authoritative doc arrives", () => {
-    const store = createUiBlockStateStore(8);
-    const key = uiBlockStateKey("t-m4", "item-m4", "fence", 0)!;
-
-    // 1. User toggled `keep = true` (stored as touched in shared cache).
-    store.set(key, { keep: true, mode: "fast" }, new Set(["keep"]));
-
-    // 2. Partial streaming doc temporarily prunes `keep` (e.g. its toggle/visibleWhen wasn't finished streaming yet).
-    const partialDoc = {
-      initialState: { mode: "slow", extra: 1 },
-    };
-    const partialSnap = store.loadSnapshot(key, partialDoc, { preserveUnknownTouched: true });
-    assert.equal(partialSnap.state.keep, true, "touched key pruned from partial doc must survive in state");
-    assert.equal(partialSnap.state.mode, "slow", "untouched key adopts partial doc default");
-    assert.equal(partialSnap.state.extra, 1);
-    assert.deepEqual([...partialSnap.touched], ["keep"]);
-    // Shared store must NOT be mutated or pruned during partial load.
-    assert.deepEqual(store.get(key), { keep: true, mode: "fast" });
-    assert.deepEqual([...(store.getTouched(key) ?? [])], ["keep"]);
-
-    // 3. Subsequent partial update still omitting `keep` keeps `keep: true` in component-local reconciliation too.
-    const partialSnap2 = reconcileUiBlockStateSnapshot(
-      partialSnap.state,
-      { initialState: { mode: "medium", extra: 2 } },
-      partialSnap.touched,
-      { preserveUnknownTouched: true },
-    );
-    assert.equal(partialSnap2.state.keep, true);
-    assert.deepEqual([...partialSnap2.touched], ["keep"]);
-
-    // 4. Final authoritative closed doc restores `keep` with default `false`: user's `keep = true` survives!
-    const finalDoc = {
-      initialState: { keep: false, mode: "medium", extra: 2 },
-    };
-    const finalSnap = reconcileUiBlockStateSnapshot(partialSnap2.state, finalDoc, partialSnap2.touched);
-    assert.equal(finalSnap.state.keep, true);
-    assert.equal(finalSnap.state.mode, "medium");
-    assert.deepEqual([...finalSnap.touched], ["keep"]);
-
-    // 5. Conversely, when an authoritative closed doc genuinely removes `keep`, default mode drops it cleanly.
-    const removedFinal = reconcileUiBlockStateSnapshot(
-      partialSnap2.state,
-      { initialState: { mode: "medium" } },
-      partialSnap2.touched,
-    );
-    assert.equal(Object.hasOwn(removedFinal.state, "keep"), false);
-    assert.equal(removedFinal.touched.size, 0);
-  });
-
-  test("Stage 5b-2 (S3 + S6): failedComputed dynamic rect.radius returns null (fail-closed) and verified liveUi entries hit fast path safely", () => {
+  test("Stage 5b-2 (S3 + S6): failedComputed dynamic rect.radius returns null (fail-closed) and liveUi entries resolve with O(1) outer guard", () => {
     // S3: dynamic rect.radius referencing a failed computed expression evaluates to null (not 0).
     const compiled = compileUiBlock(
       JSON.stringify({
@@ -2943,7 +2807,7 @@ describe("Stage 5.2: streaming partial resolution and L3 vector canvas runtime h
     assert.equal(rectPrim.kind, "rect");
     assert.equal(resolveCanvasNumeric(rectPrim.radius, snap, { nonNegative: true }), null);
 
-    // S6: verified entries ingested via liveUi store resolve cleanly; cloned/tampered entries still fail closed.
+    // Entries ingested via liveUi store resolve cleanly; entries with invalid outer shape fail closed.
     const liveStore = createLiveUiStore();
     const partialRaw =
       '```suco-ui\n{"version":1,"title":"Fast","root":{"type":"card","title":"Fast","children":[{"type":"text","content":"OK"}]';
@@ -2962,23 +2826,20 @@ describe("Stage 5.2: streaming partial resolution and L3 vector canvas runtime h
       entries: [...precompileStreamingAssistantUiBlocks(closedRaw)],
     });
 
-    const verifiedPartial = liveStore.get("item-p")!;
-    const verifiedClosed = liveStore.get("item-c")!;
-    assert.equal(isVerifiedLiveUiEntry(verifiedPartial[0]), true);
-    assert.equal(isVerifiedLiveUiEntry(verifiedClosed[0]), true);
+    const livePartial = liveStore.get("item-p")!;
+    const liveClosed = liveStore.get("item-c")!;
 
-    const partialRes = resolveStreamingPartialUiResult(verifiedPartial, 0);
+    const partialRes = resolveStreamingPartialUiResult(livePartial, 0);
     assert.ok(partialRes !== null && partialRes.ok && partialRes.doc.title === "Fast");
-    const closedRes = resolvePrecompiledUiResult(verifiedClosed, "fence", 0, closedBody);
+    const closedRes = resolvePrecompiledUiResult(liveClosed, "fence", 0, closedBody);
     assert.ok(closedRes !== null && closedRes.ok);
 
-    // Tampered unverified clone still triggers deep validation and fails closed.
-    const tamperedClone = structuredClone(verifiedPartial);
-    assert.equal(isVerifiedLiveUiEntry(tamperedClone[0]), false);
-    if (tamperedClone[0] && (tamperedClone[0].result as { ok: boolean }).ok) {
-      (tamperedClone[0].result as { doc: { nodeCount: number } }).doc.nodeCount = 999;
+    // Invalid outer doc shape still fails closed.
+    const invalidClone = structuredClone(livePartial);
+    if (invalidClone[0] && (invalidClone[0].result as { ok: boolean }).ok) {
+      (invalidClone[0].result as { doc: { root: { type: string } } }).doc.root.type = "unknown_type";
     }
-    assert.equal(resolveStreamingPartialUiResult(tamperedClone, 0), null);
+    assert.equal(resolveStreamingPartialUiResult(invalidClone, 0), null);
   });
 
   test("Stage 5c-2 (M3-R2): separates usePartialIR from readOnly across all 4 states and forces anonymous stateKey for liveTruncated snapshots", () => {

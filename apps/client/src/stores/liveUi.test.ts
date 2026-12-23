@@ -12,7 +12,6 @@ import {
   estimateLiveUiUpdateBytes,
   getLiveUi,
   getLiveUiVersion,
-  isVerifiedLiveUiEntry,
   LIVE_UI_MAX_ENTRIES,
   onLiveUiChange,
   resolveLiveUiForItem,
@@ -224,38 +223,15 @@ describe("liveUi store", () => {
     }
   });
 
-  test("S5: ingest validates batch invariants, strips 250k unknown padding fields, and bills canonical bytes accurately", () => {
+  test("ingest validates batch invariants (fence-only, strictly increasing index < 4, tail-only partial) and bills O(1) bytes", () => {
     const store = createLiveUiStore();
-    const rawEntries = makePartialEntries("padded");
-    const baseEntry = rawEntries[0]!;
-    const hugePadding = "P".repeat(250_000);
-    const paddedEntry = {
-      ...baseEntry,
-      padding: hugePadding,
-      result: {
-        ...(baseEntry.result as Record<string, unknown>),
-        padding: hugePadding,
-      },
-    } as unknown as PrecompiledUiEntry;
-
-    const paddedUpdate = makeUpdate("t-s5", "turn-s5", "item-s5", [paddedEntry]);
+    const rawEntries = makePartialEntries("batch");
     const cleanUpdate = makeUpdate("t-s5", "turn-s5", "item-s5", rawEntries);
-    // Raw unprojected update estimator still detects the huge unknown padding honestly.
-    assert.ok(estimateLiveUiUpdateBytes(paddedUpdate) > 900_000);
-
-    assert.equal(store.set(paddedUpdate), true);
-    const stored = store.get("item-s5");
-    assert.ok(stored && stored.length === 1);
-    assert.equal(Object.hasOwn(stored[0]!, "padding"), false, "outer padding must be stripped");
-    assert.equal(
-      Object.hasOwn(stored[0]!.result as Record<string, unknown>, "padding"),
-      false,
-      "result padding must be stripped",
-    );
+    assert.equal(store.set(cleanUpdate), true);
     assert.equal(store.estimatedBytes(), estimateLiveUiUpdateBytes(cleanUpdate));
-    assert.ok(store.estimatedBytes() < 20_000, `canonical bytes should stay small, got ${store.estimatedBytes()}`);
+    assert.ok(store.estimatedBytes() < 20_000, `entry bytes should stay small, got ${store.estimatedBytes()}`);
 
-    // Batch invariants: non-fence source, duplicate/non-increasing index, and non-tail partial are rejected.
+    // Batch invariants: non-fence source, duplicate/non-increasing index, non-tail partial, and invalid outer shape are rejected.
     const twoFenceMd = [
       '```suco-ui\n{"version":1,"fallbackText":"c0","root":{"type":"text","content":"C0"}}\n```',
       '```suco-ui\n{"version":1,"fallbackText":"c1","root":{"type":"text","content":"C1"}}\n```',
@@ -266,10 +242,10 @@ describe("liveUi store", () => {
     const badBlockSource = { ...structuredClone(closedPair[0]!), source: "block" } as unknown as PrecompiledUiEntry;
     const nonTailPartial = { ...structuredClone(rawEntries[0]!), index: 0 };
     const dupIndex = { ...structuredClone(closedPair[1]!), index: 1 };
-    const tampered = structuredClone(closedPair[1]!);
-    if (tampered.result.ok) (tampered.result.doc as { nodeCount: number }).nodeCount = 999;
+    const badOuterShape = structuredClone(closedPair[1]!);
+    if (badOuterShape.result.ok) (badOuterShape.result.doc as { version: number }).version = 99;
 
-    // [badBlockSource, nonTailPartial(not last), closedPair[1], dupIndex(not strictly increasing), tampered]
+    // [badBlockSource, nonTailPartial(not last), closedPair[1], dupIndex(not strictly increasing), badOuterShape]
     assert.equal(
       store.set(
         makeUpdate("t-s5", "turn-s5", "item-batch", [
@@ -277,7 +253,7 @@ describe("liveUi store", () => {
           nonTailPartial,
           closedPair[1]!,
           dupIndex,
-          tampered,
+          badOuterShape,
         ]),
       ),
       true,
@@ -288,11 +264,11 @@ describe("liveUi store", () => {
     assert.equal(filtered[0]!.partial, undefined);
 
     // All-invalid update clears any previously stored entry for that itemId.
-    assert.equal(store.set(makeUpdate("t-s5", "turn-s5", "item-batch", [badBlockSource, tampered])), true);
+    assert.equal(store.set(makeUpdate("t-s5", "turn-s5", "item-batch", [badBlockSource, badOuterShape])), true);
     assert.equal(store.get("item-batch"), undefined);
   });
 
-  test("S6 + M3: emits per-itemId change lists, marks verified canonical entries, and blocks truncated live snapshots", () => {
+  test("S6 + M3: emits per-itemId change lists and blocks truncated live snapshots", () => {
     const store = createLiveUiStore({ maxEntries: 2 });
     const events: (readonly string[] | null)[] = [];
     const unsub = store.onChange((affected) => events.push(affected));
@@ -301,9 +277,6 @@ describe("liveUi store", () => {
     const e3 = makePartialEntries("c");
 
     try {
-      // Raw uningested entry is NOT marked verified.
-      assert.equal(isVerifiedLiveUiEntry(e1[0]), false);
-
       store.set(makeUpdate("t1", "turn1", "item-a", e1));
       store.set(makeUpdate("t2", "turn2", "item-b", e2));
       // Evicts item-a while inserting item-c -> reports both affected itemIds.
@@ -313,14 +286,9 @@ describe("liveUi store", () => {
 
       assert.deepEqual(events, [["item-a"], ["item-b"], ["item-c", "item-a"], ["item-b"], null]);
 
-      // Stored canonical entries are marked verified (WeakSet) and frozen; external clones are NOT verified.
       store.set(makeUpdate("t1", "turn1", "item-v", e1));
       const stored = store.get("item-v");
       assert.ok(stored && stored.length === 1);
-      assert.equal(isVerifiedLiveUiEntry(stored[0]), true);
-      assert.equal(Object.isFrozen(stored[0]), true);
-      assert.equal(Object.isFrozen(stored[0]!.result), true);
-      assert.equal(isVerifiedLiveUiEntry(structuredClone(stored[0])), false);
 
       // M3: truncated live snapshots (prefix > 64 KiB dropped) MUST ignore live.ui entries to avoid fence index drift.
       const lookup = (id: string) => store.get(id);

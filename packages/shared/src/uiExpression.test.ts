@@ -7,7 +7,6 @@ import {
   compileUiExpression,
   createUiEvalBudget,
   evaluateUiExpression,
-  isValidUiExpressionAst,
   UI_EXPR_MAX_ARRAY_LENGTH,
   UI_EXPR_MAX_AST_NODES,
   UI_EXPR_MAX_DEPTH,
@@ -42,7 +41,6 @@ function evalExpr(
     `expected compile success for ${JSON.stringify(source)}, got: ${compiled.ok ? "" : compiled.reason}`,
   );
   if (!compiled.ok) throw new Error("unreachable");
-  assert.equal(isValidUiExpressionAst(compiled.ast), true, `compiled AST should pass guard: ${source}`);
   const evaluated = evaluateUiExpression(compiled.ast, scope, options);
   assert.equal(
     evaluated.ok,
@@ -354,65 +352,6 @@ describe("uiExpression zero-eval safe AST engine", () => {
       assert.equal(res.ok, false);
       if (!res.ok) assert.equal(res.reason, "max_string_length_exceeded");
     }
-  });
-
-  test("isValidUiExpressionAst rejects tampered, cyclic, oversized, or unauthorized wire ASTs", () => {
-    const valid = compileUiExpression("items.filter(x => x.v > 0).sum(x => x.v)");
-    assert.equal(valid.ok, true);
-    if (valid.ok) assert.equal(isValidUiExpressionAst(valid.ast), true);
-
-    const cyclic: Record<string, unknown> = { type: "unary", op: "!" };
-    cyclic.arg = cyclic;
-
-    const badAsts: unknown[] = [
-      null,
-      123,
-      {},
-      { type: "unknown" },
-      { type: "lit", value: Number.NaN },
-      { type: "lit", value: "\uD800" },
-      { type: "id", name: "__proto__" },
-      { type: "id", name: "eval" },
-      { type: "member", object: { type: "id", name: "a" }, property: "constructor" },
-      { type: "call", callee: "eval", args: [{ type: "lit", value: "1" }] },
-      {
-        type: "call",
-        callee: "abs",
-        args: [
-          { type: "lit", value: 1 },
-          { type: "lit", value: 2 },
-        ],
-      },
-      {
-        type: "call",
-        callee: "filter",
-        args: [
-          { type: "id", name: "a" },
-          { type: "lit", value: 1 },
-        ],
-      },
-      { type: "method", target: { type: "id", name: "a" }, method: "push", args: [{ type: "lit", value: 1 }] },
-      { type: "arrow", params: ["x"], body: { type: "id", name: "x" } }, // Standalone arrow not allowed!
-      {
-        type: "object",
-        entries: [{ key: "__proto__", value: { type: "lit", value: 1 } }],
-      },
-      cyclic,
-    ];
-    for (const bad of badAsts) {
-      assert.equal(
-        isValidUiExpressionAst(bad),
-        false,
-        `guard must reject ${bad === cyclic ? "cyclic" : JSON.stringify(bad)}`,
-      );
-    }
-
-    // Over-node-budget crafted AST (> 128 nodes)
-    const bigArrayAst: UiExprNode = {
-      type: "array",
-      items: Array.from({ length: UI_EXPR_MAX_AST_NODES }, () => ({ type: "lit", value: 1 })),
-    };
-    assert.equal(isValidUiExpressionAst(bigArrayAst), false);
   });
 
   test("Stage 1.1b (M1 + M2 + S4 + S5): enforces value nesting depth, sparse array isolation, shared UiEvalBudget, code-point safe indexing/slicing, and state vs scope dep separation", () => {

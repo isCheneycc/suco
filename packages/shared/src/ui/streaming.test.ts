@@ -294,15 +294,7 @@ describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
     );
   });
 
-  test("Stage 5b-1 (M1 + S1 + S2 + S4): fail-closed on dangling guards/action/fileRef/closed-style, empty visible shells, truncated computed, symmetric multi-fence retention/revocation, and wire partial guard", () => {
-    // M1-1: Truncated at `"disabledWhen":` on root button -> fail-closed with revokePrevious.
-    assert.deepEqual(
-      compilePartialUiBlock(
-        '{"root":{"type":"button","label":"Delete","action":{"kind":"submit","actionId":"del","message":"Delete"},"disabledWhen":',
-      ),
-      { ok: false, incomplete: true, revokePrevious: true },
-    );
-
+  test("Stage 5b-1 (M1 + S1 + S2 + S4): fail-closed on dangling visibility/filter guards and closed invalid styles, empty visible shells, truncated computed, symmetric multi-fence retention/revocation, and wire partial guard", () => {
     // M1-2: Truncated at `"visibleWhen":` or prefix `"vis` on child -> child dropped, never leaked.
     for (const suffix of ['"visibleWhen":', '"vis']) {
       const res = compilePartialUiBlock(
@@ -322,22 +314,6 @@ describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
       ),
       { ok: false, incomplete: true, revokePrevious: true },
     );
-
-    // M1-4: Unclosed `button.action` (`set_state` updates mid-object) -> fail-closed with revokePrevious.
-    assert.deepEqual(
-      compilePartialUiBlock(
-        '{"initialState":{"a":0,"b":0},"root":{"type":"button","label":"Apply","action":{"kind":"set_state","updates":{"a":1',
-      ),
-      { ok: false, incomplete: true, revokePrevious: true },
-    );
-
-    // M1-5: Truncated `fileRef.path` string -> fail-closed, whereas closed path compiles cleanly.
-    assert.deepEqual(compilePartialUiBlock('{"root":{"type":"fileRef","path":"src/a.ts'), {
-      ok: false,
-      incomplete: true,
-      revokePrevious: true,
-    });
-    assert.equal(compilePartialUiBlock('{"root":{"type":"fileRef","path":"src/a.ts"').ok, true);
 
     // M1-6: Closed `style: { opacity: 0 }` over interactive button must NEVER be stripped to bypass invisible_interactive_container.
     assert.deepEqual(
@@ -483,11 +459,6 @@ describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
     );
     assert.deepEqual(chartPass2, [], "invalid closed filterByState must revoke prior unfiltered chart preview");
 
-    assert.deepEqual(compilePartialUiBlock('{"root":{"type":"button","label":"Go","action":{"kind":"unknown"}}}'), {
-      ok: false,
-      incomplete: true,
-      revokePrevious: true,
-    });
     assert.deepEqual(compilePartialUiBlock('{"root":{"type":"text","content":"Hi","visibleWhen":{}}}'), {
       ok: false,
       incomplete: true,
@@ -518,6 +489,10 @@ describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
       '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"rect","x":0,"y":0,"width":20,"height":20,"fill":"transparent"}]}}',
       '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"ellipse","cx":20,"cy":20,"rx":10,"ry":0,"fill":"primary"}]}}',
       '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"text","x":10,"y":20,"content":"Ghost","color":"transparent"}]}}',
+      // S2: alpha-zero concrete colors and transparent mixColor output must also fail empty-shell check.
+      '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"rect","x":10,"y":10,"width":50,"height":45,"fill":"#FFF0"}]}}',
+      '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"rect","x":10,"y":10,"width":50,"height":45,"fill":"rgba(255,0,0,0)"}]}}',
+      '{"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"rect","x":10,"y":10,"width":50,"height":45,"fill":{"expr":"mixColor(\'transparent\', \'#fff\', 0)"}}]}}',
     ];
     for (const raw of invisibleCanvasCases) {
       assert.deepEqual(
@@ -525,6 +500,34 @@ describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
         { ok: false, incomplete: true, revokePrevious: true },
         `invisible canvas shell must fail with revokePrevious: ${raw.slice(0, 100)}`,
       );
+    }
+
+    // M1: undeclared_button_state_key before trailing initialState must revoke stale preview so newly hidden siblings do not linger.
+    const m1Stage1 =
+      '```suco-ui\n{"root":{"type":"stack","children":[{"type":"toggle","label":"展开","stateKey":"show"},{"type":"text","content":"明细"';
+    const m1Pass1 = precompileStreamingAssistantUiBlocks(m1Stage1);
+    assert.equal(m1Pass1.length, 1);
+    assert.equal(m1Pass1[0]!.result.ok, true);
+    const m1Stage2 =
+      m1Stage1 +
+      ',"visibleWhen":{"stateKey":"show","equals":true}},{"type":"button","label":"重置","action":{"kind":"set_state","updates":{"count":0}}}]}';
+    const m1Pass2 = precompileStreamingAssistantUiBlocks(
+      m1Stage2,
+      new Map(m1Pass1.map((e) => [e.rawHash, e])),
+      new Map([[0, m1Pass1[0]!]]),
+    );
+    assert.deepEqual(
+      m1Pass2,
+      [],
+      "undeclared_button_state_key must revoke previous preview rather than keeping newly hidden text visible",
+    );
+    const m1Stage3 = m1Stage2 + ',"initialState":{"count":1}}';
+    const m1Pass3 = precompileStreamingAssistantUiBlocks(m1Stage3);
+    assert.equal(m1Pass3.length, 1);
+    assert.equal(m1Pass3[0]!.result.ok, true);
+    if (m1Pass3[0]!.result.ok) {
+      assert.equal(m1Pass3[0]!.result.searchText.includes("明细"), false);
+      assert.equal(m1Pass3[0]!.result.searchText.includes("重置"), true);
     }
 
     // Canvas with visible title or at least one visible primitive remains valid.

@@ -54,9 +54,7 @@ export {
   UI_CANVAS_MAX_WIDTH,
   UI_CANVAS_MIN_HEIGHT,
   UI_CANVAS_MIN_WIDTH,
-  UI_COLOR_TOKEN_KEYS,
   UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
-  UI_STYLE_MAX_GRADIENT_STOPS,
   UI_STYLE_MAX_HEIGHT,
   UI_STYLE_MAX_MIN_HEIGHT,
   UI_STYLE_MAX_WIDTH,
@@ -168,6 +166,24 @@ export {
 } from "./ui/types.ts";
 
 export {
+  cssColorToHex,
+  formatHslCss,
+  formatRgbCss,
+  hexWithAlpha,
+  hslToRgb,
+  isUiColorToken,
+  isValidUiBackgroundValue,
+  isValidUiColorValue,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
+  parseCssColorToRgba,
+  toHexByte,
+  UI_COLOR_TOKEN_KEYS,
+  UI_STYLE_MAX_GRADIENT_STOPS,
+  type RgbaColor,
+} from "./ui/color.ts";
+
+export {
   checkUiChartPlotable,
   computeUiPercent,
   countUiChartSeriesPoints,
@@ -175,11 +191,7 @@ export {
   formatUiDefaultPercent,
   isSafeChartNumber,
   isSafeUiKey,
-  isUiColorToken,
-  isValidUiBackgroundValue,
-  isValidUiColorValue,
-  normalizeUiBackgroundValue,
-  normalizeUiColorValue,
+  isValidPrecompiledUiEntry,
   resolveUiColorSpec,
   resolveUiNumericValue,
   snapSliderValue,
@@ -213,5 +225,3 @@ export {
 export { compilePartialUiBlock, precompileStreamingAssistantUiBlocks, repairPartialUiJson } from "./ui/streaming.ts";
 
 export { extractUiBlockSearchText, projectAssistantSearchText } from "./ui/search.ts";
-
-export { isValidPrecompiledUiEntry } from "./ui/wireGuard.ts";

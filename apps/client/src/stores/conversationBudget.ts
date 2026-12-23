@@ -1,7 +1,7 @@
 // Pure byte-budgeting, contiguous-suffix history trimming, and tiered eviction for client conversation caches.
 // No NSH imports so `node:test` verifies every invariant directly.
 import type { Item, RuntimeRequestRecord, Turn } from "@suco/protocol/client";
-import { estimateCompiledUiBlockBytes, isValidPrecompiledUiEntry } from "@suco/shared";
+import { isValidPrecompiledUiEntry } from "@suco/shared";
 import {
   CONVERSATION_BUDGET_BYTES,
   CONVERSATION_CACHE_LIMIT,
@@ -119,16 +119,15 @@ function unknownPayloadBytes(root: unknown): number {
 }
 
 /**
- * Estimates in-memory JS footprint of one `assistant_message.precompiledUi` entry (S3):
- * - Validated entries reuse `@suco/shared`'s structural `estimateCompiledUiBlockBytes` (unbounded by 32-level
- *   generic traversal and immune to spoofed wire `estimatedBytes`) plus `searchText` / `fallbackText` + `reason`.
+ * Estimates in-memory JS footprint of one `assistant_message.precompiledUi` entry in O(1):
+ * - Validated entries reuse Host-computed `result.estimatedBytes` plus `searchText` / `fallbackText` + `reason`.
  * - Unvalidated/unknown entries fall back to bounded traversal with a conservative depth-truncation penalty.
  */
 function estimatePrecompiledUiEntryBytes(entry: unknown): number {
   if (isValidPrecompiledUiEntry(entry)) {
     const base = PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES + stringBytes(entry.rawHash);
     if (entry.result.ok) {
-      return base + estimateCompiledUiBlockBytes(entry.result.doc) + stringBytes(entry.result.searchText);
+      return base + entry.result.estimatedBytes + stringBytes(entry.result.searchText);
     }
     return base + 128 + stringBytes(entry.result.reason) + stringBytes(entry.result.fallbackText);
   }

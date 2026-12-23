@@ -242,7 +242,7 @@ export type PrecompiledUiSource = "fence" | "block";
 /**
  * Lightweight wire-only envelope for a Host-precompiled UI block (`suco-ui` fence or `suco.ui` v1 block).
  * Intentionally keeps `result: unknown` at the Zod layer so `@suco/protocol/client` never bundles recursive AST/IR
- * Zod schemas; deep validation uses `@suco/shared`'s zero-Zod `isValidPrecompiledUiEntry`.
+ * Zod schemas; outer shape validation uses `@suco/shared`'s zero-Zod O(1) `isValidPrecompiledUiEntry`.
  * Transient on the wire only — never persisted into SQLite `items.content`.
  */
 export interface PrecompiledUiEntry {

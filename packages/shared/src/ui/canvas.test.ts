@@ -268,7 +268,7 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
       );
     }
 
-    // Wire round-trip passes isValidPrecompiledUiEntry.
+    // Wire round-trip passes O(1) isValidPrecompiledUiEntry.
     const wireEntry = JSON.parse(
       JSON.stringify({
         source: "fence",
@@ -278,20 +278,6 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
       }),
     ) as unknown;
     assert.equal(isValidPrecompiledUiEntry(wireEntry), true);
-
-    // Wire guard strictly rejects unnormalized `arrow` key on `line`.
-    const tamperedArrow = structuredClone(wireEntry) as {
-      result: { doc: { root: { primitives: Array<Record<string, unknown>> } } };
-    };
-    tamperedArrow.result.doc.root.primitives[3]!.arrow = true;
-    assert.equal(isValidPrecompiledUiEntry(tamperedArrow), false);
-
-    // Wire guard strictly rejects tampered invalid SVG path.
-    const tamperedPath = structuredClone(wireEntry) as {
-      result: { doc: { root: { primitives: Array<Record<string, unknown>> } } };
-    };
-    tamperedPath.result.doc.root.primitives[6]!.d = "M 0 0 X 10 10";
-    assert.equal(isValidPrecompiledUiEntry(tamperedPath), false);
 
     // Wire guard rejects partial: true when result.ok is false.
     assert.equal(
@@ -487,6 +473,7 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
     assert.equal(validateSvgPathData("M50 50 A10 10 0 0 1 50 50").ok, true);
 
     // Wire guard symmetrically rejects tampered cumulative overflow / arc overflow paths.
+    // Valid paths still compile cleanly and pass O(1) outer wire shape check.
     const valid = compileUiBlock({
       root: {
         type: "canvas",
@@ -497,13 +484,12 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
     });
     assert.equal(valid.ok, true);
     if (!valid.ok) return;
-    for (const tamperedD of ["M0 0 A1e-36 10000 0 0 1 100 0", "M10000 0 h10000"]) {
-      const wire = JSON.parse(
-        JSON.stringify({ source: "fence", index: 0, rawHash: "f:1:0123456789abcdef", result: valid }),
-      ) as { result: { doc: { root: { primitives: Array<{ d: string }> } } } };
-      wire.result.doc.root.primitives[0]!.d = tamperedD;
-      assert.equal(isValidPrecompiledUiEntry(wire), false, `wire guard should reject ${tamperedD}`);
-    }
+    assert.equal(
+      isValidPrecompiledUiEntry(
+        JSON.parse(JSON.stringify({ source: "fence", index: 0, rawHash: "f:1:0123456789abcdef", result: valid })),
+      ),
+      true,
+    );
   });
 
   test("Stage 5b-1 (S3): propagates failedComputed to canvas numeric/color expressions and templates while keeping legitimate null fallbacks", () => {
@@ -601,7 +587,7 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
       reason: "arc_geometry_overflow",
     });
 
-    // Both compileUiBlock and isValidPrecompiledUiEntry reject the Astra counterexample.
+    // compileUiBlock rejects the Astra counterexample at the untrusted LLM input boundary.
     assert.equal(
       compileUiBlock({
         root: {
@@ -613,25 +599,6 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
       }).ok,
       false,
     );
-
-    const valid = compileUiBlock({
-      root: {
-        type: "canvas",
-        width: 240,
-        height: 120,
-        primitives: [{ kind: "path", d: "M0 0 L10 10", stroke: "#2563EB" }],
-      },
-    });
-    assert.equal(valid.ok, true);
-    if (valid.ok) {
-      for (const tamperedD of [astraCounterexample, f32DriftOnly, "M50 50 A1e-7 10 0 0 1 50 50"]) {
-        const wire = JSON.parse(
-          JSON.stringify({ source: "fence", index: 0, rawHash: "f:1:0123456789abcdef", result: valid }),
-        ) as { result: { doc: { root: { primitives: Array<{ d: string }> } } } };
-        wire.result.doc.root.primitives[0]!.d = tamperedD;
-        assert.equal(isValidPrecompiledUiEntry(wire), false, `wire guard should reject ${tamperedD}`);
-      }
-    }
 
     // Legitimate common paths, zero-radius straight-line arcs, and exact 1e-6 floor with tiny chord still pass.
     assert.equal(validateSvgPathData("M0 0 A1e-6 1e-6 0 0 1 1e-6 0").ok, true);
@@ -655,22 +622,6 @@ describe("L3 vector canvas primitive & SVG path validator", () => {
         }).ok,
         false,
       );
-      const valid = compileUiBlock({
-        root: {
-          type: "canvas",
-          width: 240,
-          height: 120,
-          primitives: [{ kind: "path", d: "M0 0 L10 10", stroke: "#2563EB" }],
-        },
-      });
-      assert.equal(valid.ok, true);
-      if (valid.ok) {
-        const wire = JSON.parse(
-          JSON.stringify({ source: "fence", index: 0, rawHash: "f:1:0123456789abcdef", result: valid }),
-        ) as { result: { doc: { root: { primitives: Array<{ d: string }> } } } };
-        wire.result.doc.root.primitives[0]!.d = d;
-        assert.equal(isValidPrecompiledUiEntry(wire), false, `wire guard should reject ${d}`);
-      }
     }
 
     // Legitimate decimals, exact binary fractions, and small `.001` arcs remain allowed.

@@ -129,6 +129,7 @@ describe("ui modular boundary guard", () => {
       uiFiles.map((f) => path.basename(f)),
       [
         "canvas.ts",
+        "color.ts",
         "compile.ts",
         "eval.ts",
         "fence.ts",
@@ -136,7 +137,6 @@ describe("ui modular boundary guard", () => {
         "search.ts",
         "streaming.ts",
         "types.ts",
-        "wireGuard.ts",
       ],
     );
 
@@ -151,10 +151,13 @@ describe("ui modular boundary guard", () => {
     const runtimeGraph = new Map<string, string[]>();
     const fullGraph = new Map<string, string[]>();
 
+    const colorFile = path.join(uiDir, "color.ts");
     for (const file of allFiles) {
       const code = stripComments(fs.readFileSync(file, "utf8"));
       const edges = parseModuleSpecifiers(code);
-      if (uiScopedSet.has(file)) {
+      if (file === colorFile) {
+        assert.deepEqual(edges, [], "ui/color.ts must remain a pure zero-import leaf module");
+      } else if (uiScopedSet.has(file)) {
         assert.ok(
           edges.length > 0,
           `${path.relative(sharedSrcDir, file)} should have parsed module imports/re-exports`,
@@ -289,6 +292,7 @@ describe("ui modular boundary guard", () => {
       "compileUiTemplate",
       "computeUiPercent",
       "countUiChartSeriesPoints",
+      "cssColorToHex",
       "estimateCompiledUiBlockBytes",
       "estimateUiBlockBytes",
       "evaluateUiButtonUpdates",
@@ -302,9 +306,13 @@ describe("ui modular boundary guard", () => {
       "filterUiChartData",
       "fingerprintUiBlockEnvelope",
       "fingerprintUiFenceBody",
+      "formatHslCss",
+      "formatRgbCss",
       "formatUiButtonSubmitMessage",
       "formatUiButtonSubmitMessageStrict",
       "formatUiDefaultPercent",
+      "hexWithAlpha",
+      "hslToRgb",
       "interpolateUiTemplate",
       "isSafeChartNumber",
       "isSafeUiKey",
@@ -314,6 +322,7 @@ describe("ui modular boundary guard", () => {
       "isValidUiColorValue",
       "normalizeUiBackgroundValue",
       "normalizeUiColorValue",
+      "parseCssColorToRgba",
       "precompileAssistantUiBlocks",
       "precompileStreamingAssistantUiBlocks",
       "projectAssistantSearchText",
@@ -322,6 +331,7 @@ describe("ui modular boundary guard", () => {
       "resolveUiNumericValue",
       "scanMarkdownFences",
       "snapSliderValue",
+      "toHexByte",
       "validateSvgPathData",
     ];
     assert.deepEqual(actual, expected);

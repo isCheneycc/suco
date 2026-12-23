@@ -3,6 +3,7 @@
 // Acyclic module depending ONLY on `./types.ts`, `./primitives.ts`, `./eval.ts`, `./compile.ts`, and `./fence.ts`.
 // Zero Node built-ins, zero DOM, zero dynamic code evaluation, zero backtracking regexes.
 
+import { parseCssColorToRgba } from "./color.ts";
 import { compileUiBlock } from "./compile.ts";
 import { evaluateUiDocumentRender, evaluateUiSnapshotCondition } from "./eval.ts";
 import { fingerprintUiFenceBody, scanMarkdownFences } from "./fence.ts";
@@ -36,8 +37,8 @@ import {
 const MAX_JSON_REPAIR_DEPTH = 64;
 const MAX_PARTIAL_COMPILE_ATTEMPTS = 16;
 
-// Keys that gate visibility, disabled state, filtering, or interactive button actions must always fail closed.
-const FAIL_CLOSED_NODE_KEYS: readonly string[] = ["visibleWhen", "disabledWhen", "filterByState", "action"];
+// Keys that gate read-only visual visibility or data filtering must fail closed while streaming.
+const FAIL_CLOSED_NODE_KEYS: readonly string[] = ["visibleWhen", "filterByState"];
 const FAIL_CLOSED_NODE_KEY_SET = new Set(FAIL_CLOSED_NODE_KEYS);
 
 const OPTIONAL_PRUNABLE_NODE_KEYS = new Set([
@@ -62,7 +63,6 @@ const OPTIONAL_PRUNABLE_NODE_KEYS = new Set([
   "line",
   "endLine",
   "max",
-  "payloadKeys",
 ]);
 
 type JsonPathSegment = string | number;
@@ -626,7 +626,10 @@ function resolveCanvasGeomNum(
 function isVisibleCanvasColor(spec: UiColorSpec | undefined, snap: UiDocumentRenderSnapshot): boolean {
   if (spec === undefined) return false;
   const resolved = resolveUiColorSpec(spec, snap);
-  return resolved !== undefined && resolved.trim().toLowerCase() !== "transparent";
+  if (resolved === undefined) return false;
+  if (resolved.trim().toLowerCase() === "transparent") return false;
+  const rgba = parseCssColorToRgba(resolved);
+  return rgba === null || rgba.a > 0;
 }
 
 function hasResolvedCanvasPaint(
@@ -805,12 +808,8 @@ interface FrontierBlockStatus {
   readonly securityRevoke: boolean;
 }
 
-function checkFrontierNodeBlockedByMeta(
-  nodePath: readonly JsonPathSegment[],
-  node: Record<string, unknown>,
-  meta: RepairMeta,
-): FrontierBlockStatus {
-  // 1. Dangling fail-closed key dropped on this node (`visibleWhen`, `disabledWhen`, `filterByState`, `action`).
+function checkFrontierNodeBlockedByMeta(nodePath: readonly JsonPathSegment[], meta: RepairMeta): FrontierBlockStatus {
+  // 1. Dangling fail-closed key dropped on this node (`visibleWhen`, `filterByState`).
   if (meta.droppedDanglingKey !== null) {
     if (
       pathsEqual(meta.droppedDanglingKey.containerPath, nodePath) &&
@@ -820,20 +819,11 @@ function checkFrontierNodeBlockedByMeta(
     }
   }
 
-  // 2. Any fail-closed nested object (`visibleWhen`, `disabledWhen`, `filterByState`, `action`) still unclosed at EOF.
+  // 2. Any fail-closed nested object (`visibleWhen`, `filterByState`) still unclosed at EOF.
   for (const key of FAIL_CLOSED_NODE_KEYS) {
     if (isPathUnclosed([...nodePath, key], meta)) {
       return { blocked: true, securityRevoke: true };
     }
-  }
-
-  // 3. `fileRef.path` auto-closed mid-string at EOF: never expose a truncated path.
-  if (
-    own(node, "type") === "fileRef" &&
-    meta.truncatedStringPath !== null &&
-    pathsEqual(meta.truncatedStringPath, [...nodePath, "path"])
-  ) {
-    return { blocked: true, securityRevoke: true };
   }
 
   return { blocked: false, securityRevoke: false };
@@ -892,7 +882,7 @@ function generateFrontierNodeVariants(
   const type = own(raw, "type");
   if (typeof type !== "string" || !NODE_TYPES.has(type)) return [];
 
-  const blockStatus = checkFrontierNodeBlockedByMeta(nodePath, raw, meta);
+  const blockStatus = checkFrontierNodeBlockedByMeta(nodePath, meta);
   if (blockStatus.blocked) {
     if (blockStatus.securityRevoke) genCtx.securityRevoke = true;
     return [];
@@ -903,7 +893,7 @@ function generateFrontierNodeVariants(
   const lastKey = keys[keys.length - 1]!;
   const lastPropPath: readonly JsonPathSegment[] = [...nodePath, lastKey];
 
-  // Fail closed when a visibility/disabled/filter/action guard at the frontier is incomplete or has an unclosed template.
+  // Fail closed when a visibility/filter guard at the frontier is incomplete or has an unclosed template.
   if (FAIL_CLOSED_NODE_KEY_SET.has(lastKey)) {
     if (hasFrontierUnclosedTemplate(raw[lastKey])) {
       genCtx.securityRevoke = true;
@@ -1406,48 +1396,25 @@ function buildPartialDocCandidates(repairedObj: Record<string, unknown>, meta: R
   return { candidates, securityRevoke: false };
 }
 
-const SECURITY_REVOKE_COMPILE_REASONS = new Set([
-  "forbidden_key",
-  "invisible_interactive_container",
-  "invalid_style",
-  "invalid_style_background",
-  "invalid_style_color",
-  "invalid_style_border_color",
-  "invalid_style_border_width",
-  "invalid_style_radius",
-  "invalid_style_padding",
-  "invalid_style_opacity",
-  "invalid_style_dimension",
-  "invalid_style_align",
-  "invalid_style_justify",
-  "invalid_condition",
-  "invalid_condition_state_key",
-  "invalid_condition_value",
-  "invalid_condition_expression",
-  "invalid_visible_when",
-  "invalid_disabled_when",
-  "invalid_chart_filter",
-  "invalid_button_action",
-  "invalid_button_action_id",
-  "invalid_button_message",
-  "invalid_button_updates",
-  "invalid_button_update_key",
-  "invalid_button_update_value",
-  "invalid_button_update_expression",
-  "invalid_button_payload_keys",
-  "button_update_conflicts_with_computed",
-  "undeclared_button_state_key",
-  "duplicate_submit_action_id",
-  "invalid_file_ref_path",
-  "invalid_canvas_opacity",
-]);
+function isSecurityRevokeCompileReason(reason: string): boolean {
+  return (
+    reason === "forbidden_key" ||
+    reason === "invisible_interactive_container" ||
+    reason === "invalid_visible_when" ||
+    reason === "invalid_chart_filter" ||
+    reason === "invalid_canvas_opacity" ||
+    reason === "undeclared_button_state_key" ||
+    reason.startsWith("invalid_style") ||
+    reason.startsWith("invalid_condition")
+  );
+}
 
 /**
- * Compiles an unclosed streaming `suco-ui` fence body into a strictly validated partial UI block.
+ * Compiles an unclosed streaming `suco-ui` fence body into a strictly validated read-only partial UI block.
  * Repairs truncated JSON with structural metadata, conservatively prunes only incomplete trailing frontier
- * nodes/items/attributes while failing closed on security/visibility/action/path gates, fills a temporary
- * `fallbackText` (`title ?? "…"`) if not streamed yet, validates 100% through `compileUiBlock`, and verifies
- * initial visible content under `initialState`.
+ * nodes/items/attributes while failing closed on forbidden keys, closed invalid styles, and visibility/filter gates,
+ * fills a temporary `fallbackText` (`title ?? "…"`) if not streamed yet, validates 100% through `compileUiBlock`,
+ * and verifies initial visible content under `initialState`.
  */
 export function compilePartialUiBlock(partialRaw: string): UiPartialBlockCompileResult {
   const repaired = repairPartialUiJsonWithMeta(partialRaw);
@@ -1472,7 +1439,7 @@ export function compilePartialUiBlock(partialRaw: string): UiPartialBlockCompile
   for (let i = 0; i < limit; i++) {
     const compiled = compileUiBlock(candidates[i]!);
     if (!compiled.ok) {
-      if (SECURITY_REVOKE_COMPILE_REASONS.has(compiled.reason)) {
+      if (isSecurityRevokeCompileReason(compiled.reason)) {
         shouldRevoke = true;
       }
       continue;

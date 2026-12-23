@@ -10,6 +10,7 @@ import {
   createStreamingFenceIndexTracker,
   isNativeFenceBudgetEligible,
   isTrailingUnclosedFence,
+  matchesFenceOccurrence,
   ROW_SPECS,
   rowCellKind,
   rowContainsKey,
@@ -598,10 +599,10 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     const precompiled = precompileAssistantUiBlocks(text, blocks);
     assert.equal(precompiled.length, 2);
 
-    // Tamper the first entry's nodeCount so it must fall back to local compilation, while entry #2 hits Host IR.
+    // Corrupt the first entry's outer doc shape so it must fall back to local compilation, while entry #2 hits Host IR.
     const partiallyTampered = structuredClone(precompiled);
     if (partiallyTampered[0]!.result.ok) {
-      (partiallyTampered[0]!.result.doc as { nodeCount: number }).nodeCount = 999;
+      (partiallyTampered[0]!.result.doc as { version: number }).version = 99;
     }
 
     const row = assistantRow("a-precompiled", text, blocks, partiallyTampered);
@@ -620,5 +621,31 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     const misalignedSearch = rowSearchableText(misalignedRow);
     assert.ok(misalignedSearch.includes("2.50x"));
     assert.equal(misalignedSearch.includes("WrongShiftedText"), false);
+  });
+
+  test("matchesFenceOccurrence suppresses stale truncated streaming snapshots on fence close while keeping in-place & broken-JSON closes active", () => {
+    const partialCode = '{"version":1,"root":{"type":"text","content":"He';
+    const finalCode = '{"version":1,"root":{"type":"text","content":"Hello"}}';
+    const brokenCode = '{"version":1,"root":{"type":"text","content":"broken';
+
+    const closedSource = `\`\`\`suco-ui\n${finalCode}\n\`\`\``;
+    const closedWithTrailingProse = `${closedSource}\n\nDone!`;
+    const brokenClosedSource = `\`\`\`suco-ui\n${brokenCode}\n\`\`\``;
+
+    // Stale streaming snapshot whose body was superseded when closing backticks + tail JSON arrived -> false (suppressed).
+    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", partialCode, 0), false);
+    assert.equal(matchesFenceOccurrence(closedWithTrailingProse, "suco-ui", partialCode, 0), false);
+
+    // Seamless in-place close where body did not change -> true (transitions without unmount).
+    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, 0), true);
+    assert.equal(matchesFenceOccurrence(closedWithTrailingProse, "suco-ui", finalCode, 0), true);
+
+    // Genuinely broken closed JSON still matches fence 0 -> true (degrades to fallback card normally).
+    assert.equal(matchesFenceOccurrence(brokenClosedSource, "suco-ui", brokenCode, 0), true);
+
+    // Out-of-bounds / negative indices and missing source -> false.
+    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, 1), false);
+    assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, -1), false);
+    assert.equal(matchesFenceOccurrence(undefined, "suco-ui", finalCode, 0), false);
   });
 });
