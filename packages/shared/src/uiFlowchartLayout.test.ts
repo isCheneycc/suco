@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  isValidUiFlowchartLayout,
+  layoutUiFlowchart,
+  UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_WIDTH,
+  UI_FLOWCHART_MAX_EDGES,
+  UI_FLOWCHART_MAX_NODES,
+  type UiFlowEdge,
+  type UiFlowNode,
+} from "./uiFlowchartLayout.ts";
+
+function makeNode(
+  id: string,
+  label: string,
+  extra?: Partial<Pick<UiFlowNode, "subtitle" | "shape" | "tone" | "color">>,
+): UiFlowNode {
+  return {
+    id,
+    label,
+    shape: extra?.shape ?? "rounded",
+    tone: extra?.tone ?? "neutral",
+    ...(extra?.subtitle !== undefined ? { subtitle: extra.subtitle } : {}),
+    ...(extra?.color !== undefined ? { color: extra.color } : {}),
+  };
+}
+
+function assertLayoutValidAndRoundTrips(
+  layout: ReturnType<typeof layoutUiFlowchart>,
+  nodes: readonly UiFlowNode[],
+  edges: readonly UiFlowEdge[],
+) {
+  assert.ok(layout.width > 0 && layout.width <= UI_FLOWCHART_MAX_CANVAS_WIDTH, `width=${layout.width}`);
+  assert.ok(layout.height > 0 && layout.height <= UI_FLOWCHART_MAX_CANVAS_HEIGHT, `height=${layout.height}`);
+  assert.equal(layout.nodes.length, nodes.length);
+  assert.equal(layout.edges.length, edges.length);
+  for (const n of layout.nodes) {
+    assert.ok(n.x >= 0 && n.y >= 0 && n.width > 0 && n.height > 0);
+    assert.ok(n.x + n.width <= layout.width + 0.01, `node ${n.id} exceeds width`);
+    assert.ok(n.y + n.height <= layout.height + 0.01, `node ${n.id} exceeds height`);
+  }
+  for (const e of layout.edges) {
+    assert.ok(e.points.length >= 2);
+    for (const p of e.points) {
+      assert.ok(p.x >= 0 && p.x <= layout.width && p.y >= 0 && p.y <= layout.height);
+    }
+    if (e.labelPoint) {
+      assert.ok(
+        e.labelPoint.x >= 0 && e.labelPoint.x <= layout.width && e.labelPoint.y >= 0 && e.labelPoint.y <= layout.height,
+      );
+    }
+  }
+  const roundTripped = JSON.parse(JSON.stringify(layout)) as unknown;
+  assert.equal(isValidUiFlowchartLayout(roundTripped, nodes, edges), true);
+}
+
+describe("uiFlowchartLayout", () => {
+  test("lays out single-node and linear DAG flowcharts deterministically in TB and LR directions", () => {
+    const single = [makeNode("start", "入口节点", { shape: "pill", tone: "accent" })];
+    const singleTb = layoutUiFlowchart("TB", single, []);
+    const singleTbAgain = layoutUiFlowchart("TB", single, []);
+    assert.deepEqual(singleTb, singleTbAgain);
+    assertLayoutValidAndRoundTrips(singleTb, single, []);
+    assert.equal(singleTb.nodes[0]!.layer, 0);
+    assert.equal(singleTb.nodes[0]!.order, 0);
+
+    const nodes = [
+      makeNode("client", "NSH Client", { subtitle: "QuickJS UI", shape: "rounded", tone: "info" }),
+      makeNode("host", "Agent Host", { subtitle: "Fastify + SQLite", shape: "rect", tone: "accent" }),
+      makeNode("check", "安全校验?", { shape: "diamond", tone: "warning" }),
+      makeNode("render", "GPU 渲染", { shape: "pill", tone: "success" }),
+    ];
+    const edges: UiFlowEdge[] = [
+      { from: "client", to: "host", label: "WS RPC" },
+      { from: "host", to: "check", label: "预编译 IR" },
+      { from: "check", to: "render", label: "通过" },
+    ];
+
+    const tb = layoutUiFlowchart("TB", nodes, edges);
+    assertLayoutValidAndRoundTrips(tb, nodes, edges);
+    const tbById = new Map(tb.nodes.map((n) => [n.id, n]));
+    assert.equal(tbById.get("client")!.layer, 0);
+    assert.equal(tbById.get("host")!.layer, 1);
+    assert.equal(tbById.get("check")!.layer, 2);
+    assert.equal(tbById.get("render")!.layer, 3);
+    assert.ok(tbById.get("client")!.y < tbById.get("host")!.y);
+    assert.ok(tbById.get("host")!.y < tbById.get("check")!.y);
+    assert.ok(tbById.get("check")!.y < tbById.get("render")!.y);
+    assert.ok(tb.edges.every((e) => e.arrowDirection === "down" && !e.isBackEdge && e.labelPoint !== undefined));
+
+    const lr = layoutUiFlowchart("LR", nodes, edges);
+    assertLayoutValidAndRoundTrips(lr, nodes, edges);
+    const lrById = new Map(lr.nodes.map((n) => [n.id, n]));
+    assert.ok(lrById.get("client")!.x < lrById.get("host")!.x);
+    assert.ok(lrById.get("host")!.x < lrById.get("check")!.x);
+    assert.ok(lrById.get("check")!.x < lrById.get("render")!.x);
+    assert.ok(lr.edges.every((e) => e.arrowDirection === "right" && !e.isBackEdge && e.labelPoint !== undefined));
+  });
+
+  test("safely detects and routes cycles (2-node loop, 3-node sourceless cycle, and self-loop) without hanging", () => {
+    const loopNodes = [
+      makeNode("plan", "规划"),
+      makeNode("exec", "执行"),
+      makeNode("verify", "验证", { shape: "diamond" }),
+    ];
+    const loopEdges: UiFlowEdge[] = [
+      { from: "plan", to: "exec" },
+      { from: "exec", to: "verify" },
+      { from: "verify", to: "plan", label: "重试", dashed: true },
+      { from: "exec", to: "exec", label: "自检" },
+    ];
+
+    const tb = layoutUiFlowchart("TB", loopNodes, loopEdges);
+    assertLayoutValidAndRoundTrips(tb, loopNodes, loopEdges);
+    assert.equal(tb.edges[0]!.isBackEdge, false);
+    assert.equal(tb.edges[1]!.isBackEdge, false);
+    assert.equal(tb.edges[2]!.isBackEdge, true);
+    assert.equal(tb.edges[2]!.arrowDirection, "down");
+    assert.ok(tb.edges[2]!.labelPoint !== undefined);
+    assert.equal(tb.edges[3]!.isBackEdge, true);
+    assert.equal(tb.edges[3]!.arrowDirection, "left");
+    assert.ok(tb.edges[3]!.labelPoint !== undefined);
+
+    const lr = layoutUiFlowchart("LR", loopNodes, loopEdges);
+    assertLayoutValidAndRoundTrips(lr, loopNodes, loopEdges);
+    assert.equal(lr.edges[2]!.isBackEdge, true);
+    assert.equal(lr.edges[2]!.arrowDirection, "right");
+    assert.equal(lr.edges[3]!.isBackEdge, true);
+    assert.equal(lr.edges[3]!.arrowDirection, "up");
+
+    // 2-node mutual loop with no in-degree-0 source node.
+    const mutualNodes = [makeNode("a", "A"), makeNode("b", "B")];
+    const mutualEdges: UiFlowEdge[] = [
+      { from: "a", to: "b" },
+      { from: "b", to: "a", label: "回退" },
+    ];
+    const mutual = layoutUiFlowchart("TB", mutualNodes, mutualEdges);
+    assertLayoutValidAndRoundTrips(mutual, mutualNodes, mutualEdges);
+    assert.equal(mutual.edges.filter((e) => e.isBackEdge).length, 1);
+  });
+
+  test("reduces edge crossings via 2-round barycenter ordering and detours skip-layer edges cleanly", () => {
+    // Deliberately list C before D in layer 1 while edges cross: A -> D, B -> C.
+    const nodes = [
+      makeNode("a", "Source A"),
+      makeNode("b", "Source B"),
+      makeNode("c", "Target C"),
+      makeNode("d", "Target D"),
+    ];
+    const edges: UiFlowEdge[] = [
+      { from: "a", to: "d" },
+      { from: "b", to: "c" },
+    ];
+    const layout = layoutUiFlowchart("TB", nodes, edges);
+    assertLayoutValidAndRoundTrips(layout, nodes, edges);
+    const byId = new Map(layout.nodes.map((n) => [n.id, n]));
+    // A (order 0) connects to D, B (order 1) connects to C -> barycenter places D before C (zero crossings).
+    assert.ok(byId.get("a")!.order < byId.get("b")!.order);
+    assert.ok(byId.get("d")!.order < byId.get("c")!.order);
+    assert.ok(byId.get("d")!.x < byId.get("c")!.x);
+
+    // Multi-layer skip edge A -> C over blocking node B detours cleanly via outer corridor (6 points).
+    const skipNodes = [makeNode("a", "Step 1"), makeNode("b", "Step 2"), makeNode("c", "Step 3")];
+    const skipEdges: UiFlowEdge[] = [
+      { from: "a", to: "b" },
+      { from: "b", to: "c" },
+      { from: "a", to: "c", label: "快路径" },
+    ];
+    const skipLayout = layoutUiFlowchart("TB", skipNodes, skipEdges);
+    assertLayoutValidAndRoundTrips(skipLayout, skipNodes, skipEdges);
+    assert.equal(skipLayout.edges[2]!.isBackEdge, false);
+    assert.ok(skipLayout.edges[2]!.points.length >= 4);
+    assert.ok(skipLayout.edges[2]!.labelPoint !== undefined);
+  });
+
+  test("strictly bounds canvas dimensions <= 1120x760 on max-scale 24-node chains, wide fan-outs, and 48-edge graphs", () => {
+    const chainNodes = Array.from({ length: UI_FLOWCHART_MAX_NODES }, (_, i) =>
+      makeNode(`n${i}`, `阶段节点 ${i + 1}`, { subtitle: `详细说明子标题 ${i + 1}` }),
+    );
+    const chainEdges: UiFlowEdge[] = Array.from({ length: UI_FLOWCHART_MAX_NODES - 1 }, (_, i) => ({
+      from: `n${i}`,
+      to: `n${i + 1}`,
+      label: `e${i}`,
+    }));
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("TB", chainNodes, chainEdges), chainNodes, chainEdges);
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("LR", chainNodes, chainEdges), chainNodes, chainEdges);
+
+    // 24-node wide single layer (no edges)
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("TB", chainNodes, []), chainNodes, []);
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("LR", chainNodes, []), chainNodes, []);
+
+    // 24 nodes + 48 edges including back-edges and fan-out/fan-in
+    const denseEdges: UiFlowEdge[] = [];
+    for (let i = 0; i < UI_FLOWCHART_MAX_NODES - 1 && denseEdges.length < UI_FLOWCHART_MAX_EDGES; i++) {
+      denseEdges.push({ from: `n${i}`, to: `n${i + 1}`, label: `f${i}` });
+    }
+    for (let i = 0; denseEdges.length < UI_FLOWCHART_MAX_EDGES; i++) {
+      const from = `n${(i * 3 + 5) % UI_FLOWCHART_MAX_NODES}`;
+      const to = `n${(i * 2) % UI_FLOWCHART_MAX_NODES}`;
+      denseEdges.push({ from, to, label: `x${i}`, dashed: i % 2 === 0 });
+    }
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("TB", chainNodes, denseEdges), chainNodes, denseEdges);
+    assertLayoutValidAndRoundTrips(layoutUiFlowchart("LR", chainNodes, denseEdges), chainNodes, denseEdges);
+  });
+
+  test("isValidUiFlowchartLayout rejects oversized canvases, non-finite coordinates, mismatched graphs, and forged fields", () => {
+    const nodes = [makeNode("a", "Start"), makeNode("b", "End")];
+    const edges: UiFlowEdge[] = [{ from: "a", to: "b", label: "next" }];
+    const valid = layoutUiFlowchart("TB", nodes, edges);
+    assert.equal(isValidUiFlowchartLayout(valid, nodes, edges), true);
+
+    assert.equal(isValidUiFlowchartLayout({ ...valid, width: UI_FLOWCHART_MAX_CANVAS_WIDTH + 1 }, nodes, edges), false);
+    assert.equal(
+      isValidUiFlowchartLayout({ ...valid, height: UI_FLOWCHART_MAX_CANVAS_HEIGHT + 1 }, nodes, edges),
+      false,
+    );
+    assert.equal(isValidUiFlowchartLayout({ ...valid, width: Number.NaN }, nodes, edges), false);
+    assert.equal(isValidUiFlowchartLayout({ ...valid, extra: 1 }, nodes, edges), false);
+
+    // Out-of-bounds node rect
+    assert.equal(
+      isValidUiFlowchartLayout(
+        {
+          ...valid,
+          nodes: [{ ...valid.nodes[0]!, x: valid.width }, valid.nodes[1]!],
+        },
+        nodes,
+        edges,
+      ),
+      false,
+    );
+
+    // Forged edge point outside canvas
+    assert.equal(
+      isValidUiFlowchartLayout(
+        {
+          ...valid,
+          edges: [
+            {
+              ...valid.edges[0]!,
+              points: [
+                { x: 0, y: 0 },
+                { x: valid.width + 5, y: 10 },
+              ],
+            },
+          ],
+        },
+        nodes,
+        edges,
+      ),
+      false,
+    );
+
+    // Bad arrowDirection
+    assert.equal(
+      isValidUiFlowchartLayout(
+        {
+          ...valid,
+          edges: [{ ...valid.edges[0]!, arrowDirection: "diagonal" }],
+        },
+        nodes,
+        edges,
+      ),
+      false,
+    );
+
+    // Mismatched node count
+    assert.equal(isValidUiFlowchartLayout({ ...valid, nodes: [valid.nodes[0]!] }, nodes, edges), false);
+  });
+
+  test("Stage 2.1b (S2): back-edges, skip-edges, and multiple self-loops never cut through unrelated node interiors or share gutter lanes", () => {
+    const EPS = 0.5;
+    const segmentHitsRectInterior = (
+      p1: { readonly x: number; readonly y: number },
+      p2: { readonly x: number; readonly y: number },
+      rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+    ): boolean => {
+      const rx1 = rect.x + EPS;
+      const rx2 = rect.x + rect.width - EPS;
+      const ry1 = rect.y + EPS;
+      const ry2 = rect.y + rect.height - EPS;
+      if (rx1 >= rx2 || ry1 >= ry2) return false;
+
+      if (Math.abs(p1.y - p2.y) < 1e-6) {
+        // Horizontal segment
+        if (p1.y <= ry1 || p1.y >= ry2) return false;
+        const sx1 = Math.min(p1.x, p2.x);
+        const sx2 = Math.max(p1.x, p2.x);
+        return sx2 > rx1 && sx1 < rx2;
+      }
+      if (Math.abs(p1.x - p2.x) < 1e-6) {
+        // Vertical segment
+        if (p1.x <= rx1 || p1.x >= rx2) return false;
+        const sy1 = Math.min(p1.y, p2.y);
+        const sy2 = Math.max(p1.y, p2.y);
+        return sy2 > ry1 && sy1 < ry2;
+      }
+      return false;
+    };
+
+    const assertNoUnrelatedInteriorCrossings = (layout: ReturnType<typeof layoutUiFlowchart>, label: string) => {
+      for (const edge of layout.edges) {
+        for (let i = 0; i < edge.points.length - 1; i++) {
+          const p1 = edge.points[i]!;
+          const p2 = edge.points[i + 1]!;
+          for (const node of layout.nodes) {
+            if (node.id === edge.from || node.id === edge.to) continue;
+            assert.equal(
+              segmentHitsRectInterior(p1, p2, node),
+              false,
+              `${label}: edge ${edge.from}->${edge.to} seg #${i} (${p1.x},${p1.y})->(${p2.x},${p2.y}) intersects unrelated node ${node.id}`,
+            );
+          }
+        }
+      }
+    };
+
+    // 1. A -> B, A -> C, B -> A (TB and LR): back-edge B -> A steps into inter-layer gap and never crosses C!
+    const branchNodes = [makeNode("a", "Router"), makeNode("b", "Worker B"), makeNode("c", "Sibling C")];
+    const branchEdges: UiFlowEdge[] = [
+      { from: "a", to: "b" },
+      { from: "a", to: "c" },
+      { from: "b", to: "a", label: "retry", dashed: true },
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const layout = layoutUiFlowchart(dir, branchNodes, branchEdges);
+      assertLayoutValidAndRoundTrips(layout, branchNodes, branchEdges);
+      assertNoUnrelatedInteriorCrossings(layout, `branch-${dir}`);
+      assert.equal(layout.edges[2]!.isBackEdge, true);
+      assert.equal(layout.edges[2]!.points.length, 6);
+    }
+
+    // 2. Multiple self-loops on B alongside sibling C (TB and LR): zero intrusion into C + distinct polylines & labelPoints!
+    const loopNodes = [makeNode("a", "Start"), makeNode("b", "Retryable"), makeNode("c", "Adjacent C")];
+    const loopEdges: UiFlowEdge[] = [
+      { from: "a", to: "b" },
+      { from: "a", to: "c" },
+      { from: "b", to: "b", label: "poll" },
+      { from: "b", to: "b", label: "backoff" },
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const layout = layoutUiFlowchart(dir, loopNodes, loopEdges);
+      assertLayoutValidAndRoundTrips(layout, loopNodes, loopEdges);
+      assertNoUnrelatedInteriorCrossings(layout, `multi-selfloop-${dir}`);
+      const s1 = layout.edges[2]!;
+      const s2 = layout.edges[3]!;
+      assert.notDeepEqual(s1.points, s2.points, `${dir} multiple self-loops must have distinct polylines`);
+      assert.ok(s1.labelPoint && s2.labelPoint);
+      assert.notDeepEqual(s1.labelPoint, s2.labelPoint, `${dir} multiple self-loops must have distinct labelPoints`);
+    }
+
+    // 3. Combined skip-layer edge + back-edge (A -> B -> C, A -> C, C -> A): distinct outer gutter coordinates & 0 crossings!
+    const comboNodes = [makeNode("a", "Ingress"), makeNode("b", "Middle"), makeNode("c", "Sink")];
+    const comboEdges: UiFlowEdge[] = [
+      { from: "a", to: "b" },
+      { from: "b", to: "c" },
+      { from: "a", to: "c", label: "skip" },
+      { from: "c", to: "a", label: "loop", dashed: true },
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const layout = layoutUiFlowchart(dir, comboNodes, comboEdges);
+      assertLayoutValidAndRoundTrips(layout, comboNodes, comboEdges);
+      assertNoUnrelatedInteriorCrossings(layout, `combo-${dir}`);
+      const skipEdge = layout.edges[2]!;
+      const backEdge = layout.edges[3]!;
+      assert.equal(skipEdge.points.length, 6);
+      assert.equal(backEdge.points.length, 6);
+      // Outer corridor segments are points[2] -> points[3]: must use strictly distinct outer coordinates!
+      if (dir === "TB") {
+        assert.notEqual(skipEdge.points[2]!.x, backEdge.points[2]!.x);
+      } else {
+        assert.notEqual(skipEdge.points[2]!.y, backEdge.points[2]!.y);
+      }
+    }
+  });
+});

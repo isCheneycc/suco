@@ -775,3 +775,176 @@ test("M13: markdown export appends fallbackText for assistant_message.blocks inc
   assert.ok(md.includes("## Codex gpt-6.3-astra\n\n正文摘要\n\n内存基线：59 MB\n\n未知块降级文本"));
   assert.ok(md.includes("## Codex gpt-6.3-astra\n\n纯结构化块摘要"));
 });
+
+test("Stage 2.1: markdown export preserves flowchart/new-node fences and falls back to compiled searchText for empty-fallbackText suco.ui blocks", () => {
+  const at = Date.UTC(2026, 11, 23, 2, 0);
+  const thread = Thread.parse({
+    id: "t-stage2-md",
+    rootThreadId: "t-stage2-md",
+    workspaceId: "w1",
+    workspaceVersion: 1,
+    projectId: null,
+    parentThreadId: null,
+    origin: "user",
+    depth: 0,
+    title: "Stage 2 Export",
+    model: { provider: "codex", model: "gpt-6.3-astra", effort: null, speed: null, ultracode: false },
+    permissionMode: "ask",
+    groupId: null,
+    pinnedAt: null,
+    promotedAt: null,
+    archivedAt: null,
+    contextClearPending: false,
+    parentSummaryAfter: null,
+    parentSummaryThrough: null,
+    createdAt: at,
+    updatedAt: at,
+  });
+  const turn = {
+    id: "turn-s2",
+    threadId: "t-stage2-md",
+    workspaceId: "w1",
+    workspaceVersion: 1,
+    ordinal: 1,
+    status: "completed" as const,
+    requestedBy: "user" as const,
+    model: thread.model,
+    freshContext: false,
+    undoneAt: null,
+    handoff: null,
+    checklist: null,
+    taskId: null,
+    generation: null,
+    guest: null,
+    nativeTurnId: null,
+    interruptRequestedAt: null,
+    error: null,
+    usage: null,
+    createdAt: at,
+    startedAt: at,
+    completedAt: at,
+  };
+  const md = renderConversation({
+    thread,
+    project: undefined,
+    parent: undefined,
+    turns: [turn],
+    items: [
+      {
+        id: "i-flow-block",
+        threadId: "t-stage2-md",
+        turnId: "turn-s2",
+        ordinal: 1,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "",
+        blocks: [
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: {
+              root: {
+                type: "flowchart",
+                title: "导出流程图",
+                direction: "TB",
+                nodes: [
+                  { id: "a", label: "请求接入" },
+                  { id: "b", label: "状态投影" },
+                ],
+                edges: [{ from: "a", to: "b", label: "事件流" }],
+              },
+            },
+            fallbackText: "",
+          },
+        ],
+      },
+    ],
+    tasks: [],
+  });
+  assert.ok(md.includes("导出流程图"));
+  assert.ok(md.includes("请求接入"));
+  assert.ok(md.includes("事件流"));
+
+  // Stage 2.1b (M5): pure progress / arc blocks with empty fallbackText export default percentage,
+  // decorative-only blocks and resources-only assistant messages are never silently dropped.
+  const md2 = renderConversation({
+    thread,
+    project: undefined,
+    parent: undefined,
+    turns: [turn],
+    items: [
+      {
+        id: "i-progress-only",
+        threadId: "t-stage2-md",
+        turnId: "turn-s2",
+        ordinal: 1,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "",
+        blocks: [
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: { root: { type: "progress", value: 65, max: 100 } },
+            fallbackText: "",
+          },
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: { root: { type: "chart", kind: "arc", value: 72, max: 100 } },
+            fallbackText: "",
+          },
+        ],
+      },
+      {
+        id: "i-box-only",
+        threadId: "t-stage2-md",
+        turnId: "turn-s2",
+        ordinal: 2,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "",
+        blocks: [
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: { root: { type: "box", style: { background: "#e76b35", height: 40 }, children: [] } },
+            fallbackText: "",
+          },
+        ],
+      },
+      {
+        id: "i-resource-only",
+        threadId: "t-stage2-md",
+        turnId: "turn-s2",
+        ordinal: 3,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: "",
+        resources: [
+          {
+            kind: "artifact_revision",
+            environmentId: "local",
+            mime: "image/png",
+            size: 128,
+            artifactId: "11111111-1111-4111-8111-111111111111",
+            revisionId: "22222222-2222-4222-8222-222222222222",
+            manifestId: "33333333-3333-4333-8333-333333333333",
+            entryPath: "chart.png",
+            title: "chart.png",
+            artifactKind: "image",
+          },
+        ],
+      },
+    ],
+    tasks: [],
+  });
+  assert.ok(md2.includes("65%"));
+  assert.ok(md2.includes("72%"));
+  assert.ok(md2.includes("[suco.ui v1]"));
+  assert.ok(md2.includes("suco://"));
+});

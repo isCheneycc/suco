@@ -4,31 +4,48 @@ import {
   checkUiChartPlotable,
   compileUiBlock,
   compileUiTemplate,
+  computeUiPercent,
   countUiChartSeriesPoints,
   estimateCompiledUiBlockBytes,
   estimateUiBlockBytes,
+  evaluateUiButtonUpdates,
   evaluateUiCondition,
   evaluateUiDocumentRender,
   evaluateUiDocumentScope,
+  evaluateUiSnapshotCondition,
   evaluateUiTemplate,
   extractUiBlockSearchText,
   filterUiChartData,
   fingerprintUiBlockEnvelope,
   fingerprintUiFenceBody,
+  formatUiButtonSubmitMessage,
+  formatUiDefaultPercent,
   interpolateUiTemplate,
   isSafeChartNumber,
+  isUiColorToken,
   isValidPrecompiledUiEntry,
+  isValidUiBackgroundValue,
+  isValidUiColorValue,
   MAX_MARKDOWN_CONTAINER_DEPTH,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
   precompileAssistantUiBlocks,
   projectAssistantSearchText,
+  resolveUiColorSpec,
+  resolveUiNumericValue,
   scanMarkdownFences,
   snapSliderValue,
+  type UiButtonNode,
+  type UiChartNode,
+  type UiFlowchartNode,
+  type UiProgressNode,
   UI_BLOCK_CHART_MAX_ABS,
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_CHART_POINTS,
   UI_BLOCK_MAX_CHART_SERIES,
   UI_BLOCK_MAX_COMPUTED_KEYS,
   UI_BLOCK_MAX_DEPTH,
+  UI_BLOCK_MAX_FLOWCHARTS,
   UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
   UI_BLOCK_MAX_NODES,
@@ -39,13 +56,25 @@ import {
   UI_BLOCK_MAX_TABLE_ROWS,
   UI_BLOCK_MAX_TEMPLATE_PARTS,
   UI_BLOCK_MAX_TOTAL_CHART_POINTS,
+  UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES,
+  UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES,
   UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS,
   UI_BLOCK_MAX_TOTAL_TABLE_CELLS,
   UI_BLOCK_SLIDER_MAX_ABS,
   UI_BLOCK_SLIDER_MAX_STEPS,
+  UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
 } from "./uiBlockCompiler.ts";
 
 const makeChartPoints = (n: number) => Array.from({ length: n }, (_, i) => ({ x: `p${i}`, y: i }));
+
+const makeSmallFlow = (prefix: string, nCount = 2, eCount = 1) => ({
+  type: "flowchart",
+  nodes: Array.from({ length: nCount }, (_, i) => ({ id: `${prefix}${i}`, label: `N${i}` })),
+  edges: Array.from({ length: eCount }, (_, i) => ({
+    from: `${prefix}${i % nCount}`,
+    to: `${prefix}${(i + 1) % nCount}`,
+  })),
+});
 
 const makeUiFence = (n: number) =>
   [
@@ -1393,9 +1422,9 @@ describe("uiBlockCompiler", () => {
     assert.equal(snap.budgetExceeded, true);
     assert.equal(snap.conditions.size, 24);
 
-    // Earlier conditions evaluated before budget ran out are true; later exhausted conditions degrade to false.
+    // Earlier conditions evaluated before budget ran out are true; later exhausted conditions degrade to null (M1).
     assert.equal(snap.conditions.get("sum(arr, x => x + 0) > 0"), true);
-    assert.equal(snap.conditions.get("sum(arr, x => x + 23) > 0"), false);
+    assert.equal(snap.conditions.get("sum(arr, x => x + 23) > 0"), null);
 
     // extractUiBlockSearchText reuses snapshot.conditions (does NOT allocate a fresh budget per node).
     assert.equal(heavyDocRes.searchText.includes("CondNode-0"), true);
@@ -1597,6 +1626,1200 @@ describe("uiBlockCompiler", () => {
     assert.equal(
       list33Segs.every((s) => s.kind === "text"),
       true,
+    );
+  });
+
+  test("Stage 2.1: isValidUiColorValue and isValidUiBackgroundValue accept safe tokens/hex/rgb/hsl/gradients and reject CSS injections", () => {
+    const validColors = [
+      "primary",
+      "chart-1",
+      "muted-foreground",
+      "success",
+      "destructive",
+      "transparent",
+      "#fff",
+      "#fffa",
+      "#e76b35",
+      "#e76b35cc",
+      "rgb(255, 128, 0)",
+      "rgba(255, 128, 0, 0.5)",
+      "rgb(100% 50% 0% / 50%)",
+      "hsl(210, 75%, 45%)",
+      "hsla(210deg, 75%, 45%, 0.75)",
+      "hsl(-30deg 80% 50% / 0.25)",
+    ];
+    for (const c of validColors) {
+      assert.equal(isValidUiColorValue(c), true, `expected valid color: ${c}`);
+      assert.equal(isValidUiBackgroundValue(c), true, `expected valid background: ${c}`);
+    }
+    assert.equal(isUiColorToken("primary"), true);
+    assert.equal(isUiColorToken("chart-6"), true);
+    assert.equal(isUiColorToken("transparent"), false);
+    assert.equal(isUiColorToken("#fff"), false);
+
+    const validGradients = [
+      "linear-gradient(90deg, #e76b35, #0271e3)",
+      "linear-gradient(to right, primary, chart-2)",
+      "linear-gradient(to bottom right, rgba(255, 0, 0, 0.5) 0%, hsl(210, 80%, 50%) 50%, #112233 100%)",
+      "linear-gradient(#111, #222, #333, #444, #555)",
+    ];
+    for (const g of validGradients) {
+      assert.equal(isValidUiColorValue(g), false, `gradient must not pass non-gradient color check: ${g}`);
+      assert.equal(isValidUiBackgroundValue(g), true, `expected valid gradient background: ${g}`);
+    }
+
+    const maliciousOrInvalid = [
+      "",
+      "   ",
+      "unknown-token",
+      "red",
+      "#12",
+      "#12345",
+      "#1234567",
+      "#gggggg",
+      "rgb(300, 0, 0)",
+      "rgba(10, 20, 30, 1.5)",
+      "hsl(120, 120%, 50%)",
+      "url(https://evil.example/a.png)",
+      "var(--primary)",
+      "calc(100% - 10px)",
+      "expression(alert(1))",
+      "#fff; position: fixed",
+      '"#fff"',
+      "'#fff'",
+      "#fff\ncolor: red",
+      "linear-gradient(90deg, #111)",
+      "linear-gradient(90deg, #111, #222, #333, #444, #555, #666)",
+      "linear-gradient(90deg, url(https://evil.example), #fff)",
+      "linear-gradient(90deg, #111 120%, #fff)",
+      "linear-gradient(90deg, #111, #222); background: red",
+      "radial-gradient(#111, #222)",
+    ];
+    for (const bad of maliciousOrInvalid) {
+      assert.equal(isValidUiColorValue(bad), false, `must reject color: ${bad}`);
+      assert.equal(isValidUiBackgroundValue(bad), false, `must reject background: ${bad}`);
+    }
+  });
+
+  test("Stage 2.1: compiles all 21 node types + L2 style overrides + 4 extended charts + flowchart with 100% JSON round-trip wire parity", () => {
+    const kitchenSink = {
+      version: 1,
+      title: "Stage 2.1 综合面板 ({{mode}})",
+      fallbackText: "Stage 2.1 综合降级文本",
+      initialState: {
+        hue: 210,
+        sat: 75,
+        duration: 1200,
+        optimized: 420,
+        mode: "balanced",
+        activeTab: "overview",
+        showExtra: true,
+      },
+      computed: {
+        savedPct: "(duration - optimized) / duration * 100",
+        swatchColor: "hsl(hue, sat, 45)",
+      },
+      root: {
+        type: "stack",
+        direction: "vertical",
+        gap: "md",
+        style: { padding: "md", radius: "lg", borderWidth: 1, borderColor: "border" },
+        children: [
+          {
+            type: "grid",
+            columns: 2,
+            gap: "sm",
+            style: { align: "stretch", justify: "between" },
+            children: [
+              {
+                type: "box",
+                style: {
+                  background: { expr: "hsl(hue, sat, 45)" },
+                  borderColor: "hsl({{hue}}, {{sat}}%, 30%)",
+                  borderWidth: 2,
+                  radius: "md",
+                  height: 72,
+                  minHeight: 48,
+                  width: 240,
+                  opacity: 0.95,
+                  padding: "sm",
+                },
+                children: [],
+              },
+              {
+                type: "box",
+                style: {
+                  background: "linear-gradient(135deg, #e76b35 0%, chart-2 100%)",
+                  radius: "xl",
+                  padding: "md",
+                },
+                children: [
+                  {
+                    type: "badge",
+                    label: "实时色块",
+                    tone: "accent",
+                    color: { expr: "swatchColor" },
+                    style: { radius: "full" },
+                  },
+                ],
+              },
+            ],
+          },
+          { type: "divider", label: "核心指标与进度" },
+          {
+            type: "card",
+            title: "性能卡片",
+            style: { background: "card", radius: "md" },
+            children: [
+              {
+                type: "metric",
+                label: "节省比例",
+                value: "{{fixed(savedPct, 1)}}%",
+                tone: "positive",
+                style: { color: "success" },
+              },
+              {
+                type: "progress",
+                label: "优化进度",
+                value: "savedPct",
+                max: 100,
+                valueText: "{{fixed(savedPct, 0)}}%",
+                tone: "positive",
+                color: { expr: "savedPct > 50 ? 'success' : 'warning'" },
+                style: { padding: "sm" },
+              },
+              {
+                type: "text",
+                content: "当前模式：{{mode}}",
+                variant: "muted",
+                style: { color: "muted-foreground" },
+              },
+            ],
+          },
+          {
+            type: "taskList",
+            title: "发布检查清单",
+            items: [
+              { id: "t1", label: "编译共享 IR", status: "done", detail: "21 节点就绪", progress: 100 },
+              { id: "t2", label: "运行 Host 单测", status: "in_progress", progress: 60 },
+              { id: "t3", label: "打包 Verify", status: "pending" },
+            ],
+          },
+          {
+            type: "radioGroup",
+            stateKey: "mode",
+            label: "优化策略",
+            direction: "horizontal",
+            options: [
+              { id: "balanced", label: "均衡模式", description: "兼顾延迟与内存" },
+              { id: "turbo", label: "极速模式", description: "最高吞吐优先" },
+            ],
+          },
+          {
+            type: "stack",
+            direction: "horizontal",
+            gap: "sm",
+            children: [
+              {
+                type: "button",
+                label: "重置默认参数",
+                variant: "secondary",
+                disabledWhen: { expr: "hue === 210 && mode === 'balanced'" },
+                action: {
+                  kind: "set_state",
+                  updates: {
+                    hue: 210,
+                    sat: 75,
+                    mode: "balanced",
+                    optimized: { expr: "round(duration * 0.5)" },
+                  },
+                },
+              },
+              {
+                type: "button",
+                label: "提交配置",
+                variant: "primary",
+                action: {
+                  kind: "submit",
+                  actionId: "apply_stage2",
+                  message: "应用策略 {{mode}}（节省 {{fixed(savedPct, 1)}}%）",
+                  payloadKeys: ["mode", "hue", "savedPct", "mode"],
+                },
+              },
+            ],
+          },
+          {
+            type: "fileRef",
+            path: "packages/shared/src/uiFlowchartLayout.ts",
+            label: "分层自动布局",
+            line: 10,
+            endLine: 45,
+            detail: "纯 TS 确定性布局引擎",
+          },
+          {
+            type: "tabs",
+            stateKey: "activeTab",
+            items: [
+              {
+                id: "overview",
+                label: "图表总览",
+                children: [
+                  {
+                    type: "chart",
+                    kind: "arc",
+                    title: "缓存命中率",
+                    value: { expr: "savedPct" },
+                    max: 100,
+                    valueLabel: "{{fixed(savedPct, 0)}}%",
+                    subtitle: "近 5 分钟",
+                    color: "chart-1",
+                  },
+                  {
+                    type: "chart",
+                    kind: "sankey",
+                    title: "Token 流向",
+                    nodes: [
+                      { id: "prompt", label: "输入 Prompt", color: "chart-1" },
+                      { id: "cache", label: "前缀缓存", color: "success" },
+                      { id: "gen", label: "生成输出", color: "chart-2" },
+                    ],
+                    links: [
+                      { source: "prompt", target: "cache", value: 600 },
+                      { source: "prompt", target: "gen", value: 400 },
+                      { source: "cache", target: "gen", value: 300 },
+                    ],
+                  },
+                  {
+                    type: "chart",
+                    kind: "treemap",
+                    title: "包体积分布",
+                    items: [
+                      { id: "root", label: "Workspace" },
+                      { id: "host", label: "Agent Host", parent: "root", value: 420, color: "chart-1" },
+                      { id: "shared", label: "Shared IR", parent: "root", value: 180, color: "chart-2" },
+                    ],
+                  },
+                  {
+                    type: "chart",
+                    kind: "radar",
+                    title: "多维评估",
+                    xKey: "dim",
+                    series: [
+                      { key: "cur", label: "当前版本", color: "chart-1" },
+                      { key: "base", label: "基线版本", color: "chart-3" },
+                    ],
+                    data: [
+                      { dim: "吞吐", cur: 92, base: 70 },
+                      { dim: "安全", cur: 98, base: 85 },
+                      { dim: "内存", cur: 90, base: 65 },
+                      { dim: "延迟", cur: 88, base: 60 },
+                    ],
+                  },
+                ],
+              },
+              {
+                id: "arch",
+                label: "架构图",
+                children: [
+                  {
+                    type: "flowchart",
+                    title: "GenUI 预编译链路",
+                    direction: "LR",
+                    nodes: [
+                      { id: "llm", label: "Model", shape: "pill", tone: "info" },
+                      { id: "host", label: "Host Compiler", subtitle: "Node 24", shape: "rounded", tone: "accent" },
+                      { id: "guard", label: "Wire Guard", shape: "diamond", tone: "warning" },
+                      { id: "ui", label: "NSH Native UI", shape: "rect", tone: "success", color: "success" },
+                    ],
+                    edges: [
+                      { from: "llm", to: "host", label: "suco-ui" },
+                      { from: "host", to: "guard", label: "precompiledUi" },
+                      { from: "guard", to: "ui", label: "O(1) 消费" },
+                      { from: "guard", to: "host", label: "失败回退", dashed: true },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const pre = precompileAssistantUiBlocks(`\`\`\`suco-ui\n${JSON.stringify(kitchenSink)}\n\`\`\``);
+    assert.equal(pre.length, 1);
+    const entry = pre[0]!;
+    assert.equal(entry.result.ok, true);
+    if (!entry.result.ok) return;
+
+    // 100% JSON round-trip wire validation parity!
+    const roundTripped = JSON.parse(JSON.stringify(entry)) as unknown;
+    assert.equal(isValidPrecompiledUiEntry(roundTripped), true);
+
+    const { doc, searchText, estimatedBytes } = entry.result;
+    assert.ok(estimatedBytes > 2000);
+    assert.equal(estimateCompiledUiBlockBytes(doc), estimatedBytes);
+
+    // Search text includes initially visible nodes (active tab "overview"), excludes inactive tab "arch" and submit message!
+    assert.ok(searchText.includes("Stage 2.1 综合面板 (balanced)"));
+    assert.ok(searchText.includes("实时色块"));
+    assert.ok(searchText.includes("核心指标与进度"));
+    assert.ok(searchText.includes("65.0%"));
+    assert.ok(searchText.includes("发布检查清单"));
+    assert.ok(searchText.includes("编译共享 IR"));
+    assert.ok(searchText.includes("兼顾延迟与内存"));
+    assert.ok(searchText.includes("提交配置"));
+    assert.ok(searchText.includes("packages/shared/src/uiFlowchartLayout.ts"));
+    assert.ok(searchText.includes("Token 流向"));
+    assert.ok(searchText.includes("前缀缓存"));
+    assert.ok(searchText.includes("包体积分布"));
+    assert.ok(searchText.includes("多维评估"));
+    assert.ok(searchText.includes("吞吐"));
+    assert.ok(searchText.includes("架构图")); // Tab bar label is visible
+    assert.equal(searchText.includes("Host Compiler"), false); // Inactive tab child hidden initially
+    assert.equal(searchText.includes("应用策略 balanced"), false); // Button submit template not visible text
+
+    // Unified render snapshot computes scope, conditions (incl. disabledWhen), exprValues (colors & progress/arc), and templates!
+    const snapshot = evaluateUiDocumentRender(doc, doc.initialState);
+    assert.equal(snapshot.budgetExceeded, false);
+    assert.equal(snapshot.conditions.get("hue === 210 && mode === 'balanced'"), true);
+    assert.equal(snapshot.exprValues.get("hsl(hue, sat, 45)"), "hsl(210, 75%, 45%)");
+    assert.equal(snapshot.exprValues.get("savedPct"), 65);
+    assert.equal(snapshot.exprValues.get("savedPct > 50 ? 'success' : 'warning'"), "success");
+
+    // Color & numeric spec resolvers enforce runtime validity.
+    assert.equal(
+      resolveUiColorSpec({ expr: "hsl(hue, sat, 45)", ast: { type: "lit", value: "" } }, snapshot, {
+        allowGradient: true,
+      }),
+      "hsl(210, 75%, 45%)",
+    );
+    assert.equal(resolveUiColorSpec("hsl({{hue}}, {{sat}}%, 30%)", snapshot), "hsl(210, 75%, 30%)");
+    assert.equal(resolveUiNumericValue({ expr: "savedPct", ast: { type: "lit", value: 0 } }, snapshot), 65);
+
+    // Unsafe runtime expression output in resolveUiColorSpec is safely ignored (returns undefined).
+    const evilSnap = {
+      templates: new Map([["{{x}}", "url(https://evil.example)"]]),
+      exprValues: new Map<string, string>([["bad", "#fff; position: fixed"]]),
+    };
+    assert.equal(resolveUiColorSpec("{{x}}", evilSnap, { allowGradient: true }), undefined);
+    assert.equal(
+      resolveUiColorSpec({ expr: "bad", ast: { type: "lit", value: "" } }, evilSnap, { allowGradient: true }),
+      undefined,
+    );
+
+    // Evaluate button set_state and submit helpers directly from compiled nodes.
+    const rootChildren = doc.root.type === "stack" ? doc.root.children : [];
+    const buttonRow = rootChildren[5]!;
+    assert.equal(buttonRow.type, "stack");
+    const resetBtn = buttonRow.children[0] as UiButtonNode;
+    const submitBtn = buttonRow.children[1] as UiButtonNode;
+    assert.deepEqual(evaluateUiButtonUpdates(resetBtn.action, doc, { ...doc.initialState, mode: "turbo", hue: 90 }), {
+      hue: 210,
+      sat: 75,
+      mode: "balanced",
+      optimized: 600,
+    });
+    assert.equal(submitBtn.action.kind, "submit");
+    if (submitBtn.action.kind === "submit") {
+      assert.deepEqual(submitBtn.action.payloadKeys, ["mode", "hue", "savedPct"]); // deduplicated
+      const msg = formatUiButtonSubmitMessage(submitBtn.action, snapshot, doc.initialState);
+      assert.equal(msg, "应用策略 balanced（节省 65.0%）\n\n- mode: balanced\n- hue: 210\n- savedPct: 65");
+    }
+
+    // Arc chart checkUiChartPlotable with snapshot + standalone flowchart searchText extraction.
+    const tabsNode = rootChildren[7]!;
+    assert.equal(tabsNode.type, "tabs");
+    const arcNode = tabsNode.items[0]!.children[0] as UiChartNode;
+    assert.deepEqual(checkUiChartPlotable(arcNode, undefined, snapshot), {
+      plotable: true,
+      arcValue: 65,
+      arcMax: 100,
+    });
+    const flowNode = tabsNode.items[1]!.children[0] as UiFlowchartNode;
+    assert.equal(flowNode.layout.nodes.length, 4);
+    assert.equal(flowNode.layout.edges.length, 4);
+    assert.equal(flowNode.layout.edges[3]!.isBackEdge, true);
+  });
+
+  test("Stage 2.1: enforces strict validation for new nodes, extended charts (DAG/cycles/radar/arc fallback), button computed collision, and shared eval budget", () => {
+    // 1. Arc chart supports data[0][series[0].key] compatibility form and normalizes to canonical `value`.
+    const arcCompat = compileUiBlock({
+      root: {
+        type: "chart",
+        kind: "arc",
+        title: "命中率",
+        data: [{ k: "hit", pct: 84.5 }],
+        series: [{ key: "pct", color: "success" }],
+      },
+    });
+    assert.equal(arcCompat.ok, true);
+    if (arcCompat.ok) {
+      assert.equal(arcCompat.doc.root.type, "chart");
+      if (arcCompat.doc.root.type === "chart" && arcCompat.doc.root.kind === "arc") {
+        assert.equal(arcCompat.doc.root.value, 84.5);
+        assert.equal(arcCompat.doc.root.max, 100);
+        assert.equal(arcCompat.doc.root.color, "success");
+      }
+      assert.equal(
+        isValidPrecompiledUiEntry(
+          JSON.parse(JSON.stringify({ source: "fence", index: 0, rawHash: "f:1:0000000100000001", result: arcCompat })),
+        ),
+        true,
+      );
+    }
+
+    // 2. Progress supports numeric, `{ expr }`, bare expr string, and `{{expr}}` string.
+    for (const valInput of [42, { expr: "a * 2" }, "a * 2", "{{ a * 2 }}"]) {
+      const pRes = compileUiBlock({
+        initialState: { a: 21 },
+        root: { type: "progress", label: "进度", value: valInput, max: 100 },
+      });
+      assert.equal(pRes.ok, true, `progress value input should compile: ${JSON.stringify(valInput)}`);
+      if (pRes.ok) {
+        const snap = evaluateUiDocumentRender(pRes.doc, pRes.doc.initialState);
+        assert.equal(resolveUiNumericValue((pRes.doc.root as UiProgressNode).value, snap), 42);
+      }
+    }
+
+    // 3. Sankey MUST reject self-loops, 2-node cycles, 3-node cycles, and disconnected cycles in compile + checkUiChartPlotable.
+    const cyclicSankeys = [
+      {
+        nodes: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B" },
+        ],
+        links: [{ source: "a", target: "a", value: 10 }],
+      },
+      {
+        nodes: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B" },
+        ],
+        links: [
+          { source: "a", target: "b", value: 10 },
+          { source: "b", target: "a", value: 5 },
+        ],
+      },
+      {
+        nodes: [
+          { id: "a", label: "A" },
+          { id: "b", label: "B" },
+          { id: "c", label: "C" },
+          { id: "d", label: "D" },
+        ],
+        links: [
+          { source: "a", target: "b", value: 10 },
+          { source: "c", target: "d", value: 5 },
+          { source: "d", target: "c", value: 5 },
+        ],
+      },
+    ];
+    for (const s of cyclicSankeys) {
+      const res = compileUiBlock({ root: { type: "chart", kind: "sankey", ...s } });
+      assert.equal(res.ok, false);
+      assert.deepEqual(checkUiChartPlotable({ kind: "sankey", ...s }), { plotable: false, reason: "cyclic" });
+    }
+
+    // 4. Treemap rejects self-parent, parent cycle, dangling parent, and zero positive leaves.
+    assert.equal(
+      compileUiBlock({
+        root: { type: "chart", kind: "treemap", items: [{ id: "a", label: "A", parent: "a", value: 10 }] },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "treemap",
+          items: [
+            { id: "a", label: "A", parent: "b", value: 10 },
+            { id: "b", label: "B", parent: "a", value: 10 },
+          ],
+        },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "treemap",
+          items: [{ id: "a", label: "A", parent: "missing", value: 10 }],
+        },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "treemap",
+          items: [
+            { id: "root", label: "Root", value: 50 },
+            { id: "leaf", label: "NoValLeaf", parent: "root" },
+          ],
+        },
+      }).ok,
+      false,
+    );
+    assert.deepEqual(
+      checkUiChartPlotable({
+        kind: "treemap",
+        items: [
+          { id: "a", label: "A", parent: "b", value: 10 },
+          { id: "b", label: "B", parent: "a", value: 10 },
+        ],
+      }),
+      { plotable: false, reason: "cyclic" },
+    );
+
+    // 5. Radar rejects <3 rows, >12 rows, >4 series, negative values, and all-zero plotability.
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "radar",
+          xKey: "dim",
+          series: [{ key: "v" }],
+          data: [
+            { dim: "A", v: 10 },
+            { dim: "B", v: 20 },
+          ],
+        },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "radar",
+          xKey: "dim",
+          series: [{ key: "v" }],
+          data: [
+            { dim: "A", v: -1 },
+            { dim: "B", v: 20 },
+            { dim: "C", v: 30 },
+          ],
+        },
+      }).ok,
+      false,
+    );
+    assert.deepEqual(
+      checkUiChartPlotable({ kind: "radar", series: [{ key: "v" }] }, [
+        { dim: "A", v: 0 },
+        { dim: "B", v: 0 },
+        { dim: "C", v: 0 },
+      ]),
+      { plotable: false, reason: "non_positive_total" },
+    );
+
+    // 6. Button `set_state` rejects key collisions with `computed`, >8 keys, invalid fileRef control chars & endLine < line.
+    assert.equal(
+      compileUiBlock({
+        initialState: { x: 1 },
+        computed: { doubled: "x * 2" },
+        root: {
+          type: "button",
+          label: "Bad",
+          action: { kind: "set_state", updates: { doubled: 99 } },
+        },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: { type: "fileRef", path: "src/app.ts\u0000evil" },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: { type: "fileRef", path: "src/app.ts", line: 20, endLine: 10 },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: { type: "fileRef", path: "src/app.ts", endLine: 10 },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "box",
+          style: { background: "url(https://evil.example){{" },
+        },
+      }).ok,
+      false,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "box",
+          style: { width: 1201 },
+        },
+      }).ok,
+      false,
+    );
+
+    // 7. evaluateUiButtonUpdates clamps slider bounds, filters invalid radioGroup IDs, and aborts atomically on budget exhaustion.
+    const sliderDoc = compileUiBlock({
+      initialState: { cores: 4, tier: "a" },
+      root: {
+        type: "stack",
+        children: [
+          { type: "slider", stateKey: "cores", label: "核数", min: 1, max: 16, step: 2 },
+          {
+            type: "radioGroup",
+            stateKey: "tier",
+            options: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+          },
+          {
+            type: "button",
+            label: "调整",
+            action: {
+              kind: "set_state",
+              updates: {
+                cores: { expr: "cores + 100" },
+                tier: "invalid_option",
+              },
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(sliderDoc.ok, true);
+    if (sliderDoc.ok) {
+      const btn = (sliderDoc.doc.root as { children: readonly UiButtonNode[] }).children[2]!;
+      // cores clamps to slider max (16); invalid radioGroup option "invalid_option" is dropped!
+      assert.deepEqual(evaluateUiButtonUpdates(btn.action, sliderDoc.doc, sliderDoc.doc.initialState), { cores: 16 });
+    }
+
+    // 8. Shared UiEvalBudget across computed -> disabledWhen -> exprValues (progress/style) -> templates (submit.message).
+    const arr40 = `[${Array.from({ length: 40 }, (_, i) => i).join(",")}]`;
+    const heavyExpr = `${arr40}.map(x => x + 1).map(x => x + 1).map(x => x + 1).length`;
+    const budgetDoc = compileUiBlock({
+      initialState: { x: 1 },
+      computed: Object.fromEntries(Array.from({ length: 14 }, (_, i) => [`c${i}`, heavyExpr])),
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "box",
+            style: { background: { expr: "hsl(x * 10, 80, 50)" } },
+            children: [],
+          },
+          {
+            type: "progress",
+            value: { expr: "c0 + 10" },
+            max: 100,
+          },
+          {
+            type: "button",
+            label: "发送",
+            disabledWhen: { expr: "x > 0" },
+            action: { kind: "submit", actionId: "go", message: "结果={{c0}}" },
+          },
+        ],
+      },
+    });
+    assert.equal(budgetDoc.ok, true);
+    if (budgetDoc.ok) {
+      const snap = evaluateUiDocumentRender(budgetDoc.doc, budgetDoc.doc.initialState);
+      assert.equal(snap.budgetExceeded, true);
+      // Once computed exhausts shared 4,000-step budget, subsequent disabledWhen becomes null (fail-closed disabled),
+      // while exprValues and templates degrade cleanly (M1).
+      assert.equal(snap.conditions.get("x > 0"), null);
+      const btnNode = (budgetDoc.doc.root as { children: readonly UiButtonNode[] }).children[2]!;
+      assert.equal(evaluateUiSnapshotCondition(btnNode.disabledWhen, snap, "visible"), false);
+      assert.equal(evaluateUiSnapshotCondition(btnNode.disabledWhen, snap, "disabled"), true);
+      assert.equal(snap.exprValues.get("hsl(x * 10, 80, 50)"), null);
+      assert.equal(snap.exprValues.get("c0 + 10"), null);
+      assert.equal(snap.templates.get("结果={{c0}}"), "");
+    }
+  });
+
+  test("Stage 2.1: isValidPrecompiledUiEntry rejects tampered styles, flowchart bounds, cyclic sankey/treemap, computed button collision, and fileRef NUL", () => {
+    const flowPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: {
+          type: "flowchart",
+          title: "Flow",
+          direction: "TB",
+          nodes: [
+            { id: "a", label: "Start" },
+            { id: "b", label: "End" },
+          ],
+          edges: [{ from: "a", to: "b", label: "go" }],
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(flowPre))), true);
+
+    // Tampered flowchart canvas exceeding 1120x760 must be rejected.
+    const badFlow = JSON.parse(JSON.stringify(flowPre)) as {
+      result: { doc: { root: { layout: { width: number } } } };
+    };
+    badFlow.result.doc.root.layout.width = 1200;
+    assert.equal(isValidPrecompiledUiEntry(badFlow), false);
+
+    // Tampered style with unknown CSS key must be rejected by inbound guard.
+    const styledPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: { type: "box", style: { background: "#fff" }, children: [] },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(styledPre))), true);
+    const badStyle = JSON.parse(JSON.stringify(styledPre)) as {
+      result: { doc: { root: { style: Record<string, unknown> } } };
+    };
+    badStyle.result.doc.root.style.position = "fixed";
+    assert.equal(isValidPrecompiledUiEntry(badStyle), false);
+
+    // Tampered sankey with cycle must be rejected by inbound guard.
+    const sankeyPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: {
+          type: "chart",
+          kind: "sankey",
+          nodes: [
+            { id: "a", label: "A" },
+            { id: "b", label: "B" },
+          ],
+          links: [{ source: "a", target: "b", value: 10 }],
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(sankeyPre))), true);
+    const badSankey = JSON.parse(JSON.stringify(sankeyPre)) as {
+      result: { doc: { root: { links: Array<{ source: string; target: string; value: number }> } } };
+    };
+    badSankey.result.doc.root.links.push({ source: "b", target: "a", value: 5 });
+    assert.equal(isValidPrecompiledUiEntry(badSankey), false);
+
+    // Tampered button update colliding with computed key must be rejected by inbound guard.
+    const btnPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        initialState: { x: 1 },
+        computed: { c: "x + 1" },
+        root: {
+          type: "button",
+          label: "Reset",
+          action: { kind: "set_state", updates: { x: 2 } },
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(btnPre))), true);
+    const badBtn = JSON.parse(JSON.stringify(btnPre)) as {
+      result: { doc: { root: { action: { updates: Record<string, unknown> } } } };
+    };
+    badBtn.result.doc.root.action.updates.c = 99;
+    assert.equal(isValidPrecompiledUiEntry(badBtn), false);
+  });
+
+  test("Stage 2.1b (M1 + M2 + M3 + M5/S6 + M6 + S1 + S4 + S5 + S7): review convergence guardrails and wire parity", () => {
+    // M1: evaluateUiSnapshotCondition distinguishes false vs null (fail-closed disable on eval failure/budget/missing).
+    const errCondDoc = compileUiBlock({
+      initialState: { flag: false },
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "button",
+            label: "EvalFail",
+            disabledWhen: { expr: "[[[[[1]]]]]" },
+            action: { kind: "submit", actionId: "dz", message: "ok" },
+          },
+          {
+            type: "button",
+            label: "NormalFalse",
+            disabledWhen: { expr: "flag" },
+            action: { kind: "submit", actionId: "nf", message: "ok" },
+          },
+        ],
+      },
+    });
+    assert.equal(errCondDoc.ok, true);
+    if (errCondDoc.ok) {
+      const snap = evaluateUiDocumentRender(errCondDoc.doc, errCondDoc.doc.initialState);
+      assert.equal(snap.conditions.get("[[[[[1]]]]]"), null);
+      assert.equal(snap.conditions.get("flag"), false);
+      const btns = (errCondDoc.doc.root as { children: readonly UiButtonNode[] }).children;
+      assert.equal(evaluateUiSnapshotCondition(undefined, snap, "visible"), true);
+      assert.equal(evaluateUiSnapshotCondition(undefined, snap, "disabled"), false);
+      assert.equal(evaluateUiSnapshotCondition(btns[0]!.disabledWhen, snap, "visible"), false);
+      assert.equal(evaluateUiSnapshotCondition(btns[0]!.disabledWhen, snap, "disabled"), true);
+      assert.equal(evaluateUiSnapshotCondition(btns[1]!.disabledWhen, snap, "disabled"), false);
+      assert.equal(
+        evaluateUiSnapshotCondition({ expr: "missing_expr", ast: { type: "lit", value: true } }, snap, "disabled"),
+        true,
+      );
+      assert.equal(
+        evaluateUiSnapshotCondition({ expr: "missing_expr", ast: { type: "lit", value: true } }, snap, "visible"),
+        false,
+      );
+    }
+
+    // M2: fileRef.path rejects C1 control chars (\u0085 NEL, \u009F) in compile & inbound wire guard.
+    assert.equal(compileUiBlock({ root: { type: "fileRef", path: "src/app\u0085.ts" } }).ok, false);
+    assert.equal(compileUiBlock({ root: { type: "fileRef", path: "src/app\u009F.ts" } }).ok, false);
+    const validFilePre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({ root: { type: "fileRef", path: "src/app.ts" } })}\n\`\`\``,
+    )[0]!;
+    const badFilePre = JSON.parse(JSON.stringify(validFilePre)) as { result: { doc: { root: { path: string } } } };
+    badFilePre.result.doc.root.path = "src/app\u0085.ts";
+    assert.equal(isValidPrecompiledUiEntry(badFilePre), false);
+
+    // M3: cumulative effectiveOpacity < 0.05 blocks clickjacking across all 7 interactive nodes & inactive tabs,
+    // while exact 0.2 * 0.25 = 0.05 and decorative opacity: 0 pass cleanly.
+    assert.equal(UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY, 0.05);
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "box",
+          style: { opacity: 0 },
+          children: [
+            { type: "text", content: "Pure decorative" },
+            { type: "badge", label: "Ghost" },
+          ],
+        },
+      }).ok,
+      true,
+    );
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "box",
+          style: { opacity: 0.2 },
+          children: [
+            {
+              type: "stack",
+              style: { opacity: 0.25 },
+              children: [
+                { type: "button", label: "VisibleEdge", action: { kind: "submit", actionId: "ok", message: "hi" } },
+              ],
+            },
+          ],
+        },
+      }).ok,
+      true,
+    );
+    for (const badOpacityDoc of [
+      {
+        root: {
+          type: "box",
+          style: { opacity: 0.1 },
+          children: [
+            {
+              type: "card",
+              style: { opacity: 0.1 },
+              children: [{ type: "button", label: "Hidden", action: { kind: "submit", actionId: "x", message: "x" } }],
+            },
+          ],
+        },
+      },
+      {
+        root: {
+          type: "box",
+          style: { opacity: 0.049 },
+          children: [{ type: "fileRef", path: "src/a.ts" }],
+        },
+      },
+      {
+        // Interactive button inside INACTIVE tab under cumulative 0.5 * 0.05 = 0.025 must still be rejected!
+        root: {
+          type: "box",
+          style: { opacity: 0.5 },
+          children: [
+            {
+              type: "tabs",
+              stateKey: "tab",
+              items: [
+                { id: "t1", label: "Active", children: [{ type: "text", content: "ok" }] },
+                {
+                  id: "t2",
+                  label: "Inactive",
+                  children: [
+                    {
+                      type: "box",
+                      style: { opacity: 0.05 },
+                      children: [{ type: "toggle", stateKey: "flag", label: "Stealth" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ]) {
+      const res = compileUiBlock(badOpacityDoc);
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.equal(res.reason, "invisible_interactive_container");
+    }
+    // Inbound guard also rejects tampered cumulative opacity < 0.05.
+    const okOpacityPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: {
+          type: "box",
+          style: { opacity: 0.5 },
+          children: [
+            {
+              type: "stack",
+              style: { opacity: 0.5 },
+              children: [{ type: "button", label: "Go", action: { kind: "submit", actionId: "go", message: "go" } }],
+            },
+          ],
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(okOpacityPre))), true);
+    const badOpacityPre = JSON.parse(JSON.stringify(okOpacityPre)) as {
+      result: { doc: { root: { style: { opacity: number } } } };
+    };
+    badOpacityPre.result.doc.root.style.opacity = 0.05; // 0.05 * 0.5 = 0.025 < 0.05
+    assert.equal(isValidPrecompiledUiEntry(badOpacityPre), false);
+
+    // M5 + S6: overflow-safe computeUiPercent & formatUiDefaultPercent + default percentage searchText for progress & arc.
+    assert.equal(computeUiPercent(1e308, 1), 100);
+    assert.equal(computeUiPercent(-5, 100), 0);
+    assert.equal(computeUiPercent(0, 100), 0);
+    assert.equal(computeUiPercent(65, 100), 65);
+    assert.equal(computeUiPercent(Number.NaN, 100), 0);
+    assert.equal(formatUiDefaultPercent(65, 100), "65%");
+    assert.equal(formatUiDefaultPercent(1e308, 1), "100%");
+    const defaultPctDoc = compileUiBlock({
+      initialState: { done: 72 },
+      root: {
+        type: "stack",
+        children: [
+          { type: "progress", value: 65, max: 100 },
+          { type: "progress", value: 30, max: 100, valueText: "30/100 项" },
+          { type: "chart", kind: "arc", value: { expr: "done" }, max: 100 },
+        ],
+      },
+    });
+    assert.equal(defaultPctDoc.ok, true);
+    if (defaultPctDoc.ok) {
+      assert.ok(defaultPctDoc.searchText.includes("65%"));
+      assert.ok(defaultPctDoc.searchText.includes("30/100 项"));
+      assert.equal(defaultPctDoc.searchText.includes("30%"), false); // explicit valueText takes precedence
+      assert.ok(defaultPctDoc.searchText.includes("72%"));
+    }
+
+    // M6: button set_state only updates declared initialState keys (including keys bound by later sibling controls).
+    const undeclaredBtn = compileUiBlock({
+      initialState: { known: 1 },
+      root: {
+        type: "button",
+        label: "Bad",
+        action: { kind: "set_state", updates: { phantom: 2 } },
+      },
+    });
+    assert.equal(undeclaredBtn.ok, false);
+    if (!undeclaredBtn.ok) assert.equal(undeclaredBtn.reason, "undeclared_button_state_key");
+
+    // Reset button placed BEFORE slider still compiles because slider binds `cores` into initialState before post-check!
+    const resetBeforeSlider = compileUiBlock({
+      root: {
+        type: "stack",
+        children: [
+          { type: "button", label: "Reset", action: { kind: "set_state", updates: { cores: 4 } } },
+          { type: "slider", stateKey: "cores", label: "核数", min: 1, max: 16, step: 1 },
+        ],
+      },
+    });
+    assert.equal(resetBeforeSlider.ok, true);
+    if (resetBeforeSlider.ok) {
+      // evaluateUiButtonUpdates defensively ignores undeclared keys even if passed manually.
+      assert.deepEqual(
+        evaluateUiButtonUpdates(
+          { kind: "set_state", updates: { cores: 8, phantom: 99 } },
+          resetBeforeSlider.doc,
+          resetBeforeSlider.doc.initialState,
+        ),
+        { cores: 8 },
+      );
+    }
+    // Inbound guard also rejects undeclared button state key.
+    const declaredPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        initialState: { known: 1 },
+        root: { type: "button", label: "Ok", action: { kind: "set_state", updates: { known: 2 } } },
+      })}\n\`\`\``,
+    )[0]!;
+    const badDeclaredPre = JSON.parse(JSON.stringify(declaredPre)) as {
+      result: { doc: { root: { action: { updates: Record<string, unknown> } } } };
+    };
+    badDeclaredPre.result.doc.root.action.updates = { undeclared: 2 };
+    assert.equal(isValidPrecompiledUiEntry(badDeclaredPre), false);
+
+    // S1: shared stateKey selectors require identical option ID sets (order/labels may vary); wire guard checks initialState membership.
+    const sameSetSelectors = compileUiBlock({
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "choice",
+            stateKey: "plan",
+            options: [
+              { id: "a", label: "方案 A" },
+              { id: "b", label: "方案 B" },
+            ],
+          },
+          {
+            type: "radioGroup",
+            stateKey: "plan",
+            options: [
+              { id: "b", label: "Plan Beta" },
+              { id: "a", label: "Plan Alpha" },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(sameSetSelectors.ok, true);
+
+    const conflictingSelectors = compileUiBlock({
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "choice",
+            stateKey: "plan",
+            options: [
+              { id: "a", label: "A" },
+              { id: "b", label: "B" },
+            ],
+          },
+          {
+            type: "radioGroup",
+            stateKey: "plan",
+            options: [
+              { id: "a", label: "A" },
+              { id: "c", label: "C" },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(conflictingSelectors.ok, false);
+    if (!conflictingSelectors.ok) assert.equal(conflictingSelectors.reason, "conflicting_selector_options");
+
+    const selectorPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: {
+          type: "choice",
+          stateKey: "plan",
+          options: [
+            { id: "a", label: "A" },
+            { id: "b", label: "B" },
+          ],
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    const badSelectorState = JSON.parse(JSON.stringify(selectorPre)) as {
+      result: { doc: { initialState: Record<string, unknown> } };
+    };
+    badSelectorState.result.doc.initialState.plan = "outside_set";
+    assert.equal(isValidPrecompiledUiEntry(badSelectorState), false);
+
+    // S4: document-level flowchart budgets (max 2 flowcharts, 32 total nodes, 64 total edges).
+    assert.equal(UI_BLOCK_MAX_FLOWCHARTS, 2);
+    assert.equal(UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES, 32);
+    assert.equal(UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES, 64);
+    assert.equal(
+      compileUiBlock({ root: { type: "stack", children: [makeSmallFlow("a"), makeSmallFlow("b")] } }).ok,
+      true,
+    );
+    const threeFlows = compileUiBlock({
+      root: { type: "stack", children: [makeSmallFlow("a"), makeSmallFlow("b"), makeSmallFlow("c")] },
+    });
+    assert.equal(threeFlows.ok, false);
+    if (!threeFlows.ok) assert.equal(threeFlows.reason, "max_flowcharts_exceeded");
+
+    const tooManyFlowNodes = compileUiBlock({
+      root: { type: "stack", children: [makeSmallFlow("a", 17, 1), makeSmallFlow("b", 16, 1)] },
+    });
+    assert.equal(tooManyFlowNodes.ok, false);
+    if (!tooManyFlowNodes.ok) assert.equal(tooManyFlowNodes.reason, "max_total_flowchart_nodes_exceeded");
+
+    const tooManyFlowEdges = compileUiBlock({
+      root: { type: "stack", children: [makeSmallFlow("a", 10, 33), makeSmallFlow("b", 10, 32)] },
+    });
+    assert.equal(tooManyFlowEdges.ok, false);
+    if (!tooManyFlowEdges.ok) assert.equal(tooManyFlowEdges.reason, "max_total_flowchart_edges_exceeded");
+
+    // S5: gradient directions and angle units normalize to lowercase; wire guard enforces canonical normalization.
+    assert.equal(
+      normalizeUiBackgroundValue("LINEAR-GRADIENT(TO   BOTTOM   RIGHT, #e76b35 0%, RGB(2, 113, 227) 100%)"),
+      "linear-gradient(to bottom right, #e76b35 0%, rgb(2, 113, 227) 100%)",
+    );
+    assert.equal(
+      normalizeUiBackgroundValue("linear-gradient(45DEG, HSL(210DEG, 75%, 45%), primary)"),
+      "linear-gradient(45deg, hsl(210deg, 75%, 45%), primary)",
+    );
+    assert.equal(normalizeUiColorValue("HSL(180DEG, 50%, 40%)"), "hsl(180deg, 50%, 40%)");
+    const gradPre = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${JSON.stringify({
+        root: {
+          type: "box",
+          style: { background: "LINEAR-GRADIENT(TO RIGHT, #111, #222)" },
+          children: [],
+        },
+      })}\n\`\`\``,
+    )[0]!;
+    assert.equal(gradPre.result.ok, true);
+    if (gradPre.result.ok && gradPre.result.doc.root.type === "box") {
+      assert.equal(gradPre.result.doc.root.style?.background, "linear-gradient(to right, #111, #222)");
+    }
+    assert.equal(isValidPrecompiledUiEntry(JSON.parse(JSON.stringify(gradPre))), true);
+    // Tampering back to uppercase fails wire guard; resolveUiColorSpec also normalizes dynamic templates!
+    const badGradPre = JSON.parse(JSON.stringify(gradPre)) as {
+      result: { doc: { root: { style: { background: string } } } };
+    };
+    badGradPre.result.doc.root.style.background = "linear-gradient(TO RIGHT, #111, #222)";
+    assert.equal(isValidPrecompiledUiEntry(badGradPre), false);
+    assert.equal(
+      resolveUiColorSpec(
+        "linear-gradient({{dir}}, #111, #222)",
+        {
+          templates: new Map([["linear-gradient({{dir}}, #111, #222)", "linear-gradient(45DEG, #111, #222)"]]),
+          exprValues: new Map(),
+        },
+        { allowGradient: true },
+      ),
+      "linear-gradient(45deg, #111, #222)",
+    );
+
+    // S7: radar validates >= 3 valid non-negative points per series individually (never treats missing keys as 0).
+    const sparseRadarRows: readonly Readonly<Record<string, string | number>>[] = [
+      { dim: "吞吐", a: 90, b: 80 },
+      { dim: "延迟", a: 85, b: 70 },
+      { dim: "内存", a: 88 }, // series `b` only has 2 points!
+    ];
+    assert.deepEqual(checkUiChartPlotable({ kind: "radar", series: [{ key: "a" }, { key: "b" }] }, sparseRadarRows), {
+      plotable: false,
+      reason: "insufficient_points",
+    });
+    assert.equal(
+      compileUiBlock({
+        root: {
+          type: "chart",
+          kind: "radar",
+          xKey: "dim",
+          series: [{ key: "a" }, { key: "b" }],
+          data: sparseRadarRows,
+        },
+      }).ok,
+      false,
     );
   });
 });

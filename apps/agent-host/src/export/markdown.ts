@@ -1,9 +1,12 @@
 import {
+  type ContentBlockEnvelope,
   HOST_TURN_ERROR_CODES,
   parseHostTurnError,
   formatAssetUri,
   resourceName,
   resourceVersion,
+  UI_BLOCK_TYPE,
+  UI_BLOCK_VERSION,
   type ExportLocale,
   type Item,
   type Project,
@@ -16,6 +19,7 @@ import {
   type Turn,
   type UserInputQuestion,
 } from "@suco/protocol";
+import { compileUiBlock } from "@suco/shared";
 import type { ResourceStore } from "../resources/store.ts";
 // "Export all conversations as Markdown": one file per conversation, with its messages, tool calls in
 // brief, and its delegations (what was handed to whom, and what came back). Pure rendering, plus the writer.
@@ -208,6 +212,16 @@ export interface ConversationRecord {
 
 const time = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
 
+function blockExportText(block: ContentBlockEnvelope): string {
+  const explicit = block.fallbackText.trim();
+  if (explicit !== "") return explicit;
+  if (block.type === UI_BLOCK_TYPE && block.version === UI_BLOCK_VERSION) {
+    const compiled = compileUiBlock(block);
+    return (compiled.ok ? compiled.searchText : compiled.fallbackText).trim();
+  }
+  return "";
+}
+
 /** A conversation as Markdown. */
 export function renderConversation(r: ConversationRecord): string {
   const s = exportStrings(r.locale);
@@ -238,11 +252,16 @@ export function renderConversation(r: ConversationRecord): string {
         break;
       }
       case "assistant_message": {
-        const blockFallbacks = (item.blocks ?? []).map((b) => b.fallbackText.trim()).filter((t) => t !== "");
-        if (item.text.trim() || blockFallbacks.length > 0) {
+        const blockFallbacks = (item.blocks ?? []).map(blockExportText).filter((t) => t !== "");
+        const resourceLines = (item.resources ?? []).map(formatAssetUri);
+        const hasBlocks = (item.blocks?.length ?? 0) > 0;
+        if (item.text.trim() || blockFallbacks.length > 0 || resourceLines.length > 0 || hasBlocks) {
           const parts: string[] = [];
           if (item.text.trim()) parts.push(item.text);
-          parts.push(...blockFallbacks, ...(item.resources ?? []).map(formatAssetUri));
+          parts.push(...blockFallbacks, ...resourceLines);
+          if (parts.length === 0 && hasBlocks) {
+            parts.push((item.blocks ?? []).map((b) => `[${b.type} v${b.version}]`).join("\n\n"));
+          }
           entries.push({
             ordinal: item.ordinal,
             text: `## ${model}\n\n${parts.join("\n\n")}`,

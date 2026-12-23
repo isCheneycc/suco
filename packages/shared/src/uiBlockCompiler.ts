@@ -17,6 +17,20 @@ import {
   type UiExprNode,
   type UiExprValue,
 } from "./uiExpression.ts";
+import {
+  isValidUiFlowchartLayout,
+  layoutUiFlowchart,
+  UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_WIDTH,
+  UI_FLOWCHART_MAX_EDGES,
+  UI_FLOWCHART_MAX_NODES,
+  type CompiledUiFlowchartLayout,
+  type UiFlowDirection,
+  type UiFlowEdge,
+  type UiFlowNode,
+  type UiFlowNodeShape,
+  type UiFlowNodeTone,
+} from "./uiFlowchartLayout.ts";
 
 export const UI_BLOCK_MAX_RAW_BYTES = 64 * 1024;
 export const UI_BLOCK_MAX_DEPTH = 6;
@@ -45,6 +59,83 @@ export const UI_BLOCK_CHART_MAX_ABS = 1e12;
 export const UI_BLOCK_SLIDER_MAX_ABS = 1e12;
 export const UI_BLOCK_SLIDER_MAX_STEPS = 1_000_000;
 
+export const UI_BLOCK_MAX_TASK_LIST_ITEMS = 32;
+export const UI_BLOCK_MAX_RADIO_OPTIONS = 16;
+export const UI_BLOCK_MAX_BUTTON_UPDATES = 8;
+export const UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS = 12;
+export const UI_BLOCK_MAX_FILE_REF_PATH_LEN = 512;
+export const UI_BLOCK_MAX_FILE_REF_LINE = 1_000_000;
+export const UI_BLOCK_MIN_SANKEY_NODES = 2;
+export const UI_BLOCK_MAX_SANKEY_NODES = 32;
+export const UI_BLOCK_MIN_SANKEY_LINKS = 1;
+export const UI_BLOCK_MAX_SANKEY_LINKS = 64;
+export const UI_BLOCK_MAX_TREEMAP_ITEMS = 64;
+export const UI_BLOCK_MIN_RADAR_AXES = 3;
+export const UI_BLOCK_MAX_RADAR_AXES = 12;
+export const UI_BLOCK_MAX_RADAR_SERIES = 4;
+export const UI_STYLE_MAX_WIDTH = 1200;
+export const UI_STYLE_MAX_HEIGHT = 600;
+export const UI_STYLE_MAX_MIN_HEIGHT = 600;
+export const UI_STYLE_MAX_GRADIENT_STOPS = 5;
+export const UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY = 0.05;
+export const UI_BLOCK_MAX_FLOWCHARTS = 2;
+export const UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES = 32;
+export const UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES = 64;
+
+/** Curated Suco design theme token keys allowed in L2 style overrides and chart/node colors. */
+export const UI_COLOR_TOKEN_KEYS: ReadonlySet<string> = new Set([
+  "background",
+  "foreground",
+  "card",
+  "card-foreground",
+  "popover",
+  "popover-foreground",
+  "action",
+  "action-hover",
+  "action-foreground",
+  "primary",
+  "primary-foreground",
+  "secondary",
+  "secondary-foreground",
+  "muted",
+  "muted-foreground",
+  "accent",
+  "accent-foreground",
+  "destructive",
+  "destructive-hover",
+  "destructive-foreground",
+  "caution",
+  "control-track",
+  "control-active",
+  "scrim",
+  "skill-chip",
+  "skill-chip-selected",
+  "border",
+  "input",
+  "ring",
+  "chart-1",
+  "chart-2",
+  "chart-3",
+  "chart-4",
+  "chart-5",
+  "chart-6",
+  "sidebar",
+  "sidebar-foreground",
+  "sidebar-primary",
+  "sidebar-primary-foreground",
+  "sidebar-accent",
+  "sidebar-accent-foreground",
+  "sidebar-border",
+  "sidebar-ring",
+  "faint",
+  "success",
+  "warning",
+  "link",
+  "link-hover",
+  "file",
+  "file-hover",
+]);
+
 const SUPPORTED_BLOCK_TYPE = "suco.ui";
 const SUPPORTED_BLOCK_VERSION = 1;
 const UI_FENCE_LANGUAGE = "suco-ui";
@@ -68,12 +159,28 @@ const MAX_OBJECT_MEASURE_DEPTH = 32;
 const MAX_SLIDER_FORMATTED_LEN = 24;
 const MAX_LINEAR_TICKS_PER_SPAN = 1000;
 const MAX_DOMAIN_PRECISION_RATIO = 1e12;
+const MAX_COLOR_VALUE_LEN = 96;
+const MAX_BACKGROUND_VALUE_LEN = 320;
+const MAX_COLOR_SPEC_TEMPLATE_LEN = 512;
 
 const SAFE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const SIMPLE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z][a-zA-Z0-9_-]{0,31})$/;
+const HEX_COLOR_VALUE_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const NON_NEGATIVE_NUM_RE = /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+const NON_NEGATIVE_PCT_RE = /^(?:\d+(?:\.\d+)?|\.\d+)%$/;
+const HUE_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|turn|rad|grad)?$/i;
+const GRADIENT_ANGLE_RE = /^(?:0|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|turn|rad|grad))$/i;
+const GRADIENT_DIR_RE =
+  /^to\s+(?:top|bottom|left|right|(?:top|bottom)\s+(?:left|right)|(?:left|right)\s+(?:top|bottom))$/i;
+const GRADIENT_STOP_PCT_RE = /^(.*?)\s+((?:\d+(?:\.\d+)?|\.\d+)%)$/;
 const RAW_HASH_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const UNICODE_CONTROL_CHAR_RE = /\p{Cc}/u;
+const UI_OPACITY_EPSILON = 1e-12;
+
+function hasControlChar(value: string): boolean {
+  return UNICODE_CONTROL_CHAR_RE.test(value);
+}
 
 const FORBIDDEN_KEYS = new Set([
   "__proto__",
@@ -93,35 +200,106 @@ const FORBIDDEN_KEYS = new Set([
 
 const NODE_TYPES = new Set([
   "stack",
+  "grid",
+  "box",
   "card",
+  "divider",
   "metric",
   "callout",
   "text",
+  "progress",
+  "badge",
+  "taskList",
   "table",
   "tabs",
   "toggle",
   "slider",
   "choice",
+  "radioGroup",
+  "button",
+  "fileRef",
   "chart",
+  "flowchart",
 ]);
 
 const STACK_DIRECTIONS = new Set<UiStackDirection>(["vertical", "horizontal"]);
 const STACK_GAPS = new Set<UiStackGap>(["sm", "md", "lg"]);
+const GRID_COLUMNS = new Set<UiGridColumns>([1, 2, 3, 4]);
 const METRIC_TONES = new Set<UiMetricTone>(["neutral", "positive", "negative", "accent"]);
 const CALLOUT_TONES = new Set<UiCalloutTone>(["info", "success", "warning", "error"]);
+const SEMANTIC_TONES = new Set<UiSemanticTone>(["neutral", "info", "success", "warning", "error", "accent"]);
 const TEXT_VARIANTS = new Set<UiTextVariant>(["body", "muted", "heading", "code"]);
-const CHART_KINDS = new Set<UiChartKind>(["bar", "line", "area", "pie"]);
+const TASK_ITEM_STATUSES = new Set<UiTaskItemStatus>(["pending", "in_progress", "done", "failed", "skipped"]);
+const BUTTON_VARIANTS = new Set<UiButtonVariant>(["primary", "secondary", "ghost", "destructive"]);
+const TABULAR_CHART_KINDS = new Set<UiTabularChartKind>(["bar", "line", "area", "pie", "radar"]);
+const CHART_KINDS = new Set<UiChartKind>(["bar", "line", "area", "pie", "radar", "arc", "sankey", "treemap"]);
+const FLOW_DIRECTIONS = new Set<UiFlowDirection>(["TB", "LR"]);
+const FLOW_NODE_SHAPES = new Set<UiFlowNodeShape>(["rect", "rounded", "diamond", "pill"]);
+
+const STYLE_ALLOWED_KEYS = new Set([
+  "background",
+  "color",
+  "borderColor",
+  "borderWidth",
+  "radius",
+  "padding",
+  "opacity",
+  "width",
+  "height",
+  "minHeight",
+  "align",
+  "justify",
+]);
+const STYLE_BORDER_WIDTHS = new Set<UiBorderWidth>([0, 1, 2]);
+const STYLE_RADII = new Set<UiStyleRadius>(["none", "sm", "md", "lg", "xl", "full"]);
+const STYLE_PADDINGS = new Set<UiStylePadding>(["none", "sm", "md", "lg"]);
+const STYLE_ALIGNS = new Set<UiStyleAlign>(["start", "center", "end", "stretch"]);
+const STYLE_JUSTIFIES = new Set<UiStyleJustify>(["start", "center", "end", "between"]);
 
 export type UiStatePrimitive = string | number | boolean;
 export type UiStateRecord = Record<string, UiStatePrimitive>;
 
 export type UiStackDirection = "vertical" | "horizontal";
 export type UiStackGap = "sm" | "md" | "lg";
+export type UiGridColumns = 1 | 2 | 3 | 4;
 export type UiMetricTone = "neutral" | "positive" | "negative" | "accent";
 export type UiCalloutTone = "info" | "success" | "warning" | "error";
+export type UiSemanticTone = "neutral" | "info" | "success" | "warning" | "error" | "accent";
 export type UiTextVariant = "body" | "muted" | "heading" | "code";
-export type UiChartKind = "bar" | "line" | "area" | "pie";
+export type UiTaskItemStatus = "pending" | "in_progress" | "done" | "failed" | "skipped";
+export type UiButtonVariant = "primary" | "secondary" | "ghost" | "destructive";
+export type UiTabularChartKind = "bar" | "line" | "area" | "pie" | "radar";
+export type UiChartKind = UiTabularChartKind | "arc" | "sankey" | "treemap";
 export type UiTableCell = string | number | boolean | null;
+
+export interface UiCompiledExprRef {
+  readonly expr: string;
+  readonly ast: UiExprNode;
+}
+
+export type UiColorSpec = string | UiCompiledExprRef;
+export type UiNumericSpec = number | UiCompiledExprRef;
+
+export type UiBorderWidth = 0 | 1 | 2;
+export type UiStyleRadius = "none" | "sm" | "md" | "lg" | "xl" | "full";
+export type UiStylePadding = "none" | "sm" | "md" | "lg";
+export type UiStyleAlign = "start" | "center" | "end" | "stretch";
+export type UiStyleJustify = "start" | "center" | "end" | "between";
+
+export interface UiStyleOverride {
+  readonly background?: UiColorSpec;
+  readonly color?: UiColorSpec;
+  readonly borderColor?: UiColorSpec;
+  readonly borderWidth?: UiBorderWidth;
+  readonly radius?: UiStyleRadius;
+  readonly padding?: UiStylePadding;
+  readonly opacity?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly minHeight?: number;
+  readonly align?: UiStyleAlign;
+  readonly justify?: UiStyleJustify;
+}
 
 /** Structural shape matching `@suco/protocol`'s `ContentBlockEnvelope` without adding a package dependency. */
 export interface UiContentBlockEnvelopeLike {
@@ -164,10 +342,13 @@ export type UiTemplateCompileResult =
 
 export type UiScopeRecord = Record<string, UiExprValue>;
 
+export type UiSnapshotConditionMode = "visible" | "disabled";
+
 export interface UiDocumentRenderSnapshot {
   readonly scope: UiScopeRecord;
   readonly templates: ReadonlyMap<string, string>;
-  readonly conditions: ReadonlyMap<string, boolean>;
+  readonly conditions: ReadonlyMap<string, boolean | null>;
+  readonly exprValues: ReadonlyMap<string, UiExprValue>;
   readonly budgetExceeded: boolean;
 }
 
@@ -184,6 +365,23 @@ export interface UiStackNode {
   readonly type: "stack";
   readonly direction: UiStackDirection;
   readonly gap: UiStackGap;
+  readonly style?: UiStyleOverride;
+  readonly visibleWhen?: UiBlockCondition;
+  readonly children: readonly UiBlockNode[];
+}
+
+export interface UiGridNode {
+  readonly type: "grid";
+  readonly columns: UiGridColumns;
+  readonly gap: UiStackGap;
+  readonly style?: UiStyleOverride;
+  readonly visibleWhen?: UiBlockCondition;
+  readonly children: readonly UiBlockNode[];
+}
+
+export interface UiBoxNode {
+  readonly type: "box";
+  readonly style?: UiStyleOverride;
   readonly visibleWhen?: UiBlockCondition;
   readonly children: readonly UiBlockNode[];
 }
@@ -192,8 +390,15 @@ export interface UiCardNode {
   readonly type: "card";
   readonly title?: string;
   readonly subtitle?: string;
+  readonly style?: UiStyleOverride;
   readonly visibleWhen?: UiBlockCondition;
   readonly children: readonly UiBlockNode[];
+}
+
+export interface UiDividerNode {
+  readonly type: "divider";
+  readonly label?: string;
+  readonly visibleWhen?: UiBlockCondition;
 }
 
 export interface UiMetricNode {
@@ -202,6 +407,7 @@ export interface UiMetricNode {
   readonly value: string;
   readonly delta?: string;
   readonly tone: UiMetricTone;
+  readonly style?: UiStyleOverride;
   readonly visibleWhen?: UiBlockCondition;
 }
 
@@ -217,6 +423,43 @@ export interface UiTextNode {
   readonly type: "text";
   readonly content: string;
   readonly variant: UiTextVariant;
+  readonly style?: UiStyleOverride;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiProgressNode {
+  readonly type: "progress";
+  readonly label?: string;
+  readonly value: UiNumericSpec;
+  readonly max: number;
+  readonly valueText?: string;
+  readonly tone: UiMetricTone;
+  readonly color?: UiColorSpec;
+  readonly style?: UiStyleOverride;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiBadgeNode {
+  readonly type: "badge";
+  readonly label: string;
+  readonly tone: UiSemanticTone;
+  readonly color?: UiColorSpec;
+  readonly style?: UiStyleOverride;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiTaskListItem {
+  readonly id: string;
+  readonly label: string;
+  readonly status: UiTaskItemStatus;
+  readonly detail?: string;
+  readonly progress?: number;
+}
+
+export interface UiTaskListNode {
+  readonly type: "taskList";
+  readonly title?: string;
+  readonly items: readonly UiTaskListItem[];
   readonly visibleWhen?: UiBlockCondition;
 }
 
@@ -272,6 +515,56 @@ export interface UiChoiceNode {
   readonly visibleWhen?: UiBlockCondition;
 }
 
+export interface UiRadioOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface UiRadioGroupNode {
+  readonly type: "radioGroup";
+  readonly stateKey: string;
+  readonly label?: string;
+  readonly direction: UiStackDirection;
+  readonly options: readonly UiRadioOption[];
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export type UiButtonStateUpdateValue = UiStatePrimitive | UiCompiledExprRef;
+
+export interface UiButtonSetStateAction {
+  readonly kind: "set_state";
+  readonly updates: Readonly<Record<string, UiButtonStateUpdateValue>>;
+}
+
+export interface UiButtonSubmitAction {
+  readonly kind: "submit";
+  readonly actionId: string;
+  readonly message: string;
+  readonly payloadKeys?: readonly string[];
+}
+
+export type UiButtonAction = UiButtonSetStateAction | UiButtonSubmitAction;
+
+export interface UiButtonNode {
+  readonly type: "button";
+  readonly label: string;
+  readonly variant: UiButtonVariant;
+  readonly action: UiButtonAction;
+  readonly disabledWhen?: UiBlockCondition;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiFileRefNode {
+  readonly type: "fileRef";
+  readonly path: string;
+  readonly label?: string;
+  readonly line?: number;
+  readonly endLine?: number;
+  readonly detail?: string;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
 export interface UiChartSeries {
   readonly key: string;
   readonly label?: string;
@@ -284,30 +577,95 @@ export interface UiChartStateFilter {
   readonly allValue?: string;
 }
 
-export interface UiChartNode {
+export interface UiChartBaseNode {
   readonly type: "chart";
-  readonly kind: UiChartKind;
   readonly title?: string;
   readonly height?: number;
+  readonly visibleWhen?: UiBlockCondition;
+}
+
+export interface UiTabularChartNode extends UiChartBaseNode {
+  readonly kind: UiTabularChartKind;
   readonly xKey: string;
   readonly series: readonly UiChartSeries[];
   readonly data: readonly Readonly<Record<string, string | number>>[];
   readonly filterByState?: UiChartStateFilter;
+}
+
+export interface UiArcChartNode extends UiChartBaseNode {
+  readonly kind: "arc";
+  readonly value: UiNumericSpec;
+  readonly max: number;
+  readonly valueLabel?: string;
+  readonly subtitle?: string;
+  readonly color?: UiColorSpec;
+}
+
+export interface UiSankeyNode {
+  readonly id: string;
+  readonly label: string;
+  readonly color?: string;
+}
+
+export interface UiSankeyLink {
+  readonly source: string;
+  readonly target: string;
+  readonly value: number;
+}
+
+export interface UiSankeyChartNode extends UiChartBaseNode {
+  readonly kind: "sankey";
+  readonly nodes: readonly UiSankeyNode[];
+  readonly links: readonly UiSankeyLink[];
+}
+
+export interface UiTreemapItem {
+  readonly id: string;
+  readonly label: string;
+  readonly parent?: string;
+  readonly value?: number;
+  readonly color?: string;
+}
+
+export interface UiTreemapChartNode extends UiChartBaseNode {
+  readonly kind: "treemap";
+  readonly items: readonly UiTreemapItem[];
+}
+
+export type UiChartNode = UiTabularChartNode | UiArcChartNode | UiSankeyChartNode | UiTreemapChartNode;
+
+export interface UiFlowchartNode {
+  readonly type: "flowchart";
+  readonly title?: string;
+  readonly direction: UiFlowDirection;
+  readonly nodes: readonly UiFlowNode[];
+  readonly edges: readonly UiFlowEdge[];
+  readonly layout: CompiledUiFlowchartLayout;
   readonly visibleWhen?: UiBlockCondition;
 }
 
 export type UiBlockNode =
   | UiStackNode
+  | UiGridNode
+  | UiBoxNode
   | UiCardNode
+  | UiDividerNode
   | UiMetricNode
   | UiCalloutNode
   | UiTextNode
+  | UiProgressNode
+  | UiBadgeNode
+  | UiTaskListNode
   | UiTableNode
   | UiTabsNode
   | UiToggleNode
   | UiSliderNode
   | UiChoiceNode
-  | UiChartNode;
+  | UiRadioGroupNode
+  | UiButtonNode
+  | UiFileRefNode
+  | UiChartNode
+  | UiFlowchartNode;
 
 export interface CompiledUiBlock {
   readonly version: 1;
@@ -339,12 +697,14 @@ export type UiChartPlotability =
   | {
       readonly plotable: true;
       readonly pieTotal?: number;
+      readonly arcValue?: number;
+      readonly arcMax?: number;
       /** For `line`/`area` charts: series keys having exactly 1 valid numeric point in `rows` (need explicit `<Dot>`). */
       readonly singlePointSeries?: readonly string[];
     }
   | {
       readonly plotable: false;
-      readonly reason: "empty" | "insufficient_points" | "non_positive_total" | "unsafe_domain";
+      readonly reason: "empty" | "insufficient_points" | "non_positive_total" | "unsafe_domain" | "cyclic";
     };
 
 function isWellFormedUnicode(value: string): boolean {
@@ -434,6 +794,266 @@ export function isSafeUiKey(key: unknown): key is string {
   return typeof key === "string" && SAFE_KEY_RE.test(key) && !FORBIDDEN_KEYS.has(key);
 }
 
+/** True when `value` is a whitelisted Suco design theme color token key (e.g. `"primary"`, `"chart-1"`). */
+export function isUiColorToken(value: string): boolean {
+  return UI_COLOR_TOKEN_KEYS.has(value);
+}
+
+function isValidRgbChannelToken(token: string): boolean {
+  if (NON_NEGATIVE_PCT_RE.test(token)) {
+    const n = Number(token.slice(0, -1));
+    return Number.isFinite(n) && n >= 0 && n <= 100;
+  }
+  if (NON_NEGATIVE_NUM_RE.test(token)) {
+    const n = Number(token);
+    return Number.isFinite(n) && n >= 0 && n <= 255;
+  }
+  return false;
+}
+
+function isValidAlphaToken(token: string): boolean {
+  if (NON_NEGATIVE_PCT_RE.test(token)) {
+    const n = Number(token.slice(0, -1));
+    return Number.isFinite(n) && n >= 0 && n <= 100;
+  }
+  if (NON_NEGATIVE_NUM_RE.test(token)) {
+    const n = Number(token);
+    return Number.isFinite(n) && n >= 0 && n <= 1;
+  }
+  return false;
+}
+
+function isValidPctRange(token: string, lo: number, hi: number): boolean {
+  if (!NON_NEGATIVE_PCT_RE.test(token)) return false;
+  const n = Number(token.slice(0, -1));
+  return Number.isFinite(n) && n >= lo && n <= hi;
+}
+
+function isValidHueToken(token: string): boolean {
+  if (!HUE_TOKEN_RE.test(token)) return false;
+  const numPart = token.replace(/(?:deg|turn|rad|grad)$/i, "");
+  const n = Number(numPart);
+  return Number.isFinite(n) && Math.abs(n) <= 3600;
+}
+
+function parseColorFnArgs(body: string): { readonly parts: readonly string[]; readonly alpha?: string } | null {
+  if (body === "") return null;
+  if (body.includes(",")) {
+    if (body.includes("/")) return null;
+    const rawParts = body.split(",").map((p) => p.trim());
+    if (rawParts.some((p) => p === "")) return null;
+    if (rawParts.length === 3) return { parts: rawParts };
+    if (rawParts.length === 4) return { parts: rawParts.slice(0, 3), alpha: rawParts[3]! };
+    return null;
+  }
+  const slashParts = body.split("/");
+  if (slashParts.length > 2) return null;
+  const parts = slashParts[0]!.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 3) return null;
+  if (slashParts.length === 2) {
+    const alpha = slashParts[1]!.trim();
+    if (alpha === "") return null;
+    return { parts, alpha };
+  }
+  return { parts };
+}
+
+/**
+ * Normalizes a valid single CSS color value (lowercasing `rgb`/`rgba`/`hsl`/`hsla` function names and
+ * hue angle units) or returns `null` if invalid.
+ */
+export function normalizeUiColorValue(raw: string): string | null {
+  if (typeof raw !== "string" || !isWellFormedUnicode(raw) || hasControlChar(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_COLOR_VALUE_LEN) return null;
+  if (trimmed === "transparent" || UI_COLOR_TOKEN_KEYS.has(trimmed)) return trimmed;
+  if (HEX_COLOR_VALUE_RE.test(trimmed)) return trimmed;
+
+  const fnMatch = /^(rgba?|hsla?)\(([^()]+)\)$/i.exec(trimmed);
+  if (!fnMatch) return null;
+  const fn = fnMatch[1]!.toLowerCase();
+  const rawBody = fnMatch[2]!.trim();
+  const parsed = parseColorFnArgs(rawBody);
+  if (!parsed) return null;
+  if (parsed.alpha !== undefined && !isValidAlphaToken(parsed.alpha)) return null;
+
+  if (fn === "rgb" || fn === "rgba") {
+    if (
+      !isValidRgbChannelToken(parsed.parts[0]!) ||
+      !isValidRgbChannelToken(parsed.parts[1]!) ||
+      !isValidRgbChannelToken(parsed.parts[2]!)
+    ) {
+      return null;
+    }
+    return `${fn}(${rawBody})`;
+  }
+  if (
+    !isValidHueToken(parsed.parts[0]!) ||
+    !isValidPctRange(parsed.parts[1]!, 0, 100) ||
+    !isValidPctRange(parsed.parts[2]!, 0, 100)
+  ) {
+    return null;
+  }
+  const normalizedBody = rawBody.replace(/(deg|turn|rad|grad)\b/gi, (u) => u.toLowerCase());
+  return `${fn}(${normalizedBody})`;
+}
+
+/**
+ * Strictly validates a single CSS color value (no gradients, no `url()`, no `var()`, no semicolons/quotes/arbitrary CSS):
+ * accepts whitelisted Suco theme token keys, `"transparent"`, `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`,
+ * and canonical `rgb(...)`/`rgba(...)`/`hsl(...)`/`hsla(...)`.
+ */
+export function isValidUiColorValue(raw: string): boolean {
+  return normalizeUiColorValue(raw) !== null;
+}
+
+function splitTopLevelCommas(body: string): string[] | null {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charCodeAt(i);
+    if (ch === 0x28 /* ( */) {
+      depth += 1;
+      if (depth > 1) return null;
+    } else if (ch === 0x29 /* ) */) {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === 0x2c /* , */ && depth === 0) {
+      out.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  out.push(body.slice(start).trim());
+  return out;
+}
+
+function isValidGradientDirectionOrAngle(arg: string): boolean {
+  if (GRADIENT_DIR_RE.test(arg)) return true;
+  if (!GRADIENT_ANGLE_RE.test(arg)) return false;
+  const numPart = arg.replace(/(?:deg|turn|rad|grad)$/i, "");
+  const n = Number(numPart);
+  return Number.isFinite(n) && Math.abs(n) <= 3600;
+}
+
+function normalizeGradientStop(stop: string): string | null {
+  if (stop === "") return null;
+  const pctMatch = GRADIENT_STOP_PCT_RE.exec(stop);
+  if (pctMatch) {
+    const colorPart = pctMatch[1]!.trim();
+    const pctPart = pctMatch[2]!;
+    if (!isValidPctRange(pctPart, 0, 100)) return null;
+    const normColor = normalizeUiColorValue(colorPart);
+    return normColor !== null ? `${normColor} ${pctPart}` : null;
+  }
+  return normalizeUiColorValue(stop);
+}
+
+/**
+ * Validates and normalizes an L2 background value (single color or controlled `linear-gradient(...)`),
+ * lowercasing `linear-gradient`, direction keywords (`TO RIGHT` -> `to right`), and angle units (`45DEG` -> `45deg`)
+ * to match NSH `css.rs`. Returns `null` if invalid.
+ */
+export function normalizeUiBackgroundValue(raw: string): string | null {
+  if (typeof raw !== "string" || !isWellFormedUnicode(raw) || hasControlChar(raw)) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_BACKGROUND_VALUE_LEN) return null;
+  const directColor = normalizeUiColorValue(trimmed);
+  if (directColor !== null) return directColor;
+
+  const gradMatch = /^linear-gradient\((.*)\)$/i.exec(trimmed);
+  if (!gradMatch) return null;
+  const args = splitTopLevelCommas(gradMatch[1]!.trim());
+  if (!args || args.some((a) => a === "")) return null;
+
+  const hasDirOrAngle = isValidGradientDirectionOrAngle(args[0]!);
+  const rawStops = hasDirOrAngle ? args.slice(1) : args;
+  if (rawStops.length < 2 || rawStops.length > UI_STYLE_MAX_GRADIENT_STOPS) return null;
+
+  const normalizedArgs: string[] = [];
+  if (hasDirOrAngle) {
+    normalizedArgs.push(args[0]!.replace(/\s+/g, " ").toLowerCase());
+  }
+  for (const stop of rawStops) {
+    const normStop = normalizeGradientStop(stop);
+    if (normStop === null) return null;
+    normalizedArgs.push(normStop);
+  }
+  const normalized = `linear-gradient(${normalizedArgs.join(", ")})`;
+  return normalized.length <= MAX_BACKGROUND_VALUE_LEN ? normalized : null;
+}
+
+/**
+ * Strictly validates an L2 background value: accepts any valid `isValidUiColorValue` OR a controlled
+ * `linear-gradient([angle|dir,] stop1, stop2[, ...up to 5 stops])`. Rejects `url()`, quotes, semicolons, etc.
+ */
+export function isValidUiBackgroundValue(raw: string): boolean {
+  return normalizeUiBackgroundValue(raw) !== null;
+}
+
+function hasTemplatePlaceholder(value: string): boolean {
+  const open = value.indexOf("{{");
+  return open !== -1 && value.indexOf("}}", open + 2) !== -1;
+}
+
+/**
+ * Resolves a compiled `UiColorSpec` (static string, `{{...}}` template, or `{ expr, ast }`) from a
+ * precomputed `UiDocumentRenderSnapshot`, returning only validated & normalized values (invalid runtime outputs
+ * safely degrade to `undefined`).
+ */
+export function resolveUiColorSpec(
+  spec: UiColorSpec | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "templates" | "exprValues">,
+  options?: { readonly allowGradient?: boolean },
+): string | undefined {
+  if (spec === undefined) return undefined;
+  let raw: unknown;
+  if (typeof spec === "string") {
+    raw = hasTemplatePlaceholder(spec) ? snapshot.templates.get(spec) : spec;
+  } else {
+    raw = snapshot.exprValues.get(spec.expr);
+  }
+  if (typeof raw !== "string") return undefined;
+  const normalized = options?.allowGradient ? normalizeUiBackgroundValue(raw) : normalizeUiColorValue(raw);
+  return normalized ?? undefined;
+}
+
+/**
+ * Computes a clamped `[0, 100]` percentage without floating-point overflow (M5/S6):
+ * checks `value <= 0` -> `0` and `value >= max` -> `100` before dividing so extreme magnitudes
+ * such as `value = 1e308, max = 1` never overflow to `Infinity` or `NaN`.
+ */
+export function computeUiPercent(value: number, max: number): number {
+  if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return 0;
+  if (value <= 0) return 0;
+  if (value >= max) return 100;
+  const pct = (value / max) * 100;
+  if (!Number.isFinite(pct)) return 100;
+  return normalizeZero(Math.min(100, Math.max(0, pct)));
+}
+
+/** Formats a clamped default integer percentage label (e.g. `"65%"`) for `progress` and `arc` nodes (M5). */
+export function formatUiDefaultPercent(value: number, max: number): string {
+  return `${Math.round(computeUiPercent(value, max))}%`;
+}
+
+/**
+ * Resolves a compiled `UiNumericSpec` (static finite number or `{ expr, ast }`) from a
+ * precomputed `UiDocumentRenderSnapshot`. Invalid/non-finite results safely degrade to `undefined`.
+ */
+export function resolveUiNumericValue(
+  spec: UiNumericSpec | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "exprValues">,
+): number | undefined {
+  if (spec === undefined) return undefined;
+  if (typeof spec === "number") {
+    return Number.isFinite(spec) ? normalizeZero(spec) : undefined;
+  }
+  const val = snapshot.exprValues.get(spec.expr);
+  return typeof val === "number" && Number.isFinite(val) ? normalizeZero(val) : undefined;
+}
+
 /**
  * True when `value` is a finite chart number within safe magnitude bounds (`0` or `1e-12 <= |v| <= 1e12`),
  * avoiding `10f64.powf(...)` / `usize` overflow crashes in native plot axis tick generation.
@@ -494,9 +1114,10 @@ export function snapSliderValue(value: number, min: number, max: number, step?: 
  * non-finite numbers, arrays, and objects return `[]` without stringifying collections (M1).
  */
 export function filterUiChartData(
-  chart: Pick<UiChartNode, "data" | "filterByState">,
+  chart: Pick<UiTabularChartNode, "data" | "filterByState"> | UiChartNode,
   state: Readonly<Record<string, unknown>>,
 ): readonly Readonly<Record<string, string | number>>[] {
+  if (!("data" in chart)) return [];
   const filter = chart.filterByState;
   if (!filter) return chart.data;
   if (!isSafeUiKey(filter.stateKey) || !isSafeUiKey(filter.field)) return [];
@@ -516,9 +1137,10 @@ export function filterUiChartData(
 
 /** Counts valid safe numeric points per series key across `rows`. */
 export function countUiChartSeriesPoints(
-  chart: Pick<UiChartNode, "series">,
+  chart: Pick<UiTabularChartNode, "series"> | UiChartNode,
   rows: readonly Readonly<Record<string, string | number>>[],
 ): Readonly<Record<string, number>> {
+  if (!("series" in chart)) return {};
   const counts: Record<string, number> = {};
   for (const s of chart.series) {
     if (isSafeUiKey(s.key)) counts[s.key] = 0;
@@ -535,17 +1157,170 @@ export function countUiChartSeriesPoints(
   return counts;
 }
 
+/** Kahn's topological DAG check verifying a Sankey graph has no self-loops or cycles (required by NSH `Sankey`). */
+function isSankeyGraphAcyclic(nodes: readonly UiSankeyNode[], links: readonly UiSankeyLink[]): boolean {
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const n of nodes) {
+    if (inDegree.has(n.id)) return false;
+    inDegree.set(n.id, 0);
+    adj.set(n.id, []);
+  }
+  for (const link of links) {
+    if (link.source === link.target) return false;
+    if (!inDegree.has(link.source) || !inDegree.has(link.target)) return false;
+    adj.get(link.source)!.push(link.target);
+    inDegree.set(link.target, (inDegree.get(link.target) ?? 0) + 1);
+  }
+  const queue: string[] = [];
+  for (const [id, deg] of inDegree) {
+    if (deg === 0) queue.push(id);
+  }
+  let visited = 0;
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++]!;
+    visited += 1;
+    for (const v of adj.get(u) ?? []) {
+      const next = (inDegree.get(v) ?? 1) - 1;
+      inDegree.set(v, next);
+      if (next === 0) queue.push(v);
+    }
+  }
+  return visited === nodes.length;
+}
+
+type TreemapValidationResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: "empty" | "cyclic" | "unsafe_domain" | "non_positive_total" };
+
+function validateTreemapHierarchy(items: readonly UiTreemapItem[]): TreemapValidationResult {
+  if (items.length === 0 || items.length > UI_BLOCK_MAX_TREEMAP_ITEMS) {
+    return { ok: false, reason: items.length === 0 ? "empty" : "unsafe_domain" };
+  }
+  const byId = new Map<string, UiTreemapItem>();
+  for (const item of items) {
+    if (byId.has(item.id)) return { ok: false, reason: "unsafe_domain" };
+    if (
+      item.value !== undefined &&
+      (typeof item.value !== "number" || !isSafeChartNumber(item.value) || item.value <= 0)
+    ) {
+      return { ok: false, reason: "unsafe_domain" };
+    }
+    byId.set(item.id, item);
+  }
+
+  const hasChildren = new Set<string>();
+  for (const item of items) {
+    if (item.parent !== undefined) {
+      if (item.parent === item.id) return { ok: false, reason: "cyclic" };
+      if (!byId.has(item.parent)) return { ok: false, reason: "unsafe_domain" };
+      hasChildren.add(item.parent);
+    }
+  }
+
+  // Detect any parent-chain cycle (`0 = unvisited`, `1 = visiting`, `2 = visited`).
+  const state = new Map<string, 0 | 1 | 2>();
+  for (const item of items) {
+    let cur: string | undefined = item.id;
+    const trail: string[] = [];
+    while (cur !== undefined) {
+      const st = state.get(cur) ?? 0;
+      if (st === 1) return { ok: false, reason: "cyclic" };
+      if (st === 2) break;
+      state.set(cur, 1);
+      trail.push(cur);
+      cur = byId.get(cur)?.parent;
+    }
+    for (const id of trail) state.set(id, 2);
+  }
+
+  let positiveLeafCount = 0;
+  let leafSum = 0;
+  for (const item of items) {
+    if (hasChildren.has(item.id)) continue;
+    if (item.value !== undefined && item.value > 0) {
+      positiveLeafCount += 1;
+      leafSum += item.value;
+    }
+  }
+  if (positiveLeafCount === 0) return { ok: false, reason: "non_positive_total" };
+  if (
+    !Number.isFinite(leafSum) ||
+    leafSum < UI_BLOCK_CHART_MIN_NONZERO_ABS ||
+    leafSum > UI_BLOCK_CHART_MAX_ABS * UI_BLOCK_MAX_TREEMAP_ITEMS
+  ) {
+    return { ok: false, reason: "unsafe_domain" };
+  }
+  return { ok: true };
+}
+
+export type UiChartPlotableInput =
+  | Pick<UiTabularChartNode, "kind" | "series">
+  | Pick<UiArcChartNode, "kind" | "value" | "max">
+  | Pick<UiSankeyChartNode, "kind" | "nodes" | "links">
+  | Pick<UiTreemapChartNode, "kind" | "items">;
+
 /**
  * Pure post-filter plot-readiness check for `nsh/base/plot`:
- * catches empty data, single-point `line`/`area` series, non-positive `pie` totals, and unsafe Y domains
- * before mounting `<Plot>`, and reports `singlePointSeries` for sparse multi-series `line`/`area` charts
- * so the client can explicitly render `<Dot>` markers for 1-point series.
+ * validates `bar`/`line`/`area`/`pie`/`radar` rows and domains as well as `arc` gauge values,
+ * acyclic `sankey` graphs, and cycle-free positive-leaf `treemap` hierarchies before mounting `<Plot>`.
  */
 export function checkUiChartPlotable(
-  chart: Pick<UiChartNode, "kind" | "series">,
-  rows: readonly Readonly<Record<string, string | number>>[],
+  chart: UiChartPlotableInput,
+  rows?: readonly Readonly<Record<string, string | number>>[],
+  snapshot?: Pick<UiDocumentRenderSnapshot, "exprValues">,
 ): UiChartPlotability {
-  if (rows.length === 0 || chart.series.length === 0) {
+  if (chart.kind === "arc") {
+    if (typeof chart.max !== "number" || !isSafeChartNumber(chart.max) || chart.max <= 0) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    let val: unknown;
+    if (typeof chart.value === "number") {
+      val = chart.value;
+    } else {
+      val = snapshot?.exprValues.get(chart.value.expr);
+    }
+    if (val === undefined || val === null) {
+      return { plotable: false, reason: "empty" };
+    }
+    if (typeof val !== "number" || !isSafeChartNumber(val) || val < 0) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    return { plotable: true, arcValue: normalizeZero(val), arcMax: chart.max };
+  }
+
+  if (chart.kind === "sankey") {
+    if (chart.nodes.length < UI_BLOCK_MIN_SANKEY_NODES || chart.links.length < UI_BLOCK_MIN_SANKEY_LINKS) {
+      return { plotable: false, reason: "empty" };
+    }
+    if (chart.nodes.length > UI_BLOCK_MAX_SANKEY_NODES || chart.links.length > UI_BLOCK_MAX_SANKEY_LINKS) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    let linkSum = 0;
+    for (const link of chart.links) {
+      if (typeof link.value !== "number" || !isSafeChartNumber(link.value) || link.value <= 0) {
+        return { plotable: false, reason: "unsafe_domain" };
+      }
+      linkSum += link.value;
+    }
+    if (!Number.isFinite(linkSum) || linkSum > UI_BLOCK_CHART_MAX_ABS * UI_BLOCK_MAX_SANKEY_LINKS) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    if (!isSankeyGraphAcyclic(chart.nodes, chart.links)) {
+      return { plotable: false, reason: "cyclic" };
+    }
+    return { plotable: true };
+  }
+
+  if (chart.kind === "treemap") {
+    const check = validateTreemapHierarchy(chart.items);
+    if (!check.ok) return { plotable: false, reason: check.reason };
+    return { plotable: true };
+  }
+
+  const safeRows = rows ?? [];
+  if (safeRows.length === 0 || chart.series.length === 0) {
     return { plotable: false, reason: "empty" };
   }
   if (chart.kind === "pie") {
@@ -553,7 +1328,7 @@ export function checkUiChartPlotable(
     const key = chart.series[0]!.key;
     let sum = 0;
     let count = 0;
-    for (const row of rows) {
+    for (const row of safeRows) {
       if (!Object.hasOwn(row, key)) continue;
       const val = row[key];
       if (typeof val !== "number" || !isSafeChartNumber(val) || val < 0) {
@@ -573,6 +1348,45 @@ export function checkUiChartPlotable(
     return { plotable: true, pieTotal: sum };
   }
 
+  if (chart.kind === "radar") {
+    if (chart.series.length > UI_BLOCK_MAX_RADAR_SERIES || safeRows.length > UI_BLOCK_MAX_RADAR_AXES) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    if (safeRows.length < UI_BLOCK_MIN_RADAR_AXES) {
+      return { plotable: false, reason: "insufficient_points" };
+    }
+    let maxY = 0;
+    let numericCount = 0;
+    const radarSeriesCounts = new Map<string, number>();
+    for (const s of chart.series) radarSeriesCounts.set(s.key, 0);
+
+    for (const row of safeRows) {
+      for (const s of chart.series) {
+        if (!Object.hasOwn(row, s.key)) continue;
+        const val = row[s.key];
+        if (typeof val !== "number" || !isSafeChartNumber(val) || val < 0) {
+          return { plotable: false, reason: "unsafe_domain" };
+        }
+        if (val > maxY) maxY = val;
+        numericCount += 1;
+        radarSeriesCounts.set(s.key, (radarSeriesCounts.get(s.key) ?? 0) + 1);
+      }
+    }
+    if (numericCount === 0) return { plotable: false, reason: "empty" };
+    for (const s of chart.series) {
+      if ((radarSeriesCounts.get(s.key) ?? 0) < UI_BLOCK_MIN_RADAR_AXES) {
+        return { plotable: false, reason: "insufficient_points" };
+      }
+    }
+    if (maxY < UI_BLOCK_CHART_MIN_NONZERO_ABS) {
+      return { plotable: false, reason: "non_positive_total" };
+    }
+    if (!isSafeLinearDomain(0, maxY)) {
+      return { plotable: false, reason: "unsafe_domain" };
+    }
+    return { plotable: true };
+  }
+
   let minY = Number.POSITIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   let numericCount = 0;
@@ -580,7 +1394,7 @@ export function checkUiChartPlotable(
   const seriesCounts = new Map<string, number>();
   for (const s of chart.series) seriesCounts.set(s.key, 0);
 
-  for (const row of rows) {
+  for (const row of safeRows) {
     let rowHasPoint = false;
     for (const s of chart.series) {
       if (!Object.hasOwn(row, s.key)) continue;
@@ -598,7 +1412,7 @@ export function checkUiChartPlotable(
   }
 
   if (numericCount === 0) return { plotable: false, reason: "empty" };
-  if ((chart.kind === "line" || chart.kind === "area") && (rows.length < 2 || rowsWithPoint < 2)) {
+  if ((chart.kind === "line" || chart.kind === "area") && (safeRows.length < 2 || rowsWithPoint < 2)) {
     return { plotable: false, reason: "insufficient_points" };
   }
 
@@ -774,13 +1588,177 @@ function readStatePrimitive(value: unknown, reason: string): UiStatePrimitive {
   if (typeof value === "boolean") return value;
   if (typeof value === "number") {
     if (!Number.isFinite(value)) fail(reason);
-    return value;
+    return normalizeZero(value);
   }
   if (typeof value === "string") {
     if (!isWellFormedUnicode(value) || value.length > MAX_STATE_STRING_LENGTH) fail(reason);
     return value;
   }
   fail(reason);
+}
+
+function compileColorSpec(raw: unknown, allowGradient: boolean, reason: string): UiColorSpec {
+  if (typeof raw === "string") {
+    if (!isWellFormedUnicode(raw) || raw.length > MAX_COLOR_SPEC_TEMPLATE_LEN) fail(reason);
+    if (hasTemplatePlaceholder(raw)) {
+      if (raw.trim() === "") fail(reason);
+      return raw;
+    }
+    const normalized = allowGradient ? normalizeUiBackgroundValue(raw) : normalizeUiColorValue(raw);
+    if (normalized === null) fail(reason);
+    return normalized;
+  }
+  if (isPlainObject(raw) && !hasForbiddenOwnKey(raw) && Object.hasOwn(raw, "expr")) {
+    if (Object.keys(raw).length !== 1) fail(reason);
+    const expr = readString(own(raw, "expr"), reason, UI_EXPR_MAX_SOURCE_LENGTH);
+    const compiled = compileUiExpression(expr);
+    if (!compiled.ok) fail(reason);
+    return { expr, ast: compiled.ast };
+  }
+  fail(reason);
+}
+
+function compileNumericSpec(
+  raw: unknown,
+  reason: string,
+  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean } = {},
+): UiNumericSpec {
+  if (typeof raw === "number") {
+    const num = normalizeZero(readFiniteNumber(raw, reason));
+    if (options.safeChartNumber) {
+      if (!isSafeChartNumber(num)) fail(reason);
+    } else if (Math.abs(num) > UI_BLOCK_CHART_MAX_ABS) {
+      fail(reason);
+    }
+    if (options.nonNegative && num < 0) fail(reason);
+    return num;
+  }
+  if (typeof raw === "string") {
+    if (!isWellFormedUnicode(raw) || raw.length > MAX_TEMPLATE_EXPR_RAW_LEN) fail(reason);
+    let source = raw.trim();
+    if (source.startsWith("{{") && source.endsWith("}}")) {
+      source = source.slice(2, -2).trim();
+    }
+    if (source === "" || source.length > UI_EXPR_MAX_SOURCE_LENGTH) fail(reason);
+    const compiled = compileUiExpression(source);
+    if (!compiled.ok) fail(reason);
+    return { expr: source, ast: compiled.ast };
+  }
+  if (isPlainObject(raw) && !hasForbiddenOwnKey(raw) && Object.hasOwn(raw, "expr")) {
+    if (Object.keys(raw).length !== 1) fail(reason);
+    const expr = readString(own(raw, "expr"), reason, UI_EXPR_MAX_SOURCE_LENGTH);
+    const compiled = compileUiExpression(expr);
+    if (!compiled.ok) fail(reason);
+    return { expr, ast: compiled.ast };
+  }
+  fail(reason);
+}
+
+function compileStyleOverride(raw: unknown): UiStyleOverride | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPlainObject(raw) || hasForbiddenOwnKey(raw)) fail("invalid_style");
+
+  const out: {
+    background?: UiColorSpec;
+    color?: UiColorSpec;
+    borderColor?: UiColorSpec;
+    borderWidth?: UiBorderWidth;
+    radius?: UiStyleRadius;
+    padding?: UiStylePadding;
+    opacity?: number;
+    width?: number;
+    height?: number;
+    minHeight?: number;
+    align?: UiStyleAlign;
+    justify?: UiStyleJustify;
+  } = {};
+  let hasAny = false;
+
+  const rawBg = own(raw, "background");
+  if (rawBg !== undefined) {
+    out.background = compileColorSpec(rawBg, true, "invalid_style_background");
+    hasAny = true;
+  }
+  const rawColor = own(raw, "color");
+  if (rawColor !== undefined) {
+    out.color = compileColorSpec(rawColor, false, "invalid_style_color");
+    hasAny = true;
+  }
+  const rawBorderColor = own(raw, "borderColor");
+  if (rawBorderColor !== undefined) {
+    out.borderColor = compileColorSpec(rawBorderColor, false, "invalid_style_border_color");
+    hasAny = true;
+  }
+  const rawBorderWidth = own(raw, "borderWidth");
+  if (rawBorderWidth !== undefined) {
+    if (typeof rawBorderWidth !== "number" || !STYLE_BORDER_WIDTHS.has(rawBorderWidth as UiBorderWidth)) {
+      fail("invalid_style_border_width");
+    }
+    out.borderWidth = rawBorderWidth as UiBorderWidth;
+    hasAny = true;
+  }
+  const rawRadius = own(raw, "radius");
+  if (rawRadius !== undefined) {
+    if (typeof rawRadius !== "string" || !STYLE_RADII.has(rawRadius as UiStyleRadius)) {
+      fail("invalid_style_radius");
+    }
+    out.radius = rawRadius as UiStyleRadius;
+    hasAny = true;
+  }
+  const rawPadding = own(raw, "padding");
+  if (rawPadding !== undefined) {
+    if (typeof rawPadding !== "string" || !STYLE_PADDINGS.has(rawPadding as UiStylePadding)) {
+      fail("invalid_style_padding");
+    }
+    out.padding = rawPadding as UiStylePadding;
+    hasAny = true;
+  }
+  const rawOpacity = own(raw, "opacity");
+  if (rawOpacity !== undefined) {
+    const op = normalizeZero(readFiniteNumber(rawOpacity, "invalid_style_opacity"));
+    if (op < 0 || op > 1) fail("invalid_style_opacity");
+    out.opacity = op;
+    hasAny = true;
+  }
+  const rawWidth = own(raw, "width");
+  if (rawWidth !== undefined) {
+    const w = readFiniteNumber(rawWidth, "invalid_style_dimension");
+    if (w < 1 || w > UI_STYLE_MAX_WIDTH) fail("invalid_style_dimension");
+    out.width = w;
+    hasAny = true;
+  }
+  const rawHeight = own(raw, "height");
+  if (rawHeight !== undefined) {
+    const h = readFiniteNumber(rawHeight, "invalid_style_dimension");
+    if (h < 1 || h > UI_STYLE_MAX_HEIGHT) fail("invalid_style_dimension");
+    out.height = h;
+    hasAny = true;
+  }
+  const rawMinHeight = own(raw, "minHeight");
+  if (rawMinHeight !== undefined) {
+    const mh = readFiniteNumber(rawMinHeight, "invalid_style_dimension");
+    if (mh < 1 || mh > UI_STYLE_MAX_MIN_HEIGHT) fail("invalid_style_dimension");
+    out.minHeight = mh;
+    hasAny = true;
+  }
+  const rawAlign = own(raw, "align");
+  if (rawAlign !== undefined) {
+    if (typeof rawAlign !== "string" || !STYLE_ALIGNS.has(rawAlign as UiStyleAlign)) {
+      fail("invalid_style_align");
+    }
+    out.align = rawAlign as UiStyleAlign;
+    hasAny = true;
+  }
+  const rawJustify = own(raw, "justify");
+  if (rawJustify !== undefined) {
+    if (typeof rawJustify !== "string" || !STYLE_JUSTIFIES.has(rawJustify as UiStyleJustify)) {
+      fail("invalid_style_justify");
+    }
+    out.justify = rawJustify as UiStyleJustify;
+    hasAny = true;
+  }
+
+  return hasAny ? out : undefined;
 }
 
 function compileCondition(raw: unknown): UiBlockCondition | undefined {
@@ -867,8 +1845,24 @@ interface CompileContext {
   maxDepth: number;
   totalTableCells: number;
   totalChartPoints: number;
+  totalFlowcharts: number;
+  totalFlowchartNodes: number;
+  totalFlowchartEdges: number;
   state: UiStateRecord;
   stateKeyCount: number;
+  selectorOptions: Map<string, Set<string>>;
+}
+
+function registerSelectorOptions(ctx: CompileContext, stateKey: string, optionIds: ReadonlySet<string>): void {
+  const existing = ctx.selectorOptions.get(stateKey);
+  if (!existing) {
+    ctx.selectorOptions.set(stateKey, new Set(optionIds));
+    return;
+  }
+  if (existing.size !== optionIds.size) fail("conflicting_selector_options");
+  for (const id of existing) {
+    if (!optionIds.has(id)) fail("conflicting_selector_options");
+  }
 }
 
 function bindStateKey(
@@ -901,26 +1895,38 @@ function compileChildren(raw: unknown, depth: number, ctx: CompileContext): UiBl
 }
 
 function validateLinearChartRowsDomain(
-  kind: "bar" | "line" | "area",
+  kind: "bar" | "line" | "area" | "radar",
   series: readonly UiChartSeries[],
   rows: readonly Readonly<Record<string, string | number>>[],
+  requireMinRadarPerSeries = false,
 ): void {
   let minY = Number.POSITIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
   let count = 0;
+  const seriesCounts = requireMinRadarPerSeries && kind === "radar" ? new Map<string, number>() : null;
+  if (seriesCounts) {
+    for (const s of series) seriesCounts.set(s.key, 0);
+  }
   for (const row of rows) {
     for (const s of series) {
       if (!Object.hasOwn(row, s.key)) continue;
       const val = row[s.key];
       if (typeof val !== "number" || !isSafeChartNumber(val)) fail("unsafe_chart_number");
+      if (kind === "radar" && val < 0) fail("invalid_radar_value");
       if (val < minY) minY = val;
       if (val > maxY) maxY = val;
       count += 1;
+      if (seriesCounts) seriesCounts.set(s.key, (seriesCounts.get(s.key) ?? 0) + 1);
+    }
+  }
+  if (seriesCounts) {
+    for (const s of series) {
+      if ((seriesCounts.get(s.key) ?? 0) < UI_BLOCK_MIN_RADAR_AXES) fail("invalid_radar_data");
     }
   }
   if (count === 0) return;
-  const domainMin = kind === "bar" ? Math.min(0, minY) : minY;
-  const domainMax = kind === "bar" ? Math.max(0, maxY) : maxY;
+  const domainMin = kind === "bar" || kind === "radar" ? Math.min(0, minY) : minY;
+  const domainMax = kind === "bar" || kind === "radar" ? Math.max(0, maxY) : maxY;
   if (!isSafeLinearDomain(domainMin, domainMax)) fail("unsafe_chart_domain");
 }
 
@@ -946,20 +1952,70 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       const rawGap = own(raw, "gap");
       const gap: UiStackGap = rawGap === undefined ? "md" : (rawGap as UiStackGap);
       if (typeof gap !== "string" || !STACK_GAPS.has(gap)) fail("invalid_stack_gap");
+      const style = compileStyleOverride(own(raw, "style"));
       const children = compileChildren(own(raw, "children"), depth, ctx);
-      return { type: "stack", direction, gap, ...(visibleWhen ? { visibleWhen } : {}), children };
+      return {
+        type: "stack",
+        direction,
+        gap,
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+        children,
+      };
+    }
+
+    case "grid": {
+      const rawCols = own(raw, "columns");
+      const columns: UiGridColumns = rawCols === undefined ? 2 : (rawCols as UiGridColumns);
+      if (typeof columns !== "number" || !GRID_COLUMNS.has(columns)) fail("invalid_grid_columns");
+      const rawGap = own(raw, "gap");
+      const gap: UiStackGap = rawGap === undefined ? "md" : (rawGap as UiStackGap);
+      if (typeof gap !== "string" || !STACK_GAPS.has(gap)) fail("invalid_grid_gap");
+      const style = compileStyleOverride(own(raw, "style"));
+      const children = compileChildren(own(raw, "children"), depth, ctx);
+      return {
+        type: "grid",
+        columns,
+        gap,
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+        children,
+      };
+    }
+
+    case "box": {
+      const style = compileStyleOverride(own(raw, "style"));
+      const rawChildren = own(raw, "children");
+      const children = rawChildren === undefined ? [] : compileChildren(rawChildren, depth, ctx);
+      return {
+        type: "box",
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+        children,
+      };
     }
 
     case "card": {
       const title = readOptionalString(own(raw, "title"), "invalid_card_title", MAX_SHORT_TEXT_LENGTH);
       const subtitle = readOptionalString(own(raw, "subtitle"), "invalid_card_subtitle", MAX_SHORT_TEXT_LENGTH);
+      const style = compileStyleOverride(own(raw, "style"));
       const children = compileChildren(own(raw, "children"), depth, ctx);
       return {
         type: "card",
         ...(title !== undefined ? { title } : {}),
         ...(subtitle !== undefined ? { subtitle } : {}),
+        ...(style ? { style } : {}),
         ...(visibleWhen ? { visibleWhen } : {}),
         children,
+      };
+    }
+
+    case "divider": {
+      const label = readOptionalString(own(raw, "label"), "invalid_divider_label", MAX_SHORT_TEXT_LENGTH);
+      return {
+        type: "divider",
+        ...(label !== undefined ? { label } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
       };
     }
 
@@ -970,12 +2026,14 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       const rawTone = own(raw, "tone");
       const tone: UiMetricTone = rawTone === undefined ? "neutral" : (rawTone as UiMetricTone);
       if (typeof tone !== "string" || !METRIC_TONES.has(tone)) fail("invalid_metric_tone");
+      const style = compileStyleOverride(own(raw, "style"));
       return {
         type: "metric",
         label,
         value,
         ...(delta !== undefined ? { delta } : {}),
         tone,
+        ...(style ? { style } : {}),
         ...(visibleWhen ? { visibleWhen } : {}),
       };
     }
@@ -1000,10 +2058,96 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       const rawVariant = own(raw, "variant");
       const variant: UiTextVariant = rawVariant === undefined ? "body" : (rawVariant as UiTextVariant);
       if (typeof variant !== "string" || !TEXT_VARIANTS.has(variant)) fail("invalid_text_variant");
+      const style = compileStyleOverride(own(raw, "style"));
       return {
         type: "text",
         content,
         variant,
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "progress": {
+      const label = readOptionalString(own(raw, "label"), "invalid_progress_label", MAX_SHORT_TEXT_LENGTH);
+      const value = compileNumericSpec(own(raw, "value"), "invalid_progress_value");
+      const rawMax = own(raw, "max");
+      const max = rawMax === undefined ? 100 : normalizeZero(readFiniteNumber(rawMax, "invalid_progress_max"));
+      if (!isSafeChartNumber(max) || max <= 0) fail("invalid_progress_max");
+      const valueText = readOptionalString(own(raw, "valueText"), "invalid_progress_value_text", MAX_SHORT_TEXT_LENGTH);
+      const rawTone = own(raw, "tone");
+      const tone: UiMetricTone = rawTone === undefined ? "neutral" : (rawTone as UiMetricTone);
+      if (typeof tone !== "string" || !METRIC_TONES.has(tone)) fail("invalid_progress_tone");
+      const rawColor = own(raw, "color");
+      const color = rawColor !== undefined ? compileColorSpec(rawColor, false, "invalid_progress_color") : undefined;
+      const style = compileStyleOverride(own(raw, "style"));
+      return {
+        type: "progress",
+        ...(label !== undefined ? { label } : {}),
+        value,
+        max,
+        ...(valueText !== undefined ? { valueText } : {}),
+        tone,
+        ...(color !== undefined ? { color } : {}),
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "badge": {
+      const label = readString(own(raw, "label"), "invalid_badge_label", MAX_SHORT_TEXT_LENGTH);
+      const rawTone = own(raw, "tone");
+      const tone: UiSemanticTone = rawTone === undefined ? "neutral" : (rawTone as UiSemanticTone);
+      if (typeof tone !== "string" || !SEMANTIC_TONES.has(tone)) fail("invalid_badge_tone");
+      const rawColor = own(raw, "color");
+      const color = rawColor !== undefined ? compileColorSpec(rawColor, false, "invalid_badge_color") : undefined;
+      const style = compileStyleOverride(own(raw, "style"));
+      return {
+        type: "badge",
+        label,
+        tone,
+        ...(color !== undefined ? { color } : {}),
+        ...(style ? { style } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "taskList": {
+      const title = readOptionalString(own(raw, "title"), "invalid_task_list_title", MAX_SHORT_TEXT_LENGTH);
+      const rawItems = own(raw, "items");
+      if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > UI_BLOCK_MAX_TASK_LIST_ITEMS) {
+        fail("invalid_task_list_items");
+      }
+      const seenIds = new Set<string>();
+      const items: UiTaskListItem[] = [];
+      for (const entry of rawItems) {
+        if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_task_list_item");
+        const id = readString(own(entry, "id"), "invalid_task_list_item", MAX_SHORT_TEXT_LENGTH);
+        if (seenIds.has(id)) fail("duplicate_task_item_id");
+        seenIds.add(id);
+        const label = readString(own(entry, "label"), "invalid_task_list_item", MAX_SHORT_TEXT_LENGTH);
+        const rawStatus = own(entry, "status");
+        const status: UiTaskItemStatus = rawStatus === undefined ? "pending" : (rawStatus as UiTaskItemStatus);
+        if (typeof status !== "string" || !TASK_ITEM_STATUSES.has(status)) fail("invalid_task_item_status");
+        const detail = readOptionalString(own(entry, "detail"), "invalid_task_list_item", MAX_TEXT_LENGTH);
+        const rawProgress = own(entry, "progress");
+        let progress: number | undefined;
+        if (rawProgress !== undefined) {
+          progress = normalizeZero(readFiniteNumber(rawProgress, "invalid_task_item_progress"));
+          if (progress < 0 || progress > 100) fail("invalid_task_item_progress");
+        }
+        items.push({
+          id,
+          label,
+          status,
+          ...(detail !== undefined ? { detail } : {}),
+          ...(progress !== undefined ? { progress } : {}),
+        });
+      }
+      return {
+        type: "taskList",
+        ...(title !== undefined ? { title } : {}),
+        items,
         ...(visibleWhen ? { visibleWhen } : {}),
       };
     }
@@ -1031,7 +2175,7 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
           if (cell === null || typeof cell === "boolean") {
             cells.push(cell);
           } else if (typeof cell === "number") {
-            cells.push(readFiniteNumber(cell, "invalid_table_cell"));
+            cells.push(normalizeZero(readFiniteNumber(cell, "invalid_table_cell")));
           } else if (typeof cell === "string") {
             cells.push(readString(cell, "invalid_table_cell", MAX_TEXT_LENGTH, true));
           } else {
@@ -1066,6 +2210,7 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         const children = compileChildren(own(entry, "children"), depth, ctx);
         items.push({ id, label, children });
       }
+      registerSelectorOptions(ctx, stateKey, seenIds);
       bindStateKey(ctx, stateKey, items[0]!.id, seenIds);
       return {
         type: "tabs",
@@ -1146,12 +2291,162 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         const optLabel = readString(own(entry, "label"), "invalid_choice_option", MAX_SHORT_TEXT_LENGTH);
         options.push({ id, label: optLabel });
       }
+      registerSelectorOptions(ctx, stateKey, seenIds);
       bindStateKey(ctx, stateKey, options[0]!.id, seenIds);
       return {
         type: "choice",
         stateKey,
         ...(label !== undefined ? { label } : {}),
         options,
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "radioGroup": {
+      const stateKey = own(raw, "stateKey");
+      if (!isSafeUiKey(stateKey)) fail("invalid_state_key");
+      const label = readOptionalString(own(raw, "label"), "invalid_radio_label", MAX_SHORT_TEXT_LENGTH);
+      const rawDir = own(raw, "direction");
+      const direction: UiStackDirection = rawDir === undefined ? "vertical" : (rawDir as UiStackDirection);
+      if (typeof direction !== "string" || !STACK_DIRECTIONS.has(direction)) fail("invalid_radio_direction");
+      const rawOptions = own(raw, "options");
+      if (!Array.isArray(rawOptions) || rawOptions.length === 0 || rawOptions.length > UI_BLOCK_MAX_RADIO_OPTIONS) {
+        fail("invalid_radio_options");
+      }
+      const seenIds = new Set<string>();
+      const options: UiRadioOption[] = [];
+      for (const entry of rawOptions) {
+        if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_radio_option");
+        const id = readString(own(entry, "id"), "invalid_radio_option", MAX_SHORT_TEXT_LENGTH);
+        if (seenIds.has(id)) fail("duplicate_radio_id");
+        seenIds.add(id);
+        const optLabel = readString(own(entry, "label"), "invalid_radio_option", MAX_SHORT_TEXT_LENGTH);
+        const description = readOptionalString(own(entry, "description"), "invalid_radio_option", MAX_TEXT_LENGTH);
+        options.push({ id, label: optLabel, ...(description !== undefined ? { description } : {}) });
+      }
+      registerSelectorOptions(ctx, stateKey, seenIds);
+      bindStateKey(ctx, stateKey, options[0]!.id, seenIds);
+      return {
+        type: "radioGroup",
+        stateKey,
+        ...(label !== undefined ? { label } : {}),
+        direction,
+        options,
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "button": {
+      const label = readString(own(raw, "label"), "invalid_button_label", MAX_SHORT_TEXT_LENGTH);
+      const rawVariant = own(raw, "variant");
+      const variant: UiButtonVariant = rawVariant === undefined ? "secondary" : (rawVariant as UiButtonVariant);
+      if (typeof variant !== "string" || !BUTTON_VARIANTS.has(variant)) fail("invalid_button_variant");
+      const disabledWhen = compileCondition(own(raw, "disabledWhen"));
+      const rawAction = own(raw, "action");
+      if (!isPlainObject(rawAction) || hasForbiddenOwnKey(rawAction)) fail("invalid_button_action");
+      const kind = own(rawAction, "kind");
+      let action: UiButtonAction;
+      if (kind === "set_state") {
+        const rawUpdates = own(rawAction, "updates");
+        if (!isPlainObject(rawUpdates) || hasForbiddenOwnKey(rawUpdates)) fail("invalid_button_updates");
+        const keys = Object.keys(rawUpdates);
+        if (keys.length === 0 || keys.length > UI_BLOCK_MAX_BUTTON_UPDATES) fail("invalid_button_updates");
+        const updates: Record<string, UiButtonStateUpdateValue> = {};
+        for (const k of keys) {
+          if (!isSafeUiKey(k)) fail("invalid_button_update_key");
+          const val = rawUpdates[k];
+          if (isPlainObject(val)) {
+            if (hasForbiddenOwnKey(val) || !Object.hasOwn(val, "expr") || Object.keys(val).length !== 1) {
+              fail("invalid_button_update_value");
+            }
+            const expr = readString(own(val, "expr"), "invalid_button_update_expression", UI_EXPR_MAX_SOURCE_LENGTH);
+            const compiled = compileUiExpression(expr);
+            if (!compiled.ok) fail("invalid_button_update_expression");
+            updates[k] = { expr, ast: compiled.ast };
+          } else {
+            updates[k] = readStatePrimitive(val, "invalid_button_update_value");
+          }
+        }
+        action = { kind: "set_state", updates };
+      } else if (kind === "submit") {
+        const actionId = own(rawAction, "actionId");
+        if (!isSafeUiKey(actionId)) fail("invalid_button_action_id");
+        const message = readString(own(rawAction, "message"), "invalid_button_message", MAX_TEXT_LENGTH);
+        const rawPayloadKeys = own(rawAction, "payloadKeys");
+        let payloadKeys: string[] | undefined;
+        if (rawPayloadKeys !== undefined) {
+          if (!Array.isArray(rawPayloadKeys) || rawPayloadKeys.length > UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS) {
+            fail("invalid_button_payload_keys");
+          }
+          const seen = new Set<string>();
+          const deduped: string[] = [];
+          for (const k of rawPayloadKeys) {
+            if (!isSafeUiKey(k)) fail("invalid_button_payload_keys");
+            if (!seen.has(k)) {
+              seen.add(k);
+              deduped.push(k);
+            }
+          }
+          if (deduped.length > 0) payloadKeys = deduped;
+        }
+        action = {
+          kind: "submit",
+          actionId,
+          message,
+          ...(payloadKeys ? { payloadKeys } : {}),
+        };
+      } else {
+        fail("invalid_button_action");
+      }
+      return {
+        type: "button",
+        label,
+        variant,
+        action,
+        ...(disabledWhen ? { disabledWhen } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "fileRef": {
+      const path = readString(own(raw, "path"), "invalid_file_ref_path", UI_BLOCK_MAX_FILE_REF_PATH_LEN);
+      if (hasControlChar(path)) fail("invalid_file_ref_path");
+      const label = readOptionalString(own(raw, "label"), "invalid_file_ref_label", MAX_SHORT_TEXT_LENGTH);
+      const rawLine = own(raw, "line");
+      let line: number | undefined;
+      if (rawLine !== undefined) {
+        if (
+          typeof rawLine !== "number" ||
+          !Number.isInteger(rawLine) ||
+          rawLine < 1 ||
+          rawLine > UI_BLOCK_MAX_FILE_REF_LINE
+        ) {
+          fail("invalid_file_ref_line");
+        }
+        line = rawLine;
+      }
+      const rawEndLine = own(raw, "endLine");
+      let endLine: number | undefined;
+      if (rawEndLine !== undefined) {
+        if (
+          line === undefined ||
+          typeof rawEndLine !== "number" ||
+          !Number.isInteger(rawEndLine) ||
+          rawEndLine < line ||
+          rawEndLine > UI_BLOCK_MAX_FILE_REF_LINE
+        ) {
+          fail("invalid_file_ref_line");
+        }
+        endLine = rawEndLine;
+      }
+      const detail = readOptionalString(own(raw, "detail"), "invalid_file_ref_detail", MAX_TEXT_LENGTH);
+      return {
+        type: "fileRef",
+        path,
+        ...(label !== undefined ? { label } : {}),
+        ...(line !== undefined ? { line } : {}),
+        ...(endLine !== undefined ? { endLine } : {}),
+        ...(detail !== undefined ? { detail } : {}),
         ...(visibleWhen ? { visibleWhen } : {}),
       };
     }
@@ -1167,13 +2462,201 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         height = readFiniteNumber(rawHeight, "invalid_chart_height");
         if (height < MIN_CHART_HEIGHT || height > MAX_CHART_HEIGHT) fail("invalid_chart_height");
       }
+
+      if (chartKind === "arc") {
+        ctx.totalChartPoints += 1;
+        if (ctx.totalChartPoints > UI_BLOCK_MAX_TOTAL_CHART_POINTS) fail("max_total_chart_points_exceeded");
+
+        let value: UiNumericSpec;
+        let fallbackColor: string | undefined;
+        const rawValue = own(raw, "value");
+        if (rawValue !== undefined) {
+          value = compileNumericSpec(rawValue, "invalid_arc_value", { nonNegative: true, safeChartNumber: true });
+        } else {
+          const rawData = own(raw, "data");
+          const rawSeries = own(raw, "series");
+          if (
+            !Array.isArray(rawData) ||
+            rawData.length === 0 ||
+            !Array.isArray(rawSeries) ||
+            rawSeries.length === 0 ||
+            !isPlainObject(rawData[0]) ||
+            hasForbiddenOwnKey(rawData[0]) ||
+            !isPlainObject(rawSeries[0]) ||
+            hasForbiddenOwnKey(rawSeries[0])
+          ) {
+            fail("invalid_arc_value");
+          }
+          const seriesKey = own(rawSeries[0], "key");
+          if (!isSafeUiKey(seriesKey) || !Object.hasOwn(rawData[0], seriesKey)) fail("invalid_arc_value");
+          value = compileNumericSpec(rawData[0][seriesKey], "invalid_arc_value", {
+            nonNegative: true,
+            safeChartNumber: true,
+          });
+          const sColor = own(rawSeries[0], "color");
+          const normSColor = typeof sColor === "string" ? normalizeUiColorValue(sColor) : null;
+          if (normSColor !== null) fallbackColor = normSColor;
+        }
+
+        const rawMax = own(raw, "max");
+        const max = rawMax === undefined ? 100 : normalizeZero(readFiniteNumber(rawMax, "invalid_arc_max"));
+        if (!isSafeChartNumber(max) || max <= 0) fail("invalid_arc_max");
+
+        const valueLabel = readOptionalString(own(raw, "valueLabel"), "invalid_arc_label", MAX_SHORT_TEXT_LENGTH);
+        const subtitle = readOptionalString(own(raw, "subtitle"), "invalid_arc_subtitle", MAX_SHORT_TEXT_LENGTH);
+        const rawColor = own(raw, "color");
+        const color = rawColor !== undefined ? compileColorSpec(rawColor, false, "invalid_chart_color") : fallbackColor;
+
+        return {
+          type: "chart",
+          kind: "arc",
+          ...(title !== undefined ? { title } : {}),
+          ...(height !== undefined ? { height } : {}),
+          value,
+          max,
+          ...(valueLabel !== undefined ? { valueLabel } : {}),
+          ...(subtitle !== undefined ? { subtitle } : {}),
+          ...(color !== undefined ? { color } : {}),
+          ...(visibleWhen ? { visibleWhen } : {}),
+        };
+      }
+
+      if (chartKind === "sankey") {
+        const rawNodes = own(raw, "nodes");
+        if (
+          !Array.isArray(rawNodes) ||
+          rawNodes.length < UI_BLOCK_MIN_SANKEY_NODES ||
+          rawNodes.length > UI_BLOCK_MAX_SANKEY_NODES
+        ) {
+          fail("invalid_sankey_nodes");
+        }
+        const seenNodeIds = new Set<string>();
+        const nodes: UiSankeyNode[] = [];
+        for (const entry of rawNodes) {
+          if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_sankey_node");
+          const id = readString(own(entry, "id"), "invalid_sankey_node", MAX_SHORT_TEXT_LENGTH);
+          if (seenNodeIds.has(id)) fail("duplicate_sankey_node_id");
+          seenNodeIds.add(id);
+          const label = readString(own(entry, "label"), "invalid_sankey_node", MAX_SHORT_TEXT_LENGTH);
+          const rawColor = own(entry, "color");
+          let color: string | undefined;
+          if (rawColor !== undefined) {
+            const normColor = typeof rawColor === "string" ? normalizeUiColorValue(rawColor) : null;
+            if (normColor === null) fail("invalid_chart_color");
+            color = normColor;
+          }
+          nodes.push({ id, label, ...(color !== undefined ? { color } : {}) });
+        }
+
+        const rawLinks = own(raw, "links");
+        if (
+          !Array.isArray(rawLinks) ||
+          rawLinks.length < UI_BLOCK_MIN_SANKEY_LINKS ||
+          rawLinks.length > UI_BLOCK_MAX_SANKEY_LINKS
+        ) {
+          fail("invalid_sankey_links");
+        }
+        ctx.totalChartPoints += rawLinks.length;
+        if (ctx.totalChartPoints > UI_BLOCK_MAX_TOTAL_CHART_POINTS) fail("max_total_chart_points_exceeded");
+
+        const links: UiSankeyLink[] = [];
+        let linkSum = 0;
+        for (const entry of rawLinks) {
+          if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_sankey_link");
+          const source = readString(own(entry, "source"), "invalid_sankey_link", MAX_SHORT_TEXT_LENGTH);
+          const target = readString(own(entry, "target"), "invalid_sankey_link", MAX_SHORT_TEXT_LENGTH);
+          if (!seenNodeIds.has(source) || !seenNodeIds.has(target)) fail("invalid_sankey_link_ref");
+          if (source === target) fail("cyclic_sankey_graph");
+          const val = normalizeZero(readFiniteNumber(own(entry, "value"), "invalid_sankey_value"));
+          if (!isSafeChartNumber(val) || val <= 0) fail("invalid_sankey_value");
+          linkSum += val;
+          links.push({ source, target, value: val });
+        }
+        if (!Number.isFinite(linkSum) || linkSum > UI_BLOCK_CHART_MAX_ABS * UI_BLOCK_MAX_SANKEY_LINKS) {
+          fail("unsafe_chart_domain");
+        }
+        if (!isSankeyGraphAcyclic(nodes, links)) fail("cyclic_sankey_graph");
+
+        return {
+          type: "chart",
+          kind: "sankey",
+          ...(title !== undefined ? { title } : {}),
+          ...(height !== undefined ? { height } : {}),
+          nodes,
+          links,
+          ...(visibleWhen ? { visibleWhen } : {}),
+        };
+      }
+
+      if (chartKind === "treemap") {
+        const rawItems = own(raw, "items");
+        if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > UI_BLOCK_MAX_TREEMAP_ITEMS) {
+          fail("invalid_treemap_items");
+        }
+        ctx.totalChartPoints += rawItems.length;
+        if (ctx.totalChartPoints > UI_BLOCK_MAX_TOTAL_CHART_POINTS) fail("max_total_chart_points_exceeded");
+
+        const seenIds = new Set<string>();
+        const items: UiTreemapItem[] = [];
+        for (const entry of rawItems) {
+          if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_treemap_item");
+          const id = readString(own(entry, "id"), "invalid_treemap_item", MAX_SHORT_TEXT_LENGTH);
+          if (seenIds.has(id)) fail("duplicate_treemap_item_id");
+          seenIds.add(id);
+          const label = readString(own(entry, "label"), "invalid_treemap_item", MAX_SHORT_TEXT_LENGTH);
+          const rawParent = own(entry, "parent");
+          let parent: string | undefined;
+          if (rawParent !== undefined) {
+            parent = readString(rawParent, "invalid_treemap_parent", MAX_SHORT_TEXT_LENGTH);
+          }
+          const rawVal = own(entry, "value");
+          let value: number | undefined;
+          if (rawVal !== undefined) {
+            value = normalizeZero(readFiniteNumber(rawVal, "invalid_treemap_value"));
+            if (!isSafeChartNumber(value) || value <= 0) fail("invalid_treemap_value");
+          }
+          const rawColor = own(entry, "color");
+          let color: string | undefined;
+          if (rawColor !== undefined) {
+            const normColor = typeof rawColor === "string" ? normalizeUiColorValue(rawColor) : null;
+            if (normColor === null) fail("invalid_chart_color");
+            color = normColor;
+          }
+          items.push({
+            id,
+            label,
+            ...(parent !== undefined ? { parent } : {}),
+            ...(value !== undefined ? { value } : {}),
+            ...(color !== undefined ? { color } : {}),
+          });
+        }
+        const check = validateTreemapHierarchy(items);
+        if (!check.ok) {
+          if (check.reason === "cyclic") fail("cyclic_treemap_hierarchy");
+          if (check.reason === "non_positive_total") fail("invalid_treemap_leaves");
+          fail("invalid_treemap_items");
+        }
+
+        return {
+          type: "chart",
+          kind: "treemap",
+          ...(title !== undefined ? { title } : {}),
+          ...(height !== undefined ? { height } : {}),
+          items,
+          ...(visibleWhen ? { visibleWhen } : {}),
+        };
+      }
+
+      // Tabular charts: bar | line | area | pie | radar
+      const tabularKind = chartKind as UiTabularChartKind;
       const xKey = own(raw, "xKey");
       if (!isSafeUiKey(xKey)) fail("invalid_chart_x_key");
 
       const rawSeries = own(raw, "series");
       if (!Array.isArray(rawSeries) || rawSeries.length === 0) fail("invalid_chart_series");
       if (rawSeries.length > UI_BLOCK_MAX_CHART_SERIES) fail("max_chart_series_exceeded");
-      if (chartKind === "pie" && rawSeries.length !== 1) fail("invalid_pie_series");
+      if (tabularKind === "pie" && rawSeries.length !== 1) fail("invalid_pie_series");
+      if (tabularKind === "radar" && rawSeries.length > UI_BLOCK_MAX_RADAR_SERIES) fail("max_radar_series_exceeded");
       const seenSeriesKeys = new Set<string>();
       const series: UiChartSeries[] = [];
       for (const entry of rawSeries) {
@@ -1186,8 +2669,8 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         const rawColor = own(entry, "color");
         let color: string | undefined;
         if (rawColor !== undefined) {
-          if (typeof rawColor !== "string" || !SAFE_COLOR_RE.test(rawColor)) fail("invalid_chart_color");
-          color = rawColor;
+          if (typeof rawColor !== "string" || !isValidUiColorValue(rawColor)) fail("invalid_chart_color");
+          color = rawColor.trim();
         }
         series.push({
           key,
@@ -1199,6 +2682,12 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       const rawData = own(raw, "data");
       if (!Array.isArray(rawData)) fail("invalid_chart_data");
       if (rawData.length > UI_BLOCK_MAX_CHART_POINTS) fail("max_chart_points_exceeded");
+      if (
+        tabularKind === "radar" &&
+        (rawData.length < UI_BLOCK_MIN_RADAR_AXES || rawData.length > UI_BLOCK_MAX_RADAR_AXES)
+      ) {
+        fail("invalid_radar_data");
+      }
       ctx.totalChartPoints += rawData.length;
       if (ctx.totalChartPoints > UI_BLOCK_MAX_TOTAL_CHART_POINTS) fail("max_total_chart_points_exceeded");
 
@@ -1245,7 +2734,7 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
         };
       }
 
-      if (chartKind === "pie") {
+      if (tabularKind === "pie") {
         const pieKey = series[0]!.key;
         let pieSum = 0;
         let pieCount = 0;
@@ -1265,7 +2754,7 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
           fail("invalid_pie_total");
         }
       } else {
-        validateLinearChartRowsDomain(chartKind, series, data);
+        validateLinearChartRowsDomain(tabularKind, series, data, tabularKind === "radar");
         if (filterByState) {
           const groups = new Map<string, Record<string, string | number>[]>();
           for (const row of data) {
@@ -1279,20 +2768,113 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
             list.push(row);
           }
           for (const subset of groups.values()) {
-            validateLinearChartRowsDomain(chartKind, series, subset);
+            validateLinearChartRowsDomain(tabularKind, series, subset);
           }
         }
       }
 
       return {
         type: "chart",
-        kind: chartKind,
+        kind: tabularKind,
         ...(title !== undefined ? { title } : {}),
         ...(height !== undefined ? { height } : {}),
         xKey,
         series,
         data,
         ...(filterByState ? { filterByState } : {}),
+        ...(visibleWhen ? { visibleWhen } : {}),
+      };
+    }
+
+    case "flowchart": {
+      ctx.totalFlowcharts += 1;
+      if (ctx.totalFlowcharts > UI_BLOCK_MAX_FLOWCHARTS) fail("max_flowcharts_exceeded");
+      const title = readOptionalString(own(raw, "title"), "invalid_flowchart_title", MAX_SHORT_TEXT_LENGTH);
+      const rawDir = own(raw, "direction");
+      const direction: UiFlowDirection = rawDir === undefined ? "TB" : (rawDir as UiFlowDirection);
+      if (typeof direction !== "string" || !FLOW_DIRECTIONS.has(direction)) fail("invalid_flowchart_direction");
+
+      const rawNodes = own(raw, "nodes");
+      if (!Array.isArray(rawNodes) || rawNodes.length === 0 || rawNodes.length > UI_FLOWCHART_MAX_NODES) {
+        fail("invalid_flowchart_nodes");
+      }
+      ctx.totalFlowchartNodes += rawNodes.length;
+      if (ctx.totalFlowchartNodes > UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES) fail("max_total_flowchart_nodes_exceeded");
+      const seenIds = new Set<string>();
+      const nodes: UiFlowNode[] = [];
+      for (const entry of rawNodes) {
+        if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_flowchart_node");
+        const id = readString(own(entry, "id"), "invalid_flowchart_node", MAX_SHORT_TEXT_LENGTH);
+        if (seenIds.has(id)) fail("duplicate_flowchart_node_id");
+        seenIds.add(id);
+        const label = readString(own(entry, "label"), "invalid_flowchart_node", MAX_SHORT_TEXT_LENGTH);
+        const subtitle = readOptionalString(own(entry, "subtitle"), "invalid_flowchart_node", MAX_SHORT_TEXT_LENGTH);
+        const rawShape = own(entry, "shape");
+        const shape: UiFlowNodeShape = rawShape === undefined ? "rounded" : (rawShape as UiFlowNodeShape);
+        if (typeof shape !== "string" || !FLOW_NODE_SHAPES.has(shape)) fail("invalid_flowchart_node_shape");
+        const rawTone = own(entry, "tone");
+        const tone: UiFlowNodeTone = rawTone === undefined ? "neutral" : (rawTone as UiFlowNodeTone);
+        if (typeof tone !== "string" || !SEMANTIC_TONES.has(tone)) fail("invalid_flowchart_node_tone");
+        const rawColor = own(entry, "color");
+        let color: string | undefined;
+        if (rawColor !== undefined) {
+          const normColor = typeof rawColor === "string" ? normalizeUiColorValue(rawColor) : null;
+          if (normColor === null) fail("invalid_flowchart_color");
+          color = normColor;
+        }
+        nodes.push({
+          id,
+          label,
+          ...(subtitle !== undefined ? { subtitle } : {}),
+          shape,
+          tone,
+          ...(color !== undefined ? { color } : {}),
+        });
+      }
+
+      const rawEdges = own(raw, "edges");
+      const edges: UiFlowEdge[] = [];
+      if (rawEdges !== undefined) {
+        if (!Array.isArray(rawEdges) || rawEdges.length > UI_FLOWCHART_MAX_EDGES) fail("invalid_flowchart_edges");
+        ctx.totalFlowchartEdges += rawEdges.length;
+        if (ctx.totalFlowchartEdges > UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES) fail("max_total_flowchart_edges_exceeded");
+        for (const entry of rawEdges) {
+          if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) fail("invalid_flowchart_edge");
+          const from = readString(own(entry, "from"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
+          const to = readString(own(entry, "to"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
+          if (!seenIds.has(from) || !seenIds.has(to)) fail("invalid_flowchart_edge_ref");
+          const label = readOptionalString(own(entry, "label"), "invalid_flowchart_edge", MAX_SHORT_TEXT_LENGTH);
+          const rawDashed = own(entry, "dashed");
+          let dashed: boolean | undefined;
+          if (rawDashed !== undefined) {
+            if (typeof rawDashed !== "boolean") fail("invalid_flowchart_edge");
+            dashed = rawDashed;
+          }
+          edges.push({
+            from,
+            to,
+            ...(label !== undefined ? { label } : {}),
+            ...(dashed !== undefined ? { dashed } : {}),
+          });
+        }
+      }
+
+      const layout = layoutUiFlowchart(direction, nodes, edges);
+      if (
+        layout.width > UI_FLOWCHART_MAX_CANVAS_WIDTH ||
+        layout.height > UI_FLOWCHART_MAX_CANVAS_HEIGHT ||
+        !isValidUiFlowchartLayout(layout, nodes, edges)
+      ) {
+        fail("invalid_flowchart_layout");
+      }
+
+      return {
+        type: "flowchart",
+        ...(title !== undefined ? { title } : {}),
+        direction,
+        nodes,
+        edges,
+        layout,
         ...(visibleWhen ? { visibleWhen } : {}),
       };
     }
@@ -1533,21 +3115,38 @@ function visitDocTemplateStrings(doc: Pick<CompiledUiBlock, "title" | "root">, v
   const emit = (value: string | undefined) => {
     if (value !== undefined && value.length > 0) visit(value);
   };
+  const emitColorTemplate = (spec: UiColorSpec | undefined) => {
+    if (typeof spec === "string" && hasTemplatePlaceholder(spec)) visit(spec);
+  };
+  const emitStyleTemplates = (style: UiStyleOverride | undefined) => {
+    if (!style) return;
+    emitColorTemplate(style.background);
+    emitColorTemplate(style.color);
+    emitColorTemplate(style.borderColor);
+  };
   emit(doc.title);
   const walk = (node: UiBlockNode) => {
     switch (node.type) {
       case "stack":
+      case "grid":
+      case "box":
+        emitStyleTemplates(node.style);
         for (const child of node.children) walk(child);
         break;
       case "card":
         emit(node.title);
         emit(node.subtitle);
+        emitStyleTemplates(node.style);
         for (const child of node.children) walk(child);
+        break;
+      case "divider":
+        emit(node.label);
         break;
       case "metric":
         emit(node.label);
         emit(node.value);
         emit(node.delta);
+        emitStyleTemplates(node.style);
         break;
       case "callout":
         emit(node.title);
@@ -1555,6 +3154,25 @@ function visitDocTemplateStrings(doc: Pick<CompiledUiBlock, "title" | "root">, v
         break;
       case "text":
         emit(node.content);
+        emitStyleTemplates(node.style);
+        break;
+      case "progress":
+        emit(node.label);
+        emit(node.valueText);
+        emitColorTemplate(node.color);
+        emitStyleTemplates(node.style);
+        break;
+      case "badge":
+        emit(node.label);
+        emitColorTemplate(node.color);
+        emitStyleTemplates(node.style);
+        break;
+      case "taskList":
+        emit(node.title);
+        for (const item of node.items) {
+          emit(item.label);
+          emit(item.detail);
+        }
         break;
       case "table":
         for (const col of node.columns) emit(col);
@@ -1582,10 +3200,47 @@ function visitDocTemplateStrings(doc: Pick<CompiledUiBlock, "title" | "root">, v
         emit(node.label);
         for (const opt of node.options) emit(opt.label);
         break;
+      case "radioGroup":
+        emit(node.label);
+        for (const opt of node.options) {
+          emit(opt.label);
+          emit(opt.description);
+        }
+        break;
+      case "button":
+        emit(node.label);
+        if (node.action.kind === "submit") emit(node.action.message);
+        break;
+      case "fileRef":
+        emit(node.label);
+        emit(node.detail);
+        break;
       case "chart":
         emit(node.title);
-        for (const s of node.series) emit(s.label);
+        if (node.kind === "arc") {
+          emit(node.valueLabel);
+          emit(node.subtitle);
+          emitColorTemplate(node.color);
+        } else if (node.kind === "sankey") {
+          for (const n of node.nodes) emit(n.label);
+        } else if (node.kind === "treemap") {
+          for (const item of node.items) emit(item.label);
+        } else {
+          for (const s of node.series) emit(s.label);
+        }
         break;
+      case "flowchart":
+        emit(node.title);
+        for (const n of node.nodes) {
+          emit(n.label);
+          emit(n.subtitle);
+        }
+        for (const e of node.edges) emit(e.label);
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
     }
   };
   walk(doc.root);
@@ -1635,7 +3290,7 @@ export function evaluateUiDocumentScope(
   return evaluateUiDocumentScopeWithBudget(doc, state, createUiEvalBudget());
 }
 
-/** Deterministic traversal over every `{ expr, ast }` `visibleWhen` condition in `root`. */
+/** Deterministic traversal over every `{ expr, ast }` `visibleWhen` and `button.disabledWhen` condition in `root`. */
 function visitDocExprConditions(root: UiBlockNode, visit: (cond: UiBlockExprCondition) => void): void {
   const walk = (node: UiBlockNode) => {
     if (node.visibleWhen && "expr" in node.visibleWhen) {
@@ -1643,6 +3298,8 @@ function visitDocExprConditions(root: UiBlockNode, visit: (cond: UiBlockExprCond
     }
     switch (node.type) {
       case "stack":
+      case "grid":
+      case "box":
       case "card":
         for (const child of node.children) walk(child);
         break;
@@ -1651,21 +3308,233 @@ function visitDocExprConditions(root: UiBlockNode, visit: (cond: UiBlockExprCond
           for (const child of item.children) walk(child);
         }
         break;
-      default:
+      case "button":
+        if (node.disabledWhen && "expr" in node.disabledWhen) {
+          visit(node.disabledWhen);
+        }
         break;
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "slider":
+      case "choice":
+      case "radioGroup":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
+    }
+  };
+  walk(root);
+}
+
+/** Deterministic traversal over every render-time `{ expr, ast }` value binding (dynamic colors, progress/arc values). */
+function visitDocExprRefs(root: UiBlockNode, visit: (ref: UiCompiledExprRef) => void): void {
+  const emitColor = (spec: UiColorSpec | undefined) => {
+    if (spec !== undefined && typeof spec !== "string") visit(spec);
+  };
+  const emitNumeric = (spec: UiNumericSpec | undefined) => {
+    if (spec !== undefined && typeof spec !== "number") visit(spec);
+  };
+  const emitStyle = (style: UiStyleOverride | undefined) => {
+    if (!style) return;
+    emitColor(style.background);
+    emitColor(style.color);
+    emitColor(style.borderColor);
+  };
+
+  const walk = (node: UiBlockNode) => {
+    switch (node.type) {
+      case "stack":
+      case "grid":
+      case "box":
+      case "card":
+        emitStyle(node.style);
+        for (const child of node.children) walk(child);
+        break;
+      case "metric":
+      case "text":
+        emitStyle(node.style);
+        break;
+      case "progress":
+        emitNumeric(node.value);
+        emitColor(node.color);
+        emitStyle(node.style);
+        break;
+      case "badge":
+        emitColor(node.color);
+        emitStyle(node.style);
+        break;
+      case "tabs":
+        for (const item of node.items) {
+          for (const child of item.children) walk(child);
+        }
+        break;
+      case "chart":
+        if (node.kind === "arc") {
+          emitNumeric(node.value);
+          emitColor(node.color);
+        }
+        break;
+      case "divider":
+      case "callout":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "slider":
+      case "choice":
+      case "radioGroup":
+      case "button":
+      case "fileRef":
+      case "flowchart":
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
+    }
+  };
+  walk(root);
+}
+
+const INTERACTIVE_NODE_TYPES = new Set<UiBlockNode["type"]>([
+  "button",
+  "fileRef",
+  "toggle",
+  "slider",
+  "choice",
+  "radioGroup",
+  "tabs",
+]);
+
+/**
+ * Shared cumulative effective-opacity verifier (M3): walks from root multiplying `node.style?.opacity ?? 1`,
+ * ensuring no interactive node (`button`, `fileRef`, `toggle`, `slider`, `choice`, `radioGroup`, `tabs`)
+ * becomes clickjacking-invisible (`effectiveOpacity < 0.05 - 1e-12`). Recurses into all `tabs` branches.
+ */
+function hasValidInteractiveOpacity(root: UiBlockNode): boolean {
+  const walk = (node: UiBlockNode, parentOpacity: number): boolean => {
+    const ownOpacity = "style" in node && node.style?.opacity !== undefined ? node.style.opacity : 1;
+    const effectiveOpacity = parentOpacity * ownOpacity;
+
+    if (
+      INTERACTIVE_NODE_TYPES.has(node.type) &&
+      effectiveOpacity < UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY - UI_OPACITY_EPSILON
+    ) {
+      return false;
+    }
+
+    switch (node.type) {
+      case "stack":
+      case "grid":
+      case "box":
+      case "card":
+        for (const child of node.children) {
+          if (!walk(child, effectiveOpacity)) return false;
+        }
+        return true;
+      case "tabs":
+        for (const item of node.items) {
+          for (const child of item.children) {
+            if (!walk(child, effectiveOpacity)) return false;
+          }
+        }
+        return true;
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "slider":
+      case "choice":
+      case "radioGroup":
+      case "button":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
+        return true;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
+    }
+  };
+  return walk(root, 1);
+}
+
+function validateButtonUpdateKeys(
+  root: UiBlockNode,
+  state: Readonly<UiStateRecord>,
+  computed: Readonly<Record<string, CompiledUiComputedEntry>> | undefined,
+): void {
+  const walk = (node: UiBlockNode) => {
+    switch (node.type) {
+      case "stack":
+      case "grid":
+      case "box":
+      case "card":
+        for (const child of node.children) walk(child);
+        break;
+      case "tabs":
+        for (const item of node.items) {
+          for (const child of item.children) walk(child);
+        }
+        break;
+      case "button":
+        if (node.action.kind === "set_state") {
+          for (const k of Object.keys(node.action.updates)) {
+            if (computed && Object.hasOwn(computed, k)) fail("button_update_conflicts_with_computed");
+            if (!Object.hasOwn(state, k)) fail("undeclared_button_state_key");
+          }
+        }
+        break;
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "slider":
+      case "choice":
+      case "radioGroup":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
     }
   };
   walk(root);
 }
 
 /**
- * Evaluates one immutable `(doc, state)` render snapshot under a single shared `UiEvalBudget` (M2 + M3 + MF-2):
+ * Evaluates one immutable `(doc, state)` render snapshot under a single shared `UiEvalBudget` (M1 + M2 + M3 + MF-2):
  * 1. Computes `computed` fields in topological order (isolating individual failures/budget exhaustion as `null`);
- * 2. Evaluates each unique `visibleWhen.expr` in deterministic document traversal order ONCE under the same budget
- *    into `conditions` (degrading budget exhaustion / evaluation failures to `false` and setting `budgetExceeded`);
- * 3. Counts deterministic static references of every template in `doc` and evaluates each unique template ONCE;
- * 4. Charges `rendered.length * refCount` against `UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS` (32,768 chars),
- *    deterministically truncating/degrading templates and flagging `budgetExceeded: true` if exceeded.
+ * 2. Evaluates each unique `visibleWhen.expr` and `button.disabledWhen.expr` ONCE into `conditions`
+ *    (`boolean` on success, `null` on evaluation failure or budget exhaustion so callers can fail-closed);
+ * 3. Evaluates each unique dynamic expression binding (style colors, progress/arc values) ONCE into `exprValues`;
+ * 4. Counts deterministic static references of every template in `doc` (including style templates and
+ *    `button.action.message`) and evaluates each unique template ONCE under the 32,768 chars output budget.
  */
 export function evaluateUiDocumentRender(
   doc: Pick<CompiledUiBlock, "title" | "root" | "computed" | "computedOrder" | "compiledTemplates">,
@@ -1681,22 +3550,49 @@ export function evaluateUiDocumentRender(
     }
   });
 
-  const conditions = new Map<string, boolean>();
+  const conditions = new Map<string, boolean | null>();
   let budgetExceeded = budget.exceeded;
 
   for (const [expr, ast] of uniqueConditions) {
     if (budget.exceeded) {
       budgetExceeded = true;
-      conditions.set(expr, false);
+      conditions.set(expr, null);
       continue;
     }
     const res = evaluateUiExpression(ast, scope, { state, budget });
-    if (budget.exceeded || !res.ok) {
+    if (budget.exceeded) {
       budgetExceeded = true;
-      conditions.set(expr, false);
+      conditions.set(expr, null);
+      continue;
+    }
+    if (!res.ok) {
+      conditions.set(expr, null);
       continue;
     }
     conditions.set(expr, res.value !== null && res.value !== false && res.value !== 0 && res.value !== "");
+  }
+
+  const uniqueExprRefs = new Map<string, UiExprNode>();
+  visitDocExprRefs(doc.root, (ref) => {
+    if (!uniqueExprRefs.has(ref.expr)) {
+      uniqueExprRefs.set(ref.expr, ref.ast);
+    }
+  });
+
+  const exprValues = new Map<string, UiExprValue>();
+  for (const [expr, ast] of uniqueExprRefs) {
+    if (budget.exceeded) {
+      budgetExceeded = true;
+      exprValues.set(expr, null);
+      continue;
+    }
+    const res = evaluateUiExpression(ast, scope, { state, budget });
+    if (budget.exceeded) {
+      budgetExceeded = true;
+      exprValues.set(expr, null);
+      continue;
+    }
+    exprValues.set(expr, res.ok ? res.value : null);
   }
 
   const refCounts = new Map<string, number>();
@@ -1746,7 +3642,253 @@ export function evaluateUiDocumentRender(
     }
   }
 
-  return { scope, templates, conditions, budgetExceeded };
+  return { scope, templates, conditions, exprValues, budgetExceeded };
+}
+
+interface InternalSliderConstraint {
+  readonly min: number;
+  readonly max: number;
+  readonly step?: number;
+}
+
+interface InternalControlConstraints {
+  readonly sliders: Map<string, InternalSliderConstraint[]>;
+  readonly allowedStrings: Map<string, Set<string>>;
+}
+
+function collectControlConstraints(root: UiBlockNode | undefined): InternalControlConstraints | null {
+  if (!root) return null;
+  const sliders = new Map<string, InternalSliderConstraint[]>();
+  const allowedStrings = new Map<string, Set<string>>();
+
+  const intersectAllowed = (key: string, ids: readonly string[]) => {
+    const incoming = new Set(ids);
+    const existing = allowedStrings.get(key);
+    if (!existing) {
+      allowedStrings.set(key, incoming);
+      return;
+    }
+    const merged = new Set<string>();
+    for (const id of existing) {
+      if (incoming.has(id)) merged.add(id);
+    }
+    allowedStrings.set(key, merged);
+  };
+
+  const walk = (node: UiBlockNode) => {
+    switch (node.type) {
+      case "stack":
+      case "grid":
+      case "box":
+      case "card":
+        for (const child of node.children) walk(child);
+        break;
+      case "tabs":
+        if (isSafeUiKey(node.stateKey)) {
+          intersectAllowed(
+            node.stateKey,
+            node.items.map((item) => item.id),
+          );
+        }
+        for (const item of node.items) {
+          for (const child of item.children) walk(child);
+        }
+        break;
+      case "choice":
+      case "radioGroup":
+        if (isSafeUiKey(node.stateKey)) {
+          intersectAllowed(
+            node.stateKey,
+            node.options.map((opt) => opt.id),
+          );
+        }
+        break;
+      case "slider":
+        if (isSafeUiKey(node.stateKey)) {
+          let list = sliders.get(node.stateKey);
+          if (!list) {
+            list = [];
+            sliders.set(node.stateKey, list);
+          }
+          list.push({
+            min: node.min,
+            max: node.max,
+            ...(node.step !== undefined ? { step: node.step } : {}),
+          });
+        }
+        break;
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "button":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
+    }
+  };
+  walk(root);
+  return sliders.size > 0 || allowedStrings.size > 0 ? { sliders, allowedStrings } : null;
+}
+
+/**
+ * O(1) snapshot condition reader with fail-closed semantics (M1):
+ * - `mode === "visible"`: unconditional -> `true`; `{ expr }` hitting `null` or missing -> `false` (hidden).
+ * - `mode === "disabled"`: unconditional -> `false`; `{ expr }` hitting `null` or missing -> `true` (disabled).
+ * - `{ stateKey, equals }`: compares against `snapshot.scope` via `evaluateUiCondition`.
+ */
+export function evaluateUiSnapshotCondition(
+  condition: UiBlockCondition | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+  mode: UiSnapshotConditionMode,
+): boolean {
+  if (!condition) return mode === "visible";
+  if ("expr" in condition) {
+    const val = snapshot.conditions.get(condition.expr);
+    if (val === true || val === false) return val;
+    return mode === "disabled";
+  }
+  return evaluateUiCondition(condition, snapshot.scope);
+}
+
+/**
+ * Pure button `set_state` evaluator sharing a single `UiEvalBudget` across `computed` scope and all
+ * update expressions. Only updates keys declared in `doc.initialState` (and never `doc.computed`),
+ * enforces primitive types & slider/choice domain constraints when `doc.root` is present, and aborts
+ * atomically (`{}`) if the budget is exhausted (M6).
+ */
+export function evaluateUiButtonUpdates(
+  action: UiButtonAction,
+  doc: Pick<CompiledUiBlock, "initialState" | "computed" | "computedOrder"> & Partial<Pick<CompiledUiBlock, "root">>,
+  state: Readonly<Record<string, unknown>>,
+  options?: { readonly budget?: UiEvalBudget },
+): UiStateRecord {
+  if (!action || action.kind !== "set_state") return {};
+  const budget = options?.budget ?? createUiEvalBudget();
+  const scope = evaluateUiDocumentScopeWithBudget(doc, state, budget);
+  if (budget.exceeded) return {};
+
+  const constraints = collectControlConstraints(doc.root);
+  const keys = Object.keys(action.updates).slice(0, UI_BLOCK_MAX_BUTTON_UPDATES);
+  const next: UiStateRecord = {};
+
+  for (const key of keys) {
+    if (!isSafeUiKey(key)) continue;
+    if (!doc.initialState || !Object.hasOwn(doc.initialState, key)) continue;
+    if (doc.computed && Object.hasOwn(doc.computed, key)) continue;
+    const entry = action.updates[key];
+    if (entry === undefined) continue;
+
+    let rawVal: unknown;
+    if (typeof entry === "object" && entry !== null && "ast" in entry) {
+      const res = evaluateUiExpression(entry.ast, scope, { state, budget });
+      if (budget.exceeded) return {};
+      if (!res.ok) continue;
+      rawVal = res.value;
+    } else {
+      rawVal = entry;
+    }
+
+    if (!isValidStatePrimitive(rawVal)) continue;
+    let resolved: UiStatePrimitive = typeof rawVal === "number" ? normalizeZero(rawVal) : rawVal;
+    if (typeof resolved !== typeof doc.initialState[key]) continue;
+
+    if (constraints) {
+      if (typeof resolved === "number") {
+        const sliderSpecs = constraints.sliders.get(key);
+        if (sliderSpecs) {
+          for (const spec of sliderSpecs) {
+            resolved = snapSliderValue(resolved, spec.min, spec.max, spec.step);
+          }
+        }
+      } else if (typeof resolved === "string") {
+        const allowed = constraints.allowedStrings.get(key);
+        if (allowed !== undefined && !allowed.has(resolved)) continue;
+      }
+    }
+
+    next[key] = resolved;
+  }
+
+  return next;
+}
+
+/**
+ * Pure button `submit` message formatter backed by a precomputed `UiDocumentRenderSnapshot`:
+ * reads the rendered `action.message` template in O(1) from `snapshot.templates` (with a bounded fallback
+ * if absent) and appends safe primitive `payloadKeys` summary lines when configured.
+ */
+export function formatUiButtonSubmitMessage(
+  action: UiButtonSubmitAction,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "templates">,
+  state?: Readonly<Record<string, unknown>>,
+): string {
+  const rawMessage = typeof action.message === "string" ? action.message : "";
+  let base: string;
+  if (rawMessage.includes("{{")) {
+    const cached = snapshot.templates.get(rawMessage);
+    base =
+      cached !== undefined
+        ? cached
+        : interpolateUiTemplate(rawMessage, snapshot.scope, {
+            ...(state ? { state } : {}),
+            budget: createUiEvalBudget(),
+            maxLength: UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
+          });
+  } else {
+    base = rawMessage;
+  }
+  base = base.trim();
+
+  const payloadLines: string[] = [];
+  if (Array.isArray(action.payloadKeys) && action.payloadKeys.length > 0) {
+    const seen = new Set<string>();
+    const hasState = typeof state === "object" && state !== null;
+    for (const key of action.payloadKeys) {
+      if (seen.size >= UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS) break;
+      if (!isSafeUiKey(key) || seen.has(key)) continue;
+      seen.add(key);
+
+      let val: unknown;
+      if (Object.hasOwn(snapshot.scope, key)) {
+        val = snapshot.scope[key];
+      } else if (hasState && Object.hasOwn(state, key)) {
+        val = state[key];
+      }
+
+      if (typeof val === "string") {
+        const flat = val.replace(/[\r\n]+/g, " ").trim();
+        payloadLines.push(`- ${key}: ${flat}`);
+      } else if (typeof val === "boolean") {
+        payloadLines.push(`- ${key}: ${val ? "true" : "false"}`);
+      } else if (typeof val === "number" && Number.isFinite(val)) {
+        payloadLines.push(`- ${key}: ${String(normalizeZero(val))}`);
+      }
+    }
+  }
+
+  let combined: string;
+  if (base !== "" && payloadLines.length > 0) {
+    combined = `${base}\n\n${payloadLines.join("\n")}`;
+  } else if (base !== "") {
+    combined = base;
+  } else if (payloadLines.length > 0) {
+    combined = payloadLines.join("\n");
+  } else {
+    combined = isSafeUiKey(action.actionId) ? action.actionId : "";
+  }
+
+  return cutSafeText(combined, UI_BLOCK_MAX_INTERPOLATED_STRING_LEN);
 }
 
 function collectStateKeyMaxLengths(
@@ -1765,6 +3907,8 @@ function collectStateKeyMaxLengths(
   const collectStateBounds = (node: UiBlockNode) => {
     switch (node.type) {
       case "stack":
+      case "grid":
+      case "box":
       case "card":
         for (const child of node.children) collectStateBounds(child);
         break;
@@ -1781,10 +3925,34 @@ function collectStateKeyMaxLengths(
         bumpKey(node.stateKey, MAX_SLIDER_FORMATTED_LEN);
         break;
       case "choice":
+      case "radioGroup":
         for (const opt of node.options) bumpKey(node.stateKey, opt.id.length);
         break;
-      default:
+      case "button":
+        if (node.action.kind === "set_state") {
+          for (const [k, v] of Object.entries(node.action.updates)) {
+            if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+              bumpKey(k, String(v).length);
+            }
+          }
+        }
         break;
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
     }
   };
   collectStateBounds(root);
@@ -1975,33 +4143,32 @@ export function interpolateUiTemplate(
  */
 export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
   const render = evaluateUiDocumentRender(doc, doc.initialState);
-  const { scope, templates, conditions } = render;
+  const { scope, templates } = render;
   const parts: string[] = [];
+  const renderText = (value: string | undefined): string =>
+    value === undefined ? "" : (value.includes("{{") ? (templates.get(value) ?? value) : value).trim();
   const push = (value: string | undefined) => {
-    if (value === undefined) return;
-    const rendered = (value.includes("{{") ? (templates.get(value) ?? value) : value).trim();
+    const rendered = renderText(value);
     if (rendered !== "") parts.push(rendered);
-  };
-  const isNodeVisible = (condition: UiBlockCondition | undefined): boolean => {
-    if (!condition) return true;
-    if ("expr" in condition) {
-      return conditions.get(condition.expr) ?? false;
-    }
-    return evaluateUiCondition(condition, scope);
   };
 
   push(doc.title);
 
   const visit = (node: UiBlockNode) => {
-    if (!isNodeVisible(node.visibleWhen)) return;
+    if (!evaluateUiSnapshotCondition(node.visibleWhen, render, "visible")) return;
     switch (node.type) {
       case "stack":
+      case "grid":
+      case "box":
         for (const child of node.children) visit(child);
         break;
       case "card":
         push(node.title);
         push(node.subtitle);
         for (const child of node.children) visit(child);
+        break;
+      case "divider":
+        push(node.label);
         break;
       case "metric":
         push(node.label);
@@ -2014,6 +4181,27 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
         break;
       case "text":
         push(node.content);
+        break;
+      case "progress": {
+        push(node.label);
+        const explicit = renderText(node.valueText);
+        if (explicit !== "") {
+          parts.push(explicit);
+        } else {
+          const resolved = resolveUiNumericValue(node.value, render);
+          if (resolved !== undefined) parts.push(formatUiDefaultPercent(resolved, node.max));
+        }
+        break;
+      }
+      case "badge":
+        push(node.label);
+        break;
+      case "taskList":
+        push(node.title);
+        for (const item of node.items) {
+          push(item.label);
+          push(item.detail);
+        }
         break;
       case "table":
         for (const col of node.columns) push(col);
@@ -2046,8 +4234,42 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
         push(node.label);
         for (const opt of node.options) push(opt.label);
         break;
+      case "radioGroup":
+        push(node.label);
+        for (const opt of node.options) {
+          push(opt.label);
+          push(opt.description);
+        }
+        break;
+      case "button":
+        push(node.label);
+        break;
+      case "fileRef":
+        push(node.label);
+        push(node.path);
+        push(node.detail);
+        break;
       case "chart": {
         push(node.title);
+        if (node.kind === "arc") {
+          const explicit = renderText(node.valueLabel);
+          if (explicit !== "") {
+            parts.push(explicit);
+          } else {
+            const resolved = resolveUiNumericValue(node.value, render);
+            if (resolved !== undefined) parts.push(formatUiDefaultPercent(resolved, node.max));
+          }
+          push(node.subtitle);
+          break;
+        }
+        if (node.kind === "sankey") {
+          for (const n of node.nodes) push(n.label);
+          break;
+        }
+        if (node.kind === "treemap") {
+          for (const item of node.items) push(item.label);
+          break;
+        }
         const visibleRows = filterUiChartData(node, scope);
         if (visibleRows.length === 0) break;
         if (node.kind !== "pie") {
@@ -2065,6 +4287,18 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
           }
         }
         break;
+      }
+      case "flowchart":
+        push(node.title);
+        for (const n of node.nodes) {
+          push(n.label);
+          push(n.subtitle);
+        }
+        for (const e of node.edges) push(e.label);
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
       }
     }
   };
@@ -2669,6 +4903,34 @@ function conditionBytes(condition: UiBlockCondition | undefined): number {
   );
 }
 
+function exprRefBytes(ref: UiCompiledExprRef): number {
+  return RECORD_OVERHEAD_BYTES + strMemBytes(ref.expr) + exprAstBytes(ref.ast);
+}
+
+function colorSpecBytes(spec: UiColorSpec | undefined): number {
+  if (spec === undefined) return 0;
+  return typeof spec === "string" ? strMemBytes(spec) : exprRefBytes(spec);
+}
+
+function numericSpecBytes(spec: UiNumericSpec): number {
+  return typeof spec === "number" ? 8 : exprRefBytes(spec);
+}
+
+function styleOverrideBytes(style: UiStyleOverride | undefined): number {
+  if (!style) return 0;
+  return (
+    RECORD_OVERHEAD_BYTES +
+    colorSpecBytes(style.background) +
+    colorSpecBytes(style.color) +
+    colorSpecBytes(style.borderColor) +
+    strMemBytes(style.radius) +
+    strMemBytes(style.padding) +
+    strMemBytes(style.align) +
+    strMemBytes(style.justify) +
+    48
+  );
+}
+
 /**
  * Estimates in-memory JS footprint of a `CompiledUiBlock` (including `computed` & `compiledTemplates` ASTs)
  * for Host LRU and client `MemoryGovernor` / `conversationBudget` byte accounting (S3).
@@ -2715,21 +4977,47 @@ export function estimateCompiledUiBlockBytes(doc: CompiledUiBlock): number {
     bytes += NODE_OVERHEAD_BYTES + conditionBytes(node.visibleWhen);
     switch (node.type) {
       case "stack":
-        bytes += ARRAY_OVERHEAD_BYTES;
+      case "grid":
+      case "box":
+        bytes += styleOverrideBytes(node.style) + ARRAY_OVERHEAD_BYTES;
         for (const child of node.children) visit(child);
         break;
       case "card":
-        bytes += strMemBytes(node.title) + strMemBytes(node.subtitle) + ARRAY_OVERHEAD_BYTES;
+        bytes +=
+          strMemBytes(node.title) + strMemBytes(node.subtitle) + styleOverrideBytes(node.style) + ARRAY_OVERHEAD_BYTES;
         for (const child of node.children) visit(child);
         break;
+      case "divider":
+        bytes += strMemBytes(node.label);
+        break;
       case "metric":
-        bytes += strMemBytes(node.label) + strMemBytes(node.value) + strMemBytes(node.delta);
+        bytes +=
+          strMemBytes(node.label) + strMemBytes(node.value) + strMemBytes(node.delta) + styleOverrideBytes(node.style);
         break;
       case "callout":
         bytes += strMemBytes(node.title) + strMemBytes(node.text);
         break;
       case "text":
-        bytes += strMemBytes(node.content);
+        bytes += strMemBytes(node.content) + styleOverrideBytes(node.style);
+        break;
+      case "progress":
+        bytes +=
+          strMemBytes(node.label) +
+          strMemBytes(node.valueText) +
+          numericSpecBytes(node.value) +
+          colorSpecBytes(node.color) +
+          styleOverrideBytes(node.style) +
+          16;
+        break;
+      case "badge":
+        bytes += strMemBytes(node.label) + colorSpecBytes(node.color) + styleOverrideBytes(node.style);
+        break;
+      case "taskList":
+        bytes += strMemBytes(node.title) + ARRAY_OVERHEAD_BYTES;
+        for (const item of node.items) {
+          bytes +=
+            RECORD_OVERHEAD_BYTES + strMemBytes(item.id) + strMemBytes(item.label) + strMemBytes(item.detail) + 24;
+        }
         break;
       case "table":
         bytes += ARRAY_OVERHEAD_BYTES * 2;
@@ -2760,25 +5048,113 @@ export function estimateCompiledUiBlockBytes(doc: CompiledUiBlock): number {
           bytes += RECORD_OVERHEAD_BYTES + strMemBytes(opt.id) + strMemBytes(opt.label);
         }
         break;
-      case "chart":
-        bytes += strMemBytes(node.title) + strMemBytes(node.xKey) + ARRAY_OVERHEAD_BYTES * 2;
-        for (const s of node.series) {
-          bytes += RECORD_OVERHEAD_BYTES + strMemBytes(s.key) + strMemBytes(s.label) + strMemBytes(s.color);
-        }
-        for (const datum of node.data) {
-          bytes += RECORD_OVERHEAD_BYTES;
-          for (const [k, v] of Object.entries(datum)) {
-            bytes += strMemBytes(k) + (typeof v === "string" ? strMemBytes(v) : 8) + 16;
-          }
-        }
-        if (node.filterByState) {
-          bytes +=
-            RECORD_OVERHEAD_BYTES +
-            strMemBytes(node.filterByState.stateKey) +
-            strMemBytes(node.filterByState.field) +
-            strMemBytes(node.filterByState.allValue);
+      case "radioGroup":
+        bytes += strMemBytes(node.stateKey) + strMemBytes(node.label) + ARRAY_OVERHEAD_BYTES;
+        for (const opt of node.options) {
+          bytes += RECORD_OVERHEAD_BYTES + strMemBytes(opt.id) + strMemBytes(opt.label) + strMemBytes(opt.description);
         }
         break;
+      case "button":
+        bytes += strMemBytes(node.label) + conditionBytes(node.disabledWhen) + RECORD_OVERHEAD_BYTES;
+        if (node.action.kind === "set_state") {
+          bytes += RECORD_OVERHEAD_BYTES;
+          for (const [k, v] of Object.entries(node.action.updates)) {
+            bytes +=
+              strMemBytes(k) +
+              (typeof v === "object" && v !== null ? exprRefBytes(v) : typeof v === "string" ? strMemBytes(v) : 8) +
+              16;
+          }
+        } else {
+          bytes += strMemBytes(node.action.actionId) + strMemBytes(node.action.message);
+          if (node.action.payloadKeys) {
+            bytes += ARRAY_OVERHEAD_BYTES;
+            for (const k of node.action.payloadKeys) bytes += strMemBytes(k) + 8;
+          }
+        }
+        break;
+      case "fileRef":
+        bytes += strMemBytes(node.path) + strMemBytes(node.label) + strMemBytes(node.detail) + 24;
+        break;
+      case "chart":
+        bytes += strMemBytes(node.title);
+        if (node.kind === "arc") {
+          bytes +=
+            numericSpecBytes(node.value) +
+            strMemBytes(node.valueLabel) +
+            strMemBytes(node.subtitle) +
+            colorSpecBytes(node.color) +
+            24;
+        } else if (node.kind === "sankey") {
+          bytes += ARRAY_OVERHEAD_BYTES * 2;
+          for (const n of node.nodes) {
+            bytes += RECORD_OVERHEAD_BYTES + strMemBytes(n.id) + strMemBytes(n.label) + strMemBytes(n.color);
+          }
+          for (const link of node.links) {
+            bytes += RECORD_OVERHEAD_BYTES + strMemBytes(link.source) + strMemBytes(link.target) + 16;
+          }
+        } else if (node.kind === "treemap") {
+          bytes += ARRAY_OVERHEAD_BYTES;
+          for (const item of node.items) {
+            bytes +=
+              RECORD_OVERHEAD_BYTES +
+              strMemBytes(item.id) +
+              strMemBytes(item.label) +
+              strMemBytes(item.parent) +
+              strMemBytes(item.color) +
+              16;
+          }
+        } else {
+          bytes += strMemBytes(node.xKey) + ARRAY_OVERHEAD_BYTES * 2;
+          for (const s of node.series) {
+            bytes += RECORD_OVERHEAD_BYTES + strMemBytes(s.key) + strMemBytes(s.label) + strMemBytes(s.color);
+          }
+          for (const datum of node.data) {
+            bytes += RECORD_OVERHEAD_BYTES;
+            for (const [k, v] of Object.entries(datum)) {
+              bytes += strMemBytes(k) + (typeof v === "string" ? strMemBytes(v) : 8) + 16;
+            }
+          }
+          if (node.filterByState) {
+            bytes +=
+              RECORD_OVERHEAD_BYTES +
+              strMemBytes(node.filterByState.stateKey) +
+              strMemBytes(node.filterByState.field) +
+              strMemBytes(node.filterByState.allValue);
+          }
+        }
+        break;
+      case "flowchart":
+        bytes += strMemBytes(node.title) + RECORD_OVERHEAD_BYTES + ARRAY_OVERHEAD_BYTES * 4;
+        for (const n of node.nodes) {
+          bytes +=
+            RECORD_OVERHEAD_BYTES +
+            strMemBytes(n.id) +
+            strMemBytes(n.label) +
+            strMemBytes(n.subtitle) +
+            strMemBytes(n.color) +
+            24;
+        }
+        for (const e of node.edges) {
+          bytes += RECORD_OVERHEAD_BYTES + strMemBytes(e.from) + strMemBytes(e.to) + strMemBytes(e.label) + 16;
+        }
+        for (const ln of node.layout.nodes) {
+          bytes += RECORD_OVERHEAD_BYTES + strMemBytes(ln.id) + 48;
+        }
+        for (const le of node.layout.edges) {
+          bytes +=
+            RECORD_OVERHEAD_BYTES +
+            strMemBytes(le.from) +
+            strMemBytes(le.to) +
+            ARRAY_OVERHEAD_BYTES +
+            le.points.length * (RECORD_OVERHEAD_BYTES + 16) +
+            (le.labelPoint ? RECORD_OVERHEAD_BYTES + 16 : 0) +
+            24;
+        }
+        break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
     }
   };
 
@@ -2911,13 +5287,19 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
       maxDepth: 0,
       totalTableCells: 0,
       totalChartPoints: 0,
+      totalFlowcharts: 0,
+      totalFlowchartNodes: 0,
+      totalFlowchartEdges: 0,
       state,
       stateKeyCount,
+      selectorOptions: new Map(),
     };
 
     const root = compileNode(rootCandidate, 1, ctx);
+    if (!hasValidInteractiveOpacity(root)) fail("invisible_interactive_container");
     const rawComputed = isBareRootNode ? undefined : own(docCandidate, "computed");
     const compiledComputed = compileComputedSection(rawComputed, ctx.state);
+    validateButtonUpdateKeys(root, ctx.state, compiledComputed?.computed);
     const compiledTemplates = compileAndCheckTemplates(
       title,
       root,
@@ -3208,6 +5590,111 @@ function isValidStatePrimitive(value: unknown): value is UiStatePrimitive {
   return false;
 }
 
+function isValidCompiledExprRef(value: unknown): value is UiCompiledExprRef {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  if (Object.keys(value).length !== 2) return false;
+  return (
+    isValidShortString(own(value, "expr"), false, UI_EXPR_MAX_SOURCE_LENGTH) &&
+    isValidUiExpressionAst(own(value, "ast"))
+  );
+}
+
+function isValidCompiledColorSpec(value: unknown, allowGradient: boolean): boolean {
+  if (typeof value === "string") {
+    if (!isValidShortString(value, false, MAX_COLOR_SPEC_TEMPLATE_LEN)) return false;
+    if (hasTemplatePlaceholder(value)) return true;
+    const normalized = allowGradient ? normalizeUiBackgroundValue(value) : normalizeUiColorValue(value);
+    return normalized !== null && normalized === value;
+  }
+  return isValidCompiledExprRef(value);
+}
+
+function isValidCompiledNumericSpec(
+  value: unknown,
+  options: { readonly nonNegative?: boolean; readonly safeChartNumber?: boolean } = {},
+): boolean {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) return false;
+    if (options.safeChartNumber) {
+      if (!isSafeChartNumber(value)) return false;
+    } else if (Math.abs(value) > UI_BLOCK_CHART_MAX_ABS) {
+      return false;
+    }
+    if (options.nonNegative && value < 0) return false;
+    return true;
+  }
+  return isValidCompiledExprRef(value);
+}
+
+function isValidCompiledStyleOverride(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (!STYLE_ALLOWED_KEYS.has(key)) return false;
+  }
+  const bg = own(value, "background");
+  if (bg !== undefined && !isValidCompiledColorSpec(bg, true)) return false;
+  const color = own(value, "color");
+  if (color !== undefined && !isValidCompiledColorSpec(color, false)) return false;
+  const borderColor = own(value, "borderColor");
+  if (borderColor !== undefined && !isValidCompiledColorSpec(borderColor, false)) return false;
+  const borderWidth = own(value, "borderWidth");
+  if (
+    borderWidth !== undefined &&
+    (typeof borderWidth !== "number" || !STYLE_BORDER_WIDTHS.has(borderWidth as UiBorderWidth))
+  ) {
+    return false;
+  }
+  const radius = own(value, "radius");
+  if (radius !== undefined && (typeof radius !== "string" || !STYLE_RADII.has(radius as UiStyleRadius))) {
+    return false;
+  }
+  const padding = own(value, "padding");
+  if (padding !== undefined && (typeof padding !== "string" || !STYLE_PADDINGS.has(padding as UiStylePadding))) {
+    return false;
+  }
+  const opacity = own(value, "opacity");
+  if (
+    opacity !== undefined &&
+    (typeof opacity !== "number" || !Number.isFinite(opacity) || opacity < 0 || opacity > 1)
+  ) {
+    return false;
+  }
+  const width = own(value, "width");
+  if (
+    width !== undefined &&
+    (typeof width !== "number" || !Number.isFinite(width) || width < 1 || width > UI_STYLE_MAX_WIDTH)
+  ) {
+    return false;
+  }
+  const height = own(value, "height");
+  if (
+    height !== undefined &&
+    (typeof height !== "number" || !Number.isFinite(height) || height < 1 || height > UI_STYLE_MAX_HEIGHT)
+  ) {
+    return false;
+  }
+  const minHeight = own(value, "minHeight");
+  if (
+    minHeight !== undefined &&
+    (typeof minHeight !== "number" ||
+      !Number.isFinite(minHeight) ||
+      minHeight < 1 ||
+      minHeight > UI_STYLE_MAX_MIN_HEIGHT)
+  ) {
+    return false;
+  }
+  const align = own(value, "align");
+  if (align !== undefined && (typeof align !== "string" || !STYLE_ALIGNS.has(align as UiStyleAlign))) {
+    return false;
+  }
+  const justify = own(value, "justify");
+  if (justify !== undefined && (typeof justify !== "string" || !STYLE_JUSTIFIES.has(justify as UiStyleJustify))) {
+    return false;
+  }
+  return true;
+}
+
 function isValidCompiledCondition(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
@@ -3342,6 +5829,25 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
   let maxDepth = 0;
   let totalTableCells = 0;
   let totalChartPoints = 0;
+  let totalFlowcharts = 0;
+  let totalFlowchartNodes = 0;
+  let totalFlowchartEdges = 0;
+  const selectorOptions = new Map<string, Set<string>>();
+
+  const checkSelectorOptions = (stateKey: string, optionIds: Set<string>): boolean => {
+    const initialVal = rawState[stateKey];
+    if (typeof initialVal !== "string" || !optionIds.has(initialVal)) return false;
+    const existing = selectorOptions.get(stateKey);
+    if (!existing) {
+      selectorOptions.set(stateKey, new Set(optionIds));
+      return true;
+    }
+    if (existing.size !== optionIds.size) return false;
+    for (const id of existing) {
+      if (!optionIds.has(id)) return false;
+    }
+    return true;
+  };
 
   const validateNode = (node: unknown, depth: number): boolean => {
     if (depth > UI_BLOCK_MAX_DEPTH) return false;
@@ -3367,6 +5873,35 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
           STACK_DIRECTIONS.has(dir as UiStackDirection) &&
           typeof gap === "string" &&
           STACK_GAPS.has(gap as UiStackGap) &&
+          isValidCompiledStyleOverride(own(node, "style")) &&
+          Array.isArray(children) &&
+          children.length <= UI_BLOCK_MAX_NODES
+        ) {
+          ok = children.every((c) => validateNode(c, depth + 1));
+        }
+        break;
+      }
+      case "grid": {
+        const cols = own(node, "columns");
+        const gap = own(node, "gap");
+        const children = own(node, "children");
+        if (
+          typeof cols === "number" &&
+          GRID_COLUMNS.has(cols as UiGridColumns) &&
+          typeof gap === "string" &&
+          STACK_GAPS.has(gap as UiStackGap) &&
+          isValidCompiledStyleOverride(own(node, "style")) &&
+          Array.isArray(children) &&
+          children.length <= UI_BLOCK_MAX_NODES
+        ) {
+          ok = children.every((c) => validateNode(c, depth + 1));
+        }
+        break;
+      }
+      case "box": {
+        const children = own(node, "children");
+        if (
+          isValidCompiledStyleOverride(own(node, "style")) &&
           Array.isArray(children) &&
           children.length <= UI_BLOCK_MAX_NODES
         ) {
@@ -3379,11 +5914,16 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
         if (
           isValidOptionalShortString(own(node, "title")) &&
           isValidOptionalShortString(own(node, "subtitle")) &&
+          isValidCompiledStyleOverride(own(node, "style")) &&
           Array.isArray(children) &&
           children.length <= UI_BLOCK_MAX_NODES
         ) {
           ok = children.every((c) => validateNode(c, depth + 1));
         }
+        break;
+      }
+      case "divider": {
+        ok = isValidOptionalShortString(own(node, "label"));
         break;
       }
       case "metric": {
@@ -3393,7 +5933,8 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
           isValidShortString(own(node, "value"), true) &&
           isValidOptionalShortString(own(node, "delta")) &&
           typeof tone === "string" &&
-          METRIC_TONES.has(tone as UiMetricTone);
+          METRIC_TONES.has(tone as UiMetricTone) &&
+          isValidCompiledStyleOverride(own(node, "style"));
         break;
       }
       case "callout": {
@@ -3410,7 +5951,70 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
         ok =
           isValidShortString(own(node, "content"), true, MAX_TEXT_LENGTH) &&
           typeof variant === "string" &&
-          TEXT_VARIANTS.has(variant as UiTextVariant);
+          TEXT_VARIANTS.has(variant as UiTextVariant) &&
+          isValidCompiledStyleOverride(own(node, "style"));
+        break;
+      }
+      case "progress": {
+        const max = own(node, "max");
+        const tone = own(node, "tone");
+        const color = own(node, "color");
+        ok =
+          isValidOptionalShortString(own(node, "label")) &&
+          isValidCompiledNumericSpec(own(node, "value")) &&
+          typeof max === "number" &&
+          isSafeChartNumber(max) &&
+          max > 0 &&
+          isValidOptionalShortString(own(node, "valueText")) &&
+          typeof tone === "string" &&
+          METRIC_TONES.has(tone as UiMetricTone) &&
+          (color === undefined || isValidCompiledColorSpec(color, false)) &&
+          isValidCompiledStyleOverride(own(node, "style"));
+        break;
+      }
+      case "badge": {
+        const tone = own(node, "tone");
+        const color = own(node, "color");
+        ok =
+          isValidShortString(own(node, "label")) &&
+          typeof tone === "string" &&
+          SEMANTIC_TONES.has(tone as UiSemanticTone) &&
+          (color === undefined || isValidCompiledColorSpec(color, false)) &&
+          isValidCompiledStyleOverride(own(node, "style"));
+        break;
+      }
+      case "taskList": {
+        const items = own(node, "items");
+        if (
+          isValidOptionalShortString(own(node, "title")) &&
+          Array.isArray(items) &&
+          items.length > 0 &&
+          items.length <= UI_BLOCK_MAX_TASK_LIST_ITEMS
+        ) {
+          const seen = new Set<string>();
+          ok = items.every((item) => {
+            if (!isPlainObject(item) || hasForbiddenOwnKey(item)) return false;
+            const id = own(item, "id");
+            const label = own(item, "label");
+            const status = own(item, "status");
+            const detail = own(item, "detail");
+            const progress = own(item, "progress");
+            if (
+              !isValidShortString(id) ||
+              seen.has(id) ||
+              !isValidShortString(label) ||
+              typeof status !== "string" ||
+              !TASK_ITEM_STATUSES.has(status as UiTaskItemStatus) ||
+              !isValidOptionalShortString(detail, MAX_TEXT_LENGTH) ||
+              (progress !== undefined &&
+                (typeof progress !== "number" || !Number.isFinite(progress) || progress < 0 || progress > 100))
+            ) {
+              return false;
+            }
+            seen.add(id);
+            return true;
+          });
+        }
         break;
       }
       case "table": {
@@ -3452,7 +6056,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
           items.length <= MAX_TABS_ITEMS
         ) {
           const seen = new Set<string>();
-          ok = items.every((item) => {
+          const itemsOk = items.every((item) => {
             if (!isPlainObject(item) || hasForbiddenOwnKey(item)) return false;
             const id = own(item, "id");
             const label = own(item, "label");
@@ -3469,6 +6073,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
             seen.add(id);
             return children.every((c) => validateNode(c, depth + 1));
           });
+          ok = itemsOk && checkSelectorOptions(stateKey, seen);
         }
         break;
       }
@@ -3516,7 +6121,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
           options.length <= MAX_CHOICE_OPTIONS
         ) {
           const seen = new Set<string>();
-          ok = options.every((opt) => {
+          const optsOk = options.every((opt) => {
             if (!isPlainObject(opt) || hasForbiddenOwnKey(opt)) return false;
             const id = own(opt, "id");
             const label = own(opt, "label");
@@ -3524,17 +6129,120 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
             seen.add(id);
             return true;
           });
+          ok = optsOk && checkSelectorOptions(stateKey, seen);
         }
+        break;
+      }
+      case "radioGroup": {
+        const stateKey = own(node, "stateKey");
+        const dir = own(node, "direction");
+        const options = own(node, "options");
+        if (
+          isValidControlStateKey(stateKey, "string") &&
+          isValidOptionalShortString(own(node, "label")) &&
+          typeof dir === "string" &&
+          STACK_DIRECTIONS.has(dir as UiStackDirection) &&
+          Array.isArray(options) &&
+          options.length > 0 &&
+          options.length <= UI_BLOCK_MAX_RADIO_OPTIONS
+        ) {
+          const seen = new Set<string>();
+          const optsOk = options.every((opt) => {
+            if (!isPlainObject(opt) || hasForbiddenOwnKey(opt)) return false;
+            const id = own(opt, "id");
+            const label = own(opt, "label");
+            if (
+              !isValidShortString(id) ||
+              seen.has(id) ||
+              !isValidShortString(label) ||
+              !isValidOptionalShortString(own(opt, "description"), MAX_TEXT_LENGTH)
+            ) {
+              return false;
+            }
+            seen.add(id);
+            return true;
+          });
+          ok = optsOk && checkSelectorOptions(stateKey, seen);
+        }
+        break;
+      }
+      case "button": {
+        const variant = own(node, "variant");
+        const action = own(node, "action");
+        if (
+          isValidShortString(own(node, "label")) &&
+          typeof variant === "string" &&
+          BUTTON_VARIANTS.has(variant as UiButtonVariant) &&
+          isValidCompiledCondition(own(node, "disabledWhen")) &&
+          isPlainObject(action) &&
+          !hasForbiddenOwnKey(action)
+        ) {
+          const kind = own(action, "kind");
+          if (kind === "set_state") {
+            const updates = own(action, "updates");
+            if (Object.keys(action).length === 2 && isPlainObject(updates) && !hasForbiddenOwnKey(updates)) {
+              const keys = Object.keys(updates);
+              ok =
+                keys.length > 0 &&
+                keys.length <= UI_BLOCK_MAX_BUTTON_UPDATES &&
+                keys.every((k) => {
+                  if (!isSafeUiKey(k) || !Object.hasOwn(rawState, k) || computedKeySet.has(k)) return false;
+                  const val = updates[k];
+                  return isValidStatePrimitive(val) || isValidCompiledExprRef(val);
+                });
+            }
+          } else if (kind === "submit") {
+            const actionId = own(action, "actionId");
+            const message = own(action, "message");
+            const payloadKeys = own(action, "payloadKeys");
+            const expectedKeys = payloadKeys !== undefined ? 4 : 3;
+            if (
+              Object.keys(action).length === expectedKeys &&
+              isSafeUiKey(actionId) &&
+              isValidShortString(message, false, MAX_TEXT_LENGTH)
+            ) {
+              if (payloadKeys === undefined) {
+                ok = true;
+              } else if (
+                Array.isArray(payloadKeys) &&
+                payloadKeys.length > 0 &&
+                payloadKeys.length <= UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS
+              ) {
+                const seen = new Set<string>();
+                ok = payloadKeys.every((k) => {
+                  if (!isSafeUiKey(k) || seen.has(k)) return false;
+                  seen.add(k);
+                  return true;
+                });
+              }
+            }
+          }
+        }
+        break;
+      }
+      case "fileRef": {
+        const path = own(node, "path");
+        const line = own(node, "line");
+        const endLine = own(node, "endLine");
+        ok =
+          isValidShortString(path, false, UI_BLOCK_MAX_FILE_REF_PATH_LEN) &&
+          !hasControlChar(path) &&
+          isValidOptionalShortString(own(node, "label")) &&
+          isValidOptionalShortString(own(node, "detail"), MAX_TEXT_LENGTH) &&
+          (line === undefined ||
+            (typeof line === "number" && Number.isInteger(line) && line >= 1 && line <= UI_BLOCK_MAX_FILE_REF_LINE)) &&
+          (endLine === undefined ||
+            (typeof line === "number" &&
+              typeof endLine === "number" &&
+              Number.isInteger(endLine) &&
+              endLine >= line &&
+              endLine <= UI_BLOCK_MAX_FILE_REF_LINE));
         break;
       }
       case "chart": {
         const kind = own(node, "kind");
         const height = own(node, "height");
-        const xKey = own(node, "xKey");
-        const series = own(node, "series");
-        const data = own(node, "data");
-        const filter = own(node, "filterByState");
-        if (
+        const baseOk =
           typeof kind === "string" &&
           CHART_KINDS.has(kind as UiChartKind) &&
           isValidOptionalShortString(own(node, "title")) &&
@@ -3542,14 +6250,126 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
             (typeof height === "number" &&
               Number.isFinite(height) &&
               height >= MIN_CHART_HEIGHT &&
-              height <= MAX_CHART_HEIGHT)) &&
+              height <= MAX_CHART_HEIGHT));
+        if (!baseOk) break;
+
+        if (kind === "arc") {
+          totalChartPoints += 1;
+          const max = own(node, "max");
+          const color = own(node, "color");
+          ok =
+            totalChartPoints <= UI_BLOCK_MAX_TOTAL_CHART_POINTS &&
+            isValidCompiledNumericSpec(own(node, "value"), { nonNegative: true, safeChartNumber: true }) &&
+            typeof max === "number" &&
+            isSafeChartNumber(max) &&
+            max > 0 &&
+            isValidOptionalShortString(own(node, "valueLabel")) &&
+            isValidOptionalShortString(own(node, "subtitle")) &&
+            (color === undefined || isValidCompiledColorSpec(color, false));
+          break;
+        }
+
+        if (kind === "sankey") {
+          const nodes = own(node, "nodes");
+          const links = own(node, "links");
+          if (
+            Array.isArray(nodes) &&
+            nodes.length >= UI_BLOCK_MIN_SANKEY_NODES &&
+            nodes.length <= UI_BLOCK_MAX_SANKEY_NODES &&
+            Array.isArray(links) &&
+            links.length >= UI_BLOCK_MIN_SANKEY_LINKS &&
+            links.length <= UI_BLOCK_MAX_SANKEY_LINKS
+          ) {
+            totalChartPoints += links.length;
+            if (totalChartPoints <= UI_BLOCK_MAX_TOTAL_CHART_POINTS) {
+              const seenNodeIds = new Set<string>();
+              const nodesOk = nodes.every((n) => {
+                if (!isPlainObject(n) || hasForbiddenOwnKey(n)) return false;
+                const id = own(n, "id");
+                const label = own(n, "label");
+                const color = own(n, "color");
+                if (!isValidShortString(id) || seenNodeIds.has(id) || !isValidShortString(label)) return false;
+                if (color !== undefined && (typeof color !== "string" || !isValidUiColorValue(color))) return false;
+                seenNodeIds.add(id);
+                return true;
+              });
+              let linkSum = 0;
+              const linksOk =
+                nodesOk &&
+                links.every((l) => {
+                  if (!isPlainObject(l) || hasForbiddenOwnKey(l)) return false;
+                  const src = own(l, "source");
+                  const tgt = own(l, "target");
+                  const val = own(l, "value");
+                  if (
+                    typeof src !== "string" ||
+                    typeof tgt !== "string" ||
+                    !seenNodeIds.has(src) ||
+                    !seenNodeIds.has(tgt) ||
+                    src === tgt ||
+                    typeof val !== "number" ||
+                    !isSafeChartNumber(val) ||
+                    val <= 0
+                  ) {
+                    return false;
+                  }
+                  linkSum += val;
+                  return true;
+                });
+              ok =
+                linksOk &&
+                Number.isFinite(linkSum) &&
+                linkSum <= UI_BLOCK_CHART_MAX_ABS * UI_BLOCK_MAX_SANKEY_LINKS &&
+                isSankeyGraphAcyclic(nodes as unknown as UiSankeyNode[], links as unknown as UiSankeyLink[]);
+            }
+          }
+          break;
+        }
+
+        if (kind === "treemap") {
+          const items = own(node, "items");
+          if (Array.isArray(items) && items.length > 0 && items.length <= UI_BLOCK_MAX_TREEMAP_ITEMS) {
+            totalChartPoints += items.length;
+            if (totalChartPoints <= UI_BLOCK_MAX_TOTAL_CHART_POINTS) {
+              const seenIds = new Set<string>();
+              const itemsOk = items.every((item) => {
+                if (!isPlainObject(item) || hasForbiddenOwnKey(item)) return false;
+                const id = own(item, "id");
+                const label = own(item, "label");
+                const parent = own(item, "parent");
+                const val = own(item, "value");
+                const color = own(item, "color");
+                if (!isValidShortString(id) || seenIds.has(id) || !isValidShortString(label)) return false;
+                if (parent !== undefined && !isValidShortString(parent)) return false;
+                if (val !== undefined && (typeof val !== "number" || !isSafeChartNumber(val) || val <= 0)) {
+                  return false;
+                }
+                if (color !== undefined && (typeof color !== "string" || !isValidUiColorValue(color))) return false;
+                seenIds.add(id);
+                return true;
+              });
+              ok = itemsOk && validateTreemapHierarchy(items as unknown as UiTreemapItem[]).ok;
+            }
+          }
+          break;
+        }
+
+        // Tabular charts: bar | line | area | pie | radar
+        if (!TABULAR_CHART_KINDS.has(kind as UiTabularChartKind)) break;
+        const xKey = own(node, "xKey");
+        const series = own(node, "series");
+        const data = own(node, "data");
+        const filter = own(node, "filterByState");
+        if (
           isSafeUiKey(xKey) &&
           Array.isArray(series) &&
           series.length > 0 &&
           series.length <= UI_BLOCK_MAX_CHART_SERIES &&
           (kind !== "pie" || series.length === 1) &&
+          (kind !== "radar" || series.length <= UI_BLOCK_MAX_RADAR_SERIES) &&
           Array.isArray(data) &&
-          data.length <= UI_BLOCK_MAX_CHART_POINTS
+          data.length <= UI_BLOCK_MAX_CHART_POINTS &&
+          (kind !== "radar" || (data.length >= UI_BLOCK_MIN_RADAR_AXES && data.length <= UI_BLOCK_MAX_RADAR_AXES))
         ) {
           totalChartPoints += data.length;
           if (totalChartPoints <= UI_BLOCK_MAX_TOTAL_CHART_POINTS) {
@@ -3559,7 +6379,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
               const k = own(s, "key");
               const c = own(s, "color");
               if (!isSafeUiKey(k) || seenSeries.has(k) || !isValidOptionalShortString(own(s, "label"))) return false;
-              if (c !== undefined && (typeof c !== "string" || !SAFE_COLOR_RE.test(c))) return false;
+              if (c !== undefined && (typeof c !== "string" || !isValidUiColorValue(c))) return false;
               seenSeries.add(k);
               return true;
             });
@@ -3619,26 +6439,40 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
                   domainOk = false;
                 }
               } else {
-                const checkLinearRows = (rows: readonly Readonly<Record<string, string | number>>[]) => {
+                const checkLinearRows = (
+                  rows: readonly Readonly<Record<string, string | number>>[],
+                  requireMinRadarPerSeries: boolean,
+                ) => {
                   let minY = Number.POSITIVE_INFINITY;
                   let maxY = Number.NEGATIVE_INFINITY;
                   let count = 0;
+                  const radarCounts = requireMinRadarPerSeries && kind === "radar" ? new Map<string, number>() : null;
+                  if (radarCounts) {
+                    for (const s of typedSeries) radarCounts.set(s.key, 0);
+                  }
                   for (const row of rows) {
                     for (const s of typedSeries) {
                       if (!Object.hasOwn(row, s.key)) continue;
                       const val = row[s.key];
                       if (typeof val !== "number" || !isSafeChartNumber(val)) return false;
+                      if (kind === "radar" && val < 0) return false;
                       if (val < minY) minY = val;
                       if (val > maxY) maxY = val;
                       count += 1;
+                      if (radarCounts) radarCounts.set(s.key, (radarCounts.get(s.key) ?? 0) + 1);
+                    }
+                  }
+                  if (radarCounts) {
+                    for (const s of typedSeries) {
+                      if ((radarCounts.get(s.key) ?? 0) < UI_BLOCK_MIN_RADAR_AXES) return false;
                     }
                   }
                   if (count === 0) return true;
-                  const domainMin = kind === "bar" ? Math.min(0, minY) : minY;
-                  const domainMax = kind === "bar" ? Math.max(0, maxY) : maxY;
+                  const domainMin = kind === "bar" || kind === "radar" ? Math.min(0, minY) : minY;
+                  const domainMax = kind === "bar" || kind === "radar" ? Math.max(0, maxY) : maxY;
                   return isSafeLinearDomain(domainMin, domainMax);
                 };
-                domainOk = checkLinearRows(typedData);
+                domainOk = checkLinearRows(typedData, kind === "radar");
                 if (domainOk && filter) {
                   const field = (filter as { field: string }).field;
                   const groups = new Map<string, Readonly<Record<string, string | number>>[]>();
@@ -3653,7 +6487,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
                     list.push(row);
                   }
                   for (const subset of groups.values()) {
-                    if (!checkLinearRows(subset)) {
+                    if (!checkLinearRows(subset, false)) {
                       domainOk = false;
                       break;
                     }
@@ -3663,6 +6497,79 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
             }
             ok = domainOk;
           }
+        }
+        break;
+      }
+      case "flowchart": {
+        totalFlowcharts += 1;
+        if (totalFlowcharts > UI_BLOCK_MAX_FLOWCHARTS) break;
+        const dir = own(node, "direction");
+        const nodes = own(node, "nodes");
+        const edges = own(node, "edges");
+        const layout = own(node, "layout");
+        if (
+          isValidOptionalShortString(own(node, "title")) &&
+          typeof dir === "string" &&
+          FLOW_DIRECTIONS.has(dir as UiFlowDirection) &&
+          Array.isArray(nodes) &&
+          nodes.length > 0 &&
+          nodes.length <= UI_FLOWCHART_MAX_NODES &&
+          Array.isArray(edges) &&
+          edges.length <= UI_FLOWCHART_MAX_EDGES
+        ) {
+          totalFlowchartNodes += nodes.length;
+          totalFlowchartEdges += edges.length;
+          if (
+            totalFlowchartNodes > UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES ||
+            totalFlowchartEdges > UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES
+          ) {
+            break;
+          }
+          const seenIds = new Set<string>();
+          const nodesOk = nodes.every((n) => {
+            if (!isPlainObject(n) || hasForbiddenOwnKey(n)) return false;
+            const id = own(n, "id");
+            const label = own(n, "label");
+            const subtitle = own(n, "subtitle");
+            const shape = own(n, "shape");
+            const tone = own(n, "tone");
+            const color = own(n, "color");
+            if (
+              !isValidShortString(id) ||
+              seenIds.has(id) ||
+              !isValidShortString(label) ||
+              !isValidOptionalShortString(subtitle) ||
+              typeof shape !== "string" ||
+              !FLOW_NODE_SHAPES.has(shape as UiFlowNodeShape) ||
+              typeof tone !== "string" ||
+              !SEMANTIC_TONES.has(tone as UiFlowNodeTone) ||
+              (color !== undefined && (typeof color !== "string" || !isValidUiColorValue(color)))
+            ) {
+              return false;
+            }
+            seenIds.add(id);
+            return true;
+          });
+          const edgesOk =
+            nodesOk &&
+            edges.every((e) => {
+              if (!isPlainObject(e) || hasForbiddenOwnKey(e)) return false;
+              const from = own(e, "from");
+              const to = own(e, "to");
+              const label = own(e, "label");
+              const dashed = own(e, "dashed");
+              return (
+                typeof from === "string" &&
+                typeof to === "string" &&
+                seenIds.has(from) &&
+                seenIds.has(to) &&
+                isValidOptionalShortString(label) &&
+                (dashed === undefined || typeof dashed === "boolean")
+              );
+            });
+          ok =
+            edgesOk &&
+            isValidUiFlowchartLayout(layout, nodes as unknown as UiFlowNode[], edges as unknown as UiFlowEdge[]);
         }
         break;
       }
@@ -3676,6 +6583,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
 
   if (!validateNode(own(value, "root"), 1)) return false;
   if (nodeCount !== declaredNodeCount || maxDepth !== declaredMaxDepth) return false;
+  if (!hasValidInteractiveOpacity(own(value, "root") as UiBlockNode)) return false;
   // Require every `{{` template string in `doc` to exist in `compiledTemplates` and pass expansion caps (M2/M3).
   return verifyCompiledTemplateExpansionBudget(value as unknown as CompiledUiBlock);
 }

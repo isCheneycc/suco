@@ -7,4 +7,5 @@ export * from "./subagent.ts";
 export * from "./title.ts";
 export * from "./uiBlockCompiler.ts";
 export * from "./uiExpression.ts";
+export * from "./uiFlowchartLayout.ts";
 export * from "./wrap.ts";

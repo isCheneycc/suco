@@ -365,4 +365,63 @@ describe("Host UI precompilation pipeline", () => {
 
     socket.close();
   });
+
+  test("Stage 2.1: precompiles flowchart layout coordinates, extended charts, L2 styles, and buttons cleanly with wire guard parity", () => {
+    const cache = createHostUiPrecompileCache();
+    const stage2Fence = [
+      "架构与进度如下：",
+      "```suco-ui",
+      JSON.stringify({
+        title: "架构与控制面板",
+        initialState: { hue: 200, cores: 4 },
+        computed: { pct: "cores * 10" },
+        root: {
+          type: "stack",
+          children: [
+            {
+              type: "box",
+              style: { background: { expr: "hsl(hue, 70, 50)" }, radius: "md", height: 48 },
+              children: [],
+            },
+            { type: "progress", label: "利用率", value: { expr: "pct" }, max: 100 },
+            {
+              type: "flowchart",
+              title: "消息流",
+              direction: "LR",
+              nodes: [
+                { id: "in", label: "输入" },
+                { id: "proc", label: "预编译", subtitle: "Host" },
+                { id: "out", label: "渲染" },
+              ],
+              edges: [
+                { from: "in", to: "proc", label: "JSON" },
+                { from: "proc", to: "out", label: "IR" },
+                { from: "out", to: "in", label: "交互", dashed: true },
+              ],
+            },
+          ],
+        },
+      }),
+      "```",
+    ].join("\n");
+
+    const item = makeAssistantItem("i-stage2", 1, stage2Fence);
+    const enriched = enrichAssistantItemWithPrecompiledUi(item, undefined, { cache });
+    assert.equal(enriched.precompiledUi?.length, 1);
+    const roundTripped = JSON.parse(JSON.stringify(enriched.precompiledUi![0])) as unknown;
+    assert.equal(isValidPrecompiledUiEntry(roundTripped), true);
+    if (!isValidPrecompiledUiEntry(roundTripped)) return;
+    assert.equal(roundTripped.result.ok, true);
+    if (roundTripped.result.ok) {
+      assert.ok(roundTripped.result.searchText.includes("消息流"));
+      assert.ok(roundTripped.result.searchText.includes("预编译"));
+      assert.ok(roundTripped.result.searchText.includes("交互"));
+      const root = roundTripped.result.doc.root;
+      assert.equal(root.type, "stack");
+      const flow = root.children[2]!;
+      assert.equal(flow.type, "flowchart");
+      assert.equal(flow.layout.nodes.length, 3);
+      assert.equal(flow.layout.edges[2]!.isBackEdge, true);
+    }
+  });
 });

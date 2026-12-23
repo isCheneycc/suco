@@ -645,4 +645,81 @@ describe("thread.search (in-thread ⌘F)", () => {
       InvalidRequest,
     );
   });
+
+  test("Stage 2.1: thread.search indexes flowchart nodes/subtitles/edge labels, taskList, sankey, fileRef, and button labels while hiding layout internals", async () => {
+    const s = setup();
+    await s.thread("t-s2");
+    const msgId = s.reply(
+      "t-s2",
+      [
+        "系统架构与检查清单：",
+        "```suco-ui",
+        JSON.stringify({
+          initialState: { showHidden: false },
+          root: {
+            type: "stack",
+            children: [
+              {
+                type: "flowchart",
+                title: "分布式推理拓扑",
+                direction: "LR",
+                nodes: [
+                  { id: "gw", label: "网关节点", subtitle: "TLS 终结" },
+                  { id: "wk", label: "推理集群", subtitle: "GPU 池" },
+                ],
+                edges: [{ from: "gw", to: "wk", label: "gRPC 双向流" }],
+              },
+              {
+                type: "taskList",
+                title: "上线步骤",
+                items: [{ id: "s1", label: "灰度切流", status: "in_progress", detail: "10% 权重" }],
+              },
+              {
+                type: "fileRef",
+                path: "packages/shared/src/uiFlowchartLayout.ts",
+                label: "布局实现",
+              },
+              {
+                type: "button",
+                label: "立即确认发布",
+                action: { kind: "submit", actionId: "ship_now", message: "SECRET_SUBMIT_TEMPLATE_ONLY" },
+              },
+              {
+                type: "text",
+                content: "HIDDEN_STAGE2_BRANCH",
+                visibleWhen: { stateKey: "showHidden", equals: true },
+              },
+            ],
+          },
+        }),
+        "```",
+      ].join("\n"),
+    );
+
+    for (const q of [
+      "分布式推理拓扑",
+      "网关节点",
+      "TLS 终结",
+      "gRPC 双向流",
+      "灰度切流",
+      "10% 权重",
+      "uiFlowchartLayout.ts",
+      "立即确认发布",
+    ]) {
+      assert.deepEqual(
+        searchThreadMessages(s.db, "t-s2", q).hits.map((h) => h.itemId),
+        [msgId],
+        `expected thread.search hit for "${q}"`,
+      );
+    }
+
+    // Hidden branches, non-visible submit message templates, and raw JSON/layout keys never match.
+    for (const excluded of ["HIDDEN_STAGE2_BRANCH", "SECRET_SUBMIT_TEMPLATE_ONLY", "arrowDirection", "isBackEdge"]) {
+      assert.deepEqual(
+        searchThreadMessages(s.db, "t-s2", excluded).hits,
+        [],
+        `must not match excluded text "${excluded}"`,
+      );
+    }
+  });
 });
