@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   compileUiBlock,
+  layoutUiFlowchart,
   precompileAssistantUiBlocks,
   type UiArcChartNode,
   type UiButtonNode,
@@ -29,6 +30,7 @@ import {
   compileUiBlockCached,
   computeChildEffectiveOpacity,
   computeFlowchartArrowTriangle,
+  computeFlowchartOpenChevron,
   computeRadarMetrics,
   computeRadarSpokeLabels,
   computeUiPercent,
@@ -43,6 +45,7 @@ import {
   evaluateUiVisible,
   filterChartData,
   filterCompatibleTouchedKeys,
+  FLOWCHART_CHEVRON_SIZE,
   formatBoundedJsonPreview,
   formatCompactChartNumber,
   formatFileRefDisplay,
@@ -66,15 +69,18 @@ import {
   resolveArcGaugeMetrics,
   resolveChartHeight,
   resolveChartSeriesColor,
+  resolveFlowchartEdgeLabelPlacement,
   resolvePrecompiledUiResult,
   resolveProgressPercent,
   resolveSankeyLayoutParams,
   resolveSankeyNodeFillClass,
   resolveUiColorForClient,
+  resolveUiFallbackDisplayText,
   resolveUiStyleProps,
   saveUiBlockState,
   snapSliderValue,
   trimPolylineForArrowhead,
+  trimPolylineForOpenChevron,
   truncateCanvasLabelText,
   UI_CHART_DEFAULT_HEIGHT,
   UI_CHART_MAX_HEIGHT,
@@ -1872,6 +1878,374 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(layout.height, 120);
     assert.equal(layout.nodePadding, 1);
     assert.equal(layout.availableNodeHeight, 90);
-    assert.ok(layout.ky > 0 && Math.abs(layout.ky - 90 / 160) < 1e-9);
+    assert.equal(layout.ky > 0 && Math.abs(layout.ky - 90 / 160) < 1e-9, true);
+  });
+
+  test("flowchart open V chevron, micro-trim, and borderless edge-label placement cover 4 directions, above-line float, fallback, and narrow clamp", () => {
+    assert.equal(FLOWCHART_CHEVRON_SIZE, 6);
+
+    // 4-direction open V chevron geometry ([wingA, tip, wingB]) with default size = 6 (halfW = 4.1).
+    assert.deepEqual(computeFlowchartOpenChevron({ x: 100, y: 80 }, "down"), [
+      { x: 95.9, y: 74 },
+      { x: 100, y: 80 },
+      { x: 104.1, y: 74 },
+    ]);
+    assert.deepEqual(computeFlowchartOpenChevron({ x: 100, y: 80 }, "up"), [
+      { x: 95.9, y: 86 },
+      { x: 100, y: 80 },
+      { x: 104.1, y: 86 },
+    ]);
+    assert.deepEqual(computeFlowchartOpenChevron({ x: 100, y: 80 }, "right"), [
+      { x: 94, y: 75.9 },
+      { x: 100, y: 80 },
+      { x: 94, y: 84.1 },
+    ]);
+    assert.deepEqual(computeFlowchartOpenChevron({ x: 100, y: 80 }, "left"), [
+      { x: 106, y: 75.9 },
+      { x: 100, y: 80 },
+      { x: 106, y: 84.1 },
+    ]);
+
+    // Chevron bounds clamping near canvas corner.
+    const clampedChevron = computeFlowchartOpenChevron({ x: 2, y: 2 }, "down", 10, { width: 100, height: 100 });
+    for (const pt of clampedChevron) {
+      assert.ok(pt.x >= 0 && pt.x <= 100 && pt.y >= 0 && pt.y <= 100);
+    }
+
+    // Micro-trim pulls back by min(lineWidth * 0.6, segLen * 0.25).
+    const trimmedLong = trimPolylineForOpenChevron(
+      [
+        { x: 20, y: 50 },
+        { x: 100, y: 50 },
+      ],
+      1.25,
+    );
+    assert.deepEqual(trimmedLong, [
+      { x: 20, y: 50 },
+      { x: 99.25, y: 50 },
+    ]);
+    const trimmedShort = trimPolylineForOpenChevron(
+      [
+        { x: 20, y: 50 },
+        { x: 22, y: 50 },
+      ],
+      1.25,
+    );
+    assert.deepEqual(trimmedShort, [
+      { x: 20, y: 50 },
+      { x: 21.5, y: 50 },
+    ]);
+
+    // Forward horizontal segment floats above the line (offsetY = -(16/2 + 5) = -13) without breaking the line.
+    const lrNodes = [
+      { x: 24, y: 30, width: 100, height: 44 },
+      { x: 196, y: 30, width: 100, height: 44 },
+    ];
+    const above = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 124, y: 52 },
+          { x: 196, y: 52 },
+        ],
+        labelPoint: { x: 160, y: 52 },
+        isBackEdge: false,
+      },
+      lrNodes,
+      44,
+      16,
+      { width: 320, height: 110 },
+      4,
+    );
+    assert.equal(above.mode, "above_line");
+    assert.equal(above.box.centerX, 160);
+    assert.equal(above.box.centerY, 39);
+    assert.equal(above.box.y, 31);
+    assert.equal(above.box.y + above.box.height, 47);
+
+    // Top-clipped horizontal edge (rawY = 14 - 16 - 5 = -7 < 2) automatically falls back to inline_halo.
+    const topClipped = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 80, y: 14 },
+          { x: 220, y: 14 },
+        ],
+        labelPoint: { x: 150, y: 14 },
+        isBackEdge: false,
+      },
+      [],
+      44,
+      16,
+      { width: 320, height: 110 },
+      4,
+    );
+    assert.equal(topClipped.mode, "inline_halo");
+    assert.ok(topClipped.box.y >= 2);
+
+    // Horizontal edge colliding with an overhead node (+2px margin) automatically falls back to inline_halo.
+    const blockedByNode = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 124, y: 52 },
+          { x: 196, y: 52 },
+        ],
+        labelPoint: { x: 160, y: 52 },
+        isBackEdge: false,
+      },
+      [...lrNodes, { x: 130, y: 10, width: 60, height: 20 }],
+      44,
+      16,
+      { width: 320, height: 110 },
+      4,
+    );
+    assert.equal(blockedByNode.mode, "inline_halo");
+    assert.equal(blockedByNode.box.centerY, 52);
+
+    // Vertical forward edge, back-edge, and short (< 12px) horizontal edge all use inline_halo.
+    const vertical = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 100, y: 20 },
+          { x: 100, y: 90 },
+        ],
+        labelPoint: { x: 100, y: 55 },
+        isBackEdge: false,
+      },
+      [],
+      44,
+      16,
+      { width: 240, height: 120 },
+      4,
+    );
+    assert.equal(vertical.mode, "inline_halo");
+
+    const backEdge = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 60, y: 90 },
+          { x: 200, y: 90 },
+        ],
+        labelPoint: { x: 130, y: 90 },
+        isBackEdge: true,
+      },
+      [],
+      44,
+      16,
+      { width: 260, height: 120 },
+      4,
+    );
+    assert.equal(backEdge.mode, "inline_halo");
+
+    // Narrow canvas clamps width and horizontal bounds cleanly while preserving padX = 4.
+    const narrow = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 10, y: 50 },
+          { x: 70, y: 50 },
+        ],
+        labelPoint: { x: 40, y: 50 },
+        isBackEdge: false,
+      },
+      [],
+      140,
+      16,
+      { width: 80, height: 100 },
+      4,
+    );
+    assert.equal(narrow.mode, "above_line");
+    assert.equal(narrow.box.x, 2);
+    assert.equal(narrow.box.width, 76);
+    assert.equal(narrow.box.x + narrow.box.width, 78);
+    assert.equal(narrow.box.textMaxWidth, 68);
+  });
+
+  test("flowchart edge-label placement avoids parallel/self edge collisions and reserves chevron clearance on compact horizontal inline halos", () => {
+    // 1. Parallel LR edges (y = 32.8 / 46 / 59.2): middle edge's above_line box would cross the upper edge -> inline_halo.
+    const upperEdge = [
+      { x: 120, y: 32.8 },
+      { x: 192, y: 32.8 },
+    ];
+    const middleEdge = [
+      { x: 120, y: 46 },
+      { x: 192, y: 46 },
+    ];
+    const lowerEdge = [
+      { x: 120, y: 59.2 },
+      { x: 192, y: 59.2 },
+    ];
+    const middlePlacement = resolveFlowchartEdgeLabelPlacement(
+      { points: middleEdge, labelPoint: { x: 156, y: 46 }, isBackEdge: false },
+      [],
+      36,
+      16,
+      { width: 320, height: 120 },
+      4,
+      [upperEdge, lowerEdge],
+    );
+    assert.equal(middlePlacement.mode, "inline_halo");
+    assert.equal(middlePlacement.box.centerY, 46);
+
+    // Upper edge has nothing above it -> cleanly floats above_line.
+    const upperPlacement = resolveFlowchartEdgeLabelPlacement(
+      { points: upperEdge, labelPoint: { x: 156, y: 32.8 }, isBackEdge: false },
+      [],
+      36,
+      16,
+      { width: 320, height: 120 },
+      4,
+      [middleEdge, lowerEdge],
+    );
+    assert.equal(upperPlacement.mode, "above_line");
+
+    // 2. TB elbow polyline whose own vertical stub passes above the horizontal bar -> falls back to inline_halo.
+    const tbElbow = [
+      { x: 140, y: 20 },
+      { x: 140, y: 60 },
+      { x: 100, y: 60 },
+      { x: 100, y: 100 },
+    ];
+    const elbowPlacement = resolveFlowchartEdgeLabelPlacement(
+      { points: tbElbow, labelPoint: { x: 128, y: 60 }, isBackEdge: false },
+      [],
+      36,
+      16,
+      { width: 240, height: 140 },
+      4,
+    );
+    assert.equal(elbowPlacement.mode, "inline_halo");
+
+    // 3. Compact 22px horizontal edge (x = 108..130): inline_halo reserves FLOWCHART_CHEVRON_SIZE*2 + 4 = 16px,
+    // leaving 6px < 14px minimum -> width = 0 so the open V chevron (x = 124..130) is never obscured.
+    const compactNodes = [
+      { x: 12, y: 12, width: 96, height: 44 },
+      { x: 130, y: 12, width: 96, height: 44 },
+    ];
+    const compactPlacement = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 108, y: 34 },
+          { x: 130, y: 34 },
+        ],
+        labelPoint: { x: 119, y: 34 },
+        isBackEdge: false,
+      },
+      compactNodes,
+      30,
+      16,
+      { width: 240, height: 68 },
+      4,
+    );
+    assert.equal(compactPlacement.mode, "inline_halo");
+    assert.equal(compactPlacement.box.width, 0);
+    assert.equal(compactPlacement.box.textMaxWidth, 0);
+
+    // 4. Standard 56px horizontal edge falling back to inline_halo caps width at 56 - 16 = 40px (textMaxWidth = 32),
+    // leaving 8px on each end so the 6px open V chevron remains fully visible.
+    const standardNodes = [
+      { x: 24, y: 12, width: 96, height: 44 },
+      { x: 176, y: 12, width: 96, height: 44 },
+    ];
+    const cappedInline = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 120, y: 34 },
+          { x: 176, y: 34 },
+        ],
+        labelPoint: { x: 148, y: 34 },
+        isBackEdge: false,
+      },
+      standardNodes,
+      64,
+      16,
+      { width: 300, height: 68 },
+      4,
+    );
+    assert.equal(cappedInline.mode, "inline_halo");
+    assert.equal(cappedInline.box.width, 40);
+    assert.equal(cappedInline.box.textMaxWidth, 32);
+    assert.ok(cappedInline.box.x + cappedInline.box.width <= 176 - FLOWCHART_CHEVRON_SIZE - 2);
+
+    // 5. Real 3-node TB diamond branch layout: elbow edges carry labels on the non-terminal horizontal jog (~28px),
+    // while the arrowhead lives on the vertical terminal drop -> inline_halo must NOT subtract 16px or hide labels.
+    const tbBranchLayout = layoutUiFlowchart(
+      "TB",
+      [
+        { id: "check", label: "检查通过?", shape: "diamond", tone: "warning" },
+        { id: "fail", label: "修复问题", shape: "rect", tone: "error" },
+        { id: "pass", label: "生成安装包", shape: "rect", tone: "success" },
+      ],
+      [
+        { from: "check", to: "fail", label: "不通过" },
+        { from: "check", to: "pass", label: "已通过" },
+      ],
+    );
+    const tbBounds = { width: tbBranchLayout.width, height: tbBranchLayout.height };
+    const tbAllPolylines = tbBranchLayout.edges.map((e) => e.points);
+    for (let idx = 0; idx < tbBranchLayout.edges.length; idx++) {
+      const edgeLayout = tbBranchLayout.edges[idx]!;
+      const placement = resolveFlowchartEdgeLabelPlacement(
+        edgeLayout,
+        tbBranchLayout.nodes,
+        42,
+        16,
+        tbBounds,
+        4,
+        tbAllPolylines.filter((_, otherIdx) => otherIdx !== idx),
+      );
+      assert.equal(placement.mode, "inline_halo");
+      assert.equal(placement.box.width, 42);
+      assert.equal(placement.box.textMaxWidth, 34);
+    }
+  });
+
+  test("resolveUiFallbackDisplayText strips compiler raw snippets while preserving explicit human prose including bracketed prefixes", () => {
+    assert.equal(resolveUiFallbackDisplayText(""), "");
+    assert.equal(resolveUiFallbackDisplayText("   "), "");
+
+    // Compiler raw-input fallbacks (malformed JSON, valid JSON without fallbackText/title, non-object JSON, >4096 chars).
+    const malformedRaw = '  {"version": 1, "root": {';
+    const malformedRes = compileUiBlock(malformedRaw);
+    assert.equal(malformedRes.ok, false);
+    assert.equal(resolveUiFallbackDisplayText(malformedRes.fallbackText, malformedRaw), "");
+
+    const missingFallbackRaw = '{"version":1,"root":{"type":"unknown_node"}}';
+    const missingFallbackRes = compileUiBlock(missingFallbackRaw);
+    assert.equal(missingFallbackRes.ok, false);
+    assert.equal(resolveUiFallbackDisplayText(missingFallbackRes.fallbackText, missingFallbackRaw), "");
+
+    const arrayRaw = '[{"id":"a"}]';
+    const arrayRes = compileUiBlock(arrayRaw);
+    assert.equal(arrayRes.ok, false);
+    assert.equal(resolveUiFallbackDisplayText(arrayRes.fallbackText, arrayRaw), "");
+
+    const hugeRaw = `{"version":1,"pad":"${"x".repeat(4500)}","root":{"type":"bad"}}`;
+    const hugeRes = compileUiBlock(hugeRaw);
+    assert.equal(hugeRes.ok, false);
+    assert.equal(resolveUiFallbackDisplayText(hugeRes.fallbackText, hugeRaw), "");
+
+    // Explicit human-provided fallbackText is ALWAYS preserved, even with numeric/date bracket prefixes.
+    const bracketedNumberRaw = '{"version":1,"fallbackText":"[1] 请先保存，再重试","root":{"type":"bad"}}';
+    const bracketedNumberRes = compileUiBlock(bracketedNumberRaw);
+    assert.equal(bracketedNumberRes.ok, false);
+    assert.equal(
+      resolveUiFallbackDisplayText(bracketedNumberRes.fallbackText, bracketedNumberRaw),
+      "[1] 请先保存，再重试",
+    );
+
+    const bracketedDateRaw = '{"version":1,"fallbackText":"[2026-12-23] 复核完成","root":{"type":"bad"}}';
+    const bracketedDateRes = compileUiBlock(bracketedDateRaw);
+    assert.equal(bracketedDateRes.ok, false);
+    assert.equal(
+      resolveUiFallbackDisplayText(bracketedDateRes.fallbackText, bracketedDateRaw),
+      "[2026-12-23] 复核完成",
+    );
+
+    // Direct explicit fallback strings without raw source (e.g. structured ContentBlockEnvelope).
+    assert.equal(resolveUiFallbackDisplayText("[1] 请先保存，再重试"), "[1] 请先保存，再重试");
+    assert.equal(resolveUiFallbackDisplayText("[2026-12-23] 复核完成"), "[2026-12-23] 复核完成");
+    assert.equal(
+      resolveUiFallbackDisplayText("本轮共完成 18 个任务，还有 2 个任务待处理。"),
+      "本轮共完成 18 个任务，还有 2 个任务待处理。",
+    );
+    assert.equal(resolveUiFallbackDisplayText("  [Summary]: 18 tasks completed  "), "[Summary]: 18 tasks completed");
   });
 });

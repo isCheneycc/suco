@@ -9,14 +9,9 @@ import {
   type MarkdownNodeContext,
   registerMarkdownFenceExtension,
 } from "./src/features/markdown/index.ts";
-import {
-  NativeUiBlock,
-  UiBlockFallbackCard,
-  UiBlockStreamingPlaceholder,
-} from "./src/features/session/blocks/NativeUiBlock.tsx";
+import { NativeUiBlock, UiBlockFallbackCard } from "./src/features/session/blocks/NativeUiBlock.tsx";
 import { isNativeFenceBudgetEligible, isTrailingUnclosedFence } from "./src/stores/rowSpecs.ts";
 import { UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE } from "./src/stores/uiBlockRuntime.ts";
-import { t } from "./src/platform/i18n.ts";
 import { openOnboardingConnect, openOnboardingReplay } from "./src/features/onboarding/actions.ts";
 import { openPalette } from "./src/features/palette/actions.ts";
 import { openAddProject } from "./src/features/projects/actions.ts";
@@ -60,8 +55,8 @@ z.config({ jitless: true });
 
 /**
  * Reactive wrapper for fenced ```` ```suco-ui ```` blocks (M2/M4/M5):
- * reads live `ctx.streaming()` / `ctx.sourceText()` so appending closing backticks flips directly from the
- * streaming placeholder to `<NativeUiBlock>` without waiting for a full document reparse, enforces the shared
+ * reads live `ctx.streaming()` / `ctx.sourceText()` so unclosed streaming fences stay silent until closing
+ * backticks arrive (then mount `<NativeUiBlock>` without waiting for a full document reparse), enforces the shared
  * 4-block native budget per message, and passes thread/owner/occurrenceIndex for state isolation.
  */
 function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNodeContext }) {
@@ -83,7 +78,7 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
     return tid && tid !== "" ? tid : undefined;
   };
   return (
-    <If when={!isUnclosed()} else={<UiBlockStreamingPlaceholder />}>
+    <If when={!isUnclosed()}>
       <If
         when={eligible()}
         else={
@@ -92,8 +87,8 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
             raw={props.block.code}
             detail={
               props.block.occurrenceIndex < 0
-                ? t("uiBlock.invalidReason", { reason: "unmatched_fence" })
-                : t("uiBlock.budgetExceeded", { max: UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE })
+                ? "unmatched_fence"
+                : `budget_exceeded:${UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE}`
             }
           />
         }

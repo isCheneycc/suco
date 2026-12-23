@@ -4,7 +4,6 @@
 // component-local isolation for anonymous renders (S2), computes one unified `renderSnapshot` per state update
 // (M2 + M3), dispatches nodes via `UI_NODE_REGISTRY`, and isolates faults inside `<ErrorBoundary>`.
 import { computed, effect, ErrorBoundary, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
 import {
   type ContentBlockEnvelope,
   type PrecompiledUiEntry,
@@ -20,8 +19,7 @@ import {
   type UiDocumentRenderSnapshot,
   type UiStateRecord,
 } from "@suco/shared";
-import { Button, Icon, RADIUS, ThinkingOrb } from "../../../components/index.ts";
-import { codeFont, codeText, uiText } from "../../../platform/fonts.ts";
+import { replyText, uiBodyFont, uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
 import { describeFailure } from "../../../services/host.ts";
 import { buildUiSubmittedActionRef, type UiBlockActionPort } from "../../../stores/uiActions.ts";
@@ -30,12 +28,12 @@ import {
   deleteUiBlockState,
   evaluateUiRenderSnapshot,
   evaluateUiVisible,
-  formatBoundedJsonPreview,
   isInteractiveOpacityAllowed,
   loadUiBlockStateSnapshot,
   readUiRenderedText,
   reconcileUiBlockStateSnapshot,
   resolvePrecompiledUiResult,
+  resolveUiFallbackDisplayText,
   saveUiBlockState,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
   UI_INTERACTIVE_NODE_TYPES,
@@ -45,61 +43,43 @@ import {
 import type { UiNodeRenderContext } from "./uiNodeContext.ts";
 import { renderRegisteredUiNode } from "./uiNodeRegistry.ts";
 
-/** Gentle streaming placeholder shown while a ```` ```suco-ui ```` block has not closed yet. */
-export function UiBlockStreamingPlaceholder() {
-  return (
-    <View class={`my-1.5 flex-row items-center gap-2 ${RADIUS.xl} border border-border/80 bg-muted/40 px-3.5 py-2.5`}>
-      <ThinkingOrb size={14} />
-      <Text class={`${uiText("xs")} text-muted-foreground`}>{t("uiBlock.building")}</Text>
-    </View>
-  );
-}
-
-/** Graceful degraded card when a `suco-ui` / content block fails validation, exceeds budget, or hits a render error. */
+/** Graceful plain-text degradation when a `suco-ui` / content block fails validation, exceeds budget, or hits a render error. */
 export function UiBlockFallbackCard(props: {
   fallbackText: string;
-  /** Raw fenced string payload, if applicable (sliced lazily on expand). */
+  /** Retained for caller compatibility; raw payloads stay out of chat UI. */
   raw?: string;
-  /** Structured payload/envelope serialized lazily & incrementally to a bounded compact preview ONLY when expanded (R2-M4). */
+  /** Retained for caller compatibility; raw payloads stay out of chat UI. */
   rawValue?: unknown;
+  /** Diagnostic reason logged via `console.warn` without exposing internal codes in the chat UI. */
   detail?: string;
+  /** Retained for caller compatibility. */
   onRetry?: () => void;
 }) {
-  const showRaw = signal(false);
-  const hasRaw = () => (props.raw !== undefined && props.raw.trim() !== "") || props.rawValue !== undefined;
-  const rawPreview = computed(() => {
-    if (!showRaw()) return "";
-    if (props.rawValue !== undefined) return formatBoundedJsonPreview(props.rawValue, 4096);
-    return formatBoundedJsonPreview(props.raw ?? "", 4096);
+  let lastLoggedDetail: string | undefined;
+  effect(() => {
+    const detail = props.detail?.trim();
+    if (!detail) {
+      lastLoggedDetail = undefined;
+      return;
+    }
+    if (detail !== lastLoggedDetail) {
+      lastLoggedDetail = detail;
+      console.warn("[suco-ui] degraded to plain text:", detail);
+    }
   });
+
+  const text = () => resolveUiFallbackDisplayText(props.fallbackText, props.raw);
   return (
-    <View selectable class={`my-1.5 gap-2 ${RADIUS.xl} border border-border bg-muted/40 px-3.5 py-3`}>
-      <View class="flex-row items-center gap-2">
-        <Icon name="warning" size={14} class="shrink-0 text-warning" />
-        <Text class={`min-w-0 flex-1 ${uiText("xs", 500)} text-foreground`}>{t("uiBlock.fallbackTitle")}</Text>
-        <If when={props.onRetry}>
-          {(retry) => <Button label={t("common.retry")} variant="ghost" size="sm" compact onPress={retry()} />}
-        </If>
-        <If when={hasRaw()}>
-          <BaseButton
-            accessibilityLabel={showRaw() ? t("uiBlock.hideRaw") : t("uiBlock.showRaw")}
-            expanded={showRaw()}
-            onPress={() => showRaw.set(!untracked(showRaw))}
-            class={`cursor-pointer ${RADIUS.md} px-1.5 py-0.5 hover:bg-accent`}
-          >
-            <Text class={`${uiText("xs")} text-muted-foreground`}>
-              {showRaw() ? t("uiBlock.hideRaw") : t("uiBlock.showRaw")}
-            </Text>
-          </BaseButton>
-        </If>
-      </View>
-      <If when={props.fallbackText.trim() !== ""}>
-        <Text class={`${uiText(13, 400, 19)} text-foreground`}>{props.fallbackText}</Text>
-      </If>
-      <If when={props.detail}>{(detail) => <Text class={`${uiText("xs")} text-faint`}>{detail()}</Text>}</If>
-      <If when={showRaw()}>
-        <View class={`${RADIUS.md} border border-border/70 bg-background/80 px-2.5 py-2`} selectable>
-          <Text class={`${codeFont()} ${codeText()} text-muted-foreground`}>{rawPreview()}</Text>
+    <View class="my-1 w-full">
+      <If
+        when={text() !== ""}
+        else={<Text class={`${uiText("xs")} text-faint`}>{t("uiBlock.fallbackNoticeEmpty")}</Text>}
+      >
+        <View class="w-full gap-1">
+          <View selectable>
+            <Text class={`${replyText()} ${uiBodyFont()} text-foreground`}>{text()}</Text>
+          </View>
+          <Text class={`${uiText("xs")} text-faint`}>{t("uiBlock.fallbackNotice")}</Text>
         </View>
       </If>
     </View>
@@ -133,7 +113,7 @@ function UiBlockErrorFallback(props: {
         const v = props.input();
         return typeof v === "string" ? undefined : v;
       })()}
-      detail={t("uiBlock.renderError", { error: describeFailure(props.error) })}
+      detail={describeFailure(props.error)}
       onRetry={props.reset}
     />
   );
@@ -394,7 +374,7 @@ export function NativeUiBlock(props: {
                   fallbackText={err().fallbackText}
                   raw={typeof props.input === "string" ? props.input : undefined}
                   rawValue={typeof props.input === "string" ? undefined : props.input}
-                  detail={t("uiBlock.invalidReason", { reason: err().reason })}
+                  detail={err().reason}
                 />
               )}
             </If>
@@ -488,10 +468,10 @@ export function AssistantContentBlocks(props: {
             }
             const detail =
               item.kind === "unsupported_type"
-                ? t("uiBlock.unsupportedType", { type: item.block.type })
+                ? `unsupported_type:${item.block.type}`
                 : item.kind === "unsupported_version"
-                  ? t("uiBlock.unsupportedVersion", { version: item.block.version })
-                  : t("uiBlock.budgetExceeded", { max: UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE });
+                  ? `unsupported_version:${item.block.version}`
+                  : `budget_exceeded:${UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE}`;
             return <UiBlockFallbackCard fallbackText={item.block.fallbackText} rawValue={item.block} detail={detail} />;
           }}
         </Each>

@@ -374,4 +374,48 @@ describe("uiFlowchartLayout", () => {
       }
     }
   });
+
+  test("widens LR layerGap to 72px when any edge carries a non-blank label while keeping unlabeled LR at 56px and TB at 48px", () => {
+    const nodes = [makeNode("a", "Input"), makeNode("b", "Output")];
+    const unlabeledLr = layoutUiFlowchart("LR", nodes, [{ from: "a", to: "b" }]);
+    const blankLabeledLr = layoutUiFlowchart("LR", nodes, [{ from: "a", to: "b", label: "   " }]);
+    const labeledLr = layoutUiFlowchart("LR", nodes, [{ from: "a", to: "b", label: "HTTP" }]);
+    const labeledTb = layoutUiFlowchart("TB", nodes, [{ from: "a", to: "b", label: "HTTP" }]);
+
+    assertLayoutValidAndRoundTrips(unlabeledLr, nodes, [{ from: "a", to: "b" }]);
+    assertLayoutValidAndRoundTrips(blankLabeledLr, nodes, [{ from: "a", to: "b", label: "   " }]);
+    assertLayoutValidAndRoundTrips(labeledLr, nodes, [{ from: "a", to: "b", label: "HTTP" }]);
+    assertLayoutValidAndRoundTrips(labeledTb, nodes, [{ from: "a", to: "b", label: "HTTP" }]);
+
+    assert.equal(
+      Math.round((unlabeledLr.nodes[1]!.x - (unlabeledLr.nodes[0]!.x + unlabeledLr.nodes[0]!.width)) * 10) / 10,
+      56,
+    );
+    assert.equal(
+      Math.round((blankLabeledLr.nodes[1]!.x - (blankLabeledLr.nodes[0]!.x + blankLabeledLr.nodes[0]!.width)) * 10) /
+        10,
+      56,
+    );
+    assert.equal(
+      Math.round((labeledLr.nodes[1]!.x - (labeledLr.nodes[0]!.x + labeledLr.nodes[0]!.width)) * 10) / 10,
+      72,
+    );
+    assert.equal(
+      Math.round((labeledTb.nodes[1]!.y - (labeledTb.nodes[0]!.y + labeledTb.nodes[0]!.height)) * 10) / 10,
+      48,
+    );
+
+    // 7 min-width (96px) labeled LR nodes in a chain overflow 72px (1152px > 1120px) and step down to 56px (1056px)
+    // instead of collapsing straight to 22px compact spacing.
+    const chain7Nodes = Array.from({ length: 7 }, (_, i) => makeNode(`c${i}`, `N${i}`));
+    const chain7Edges: UiFlowEdge[] = Array.from({ length: 6 }, (_, i) => ({
+      from: `c${i}`,
+      to: `c${i + 1}`,
+      label: `e${i}`,
+    }));
+    const chain7 = layoutUiFlowchart("LR", chain7Nodes, chain7Edges);
+    assertLayoutValidAndRoundTrips(chain7, chain7Nodes, chain7Edges);
+    assert.equal(chain7.width, 1056);
+    assert.equal(Math.round((chain7.nodes[1]!.x - (chain7.nodes[0]!.x + chain7.nodes[0]!.width)) * 10) / 10, 56);
+  });
 });

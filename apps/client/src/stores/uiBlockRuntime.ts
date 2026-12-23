@@ -46,6 +46,7 @@ import {
   type UiDocumentRenderSnapshot,
   type UiFlowArrowDirection,
   type UiFlowEdge,
+  type UiFlowEdgeLayout,
   type UiFlowNodeLayout,
   type UiFlowPoint,
   type UiNumericSpec,
@@ -2187,6 +2188,7 @@ export function formatFileRefDisplay(
 // ---------- Stage 2.2: Flowchart canvas geometry & safety clamping (pure functions) ----------
 
 export const FLOWCHART_DEFAULT_ARROW_SIZE = 8;
+export const FLOWCHART_CHEVRON_SIZE = 6;
 
 function clampFinite(value: number, lo: number, hi: number): number {
   if (!Number.isFinite(value)) return lo;
@@ -2288,6 +2290,46 @@ export function computeFlowchartArrowTriangle(
 }
 
 /**
+ * Computes the 3 polyline vertices `[wingA, tip, wingB]` for a sleek open V chevron pointing along
+ * `direction` (`"up" | "down" | "left" | "right"`), optionally clamped within canvas `bounds`.
+ */
+export function computeFlowchartOpenChevron(
+  tip: UiFlowPoint,
+  direction: UiFlowArrowDirection,
+  size = FLOWCHART_CHEVRON_SIZE,
+  bounds?: { readonly width: number; readonly height: number },
+): readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint] {
+  const len = clampFinite(size, 2, 16);
+  const halfW = Math.round(len * 0.68 * 10) / 10;
+  const tx = Number.isFinite(tip.x) ? tip.x : 0;
+  const ty = Number.isFinite(tip.y) ? tip.y : 0;
+  const apex: UiFlowPoint = { x: tx, y: ty };
+
+  let raw: readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint];
+  switch (direction) {
+    case "down":
+      raw = [{ x: tx - halfW, y: ty - len }, apex, { x: tx + halfW, y: ty - len }];
+      break;
+    case "up":
+      raw = [{ x: tx - halfW, y: ty + len }, apex, { x: tx + halfW, y: ty + len }];
+      break;
+    case "right":
+      raw = [{ x: tx - len, y: ty - halfW }, apex, { x: tx - len, y: ty + halfW }];
+      break;
+    case "left":
+      raw = [{ x: tx + len, y: ty - halfW }, apex, { x: tx + len, y: ty + halfW }];
+      break;
+  }
+
+  if (!bounds) return raw;
+  return [
+    clampFlowchartPoint(raw[0], bounds.width, bounds.height),
+    clampFlowchartPoint(raw[1], bounds.width, bounds.height),
+    clampFlowchartPoint(raw[2], bounds.width, bounds.height),
+  ];
+}
+
+/**
  * Pulls back the final point of a polyline slightly along its terminal segment so the stroked path ends cleanly
  * inside the arrowhead base rather than blunting the triangle's sharp tip.
  */
@@ -2303,6 +2345,28 @@ export function trimPolylineForArrowhead(
   const segLen = Math.hypot(dx, dy);
   if (!Number.isFinite(segLen) || segLen < 1) return points;
   const pullBack = Math.min(clampFinite(arrowSize, 2, 24) * 0.65, segLen * 0.5);
+  const trimmedEnd: UiFlowPoint = {
+    x: end.x - (dx / segLen) * pullBack,
+    y: end.y - (dy / segLen) * pullBack,
+  };
+  return [...points.slice(0, -1), trimmedEnd];
+}
+
+/**
+ * Slightly retracts only the terminal endpoint of a polyline (`min(lineWidth * 0.6, segLen * 0.25)`)
+ * so a round-capped line ends cleanly inside an open V chevron apex without protruding past the tip.
+ */
+export function trimPolylineForOpenChevron(points: readonly UiFlowPoint[], lineWidth = 1.25): readonly UiFlowPoint[] {
+  if (points.length < 2) return points;
+  const prev = points[points.length - 2]!;
+  const end = points[points.length - 1]!;
+  const dx = end.x - prev.x;
+  const dy = end.y - prev.y;
+  const segLen = Math.hypot(dx, dy);
+  if (!Number.isFinite(segLen) || segLen < 1) return points;
+  const safeLineWidth = Number.isFinite(lineWidth) && lineWidth > 0 ? Math.min(lineWidth, 16) : 0;
+  const pullBack = Math.min(safeLineWidth * 0.6, segLen * 0.25);
+  if (pullBack <= 0) return points;
   const trimmedEnd: UiFlowPoint = {
     x: end.x - (dx / segLen) * pullBack,
     y: end.y - (dy / segLen) * pullBack,
@@ -2389,6 +2453,228 @@ export function truncateCanvasLabelText(
     }
   }
   return lo > 0 ? `${chars.slice(0, lo).join("")}${ellipsis}` : ellipsis;
+}
+
+export type FlowchartEdgeLabelMode = "above_line" | "inline_halo";
+
+export interface FlowchartEdgeLabelPlacement {
+  readonly mode: FlowchartEdgeLabelMode;
+  readonly box: ClampedFlowchartLabelBox;
+}
+
+function distanceSqPointToSegment(p: UiFlowPoint, a: UiFlowPoint, b: UiFlowPoint): number {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq <= 1e-9) {
+    const ex = p.x - a.x;
+    const ey = p.y - a.y;
+    return ex * ex + ey * ey;
+  }
+  const ratio = clampFinite(((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq, 0, 1);
+  const projX = a.x + ratio * dx;
+  const projY = a.y + ratio * dy;
+  const ex = p.x - projX;
+  const ey = p.y - projY;
+  return ex * ex + ey * ey;
+}
+
+interface ClosestPolylineSegment {
+  readonly index: number;
+  readonly p0: UiFlowPoint;
+  readonly p1: UiFlowPoint;
+}
+
+function findClosestPolylineSegment(
+  points: readonly UiFlowPoint[],
+  target: UiFlowPoint,
+): ClosestPolylineSegment | null {
+  if (points.length < 2) return null;
+  let best: ClosestPolylineSegment | null = null;
+  let bestDistSq = Number.POSITIVE_INFINITY;
+  let bestLenSq = -1;
+
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[i]!;
+    const p1 = points[i + 1]!;
+    const distSq = distanceSqPointToSegment(target, p0, p1);
+    const dx = p1.x - p0.x;
+    const dy = p1.y - p0.y;
+    const lenSq = dx * dx + dy * dy;
+    if (distSq < bestDistSq - 1e-9 || (Math.abs(distSq - bestDistSq) <= 1e-9 && lenSq > bestLenSq)) {
+      bestDistSq = distSq;
+      bestLenSq = lenSq;
+      best = { index: i, p0, p1 };
+    }
+  }
+  return best;
+}
+
+function rectsOverlapWithMargin(
+  a: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  b: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  margin: number,
+): boolean {
+  return (
+    a.x < b.x + b.width + margin &&
+    a.x + a.width > b.x - margin &&
+    a.y < b.y + b.height + margin &&
+    a.y + a.height > b.y - margin
+  );
+}
+
+/** Liang-Barsky segment vs expanded axis-aligned rectangle intersection test. */
+function segmentIntersectsRect(
+  a: UiFlowPoint,
+  b: UiFlowPoint,
+  rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  margin: number,
+): boolean {
+  const minX = rect.x - margin;
+  const maxX = rect.x + rect.width + margin;
+  const minY = rect.y - margin;
+  const maxY = rect.y + rect.height + margin;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p: number, q: number): boolean => {
+    if (Math.abs(p) <= 1e-9) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  return clip(-dx, a.x - minX) && clip(dx, maxX - a.x) && clip(-dy, a.y - minY) && clip(dy, maxY - a.y) && t0 <= t1;
+}
+
+const FLOWCHART_MIN_INLINE_LABEL_WIDTH = 14;
+const FLOWCHART_HORIZONTAL_INLINE_RESERVE = FLOWCHART_CHEVRON_SIZE * 2 + 4;
+
+/**
+ * Resolves borderless edge-label placement on a flowchart `<Canvas>`:
+ * - Forward horizontal segments (`|p0.y - p1.y| < 1 && |p1.x - p0.x| >= 12`, `!isBackEdge`) float above the
+ *   line (`offsetY = -(boxH / 2 + 5)`) when strictly inside the canvas (`y >= 2`), clear of all node cards
+ *   (+2px margin), and clear of other edge segments (+2px margin), keeping the edge line completely unbroken.
+ * - Vertical, elbow, back-edge, top-clipped, or colliding placements fall back to centered `inline_halo`.
+ * - Horizontal `inline_halo` widths reserve `FLOWCHART_CHEVRON_SIZE * 2 + 4` clearance so compact edges never
+ *   paint over and obscure the open V chevron (`width: 0` when insufficient room remains).
+ */
+export function resolveFlowchartEdgeLabelPlacement(
+  edgeLayout: Pick<UiFlowEdgeLayout, "points" | "labelPoint" | "isBackEdge">,
+  nodes: readonly Pick<UiFlowNodeLayout, "x" | "y" | "width" | "height">[],
+  boxW: number,
+  boxH: number,
+  bounds: { readonly width: number; readonly height: number },
+  padX = 4,
+  otherEdgePolylines?: readonly (readonly UiFlowPoint[])[],
+): FlowchartEdgeLabelPlacement {
+  const clampedPoints = edgeLayout.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height));
+  const rawAnchor = edgeLayout.labelPoint ?? clampedPoints[Math.floor(clampedPoints.length / 2)] ?? { x: 0, y: 0 };
+  const anchor = clampFlowchartPoint(rawAnchor, bounds.width, bounds.height);
+  const closest = findClosestPolylineSegment(clampedPoints, anchor);
+  const closestHorizontal = closest !== null && Math.abs(closest.p0.y - closest.p1.y) < 1;
+  const closestIsTerminal = closest !== null && closest.index === clampedPoints.length - 2;
+
+  const buildInlineBox = (): ClampedFlowchartLabelBox => {
+    let effectiveW = boxW;
+    if (closestHorizontal && closestIsTerminal && closest !== null) {
+      const segLen = Math.abs(closest.p1.x - closest.p0.x);
+      const maxInlineW = Math.floor(segLen - FLOWCHART_HORIZONTAL_INLINE_RESERVE);
+      if (maxInlineW < FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
+        return { x: anchor.x, y: anchor.y, width: 0, height: 0, centerX: anchor.x, centerY: anchor.y, textMaxWidth: 0 };
+      }
+      effectiveW = Math.min(effectiveW, maxInlineW);
+    }
+    return clampFlowchartLabelBox(anchor, effectiveW, boxH, bounds.width, bounds.height, 2, padX);
+  };
+
+  const inlineBox = buildInlineBox();
+  if (edgeLayout.isBackEdge || boxW <= 0 || boxH <= 0) {
+    return { mode: "inline_halo", box: inlineBox };
+  }
+
+  if (closest !== null && closestHorizontal && Math.abs(closest.p1.x - closest.p0.x) >= 12) {
+    const clampedH = Math.min(Math.max(0, bounds.height - 4), Math.max(0, Number.isFinite(boxH) ? boxH : 0));
+    const offsetY = -(clampedH / 2 + 5);
+    const candidateCenterY = anchor.y + offsetY;
+    const rawTop = candidateCenterY - clampedH / 2;
+    const fitsCanvasY = clampedH > 0 && rawTop >= 2 && rawTop + clampedH <= bounds.height - 2;
+    if (fitsCanvasY) {
+      const candidateBox = clampFlowchartLabelBox(
+        { x: anchor.x, y: candidateCenterY },
+        boxW,
+        boxH,
+        bounds.width,
+        bounds.height,
+        2,
+        padX,
+      );
+      if (candidateBox.width > 0 && candidateBox.height > 0) {
+        const collidesNode = nodes.some((node) => rectsOverlapWithMargin(candidateBox, node, 2));
+        let collidesEdge = false;
+        if (!collidesNode) {
+          for (let i = 0; i < clampedPoints.length - 1; i++) {
+            if (i === closest.index) continue;
+            if (segmentIntersectsRect(clampedPoints[i]!, clampedPoints[i + 1]!, candidateBox, 2)) {
+              collidesEdge = true;
+              break;
+            }
+          }
+        }
+        if (!collidesNode && !collidesEdge && otherEdgePolylines) {
+          outer: for (const poly of otherEdgePolylines) {
+            for (let i = 0; i < poly.length - 1; i++) {
+              if (segmentIntersectsRect(poly[i]!, poly[i + 1]!, candidateBox, 2)) {
+                collidesEdge = true;
+                break outer;
+              }
+            }
+          }
+        }
+        if (!collidesNode && !collidesEdge) {
+          return { mode: "above_line", box: candidateBox };
+        }
+      }
+    }
+  }
+
+  return { mode: "inline_halo", box: inlineBox };
+}
+
+const MAX_RAW_FALLBACK_SNIPPET = 4096;
+const LONE_SURROGATE_GLOBAL_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function sanitizeRawFallbackSnippet(raw: string): string {
+  const trimmed = raw.trim();
+  let cut = trimmed;
+  if (trimmed.length > MAX_RAW_FALLBACK_SNIPPET) {
+    let end = MAX_RAW_FALLBACK_SNIPPET;
+    const last = trimmed.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+    cut = trimmed.slice(0, end);
+  }
+  return cut.replace(LONE_SURROGATE_GLOBAL_RE, "\uFFFD").trim();
+}
+
+/**
+ * Distinguishes explicit human-provided `fallbackText` from compiler-generated raw source snippets:
+ * when `raw` is provided and `fallbackText` matches the sanitized 4096-char raw snippet produced by
+ * `compileUiBlock` on missing fallback/malformed input, returns `""` so raw JSON never leaks into chat prose.
+ * Explicit fallback prose (including bracketed text like `[1] ...` or `[2026-12-23] ...`) is always preserved.
+ */
+export function resolveUiFallbackDisplayText(fallbackText: string, raw?: string): string {
+  const trimmed = fallbackText.trim();
+  if (trimmed === "") return "";
+  if (raw !== undefined && trimmed === sanitizeRawFallbackSnippet(raw)) {
+    return "";
+  }
+  return trimmed;
 }
 
 /** True when any flowchart edge label contains a `{{...}}` template requiring reactive snapshot reads on `<Canvas>` (S4). */

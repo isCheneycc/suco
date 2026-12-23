@@ -2432,12 +2432,8 @@
     "restoreFailed": "Could not restore stashed item: %{error}"
   },
   "uiBlock": {
-    "building": "Building interactive view…",
-    "fallbackTitle": "Interactive view could not be rendered; showing fallback text",
-    "showRaw": "Show raw",
-    "hideRaw": "Hide raw",
-    "renderError": "Render error: %{error}",
-    "invalidReason": "Validation failed (%{reason})",
+    "fallbackNotice": "Interactive view could not be rendered; shown as plain text",
+    "fallbackNoticeEmpty": "Interactive view could not be rendered",
     "tableA11y": "Data table",
     "tabsA11y": "Tabs",
     "choiceA11y": "Choice",
@@ -2457,9 +2453,6 @@
     "taskStatusInProgress": "In progress",
     "taskStatusDone": "Done",
     "taskStatusFailed": "Failed",
-    "taskStatusSkipped": "Skipped",
-    "budgetExceeded": "Up to %{max} interactive views render natively per message; remaining blocks show fallback text",
-    "unsupportedType": "Unsupported content block type (%{type})",
-    "unsupportedVersion": "Unsupported content block version (v%{version})"
+    "taskStatusSkipped": "Skipped"
   }
 }

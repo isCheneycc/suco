@@ -1,5 +1,5 @@
 // Hybrid native architecture/flowchart renderer for `UI_NODE_REGISTRY` (`flowchart`).
-// Draws smooth orthogonal edges, dashed back-edges, arrowheads, diamond silhouettes, and edge-label pills
+// Draws smooth orthogonal edges, dashed back-edges, open V chevrons, diamond silhouettes, and borderless edge labels
 // on a bounded `<Canvas>` layer, overlaid with absolutely positioned native `<View>` + `<Text>` node cards
 // for crisp Retina typography and automatic light/dark theme fidelity.
 import {
@@ -19,16 +19,16 @@ import { uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
 import {
   clampFlowchartCanvasSize,
-  clampFlowchartLabelBox,
   clampFlowchartNodeRect,
   clampFlowchartPoint,
-  computeFlowchartArrowTriangle,
+  computeFlowchartOpenChevron,
   cssColorToHex,
-  FLOWCHART_DEFAULT_ARROW_SIZE,
+  FLOWCHART_CHEVRON_SIZE,
   FLOWCHART_EDGE_LABEL_MAX_WIDTH,
   hasDynamicFlowchartEdgeLabels,
   hexWithAlpha,
-  trimPolylineForArrowhead,
+  resolveFlowchartEdgeLabelPlacement,
+  trimPolylineForOpenChevron,
   truncateCanvasLabelText,
 } from "../../../stores/uiBlockRuntime.ts";
 import type { UiNodeRenderContext } from "./uiNodeContext.ts";
@@ -57,8 +57,8 @@ const NODE_SHAPE_CLASS: Record<UiFlowNode["shape"], string> = {
 
 const EDGE_CORNER_RADIUS = 8;
 const EDGE_LABEL_FONT = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
-const EDGE_LABEL_HEIGHT = 18;
-const EDGE_LABEL_PAD_X = 6;
+const EDGE_LABEL_HEIGHT = 16;
+const EDGE_LABEL_PAD_X = 4;
 
 function resolveToneCanvasColors(
   tone: UiFlowNodeTone,
@@ -173,15 +173,17 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
               const borderColor = token("border");
               const mutedFg = token("muted-foreground");
               const cardBg = token("card");
-              const fgColor = token("foreground");
+              const canvasBg = token("background");
               const mutedHex = cssColorToHex(mutedFg);
-              const forwardStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.85) : mutedFg;
-              const backStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.65) : mutedFg;
+              const forwardStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.68) : mutedFg;
+              const backStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.48) : mutedFg;
+              const items = positionedNodes();
+              const nodeRects = items.map((item) => item.rect);
 
               cx.clearRect(0, 0, size.width, size.height);
 
               // Pass 1: draw crisp vector rhombus silhouettes underneath native text overlays for `diamond` nodes.
-              for (const item of positionedNodes()) {
+              for (const item of items) {
                 if (item.node.shape !== "diamond") continue;
                 const { x, y, width: w, height: h } = item.rect;
                 const customColor = item.node.color
@@ -215,7 +217,7 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 cx.stroke();
               }
 
-              // Pass 2: draw orthogonal rounded polylines, solid arrowheads, and clamped edge-label pills.
+              // Pass 2: draw refined orthogonal rounded polylines and open V chevrons.
               for (const edgeLayout of props.node.layout.edges) {
                 const edgeDef = props.node.edges[edgeLayout.edgeIndex];
                 if (edgeLayout.points.length < 2) continue;
@@ -223,75 +225,84 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 const clampedPoints = edgeLayout.points.map((pt) =>
                   clampFlowchartPoint(pt, bounds.width, bounds.height),
                 );
-                const trimmedPoints = trimPolylineForArrowhead(clampedPoints, FLOWCHART_DEFAULT_ARROW_SIZE);
+                const trimmedPoints = trimPolylineForOpenChevron(clampedPoints, 1.25);
                 const strokeColor = edgeLayout.isBackEdge ? backStroke : forwardStroke;
                 const dashed = edgeDef?.dashed === true || edgeLayout.isBackEdge;
 
                 cx.strokeStyle = strokeColor;
-                cx.lineWidth = 1.5;
+                cx.lineWidth = 1.25;
                 cx.lineCap = "round";
                 cx.lineJoin = "round";
                 cx.setLineDash(dashed ? [5, 4] : []);
                 traceRoundedPolyline(cx, trimmedPoints);
                 cx.stroke();
 
-                // Solid arrowhead triangle anchored at the true terminal endpoint.
+                // Sleek open V chevron anchored at the true terminal endpoint.
                 const tip = clampedPoints[clampedPoints.length - 1]!;
-                const [v0, v1, v2] = computeFlowchartArrowTriangle(
+                const [wingA, apex, wingB] = computeFlowchartOpenChevron(
                   tip,
                   edgeLayout.arrowDirection,
-                  FLOWCHART_DEFAULT_ARROW_SIZE,
+                  FLOWCHART_CHEVRON_SIZE,
                   bounds,
                 );
                 cx.setLineDash([]);
-                cx.fillStyle = strokeColor;
+                cx.strokeStyle = strokeColor;
+                cx.lineWidth = 1.35;
+                cx.lineCap = "round";
+                cx.lineJoin = "round";
                 cx.beginPath();
-                cx.moveTo(v0.x, v0.y);
-                cx.lineTo(v1.x, v1.y);
-                cx.lineTo(v2.x, v2.y);
-                cx.closePath();
-                cx.fill();
+                cx.moveTo(wingA.x, wingA.y);
+                cx.lineTo(apex.x, apex.y);
+                cx.lineTo(wingB.x, wingB.y);
+                cx.stroke();
+              }
 
-                // Edge label pill strictly clamped inside canvas bounds with safe ellipsis truncation (S2).
+              // Pass 3: draw borderless edge labels (above-line on forward horizontal edges; soft canvas halo otherwise).
+              const allClampedPolylines = props.node.layout.edges.map((e) =>
+                e.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height)),
+              );
+              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
+                const edgeLayout = props.node.layout.edges[idx]!;
+                const edgeDef = props.node.edges[edgeLayout.edgeIndex];
                 const rawLabel = edgeDef?.label;
-                if (rawLabel && edgeLayout.labelPoint) {
-                  const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
-                  if (text !== "") {
-                    cx.font = EDGE_LABEL_FONT;
-                    const measure = (candidate: string) => cx.measureText(candidate).width;
-                    const desiredW = Math.min(
-                      FLOWCHART_EDGE_LABEL_MAX_WIDTH,
-                      Math.max(24, Math.ceil(measure(text)) + EDGE_LABEL_PAD_X * 2),
-                    );
-                    const anchor = clampFlowchartPoint(edgeLayout.labelPoint, bounds.width, bounds.height);
-                    const pill = clampFlowchartLabelBox(
-                      anchor,
-                      desiredW,
-                      EDGE_LABEL_HEIGHT,
-                      bounds.width,
-                      bounds.height,
-                      2,
-                      EDGE_LABEL_PAD_X,
-                    );
-                    if (pill.width > 0 && pill.height > 0) {
-                      const truncated = truncateCanvasLabelText(text, pill.textMaxWidth, measure);
-                      cx.beginPath();
-                      cx.roundRect(pill.x, pill.y, pill.width, pill.height, 4);
-                      cx.fillStyle = cardBg;
-                      cx.fill();
-                      cx.strokeStyle = borderColor;
-                      cx.lineWidth = 1;
-                      cx.stroke();
+                if (!rawLabel || !edgeLayout.labelPoint) continue;
 
-                      if (truncated !== "") {
-                        cx.fillStyle = fgColor;
-                        cx.textAlign = "center";
-                        cx.textBaseline = "middle";
-                        cx.fillText(truncated, pill.centerX, pill.centerY + 0.5, pill.textMaxWidth);
-                      }
-                    }
-                  }
+                const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
+                if (text === "") continue;
+
+                cx.font = EDGE_LABEL_FONT;
+                const measure = (candidate: string) => cx.measureText(candidate).width;
+                const desiredW = Math.min(
+                  FLOWCHART_EDGE_LABEL_MAX_WIDTH,
+                  Math.max(16, Math.ceil(measure(text)) + EDGE_LABEL_PAD_X * 2),
+                );
+                const otherPolylines = allClampedPolylines.filter((_, otherIdx) => otherIdx !== idx);
+                const placement = resolveFlowchartEdgeLabelPlacement(
+                  edgeLayout,
+                  nodeRects,
+                  desiredW,
+                  EDGE_LABEL_HEIGHT,
+                  bounds,
+                  EDGE_LABEL_PAD_X,
+                  otherPolylines,
+                );
+                const { box } = placement;
+                if (box.width <= 0 || box.height <= 0) continue;
+
+                const truncated = truncateCanvasLabelText(text, box.textMaxWidth, measure);
+                if (truncated === "") continue;
+
+                if (placement.mode === "inline_halo") {
+                  cx.beginPath();
+                  cx.roundRect(box.x, box.y, box.width, box.height, 3);
+                  cx.fillStyle = canvasBg;
+                  cx.fill();
                 }
+
+                cx.fillStyle = mutedFg;
+                cx.textAlign = "center";
+                cx.textBaseline = "middle";
+                cx.fillText(truncated, box.centerX, box.centerY + 0.5, box.textMaxWidth);
               }
             }}
           />

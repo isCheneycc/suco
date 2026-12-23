@@ -2432,12 +2432,8 @@
     "restoreFailed": "恢复暂存失败：%{error}"
   },
   "uiBlock": {
-    "building": "正在生成交互视图…",
-    "fallbackTitle": "交互视图无法渲染，已降级为纯文本",
-    "showRaw": "查看原始内容",
-    "hideRaw": "收起原始内容",
-    "renderError": "渲染异常：%{error}",
-    "invalidReason": "校验未通过（%{reason}）",
+    "fallbackNotice": "交互视图未能渲染，已以纯文本显示",
+    "fallbackNoticeEmpty": "交互视图未能渲染",
     "tableA11y": "数据表格",
     "tabsA11y": "标签页切换",
     "choiceA11y": "选项",
@@ -2457,9 +2453,6 @@
     "taskStatusInProgress": "进行中",
     "taskStatusDone": "已完成",
     "taskStatusFailed": "失败",
-    "taskStatusSkipped": "已跳过",
-    "budgetExceeded": "单条消息最多原生渲染 %{max} 个交互视图，其余已降级展示",
-    "unsupportedType": "暂不支持的内容块类型（%{type}）",
-    "unsupportedVersion": "暂不支持的内容块版本（v%{version}）"
+    "taskStatusSkipped": "已跳过"
   }
 }

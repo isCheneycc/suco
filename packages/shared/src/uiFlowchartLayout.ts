@@ -67,6 +67,7 @@ const DEFAULT_PAD_X = 24;
 const DEFAULT_PAD_Y = 24;
 const DEFAULT_TB_LAYER_GAP = 48;
 const DEFAULT_LR_LAYER_GAP = 56;
+const DEFAULT_LR_LABELED_LAYER_GAP = 72;
 const DEFAULT_TB_NODE_GAP = 28;
 const DEFAULT_LR_NODE_GAP = 24;
 const COMPACT_PAD = 12;
@@ -938,10 +939,10 @@ export function layoutUiFlowchart(
     indexById.set(boundedNodes[i]!.id, i);
   }
 
+  const boundedEdges = edges.slice(0, UI_FLOWCHART_MAX_EDGES);
   const internalEdges: InternalEdge[] = [];
-  const edgeLimit = Math.min(edges.length, UI_FLOWCHART_MAX_EDGES);
-  for (let i = 0; i < edgeLimit; i++) {
-    const e = edges[i]!;
+  for (let i = 0; i < boundedEdges.length; i++) {
+    const e = boundedEdges[i]!;
     const fromIdx = indexById.get(e.from);
     const toIdx = indexById.get(e.to);
     if (fromIdx === undefined || toIdx === undefined) continue;
@@ -968,10 +969,12 @@ export function layoutUiFlowchart(
     }
   }
 
+  const hasLrEdgeLabel = direction === "LR" && boundedEdges.some((e) => e.label !== undefined && e.label.trim() !== "");
   const defaultSpacing: SpacingSpec = {
     padX: DEFAULT_PAD_X,
     padY: DEFAULT_PAD_Y,
-    layerGap: direction === "TB" ? DEFAULT_TB_LAYER_GAP : DEFAULT_LR_LAYER_GAP,
+    layerGap:
+      direction === "TB" ? DEFAULT_TB_LAYER_GAP : hasLrEdgeLabel ? DEFAULT_LR_LABELED_LAYER_GAP : DEFAULT_LR_LAYER_GAP,
     nodeGap: direction === "TB" ? DEFAULT_TB_NODE_GAP : DEFAULT_LR_NODE_GAP,
   };
 
@@ -987,7 +990,29 @@ export function layoutUiFlowchart(
     defaultSpacing,
   );
 
-  // If natural layout overflows canvas limits, retry once with compact spacing before proportional scaling.
+  // If widened 72px labeled LR layout overflows canvas limits, try standard 56px LR gap before compact spacing.
+  if (
+    hasLrEdgeLabel &&
+    (routing.totalWidth > UI_FLOWCHART_MAX_CANVAS_WIDTH || routing.totalHeight > UI_FLOWCHART_MAX_CANVAS_HEIGHT)
+  ) {
+    const standardLrSpacing: SpacingSpec = {
+      ...defaultSpacing,
+      layerGap: DEFAULT_LR_LAYER_GAP,
+    };
+    placement = placeNodes(direction, boundedNodes, sizes, layers, selfLoopCounts, standardLrSpacing);
+    routing = routeEdges(
+      direction,
+      placement.placed,
+      placement.layerSpans,
+      selfLoopCounts,
+      internalEdges,
+      placement.contentWidth,
+      placement.contentHeight,
+      standardLrSpacing,
+    );
+  }
+
+  // If natural layout still overflows canvas limits, retry once with compact spacing before proportional scaling.
   if (routing.totalWidth > UI_FLOWCHART_MAX_CANVAS_WIDTH || routing.totalHeight > UI_FLOWCHART_MAX_CANVAS_HEIGHT) {
     const compactSpacing: SpacingSpec = {
       padX: COMPACT_PAD,
