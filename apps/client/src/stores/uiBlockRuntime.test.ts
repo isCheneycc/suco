@@ -2141,13 +2141,14 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(compactPlacement.box.width, 0);
     assert.equal(compactPlacement.box.textMaxWidth, 0);
 
-    // 4. Standard 56px horizontal edge falling back to inline_halo caps width at 56 - 16 = 40px (textMaxWidth = 32),
-    // leaving 8px on each end so the 6px open V chevron remains fully visible.
+    // 4. Standard 56px & 72px LR forward edges trim `above_line` cleanly between flanking cards (52px / 68px, unbroken line)
+    // instead of prematurely kicking moderate labels down to a narrower `inline_halo`; forced `inline_halo` still caps
+    // width to preserve chevron clearance (40px un-inset / 32px after 4px tip inset).
     const standardNodes = [
       { x: 24, y: 12, width: 96, height: 44 },
       { x: 176, y: 12, width: 96, height: 44 },
     ];
-    const cappedInline = resolveFlowchartEdgeLabelPlacement(
+    const trimmedAbove56 = resolveFlowchartEdgeLabelPlacement(
       {
         points: [
           { x: 120, y: 34 },
@@ -2155,6 +2156,101 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
         ],
         labelPoint: { x: 148, y: 34 },
         isBackEdge: false,
+      },
+      standardNodes,
+      64,
+      16,
+      { width: 300, height: 68 },
+      4,
+    );
+    assert.equal(trimmedAbove56.mode, "above_line");
+    assert.equal(trimmedAbove56.box.width, 52);
+    assert.equal(trimmedAbove56.box.textMaxWidth, 44);
+
+    const lr72Nodes = [
+      { x: 24, y: 24, width: 96, height: 44 },
+      { x: 192, y: 24, width: 96, height: 44 },
+    ];
+    const trimmedAbove72 = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: insetFlowchartArrowTip([
+          { x: 120, y: 46 },
+          { x: 192, y: 46 },
+        ]),
+        labelPoint: { x: 156, y: 46 },
+        isBackEdge: false,
+      },
+      lr72Nodes,
+      78,
+      16,
+      { width: 320, height: 92 },
+      4,
+    );
+    assert.equal(trimmedAbove72.mode, "above_line");
+    assert.equal(trimmedAbove72.box.width, 68);
+    assert.equal(trimmedAbove72.box.textMaxWidth, 60);
+
+    // R5 Must fix: 7-node LR cycle (snug 48px gap) keeps 41px labels as unbroken `above_line` (textMaxWidth = 33).
+    const lr7Cycle = layoutUiFlowchart(
+      "LR",
+      Array.from({ length: 7 }, (_, i) => ({
+        id: `n${i}`,
+        label: i === 0 ? "构建流水线入口服务" : `节点${i + 1}`,
+        shape: "rounded" as const,
+        tone: "neutral" as const,
+      })),
+      [
+        ...Array.from({ length: 6 }, (_, i) => ({ from: `n${i}`, to: `n${i + 1}`, label: "待审核" })),
+        { from: "n6", to: "n0", label: "回退", dashed: true },
+      ],
+    );
+    const lr7Polys = lr7Cycle.edges.map((e) => insetFlowchartArrowTip(e.points));
+    for (let idx = 0; idx < 6; idx++) {
+      const p = resolveFlowchartEdgeLabelPlacement(
+        { ...lr7Cycle.edges[idx]!, points: lr7Polys[idx]! },
+        lr7Cycle.nodes,
+        41,
+        16,
+        { width: lr7Cycle.width, height: lr7Cycle.height },
+        4,
+        lr7Polys.filter((_, otherIdx) => otherIdx !== idx),
+      );
+      assert.equal(p.mode, "above_line");
+      assert.equal(p.box.width, 41);
+      assert.equal(p.box.textMaxWidth, 33);
+    }
+
+    // R4 Should fix #3: non-terminal TB elbow whose `above_line` would be trimmed narrower than `inline_halo`
+    // (e.g. 53px vs full 74px) must prefer full-width `inline_halo` instead of unnecessarily shrinking text.
+    const wideDiamondElbow = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 160, y: 62 },
+          { x: 160, y: 100 },
+          { x: 80, y: 100 },
+          { x: 80, y: 124 },
+        ],
+        labelPoint: { x: 120, y: 100 },
+        isBackEdge: false,
+      },
+      [{ x: 148.5, y: 24, width: 157, height: 66 }],
+      74,
+      16,
+      { width: 420, height: 200 },
+      4,
+    );
+    assert.equal(wideDiamondElbow.mode, "inline_halo");
+    assert.equal(wideDiamondElbow.box.width, 74);
+    assert.equal(wideDiamondElbow.box.textMaxWidth, 66);
+
+    const cappedInline = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: [
+          { x: 120, y: 34 },
+          { x: 176, y: 34 },
+        ],
+        labelPoint: { x: 148, y: 34 },
+        isBackEdge: true,
       },
       standardNodes,
       64,
@@ -2242,7 +2338,7 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
         { x: 15, y: 20 },
       ],
     );
-    // Standard 56px LR edge after 4px tip inset (120..172, anchor=148) still reserves chevron clearance on inline_halo (width = 32).
+    // Forced inline_halo on a 56px LR edge after 4px tip inset (120..172, anchor=148) still reserves chevron clearance (width = 32).
     const insetStandardInline = resolveFlowchartEdgeLabelPlacement(
       {
         points: insetFlowchartArrowTip([
@@ -2250,7 +2346,7 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
           { x: 176, y: 34 },
         ]),
         labelPoint: { x: 148, y: 34 },
-        isBackEdge: false,
+        isBackEdge: true,
       },
       standardNodes,
       64,
@@ -2262,15 +2358,16 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(insetStandardInline.box.width, 32);
     assert.ok(insetStandardInline.box.x + insetStandardInline.box.width <= 172 - FLOWCHART_CHEVRON_SIZE - 2);
 
-    // 7. Must fix #2: compact 9-node TB chain (22px gap -> 18px inset vertical segment y=56..74, chevron y=68..74):
-    // vertical terminal inline_halo must omit label (width=0) instead of painting over the open V chevron.
+    // 7. Must fix #2: 9-node TB chain now fits snug 36px spacing keeping all labels visible clear of chevrons,
+    // while an 11-node TB chain triggers genuine 22px compact spacing where vertical terminal inline_halo omits
+    // the label (width=0) instead of painting over the open V chevron.
     const chain9Tb = layoutUiFlowchart(
       "TB",
       Array.from({ length: 9 }, (_, i) => ({ id: `t${i}`, label: `阶段 ${i + 1}`, shape: "rounded", tone: "neutral" })),
       Array.from({ length: 8 }, (_, i) => ({ from: `t${i}`, to: `t${i + 1}`, label: `步${i + 1}` })),
     );
     const chain9Polys = chain9Tb.edges.map((e) => insetFlowchartArrowTip(e.points));
-    const firstCompactTb = resolveFlowchartEdgeLabelPlacement(
+    const firstSnugTb = resolveFlowchartEdgeLabelPlacement(
       { ...chain9Tb.edges[0]!, points: chain9Polys[0]! },
       chain9Tb.nodes,
       36,
@@ -2278,6 +2375,29 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
       { width: chain9Tb.width, height: chain9Tb.height },
       4,
       chain9Polys.slice(1),
+    );
+    assert.equal(firstSnugTb.box.width, 36);
+    assert.ok(firstSnugTb.box.y + firstSnugTb.box.height <= chain9Polys[0]![1]!.y - FLOWCHART_CHEVRON_SIZE - 2);
+
+    const chain11Tb = layoutUiFlowchart(
+      "TB",
+      Array.from({ length: 11 }, (_, i) => ({
+        id: `c${i}`,
+        label: `阶段 ${i + 1}`,
+        shape: "rounded",
+        tone: "neutral",
+      })),
+      Array.from({ length: 10 }, (_, i) => ({ from: `c${i}`, to: `c${i + 1}`, label: `步${i + 1}` })),
+    );
+    const chain11Polys = chain11Tb.edges.map((e) => insetFlowchartArrowTip(e.points));
+    const firstCompactTb = resolveFlowchartEdgeLabelPlacement(
+      { ...chain11Tb.edges[0]!, points: chain11Polys[0]! },
+      chain11Tb.nodes,
+      36,
+      16,
+      { width: chain11Tb.width, height: chain11Tb.height },
+      4,
+      chain11Polys.slice(1),
     );
     assert.equal(firstCompactTb.box.width, 0);
 

@@ -104,7 +104,9 @@ function traceRoundedPolyline(cx: CanvasRenderingContext2D, points: readonly UiF
     const next = points[i + 1]!;
     const len1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
     const len2 = Math.hypot(next.x - curr.x, next.y - curr.y);
-    const radius = Math.min(EDGE_CORNER_RADIUS, len1 / 2, len2 / 2);
+    // Reserve full open V chevron length on the terminal segment so extreme scaled corners never bend into the wings.
+    const terminalLegCap = i === points.length - 2 ? Math.max(0, len2 - FLOWCHART_CHEVRON_SIZE) : len2 / 2;
+    const radius = Math.min(EDGE_CORNER_RADIUS, len1 / 2, terminalLegCap);
     if (radius >= 1.5) {
       cx.arcTo(curr.x, curr.y, next.x, next.y, radius);
     } else {
@@ -249,12 +251,19 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 traceRoundedPolyline(cx, trimmedPoints);
                 cx.stroke();
 
-                // Sleek open V chevron anchored at the inset terminal tip (4px+ breathing gap before target border).
+                // Sleek open V chevron anchored at the inset terminal tip; shrink gently on ultra-short scaled turns
+                // so wings never touch the preceding perpendicular segment.
                 const tip = displayPoints[displayPoints.length - 1]!;
+                const prevPt = displayPoints[displayPoints.length - 2]!;
+                const terminalLen = Math.hypot(tip.x - prevPt.x, tip.y - prevPt.y);
+                const chevronSize =
+                  displayPoints.length >= 3 && terminalLen < FLOWCHART_CHEVRON_SIZE + 2
+                    ? Math.max(3.5, Math.min(FLOWCHART_CHEVRON_SIZE, terminalLen - 1.5))
+                    : FLOWCHART_CHEVRON_SIZE;
                 const [wingA, apex, wingB] = computeFlowchartOpenChevron(
                   tip,
                   edgeLayout.arrowDirection,
-                  FLOWCHART_CHEVRON_SIZE,
+                  chevronSize,
                   bounds,
                 );
                 cx.setLineDash([]);

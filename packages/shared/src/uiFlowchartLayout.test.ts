@@ -508,5 +508,77 @@ describe("uiFlowchartLayout", () => {
       Math.abs(backEnterY - forkLeftY) >= 8,
       `back-edge enterY=${backEnterY} must stay separated from symmetric forkY=${forkLeftY}`,
     );
+    // Back-edge entering an inter-layer node must also retain >= 20px straight terminal drop above the target.
+    const backTargetA = loopForkTb.nodes.find((n) => n.id === "a")!;
+    assert.ok(
+      backTargetA.y - backEnterY >= 20,
+      `inter-layer back-edge drop too short: target.y=${backTargetA.y}, enterY=${backEnterY}`,
+    );
+
+    // Back-edge returning into layer 0 (`fix -> run`) must reserve top start padding so its terminal vertical drop
+    // is >= 24px (leaving >= 20px after 4px tip gap; chevron never collides with the rounded corner).
+    const backToTop = tb.edges[3]!;
+    const runNode = tb.nodes.find((n) => n.id === "run")!;
+    const topDrop = backToTop.points[backToTop.points.length - 1]!.y - backToTop.points[backToTop.points.length - 2]!.y;
+    assert.ok(runNode.y >= 36, `expected reserved top padding for layer-0 back-edge, got runNode.y=${runNode.y}`);
+    assert.ok(topDrop >= 24, `layer-0 back-edge terminal drop too short: ${topDrop}`);
+
+    // R4 Must fix: TB 8-node cycle (with 1 subtitle node) and LR 7-node cycle (with 1 wider node) must step down
+    // to snug spacing (TB 36px / LR 44px) instead of jumping straight to 22px compact spacing.
+    const tb8Nodes = Array.from({ length: 8 }, (_, i) =>
+      makeNode(`t${i}`, `阶段 ${i + 1}`, i === 0 ? { subtitle: "初始化配置" } : undefined),
+    );
+    const tb8Edges: UiFlowEdge[] = [
+      ...Array.from({ length: 7 }, (_, i) => ({ from: `t${i}`, to: `t${i + 1}`, label: `步${i + 1}` })),
+      { from: "t7", to: "t0", label: "重试", dashed: true },
+    ];
+    const tb8 = layoutUiFlowchart("TB", tb8Nodes, tb8Edges);
+    assertLayoutValidAndRoundTrips(tb8, tb8Nodes, tb8Edges);
+    const tb8Gap = tb8.nodes[1]!.y - (tb8.nodes[0]!.y + tb8.nodes[0]!.height);
+    assert.ok(tb8Gap >= 34, `TB 8-node cycle should preserve snug gap >= 34px, got ${tb8Gap}`);
+
+    const lr7Nodes = Array.from({ length: 7 }, (_, i) =>
+      makeNode(`l${i}`, i === 0 ? "构建流水线入口服务" : `节点${i + 1}`),
+    );
+    const lr7Edges: UiFlowEdge[] = [
+      ...Array.from({ length: 6 }, (_, i) => ({ from: `l${i}`, to: `l${i + 1}`, label: `流${i + 1}` })),
+      { from: "l6", to: "l0", label: "回退", dashed: true },
+    ];
+    const lr7 = layoutUiFlowchart("LR", lr7Nodes, lr7Edges);
+    assertLayoutValidAndRoundTrips(lr7, lr7Nodes, lr7Edges);
+    const lr7Gap = lr7.nodes[1]!.x - (lr7.nodes[0]!.x + lr7.nodes[0]!.width);
+    assert.ok(lr7Gap >= 48, `LR 7-node cycle should preserve snug gap >= 48px, got ${lr7Gap}`);
+
+    // R4/R5 Should fix #1/#2: genuine compact (<=22px) TB gap with 5 entering back-edges keeps >= 3px separation between lanes.
+    const compact5BackNodes = [
+      makeNode("d", "检查?", { shape: "diamond" }),
+      makeNode("a", "分支 A"),
+      makeNode("b", "分支 B"),
+      ...Array.from({ length: 9 }, (_, i) => makeNode(`s${i + 1}`, `步骤 ${i + 1}`)),
+    ];
+    const compact5BackEdges: UiFlowEdge[] = [
+      { from: "d", to: "a", label: "是" },
+      { from: "d", to: "b", label: "否" },
+      { from: "a", to: "s1" },
+      ...Array.from({ length: 8 }, (_, i) => ({ from: `s${i + 1}`, to: `s${i + 2}` })),
+      { from: "s5", to: "a", dashed: true },
+      { from: "s6", to: "a", dashed: true },
+      { from: "s7", to: "a", dashed: true },
+      { from: "s8", to: "a", dashed: true },
+      { from: "s9", to: "a", dashed: true },
+    ];
+    const compact5Back = layoutUiFlowchart("TB", compact5BackNodes, compact5BackEdges);
+    assertLayoutValidAndRoundTrips(compact5Back, compact5BackNodes, compact5BackEdges);
+    const compactGap =
+      compact5Back.nodes.find((n) => n.id === "a")!.y -
+      (compact5Back.nodes.find((n) => n.id === "d")!.y + compact5Back.nodes.find((n) => n.id === "d")!.height);
+    assert.ok(compactGap <= 22.5, `expected compact gap <= 22.5px, got ${compactGap}`);
+    const backYs = compact5Back.edges
+      .slice(-5)
+      .map((e) => e.points[3]!.y)
+      .toSorted((a, b) => a - b);
+    for (let i = 0; i < backYs.length - 1; i++) {
+      assert.ok(backYs[i + 1]! - backYs[i]! >= 3, `back-edge lane gap ${i}-${i + 1} too tight: ${backYs.join(", ")}`);
+    }
   });
 });

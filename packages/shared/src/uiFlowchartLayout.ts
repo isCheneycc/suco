@@ -70,6 +70,10 @@ const DEFAULT_LR_LAYER_GAP = 56;
 const DEFAULT_LR_LABELED_LAYER_GAP = 72;
 const DEFAULT_TB_NODE_GAP = 28;
 const DEFAULT_LR_NODE_GAP = 24;
+const SNUG_PAD = 16;
+const SNUG_TB_LAYER_GAP = 36;
+const SNUG_LR_LAYER_GAP = 48;
+const SNUG_NODE_GAP = 18;
 const COMPACT_PAD = 12;
 const COMPACT_LAYER_GAP = 22;
 const COMPACT_NODE_GAP = 12;
@@ -367,6 +371,7 @@ interface PlacedNode {
 interface SpacingSpec {
   readonly padX: number;
   readonly padY: number;
+  readonly startPadExtra: number;
   readonly layerGap: number;
   readonly nodeGap: number;
 }
@@ -421,7 +426,7 @@ function placeNodes(
       if (l > 0) totalHeight += spacing.layerGap;
     }
 
-    let yCursor = spacing.padY;
+    let yCursor = spacing.padY + spacing.startPadExtra;
     for (let l = 0; l < layers.length; l++) {
       const arr = layers[l]!;
       const rowW = layerWidths[l]!;
@@ -452,7 +457,7 @@ function placeNodes(
       placed,
       layerSpans,
       contentWidth: spacing.padX * 2 + maxRowWidth,
-      contentHeight: spacing.padY * 2 + totalHeight,
+      contentHeight: spacing.padY * 2 + spacing.startPadExtra + totalHeight,
     };
   }
 
@@ -480,7 +485,7 @@ function placeNodes(
     if (l > 0) totalWidth += spacing.layerGap;
   }
 
-  let xCursor = spacing.padX;
+  let xCursor = spacing.padX + spacing.startPadExtra;
   for (let l = 0; l < layers.length; l++) {
     const arr = layers[l]!;
     const colW = layerWidths[l]!;
@@ -510,7 +515,7 @@ function placeNodes(
   return {
     placed,
     layerSpans,
-    contentWidth: spacing.padX * 2 + totalWidth,
+    contentWidth: spacing.padX * 2 + spacing.startPadExtra + totalWidth,
     contentHeight: spacing.padY * 2 + maxColHeight,
   };
 }
@@ -702,14 +707,19 @@ function routeEdges(
   let beforeFirstCount = 0;
   let afterLastCount = 0;
   const interLayerBackSlots = new Map<number, number>();
+  const interLayerHasEnterBack = new Set<number>();
   for (const edge of internalEdges) {
     if (!edge.isBackEdge || edge.fromIdx === edge.toIdx) continue;
     const fromL = placed[edge.fromIdx]!.layer;
     const toL = placed[edge.toIdx]!.layer;
     if (fromL === lastLayer) afterLastCount += 1;
     else interLayerBackSlots.set(fromL, (interLayerBackSlots.get(fromL) ?? 0) + 1);
-    if (toL === 0) beforeFirstCount += 1;
-    else interLayerBackSlots.set(toL - 1, (interLayerBackSlots.get(toL - 1) ?? 0) + 1);
+    if (toL === 0) {
+      beforeFirstCount += 1;
+    } else {
+      interLayerBackSlots.set(toL - 1, (interLayerBackSlots.get(toL - 1) ?? 0) + 1);
+      interLayerHasEnterBack.add(toL - 1);
+    }
   }
   let beforeFirstUsed = 0;
   let afterLastUsed = 0;
@@ -719,8 +729,11 @@ function routeEdges(
     if (gapAfterLayer < 0) {
       const slot = beforeFirstUsed++;
       const spanMin = layerSpans[0]!.min;
-      const lo = Math.min(4, spanMin * 0.2);
-      const hi = Math.max(lo + 1, spanMin - 4);
+      // Reserve ample straight terminal drop (24px normal, >=14px compact) so rounded corner + open V chevron + 4px
+      // breathing gap never collide or detach on back-edges returning into layer 0.
+      const minEntryDrop = Math.min(24, Math.max(14, spanMin - 12));
+      const lo = Math.min(8, Math.max(4, spanMin * 0.2));
+      const hi = Math.max(lo, spanMin - minEntryDrop);
       return bandOffset(lo, hi, slot, Math.max(1, beforeFirstCount));
     }
     if (gapAfterLayer >= lastLayer) {
@@ -731,17 +744,42 @@ function routeEdges(
     const totalInGap = Math.max(1, interLayerBackSlots.get(gapAfterLayer) ?? 1);
     const slot = interLayerBackUsed.get(gapAfterLayer) ?? 0;
     interLayerBackUsed.set(gapAfterLayer, slot + 1);
-    const lo = layerSpans[gapAfterLayer]!.max + 3;
-    const hi = layerSpans[gapAfterLayer + 1]!.min - 3;
+    const spanStart = layerSpans[gapAfterLayer]!.max;
+    const spanEnd = layerSpans[gapAfterLayer + 1]!.min;
+    const gap = spanEnd - spanStart;
+    const hasEnter = interLayerHasEnterBack.has(gapAfterLayer);
+    const fullLo = spanStart + 2.5;
+    const fullHi = Math.max(fullLo, spanEnd - 2.5);
+    const lo = spanStart + 3;
+    const hi = hasEnter ? Math.max(lo, spanEnd - Math.min(20, Math.max(14, gap * 0.45))) : spanEnd - 3;
+    // `bandOffset` uses 0.56 of `[a, b]`; require enough span to keep multi-back-edge lanes >= 3px apart.
+    const minMultiBandSpan = totalInGap > 1 ? (totalInGap - 1) * 5.4 : 0;
+
+    const spreadFull = (slotIdx: number, count: number): number => {
+      if (count <= 1) return (fullLo + fullHi) / 2;
+      return fullLo + (fullHi - fullLo) * (slotIdx / (count - 1));
+    };
+
     if (gapHasMidForwardElbow.has(gapAfterLayer)) {
-      // Reserve center (0.50) for the symmetric forward fork so inter-layer back-edges never share its line.
+      // Reserve center (0.50) for the symmetric forward fork while preserving straight terminal drop for entering back-edges.
+      const mid = spanStart + gap * 0.5;
+      if (hasEnter) {
+        const upperHi = Math.max(lo, Math.min(hi, mid - Math.min(8, gap * 0.22)));
+        if (upperHi - lo >= minMultiBandSpan) {
+          return bandOffset(lo, upperHi, slot, totalInGap);
+        }
+      }
       if (totalInGap === 1) {
         return lo + Math.max(0, hi - lo) * 0.8;
       }
       if (totalInGap % 2 === 1) {
         const effectiveSlot = slot < (totalInGap - 1) / 2 ? slot : slot + 1;
-        return bandOffset(lo, hi, effectiveSlot, totalInGap + 1);
+        return spreadFull(effectiveSlot, totalInGap + 1);
       }
+      return spreadFull(slot, totalInGap);
+    }
+    if (hi - lo < minMultiBandSpan) {
+      return spreadFull(slot, totalInGap);
     }
     return bandOffset(lo, hi, slot, totalInGap);
   };
@@ -1073,10 +1111,21 @@ export function layoutUiFlowchart(
     }
   }
 
+  const layer0Set = new Set(layers[0] ?? []);
+  let backToLayer0Count = 0;
+  for (const edge of internalEdges) {
+    if (edge.isBackEdge && edge.fromIdx !== edge.toIdx && layer0Set.has(edge.toIdx)) {
+      backToLayer0Count += 1;
+    }
+  }
+  const normalStartPadExtra = backToLayer0Count > 0 ? 14 + Math.min(4, backToLayer0Count - 1) * 10 : 0;
+  const compactStartPadExtra = backToLayer0Count > 0 ? 12 + Math.min(3, backToLayer0Count - 1) * 8 : 0;
+
   const hasLrEdgeLabel = direction === "LR" && boundedEdges.some((e) => e.label !== undefined && e.label.trim() !== "");
   const defaultSpacing: SpacingSpec = {
     padX: DEFAULT_PAD_X,
     padY: DEFAULT_PAD_Y,
+    startPadExtra: normalStartPadExtra,
     layerGap:
       direction === "TB" ? DEFAULT_TB_LAYER_GAP : hasLrEdgeLabel ? DEFAULT_LR_LABELED_LAYER_GAP : DEFAULT_LR_LAYER_GAP,
     nodeGap: direction === "TB" ? DEFAULT_TB_NODE_GAP : DEFAULT_LR_NODE_GAP,
@@ -1116,11 +1165,35 @@ export function layoutUiFlowchart(
     );
   }
 
+  // If still slightly over canvas bounds (e.g. an 8-node TB or 7-node LR cycle with layer-0 back-edge padding),
+  // try a snug spacing tier (TB 36px / LR 44px) that preserves readable edge labels before falling back to 22px compact.
+  if (routing.totalWidth > UI_FLOWCHART_MAX_CANVAS_WIDTH || routing.totalHeight > UI_FLOWCHART_MAX_CANVAS_HEIGHT) {
+    const snugSpacing: SpacingSpec = {
+      padX: SNUG_PAD,
+      padY: SNUG_PAD,
+      startPadExtra: normalStartPadExtra,
+      layerGap: direction === "TB" ? SNUG_TB_LAYER_GAP : SNUG_LR_LAYER_GAP,
+      nodeGap: SNUG_NODE_GAP,
+    };
+    placement = placeNodes(direction, boundedNodes, sizes, layers, selfLoopCounts, snugSpacing);
+    routing = routeEdges(
+      direction,
+      placement.placed,
+      placement.layerSpans,
+      selfLoopCounts,
+      internalEdges,
+      placement.contentWidth,
+      placement.contentHeight,
+      snugSpacing,
+    );
+  }
+
   // If natural layout still overflows canvas limits, retry once with compact spacing before proportional scaling.
   if (routing.totalWidth > UI_FLOWCHART_MAX_CANVAS_WIDTH || routing.totalHeight > UI_FLOWCHART_MAX_CANVAS_HEIGHT) {
     const compactSpacing: SpacingSpec = {
       padX: COMPACT_PAD,
       padY: COMPACT_PAD,
+      startPadExtra: compactStartPadExtra,
       layerGap: COMPACT_LAYER_GAP,
       nodeGap: COMPACT_NODE_GAP,
     };

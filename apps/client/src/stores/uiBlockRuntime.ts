@@ -2813,10 +2813,28 @@ export function resolveFlowchartEdgeLabelPlacement(
     const rawTop = candidateCenterY - clampedH / 2;
     const fitsCanvasY = clampedH > 0 && rawTop >= 2 && rawTop + clampedH <= bounds.height - 2;
     const peerCappedW = capWidthForPeers(boxW, candidateCenterY);
-    if (fitsCanvasY && peerCappedW >= FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
+    // When flanking left/right cards at the same vertical band leave ample readable room (>= 44px, e.g. 68px across a
+    // 72px LR gap), trim `above_line` width cleanly to fit between them instead of falling back to a tighter `inline_halo`.
+    let aboveW = peerCappedW;
+    if (fitsCanvasY && aboveW >= FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
+      for (const node of nodes) {
+        if (rawTop + clampedH > node.y - 2 && rawTop < node.y + node.height + 2) {
+          if (anchor.x >= node.x - 2 && anchor.x <= node.x + node.width + 2) {
+            aboveW = 0;
+            break;
+          }
+          const dist = anchor.x < node.x ? node.x - anchor.x - 2 : anchor.x - (node.x + node.width) - 2;
+          aboveW = Math.min(aboveW, Math.floor(dist * 2));
+        }
+      }
+      if (aboveW < peerCappedW && (aboveW < 44 || (!closestIsTerminal && aboveW < inlineBox.width))) {
+        aboveW = 0;
+      }
+    }
+    if (fitsCanvasY && aboveW >= FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
       const candidateBox = clampFlowchartLabelBox(
         { x: anchor.x, y: candidateCenterY },
-        peerCappedW,
+        aboveW,
         boxH,
         bounds.width,
         bounds.height,
