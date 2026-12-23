@@ -8,7 +8,9 @@ import {
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   decodeOrchestrationEvent,
   getContentBlockEnvelopeSchema,
+  getPrecompiledUiEntrySchema,
   isContentBlockEnvelope,
+  isPrecompiledUiEntry,
   isUiBlockEnvelope,
   isValidContentBlockPayload,
   isValidContentBlockType,
@@ -16,11 +18,15 @@ import {
   ItemContent,
   parseContentBlockEnvelope,
   parseRpcResult,
+  PersistedAssistantMessageContent,
+  PRECOMPILED_UI_MAX_PER_MESSAGE,
+  PRECOMPILED_UI_RAW_HASH_MAX_LENGTH,
+  ProviderItemContent,
   UI_BLOCK_FENCE_LANGUAGE,
   UI_BLOCK_TYPE,
   UI_BLOCK_VERSION,
 } from "./client.ts";
-import { OrchestrationEvent } from "./index.ts";
+import { Command, OrchestrationEvent } from "./index.ts";
 
 describe("contentBlocks open envelope contract", () => {
   test("exports expected Intelligent UI constants on client entrypoint", () => {
@@ -225,6 +231,136 @@ describe("contentBlocks open envelope contract", () => {
           },
         ],
       }).success,
+      false,
+    );
+  });
+
+  test("Stage 1.1: PrecompiledUiEntry & AssistantMessage.precompiledUi stay lightweight, bounded, require rawHash, strip on persistence, and maintain client/Host parity", () => {
+    assert.equal(PRECOMPILED_UI_MAX_PER_MESSAGE, 4);
+    assert.equal(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH, 64);
+    const schema = getPrecompiledUiEntrySchema();
+
+    const validEntries = [
+      {
+        source: "fence" as const,
+        index: 0,
+        rawHash: "f:2:0123456789abcdef",
+        result: { ok: true, doc: { version: 1 }, searchText: "ok", estimatedBytes: 100 },
+      },
+      {
+        source: "block" as const,
+        index: 7,
+        rawHash: "b:a:fedcba9876543210",
+        result: { ok: false, reason: "invalid_json", fallbackText: "fallback" },
+      },
+    ];
+    for (const entry of validEntries) {
+      assert.equal(isPrecompiledUiEntry(entry), true);
+      assert.deepEqual(schema.parse(entry), entry);
+    }
+
+    // Rejects invalid source, out-of-bounds index, missing/oversized/lone-surrogate rawHash, non-plain/missing ok result, and prototype keys.
+    for (const bad of [
+      null,
+      {},
+      { source: "other", index: 0, rawHash: "f:1:0", result: { ok: true } },
+      { source: "fence", index: -1, rawHash: "f:1:0", result: { ok: true } },
+      { source: "fence", index: 4, rawHash: "f:1:0", result: { ok: true } },
+      { source: "block", index: 8, rawHash: "b:1:0", result: { ok: true } },
+      { source: "fence", index: 0.5, rawHash: "f:1:0", result: { ok: true } },
+      { source: "fence", index: 0, result: { ok: true } },
+      { source: "fence", index: 0, rawHash: "", result: { ok: true } },
+      { source: "fence", index: 0, rawHash: "a".repeat(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH + 1), result: { ok: true } },
+      { source: "fence", index: 0, rawHash: "bad\uD800hash", result: { ok: true } },
+      { source: "fence", index: 0, rawHash: "f:1:0", result: null },
+      { source: "fence", index: 0, rawHash: "f:1:0", result: {} },
+      { source: "fence", index: 0, rawHash: "f:1:0", result: { ok: "yes" } },
+      JSON.parse('{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true,"constructor":"pwn"}}'),
+      JSON.parse('{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true,"__proto__":{}}}'),
+    ]) {
+      assert.equal(isPrecompiledUiEntry(bad), false, `guard should reject ${JSON.stringify(bad)}`);
+      assert.equal(schema.safeParse(bad).success, false, `zod should reject ${JSON.stringify(bad)}`);
+    }
+
+    // Direct guard rejects own __proto__ on outer object; zod z.object strips unknown outer keys safely.
+    const outerProto = JSON.parse(
+      '{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true},"__proto__":{}}',
+    ) as Record<string, unknown>;
+    assert.equal(isPrecompiledUiEntry(outerProto), false);
+    const stripped = schema.parse(outerProto);
+    assert.equal(Object.hasOwn(stripped, "__proto__"), false);
+
+    // M7: PersistedAssistantMessageContent / ProviderItemContent / item.record strip transient `precompiledUi`.
+    const persistedParsed = PersistedAssistantMessageContent.parse({
+      kind: "assistant_message",
+      text: "hello",
+      precompiledUi: validEntries,
+    });
+    assert.equal("precompiledUi" in persistedParsed, false);
+    const providerParsed = ProviderItemContent.parse({
+      kind: "assistant_message",
+      text: "hello",
+      precompiledUi: validEntries,
+    });
+    assert.equal("precompiledUi" in providerParsed, false);
+    const cmdParsed = Command.parse({
+      type: "item.record",
+      threadId: "t1",
+      turnId: "turn-1",
+      itemId: "i-1",
+      content: { kind: "assistant_message", text: "hello", precompiledUi: validEntries },
+    });
+    assert.equal(cmdParsed.type === "item.record" && "precompiledUi" in cmdParsed.content, false);
+
+    // Legacy assistant message without precompiledUi remains valid with precompiledUi === undefined.
+    const plain = ItemContent.parse({ kind: "assistant_message", text: "plain" });
+    assert.equal(plain.kind === "assistant_message" && plain.precompiledUi, undefined);
+
+    const itemWithPrecompiled = {
+      id: "i-pre",
+      threadId: "t1",
+      turnId: "turn-1",
+      ordinal: 2,
+      createdAt: 1000,
+      updatedAt: 1000,
+      kind: "assistant_message" as const,
+      text: "```suco-ui\n{}\n```",
+      precompiledUi: validEntries,
+    };
+
+    const rawEvent = {
+      sequence: 8,
+      eventId: "e8",
+      occurredAt: 1000,
+      commandId: null,
+      type: "item.recorded",
+      payload: { item: itemWithPrecompiled },
+    };
+    assert.deepEqual(decodeOrchestrationEvent(rawEvent), OrchestrationEvent.parse(rawEvent));
+
+    const historyRes = parseRpcResult("thread.history", {
+      threadId: "t1",
+      turns: [],
+      items: [itemWithPrecompiled],
+      requests: [],
+      hasMore: false,
+    });
+    assert.equal(historyRes.items.length, 1);
+    const first = historyRes.items[0]!;
+    assert.equal(first.kind, "assistant_message");
+    if (first.kind === "assistant_message") {
+      assert.deepEqual(first.precompiledUi, validEntries);
+    }
+
+    // Rejects > 4 precompiledUi entries.
+    const fiveEntries = Array.from({ length: PRECOMPILED_UI_MAX_PER_MESSAGE + 1 }, (_, i) => ({
+      source: "block" as const,
+      index: i,
+      rawHash: `b:1:${i}`,
+      result: { ok: true },
+    }));
+    assert.equal(
+      ItemContent.safeParse({ kind: "assistant_message", text: "x", precompiledUi: fiveEntries }).success,
       false,
     );
   });

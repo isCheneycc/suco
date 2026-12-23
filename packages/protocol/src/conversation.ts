@@ -1,6 +1,11 @@
 import { ResourceRef, ArtifactRef } from "./resources.ts";
 import { z } from "zod";
-import { CONTENT_BLOCKS_MAX_PER_MESSAGE, getContentBlockEnvelopeSchema } from "./contentBlocks.ts";
+import {
+  CONTENT_BLOCKS_MAX_PER_MESSAGE,
+  getContentBlockEnvelopeSchema,
+  getPrecompiledUiEntrySchema,
+  PRECOMPILED_UI_MAX_PER_MESSAGE,
+} from "./contentBlocks.ts";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
@@ -470,7 +475,11 @@ const UserMessageContent = z.object({
 export const AssistantMessagePhase = z.enum(["commentary", "final"]);
 export type AssistantMessagePhase = z.infer<typeof AssistantMessagePhase>;
 
-const AssistantMessageContent = z.object({
+/**
+ * Persisted assistant message content (stored in SQLite `events` / `items` via `item.record`):
+ * intentionally excludes transient wire-only `precompiledUi` so `Command.parse` strips it before persistence (M7).
+ */
+export const PersistedAssistantMessageContent = z.object({
   resources: z.array(ResourceRef).max(32).optional(),
   embeddedAssets: z.array(z.int().min(0).max(31)).max(32).optional(),
   assetTargets: z.array(text().max(8192)).max(32).optional(),
@@ -480,6 +489,17 @@ const AssistantMessageContent = z.object({
   /** Optional structured content blocks (e.g. Intelligent UI envelopes); unknown types/versions degrade to `fallbackText`. */
   blocks: z.array(getContentBlockEnvelopeSchema()).max(CONTENT_BLOCKS_MAX_PER_MESSAGE).optional(),
 });
+export type PersistedAssistantMessageContent = z.infer<typeof PersistedAssistantMessageContent>;
+
+/** Wire-transport assistant message content (`Item`, `thread.history`, WS `item.recorded`): may carry transient `precompiledUi`. */
+export const AssistantMessageContent = PersistedAssistantMessageContent.extend({
+  /**
+   * Optional transient Host-precompiled UI results (`suco-ui` fences / `suco.ui` v1 blocks, max 4).
+   * Wire-only optimization attached at Host read/push boundaries; never persisted into SQLite.
+   */
+  precompiledUi: z.array(getPrecompiledUiEntrySchema()).max(PRECOMPILED_UI_MAX_PER_MESSAGE).optional(),
+});
+export type AssistantMessageContent = z.infer<typeof AssistantMessageContent>;
 const ReasoningContent = z.object({ kind: z.literal("reasoning"), text: text() });
 /** At most this many images of a tool's result are kept (the rest are left out). */
 export const TOOL_IMAGES_MAX = 8;
@@ -502,9 +522,9 @@ export const ItemContent = z.discriminatedUnion("kind", [
   ToolCallContent,
 ]);
 export type ItemContent = z.infer<typeof ItemContent>;
-/** Content a provider reports for a turn (user messages come from the queue instead). */
+/** Content a provider reports for a turn (persisted via `item.record`, never carries transient `precompiledUi`). */
 export const ProviderItemContent = z.discriminatedUnion("kind", [
-  AssistantMessageContent,
+  PersistedAssistantMessageContent,
   ReasoningContent,
   ToolCallContent,
 ]);

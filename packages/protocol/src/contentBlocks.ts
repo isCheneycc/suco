@@ -14,6 +14,10 @@ export const CONTENT_BLOCK_FALLBACK_MAX_LENGTH = 16 * 1024;
 export const CONTENT_BLOCK_MAX_VERSION = 1_000_000;
 export const CONTENT_BLOCKS_MAX_PER_MESSAGE = 8;
 export const CONTENT_BLOCK_MAX_PAYLOAD_BYTES = 64 * 1024;
+/** Maximum number of Host-precompiled native UI blocks carried transiently on one assistant message. */
+export const PRECOMPILED_UI_MAX_PER_MESSAGE = 4;
+/** Maximum length of a `PrecompiledUiEntry.rawHash` content fingerprint. */
+export const PRECOMPILED_UI_RAW_HASH_MAX_LENGTH = 64;
 
 const CONTENT_BLOCK_TYPE_RE = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
 const FORBIDDEN_CONTENT_BLOCK_TYPES = new Set(["__proto__", "constructor", "prototype"]);
@@ -230,4 +234,81 @@ export function getContentBlockEnvelopeSchema(): z.ZodType<ContentBlockEnvelope>
     cachedEnvelopeSchema = buildContentBlockEnvelopeSchema();
   }
   return cachedEnvelopeSchema;
+}
+
+export type PrecompiledUiSource = "fence" | "block";
+
+/**
+ * Lightweight wire-only envelope for a Host-precompiled UI block (`suco-ui` fence or `suco.ui` v1 block).
+ * Intentionally keeps `result: unknown` at the Zod layer so `@suco/protocol/client` never bundles recursive AST/IR
+ * Zod schemas; deep validation uses `@suco/shared`'s zero-Zod `isValidPrecompiledUiEntry`.
+ * Transient on the wire only — never persisted into SQLite `items.content`.
+ */
+export interface PrecompiledUiEntry {
+  source: PrecompiledUiSource;
+  index: number;
+  rawHash: string;
+  result: unknown;
+}
+
+function hasForbiddenOuterKey(obj: Record<string, unknown>): boolean {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_CONTENT_BLOCK_TYPES.has(key)) return true;
+  }
+  return false;
+}
+
+/** Zero-Zod outer structural guard for a wire `PrecompiledUiEntry`. */
+export function isPrecompiledUiEntry(value: unknown): value is PrecompiledUiEntry {
+  if (!isPlainRecord(value) || hasForbiddenOuterKey(value)) return false;
+  if (
+    !Object.hasOwn(value, "source") ||
+    !Object.hasOwn(value, "index") ||
+    !Object.hasOwn(value, "rawHash") ||
+    !Object.hasOwn(value, "result")
+  ) {
+    return false;
+  }
+  const source = value.source;
+  const index = value.index;
+  const rawHash = value.rawHash;
+  if (source !== "fence" && source !== "block") return false;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return false;
+  if (source === "fence" && index >= PRECOMPILED_UI_MAX_PER_MESSAGE) return false;
+  if (source === "block" && index >= CONTENT_BLOCKS_MAX_PER_MESSAGE) return false;
+  if (
+    typeof rawHash !== "string" ||
+    rawHash.length < 1 ||
+    rawHash.length > PRECOMPILED_UI_RAW_HASH_MAX_LENGTH ||
+    !isWellFormedText(rawHash)
+  ) {
+    return false;
+  }
+  const result = value.result;
+  if (!isPlainRecord(result) || hasForbiddenOuterKey(result)) return false;
+  return Object.hasOwn(result, "ok") && typeof result.ok === "boolean";
+}
+
+const buildPrecompiledUiEntrySchema = (): z.ZodType<PrecompiledUiEntry> =>
+  z
+    .object({
+      source: z.enum(["fence", "block"]),
+      index: z
+        .number()
+        .int()
+        .min(0)
+        .max(CONTENT_BLOCKS_MAX_PER_MESSAGE - 1),
+      rawHash: text().min(1).max(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH),
+      result: z.unknown(),
+    })
+    .refine(isPrecompiledUiEntry, "must be a valid precompiled UI entry") as z.ZodType<PrecompiledUiEntry>;
+
+let cachedPrecompiledUiEntrySchema: z.ZodType<PrecompiledUiEntry> | undefined;
+
+/** Lazily constructs the minimal outer zod schema for `PrecompiledUiEntry`. */
+export function getPrecompiledUiEntrySchema(): z.ZodType<PrecompiledUiEntry> {
+  if (cachedPrecompiledUiEntrySchema === undefined) {
+    cachedPrecompiledUiEntrySchema = buildPrecompiledUiEntrySchema();
+  }
+  return cachedPrecompiledUiEntrySchema;
 }

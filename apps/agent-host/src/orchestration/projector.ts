@@ -983,7 +983,12 @@ function markUserMessaged(db: Database, message: Item): void {
 }
 
 function upsertItem(db: Database, item: Item): void {
-  const { id, threadId, turnId, ordinal, createdAt, updatedAt, ...content } = item;
+  const { id, threadId, turnId, ordinal, createdAt, updatedAt, ...rawContent } = item;
+  // Never persist transient wire-only `precompiledUi` payloads into SQLite `items.content`.
+  const content =
+    rawContent.kind === "assistant_message" && "precompiledUi" in rawContent
+      ? (({ precompiledUi: _transient, ...persisted }) => persisted)(rawContent)
+      : rawContent;
   if (item.kind === "user_message") releaseEditPins(db, threadId, item.resources);
   db.prepare(
     `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)

@@ -36,6 +36,7 @@ import type { LocalAuth } from "./auth.ts";
 import { isTrustedRequest } from "./http.ts";
 import type { PreviewServer } from "./previewServer.ts";
 import { InvalidRequest, type RpcCallContext, type RpcHandlers } from "./rpc.ts";
+import { enrichAssistantItemWithPrecompiledUi } from "../ui/compiler.ts";
 
 export interface WsGatewayOptions {
   identity: HostIdentity;
@@ -485,9 +486,22 @@ export class WsGateway {
       if (event.sequence <= position) continue;
       const visible = view.event(event);
       if (visible) {
-        const bytes = Buffer.byteLength(JSON.stringify(visible)) + 1;
+        let outgoing = visible;
+        let bytes = Buffer.byteLength(JSON.stringify(outgoing)) + 1;
         if (batch.length && size + bytes > FRAME_BUDGET - 2048 && !flush(position)) return false;
-        batch.push(visible);
+        if (outgoing.type === "item.recorded" && outgoing.payload.item.kind === "assistant_message") {
+          const headroom = FRAME_BUDGET - 4096 - size - bytes;
+          const enrichedItem = enrichAssistantItemWithPrecompiledUi(outgoing.payload.item, headroom);
+          if (enrichedItem !== outgoing.payload.item) {
+            const candidate = { ...outgoing, payload: { ...outgoing.payload, item: enrichedItem } };
+            const candidateBytes = Buffer.byteLength(JSON.stringify(candidate)) + 1;
+            if (size + candidateBytes <= FRAME_BUDGET - 2048) {
+              outgoing = candidate;
+              bytes = candidateBytes;
+            }
+          }
+        }
+        batch.push(outgoing);
         size += bytes;
       }
       position = event.sequence;

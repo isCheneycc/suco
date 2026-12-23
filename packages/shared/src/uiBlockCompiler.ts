@@ -3,10 +3,29 @@
 // whitelisted native component IR suitable for QuickJS and NSH (`nsh/base` + `nsh/base/plot`).
 // Pure TS: no Node built-ins, no DOM, no eval / new Function.
 
+import {
+  collectUiExpressionComputedDeps,
+  compileUiExpression,
+  createUiEvalBudget,
+  evaluateUiExpression,
+  isReservedUiExprIdentifier,
+  isValidUiExpressionAst,
+  UI_EXPR_MAX_AST_NODES,
+  UI_EXPR_MAX_SOURCE_LENGTH,
+  type EvaluateUiExpressionOptions,
+  type UiEvalBudget,
+  type UiExprNode,
+  type UiExprValue,
+} from "./uiExpression.ts";
+
 export const UI_BLOCK_MAX_RAW_BYTES = 64 * 1024;
 export const UI_BLOCK_MAX_DEPTH = 6;
 export const UI_BLOCK_MAX_NODES = 64;
 export const UI_BLOCK_MAX_STATE_KEYS = 24;
+export const UI_BLOCK_MAX_COMPUTED_KEYS = 24;
+export const UI_BLOCK_MAX_COMPILED_TEMPLATES = 128;
+export const UI_BLOCK_MAX_TEMPLATE_PARTS = 256;
+export const MAX_MARKDOWN_CONTAINER_DEPTH = 32;
 export const UI_BLOCK_MAX_TABLE_ROWS = 100;
 export const UI_BLOCK_MAX_TABLE_COLS = 12;
 export const UI_BLOCK_MAX_TOTAL_TABLE_CELLS = 400;
@@ -14,7 +33,10 @@ export const UI_BLOCK_MAX_CHART_POINTS = 200;
 export const UI_BLOCK_MAX_TOTAL_CHART_POINTS = 300;
 export const UI_BLOCK_MAX_CHART_SERIES = 6;
 export const UI_BLOCK_MAX_INTERPOLATED_STRING_LEN = 4096;
+/** Total rendered UTF-16 character budget (32,768 chars) across all strings in one UI block. */
 export const UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS = 32 * 1024;
+/** Shared upper bound (65,536 chars) for extracted `searchText` and `isValidPrecompiledUiEntry` inbound guard. */
+export const UI_BLOCK_MAX_SEARCH_TEXT_CHARS = 64 * 1024;
 export const UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE = 4;
 
 /** Safe magnitude bounds preventing NSH `plot/axis.rs` `10f64.powf(...)` / `usize` tick overflows. */
@@ -26,12 +48,17 @@ export const UI_BLOCK_SLIDER_MAX_STEPS = 1_000_000;
 const SUPPORTED_BLOCK_TYPE = "suco.ui";
 const SUPPORTED_BLOCK_VERSION = 1;
 const UI_FENCE_LANGUAGE = "suco-ui";
+const MAX_STRUCTURED_BLOCKS_PER_MESSAGE = 8;
+const MAX_PRECOMPILED_ESTIMATED_BYTES = 2 * 1024 * 1024;
+const MAX_RAW_HASH_LENGTH = 64;
 
 const MAX_TABS_ITEMS = 12;
 const MAX_CHOICE_OPTIONS = 24;
 const MAX_DATUM_KEYS = 24;
 const MAX_TEXT_LENGTH = 4096;
 const MAX_SHORT_TEXT_LENGTH = 256;
+const MAX_TEMPLATE_KEY_RAW_LEN = MAX_SHORT_TEXT_LENGTH;
+const MAX_TEMPLATE_EXPR_RAW_LEN = UI_EXPR_MAX_SOURCE_LENGTH + 8;
 const MAX_STATE_STRING_LENGTH = 1024;
 const MAX_FALLBACK_LENGTH = 16 * 1024;
 const MAX_RAW_FALLBACK_SNIPPET = 4096;
@@ -43,8 +70,9 @@ const MAX_LINEAR_TICKS_PER_SPAN = 1000;
 const MAX_DOMAIN_PRECISION_RATIO = 1e12;
 
 const SAFE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+const SIMPLE_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SAFE_COLOR_RE = /^(?:#[0-9a-fA-F]{3,8}|[a-zA-Z][a-zA-Z0-9_-]{0,31})$/;
-const TEMPLATE_PLACEHOLDER_RE = /\{\{\s*([^{}\s]+)\s*\}\}/g;
+const RAW_HASH_RE = /^[A-Za-z0-9:_-]{1,64}$/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 const FORBIDDEN_KEYS = new Set([
@@ -103,9 +131,53 @@ export interface UiContentBlockEnvelopeLike {
   readonly fallbackText: string;
 }
 
-export interface UiBlockCondition {
+export interface UiBlockStateCondition {
   readonly stateKey: string;
   readonly equals: UiStatePrimitive;
+}
+
+export interface UiBlockExprCondition {
+  readonly expr: string;
+  readonly ast: UiExprNode;
+}
+
+export type UiBlockCondition = UiBlockStateCondition | UiBlockExprCondition;
+
+export interface CompiledUiComputedEntry {
+  readonly source: string;
+  readonly ast: UiExprNode;
+  readonly deps: readonly string[];
+}
+
+export type UiTemplatePart =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "key"; readonly key: string; readonly raw: string }
+  | { readonly kind: "expr"; readonly source: string; readonly ast: UiExprNode; readonly raw: string };
+
+export interface CompiledUiTemplate {
+  readonly parts: readonly UiTemplatePart[];
+}
+
+export type UiTemplateCompileResult =
+  | { readonly ok: true; readonly template: CompiledUiTemplate }
+  | { readonly ok: false; readonly reason: string };
+
+export type UiScopeRecord = Record<string, UiExprValue>;
+
+export interface UiDocumentRenderSnapshot {
+  readonly scope: UiScopeRecord;
+  readonly templates: ReadonlyMap<string, string>;
+  readonly conditions: ReadonlyMap<string, boolean>;
+  readonly budgetExceeded: boolean;
+}
+
+export type PrecompiledUiBlockSource = "fence" | "block";
+
+export interface PrecompiledUiBlockEntry {
+  readonly source: PrecompiledUiBlockSource;
+  readonly index: number;
+  readonly rawHash: string;
+  readonly result: UiBlockCompileResult;
 }
 
 export interface UiStackNode {
@@ -242,6 +314,9 @@ export interface CompiledUiBlock {
   readonly title?: string;
   readonly fallbackText: string;
   readonly initialState: Readonly<UiStateRecord>;
+  readonly computed?: Readonly<Record<string, CompiledUiComputedEntry>>;
+  readonly computedOrder?: readonly string[];
+  readonly compiledTemplates?: Readonly<Record<string, CompiledUiTemplate>>;
   readonly root: UiBlockNode;
   readonly nodeCount: number;
   readonly maxDepth: number;
@@ -413,17 +488,27 @@ export function snapSliderValue(value: number, min: number, max: number, step?: 
   return normalizeZero(Math.min(max, Math.max(min, rounded)));
 }
 
-/** Filters `chart.data` according to `chart.filterByState` and a local UI state snapshot. */
+/**
+ * Filters `chart.data` according to `chart.filterByState` and a local UI state/scope snapshot.
+ * Only finite numbers, strings, and booleans are accepted as filter values; `null`, `undefined`,
+ * non-finite numbers, arrays, and objects return `[]` without stringifying collections (M1).
+ */
 export function filterUiChartData(
   chart: Pick<UiChartNode, "data" | "filterByState">,
   state: Readonly<Record<string, unknown>>,
 ): readonly Readonly<Record<string, string | number>>[] {
   const filter = chart.filterByState;
   if (!filter) return chart.data;
-  if (!isSafeUiKey(filter.stateKey) || !isSafeUiKey(filter.field)) return chart.data;
-  if (typeof state !== "object" || state === null || !Object.hasOwn(state, filter.stateKey)) return chart.data;
+  if (!isSafeUiKey(filter.stateKey) || !isSafeUiKey(filter.field)) return [];
+  if (typeof state !== "object" || state === null || !Object.hasOwn(state, filter.stateKey)) return [];
   const activeValue = state[filter.stateKey];
-  if (activeValue === undefined) return chart.data;
+  if (
+    typeof activeValue !== "string" &&
+    !(typeof activeValue === "number" && Number.isFinite(activeValue)) &&
+    typeof activeValue !== "boolean"
+  ) {
+    return [];
+  }
   const activeText = String(activeValue);
   if (filter.allValue !== undefined && activeText === filter.allValue) return chart.data;
   return chart.data.filter((row) => Object.hasOwn(row, filter.field) && String(row[filter.field]) === activeText);
@@ -701,10 +786,80 @@ function readStatePrimitive(value: unknown, reason: string): UiStatePrimitive {
 function compileCondition(raw: unknown): UiBlockCondition | undefined {
   if (raw === undefined) return undefined;
   if (!isPlainObject(raw) || hasForbiddenOwnKey(raw)) fail("invalid_condition");
+  if (Object.hasOwn(raw, "expr")) {
+    if (Object.hasOwn(raw, "stateKey") || Object.hasOwn(raw, "equals")) fail("invalid_condition");
+    const expr = readString(own(raw, "expr"), "invalid_condition_expression", UI_EXPR_MAX_SOURCE_LENGTH);
+    const compiled = compileUiExpression(expr);
+    if (!compiled.ok) fail("invalid_condition_expression");
+    return { expr, ast: compiled.ast };
+  }
   const stateKey = own(raw, "stateKey");
   if (!isSafeUiKey(stateKey)) fail("invalid_condition_state_key");
   const equals = readStatePrimitive(own(raw, "equals"), "invalid_condition_value");
   return { stateKey, equals };
+}
+
+function compileComputedSection(
+  rawComputed: unknown,
+  state: Readonly<UiStateRecord>,
+): {
+  readonly computed: Readonly<Record<string, CompiledUiComputedEntry>>;
+  readonly computedOrder: readonly string[];
+} | null {
+  if (rawComputed === undefined) return null;
+  if (!isPlainObject(rawComputed) || hasForbiddenOwnKey(rawComputed)) fail("invalid_computed");
+  const keys = Object.keys(rawComputed);
+  if (keys.length === 0) return null;
+  if (keys.length > UI_BLOCK_MAX_COMPUTED_KEYS) fail("max_computed_keys_exceeded");
+
+  const computed: Record<string, CompiledUiComputedEntry> = {};
+  for (const key of keys) {
+    if (!isSafeUiKey(key) || isReservedUiExprIdentifier(key)) fail("invalid_computed_key");
+    if (Object.hasOwn(state, key)) fail("computed_key_conflicts_with_state");
+    const source = readString(rawComputed[key], "invalid_computed_expression", UI_EXPR_MAX_SOURCE_LENGTH);
+    const compiled = compileUiExpression(source);
+    if (!compiled.ok) fail("invalid_computed_expression");
+    computed[key] = { source, ast: compiled.ast, deps: compiled.deps };
+  }
+
+  // Deterministic Kahn's topological sort over unqualified scope deps only (excludes explicit `state.<key>` refs).
+  const inDegree = new Map<string, number>();
+  const dependents = new Map<string, string[]>();
+  for (const key of keys) {
+    inDegree.set(key, 0);
+    dependents.set(key, []);
+  }
+  for (const key of keys) {
+    const entry = computed[key]!;
+    const seenInternal = new Set<string>();
+    for (const dep of collectUiExpressionComputedDeps(entry.ast)) {
+      if (!Object.hasOwn(computed, dep)) continue;
+      if (dep === key) fail("cyclic_computed_dependency");
+      if (seenInternal.has(dep)) continue;
+      seenInternal.add(dep);
+      inDegree.set(key, (inDegree.get(key) ?? 0) + 1);
+      dependents.get(dep)!.push(key);
+    }
+  }
+
+  const queue: string[] = [];
+  for (const key of keys) {
+    if (inDegree.get(key) === 0) queue.push(key);
+  }
+  const computedOrder: string[] = [];
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++]!;
+    computedOrder.push(current);
+    for (const next of dependents.get(current) ?? []) {
+      const deg = (inDegree.get(next) ?? 0) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+  if (computedOrder.length !== keys.length) fail("cyclic_computed_dependency");
+
+  return { computed, computedOrder };
 }
 
 interface CompileContext {
@@ -1147,16 +1302,458 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
   }
 }
 
+// ---------- Precompiled Template Scanner & Evaluator ----------
+
+type RawTemplateToken =
+  | { readonly kind: "text"; readonly value: string }
+  | { readonly kind: "expr"; readonly raw: string; readonly inner: string };
+
 /**
- * Static worst-case template expansion validator: bounds every single interpolated string to
- * `UI_BLOCK_MAX_INTERPOLATED_STRING_LEN` and whole-block expanded text to `UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS`
- * across all reachable states (initial state + every toggle/slider/tabs/choice value).
+ * Scans `{{ ... }}` placeholders while respecting quoted string literals and nested `{ ... }` object braces
+ * so expressions like `{{ { a: 1 }.a }}` or `{{ "}}" }}` never terminate prematurely.
  */
-function enforceTemplateExpansionBudget(
-  title: string | undefined,
+function scanTemplateTokens(template: string): RawTemplateToken[] {
+  const out: RawTemplateToken[] = [];
+  const len = template.length;
+  let textStart = 0;
+  let i = 0;
+
+  while (i < len) {
+    if (template.charCodeAt(i) === 0x7b && i + 1 < len && template.charCodeAt(i + 1) === 0x7b) {
+      let j = i + 2;
+      let braceDepth = 0;
+      let quote: number | null = null;
+      let closeIdx = -1;
+
+      while (j < len) {
+        const c = template.charCodeAt(j);
+        if (quote !== null) {
+          if (c === 0x5c) {
+            j += 2;
+            continue;
+          }
+          if (c === quote) quote = null;
+          j += 1;
+          continue;
+        }
+        if (c === 0x22 || c === 0x27) {
+          quote = c;
+          j += 1;
+          continue;
+        }
+        if (c === 0x7b) {
+          braceDepth += 1;
+          j += 1;
+          continue;
+        }
+        if (c === 0x7d) {
+          if (braceDepth === 0 && j + 1 < len && template.charCodeAt(j + 1) === 0x7d) {
+            closeIdx = j;
+            break;
+          }
+          if (braceDepth > 0) braceDepth -= 1;
+          j += 1;
+          continue;
+        }
+        j += 1;
+      }
+
+      if (closeIdx !== -1) {
+        if (i > textStart) {
+          out.push({ kind: "text", value: template.slice(textStart, i) });
+        }
+        out.push({
+          kind: "expr",
+          raw: template.slice(i, closeIdx + 2),
+          inner: template.slice(i + 2, closeIdx),
+        });
+        i = closeIdx + 2;
+        textStart = i;
+        continue;
+      }
+      // Unclosed `{{`: treat the rest as literal text.
+      break;
+    }
+    i += 1;
+  }
+
+  if (textStart < len) {
+    out.push({ kind: "text", value: template.slice(textStart) });
+  }
+  return out;
+}
+
+/**
+ * Compiles a template string containing `{{stateKey}}` and/or safe `{{expr}}` placeholders into a
+ * zero-reparse `CompiledUiTemplate`. Enforces the exact same part-count and placeholder-length caps
+ * checked by `isValidPrecompiledUiEntry` (S4).
+ */
+export function compileUiTemplate(template: string, knownKeys?: ReadonlySet<string>): UiTemplateCompileResult {
+  if (typeof template !== "string" || !isWellFormedUnicode(template) || template.length > MAX_TEXT_LENGTH) {
+    return { ok: false, reason: "invalid_template" };
+  }
+  if (!template.includes("{{")) {
+    return {
+      ok: true,
+      template: { parts: template === "" ? [] : [{ kind: "text", value: template }] },
+    };
+  }
+  const tokens = scanTemplateTokens(template);
+  const parts: UiTemplatePart[] = [];
+  const pushPart = (part: UiTemplatePart): boolean => {
+    if (parts.length >= UI_BLOCK_MAX_TEMPLATE_PARTS) return false;
+    parts.push(part);
+    return true;
+  };
+  for (const tok of tokens) {
+    if (tok.kind === "text") {
+      if (!pushPart(tok)) return { ok: false, reason: "max_template_parts_exceeded" };
+      continue;
+    }
+    const trimmed = tok.inner.trim();
+    if (trimmed === "") {
+      if (!pushPart({ kind: "text", value: tok.raw })) return { ok: false, reason: "max_template_parts_exceeded" };
+      continue;
+    }
+    if (knownKeys?.has(trimmed) && isSafeUiKey(trimmed)) {
+      if (tok.raw.length > MAX_TEMPLATE_KEY_RAW_LEN) return { ok: false, reason: "template_placeholder_too_long" };
+      if (!pushPart({ kind: "key", key: trimmed, raw: tok.raw })) {
+        return { ok: false, reason: "max_template_parts_exceeded" };
+      }
+      continue;
+    }
+    if (SIMPLE_IDENT_RE.test(trimmed) && isSafeUiKey(trimmed) && !isReservedUiExprIdentifier(trimmed)) {
+      if (tok.raw.length > MAX_TEMPLATE_KEY_RAW_LEN) return { ok: false, reason: "template_placeholder_too_long" };
+      if (!pushPart({ kind: "key", key: trimmed, raw: tok.raw })) {
+        return { ok: false, reason: "max_template_parts_exceeded" };
+      }
+      continue;
+    }
+    if (tok.raw.length > MAX_TEMPLATE_EXPR_RAW_LEN) return { ok: false, reason: "template_placeholder_too_long" };
+    const exprRes = compileUiExpression(trimmed);
+    if (!exprRes.ok) return { ok: false, reason: exprRes.reason };
+    if (!pushPart({ kind: "expr", source: trimmed, ast: exprRes.ast, raw: tok.raw })) {
+      return { ok: false, reason: "max_template_parts_exceeded" };
+    }
+  }
+  return { ok: true, template: { parts } };
+}
+
+function compileUiTemplateLenient(template: string, knownKeys?: ReadonlySet<string>): CompiledUiTemplate {
+  const tokens = scanTemplateTokens(template);
+  const parts: UiTemplatePart[] = [];
+  for (const tok of tokens) {
+    if (tok.kind === "text") {
+      parts.push(tok);
+      continue;
+    }
+    const trimmed = tok.inner.trim();
+    if (trimmed === "") {
+      parts.push({ kind: "text", value: tok.raw });
+      continue;
+    }
+    if (knownKeys?.has(trimmed) && isSafeUiKey(trimmed)) {
+      parts.push({ kind: "key", key: trimmed, raw: tok.raw });
+      continue;
+    }
+    if (SIMPLE_IDENT_RE.test(trimmed) && isSafeUiKey(trimmed) && !isReservedUiExprIdentifier(trimmed)) {
+      parts.push({ kind: "key", key: trimmed, raw: tok.raw });
+      continue;
+    }
+    const exprRes = compileUiExpression(trimmed);
+    if (exprRes.ok) {
+      parts.push({ kind: "expr", source: trimmed, ast: exprRes.ast, raw: tok.raw });
+    } else {
+      parts.push({ kind: "text", value: tok.raw });
+    }
+  }
+  return { parts };
+}
+
+function formatTemplateValue(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number" && Number.isFinite(value)) return String(normalizeZero(value));
+  return "";
+}
+
+export interface EvaluateUiTemplateOptions extends EvaluateUiExpressionOptions {
+  readonly maxLength?: number;
+}
+
+export interface InterpolateUiTemplateOptions extends EvaluateUiTemplateOptions {
+  readonly compiledTemplates?: Readonly<Record<string, CompiledUiTemplate>>;
+}
+
+/**
+ * Evaluates a precompiled `CompiledUiTemplate` against `scope` (state + computed) with zero re-tokenizing
+ * and strict output length bounding.
+ */
+export function evaluateUiTemplate(
+  compiled: CompiledUiTemplate,
+  scope: Readonly<Record<string, unknown>>,
+  options?: EvaluateUiTemplateOptions,
+): string {
+  const hasScope = typeof scope === "object" && scope !== null;
+  const maxLen = Math.max(
+    1,
+    Math.min(
+      UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
+      options?.maxLength !== undefined && Number.isFinite(options.maxLength)
+        ? Math.floor(options.maxLength)
+        : UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
+    ),
+  );
+
+  let out = "";
+  for (const part of compiled.parts) {
+    let chunk: string;
+    if (part.kind === "text") {
+      chunk = part.value;
+    } else if (part.kind === "key") {
+      if (hasScope && isSafeUiKey(part.key) && Object.hasOwn(scope, part.key)) {
+        chunk = formatTemplateValue(scope[part.key]);
+      } else {
+        chunk = part.raw;
+      }
+    } else {
+      const res = evaluateUiExpression(part.ast, hasScope ? scope : {}, options);
+      chunk = res.ok ? formatTemplateValue(res.value) : "";
+    }
+    if (out.length + chunk.length > maxLen) {
+      return cutSafeText(out + chunk, maxLen);
+    }
+    out += chunk;
+  }
+  return out;
+}
+
+/** Deterministic traversal over every template-eligible string field in a UI block document. */
+function visitDocTemplateStrings(doc: Pick<CompiledUiBlock, "title" | "root">, visit: (value: string) => void): void {
+  const emit = (value: string | undefined) => {
+    if (value !== undefined && value.length > 0) visit(value);
+  };
+  emit(doc.title);
+  const walk = (node: UiBlockNode) => {
+    switch (node.type) {
+      case "stack":
+        for (const child of node.children) walk(child);
+        break;
+      case "card":
+        emit(node.title);
+        emit(node.subtitle);
+        for (const child of node.children) walk(child);
+        break;
+      case "metric":
+        emit(node.label);
+        emit(node.value);
+        emit(node.delta);
+        break;
+      case "callout":
+        emit(node.title);
+        emit(node.text);
+        break;
+      case "text":
+        emit(node.content);
+        break;
+      case "table":
+        for (const col of node.columns) emit(col);
+        for (const row of node.rows) {
+          for (const cell of row) {
+            if (typeof cell === "string") emit(cell);
+          }
+        }
+        break;
+      case "tabs":
+        for (const item of node.items) {
+          emit(item.label);
+          for (const child of item.children) walk(child);
+        }
+        break;
+      case "toggle":
+        emit(node.label);
+        emit(node.description);
+        break;
+      case "slider":
+        emit(node.label);
+        emit(node.unit);
+        break;
+      case "choice":
+        emit(node.label);
+        for (const opt of node.options) emit(opt.label);
+        break;
+      case "chart":
+        emit(node.title);
+        for (const s of node.series) emit(s.label);
+        break;
+    }
+  };
+  walk(doc.root);
+}
+
+function evaluateUiDocumentScopeWithBudget(
+  doc: Pick<CompiledUiBlock, "computed" | "computedOrder">,
+  state: Readonly<Record<string, unknown>>,
+  budget: UiEvalBudget,
+): UiScopeRecord {
+  const scope: UiScopeRecord = {};
+  if (typeof state === "object" && state !== null) {
+    for (const key of Object.keys(state)) {
+      if (!isSafeUiKey(key)) continue;
+      const val = state[key];
+      if (typeof val === "string" || typeof val === "boolean" || val === null) {
+        scope[key] = val;
+      } else if (typeof val === "number" && Number.isFinite(val)) {
+        scope[key] = normalizeZero(val);
+      }
+    }
+  }
+  if (!doc.computed || !doc.computedOrder || doc.computedOrder.length === 0) {
+    return scope;
+  }
+  for (const key of doc.computedOrder) {
+    if (!isSafeUiKey(key) || !Object.hasOwn(doc.computed, key)) continue;
+    if (budget.exceeded) {
+      scope[key] = null;
+      continue;
+    }
+    const entry = doc.computed[key]!;
+    const res = evaluateUiExpression(entry.ast, scope, { state, budget });
+    scope[key] = res.ok ? res.value : null;
+  }
+  return scope;
+}
+
+/**
+ * Evaluates a compiled document's `state` + topological `computed` expressions into a single flat scope
+ * using a shared `UiEvalBudget`. Individual `computed` failures are isolated as `null`.
+ */
+export function evaluateUiDocumentScope(
+  doc: Pick<CompiledUiBlock, "computed" | "computedOrder">,
+  state: Readonly<Record<string, unknown>>,
+): UiScopeRecord {
+  return evaluateUiDocumentScopeWithBudget(doc, state, createUiEvalBudget());
+}
+
+/** Deterministic traversal over every `{ expr, ast }` `visibleWhen` condition in `root`. */
+function visitDocExprConditions(root: UiBlockNode, visit: (cond: UiBlockExprCondition) => void): void {
+  const walk = (node: UiBlockNode) => {
+    if (node.visibleWhen && "expr" in node.visibleWhen) {
+      visit(node.visibleWhen);
+    }
+    switch (node.type) {
+      case "stack":
+      case "card":
+        for (const child of node.children) walk(child);
+        break;
+      case "tabs":
+        for (const item of node.items) {
+          for (const child of item.children) walk(child);
+        }
+        break;
+      default:
+        break;
+    }
+  };
+  walk(root);
+}
+
+/**
+ * Evaluates one immutable `(doc, state)` render snapshot under a single shared `UiEvalBudget` (M2 + M3 + MF-2):
+ * 1. Computes `computed` fields in topological order (isolating individual failures/budget exhaustion as `null`);
+ * 2. Evaluates each unique `visibleWhen.expr` in deterministic document traversal order ONCE under the same budget
+ *    into `conditions` (degrading budget exhaustion / evaluation failures to `false` and setting `budgetExceeded`);
+ * 3. Counts deterministic static references of every template in `doc` and evaluates each unique template ONCE;
+ * 4. Charges `rendered.length * refCount` against `UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS` (32,768 chars),
+ *    deterministically truncating/degrading templates and flagging `budgetExceeded: true` if exceeded.
+ */
+export function evaluateUiDocumentRender(
+  doc: Pick<CompiledUiBlock, "title" | "root" | "computed" | "computedOrder" | "compiledTemplates">,
+  state: Readonly<Record<string, unknown>>,
+): UiDocumentRenderSnapshot {
+  const budget = createUiEvalBudget();
+  const scope = evaluateUiDocumentScopeWithBudget(doc, state, budget);
+
+  const uniqueConditions = new Map<string, UiExprNode>();
+  visitDocExprConditions(doc.root, (cond) => {
+    if (!uniqueConditions.has(cond.expr)) {
+      uniqueConditions.set(cond.expr, cond.ast);
+    }
+  });
+
+  const conditions = new Map<string, boolean>();
+  let budgetExceeded = budget.exceeded;
+
+  for (const [expr, ast] of uniqueConditions) {
+    if (budget.exceeded) {
+      budgetExceeded = true;
+      conditions.set(expr, false);
+      continue;
+    }
+    const res = evaluateUiExpression(ast, scope, { state, budget });
+    if (budget.exceeded || !res.ok) {
+      budgetExceeded = true;
+      conditions.set(expr, false);
+      continue;
+    }
+    conditions.set(expr, res.value !== null && res.value !== false && res.value !== 0 && res.value !== "");
+  }
+
+  const refCounts = new Map<string, number>();
+  let plainChars = 0;
+  visitDocTemplateStrings(doc, (value) => {
+    if (value.includes("{{")) {
+      refCounts.set(value, (refCounts.get(value) ?? 0) + 1);
+    } else {
+      plainChars += value.length;
+    }
+  });
+
+  const templates = new Map<string, string>();
+  let remainingChars = Math.max(0, UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS - plainChars);
+  if (plainChars > UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS) budgetExceeded = true;
+
+  const knownKeys = new Set(Object.keys(scope).filter((k) => isSafeUiKey(k)));
+
+  for (const [rawTemplate, refCount] of refCounts) {
+    if (budget.exceeded) {
+      budgetExceeded = true;
+      templates.set(rawTemplate, "");
+      continue;
+    }
+    const compiled =
+      doc.compiledTemplates && Object.hasOwn(doc.compiledTemplates, rawTemplate)
+        ? doc.compiledTemplates[rawTemplate]!
+        : compileUiTemplateLenient(rawTemplate, knownKeys);
+
+    const rendered = evaluateUiTemplate(compiled, scope, {
+      state,
+      budget,
+      maxLength: UI_BLOCK_MAX_INTERPOLATED_STRING_LEN,
+    });
+    if (budget.exceeded) budgetExceeded = true;
+
+    const totalCost = rendered.length * refCount;
+    if (totalCost <= remainingChars) {
+      templates.set(rawTemplate, rendered);
+      remainingChars -= totalCost;
+    } else {
+      budgetExceeded = true;
+      const maxPerInstance = Math.min(UI_BLOCK_MAX_INTERPOLATED_STRING_LEN, Math.floor(remainingChars / refCount));
+      const truncated = maxPerInstance > 0 ? cutSafeText(rendered, maxPerInstance) : "";
+      templates.set(rawTemplate, truncated);
+      remainingChars = Math.max(0, remainingChars - truncated.length * refCount);
+    }
+  }
+
+  return { scope, templates, conditions, budgetExceeded };
+}
+
+function collectStateKeyMaxLengths(
   root: UiBlockNode,
   initialState: Readonly<UiStateRecord>,
-): void {
+  initialScope: Readonly<UiScopeRecord>,
+): Map<string, number> {
   const maxKeyLen = new Map<string, number>();
   const bumpKey = (key: string, len: number) => {
     const prev = maxKeyLen.get(key) ?? 0;
@@ -1191,139 +1788,212 @@ function enforceTemplateExpansionBudget(
     }
   };
   collectStateBounds(root);
-
-  let totalChars = 0;
-  const checkTemplate = (value: string | undefined) => {
-    if (value === undefined || value.length === 0) return;
-    let expandedLen = value.length;
-    if (value.includes("{{")) {
-      TEMPLATE_PLACEHOLDER_RE.lastIndex = 0;
-      let delta = 0;
-      let m: RegExpExecArray | null;
-      while ((m = TEMPLATE_PLACEHOLDER_RE.exec(value)) !== null) {
-        const rawKey = m[1]!;
-        const worstValLen = maxKeyLen.get(rawKey);
-        if (worstValLen !== undefined && worstValLen > m[0].length) {
-          delta += worstValLen - m[0].length;
-          if (value.length + delta > UI_BLOCK_MAX_INTERPOLATED_STRING_LEN) {
-            fail("template_expansion_too_large");
-          }
-        }
-      }
-      expandedLen = value.length + delta;
+  for (const [k, v] of Object.entries(initialScope)) {
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      bumpKey(k, String(v).length);
     }
-    if (expandedLen > UI_BLOCK_MAX_INTERPOLATED_STRING_LEN) {
-      fail("template_expansion_too_large");
-    }
-    totalChars += expandedLen;
-    if (totalChars > UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS) {
-      fail("template_expansion_too_large");
-    }
-  };
-
-  checkTemplate(title);
-  const visitStrings = (node: UiBlockNode) => {
-    switch (node.type) {
-      case "stack":
-        for (const child of node.children) visitStrings(child);
-        break;
-      case "card":
-        checkTemplate(node.title);
-        checkTemplate(node.subtitle);
-        for (const child of node.children) visitStrings(child);
-        break;
-      case "metric":
-        checkTemplate(node.label);
-        checkTemplate(node.value);
-        checkTemplate(node.delta);
-        break;
-      case "callout":
-        checkTemplate(node.title);
-        checkTemplate(node.text);
-        break;
-      case "text":
-        checkTemplate(node.content);
-        break;
-      case "table":
-        for (const col of node.columns) checkTemplate(col);
-        for (const row of node.rows) {
-          for (const cell of row) {
-            if (typeof cell === "string") checkTemplate(cell);
-          }
-        }
-        break;
-      case "tabs":
-        for (const item of node.items) {
-          checkTemplate(item.label);
-          for (const child of item.children) visitStrings(child);
-        }
-        break;
-      case "toggle":
-        checkTemplate(node.label);
-        checkTemplate(node.description);
-        break;
-      case "slider":
-        checkTemplate(node.label);
-        checkTemplate(node.unit);
-        break;
-      case "choice":
-        checkTemplate(node.label);
-        for (const opt of node.options) checkTemplate(opt.label);
-        break;
-      case "chart":
-        checkTemplate(node.title);
-        for (const s of node.series) checkTemplate(s.label);
-        break;
-    }
-  };
-  visitStrings(root);
-}
-
-/** Pure declarative condition evaluation (literal own-property lookup only, zero expression evaluation). */
-export function evaluateUiCondition(
-  condition: UiBlockCondition | undefined,
-  state: Readonly<Record<string, unknown>>,
-): boolean {
-  if (!condition) return true;
-  if (!isSafeUiKey(condition.stateKey)) return false;
-  if (typeof state !== "object" || state === null || !Object.hasOwn(state, condition.stateKey)) return false;
-  return state[condition.stateKey] === condition.equals;
+  }
+  return maxKeyLen;
 }
 
 /**
- * Replaces `{{key}}` placeholders with literal `state[key]` primitives.
- * Unknown keys and forbidden/prototype keys (`__proto__`, `constructor`, `toString`, …) are left untouched
- * and never resolved through the prototype chain or evaluated as JS expressions.
+ * Shared static + initial-computed template expansion budget verifier used by both `compileUiBlock`
+ * and `isValidPrecompiledUiEntry` (M2 + M3). Returns `false` when any template is missing or exceeds caps.
  */
-export function interpolateUiTemplate(template: string, state: Readonly<Record<string, unknown>>): string {
-  if (!template.includes("{{")) return template;
-  const hasState = typeof state === "object" && state !== null;
-  return template.replace(TEMPLATE_PLACEHOLDER_RE, (match, rawKey: string) => {
-    if (!hasState || !isSafeUiKey(rawKey) || !Object.hasOwn(state, rawKey)) return match;
-    const value = state[rawKey];
-    if (typeof value === "string" || typeof value === "boolean") return String(value);
-    if (typeof value === "number" && Number.isFinite(value)) return String(value);
-    return match;
+function verifyCompiledTemplateExpansionBudget(
+  doc: Pick<CompiledUiBlock, "title" | "root" | "initialState" | "computed" | "computedOrder" | "compiledTemplates">,
+): boolean {
+  const budget = createUiEvalBudget();
+  const initialScope = evaluateUiDocumentScopeWithBudget(doc, doc.initialState, budget);
+  const maxKeyLen = collectStateKeyMaxLengths(doc.root, doc.initialState, initialScope);
+  const memoExpandedLen = new Map<string, number>();
+
+  let totalChars = 0;
+  let ok = true;
+
+  visitDocTemplateStrings(doc, (value) => {
+    if (!ok) return;
+    let expandedLen = value.length;
+    if (value.includes("{{")) {
+      const cached = memoExpandedLen.get(value);
+      if (cached !== undefined) {
+        expandedLen = cached;
+      } else {
+        if (!doc.compiledTemplates || !Object.hasOwn(doc.compiledTemplates, value)) {
+          ok = false;
+          return;
+        }
+        const compiled = doc.compiledTemplates[value]!;
+        let staticLen = 0;
+        for (const part of compiled.parts) {
+          if (part.kind === "text") {
+            staticLen += part.value.length;
+          } else if (part.kind === "key") {
+            const worst = maxKeyLen.get(part.key);
+            staticLen += worst !== undefined ? Math.max(worst, part.raw.length) : part.raw.length;
+          } else {
+            staticLen += part.raw.length;
+          }
+          if (staticLen > UI_BLOCK_MAX_INTERPOLATED_STRING_LEN) {
+            ok = false;
+            return;
+          }
+        }
+        let actualLen = 0;
+        for (const part of compiled.parts) {
+          if (part.kind === "text") {
+            actualLen += part.value.length;
+          } else if (part.kind === "key") {
+            actualLen += Object.hasOwn(initialScope, part.key)
+              ? formatTemplateValue(initialScope[part.key]).length
+              : part.raw.length;
+          } else {
+            const evalRes = evaluateUiExpression(part.ast, initialScope, { state: doc.initialState, budget });
+            actualLen += evalRes.ok ? formatTemplateValue(evalRes.value).length : 0;
+          }
+          if (actualLen > UI_BLOCK_MAX_INTERPOLATED_STRING_LEN) {
+            ok = false;
+            return;
+          }
+        }
+        expandedLen = Math.max(staticLen, actualLen);
+        memoExpandedLen.set(value, expandedLen);
+      }
+    }
+    if (expandedLen > UI_BLOCK_MAX_INTERPOLATED_STRING_LEN) {
+      ok = false;
+      return;
+    }
+    totalChars += expandedLen;
+    if (totalChars > UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS) {
+      ok = false;
+    }
   });
+
+  return ok;
+}
+
+/**
+ * Precompiles all `{{ ... }}` templates in the document and validates both static worst-case state expansion
+ * and initial computed expansion against `UI_BLOCK_MAX_INTERPOLATED_STRING_LEN` and
+ * `UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS`.
+ */
+function compileAndCheckTemplates(
+  title: string | undefined,
+  root: UiBlockNode,
+  initialState: Readonly<UiStateRecord>,
+  computed: Readonly<Record<string, CompiledUiComputedEntry>> | undefined,
+  computedOrder: readonly string[] | undefined,
+): Readonly<Record<string, CompiledUiTemplate>> | undefined {
+  const knownKeys = new Set<string>(Object.keys(initialState));
+  if (computed) {
+    for (const k of Object.keys(computed)) knownKeys.add(k);
+  }
+
+  const compiledTemplates: Record<string, CompiledUiTemplate> = {};
+  let compiledTemplateCount = 0;
+
+  visitDocTemplateStrings({ title, root }, (value) => {
+    if (!value.includes("{{")) return;
+    if (Object.hasOwn(compiledTemplates, value)) return;
+    const res = compileUiTemplate(value, knownKeys);
+    if (!res.ok) fail("invalid_template_expression");
+    compiledTemplateCount += 1;
+    if (compiledTemplateCount > UI_BLOCK_MAX_COMPILED_TEMPLATES) {
+      fail("max_compiled_templates_exceeded");
+    }
+    compiledTemplates[value] = res.template;
+  });
+
+  const finalTemplates = compiledTemplateCount > 0 ? compiledTemplates : undefined;
+  if (
+    !verifyCompiledTemplateExpansionBudget({
+      title,
+      root,
+      initialState,
+      computed,
+      computedOrder,
+      compiledTemplates: finalTemplates,
+    })
+  ) {
+    fail("template_expansion_too_large");
+  }
+
+  return finalTemplates;
+}
+
+/**
+ * Evaluates a declarative condition (`{ stateKey, equals }` or precompiled `{ expr, ast }`) against `scope`.
+ * Zero `eval`; prototype keys never match.
+ */
+export function evaluateUiCondition(
+  condition: UiBlockCondition | { readonly expr: string; readonly ast?: UiExprNode } | undefined,
+  scope: Readonly<Record<string, unknown>>,
+  options?: EvaluateUiExpressionOptions,
+): boolean {
+  if (!condition) return true;
+  if ("expr" in condition) {
+    let ast = condition.ast;
+    if (!ast) {
+      const compiled = compileUiExpression(condition.expr);
+      if (!compiled.ok) return false;
+      ast = compiled.ast;
+    }
+    const res = evaluateUiExpression(ast, scope, options);
+    if (!res.ok) return false;
+    return res.value !== null && res.value !== false && res.value !== 0 && res.value !== "";
+  }
+  if (!isSafeUiKey(condition.stateKey)) return false;
+  if (typeof scope !== "object" || scope === null || !Object.hasOwn(scope, condition.stateKey)) return false;
+  return scope[condition.stateKey] === condition.equals;
+}
+
+/**
+ * Replaces `{{key}}` and safe `{{expr}}` placeholders against `scope` (state + computed).
+ * Uses `options.compiledTemplates` when provided for zero-reparse evaluation; otherwise parses safely on demand.
+ * Unknown simple keys and forbidden/prototype keys (`__proto__`, `constructor`, `toString`, …) are never leaked.
+ */
+export function interpolateUiTemplate(
+  template: string,
+  scope: Readonly<Record<string, unknown>>,
+  options?: InterpolateUiTemplateOptions,
+): string {
+  if (!template.includes("{{")) return template;
+  if (options?.compiledTemplates && Object.hasOwn(options.compiledTemplates, template)) {
+    return evaluateUiTemplate(options.compiledTemplates[template]!, scope, options);
+  }
+  const hasScope = typeof scope === "object" && scope !== null;
+  const knownKeys = hasScope ? new Set(Object.keys(scope).filter((k) => isSafeUiKey(k))) : undefined;
+  const compiled = compileUiTemplateLenient(template, knownKeys);
+  return evaluateUiTemplate(compiled, scope, options);
 }
 
 /**
  * Extracts initially visible text of a compiled UI block for `⌘F` search:
- * respects `visibleWhen` under `doc.initialState`, traverses only each `tabs` control's initially active tab
- * (while keeping all tab bar labels), and applies `chart.filterByState`.
+ * evaluates one shared render snapshot via `evaluateUiDocumentRender`, respects `visibleWhen`, traverses only
+ * each `tabs` control's initially active tab (while keeping all tab bar labels), and applies `chart.filterByState`.
  */
 export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
+  const render = evaluateUiDocumentRender(doc, doc.initialState);
+  const { scope, templates, conditions } = render;
   const parts: string[] = [];
   const push = (value: string | undefined) => {
     if (value === undefined) return;
-    const rendered = interpolateUiTemplate(value, doc.initialState).trim();
+    const rendered = (value.includes("{{") ? (templates.get(value) ?? value) : value).trim();
     if (rendered !== "") parts.push(rendered);
+  };
+  const isNodeVisible = (condition: UiBlockCondition | undefined): boolean => {
+    if (!condition) return true;
+    if ("expr" in condition) {
+      return conditions.get(condition.expr) ?? false;
+    }
+    return evaluateUiCondition(condition, scope);
   };
 
   push(doc.title);
 
   const visit = (node: UiBlockNode) => {
-    if (!evaluateUiCondition(node.visibleWhen, doc.initialState)) return;
+    if (!isNodeVisible(node.visibleWhen)) return;
     switch (node.type) {
       case "stack":
         for (const child of node.children) visit(child);
@@ -1355,7 +2025,7 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
         break;
       case "tabs": {
         for (const item of node.items) push(item.label);
-        const rawActive = Object.hasOwn(doc.initialState, node.stateKey) ? doc.initialState[node.stateKey] : undefined;
+        const rawActive = Object.hasOwn(scope, node.stateKey) ? scope[node.stateKey] : undefined;
         const active =
           (typeof rawActive === "string" ? node.items.find((item) => item.id === rawActive) : undefined) ??
           node.items[0];
@@ -1378,7 +2048,7 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
         break;
       case "chart": {
         push(node.title);
-        const visibleRows = filterUiChartData(node, doc.initialState);
+        const visibleRows = filterUiChartData(node, scope);
         if (visibleRows.length === 0) break;
         if (node.kind !== "pie") {
           for (const s of node.series) push(s.label ?? s.key);
@@ -1400,10 +2070,13 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
   };
 
   visit(doc.root);
-  return parts.join(" ").replace(/\s+/g, " ").trim();
+  const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+  return joined.length <= UI_BLOCK_MAX_SEARCH_TEXT_CHARS
+    ? joined
+    : cutSafeText(joined, UI_BLOCK_MAX_SEARCH_TEXT_CHARS).trimEnd();
 }
 
-// ---------- Shared CommonMark fence scanner & assistant initial visible search projection (M8) ----------
+// ---------- Shared O(N) CommonMark fence scanner & assistant initial visible search projection (M5/M6/M8) ----------
 
 type ContainerFrame = { kind: "quote" } | { kind: "list"; indent: number };
 
@@ -1427,108 +2100,301 @@ export type MarkdownFenceSegment =
       readonly closed: boolean;
     };
 
-function stripIndentColumns(line: string, maxCols: number): { consumed: number; rest: string } {
-  let col = 0;
-  let idx = 0;
-  while (idx < line.length && col < maxCols) {
-    const ch = line[idx]!;
-    if (ch === " ") {
-      col += 1;
-      idx += 1;
-    } else if (ch === "\t") {
-      const tabWidth = 4 - (col % 4);
-      if (col + tabWidth > maxCols) {
-        const remaining = col + tabWidth - maxCols;
-        return { consumed: maxCols, rest: " ".repeat(remaining) + line.slice(idx + 1) };
+/** Zero-allocation cursor tracking logical offset, tab-expanded column, and split-tab virtual spaces within a line. */
+interface LineCursor {
+  idx: number;
+  col: number;
+  pendingSpaces: number;
+}
+
+function advanceSpaces(line: string, cur: LineCursor, maxCols: number): number {
+  let consumed = 0;
+  if (cur.pendingSpaces > 0) {
+    const take = Math.min(cur.pendingSpaces, maxCols);
+    cur.pendingSpaces -= take;
+    cur.col += take;
+    consumed += take;
+  }
+  const len = line.length;
+  while (cur.idx < len && consumed < maxCols) {
+    const ch = line.charCodeAt(cur.idx);
+    if (ch === 0x20) {
+      cur.idx += 1;
+      cur.col += 1;
+      consumed += 1;
+    } else if (ch === 0x09) {
+      const tabWidth = 4 - (cur.col % 4);
+      if (consumed + tabWidth > maxCols) {
+        const take = maxCols - consumed;
+        cur.idx += 1;
+        cur.col += take;
+        cur.pendingSpaces = tabWidth - take;
+        consumed = maxCols;
+        break;
       }
-      col += tabWidth;
-      idx += 1;
+      cur.idx += 1;
+      cur.col += tabWidth;
+      consumed += tabWidth;
     } else {
       break;
     }
   }
-  return { consumed: col, rest: line.slice(idx) };
+  return consumed;
 }
 
-function matchQuoteMarker(line: string): string | null {
-  const lead = stripIndentColumns(line, 3);
-  if (!lead.rest.startsWith(">")) return null;
-  const after = lead.rest.slice(1);
-  if (after.startsWith(" ")) return after.slice(1);
-  if (after.startsWith("\t")) {
-    const tabWidth = 4 - ((lead.consumed + 1) % 4);
-    return " ".repeat(Math.max(0, tabWidth - 1)) + after.slice(1);
+function isBlankFromCursor(line: string, cur: LineCursor): boolean {
+  for (let i = cur.idx; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c !== 0x20 && c !== 0x09) return false;
   }
-  return after;
+  return true;
 }
 
-function isThematicBreak(line: string): boolean {
-  const lead = stripIndentColumns(line, 3);
-  return /^(?:-[ \t]*){3,}$|^(?:\*[ \t]*){3,}$|^(?:_[ \t]*){3,}$/.test(lead.rest);
+function hasLeadingSpaceAt(line: string, cur: LineCursor): boolean {
+  if (cur.pendingSpaces > 0) return true;
+  if (cur.idx >= line.length) return false;
+  const c = line.charCodeAt(cur.idx);
+  return c === 0x20 || c === 0x09;
 }
 
-function matchListMarker(line: string): { indent: number; rest: string } | null {
-  if (isThematicBreak(line)) return null;
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return null;
-  const m = /^([-*+]|\d{1,9}[.)])(.*)$/.exec(lead.rest);
-  if (!m) return null;
-  const marker = m[1]!;
-  const afterMarker = m[2]!;
-  if (afterMarker !== "" && afterMarker[0] !== " " && afterMarker[0] !== "\t") return null;
-  const markerEnd = lead.consumed + marker.length;
+function materializeFromCursor(line: string, cur: LineCursor): string {
+  if (cur.pendingSpaces === 0) return cur.idx === 0 ? line : line.slice(cur.idx);
+  return " ".repeat(cur.pendingSpaces) + line.slice(cur.idx);
+}
+
+function tryConsumeQuoteMarker(line: string, cur: LineCursor): boolean {
+  const savedIdx = cur.idx;
+  const savedCol = cur.col;
+  const savedPending = cur.pendingSpaces;
+
+  advanceSpaces(line, cur, 3);
+  if (cur.pendingSpaces === 0 && cur.idx < line.length && line.charCodeAt(cur.idx) === 0x3e /* '>' */) {
+    cur.idx += 1;
+    cur.col += 1;
+    if (cur.idx < line.length) {
+      const next = line.charCodeAt(cur.idx);
+      if (next === 0x20) {
+        cur.idx += 1;
+        cur.col += 1;
+      } else if (next === 0x09) {
+        const tabWidth = 4 - (cur.col % 4);
+        cur.idx += 1;
+        cur.col += 1;
+        cur.pendingSpaces = Math.max(0, tabWidth - 1);
+      }
+    }
+    return true;
+  }
+
+  cur.idx = savedIdx;
+  cur.col = savedCol;
+  cur.pendingSpaces = savedPending;
+  return false;
+}
+
+/**
+ * O(1)-amortized thematic break check for `-`, `*`, `_`: caches the earliest disqualifying index
+ * per marker character on the current line so nested list checks never re-scan the tail O(N) times.
+ */
+interface ThematicBreakCache {
+  dashDisqualifier: number;
+  starDisqualifier: number;
+  underscoreDisqualifier: number;
+}
+
+function isThematicBreakAt(line: string, startIdx: number, cache: ThematicBreakCache): boolean {
+  if (startIdx >= line.length) return false;
+  const marker = line.charCodeAt(startIdx);
+  if (marker !== 0x2d /* - */ && marker !== 0x2a /* * */ && marker !== 0x5f /* _ */) return false;
+
+  const cachedDisq =
+    marker === 0x2d ? cache.dashDisqualifier : marker === 0x2a ? cache.starDisqualifier : cache.underscoreDisqualifier;
+  if (cachedDisq >= startIdx) return false;
+
+  let count = 0;
+  for (let i = startIdx; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c === marker) {
+      count += 1;
+    } else if (c !== 0x20 && c !== 0x09) {
+      if (marker === 0x2d) cache.dashDisqualifier = i;
+      else if (marker === 0x2a) cache.starDisqualifier = i;
+      else cache.underscoreDisqualifier = i;
+      return false;
+    }
+  }
+  return count >= 3;
+}
+
+function tryConsumeListMarker(
+  line: string,
+  cur: LineCursor,
+  tbCache: ThematicBreakCache,
+): { readonly indent: number } | null {
+  const savedIdx = cur.idx;
+  const savedCol = cur.col;
+  const savedPending = cur.pendingSpaces;
+
+  const leadConsumed = advanceSpaces(line, cur, 3);
+  if (hasLeadingSpaceAt(line, cur) || cur.idx >= line.length) {
+    cur.idx = savedIdx;
+    cur.col = savedCol;
+    cur.pendingSpaces = savedPending;
+    return null;
+  }
+
+  const markerStartIdx = cur.idx;
+  const ch = line.charCodeAt(markerStartIdx);
+  let markerLen = 0;
+
+  if (ch === 0x2d /* - */ || ch === 0x2a /* * */ || ch === 0x2b /* + */) {
+    if ((ch === 0x2d || ch === 0x2a) && isThematicBreakAt(line, markerStartIdx, tbCache)) {
+      cur.idx = savedIdx;
+      cur.col = savedCol;
+      cur.pendingSpaces = savedPending;
+      return null;
+    }
+    markerLen = 1;
+  } else if (ch >= 0x30 && ch <= 0x39) {
+    let digits = 0;
+    let p = markerStartIdx;
+    while (p < line.length && digits < 9) {
+      const dc = line.charCodeAt(p);
+      if (dc >= 0x30 && dc <= 0x39) {
+        digits += 1;
+        p += 1;
+      } else {
+        break;
+      }
+    }
+    if (p < line.length && (line.charCodeAt(p) === 0x2e /* . */ || line.charCodeAt(p) === 0x29) /* ) */) {
+      markerLen = digits + 1;
+    }
+  }
+
+  if (markerLen === 0) {
+    cur.idx = savedIdx;
+    cur.col = savedCol;
+    cur.pendingSpaces = savedPending;
+    return null;
+  }
+
+  const afterMarkerIdx = markerStartIdx + markerLen;
+  if (afterMarkerIdx < line.length) {
+    const afterChar = line.charCodeAt(afterMarkerIdx);
+    if (afterChar !== 0x20 && afterChar !== 0x09) {
+      cur.idx = savedIdx;
+      cur.col = savedCol;
+      cur.pendingSpaces = savedPending;
+      return null;
+    }
+  }
+
+  // Relative column within this container (matches original `lead.consumed + marker.length`).
+  const markerEnd = leadConsumed + markerLen;
+  cur.idx = afterMarkerIdx;
+  cur.col += markerLen;
+
   let spacesCol = 0;
-  let idx = 0;
-  while (idx < afterMarker.length) {
-    const ch = afterMarker[idx]!;
-    if (ch === " ") {
+  let relCol = markerEnd;
+  while (cur.idx < line.length) {
+    const sc = line.charCodeAt(cur.idx);
+    if (sc === 0x20) {
       spacesCol += 1;
-      idx += 1;
-    } else if (ch === "\t") {
-      spacesCol += 4 - ((markerEnd + spacesCol) % 4);
-      idx += 1;
+      relCol += 1;
+      cur.idx += 1;
+      cur.col += 1;
+    } else if (sc === 0x09) {
+      const tabWidth = 4 - (relCol % 4);
+      spacesCol += tabWidth;
+      relCol += tabWidth;
+      cur.idx += 1;
+      cur.col += tabWidth;
     } else {
       break;
     }
   }
-  const trailing = afterMarker.slice(idx);
-  if (trailing === "") return { indent: markerEnd + 1, rest: "" };
-  if (spacesCol >= 5) {
-    return { indent: markerEnd + 1, rest: " ".repeat(spacesCol - 1) + trailing };
+
+  if (cur.idx >= line.length) {
+    return { indent: markerEnd + 1 };
   }
-  return { indent: markerEnd + spacesCol, rest: trailing };
+  if (spacesCol >= 5) {
+    cur.pendingSpaces = spacesCol - 1;
+    return { indent: markerEnd + 1 };
+  }
+  return { indent: markerEnd + spacesCol };
 }
 
-function matchFenceOpener(line: string): {
+function matchFenceOpenerAt(
+  line: string,
+  cur: LineCursor,
+): {
   fenceChar: "`" | "~";
   fenceLen: number;
   fenceIndent: number;
   language: string | undefined;
 } | null {
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return null;
-  const m = /^(`{3,}|~{3,})(.*)$/.exec(lead.rest);
-  if (!m) return null;
-  const fenceChar = m[1]![0] as "`" | "~";
-  const info = m[2]!;
-  if (fenceChar === "`" && info.includes("`")) return null;
-  const trimmed = info.trim();
+  const probe: LineCursor = { idx: cur.idx, col: cur.col, pendingSpaces: cur.pendingSpaces };
+  const leadConsumed = advanceSpaces(line, probe, 3);
+  if (hasLeadingSpaceAt(line, probe) || probe.idx >= line.length) return null;
+
+  const ch = line.charCodeAt(probe.idx);
+  if (ch !== 0x60 /* ` */ && ch !== 0x7e /* ~ */) return null;
+  let end = probe.idx;
+  while (end < line.length && line.charCodeAt(end) === ch) end += 1;
+  const fenceLen = end - probe.idx;
+  if (fenceLen < 3) return null;
+
+  const fenceChar: "`" | "~" = ch === 0x60 ? "`" : "~";
+  // Backtick info strings cannot contain backticks (CommonMark).
+  if (fenceChar === "`") {
+    for (let i = end; i < line.length; i++) {
+      if (line.charCodeAt(i) === 0x60) return null;
+    }
+  }
+
+  // Trim and split language on ASCII spaces/tabs only (`[ \t]`) to match `markdown-rs` (M6).
+  let infoStart = end;
+  while (infoStart < line.length) {
+    const c = line.charCodeAt(infoStart);
+    if (c !== 0x20 && c !== 0x09) break;
+    infoStart += 1;
+  }
+  let langEnd = infoStart;
+  while (langEnd < line.length) {
+    const c = line.charCodeAt(langEnd);
+    if (c === 0x20 || c === 0x09) break;
+    langEnd += 1;
+  }
+  const language = langEnd === infoStart ? undefined : line.slice(infoStart, langEnd);
+
   return {
     fenceChar,
-    fenceLen: m[1]!.length,
-    fenceIndent: lead.consumed,
-    language: trimmed === "" ? undefined : trimmed.split(/\s+/)[0],
+    fenceLen,
+    fenceIndent: leadConsumed,
+    language,
   };
 }
 
-function isFenceCloser(line: string, fenceChar: "`" | "~", fenceLen: number): boolean {
-  const lead = stripIndentColumns(line, 3);
-  if (lead.rest.startsWith(" ") || lead.rest.startsWith("\t")) return false;
-  const m = /^(`{3,}|~{3,})[ \t]*$/.exec(lead.rest);
-  return m !== null && m[1]![0] === fenceChar && m[1]!.length >= fenceLen;
+function isFenceCloserAt(line: string, cur: LineCursor, fenceChar: "`" | "~", fenceLen: number): boolean {
+  const probe: LineCursor = { idx: cur.idx, col: cur.col, pendingSpaces: cur.pendingSpaces };
+  advanceSpaces(line, probe, 3);
+  if (hasLeadingSpaceAt(line, probe) || probe.idx >= line.length) return false;
+  const targetCode = fenceChar === "`" ? 0x60 : 0x7e;
+  let end = probe.idx;
+  while (end < line.length && line.charCodeAt(end) === targetCode) end += 1;
+  if (end - probe.idx < fenceLen) return false;
+  for (let i = end; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c !== 0x20 && c !== 0x09) return false;
+  }
+  return true;
 }
 
-/** Splits Markdown into plain lines and CommonMark fenced code blocks (top-level, blockquotes, and lists). */
+/**
+ * Splits Markdown into plain lines and CommonMark fenced code blocks (top-level, blockquotes, and lists)
+ * in strict O(N) time with cursor advancement and `MAX_MARKDOWN_CONTAINER_DEPTH` container nesting cap (M5).
+ */
 export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
   // Normalize CRLF and standalone CR line endings identically to NSH `incremental.rs`.
   const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
@@ -1542,22 +2408,29 @@ export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i]!;
-    let rest = rawLine;
+    const cur: LineCursor = { idx: 0, col: 0, pendingSpaces: 0 };
+    const tbCache: ThematicBreakCache = { dashDisqualifier: -1, starDisqualifier: -1, underscoreDisqualifier: -1 };
     let matched = 0;
+
     for (const frame of stack) {
       if (frame.kind === "quote") {
-        const next = matchQuoteMarker(rest);
-        if (next === null) break;
-        rest = next;
+        if (!tryConsumeQuoteMarker(rawLine, cur)) break;
         matched += 1;
       } else {
-        if (/^[ \t]*$/.test(rest)) {
-          rest = "";
+        if (cur.pendingSpaces === 0 && isBlankFromCursor(rawLine, cur)) {
+          cur.idx = rawLine.length;
           matched += 1;
         } else {
-          const stripped = stripIndentColumns(rest, frame.indent);
-          if (stripped.consumed < frame.indent) break;
-          rest = stripped.rest;
+          const savedIdx = cur.idx;
+          const savedCol = cur.col;
+          const savedPending = cur.pendingSpaces;
+          const consumed = advanceSpaces(rawLine, cur, frame.indent);
+          if (consumed < frame.indent) {
+            cur.idx = savedIdx;
+            cur.col = savedCol;
+            cur.pendingSpaces = savedPending;
+            break;
+          }
           matched += 1;
         }
       }
@@ -1570,11 +2443,12 @@ export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
         stack.length = matched;
       } else {
         openFence.rawLines.push(rawLine);
-        if (isFenceCloser(rest, openFence.fenceChar, openFence.fenceLen)) {
+        if (isFenceCloserAt(rawLine, cur, openFence.fenceChar, openFence.fenceLen)) {
           flushFence(openFence, true);
           openFence = null;
         } else {
-          openFence.body.push(stripIndentColumns(rest, openFence.fenceIndent).rest);
+          advanceSpaces(rawLine, cur, openFence.fenceIndent);
+          openFence.body.push(materializeFromCursor(rawLine, cur));
         }
         continue;
       }
@@ -1582,23 +2456,35 @@ export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
       stack.length = matched;
     }
 
+    let containerOverflow = false;
     while (true) {
-      const q = matchQuoteMarker(rest);
-      if (q !== null) {
+      if (tryConsumeQuoteMarker(rawLine, cur)) {
+        if (stack.length >= MAX_MARKDOWN_CONTAINER_DEPTH) {
+          containerOverflow = true;
+          break;
+        }
         stack.push({ kind: "quote" });
-        rest = q;
         continue;
       }
-      const l = matchListMarker(rest);
+      const l = tryConsumeListMarker(rawLine, cur, tbCache);
       if (l !== null) {
+        if (stack.length >= MAX_MARKDOWN_CONTAINER_DEPTH) {
+          containerOverflow = true;
+          break;
+        }
         stack.push({ kind: "list", indent: l.indent });
-        rest = l.rest;
         continue;
       }
       break;
     }
 
-    const opener = matchFenceOpener(rest);
+    if (containerOverflow) {
+      stack.length = 0;
+      out.push({ kind: "text", raw: rawLine });
+      continue;
+    }
+
+    const opener = matchFenceOpenerAt(rawLine, cur);
     if (opener) {
       openFence = {
         depth: stack.length,
@@ -1715,13 +2601,67 @@ const DOC_OVERHEAD_BYTES = 128;
 const NODE_OVERHEAD_BYTES = 96;
 const RECORD_OVERHEAD_BYTES = 48;
 const ARRAY_OVERHEAD_BYTES = 32;
+const AST_NODE_OVERHEAD_BYTES = 48;
 
 function strMemBytes(value: string | undefined): number {
   return value ? value.length * 2 : 0;
 }
 
+function exprAstBytes(node: UiExprNode): number {
+  let bytes = AST_NODE_OVERHEAD_BYTES;
+  switch (node.type) {
+    case "lit":
+      bytes += typeof node.value === "string" ? strMemBytes(node.value) : 8;
+      break;
+    case "id":
+      bytes += strMemBytes(node.name);
+      break;
+    case "array":
+      bytes += ARRAY_OVERHEAD_BYTES;
+      for (const item of node.items) bytes += exprAstBytes(item);
+      break;
+    case "object":
+      bytes += ARRAY_OVERHEAD_BYTES;
+      for (const entry of node.entries)
+        bytes += RECORD_OVERHEAD_BYTES + strMemBytes(entry.key) + exprAstBytes(entry.value);
+      break;
+    case "member":
+      bytes += strMemBytes(node.property) + exprAstBytes(node.object);
+      break;
+    case "index":
+      bytes += exprAstBytes(node.object) + exprAstBytes(node.index);
+      break;
+    case "unary":
+      bytes += exprAstBytes(node.arg);
+      break;
+    case "binary":
+    case "logical":
+      bytes += exprAstBytes(node.left) + exprAstBytes(node.right);
+      break;
+    case "cond":
+      bytes += exprAstBytes(node.test) + exprAstBytes(node.consequent) + exprAstBytes(node.alternate);
+      break;
+    case "call":
+      bytes += strMemBytes(node.callee) + ARRAY_OVERHEAD_BYTES;
+      for (const arg of node.args) bytes += exprAstBytes(arg);
+      break;
+    case "method":
+      bytes += strMemBytes(node.method) + ARRAY_OVERHEAD_BYTES + exprAstBytes(node.target);
+      for (const arg of node.args) bytes += exprAstBytes(arg);
+      break;
+    case "arrow":
+      bytes += ARRAY_OVERHEAD_BYTES + exprAstBytes(node.body);
+      for (const p of node.params) bytes += strMemBytes(p);
+      break;
+  }
+  return bytes;
+}
+
 function conditionBytes(condition: UiBlockCondition | undefined): number {
   if (!condition) return 0;
+  if ("expr" in condition) {
+    return RECORD_OVERHEAD_BYTES + strMemBytes(condition.expr) + exprAstBytes(condition.ast);
+  }
   return (
     RECORD_OVERHEAD_BYTES +
     strMemBytes(condition.stateKey) +
@@ -1729,11 +2669,46 @@ function conditionBytes(condition: UiBlockCondition | undefined): number {
   );
 }
 
-/** Estimates in-memory JS footprint of a `CompiledUiBlock` for `MemoryGovernor` byte accounting. */
-export function estimateUiBlockBytes(doc: CompiledUiBlock): number {
+/**
+ * Estimates in-memory JS footprint of a `CompiledUiBlock` (including `computed` & `compiledTemplates` ASTs)
+ * for Host LRU and client `MemoryGovernor` / `conversationBudget` byte accounting (S3).
+ */
+export function estimateCompiledUiBlockBytes(doc: CompiledUiBlock): number {
   let bytes = DOC_OVERHEAD_BYTES + strMemBytes(doc.title) + strMemBytes(doc.fallbackText) + RECORD_OVERHEAD_BYTES;
   for (const [k, v] of Object.entries(doc.initialState)) {
     bytes += strMemBytes(k) + (typeof v === "string" ? strMemBytes(v) : 8) + 16;
+  }
+  if (doc.computed) {
+    bytes += RECORD_OVERHEAD_BYTES;
+    for (const [k, entry] of Object.entries(doc.computed)) {
+      bytes +=
+        RECORD_OVERHEAD_BYTES +
+        strMemBytes(k) +
+        strMemBytes(entry.source) +
+        exprAstBytes(entry.ast) +
+        ARRAY_OVERHEAD_BYTES;
+      for (const dep of entry.deps) bytes += strMemBytes(dep) + 8;
+    }
+  }
+  if (doc.computedOrder) {
+    bytes += ARRAY_OVERHEAD_BYTES;
+    for (const k of doc.computedOrder) bytes += strMemBytes(k) + 8;
+  }
+  if (doc.compiledTemplates) {
+    bytes += RECORD_OVERHEAD_BYTES;
+    for (const [k, tpl] of Object.entries(doc.compiledTemplates)) {
+      bytes += RECORD_OVERHEAD_BYTES + strMemBytes(k) + ARRAY_OVERHEAD_BYTES;
+      for (const part of tpl.parts) {
+        bytes += RECORD_OVERHEAD_BYTES;
+        if (part.kind === "text") {
+          bytes += strMemBytes(part.value);
+        } else if (part.kind === "key") {
+          bytes += strMemBytes(part.key) + strMemBytes(part.raw);
+        } else {
+          bytes += strMemBytes(part.source) + strMemBytes(part.raw) + exprAstBytes(part.ast);
+        }
+      }
+    }
   }
 
   const visit = (node: UiBlockNode) => {
@@ -1810,6 +2785,9 @@ export function estimateUiBlockBytes(doc: CompiledUiBlock): number {
   visit(doc.root);
   return bytes;
 }
+
+/** Backward-compatible alias for `estimateCompiledUiBlockBytes`. */
+export const estimateUiBlockBytes = estimateCompiledUiBlockBytes;
 
 /**
  * Compiles a raw JSON string, plain document object, or `ContentBlockEnvelope` (`type: "suco.ui", version: 1`)
@@ -1899,7 +2877,8 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
     } else if (
       typeof own(docCandidate, "type") === "string" &&
       NODE_TYPES.has(own(docCandidate, "type") as string) &&
-      !Object.hasOwn(docCandidate, "initialState")
+      !Object.hasOwn(docCandidate, "initialState") &&
+      !Object.hasOwn(docCandidate, "computed")
     ) {
       rootCandidate = docCandidate;
       isBareRootNode = true;
@@ -1937,7 +2916,15 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
     };
 
     const root = compileNode(rootCandidate, 1, ctx);
-    enforceTemplateExpansionBudget(title, root, ctx.state);
+    const rawComputed = isBareRootNode ? undefined : own(docCandidate, "computed");
+    const compiledComputed = compileComputedSection(rawComputed, ctx.state);
+    const compiledTemplates = compileAndCheckTemplates(
+      title,
+      root,
+      ctx.state,
+      compiledComputed?.computed,
+      compiledComputed?.computedOrder,
+    );
 
     const parsedFallback = isPlainObject(parsed) ? own(parsed, "fallbackText") : undefined;
     const docFallback = !isBareRootNode ? own(docCandidate, "fallbackText") : undefined;
@@ -1953,6 +2940,10 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
       ...(title !== undefined ? { title } : {}),
       fallbackText: explicitFallback !== undefined ? sanitizeFallbackText(explicitFallback) : "",
       initialState: ctx.state,
+      ...(compiledComputed
+        ? { computed: compiledComputed.computed, computedOrder: compiledComputed.computedOrder }
+        : {}),
+      ...(compiledTemplates ? { compiledTemplates } : {}),
       root,
       nodeCount: ctx.nodeCount,
       maxDepth: ctx.maxDepth,
@@ -1978,4 +2969,758 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
     }
     return { ok: false, reason: "internal_compile_error", fallbackText };
   }
+}
+
+// ---------- Deterministic Pure-TS Fingerprints (M6, Zero Node Built-ins / QuickJS-safe) ----------
+
+function hex8(n: number): string {
+  return (n >>> 0).toString(16).padStart(8, "0");
+}
+
+/** Dual independent 32-bit FNV-1a / Murmur-style avalanche streamer (64-bit digest, zero allocations). */
+function createDualHash() {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  let units = 0;
+
+  const feedCode = (code: number) => {
+    units += 1;
+    h1 ^= code;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= code + 0x9e3779b9;
+    h2 = Math.imul(h2, 0x85ebca6b);
+    h2 ^= h2 >>> 13;
+  };
+
+  const feedStr = (s: string) => {
+    units += s.length;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      h1 ^= code;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= code + 0x9e3779b9;
+      h2 = Math.imul(h2, 0x85ebca6b);
+      h2 ^= h2 >>> 13;
+    }
+  };
+
+  const finish = (prefix: "f" | "b"): string => {
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul(h1, 0x7feb352d);
+    h1 ^= h1 >>> 15;
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 0x846ca68b);
+    h2 ^= h2 >>> 16;
+    return `${prefix}:${units.toString(36)}:${hex8(h1)}${hex8(h2)}`;
+  };
+
+  return { feedCode, feedStr, finish };
+}
+
+/**
+ * Computes a deterministic compact pure-TS fingerprint for a raw `suco-ui` fence body string
+ * (matches between Host precompilation and QuickJS client verification without Node crypto).
+ */
+export function fingerprintUiFenceBody(raw: string): string {
+  const hasher = createDualHash();
+  hasher.feedStr(raw);
+  return hasher.finish("f");
+}
+
+/**
+ * Computes a deterministic compact pure-TS canonical fingerprint for a structured `suco.ui` envelope
+ * (streaming sorted-key walk without `JSON.stringify`, cycle-safe, depth-bounded, QuickJS-safe).
+ * Every scalar, key, array, and object writes an explicit type tag + length/end delimiter so adjacent
+ * primitives, quotes, empty values, and nested structures never collide (MF-3).
+ */
+export function fingerprintUiBlockEnvelope(envelope: unknown): string {
+  const hasher = createDualHash();
+  const active = new Set<object>();
+  type Frame =
+    | { readonly kind: "val"; readonly value: unknown; readonly depth: number }
+    | { readonly kind: "exit"; readonly obj: object; readonly close: string }
+    | { readonly kind: "key"; readonly key: string };
+  const stack: Frame[] = [{ kind: "val", value: envelope, depth: 0 }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === "exit") {
+      active.delete(frame.obj);
+      hasher.feedStr(frame.close);
+      continue;
+    }
+    if (frame.kind === "key") {
+      hasher.feedCode(0x6b /* 'k' */);
+      hasher.feedStr(String(frame.key.length));
+      hasher.feedCode(0x3a /* ':' */);
+      hasher.feedStr(frame.key);
+      hasher.feedCode(0x3b /* ';' */);
+      continue;
+    }
+    const { value, depth } = frame;
+    if (value === null) {
+      hasher.feedStr("z;");
+    } else if (value === undefined) {
+      hasher.feedStr("u;");
+    } else if (typeof value === "boolean") {
+      hasher.feedStr(value ? "b1;" : "b0;");
+    } else if (typeof value === "number") {
+      if (Number.isFinite(value)) {
+        const numStr = String(normalizeZero(value));
+        hasher.feedCode(0x6e /* 'n' */);
+        hasher.feedStr(String(numStr.length));
+        hasher.feedCode(0x3a /* ':' */);
+        hasher.feedStr(numStr);
+        hasher.feedCode(0x3b /* ';' */);
+      } else {
+        const numStr = String(value);
+        hasher.feedCode(0x4e /* 'N' */);
+        hasher.feedStr(String(numStr.length));
+        hasher.feedCode(0x3a /* ':' */);
+        hasher.feedStr(numStr);
+        hasher.feedCode(0x3b /* ';' */);
+      }
+    } else if (typeof value === "string") {
+      hasher.feedCode(0x73 /* 's' */);
+      hasher.feedStr(String(value.length));
+      hasher.feedCode(0x3a /* ':' */);
+      hasher.feedStr(value);
+      hasher.feedCode(0x3b /* ';' */);
+    } else if (typeof value === "object") {
+      if (active.has(value)) {
+        hasher.feedStr("C;");
+        continue;
+      }
+      if (depth > MAX_OBJECT_MEASURE_DEPTH) {
+        hasher.feedStr("D;");
+        continue;
+      }
+      active.add(value);
+      if (Array.isArray(value)) {
+        hasher.feedCode(0x61 /* 'a' */);
+        hasher.feedStr(String(value.length));
+        hasher.feedCode(0x5b /* '[' */);
+        stack.push({ kind: "exit", obj: value, close: "];" });
+        for (let i = value.length - 1; i >= 0; i--) {
+          stack.push({ kind: "val", value: value[i], depth: depth + 1 });
+        }
+      } else {
+        const rec = value as Record<string, unknown>;
+        const definedKeys = Object.keys(rec)
+          .filter((k) => rec[k] !== undefined)
+          .toSorted();
+        hasher.feedCode(0x6f /* 'o' */);
+        hasher.feedStr(String(definedKeys.length));
+        hasher.feedCode(0x7b /* '{' */);
+        stack.push({ kind: "exit", obj: value, close: "};" });
+        for (let i = definedKeys.length - 1; i >= 0; i--) {
+          const k = definedKeys[i]!;
+          stack.push({ kind: "val", value: rec[k], depth: depth + 1 });
+          stack.push({ kind: "key", key: k });
+        }
+      }
+    } else {
+      const kindStr = typeof value;
+      hasher.feedCode(0x78 /* 'x' */);
+      hasher.feedStr(String(kindStr.length));
+      hasher.feedCode(0x3a /* ':' */);
+      hasher.feedStr(kindStr);
+      hasher.feedCode(0x3b /* ';' */);
+    }
+  }
+
+  return hasher.finish("b");
+}
+
+// ---------- Assistant Message Precompilation & Zero-Zod Wire Guard ----------
+
+/**
+ * Precompiles up to `UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE` (4) native UI blocks in an assistant message,
+ * strictly in message appearance order: `suco-ui` Markdown fences (`source: "fence"`) first, followed by
+ * structured `suco.ui` v1 envelopes (`source: "block"`), sharing the exact same 4-block budget.
+ * Each entry includes a deterministic `rawHash` fingerprint so clients verify exact source parity (M6).
+ */
+export function precompileAssistantUiBlocks(
+  text: string,
+  blocks?: readonly UiContentBlockEnvelopeLike[],
+  maxNativeBlocks = UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+): PrecompiledUiBlockEntry[] {
+  let budget = Math.max(0, Math.floor(maxNativeBlocks));
+  if (budget === 0) return [];
+
+  const entries: PrecompiledUiBlockEntry[] = [];
+  const mayHaveUiFence =
+    typeof text === "string" && (text.includes("```") || text.includes("~~~")) && /suco-ui/i.test(text);
+
+  if (mayHaveUiFence) {
+    let fenceIndex = 0;
+    for (const seg of scanMarkdownFences(text)) {
+      if (seg.kind !== "fence") continue;
+      if (seg.language?.toLowerCase() !== UI_FENCE_LANGUAGE) continue;
+      if (budget <= 0) break;
+      budget -= 1;
+      const bodyText = seg.body.join("\n");
+      entries.push({
+        source: "fence",
+        index: fenceIndex,
+        rawHash: fingerprintUiFenceBody(bodyText),
+        result: compileUiBlock(bodyText),
+      });
+      fenceIndex += 1;
+    }
+  }
+
+  if (budget > 0 && Array.isArray(blocks) && blocks.length > 0) {
+    for (let i = 0; i < blocks.length && budget > 0; i++) {
+      const block = blocks[i]!;
+      if (block.type === SUPPORTED_BLOCK_TYPE && block.version === SUPPORTED_BLOCK_VERSION) {
+        budget -= 1;
+        entries.push({
+          source: "block",
+          index: i,
+          rawHash: fingerprintUiBlockEnvelope(block),
+          result: compileUiBlock(block),
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function isValidShortString(value: unknown, allowEmpty = false, maxLen = MAX_SHORT_TEXT_LENGTH): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= maxLen &&
+    isWellFormedUnicode(value) &&
+    (allowEmpty || value.trim() !== "")
+  );
+}
+
+function isValidOptionalShortString(value: unknown, maxLen = MAX_SHORT_TEXT_LENGTH): boolean {
+  return value === undefined || isValidShortString(value, true, maxLen);
+}
+
+function isValidStatePrimitive(value: unknown): value is UiStatePrimitive {
+  if (typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value === "string") return value.length <= MAX_STATE_STRING_LENGTH && isWellFormedUnicode(value);
+  return false;
+}
+
+function isValidCompiledCondition(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  if (Object.hasOwn(value, "expr")) {
+    if (Object.hasOwn(value, "stateKey") || Object.hasOwn(value, "equals")) return false;
+    const expr = own(value, "expr");
+    const ast = own(value, "ast");
+    return isValidShortString(expr, false, UI_EXPR_MAX_SOURCE_LENGTH) && isValidUiExpressionAst(ast);
+  }
+  return isSafeUiKey(own(value, "stateKey")) && isValidStatePrimitive(own(value, "equals"));
+}
+
+function isValidCompiledTemplate(value: unknown): value is CompiledUiTemplate {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  const parts = own(value, "parts");
+  if (!Array.isArray(parts) || parts.length > UI_BLOCK_MAX_TEMPLATE_PARTS) return false;
+  for (const part of parts) {
+    if (!isPlainObject(part) || hasForbiddenOwnKey(part)) return false;
+    const kind = own(part, "kind");
+    if (kind === "text") {
+      if (!isValidShortString(own(part, "value"), true, MAX_TEXT_LENGTH)) return false;
+    } else if (kind === "key") {
+      if (!isSafeUiKey(own(part, "key")) || !isValidShortString(own(part, "raw"), false, MAX_TEMPLATE_KEY_RAW_LEN)) {
+        return false;
+      }
+    } else if (kind === "expr") {
+      if (
+        !isValidShortString(own(part, "source"), false, UI_EXPR_MAX_SOURCE_LENGTH) ||
+        !isValidShortString(own(part, "raw"), false, MAX_TEMPLATE_EXPR_RAW_LEN) ||
+        !isValidUiExpressionAst(own(part, "ast"))
+      ) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  if (own(value, "version") !== SUPPORTED_BLOCK_VERSION) return false;
+  if (!isValidOptionalShortString(own(value, "title"))) return false;
+  if (!isValidShortString(own(value, "fallbackText"), true, MAX_FALLBACK_LENGTH)) return false;
+
+  const rawState = own(value, "initialState");
+  if (!isPlainObject(rawState) || hasForbiddenOwnKey(rawState)) return false;
+  const stateKeys = Object.keys(rawState);
+  if (stateKeys.length > UI_BLOCK_MAX_STATE_KEYS) return false;
+  for (const k of stateKeys) {
+    if (!isSafeUiKey(k) || !isValidStatePrimitive(rawState[k])) return false;
+  }
+
+  const rawComputed = own(value, "computed");
+  const rawOrder = own(value, "computedOrder");
+  const computedKeySet = new Set<string>();
+  if ((rawComputed === undefined) !== (rawOrder === undefined)) return false;
+  if (rawComputed !== undefined) {
+    if (!isPlainObject(rawComputed) || hasForbiddenOwnKey(rawComputed)) return false;
+    if (!Array.isArray(rawOrder)) return false;
+    const compKeys = Object.keys(rawComputed);
+    if (compKeys.length === 0 || compKeys.length > UI_BLOCK_MAX_COMPUTED_KEYS || rawOrder.length !== compKeys.length) {
+      return false;
+    }
+    const compAstMap = new Map<string, UiExprNode>();
+    for (const k of compKeys) {
+      if (!isSafeUiKey(k) || isReservedUiExprIdentifier(k) || Object.hasOwn(rawState, k)) return false;
+      const entry = rawComputed[k];
+      if (!isPlainObject(entry) || hasForbiddenOwnKey(entry)) return false;
+      const src = own(entry, "source");
+      const ast = own(entry, "ast");
+      const deps = own(entry, "deps");
+      if (
+        !isValidShortString(src, false, UI_EXPR_MAX_SOURCE_LENGTH) ||
+        !isValidUiExpressionAst(ast) ||
+        !Array.isArray(deps) ||
+        deps.length > UI_EXPR_MAX_AST_NODES ||
+        !deps.every((d) => typeof d === "string" && isSafeUiKey(d))
+      ) {
+        return false;
+      }
+      compAstMap.set(k, ast);
+      computedKeySet.add(k);
+    }
+    // Verify `computedOrder` is a valid acyclic topological permutation over unqualified scope deps (S5).
+    const resolved = new Set<string>();
+    for (const k of rawOrder) {
+      if (typeof k !== "string" || !compAstMap.has(k) || resolved.has(k)) return false;
+      const actualScopeDeps = collectUiExpressionComputedDeps(compAstMap.get(k)!);
+      for (const dep of actualScopeDeps) {
+        if (compAstMap.has(dep) && !resolved.has(dep)) return false;
+      }
+      resolved.add(k);
+    }
+  }
+
+  // Lightweight control stateKey validator (S6): safe key, present in initialState with matching type, no computed clash.
+  const isValidControlStateKey = (key: unknown, expectedType: "string" | "boolean" | "number"): key is string =>
+    isSafeUiKey(key) &&
+    Object.hasOwn(rawState, key) &&
+    !computedKeySet.has(key) &&
+    typeof rawState[key] === expectedType;
+
+  const rawTemplates = own(value, "compiledTemplates");
+  if (rawTemplates !== undefined) {
+    if (!isPlainObject(rawTemplates) || hasForbiddenOwnKey(rawTemplates)) return false;
+    const tplKeys = Object.keys(rawTemplates);
+    if (tplKeys.length > UI_BLOCK_MAX_COMPILED_TEMPLATES) return false;
+    for (const k of tplKeys) {
+      if (!isValidShortString(k, false, MAX_TEXT_LENGTH) || !isValidCompiledTemplate(rawTemplates[k])) return false;
+    }
+  }
+
+  const declaredNodeCount = own(value, "nodeCount");
+  const declaredMaxDepth = own(value, "maxDepth");
+  if (
+    typeof declaredNodeCount !== "number" ||
+    !Number.isInteger(declaredNodeCount) ||
+    declaredNodeCount < 1 ||
+    declaredNodeCount > UI_BLOCK_MAX_NODES ||
+    typeof declaredMaxDepth !== "number" ||
+    !Number.isInteger(declaredMaxDepth) ||
+    declaredMaxDepth < 1 ||
+    declaredMaxDepth > UI_BLOCK_MAX_DEPTH
+  ) {
+    return false;
+  }
+
+  const active = new Set<object>();
+  let nodeCount = 0;
+  let maxDepth = 0;
+  let totalTableCells = 0;
+  let totalChartPoints = 0;
+
+  const validateNode = (node: unknown, depth: number): boolean => {
+    if (depth > UI_BLOCK_MAX_DEPTH) return false;
+    if (!isPlainObject(node) || hasForbiddenOwnKey(node) || active.has(node)) return false;
+    nodeCount += 1;
+    if (nodeCount > UI_BLOCK_MAX_NODES) return false;
+    if (depth > maxDepth) maxDepth = depth;
+
+    const type = own(node, "type");
+    if (typeof type !== "string" || !NODE_TYPES.has(type)) return false;
+    if (!isValidCompiledCondition(own(node, "visibleWhen"))) return false;
+
+    active.add(node);
+    let ok = false;
+
+    switch (type) {
+      case "stack": {
+        const dir = own(node, "direction");
+        const gap = own(node, "gap");
+        const children = own(node, "children");
+        if (
+          typeof dir === "string" &&
+          STACK_DIRECTIONS.has(dir as UiStackDirection) &&
+          typeof gap === "string" &&
+          STACK_GAPS.has(gap as UiStackGap) &&
+          Array.isArray(children) &&
+          children.length <= UI_BLOCK_MAX_NODES
+        ) {
+          ok = children.every((c) => validateNode(c, depth + 1));
+        }
+        break;
+      }
+      case "card": {
+        const children = own(node, "children");
+        if (
+          isValidOptionalShortString(own(node, "title")) &&
+          isValidOptionalShortString(own(node, "subtitle")) &&
+          Array.isArray(children) &&
+          children.length <= UI_BLOCK_MAX_NODES
+        ) {
+          ok = children.every((c) => validateNode(c, depth + 1));
+        }
+        break;
+      }
+      case "metric": {
+        const tone = own(node, "tone");
+        ok =
+          isValidShortString(own(node, "label")) &&
+          isValidShortString(own(node, "value"), true) &&
+          isValidOptionalShortString(own(node, "delta")) &&
+          typeof tone === "string" &&
+          METRIC_TONES.has(tone as UiMetricTone);
+        break;
+      }
+      case "callout": {
+        const tone = own(node, "tone");
+        ok =
+          typeof tone === "string" &&
+          CALLOUT_TONES.has(tone as UiCalloutTone) &&
+          isValidOptionalShortString(own(node, "title")) &&
+          isValidShortString(own(node, "text"), false, MAX_TEXT_LENGTH);
+        break;
+      }
+      case "text": {
+        const variant = own(node, "variant");
+        ok =
+          isValidShortString(own(node, "content"), true, MAX_TEXT_LENGTH) &&
+          typeof variant === "string" &&
+          TEXT_VARIANTS.has(variant as UiTextVariant);
+        break;
+      }
+      case "table": {
+        const cols = own(node, "columns");
+        const rows = own(node, "rows");
+        if (
+          Array.isArray(cols) &&
+          cols.length > 0 &&
+          cols.length <= UI_BLOCK_MAX_TABLE_COLS &&
+          cols.every((c) => isValidShortString(c, true)) &&
+          Array.isArray(rows) &&
+          rows.length <= UI_BLOCK_MAX_TABLE_ROWS
+        ) {
+          totalTableCells += rows.length * cols.length;
+          if (totalTableCells <= UI_BLOCK_MAX_TOTAL_TABLE_CELLS) {
+            ok = rows.every(
+              (row) =>
+                Array.isArray(row) &&
+                row.length <= cols.length &&
+                row.every(
+                  (cell) =>
+                    cell === null ||
+                    typeof cell === "boolean" ||
+                    (typeof cell === "number" && Number.isFinite(cell)) ||
+                    isValidShortString(cell, true, MAX_TEXT_LENGTH),
+                ),
+            );
+          }
+        }
+        break;
+      }
+      case "tabs": {
+        const stateKey = own(node, "stateKey");
+        const items = own(node, "items");
+        if (
+          isValidControlStateKey(stateKey, "string") &&
+          Array.isArray(items) &&
+          items.length > 0 &&
+          items.length <= MAX_TABS_ITEMS
+        ) {
+          const seen = new Set<string>();
+          ok = items.every((item) => {
+            if (!isPlainObject(item) || hasForbiddenOwnKey(item)) return false;
+            const id = own(item, "id");
+            const label = own(item, "label");
+            const children = own(item, "children");
+            if (
+              !isValidShortString(id) ||
+              seen.has(id) ||
+              !isValidShortString(label) ||
+              !Array.isArray(children) ||
+              children.length > UI_BLOCK_MAX_NODES
+            ) {
+              return false;
+            }
+            seen.add(id);
+            return children.every((c) => validateNode(c, depth + 1));
+          });
+        }
+        break;
+      }
+      case "toggle":
+        ok =
+          isValidControlStateKey(own(node, "stateKey"), "boolean") &&
+          isValidShortString(own(node, "label")) &&
+          isValidOptionalShortString(own(node, "description"), MAX_TEXT_LENGTH);
+        break;
+      case "slider": {
+        const min = own(node, "min");
+        const max = own(node, "max");
+        const step = own(node, "step");
+        if (
+          isValidControlStateKey(own(node, "stateKey"), "number") &&
+          isValidShortString(own(node, "label")) &&
+          isValidOptionalShortString(own(node, "unit"), 32) &&
+          typeof min === "number" &&
+          typeof max === "number" &&
+          Number.isFinite(min) &&
+          Number.isFinite(max) &&
+          Math.abs(min) <= UI_BLOCK_SLIDER_MAX_ABS &&
+          Math.abs(max) <= UI_BLOCK_SLIDER_MAX_ABS &&
+          max - min >= UI_BLOCK_CHART_MIN_NONZERO_ABS
+        ) {
+          const span = max - min;
+          ok =
+            step === undefined ||
+            (typeof step === "number" &&
+              Number.isFinite(step) &&
+              step > 0 &&
+              step <= span &&
+              span / step <= UI_BLOCK_SLIDER_MAX_STEPS);
+        }
+        break;
+      }
+      case "choice": {
+        const stateKey = own(node, "stateKey");
+        const options = own(node, "options");
+        if (
+          isValidControlStateKey(stateKey, "string") &&
+          isValidOptionalShortString(own(node, "label")) &&
+          Array.isArray(options) &&
+          options.length > 0 &&
+          options.length <= MAX_CHOICE_OPTIONS
+        ) {
+          const seen = new Set<string>();
+          ok = options.every((opt) => {
+            if (!isPlainObject(opt) || hasForbiddenOwnKey(opt)) return false;
+            const id = own(opt, "id");
+            const label = own(opt, "label");
+            if (!isValidShortString(id) || seen.has(id) || !isValidShortString(label)) return false;
+            seen.add(id);
+            return true;
+          });
+        }
+        break;
+      }
+      case "chart": {
+        const kind = own(node, "kind");
+        const height = own(node, "height");
+        const xKey = own(node, "xKey");
+        const series = own(node, "series");
+        const data = own(node, "data");
+        const filter = own(node, "filterByState");
+        if (
+          typeof kind === "string" &&
+          CHART_KINDS.has(kind as UiChartKind) &&
+          isValidOptionalShortString(own(node, "title")) &&
+          (height === undefined ||
+            (typeof height === "number" &&
+              Number.isFinite(height) &&
+              height >= MIN_CHART_HEIGHT &&
+              height <= MAX_CHART_HEIGHT)) &&
+          isSafeUiKey(xKey) &&
+          Array.isArray(series) &&
+          series.length > 0 &&
+          series.length <= UI_BLOCK_MAX_CHART_SERIES &&
+          (kind !== "pie" || series.length === 1) &&
+          Array.isArray(data) &&
+          data.length <= UI_BLOCK_MAX_CHART_POINTS
+        ) {
+          totalChartPoints += data.length;
+          if (totalChartPoints <= UI_BLOCK_MAX_TOTAL_CHART_POINTS) {
+            const seenSeries = new Set<string>();
+            const seriesOk = series.every((s) => {
+              if (!isPlainObject(s) || hasForbiddenOwnKey(s)) return false;
+              const k = own(s, "key");
+              const c = own(s, "color");
+              if (!isSafeUiKey(k) || seenSeries.has(k) || !isValidOptionalShortString(own(s, "label"))) return false;
+              if (c !== undefined && (typeof c !== "string" || !SAFE_COLOR_RE.test(c))) return false;
+              seenSeries.add(k);
+              return true;
+            });
+            const dataOk =
+              seriesOk &&
+              data.every((row) => {
+                if (!isPlainObject(row) || hasForbiddenOwnKey(row)) return false;
+                const rowKeys = Object.keys(row);
+                if (rowKeys.length > MAX_DATUM_KEYS || !Object.hasOwn(row, xKey)) return false;
+                for (const rk of rowKeys) {
+                  if (!isSafeUiKey(rk)) return false;
+                  const rv = row[rk];
+                  if (typeof rv === "number") {
+                    if (!isSafeChartNumber(rv)) return false;
+                  } else if (!isValidShortString(rv, true)) {
+                    return false;
+                  }
+                }
+                for (const sk of seenSeries) {
+                  if (Object.hasOwn(row, sk) && typeof row[sk] !== "number") return false;
+                }
+                return true;
+              });
+            const filterOk =
+              filter === undefined ||
+              (isPlainObject(filter) &&
+                !hasForbiddenOwnKey(filter) &&
+                isSafeUiKey(own(filter, "stateKey")) &&
+                isSafeUiKey(own(filter, "field")) &&
+                isValidOptionalShortString(own(filter, "allValue")));
+            let domainOk = false;
+            if (dataOk && filterOk) {
+              const typedSeries = series as unknown as readonly UiChartSeries[];
+              const typedData = data as unknown as readonly Readonly<Record<string, string | number>>[];
+              if (kind === "pie") {
+                const pieKey = typedSeries[0]!.key;
+                let pieSum = 0;
+                let pieCount = 0;
+                domainOk = true;
+                for (const row of typedData) {
+                  if (!Object.hasOwn(row, pieKey)) continue;
+                  const val = row[pieKey] as number;
+                  if (val < 0) {
+                    domainOk = false;
+                    break;
+                  }
+                  pieSum += val;
+                  pieCount += 1;
+                }
+                if (
+                  domainOk &&
+                  pieCount > 0 &&
+                  (!Number.isFinite(pieSum) ||
+                    pieSum < UI_BLOCK_CHART_MIN_NONZERO_ABS ||
+                    pieSum > UI_BLOCK_CHART_MAX_ABS * UI_BLOCK_MAX_CHART_POINTS)
+                ) {
+                  domainOk = false;
+                }
+              } else {
+                const checkLinearRows = (rows: readonly Readonly<Record<string, string | number>>[]) => {
+                  let minY = Number.POSITIVE_INFINITY;
+                  let maxY = Number.NEGATIVE_INFINITY;
+                  let count = 0;
+                  for (const row of rows) {
+                    for (const s of typedSeries) {
+                      if (!Object.hasOwn(row, s.key)) continue;
+                      const val = row[s.key];
+                      if (typeof val !== "number" || !isSafeChartNumber(val)) return false;
+                      if (val < minY) minY = val;
+                      if (val > maxY) maxY = val;
+                      count += 1;
+                    }
+                  }
+                  if (count === 0) return true;
+                  const domainMin = kind === "bar" ? Math.min(0, minY) : minY;
+                  const domainMax = kind === "bar" ? Math.max(0, maxY) : maxY;
+                  return isSafeLinearDomain(domainMin, domainMax);
+                };
+                domainOk = checkLinearRows(typedData);
+                if (domainOk && filter) {
+                  const field = (filter as { field: string }).field;
+                  const groups = new Map<string, Readonly<Record<string, string | number>>[]>();
+                  for (const row of typedData) {
+                    if (!Object.hasOwn(row, field)) continue;
+                    const gKey = String(row[field]);
+                    let list = groups.get(gKey);
+                    if (!list) {
+                      list = [];
+                      groups.set(gKey, list);
+                    }
+                    list.push(row);
+                  }
+                  for (const subset of groups.values()) {
+                    if (!checkLinearRows(subset)) {
+                      domainOk = false;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            ok = domainOk;
+          }
+        }
+        break;
+      }
+      default:
+        ok = false;
+    }
+
+    active.delete(node);
+    return ok;
+  };
+
+  if (!validateNode(own(value, "root"), 1)) return false;
+  if (nodeCount !== declaredNodeCount || maxDepth !== declaredMaxDepth) return false;
+  // Require every `{{` template string in `doc` to exist in `compiledTemplates` and pass expansion caps (M2/M3).
+  return verifyCompiledTemplateExpansionBudget(value as unknown as CompiledUiBlock);
+}
+
+/**
+ * Zero-Zod structural runtime guard for inbound wire `PrecompiledUiBlockEntry` payloads.
+ * Verifies outer source/index/rawHash bounds as well as deep `CompiledUiBlock` and `UiExprNode` AST invariants
+ * so the client can safely accept Host-precompiled blocks and fall back to local compilation on any mismatch.
+ */
+export function isValidPrecompiledUiEntry(value: unknown): value is PrecompiledUiBlockEntry {
+  if (!isPlainObject(value) || hasForbiddenOwnKey(value)) return false;
+  const source = own(value, "source");
+  const index = own(value, "index");
+  const rawHash = own(value, "rawHash");
+  if (source !== "fence" && source !== "block") return false;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return false;
+  if (source === "fence" && index >= UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE) return false;
+  if (source === "block" && index >= MAX_STRUCTURED_BLOCKS_PER_MESSAGE) return false;
+  if (typeof rawHash !== "string" || rawHash.length > MAX_RAW_HASH_LENGTH || !RAW_HASH_RE.test(rawHash)) {
+    return false;
+  }
+
+  const result = own(value, "result");
+  if (!isPlainObject(result) || hasForbiddenOwnKey(result)) return false;
+  const okFlag = own(result, "ok");
+  if (typeof okFlag !== "boolean") return false;
+
+  if (!okFlag) {
+    return (
+      isValidShortString(own(result, "reason"), false, 128) &&
+      isValidShortString(own(result, "fallbackText"), true, MAX_FALLBACK_LENGTH)
+    );
+  }
+
+  const searchText = own(result, "searchText");
+  const estimatedBytes = own(result, "estimatedBytes");
+  if (
+    !isValidShortString(searchText, true, UI_BLOCK_MAX_SEARCH_TEXT_CHARS) ||
+    typeof estimatedBytes !== "number" ||
+    !Number.isInteger(estimatedBytes) ||
+    estimatedBytes < 0 ||
+    estimatedBytes > MAX_PRECOMPILED_ESTIMATED_BYTES
+  ) {
+    return false;
+  }
+
+  return isValidCompiledUiBlock(own(result, "doc"));
 }

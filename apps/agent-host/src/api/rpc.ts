@@ -1,5 +1,6 @@
 import { imageTarget } from "../resources/assets.ts";
 import { fitHistoryPageToBudget, HISTORY_PAGE_BYTES } from "./historyPage.ts";
+import { enrichThreadHistoryWithPrecompiledUi } from "../ui/compiler.ts";
 import { ResourceIntegrityError } from "../resources/files.ts";
 import { disambiguateBareFilename, resolveWorkspaceFile } from "../files/resolveFile.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
@@ -1540,7 +1541,7 @@ export function createRpcHandlers(
       rawPage.turns = rawPage.turns.map((turn) => viewTurn(turn, nativeIds));
       const page = fitHistoryPageToBudget(rawPage, HISTORY_PAGE_BYTES);
       resources.validate(page.items);
-      return page;
+      return enrichThreadHistoryWithPrecompiledUi(page, HISTORY_PAGE_BYTES);
     },
     "thread.search": async ({ threadId, query, beforeOrdinal, limit }) =>
       orchestrator.readModel.searchThreadMessages(requireThread(orchestrator, threadId), query, {
