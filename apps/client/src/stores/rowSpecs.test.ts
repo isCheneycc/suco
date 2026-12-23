@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { ContentBlockEnvelope } from "@suco/protocol/client";
+import type { ContentBlockEnvelope, PrecompiledUiEntry } from "@suco/protocol/client";
+import { precompileAssistantUiBlocks } from "@suco/shared";
 import type { ConversationRow } from "./conversation.ts";
 import { countDocumentCustomBlocks, type MarkdownDocument } from "./fileLinks.ts";
 import {
@@ -52,7 +53,12 @@ function makeTurn(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function assistantRow(id: string, text: string, blocks?: readonly ContentBlockEnvelope[]): ConversationRow {
+function assistantRow(
+  id: string,
+  text: string,
+  blocks?: readonly ContentBlockEnvelope[],
+  precompiledUi?: readonly PrecompiledUiEntry[],
+): ConversationRow {
   return {
     kind: "item",
     key: id,
@@ -66,6 +72,7 @@ function assistantRow(id: string, text: string, blocks?: readonly ContentBlockEn
       kind: "assistant_message",
       text,
       ...(blocks ? { blocks: [...blocks] } : {}),
+      ...(precompiledUi ? { precompiledUi: [...precompiledUi] } : {}),
       createdAt: 2,
       updatedAt: 2,
     },
@@ -313,5 +320,54 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(reclaimed.index, 0);
     reclaimed.release();
     for (const c of claims.slice(1)) c.release();
+  });
+
+  test("Stage 1.2: rowSearchableText consumes valid item.precompiledUi (including computed values) and falls back cleanly on tampered entries", () => {
+    const fenceJson = JSON.stringify({
+      version: 1,
+      initialState: { p: 0.8, cores: 4 },
+      computed: { speedup: "1 / ((1 - p) + p / cores)" },
+      root: { type: "metric", label: "Amdahl", value: "{{fixed(speedup, 2)}}x" },
+    });
+    const text = `\`\`\`suco-ui\n${fenceJson}\n\`\`\``;
+    const blocks: ContentBlockEnvelope[] = [
+      { type: "vendor.noop", version: 1, payload: {}, fallbackText: "VendorSkip" },
+      {
+        type: "suco.ui",
+        version: 1,
+        payload: {
+          version: 1,
+          initialState: { a: 6, b: 7 },
+          computed: { prod: "a * b" },
+          root: { type: "text", content: "Product={{prod}}" },
+        },
+        fallbackText: "ProductFallback",
+      },
+    ];
+    const precompiled = precompileAssistantUiBlocks(text, blocks);
+    assert.equal(precompiled.length, 2);
+
+    // Tamper the first entry's nodeCount so it must fall back to local compilation, while entry #2 hits Host IR.
+    const partiallyTampered = structuredClone(precompiled);
+    if (partiallyTampered[0]!.result.ok) {
+      (partiallyTampered[0]!.result.doc as { nodeCount: number }).nodeCount = 999;
+    }
+
+    const row = assistantRow("a-precompiled", text, blocks, partiallyTampered);
+    const searchable = rowSearchableText(row);
+    assert.ok(searchable.includes("2.50x"));
+    assert.ok(searchable.includes("VendorSkip"));
+    assert.ok(searchable.includes("Product=42"));
+
+    // M6 regression: mismatched rawHash (e.g. shifted fence entry from another block) falls back to local compile!
+    const otherFenceText = `\`\`\`suco-ui\n${JSON.stringify({
+      version: 1,
+      root: { type: "text", content: "WrongShiftedText" },
+    })}\n\`\`\``;
+    const wrongPrecompiled = precompileAssistantUiBlocks(otherFenceText);
+    const misalignedRow = assistantRow("a-misaligned", text, undefined, wrongPrecompiled);
+    const misalignedSearch = rowSearchableText(misalignedRow);
+    assert.ok(misalignedSearch.includes("2.50x"));
+    assert.equal(misalignedSearch.includes("WrongShiftedText"), false);
   });
 });

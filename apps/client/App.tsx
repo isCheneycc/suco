@@ -92,9 +92,11 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
       >
         <NativeUiBlock
           input={props.block.code}
-          threadId={props.ctx.threadId()}
+          threadId={props.ctx.stateThreadId ? props.ctx.stateThreadId() : props.ctx.threadId()}
           owner={props.ctx.owner()}
+          source="fence"
           blockIndex={props.block.occurrenceIndex}
+          precompiledUi={props.ctx.precompiledUi?.()}
         />
       </If>
     </If>

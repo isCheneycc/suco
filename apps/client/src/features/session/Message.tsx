@@ -23,6 +23,7 @@ import {
   type Item,
   type LiveItem,
   type MessageSkillMention,
+  type PrecompiledUiEntry,
   type ProviderId,
   type RuntimeRequestRecord,
   shownText,
@@ -681,6 +682,7 @@ export function AssistantRow(props: {
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
+  precompiledUi?: readonly PrecompiledUiEntry[];
   streaming?: boolean;
   commentary?: boolean;
   end?: Turn;
@@ -696,6 +698,7 @@ export function AssistantRow(props: {
         text={props.text}
         threadId={props.threadId}
         owner={props.id}
+        precompiledUi={props.streaming ? undefined : props.precompiledUi}
         streaming={props.streaming}
         searchQuery={props.searchQuery}
         searchActive={props.searchActive}
@@ -706,6 +709,7 @@ export function AssistantRow(props: {
             threadId={props.threadId}
             owner={props.id}
             blocks={blocks()}
+            precompiledUi={props.precompiledUi}
             fencedUiCount={fencedUiCount()}
           />
         )}
@@ -823,6 +827,7 @@ export function ItemRow(props: {
             threadId={m().threadId}
             text={m().text}
             blocks={m().blocks}
+            precompiledUi={m().precompiledUi}
             commentary={props.commentary}
             end={props.end}
             searchQuery={props.searchQuery}

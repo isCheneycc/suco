@@ -4,7 +4,7 @@
 // renderers (e.g. `suco-ui`) register at startup from `App.tsx`.
 import { cleanup, type JSX, type PressEvent, Text, View } from "nsh";
 import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode } from "nsh/base";
-import type { ProviderId } from "@suco/protocol/client";
+import type { PrecompiledUiEntry, ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import { codeFont, codeText, readingFont } from "../../platform/fonts.ts";
@@ -39,6 +39,8 @@ export interface MarkdownOccurrenceClaim {
 export interface MarkdownNodeContext {
   readonly folder: () => string | null;
   readonly threadId: () => string | undefined;
+  /** Host conversation thread owning ephemeral UI block / code-fold state cleanup (defaults to `threadId`). */
+  readonly stateThreadId?: () => string | undefined;
   readonly owner: () => string | undefined;
   readonly inCard?: () => boolean;
   /** Compact bordered chip styling used inside user message bubbles. */
@@ -51,6 +53,8 @@ export interface MarkdownNodeContext {
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
+  /** Reactive Host-precompiled UI entries for the owning message (omitted while streaming). */
+  readonly precompiledUi?: () => readonly PrecompiledUiEntry[] | undefined;
   readonly external?: (url: string) => void;
   /** Claims a 0-based sequential occurrence index for streaming fenced blocks lacking AST-stamped attributes. */
   readonly claimOccurrenceIndex?: (language: string, code: string) => MarkdownOccurrenceClaim;

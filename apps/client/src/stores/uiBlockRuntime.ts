@@ -4,15 +4,27 @@ import {
   checkUiChartPlotable,
   type CompiledUiBlock,
   compileUiBlock,
+  evaluateUiCondition,
+  evaluateUiDocumentRender,
+  evaluateUiDocumentScope,
   filterUiChartData,
+  fingerprintUiBlockEnvelope,
+  fingerprintUiFenceBody,
+  interpolateUiTemplate,
   isSafeChartNumber,
   isSafeUiKey,
+  isValidPrecompiledUiEntry,
+  type PrecompiledUiBlockSource,
   snapSliderValue,
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
   type UiBlockCompileResult,
+  type UiBlockCondition,
+  type UiBlockNode,
   type UiChartNode,
   type UiChartPlotability,
+  type UiDocumentRenderSnapshot,
+  type UiScopeRecord,
   type UiStatePrimitive,
   type UiStateRecord,
   type UiTableCell,
@@ -25,7 +37,9 @@ export {
   filterUiChartData as filterChartData,
   snapSliderValue,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  type PrecompiledUiBlockSource,
   type UiChartPlotability,
+  type UiDocumentRenderSnapshot,
 };
 
 export const UI_BLOCK_CACHE_MAX_ENTRIES = 64;
@@ -64,6 +78,40 @@ function estimateCompileResultBytes(raw: string, result: UiBlockCompileResult): 
     return keyBytes + result.estimatedBytes + result.searchText.length * 2;
   }
   return keyBytes + 256 + result.fallbackText.length * 2 + result.reason.length * 2;
+}
+
+/**
+ * Looks up a Host-precompiled UI result matching `(source, index)` AND verifies exact input parity via `rawHash`
+ * (`fingerprintUiFenceBody` for fences, `fingerprintUiBlockEnvelope` for structured blocks) alongside `@suco/shared`'s
+ * zero-Zod `isValidPrecompiledUiEntry` guard (M6).
+ * Returns the precompiled `UiBlockCompileResult` only on an exact verified match; any mismatch or validation failure
+ * returns `null` so callers safely fall back to `compileUiBlockCached(input)`.
+ */
+export function resolvePrecompiledUiResult(
+  entries: readonly unknown[] | undefined,
+  source: PrecompiledUiBlockSource,
+  index: number,
+  input: unknown,
+): UiBlockCompileResult | null {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  if (source !== "fence" && source !== "block") return null;
+  if (!Number.isInteger(index) || index < 0) return null;
+  if (source === "fence" && typeof input !== "string") return null;
+  if (source === "block" && (typeof input !== "object" || input === null)) return null;
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    if (!Object.hasOwn(record, "source") || !Object.hasOwn(record, "index")) continue;
+    if (record.source !== source || record.index !== index) continue;
+    if (!Object.hasOwn(record, "rawHash") || typeof record.rawHash !== "string") return null;
+    const expectedHash =
+      source === "fence" ? fingerprintUiFenceBody(input as string) : fingerprintUiBlockEnvelope(input);
+    if (record.rawHash !== expectedHash) return null;
+    return isValidPrecompiledUiEntry(entry) ? entry.result : null;
+  }
+  return null;
 }
 
 export interface UiBlockCacheOptions {
@@ -152,9 +200,9 @@ export function compileUiBlockCached(input: string | unknown): UiBlockCompileRes
   return defaultUiBlockCache.compile(input);
 }
 
-// ---------- Per-block interactive state store (M5: isolated by thread + owner + blockIndex + contentHash) ----------
+// ---------- Per-block interactive state store (stable thread + item + source + blockIndex anchoring) ----------
 
-/** Compact deterministic FNV-1a 32-bit hash of a UI block's raw content for state-key disambiguation. */
+/** Compact deterministic FNV-1a 32-bit hash of a UI block's raw content. */
 export function hashUiBlockContent(content: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < content.length; i++) {
@@ -372,31 +420,261 @@ export function formatBoundedJsonPreview(value: unknown, maxChars = 4096): strin
 }
 
 /**
- * Builds an ownership-isolated persistence key for `<NativeUiBlock>` interactive state:
- * `${threadId}\0${owner}\0${blockIndex}\0${contentHash}` prevents identical JSON blocks across messages or
- * positions from sharing state while surviving virtualized `<List>` recycling.
+ * Builds a stable, content-independent ownership key for `<NativeUiBlock>` interactive state:
+ * `${threadId}\0${itemId}\0${source}\0${blockIndex}`.
+ * Returns `null` when either `threadId` or `itemId` is missing/blank (anonymous render surfaces), instructing
+ * callers to keep state strictly component-local and never read or pollute the shared state cache (S2).
  */
 export function uiBlockStateKey(
   threadId: string | undefined,
-  owner: string | undefined,
+  itemId: string | undefined,
+  source: PrecompiledUiBlockSource,
   blockIndex: number,
-  contentHash: string,
-): string {
-  return `${threadId ?? ""}\0${owner ?? ""}\0${Math.max(0, Math.floor(blockIndex))}\0${contentHash}`;
+): string | null {
+  const tid = threadId?.trim();
+  const oid = itemId?.trim();
+  if (!tid || !oid || tid.includes("\0") || oid.includes("\0")) return null;
+  const safeIndex = Number.isFinite(blockIndex) ? Math.max(0, Math.floor(blockIndex)) : 0;
+  return `${tid}\0${oid}\0${source}\0${safeIndex}`;
 }
 
-function estimateStateRecordBytes(key: string, record: Readonly<UiStateRecord>): number {
+function isValidStateStoreKey(key: string | null | undefined): key is string {
+  if (!key) return false;
+  const firstSep = key.indexOf("\0");
+  if (firstSep <= 0) return false;
+  const secondSep = key.indexOf("\0", firstSep + 1);
+  return secondSep > firstSep + 1;
+}
+
+function isValidUiPrimitive(value: unknown): value is UiStatePrimitive {
+  return (
+    typeof value === "boolean" || typeof value === "string" || (typeof value === "number" && Number.isFinite(value))
+  );
+}
+
+interface SliderDomainConstraint {
+  readonly min: number;
+  readonly max: number;
+  readonly step?: number;
+}
+
+interface UiControlConstraints {
+  readonly sliders: Map<string, SliderDomainConstraint[]>;
+  readonly allowedStrings: Map<string, Set<string>>;
+}
+
+function collectUiControlConstraints(root: UiBlockNode | undefined): UiControlConstraints | null {
+  if (!root) return null;
+  const sliders = new Map<string, SliderDomainConstraint[]>();
+  const allowedStrings = new Map<string, Set<string>>();
+
+  const intersectAllowed = (key: string, ids: readonly string[]) => {
+    const incoming = new Set(ids);
+    const existing = allowedStrings.get(key);
+    if (!existing) {
+      allowedStrings.set(key, incoming);
+      return;
+    }
+    const merged = new Set<string>();
+    for (const id of existing) {
+      if (incoming.has(id)) merged.add(id);
+    }
+    allowedStrings.set(key, merged);
+  };
+
+  const walk = (node: UiBlockNode) => {
+    switch (node.type) {
+      case "stack":
+      case "card":
+        for (const child of node.children) walk(child);
+        break;
+      case "tabs":
+        if (isSafeUiKey(node.stateKey)) {
+          intersectAllowed(
+            node.stateKey,
+            node.items.map((item) => item.id),
+          );
+        }
+        for (const item of node.items) {
+          for (const child of item.children) walk(child);
+        }
+        break;
+      case "choice":
+        if (isSafeUiKey(node.stateKey)) {
+          intersectAllowed(
+            node.stateKey,
+            node.options.map((opt) => opt.id),
+          );
+        }
+        break;
+      case "slider":
+        if (isSafeUiKey(node.stateKey)) {
+          let list = sliders.get(node.stateKey);
+          if (!list) {
+            list = [];
+            sliders.set(node.stateKey, list);
+          }
+          list.push({
+            min: node.min,
+            max: node.max,
+            ...(node.step !== undefined ? { step: node.step } : {}),
+          });
+        }
+        break;
+      default:
+        break;
+    }
+  };
+
+  walk(root);
+  return sliders.size > 0 || allowedStrings.size > 0 ? { sliders, allowedStrings } : null;
+}
+
+export type ReconcileUiBlockDoc = Pick<CompiledUiBlock, "initialState"> & Partial<Pick<CompiledUiBlock, "root">>;
+
+export interface UiBlockStateSnapshot {
+  readonly state: UiStateRecord;
+  readonly touched: Set<string>;
+}
+
+/**
+ * Unified non-overwriting state reconciliation with control-domain normalization (S1):
+ * - Preserves existing/user-touched keys whose primitive type still matches `doc.initialState`.
+ * - For `slider` keys: clamps & snaps retained numbers to the new `[min, max, step]` via `snapSliderValue`
+ *   so rendered slider positions and `computed` expressions observe the exact same value.
+ * - For `choice` / `tabs` keys: if the retained ID is no longer in the new options/tabs set, falls back to
+ *   `doc.initialState[key]` and clears that key's stale `touched` mark.
+ * - When `touched` is provided, untouched keys adopt updated defaults from `doc.initialState`.
+ * - Adds new `initialState` keys, drops removed keys, and resets keys whose primitive type changed.
+ */
+export function reconcileUiBlockStateSnapshot(
+  saved: Readonly<UiStateRecord> | undefined,
+  doc: ReconcileUiBlockDoc,
+  touched?: ReadonlySet<string>,
+): UiBlockStateSnapshot {
+  const { initialState } = doc;
+  const constraints = collectUiControlConstraints(doc.root);
+  const next: UiStateRecord = {};
+  const nextTouched = new Set<string>();
+
+  for (const key of Object.keys(initialState)) {
+    if (!isSafeUiKey(key)) continue;
+    const defaultVal = initialState[key];
+    if (!isValidUiPrimitive(defaultVal)) continue;
+
+    let resolved: UiStatePrimitive = defaultVal;
+    if (saved !== undefined && Object.hasOwn(saved, key)) {
+      const shouldKeep = touched === undefined || touched.has(key);
+      if (shouldKeep) {
+        const prevVal = saved[key];
+        if (isValidUiPrimitive(prevVal) && typeof prevVal === typeof defaultVal) {
+          if (typeof prevVal === "number") {
+            let normalized = prevVal === 0 ? 0 : prevVal;
+            const sliderSpecs = constraints?.sliders.get(key);
+            if (sliderSpecs) {
+              for (const spec of sliderSpecs) {
+                normalized = snapSliderValue(normalized, spec.min, spec.max, spec.step);
+              }
+            }
+            resolved = normalized;
+            nextTouched.add(key);
+          } else if (typeof prevVal === "string") {
+            const allowed = constraints?.allowedStrings.get(key);
+            if (allowed === undefined || allowed.has(prevVal)) {
+              resolved = prevVal;
+              nextTouched.add(key);
+            }
+          } else {
+            resolved = prevVal;
+            nextTouched.add(key);
+          }
+        }
+      }
+    }
+    next[key] = resolved;
+  }
+
+  return { state: next, touched: nextTouched };
+}
+
+/**
+ * Pure state-only reconciliation helper returning the normalized `UiStateRecord`.
+ * Pass optional `doc` (`{ root }`) to clamp/snap `slider` bounds and validate `choice`/`tabs` option IDs (S1).
+ */
+export function reconcileUiBlockState(
+  saved: Readonly<UiStateRecord> | undefined,
+  initialState: Readonly<UiStateRecord>,
+  touched?: ReadonlySet<string>,
+  doc?: Pick<CompiledUiBlock, "root">,
+): UiStateRecord {
+  return reconcileUiBlockStateSnapshot(saved, doc ? { initialState, root: doc.root } : { initialState }, touched).state;
+}
+
+/** Retains only touched keys that remain valid against `initialState` and optional control constraints (S1). */
+export function filterCompatibleTouchedKeys(
+  touched: ReadonlySet<string> | undefined,
+  saved: Readonly<UiStateRecord> | undefined,
+  initialState: Readonly<UiStateRecord>,
+  doc?: Pick<CompiledUiBlock, "root">,
+): Set<string> {
+  return reconcileUiBlockStateSnapshot(saved, doc ? { initialState, root: doc.root } : { initialState }, touched)
+    .touched;
+}
+
+interface StoredUiBlockStateEntry {
+  readonly state: Readonly<UiStateRecord>;
+  readonly touched?: ReadonlySet<string>;
+}
+
+function cloneSafeTouched(touched: ReadonlySet<string> | undefined): ReadonlySet<string> | undefined {
+  if (touched === undefined) return undefined;
+  const copy = new Set<string>();
+  for (const key of touched) {
+    if (isSafeUiKey(key)) copy.add(key);
+  }
+  return copy;
+}
+
+function sameUiStateRecord(a: Readonly<UiStateRecord>, b: Readonly<UiStateRecord>): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.hasOwn(b, k) || !Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+function sameKeySet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string>): boolean {
+  if (a === undefined) return false;
+  if (a.size !== b.size) return false;
+  for (const k of a) {
+    if (!b.has(k)) return false;
+  }
+  return true;
+}
+
+function estimateStateEntryBytes(key: string, entry: StoredUiBlockStateEntry): number {
   let bytes = 64 + key.length * 2;
-  for (const [k, v] of Object.entries(record)) {
+  for (const [k, v] of Object.entries(entry.state)) {
     bytes += 16 + k.length * 2 + (typeof v === "string" ? v.length * 2 : 8);
+  }
+  if (entry.touched) {
+    bytes += 32;
+    for (const k of entry.touched) {
+      bytes += 16 + k.length * 2;
+    }
   }
   return bytes;
 }
 
 export interface UiBlockStateStore {
-  get(key: string): Readonly<UiStateRecord> | undefined;
-  load(key: string, doc: Pick<CompiledUiBlock, "initialState">): Readonly<UiStateRecord>;
-  set(key: string, state: Readonly<UiStateRecord>): void;
+  get(key: string | null): Readonly<UiStateRecord> | undefined;
+  getTouched(key: string | null): ReadonlySet<string> | undefined;
+  load(key: string | null, doc: ReconcileUiBlockDoc): Readonly<UiStateRecord>;
+  loadSnapshot(key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot;
+  set(key: string | null, state: Readonly<UiStateRecord>, touched?: ReadonlySet<string>): void;
+  delete(key: string | null): boolean;
   deleteThread(threadId: string): number;
   reset(liveThreadIds?: ReadonlySet<string>): void;
   trim(level: MemoryPressureLevel): void;
@@ -408,32 +686,53 @@ export interface UiBlockStateStore {
 /** Creates an isolated bounded LRU interactive state store for mounted `<NativeUiBlock>` instances. */
 export function createUiBlockStateStore(maxEntries = UI_BLOCK_STATE_MAX_ENTRIES): UiBlockStateStore {
   const limit = Math.max(1, Math.floor(maxEntries));
-  const entries = new Map<string, Readonly<UiStateRecord>>();
+  const entries = new Map<string, StoredUiBlockStateEntry>();
+
+  const getEntry = (key: string | null): StoredUiBlockStateEntry | undefined => {
+    if (!isValidStateStoreKey(key)) return undefined;
+    const entry = entries.get(key);
+    if (entry === undefined) return undefined;
+    touchMapLru(entries, key, entry, limit);
+    return entry;
+  };
+
+  const loadSnapshot = (key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot => {
+    const entry = getEntry(key);
+    const snap = reconcileUiBlockStateSnapshot(entry?.state, doc, entry?.touched);
+    if (entry !== undefined && isValidStateStoreKey(key)) {
+      const changed = !sameUiStateRecord(entry.state, snap.state) || !sameKeySet(entry.touched, snap.touched);
+      if (changed) {
+        if (snap.touched.size === 0) {
+          entries.delete(key);
+        } else {
+          touchMapLru(entries, key, { state: snap.state, touched: new Set(snap.touched) }, limit);
+        }
+      }
+    }
+    return snap;
+  };
 
   return {
     get(key) {
-      const value = entries.get(key);
-      if (value === undefined) return undefined;
-      touchMapLru(entries, key, value, limit);
-      return value;
+      return getEntry(key)?.state;
+    },
+    getTouched(key) {
+      return getEntry(key)?.touched;
     },
     load(key, doc) {
-      const base = createInitialUiState(doc);
-      const saved = this.get(key);
-      if (!saved) return base;
-      // Merge only safe own keys whose runtime type matches the compiled initialState (or safe extra keys).
-      for (const k of Object.keys(saved)) {
-        if (!isSafeUiKey(k)) continue;
-        const val = saved[k];
-        if (val === undefined) continue;
-        if (typeof val === "number" && !Number.isFinite(val)) continue;
-        if (Object.hasOwn(base, k) && typeof base[k] !== typeof val) continue;
-        base[k] = val;
-      }
-      return base;
+      return loadSnapshot(key, doc).state;
     },
-    set(key, state) {
-      touchMapLru(entries, key, state, limit);
+    loadSnapshot,
+    set(key, state, touched) {
+      // S2: refuse anonymous / malformed keys so unowned blocks never share or leak state across tasks.
+      if (!isValidStateStoreKey(key)) return;
+      const safeTouched = cloneSafeTouched(touched);
+      const entry: StoredUiBlockStateEntry = safeTouched !== undefined ? { state, touched: safeTouched } : { state };
+      touchMapLru(entries, key, entry, limit);
+    },
+    delete(key) {
+      if (!isValidStateStoreKey(key)) return false;
+      return entries.delete(key);
     },
     deleteThread(threadId) {
       if (!threadId) return 0;
@@ -470,7 +769,7 @@ export function createUiBlockStateStore(maxEntries = UI_BLOCK_STATE_MAX_ENTRIES)
     },
     estimatedBytes() {
       let total = 0;
-      for (const [k, v] of entries) total += estimateStateRecordBytes(k, v);
+      for (const [k, entry] of entries) total += estimateStateEntryBytes(k, entry);
       return total;
     },
   };
@@ -487,12 +786,87 @@ registerManagedCache({
   trim: (level) => defaultUiBlockStateStore.trim(level),
 });
 
-export function loadUiBlockState(key: string, doc: Pick<CompiledUiBlock, "initialState">): Readonly<UiStateRecord> {
+export function loadUiBlockState(key: string | null, doc: ReconcileUiBlockDoc): Readonly<UiStateRecord> {
   return defaultUiBlockStateStore.load(key, doc);
 }
 
-export function saveUiBlockState(key: string, state: Readonly<UiStateRecord>): void {
-  defaultUiBlockStateStore.set(key, state);
+export function loadUiBlockStateSnapshot(key: string | null, doc: ReconcileUiBlockDoc): UiBlockStateSnapshot {
+  return defaultUiBlockStateStore.loadSnapshot(key, doc);
+}
+
+export function loadUiBlockTouchedKeys(key: string | null): ReadonlySet<string> | undefined {
+  return defaultUiBlockStateStore.getTouched(key);
+}
+
+export function saveUiBlockState(
+  key: string | null,
+  state: Readonly<UiStateRecord>,
+  touched?: ReadonlySet<string>,
+): void {
+  defaultUiBlockStateStore.set(key, state, touched);
+}
+
+export function deleteUiBlockState(key: string | null): boolean {
+  return defaultUiBlockStateStore.delete(key);
+}
+
+/**
+ * Evaluates a single immutable `(doc, state)` render snapshot under one shared execution & 32,768 chars output budget
+ * (`evaluateUiDocumentRender`), computing `scope`, deduplicated `conditions`, and `templates` in one pass (M2 + M3 + MF-2).
+ */
+export function evaluateUiRenderSnapshot(
+  doc: Pick<CompiledUiBlock, "title" | "root" | "computed" | "computedOrder" | "compiledTemplates">,
+  state: Readonly<UiStateRecord>,
+): UiDocumentRenderSnapshot {
+  return evaluateUiDocumentRender(doc, state);
+}
+
+/**
+ * O(1) reader for already-evaluated template strings from a `UiDocumentRenderSnapshot` (M2 + M3).
+ * Static strings (no `{{`) pass through verbatim; templates evaluated under the 32,768 chars block budget return their
+ * deterministic snapshot value without per-cell re-evaluation.
+ */
+export function readUiRenderedText(snapshot: Pick<UiDocumentRenderSnapshot, "templates">, template: string): string {
+  if (!template.includes("{{")) return template;
+  return snapshot.templates.get(template) ?? template;
+}
+
+/** Evaluates a compiled document's `state` + topological `computed` expressions into a single reactive scope. */
+export function evaluateUiScope(
+  doc: Pick<CompiledUiBlock, "computed" | "computedOrder">,
+  state: Readonly<UiStateRecord>,
+): UiScopeRecord {
+  return evaluateUiDocumentScope(doc, state);
+}
+
+/** Formats a UI text/label/cell template against `scope` (state + computed) using precompiled templates when available. */
+export function formatUiText(
+  doc: Pick<CompiledUiBlock, "compiledTemplates">,
+  template: string,
+  scope: Readonly<UiScopeRecord>,
+  state: Readonly<UiStateRecord>,
+): string {
+  return interpolateUiTemplate(template, scope, {
+    compiledTemplates: doc.compiledTemplates,
+    state,
+  });
+}
+
+/**
+ * O(1) visibility reader backed by a `UiDocumentRenderSnapshot` (MF-2):
+ * - Unconditional nodes return `true`.
+ * - `{ expr }` conditions read their pre-evaluated boolean from `snapshot.conditions` without re-evaluating.
+ * - `{ stateKey, equals }` conditions perform a lightweight own-property comparison against `snapshot.scope`.
+ */
+export function evaluateUiVisible(
+  condition: UiBlockCondition | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+): boolean {
+  if (!condition) return true;
+  if ("expr" in condition) {
+    return snapshot.conditions.get(condition.expr) ?? false;
+  }
+  return evaluateUiCondition(condition, snapshot.scope);
 }
 
 /** Returns a fresh, isolated mutable state object seeded from `doc.initialState`. */

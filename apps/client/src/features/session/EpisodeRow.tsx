@@ -460,6 +460,7 @@ function EpisodeStepView(props: {
               text={s().item.text}
               threadId={s().item.threadId}
               owner={s().item.id}
+              precompiledUi={s().item.precompiledUi}
               searchQuery={props.searchQuery}
               searchActive={props.searchActive}
             />
@@ -474,6 +475,7 @@ function EpisodeStepView(props: {
                   threadId={s().item.threadId}
                   owner={s().item.id}
                   blocks={blocks()}
+                  precompiledUi={s().item.precompiledUi}
                   fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
                 />
               )}

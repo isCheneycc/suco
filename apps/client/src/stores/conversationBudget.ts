@@ -1,6 +1,7 @@
 // Pure byte-budgeting, contiguous-suffix history trimming, and tiered eviction for client conversation caches.
 // No NSH imports so `node:test` verifies every invariant directly.
 import type { Item, RuntimeRequestRecord, Turn } from "@suco/protocol/client";
+import { estimateCompiledUiBlockBytes, isValidPrecompiledUiEntry } from "@suco/shared";
 import {
   CONVERSATION_BUDGET_BYTES,
   CONVERSATION_CACHE_LIMIT,
@@ -49,6 +50,9 @@ function stringBytes(value: string | null | undefined): number {
 }
 
 const MAX_UNKNOWN_PAYLOAD_DEPTH = 32;
+/** Conservative penalty charged per nested subtree truncated at `MAX_UNKNOWN_PAYLOAD_DEPTH` (S3). */
+const DEPTH_TRUNCATION_PENALTY_BYTES = 1024;
+const PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES = 128;
 
 function unknownPayloadBytes(root: unknown): number {
   if (root === null || root === undefined) return 0;
@@ -69,7 +73,11 @@ function unknownPayloadBytes(root: unknown): number {
       continue;
     }
     const { value, depth } = frame;
-    if (depth > MAX_UNKNOWN_PAYLOAD_DEPTH || active.has(value)) continue;
+    if (active.has(value)) continue;
+    if (depth > MAX_UNKNOWN_PAYLOAD_DEPTH) {
+      total += DEPTH_TRUNCATION_PENALTY_BYTES;
+      continue;
+    }
     active.add(value);
     stack.push({ kind: "exit", obj: value });
     if (Array.isArray(value)) {
@@ -79,8 +87,12 @@ function unknownPayloadBytes(root: unknown): number {
         if (entry === null || entry === undefined) continue;
         if (typeof entry === "string") total += entry.length * 2;
         else if (typeof entry === "number" || typeof entry === "boolean") total += 8;
-        else if (typeof entry === "object" && depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
-          stack.push({ kind: "enter", value: entry, depth: depth + 1 });
+        else if (typeof entry === "object") {
+          if (depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
+            stack.push({ kind: "enter", value: entry, depth: depth + 1 });
+          } else {
+            total += DEPTH_TRUNCATION_PENALTY_BYTES;
+          }
         }
       }
     } else {
@@ -93,13 +105,34 @@ function unknownPayloadBytes(root: unknown): number {
         if (v === null || v === undefined) continue;
         if (typeof v === "string") total += v.length * 2;
         else if (typeof v === "number" || typeof v === "boolean") total += 8;
-        else if (typeof v === "object" && depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
-          stack.push({ kind: "enter", value: v, depth: depth + 1 });
+        else if (typeof v === "object") {
+          if (depth < MAX_UNKNOWN_PAYLOAD_DEPTH) {
+            stack.push({ kind: "enter", value: v, depth: depth + 1 });
+          } else {
+            total += DEPTH_TRUNCATION_PENALTY_BYTES;
+          }
         }
       }
     }
   }
   return total;
+}
+
+/**
+ * Estimates in-memory JS footprint of one `assistant_message.precompiledUi` entry (S3):
+ * - Validated entries reuse `@suco/shared`'s structural `estimateCompiledUiBlockBytes` (unbounded by 32-level
+ *   generic traversal and immune to spoofed wire `estimatedBytes`) plus `searchText` / `fallbackText` + `reason`.
+ * - Unvalidated/unknown entries fall back to bounded traversal with a conservative depth-truncation penalty.
+ */
+function estimatePrecompiledUiEntryBytes(entry: unknown): number {
+  if (isValidPrecompiledUiEntry(entry)) {
+    const base = PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES + stringBytes(entry.rawHash);
+    if (entry.result.ok) {
+      return base + estimateCompiledUiBlockBytes(entry.result.doc) + stringBytes(entry.result.searchText);
+    }
+    return base + 128 + stringBytes(entry.result.reason) + stringBytes(entry.result.fallbackText);
+  }
+  return PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES + unknownPayloadBytes(entry);
 }
 
 export function estimateItemBytes(item: Item): number {
@@ -122,6 +155,11 @@ export function estimateItemBytes(item: Item): number {
       if (item.blocks && item.blocks.length > 0) {
         for (const block of item.blocks) {
           bytes += 96 + stringBytes(block.type) + stringBytes(block.fallbackText) + unknownPayloadBytes(block.payload);
+        }
+      }
+      if (item.precompiledUi && item.precompiledUi.length > 0) {
+        for (const entry of item.precompiledUi) {
+          bytes += estimatePrecompiledUiEntryBytes(entry);
         }
       }
       break;

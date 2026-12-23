@@ -5,23 +5,27 @@ import {
   type ContentBlockEnvelope,
   type Item,
   type ModelSelection,
+  type PrecompiledUiEntry,
   resourceName,
   shownText,
   type Turn,
   type TurnChecklist,
   UI_BLOCK_FENCE_LANGUAGE,
+  UI_BLOCK_TYPE,
+  UI_BLOCK_VERSION,
 } from "@suco/protocol/client";
 import {
   type MarkdownFenceSegment,
   projectAssistantSearchText,
   scanMarkdownFences,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  type UiBlockCompileResult,
 } from "@suco/shared";
 import type { ConversationRow, EpisodeDelegation, EpisodeStep } from "./conversation.ts";
 import { tr, trPlural } from "./i18n.ts";
 import { requestSearchableText } from "./requestSpecs.ts";
 import { displayCommand, toolLabel } from "./toolDisplay.ts";
-import { compileUiBlockCached } from "./uiBlockRuntime.ts";
+import { compileUiBlockCached, resolvePrecompiledUiResult } from "./uiBlockRuntime.ts";
 
 export { scanMarkdownFences, type MarkdownFenceSegment as MarkdownSegment };
 
@@ -391,11 +395,39 @@ function visibleAssistantText(
   visibility: FindVisibility,
   blocks?: readonly ContentBlockEnvelope[],
   streaming = false,
+  precompiledUi?: readonly PrecompiledUiEntry[],
 ): string {
+  const hasPrecompiled = !streaming && precompiledUi !== undefined && precompiledUi.length > 0;
+  let fenceIndex = 0;
+  const eligibleBlockIndices: number[] = [];
+  if (hasPrecompiled && blocks && blocks.length > 0) {
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i]!;
+      if (b.type === UI_BLOCK_TYPE && b.version === UI_BLOCK_VERSION) {
+        eligibleBlockIndices.push(i);
+      }
+    }
+  }
+  let blockCursor = 0;
+
+  const compile = hasPrecompiled
+    ? (input: string | unknown): UiBlockCompileResult => {
+        if (typeof input === "string") {
+          const idx = fenceIndex++;
+          return resolvePrecompiledUiResult(precompiledUi, "fence", idx, input) ?? compileUiBlockCached(input);
+        }
+        const blockIdx = eligibleBlockIndices[blockCursor++];
+        if (blockIdx !== undefined && blocks && blocks[blockIdx] === input) {
+          return resolvePrecompiledUiResult(precompiledUi, "block", blockIdx, input) ?? compileUiBlockCached(input);
+        }
+        return compileUiBlockCached(input);
+      }
+    : compileUiBlockCached;
+
   return projectAssistantSearchText(text, blocks, {
     maxNativeBlocks: UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
     streaming,
-    compile: compileUiBlockCached,
+    compile,
     ...(!streaming
       ? {
           formatNonUiCodeFence: (code: string, language: string) =>
@@ -430,7 +462,14 @@ function checklistVisibleText(checklist: TurnChecklist): string {
 function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string {
   switch (step.kind) {
     case "commentary":
-      return visibleAssistantText(step.item.text, step.item.id, visibility, step.item.blocks);
+      return visibleAssistantText(
+        step.item.text,
+        step.item.id,
+        visibility,
+        step.item.blocks,
+        false,
+        step.item.precompiledUi,
+      );
     case "reasoning":
       return reasoningVisibleText(step.item.id, step.item.text, false, visibility);
     case "live_reasoning":
@@ -509,7 +548,7 @@ export const ROW_SPECS = {
           ...item.resources.map(resourceName),
         ].join(" ");
       }
-      return visibleAssistantText(item.text, item.id, visibility, item.blocks);
+      return visibleAssistantText(item.text, item.id, visibility, item.blocks, false, item.precompiledUi);
     },
     prefetchMarkdown(row) {
       return row.item.kind === "assistant_message" && row.item.text.length > 0 ? row.item.text : null;

@@ -13,8 +13,10 @@ import {
   taskElapsedMs,
   taskErrorProvider,
   taskSummaryBinding,
+  taskSummaryOwner,
   taskSelection,
 } from "./delegations.ts";
+import { createUiBlockStateStore, uiBlockStateKey } from "./uiBlockRuntime.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
 
@@ -397,4 +399,25 @@ test("taskErrorProvider prefers failed result turn provider, then live child thr
   assert.equal(taskErrorProvider(t, "codex", "antigravity"), "antigravity");
   assert.equal(taskErrorProvider(t, "antigravity", undefined), "antigravity");
   assert.equal(taskErrorProvider(t, undefined, undefined), "codex");
+});
+
+test("Stage 1.2b (S2): taskSummaryOwner isolates delegation summary UI block state per task & generation under requesterThreadId", () => {
+  const t1g1 = task(1, "req-1", "wave", { generation: 1 });
+  const t1g2 = task(1, "req-1", "wave", { generation: 2 });
+  const t2g1 = task(2, "req-1", "wave", { generation: 1 });
+
+  const k1 = uiBlockStateKey(t1g1.requesterThreadId, taskSummaryOwner(t1g1), "fence", 0);
+  const k2 = uiBlockStateKey(t1g2.requesterThreadId, taskSummaryOwner(t1g2), "fence", 0);
+  const k3 = uiBlockStateKey(t2g1.requesterThreadId, taskSummaryOwner(t2g1), "fence", 0);
+  assert.ok(k1 && k2 && k3);
+  assert.notEqual(k1, k2);
+  assert.notEqual(k1, k3);
+
+  const store = createUiBlockStateStore(8);
+  store.set(k1, { tab: "a" }, new Set(["tab"]));
+  store.set(k2, { tab: "b" }, new Set(["tab"]));
+  store.set(k3, { tab: "c" }, new Set(["tab"]));
+  assert.equal(store.size(), 3);
+  assert.equal(store.deleteThread("req-1"), 3);
+  assert.equal(store.size(), 0);
 });

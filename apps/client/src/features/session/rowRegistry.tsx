@@ -2,7 +2,7 @@
 // to its Layer 4 row renderer while preserving NSH `<List>` in-place cell recycling (`keepWhile`) and
 // wrapping every row in an isolated `<ErrorBoundary>` that auto-resets on `row.key` / `cellKind` change.
 import { computed, effect, ErrorBoundary, type JSX, reduceMotion, Text, untracked, View } from "nsh";
-import type { ContentBlockEnvelope, ModelSelection, Turn } from "@suco/protocol/client";
+import type { ContentBlockEnvelope, ModelSelection, PrecompiledUiEntry, Turn } from "@suco/protocol/client";
 import { Button, Icon, ProviderIcon, RADIUS, ShimmerText, ThinkingOrb } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
@@ -38,6 +38,7 @@ type AssistantRowData = {
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
+  precompiledUi?: readonly PrecompiledUiEntry[];
   streaming: boolean;
   commentary: boolean;
   end?: Turn;
@@ -54,6 +55,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       threadId: row.live.threadId,
       text: row.live.text,
       blocks: undefined,
+      precompiledUi: undefined,
       streaming: true,
       commentary: row.live.phase === "commentary",
       end: undefined,
@@ -65,6 +67,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       threadId: row.item.threadId,
       text: row.item.text,
       blocks: row.item.blocks,
+      precompiledUi: row.item.precompiledUi,
       streaming: false,
       commentary: row.commentary === true,
       end: row.end,
@@ -234,6 +237,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         threadId={a().threadId}
         text={a().text}
         blocks={a().blocks}
+        precompiledUi={a().precompiledUi}
         streaming={a().streaming}
         commentary={a().commentary}
         end={a().end}

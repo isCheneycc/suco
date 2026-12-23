@@ -9,6 +9,7 @@ import {
   type TextViewMenuItem,
   type TextViewRange,
 } from "nsh/base";
+import type { PrecompiledUiEntry } from "@suco/protocol/client";
 import { RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
@@ -174,8 +175,12 @@ const external = (url: string) => pressLink(url, null);
 
 export interface MarkdownProps extends MarkdownContext {
   owner?: string;
+  /** Host conversation thread owning ephemeral UI block / code-fold state when distinct from file-resolution `threadId`. */
+  stateThreadId?: string;
   inCard?: boolean;
   folder?: string | null;
+  /** Transient Host-precompiled UI entries for this message (consumed once finalized). */
+  precompiledUi?: readonly PrecompiledUiEntry[];
   /** Active ⌘F query (passed only when find is open AND this row matched, so closed find has zero overhead). */
   searchQuery?: string | null;
   /** True when this row is the currently focused ⌘F match. */
@@ -246,14 +251,17 @@ export function Markdown(props: MarkdownProps) {
 
   // M4/M5: single live reactive context object — custom/fence renderers read accessors on demand,
   // preventing stale turn/workspace leakage on `<TextView>` reuse and enabling reactive streaming closure.
+  const stateThreadId = () => props.stateThreadId ?? props.previewThreadId ?? props.threadId;
   const nodeContext: MarkdownNodeContext = {
     folder,
     threadId: () => props.threadId,
+    stateThreadId,
     owner: () => props.owner,
     inCard: () => props.inCard === true,
     streaming: () => props.streaming === true,
     sourceText: () => props.text,
     assetContext: context,
+    precompiledUi: () => (props.streaming === true ? undefined : props.precompiledUi),
     external,
     claimOccurrenceIndex,
   };
@@ -308,7 +316,7 @@ export function Markdown(props: MarkdownProps) {
           codeBlockActions={CODE_ACTIONS}
           renderCodeBlock={(block) =>
             renderMarkdownCodeBlock(block, nodeContext) ?? (
-              <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={props.threadId} />
+              <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={stateThreadId()} />
             )
           }
           class={`text-foreground ${readingFont()}`}

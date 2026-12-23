@@ -5,6 +5,11 @@ import type { ProviderId, Task } from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
 
+/** Stable per-generation owner identity for a delegation block's summary Markdown and embedded UI blocks (S2). */
+export function taskSummaryOwner(task: Pick<Task, "id" | "generation">): string {
+  return `delegation:${task.id}:${task.generation}`;
+}
+
 /** Mirror bindWorkspace even after the child thread is deleted. A removed explicit
  * Worktree must never redirect a relative path into the project's default checkout. */
 export function taskSummaryBinding(state: OrchestrationState, task: Task) {

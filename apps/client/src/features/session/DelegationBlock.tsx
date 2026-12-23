@@ -18,7 +18,13 @@ import {
 } from "../../components/index.ts";
 import { conversations, prefetchConversation } from "../../stores/conversations.ts";
 import { speedIconFor } from "./SpeedControl.tsx";
-import { childWasMade, taskElapsedMs, taskErrorProvider, taskSummaryBinding } from "../../stores/delegations.ts";
+import {
+  childWasMade,
+  taskElapsedMs,
+  taskErrorProvider,
+  taskSummaryBinding,
+  taskSummaryOwner,
+} from "../../stores/delegations.ts";
 import { formatTurnError } from "../../stores/errors.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -233,6 +239,8 @@ export function DelegationBlock(props: { task: Task; superseded?: boolean }) {
                 <Markdown
                   text={summary()}
                   threadId={binding().threadId}
+                  stateThreadId={task().requesterThreadId}
+                  owner={taskSummaryOwner(task())}
                   turnId={binding().threadId ? (task().resultTurnId ?? undefined) : undefined}
                   previewThreadId={task().requesterThreadId}
                   recordedOnly={binding().recordedOnly}
