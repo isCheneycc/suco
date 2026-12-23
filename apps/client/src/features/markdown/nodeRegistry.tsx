@@ -53,6 +53,8 @@ export interface MarkdownNodeContext {
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
+  /** True when rendering a recorded-only summary whose original workspace/worktree is unavailable (M2). */
+  readonly recordedOnly?: () => boolean;
   /** Reactive Host-precompiled UI entries for the owning message (omitted while streaming). */
   readonly precompiledUi?: () => readonly PrecompiledUiEntry[] | undefined;
   readonly external?: (url: string) => void;

@@ -1,0 +1,360 @@
+// Hybrid native architecture/flowchart renderer for `UI_NODE_REGISTRY` (`flowchart`).
+// Draws smooth orthogonal edges, dashed back-edges, arrowheads, diamond silhouettes, and edge-label pills
+// on a bounded `<Canvas>` layer, overlaid with absolutely positioned native `<View>` + `<Text>` node cards
+// for crisp Retina typography and automatic light/dark theme fidelity.
+import {
+  Canvas,
+  type CanvasRenderingContext2D,
+  computed,
+  type JSX,
+  Scroll,
+  Text,
+  token,
+  View,
+  type ViewStyle,
+} from "nsh";
+import type { UiFlowchartNode, UiFlowNode, UiFlowNodeLayout, UiFlowNodeTone, UiFlowPoint } from "@suco/shared";
+import { RADIUS } from "../../../components/index.ts";
+import { uiText } from "../../../platform/fonts.ts";
+import { t } from "../../../platform/i18n.ts";
+import {
+  clampFlowchartCanvasSize,
+  clampFlowchartLabelBox,
+  clampFlowchartNodeRect,
+  clampFlowchartPoint,
+  computeFlowchartArrowTriangle,
+  cssColorToHex,
+  FLOWCHART_DEFAULT_ARROW_SIZE,
+  FLOWCHART_EDGE_LABEL_MAX_WIDTH,
+  hasDynamicFlowchartEdgeLabels,
+  hexWithAlpha,
+  trimPolylineForArrowhead,
+  truncateCanvasLabelText,
+} from "../../../stores/uiBlockRuntime.ts";
+import type { UiNodeRenderContext } from "./uiNodeContext.ts";
+import { resolveUiColor } from "./uiStyle.ts";
+
+const STATIC_EMPTY_SNAPSHOT = {
+  templates: new Map<string, string>(),
+  exprValues: new Map<string, never>(),
+};
+
+const NODE_TONE_CLASS: Record<UiFlowNodeTone, string> = {
+  neutral: "border-border bg-card",
+  info: "border-link/50 bg-link/10",
+  success: "border-success/50 bg-success/10",
+  warning: "border-warning/55 bg-warning/12",
+  error: "border-destructive/50 bg-destructive/10",
+  accent: "border-primary/55 bg-primary/12",
+};
+
+const NODE_SHAPE_CLASS: Record<UiFlowNode["shape"], string> = {
+  rect: RADIUS.sm,
+  rounded: RADIUS.lg,
+  pill: "rounded-full",
+  diamond: "",
+};
+
+const EDGE_CORNER_RADIUS = 8;
+const EDGE_LABEL_FONT = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
+const EDGE_LABEL_HEIGHT = 18;
+const EDGE_LABEL_PAD_X = 6;
+
+function resolveToneCanvasColors(
+  tone: UiFlowNodeTone,
+  cardBg: string,
+  borderColor: string,
+): { fill: string; stroke: string } {
+  let accent: string | null = null;
+  switch (tone) {
+    case "info":
+      accent = token("link");
+      break;
+    case "success":
+      accent = token("success");
+      break;
+    case "warning":
+      accent = token("warning");
+      break;
+    case "error":
+      accent = token("destructive");
+      break;
+    case "accent":
+      accent = token("primary");
+      break;
+    case "neutral":
+      return { fill: cardBg, stroke: borderColor };
+  }
+  const accentHex = cssColorToHex(accent);
+  return {
+    fill: accentHex !== null ? hexWithAlpha(accentHex, 0.14) : cardBg,
+    stroke: accentHex !== null ? hexWithAlpha(accentHex, 0.65) : accent,
+  };
+}
+
+function traceRoundedPolyline(cx: CanvasRenderingContext2D, points: readonly UiFlowPoint[]): void {
+  if (points.length < 2) return;
+  cx.beginPath();
+  cx.moveTo(points[0]!.x, points[0]!.y);
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1]!;
+    const curr = points[i]!;
+    const next = points[i + 1]!;
+    const len1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const len2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    const radius = Math.min(EDGE_CORNER_RADIUS, len1 / 2, len2 / 2);
+    if (radius >= 1.5) {
+      cx.arcTo(curr.x, curr.y, next.x, next.y, radius);
+    } else {
+      cx.lineTo(curr.x, curr.y);
+    }
+  }
+  const last = points[points.length - 1]!;
+  cx.lineTo(last.x, last.y);
+}
+
+interface PositionedFlowNode {
+  readonly node: UiFlowNode;
+  readonly layout: UiFlowNodeLayout;
+  readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+}
+
+function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContext }) {
+  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+  const stage = computed(() => clampFlowchartCanvasSize(props.node.layout.width, props.node.layout.height));
+  // S4: only subscribe `<Canvas draw>` to `ctx.snapshot()` when at least one edge label uses a `{{...}}` template.
+  const dynamicEdgeLabels = computed(() => hasDynamicFlowchartEdgeLabels(props.node.edges));
+
+  const positionedNodes = computed<readonly PositionedFlowNode[]>(() => {
+    const bounds = stage();
+    const byId = new Map<string, UiFlowNode>();
+    for (const n of props.node.nodes) byId.set(n.id, n);
+    const out: PositionedFlowNode[] = [];
+    for (const layoutNode of props.node.layout.nodes) {
+      const def = byId.get(layoutNode.id);
+      if (!def) continue;
+      out.push({
+        node: def,
+        layout: layoutNode,
+        rect: clampFlowchartNodeRect(layoutNode, bounds.width, bounds.height),
+      });
+    }
+    return out;
+  });
+
+  return (
+    <View
+      accessibilityLabel={title() || t("uiBlock.flowchartA11y")}
+      class={`w-full gap-2 ${RADIUS.lg} border border-border/80 bg-background/70 p-3`}
+    >
+      <If when={title() !== ""}>
+        <View selectable>
+          <Text class={`${uiText(13, 600, 18)} text-foreground`}>{title()}</Text>
+        </View>
+      </If>
+      <Scroll horizontal class="w-full">
+        <View
+          style={{
+            width: stage().width,
+            height: stage().height,
+            position: "relative",
+          }}
+        >
+          <Canvas
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 0,
+              width: stage().width,
+              height: stage().height,
+            }}
+            draw={(cx, size) => {
+              const bounds = clampFlowchartCanvasSize(size.width || stage().width, size.height || stage().height);
+              const borderColor = token("border");
+              const mutedFg = token("muted-foreground");
+              const cardBg = token("card");
+              const fgColor = token("foreground");
+              const mutedHex = cssColorToHex(mutedFg);
+              const forwardStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.85) : mutedFg;
+              const backStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.65) : mutedFg;
+
+              cx.clearRect(0, 0, size.width, size.height);
+
+              // Pass 1: draw crisp vector rhombus silhouettes underneath native text overlays for `diamond` nodes.
+              for (const item of positionedNodes()) {
+                if (item.node.shape !== "diamond") continue;
+                const { x, y, width: w, height: h } = item.rect;
+                const customColor = item.node.color
+                  ? resolveUiColor(item.node.color, STATIC_EMPTY_SNAPSHOT, false)
+                  : undefined;
+                const customHex = customColor ? cssColorToHex(customColor) : null;
+                const toneColors = customColor
+                  ? {
+                      fill: customHex !== null ? hexWithAlpha(customHex, 0.14) : cardBg,
+                      stroke: customHex ?? customColor,
+                    }
+                  : resolveToneCanvasColors(item.node.tone, cardBg, borderColor);
+
+                cx.beginPath();
+                cx.moveTo(x + w / 2, y);
+                cx.lineTo(x + w, y + h / 2);
+                cx.lineTo(x + w / 2, y + h);
+                cx.lineTo(x, y + h / 2);
+                cx.closePath();
+
+                cx.fillStyle = cardBg;
+                cx.fill();
+                if (toneColors.fill !== cardBg) {
+                  cx.fillStyle = toneColors.fill;
+                  cx.fill();
+                }
+                cx.strokeStyle = toneColors.stroke;
+                cx.lineWidth = 1.5;
+                cx.lineJoin = "round";
+                cx.setLineDash([]);
+                cx.stroke();
+              }
+
+              // Pass 2: draw orthogonal rounded polylines, solid arrowheads, and clamped edge-label pills.
+              for (const edgeLayout of props.node.layout.edges) {
+                const edgeDef = props.node.edges[edgeLayout.edgeIndex];
+                if (edgeLayout.points.length < 2) continue;
+
+                const clampedPoints = edgeLayout.points.map((pt) =>
+                  clampFlowchartPoint(pt, bounds.width, bounds.height),
+                );
+                const trimmedPoints = trimPolylineForArrowhead(clampedPoints, FLOWCHART_DEFAULT_ARROW_SIZE);
+                const strokeColor = edgeLayout.isBackEdge ? backStroke : forwardStroke;
+                const dashed = edgeDef?.dashed === true || edgeLayout.isBackEdge;
+
+                cx.strokeStyle = strokeColor;
+                cx.lineWidth = 1.5;
+                cx.lineCap = "round";
+                cx.lineJoin = "round";
+                cx.setLineDash(dashed ? [5, 4] : []);
+                traceRoundedPolyline(cx, trimmedPoints);
+                cx.stroke();
+
+                // Solid arrowhead triangle anchored at the true terminal endpoint.
+                const tip = clampedPoints[clampedPoints.length - 1]!;
+                const [v0, v1, v2] = computeFlowchartArrowTriangle(
+                  tip,
+                  edgeLayout.arrowDirection,
+                  FLOWCHART_DEFAULT_ARROW_SIZE,
+                  bounds,
+                );
+                cx.setLineDash([]);
+                cx.fillStyle = strokeColor;
+                cx.beginPath();
+                cx.moveTo(v0.x, v0.y);
+                cx.lineTo(v1.x, v1.y);
+                cx.lineTo(v2.x, v2.y);
+                cx.closePath();
+                cx.fill();
+
+                // Edge label pill strictly clamped inside canvas bounds with safe ellipsis truncation (S2).
+                const rawLabel = edgeDef?.label;
+                if (rawLabel && edgeLayout.labelPoint) {
+                  const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
+                  if (text !== "") {
+                    cx.font = EDGE_LABEL_FONT;
+                    const measure = (candidate: string) => cx.measureText(candidate).width;
+                    const desiredW = Math.min(
+                      FLOWCHART_EDGE_LABEL_MAX_WIDTH,
+                      Math.max(24, Math.ceil(measure(text)) + EDGE_LABEL_PAD_X * 2),
+                    );
+                    const anchor = clampFlowchartPoint(edgeLayout.labelPoint, bounds.width, bounds.height);
+                    const pill = clampFlowchartLabelBox(
+                      anchor,
+                      desiredW,
+                      EDGE_LABEL_HEIGHT,
+                      bounds.width,
+                      bounds.height,
+                      2,
+                      EDGE_LABEL_PAD_X,
+                    );
+                    if (pill.width > 0 && pill.height > 0) {
+                      const truncated = truncateCanvasLabelText(text, pill.textMaxWidth, measure);
+                      cx.beginPath();
+                      cx.roundRect(pill.x, pill.y, pill.width, pill.height, 4);
+                      cx.fillStyle = cardBg;
+                      cx.fill();
+                      cx.strokeStyle = borderColor;
+                      cx.lineWidth = 1;
+                      cx.stroke();
+
+                      if (truncated !== "") {
+                        cx.fillStyle = fgColor;
+                        cx.textAlign = "center";
+                        cx.textBaseline = "middle";
+                        cx.fillText(truncated, pill.centerX, pill.centerY + 0.5, pill.textMaxWidth);
+                      }
+                    }
+                  }
+                }
+              }
+            }}
+          />
+
+          <Each of={positionedNodes()} key={(item) => item.node.id}>
+            {(item) => {
+              const def = () => item().node;
+              const rect = () => item().rect;
+              const isDiamond = () => def().shape === "diamond";
+              const label = () => props.ctx.formatText(def().label);
+              const subtitle = () => (def().subtitle ? props.ctx.formatText(def().subtitle!) : "");
+              const customColor = computed(() =>
+                def().color ? resolveUiColor(def().color, STATIC_EMPTY_SNAPSHOT, false) : undefined,
+              );
+
+              const cardStyle = computed<ViewStyle>(() => {
+                const r = rect();
+                const base: ViewStyle = {
+                  position: "absolute",
+                  left: r.x,
+                  top: r.y,
+                  width: r.width,
+                  height: r.height,
+                };
+                const c = customColor();
+                if (!isDiamond() && c) {
+                  const hex = cssColorToHex(c);
+                  base.borderColor = hex ?? c;
+                  base.borderWidth = 1.5;
+                  if (hex !== null) {
+                    base.backgroundColor = hexWithAlpha(hex, 0.14);
+                  }
+                }
+                return base;
+              });
+
+              const cardClass = () => {
+                if (isDiamond()) {
+                  return "items-center justify-center px-5 py-1";
+                }
+                return `items-center justify-center border px-2.5 py-1 shadow-2xs ${NODE_SHAPE_CLASS[def().shape]} ${
+                  customColor() ? "bg-card" : NODE_TONE_CLASS[def().tone]
+                }`;
+              };
+
+              return (
+                <View selectable class={cardClass()} style={cardStyle()}>
+                  <Text class={`line-clamp-2 text-center ${uiText(12, 600, 15)} text-foreground`}>{label()}</Text>
+                  <If when={subtitle() !== ""}>
+                    <Text class={`line-clamp-1 text-center ${uiText(10.5, 400, 14)} text-muted-foreground`}>
+                      {subtitle()}
+                    </Text>
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+
+export function renderUiFlowchartNode(node: UiFlowchartNode, ctx: UiNodeRenderContext): JSX.Element {
+  return <UiFlowchartView node={node} ctx={ctx} />;
+}

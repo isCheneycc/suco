@@ -1,44 +1,88 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { compileUiBlock, precompileAssistantUiBlocks, type UiChartNode } from "@suco/shared";
+import {
+  compileUiBlock,
+  precompileAssistantUiBlocks,
+  type UiArcChartNode,
+  type UiButtonNode,
+  type UiFlowchartNode,
+  type UiProgressNode,
+  type UiSankeyChartNode,
+  type UiStyleOverride,
+  type UiTabularChartNode,
+  type UiTreemapChartNode,
+} from "@suco/shared";
 import { getMemoryGovernorSnapshot, notifyClear, notifyThreadDeleted } from "./memoryGovernor.ts";
 import {
+  applyUiButtonStateUpdates,
   buildPieColorScale,
+  buildSankeyPlotData,
   buildSinglePointPlotSpec,
+  buildTreemapPlotSpec,
   checkUiChartPlotable,
+  clampFlowchartCanvasSize,
+  clampFlowchartLabelBox,
+  clampFlowchartNodeRect,
+  clampFlowchartPoint,
   clampSliderBounds,
   clampSliderValue,
   compileUiBlockCached,
+  computeChildEffectiveOpacity,
+  computeFlowchartArrowTriangle,
+  computeRadarMetrics,
+  computeRadarSpokeLabels,
+  computeUiPercent,
   createInitialUiState,
   createUiBlockCache,
   createUiBlockStateStore,
+  cssColorToHex,
   deleteUiBlockState,
+  evaluateUiDisabled,
   evaluateUiRenderSnapshot,
   evaluateUiScope,
   evaluateUiVisible,
   filterChartData,
   filterCompatibleTouchedKeys,
   formatBoundedJsonPreview,
+  formatCompactChartNumber,
+  formatFileRefDisplay,
   formatSliderValue,
+  formatUiButtonSubmitMessage,
+  formatUiDefaultPercent,
   formatUiTableCell,
   formatUiText,
+  hasDynamicFlowchartEdgeLabels,
   hashUiBlockContent,
   hashUiBlockInput,
   hexWithAlpha,
+  isInteractiveOpacityAllowed,
+  isLinearGradientColor,
   loadUiBlockState,
   loadUiBlockStateSnapshot,
   loadUiBlockTouchedKeys,
   readUiRenderedText,
   reconcileUiBlockState,
   reconcileUiBlockStateSnapshot,
+  resolveArcGaugeMetrics,
   resolveChartHeight,
   resolveChartSeriesColor,
   resolvePrecompiledUiResult,
+  resolveProgressPercent,
+  resolveSankeyLayoutParams,
+  resolveSankeyNodeFillClass,
+  resolveUiColorForClient,
+  resolveUiStyleProps,
   saveUiBlockState,
   snapSliderValue,
+  trimPolylineForArrowhead,
+  truncateCanvasLabelText,
   UI_CHART_DEFAULT_HEIGHT,
   UI_CHART_MAX_HEIGHT,
   UI_CHART_MIN_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_WIDTH,
+  UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
+  UI_INTERACTIVE_NODE_TYPES,
   uiBlockStateKey,
   updateUiStateKey,
 } from "./uiBlockRuntime.ts";
@@ -728,7 +772,7 @@ describe("Stage 1.2 + 1.2b unified renderSnapshot (M2/M3), Amdahl + HSL expressi
     const metric = doc.root.children[0]!;
     const callout = doc.root.children[1]!;
     const table = doc.root.children[2]!;
-    const chart = doc.root.children[3]! as UiChartNode;
+    const chart = doc.root.children[3]! as UiTabularChartNode;
     assert.equal(metric.type, "metric");
     assert.equal(callout.type, "callout");
     assert.equal(table.type, "table");
@@ -978,5 +1022,752 @@ describe("uiBlockRuntime state, slider (M12), chart plotability (M1/S2), pie sca
     assert.equal(formatUiTableCell(false), "false");
     assert.equal(formatUiTableCell(42.5), "42.5");
     assert.equal(formatUiTableCell("ok"), "ok");
+  });
+});
+
+describe("Stage 2.2: radioGroup/grid/box reconciliation, button batch updates, L2 style/color, extended charts, and flowchart geometry", () => {
+  test("reconcileUiBlockStateSnapshot validates radioGroup options and clamps sliders nested inside grid/box", () => {
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { plan: "pro", quality: 50 },
+      root: {
+        type: "grid",
+        columns: 2,
+        gap: "md",
+        children: [
+          {
+            type: "box",
+            style: { padding: "sm", radius: "md" },
+            children: [
+              {
+                type: "radioGroup",
+                stateKey: "plan",
+                direction: "vertical",
+                options: [
+                  { id: "starter", label: "Starter" },
+                  { id: "pro", label: "Pro", description: "Recommended" },
+                ],
+              },
+            ],
+          },
+          {
+            type: "slider",
+            stateKey: "quality",
+            label: "Quality",
+            min: 0,
+            max: 100,
+            step: 10,
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+
+    // Valid radioGroup selection is kept; slider is snapped to grid/box-nested constraint.
+    const validSnap = reconcileUiBlockStateSnapshot(
+      { plan: "starter", quality: 73 },
+      compiled.doc,
+      new Set(["plan", "quality"]),
+    );
+    assert.deepEqual(validSnap.state, { plan: "starter", quality: 70 });
+    assert.deepEqual([...validSnap.touched].toSorted(), ["plan", "quality"]);
+
+    // Removed radioGroup option falls back to initialState ("pro") and clears stale touched key.
+    const staleSnap = reconcileUiBlockStateSnapshot(
+      { plan: "enterprise", quality: 140 },
+      compiled.doc,
+      new Set(["plan", "quality"]),
+    );
+    assert.deepEqual(staleSnap.state, { plan: "pro", quality: 100 });
+    assert.equal(staleSnap.touched.has("plan"), false);
+    assert.equal(staleSnap.touched.has("quality"), true);
+  });
+
+  test("applyUiButtonStateUpdates clamps sliders, validates options, skips unchanged/invalid keys, and updates touched strictly for changed keys", () => {
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { ratio: 40, mode: "fast", locked: false },
+      computed: { doubled: "ratio * 2" },
+      root: {
+        type: "stack",
+        children: [
+          { type: "slider", stateKey: "ratio", label: "Ratio", min: 0, max: 100, step: 5 },
+          {
+            type: "radioGroup",
+            stateKey: "mode",
+            options: [
+              { id: "fast", label: "Fast" },
+              { id: "safe", label: "Safe" },
+            ],
+          },
+          {
+            type: "button",
+            label: "Boost",
+            variant: "primary",
+            disabledWhen: { expr: "locked" },
+            action: {
+              kind: "set_state",
+              updates: {
+                ratio: { expr: "ratio + 80" }, // 40 + 80 = 120 -> clamped to 100
+                mode: "safe",
+              },
+            },
+          },
+          {
+            type: "button",
+            label: "Invalid Option",
+            variant: "secondary",
+            action: {
+              kind: "set_state",
+              updates: {
+                mode: "nonexistent", // rejected by radioGroup domain
+                ratio: 40, // unchanged
+              },
+            },
+          },
+          {
+            type: "button",
+            label: "Confirm",
+            variant: "primary",
+            action: {
+              kind: "submit",
+              actionId: "confirm_plan",
+              message: "Apply {{mode}} mode at {{ratio}}%",
+              payloadKeys: ["mode", "ratio", "doubled"],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.doc.root.type, "stack");
+
+    const boostBtn = compiled.doc.root.children[2] as UiButtonNode;
+    const invalidBtn = compiled.doc.root.children[3] as UiButtonNode;
+    const submitBtn = compiled.doc.root.children[4] as UiButtonNode;
+
+    const initialState = createInitialUiState(compiled.doc);
+    const initialTouched = new Set<string>();
+
+    // Disabled condition reads snapshot accurately.
+    const snapUnlocked = evaluateUiRenderSnapshot(compiled.doc, initialState);
+    assert.equal(evaluateUiDisabled(boostBtn.disabledWhen, snapUnlocked), false);
+    assert.equal(evaluateUiDisabled(undefined, snapUnlocked), false);
+    const snapLocked = evaluateUiRenderSnapshot(compiled.doc, { ...initialState, locked: true });
+    assert.equal(evaluateUiDisabled(boostBtn.disabledWhen, snapLocked), true);
+
+    // Boost action clamps ratio to 100 and switches mode to "safe", marking both touched.
+    const res1 = applyUiButtonStateUpdates(compiled.doc, initialState, initialTouched, boostBtn.action);
+    assert.deepEqual(res1.state, { ratio: 100, mode: "safe", locked: false });
+    assert.deepEqual([...res1.changedKeys].toSorted(), ["mode", "ratio"]);
+    assert.deepEqual([...res1.touched].toSorted(), ["mode", "ratio"]);
+
+    // Applying Boost again produces 0 changed keys and keeps exact state reference.
+    const resRepeat = applyUiButtonStateUpdates(compiled.doc, res1.state, res1.touched, boostBtn.action);
+    assert.strictEqual(resRepeat.state, res1.state);
+    assert.deepEqual(resRepeat.changedKeys, []);
+
+    // Invalid radioGroup option and unchanged ratio leave state & touched untouched.
+    const resInvalid = applyUiButtonStateUpdates(compiled.doc, initialState, initialTouched, invalidBtn.action);
+    assert.strictEqual(resInvalid.state, initialState);
+    assert.deepEqual(resInvalid.changedKeys, []);
+    assert.equal(resInvalid.touched.size, 0);
+
+    // Submit action does not mutate state and formats structured payload cleanly.
+    const resSubmit = applyUiButtonStateUpdates(compiled.doc, res1.state, res1.touched, submitBtn.action);
+    assert.strictEqual(resSubmit.state, res1.state);
+    assert.deepEqual(resSubmit.changedKeys, []);
+    assert.equal(submitBtn.action.kind, "submit");
+    const snapAfter = evaluateUiRenderSnapshot(compiled.doc, res1.state);
+    const formatted = formatUiButtonSubmitMessage(submitBtn.action, snapAfter, res1.state);
+    assert.equal(formatted, "Apply safe mode at 100%\n\n- mode: safe\n- ratio: 100\n- doubled: 200");
+  });
+
+  test("resolveUiColorForClient and resolveUiStyleProps safely map tokens, gradients, expressions, and drop unsafe/out-of-range styles", () => {
+    const tokens: Record<string, string> = {
+      primary: "#e76b35",
+      "chart-1": "#ff9361",
+      "chart-2": "#2997ff",
+      border: "#353535",
+      foreground: "#dcdcdc",
+      badToken: "red; background: url(evil)",
+    };
+    const resolveToken = (key: string) => (Object.hasOwn(tokens, key) ? tokens[key] : undefined);
+
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { hue: 210 },
+      computed: { swatch: "hsl(hue, 75, 52)" },
+      root: {
+        type: "box",
+        style: {
+          background: { expr: "swatch" },
+          borderColor: "border",
+          borderWidth: 1,
+          radius: "lg",
+          padding: "md",
+          opacity: 0.9,
+          width: 240,
+          height: 80,
+          minHeight: 40,
+          align: "center",
+          justify: "between",
+          color: "foreground",
+        },
+        children: [],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.doc.root.type, "box");
+
+    const snap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
+    const resolved = resolveUiStyleProps(compiled.doc.root.style, snap, resolveToken);
+    assert.equal(resolved.hasViewStyle, true);
+    assert.equal(resolved.hasTextStyle, true);
+    assert.equal(resolved.view.backgroundColor, "hsl(210, 75%, 52%)");
+    assert.equal(resolved.view.backgroundImage, undefined);
+    assert.equal(resolved.view.borderColor, "#353535");
+    assert.equal(resolved.view.borderWidth, 1);
+    assert.equal(resolved.view.borderRadius, 8);
+    assert.equal(resolved.view.padding, 12);
+    assert.equal(resolved.view.opacity, 0.9);
+    assert.equal(resolved.view.width, 240);
+    assert.equal(resolved.view.height, 80);
+    assert.equal(resolved.view.minHeight, 40);
+    assert.equal(resolved.view.alignItems, "center");
+    assert.equal(resolved.view.justifyContent, "space-between");
+    assert.equal(resolved.text.color, "#dcdcdc");
+
+    // Gradients map exclusively to backgroundImage and resolve theme token stops.
+    const gradResolved = resolveUiStyleProps(
+      {
+        background: "linear-gradient(135deg, chart-1 0%, chart-2 100%)",
+        color: "linear-gradient(90deg, #fff, #000)", // disallowed on color!
+      },
+      snap,
+      resolveToken,
+    );
+    assert.equal(gradResolved.view.backgroundColor, undefined);
+    assert.equal(gradResolved.view.backgroundImage, "linear-gradient(135deg, #ff9361 0%, #2997ff 100%)");
+    assert.equal(isLinearGradientColor(gradResolved.view.backgroundImage), true);
+    assert.equal(gradResolved.text.color, undefined);
+    assert.equal(gradResolved.hasTextStyle, false);
+
+    // Gradient with an unresolvable token stop fails closed to undefined.
+    assert.equal(
+      resolveUiColorForClient("linear-gradient(to right, primary, chart-6)", snap, resolveToken, true),
+      undefined,
+    );
+
+    // Out-of-bounds, malformed, and arbitrary CSS fields are silently ignored.
+    const hostile = {
+      background: "url(https://evil.example/x.png)",
+      borderColor: "rgb(999, 0, 0)",
+      borderWidth: 5,
+      radius: "massive",
+      padding: "huge",
+      opacity: 1.5,
+      width: 5000,
+      height: 0,
+      minHeight: -10,
+      align: "baseline",
+      justify: "around",
+      position: "fixed",
+      zIndex: 99999,
+      filter: "blur(99px)",
+    } as unknown as UiStyleOverride;
+    const hostileResolved = resolveUiStyleProps(hostile, snap, resolveToken);
+    assert.equal(hostileResolved.hasViewStyle, false);
+    assert.equal(hostileResolved.hasTextStyle, false);
+    assert.deepEqual(hostileResolved.view, {});
+    assert.deepEqual(hostileResolved.text, {});
+  });
+
+  test("progress, arc gauge, sankey, treemap, radar, and fileRef pure helpers handle dynamic expressions and edge cases", () => {
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { done: 3, total: 4 },
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "progress",
+            label: "Tasks",
+            value: { expr: "done" },
+            max: 4,
+            tone: "positive",
+          },
+          {
+            type: "chart",
+            kind: "arc",
+            title: "Completion",
+            value: { expr: "done * 25" },
+            max: 100,
+            valueLabel: "{{done}}/4",
+          },
+          {
+            type: "chart",
+            kind: "sankey",
+            title: "Flow",
+            nodes: [
+              { id: "in", label: "Input ({{done}})" },
+              { id: "mid", label: "Engine", color: "chart-2" },
+              { id: "out", label: "Output" },
+            ],
+            links: [
+              { source: "in", target: "mid", value: 120 },
+              { source: "mid", target: "out", value: 90 },
+            ],
+          },
+          {
+            type: "chart",
+            kind: "treemap",
+            title: "Bundle Size",
+            items: [
+              { id: "app", label: "App", color: "chart-3" },
+              { id: "ui", label: "UI", parent: "app", value: 45 },
+              { id: "store", label: "Store", parent: "app", value: 25 },
+              { id: "vendor", label: "Vendor", value: 80 },
+            ],
+          },
+          {
+            type: "chart",
+            kind: "radar",
+            title: "Profile",
+            xKey: "axis",
+            series: [{ key: "score", label: "Score" }],
+            data: [
+              { axis: "Speed", score: 85 },
+              { axis: "Safety", score: 95 },
+              { axis: "Memory", score: 80 },
+              { axis: "DX", score: 90 },
+            ],
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.doc.root.type, "stack");
+
+    const snap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
+    const progressNode = compiled.doc.root.children[0] as UiProgressNode;
+    const arcNode = compiled.doc.root.children[1] as UiArcChartNode;
+    const sankeyNode = compiled.doc.root.children[2] as UiSankeyChartNode;
+    const treemapNode = compiled.doc.root.children[3] as UiTreemapChartNode;
+    const radarNode = compiled.doc.root.children[4] as UiTabularChartNode;
+
+    // Progress percentage (clamped 0..100).
+    assert.equal(resolveProgressPercent(progressNode.value, progressNode.max, snap), 75);
+    assert.equal(resolveProgressPercent(150, 100, snap), 100);
+    assert.equal(resolveProgressPercent(-10, 100, snap), 0);
+    assert.equal(resolveProgressPercent(10, 0, snap), 0);
+
+    // Arc plotability & angle metrics.
+    const arcPlotable = checkUiChartPlotable(arcNode, undefined, snap);
+    assert.equal(arcPlotable.plotable, true);
+    if (arcPlotable.plotable) {
+      const m = resolveArcGaugeMetrics(arcPlotable.arcValue!, arcPlotable.arcMax!);
+      assert.equal(m.ratio, 0.75);
+      assert.equal(m.percent, 75);
+      assert.ok(Math.abs(m.endAngle - Math.PI * 1.5) < 1e-9);
+    }
+    assert.deepEqual(resolveArcGaugeMetrics(500, 100), {
+      ratio: 1,
+      endAngle: Math.PI * 2,
+      percent: 100,
+      defaultLabel: "100%",
+    });
+    assert.deepEqual(resolveArcGaugeMetrics(-5, 100), {
+      ratio: 0,
+      endAngle: 0,
+      percent: 0,
+      defaultLabel: "0%",
+    });
+
+    // Sankey plot data mapping & throughput calculation.
+    assert.deepEqual(checkUiChartPlotable(sankeyNode), { plotable: true });
+    const sankeyData = buildSankeyPlotData(sankeyNode, (raw) => readUiRenderedText(snap, raw));
+    assert.equal(sankeyData.nodes.length, 3);
+    assert.equal(sankeyData.nodes[0]!.displayLabel, "Input (3)");
+    assert.equal(sankeyData.nodes[0]!.outflow, 120);
+    assert.equal(sankeyData.nodes[1]!.inflow, 120);
+    assert.equal(sankeyData.nodes[1]!.outflow, 90);
+    assert.equal(sankeyData.nodes[1]!.throughput, 120);
+    assert.deepEqual(sankeyData.links, [
+      { source: 0, target: 1, value: 120 },
+      { source: 1, target: 2, value: 90 },
+    ]);
+
+    // Treemap hierarchical color inheritance & token resolution.
+    assert.deepEqual(checkUiChartPlotable(treemapNode), { plotable: true });
+    const treemapSpec = buildTreemapPlotSpec(
+      treemapNode.items,
+      (raw) => raw,
+      ["#111111", "#222222"],
+      (key) => (key === "chart-3" ? "#59b5ac" : undefined),
+    );
+    assert.equal(treemapSpec.hasGroups, true);
+    assert.deepEqual(treemapSpec.domain, ["app", "ui", "store", "vendor"]);
+    assert.deepEqual(treemapSpec.range, ["#59b5ac", "#59b5ac", "#59b5ac", "#222222"]);
+    assert.equal(treemapSpec.data[0]!.isGroup, true);
+    assert.equal(treemapSpec.data[1]!.parentLabel, "App");
+
+    // Radar metrics & 12-o'clock clockwise spoke labels.
+    assert.deepEqual(checkUiChartPlotable(radarNode, radarNode.data), { plotable: true });
+    const rMetrics = computeRadarMetrics(radarNode.series, radarNode.data);
+    assert.equal(rMetrics.domainMax, 95);
+    assert.deepEqual(rMetrics.rings, [23.75, 47.5, 71.25, 95]);
+    const spokes = computeRadarSpokeLabels(["Top", "Right", "Bottom", "Left"], 100, 100, 50);
+    assert.equal(spokes.length, 4);
+    assert.deepEqual(spokes[0], { index: 0, text: "Top", x: 100, y: 50, align: "center" });
+    assert.deepEqual(spokes[1], { index: 1, text: "Right", x: 150, y: 100, align: "left" });
+    assert.deepEqual(spokes[2], { index: 2, text: "Bottom", x: 100, y: 150, align: "center" });
+    assert.deepEqual(spokes[3], { index: 3, text: "Left", x: 50, y: 100, align: "right" });
+
+    // Compact number formatter (zero Intl).
+    assert.equal(formatCompactChartNumber(42), "42");
+    assert.equal(formatCompactChartNumber(12500), "12.5k");
+    assert.equal(formatCompactChartNumber(2_400_000), "2.4M");
+    assert.equal(formatCompactChartNumber(1_500_000_000), "1.5B");
+
+    // FileRef display formatting.
+    assert.deepEqual(formatFileRefDisplay("src/index.ts", undefined, 12, 28), {
+      title: "src/index.ts",
+      lineSuffix: ":12-28",
+    });
+    assert.deepEqual(formatFileRefDisplay("src/index.ts", "Entry", 42), {
+      title: "Entry",
+      lineSuffix: ":42",
+      subPath: "src/index.ts",
+    });
+    assert.deepEqual(formatFileRefDisplay("src/index.ts", "index.ts:42", 42), {
+      title: "index.ts:42",
+      lineSuffix: "",
+      subPath: "src/index.ts",
+    });
+  });
+
+  test("flowchart geometry helpers compute exact arrowheads for all 4 directions, trim polylines, and clamp canvas/node/label bounds", () => {
+    // Canvas size clamping inside [1, 1120] x [1, 760].
+    assert.deepEqual(clampFlowchartCanvasSize(400, 300), { width: 400, height: 300 });
+    assert.deepEqual(clampFlowchartCanvasSize(5000, 3000), {
+      width: UI_FLOWCHART_MAX_CANVAS_WIDTH,
+      height: UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+    });
+    assert.deepEqual(clampFlowchartCanvasSize(Number.NaN, -10), { width: 120, height: 80 });
+
+    // Point and node rectangle clamping.
+    assert.deepEqual(clampFlowchartPoint({ x: -20, y: 900 }, 400, 300), { x: 0, y: 300 });
+    assert.deepEqual(clampFlowchartNodeRect({ x: 380, y: 270, width: 120, height: 60 }, 400, 300), {
+      x: 380,
+      y: 270,
+      width: 20,
+      height: 30,
+    });
+
+    // Arrowhead triangles for all 4 directions.
+    const down = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "down", 10);
+    assert.deepEqual(down, [
+      { x: 100, y: 80 },
+      { x: 94.8, y: 70 },
+      { x: 105.2, y: 70 },
+    ]);
+
+    const up = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "up", 10);
+    assert.deepEqual(up, [
+      { x: 100, y: 80 },
+      { x: 94.8, y: 90 },
+      { x: 105.2, y: 90 },
+    ]);
+
+    const right = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "right", 10);
+    assert.deepEqual(right, [
+      { x: 100, y: 80 },
+      { x: 90, y: 74.8 },
+      { x: 90, y: 85.2 },
+    ]);
+
+    const left = computeFlowchartArrowTriangle({ x: 100, y: 80 }, "left", 10);
+    assert.deepEqual(left, [
+      { x: 100, y: 80 },
+      { x: 110, y: 74.8 },
+      { x: 110, y: 85.2 },
+    ]);
+
+    // Clamped arrowhead near canvas boundary stays inside bounds.
+    const clampedArrow = computeFlowchartArrowTriangle({ x: 2, y: 2 }, "down", 10, { width: 100, height: 100 });
+    for (const pt of clampedArrow) {
+      assert.ok(pt.x >= 0 && pt.x <= 100 && pt.y >= 0 && pt.y <= 100);
+    }
+
+    // Polyline trim pulls back only the final endpoint along its incoming vector.
+    const trimmedDown = trimPolylineForArrowhead(
+      [
+        { x: 50, y: 10 },
+        { x: 50, y: 60 },
+      ],
+      8,
+    );
+    assert.equal(trimmedDown.length, 2);
+    assert.deepEqual(trimmedDown[0], { x: 50, y: 10 });
+    assert.equal(trimmedDown[1]!.x, 50);
+    assert.ok(trimmedDown[1]!.y < 60 && trimmedDown[1]!.y > 50);
+
+    // Label pill clamping near top-left & bottom-right corners.
+    const topLeftPill = clampFlowchartLabelBox({ x: 0, y: 0 }, 60, 18, 200, 120, 2);
+    assert.equal(topLeftPill.x, 2);
+    assert.equal(topLeftPill.y, 2);
+    const bottomRightPill = clampFlowchartLabelBox({ x: 200, y: 120 }, 60, 18, 200, 120, 2);
+    assert.equal(bottomRightPill.x, 138);
+    assert.equal(bottomRightPill.y, 100);
+
+    // End-to-end compile + precompile verification of a cyclic flowchart node.
+    const flowBlock = JSON.stringify({
+      version: 1,
+      root: {
+        type: "flowchart",
+        title: "Retry Pipeline",
+        direction: "LR",
+        nodes: [
+          { id: "start", label: "Start", shape: "pill", tone: "info" },
+          { id: "check", label: "Valid?", shape: "diamond", tone: "warning" },
+          { id: "done", label: "Done", shape: "rounded", tone: "success" },
+        ],
+        edges: [
+          { from: "start", to: "check", label: "submit" },
+          { from: "check", to: "done", label: "yes" },
+          { from: "check", to: "start", label: "retry", dashed: true },
+        ],
+      },
+    });
+    const compiled = compileUiBlock(flowBlock);
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.doc.root.type, "flowchart");
+    const flowNode = compiled.doc.root as UiFlowchartNode;
+    assert.equal(flowNode.layout.nodes.length, 3);
+    assert.equal(flowNode.layout.edges.length, 3);
+    assert.equal(flowNode.layout.edges[2]!.isBackEdge, true);
+
+    const precompiled = precompileAssistantUiBlocks(`\`\`\`suco-ui\n${flowBlock}\n\`\`\``);
+    const resolved = resolvePrecompiledUiResult(precompiled, "fence", 0, flowBlock);
+    assert.ok(resolved && resolved.ok);
+    assert.equal(resolved.doc.root.type, "flowchart");
+  });
+});
+
+describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", () => {
+  test("M1: evaluateUiDisabled fails closed on null/missing/budget-exhausted snapshot conditions while evaluateUiVisible hides", () => {
+    const failedSnap = {
+      scope: {},
+      conditions: new Map<string, boolean | null>([
+        ["eval_err", null],
+        ["ok_false", false],
+        ["ok_true", true],
+      ]),
+    };
+
+    // Fail-closed: eval error (`null`) or missing expression disables buttons and hides visibleWhen nodes.
+    assert.equal(evaluateUiDisabled({ expr: "eval_err", ast: { type: "lit", value: false } }, failedSnap), true);
+    assert.equal(evaluateUiDisabled({ expr: "missing_expr", ast: { type: "lit", value: false } }, failedSnap), true);
+    assert.equal(evaluateUiVisible({ expr: "eval_err", ast: { type: "lit", value: true } }, failedSnap), false);
+    assert.equal(evaluateUiVisible({ expr: "missing_expr", ast: { type: "lit", value: true } }, failedSnap), false);
+
+    // Explicit booleans and unconditional defaults behave normally.
+    assert.equal(evaluateUiDisabled(undefined, failedSnap), false);
+    assert.equal(evaluateUiVisible(undefined, failedSnap), true);
+    assert.equal(evaluateUiDisabled({ expr: "ok_false", ast: { type: "lit", value: false } }, failedSnap), false);
+    assert.equal(evaluateUiDisabled({ expr: "ok_true", ast: { type: "lit", value: true } }, failedSnap), true);
+
+    // End-to-end budget exhaustion on a compiled button's disabledWhen -> snapshot stores null -> disabled=true.
+    const nums60 = `[${Array.from({ length: 60 }, (_, i) => i + 1).join(",")}]`;
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { ok: true },
+      computed: { arr: nums60 },
+      root: {
+        type: "stack",
+        children: [
+          ...Array.from({ length: 24 }, (_, idx) => ({
+            type: "text" as const,
+            content: `Item-${idx}`,
+            visibleWhen: { expr: `sum(arr, x => x + ${idx}) > 0` },
+          })),
+          {
+            type: "button",
+            label: "Danger",
+            variant: "destructive",
+            disabledWhen: { expr: "sum(arr, x => x + 99) < 0" },
+            action: { kind: "submit", actionId: "danger", message: "run" },
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    assert.equal(compiled.doc.root.type, "stack");
+    const exhaustedSnap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
+    assert.equal(exhaustedSnap.budgetExceeded, true);
+    const btn = compiled.doc.root.children[24] as UiButtonNode;
+    assert.equal(exhaustedSnap.conditions.get("sum(arr, x => x + 99) < 0"), null);
+    assert.equal(evaluateUiDisabled(btn.disabledWhen, exhaustedSnap), true);
+  });
+
+  test("M3: cumulative effectiveOpacity defense-in-depth covers all 7 interactive node types", () => {
+    assert.deepEqual([...UI_INTERACTIVE_NODE_TYPES].toSorted(), [
+      "button",
+      "choice",
+      "fileRef",
+      "radioGroup",
+      "slider",
+      "tabs",
+      "toggle",
+    ]);
+    assert.equal(UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY, 0.05);
+
+    const nestedLow = computeChildEffectiveOpacity(computeChildEffectiveOpacity(1, 0.2), 0.2);
+    assert.ok(Math.abs(nestedLow - 0.04) < 1e-12);
+    assert.equal(isInteractiveOpacityAllowed(nestedLow), false);
+    assert.equal(isInteractiveOpacityAllowed(0), false);
+    assert.equal(isInteractiveOpacityAllowed(Number.NaN), false);
+
+    const boundary = computeChildEffectiveOpacity(computeChildEffectiveOpacity(1, 0.2), 0.25);
+    assert.ok(Math.abs(boundary - 0.05) < 1e-12);
+    assert.equal(isInteractiveOpacityAllowed(boundary), true);
+    assert.equal(isInteractiveOpacityAllowed(1), true);
+  });
+
+  test("M4: resolveSankeyLayoutParams keeps ky > 0 for Astra 1->23 (220pt) and 13-same-col (120pt) samples and degrades impossible columns", () => {
+    // Astra sample 1: 1 source -> 23 sinks at explicit height 220pt (fixed nodePadding=10 used to produce ky=0).
+    const nodes23 = [
+      { id: "src", label: "Source" },
+      ...Array.from({ length: 23 }, (_, i) => ({ id: `t${i}`, label: `Sink ${i}` })),
+    ];
+    const links23 = Array.from({ length: 23 }, (_, i) => ({ source: "src", target: `t${i}`, value: 10 }));
+    const layout220 = resolveSankeyLayoutParams({ nodes: nodes23, links: links23, height: 220 });
+    assert.equal(layout220.plotable, true);
+    assert.equal(layout220.maxColNodes, 23);
+    assert.equal(layout220.height, 220);
+    assert.equal(layout220.nodePadding, 4);
+    assert.equal(layout220.availableNodeHeight, 132);
+    assert.ok(layout220.ky > 0 && Math.abs(layout220.ky - 132 / 230) < 1e-9);
+
+    // Same 1->23 graph with default height auto-raises height within UI_CHART_MAX_HEIGHT (480) for legibility.
+    const layoutDefault = resolveSankeyLayoutParams({ nodes: nodes23, links: links23 });
+    assert.equal(layoutDefault.plotable, true);
+    assert.ok(layoutDefault.height > 220 && layoutDefault.height <= UI_CHART_MAX_HEIGHT);
+    assert.ok(layoutDefault.ky > 0);
+
+    // Astra sample 2: 13 same-column sinks at explicit height 120pt (fixed nodePadding=10 used to produce ky=0).
+    const nodes13 = [
+      { id: "src", label: "Source" },
+      ...Array.from({ length: 13 }, (_, i) => ({ id: `s${i}`, label: `Col ${i}` })),
+    ];
+    const links13 = Array.from({ length: 13 }, (_, i) => ({ source: "src", target: `s${i}`, value: 10 }));
+    const layout120 = resolveSankeyLayoutParams({ nodes: nodes13, links: links13, height: 120 });
+    assert.equal(layout120.plotable, true);
+    assert.equal(layout120.maxColNodes, 13);
+    assert.equal(layout120.height, 120);
+    assert.equal(layout120.nodePadding, 4);
+    assert.equal(layout120.availableNodeHeight, 72);
+    assert.ok(layout120.ky > 0 && Math.abs(layout120.ky - 72 / 130) < 1e-9);
+
+    // Impossible column density (> 480 nodes at 480pt even with nodePadding=1) fails closed to plotable=false.
+    const nodes500 = [
+      { id: "src", label: "Source" },
+      ...Array.from({ length: 500 }, (_, i) => ({ id: `x${i}`, label: `X${i}` })),
+    ];
+    const links500 = Array.from({ length: 500 }, (_, i) => ({ source: "src", target: `x${i}`, value: 1 }));
+    const layoutImpossible = resolveSankeyLayoutParams({ nodes: nodes500, links: links500 });
+    assert.equal(layoutImpossible.plotable, false);
+    assert.equal(layoutImpossible.ky, 0);
+  });
+
+  test("M5 + S6: progress and arc percent calculations never overflow to Infinity/0% on extreme magnitudes", () => {
+    const emptySnap = { exprValues: new Map() };
+    assert.equal(computeUiPercent(1e308, 1), 100);
+    assert.equal(formatUiDefaultPercent(1e308, 1), "100%");
+    assert.equal(resolveProgressPercent(1e308, 1, emptySnap), 100);
+    assert.equal(resolveProgressPercent(0.5e308, 1e308, emptySnap), 50);
+
+    const extremeArc = resolveArcGaugeMetrics(1e308, 1);
+    assert.deepEqual(extremeArc, {
+      ratio: 1,
+      endAngle: Math.PI * 2,
+      percent: 100,
+      defaultLabel: "100%",
+    });
+  });
+
+  test("S2 + S4: narrow flowchart canvas clamps label pill strictly inside canvas, truncates text safely, and detects dynamic edge labels", () => {
+    // 144pt wide canvas with a 160pt desired label box must clamp width to 140pt and stay inside [2, 142].
+    const narrowPill = clampFlowchartLabelBox({ x: 110, y: 40 }, 160, 18, 144, 80, 2, 6);
+    assert.equal(narrowPill.width, 140);
+    assert.equal(narrowPill.x, 2);
+    assert.equal(narrowPill.x + narrowPill.width, 142);
+    assert.ok(narrowPill.x + narrowPill.width <= 144 - 2);
+    assert.equal(narrowPill.textMaxWidth, 128);
+
+    // Monospace 8px/char measure: truncates cleanly with ellipsis within available text width without splitting emoji.
+    const charWidth = 8;
+    const monoMeasure = (s: string) => Array.from(s).length * charWidth;
+    const truncated = truncateCanvasLabelText("very-long-transition-label-🚀-ok", 80, monoMeasure);
+    assert.ok(truncated.endsWith("…"));
+    assert.ok(monoMeasure(truncated) <= 80);
+    assert.equal(truncateCanvasLabelText("ok", 80, monoMeasure), "ok");
+    assert.equal(truncateCanvasLabelText("hello", 0, monoMeasure), "");
+    const emojiTrunc = truncateCanvasLabelText("🚀🔥✨🎉", 24, monoMeasure);
+    assert.equal(emojiTrunc, "🚀🔥…");
+
+    // S4: static flowchart edges do not require snapshot reads inside Canvas draw; templates do.
+    assert.equal(
+      hasDynamicFlowchartEdgeLabels([{ label: "next" }, { label: undefined }, { label: "open {{ only" }]),
+      false,
+    );
+    assert.equal(hasDynamicFlowchartEdgeLabels([{ label: "step {{count}}" }]), true);
+  });
+
+  test("S5: cssColorToHex, multiplicative hexWithAlpha, and all chart color resolvers preserve RGB/RGBA/HSL/HSLA colors and alpha", () => {
+    assert.equal(cssColorToHex("#abc"), "#aabbcc");
+    assert.equal(cssColorToHex("#abcd"), "#aabbccdd");
+    assert.equal(cssColorToHex("transparent"), "#00000000");
+    assert.equal(cssColorToHex("rgb(200, 0, 0)"), "#c80000");
+    assert.equal(cssColorToHex("rgba(200, 0, 0, 0.5)"), "#c8000080");
+    assert.equal(cssColorToHex("rgb(200 0 0 / 50%)"), "#c8000080");
+    assert.equal(cssColorToHex("hsl(24, 65%, 55%)"), "#d77d42");
+    assert.equal(cssColorToHex("hsla(24, 65%, 55%, 0.5)"), "#d77d4280");
+    assert.equal(cssColorToHex("hsl(0.5turn 100% 50%)"), "#00ffff");
+    assert.equal(cssColorToHex("hsl(200grad, 100%, 50%)"), "#00ffff");
+    assert.equal(cssColorToHex("primary"), null);
+    assert.equal(cssColorToHex("linear-gradient(90deg, #fff, #000)"), null);
+
+    // Multiplicative alpha: semi-transparent hex/rgba/hsla retains multiplied alpha rather than overwriting.
+    assert.equal(hexWithAlpha("#c8000080", 0.5), "#c8000040");
+    assert.equal(hexWithAlpha("rgba(200, 0, 0, 0.5)", 0.5), "#c8000040");
+    assert.equal(hexWithAlpha("rgb(200, 0, 0)", 0.2), "#c8000033");
+    assert.equal(hexWithAlpha("hsl(24, 65%, 55%)", 0.2), "#d77d4233");
+
+    // Chart series colors (bar/line/area/radar).
+    const palette = ["#111111", "#222222"];
+    assert.equal(resolveChartSeriesColor("rgb(200, 0, 0)", 0, palette), "#c80000");
+    assert.equal(resolveChartSeriesColor("rgba(200, 0, 0, 0.5)", 0, palette), "#c8000080");
+    assert.equal(resolveChartSeriesColor("hsl(24, 65%, 55%)", 0, palette), "#d77d42");
+
+    // Sankey fill classes convert RGB/RGBA/HSL/HSLA to hex Tailwind arbitrary fills.
+    assert.equal(resolveSankeyNodeFillClass("rgb(200, 0, 0)", 0), "fill-[#c80000]");
+    assert.equal(resolveSankeyNodeFillClass("rgba(200, 0, 0, 0.5)", 0), "fill-[#c8000080]");
+    assert.equal(resolveSankeyNodeFillClass("hsl(24, 65%, 55%)", 0), "fill-[#d77d42]");
+    assert.equal(resolveSankeyNodeFillClass("chart-3", 0), "fill-chart-3");
+
+    // Treemap items normalize RGB/RGBA/HSL/HSLA to hex (inheriting parent group color as normalized hex).
+    const treemap = buildTreemapPlotSpec(
+      [
+        { id: "grp", label: "Group", color: "rgba(200, 0, 0, 0.5)" },
+        { id: "child", label: "Child", parent: "grp", value: 30 },
+        { id: "other", label: "Other", value: 20, color: "hsl(24, 65%, 55%)" },
+      ],
+      (s) => s,
+      palette,
+      () => undefined,
+    );
+    assert.deepEqual(treemap.range, ["#c8000080", "#c8000080", "#d77d42"]);
   });
 });

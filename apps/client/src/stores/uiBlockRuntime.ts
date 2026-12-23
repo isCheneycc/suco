@@ -1,43 +1,85 @@
 // Pure TS runtime helpers, MemoryGovernor-managed compiler LRU cache, and per-block interactive state store
-// for Intelligent UI L1 blocks (`suco-ui`). Zero NSH imports so `node:test` covers every invariant directly.
+// for Intelligent UI blocks (`suco-ui`). Zero NSH imports so `node:test` covers every invariant directly.
 import {
   checkUiChartPlotable,
   type CompiledUiBlock,
   compileUiBlock,
-  evaluateUiCondition,
+  computeUiPercent,
+  evaluateUiButtonUpdates,
   evaluateUiDocumentRender,
   evaluateUiDocumentScope,
+  evaluateUiSnapshotCondition,
   filterUiChartData,
   fingerprintUiBlockEnvelope,
   fingerprintUiFenceBody,
+  formatUiButtonSubmitMessage,
+  formatUiDefaultPercent,
   interpolateUiTemplate,
   isSafeChartNumber,
   isSafeUiKey,
+  isUiColorToken,
   isValidPrecompiledUiEntry,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
   type PrecompiledUiBlockSource,
+  resolveUiColorSpec,
+  resolveUiNumericValue,
   snapSliderValue,
   UI_BLOCK_CHART_MIN_NONZERO_ABS,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_WIDTH,
+  UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
+  UI_STYLE_MAX_GRADIENT_STOPS,
+  UI_STYLE_MAX_HEIGHT,
+  UI_STYLE_MAX_MIN_HEIGHT,
+  UI_STYLE_MAX_WIDTH,
   type UiBlockCompileResult,
   type UiBlockCondition,
   type UiBlockNode,
+  type UiButtonAction,
+  type UiButtonSubmitAction,
   type UiChartNode,
   type UiChartPlotability,
+  type UiColorSpec,
   type UiDocumentRenderSnapshot,
+  type UiFlowArrowDirection,
+  type UiFlowEdge,
+  type UiFlowNodeLayout,
+  type UiFlowPoint,
+  type UiNumericSpec,
+  type UiSankeyChartNode,
   type UiScopeRecord,
   type UiStatePrimitive,
   type UiStateRecord,
+  type UiStyleOverride,
   type UiTableCell,
+  type UiTabularChartNode,
+  type UiTreemapChartNode,
 } from "@suco/shared";
 import { ByteBudgetLruCache, touchMapLru, trimMapLru } from "./boundedCache.ts";
 import { type MemoryPressureLevel, registerManagedCache } from "./memoryGovernor.ts";
 
 export {
   checkUiChartPlotable,
+  computeUiPercent,
+  evaluateUiButtonUpdates,
+  evaluateUiSnapshotCondition,
   filterUiChartData as filterChartData,
+  formatUiButtonSubmitMessage,
+  formatUiDefaultPercent,
+  isUiColorToken,
+  normalizeUiBackgroundValue,
+  normalizeUiColorValue,
+  resolveUiColorSpec,
+  resolveUiNumericValue,
   snapSliderValue,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  UI_FLOWCHART_MAX_CANVAS_HEIGHT,
+  UI_FLOWCHART_MAX_CANVAS_WIDTH,
+  UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY,
   type PrecompiledUiBlockSource,
+  type UiButtonSubmitAction,
   type UiChartPlotability,
   type UiDocumentRenderSnapshot,
 };
@@ -485,6 +527,8 @@ function collectUiControlConstraints(root: UiBlockNode | undefined): UiControlCo
   const walk = (node: UiBlockNode) => {
     switch (node.type) {
       case "stack":
+      case "grid":
+      case "box":
       case "card":
         for (const child of node.children) walk(child);
         break;
@@ -500,6 +544,7 @@ function collectUiControlConstraints(root: UiBlockNode | undefined): UiControlCo
         }
         break;
       case "choice":
+      case "radioGroup":
         if (isSafeUiKey(node.stateKey)) {
           intersectAllowed(
             node.stateKey,
@@ -521,8 +566,24 @@ function collectUiControlConstraints(root: UiBlockNode | undefined): UiControlCo
           });
         }
         break;
-      default:
+      case "divider":
+      case "metric":
+      case "callout":
+      case "text":
+      case "progress":
+      case "badge":
+      case "taskList":
+      case "table":
+      case "toggle":
+      case "button":
+      case "fileRef":
+      case "chart":
+      case "flowchart":
         break;
+      default: {
+        const exhaustive: never = node;
+        return exhaustive;
+      }
     }
   };
 
@@ -853,20 +914,56 @@ export function formatUiText(
 }
 
 /**
- * O(1) visibility reader backed by a `UiDocumentRenderSnapshot` (MF-2):
+ * O(1) visibility reader backed by `@suco/shared` `evaluateUiSnapshotCondition(..., "visible")` (M1 + MF-2):
  * - Unconditional nodes return `true`.
- * - `{ expr }` conditions read their pre-evaluated boolean from `snapshot.conditions` without re-evaluating.
- * - `{ stateKey, equals }` conditions perform a lightweight own-property comparison against `snapshot.scope`.
+ * - `{ expr }` conditions returning `null` (eval error / budget exhaustion) or missing fail closed to `false`.
  */
 export function evaluateUiVisible(
   condition: UiBlockCondition | undefined,
   snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
 ): boolean {
-  if (!condition) return true;
-  if ("expr" in condition) {
-    return snapshot.conditions.get(condition.expr) ?? false;
-  }
-  return evaluateUiCondition(condition, snapshot.scope);
+  return evaluateUiSnapshotCondition(condition, snapshot, "visible");
+}
+
+/**
+ * O(1) button `disabledWhen` reader backed by `@suco/shared` `evaluateUiSnapshotCondition(..., "disabled")` (M1):
+ * - Unconditional buttons return `false` (enabled).
+ * - `{ expr }` conditions returning `null` (eval error / budget exhaustion) or missing fail closed to `true` (disabled).
+ */
+export function evaluateUiDisabled(
+  condition: UiBlockCondition | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+): boolean {
+  return evaluateUiSnapshotCondition(condition, snapshot, "disabled");
+}
+
+/** The 7 interactive node types subject to cumulative effective-opacity clickjacking protection (M3). */
+export const UI_INTERACTIVE_NODE_TYPES: ReadonlySet<UiBlockNode["type"]> = new Set([
+  "tabs",
+  "toggle",
+  "slider",
+  "choice",
+  "radioGroup",
+  "button",
+  "fileRef",
+]);
+
+const UI_OPACITY_EPSILON = 1e-12;
+
+/** Multiplies an ancestor container's effective opacity with the current node's optional `style.opacity`. */
+export function computeChildEffectiveOpacity(parentOpacity: number, ownOpacity: number | undefined): number {
+  const safeParent = Number.isFinite(parentOpacity) ? Math.min(1, Math.max(0, parentOpacity)) : 1;
+  if (ownOpacity === undefined) return safeParent;
+  const safeOwn = Number.isFinite(ownOpacity) ? Math.min(1, Math.max(0, ownOpacity)) : 1;
+  const product = safeParent * safeOwn;
+  return product === 0 ? 0 : product;
+}
+
+/** Client defense-in-depth check (M3): interactive targets must remain visibly perceptible (`>= 0.05`). */
+export function isInteractiveOpacityAllowed(effectiveOpacity: number): boolean {
+  return (
+    Number.isFinite(effectiveOpacity) && effectiveOpacity >= UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY - UI_OPACITY_EPSILON
+  );
 }
 
 /** Returns a fresh, isolated mutable state object seeded from `doc.initialState`. */
@@ -888,6 +985,55 @@ export function updateUiStateKey(
   if (typeof value === "number" && !Number.isFinite(value)) return state;
   if (Object.hasOwn(state, key) && state[key] === value) return state;
   return { ...state, [key]: value };
+}
+
+export type ButtonUpdateDoc = Pick<CompiledUiBlock, "initialState" | "computed" | "computedOrder"> &
+  Partial<Pick<CompiledUiBlock, "root">>;
+
+export interface ApplyUiButtonStateUpdatesResult {
+  readonly state: Readonly<UiStateRecord>;
+  readonly touched: Set<string>;
+  readonly changedKeys: readonly string[];
+}
+
+/**
+ * Applies a `button` `set_state` action to `(currentState, currentTouched)` through `@suco/shared`
+ * `evaluateUiButtonUpdates`: clamps sliders via `snapSliderValue`, rejects invalid `choice`/`tabs`/`radioGroup`
+ * options or computed-key collisions, and updates `touched` strictly for keys whose value actually changed.
+ */
+export function applyUiButtonStateUpdates(
+  doc: ButtonUpdateDoc,
+  currentState: Readonly<UiStateRecord>,
+  currentTouched: ReadonlySet<string>,
+  action: UiButtonAction,
+): ApplyUiButtonStateUpdatesResult {
+  const nextTouched = new Set<string>(currentTouched);
+  if (action.kind !== "set_state") {
+    return { state: currentState, touched: nextTouched, changedKeys: [] };
+  }
+  const evaluated = evaluateUiButtonUpdates(action, doc, currentState);
+  let nextState: UiStateRecord | null = null;
+  const changedKeys: string[] = [];
+
+  for (const key of Object.keys(evaluated)) {
+    if (!isSafeUiKey(key)) continue;
+    const raw = evaluated[key];
+    if (!isValidUiPrimitive(raw)) continue;
+    const val: UiStatePrimitive = typeof raw === "number" && raw === 0 ? 0 : raw;
+    if (Object.hasOwn(currentState, key) && Object.is(currentState[key], val)) {
+      continue;
+    }
+    nextState ??= { ...currentState };
+    nextState[key] = val;
+    nextTouched.add(key);
+    changedKeys.push(key);
+  }
+
+  return {
+    state: nextState ?? currentState,
+    touched: nextTouched,
+    changedKeys,
+  };
 }
 
 /**
@@ -924,23 +1070,30 @@ export function resolveChartHeight(height: number | undefined): number {
 }
 
 /**
- * Resolves a chart series color from either an explicit hex color, a known theme token name (`chart-1`..`chart-6`,
- * `primary`, `success`, …), or falls back safely to the chart palette slot for `seriesIndex`.
+ * Resolves a chart series color from an explicit CSS color (`#hex`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `transparent`),
+ * a known theme token name (`chart-1`..`chart-6`, `primary`, `success`, …), or falls back safely to the chart palette slot.
+ * Normalizes concrete CSS colors to `#rrggbb` / `#rrggbbaa` via `cssColorToHex` while preserving alpha (S5).
  */
 export function resolveChartSeriesColor(
   color: string | undefined,
   seriesIndex: number,
   palette: readonly string[],
   semanticColors?: Readonly<Record<string, string>>,
+  resolveToken?: UiTokenColorResolver,
 ): string {
   const fallback = palette.length > 0 ? palette[Math.abs(seriesIndex) % palette.length]! : "#e76b35";
   if (!color) return fallback;
   const trimmed = color.trim();
-  if (HEX_COLOR_RE.test(trimmed)) return trimmed;
   if (semanticColors && SEMANTIC_CHART_COLOR_KEYS.has(trimmed) && Object.hasOwn(semanticColors, trimmed)) {
     const resolved = semanticColors[trimmed];
-    if (resolved) return resolved;
+    if (resolved) return cssColorToHex(resolved) ?? resolved;
   }
+  if (isUiColorToken(trimmed) && resolveToken) {
+    const resolved = sanitizeResolvedTokenColor(resolveToken(trimmed));
+    if (resolved) return cssColorToHex(resolved) ?? resolved;
+  }
+  const hex = cssColorToHex(trimmed);
+  if (hex !== null) return hex;
   return fallback;
 }
 
@@ -997,10 +1150,10 @@ export interface SinglePointPlotSpec {
  * Guarantees a strictly non-zero, finite, magnitude-safe Y domain so `<Plot>` never receives a degenerate range.
  */
 export function buildSinglePointPlotSpec(
-  chart: Pick<UiChartNode, "kind" | "series">,
+  chart: Pick<UiTabularChartNode, "kind" | "series"> | UiChartNode,
   rows: readonly Readonly<Record<string, string | number>>[],
 ): SinglePointPlotSpec | null {
-  if (chart.kind !== "line" && chart.kind !== "area") return null;
+  if ((chart.kind !== "line" && chart.kind !== "area") || !("series" in chart)) return null;
   let validRow: Readonly<Record<string, string | number>> | null = null;
   let minVal = Number.POSITIVE_INFINITY;
   let maxVal = Number.NEGATIVE_INFINITY;
@@ -1051,31 +1204,177 @@ export function buildSinglePointPlotSpec(
   return { row: validRow, domain: [lo, hi] };
 }
 
-/** Converts a 3/4/6/8-digit hex color into an 8-digit `#rrggbbaa` color with multiplied alpha (`0..1`). */
-export function hexWithAlpha(color: string, alpha: number): string {
-  const a = Math.min(1, Math.max(0, Number.isFinite(alpha) ? alpha : 1));
-  const trimmed = color.trim();
-  if (!HEX_COLOR_RE.test(trimmed)) return trimmed;
-  const raw = trimmed.slice(1);
-  let r: string;
-  let g: string;
-  let b: string;
-  let baseAlpha = 1;
-  if (raw.length === 3 || raw.length === 4) {
-    r = raw[0]! + raw[0]!;
-    g = raw[1]! + raw[1]!;
-    b = raw[2]! + raw[2]!;
-    if (raw.length === 4) baseAlpha = parseInt(raw[3]! + raw[3]!, 16) / 255;
-  } else {
-    r = raw.slice(0, 2);
-    g = raw.slice(2, 4);
-    b = raw.slice(4, 6);
-    if (raw.length === 8) baseAlpha = parseInt(raw.slice(6, 8), 16) / 255;
-  }
-  const aa = Math.round(baseAlpha * a * 255)
+function byteToHex(value: number): string {
+  return Math.round(Math.min(255, Math.max(0, value)))
     .toString(16)
     .padStart(2, "0");
-  return `#${r}${g}${b}${aa}`;
+}
+
+function parseRgbChannelByte(token: string): number | null {
+  if (token.endsWith("%")) {
+    const n = Number(token.slice(0, -1));
+    return Number.isFinite(n) ? Math.min(255, Math.max(0, (n / 100) * 255)) : null;
+  }
+  const n = Number(token);
+  return Number.isFinite(n) ? Math.min(255, Math.max(0, n)) : null;
+}
+
+function parseCssAlphaUnit(token: string): number | null {
+  if (token.endsWith("%")) {
+    const n = Number(token.slice(0, -1));
+    return Number.isFinite(n) ? Math.min(1, Math.max(0, n / 100)) : null;
+  }
+  const n = Number(token);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : null;
+}
+
+function parseCssHueDegrees(token: string): number | null {
+  const lower = token.toLowerCase();
+  let deg: number;
+  if (lower.endsWith("turn")) {
+    deg = Number(lower.slice(0, -4)) * 360;
+  } else if (lower.endsWith("grad")) {
+    deg = Number(lower.slice(0, -4)) * 0.9;
+  } else if (lower.endsWith("rad")) {
+    deg = (Number(lower.slice(0, -3)) * 180) / Math.PI;
+  } else if (lower.endsWith("deg")) {
+    deg = Number(lower.slice(0, -3));
+  } else {
+    deg = Number(lower);
+  }
+  if (!Number.isFinite(deg)) return null;
+  return ((deg % 360) + 360) % 360;
+}
+
+function parseCssColorArgs(body: string): { readonly parts: readonly string[]; readonly alpha?: string } | null {
+  if (body.includes(",")) {
+    if (body.includes("/")) return null;
+    const rawParts = body.split(",").map((p) => p.trim());
+    if (rawParts.length === 3) return { parts: rawParts };
+    if (rawParts.length === 4) return { parts: rawParts.slice(0, 3), alpha: rawParts[3]! };
+    return null;
+  }
+  const slashParts = body.split("/");
+  if (slashParts.length > 2) return null;
+  const parts = slashParts[0]!.trim().split(/\s+/).filter(Boolean);
+  if (parts.length !== 3) return null;
+  if (slashParts.length === 2) {
+    const alpha = slashParts[1]!.trim();
+    return alpha !== "" ? { parts, alpha } : null;
+  }
+  return { parts };
+}
+
+/**
+ * Converts any validated concrete CSS color (`#hex`, `transparent`, `rgb()`, `rgba()`, `hsl()`, `hsla()`)
+ * into canonical lowercase `#rrggbb` (when opaque / no alpha) or `#rrggbbaa` (preserving original alpha, S5).
+ * Returns `null` for design token keys, gradients, or invalid strings.
+ */
+export function cssColorToHex(raw: string): string | null {
+  const normalized = normalizeUiColorValue(raw);
+  if (normalized === null || isUiColorToken(normalized)) return null;
+  if (normalized === "transparent") return "#00000000";
+
+  if (HEX_COLOR_RE.test(normalized)) {
+    const digits = normalized.slice(1).toLowerCase();
+    if (digits.length === 3) {
+      return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`;
+    }
+    if (digits.length === 4) {
+      return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}${digits[3]}${digits[3]}`;
+    }
+    return `#${digits}`;
+  }
+
+  const fnMatch = /^(rgba?|hsla?)\(([^()]+)\)$/.exec(normalized);
+  if (!fnMatch) return null;
+  const fn = fnMatch[1]!;
+  const parsed = parseCssColorArgs(fnMatch[2]!.trim());
+  if (!parsed) return null;
+
+  let alpha: number | undefined;
+  if (parsed.alpha !== undefined) {
+    const a = parseCssAlphaUnit(parsed.alpha);
+    if (a === null) return null;
+    alpha = a;
+  }
+
+  let r: number;
+  let g: number;
+  let b: number;
+
+  if (fn === "rgb" || fn === "rgba") {
+    const c0 = parseRgbChannelByte(parsed.parts[0]!);
+    const c1 = parseRgbChannelByte(parsed.parts[1]!);
+    const c2 = parseRgbChannelByte(parsed.parts[2]!);
+    if (c0 === null || c1 === null || c2 === null) return null;
+    r = c0;
+    g = c1;
+    b = c2;
+  } else {
+    const h = parseCssHueDegrees(parsed.parts[0]!);
+    const sRaw = parsed.parts[1]!;
+    const lRaw = parsed.parts[2]!;
+    if (h === null || !sRaw.endsWith("%") || !lRaw.endsWith("%")) return null;
+    const s = Math.min(1, Math.max(0, Number(sRaw.slice(0, -1)) / 100));
+    const l = Math.min(1, Math.max(0, Number(lRaw.slice(0, -1)) / 100));
+    if (!Number.isFinite(s) || !Number.isFinite(l)) return null;
+
+    const c = (1 - Math.abs(2 * l - 1)) * s;
+    const hp = h / 60;
+    const x = c * (1 - Math.abs((hp % 2) - 1));
+    let r1 = 0;
+    let g1 = 0;
+    let b1 = 0;
+    if (hp < 1) {
+      r1 = c;
+      g1 = x;
+    } else if (hp < 2) {
+      r1 = x;
+      g1 = c;
+    } else if (hp < 3) {
+      g1 = c;
+      b1 = x;
+    } else if (hp < 4) {
+      g1 = x;
+      b1 = c;
+    } else if (hp < 5) {
+      r1 = x;
+      b1 = c;
+    } else {
+      r1 = c;
+      b1 = x;
+    }
+    const m = l - c / 2;
+    r = (r1 + m) * 255;
+    g = (g1 + m) * 255;
+    b = (b1 + m) * 255;
+  }
+
+  const rgbHex = `#${byteToHex(r)}${byteToHex(g)}${byteToHex(b)}`;
+  if (alpha !== undefined) {
+    const aa = Math.round(alpha * 255);
+    if (aa < 255) return `${rgbHex}${aa.toString(16).padStart(2, "0")}`;
+  }
+  return rgbHex;
+}
+
+/**
+ * Converts a CSS color (`#hex`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `transparent`) into an 8-digit `#rrggbbaa`
+ * color whose alpha is the product of the color's existing alpha and `alpha` (`0..1`) (S5: multiplicative semantics).
+ */
+export function hexWithAlpha(color: string, alpha: number): string {
+  const factor = Math.min(1, Math.max(0, Number.isFinite(alpha) ? alpha : 1));
+  const trimmed = color.trim();
+  const hex = cssColorToHex(trimmed);
+  if (hex === null) return trimmed;
+  const raw = hex.slice(1);
+  const rgb = raw.slice(0, 6);
+  const baseAlpha = raw.length === 8 ? parseInt(raw.slice(6, 8), 16) / 255 : 1;
+  const aa = Math.round(baseAlpha * factor * 255)
+    .toString(16)
+    .padStart(2, "0");
+  return `#${rgb}${aa}`;
 }
 
 /** Formats a compiled table cell value for display. */
@@ -1084,4 +1383,1015 @@ export function formatUiTableCell(cell: UiTableCell): string {
   if (typeof cell === "boolean") return cell ? "true" : "false";
   if (typeof cell === "number") return Number.isFinite(cell) ? String(cell) : "—";
   return cell;
+}
+
+// ---------- Stage 2.2: L2 controlled style resolution (zero NSH dependency) ----------
+
+export type UiTokenColorResolver = (tokenKey: string) => string | undefined;
+
+export interface ResolvedUiViewStyle {
+  backgroundColor?: string;
+  backgroundImage?: string;
+  borderColor?: string;
+  borderWidth?: number;
+  borderRadius?: number;
+  padding?: number;
+  opacity?: number;
+  width?: number;
+  height?: number;
+  minHeight?: number;
+  alignItems?: "flex-start" | "center" | "flex-end" | "stretch";
+  justifyContent?: "flex-start" | "center" | "flex-end" | "space-between";
+}
+
+export interface ResolvedUiTextStyle {
+  color?: string;
+}
+
+export interface ResolvedUiStyleProps {
+  readonly view: ResolvedUiViewStyle;
+  readonly text: ResolvedUiTextStyle;
+  readonly hasViewStyle: boolean;
+  readonly hasTextStyle: boolean;
+}
+
+const STYLE_RADIUS_PX: Record<NonNullable<UiStyleOverride["radius"]>, number> = {
+  none: 0,
+  sm: 4,
+  md: 6,
+  lg: 8,
+  xl: 12,
+  full: 9999,
+};
+
+const STYLE_PADDING_PX: Record<NonNullable<UiStyleOverride["padding"]>, number> = {
+  none: 0,
+  sm: 8,
+  md: 12,
+  lg: 16,
+};
+
+const STYLE_ALIGN_MAP: Record<NonNullable<UiStyleOverride["align"]>, NonNullable<ResolvedUiViewStyle["alignItems"]>> = {
+  start: "flex-start",
+  center: "center",
+  end: "flex-end",
+  stretch: "stretch",
+};
+
+const STYLE_JUSTIFY_MAP: Record<
+  NonNullable<UiStyleOverride["justify"]>,
+  NonNullable<ResolvedUiViewStyle["justifyContent"]>
+> = {
+  start: "flex-start",
+  center: "center",
+  end: "flex-end",
+  between: "space-between",
+};
+
+const GRADIENT_DIR_OR_ANGLE_RE =
+  /^(?:0|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|turn|rad|grad)|to\s+(?:top|bottom|left|right|(?:top|bottom)\s+(?:left|right)|(?:left|right)\s+(?:top|bottom)))$/i;
+const GRADIENT_STOP_PCT_SUFFIX_RE = /^(.*?)\s+((?:\d+(?:\.\d+)?|\.\d+)%)$/;
+const UNSAFE_CSS_VALUE_RE = /[;"'{}<>]|\burl\s*\(/i;
+
+function hasAsciiControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function sanitizeResolvedTokenColor(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed === "" || trimmed.length > 96 || hasAsciiControl(trimmed) || UNSAFE_CSS_VALUE_RE.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+function splitTopLevelGradientArgs(body: string): string[] | null {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charCodeAt(i);
+    if (ch === 0x28 /* ( */) {
+      depth += 1;
+      if (depth > 1) return null;
+    } else if (ch === 0x29 /* ) */) {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else if (ch === 0x2c /* , */ && depth === 0) {
+      out.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return null;
+  out.push(body.slice(start).trim());
+  return out;
+}
+
+/** True when a resolved color string is a CSS `linear-gradient(...)` expression. */
+export function isLinearGradientColor(value: string | undefined): value is string {
+  return typeof value === "string" && /^linear-gradient\(/i.test(value.trim());
+}
+
+/** True when `color` is a 3/4/6/8-digit CSS hex string. */
+export function isHexColor(color: string | undefined): color is string {
+  return typeof color === "string" && HEX_COLOR_RE.test(color.trim());
+}
+
+/**
+ * Resolves a compiled `UiColorSpec` (static string, `{{...}}` template, or `{ expr, ast }`) into a concrete CSS color
+ * or `linear-gradient(...)` string for the client, substituting whitelisted Suco theme token keys (including tokens
+ * inside `linear-gradient(...)` stops) through `resolveToken`. Returns `undefined` for any invalid or unresolvable value.
+ */
+export function resolveUiColorForClient(
+  spec: UiColorSpec | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "templates" | "exprValues">,
+  resolveToken: UiTokenColorResolver,
+  allowGradient = false,
+): string | undefined {
+  const resolved = resolveUiColorSpec(spec, snapshot, { allowGradient });
+  if (resolved === undefined) return undefined;
+
+  if (isUiColorToken(resolved)) {
+    return sanitizeResolvedTokenColor(resolveToken(resolved));
+  }
+
+  if (allowGradient && isLinearGradientColor(resolved)) {
+    const match = /^linear-gradient\((.*)\)$/i.exec(resolved);
+    if (!match) return undefined;
+    const rawArgs = splitTopLevelGradientArgs(match[1]!.trim());
+    if (!rawArgs || rawArgs.length < 2) return undefined;
+
+    const hasDir = GRADIENT_DIR_OR_ANGLE_RE.test(rawArgs[0]!);
+    const dirPart = hasDir ? rawArgs[0]! : null;
+    const rawStops = hasDir ? rawArgs.slice(1) : rawArgs;
+    if (rawStops.length < 2 || rawStops.length > UI_STYLE_MAX_GRADIENT_STOPS) return undefined;
+
+    const resolvedStops: string[] = [];
+    for (const stop of rawStops) {
+      const pctMatch = GRADIENT_STOP_PCT_SUFFIX_RE.exec(stop);
+      const colorPart = (pctMatch ? pctMatch[1]! : stop).trim();
+      const pctPart = pctMatch ? pctMatch[2]! : null;
+
+      let finalColor = colorPart;
+      if (isUiColorToken(colorPart)) {
+        const mapped = sanitizeResolvedTokenColor(resolveToken(colorPart));
+        if (!mapped) return undefined;
+        finalColor = mapped;
+      }
+      resolvedStops.push(pctPart ? `${finalColor} ${pctPart}` : finalColor);
+    }
+
+    const args = dirPart ? [dirPart, ...resolvedStops] : resolvedStops;
+    return `linear-gradient(${args.join(", ")})`;
+  }
+
+  return resolved;
+}
+
+const EMPTY_STYLE_PROPS: ResolvedUiStyleProps = {
+  view: {},
+  text: {},
+  hasViewStyle: false,
+  hasTextStyle: false,
+};
+
+/**
+ * Pure L2 style resolver mapping a compiled `UiStyleOverride` into strictly whitelisted NSH-compatible view/text
+ * style props. Gradients map exclusively to `backgroundImage`; solid colors map to `backgroundColor`/`color`/`borderColor`;
+ * any invalid, out-of-range, or unrecognized property is silently ignored and never passed through.
+ */
+export function resolveUiStyleProps(
+  style: UiStyleOverride | undefined,
+  snapshot: Pick<UiDocumentRenderSnapshot, "templates" | "exprValues">,
+  resolveToken: UiTokenColorResolver,
+): ResolvedUiStyleProps {
+  if (!style || typeof style !== "object") return EMPTY_STYLE_PROPS;
+
+  const view: ResolvedUiViewStyle = {};
+  const text: ResolvedUiTextStyle = {};
+  let hasViewStyle = false;
+  let hasTextStyle = false;
+
+  if (style.background !== undefined) {
+    const bg = resolveUiColorForClient(style.background, snapshot, resolveToken, true);
+    if (bg !== undefined) {
+      if (isLinearGradientColor(bg)) {
+        view.backgroundImage = bg;
+      } else {
+        view.backgroundColor = bg;
+      }
+      hasViewStyle = true;
+    }
+  }
+
+  if (style.color !== undefined) {
+    const fg = resolveUiColorForClient(style.color, snapshot, resolveToken, false);
+    if (fg !== undefined) {
+      text.color = fg;
+      hasTextStyle = true;
+    }
+  }
+
+  if (style.borderColor !== undefined) {
+    const bc = resolveUiColorForClient(style.borderColor, snapshot, resolveToken, false);
+    if (bc !== undefined) {
+      view.borderColor = bc;
+      hasViewStyle = true;
+    }
+  }
+
+  if (style.borderWidth === 0 || style.borderWidth === 1 || style.borderWidth === 2) {
+    view.borderWidth = style.borderWidth;
+    hasViewStyle = true;
+  }
+
+  if (typeof style.radius === "string" && Object.hasOwn(STYLE_RADIUS_PX, style.radius)) {
+    view.borderRadius = STYLE_RADIUS_PX[style.radius];
+    hasViewStyle = true;
+  }
+
+  if (typeof style.padding === "string" && Object.hasOwn(STYLE_PADDING_PX, style.padding)) {
+    view.padding = STYLE_PADDING_PX[style.padding];
+    hasViewStyle = true;
+  }
+
+  if (typeof style.opacity === "number" && Number.isFinite(style.opacity) && style.opacity >= 0 && style.opacity <= 1) {
+    view.opacity = style.opacity === 0 ? 0 : style.opacity;
+    hasViewStyle = true;
+  }
+
+  if (
+    typeof style.width === "number" &&
+    Number.isFinite(style.width) &&
+    style.width >= 1 &&
+    style.width <= UI_STYLE_MAX_WIDTH
+  ) {
+    view.width = style.width;
+    hasViewStyle = true;
+  }
+
+  if (
+    typeof style.height === "number" &&
+    Number.isFinite(style.height) &&
+    style.height >= 1 &&
+    style.height <= UI_STYLE_MAX_HEIGHT
+  ) {
+    view.height = style.height;
+    hasViewStyle = true;
+  }
+
+  if (
+    typeof style.minHeight === "number" &&
+    Number.isFinite(style.minHeight) &&
+    style.minHeight >= 1 &&
+    style.minHeight <= UI_STYLE_MAX_MIN_HEIGHT
+  ) {
+    view.minHeight = style.minHeight;
+    hasViewStyle = true;
+  }
+
+  if (typeof style.align === "string" && Object.hasOwn(STYLE_ALIGN_MAP, style.align)) {
+    view.alignItems = STYLE_ALIGN_MAP[style.align];
+    hasViewStyle = true;
+  }
+
+  if (typeof style.justify === "string" && Object.hasOwn(STYLE_JUSTIFY_MAP, style.justify)) {
+    view.justifyContent = STYLE_JUSTIFY_MAP[style.justify];
+    hasViewStyle = true;
+  }
+
+  return hasViewStyle || hasTextStyle ? { view, text, hasViewStyle, hasTextStyle } : EMPTY_STYLE_PROPS;
+}
+
+// ---------- Stage 2.2: Progress, fileRef, and extended chart helpers (pure, zero Intl) ----------
+
+/** Resolves a `progress` node's dynamic `value / max` into an overflow-safe clamped `0..100` percentage (M5/S6). */
+export function resolveProgressPercent(
+  valueSpec: UiNumericSpec,
+  max: number,
+  snapshot: Pick<UiDocumentRenderSnapshot, "exprValues">,
+): number {
+  const val = resolveUiNumericValue(valueSpec, snapshot);
+  if (val === undefined) return 0;
+  return computeUiPercent(val, max);
+}
+
+export interface ArcGaugeMetrics {
+  readonly ratio: number;
+  readonly endAngle: number;
+  readonly percent: number;
+  readonly defaultLabel: string;
+}
+
+/** Computes overflow-safe clamped `[0, 1]` ratio, radians end angle (`[0, 2π]`), and default percent label (M5/S6). */
+export function resolveArcGaugeMetrics(value: number, max: number): ArcGaugeMetrics {
+  const pct = computeUiPercent(value, max);
+  const ratio = pct / 100;
+  const safeRatio = ratio === 0 ? 0 : ratio;
+  return {
+    ratio: safeRatio,
+    endAngle: safeRatio * Math.PI * 2,
+    percent: Math.round(pct),
+    defaultLabel: formatUiDefaultPercent(value, max),
+  };
+}
+
+function trimFixed1(n: number): string {
+  return String(Number(n.toFixed(1)));
+}
+
+/** Zero-`Intl` compact numeric formatter for Treemap / Sankey value labels (QuickJS-safe). */
+export function formatCompactChartNumber(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  const v = value === 0 ? 0 : value;
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `${trimFixed1(v / 1e9)}B`;
+  if (abs >= 1e6) return `${trimFixed1(v / 1e6)}M`;
+  if (abs >= 1e4) return `${trimFixed1(v / 1e3)}k`;
+  return String(Number(v.toPrecision(10)));
+}
+
+export interface SankeyPlotNodeDatum {
+  readonly id: string;
+  readonly displayLabel: string;
+  readonly color?: string;
+  readonly inflow: number;
+  readonly outflow: number;
+  readonly throughput: number;
+}
+
+export interface SankeyPlotLinkDatum {
+  readonly source: number;
+  readonly target: number;
+  readonly value: number;
+}
+
+export interface SankeyPlotData {
+  readonly nodes: SankeyPlotNodeDatum[];
+  readonly links: SankeyPlotLinkDatum[];
+}
+
+export interface SankeyLayoutParams {
+  readonly plotable: boolean;
+  readonly maxColNodes: number;
+  readonly height: number;
+  readonly nodePadding: number;
+  /** Minimum remaining vertical space for nodes/flows in any column (`height - (colNodes - 1) * nodePadding`). */
+  readonly availableNodeHeight: number;
+  /** Worst-case vertical flow scale (`availableNodeHeight / colTotalValue`), strictly `> 0` when `plotable`. */
+  readonly ky: number;
+}
+
+const SANKEY_PALETTE_FILL_CLASS = [
+  "fill-chart-1",
+  "fill-chart-2",
+  "fill-chart-3",
+  "fill-chart-4",
+  "fill-chart-5",
+  "fill-chart-6",
+] as const;
+
+const SANKEY_TOKEN_FILL_CLASS: Readonly<Record<string, string>> = {
+  "chart-1": "fill-chart-1",
+  "chart-2": "fill-chart-2",
+  "chart-3": "fill-chart-3",
+  "chart-4": "fill-chart-4",
+  "chart-5": "fill-chart-5",
+  "chart-6": "fill-chart-6",
+  primary: "fill-primary",
+  secondary: "fill-secondary-foreground",
+  accent: "fill-accent-foreground",
+  action: "fill-action",
+  success: "fill-success",
+  warning: "fill-warning",
+  destructive: "fill-destructive",
+  caution: "fill-caution",
+  link: "fill-link",
+  file: "fill-file",
+  "muted-foreground": "fill-muted-foreground",
+  foreground: "fill-foreground",
+};
+
+/**
+ * Resolves a Sankey node's Tailwind `fill-*` class from a theme token key or any valid CSS color
+ * (`#hex`, `rgb()`, `rgba()`, `hsl()`, `hsla()`, `transparent` -> normalized `fill-[#rrggbb(aa)]`, S5).
+ */
+export function resolveSankeyNodeFillClass(color: string | undefined, index: number): string {
+  const fallback = SANKEY_PALETTE_FILL_CLASS[Math.abs(index) % SANKEY_PALETTE_FILL_CLASS.length]!;
+  if (!color) return fallback;
+  const trimmed = color.trim();
+  if (Object.hasOwn(SANKEY_TOKEN_FILL_CLASS, trimmed)) return SANKEY_TOKEN_FILL_CLASS[trimmed]!;
+  if (isUiColorToken(trimmed)) return `fill-${trimmed}`;
+  const hex = cssColorToHex(trimmed);
+  if (hex !== null) return `fill-[${hex}]`;
+  return fallback;
+}
+
+function computeSankeyColumnStats(
+  layers: readonly number[],
+  throughputs: Float64Array,
+): { readonly maxColNodes: number; readonly columns: { count: number; totalValue: number }[] } {
+  const byCol = new Map<number, { count: number; totalValue: number }>();
+  let maxColNodes = 0;
+  for (let i = 0; i < layers.length; i++) {
+    const col = layers[i]!;
+    let entry = byCol.get(col);
+    if (!entry) {
+      entry = { count: 0, totalValue: 0 };
+      byCol.set(col, entry);
+    }
+    entry.count += 1;
+    entry.totalValue += throughputs[i] ?? 0;
+    if (entry.count > maxColNodes) maxColNodes = entry.count;
+  }
+  return { maxColNodes, columns: [...byCol.values()] };
+}
+
+function evaluateSankeyScale(
+  height: number,
+  nodePadding: number,
+  columnSets: readonly (readonly { count: number; totalValue: number }[])[],
+): { readonly minAvailable: number; readonly minKy: number } {
+  let minAvailable = Number.POSITIVE_INFINITY;
+  let minKy = Number.POSITIVE_INFINITY;
+  for (const cols of columnSets) {
+    for (const col of cols) {
+      const avail = height - Math.max(0, col.count - 1) * nodePadding;
+      if (avail < minAvailable) minAvailable = avail;
+      if (col.totalValue > 0) {
+        const colKy = avail / col.totalValue;
+        if (colKy < minKy) minKy = colKy;
+      }
+    }
+  }
+  return {
+    minAvailable: Number.isFinite(minAvailable) ? minAvailable : 0,
+    minKy: Number.isFinite(minKy) ? minKy : 0,
+  };
+}
+
+/**
+ * Computes DAG column counts (under both longest-path and `nodeAlign: "justify"` layering) and dynamically
+ * chooses `height` (`<= 480pt`) and `nodePadding` (`1..10pt`) so NSH `<Sankey>` always keeps `ky > 0` (M4).
+ * Returns `{ plotable: false }` if even `480pt` height with `nodePadding = 1` cannot keep `ky > 0`.
+ */
+export function resolveSankeyLayoutParams(
+  chart: Pick<UiSankeyChartNode, "nodes" | "links" | "height">,
+): SankeyLayoutParams {
+  const baseHeight = resolveChartHeight(chart.height);
+  const n = chart.nodes.length;
+  if (n < 2 || chart.links.length === 0) {
+    return { plotable: false, maxColNodes: n, height: baseHeight, nodePadding: 10, availableNodeHeight: 0, ky: 0 };
+  }
+
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < n; i++) indexById.set(chart.nodes[i]!.id, i);
+
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const inDegree = new Int32Array(n);
+  const inflows = new Float64Array(n);
+  const outflows = new Float64Array(n);
+  let validLinkCount = 0;
+
+  for (const link of chart.links) {
+    const src = indexById.get(link.source);
+    const tgt = indexById.get(link.target);
+    if (src === undefined || tgt === undefined || src === tgt) continue;
+    if (!Number.isFinite(link.value) || link.value <= 0) continue;
+    adj[src]!.push(tgt);
+    inDegree[tgt] = (inDegree[tgt] ?? 0) + 1;
+    outflows[src] = (outflows[src] ?? 0) + link.value;
+    inflows[tgt] = (inflows[tgt] ?? 0) + link.value;
+    validLinkCount += 1;
+  }
+
+  if (validLinkCount === 0) {
+    return { plotable: false, maxColNodes: n, height: baseHeight, nodePadding: 10, availableNodeHeight: 0, ky: 0 };
+  }
+
+  const queue: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (inDegree[i] === 0) queue.push(i);
+  }
+  const layer = Array.from<number>({ length: n }).fill(0);
+  let visited = 0;
+  let head = 0;
+  while (head < queue.length) {
+    const u = queue[head++]!;
+    visited += 1;
+    const nextLayer = layer[u]! + 1;
+    for (const v of adj[u]!) {
+      if (nextLayer > layer[v]!) layer[v] = nextLayer;
+      inDegree[v] = (inDegree[v] ?? 1) - 1;
+      if (inDegree[v] === 0) queue.push(v);
+    }
+  }
+
+  if (visited !== n) {
+    return { plotable: false, maxColNodes: n, height: baseHeight, nodePadding: 10, availableNodeHeight: 0, ky: 0 };
+  }
+
+  let maxLayer = 0;
+  for (let i = 0; i < n; i++) {
+    if (layer[i]! > maxLayer) maxLayer = layer[i]!;
+  }
+  const justifiedLayer = layer.map((l, i) => (adj[i]!.length === 0 && inflows[i]! > 0 ? maxLayer : l));
+
+  const throughputs = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    throughputs[i] = Math.max(inflows[i] ?? 0, outflows[i] ?? 0);
+  }
+
+  const naturalStats = computeSankeyColumnStats(layer, throughputs);
+  const justifiedStats = computeSankeyColumnStats(justifiedLayer, throughputs);
+  const maxColNodes = Math.max(naturalStats.maxColNodes, justifiedStats.maxColNodes);
+  const columnSets = [naturalStats.columns, justifiedStats.columns] as const;
+
+  const hasExplicitHeight = chart.height !== undefined && Number.isFinite(chart.height);
+  let height = baseHeight;
+  if (!hasExplicitHeight && maxColNodes > 1) {
+    // Auto-raise default height within `UI_CHART_MAX_HEIGHT` when a column is dense so nodes stay legible.
+    const comfortableHeight = Math.ceil((maxColNodes * 8) / 0.6);
+    height = Math.min(UI_CHART_MAX_HEIGHT, Math.max(height, comfortableHeight));
+  }
+
+  let nodePadding =
+    maxColNodes <= 1 ? 10 : Math.max(1, Math.min(10, Math.floor((height * 0.4) / Math.max(1, maxColNodes - 1))));
+
+  let scale = evaluateSankeyScale(height, nodePadding, columnSets);
+  if (scale.minAvailable <= 0 || scale.minKy <= 0) {
+    height = UI_CHART_MAX_HEIGHT;
+    nodePadding = 1;
+    scale = evaluateSankeyScale(height, nodePadding, columnSets);
+    if (scale.minAvailable <= 0 || scale.minKy <= 0) {
+      return {
+        plotable: false,
+        maxColNodes,
+        height: UI_CHART_MAX_HEIGHT,
+        nodePadding: 1,
+        availableNodeHeight: Math.max(0, scale.minAvailable),
+        ky: 0,
+      };
+    }
+  }
+
+  return {
+    plotable: true,
+    maxColNodes,
+    height,
+    nodePadding,
+    availableNodeHeight: scale.minAvailable,
+    ky: scale.minKy,
+  };
+}
+
+/** Converts string-ID `UiSankeyChartNode` nodes & links into 0-based numeric indices for NSH `<Sankey>`. */
+export function buildSankeyPlotData(
+  chart: Pick<UiSankeyChartNode, "nodes" | "links">,
+  formatLabel: (raw: string) => string,
+): SankeyPlotData {
+  const indexById = new Map<string, number>();
+  const inflows = new Float64Array(chart.nodes.length);
+  const outflows = new Float64Array(chart.nodes.length);
+
+  for (let i = 0; i < chart.nodes.length; i++) {
+    indexById.set(chart.nodes[i]!.id, i);
+  }
+
+  const links: SankeyPlotLinkDatum[] = [];
+  for (const link of chart.links) {
+    const source = indexById.get(link.source);
+    const target = indexById.get(link.target);
+    if (source === undefined || target === undefined || source === target) continue;
+    if (!Number.isFinite(link.value) || link.value <= 0) continue;
+    links.push({ source, target, value: link.value });
+    outflows[source] = (outflows[source] ?? 0) + link.value;
+    inflows[target] = (inflows[target] ?? 0) + link.value;
+  }
+
+  const nodes: SankeyPlotNodeDatum[] = chart.nodes.map((node, i) => {
+    const inflow = inflows[i] ?? 0;
+    const outflow = outflows[i] ?? 0;
+    const normalizedColor = node.color !== undefined ? (normalizeUiColorValue(node.color) ?? undefined) : undefined;
+    return {
+      id: node.id,
+      displayLabel: formatLabel(node.label),
+      ...(normalizedColor !== undefined ? { color: normalizedColor } : {}),
+      inflow,
+      outflow,
+      throughput: Math.max(inflow, outflow),
+    };
+  });
+
+  return { nodes, links };
+}
+
+export interface TreemapPlotDatum {
+  readonly id: string;
+  readonly displayLabel: string;
+  readonly parent: string;
+  readonly parentLabel?: string;
+  readonly value: number;
+  readonly isGroup: boolean;
+}
+
+export interface TreemapPlotSpec {
+  readonly data: TreemapPlotDatum[];
+  readonly domain: string[];
+  readonly range: string[];
+  readonly hasGroups: boolean;
+}
+
+/**
+ * Prepares hierarchical `UiTreemapChartNode` data and a deterministic ordinal `colorScale` for NSH `<Treemap>`:
+ * explicit `item.color` wins (normalized to hex via `cssColorToHex`, S5); otherwise leaves inherit their top-level
+ * group's palette color (or slot index when flat).
+ */
+export function buildTreemapPlotSpec(
+  items: UiTreemapChartNode["items"],
+  formatLabel: (raw: string) => string,
+  palette: readonly string[],
+  resolveToken: UiTokenColorResolver,
+): TreemapPlotSpec {
+  const safePalette = palette.length > 0 ? palette : ["#e76b35"];
+  const byId = new Map<string, UiTreemapChartNode["items"][number]>();
+  const labelById = new Map<string, string>();
+  const groupIds = new Set<string>();
+
+  for (const item of items) {
+    byId.set(item.id, item);
+    labelById.set(item.id, formatLabel(item.label));
+    if (item.parent !== undefined) groupIds.add(item.parent);
+  }
+
+  const rootGroupIndex = new Map<string, number>();
+  const findRootId = (id: string): string => {
+    let cur = id;
+    const seen = new Set<string>();
+    while (!seen.has(cur)) {
+      seen.add(cur);
+      const p = byId.get(cur)?.parent;
+      if (p === undefined || !byId.has(p)) return cur;
+      cur = p;
+    }
+    return cur;
+  };
+
+  const resolveItemColor = (rawColor: string | undefined): string | undefined => {
+    if (!rawColor) return undefined;
+    const trimmed = rawColor.trim();
+    if (isUiColorToken(trimmed)) {
+      const tokenColor = sanitizeResolvedTokenColor(resolveToken(trimmed));
+      return tokenColor ? (cssColorToHex(tokenColor) ?? tokenColor) : undefined;
+    }
+    return cssColorToHex(trimmed) ?? undefined;
+  };
+
+  const domain: string[] = [];
+  const range: string[] = [];
+  const data: TreemapPlotDatum[] = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    const rootId = findRootId(item.id);
+    let slot = rootGroupIndex.get(rootId);
+    if (slot === undefined) {
+      slot = rootGroupIndex.size;
+      rootGroupIndex.set(rootId, slot);
+    }
+    const rootItem = byId.get(rootId);
+    const color =
+      resolveItemColor(item.color) ?? resolveItemColor(rootItem?.color) ?? safePalette[slot % safePalette.length]!;
+    domain.push(item.id);
+    range.push(color);
+    data.push({
+      id: item.id,
+      displayLabel: labelById.get(item.id) ?? item.label,
+      parent: item.parent ?? "",
+      ...(item.parent !== undefined ? { parentLabel: labelById.get(item.parent) } : {}),
+      value: item.value ?? 0,
+      isGroup: groupIds.has(item.id),
+    });
+  }
+
+  return { data, domain, range, hasGroups: groupIds.size > 0 };
+}
+
+export interface RadarSpokeLabel {
+  readonly index: number;
+  readonly text: string;
+  readonly x: number;
+  readonly y: number;
+  readonly align: "left" | "center" | "right";
+}
+
+export interface RadarMetrics {
+  readonly domainMax: number;
+  readonly rings: readonly number[];
+}
+
+/** Computes a safe `[0, domainMax]` scale and 4 evenly spaced concentric polygon rings for NSH `<RadialGrid>`. */
+export function computeRadarMetrics(
+  series: UiTabularChartNode["series"],
+  rows: readonly Readonly<Record<string, string | number>>[],
+): RadarMetrics {
+  let maxVal = 0;
+  for (const row of rows) {
+    for (const s of series) {
+      if (!Object.hasOwn(row, s.key)) continue;
+      const val = row[s.key];
+      if (typeof val === "number" && Number.isFinite(val) && val > maxVal) {
+        maxVal = val;
+      }
+    }
+  }
+  const safeMax = maxVal > 0 && Number.isFinite(maxVal) ? maxVal : 1;
+  return {
+    domainMax: safeMax,
+    rings: [safeMax * 0.25, safeMax * 0.5, safeMax * 0.75, safeMax],
+  };
+}
+
+/** Computes perimeter label coordinates matching NSH `<RadialLine>` angles (radians clockwise from 12 o'clock). */
+export function computeRadarSpokeLabels(
+  labels: readonly string[],
+  centerX: number,
+  centerY: number,
+  radius: number,
+): RadarSpokeLabel[] {
+  const n = labels.length;
+  if (n === 0 || !Number.isFinite(radius) || radius <= 0) return [];
+  const out: RadarSpokeLabel[] = [];
+  for (let i = 0; i < n; i++) {
+    const angle = (i / n) * Math.PI * 2;
+    const sin = Math.sin(angle);
+    const cos = Math.cos(angle);
+    const x = centerX + radius * sin;
+    const y = centerY - radius * cos;
+    const align: RadarSpokeLabel["align"] = Math.abs(sin) < 0.2 ? "center" : sin > 0 ? "left" : "right";
+    out.push({
+      index: i,
+      text: labels[i]!,
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      align,
+    });
+  }
+  return out;
+}
+
+export interface FormattedFileRefDisplay {
+  readonly title: string;
+  readonly lineSuffix: string;
+  readonly subPath?: string;
+}
+
+/** Formats display text and optional `:line` / `:line-endLine` location suffix for a `fileRef` chip. */
+export function formatFileRefDisplay(
+  path: string,
+  formattedLabel?: string,
+  line?: number,
+  endLine?: number,
+): FormattedFileRefDisplay {
+  const cleanPath = path.trim();
+  const hasLine = typeof line === "number" && Number.isInteger(line) && line >= 1;
+  const hasEnd = hasLine && typeof endLine === "number" && Number.isInteger(endLine) && endLine > line;
+  const lineSuffix = hasLine ? (hasEnd ? `:${line}-${endLine}` : `:${line}`) : "";
+
+  const label = formattedLabel?.trim();
+  if (label && label !== "") {
+    const alreadyHasSuffix = lineSuffix !== "" && label.endsWith(lineSuffix);
+    return {
+      title: label,
+      lineSuffix: alreadyHasSuffix ? "" : lineSuffix,
+      ...(label !== cleanPath ? { subPath: cleanPath } : {}),
+    };
+  }
+  return {
+    title: cleanPath,
+    lineSuffix,
+  };
+}
+
+// ---------- Stage 2.2: Flowchart canvas geometry & safety clamping (pure functions) ----------
+
+export const FLOWCHART_DEFAULT_ARROW_SIZE = 8;
+
+function clampFinite(value: number, lo: number, hi: number): number {
+  if (!Number.isFinite(value)) return lo;
+  const clamped = Math.min(hi, Math.max(lo, value));
+  return clamped === 0 ? 0 : clamped;
+}
+
+/** Clamps flowchart canvas dimensions strictly inside `[1, 1120] × [1, 760]`. */
+export function clampFlowchartCanvasSize(
+  width: number,
+  height: number,
+): { readonly width: number; readonly height: number } {
+  const w = Number.isFinite(width) && width > 0 ? Math.ceil(width) : 120;
+  const h = Number.isFinite(height) && height > 0 ? Math.ceil(height) : 80;
+  return {
+    width: Math.min(UI_FLOWCHART_MAX_CANVAS_WIDTH, Math.max(1, w)),
+    height: Math.min(UI_FLOWCHART_MAX_CANVAS_HEIGHT, Math.max(1, h)),
+  };
+}
+
+/** Clamps a 2D point into `[0, canvasWidth] × [0, canvasHeight]`. */
+export function clampFlowchartPoint(point: UiFlowPoint, canvasWidth: number, canvasHeight: number): UiFlowPoint {
+  const maxW = Math.max(0, Number.isFinite(canvasWidth) ? canvasWidth : 0);
+  const maxH = Math.max(0, Number.isFinite(canvasHeight) ? canvasHeight : 0);
+  return {
+    x: clampFinite(point.x, 0, maxW),
+    y: clampFinite(point.y, 0, maxH),
+  };
+}
+
+/** Clamps a positioned flowchart node card rectangle strictly within `[0, canvasWidth] × [0, canvasHeight]`. */
+export function clampFlowchartNodeRect(
+  rect: Pick<UiFlowNodeLayout, "x" | "y" | "width" | "height">,
+  canvasWidth: number,
+  canvasHeight: number,
+): { readonly x: number; readonly y: number; readonly width: number; readonly height: number } {
+  const maxW = Math.max(1, Number.isFinite(canvasWidth) ? canvasWidth : 1);
+  const maxH = Math.max(1, Number.isFinite(canvasHeight) ? canvasHeight : 1);
+  const x = clampFinite(rect.x, 0, Math.max(0, maxW - 1));
+  const y = clampFinite(rect.y, 0, Math.max(0, maxH - 1));
+  const width = clampFinite(rect.width, 1, Math.max(1, maxW - x));
+  const height = clampFinite(rect.height, 1, Math.max(1, maxH - y));
+  return { x, y, width, height };
+}
+
+/**
+ * Computes the 3 triangle vertices `[tip, baseLeft/Top, baseRight/Bottom]` for a flowchart edge arrowhead
+ * pointing along `direction` (`"up" | "down" | "left" | "right"`), optionally clamped within canvas `bounds`.
+ */
+export function computeFlowchartArrowTriangle(
+  tip: UiFlowPoint,
+  direction: UiFlowArrowDirection,
+  size = FLOWCHART_DEFAULT_ARROW_SIZE,
+  bounds?: { readonly width: number; readonly height: number },
+): readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint] {
+  const len = clampFinite(size, 2, 24);
+  const halfW = Math.round(len * 0.52 * 10) / 10;
+  const tx = Number.isFinite(tip.x) ? tip.x : 0;
+  const ty = Number.isFinite(tip.y) ? tip.y : 0;
+
+  let raw: readonly [UiFlowPoint, UiFlowPoint, UiFlowPoint];
+  switch (direction) {
+    case "down":
+      raw = [
+        { x: tx, y: ty },
+        { x: tx - halfW, y: ty - len },
+        { x: tx + halfW, y: ty - len },
+      ];
+      break;
+    case "up":
+      raw = [
+        { x: tx, y: ty },
+        { x: tx - halfW, y: ty + len },
+        { x: tx + halfW, y: ty + len },
+      ];
+      break;
+    case "right":
+      raw = [
+        { x: tx, y: ty },
+        { x: tx - len, y: ty - halfW },
+        { x: tx - len, y: ty + halfW },
+      ];
+      break;
+    case "left":
+      raw = [
+        { x: tx, y: ty },
+        { x: tx + len, y: ty - halfW },
+        { x: tx + len, y: ty + halfW },
+      ];
+      break;
+  }
+
+  if (!bounds) return raw;
+  return [
+    clampFlowchartPoint(raw[0], bounds.width, bounds.height),
+    clampFlowchartPoint(raw[1], bounds.width, bounds.height),
+    clampFlowchartPoint(raw[2], bounds.width, bounds.height),
+  ];
+}
+
+/**
+ * Pulls back the final point of a polyline slightly along its terminal segment so the stroked path ends cleanly
+ * inside the arrowhead base rather than blunting the triangle's sharp tip.
+ */
+export function trimPolylineForArrowhead(
+  points: readonly UiFlowPoint[],
+  arrowSize = FLOWCHART_DEFAULT_ARROW_SIZE,
+): readonly UiFlowPoint[] {
+  if (points.length < 2) return points;
+  const prev = points[points.length - 2]!;
+  const end = points[points.length - 1]!;
+  const dx = end.x - prev.x;
+  const dy = end.y - prev.y;
+  const segLen = Math.hypot(dx, dy);
+  if (!Number.isFinite(segLen) || segLen < 1) return points;
+  const pullBack = Math.min(clampFinite(arrowSize, 2, 24) * 0.65, segLen * 0.5);
+  const trimmedEnd: UiFlowPoint = {
+    x: end.x - (dx / segLen) * pullBack,
+    y: end.y - (dy / segLen) * pullBack,
+  };
+  return [...points.slice(0, -1), trimmedEnd];
+}
+
+export const FLOWCHART_EDGE_LABEL_MAX_WIDTH = 160;
+
+export interface ClampedFlowchartLabelBox {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly textMaxWidth: number;
+}
+
+/**
+ * Clamps an edge-label pill box centered at `center` so both its width (`<= Math.min(160, Math.max(0, canvasWidth - 4))`)
+ * and position stay strictly inside the flowchart canvas even on narrow canvases (S2).
+ */
+export function clampFlowchartLabelBox(
+  center: UiFlowPoint,
+  desiredWidth: number,
+  desiredHeight: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  margin = 2,
+  padX = 6,
+): ClampedFlowchartLabelBox {
+  const safeMargin = Number.isFinite(margin) && margin >= 0 ? margin : 2;
+  const safePadX = Number.isFinite(padX) && padX >= 0 ? padX : 6;
+  const safeCanvasW = Number.isFinite(canvasWidth) && canvasWidth > 0 ? canvasWidth : 0;
+  const safeCanvasH = Number.isFinite(canvasHeight) && canvasHeight > 0 ? canvasHeight : 0;
+
+  const maxBoxW = Math.min(FLOWCHART_EDGE_LABEL_MAX_WIDTH, Math.max(0, safeCanvasW - safeMargin * 2));
+  const maxBoxH = Math.max(0, safeCanvasH - safeMargin * 2);
+  const width = Math.min(maxBoxW, Math.max(0, Number.isFinite(desiredWidth) ? desiredWidth : 0));
+  const height = Math.min(maxBoxH, Math.max(0, Number.isFinite(desiredHeight) ? desiredHeight : 0));
+
+  const maxX = Math.max(safeMargin, safeCanvasW - width - safeMargin);
+  const maxY = Math.max(safeMargin, safeCanvasH - height - safeMargin);
+  const x = width > 0 ? clampFinite(center.x - width / 2, safeMargin, maxX) : safeMargin;
+  const y = height > 0 ? clampFinite(center.y - height / 2, safeMargin, maxY) : safeMargin;
+  const textMaxWidth = Math.max(0, width - safePadX * 2);
+
+  return {
+    x,
+    y,
+    width,
+    height,
+    centerX: x + width / 2,
+    centerY: y + height / 2,
+    textMaxWidth,
+  };
+}
+
+/**
+ * Truncates a canvas label string to fit `maxWidth` using `measureWidth`, appending `"…"` at code-point
+ * boundaries so narrow flowchart canvases never overflow edge-label pills or split surrogate pairs (S2).
+ */
+export function truncateCanvasLabelText(
+  text: string,
+  maxWidth: number,
+  measureWidth: (candidate: string) => number,
+): string {
+  if (text === "" || !Number.isFinite(maxWidth) || maxWidth <= 0) return "";
+  if (measureWidth(text) <= maxWidth) return text;
+  const ellipsis = "…";
+  if (measureWidth(ellipsis) > maxWidth) return "";
+
+  const chars = Array.from(text);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    const candidate = `${chars.slice(0, mid).join("")}${ellipsis}`;
+    if (measureWidth(candidate) <= maxWidth) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo > 0 ? `${chars.slice(0, lo).join("")}${ellipsis}` : ellipsis;
+}
+
+/** True when any flowchart edge label contains a `{{...}}` template requiring reactive snapshot reads on `<Canvas>` (S4). */
+export function hasDynamicFlowchartEdgeLabels(edges: readonly Pick<UiFlowEdge, "label">[]): boolean {
+  for (const edge of edges) {
+    const label = edge.label;
+    if (label === undefined) continue;
+    const open = label.indexOf("{{");
+    if (open !== -1 && label.indexOf("}}", open + 2) !== -1) return true;
+  }
+  return false;
 }

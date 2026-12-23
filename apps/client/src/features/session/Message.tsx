@@ -108,6 +108,7 @@ import {
   threadFolder,
   webLinkContextMenu,
 } from "../markdown/index.ts";
+import { openResolvedFile } from "../workbench/openFile.ts";
 import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
 
 const sideTargetFor = (threadId: string) => {
@@ -711,6 +712,15 @@ export function AssistantRow(props: {
             blocks={blocks()}
             precompiledUi={props.precompiledUi}
             fencedUiCount={fencedUiCount()}
+            onOpenFile={
+              props.threadId.trim() !== ""
+                ? (path, line) => {
+                    const tid = props.threadId.trim();
+                    if (!tid) return;
+                    void openResolvedFile(tid, path, { line });
+                  }
+                : undefined
+            }
           />
         )}
       </If>

@@ -78,6 +78,7 @@ import {
 } from "./expanded.ts";
 import { MessageImages } from "./Images.tsx";
 import { cachedDocumentExtensionCount, Markdown } from "../markdown/index.ts";
+import { openResolvedFile } from "../workbench/openFile.ts";
 import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
 import { Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { RequestCard } from "./RequestCard.tsx";
@@ -477,6 +478,15 @@ function EpisodeStepView(props: {
                   blocks={blocks()}
                   precompiledUi={s().item.precompiledUi}
                   fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
+                  onOpenFile={
+                    s().item.threadId.trim() !== ""
+                      ? (path, line) => {
+                          const tid = s().item.threadId.trim();
+                          if (!tid) return;
+                          void openResolvedFile(tid, path, { line });
+                        }
+                      : undefined
+                  }
                 />
               )}
             </If>

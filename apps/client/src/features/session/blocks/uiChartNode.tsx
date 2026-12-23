@@ -1,31 +1,480 @@
 // GPU-accelerated chart node renderer for `UI_NODE_REGISTRY` (`chart` via `nsh/base/plot`).
-import { computed, type JSX, signal, Text, token, View } from "nsh";
-import { Area, Bar, Dot, Grid, Line, Pie, Plot, PlotAxis } from "nsh/base/plot";
-import type { UiChartNode } from "@suco/shared";
+// Supports all 8 chart kinds: `bar`, `line`, `area`, `pie`, `arc`, `sankey`, `treemap`, and `radar`.
+import { computed, type JSX, Scroll, signal, Text, token, View } from "nsh";
+import {
+  Arc,
+  Area,
+  Bar,
+  Dot,
+  Grid,
+  Line,
+  Pie,
+  Plot,
+  PlotAxis,
+  RadialGrid,
+  RadialLine,
+  Sankey,
+  Treemap,
+} from "nsh/base/plot";
+import type {
+  UiArcChartNode,
+  UiChartNode,
+  UiChartPlotability,
+  UiSankeyChartNode,
+  UiTabularChartNode,
+  UiTreemapChartNode,
+} from "@suco/shared";
 import { RADIUS } from "../../../components/index.ts";
 import { uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
 import {
   buildPieColorScale,
+  buildSankeyPlotData,
   buildSinglePointPlotSpec,
+  buildTreemapPlotSpec,
   checkUiChartPlotable,
+  computeRadarMetrics,
+  computeRadarSpokeLabels,
+  cssColorToHex,
   DEFAULT_CHART_TOKEN_KEYS,
   filterChartData,
+  formatCompactChartNumber,
   hexWithAlpha,
   normalizePieCategory,
+  resolveArcGaugeMetrics,
   resolveChartHeight,
   resolveChartSeriesColor,
+  resolveSankeyLayoutParams,
+  resolveSankeyNodeFillClass,
+  type SankeyPlotNodeDatum,
+  type TreemapPlotDatum,
 } from "../../../stores/uiBlockRuntime.ts";
 import type { UiNodeRenderContext } from "./uiNodeContext.ts";
+import { resolveUiColor, resolveUiThemeToken } from "./uiStyle.ts";
 
 const EMPTY_SERIES_SET: ReadonlySet<string> = new Set();
+const EMPTY_ARC_DATA: Record<string, never>[] = [];
+const TAU = Math.PI * 2;
+const ARC_DEFAULT_HEIGHT = 188;
 
 type ChartDatum = Readonly<Record<string, string | number>>;
 
-function UiChartView(props: { node: UiChartNode; ctx: UiNodeRenderContext }) {
+function useReactiveChartPalette() {
+  const palette = computed<string[]>(() => DEFAULT_CHART_TOKEN_KEYS.map((key) => token(key)));
+  const semanticColors = computed<Record<string, string>>(() => ({
+    "chart-1": token("chart-1"),
+    "chart-2": token("chart-2"),
+    "chart-3": token("chart-3"),
+    "chart-4": token("chart-4"),
+    "chart-5": token("chart-5"),
+    "chart-6": token("chart-6"),
+    primary: token("primary"),
+    success: token("success"),
+    warning: token("warning"),
+    destructive: token("destructive"),
+    link: token("link"),
+    file: token("file"),
+    "muted-foreground": token("muted-foreground"),
+    foreground: token("foreground"),
+  }));
+  return { palette, semanticColors };
+}
+
+function nonPlotableMessage(plotability: UiChartPlotability): string {
+  if (plotability.plotable) return "";
+  if (plotability.reason === "empty") return t("uiBlock.chartEmpty");
+  if (plotability.reason === "cyclic") return t("uiBlock.chartCyclic");
+  return t("uiBlock.chartUnsafe");
+}
+
+function ChartCardShell(props: { title: string; children: JSX.Element }) {
+  return (
+    <View class={`w-full gap-2 ${RADIUS.lg} border border-border/80 bg-background/70 p-3`}>
+      <If when={props.title !== ""}>
+        <View selectable>
+          <Text class={`${uiText(13, 600, 18)} text-foreground`}>{props.title}</Text>
+        </View>
+      </If>
+      {props.children}
+    </View>
+  );
+}
+
+function ChartEmptyState(props: { message: string }) {
+  return (
+    <View class="items-center justify-center py-6">
+      <Text class={`${uiText("xs")} text-faint`}>{props.message}</Text>
+    </View>
+  );
+}
+
+function UiArcChartView(props: { node: UiArcChartNode; ctx: UiNodeRenderContext }) {
+  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+  const plotability = computed(() => checkUiChartPlotable(props.node, undefined, props.ctx.snapshot()));
+  const metrics = computed(() => {
+    const p = plotability();
+    if (!p.plotable || p.arcValue === undefined || p.arcMax === undefined) {
+      return { ratio: 0, endAngle: 0, percent: 0, defaultLabel: "0%" };
+    }
+    return resolveArcGaugeMetrics(p.arcValue, p.arcMax);
+  });
+  const arcColor = computed(() => {
+    const resolved = resolveUiColor(props.node.color, props.ctx.snapshot(), false) ?? token("chart-1");
+    return cssColorToHex(resolved) ?? resolved;
+  });
+  const centerValue = () =>
+    props.node.valueLabel !== undefined ? props.ctx.formatText(props.node.valueLabel) : metrics().defaultLabel;
+  const subtitle = () => (props.node.subtitle ? props.ctx.formatText(props.node.subtitle) : "");
+  const arcHeight = props.node.height !== undefined ? resolveChartHeight(props.node.height) : ARC_DEFAULT_HEIGHT;
+
+  return (
+    <ChartCardShell title={title()}>
+      <If when={plotability().plotable} else={<ChartEmptyState message={nonPlotableMessage(plotability())} />}>
+        <View class="relative w-full items-center justify-center" style={{ height: arcHeight }}>
+          <Plot<Record<string, never>>
+            data={EMPTY_ARC_DATA}
+            interactive={false}
+            accessibilityLabel={title() || t("uiBlock.chartA11y")}
+            class="w-full"
+            style={{ height: arcHeight }}
+          >
+            <Arc
+              startAngle={0}
+              endAngle={TAU}
+              innerRadius="68%"
+              outerRadius="88%"
+              style={{ fill: token("control-track") }}
+            />
+            <If when={metrics().endAngle > 0.001}>
+              <Arc
+                startAngle={0}
+                endAngle={metrics().endAngle}
+                innerRadius="68%"
+                outerRadius="88%"
+                cornerRadius={metrics().ratio < 0.999 ? 6 : 0}
+                style={{ fill: arcColor() }}
+              />
+            </If>
+          </Plot>
+          <View class="absolute inset-0 items-center justify-center px-10" style={{ pointerEvents: "none" }}>
+            <Text class={`line-clamp-1 ${uiText(22, 600, 28)} tabular-nums text-foreground`}>{centerValue()}</Text>
+            <If when={subtitle() !== ""}>
+              <Text class={`line-clamp-2 text-center ${uiText("xs", 400, 16)} text-muted-foreground`}>
+                {subtitle()}
+              </Text>
+            </If>
+          </View>
+        </View>
+      </If>
+    </ChartCardShell>
+  );
+}
+
+function UiSankeyChartView(props: { node: UiSankeyChartNode; ctx: UiNodeRenderContext }) {
   const hoveredIndex = signal<number | null>(null);
   const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
-  const seriesLabel = (s: UiChartNode["series"][number]): string => (s.label ? props.ctx.formatText(s.label) : s.key);
+  const plotability = computed(() => checkUiChartPlotable(props.node));
+  const sankeyLayout = computed(() => resolveSankeyLayoutParams(props.node));
+  const sankeyData = computed(() => buildSankeyPlotData(props.node, (raw) => props.ctx.formatText(raw)));
+  const canPlot = () => plotability().plotable && sankeyLayout().plotable;
+  const fallbackMessage = () => (plotability().plotable ? t("uiBlock.chartUnsafe") : nonPlotableMessage(plotability()));
+
+  const hoveredNode = () => {
+    const idx = hoveredIndex();
+    if (idx === null || idx < 0) return null;
+    const nodes = sankeyData().nodes;
+    return idx < nodes.length ? nodes[idx]! : null;
+  };
+
+  const tooltip = () => {
+    const node = hoveredNode();
+    if (!node) return undefined;
+    return (
+      <View class={`gap-0.5 ${RADIUS.md} border border-border bg-popover px-2.5 py-1.5 shadow-sm`}>
+        <Text class={`${uiText("xs", 600)} text-popover-foreground`}>{node.displayLabel}</Text>
+        <If when={node.inflow > 0}>
+          <Text class={`${uiText("xs")} tabular-nums text-muted-foreground`}>
+            {`${t("uiBlock.sankeyInflow")}: ${formatCompactChartNumber(node.inflow)}`}
+          </Text>
+        </If>
+        <If when={node.outflow > 0}>
+          <Text class={`${uiText("xs")} tabular-nums text-muted-foreground`}>
+            {`${t("uiBlock.sankeyOutflow")}: ${formatCompactChartNumber(node.outflow)}`}
+          </Text>
+        </If>
+      </View>
+    );
+  };
+
+  return (
+    <ChartCardShell title={title()}>
+      <If when={canPlot()} else={<ChartEmptyState message={fallbackMessage()} />}>
+        <View class="w-full px-14 py-3">
+          <Plot<SankeyPlotNodeDatum>
+            data={sankeyData().nodes}
+            interactive
+            accessibilityLabel={title() || t("uiBlock.chartA11y")}
+            tooltipPlacement="pointer"
+            tooltipOffset={10}
+            tooltipContent={tooltip()}
+            onHoverChange={({ index }) => hoveredIndex.set(index)}
+            class="w-full"
+            style={{ height: sankeyLayout().height }}
+          >
+            <Sankey<SankeyPlotNodeDatum>
+              links={sankeyData().links}
+              nodeWidth={14}
+              nodePadding={sankeyLayout().nodePadding}
+              nodeCornerRadius={3}
+              hoverDim={0.7}
+              nodeClass={(d, index) => resolveSankeyNodeFillClass(d.color, index)}
+              linkClass="fill-foreground/15"
+              nodeLabel="displayLabel"
+              valueLabel={(_d, val) => formatCompactChartNumber(val)}
+              nodeLabelClass={`${uiText("xs")} px-2 text-muted-foreground max-w-[92px] truncate`}
+              valueLabelClass={`${uiText("xs", 600)} tabular-nums text-foreground`}
+            />
+          </Plot>
+        </View>
+      </If>
+    </ChartCardShell>
+  );
+}
+
+function UiTreemapChartView(props: { node: UiTreemapChartNode; ctx: UiNodeRenderContext }) {
+  const hoveredIndex = signal<number | null>(null);
+  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+  const plotability = computed(() => checkUiChartPlotable(props.node));
+  const { palette } = useReactiveChartPalette();
+  const spec = computed(() =>
+    buildTreemapPlotSpec(props.node.items, (raw) => props.ctx.formatText(raw), palette(), resolveUiThemeToken),
+  );
+  const chartHeight = resolveChartHeight(props.node.height);
+
+  const hoveredItem = () => {
+    const idx = hoveredIndex();
+    if (idx === null || idx < 0) return null;
+    const rows = spec().data;
+    return idx < rows.length ? rows[idx]! : null;
+  };
+
+  const tooltip = () => {
+    const item = hoveredItem();
+    if (!item) return undefined;
+    return (
+      <View class={`gap-0.5 ${RADIUS.md} border border-border bg-popover px-2.5 py-1.5 shadow-sm`}>
+        <Text class={`${uiText("xs", 600)} text-popover-foreground`}>{item.displayLabel}</Text>
+        <If when={item.parentLabel}>{(parent) => <Text class={`${uiText("xs")} text-faint`}>{parent()}</Text>}</If>
+        <If when={!item.isGroup && item.value > 0}>
+          <Text class={`${uiText("xs", 500)} tabular-nums text-muted-foreground`}>
+            {formatCompactChartNumber(item.value)}
+          </Text>
+        </If>
+      </View>
+    );
+  };
+
+  return (
+    <ChartCardShell title={title()}>
+      <If when={plotability().plotable} else={<ChartEmptyState message={nonPlotableMessage(plotability())} />}>
+        <View class="w-full py-1">
+          <Plot<TreemapPlotDatum>
+            data={spec().data}
+            colorScale={{ type: "ordinal", domain: spec().domain, range: spec().range }}
+            interactive
+            accessibilityLabel={title() || t("uiBlock.chartA11y")}
+            tooltipPlacement="pointer"
+            tooltipOffset={10}
+            tooltipContent={tooltip()}
+            onHoverChange={({ index }) => hoveredIndex.set(index)}
+            class="w-full"
+            style={{ height: chartHeight }}
+          >
+            <Treemap<TreemapPlotDatum>
+              id="id"
+              parent="parent"
+              value="value"
+              color="id"
+              cornerRadii={4}
+              paddingInner={spec().hasGroups ? [4, 2] : 3}
+              paddingOuter={spec().hasGroups ? 3 : 0}
+              paddingTop={spec().hasGroups ? 20 : 0}
+              groupClass={spec().hasGroups ? "fill-muted/70 stroke-border" : undefined}
+              label="displayLabel"
+              valueLabel={(_d, val) => formatCompactChartNumber(val)}
+              groupLabel="displayLabel"
+              labelClass={`${uiText("xs", 500)} p-1.5 text-foreground data-dark:text-white`}
+              valueLabelClass={`${uiText("xs")} tabular-nums text-foreground/80 data-dark:text-white/85`}
+              groupLabelClass={`${uiText("xs", 600)} px-1.5 py-0.5 text-muted-foreground`}
+              inactiveOpacity={0.35}
+              hoverClass="rounded-sm outline-2 outline-foreground"
+            />
+          </Plot>
+        </View>
+      </If>
+    </ChartCardShell>
+  );
+}
+
+function UiRadarChartView(props: { node: UiTabularChartNode; ctx: UiNodeRenderContext }) {
+  const hoveredIndex = signal<number | null>(null);
+  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+  const seriesLabel = (s: UiTabularChartNode["series"][number]): string =>
+    s.label ? props.ctx.formatText(s.label) : s.key;
+  const rows = computed<ChartDatum[]>(() => [...filterChartData(props.node, props.ctx.scope())]);
+  const plotability = computed(() => checkUiChartPlotable(props.node, rows()));
+  const radarMetrics = computed(() => computeRadarMetrics(props.node.series, rows()));
+  const { palette, semanticColors } = useReactiveChartPalette();
+  const seriesColor = (color: string | undefined, idx: number): string =>
+    resolveChartSeriesColor(color, idx, palette(), semanticColors(), resolveUiThemeToken);
+
+  const radarDiameter = resolveChartHeight(props.node.height);
+  const labelPadX = 68;
+  const labelPadY = 22;
+  const stageWidth = radarDiameter + labelPadX * 2;
+  const stageHeight = radarDiameter + labelPadY * 2;
+
+  const axisLabels = computed<readonly string[]>(() =>
+    rows().map((row) => (Object.hasOwn(row, props.node.xKey) ? String(row[props.node.xKey]) : "")),
+  );
+  const spokeLabels = computed(() =>
+    computeRadarSpokeLabels(axisLabels(), stageWidth / 2, stageHeight / 2, (radarDiameter / 2) * 0.89),
+  );
+
+  const hoveredRow = () => {
+    const idx = hoveredIndex();
+    if (idx === null || idx < 0) return null;
+    const list = rows();
+    return idx < list.length ? list[idx]! : null;
+  };
+
+  const tooltip = () => {
+    const row = hoveredRow();
+    if (!row) return undefined;
+    const axisName = Object.hasOwn(row, props.node.xKey) ? String(row[props.node.xKey]) : "";
+    return (
+      <View class={`gap-1 ${RADIUS.md} border border-border bg-popover px-2.5 py-1.5 shadow-sm`}>
+        <If when={axisName !== ""}>
+          <Text class={`${uiText("xs", 600)} text-popover-foreground`}>{axisName}</Text>
+        </If>
+        <Each of={props.node.series}>
+          {(s, idx) => {
+            const val = Object.hasOwn(row, s().key) ? row[s().key] : undefined;
+            return (
+              <View class="flex-row items-center gap-1.5">
+                <View class="size-2 shrink-0 rounded-full" style={{ backgroundColor: seriesColor(s().color, idx()) }} />
+                <Text class={`${uiText("xs")} text-muted-foreground`}>{seriesLabel(s())}</Text>
+                <Text class={`${uiText("xs", 500)} tabular-nums text-popover-foreground`}>
+                  {val === undefined ? "—" : String(val)}
+                </Text>
+              </View>
+            );
+          }}
+        </Each>
+      </View>
+    );
+  };
+
+  return (
+    <ChartCardShell title={title()}>
+      <If when={plotability().plotable} else={<ChartEmptyState message={nonPlotableMessage(plotability())} />}>
+        <Scroll horizontal class="w-full">
+          <View class="min-w-full items-center py-0.5">
+            <View class="relative" style={{ width: stageWidth, height: stageHeight }}>
+              <Plot<ChartDatum>
+                data={rows()}
+                yScale={{ type: "linear", domain: [0, radarMetrics().domainMax] }}
+                interactive
+                accessibilityLabel={title() || t("uiBlock.chartA11y")}
+                dotClass="size-2 rounded-full border-2 border-card bg-primary"
+                tooltipPlacement="pointer"
+                tooltipOffset={10}
+                tooltipContent={tooltip()}
+                onHoverChange={({ index }) => hoveredIndex.set(index)}
+                style={{
+                  position: "absolute",
+                  left: labelPadX,
+                  top: labelPadY,
+                  width: radarDiameter,
+                  height: radarDiameter,
+                }}
+              >
+                <RadialGrid
+                  rings={[...radarMetrics().rings]}
+                  spokes
+                  outerRadius="76%"
+                  class="stroke-border/80"
+                  style={{ strokeWidth: 1 }}
+                />
+                <Each of={props.node.series}>
+                  {(s, idx) => {
+                    const color = () => seriesColor(s().color, idx());
+                    return (
+                      <RadialLine<ChartDatum>
+                        radius={s().key}
+                        outerRadius="76%"
+                        closed
+                        dot
+                        dotClass="size-1.5 rounded-full"
+                        dotStyle={{ backgroundColor: color() }}
+                        style={{ stroke: color(), strokeWidth: 2, fill: hexWithAlpha(color(), 0.18) }}
+                        hoverDotStyle={{ backgroundColor: color() }}
+                      />
+                    );
+                  }}
+                </Each>
+              </Plot>
+              <Each of={spokeLabels()}>
+                {(lbl) => {
+                  const boxWidth = () => (lbl().align === "center" ? 96 : 64);
+                  const boxLeft = () => {
+                    const item = lbl();
+                    if (item.align === "center") return item.x - 48;
+                    if (item.align === "left") return item.x + 2;
+                    return item.x - 66;
+                  };
+                  const textAlignClass = () =>
+                    lbl().align === "center" ? "text-center" : lbl().align === "left" ? "text-left" : "text-right";
+                  return (
+                    <View
+                      style={{
+                        position: "absolute",
+                        left: boxLeft(),
+                        top: lbl().y - 8,
+                        width: boxWidth(),
+                        pointerEvents: "none",
+                      }}
+                    >
+                      <Text class={`line-clamp-1 ${textAlignClass()} ${uiText(11, 500, 15)} text-muted-foreground`}>
+                        {lbl().text}
+                      </Text>
+                    </View>
+                  );
+                }}
+              </Each>
+            </View>
+          </View>
+        </Scroll>
+        <View class="flex-row flex-wrap items-center gap-x-3 gap-y-1 pt-0.5">
+          <Each of={props.node.series}>
+            {(s, idx) => (
+              <View class="flex-row items-center gap-1.5">
+                <View class="size-2 shrink-0 rounded-full" style={{ backgroundColor: seriesColor(s().color, idx()) }} />
+                <Text class={`${uiText("xs")} text-muted-foreground`}>{seriesLabel(s())}</Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+    </ChartCardShell>
+  );
+}
+
+function UiTabularChartView(props: { node: UiTabularChartNode; ctx: UiNodeRenderContext }) {
+  const hoveredIndex = signal<number | null>(null);
+  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+  const seriesLabel = (s: UiTabularChartNode["series"][number]): string =>
+    s.label ? props.ctx.formatText(s.label) : s.key;
   // Filter against `scope()` so `filterByState.stateKey` seamlessly supports both raw `state` and `computed` keys.
   const rows = computed<ChartDatum[]>(() => [...filterChartData(props.node, props.ctx.scope())]);
   // M1 + S2: always gate `<Plot>` through `checkUiChartPlotable` so unsafe domains, zero totals, or empty rows
@@ -45,26 +494,9 @@ function UiChartView(props: { node: UiChartNode; ctx: UiNodeRenderContext }) {
   const chartHeight = resolveChartHeight(props.node.height);
 
   // Reactive palette & semantic token map: automatically follows light/dark appearance and custom theme.json.
-  const palette = computed<string[]>(() => DEFAULT_CHART_TOKEN_KEYS.map((key) => token(key)));
-  const semanticColors = computed<Record<string, string>>(() => ({
-    "chart-1": token("chart-1"),
-    "chart-2": token("chart-2"),
-    "chart-3": token("chart-3"),
-    "chart-4": token("chart-4"),
-    "chart-5": token("chart-5"),
-    "chart-6": token("chart-6"),
-    primary: token("primary"),
-    success: token("success"),
-    warning: token("warning"),
-    destructive: token("destructive"),
-    link: token("link"),
-    file: token("file"),
-    "muted-foreground": token("muted-foreground"),
-    foreground: token("foreground"),
-  }));
-
+  const { palette, semanticColors } = useReactiveChartPalette();
   const seriesColor = (color: string | undefined, idx: number): string =>
-    resolveChartSeriesColor(color, idx, palette(), semanticColors());
+    resolveChartSeriesColor(color, idx, palette(), semanticColors(), resolveUiThemeToken);
 
   // M11: shared deterministic OrdinalScale over the full unfiltered dataset keeps pie slices and legend in sync
   // across duplicate categories and active filters.
@@ -157,29 +589,12 @@ function UiChartView(props: { node: UiChartNode; ctx: UiNodeRenderContext }) {
     return (val: number) => (Math.round(val) === 0 ? label : "");
   });
 
-  const nonPlotableMessage = () => {
-    const p = plotability();
-    return !p.plotable && p.reason === "empty" ? t("uiBlock.chartEmpty") : t("uiBlock.chartUnsafe");
-  };
-
   return (
-    <View class={`w-full gap-2 ${RADIUS.lg} border border-border/80 bg-background/70 p-3`}>
-      <If when={title() !== ""}>
-        <View selectable>
-          <Text class={`${uiText(13, 600, 18)} text-foreground`}>{title()}</Text>
-        </View>
-      </If>
+    <ChartCardShell title={title()}>
       <If
         when={plotability().plotable}
         else={
-          <If
-            when={singlePoint()}
-            else={
-              <View class="items-center justify-center py-6">
-                <Text class={`${uiText("xs")} text-faint`}>{nonPlotableMessage()}</Text>
-              </View>
-            }
-          >
+          <If when={singlePoint()} else={<ChartEmptyState message={nonPlotableMessage(plotability())} />}>
             {(sp) => (
               <>
                 <View class="w-full pb-6 pl-11 pr-3 pt-2">
@@ -394,10 +809,24 @@ function UiChartView(props: { node: UiChartNode; ctx: UiNodeRenderContext }) {
           </If>
         </View>
       </If>
-    </View>
+    </ChartCardShell>
   );
 }
 
 export function renderUiChartNode(node: UiChartNode, ctx: UiNodeRenderContext): JSX.Element {
-  return <UiChartView node={node} ctx={ctx} />;
+  switch (node.kind) {
+    case "arc":
+      return <UiArcChartView node={node} ctx={ctx} />;
+    case "sankey":
+      return <UiSankeyChartView node={node} ctx={ctx} />;
+    case "treemap":
+      return <UiTreemapChartView node={node} ctx={ctx} />;
+    case "radar":
+      return <UiRadarChartView node={node} ctx={ctx} />;
+    case "bar":
+    case "line":
+    case "area":
+    case "pie":
+      return <UiTabularChartView node={node} ctx={ctx} />;
+  }
 }

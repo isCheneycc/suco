@@ -16,6 +16,7 @@ import {
   type CompiledUiBlock,
   isSafeUiKey,
   type UiBlockCompileResult,
+  type UiButtonSubmitAction,
   type UiDocumentRenderSnapshot,
   type UiStateRecord,
 } from "@suco/shared";
@@ -29,12 +30,14 @@ import {
   evaluateUiRenderSnapshot,
   evaluateUiVisible,
   formatBoundedJsonPreview,
+  isInteractiveOpacityAllowed,
   loadUiBlockStateSnapshot,
   readUiRenderedText,
   reconcileUiBlockStateSnapshot,
   resolvePrecompiledUiResult,
   saveUiBlockState,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+  UI_INTERACTIVE_NODE_TYPES,
   uiBlockStateKey,
   updateUiStateKey,
 } from "../../../stores/uiBlockRuntime.ts";
@@ -135,7 +138,13 @@ function UiBlockErrorFallback(props: {
   );
 }
 
-function CompiledUiBlockView(props: { doc: CompiledUiBlock; stateKey: string | null }) {
+function CompiledUiBlockView(props: {
+  doc: CompiledUiBlock;
+  stateKey: string | null;
+  onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
+  isActionSubmitted?: (actionId: string) => boolean;
+}) {
   const initialKey = untracked(() => props.stateKey);
   const initialDoc = untracked(() => props.doc);
   const initialSnap =
@@ -171,33 +180,94 @@ function CompiledUiBlockView(props: { doc: CompiledUiBlock; stateKey: string | n
     localState.set(snap.state);
   });
 
-  // M2 + M3 + MF-2: evaluate computed scope, unique `visibleWhen.expr` conditions, and templates in one budgeted snapshot.
+  // M2 + M3 + MF-2: evaluate computed scope, unique `visibleWhen`/`disabledWhen` conditions, dynamic exprValues,
+  // and templates in one budgeted snapshot.
   const renderSnapshot = computed<UiDocumentRenderSnapshot>(() => evaluateUiRenderSnapshot(props.doc, localState()));
 
-  const ctx: UiNodeRenderContext = {
-    doc: () => props.doc,
-    state: localState,
-    renderSnapshot,
-    scope: () => renderSnapshot().scope,
-    setKey: (key, value) => {
-      if (!isSafeUiKey(key)) return;
-      if (typeof value === "number" && !Number.isFinite(value)) return;
-      const current = untracked(localState);
-      const next = updateUiStateKey(current, key, value);
-      const newlyTouched = !touchedKeys.has(key);
-      if (next === current && !newlyTouched) return;
-      touchedKeys.add(key);
-      if (next !== current) localState.set(next);
-      // S2: anonymous blocks (`stateKey === null`) keep strictly local state and never write shared cache.
-      const currentKey = untracked(() => props.stateKey);
-      if (currentKey !== null) {
-        saveUiBlockState(currentKey, next, touchedKeys);
-      }
-    },
-    formatText: (template) => readUiRenderedText(renderSnapshot(), template),
-    isVisible: (condition) => evaluateUiVisible(condition, renderSnapshot()),
-    renderNode: (node) => <If when={ctx.isVisible(node.visibleWhen)}>{renderRegisteredUiNode(node, ctx)}</If>,
+  const setKey: UiNodeRenderContext["setKey"] = (key, value) => {
+    if (!isSafeUiKey(key)) return;
+    if (typeof value === "number" && !Number.isFinite(value)) return;
+    const current = untracked(localState);
+    const next = updateUiStateKey(current, key, value);
+    const newlyTouched = !touchedKeys.has(key);
+    if (next === current && !newlyTouched) return;
+    touchedKeys.add(key);
+    if (next !== current) localState.set(next);
+    // S2: anonymous blocks (`stateKey === null`) keep strictly local state and never write shared cache.
+    const currentKey = untracked(() => props.stateKey);
+    if (currentKey !== null) {
+      saveUiBlockState(currentKey, next, touchedKeys);
+    }
   };
+
+  const setKeys: UiNodeRenderContext["setKeys"] = (updates) => {
+    const current = untracked(localState);
+    let next: UiStateRecord | null = null;
+    const changed: string[] = [];
+    for (const key of Object.keys(updates)) {
+      if (!isSafeUiKey(key)) continue;
+      const val = updates[key];
+      if (typeof val !== "boolean" && typeof val !== "string" && !(typeof val === "number" && Number.isFinite(val))) {
+        continue;
+      }
+      const normalized = typeof val === "number" && val === 0 ? 0 : val;
+      if (Object.hasOwn(current, key) && Object.is(current[key], normalized)) {
+        continue;
+      }
+      next ??= { ...current };
+      next[key] = normalized;
+      changed.push(key);
+    }
+    if (!next) return;
+    for (const key of changed) touchedKeys.add(key);
+    localState.set(next);
+    const currentKey = untracked(() => props.stateKey);
+    if (currentKey !== null) {
+      saveUiBlockState(currentKey, next, touchedKeys);
+    }
+  };
+
+  const formatText = (template: string) => readUiRenderedText(renderSnapshot(), template);
+  const isVisible: UiNodeRenderContext["isVisible"] = (condition) => evaluateUiVisible(condition, renderSnapshot());
+
+  // M3: propagate cumulative `effectiveOpacity` downward and never mount interactive targets under invisible subtrees.
+  const makeCtx = (effectiveOpacity: number): UiNodeRenderContext => {
+    const scopedCtx: UiNodeRenderContext = {
+      doc: () => props.doc,
+      state: localState,
+      snapshot: renderSnapshot,
+      renderSnapshot,
+      scope: () => renderSnapshot().scope,
+      effectiveOpacity,
+      setKey,
+      setKeys,
+      formatText,
+      isVisible,
+      renderNode: (node, nextOpacity = effectiveOpacity) => {
+        const blockedByOpacity = UI_INTERACTIVE_NODE_TYPES.has(node.type) && !isInteractiveOpacityAllowed(nextOpacity);
+        if (blockedByOpacity) return null;
+        const childCtx = nextOpacity === effectiveOpacity ? scopedCtx : makeCtx(nextOpacity);
+        return <If when={childCtx.isVisible(node.visibleWhen)}>{renderRegisteredUiNode(node, childCtx)}</If>;
+      },
+      get onOpenFile() {
+        const fn = props.onOpenFile;
+        return fn ? (path: string, line?: number, endLine?: number) => fn(path, line, endLine) : undefined;
+      },
+      get onSubmitAction() {
+        const fn = props.onSubmitAction;
+        return fn
+          ? (action: UiButtonSubmitAction, formattedMessage: string) => fn(action, formattedMessage)
+          : undefined;
+      },
+      get isActionSubmitted() {
+        const fn = props.isActionSubmitted;
+        return fn ? (actionId: string) => fn(actionId) : undefined;
+      },
+    };
+    return scopedCtx;
+  };
+
+  const ctx = makeCtx(1);
 
   const topTitle = () => (props.doc.title ? ctx.formatText(props.doc.title) : "");
   return (
@@ -225,6 +295,9 @@ export function NativeUiBlock(props: {
   source?: PrecompiledUiSource;
   blockIndex?: number;
   precompiledUi?: readonly PrecompiledUiEntry[];
+  onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
+  isActionSubmitted?: (actionId: string) => boolean;
 }) {
   const source = (): PrecompiledUiSource => props.source ?? (typeof props.input === "string" ? "fence" : "block");
   const blockIndex = () => props.blockIndex ?? 0;
@@ -277,7 +350,15 @@ export function NativeUiBlock(props: {
             </If>
           }
         >
-          {(doc) => <CompiledUiBlockView doc={doc()} stateKey={stateKey()} />}
+          {(doc) => (
+            <CompiledUiBlockView
+              doc={doc()}
+              stateKey={stateKey()}
+              onOpenFile={props.onOpenFile}
+              onSubmitAction={props.onSubmitAction}
+              isActionSubmitted={props.isActionSubmitted}
+            />
+          )}
         </If>
       </View>
     </ErrorBoundary>
@@ -302,6 +383,9 @@ export function AssistantContentBlocks(props: {
   precompiledUi?: readonly PrecompiledUiEntry[];
   /** Number of fenced ```` ```suco-ui ```` blocks already rendered in the same message's Markdown body. */
   fencedUiCount: number;
+  onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
+  isActionSubmitted?: (actionId: string) => boolean;
 }) {
   const planned = computed<readonly PlannedStructuredBlock[]>(() => {
     let remaining = Math.max(0, UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE - props.fencedUiCount);
@@ -335,6 +419,9 @@ export function AssistantContentBlocks(props: {
                   source="block"
                   blockIndex={item.blockIndex}
                   precompiledUi={props.precompiledUi}
+                  onOpenFile={props.onOpenFile}
+                  onSubmitAction={props.onSubmitAction}
+                  isActionSubmitted={props.isActionSubmitted}
                 />
               );
             }

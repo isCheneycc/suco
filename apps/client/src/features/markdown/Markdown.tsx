@@ -261,6 +261,7 @@ export function Markdown(props: MarkdownProps) {
     streaming: () => props.streaming === true,
     sourceText: () => props.text,
     assetContext: context,
+    recordedOnly: () => props.recordedOnly === true,
     precompiledUi: () => (props.streaming === true ? undefined : props.precompiledUi),
     external,
     claimOccurrenceIndex,

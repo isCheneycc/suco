@@ -1,14 +1,31 @@
-// Interactive control node renderers for `UI_NODE_REGISTRY` (`tabs`, `toggle`, `slider`, `choice`).
+// Interactive control node renderers for `UI_NODE_REGISTRY`
+// (`tabs`, `toggle`, `slider`, `choice`, `radioGroup`, `button`).
 import { type JSX, Text, View } from "nsh";
-import { Button as BaseButton, Slider, Tab, Tabs } from "nsh/base";
-import type { UiChoiceNode, UiSliderNode, UiTabsNode, UiToggleNode } from "@suco/shared";
-import { Choice, RADIUS, Toggle } from "../../../components/index.ts";
+import { Button as BaseButton, Radio, RadioGroup, Slider, Tab, Tabs } from "nsh/base";
+import type {
+  UiButtonNode,
+  UiChoiceNode,
+  UiRadioGroupNode,
+  UiSliderNode,
+  UiStateRecord,
+  UiTabsNode,
+  UiToggleNode,
+} from "@suco/shared";
+import { Button, Choice, RADIUS, Toggle } from "../../../components/index.ts";
 import { uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
-import { clampSliderBounds, clampSliderValue, formatSliderValue } from "../../../stores/uiBlockRuntime.ts";
+import {
+  applyUiButtonStateUpdates,
+  clampSliderBounds,
+  clampSliderValue,
+  evaluateUiDisabled,
+  formatSliderValue,
+  formatUiButtonSubmitMessage,
+} from "../../../stores/uiBlockRuntime.ts";
 import type { UiNodeRenderContext } from "./uiNodeContext.ts";
 
 const CHOICE_INLINE_LIMIT = 5;
+const EMPTY_TOUCHED: ReadonlySet<string> = new Set();
 
 function UiTabsView(props: { node: UiTabsNode; ctx: UiNodeRenderContext }) {
   const activeId = () => {
@@ -161,6 +178,96 @@ function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
   );
 }
 
+function UiRadioGroupView(props: { node: UiRadioGroupNode; ctx: UiNodeRenderContext }) {
+  const label = () => (props.node.label ? props.ctx.formatText(props.node.label) : "");
+  const horizontal = props.node.direction === "horizontal";
+  const activeId = () => {
+    const current = props.ctx.state()[props.node.stateKey];
+    const matched = typeof current === "string" ? props.node.options.find((opt) => opt.id === current) : undefined;
+    return matched ? matched.id : props.node.options[0]!.id;
+  };
+
+  return (
+    <View class="w-full gap-1.5">
+      <If when={label() !== ""}>
+        <Text class={`${uiText("xs", 500)} text-muted-foreground`}>{label()}</Text>
+      </If>
+      <RadioGroup
+        accessibilityLabel={label() || t("uiBlock.radioGroupA11y")}
+        axis={props.node.direction}
+        class={horizontal ? "w-full flex-row flex-wrap gap-2" : "w-full gap-1.5"}
+      >
+        <Each of={props.node.options} key={(opt) => opt.id}>
+          {(opt) => {
+            const optLabel = () => props.ctx.formatText(opt().label);
+            const optDesc = () => (opt().description ? props.ctx.formatText(opt().description!) : "");
+            return (
+              <Radio
+                checked={activeId() === opt().id}
+                onChange={({ checked }) => {
+                  if (checked) props.ctx.setKey(props.node.stateKey, opt().id);
+                }}
+                class={`group cursor-pointer flex-row items-start gap-2.5 ${RADIUS.lg} border border-border/80 bg-muted/25 px-3 py-2 hover:bg-accent checked:border-primary checked:bg-primary/8 ${
+                  horizontal ? "min-w-[140px] flex-1" : "w-full"
+                }`}
+              >
+                <View class="mt-0.5 size-4 shrink-0 items-center justify-center rounded-full border border-input group-checked:border-primary">
+                  <View class="size-2 rounded-full bg-transparent group-checked:bg-primary" />
+                </View>
+                <View class="min-w-0 flex-1 gap-0.5">
+                  <Text class={`${uiText(13, 500, 18)} text-foreground`}>{optLabel()}</Text>
+                  <If when={optDesc() !== ""}>
+                    <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{optDesc()}</Text>
+                  </If>
+                </View>
+              </Radio>
+            );
+          }}
+        </Each>
+      </RadioGroup>
+    </View>
+  );
+}
+
+function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
+  const baseLabel = () => props.ctx.formatText(props.node.label);
+  const submitted = () =>
+    props.node.action.kind === "submit" && props.ctx.isActionSubmitted?.(props.node.action.actionId) === true;
+  // M1: read both disabled display and click guard from the same render snapshot (fail-closed on null/error/budget).
+  const disabled = () => submitted() || evaluateUiDisabled(props.node.disabledWhen, props.ctx.snapshot());
+  const displayLabel = () => (submitted() ? t("uiBlock.actionSubmittedLabel", { label: baseLabel() }) : baseLabel());
+
+  const handlePress = () => {
+    const snap = props.ctx.snapshot();
+    if (submitted() || evaluateUiDisabled(props.node.disabledWhen, snap)) return;
+    const action = props.node.action;
+    if (action.kind === "set_state") {
+      const result = applyUiButtonStateUpdates(props.ctx.doc(), props.ctx.state(), EMPTY_TOUCHED, action);
+      if (result.changedKeys.length === 0) return;
+      const patch: UiStateRecord = {};
+      for (const key of result.changedKeys) {
+        patch[key] = result.state[key]!;
+      }
+      props.ctx.setKeys(patch);
+      return;
+    }
+    const formatted = formatUiButtonSubmitMessage(action, snap, props.ctx.state());
+    props.ctx.onSubmitAction?.(action, formatted);
+  };
+
+  return (
+    <Button
+      label={displayLabel()}
+      variant={props.node.variant}
+      icon={submitted() ? "check" : undefined}
+      size="sm"
+      disabled={disabled()}
+      onPress={handlePress}
+      class="self-start"
+    />
+  );
+}
+
 export function renderUiTabsNode(node: UiTabsNode, ctx: UiNodeRenderContext): JSX.Element {
   return <UiTabsView node={node} ctx={ctx} />;
 }
@@ -175,4 +282,12 @@ export function renderUiSliderNode(node: UiSliderNode, ctx: UiNodeRenderContext)
 
 export function renderUiChoiceNode(node: UiChoiceNode, ctx: UiNodeRenderContext): JSX.Element {
   return <UiChoiceView node={node} ctx={ctx} />;
+}
+
+export function renderUiRadioGroupNode(node: UiRadioGroupNode, ctx: UiNodeRenderContext): JSX.Element {
+  return <UiRadioGroupView node={node} ctx={ctx} />;
+}
+
+export function renderUiButtonNode(node: UiButtonNode, ctx: UiNodeRenderContext): JSX.Element {
+  return <UiButtonView node={node} ctx={ctx} />;
 }

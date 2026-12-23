@@ -5,6 +5,7 @@ import type {
   CompiledUiBlock,
   UiBlockCondition,
   UiBlockNode,
+  UiButtonSubmitAction,
   UiDocumentRenderSnapshot,
   UiScopeRecord,
   UiStatePrimitive,
@@ -16,18 +17,30 @@ export interface UiNodeRenderContext {
   readonly doc: () => CompiledUiBlock;
   /** Reactive accessor for the block's mutable interactive state record. */
   readonly state: () => Readonly<UiStateRecord>;
-  /** Reactive accessor for the single unified `(doc, state)` render snapshot (scope, conditions, templates). */
+  /** Reactive accessor for the single unified `(doc, state)` render snapshot (scope, conditions, exprValues, templates). */
+  readonly snapshot: () => UiDocumentRenderSnapshot;
+  /** Alias for `snapshot()` kept for callers reading the unified render snapshot. */
   readonly renderSnapshot: () => UiDocumentRenderSnapshot;
-  /** Reactive accessor for the evaluated `state + computed` scope record from `renderSnapshot()`. */
+  /** Reactive accessor for the evaluated `state + computed` scope record from `snapshot()`. */
   readonly scope: () => Readonly<UiScopeRecord>;
+  /** Cumulative effective opacity inherited from ancestor containers (`1` at document root, M3). */
+  readonly effectiveOpacity: number;
   /** Updates one interactive state key and persists it when the block has a non-anonymous state key. */
   readonly setKey: (key: string, value: UiStatePrimitive) => void;
-  /** O(1) template reader backed by `renderSnapshot().templates` under the block's 32,768 chars output budget. */
+  /** Atomically applies a batch of validated interactive state key updates in one signal & persistence pass. */
+  readonly setKeys: (updates: Readonly<UiStateRecord>) => void;
+  /** O(1) template reader backed by `snapshot().templates` under the block's 32,768 chars output budget. */
   readonly formatText: (template: string) => string;
-  /** O(1) `visibleWhen` reader backed by `renderSnapshot()` (`conditions` for `{ expr }`, `scope` for `{ stateKey, equals }`). */
+  /** O(1) `visibleWhen` reader backed by `snapshot()` (`conditions` for `{ expr }`, `scope` for `{ stateKey, equals }`). */
   readonly isVisible: (condition: UiBlockCondition | undefined) => boolean;
   /** Recursive node delegation back to the host registry (eliminates child -> registry import cycles). */
-  readonly renderNode: (node: UiBlockNode) => JSX.Element;
+  readonly renderNode: (node: UiBlockNode, effectiveOpacity?: number) => JSX.Element;
+  /** Optional DIP port for opening workspace files from `fileRef` nodes. */
+  readonly onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  /** Optional DIP port for Stage 3 direct card action submission (`button` with `action.kind === "submit"`). */
+  readonly onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
+  /** Optional reactive DIP port reporting whether a `submit` action ID has already been submitted. */
+  readonly isActionSubmitted?: (actionId: string) => boolean;
 }
 
 export type UiNodeRenderer<T extends UiBlockNode = UiBlockNode> = (node: T, ctx: UiNodeRenderContext) => JSX.Element;

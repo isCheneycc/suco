@@ -22,7 +22,7 @@ import { openPalette } from "./src/features/palette/actions.ts";
 import { openAddProject } from "./src/features/projects/actions.ts";
 import { openSettings } from "./src/features/settings/actions.ts";
 import { openNewGroup } from "./src/features/threads/actions.ts";
-import { fileFocus } from "./src/features/workbench/openFile.ts";
+import { fileFocus, openResolvedFile } from "./src/features/workbench/openFile.ts";
 import { openRequestThread } from "./src/features/workbench/requests.ts";
 import { revealMain } from "./src/layouts/panels.ts";
 import { AppShell } from "./src/layouts/AppShell.tsx";
@@ -74,6 +74,12 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
       props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
     );
   const eligible = () => isNativeFenceBudgetEligible(props.block.occurrenceIndex);
+  // M2: only expose file opening when a live source thread is bound and the surface is not `recordedOnly`.
+  const fileSourceThreadId = () => {
+    if (props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true) return undefined;
+    const tid = props.ctx.threadId()?.trim();
+    return tid && tid !== "" ? tid : undefined;
+  };
   return (
     <If when={!isUnclosed()} else={<UiBlockStreamingPlaceholder />}>
       <If
@@ -97,6 +103,15 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
           source="fence"
           blockIndex={props.block.occurrenceIndex}
           precompiledUi={props.ctx.precompiledUi?.()}
+          onOpenFile={
+            fileSourceThreadId()
+              ? (path, line) => {
+                  const tid = fileSourceThreadId();
+                  if (!tid) return;
+                  void openResolvedFile(tid, path, { line });
+                }
+              : undefined
+          }
         />
       </If>
     </If>
