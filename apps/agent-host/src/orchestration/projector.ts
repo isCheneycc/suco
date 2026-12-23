@@ -236,6 +236,14 @@ export function project(db: Database, event: OrchestrationEvent): void {
       // What else the thread recorded from there on: requests of no turn, delegation blocks (their children stay).
       db.prepare("DELETE FROM runtime_requests WHERE thread_id = ? AND ordinal >= ?").run(p.threadId, p.fromOrdinal);
       db.prepare("DELETE FROM tasks WHERE requester_thread_id = ? AND ordinal >= ?").run(p.threadId, p.fromOrdinal);
+      if (p.clearedQueueUiActionIds && p.clearedQueueUiActionIds.length > 0) {
+        const clearQueueUiAction = db.prepare(
+          "UPDATE queue_entries SET ui_action = NULL WHERE thread_id = ? AND id = ?",
+        );
+        for (const entryId of p.clearedQueueUiActionIds) {
+          clearQueueUiAction.run(p.threadId, entryId);
+        }
+      }
       db.prepare("UPDATE threads SET context_clear_pending = ?, updated_at = ? WHERE id = ?").run(
         p.contextClearPending ? 1 : 0,
         p.rolledBackAt,
@@ -315,7 +323,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
             copyId(turnId),
             i.ordinal as number,
             i.kind as string,
-            i.content as string,
+            rewriteForkedItemContent(i.kind as string, i.content as string, copyId),
             i.created_at as number,
             i.updated_at as number,
           );
@@ -572,8 +580,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO queue_entries
            (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
-            task_id, generation, message_references, guest, expected_permission_mode, skill_mentions)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            task_id, generation, message_references, guest, expected_permission_mode, skill_mentions, ui_action)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
@@ -592,6 +600,7 @@ export function project(db: Database, event: OrchestrationEvent): void {
         e.guest === null ? null : JSON.stringify(e.guest),
         e.expectedPermissionMode ?? null,
         e.skills === undefined ? null : JSON.stringify(e.skills),
+        e.uiAction === undefined ? null : JSON.stringify(e.uiAction),
       );
       return;
     }
@@ -1040,6 +1049,7 @@ function copyRunningTurn(
     `INSERT INTO items (id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
+  const hasCopiedItem = db.prepare("SELECT 1 FROM items WHERE id = ? AND thread_id = ?");
   const messages = db
     .prepare("SELECT * FROM items WHERE turn_id = ? AND ordinal <= ? AND kind = 'user_message' ORDER BY ordinal")
     .all(running.turnId, running.throughOrdinal) as Record<string, unknown>[];
@@ -1050,7 +1060,12 @@ function copyRunningTurn(
       turnId,
       i.ordinal as number,
       i.kind as string,
-      i.content as string,
+      rewriteForkedItemContent(
+        i.kind as string,
+        i.content as string,
+        copyId,
+        (mappedSourceItemId) => hasCopiedItem.get(mappedSourceItemId, to) !== undefined,
+      ),
       i.created_at as number,
       i.updated_at as number,
     );
@@ -1070,10 +1085,48 @@ function copyRunningTurn(
     turnId,
     last + 1,
     "assistant_message",
-    JSON.stringify({ kind: "assistant_message", text: partial }),
+    JSON.stringify({ kind: "assistant_message", text: partial, partialSnapshot: true }),
     running.openedAt,
     running.openedAt,
   );
+}
+
+/**
+ * Rewrites copied `user_message` `uiAction.sourceItemId` via `copyId` so forked conversations preserve
+ * submitted-action locking against their forked assistant message ids. When `sourceItemExists` is supplied
+ * (e.g. `copyRunningTurn`), strips `uiAction` if the mapped source assistant item was not copied into the target
+ * thread (such as a running-turn card merged into a `:partial` snapshot), preventing dangling references.
+ */
+function rewriteForkedItemContent(
+  kind: string,
+  rawContent: string,
+  copyId: (id: string) => string,
+  sourceItemExists?: (mappedSourceItemId: string) => boolean,
+): string {
+  if (kind !== "user_message") return rawContent;
+  const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+  const uiAction = parsed.uiAction;
+  if (
+    !uiAction ||
+    typeof uiAction !== "object" ||
+    Array.isArray(uiAction) ||
+    typeof (uiAction as { sourceItemId?: unknown }).sourceItemId !== "string"
+  ) {
+    return rawContent;
+  }
+  const ref = uiAction as Record<string, unknown> & { sourceItemId: string };
+  const mappedSourceItemId = copyId(ref.sourceItemId);
+  if (sourceItemExists && !sourceItemExists(mappedSourceItemId)) {
+    const { uiAction: _dropped, ...rest } = parsed;
+    return JSON.stringify(rest);
+  }
+  return JSON.stringify({
+    ...parsed,
+    uiAction: {
+      ...ref,
+      sourceItemId: mappedSourceItemId,
+    },
+  });
 }
 
 /**

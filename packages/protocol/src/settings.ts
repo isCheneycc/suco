@@ -81,6 +81,8 @@ export const Settings = z.object({
   /** User-configured default reasoning effort overrides, keyed by `provider` or `provider/model`. */
   effortOverrides: EffortOverrides.default({}),
   speedPreferences: SpeedPreferences.default({}),
+  /** Enables Suco Generative UI (`suco-ui`) guidance and reference tool for supported providers. */
+  generativeUi: z.boolean().default(true),
 });
 export type Settings = z.infer<typeof Settings>;
 
@@ -140,6 +142,7 @@ export function failSafeSettings(knownProviders: readonly ProviderId[] = DEFAULT
     disabledProviders: [...known],
     effortOverrides: {},
     speedPreferences: {},
+    generativeUi: false,
   };
 }
 
@@ -370,6 +373,7 @@ export function parseStoredSettings(
     titleModel,
     effortOverrides,
     speedPreferences: readField("speedPreferences", SpeedPreferences, {}, {}),
+    generativeUi: readField("generativeUi", z.boolean(), DEFAULT_SETTINGS.generativeUi, false),
   };
 
   return {
@@ -406,6 +410,7 @@ export const SettingsPatch = z
     /** By `provider` or `provider/model`; `null` removes the override, omitted keys stay. */
     effortOverrides: EffortOverridesPatch,
     speedPreferences: SpeedPreferences,
+    generativeUi: z.boolean(),
   })
   .partial();
 export type SettingsPatch = z.infer<typeof SettingsPatch>;

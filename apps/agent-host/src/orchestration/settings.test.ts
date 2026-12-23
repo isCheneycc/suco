@@ -555,3 +555,39 @@ test("one CLI preference migrates the old path and preserves unrecognized siblin
   });
   assert.equal(Object.hasOwn(raw.raw, "antigravityCliPath"), false);
 });
+
+test("generativeUi setting defaults to true, persists across restart, and isolates invalid types without tightening permissions", () => {
+  const db = openDatabase(":memory:");
+  try {
+    const o1 = new Orchestrator(db, { now: () => 1_000 });
+    assert.equal(o1.readModel.settings().generativeUi, true);
+    assert.equal(o1.readModel.snapshot().settings.generativeUi, true);
+
+    o1.dispatch({ commandId: "genui-off", command: { type: "settings.update", patch: { generativeUi: false } } });
+    assert.equal(o1.readModel.settings().generativeUi, false);
+    assert.equal(o1.readModel.snapshot().settings.generativeUi, false);
+
+    // Survives reload
+    const o2 = new Orchestrator(db, { now: () => 2_000 });
+    assert.equal(o2.readModel.settings().generativeUi, false);
+
+    // Corrupt non-boolean value isolates to conservative false without affecting defaultPermissionMode
+    db.prepare("UPDATE settings SET value = ? WHERE id = 1").run(
+      JSON.stringify({
+        schemaVersion: SETTINGS_SCHEMA_VERSION,
+        defaultPermissionMode: "auto",
+        disabledProviders: [],
+        generativeUi: "not-a-boolean",
+      }),
+    );
+    const inspected = o2.readModel.inspectSettings();
+    assert.equal(inspected.status, "partial");
+    assert.deepEqual(inspected.invalidFields, ["generativeUi"]);
+    assert.equal(inspected.settings.generativeUi, false);
+    assert.equal(inspected.settings.defaultPermissionMode, "auto");
+    assert.deepEqual(inspected.settings.disabledProviders, []);
+    assert.equal(failSafeSettings(DEFAULT_KNOWN_PROVIDERS).generativeUi, false);
+  } finally {
+    db.close();
+  }
+});

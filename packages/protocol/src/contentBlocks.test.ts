@@ -7,11 +7,15 @@ import {
   CONTENT_BLOCK_TYPE_MAX_LENGTH,
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   decodeOrchestrationEvent,
+  FORBIDDEN_UI_ACTION_IDS,
   getContentBlockEnvelopeSchema,
   getPrecompiledUiEntrySchema,
   isContentBlockEnvelope,
   isPrecompiledUiEntry,
+  isSafeUiActionId,
+  isUiActionSlashCommand,
   isUiBlockEnvelope,
+  isUiSubmittedActionRef,
   isValidContentBlockPayload,
   isValidContentBlockType,
   Item,
@@ -22,11 +26,13 @@ import {
   PRECOMPILED_UI_MAX_PER_MESSAGE,
   PRECOMPILED_UI_RAW_HASH_MAX_LENGTH,
   ProviderItemContent,
+  QueueEntry,
   UI_BLOCK_FENCE_LANGUAGE,
   UI_BLOCK_TYPE,
   UI_BLOCK_VERSION,
+  UiSubmittedActionRef,
 } from "./client.ts";
-import { Command, OrchestrationEvent } from "./index.ts";
+import { Command, CommandRejectionCode, OrchestrationEvent } from "./index.ts";
 
 describe("contentBlocks open envelope contract", () => {
   test("exports expected Intelligent UI constants on client entrypoint", () => {
@@ -362,6 +368,238 @@ describe("contentBlocks open envelope contract", () => {
     assert.equal(
       ItemContent.safeParse({ kind: "assistant_message", text: "x", precompiledUi: fiveEntries }).success,
       false,
+    );
+  });
+
+  test("Stage 3.1: UiSubmittedActionRef validates bounds and round-trips across sendMessage, QueueEntry, QueueRestoreEntry, and UserMessage", () => {
+    const ref = {
+      sourceItemId: "item-assistant-1",
+      source: "fence" as const,
+      blockIndex: 0,
+      actionId: "confirm_storage.v1-a",
+    };
+    assert.deepEqual(UiSubmittedActionRef.parse(ref), ref);
+    assert.deepEqual(UiSubmittedActionRef.parse({ ...ref, source: "block", blockIndex: 7, actionId: "a".repeat(64) }), {
+      ...ref,
+      source: "block",
+      blockIndex: 7,
+      actionId: "a".repeat(64),
+    });
+
+    for (const bad of [
+      null,
+      {},
+      { ...ref, sourceItemId: "" },
+      { ...ref, sourceItemId: "bad\uD800id" },
+      { ...ref, source: "html" },
+      { ...ref, blockIndex: -1 },
+      { ...ref, blockIndex: 8 },
+      { ...ref, blockIndex: 1.5 },
+      { ...ref, actionId: "" },
+      { ...ref, actionId: "_leading_underscore" },
+      { ...ref, actionId: "-leading-dash" },
+      { ...ref, actionId: "has space" },
+      { ...ref, actionId: "a".repeat(65) },
+    ]) {
+      assert.equal(UiSubmittedActionRef.safeParse(bad).success, false, `should reject ${JSON.stringify(bad)}`);
+    }
+
+    const sendCmd = Command.parse({
+      type: "thread.sendMessage",
+      threadId: "t1",
+      messageId: "m1",
+      text: "Confirmed SQLite",
+      uiAction: ref,
+    });
+    assert.equal(sendCmd.type, "thread.sendMessage");
+    if (sendCmd.type === "thread.sendMessage") {
+      assert.deepEqual(sendCmd.uiAction, ref);
+    }
+
+    const restoreCmd = Command.parse({
+      type: "queue.restore",
+      threadId: "t1",
+      entries: [
+        {
+          messageId: "m2",
+          text: "Confirmed SQLite",
+          resources: [],
+          references: [],
+          position: 1,
+          pauseReason: null,
+          uiAction: ref,
+        },
+      ],
+    });
+    assert.equal(restoreCmd.type, "queue.restore");
+    if (restoreCmd.type === "queue.restore") {
+      assert.deepEqual(restoreCmd.entries[0]?.uiAction, ref);
+    }
+
+    const queued = QueueEntry.parse({
+      id: "m2",
+      threadId: "t1",
+      text: "Confirmed SQLite",
+      resources: [],
+      position: 1,
+      steering: false,
+      pausedAt: null,
+      pauseReason: null,
+      uiAction: ref,
+      createdAt: 1000,
+    });
+    assert.deepEqual(queued.uiAction, ref);
+
+    const userItem = Item.parse({
+      id: "m1",
+      threadId: "t1",
+      turnId: "turn-2",
+      ordinal: 3,
+      createdAt: 1000,
+      updatedAt: 1000,
+      kind: "user_message",
+      text: "Confirmed SQLite",
+      resources: [],
+      uiAction: ref,
+    });
+    assert.equal(userItem.kind, "user_message");
+    if (userItem.kind === "user_message") {
+      assert.deepEqual(userItem.uiAction, ref);
+    }
+
+    const queueAddedEvent = {
+      sequence: 10,
+      eventId: "e10",
+      occurredAt: 1000,
+      commandId: "c10",
+      type: "queue.added",
+      payload: { entry: queued },
+    };
+    assert.deepEqual(decodeOrchestrationEvent(queueAddedEvent), OrchestrationEvent.parse(queueAddedEvent));
+
+    assert.equal(CommandRejectionCode.parse("ui_action_already_submitted"), "ui_action_already_submitted");
+    assert.equal(CommandRejectionCode.parse("ui_action_invalid"), "ui_action_invalid");
+  });
+
+  test("Stage 3b: FORBIDDEN_UI_ACTION_IDS, isSafeUiActionId, isUiActionSlashCommand, isUiSubmittedActionRef, partialSnapshot, and clearedQueueUiActionIds", () => {
+    const expectedForbidden = [
+      "__proto__",
+      "constructor",
+      "prototype",
+      "toString",
+      "valueOf",
+      "hasOwnProperty",
+      "isPrototypeOf",
+      "propertyIsEnumerable",
+      "toLocaleString",
+      "__defineGetter__",
+      "__defineSetter__",
+      "__lookupGetter__",
+      "__lookupSetter__",
+    ];
+    assert.equal(FORBIDDEN_UI_ACTION_IDS.size, 13);
+    for (const key of expectedForbidden) {
+      assert.equal(FORBIDDEN_UI_ACTION_IDS.has(key), true, `missing forbidden key ${key}`);
+      assert.equal(isSafeUiActionId(key), false, `isSafeUiActionId should reject ${key}`);
+      const candidate = { sourceItemId: "item-1", source: "fence", blockIndex: 0, actionId: key };
+      assert.equal(isUiSubmittedActionRef(candidate), false, `zero-zod guard should reject ${key}`);
+      assert.equal(UiSubmittedActionRef.safeParse(candidate).success, false, `zod schema should reject ${key}`);
+    }
+
+    assert.equal(isSafeUiActionId("confirm_storage.v1-a"), true);
+    assert.equal(isSafeUiActionId(""), false);
+    assert.equal(isSafeUiActionId(123), false);
+
+    // Source-specific blockIndex bounds: fence 0..3, block 0..7.
+    for (const good of [
+      { sourceItemId: "item-1", source: "fence", blockIndex: 0, actionId: "ok" },
+      { sourceItemId: "item-1", source: "fence", blockIndex: 3, actionId: "ok" },
+      { sourceItemId: "item-1", source: "block", blockIndex: 0, actionId: "ok" },
+      { sourceItemId: "item-1", source: "block", blockIndex: 7, actionId: "ok" },
+    ]) {
+      assert.equal(isUiSubmittedActionRef(good), true, `guard should accept ${JSON.stringify(good)}`);
+      assert.equal(UiSubmittedActionRef.safeParse(good).success, true, `zod should accept ${JSON.stringify(good)}`);
+    }
+    for (const bad of [
+      { sourceItemId: "item-1", source: "fence", blockIndex: 4, actionId: "ok" },
+      { sourceItemId: "item-1", source: "fence", blockIndex: 7, actionId: "ok" },
+      { sourceItemId: "item-1", source: "block", blockIndex: 8, actionId: "ok" },
+      { sourceItemId: "item-1", source: "fence", blockIndex: -1, actionId: "ok" },
+      { sourceItemId: "item-1", source: "fence", blockIndex: 0.5, actionId: "ok" },
+    ]) {
+      assert.equal(isUiSubmittedActionRef(bad), false, `guard should reject ${JSON.stringify(bad)}`);
+      assert.equal(UiSubmittedActionRef.safeParse(bad).success, false, `zod should reject ${JSON.stringify(bad)}`);
+    }
+
+    // Slash command helper only flags leading `/` (ignoring leading whitespace), allowing mid-sentence paths.
+    assert.equal(isUiActionSlashCommand("/clear"), true);
+    assert.equal(isUiActionSlashCommand("  \t /compact now"), true);
+    assert.equal(isUiActionSlashCommand("\n/side topic"), true);
+    assert.equal(isUiActionSlashCommand("采用 /src/app.ts 方案"), false);
+    assert.equal(isUiActionSlashCommand("Run pnpm test"), false);
+    assert.equal(isUiActionSlashCommand("   "), false);
+
+    // AssistantMessageContent & PersistedAssistantMessageContent accept optional `partialSnapshot: true` (and reject false).
+    assert.equal(
+      PersistedAssistantMessageContent.parse({ kind: "assistant_message", text: "partial", partialSnapshot: true })
+        .partialSnapshot,
+      true,
+    );
+    assert.equal(
+      PersistedAssistantMessageContent.parse({ kind: "assistant_message", text: "normal" }).partialSnapshot,
+      undefined,
+    );
+    assert.equal(
+      PersistedAssistantMessageContent.safeParse({
+        kind: "assistant_message",
+        text: "bad",
+        partialSnapshot: false,
+      }).success,
+      false,
+    );
+    const partialItem = Item.parse({
+      id: "a-partial",
+      threadId: "t1",
+      turnId: "turn-1",
+      ordinal: 2,
+      createdAt: 1000,
+      updatedAt: 1000,
+      kind: "assistant_message",
+      text: "partial",
+      partialSnapshot: true,
+    });
+    assert.equal(partialItem.kind === "assistant_message" && partialItem.partialSnapshot, true);
+
+    // thread.rolledBack accepts optional `clearedQueueUiActionIds` while staying backward-compatible without it.
+    const rollbackBase = {
+      sequence: 11,
+      eventId: "e11",
+      occurredAt: 2000,
+      commandId: "c11",
+      type: "thread.rolledBack",
+      payload: {
+        threadId: "t1",
+        fromTurnOrdinal: 2,
+        fromOrdinal: 3,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        rolledBackAt: 2000,
+      },
+    };
+    assert.deepEqual(decodeOrchestrationEvent(rollbackBase), OrchestrationEvent.parse(rollbackBase));
+    const rollbackWithCleared = {
+      ...rollbackBase,
+      payload: { ...rollbackBase.payload, clearedQueueUiActionIds: ["q1", "q2"] },
+    };
+    const decodedRollback = decodeOrchestrationEvent(rollbackWithCleared);
+    assert.deepEqual(decodedRollback, OrchestrationEvent.parse(rollbackWithCleared));
+    assert.deepEqual(
+      decodedRollback && decodedRollback.type === "thread.rolledBack"
+        ? decodedRollback.payload.clearedQueueUiActionIds
+        : null,
+      ["q1", "q2"],
     );
   });
 });

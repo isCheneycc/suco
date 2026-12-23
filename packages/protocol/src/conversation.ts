@@ -5,6 +5,7 @@ import {
   getContentBlockEnvelopeSchema,
   getPrecompiledUiEntrySchema,
   PRECOMPILED_UI_MAX_PER_MESSAGE,
+  UiSubmittedActionRef,
 } from "./contentBlocks.ts";
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
@@ -469,6 +470,8 @@ const UserMessageContent = z.object({
   steered: z.boolean().optional(),
   /** For another model to speak in one turn (its turn's `guest`); an `agent` one is the inviting agent's note. */
   guest: GuestTurn.optional(),
+  /** Generative UI card action that originated this user message (used for cross-restart submitted-state locking). */
+  uiAction: UiSubmittedActionRef.optional(),
 });
 
 /** Provider-reported phase of an assistant message (`commentary` for work narration, `final` for final answer). */
@@ -488,6 +491,8 @@ export const PersistedAssistantMessageContent = z.object({
   phase: AssistantMessagePhase.optional(),
   /** Optional structured content blocks (e.g. Intelligent UI envelopes); unknown types/versions degrade to `fallbackText`. */
   blocks: z.array(getContentBlockEnvelopeSchema()).max(CONTENT_BLOCKS_MAX_PER_MESSAGE).optional(),
+  /** True when synthesized from a running turn's partial stream during `side.promote` (read-only snapshot). */
+  partialSnapshot: z.literal(true).optional(),
 });
 export type PersistedAssistantMessageContent = z.infer<typeof PersistedAssistantMessageContent>;
 
@@ -588,6 +593,8 @@ export const QueueEntry = z.object({
   guest: GuestTurn.nullable().default(null),
   /** Optional permission mode required when queued; pauses on permission change until user explicitly resumes. */
   expectedPermissionMode: PermissionMode.nullable().optional(),
+  /** Generative UI card action that originated this queued message (preserved across dequeue and restart). */
+  uiAction: UiSubmittedActionRef.optional(),
   createdAt: Timestamp,
 });
 export type QueueEntry = z.infer<typeof QueueEntry>;

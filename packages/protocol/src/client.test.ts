@@ -4,13 +4,18 @@ import { z } from "zod";
 import {
   decodeOrchestrationEvent,
   eventSchemaFactories,
+  FORBIDDEN_UI_ACTION_IDS,
   getHostMessageVariantSchema,
   getOrchestrationEventSchema,
   getRpcResultSchema,
   hostMessageVariantFactories,
+  isSafeUiActionId,
+  isUiActionSlashCommand,
+  isUiSubmittedActionRef,
   parseHostMessage,
   parseRpcResult,
   rpcResultFactories,
+  UiSubmittedActionRef,
   type HostMessageType,
   type OrchestrationEventType,
   type RpcMethod,
@@ -95,7 +100,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
         mode: "hosted",
         environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
         hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-        protocolVersion: 44,
+        protocolVersion: 45,
         hostPid: 1234,
         capabilities: {
           mode: "hosted",
@@ -138,7 +143,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
       mode: "hosted",
       environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
       hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-      protocolVersion: 44,
+      protocolVersion: 45,
       hostPid: 1234,
       capabilities: {
         mode: "daemon",
@@ -231,5 +236,20 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
     for (const type of Object.keys(eventSchemaFactories) as OrchestrationEventType[]) {
       assert.equal(getOrchestrationEventSchema(type), getOrchestrationEventSchema(type));
     }
+
+    // Client entrypoint exports UiSubmittedActionRef schema and zero-Zod helpers for Mode A card action submissions.
+    const validRef = {
+      sourceItemId: "item-1",
+      source: "fence" as const,
+      blockIndex: 0,
+      actionId: "confirm_choice",
+    };
+    assert.deepEqual(UiSubmittedActionRef.parse(validRef), validRef);
+    assert.equal(isUiSubmittedActionRef(validRef), true);
+    assert.equal(FORBIDDEN_UI_ACTION_IDS.size, 13);
+    assert.equal(isSafeUiActionId("constructor"), false);
+    assert.equal(isSafeUiActionId("confirm_choice"), true);
+    assert.equal(isUiActionSlashCommand("/clear"), true);
+    assert.equal(isUiActionSlashCommand("采用 /src/app.ts 方案"), false);
   });
 });

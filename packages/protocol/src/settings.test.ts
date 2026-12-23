@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { DEFAULT_SETTINGS, parseStoredSettings, Settings, SettingsPatch } from "./settings.ts";
+import { DEFAULT_SETTINGS, failSafeSettings, parseStoredSettings, Settings, SettingsPatch } from "./settings.ts";
 
 describe("settings effortOverrides schema and parseStoredSettings", () => {
   test("defaults effortOverrides to empty object and accepts valid provider/model overrides", () => {
@@ -110,5 +110,51 @@ describe("provider runtimes", () => {
     assert.deepEqual(result.invalidFields, ["providerRuntimes"]);
     assert.deepEqual(result.settings.providerRuntimes, {});
     assert.equal(result.settings.editor, "zed");
+  });
+});
+
+describe("generativeUi setting", () => {
+  test("defaults to true in Settings/DEFAULT_SETTINGS and missing legacy rows, and false in failSafeSettings", () => {
+    assert.equal(DEFAULT_SETTINGS.generativeUi, true);
+    assert.equal(Settings.parse({}).generativeUi, true);
+    assert.equal(Settings.parse({ generativeUi: false }).generativeUi, false);
+    assert.equal(failSafeSettings().generativeUi, false);
+
+    const missingRow = parseStoredSettings(null);
+    assert.equal(missingRow.status, "missing");
+    assert.equal(missingRow.settings.generativeUi, true);
+
+    const legacyRow = parseStoredSettings(JSON.stringify({ schemaVersion: 1, sendKey: "mod+enter" }));
+    assert.equal(legacyRow.status, "ok");
+    assert.deepEqual(legacyRow.invalidFields, []);
+    assert.equal(legacyRow.settings.generativeUi, true);
+    assert.equal(legacyRow.settings.sendKey, "mod+enter");
+
+    const explicitOff = parseStoredSettings(JSON.stringify({ schemaVersion: 1, generativeUi: false }));
+    assert.equal(explicitOff.status, "ok");
+    assert.equal(explicitOff.settings.generativeUi, false);
+  });
+
+  test("isolates non-boolean generativeUi to conservative false fallback and validates SettingsPatch", () => {
+    for (const bad of ["true", "false", 1, 0, null, {}, []]) {
+      const inspected = parseStoredSettings(
+        JSON.stringify({
+          schemaVersion: 1,
+          defaultPermissionMode: "auto",
+          disabledProviders: [],
+          generativeUi: bad,
+        }),
+      );
+      assert.equal(inspected.status, "partial", `expected partial for ${JSON.stringify(bad)}`);
+      assert.deepEqual(inspected.invalidFields, ["generativeUi"]);
+      assert.equal(inspected.settings.generativeUi, false);
+      assert.equal(inspected.settings.defaultPermissionMode, "auto");
+      assert.deepEqual(inspected.settings.disabledProviders, []);
+      assert.equal(SettingsPatch.safeParse({ generativeUi: bad }).success, false);
+    }
+
+    assert.deepEqual(SettingsPatch.parse({ generativeUi: false }), { generativeUi: false });
+    assert.deepEqual(SettingsPatch.parse({ generativeUi: true }), { generativeUi: true });
+    assert.deepEqual(SettingsPatch.parse({}), {});
   });
 });

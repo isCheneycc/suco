@@ -19,6 +19,7 @@ import {
   fingerprintUiBlockEnvelope,
   fingerprintUiFenceBody,
   formatUiButtonSubmitMessage,
+  formatUiButtonSubmitMessageStrict,
   formatUiDefaultPercent,
   interpolateUiTemplate,
   isSafeChartNumber,
@@ -3025,5 +3026,161 @@ describe("uiBlockCompiler", () => {
       assert.equal(validArcDoc.searchText.includes("0%"), true);
       assert.equal(validArcDoc.searchText.includes("72%"), true);
     }
+  });
+
+  test("Stage 3b (M4): strict submit message formatting returns empty string on blank template instead of falling back to actionId or payloadKeys", () => {
+    const compiled = compileUiBlock({
+      initialState: { blank: "   \n\t ", mode: "sqlite", count: 3 },
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "button",
+            label: "Blank with payload",
+            action: {
+              kind: "submit",
+              actionId: "blank_with_payload",
+              message: "{{blank}}",
+              payloadKeys: ["mode", "count"],
+            },
+          },
+          {
+            type: "button",
+            label: "Blank without payload",
+            action: {
+              kind: "submit",
+              actionId: "blank_no_payload",
+              message: "{{blank}}",
+            },
+          },
+          {
+            type: "button",
+            label: "Non-empty with payload",
+            action: {
+              kind: "submit",
+              actionId: "non_empty",
+              message: "Proceed with {{mode}}",
+              payloadKeys: ["mode", "count"],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    if (!compiled.ok || compiled.doc.root.type !== "stack") assert.fail("expected compiled stack");
+    const snapshot = evaluateUiDocumentRender(compiled.doc, compiled.doc.initialState);
+    const [b1, b2, b3] = compiled.doc.root.children as UiButtonNode[];
+    assert.ok(b1?.action.kind === "submit" && b2?.action.kind === "submit" && b3?.action.kind === "submit");
+
+    // Strict mode (both option and convenience wrapper) returns "" on blank templates regardless of payloadKeys.
+    assert.equal(
+      formatUiButtonSubmitMessage(b1.action, snapshot, compiled.doc.initialState, { allowEmptyFallback: false }),
+      "",
+    );
+    assert.equal(formatUiButtonSubmitMessageStrict(b1.action, snapshot, compiled.doc.initialState), "");
+    assert.equal(
+      formatUiButtonSubmitMessage(b2.action, snapshot, compiled.doc.initialState, { allowEmptyFallback: false }),
+      "",
+    );
+    assert.equal(formatUiButtonSubmitMessageStrict(b2.action, snapshot, compiled.doc.initialState), "");
+
+    // Default compatibility mode preserves legacy fallback behavior.
+    assert.equal(
+      formatUiButtonSubmitMessage(b1.action, snapshot, compiled.doc.initialState),
+      "- mode: sqlite\n- count: 3",
+    );
+    assert.equal(formatUiButtonSubmitMessage(b2.action, snapshot, compiled.doc.initialState), "blank_no_payload");
+
+    // Non-empty template formats body + payloadKeys identically in strict and default modes.
+    const expected = "Proceed with sqlite\n\n- mode: sqlite\n- count: 3";
+    assert.equal(formatUiButtonSubmitMessageStrict(b3.action, snapshot, compiled.doc.initialState), expected);
+    assert.equal(formatUiButtonSubmitMessage(b3.action, snapshot, compiled.doc.initialState), expected);
+  });
+
+  test("Stage 3b (S6): duplicate submit actionId within one suco-ui block is rejected while distinct blocks may reuse the same actionId", () => {
+    // 1. Direct sibling duplicate submit actionId in the same block fails cleanly with duplicate_submit_action_id.
+    const dupSiblings = compileUiBlock({
+      fallbackText: "Fallback for duplicate submit ids",
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "button",
+            label: "Confirm A",
+            action: { kind: "submit", actionId: "confirm", message: "Choose A" },
+          },
+          {
+            type: "button",
+            label: "Confirm B",
+            action: { kind: "submit", actionId: "confirm", message: "Choose B" },
+          },
+        ],
+      },
+    });
+    assert.equal(dupSiblings.ok, false);
+    if (!dupSiblings.ok) {
+      assert.equal(dupSiblings.reason, "duplicate_submit_action_id");
+      assert.equal(dupSiblings.fallbackText, "Fallback for duplicate submit ids");
+    }
+
+    // 2. Duplicate submit actionId across tabs of the SAME block is also rejected.
+    const dupTabs = compileUiBlock({
+      initialState: { tab: "a" },
+      root: {
+        type: "tabs",
+        stateKey: "tab",
+        items: [
+          {
+            id: "a",
+            label: "Tab A",
+            children: [{ type: "button", label: "Go A", action: { kind: "submit", actionId: "go", message: "Go A" } }],
+          },
+          {
+            id: "b",
+            label: "Tab B",
+            children: [{ type: "button", label: "Go B", action: { kind: "submit", actionId: "go", message: "Go B" } }],
+          },
+        ],
+      },
+    });
+    assert.equal(dupTabs.ok, false);
+    if (!dupTabs.ok) {
+      assert.equal(dupTabs.reason, "duplicate_submit_action_id");
+    }
+
+    // 3. Distinct actionIds in the same block succeed, and two independent blocks reusing the same actionId both succeed.
+    const cardA = JSON.stringify({
+      version: 1,
+      fallbackText: "Card A",
+      root: {
+        type: "stack",
+        children: [
+          { type: "button", label: "Confirm", action: { kind: "submit", actionId: "confirm", message: "Confirm A" } },
+          { type: "button", label: "Cancel", action: { kind: "submit", actionId: "cancel", message: "Cancel A" } },
+        ],
+      },
+    });
+    const cardB = JSON.stringify({
+      version: 1,
+      fallbackText: "Card B",
+      root: {
+        type: "button",
+        label: "Confirm B",
+        action: { kind: "submit", actionId: "confirm", message: "Confirm B" },
+      },
+    });
+    const precompiled = precompileAssistantUiBlocks(
+      `\`\`\`suco-ui\n${cardA}\n\`\`\`\n\n\`\`\`suco-ui\n${cardB}\n\`\`\``,
+    );
+    assert.equal(precompiled.length, 2);
+    assert.equal(precompiled[0]!.result.ok, true);
+    assert.equal(precompiled[1]!.result.ok, true);
+
+    // 4. Inbound precompiled wire validator also rejects crafted duplicate submit actionIds.
+    const crafted = JSON.parse(JSON.stringify(precompiled[0]!)) as {
+      result: { doc: { root: { children: Array<{ action: { actionId: string } }> } } };
+    };
+    crafted.result.doc.root.children[1]!.action.actionId = "confirm";
+    assert.equal(isValidPrecompiledUiEntry(crafted), false);
   });
 });

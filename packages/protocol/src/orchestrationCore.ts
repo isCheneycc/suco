@@ -299,6 +299,8 @@ export const eventSchemaFactories = {
         promoted: z.array(Id),
         /** The tree's last delegation number then: kept, as a task that went may hold it (a replay cannot tell). */
         lastTaskNumber: z.number().int().nonnegative().nullable().default(null),
+        /** Paused queue entry ids whose `uiAction` pointed to an assistant item removed by this rollback. */
+        clearedQueueUiActionIds: z.array(Id).optional(),
         rolledBackAt: Timestamp,
       }),
     ),

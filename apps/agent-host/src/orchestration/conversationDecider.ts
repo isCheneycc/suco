@@ -15,14 +15,18 @@ import type {
   Thread,
   Turn,
   TurnRequester,
+  UiSubmittedActionRef,
 } from "@suco/protocol";
 import { isDeepStrictEqual } from "node:util";
 import {
   ACTIVE_TASK_STATUSES,
+  isUiActionSlashCommand,
   MAX_GUEST_CHAIN,
   rebaseSkillMentions,
   shownText,
   threadReference,
+  UI_BLOCK_TYPE,
+  UI_BLOCK_VERSION,
   validateMessageSkillMentions,
 } from "@suco/protocol";
 import { defaultThreadTitle } from "@suco/shared";
@@ -96,6 +100,9 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   }
   const resources = command.resources ?? [];
   requireBody(command.text, resources);
+  if (command.uiAction !== undefined) {
+    validateUiActionSubmission(readModel, thread.id, command.text, command.uiAction);
+  }
   if (command.skills !== undefined) {
     const skillError = validateMessageSkillMentions(command.text, command.skills);
     if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
@@ -117,6 +124,7 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     ...(command.skills !== undefined ? { skills: command.skills } : {}),
     guest,
     ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
+    ...(command.uiAction !== undefined ? { uiAction: command.uiAction } : {}),
   };
   if (!busy(ctx, thread.id, queue) && !firstRunnable(queue)) {
     return [...named, ...requestTurn(ctx, thread, message, "user")];
@@ -199,6 +207,14 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
         : undefined;
   if (entry.text === command.text && isDeepStrictEqual(entry.skills, nextSkills)) return [];
   requireBody(command.text, entry.resources);
+  if (entry.uiAction !== undefined) {
+    if (command.text.trim().length === 0) {
+      throw new CommandRejected("empty_message", "a UI action submission requires visible non-empty text");
+    }
+    if (isUiActionSlashCommand(command.text)) {
+      throw new CommandRejected("ui_action_invalid", "a UI action submission cannot start with a slash command");
+    }
+  }
   // Editing is plain text: a referenced conversation whose marker is gone is no longer referenced; none is added.
   const references = entry.references.filter((id) => command.text.includes(threadReference(id)));
   const events: EventDraft[] = [
@@ -437,6 +453,7 @@ export function buildRestoredQueue(
       generation: null,
       guest,
       ...(expected ? { expectedPermissionMode: expected } : {}),
+      ...(e.uiAction !== undefined ? { uiAction: e.uiAction } : {}),
       createdAt: now,
     };
   });
@@ -449,8 +466,20 @@ export function restoreQueued(command: Of<"queue.restore">, ctx: DecideContext):
   const thread = requireLiveThread(readModel, command.threadId);
   const { entries, ordered } = buildRestoredQueue(command, readModel, thread, now);
   if (entries.length === 0) return [];
+  const seenUiActions = new Set<string>();
   for (const e of entries) {
     requireBody(e.text, e.resources);
+    if (e.uiAction !== undefined) {
+      validateUiActionSubmission(readModel, thread.id, e.text, e.uiAction);
+      const key = `${e.uiAction.sourceItemId}\0${e.uiAction.source}\0${e.uiAction.blockIndex}\0${e.uiAction.actionId}`;
+      if (seenUiActions.has(key)) {
+        throw new CommandRejected(
+          "ui_action_already_submitted",
+          `UI action ${e.uiAction.source}:${e.uiAction.blockIndex}:${e.uiAction.actionId} on item ${e.uiAction.sourceItemId} is duplicated in restore`,
+        );
+      }
+      seenUiActions.add(key);
+    }
     if (e.skills !== undefined) {
       const skillError = validateMessageSkillMentions(e.text, e.skills, { allowLegacySyntax: true });
       if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
@@ -1289,6 +1318,55 @@ function requireBody(text: string, resources: readonly ResourceRef[]): void {
   }
 }
 
+/** Validates a Generative UI card action submission: visible non-empty non-slash text, same-thread interactive assistant source, lightweight source-kind match, and single-use dedup. */
+function validateUiActionSubmission(
+  readModel: ReadModel,
+  threadId: string,
+  text: string,
+  uiAction: UiSubmittedActionRef,
+): void {
+  if (text.trim().length === 0) {
+    throw new CommandRejected("empty_message", "a UI action submission requires visible non-empty text");
+  }
+  if (isUiActionSlashCommand(text)) {
+    throw new CommandRejected("ui_action_invalid", "a UI action submission cannot start with a slash command");
+  }
+  const sourceItem = readModel.item(uiAction.sourceItemId);
+  if (
+    !sourceItem ||
+    sourceItem.threadId !== threadId ||
+    sourceItem.kind !== "assistant_message" ||
+    sourceItem.partialSnapshot === true
+  ) {
+    throw new CommandRejected(
+      "ui_action_invalid",
+      `UI action source item ${uiAction.sourceItemId} is not an interactive assistant message in thread ${threadId}`,
+    );
+  }
+  if (uiAction.source === "fence") {
+    if (sourceItem.text.trim().length === 0) {
+      throw new CommandRejected(
+        "ui_action_invalid",
+        `UI action source item ${uiAction.sourceItemId} has no fence text`,
+      );
+    }
+  } else {
+    const block = Array.isArray(sourceItem.blocks) ? sourceItem.blocks[uiAction.blockIndex] : undefined;
+    if (!block || block.type !== UI_BLOCK_TYPE || block.version !== UI_BLOCK_VERSION) {
+      throw new CommandRejected(
+        "ui_action_invalid",
+        `UI action source item ${uiAction.sourceItemId} has no ${UI_BLOCK_TYPE} v${UI_BLOCK_VERSION} block at index ${uiAction.blockIndex}`,
+      );
+    }
+  }
+  if (readModel.hasSubmittedUiAction(threadId, uiAction)) {
+    throw new CommandRejected(
+      "ui_action_already_submitted",
+      `UI action ${uiAction.source}:${uiAction.blockIndex}:${uiAction.actionId} on item ${uiAction.sourceItemId} was already submitted`,
+    );
+  }
+}
+
 /** A message that starts a turn: the user's, or one carrying a delegated task (`agent`) or a wake-up (`system`). */
 export interface TurnMessage {
   id: string;
@@ -1303,6 +1381,8 @@ export interface TurnMessage {
   guest?: GuestTurn | null;
   /** Optional permission mode constraint carried into the Turn record (R1-4). */
   expectedPermissionMode?: PermissionMode | null;
+  /** Generative UI card action that originated this user message. */
+  uiAction?: UiSubmittedActionRef;
 }
 
 export function requestTurn(
@@ -1379,6 +1459,7 @@ export function requestTurn(
     references: [...(message.references ?? [])],
     ...(message.skills !== undefined ? { skills: [...message.skills] } : {}),
     ...(guest ? { guest } : {}),
+    ...(message.uiAction !== undefined ? { uiAction: message.uiAction } : {}),
   };
   const events: EventDraft[] = [{ type: "turn.requested", payload: { turn, message: item } }];
   if (task) events.push(...markTaskStarted(ctx, task.taskId, task.generation));
@@ -1402,6 +1483,7 @@ function steered(entry: QueueEntry, turnId: string, ordinal: number, now: number
     ...(entry.skills !== undefined ? { skills: entry.skills } : {}),
     steered: true,
     ...(entry.guest ? { guest: entry.guest } : {}),
+    ...(entry.uiAction !== undefined ? { uiAction: entry.uiAction } : {}),
   };
   return { type: "turn.steered", payload: { threadId: entry.threadId, turnId, message } };
 }

@@ -1,5 +1,6 @@
 import { ArtifactPublication, Annotation } from "./resources.ts";
 import { z } from "zod";
+import { UiSubmittedActionRef } from "./contentBlocks.ts";
 import {
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
@@ -182,6 +183,8 @@ export const QueueRestoreEntry = z.object({
   modelOverride: ModelSelection.nullable().optional(),
   /** Permission mode constraint carried when originally queued (R1-4). */
   expectedPermissionMode: PermissionMode.nullable().optional(),
+  /** Generative UI card action that originated this queued message, when applicable. */
+  uiAction: UiSubmittedActionRef.optional(),
 });
 export type QueueRestoreEntry = z.infer<typeof QueueRestoreEntry>;
 
@@ -280,6 +283,8 @@ const clientCommandSchemas = [
      * thread's current `permissionMode` matches.
      */
     expectedPermissionMode: PermissionMode.optional(),
+    /** Optional Generative UI card action reference; requires visible non-empty text and is deduplicated per thread. */
+    uiAction: UiSubmittedActionRef.optional(),
   }),
   z.object({
     type: z.literal("queue.edit"),
@@ -804,6 +809,10 @@ export const CommandRejectionCode = z.enum([
   "settings_corrupt",
   /** Persisted Host settings row uses a newer `schemaVersion` than this Host supports; refusing silent overwrite. */
   "settings_unsupported_version",
+  /** Generative UI card action `(sourceItemId, source, blockIndex, actionId)` was already submitted or queued in this thread. */
+  "ui_action_already_submitted",
+  /** Generative UI card action references a missing, non-assistant, or cross-thread source item. */
+  "ui_action_invalid",
 ]);
 export type CommandRejectionCode = z.infer<typeof CommandRejectionCode>;
 

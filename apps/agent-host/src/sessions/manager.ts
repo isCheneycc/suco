@@ -72,6 +72,7 @@ import type { InputPart } from "../skills/contract.ts";
 import type { Log } from "../log.ts";
 import type { Orchestrator } from "../orchestration/orchestrator.ts";
 import { sideAnchorMoved } from "../orchestration/sideDecider.ts";
+import { supportsGenerativeUiProvider } from "../delegation/uiPrompt.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { hasRedactedSecretAnswer } from "../orchestration/userInputValidation.ts";
 import { threadCwd } from "./cwd.ts";
@@ -141,10 +142,11 @@ export interface SessionManagerOptions {
     drop?(cwd: string, turnId: string): Promise<void>;
   };
   /**
-   * Suco's MCP server as a thread's sessions get it; none when absent (tests). `guest`: the model
-   * the session speaks as a guest of the thread, `null` for the thread's own.
+   * Suco's MCP server as a thread's sessions get it; none when absent (tests). `provider`: the actual provider
+   * of the runtime session being opened (`selection.provider`); `guest`: the model the session speaks as a guest
+   * of the thread, `null` for the thread's own.
    */
-  sucoServer?: (thread: Thread, guest: ModelSelection | null) => SucoServer | null;
+  sucoServer?: (thread: Thread, provider: ProviderId, guest: ModelSelection | null) => SucoServer | null;
   /** A provider session with no turn and no open request closes after this long. */
   idleCloseMs?: number;
   /** After stop, how long the provider gets to end the turn before the Host ends it and drops the session. */
@@ -295,6 +297,8 @@ interface ThreadState {
   appliedSelection: ModelSelection | null;
   appliedEffortSource: EffortSource | null;
   appliedEffortOverrides: Readonly<Record<string, Effort>> | null;
+  /** `settings.generativeUi` value applied when this session opened (non-side supported providers only). */
+  appliedGenerativeUi: boolean | null;
   appliedMode: PermissionMode | null;
   /** Why the last permission change failed, for the turn it blocks. */
   modeError: string | null;
@@ -1640,6 +1644,7 @@ export class SessionManager {
   ): Promise<SessionRuntime> {
     this.#assertProviderAvailable(selection.provider);
     const initialResolved = this.#resolveSelection(selection);
+    const desiredGenerativeUi = this.#orchestrator.readModel.settings().generativeUi;
     // A guest's conversation is its own per model; the thread's own is one per provider, whatever model it runs.
     const guestModel = options.guest === true ? selection.model : null;
     // A conversation that may hold a package twice is never used again, whichever way it would be.
@@ -1654,7 +1659,13 @@ export class SessionManager {
         state.appliedSelection.effort !== null &&
         initialResolved.effort === null &&
         state.runtime.canClearEffort !== true;
-      if (!fresh && !avoid && !mustResetToClearEffort) return state.runtime;
+      const mustResetForGenerativeUi =
+        !options.readOnly &&
+        thread.origin !== "side" &&
+        supportsGenerativeUiProvider(selection.provider) &&
+        state.appliedGenerativeUi !== null &&
+        state.appliedGenerativeUi !== desiredGenerativeUi;
+      if (!fresh && !avoid && !mustResetToClearEffort && !mustResetForGenerativeUi) return state.runtime;
     }
     // A different provider or conversation (the thread's own or a guest's), or a new one: the open session goes.
     options.authorize?.();
@@ -1697,6 +1708,7 @@ export class SessionManager {
         if (this.#stopped || state.generation !== generation) throw new Error("the session was closed while opening");
         return dir;
       });
+      let openedGenerativeUi: boolean | null = null;
       const open = (resumeId: string | null, sideInput: SideSessionInput | null = side?.input ?? null) => {
         // Re-check immediately before every `adapter.openSession` (after async `#cwd` mkdir and on fallback retries) (R1-3).
         this.#assertProviderAvailable(selection.provider);
@@ -1704,6 +1716,10 @@ export class SessionManager {
         // Each attempt has its own identity, including retries within the same generation.
         const binding = randomUUID();
         state.runtimeInstanceId = binding;
+        openedGenerativeUi =
+          !side && supportsGenerativeUiProvider(selection.provider)
+            ? this.#orchestrator.readModel.settings().generativeUi
+            : null;
         return adapter.openSession({
           threadId: thread.id,
           cwd,
@@ -1726,7 +1742,9 @@ export class SessionManager {
             return this.#modeFor(thread.id, state.current ?? state.expecting?.turnId ?? null, latest.permissionMode);
           },
           // A side chat delegates nothing: no Suco server.
-          suco: side ? null : (this.#sucoServer?.(thread, guestModel === null ? null : selection) ?? null),
+          suco: side
+            ? null
+            : (this.#sucoServer?.(thread, selection.provider, guestModel === null ? null : selection) ?? null),
           ...(sideInput ? { side: sideInput } : {}),
           onEvent: (event) => {
             if (state.generation !== generation || state.runtimeInstanceId !== binding) return;
@@ -1800,6 +1818,7 @@ export class SessionManager {
       state.appliedSelection = resolved.applied;
       state.appliedEffortSource = resolved.source;
       state.appliedEffortOverrides = resolved.overrides;
+      state.appliedGenerativeUi = openedGenerativeUi;
       state.appliedMode = thread.permissionMode;
       state.nextMode = thread.permissionMode;
       state.modeFor = thread.permissionMode;
@@ -3112,6 +3131,7 @@ export class SessionManager {
         appliedSelection: null,
         appliedEffortSource: null,
         appliedEffortOverrides: null,
+        appliedGenerativeUi: null,
         appliedMode: null,
         opening: false,
         expecting: null,
@@ -3202,6 +3222,7 @@ export class SessionManager {
     state.appliedSelection = null;
     state.appliedEffortSource = null;
     state.appliedEffortOverrides = null;
+    state.appliedGenerativeUi = null;
     state.appliedMode = null;
     state.nextMode = null;
     state.modeFor = null;

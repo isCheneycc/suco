@@ -1,10 +1,11 @@
 import { SucoMcpToolOutput } from "../harnesses/visualDelivery.ts";
+import type { ProviderId } from "@suco/protocol";
 import type { FastifyInstance } from "fastify";
 import { type SucoTools, ToolError } from "../delegation/tools.ts";
 import { PRODUCT_VERSION } from "../version.ts";
 
 // The Suco MCP endpoint: Streamable HTTP with JSON responses only (no SSE), one for the whole
-// Host. The bearer token names the calling thread. Loopback only, behind the Host/Origin check every route has.
+// Host. The bearer token names the calling thread and session provider. Loopback only, behind the Host/Origin check every route has.
 
 export const SUCO_MCP_PATH = "/mcp";
 const PROTOCOL_VERSION = "2025-06-18";
@@ -22,11 +23,13 @@ interface JsonRpcMessage {
 export function registerSucoMcp(app: FastifyInstance, tools: SucoTools): void {
   app.post(SUCO_MCP_PATH, { bodyLimit: BODY_LIMIT }, async (req, reply) => {
     const auth = req.headers.authorization ?? "";
-    const threadId = auth.startsWith("Bearer ") ? tools.threadOf(auth.slice(7)) : null;
-    if (!threadId) return reply.code(401).send({ code: "bad_token", message: "unknown Suco MCP token" });
+    const identity = auth.startsWith("Bearer ") ? tools.identityOf(auth.slice(7)) : null;
+    if (!identity) return reply.code(401).send({ code: "bad_token", message: "unknown Suco MCP token" });
     const body = req.body as JsonRpcMessage | JsonRpcMessage[];
     const messages = Array.isArray(body) ? body : [body];
-    const answers = (await Promise.all(messages.map((m) => handle(tools, threadId, m)))).filter((a) => a !== null);
+    const answers = (
+      await Promise.all(messages.map((m) => handle(tools, identity.threadId, identity.provider, m)))
+    ).filter((a) => a !== null);
     // Only notifications: nothing to answer (MCP: 202 Accepted).
     if (answers.length === 0) return reply.code(202).send();
     return reply.send(Array.isArray(body) ? answers : answers[0]);
@@ -35,7 +38,12 @@ export function registerSucoMcp(app: FastifyInstance, tools: SucoTools): void {
   app.get(SUCO_MCP_PATH, async (_req, reply) => reply.code(405).header("allow", "POST").send());
 }
 
-async function handle(tools: SucoTools, threadId: string, message: JsonRpcMessage): Promise<object | null> {
+async function handle(
+  tools: SucoTools,
+  threadId: string,
+  provider: ProviderId | null,
+  message: JsonRpcMessage,
+): Promise<object | null> {
   if (!message || typeof message !== "object") return rpcError(null, -32600, "invalid request");
   if (message.id === undefined || message.id === null) return null;
   const ok = (result: unknown) => ({ jsonrpc: "2.0", id: message.id, result });
@@ -52,16 +60,19 @@ async function handle(tools: SucoTools, threadId: string, message: JsonRpcMessag
       return ok({});
     case "tools/list":
       return ok({
-        tools: tools.list(threadId).map((t) => ({
+        tools: tools.list(threadId, provider).map((t) => ({
           ...t,
-          annotations: { ...ANNOTATIONS, readOnlyHint: t.name === "turn_assets" || t.name === "view_resource" },
+          annotations: {
+            ...ANNOTATIONS,
+            readOnlyHint: t.name === "turn_assets" || t.name === "view_resource" || t.name === "suco_ui_reference",
+          },
         })),
       });
     case "tools/call": {
       const name = message.params?.name;
       if (typeof name !== "string") return rpcError(message.id, -32602, "tools/call needs a tool name");
       try {
-        const value = await tools.call(threadId, name, message.params?.arguments);
+        const value = await tools.call(threadId, name, message.params?.arguments, provider);
         if (value instanceof SucoMcpToolOutput) return ok({ content: value.content });
         return ok({ content: [{ type: "text", text: JSON.stringify(value, null, 2) }] });
       } catch (error) {

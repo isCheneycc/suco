@@ -1483,3 +1483,28 @@ test("migration 44 adds composer_stashes and stash_resource_pins while preservin
     db.close();
   }
 });
+
+test("migration 46 adds nullable queue_entries.ui_action while preserving existing queued rows", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 45));
+    db.prepare(
+      `INSERT INTO queue_entries (id, thread_id, text, resources, position, steering, created_at)
+       VALUES ('q-legacy', 't1', 'legacy queued text', '[]', 1, 0, 1000)`,
+    ).run();
+
+    migrate(db, MIGRATIONS);
+
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
+    const cols = db.prepare("PRAGMA table_info(queue_entries)").all() as { name: string }[];
+    assert.ok(cols.some((c) => c.name === "ui_action"));
+    const legacy = db.prepare("SELECT id, text, ui_action FROM queue_entries WHERE id = 'q-legacy'").get() as {
+      id: string;
+      text: string;
+      ui_action: string | null;
+    };
+    assert.deepEqual({ ...legacy }, { id: "q-legacy", text: "legacy queued text", ui_action: null });
+  } finally {
+    db.close();
+  }
+});

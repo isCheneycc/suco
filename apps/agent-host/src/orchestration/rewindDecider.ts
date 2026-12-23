@@ -138,6 +138,15 @@ export function rollBack(command: Of<"thread.rollBack">, ctx: DecideContext): Ev
     .map((t) => read.thread(t.childThreadId))
     .filter((c): c is Thread => c !== undefined && c.archivedAt === null && c.promotedAt === null)
     .map((c) => c.id);
+  // Paused queued messages whose UI card source item is removed by this rollback must drop their stale `uiAction`.
+  const clearedQueueUiActionIds = read
+    .queue(thread.id)
+    .filter((entry) => {
+      if (entry.uiAction === undefined) return false;
+      const sourceItem = read.item(entry.uiAction.sourceItemId);
+      return !sourceItem || sourceItem.threadId !== thread.id || sourceItem.ordinal >= fromOrdinal;
+    })
+    .map((entry) => entry.id);
   return [
     {
       type: "thread.rolledBack",
@@ -150,6 +159,7 @@ export function rollBack(command: Of<"thread.rollBack">, ctx: DecideContext): Ev
         contextClearPending: first.freshContext,
         promoted: [...new Set(promoted)],
         lastTaskNumber: tasks.length > 0 ? read.lastTaskNumber(thread.rootThreadId) : null,
+        ...(clearedQueueUiActionIds.length > 0 ? { clearedQueueUiActionIds } : {}),
         rolledBackAt: now,
       },
     },

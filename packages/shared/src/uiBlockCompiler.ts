@@ -1852,6 +1852,7 @@ interface CompileContext {
   state: UiStateRecord;
   stateKeyCount: number;
   selectorOptions: Map<string, Set<string>>;
+  seenSubmitActionIds: Set<string>;
 }
 
 function registerSelectorOptions(ctx: CompileContext, stateKey: string, optionIds: ReadonlySet<string>): void {
@@ -2372,6 +2373,8 @@ function compileNode(raw: unknown, depth: number, ctx: CompileContext): UiBlockN
       } else if (kind === "submit") {
         const actionId = own(rawAction, "actionId");
         if (!isSafeUiKey(actionId)) fail("invalid_button_action_id");
+        if (ctx.seenSubmitActionIds.has(actionId)) fail("duplicate_submit_action_id");
+        ctx.seenSubmitActionIds.add(actionId);
         const message = readString(own(rawAction, "message"), "invalid_button_message", MAX_TEXT_LENGTH);
         const rawPayloadKeys = own(rawAction, "payloadKeys");
         let payloadKeys: string[] | undefined;
@@ -3854,6 +3857,14 @@ export function evaluateUiButtonUpdates(
   return next;
 }
 
+export interface FormatUiButtonSubmitMessageOptions {
+  /**
+   * When `false`, returns `""` immediately if the rendered `action.message` template trims to empty,
+   * never falling back to `payloadKeys` or `action.actionId`. Defaults to `true` for compatibility.
+   */
+  readonly allowEmptyFallback?: boolean;
+}
+
 /**
  * Pure button `submit` message formatter backed by a precomputed `UiDocumentRenderSnapshot`:
  * reads the rendered `action.message` template in O(1) from `snapshot.templates` (with a bounded fallback
@@ -3863,6 +3874,7 @@ export function formatUiButtonSubmitMessage(
   action: UiButtonSubmitAction,
   snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "templates">,
   state?: Readonly<Record<string, unknown>>,
+  options?: FormatUiButtonSubmitMessageOptions,
 ): string {
   const rawMessage = typeof action.message === "string" ? action.message : "";
   let base: string;
@@ -3880,6 +3892,9 @@ export function formatUiButtonSubmitMessage(
     base = rawMessage;
   }
   base = base.trim();
+  if (base === "" && options?.allowEmptyFallback === false) {
+    return "";
+  }
 
   const payloadLines: string[] = [];
   if (Array.isArray(action.payloadKeys) && action.payloadKeys.length > 0) {
@@ -3920,6 +3935,18 @@ export function formatUiButtonSubmitMessage(
   }
 
   return cutSafeText(combined, UI_BLOCK_MAX_INTERPOLATED_STRING_LEN);
+}
+
+/**
+ * Strict button `submit` message formatter: returns `""` immediately whenever the rendered `action.message`
+ * template trims to empty (never falling back to `payloadKeys` or `action.actionId`).
+ */
+export function formatUiButtonSubmitMessageStrict(
+  action: UiButtonSubmitAction,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "templates">,
+  state?: Readonly<Record<string, unknown>>,
+): string {
+  return formatUiButtonSubmitMessage(action, snapshot, state, { allowEmptyFallback: false });
 }
 
 function collectStateKeyMaxLengths(
@@ -5326,6 +5353,7 @@ export function compileUiBlock(input: string | unknown): UiBlockCompileResult {
       state,
       stateKeyCount,
       selectorOptions: new Map(),
+      seenSubmitActionIds: new Set(),
     };
 
     const root = compileNode(rootCandidate, 1, ctx);
@@ -5866,6 +5894,7 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
   let totalFlowchartNodes = 0;
   let totalFlowchartEdges = 0;
   const selectorOptions = new Map<string, Set<string>>();
+  const seenSubmitActionIds = new Set<string>();
 
   const checkSelectorOptions = (stateKey: string, optionIds: Set<string>): boolean => {
     const initialVal = rawState[stateKey];
@@ -6232,8 +6261,10 @@ function isValidCompiledUiBlock(value: unknown): value is CompiledUiBlock {
             if (
               Object.keys(action).length === expectedKeys &&
               isSafeUiKey(actionId) &&
+              !seenSubmitActionIds.has(actionId) &&
               isValidShortString(message, false, MAX_TEXT_LENGTH)
             ) {
+              seenSubmitActionIds.add(actionId);
               if (payloadKeys === undefined) {
                 ok = true;
               } else if (

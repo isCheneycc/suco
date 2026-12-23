@@ -957,6 +957,8 @@ export const MIGRATIONS: readonly Migration[] = [
   },
   // 45: Keep follow-up selections across queuing, approval and Host restart.
   "ALTER TABLE tasks ADD COLUMN followup_model TEXT;",
+  // 46: Persist Generative UI submitted action refs on queued user messages for cross-restart deduplication.
+  "ALTER TABLE queue_entries ADD COLUMN ui_action TEXT;",
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

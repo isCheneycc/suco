@@ -41,6 +41,7 @@ import type {
   TurnHandoff,
   TurnRequester,
   TurnStatus,
+  UiSubmittedActionRef,
 } from "@suco/protocol";
 import {
   assetIdentityOf,
@@ -263,6 +264,7 @@ interface QueueRow {
   skill_mentions: string | null;
   guest: string | null;
   expected_permission_mode: string | null;
+  ui_action: string | null;
   created_at: number;
 }
 
@@ -434,6 +436,7 @@ const toQueueEntry = (r: QueueRow): QueueEntry => {
     ...(skills !== undefined ? { skills } : {}),
     guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
     ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
+    ...(r.ui_action !== null ? { uiAction: JSON.parse(r.ui_action) as UiSubmittedActionRef } : {}),
     createdAt: r.created_at,
   };
 };
@@ -1031,6 +1034,33 @@ export class ReadModel {
       this.#db
         .prepare("SELECT 1 FROM queue_entries WHERE id = ? UNION ALL SELECT 1 FROM items WHERE id = ?")
         .get(id, id) !== undefined
+    );
+  }
+
+  /**
+   * True when the Generative UI card action `(sourceItemId, source, blockIndex, actionId)` has already been
+   * submitted in `threadId` (either persisted as a `user_message` item or waiting in `queue_entries`).
+   */
+  hasSubmittedUiAction(threadId: string, uiAction: UiSubmittedActionRef): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 FROM items
+           WHERE thread_id = ?1 AND kind = 'user_message'
+             AND json_extract(content, '$.uiAction.sourceItemId') = ?2
+             AND json_extract(content, '$.uiAction.source') = ?3
+             AND json_extract(content, '$.uiAction.blockIndex') = ?4
+             AND json_extract(content, '$.uiAction.actionId') = ?5
+           UNION ALL
+           SELECT 1 FROM queue_entries
+           WHERE thread_id = ?1 AND ui_action IS NOT NULL
+             AND json_extract(ui_action, '$.sourceItemId') = ?2
+             AND json_extract(ui_action, '$.source') = ?3
+             AND json_extract(ui_action, '$.blockIndex') = ?4
+             AND json_extract(ui_action, '$.actionId') = ?5
+           LIMIT 1`,
+        )
+        .get(threadId, uiAction.sourceItemId, uiAction.source, uiAction.blockIndex, uiAction.actionId) !== undefined
     );
   }
 

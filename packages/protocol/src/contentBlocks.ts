@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Id } from "./ids.ts";
 import { isWellFormedText, text } from "./text.ts";
 
 // Open, backward-compatible content block envelope shared by Host and client.
@@ -312,3 +313,91 @@ export function getPrecompiledUiEntrySchema(): z.ZodType<PrecompiledUiEntry> {
   }
   return cachedPrecompiledUiEntrySchema;
 }
+
+const UI_ACTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+
+/**
+ * Complete set of reserved prototype/Object property keys forbidden as Generative UI `actionId`s.
+ * Kept in exact parity with `@suco/shared`'s `FORBIDDEN_KEYS` (13 entries).
+ */
+export const FORBIDDEN_UI_ACTION_IDS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+]);
+
+/** True when `value` is a safe Generative UI `actionId` matching the wire pattern and excluding prototype keys. */
+export function isSafeUiActionId(value: unknown): value is string {
+  return typeof value === "string" && UI_ACTION_ID_RE.test(value) && !FORBIDDEN_UI_ACTION_IDS.has(value);
+}
+
+/**
+ * True when `value` starts with `/` (after optional leading whitespace) and would be routed as a slash command
+ * rather than a plain Generative UI card submission. Mid-sentence paths like `"采用 /src/app.ts 方案"` return `false`.
+ */
+export function isUiActionSlashCommand(value: string): boolean {
+  return value.trimStart().startsWith("/");
+}
+
+/** Zero-Zod runtime guard for `UiSubmittedActionRef`, enforcing exact source-specific block index bounds and safe `actionId`. */
+export function isUiSubmittedActionRef(value: unknown): value is UiSubmittedActionRef {
+  if (!isPlainRecord(value) || hasForbiddenOuterKey(value)) return false;
+  if (
+    !Object.hasOwn(value, "sourceItemId") ||
+    !Object.hasOwn(value, "source") ||
+    !Object.hasOwn(value, "blockIndex") ||
+    !Object.hasOwn(value, "actionId")
+  ) {
+    return false;
+  }
+  const { sourceItemId, source, blockIndex, actionId } = value;
+  if (
+    typeof sourceItemId !== "string" ||
+    sourceItemId.length < 1 ||
+    sourceItemId.length > 128 ||
+    !isWellFormedText(sourceItemId)
+  ) {
+    return false;
+  }
+  if (source !== "fence" && source !== "block") return false;
+  if (typeof blockIndex !== "number" || !Number.isInteger(blockIndex) || blockIndex < 0) return false;
+  const maxIndex = source === "fence" ? PRECOMPILED_UI_MAX_PER_MESSAGE : CONTENT_BLOCKS_MAX_PER_MESSAGE;
+  if (blockIndex >= maxIndex) return false;
+  return isSafeUiActionId(actionId);
+}
+
+/**
+ * Compact reference to a Generative UI card submit action (`button` with `action.kind === "submit"`),
+ * carried on `thread.sendMessage`, `QueueEntry`, and persisted `user_message` items for cross-restart deduplication.
+ */
+export const UiSubmittedActionRef = z
+  .object({
+    sourceItemId: Id,
+    source: z.enum(["fence", "block"]),
+    blockIndex: z
+      .int()
+      .min(0)
+      .max(CONTENT_BLOCKS_MAX_PER_MESSAGE - 1),
+    actionId: z
+      .string()
+      .min(1)
+      .max(64)
+      .regex(UI_ACTION_ID_RE)
+      .refine(isSafeUiActionId, "actionId must not be a reserved prototype key"),
+  })
+  .refine(
+    (ref) =>
+      ref.blockIndex < (ref.source === "fence" ? PRECOMPILED_UI_MAX_PER_MESSAGE : CONTENT_BLOCKS_MAX_PER_MESSAGE),
+    "blockIndex out of range for source",
+  );
+export type UiSubmittedActionRef = z.infer<typeof UiSubmittedActionRef>;
