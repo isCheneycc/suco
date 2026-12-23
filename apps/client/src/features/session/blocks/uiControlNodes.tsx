@@ -50,9 +50,13 @@ function UiTabsView(props: { node: UiTabsNode; ctx: UiNodeRenderContext }) {
               <Tab
                 selected={selected()}
                 onPress={() => props.ctx.setKey(props.node.stateKey, item().id)}
-                class={`cursor-pointer ${RADIUS.md} px-2.5 py-1`}
+                class={`group cursor-pointer ${RADIUS.md} px-2.5 py-1 transition-colors duration-150 hover:bg-foreground/6 selected:hover:bg-transparent focus-visible:outline-2 focus-visible:outline-ring`}
               >
-                <Text class={`${uiText("xs", 500)} ${selected() ? "text-foreground" : "text-muted-foreground"}`}>
+                <Text
+                  class={`${uiText("xs", 500)} transition-colors duration-150 ${
+                    selected() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                  }`}
+                >
                   {props.ctx.formatText(item().label)}
                 </Text>
               </Tab>
@@ -113,10 +117,10 @@ function UiSliderView(props: { node: UiSliderNode; ctx: UiNodeRenderContext }) {
         max={props.node.max}
         step={step}
         value={value()}
-        trackClass="h-6 w-full justify-center"
-        indicatorClass="h-1.5 w-full rounded-full bg-muted-foreground/25"
-        rangeClass="h-1.5 rounded-full bg-primary"
-        thumbClass="size-4 rounded-full border border-border bg-card shadow-xs focus-visible:outline-2 focus-visible:outline-ring"
+        trackClass="h-6 w-full cursor-pointer justify-center"
+        indicatorClass="h-1.5 w-full rounded-full bg-muted-foreground/25 transition-colors duration-150 group-hover:bg-muted-foreground/38"
+        rangeClass="h-1.5 rounded-full bg-primary transition-colors duration-150 group-hover:bg-action-hover"
+        thumbClass="size-4 cursor-grab rounded-full border-2 border-primary/80 bg-card shadow-sm transition duration-150 ease-out-strong group-hover:border-primary group-hover:outline-4 group-hover:outline-primary/15 hover:border-primary hover:outline-4 hover:outline-primary/20 hover:shadow-md motion-safe:hover:scale-[1.15] active:cursor-grabbing active:border-primary data-dragging:cursor-grabbing data-dragging:border-primary data-dragging:outline-4 data-dragging:outline-primary/25 data-dragging:shadow-md motion-safe:data-dragging:scale-[1.2] focus-visible:outline-2 focus-visible:outline-ring"
         onChange={({ value: raw }) => {
           const numeric = Array.isArray(raw) ? raw[0] : raw;
           props.ctx.setKey(props.node.stateKey, clampSliderBounds(numeric, props.node.min, props.node.max));
@@ -162,10 +166,10 @@ function UiChoiceView(props: { node: UiChoiceNode; ctx: UiNodeRenderContext }) {
                   accessibilityLabel={props.ctx.formatText(opt().label)}
                   selected={selected()}
                   onPress={() => props.ctx.setKey(props.node.stateKey, opt().id)}
-                  class={`cursor-pointer ${RADIUS.md} border px-2.5 py-1 ${
+                  class={`cursor-pointer ${RADIUS.md} border px-2.5 py-1 transition-colors duration-150 motion-safe:active:scale-[0.97] focus-visible:outline-2 focus-visible:outline-ring ${
                     selected()
-                      ? "border-primary/40 bg-primary/12 text-foreground"
-                      : "border-border bg-muted/40 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      ? "border-primary/45 bg-primary/12 text-foreground hover:border-primary/65 hover:bg-primary/18"
+                      : "border-border bg-muted/40 text-muted-foreground hover:border-foreground/20 hover:bg-accent hover:text-foreground"
                   }`}
                 >
                   <Text class={uiText("xs", 500)}>{props.ctx.formatText(opt().label)}</Text>
@@ -208,11 +212,11 @@ function UiRadioGroupView(props: { node: UiRadioGroupNode; ctx: UiNodeRenderCont
                 onChange={({ checked }) => {
                   if (checked) props.ctx.setKey(props.node.stateKey, opt().id);
                 }}
-                class={`group cursor-pointer flex-row items-start gap-2.5 ${RADIUS.lg} border border-border/80 bg-muted/25 px-3 py-2 hover:bg-accent checked:border-primary checked:bg-primary/8 ${
+                class={`group cursor-pointer flex-row items-start gap-2.5 ${RADIUS.lg} border border-border/80 bg-muted/25 px-3 py-2 transition-colors duration-150 hover:border-foreground/20 hover:bg-accent checked:border-primary checked:bg-primary/8 checked:hover:border-primary checked:hover:bg-primary/14 focus-visible:outline-2 focus-visible:outline-ring ${
                   horizontal ? "min-w-[140px] flex-1" : "w-full"
                 }`}
               >
-                <View class="mt-0.5 size-4 shrink-0 items-center justify-center rounded-full border border-input group-checked:border-primary">
+                <View class="mt-0.5 size-4 shrink-0 items-center justify-center rounded-full border border-input transition-colors duration-150 group-hover:border-primary/60 group-checked:border-primary">
                   <View class="size-2 rounded-full bg-transparent group-checked:bg-primary" />
                 </View>
                 <View class="min-w-0 flex-1 gap-0.5">

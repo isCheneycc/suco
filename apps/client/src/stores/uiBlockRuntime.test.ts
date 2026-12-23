@@ -29,6 +29,7 @@ import {
   clampSliderValue,
   compileUiBlockCached,
   computeChildEffectiveOpacity,
+  computeFlowchartArrowTipGap,
   computeFlowchartArrowTriangle,
   computeFlowchartOpenChevron,
   computeRadarMetrics,
@@ -45,6 +46,7 @@ import {
   evaluateUiVisible,
   filterChartData,
   filterCompatibleTouchedKeys,
+  FLOWCHART_ARROW_TIP_GAP,
   FLOWCHART_CHEVRON_SIZE,
   formatBoundedJsonPreview,
   formatCompactChartNumber,
@@ -58,6 +60,7 @@ import {
   hashUiBlockContent,
   hashUiBlockInput,
   hexWithAlpha,
+  insetFlowchartArrowTip,
   isInteractiveOpacityAllowed,
   isLinearGradientColor,
   loadUiBlockState,
@@ -2164,8 +2167,8 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(cappedInline.box.textMaxWidth, 32);
     assert.ok(cappedInline.box.x + cappedInline.box.width <= 176 - FLOWCHART_CHEVRON_SIZE - 2);
 
-    // 5. Real 3-node TB diamond branch layout: elbow edges carry labels on the non-terminal horizontal jog (~28px),
-    // while the arrowhead lives on the vertical terminal drop -> inline_halo must NOT subtract 16px or hide labels.
+    // 5. Real 3-node TB diamond branch layout: both opposite-side branches turn at symmetric mid-gap Y,
+    // and their labels sit cleanly visible (either floating above unbroken horizontal bars or inline without 16px deduction).
     const tbBranchLayout = layoutUiFlowchart(
       "TB",
       [
@@ -2179,11 +2182,11 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
       ],
     );
     const tbBounds = { width: tbBranchLayout.width, height: tbBranchLayout.height };
-    const tbAllPolylines = tbBranchLayout.edges.map((e) => e.points);
+    const tbAllPolylines = tbBranchLayout.edges.map((e) => insetFlowchartArrowTip(e.points));
     for (let idx = 0; idx < tbBranchLayout.edges.length; idx++) {
       const edgeLayout = tbBranchLayout.edges[idx]!;
       const placement = resolveFlowchartEdgeLabelPlacement(
-        edgeLayout,
+        { ...edgeLayout, points: tbAllPolylines[idx]! },
         tbBranchLayout.nodes,
         42,
         16,
@@ -2191,9 +2194,231 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
         4,
         tbAllPolylines.filter((_, otherIdx) => otherIdx !== idx),
       );
-      assert.equal(placement.mode, "inline_halo");
       assert.equal(placement.box.width, 42);
       assert.equal(placement.box.textMaxWidth, 34);
+    }
+
+    // 6. insetFlowchartArrowTip gives all 4 directions a 4px breathing gap while guarding ultra-short segments.
+    assert.equal(FLOWCHART_ARROW_TIP_GAP, 4);
+    assert.deepEqual(
+      insetFlowchartArrowTip([
+        { x: 100, y: 50 },
+        { x: 172, y: 50 },
+      ]),
+      [
+        { x: 100, y: 50 },
+        { x: 168, y: 50 },
+      ],
+    );
+    assert.deepEqual(
+      insetFlowchartArrowTip([
+        { x: 50, y: 20 },
+        { x: 50, y: 68 },
+      ]),
+      [
+        { x: 50, y: 20 },
+        { x: 50, y: 64 },
+      ],
+    );
+    // Short 8px segment only insets by 2px so remaining shaft stays >= FLOWCHART_CHEVRON_SIZE (6px).
+    assert.deepEqual(
+      insetFlowchartArrowTip([
+        { x: 10, y: 20 },
+        { x: 18, y: 20 },
+      ]),
+      [
+        { x: 10, y: 20 },
+        { x: 16, y: 20 },
+      ],
+    );
+    // Degenerate 5px segment (<= FLOWCHART_CHEVRON_SIZE) does not inset or invert.
+    assert.deepEqual(
+      insetFlowchartArrowTip([
+        { x: 10, y: 20 },
+        { x: 15, y: 20 },
+      ]),
+      [
+        { x: 10, y: 20 },
+        { x: 15, y: 20 },
+      ],
+    );
+    // Standard 56px LR edge after 4px tip inset (120..172, anchor=148) still reserves chevron clearance on inline_halo (width = 32).
+    const insetStandardInline = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: insetFlowchartArrowTip([
+          { x: 120, y: 34 },
+          { x: 176, y: 34 },
+        ]),
+        labelPoint: { x: 148, y: 34 },
+        isBackEdge: false,
+      },
+      standardNodes,
+      64,
+      16,
+      { width: 300, height: 68 },
+      4,
+    );
+    assert.equal(insetStandardInline.mode, "inline_halo");
+    assert.equal(insetStandardInline.box.width, 32);
+    assert.ok(insetStandardInline.box.x + insetStandardInline.box.width <= 172 - FLOWCHART_CHEVRON_SIZE - 2);
+
+    // 7. Must fix #2: compact 9-node TB chain (22px gap -> 18px inset vertical segment y=56..74, chevron y=68..74):
+    // vertical terminal inline_halo must omit label (width=0) instead of painting over the open V chevron.
+    const chain9Tb = layoutUiFlowchart(
+      "TB",
+      Array.from({ length: 9 }, (_, i) => ({ id: `t${i}`, label: `阶段 ${i + 1}`, shape: "rounded", tone: "neutral" })),
+      Array.from({ length: 8 }, (_, i) => ({ from: `t${i}`, to: `t${i + 1}`, label: `步${i + 1}` })),
+    );
+    const chain9Polys = chain9Tb.edges.map((e) => insetFlowchartArrowTip(e.points));
+    const firstCompactTb = resolveFlowchartEdgeLabelPlacement(
+      { ...chain9Tb.edges[0]!, points: chain9Polys[0]! },
+      chain9Tb.nodes,
+      36,
+      16,
+      { width: chain9Tb.width, height: chain9Tb.height },
+      4,
+      chain9Polys.slice(1),
+    );
+    assert.equal(firstCompactTb.box.width, 0);
+
+    // Medium 32px vertical terminal segment (y=56..84 after 4px inset, chevron y=78..84, clear [60, 76]):
+    // shifts centerY up so the 16px label fits cleanly above the chevron without covering it.
+    const shiftedVert = resolveFlowchartEdgeLabelPlacement(
+      {
+        points: insetFlowchartArrowTip([
+          { x: 100, y: 56 },
+          { x: 100, y: 88 },
+        ]),
+        labelPoint: { x: 100, y: 72 },
+        isBackEdge: false,
+      },
+      [],
+      40,
+      16,
+      { width: 200, height: 140 },
+      4,
+    );
+    assert.equal(shiftedVert.mode, "inline_halo");
+    assert.equal(shiftedVert.box.width, 40);
+    assert.ok(shiftedVert.box.y + shiftedVert.box.height <= 84 - FLOWCHART_CHEVRON_SIZE - 2);
+
+    // 8. Must fix #3: symmetric TB diamond fork with long 110x16 labels must cap symmetrically with >= 6px gap (zero overlap).
+    const longPeerAnchors = tbBranchLayout.edges.map((e) => e.labelPoint!);
+    const longPlaced: { readonly x: number; readonly y: number; readonly width: number; readonly height: number }[] =
+      [];
+    for (let idx = 0; idx < tbBranchLayout.edges.length; idx++) {
+      const p = resolveFlowchartEdgeLabelPlacement(
+        { ...tbBranchLayout.edges[idx]!, points: tbAllPolylines[idx]! },
+        tbBranchLayout.nodes,
+        110,
+        16,
+        tbBounds,
+        4,
+        tbAllPolylines.filter((_, otherIdx) => otherIdx !== idx),
+        longPeerAnchors.filter((_, otherIdx) => otherIdx !== idx),
+        longPlaced,
+      );
+      assert.ok(p.box.width >= 30, `expected readable capped label width, got ${p.box.width}`);
+      longPlaced.push(p.box);
+    }
+    assert.equal(longPlaced.length, 2);
+    const [leftBox, rightBox] =
+      longPlaced[0]!.x <= longPlaced[1]!.x ? [longPlaced[0]!, longPlaced[1]!] : [longPlaced[1]!, longPlaced[0]!];
+    assert.ok(
+      leftBox.x + leftBox.width + 4 <= rightBox.x,
+      `symmetric fork labels must not overlap: left=[${leftBox.x},${leftBox.x + leftBox.width}], right=[${rightBox.x},${rightBox.x + rightBox.width}]`,
+    );
+
+    // 9. Should fix #1: wide 210x52 diamond horizontal arrival expands arrow tip gap so neither chevron wing enters the rhombus.
+    const wideDiamond = { x: 100, y: 40, width: 210, height: 52, shape: "diamond" as const };
+    const cx = wideDiamond.x + wideDiamond.width / 2;
+    const cy = wideDiamond.y + wideDiamond.height / 2;
+    const hw = wideDiamond.width / 2;
+    const hh = wideDiamond.height / 2;
+    const entryY = wideDiamond.y + wideDiamond.height * 0.32;
+    const entryX = cx - hw * (1 - Math.abs(entryY - cy) / hh);
+    const dynamicGap = computeFlowchartArrowTipGap({ x: entryX, y: entryY }, "right", wideDiamond);
+    assert.ok(dynamicGap >= 12, `expected dynamic gap >= 12 for 210x52 diamond, got ${dynamicGap}`);
+    const insetWide = insetFlowchartArrowTip(
+      [
+        { x: 20, y: entryY },
+        { x: entryX, y: entryY },
+      ],
+      dynamicGap,
+    );
+    const chevron = computeFlowchartOpenChevron(insetWide[1]!, "right");
+    for (const pt of chevron) {
+      const rhombusMetric = Math.abs(pt.x - cx) / hw + Math.abs(pt.y - cy) / hh;
+      assert.ok(rhombusMetric >= 1, `chevron point (${pt.x},${pt.y}) entered wide diamond: metric=${rhombusMetric}`);
+    }
+
+    // 10. R2 Must fix: compact TB diamond fork (D->A, D->B, A->1..7) with 52x16 elbow labels must never paint inline_halo over its own chevron.
+    const compactForkNodes = [
+      { id: "d", label: "检查通过?", shape: "diamond" as const, tone: "warning" as const },
+      { id: "a", label: "分支 A", shape: "rounded" as const, tone: "neutral" as const },
+      { id: "b", label: "分支 B", shape: "rounded" as const, tone: "neutral" as const },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        id: `n${i + 1}`,
+        label: `步骤 ${i + 1}`,
+        shape: "rounded" as const,
+        tone: "neutral" as const,
+      })),
+    ];
+    const compactForkEdges = [
+      { from: "d", to: "a", label: "通过分支" },
+      { from: "d", to: "b", label: "拒绝分支" },
+      { from: "a", to: "n1" },
+      ...Array.from({ length: 6 }, (_, i) => ({ from: `n${i + 1}`, to: `n${i + 2}` })),
+    ];
+    const compactFork = layoutUiFlowchart("TB", compactForkNodes, compactForkEdges);
+    const compactForkPolys = compactFork.edges.map((e) => insetFlowchartArrowTip(e.points));
+    for (const branchIdx of [0, 1] as const) {
+      const edgeLayout = compactFork.edges[branchIdx]!;
+      const poly = compactForkPolys[branchIdx]!;
+      const placement = resolveFlowchartEdgeLabelPlacement(
+        { ...edgeLayout, points: poly },
+        compactFork.nodes,
+        52,
+        16,
+        { width: compactFork.width, height: compactFork.height },
+        4,
+        compactForkPolys.filter((_, i) => i !== branchIdx),
+      );
+      if (placement.box.width > 0 && placement.mode === "inline_halo") {
+        const chev = computeFlowchartOpenChevron(poly[poly.length - 1]!, edgeLayout.arrowDirection);
+        const chevMinX = Math.min(...chev.map((p) => p.x));
+        const chevMaxX = Math.max(...chev.map((p) => p.x));
+        const chevMinY = Math.min(...chev.map((p) => p.y));
+        const chevMaxY = Math.max(...chev.map((p) => p.y));
+        const overlapsChevron =
+          placement.box.x < chevMaxX + 1 &&
+          placement.box.x + placement.box.width > chevMinX - 1 &&
+          placement.box.y < chevMaxY + 1 &&
+          placement.box.y + placement.box.height > chevMinY - 1;
+        assert.equal(overlapsChevron, false, `compact fork branch #${branchIdx} halo overlaps chevron`);
+      }
+    }
+
+    // 11. R2 Should fix: extreme vertically compressed wide diamond (210x20.6) needs > 32px pullback so self-loop chevron wings stay outside.
+    const flatDiamond = { x: 20, y: 10, width: 210, height: 20.6, shape: "diamond" as const };
+    const fcx = flatDiamond.x + flatDiamond.width / 2;
+    const fcy = flatDiamond.y + flatDiamond.height / 2;
+    const fhw = flatDiamond.width / 2;
+    const fhh = flatDiamond.height / 2;
+    const loopEndY = flatDiamond.y + flatDiamond.height * 0.76;
+    const loopEndX = fcx + fhw * (1 - Math.abs(loopEndY - fcy) / fhh);
+    const flatGap = computeFlowchartArrowTipGap({ x: loopEndX, y: loopEndY }, "left", flatDiamond);
+    assert.ok(flatGap > 32, `expected dynamic gap > 32 for 210x20.6 diamond, got ${flatGap}`);
+    const insetFlat = insetFlowchartArrowTip(
+      [
+        { x: loopEndX + flatGap + 20, y: loopEndY },
+        { x: loopEndX, y: loopEndY },
+      ],
+      flatGap,
+    );
+    for (const pt of computeFlowchartOpenChevron(insetFlat[1]!, "left")) {
+      const metric = Math.abs(pt.x - fcx) / fhw + Math.abs(pt.y - fcy) / fhh;
+      assert.ok(metric >= 1, `flat diamond self-loop wing entered rhombus: metric=${metric}`);
     }
   });
 

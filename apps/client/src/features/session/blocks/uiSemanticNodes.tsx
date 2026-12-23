@@ -196,11 +196,15 @@ function UiFileRefView(props: { node: UiFileRefNode; ctx: UiNodeRenderContext })
         <BaseButton
           accessibilityLabel={t("uiBlock.fileRefOpenA11y", { path: fullTarget() })}
           onPress={() => props.ctx.onOpenFile?.(props.node.path, props.node.line, props.node.endLine)}
-          class={`self-start max-w-full cursor-pointer flex-row items-start gap-2 ${RADIUS.lg} border border-border/80 bg-muted/40 px-2.5 py-1.5 hover:bg-accent`}
+          class={`group self-start max-w-full cursor-pointer flex-row items-start gap-2 ${RADIUS.lg} border border-border/80 bg-muted/40 px-2.5 py-1.5 transition-colors duration-150 hover:border-foreground/20 hover:bg-accent motion-safe:active:scale-[0.98] focus-visible:outline-2 focus-visible:outline-ring`}
         >
           {chipBody()}
           <View class="h-4.5 shrink-0 items-center justify-center">
-            <Icon name="chevronRight" size={12} class="text-faint" />
+            <Icon
+              name="chevronRight"
+              size={12}
+              class="text-faint transition-colors duration-150 group-hover:text-foreground"
+            />
           </View>
         </BaseButton>
       )}

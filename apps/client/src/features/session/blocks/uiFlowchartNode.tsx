@@ -21,12 +21,14 @@ import {
   clampFlowchartCanvasSize,
   clampFlowchartNodeRect,
   clampFlowchartPoint,
+  computeFlowchartArrowTipGap,
   computeFlowchartOpenChevron,
   cssColorToHex,
   FLOWCHART_CHEVRON_SIZE,
   FLOWCHART_EDGE_LABEL_MAX_WIDTH,
   hasDynamicFlowchartEdgeLabels,
   hexWithAlpha,
+  insetFlowchartArrowTip,
   resolveFlowchartEdgeLabelPlacement,
   trimPolylineForOpenChevron,
   truncateCanvasLabelText,
@@ -217,15 +219,25 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 cx.stroke();
               }
 
-              // Pass 2: draw refined orthogonal rounded polylines and open V chevrons.
-              for (const edgeLayout of props.node.layout.edges) {
+              // Pass 2: draw refined orthogonal rounded polylines and open V chevrons with breathing gap before target borders.
+              const nodeMetaById = new Map(
+                items.map((item) => [item.node.id, { ...item.rect, shape: item.node.shape }] as const),
+              );
+              const allDisplayPolylines = props.node.layout.edges.map((e) => {
+                const clamped = e.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height));
+                const endPt = clamped[clamped.length - 1];
+                const gap = endPt
+                  ? computeFlowchartArrowTipGap(endPt, e.arrowDirection, nodeMetaById.get(e.to))
+                  : undefined;
+                return insetFlowchartArrowTip(clamped, gap);
+              });
+              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
+                const edgeLayout = props.node.layout.edges[idx]!;
                 const edgeDef = props.node.edges[edgeLayout.edgeIndex];
-                if (edgeLayout.points.length < 2) continue;
+                const displayPoints = allDisplayPolylines[idx]!;
+                if (displayPoints.length < 2) continue;
 
-                const clampedPoints = edgeLayout.points.map((pt) =>
-                  clampFlowchartPoint(pt, bounds.width, bounds.height),
-                );
-                const trimmedPoints = trimPolylineForOpenChevron(clampedPoints, 1.25);
+                const trimmedPoints = trimPolylineForOpenChevron(displayPoints, 1.25);
                 const strokeColor = edgeLayout.isBackEdge ? backStroke : forwardStroke;
                 const dashed = edgeDef?.dashed === true || edgeLayout.isBackEdge;
 
@@ -237,8 +249,8 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 traceRoundedPolyline(cx, trimmedPoints);
                 cx.stroke();
 
-                // Sleek open V chevron anchored at the true terminal endpoint.
-                const tip = clampedPoints[clampedPoints.length - 1]!;
+                // Sleek open V chevron anchored at the inset terminal tip (4px+ breathing gap before target border).
+                const tip = displayPoints[displayPoints.length - 1]!;
                 const [wingA, apex, wingB] = computeFlowchartOpenChevron(
                   tip,
                   edgeLayout.arrowDirection,
@@ -258,9 +270,25 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
               }
 
               // Pass 3: draw borderless edge labels (above-line on forward horizontal edges; soft canvas halo otherwise).
-              const allClampedPolylines = props.node.layout.edges.map((e) =>
-                e.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height)),
-              );
+              const activeLabelAnchors: { readonly idx: number; readonly pt: UiFlowPoint }[] = [];
+              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
+                const edgeLayout = props.node.layout.edges[idx]!;
+                const rawLabel = props.node.edges[edgeLayout.edgeIndex]?.label;
+                if (!rawLabel || !edgeLayout.labelPoint) continue;
+                const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
+                if (text === "") continue;
+                activeLabelAnchors.push({
+                  idx,
+                  pt: clampFlowchartPoint(edgeLayout.labelPoint, bounds.width, bounds.height),
+                });
+              }
+              const placedLabelBoxes: {
+                readonly x: number;
+                readonly y: number;
+                readonly width: number;
+                readonly height: number;
+              }[] = [];
+
               for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
                 const edgeLayout = props.node.layout.edges[idx]!;
                 const edgeDef = props.node.edges[edgeLayout.edgeIndex];
@@ -276,21 +304,25 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                   FLOWCHART_EDGE_LABEL_MAX_WIDTH,
                   Math.max(16, Math.ceil(measure(text)) + EDGE_LABEL_PAD_X * 2),
                 );
-                const otherPolylines = allClampedPolylines.filter((_, otherIdx) => otherIdx !== idx);
+                const otherPolylines = allDisplayPolylines.filter((_, otherIdx) => otherIdx !== idx);
+                const peerAnchors = activeLabelAnchors.filter((entry) => entry.idx !== idx).map((entry) => entry.pt);
                 const placement = resolveFlowchartEdgeLabelPlacement(
-                  edgeLayout,
+                  { ...edgeLayout, points: allDisplayPolylines[idx]! },
                   nodeRects,
                   desiredW,
                   EDGE_LABEL_HEIGHT,
                   bounds,
                   EDGE_LABEL_PAD_X,
                   otherPolylines,
+                  peerAnchors,
+                  placedLabelBoxes,
                 );
                 const { box } = placement;
                 if (box.width <= 0 || box.height <= 0) continue;
 
                 const truncated = truncateCanvasLabelText(text, box.textMaxWidth, measure);
                 if (truncated === "") continue;
+                placedLabelBoxes.push(box);
 
                 if (placement.mode === "inline_halo") {
                   cx.beginPath();

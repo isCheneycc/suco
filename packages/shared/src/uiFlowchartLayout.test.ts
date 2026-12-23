@@ -418,4 +418,95 @@ describe("uiFlowchartLayout", () => {
     assert.equal(chain7.width, 1056);
     assert.equal(Math.round((chain7.nodes[1]!.x - (chain7.nodes[0]!.x + chain7.nodes[0]!.width)) * 10) / 10, 56);
   });
+
+  test("anchors diamond ports cleanly on the exact rhombus perimeter and aligns symmetric left/right branch elbows", () => {
+    const nodes = [
+      makeNode("run", "执行发布检查"),
+      makeNode("check", "检查通过?", { shape: "diamond", tone: "warning" }),
+      makeNode("prod", "发布到生产环境", { tone: "success" }),
+      makeNode("fix", "修复问题", { tone: "error" }),
+    ];
+    const edges: UiFlowEdge[] = [
+      { from: "run", to: "check" },
+      { from: "check", to: "prod", label: "是" },
+      { from: "check", to: "fix", label: "否" },
+      { from: "fix", to: "run", label: "重新检查", dashed: true },
+    ];
+    const tb = layoutUiFlowchart("TB", nodes, edges);
+    assertLayoutValidAndRoundTrips(tb, nodes, edges);
+
+    const check = tb.nodes.find((n) => n.id === "check")!;
+    const cx = check.x + check.width / 2;
+    const cy = check.y + check.height / 2;
+    const hw = check.width / 2;
+    const hh = check.height / 2;
+
+    const yesEdge = tb.edges[1]!;
+    const noEdge = tb.edges[2]!;
+    // Both branch start points lie strictly on the diamond rhombus boundary: |dx|/hw + |dy|/hh === 1 (no air gap!).
+    for (const branch of [yesEdge, noEdge]) {
+      const start = branch.points[0]!;
+      const boundarySum = Math.abs(start.x - cx) / hw + Math.abs(start.y - cy) / hh;
+      assert.ok(
+        Math.abs(boundarySum - 1) < 0.03,
+        `expected start (${start.x}, ${start.y}) on diamond boundary, got sum=${boundarySum}`,
+      );
+      assert.ok(
+        start.y < check.y + check.height - 4,
+        "multi-port diamond exit must sit on sloped edge, not bottom bbox",
+      );
+    }
+    // Opposite-side forks turn at the exact same mid-gap Y coordinate (symmetric branches).
+    assert.equal(yesEdge.points[1]!.y, noEdge.points[1]!.y);
+    assert.equal(yesEdge.labelPoint!.y, noEdge.labelPoint!.y);
+
+    // LR diamond decision branches also lie on exact rhombus right edge and turn at symmetric mid-gap X.
+    const lrNodes = [
+      makeNode("check", "检查通过?", { shape: "diamond", tone: "warning" }),
+      makeNode("ok", "发布", { tone: "success" }),
+      makeNode("err", "回滚", { tone: "error" }),
+    ];
+    const lrEdges: UiFlowEdge[] = [
+      { from: "check", to: "ok", label: "是" },
+      { from: "check", to: "err", label: "否" },
+    ];
+    const lr = layoutUiFlowchart("LR", lrNodes, lrEdges);
+    assertLayoutValidAndRoundTrips(lr, lrNodes, lrEdges);
+    const lrCheck = lr.nodes.find((n) => n.id === "check")!;
+    const lcx = lrCheck.x + lrCheck.width / 2;
+    const lcy = lrCheck.y + lrCheck.height / 2;
+    const lhw = lrCheck.width / 2;
+    const lhh = lrCheck.height / 2;
+    for (const branch of lr.edges) {
+      const start = branch.points[0]!;
+      const boundarySum = Math.abs(start.x - lcx) / lhw + Math.abs(start.y - lcy) / lhh;
+      assert.ok(Math.abs(boundarySum - 1) < 0.03, `LR diamond start off boundary: sum=${boundarySum}`);
+    }
+    assert.equal(lr.edges[0]!.points[1]!.x, lr.edges[1]!.points[1]!.x);
+
+    // Must fix #1 regression: symmetric fork in gap 0 (D -> A, D -> B) + back-edge re-entering A via gap 0 (X -> A)
+    // must keep D -> A / D -> B symmetric while offsetting X -> A away from their horizontal bar (zero colinearity).
+    const loopForkNodes = [
+      makeNode("d", "检查通过?", { shape: "diamond", tone: "warning" }),
+      makeNode("a", "分支 A"),
+      makeNode("b", "分支 B"),
+      makeNode("x", "后续 X"),
+    ];
+    const loopForkEdges: UiFlowEdge[] = [
+      { from: "d", to: "a", label: "是" },
+      { from: "d", to: "b", label: "否" },
+      { from: "a", to: "x" },
+      { from: "x", to: "a", label: "重试", dashed: true },
+    ];
+    const loopForkTb = layoutUiFlowchart("TB", loopForkNodes, loopForkEdges);
+    assertLayoutValidAndRoundTrips(loopForkTb, loopForkNodes, loopForkEdges);
+    const forkLeftY = loopForkTb.edges[0]!.points[1]!.y;
+    const forkRightY = loopForkTb.edges[1]!.points[1]!.y;
+    const backEnterY = loopForkTb.edges[3]!.points[3]!.y;
+    assert.equal(forkLeftY, forkRightY);
+    assert.ok(
+      Math.abs(backEnterY - forkLeftY) >= 8,
+      `back-edge enterY=${backEnterY} must stay separated from symmetric forkY=${forkLeftY}`,
+    );
+  });
 });

@@ -2374,6 +2374,76 @@ export function trimPolylineForOpenChevron(points: readonly UiFlowPoint[], lineW
   return [...points.slice(0, -1), trimmedEnd];
 }
 
+export const FLOWCHART_ARROW_TIP_GAP = 4;
+const FLOWCHART_CHEVRON_HALF_WIDTH_RATIO = 0.683;
+
+/**
+ * Computes the visual breathing pullback for an open V chevron tip entering `targetNode`:
+ * - Standard rectangular / rounded / pill nodes use `FLOWCHART_ARROW_TIP_GAP` (4px).
+ * - Wide or tall `diamond` nodes automatically widen the pullback along shallow sloped edges so neither chevron
+ *   wing pokes inside the rhombus (`|x - cx|/hw + |y - cy|/hh >= 1`).
+ */
+export function computeFlowchartArrowTipGap(
+  end: UiFlowPoint,
+  arrowDirection: UiFlowArrowDirection,
+  targetNode?: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+    readonly shape: "rect" | "rounded" | "diamond" | "pill";
+  },
+  baseGap = FLOWCHART_ARROW_TIP_GAP,
+  chevronSize = FLOWCHART_CHEVRON_SIZE,
+): number {
+  const safeBase = Number.isFinite(baseGap) && baseGap > 0 ? baseGap : FLOWCHART_ARROW_TIP_GAP;
+  if (!targetNode || targetNode.shape !== "diamond" || targetNode.width <= 0 || targetNode.height <= 0) {
+    return safeBase;
+  }
+  const hw = targetNode.width / 2;
+  const hh = targetNode.height / 2;
+  const cx = targetNode.x + hw;
+  const cy = targetNode.y + hh;
+  const halfW = chevronSize * FLOWCHART_CHEVRON_HALF_WIDTH_RATIO;
+
+  if (arrowDirection === "right" || arrowDirection === "left") {
+    const deltaCross = Math.min(Math.abs(end.y - cy), halfW);
+    if (deltaCross <= 0.01) return safeBase;
+    const needed = deltaCross * (hw / hh) - chevronSize + 2;
+    return Math.max(safeBase, Math.ceil(needed));
+  }
+  const deltaCross = Math.min(Math.abs(end.x - cx), halfW);
+  if (deltaCross <= 0.01) return safeBase;
+  const needed = deltaCross * (hh / hw) - chevronSize + 2;
+  return Math.max(safeBase, Math.ceil(needed));
+}
+
+/**
+ * Pulls the terminal arrowhead endpoint back from the destination node border by `gap` px so open V chevrons
+ * have clean breathing room instead of poking directly into card or diamond borders.
+ * Never inverts or shrinks short terminal segments below the chevron size.
+ */
+export function insetFlowchartArrowTip(
+  points: readonly UiFlowPoint[],
+  gap = FLOWCHART_ARROW_TIP_GAP,
+): readonly UiFlowPoint[] {
+  if (points.length < 2) return points;
+  const prev = points[points.length - 2]!;
+  const end = points[points.length - 1]!;
+  const dx = end.x - prev.x;
+  const dy = end.y - prev.y;
+  const segLen = Math.hypot(dx, dy);
+  if (!Number.isFinite(segLen) || segLen <= FLOWCHART_CHEVRON_SIZE) return points;
+  const safeGap = Number.isFinite(gap) && gap > 0 ? gap : 0;
+  const pullBack = Math.min(safeGap, segLen - FLOWCHART_CHEVRON_SIZE);
+  if (pullBack <= 0) return points;
+  const insetEnd: UiFlowPoint = {
+    x: end.x - (dx / segLen) * pullBack,
+    y: end.y - (dy / segLen) * pullBack,
+  };
+  return [...points.slice(0, -1), insetEnd];
+}
+
 export const FLOWCHART_EDGE_LABEL_MAX_WIDTH = 160;
 
 export interface ClampedFlowchartLabelBox {
@@ -2554,16 +2624,60 @@ function segmentIntersectsRect(
 }
 
 const FLOWCHART_MIN_INLINE_LABEL_WIDTH = 14;
-const FLOWCHART_HORIZONTAL_INLINE_RESERVE = FLOWCHART_CHEVRON_SIZE * 2 + 4;
+const FLOWCHART_TERMINAL_ARROW_CLEARANCE = FLOWCHART_CHEVRON_SIZE + 2;
+const FLOWCHART_TERMINAL_SOURCE_CLEARANCE = 4;
+const FLOWCHART_PEER_LABEL_GAP = 6;
+const FLOWCHART_ARROW_HALO_MARGIN = 1.5;
+
+function computePolylineArrowBounds(
+  points: readonly UiFlowPoint[],
+): { readonly x: number; readonly y: number; readonly width: number; readonly height: number } | null {
+  if (points.length < 2) return null;
+  const prev = points[points.length - 2]!;
+  const end = points[points.length - 1]!;
+  const dx = end.x - prev.x;
+  const dy = end.y - prev.y;
+  const len = Math.hypot(dx, dy);
+  if (!Number.isFinite(len) || len <= 1e-6) return null;
+  const ux = dx / len;
+  const uy = dy / len;
+  const bx = end.x - ux * FLOWCHART_CHEVRON_SIZE;
+  const by = end.y - uy * FLOWCHART_CHEVRON_SIZE;
+  const halfW = FLOWCHART_CHEVRON_SIZE * FLOWCHART_CHEVRON_HALF_WIDTH_RATIO;
+  const px = -uy * halfW;
+  const py = ux * halfW;
+  const w1x = bx + px;
+  const w1y = by + py;
+  const w2x = bx - px;
+  const w2y = by - py;
+  const minX = Math.min(end.x, w1x, w2x);
+  const maxX = Math.max(end.x, w1x, w2x);
+  const minY = Math.min(end.y, w1y, w2y);
+  const maxY = Math.max(end.y, w1y, w2y);
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+const EMPTY_LABEL_BOX = (anchor: UiFlowPoint): ClampedFlowchartLabelBox => ({
+  x: anchor.x,
+  y: anchor.y,
+  width: 0,
+  height: 0,
+  centerX: anchor.x,
+  centerY: anchor.y,
+  textMaxWidth: 0,
+});
 
 /**
  * Resolves borderless edge-label placement on a flowchart `<Canvas>`:
  * - Forward horizontal segments (`|p0.y - p1.y| < 1 && |p1.x - p0.x| >= 12`, `!isBackEdge`) float above the
  *   line (`offsetY = -(boxH / 2 + 5)`) when strictly inside the canvas (`y >= 2`), clear of all node cards
- *   (+2px margin), and clear of other edge segments (+2px margin), keeping the edge line completely unbroken.
+ *   (+2px margin), clear of other edge segments (+2px margin), and clear of previously placed labels.
  * - Vertical, elbow, back-edge, top-clipped, or colliding placements fall back to centered `inline_halo`.
- * - Horizontal `inline_halo` widths reserve `FLOWCHART_CHEVRON_SIZE * 2 + 4` clearance so compact edges never
- *   paint over and obscure the open V chevron (`width: 0` when insufficient room remains).
+ * - Terminal horizontal and vertical `inline_halo` boxes reserve chevron clearance (`FLOWCHART_CHEVRON_SIZE + 2`
+ *   on the arrow end and `4px` on the source end), shifting vertically when room permits or returning `width: 0`
+ *   on ultra-compact segments so labels never obscure the open V chevron.
+ * - Same-band sibling labels (`peerLabelPoints`) symmetrically cap horizontal width so paired fork labels
+ *   never paint over each other, with `occupiedLabelBoxes` as a final non-overlap guard.
  */
 export function resolveFlowchartEdgeLabelPlacement(
   edgeLayout: Pick<UiFlowEdgeLayout, "points" | "labelPoint" | "isBackEdge">,
@@ -2573,25 +2687,118 @@ export function resolveFlowchartEdgeLabelPlacement(
   bounds: { readonly width: number; readonly height: number },
   padX = 4,
   otherEdgePolylines?: readonly (readonly UiFlowPoint[])[],
+  peerLabelPoints?: readonly UiFlowPoint[],
+  occupiedLabelBoxes?: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  }[],
 ): FlowchartEdgeLabelPlacement {
   const clampedPoints = edgeLayout.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height));
   const rawAnchor = edgeLayout.labelPoint ?? clampedPoints[Math.floor(clampedPoints.length / 2)] ?? { x: 0, y: 0 };
   const anchor = clampFlowchartPoint(rawAnchor, bounds.width, bounds.height);
   const closest = findClosestPolylineSegment(clampedPoints, anchor);
   const closestHorizontal = closest !== null && Math.abs(closest.p0.y - closest.p1.y) < 1;
+  const closestVertical = closest !== null && Math.abs(closest.p0.x - closest.p1.x) < 1;
   const closestIsTerminal = closest !== null && closest.index === clampedPoints.length - 2;
+
+  // Symmetric width cap against peer labels lying on the same horizontal band (prevents fork labels overlapping).
+  // Only caps symmetrically when peers are far enough apart (`dx >= MIN_W + GAP`) to both remain readable;
+  // near-coincident peers fall through to `occupiedLabelBoxes` so the first label still renders cleanly.
+  const capWidthForPeers = (requestedW: number, centerY: number): number => {
+    let capped = requestedW;
+    if (peerLabelPoints && peerLabelPoints.length > 0) {
+      for (const peer of peerLabelPoints) {
+        if (Math.abs(peer.y - anchor.y) < boxH + 2) {
+          const dx = Math.abs(peer.x - anchor.x);
+          const maxForPeer = Math.floor(dx - FLOWCHART_PEER_LABEL_GAP);
+          if (maxForPeer >= FLOWCHART_MIN_INLINE_LABEL_WIDTH && maxForPeer < capped) {
+            capped = maxForPeer;
+          }
+        }
+      }
+    }
+    if (occupiedLabelBoxes && occupiedLabelBoxes.length > 0) {
+      const halfH = boxH / 2;
+      for (const occ of occupiedLabelBoxes) {
+        if (centerY + halfH > occ.y - 2 && centerY - halfH < occ.y + occ.height + 2) {
+          if (anchor.x >= occ.x - 2 && anchor.x <= occ.x + occ.width + 2) {
+            return 0;
+          }
+          const distEdge = anchor.x < occ.x ? occ.x - anchor.x - 4 : anchor.x - (occ.x + occ.width) - 4;
+          const maxForOcc = Math.floor(distEdge * 2);
+          if (maxForOcc < capped) capped = maxForOcc;
+        }
+      }
+    }
+    return capped;
+  };
+
+  const arrowBounds = computePolylineArrowBounds(clampedPoints);
 
   const buildInlineBox = (): ClampedFlowchartLabelBox => {
     let effectiveW = boxW;
+    let centerY = anchor.y;
+
+    if (closestVertical && closestIsTerminal && closest !== null) {
+      const goingDown = closest.p1.y >= closest.p0.y;
+      const clearMinY = goingDown
+        ? closest.p0.y + FLOWCHART_TERMINAL_SOURCE_CLEARANCE
+        : closest.p1.y + FLOWCHART_TERMINAL_ARROW_CLEARANCE;
+      const clearMaxY = goingDown
+        ? closest.p1.y - FLOWCHART_TERMINAL_ARROW_CLEARANCE
+        : closest.p0.y - FLOWCHART_TERMINAL_SOURCE_CLEARANCE;
+      if (clearMaxY - clearMinY < boxH) {
+        return EMPTY_LABEL_BOX(anchor);
+      }
+      centerY = clampFinite(anchor.y, clearMinY + boxH / 2, clearMaxY - boxH / 2);
+    }
+
     if (closestHorizontal && closestIsTerminal && closest !== null) {
-      const segLen = Math.abs(closest.p1.x - closest.p0.x);
-      const maxInlineW = Math.floor(segLen - FLOWCHART_HORIZONTAL_INLINE_RESERVE);
+      const distToArrow = Math.abs(closest.p1.x - anchor.x) - FLOWCHART_TERMINAL_ARROW_CLEARANCE;
+      const distToStart = Math.abs(anchor.x - closest.p0.x) - FLOWCHART_TERMINAL_SOURCE_CLEARANCE;
+      const maxInlineW = Math.floor(2 * Math.min(distToArrow, distToStart));
       if (maxInlineW < FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
-        return { x: anchor.x, y: anchor.y, width: 0, height: 0, centerX: anchor.x, centerY: anchor.y, textMaxWidth: 0 };
+        return EMPTY_LABEL_BOX(anchor);
       }
       effectiveW = Math.min(effectiveW, maxInlineW);
     }
-    return clampFlowchartLabelBox(anchor, effectiveW, boxH, bounds.width, bounds.height, 2, padX);
+
+    effectiveW = capWidthForPeers(effectiveW, centerY);
+    if (effectiveW < FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
+      return EMPTY_LABEL_BOX(anchor);
+    }
+
+    let box = clampFlowchartLabelBox(
+      { x: anchor.x, y: centerY },
+      effectiveW,
+      boxH,
+      bounds.width,
+      bounds.height,
+      2,
+      padX,
+    );
+    if (arrowBounds && rectsOverlapWithMargin(box, arrowBounds, FLOWCHART_ARROW_HALO_MARGIN)) {
+      // Non-terminal elbow halos in compact layouts can reach across onto their own terminal chevron;
+      // shrink horizontally around `anchor.x` if room permits, otherwise omit the halo to protect the arrowhead.
+      const arrowLeft = arrowBounds.x - FLOWCHART_ARROW_HALO_MARGIN;
+      const arrowRight = arrowBounds.x + arrowBounds.width + FLOWCHART_ARROW_HALO_MARGIN;
+      const clearHalfW =
+        anchor.x < arrowLeft ? arrowLeft - anchor.x : anchor.x > arrowRight ? anchor.x - arrowRight : 0;
+      const narrowedW = Math.min(effectiveW, Math.floor(clearHalfW * 2));
+      if (narrowedW < FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
+        return EMPTY_LABEL_BOX(anchor);
+      }
+      box = clampFlowchartLabelBox({ x: anchor.x, y: centerY }, narrowedW, boxH, bounds.width, bounds.height, 2, padX);
+      if (rectsOverlapWithMargin(box, arrowBounds, FLOWCHART_ARROW_HALO_MARGIN)) {
+        return EMPTY_LABEL_BOX(anchor);
+      }
+    }
+    if (occupiedLabelBoxes && occupiedLabelBoxes.some((occ) => rectsOverlapWithMargin(box, occ, 1))) {
+      return EMPTY_LABEL_BOX(anchor);
+    }
+    return box;
   };
 
   const inlineBox = buildInlineBox();
@@ -2605,10 +2812,11 @@ export function resolveFlowchartEdgeLabelPlacement(
     const candidateCenterY = anchor.y + offsetY;
     const rawTop = candidateCenterY - clampedH / 2;
     const fitsCanvasY = clampedH > 0 && rawTop >= 2 && rawTop + clampedH <= bounds.height - 2;
-    if (fitsCanvasY) {
+    const peerCappedW = capWidthForPeers(boxW, candidateCenterY);
+    if (fitsCanvasY && peerCappedW >= FLOWCHART_MIN_INLINE_LABEL_WIDTH) {
       const candidateBox = clampFlowchartLabelBox(
         { x: anchor.x, y: candidateCenterY },
-        boxW,
+        peerCappedW,
         boxH,
         bounds.width,
         bounds.height,
@@ -2617,8 +2825,11 @@ export function resolveFlowchartEdgeLabelPlacement(
       );
       if (candidateBox.width > 0 && candidateBox.height > 0) {
         const collidesNode = nodes.some((node) => rectsOverlapWithMargin(candidateBox, node, 2));
+        const collidesOccupied =
+          !collidesNode &&
+          Boolean(occupiedLabelBoxes && occupiedLabelBoxes.some((occ) => rectsOverlapWithMargin(candidateBox, occ, 2)));
         let collidesEdge = false;
-        if (!collidesNode) {
+        if (!collidesNode && !collidesOccupied) {
           for (let i = 0; i < clampedPoints.length - 1; i++) {
             if (i === closest.index) continue;
             if (segmentIntersectsRect(clampedPoints[i]!, clampedPoints[i + 1]!, candidateBox, 2)) {
@@ -2627,7 +2838,7 @@ export function resolveFlowchartEdgeLabelPlacement(
             }
           }
         }
-        if (!collidesNode && !collidesEdge && otherEdgePolylines) {
+        if (!collidesNode && !collidesOccupied && !collidesEdge && otherEdgePolylines) {
           outer: for (const poly of otherEdgePolylines) {
             for (let i = 0; i < poly.length - 1; i++) {
               if (segmentIntersectsRect(poly[i]!, poly[i + 1]!, candidateBox, 2)) {
@@ -2637,7 +2848,7 @@ export function resolveFlowchartEdgeLabelPlacement(
             }
           }
         }
-        if (!collidesNode && !collidesEdge) {
+        if (!collidesNode && !collidesOccupied && !collidesEdge) {
           return { mode: "above_line", box: candidateBox };
         }
       }

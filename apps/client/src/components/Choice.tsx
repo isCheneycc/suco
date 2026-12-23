@@ -45,7 +45,7 @@ export function Choice(props: {
       }}
       cleanable={props.onClear !== undefined}
       clearButtonAccessibilityLabel={t("common.clear")}
-      clearButtonClass={`absolute right-7 top-0 h-8 w-6 items-center justify-center ${RADIUS.md} hover:bg-accent`}
+      clearButtonClass={`absolute right-7 top-0 h-8 w-6 cursor-pointer items-center justify-center ${RADIUS.md} hover:bg-accent disabled:cursor-default disabled:opacity-40`}
       clearButton={<Icon name="close" size={12} class="text-muted-foreground" />}
       cover={false}
       placement="bottom"
@@ -58,7 +58,7 @@ export function Choice(props: {
       popupEndingClass={POPUP_FADE_ENDING}
       listClass={props.listClass ?? "max-h-40"}
       itemStyle={{ minHeight: menu().choiceHeight, marginVertical: menu().inset }}
-      itemClass={`group flex-row items-center ${SURFACE.menuItem} px-2.5 focus:bg-accent disabled:opacity-50`}
+      itemClass={`group cursor-pointer flex-row items-center ${SURFACE.menuItem} px-2.5 focus:bg-accent disabled:cursor-default disabled:opacity-50`}
       // One line a row, a long title cut short (a project's name): a row is as tall as the others.
       renderItem={(item) => (
         <Text class={`line-clamp-1 min-w-0 ${uiText("sm")} text-popover-foreground group-selected:${uiEmphasis()}`}>
@@ -69,7 +69,7 @@ export function Choice(props: {
       trigger={
         // At most 256 pt wide: a long title (a project's name) is cut short instead of pushing its row's label out.
         <View
-          class={`group min-h-8 min-w-36 max-w-64 flex-row items-center gap-2 ${props.flat ? "border-b border-input" : `${RADIUS.md} border border-input bg-card pl-2.5`} hover:bg-accent disabled:opacity-40 ${props.onClear && props.value !== null ? "pr-14" : "pr-2"}`}
+          class={`group min-h-8 min-w-36 max-w-64 cursor-pointer flex-row items-center gap-2 transition-colors duration-150 ${props.flat ? "border-b border-input" : `${RADIUS.md} border border-input bg-card pl-2.5 hover:border-foreground/25`} hover:bg-accent disabled:cursor-default disabled:opacity-40 ${props.onClear && props.value !== null ? "pr-14" : "pr-2"}`}
         >
           <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText("sm")} text-foreground`}>{title()}</Text>
           <Icon name="chevronDown" size={12} class="text-muted-foreground" />

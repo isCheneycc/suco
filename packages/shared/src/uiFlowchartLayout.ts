@@ -355,6 +355,7 @@ function reduceCrossingsBarycenter(
 interface PlacedNode {
   readonly id: string;
   readonly index: number;
+  readonly shape: UiFlowNodeShape;
   readonly layer: number;
   readonly order: number;
   x: number;
@@ -434,6 +435,7 @@ function placeNodes(
         placed[idx] = {
           id: nodes[idx]!.id,
           index: idx,
+          shape: nodes[idx]!.shape,
           layer: l,
           order: ord,
           x: xCursor,
@@ -492,6 +494,7 @@ function placeNodes(
       placed[idx] = {
         id: nodes[idx]!.id,
         index: idx,
+        shape: nodes[idx]!.shape,
         layer: l,
         order: ord,
         x: xCursor + (colW - sz.width) / 2,
@@ -512,9 +515,44 @@ function placeNodes(
   };
 }
 
-function portPosition(start: number, size: number, slot: number, total: number): number {
+function portPosition(start: number, size: number, slot: number, total: number, shape?: UiFlowNodeShape): number {
   if (total <= 1) return start + size / 2;
+  if (shape === "diamond") {
+    return start + size * (0.32 + 0.36 * (slot / (total - 1)));
+  }
   return start + size * (0.2 + 0.6 * (slot / (total - 1)));
+}
+
+function nodeBottomY(node: PlacedNode, px: number): number {
+  if (node.shape !== "diamond" || node.width <= 0) return node.y + node.height;
+  const cx = node.x + node.width / 2;
+  const cy = node.y + node.height / 2;
+  const ratio = clamp(Math.abs(px - cx) / (node.width / 2), 0, 1);
+  return cy + (node.height / 2) * (1 - ratio);
+}
+
+function nodeTopY(node: PlacedNode, px: number): number {
+  if (node.shape !== "diamond" || node.width <= 0) return node.y;
+  const cx = node.x + node.width / 2;
+  const cy = node.y + node.height / 2;
+  const ratio = clamp(Math.abs(px - cx) / (node.width / 2), 0, 1);
+  return cy - (node.height / 2) * (1 - ratio);
+}
+
+function nodeRightX(node: PlacedNode, py: number): number {
+  if (node.shape !== "diamond" || node.height <= 0) return node.x + node.width;
+  const cx = node.x + node.width / 2;
+  const cy = node.y + node.height / 2;
+  const ratio = clamp(Math.abs(py - cy) / (node.height / 2), 0, 1);
+  return cx + (node.width / 2) * (1 - ratio);
+}
+
+function nodeLeftX(node: PlacedNode, py: number): number {
+  if (node.shape !== "diamond" || node.height <= 0) return node.x;
+  const cx = node.x + node.width / 2;
+  const cy = node.y + node.height / 2;
+  const ratio = clamp(Math.abs(py - cy) / (node.height / 2), 0, 1);
+  return cx - (node.width / 2) * (1 - ratio);
 }
 
 function bandOffset(start: number, end: number, slot: number, total: number): number {
@@ -589,6 +627,54 @@ function routeEdges(
     }
   }
 
+  // Precompute symmetric elbow ratios for non-crossing opposite-side forks (e.g., left "Yes" & right "No" branches
+  // leaving a decision diamond turn at the same mid-gap height instead of staggering unevenly).
+  // Track which inter-layer gaps host a mid-gap (0.5) symmetric forward fork so back-edges in the same gap
+  // never collide colinearly with the forward fork bar.
+  const elbowRatioMap = new Map<number, number>();
+  const gapHasMidForwardElbow = new Set<number>();
+  for (let i = 0; i < placed.length; i++) {
+    const fromNode = placed[i]!;
+    const outs = outEdgesByNode[i]!;
+    const neg: { edgeIndex: number; minC: number; maxC: number }[] = [];
+    const pos: { edgeIndex: number; minC: number; maxC: number }[] = [];
+    for (const edge of outs) {
+      if (edge.isBackEdge || edge.fromIdx === edge.toIdx) continue;
+      const toNode = placed[edge.toIdx]!;
+      const outInfo = outSlotMap.get(edge.edgeIndex) ?? { slot: 0, total: 1 };
+      const inInfo = inSlotMap.get(edge.edgeIndex) ?? { slot: 0, total: 1 };
+      const srcC =
+        direction === "TB"
+          ? portPosition(fromNode.x, fromNode.width, outInfo.slot, outInfo.total, fromNode.shape)
+          : portPosition(fromNode.y, fromNode.height, outInfo.slot, outInfo.total, fromNode.shape);
+      const dstC =
+        direction === "TB"
+          ? portPosition(toNode.x, toNode.width, inInfo.slot, inInfo.total, toNode.shape)
+          : portPosition(toNode.y, toNode.height, inInfo.slot, inInfo.total, toNode.shape);
+      if (dstC < srcC - 1) {
+        neg.push({ edgeIndex: edge.edgeIndex, minC: dstC, maxC: srcC });
+      } else if (dstC > srcC + 1) {
+        pos.push({ edgeIndex: edge.edgeIndex, minC: srcC, maxC: dstC });
+      }
+    }
+    if (neg.length > 0 && pos.length > 0) {
+      const maxNeg = Math.max(...neg.map((e) => e.maxC));
+      const minPos = Math.min(...pos.map((e) => e.minC));
+      if (maxNeg < minPos - 1) {
+        for (let k = 0; k < neg.length; k++) {
+          const ratio = neg.length === 1 ? 0.5 : 0.3 + 0.4 * (k / (neg.length - 1));
+          elbowRatioMap.set(neg[k]!.edgeIndex, ratio);
+          if (Math.abs(ratio - 0.5) < 1e-6) gapHasMidForwardElbow.add(fromNode.layer);
+        }
+        for (let k = 0; k < pos.length; k++) {
+          const ratio = pos.length === 1 ? 0.5 : 0.3 + 0.4 * (k / (pos.length - 1));
+          elbowRatioMap.set(pos[k]!.edgeIndex, ratio);
+          if (Math.abs(ratio - 0.5) < 1e-6) gapHasMidForwardElbow.add(fromNode.layer);
+        }
+      }
+    }
+  }
+
   // Track max right/bottom bounds INCLUDING reserved self-loop clearance so outer lanes never hit self-loops.
   let maxNodeRight = 0;
   let maxNodeBottom = 0;
@@ -647,6 +733,16 @@ function routeEdges(
     interLayerBackUsed.set(gapAfterLayer, slot + 1);
     const lo = layerSpans[gapAfterLayer]!.max + 3;
     const hi = layerSpans[gapAfterLayer + 1]!.min - 3;
+    if (gapHasMidForwardElbow.has(gapAfterLayer)) {
+      // Reserve center (0.50) for the symmetric forward fork so inter-layer back-edges never share its line.
+      if (totalInGap === 1) {
+        return lo + Math.max(0, hi - lo) * 0.8;
+      }
+      if (totalInGap % 2 === 1) {
+        const effectiveSlot = slot < (totalInGap - 1) / 2 ? slot : slot + 1;
+        return bandOffset(lo, hi, effectiveSlot, totalInGap + 1);
+      }
+    }
     return bandOffset(lo, hi, slot, totalInGap);
   };
 
@@ -685,15 +781,17 @@ function routeEdges(
       const labelBias = loopIdx === 0 ? 0 : loopIdx % 2 === 1 ? -0.18 : 0.18;
 
       if (direction === "TB") {
-        const rightX = fromNode.x + fromNode.width;
-        const loopX = rightX + reach;
+        const rightBound = fromNode.x + fromNode.width;
+        const loopX = rightBound + reach;
         const y1 = fromNode.y + fromNode.height * (0.5 - spread);
         const y2 = fromNode.y + fromNode.height * (0.5 + spread);
+        const x1 = nodeRightX(fromNode, y1);
+        const x2 = nodeRightX(fromNode, y2);
         const points: UiFlowPoint[] = [
-          { x: rightX, y: y1 },
+          { x: x1, y: y1 },
           { x: loopX, y: y1 },
           { x: loopX, y: y2 },
-          { x: rightX, y: y2 },
+          { x: x2, y: y2 },
         ];
         const neededRight = loopX + spacing.padX;
         if (neededRight > totalWidth) totalWidth = neededRight;
@@ -707,15 +805,17 @@ function routeEdges(
           isBackEdge: true,
         });
       } else {
-        const bottomY = fromNode.y + fromNode.height;
-        const loopY = bottomY + reach;
+        const bottomBound = fromNode.y + fromNode.height;
+        const loopY = bottomBound + reach;
         const x1 = fromNode.x + fromNode.width * (0.5 - spread);
         const x2 = fromNode.x + fromNode.width * (0.5 + spread);
+        const y1 = nodeBottomY(fromNode, x1);
+        const y2 = nodeBottomY(fromNode, x2);
         const points: UiFlowPoint[] = [
-          { x: x1, y: bottomY },
+          { x: x1, y: y1 },
           { x: x1, y: loopY },
           { x: x2, y: loopY },
-          { x: x2, y: bottomY },
+          { x: x2, y: y2 },
         ];
         const neededBottom = loopY + spacing.padY;
         if (neededBottom > totalHeight) totalHeight = neededBottom;
@@ -738,10 +838,10 @@ function routeEdges(
     // 2. Back-edge (cycle edge): step into empty inter-layer gap first, then travel via shared outer gutter (S2).
     if (edge.isBackEdge) {
       if (direction === "TB") {
-        const sx = portPosition(fromNode.x, fromNode.width, outInfo.slot, outInfo.total);
-        const sy = fromNode.y + fromNode.height;
-        const tx = portPosition(toNode.x, toNode.width, inInfo.slot, inInfo.total);
-        const ty = toNode.y;
+        const sx = portPosition(fromNode.x, fromNode.width, outInfo.slot, outInfo.total, fromNode.shape);
+        const sy = nodeBottomY(fromNode, sx);
+        const tx = portPosition(toNode.x, toNode.width, inInfo.slot, inInfo.total, toNode.shape);
+        const ty = nodeTopY(toNode, tx);
         const exitY = allocateGapCoord(fromNode.layer);
         const enterY = allocateGapCoord(toNode.layer - 1);
         const gutterX = nextOuterCoord(maxNodeRight);
@@ -767,10 +867,10 @@ function routeEdges(
           isBackEdge: true,
         });
       } else {
-        const sx = fromNode.x + fromNode.width;
-        const sy = portPosition(fromNode.y, fromNode.height, outInfo.slot, outInfo.total);
-        const tx = toNode.x;
-        const ty = portPosition(toNode.y, toNode.height, inInfo.slot, inInfo.total);
+        const sy = portPosition(fromNode.y, fromNode.height, outInfo.slot, outInfo.total, fromNode.shape);
+        const sx = nodeRightX(fromNode, sy);
+        const ty = portPosition(toNode.y, toNode.height, inInfo.slot, inInfo.total, toNode.shape);
+        const tx = nodeLeftX(toNode, ty);
         const exitX = allocateGapCoord(fromNode.layer);
         const enterX = allocateGapCoord(toNode.layer - 1);
         const gutterY = nextOuterCoord(maxNodeBottom);
@@ -801,16 +901,18 @@ function routeEdges(
 
     // 3. Forward DAG edge
     if (direction === "TB") {
-      const sx = portPosition(fromNode.x, fromNode.width, outInfo.slot, outInfo.total);
-      const sy = fromNode.y + fromNode.height;
-      const tx = portPosition(toNode.x, toNode.width, inInfo.slot, inInfo.total);
-      const ty = toNode.y;
+      const sx = portPosition(fromNode.x, fromNode.width, outInfo.slot, outInfo.total, fromNode.shape);
+      const sy = nodeBottomY(fromNode, sx);
+      const tx = portPosition(toNode.x, toNode.width, inInfo.slot, inInfo.total, toNode.shape);
+      const ty = nodeTopY(toNode, tx);
       const skipsLayers = toNode.layer - fromNode.layer > 1;
       const fromGapStart = layerSpans[fromNode.layer]!.max;
       const fromGapEnd = layerSpans[fromNode.layer + 1]?.min ?? fromGapStart + spacing.layerGap;
       const toGapStart = layerSpans[toNode.layer - 1]?.max ?? ty - spacing.layerGap;
       const toGapEnd = layerSpans[toNode.layer]!.min;
-      const elbowRatio = outInfo.total > 1 ? 0.3 + 0.4 * (outInfo.slot / (outInfo.total - 1)) : 0.5;
+      const elbowRatio =
+        elbowRatioMap.get(edge.edgeIndex) ??
+        (outInfo.total > 1 ? 0.3 + 0.4 * (outInfo.slot / (outInfo.total - 1)) : 0.5);
 
       let points: UiFlowPoint[];
       let labelPoint: UiFlowPoint;
@@ -858,16 +960,18 @@ function routeEdges(
         isBackEdge: false,
       });
     } else {
-      const sx = fromNode.x + fromNode.width;
-      const sy = portPosition(fromNode.y, fromNode.height, outInfo.slot, outInfo.total);
-      const tx = toNode.x;
-      const ty = portPosition(toNode.y, toNode.height, inInfo.slot, inInfo.total);
+      const sy = portPosition(fromNode.y, fromNode.height, outInfo.slot, outInfo.total, fromNode.shape);
+      const sx = nodeRightX(fromNode, sy);
+      const ty = portPosition(toNode.y, toNode.height, inInfo.slot, inInfo.total, toNode.shape);
+      const tx = nodeLeftX(toNode, ty);
       const skipsLayers = toNode.layer - fromNode.layer > 1;
       const fromGapStart = layerSpans[fromNode.layer]!.max;
       const fromGapEnd = layerSpans[fromNode.layer + 1]?.min ?? fromGapStart + spacing.layerGap;
       const toGapStart = layerSpans[toNode.layer - 1]?.max ?? tx - spacing.layerGap;
       const toGapEnd = layerSpans[toNode.layer]!.min;
-      const elbowRatio = outInfo.total > 1 ? 0.3 + 0.4 * (outInfo.slot / (outInfo.total - 1)) : 0.5;
+      const elbowRatio =
+        elbowRatioMap.get(edge.edgeIndex) ??
+        (outInfo.total > 1 ? 0.3 + 0.4 * (outInfo.slot / (outInfo.total - 1)) : 0.5);
 
       let points: UiFlowPoint[];
       let labelPoint: UiFlowPoint;
