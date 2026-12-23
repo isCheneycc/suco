@@ -346,6 +346,7 @@ export type UiSnapshotConditionMode = "visible" | "disabled";
 
 export interface UiDocumentRenderSnapshot {
   readonly scope: UiScopeRecord;
+  readonly failedComputed: ReadonlySet<string>;
   readonly templates: ReadonlyMap<string, string>;
   readonly conditions: ReadonlyMap<string, boolean | null>;
   readonly exprValues: ReadonlyMap<string, UiExprValue>;
@@ -3246,12 +3247,21 @@ function visitDocTemplateStrings(doc: Pick<CompiledUiBlock, "title" | "root">, v
   walk(doc.root);
 }
 
+function hasFailedComputedDep(ast: UiExprNode, failedComputed: ReadonlySet<string>): boolean {
+  if (failedComputed.size === 0) return false;
+  for (const dep of collectUiExpressionComputedDeps(ast)) {
+    if (failedComputed.has(dep)) return true;
+  }
+  return false;
+}
+
 function evaluateUiDocumentScopeWithBudget(
   doc: Pick<CompiledUiBlock, "computed" | "computedOrder">,
   state: Readonly<Record<string, unknown>>,
   budget: UiEvalBudget,
-): UiScopeRecord {
+): { readonly scope: UiScopeRecord; readonly failedComputed: Set<string> } {
   const scope: UiScopeRecord = {};
+  const failedComputed = new Set<string>();
   if (typeof state === "object" && state !== null) {
     for (const key of Object.keys(state)) {
       if (!isSafeUiKey(key)) continue;
@@ -3264,30 +3274,42 @@ function evaluateUiDocumentScopeWithBudget(
     }
   }
   if (!doc.computed || !doc.computedOrder || doc.computedOrder.length === 0) {
-    return scope;
+    return { scope, failedComputed };
   }
   for (const key of doc.computedOrder) {
     if (!isSafeUiKey(key) || !Object.hasOwn(doc.computed, key)) continue;
     if (budget.exceeded) {
+      failedComputed.add(key);
       scope[key] = null;
       continue;
     }
     const entry = doc.computed[key]!;
+    if (hasFailedComputedDep(entry.ast, failedComputed)) {
+      failedComputed.add(key);
+      scope[key] = null;
+      continue;
+    }
     const res = evaluateUiExpression(entry.ast, scope, { state, budget });
-    scope[key] = res.ok ? res.value : null;
+    if (budget.exceeded || !res.ok) {
+      failedComputed.add(key);
+      scope[key] = null;
+      continue;
+    }
+    scope[key] = res.value;
   }
-  return scope;
+  return { scope, failedComputed };
 }
 
 /**
  * Evaluates a compiled document's `state` + topological `computed` expressions into a single flat scope
- * using a shared `UiEvalBudget`. Individual `computed` failures are isolated as `null`.
+ * using a shared `UiEvalBudget`. Individual `computed` failures are isolated as `null` and propagate to
+ * dependent `computed` entries without wasting budget.
  */
 export function evaluateUiDocumentScope(
   doc: Pick<CompiledUiBlock, "computed" | "computedOrder">,
   state: Readonly<Record<string, unknown>>,
 ): UiScopeRecord {
-  return evaluateUiDocumentScopeWithBudget(doc, state, createUiEvalBudget());
+  return evaluateUiDocumentScopeWithBudget(doc, state, createUiEvalBudget()).scope;
 }
 
 /** Deterministic traversal over every `{ expr, ast }` `visibleWhen` and `button.disabledWhen` condition in `root`. */
@@ -3541,7 +3563,7 @@ export function evaluateUiDocumentRender(
   state: Readonly<Record<string, unknown>>,
 ): UiDocumentRenderSnapshot {
   const budget = createUiEvalBudget();
-  const scope = evaluateUiDocumentScopeWithBudget(doc, state, budget);
+  const { scope, failedComputed } = evaluateUiDocumentScopeWithBudget(doc, state, budget);
 
   const uniqueConditions = new Map<string, UiExprNode>();
   visitDocExprConditions(doc.root, (cond) => {
@@ -3556,6 +3578,10 @@ export function evaluateUiDocumentRender(
   for (const [expr, ast] of uniqueConditions) {
     if (budget.exceeded) {
       budgetExceeded = true;
+      conditions.set(expr, null);
+      continue;
+    }
+    if (hasFailedComputedDep(ast, failedComputed)) {
       conditions.set(expr, null);
       continue;
     }
@@ -3642,7 +3668,7 @@ export function evaluateUiDocumentRender(
     }
   }
 
-  return { scope, templates, conditions, exprValues, budgetExceeded };
+  return { scope, failedComputed, templates, conditions, exprValues, budgetExceeded };
 }
 
 interface InternalSliderConstraint {
@@ -3745,17 +3771,22 @@ function collectControlConstraints(root: UiBlockNode | undefined): InternalContr
  * O(1) snapshot condition reader with fail-closed semantics (M1):
  * - `mode === "visible"`: unconditional -> `true`; `{ expr }` hitting `null` or missing -> `false` (hidden).
  * - `mode === "disabled"`: unconditional -> `false`; `{ expr }` hitting `null` or missing -> `true` (disabled).
- * - `{ stateKey, equals }`: compares against `snapshot.scope` via `evaluateUiCondition`.
+ * - `{ stateKey, equals }`: fails closed if `stateKey` is in `snapshot.failedComputed` (`false` for visible,
+ *   `true` for disabled); otherwise compares against `snapshot.scope` via `evaluateUiCondition`.
  */
 export function evaluateUiSnapshotCondition(
   condition: UiBlockCondition | undefined,
-  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions"> &
+    Partial<Pick<UiDocumentRenderSnapshot, "failedComputed">>,
   mode: UiSnapshotConditionMode,
 ): boolean {
   if (!condition) return mode === "visible";
   if ("expr" in condition) {
     const val = snapshot.conditions.get(condition.expr);
     if (val === true || val === false) return val;
+    return mode === "disabled";
+  }
+  if (snapshot.failedComputed?.has(condition.stateKey)) {
     return mode === "disabled";
   }
   return evaluateUiCondition(condition, snapshot.scope);
@@ -3775,7 +3806,7 @@ export function evaluateUiButtonUpdates(
 ): UiStateRecord {
   if (!action || action.kind !== "set_state") return {};
   const budget = options?.budget ?? createUiEvalBudget();
-  const scope = evaluateUiDocumentScopeWithBudget(doc, state, budget);
+  const { scope } = evaluateUiDocumentScopeWithBudget(doc, state, budget);
   if (budget.exceeded) return {};
 
   const constraints = collectControlConstraints(doc.root);
@@ -3972,7 +4003,7 @@ function verifyCompiledTemplateExpansionBudget(
   doc: Pick<CompiledUiBlock, "title" | "root" | "initialState" | "computed" | "computedOrder" | "compiledTemplates">,
 ): boolean {
   const budget = createUiEvalBudget();
-  const initialScope = evaluateUiDocumentScopeWithBudget(doc, doc.initialState, budget);
+  const { scope: initialScope } = evaluateUiDocumentScopeWithBudget(doc, doc.initialState, budget);
   const maxKeyLen = collectStateKeyMaxLengths(doc.root, doc.initialState, initialScope);
   const memoExpandedLen = new Map<string, number>();
 
@@ -4256,8 +4287,10 @@ export function extractUiBlockSearchText(doc: CompiledUiBlock): string {
           if (explicit !== "") {
             parts.push(explicit);
           } else {
-            const resolved = resolveUiNumericValue(node.value, render);
-            if (resolved !== undefined) parts.push(formatUiDefaultPercent(resolved, node.max));
+            const plotability = checkUiChartPlotable(node, undefined, render);
+            if (plotability.plotable && plotability.arcValue !== undefined && plotability.arcMax !== undefined) {
+              parts.push(formatUiDefaultPercent(plotability.arcValue, plotability.arcMax));
+            }
           }
           push(node.subtitle);
           break;

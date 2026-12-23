@@ -1770,4 +1770,108 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     );
     assert.deepEqual(treemap.range, ["#c8000080", "#c8000080", "#d77d42"]);
   });
+
+  test("M1 (R2): evaluateUiRenderSnapshot propagates failed computed to direct/indirect/stateKey conditions without disabling unrelated buttons", () => {
+    const compiled = compileUiBlock({
+      version: 1,
+      initialState: { ok: true },
+      computed: {
+        broken: "[[[[[1]]]]]",
+        mid: "broken === null ? false : true",
+        leaf: "!mid",
+        safeNull: "10 / 0",
+        healthyFalse: "ok === false",
+      },
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "button",
+            label: "DirectBroken",
+            disabledWhen: { expr: "broken" },
+            action: { kind: "submit", actionId: "d1", message: "m1" },
+          },
+          {
+            type: "button",
+            label: "IndirectBroken",
+            disabledWhen: { expr: "leaf" },
+            action: { kind: "submit", actionId: "d2", message: "m2" },
+          },
+          {
+            type: "button",
+            label: "StateKeyBroken",
+            disabledWhen: { stateKey: "leaf", equals: true },
+            action: { kind: "submit", actionId: "d3", message: "m3" },
+          },
+          {
+            type: "button",
+            label: "HealthyExpr",
+            disabledWhen: { expr: "healthyFalse" },
+            action: { kind: "submit", actionId: "d4", message: "m4" },
+          },
+          {
+            type: "button",
+            label: "HealthyStateKey",
+            disabledWhen: { stateKey: "ok", equals: false },
+            action: { kind: "submit", actionId: "d5", message: "m5" },
+          },
+          {
+            type: "button",
+            label: "LegitNull",
+            disabledWhen: { expr: "safeNull" },
+            action: { kind: "submit", actionId: "d6", message: "m6" },
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    if (!compiled.ok || compiled.doc.root.type !== "stack") return;
+
+    const snap = evaluateUiRenderSnapshot(compiled.doc, createInitialUiState(compiled.doc));
+    assert.equal(snap.budgetExceeded, false);
+    assert.deepEqual([...snap.failedComputed].toSorted(), ["broken", "leaf", "mid"]);
+
+    const [directBtn, indirectBtn, stateKeyBtn, healthyExprBtn, healthyStateBtn, legitNullBtn] = compiled.doc.root
+      .children as readonly UiButtonNode[];
+
+    assert.equal(evaluateUiDisabled(directBtn!.disabledWhen, snap), true);
+    assert.equal(evaluateUiVisible(directBtn!.disabledWhen, snap), false);
+    assert.equal(evaluateUiDisabled(indirectBtn!.disabledWhen, snap), true);
+    assert.equal(evaluateUiVisible(indirectBtn!.disabledWhen, snap), false);
+    assert.equal(evaluateUiDisabled(stateKeyBtn!.disabledWhen, snap), true);
+    assert.equal(evaluateUiVisible(stateKeyBtn!.disabledWhen, snap), false);
+
+    // Unrelated failed computed does not disable healthy buttons or legitimate null conditions.
+    assert.equal(evaluateUiDisabled(healthyExprBtn!.disabledWhen, snap), false);
+    assert.equal(evaluateUiDisabled(healthyStateBtn!.disabledWhen, snap), false);
+    assert.equal(evaluateUiDisabled(legitNullBtn!.disabledWhen, snap), false);
+
+    // Partial snapshot stub carrying `failedComputed` is also accepted by runtime readers.
+    const partialStub = {
+      scope: { broken: null, ok: true },
+      conditions: new Map<string, boolean | null>(),
+      failedComputed: new Set(["broken"]),
+    };
+    assert.equal(evaluateUiDisabled({ stateKey: "broken", equals: true }, partialStub), true);
+    assert.equal(evaluateUiVisible({ stateKey: "broken", equals: true }, partialStub), false);
+    assert.equal(evaluateUiDisabled({ stateKey: "ok", equals: false }, partialStub), false);
+    assert.equal(evaluateUiVisible({ stateKey: "ok", equals: true }, partialStub), true);
+  });
+
+  test("SF-2: resolveSankeyLayoutParams places isolated nodes into the last column to match NSH Justify (1 source + 16 sinks + 15 isolated at 120pt)", () => {
+    const nodes = [
+      { id: "src", label: "Source" },
+      ...Array.from({ length: 16 }, (_, i) => ({ id: `sink_${i}`, label: `Sink ${i}` })),
+      ...Array.from({ length: 15 }, (_, i) => ({ id: `iso_${i}`, label: `Isolated ${i}` })),
+    ];
+    const links = Array.from({ length: 16 }, (_, i) => ({ source: "src", target: `sink_${i}`, value: 10 }));
+
+    const layout = resolveSankeyLayoutParams({ nodes, links, height: 120 });
+    assert.equal(layout.plotable, true);
+    assert.equal(layout.maxColNodes, 31);
+    assert.equal(layout.height, 120);
+    assert.equal(layout.nodePadding, 1);
+    assert.equal(layout.availableNodeHeight, 90);
+    assert.ok(layout.ky > 0 && Math.abs(layout.ky - 90 / 160) < 1e-9);
+  });
 });

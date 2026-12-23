@@ -2822,4 +2822,208 @@ describe("uiBlockCompiler", () => {
       false,
     );
   });
+
+  test("Stage 2.2 (M1): failed computed propagates through indirect computed and conditions while preserving unrelated/legitimate null", () => {
+    const compiled = compileUiBlock({
+      initialState: { ok: true },
+      computed: {
+        baseFail: "[[[[[1]]]]]",
+        mid: "baseFail === null ? false : true",
+        leaf: "!mid",
+        safeNull: "10 / 0",
+        healthyFalse: "ok === false",
+        stateOnly: "state.ok",
+      },
+      root: {
+        type: "stack",
+        children: [
+          {
+            type: "button",
+            label: "DirectExpr",
+            disabledWhen: { expr: "baseFail === null ? false : true" },
+            action: { kind: "submit", actionId: "b1", message: "m1" },
+          },
+          {
+            type: "button",
+            label: "IndirectExpr",
+            disabledWhen: { expr: "leaf" },
+            action: { kind: "submit", actionId: "b2", message: "m2" },
+          },
+          {
+            type: "button",
+            label: "StateKeyDirect",
+            disabledWhen: { stateKey: "baseFail", equals: true },
+            action: { kind: "submit", actionId: "b3", message: "m3" },
+          },
+          {
+            type: "button",
+            label: "StateKeyIndirect",
+            disabledWhen: { stateKey: "leaf", equals: false },
+            action: { kind: "submit", actionId: "b4", message: "m4" },
+          },
+          {
+            type: "button",
+            label: "UnrelatedHealthyExpr",
+            disabledWhen: { expr: "healthyFalse" },
+            action: { kind: "submit", actionId: "b5", message: "m5" },
+          },
+          {
+            type: "button",
+            label: "LegitNullExpr",
+            disabledWhen: { expr: "safeNull" },
+            action: { kind: "submit", actionId: "b6", message: "m6" },
+          },
+          {
+            type: "button",
+            label: "UnrelatedStateKey",
+            disabledWhen: { stateKey: "ok", equals: false },
+            action: { kind: "submit", actionId: "b7", message: "m7" },
+          },
+          {
+            type: "text",
+            content: "HiddenFailedIndirect",
+            visibleWhen: { expr: "leaf === null" },
+          },
+          {
+            type: "text",
+            content: "HiddenFailedStateKey",
+            visibleWhen: { stateKey: "mid", equals: false },
+          },
+          {
+            type: "text",
+            content: "VisibleLegitNull",
+            visibleWhen: { expr: "safeNull === null" },
+          },
+        ],
+      },
+    });
+    assert.equal(compiled.ok, true);
+    if (!compiled.ok || compiled.doc.root.type !== "stack") return;
+
+    // evaluateUiDocumentScope propagates computed failures to dependent computed keys without evaluating them.
+    const scopeOnly = evaluateUiDocumentScope(compiled.doc, compiled.doc.initialState);
+    assert.equal(scopeOnly.baseFail, null);
+    assert.equal(scopeOnly.mid, null);
+    assert.equal(scopeOnly.leaf, null);
+    assert.equal(scopeOnly.safeNull, null);
+    assert.equal(scopeOnly.healthyFalse, false);
+    assert.equal(scopeOnly.stateOnly, true);
+
+    const snap = evaluateUiDocumentRender(compiled.doc, compiled.doc.initialState);
+    assert.equal(snap.budgetExceeded, false);
+    assert.deepEqual([...snap.failedComputed].toSorted(), ["baseFail", "leaf", "mid"]);
+    assert.equal(snap.scope.baseFail, null);
+    assert.equal(snap.scope.mid, null);
+    assert.equal(snap.scope.leaf, null);
+    assert.equal(snap.scope.safeNull, null);
+    assert.equal(snap.scope.healthyFalse, false);
+
+    // Conditions referencing direct or 2nd-level indirect failed computed stay null (never misread as false).
+    assert.equal(snap.conditions.get("baseFail === null ? false : true"), null);
+    assert.equal(snap.conditions.get("leaf"), null);
+    assert.equal(snap.conditions.get("leaf === null"), null);
+    assert.equal(snap.conditions.get("healthyFalse"), false);
+    assert.equal(snap.conditions.get("safeNull"), false);
+    assert.equal(snap.conditions.get("safeNull === null"), true);
+
+    const children = compiled.doc.root.children;
+    const directBtn = children[0] as UiButtonNode;
+    const indirectBtn = children[1] as UiButtonNode;
+    const stateKeyDirectBtn = children[2] as UiButtonNode;
+    const stateKeyIndirectBtn = children[3] as UiButtonNode;
+    const healthyBtn = children[4] as UiButtonNode;
+    const legitNullBtn = children[5] as UiButtonNode;
+    const unrelatedStateBtn = children[6] as UiButtonNode;
+    const hiddenIndirectText = children[7]!;
+    const hiddenStateKeyText = children[8]!;
+    const visibleLegitNullText = children[9]!;
+
+    // Direct & indirect failed computed -> fail-closed disabled=true / visible=false.
+    assert.equal(evaluateUiSnapshotCondition(directBtn.disabledWhen, snap, "disabled"), true);
+    assert.equal(evaluateUiSnapshotCondition(directBtn.disabledWhen, snap, "visible"), false);
+    assert.equal(evaluateUiSnapshotCondition(indirectBtn.disabledWhen, snap, "disabled"), true);
+    assert.equal(evaluateUiSnapshotCondition(indirectBtn.disabledWhen, snap, "visible"), false);
+    assert.equal(evaluateUiSnapshotCondition(stateKeyDirectBtn.disabledWhen, snap, "disabled"), true);
+    assert.equal(evaluateUiSnapshotCondition(stateKeyDirectBtn.disabledWhen, snap, "visible"), false);
+    assert.equal(evaluateUiSnapshotCondition(stateKeyIndirectBtn.disabledWhen, snap, "disabled"), true);
+    assert.equal(evaluateUiSnapshotCondition(stateKeyIndirectBtn.disabledWhen, snap, "visible"), false);
+
+    // Unrelated failed computed and legitimate null/false do NOT disable normal buttons or hide valid nodes.
+    assert.equal(evaluateUiSnapshotCondition(healthyBtn.disabledWhen, snap, "disabled"), false);
+    assert.equal(evaluateUiSnapshotCondition(legitNullBtn.disabledWhen, snap, "disabled"), false);
+    assert.equal(evaluateUiSnapshotCondition(unrelatedStateBtn.disabledWhen, snap, "disabled"), false);
+    assert.equal(evaluateUiSnapshotCondition(hiddenIndirectText.visibleWhen, snap, "visible"), false);
+    assert.equal(evaluateUiSnapshotCondition(hiddenStateKeyText.visibleWhen, snap, "visible"), false);
+    assert.equal(evaluateUiSnapshotCondition(visibleLegitNullText.visibleWhen, snap, "visible"), true);
+
+    // Search text respects fail-closed visibility for failed computed conditions while retaining legitimate null text.
+    assert.equal(compiled.searchText.includes("HiddenFailedIndirect"), false);
+    assert.equal(compiled.searchText.includes("HiddenFailedStateKey"), false);
+    assert.equal(compiled.searchText.includes("VisibleLegitNull"), true);
+  });
+
+  test("Stage 2.2 (SF-3): extractUiBlockSearchText omits default arc percentage when dynamic arc is in unsafe_domain", () => {
+    const unsafeNegDoc = compileUiBlock({
+      initialState: { v: -10 },
+      root: {
+        type: "chart",
+        kind: "arc",
+        title: "负值仪表",
+        subtitle: "越界副标题",
+        value: { expr: "v" },
+        max: 100,
+      },
+    });
+    assert.equal(unsafeNegDoc.ok, true);
+    if (unsafeNegDoc.ok && unsafeNegDoc.doc.root.type === "chart") {
+      const snap = evaluateUiDocumentRender(unsafeNegDoc.doc, unsafeNegDoc.doc.initialState);
+      assert.deepEqual(checkUiChartPlotable(unsafeNegDoc.doc.root, undefined, snap), {
+        plotable: false,
+        reason: "unsafe_domain",
+      });
+      assert.equal(unsafeNegDoc.searchText.includes("负值仪表"), true);
+      assert.equal(unsafeNegDoc.searchText.includes("越界副标题"), true);
+      assert.equal(unsafeNegDoc.searchText.includes("0%"), false);
+    }
+
+    const unsafeHugeDoc = compileUiBlock({
+      initialState: { v: 1e308 },
+      root: {
+        type: "chart",
+        kind: "arc",
+        title: "超大仪表",
+        subtitle: "溢出副标题",
+        value: { expr: "v" },
+        max: 100,
+      },
+    });
+    assert.equal(unsafeHugeDoc.ok, true);
+    if (unsafeHugeDoc.ok && unsafeHugeDoc.doc.root.type === "chart") {
+      const snap = evaluateUiDocumentRender(unsafeHugeDoc.doc, unsafeHugeDoc.doc.initialState);
+      assert.deepEqual(checkUiChartPlotable(unsafeHugeDoc.doc.root, undefined, snap), {
+        plotable: false,
+        reason: "unsafe_domain",
+      });
+      assert.equal(unsafeHugeDoc.searchText.includes("超大仪表"), true);
+      assert.equal(unsafeHugeDoc.searchText.includes("溢出副标题"), true);
+      assert.equal(unsafeHugeDoc.searchText.includes("100%"), false);
+    }
+
+    // Valid safe-domain dynamic arc values (including 0 and 72) continue to project their rendered default percentage.
+    const validArcDoc = compileUiBlock({
+      initialState: { zero: 0, pct: 72 },
+      root: {
+        type: "stack",
+        children: [
+          { type: "chart", kind: "arc", title: "零值", value: { expr: "zero" }, max: 100 },
+          { type: "chart", kind: "arc", title: "正常值", value: { expr: "pct" }, max: 100 },
+        ],
+      },
+    });
+    assert.equal(validArcDoc.ok, true);
+    if (validArcDoc.ok) {
+      assert.equal(validArcDoc.searchText.includes("0%"), true);
+      assert.equal(validArcDoc.searchText.includes("72%"), true);
+    }
+  });
 });

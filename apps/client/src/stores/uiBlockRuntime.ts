@@ -916,11 +916,13 @@ export function formatUiText(
 /**
  * O(1) visibility reader backed by `@suco/shared` `evaluateUiSnapshotCondition(..., "visible")` (M1 + MF-2):
  * - Unconditional nodes return `true`.
- * - `{ expr }` conditions returning `null` (eval error / budget exhaustion) or missing fail closed to `false`.
+ * - `{ expr }` conditions returning `null` (eval error / failed computed dep / budget exhaustion) or missing,
+ *   and `{ stateKey, equals }` conditions targeting a failed computed key, fail closed to `false`.
  */
 export function evaluateUiVisible(
   condition: UiBlockCondition | undefined,
-  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions"> &
+    Partial<Pick<UiDocumentRenderSnapshot, "failedComputed">>,
 ): boolean {
   return evaluateUiSnapshotCondition(condition, snapshot, "visible");
 }
@@ -928,11 +930,13 @@ export function evaluateUiVisible(
 /**
  * O(1) button `disabledWhen` reader backed by `@suco/shared` `evaluateUiSnapshotCondition(..., "disabled")` (M1):
  * - Unconditional buttons return `false` (enabled).
- * - `{ expr }` conditions returning `null` (eval error / budget exhaustion) or missing fail closed to `true` (disabled).
+ * - `{ expr }` conditions returning `null` (eval error / failed computed dep / budget exhaustion) or missing,
+ *   and `{ stateKey, equals }` conditions targeting a failed computed key, fail closed to `true` (disabled).
  */
 export function evaluateUiDisabled(
   condition: UiBlockCondition | undefined,
-  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions">,
+  snapshot: Pick<UiDocumentRenderSnapshot, "scope" | "conditions"> &
+    Partial<Pick<UiDocumentRenderSnapshot, "failedComputed">>,
 ): boolean {
   return evaluateUiSnapshotCondition(condition, snapshot, "disabled");
 }
@@ -1900,7 +1904,7 @@ export function resolveSankeyLayoutParams(
   for (let i = 0; i < n; i++) {
     if (layer[i]! > maxLayer) maxLayer = layer[i]!;
   }
-  const justifiedLayer = layer.map((l, i) => (adj[i]!.length === 0 && inflows[i]! > 0 ? maxLayer : l));
+  const justifiedLayer = layer.map((l, i) => (adj[i]!.length === 0 ? maxLayer : l));
 
   const throughputs = new Float64Array(n);
   for (let i = 0; i < n; i++) {
