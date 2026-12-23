@@ -386,10 +386,10 @@ async function wire(
       }
     },
     checkpoints,
-    sucoServer: (thread, provider, guest) => ({
+    sucoServer: (thread, guest) => ({
       url: `http://127.0.0.1:${port}${SUCO_MCP_PATH}`,
-      token: sucoTools.tokenFor(thread.id, provider),
-      instructions: sucoTools.instructions(thread, provider, guest),
+      token: sucoTools.tokenFor(thread.id),
+      instructions: sucoTools.instructions(thread, guest),
     }),
     idleCloseMs: options.idleCloseMs,
     interruptTimeoutMs: options.interruptTimeoutMs,

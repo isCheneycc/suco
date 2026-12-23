@@ -141,11 +141,10 @@ export interface SessionManagerOptions {
     drop?(cwd: string, turnId: string): Promise<void>;
   };
   /**
-   * Suco's MCP server as a thread's sessions get it; none when absent (tests). `provider`: the actual provider
-   * of the runtime session being opened (`selection.provider`); `guest`: the model the session speaks as a guest
-   * of the thread, `null` for the thread's own.
+   * Suco's MCP server as a thread's sessions get it; none when absent (tests). `guest`: the model the session
+   * speaks as a guest of the thread, `null` for the thread's own.
    */
-  sucoServer?: (thread: Thread, provider: ProviderId, guest: ModelSelection | null) => SucoServer | null;
+  sucoServer?: (thread: Thread, guest: ModelSelection | null) => SucoServer | null;
   /** A provider session with no turn and no open request closes after this long. */
   idleCloseMs?: number;
   /** After stop, how long the provider gets to end the turn before the Host ends it and drops the session. */
@@ -1727,9 +1726,7 @@ export class SessionManager {
             return this.#modeFor(thread.id, state.current ?? state.expecting?.turnId ?? null, latest.permissionMode);
           },
           // A side chat delegates nothing: no Suco server.
-          suco: side
-            ? null
-            : (this.#sucoServer?.(thread, selection.provider, guestModel === null ? null : selection) ?? null),
+          suco: side ? null : (this.#sucoServer?.(thread, guestModel === null ? null : selection) ?? null),
           ...(sideInput ? { side: sideInput } : {}),
           onEvent: (event) => {
             if (state.generation !== generation || state.runtimeInstanceId !== binding) return;

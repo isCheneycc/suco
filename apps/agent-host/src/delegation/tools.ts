@@ -59,12 +59,7 @@ import { reportMessageId } from "../orchestration/taskDecider.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { CHUNK_UNITS, chunkCount, chunkOf, handoffRecords, renderRecord } from "../sessions/handoff.ts";
 import { checkTurn, gatherChecks, normalizeWriteScope, type TurnChanges } from "./writeScope.ts";
-import {
-  buildGenUiInstructions,
-  GENUI_REFERENCE_TOPICS,
-  getGenUiReference,
-  supportsGenerativeUiProvider,
-} from "./uiPrompt.ts";
+import { buildGenUiInstructions, GENUI_REFERENCE_TOPICS, getGenUiReference } from "./uiPrompt.ts";
 
 // The Suco MCP tools every thread's agent gets. One endpoint for the whole Host; the bearer
 // token says which thread calls. Suco's tools are pre-approved in both providers, so every check that
@@ -649,48 +644,25 @@ export class SucoTools {
     }
   }
 
-  /**
-   * `<base64url({ t: threadId, p?: provider })>.<HMAC>`: binds thread and runtime session provider in one
-   * Host-signed token so MCP tool visibility and gating never drift with thread model switches or guest turns.
-   */
-  tokenFor(threadId: string, provider?: ProviderId | null): string {
-    const body = provider != null ? { t: threadId, p: provider } : { t: threadId };
-    const payload = Buffer.from(JSON.stringify(body)).toString("base64url");
-    return `${payload}.${this.#mac(payload)}`;
-  }
-
-  identityOf(token: string): { threadId: string; provider: ProviderId | null } | null {
-    const dot = token.lastIndexOf(".");
-    if (dot <= 0 || token.indexOf(".") !== dot) return null;
-    const payload = token.slice(0, dot);
-    const mac = Buffer.from(token.slice(dot + 1));
-    const expected = Buffer.from(this.#mac(payload));
-    if (mac.length !== expected.length || !timingSafeEqual(mac, expected)) return null;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    } catch {
-      return null;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const record = parsed as Record<string, unknown>;
-    const threadId = record.t;
-    if (typeof threadId !== "string" || threadId.length === 0) return null;
-    let provider: ProviderId | null = null;
-    if (record.p !== undefined) {
-      const checked = ProviderId.safeParse(record.p);
-      if (!checked.success) return null;
-      provider = checked.data;
-    }
-    return this.#orchestrator.readModel.thread(threadId) ? { threadId, provider } : null;
+  /** `<thread id, base64url>.<HMAC>`: the thread is read back from the token, which only this Host can make. */
+  tokenFor(threadId: string): string {
+    const id = Buffer.from(threadId).toString("base64url");
+    return `${id}.${this.#mac(id)}`;
   }
 
   threadOf(token: string): string | null {
-    return this.identityOf(token)?.threadId ?? null;
+    const dot = token.lastIndexOf(".");
+    if (dot <= 0) return null;
+    const id = token.slice(0, dot);
+    const mac = Buffer.from(token.slice(dot + 1));
+    const expected = Buffer.from(this.#mac(id));
+    if (mac.length !== expected.length || !timingSafeEqual(mac, expected)) return null;
+    const threadId = Buffer.from(id, "base64url").toString();
+    return this.#orchestrator.readModel.thread(threadId) ? threadId : null;
   }
 
-  #mac(payload: string): string {
-    return createHmac("sha256", this.#key).update(payload).digest("base64url");
+  #mac(id: string): string {
+    return createHmac("sha256", this.#key).update(id).digest("base64url");
   }
 
   canDelegate(thread: Thread): boolean {
@@ -702,36 +674,22 @@ export class SucoTools {
     return thread.parentThreadId !== null && thread.origin !== "side";
   }
 
-  /** True when Generative UI instructions / reference tool are supported for `provider`. */
-  #genUiEnabledFor(provider: ProviderId): boolean {
-    return supportsGenerativeUiProvider(provider);
-  }
-
-  list(threadId: string, provider?: ProviderId | null): McpTool[] {
+  list(threadId: string): McpTool[] {
     const thread = this.#orchestrator.readModel.thread(threadId);
     if (!thread) return [];
     const delegates = this.canDelegate(thread);
     const reports = this.canReport(thread);
-    const genUi = provider !== null && provider !== undefined && this.#genUiEnabledFor(provider);
     const enabled = this.#providers.snapshots().filter((s) => !this.#providers.isDisabled(s.provider));
     return buildTools(enabled).filter(
-      (t) =>
-        (delegates || !DELEGATING.has(t.name)) &&
-        (reports || t.name !== "report_to_parent") &&
-        (genUi || t.name !== "suco_ui_reference"),
+      (t) => (delegates || !DELEGATING.has(t.name)) && (reports || t.name !== "report_to_parent"),
     );
   }
 
   /**
-   * What the agent is told about Suco (system prompt append, Codex developer instructions).
-   * `provider`: the actual runtime session provider (`selection.provider`), which is the sole gate for GenUI.
-   * `guest`: the model a session speaks as a guest of the thread (`invite_reply`, a message the user sent it for one turn).
+   * What the agent is told about Suco (system prompt append, Codex developer instructions). `guest`: the model a
+   * session speaks as a guest of the thread (`invite_reply`, a message the user sent it for one turn).
    */
-  instructions(
-    thread: Thread,
-    provider: ProviderId = thread.model.provider,
-    guest: ModelSelection | null = null,
-  ): string {
+  instructions(thread: Thread, guest: ModelSelection | null = null): string {
     const draftDir = this.#orchestrator.drafts.dirFor(thread.id);
     const lines = [
       "You are running inside Suco, a desktop app that runs multiple coding agent conversations side by side.",
@@ -740,10 +698,8 @@ export class SucoTools {
       `- For conversation deliverables that do not belong in the project repository (HTML previews/prototypes, generated images/charts, design demos, standalone reports or multi-file bundles): publish them with publish_artifact (or revise_artifact to update an existing one) and link the returned suco://... URI in your reply. Do not write them to the project repo, /tmp, or provider-private scratch directories unless the user explicitly asks for a specific path.`,
       `- For small text/HTML/multi-file deliverables, pass content or files directly to publish_artifact / revise_artifact. When generating binary files, charts, screenshots, or large multi-file outputs on disk, stage temporary drafts under this conversation's draft folder (${draftDir}) and publish with publish_artifact (path or dir); Suco deletes this draft folder automatically when the conversation is deleted.`,
       "- Use read_artifact to list or inspect this conversation's artifacts, or pass extractToDraft: true to copy one into the draft folder for editing before revise_artifact.",
+      buildGenUiInstructions(),
     ];
-    if (supportsGenerativeUiProvider(provider)) {
-      lines.push(buildGenUiInstructions());
-    }
     if (guest) {
       lines.push(
         `- You are ${guest.provider}/${guest.model}, a guest in this conversation: its own model is ${thread.model.provider}/${thread.model.model}. The user or another model hands you the floor one reply at a time; each of your turns is such a reply. Answer that, in your own voice.`,
@@ -786,18 +742,11 @@ export class SucoTools {
     return lines.join("\n");
   }
 
-  async call(threadId: string, name: string, args: unknown, provider?: ProviderId | null): Promise<unknown> {
+  async call(threadId: string, name: string, args: unknown): Promise<unknown> {
     const read = this.#orchestrator.readModel;
     const thread = read.thread(threadId);
     if (!thread) throw new ToolError("this conversation no longer exists");
-    if (!this.list(threadId, provider).some((t) => t.name === name)) {
-      if (name === "suco_ui_reference") {
-        throw new ToolError(
-          provider === null || provider === undefined
-            ? "suco_ui_reference is not available for this provider (missing trusted session provider)"
-            : `suco_ui_reference is not available for provider ${provider}`,
-        );
-      }
+    if (!this.list(threadId).some((t) => t.name === name)) {
       throw new ToolError(`unknown tool ${name}${DELEGATING.has(name) ? " (this conversation cannot delegate)" : ""}`);
     }
     try {

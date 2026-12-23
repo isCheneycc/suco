@@ -1,13 +1,5 @@
-import type { ProviderId } from "@suco/protocol";
-
-// Positive Generative UI (`suco-ui`) guidance and on-demand reference documentation for supported providers.
-// Strictly gated to `codex` and `antigravity` — never injected into or exposed to `claude`.
-
-export const GENUI_SUPPORTED_PROVIDERS: ReadonlySet<ProviderId> = new Set(["codex", "antigravity"]);
-
-export function supportsGenerativeUiProvider(provider: ProviderId): boolean {
-  return GENUI_SUPPORTED_PROVIDERS.has(provider);
-}
+// Positive Generative UI (`suco-ui`) guidance and on-demand reference documentation shared uniformly
+// across all providers connected to Suco's MCP server (zero provider-name special-casing).
 
 export const GENUI_REFERENCE_TOPICS = [
   "overview",
@@ -30,7 +22,7 @@ const GENUI_INSTRUCTIONS = [
   "- Unsure about `chart`, `computed` expressions (`hsl/rgb/clamp/fixed/percent/filter/map/sum`), or complex interactive fields? Call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|examples`) first so JSON validates on the first try.",
 ].join("\n");
 
-/** Concise positive GenUI instructions (~500-680 tokens) appended only for Codex and Antigravity. */
+/** Concise positive GenUI instructions (~500-680 tokens) appended uniformly for Suco MCP sessions. */
 export function buildGenUiInstructions(): string {
   return GENUI_INSTRUCTIONS;
 }

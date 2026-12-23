@@ -12,13 +12,7 @@ import {
   type UiBlockNode,
   type UiChartNode,
 } from "@suco/shared";
-import {
-  buildGenUiInstructions,
-  GENUI_REFERENCE_TOPICS,
-  GENUI_SUPPORTED_PROVIDERS,
-  getGenUiReference,
-  supportsGenerativeUiProvider,
-} from "./uiPrompt.ts";
+import { buildGenUiInstructions, GENUI_REFERENCE_TOPICS, getGenUiReference } from "./uiPrompt.ts";
 import { estimateTokens } from "../sessions/handoff.ts";
 
 function extractSucoUiFences(markdown: string): string[] {
@@ -69,14 +63,6 @@ function findCharts(root: UiBlockNode): UiChartNode[] {
 }
 
 describe("Generative UI prompt & reference documentation", () => {
-  test("GENUI_SUPPORTED_PROVIDERS strictly allows only codex and antigravity (never claude)", () => {
-    assert.deepEqual([...GENUI_SUPPORTED_PROVIDERS].toSorted(), ["antigravity", "codex"]);
-    assert.equal(supportsGenerativeUiProvider("codex"), true);
-    assert.equal(supportsGenerativeUiProvider("antigravity"), true);
-    assert.equal(supportsGenerativeUiProvider("claude"), false);
-    assert.equal(supportsGenerativeUiProvider("gemini"), false);
-  });
-
   test("buildGenUiInstructions stays compact (~500-680 tokens), positive, and documents exact fields, style tokens, and reference reminder", () => {
     const text = buildGenUiInstructions();
     const estTokens = estimateTokens(text);

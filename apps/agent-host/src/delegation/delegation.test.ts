@@ -71,10 +71,10 @@ async function setup(
       image.kind === "bytes"
         ? orchestrator.resources.saveImageSync(owner, "shot-" + index, Buffer.from(image.base64, "base64"))
         : null,
-    sucoServer: (thread, provider, guest) => ({
+    sucoServer: (thread, guest) => ({
       url: "http://suco",
-      token: tools.tokenFor(thread.id, provider),
-      instructions: tools.instructions(thread, provider, guest),
+      token: tools.tokenFor(thread.id),
+      instructions: tools.instructions(thread, guest),
     }),
   });
   sessions.start();
@@ -818,7 +818,7 @@ describe("delegation", () => {
     const first = await h.delegate("p", { task: "a", target: CODEX });
     const second = await h.delegate(first.childThreadId, { task: "b", target: CODEX });
     assert.equal(h.read.thread(second.childThreadId)?.depth, 2);
-    const names = h.tools.list(second.childThreadId, "codex").map((t) => t.name);
+    const names = h.tools.list(second.childThreadId).map((t) => t.name);
     assert.deepEqual(names.toSorted(), [
       "capabilities",
       "invite_reply",
@@ -831,11 +831,6 @@ describe("delegation", () => {
       "turn_assets",
       "view_resource",
     ]);
-    assert.equal(
-      h.tools.list(second.childThreadId).some((t) => t.name === "suco_ui_reference"),
-      false,
-      "missing trusted provider must fail closed for suco_ui_reference",
-    );
     await assert.rejects(
       h.tools.call(second.childThreadId, "delegate_task", { task: "c", target: CODEX }),
       (error: unknown) => error instanceof ToolError && /cannot delegate/.test(error.message),
@@ -1797,18 +1792,10 @@ describe("delegation", () => {
     assert.deepEqual(h.read.queueEntry("m-q")?.references, []);
   });
 
-  test("tokens name their thread and optional provider and cannot be forged", async () => {
+  test("tokens name their thread and cannot be forged", async () => {
     const h = await setup();
-    const untrustedToken = h.tools.tokenFor("p");
-    assert.equal(h.tools.threadOf(untrustedToken), "p");
-    assert.deepEqual(h.tools.identityOf(untrustedToken), { threadId: "p", provider: null });
-    const boundToken = h.tools.tokenFor("p", "codex");
-    assert.equal(h.tools.threadOf(boundToken), "p");
-    assert.deepEqual(h.tools.identityOf(boundToken), { threadId: "p", provider: "codex" });
-    const [payload, sig] = boundToken.split(".");
-    const tamperedPayload = Buffer.from(JSON.stringify({ t: "p", p: "antigravity" })).toString("base64url");
-    assert.equal(h.tools.identityOf(`${tamperedPayload}.${sig}`), null);
-    assert.equal(h.tools.identityOf(`${payload}.forged`), null);
+    const token = h.tools.tokenFor("p");
+    assert.equal(h.tools.threadOf(token), "p");
     assert.equal(h.tools.threadOf(`${Buffer.from("p").toString("base64url")}.forged`), null);
     assert.equal(h.tools.threadOf("garbage"), null);
   });
@@ -3141,10 +3128,10 @@ describe("report_to_parent (DESIGN §3)", () => {
       orchestrator,
       providers,
       log: () => {},
-      sucoServer: (thread, provider, guest) => ({
+      sucoServer: (thread, guest) => ({
         url: "http://suco",
-        token: tools.tokenFor(thread.id, provider),
-        instructions: tools.instructions(thread, provider, guest),
+        token: tools.tokenFor(thread.id),
+        instructions: tools.instructions(thread, guest),
       }),
     });
     sessions.start();
@@ -3337,525 +3324,52 @@ describe("report_to_parent (DESIGN §3)", () => {
     assert.equal(invited.effortSource, "known_default");
   });
 
-  test("Generative UI prompt injection and suco_ui_reference MCP tool are strictly gated to codex + antigravity (never claude)", async () => {
-    const db = openDatabase(":memory:");
-    const scratchRoot = makeTempDir("suco-genui-gate-");
-    const orchestrator = new Orchestrator(db, { scratchRoot });
-    const claude = new FakeAdapter({ provider: "claude" });
-    const codex = new FakeAdapter({ provider: "codex" });
-    const antigravity = new FakeAdapter({ provider: "antigravity" });
-    const providers = new ProviderRegistry([claude, codex, antigravity], { log: () => {}, quotaIntervalMs: 0 });
-    await Promise.all([providers.refresh("claude"), providers.refresh("codex"), providers.refresh("antigravity")]);
-
-    let n = 0;
-    const tools = new SucoTools({
-      orchestrator,
-      providers,
-      log: () => {},
-      newId: () => `gid-${++n}`,
-      cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
-    });
-    const sessions = new SessionManager({
-      orchestrator,
-      providers,
-      log: () => {},
-      sucoServer: (thread, provider, guest) => ({
-        url: "http://suco",
-        token: tools.tokenFor(thread.id, provider),
-        instructions: tools.instructions(thread, provider, guest),
-      }),
-    });
-    sessions.start();
-
-    const auth = new LocalAuth("a".repeat(64));
-    const http = createHostServer(auth, () => 47123, orchestrator.resources, {
-      environmentId: orchestrator.environmentId,
+  test("Generative UI instructions and read-only suco_ui_reference MCP tool are exposed uniformly across Suco sessions", async () => {
+    const h = await setup();
+    const app = createHostServer(new LocalAuth("a".repeat(64)), () => 47123, h.orchestrator.resources, {
+      environmentId: h.orchestrator.environmentId,
       hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
       mode: "hosted",
     });
-    registerSucoMcp(http, tools);
+    registerSucoMcp(app, h.tools);
+    cleanups.push(() => app.close());
 
-    cleanups.push(async () => {
-      await http.close();
-      await sessions.stop();
-      db.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
+    const instr = h.tools.instructions(h.read.thread("p")!);
+    assert.ok(instr.includes(buildGenUiInstructions()));
+    assert.ok(instr.includes("```suco-ui"));
+    assert.ok(instr.includes("suco_ui_reference"));
+
+    const token = h.tools.tokenFor("p");
+    const listRes = await app.inject({
+      method: "POST",
+      url: SUCO_MCP_PATH,
+      headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
+      payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
     });
+    assert.equal(listRes.statusCode, 200);
+    const listed = (
+      listRes.json() as { result: { tools: Array<{ name: string; annotations: { readOnlyHint: boolean } }> } }
+    ).result.tools;
+    const refTool = listed.find((t) => t.name === "suco_ui_reference");
+    assert.ok(refTool);
+    assert.equal(refTool.annotations.readOnlyHint, true);
 
-    let c = 0;
-    const run = (command: Command) => orchestrator.dispatch({ commandId: `gc-${++c}`, command });
-    const read = orchestrator.readModel;
-
-    const mcpPost = async (token: string, method: string, params?: object) =>
-      http.inject({
-        method: "POST",
-        url: SUCO_MCP_PATH,
-        headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
-        payload: { jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) },
-      });
-    const mcpListNames = async (
-      token: string,
-    ): Promise<Array<{ name: string; annotations: { readOnlyHint: boolean } }>> => {
-      const res = await mcpPost(token, "tools/list");
-      assert.equal(res.statusCode, 200);
-      return (res.json() as { result: { tools: Array<{ name: string; annotations: { readOnlyHint: boolean } }> } })
-        .result.tools;
-    };
-    const mcpCallRef = async (token: string, topic?: string) => {
-      const res = await mcpPost(token, "tools/call", {
-        name: "suco_ui_reference",
-        arguments: topic ? { topic } : {},
-      });
-      assert.equal(res.statusCode, 200);
-      return res.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
-    };
-
-    const claudeModel = {
-      provider: "claude" as const,
-      model: "claude-sonnet",
-      effort: null,
-      speed: null,
-      ultracode: false,
-    };
-    const codexModel = {
-      provider: "codex" as const,
-      model: "gpt-6-codex",
-      effort: null,
-      speed: null,
-      ultracode: false,
-    };
-    const agyModel = {
-      provider: "antigravity" as const,
-      model: "gemini-4-neon",
-      effort: null,
-      speed: null,
-      ultracode: false,
-    };
-
-    run({
-      type: "thread.create",
-      threadId: "t-claude",
-      projectId: null,
-      title: "",
-      model: claudeModel,
-      permissionMode: "auto",
+    const callRes = await app.inject({
+      method: "POST",
+      url: SUCO_MCP_PATH,
+      headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
+      payload: {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "suco_ui_reference", arguments: { topic: "flowchart" } },
+      },
     });
-    run({
-      type: "thread.create",
-      threadId: "t-codex",
-      projectId: null,
-      title: "",
-      model: codexModel,
-      permissionMode: "auto",
-    });
-    run({
-      type: "thread.create",
-      threadId: "t-agy",
-      projectId: null,
-      title: "",
-      model: agyModel,
-      permissionMode: "auto",
-    });
-
-    // 1. Always on for Codex & Antigravity; Claude gets neither; missing provider fails closed.
-    for (const [tid, provider] of [
-      ["t-codex", "codex"],
-      ["t-agy", "antigravity"],
-    ] as const) {
-      const instr = tools.instructions(read.thread(tid)!, provider);
-      assert.ok(instr.includes(buildGenUiInstructions()), `${tid} should receive GenUI instructions`);
-      assert.ok(instr.includes("```suco-ui"), `${tid} should receive suco-ui instructions`);
-      assert.ok(instr.includes("suco_ui_reference"), `${tid} should mention suco_ui_reference`);
-      assert.ok(
-        tools.list(tid, provider).some((t) => t.name === "suco_ui_reference"),
-        `${tid} should expose suco_ui_reference`,
-      );
-      const refRes = (await tools.call(tid, "suco_ui_reference", { topic: "flowchart" }, provider)) as {
-        topic: string;
-        reference: string;
-      };
-      assert.equal(refRes.topic, "flowchart");
-      assert.match(refRes.reference, /"type": "flowchart"/);
-
-      // Missing trusted provider fails closed even for Codex / Antigravity threads.
-      assert.equal(
-        tools.list(tid).some((t) => t.name === "suco_ui_reference"),
-        false,
-        `${tid} must fail closed when provider is omitted`,
-      );
-      await assert.rejects(
-        tools.call(tid, "suco_ui_reference", {}),
-        (err: unknown) => err instanceof ToolError && /missing trusted session provider/i.test(err.message),
-      );
-    }
-
-    // Verify HTTP MCP endpoint binds provider from token: codex token exposes readOnlyHint:true, untrusted token hides & rejects it.
-    const codexMcpTools = await mcpListNames(tools.tokenFor("t-codex", "codex"));
-    const mcpRefTool = codexMcpTools.find((t) => t.name === "suco_ui_reference");
-    assert.ok(mcpRefTool);
-    assert.equal(mcpRefTool.annotations.readOnlyHint, true);
-
-    const untrustedCodexTools = await mcpListNames(tools.tokenFor("t-codex"));
-    assert.equal(
-      untrustedCodexTools.some((t) => t.name === "suco_ui_reference"),
-      false,
-    );
-    const untrustedCodexCall = await mcpCallRef(tools.tokenFor("t-codex"));
-    assert.equal(untrustedCodexCall.result.isError, true);
-
-    // Claude main session: NEVER receives GenUI instructions or suco_ui_reference.
-    const claudeInstr = tools.instructions(read.thread("t-claude")!, "claude");
-    assert.equal(claudeInstr.includes("suco-ui"), false);
-    assert.equal(claudeInstr.includes("suco_ui_reference"), false);
-    assert.equal(
-      tools.list("t-claude", "claude").some((t) => t.name === "suco_ui_reference"),
-      false,
-    );
-    await assert.rejects(
-      tools.call("t-claude", "suco_ui_reference", {}, "claude"),
-      (err: unknown) => err instanceof ToolError && /not available/i.test(err.message) && /claude/i.test(err.message),
-    );
-
-    // 2. Codex thread inviting a Claude guest (M2): BOTH during the active guest turn AND right after it completes while
-    // the Claude runtime session is still open (idle), its bearer token hides and rejects suco_ui_reference.
-    const codexClaudeGuestInstr = tools.instructions(read.thread("t-codex")!, "claude", claudeModel);
-    assert.equal(codexClaudeGuestInstr.includes("suco-ui"), false);
-    assert.equal(codexClaudeGuestInstr.includes("suco_ui_reference"), false);
-
-    run({
-      type: "thread.sendMessage",
-      threadId: "t-codex",
-      messageId: "m-codex-guest-claude",
-      text: "Claude, please review this.",
-      modelOverride: claudeModel,
-    });
-    await sessions.idle();
-    const claudeGuestSession = claude.sessions.findLast((s) => s.input.threadId === "t-codex");
-    assert.ok(claudeGuestSession);
-    const claudeGuestToken = claudeGuestSession.input.suco!.token;
-    assert.deepEqual(tools.identityOf(claudeGuestToken), { threadId: "t-codex", provider: "claude" });
-    assert.equal(claudeGuestSession.input.suco!.instructions.includes("suco-ui"), false);
-    assert.equal(claudeGuestSession.input.suco!.instructions.includes("suco_ui_reference"), false);
-    assert.equal(
-      (await mcpListNames(claudeGuestToken)).some((t) => t.name === "suco_ui_reference"),
-      false,
-    );
-    assert.equal((await mcpCallRef(claudeGuestToken)).result.isError, true);
-
-    claudeGuestSession.reply("Claude review done.");
-    await sessions.idle();
-    assert.equal(claudeGuestSession.closed, false, "Claude guest session remains open while idle");
-    assert.equal(read.activeTurn("t-codex"), undefined);
-    // Still blocked after turn completion while Claude session remains open!
-    assert.equal(
-      (await mcpListNames(claudeGuestToken)).some((t) => t.name === "suco_ui_reference"),
-      false,
-    );
-    assert.equal((await mcpCallRef(claudeGuestToken)).result.isError, true);
-
-    // 3. Claude thread pre-opening an Antigravity guest session with NO active turn (M2): immediately exposes & allows suco_ui_reference.
-    run({
-      type: "thread.sendMessage",
-      threadId: "t-claude",
-      messageId: "m-claude-prime",
-      text: "Prime turn",
-    });
-    await sessions.idle();
-    const claudePrimeSession = claude.sessions.findLast((s) => s.input.threadId === "t-claude")!;
-    // Queue an Antigravity guest message with an explicit skill mention so completing the prime turn enters `preparing: true` with no active turn.
-    run({
-      type: "thread.sendMessage",
-      threadId: "t-claude",
-      messageId: "m-claude-preopen-agy",
-      text: "Use $demo to chart metrics",
-      skills: [{ start: 4, end: 9, name: "demo" }],
-      modelOverride: agyModel,
-    });
-    claudePrimeSession.reply("Prime done.");
-    await sessions.idle();
-    assert.equal(read.activeTurn("t-claude"), undefined, "t-claude must have no active turn during pre-open");
-    const preopenEntry = read.queueEntry("m-claude-preopen-agy");
-    assert.equal(preopenEntry?.preparing, true);
-    const prepareId = read.queuePrepareId("m-claude-preopen-agy")!;
-    await sessions.prepareCommandSession("t-claude", agyModel, {
-      guest: true,
-      entryId: "m-claude-preopen-agy",
-      prepareId,
-    });
-    const agyPreopenSession = antigravity.sessions.findLast((s) => s.input.threadId === "t-claude");
-    assert.ok(agyPreopenSession);
-    const agyPreopenToken = agyPreopenSession.input.suco!.token;
-    assert.deepEqual(tools.identityOf(agyPreopenToken), { threadId: "t-claude", provider: "antigravity" });
-    assert.ok(agyPreopenSession.input.suco!.instructions.includes("```suco-ui"));
-    assert.ok((await mcpListNames(agyPreopenToken)).some((t) => t.name === "suco_ui_reference"));
-    const agyPreopenCall = await mcpCallRef(agyPreopenToken, "charts");
-    assert.equal(agyPreopenCall.result.isError, undefined);
-    assert.match(agyPreopenCall.result.content[0]!.text, /Quarterly Throughput/);
-    // Clean up preparing entry so subsequent tests on t-claude run freely.
-    run({ type: "queue.remove", threadId: "t-claude", messageId: "m-claude-preopen-agy" });
-    await sessions.idle();
-
-    // 4. Claude thread inviting a Codex guest: Codex guest gets GenUI prompt & suco_ui_reference via its bound token.
-    const claudeCodexGuestInstr = tools.instructions(read.thread("t-claude")!, "codex", codexModel);
-    assert.ok(claudeCodexGuestInstr.includes("```suco-ui"));
-    assert.ok(claudeCodexGuestInstr.includes("suco_ui_reference"));
-
-    run({
-      type: "thread.sendMessage",
-      threadId: "t-claude",
-      messageId: "m-claude-guest-codex",
-      text: "Codex, visualize this architecture.",
-      modelOverride: codexModel,
-    });
-    await sessions.idle();
-    const codexGuestSession = codex.sessions.findLast((s) => s.input.threadId === "t-claude");
-    assert.ok(codexGuestSession);
-    const codexGuestToken = codexGuestSession.input.suco!.token;
-    assert.deepEqual(tools.identityOf(codexGuestToken), { threadId: "t-claude", provider: "codex" });
-    assert.ok(codexGuestSession.input.suco!.instructions.includes("```suco-ui"));
-    assert.ok((await mcpListNames(codexGuestToken)).some((t) => t.name === "suco_ui_reference"));
-    const guestRef = await mcpCallRef(codexGuestToken, "examples");
-    assert.equal(guestRef.result.isError, undefined);
-    assert.ok(guestRef.result.content[0]!.text.includes("```suco-ui"));
-    codexGuestSession.reply("Visualized.");
-    await sessions.idle();
-  });
-
-  test("M1 + M2: non-guest prompt instructions and MCP tokens strictly follow actual selection.provider across pending model switches and delegated followupModel", async () => {
-    const db = openDatabase(":memory:");
-    const scratchRoot = makeTempDir("suco-genui-provider-bind-");
-    const orchestrator = new Orchestrator(db, { scratchRoot });
-    const claude = new FakeAdapter({ provider: "claude" });
-    const codex = new FakeAdapter({ provider: "codex" });
-    const providers = new ProviderRegistry([claude, codex], { log: () => {}, quotaIntervalMs: 0 });
-    await Promise.all([providers.refresh("claude"), providers.refresh("codex")]);
-
-    let n = 0;
-    const tools = new SucoTools({
-      orchestrator,
-      providers,
-      log: () => {},
-      newId: () => `pbind-${++n}`,
-      cwdOf: (thread) => threadCwd(orchestrator.readModel, thread),
-    });
-    const sessions = new SessionManager({
-      orchestrator,
-      providers,
-      log: () => {},
-      sucoServer: (thread, provider, guest) => ({
-        url: "http://suco",
-        token: tools.tokenFor(thread.id, provider),
-        instructions: tools.instructions(thread, provider, guest),
-      }),
-    });
-    sessions.start();
-
-    const auth = new LocalAuth("b".repeat(64));
-    const http = createHostServer(auth, () => 47124, orchestrator.resources, {
-      environmentId: orchestrator.environmentId,
-      hostInstanceId: "a7c1d880-6df4-47f4-a47c-18a20b4f8015",
-      mode: "hosted",
-    });
-    registerSucoMcp(http, tools);
-
-    cleanups.push(async () => {
-      await http.close();
-      await sessions.stop();
-      db.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
-    });
-
-    let c = 0;
-    const run = (command: Command) => orchestrator.dispatch({ commandId: `pb-${++c}`, command });
-    const read = orchestrator.readModel;
-
-    const hasMcpRef = async (token: string): Promise<boolean> => {
-      const res = await http.inject({
-        method: "POST",
-        url: SUCO_MCP_PATH,
-        headers: { host: "127.0.0.1:47124", authorization: `Bearer ${token}` },
-        payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
-      });
-      assert.equal(res.statusCode, 200);
-      const list = (res.json() as { result: { tools: Array<{ name: string }> } }).result.tools;
-      return list.some((t) => t.name === "suco_ui_reference");
-    };
-    const callMcpRefOk = async (token: string): Promise<boolean> => {
-      const res = await http.inject({
-        method: "POST",
-        url: SUCO_MCP_PATH,
-        headers: { host: "127.0.0.1:47124", authorization: `Bearer ${token}` },
-        payload: {
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "suco_ui_reference", arguments: {} },
-        },
-      });
-      assert.equal(res.statusCode, 200);
-      return (res.json() as { result: { isError?: boolean } }).result.isError !== true;
-    };
-
-    const claudeModel = {
-      provider: "claude" as const,
-      model: "claude-sonnet",
-      effort: null,
-      speed: null,
-      ultracode: false,
-    };
-    const codexModel = {
-      provider: "codex" as const,
-      model: "gpt-6-codex",
-      effort: null,
-      speed: null,
-      ultracode: false,
-    };
-
-    // 1. M1 case 1 + M2 case 3: Claude main thread submits message creating a pending turn, then IMMEDIATELY switches
-    // `thread.model` to Codex before the pending turn opens its Claude session.
-    run({
-      type: "thread.create",
-      threadId: "t-c2x",
-      projectId: null,
-      title: "",
-      model: claudeModel,
-      permissionMode: "auto",
-    });
-    run({ type: "thread.sendMessage", threadId: "t-c2x", messageId: "m-c2x-1", text: "Pending Claude turn" });
-    run({ type: "thread.setModel", threadId: "t-c2x", model: codexModel });
-    await sessions.idle();
-
-    assert.equal(read.thread("t-c2x")!.model.provider, "codex");
-    const claudePendingSession = claude.sessions.findLast((s) => s.input.threadId === "t-c2x");
-    assert.ok(claudePendingSession, "pending turn must still open on Claude");
-    assert.equal(claudePendingSession.input.suco!.instructions.includes("suco-ui"), false);
-    assert.equal(claudePendingSession.input.suco!.instructions.includes("suco_ui_reference"), false);
-    assert.deepEqual(tools.identityOf(claudePendingSession.input.suco!.token), {
-      threadId: "t-c2x",
-      provider: "claude",
-    });
-    assert.equal(await hasMcpRef(claudePendingSession.input.suco!.token), false);
-    assert.equal(await callMcpRefOk(claudePendingSession.input.suco!.token), false);
-    claudePendingSession.reply("Claude finished.");
-    await sessions.idle();
-    // Even after completion (while thread.model is Codex), the already-issued Claude token never drifts!
-    assert.equal(await hasMcpRef(claudePendingSession.input.suco!.token), false);
-    assert.equal(await callMcpRefOk(claudePendingSession.input.suco!.token), false);
-
-    // 2. M1 case 2 + M2 case 3: Reverse — Codex main thread submits message creating a pending turn, then IMMEDIATELY
-    // switches `thread.model` to Claude before the pending turn opens its Codex session.
-    run({
-      type: "thread.create",
-      threadId: "t-x2c",
-      projectId: null,
-      title: "",
-      model: codexModel,
-      permissionMode: "auto",
-    });
-    run({ type: "thread.sendMessage", threadId: "t-x2c", messageId: "m-x2c-1", text: "Pending Codex turn" });
-    run({ type: "thread.setModel", threadId: "t-x2c", model: claudeModel });
-    await sessions.idle();
-
-    assert.equal(read.thread("t-x2c")!.model.provider, "claude");
-    const codexPendingSession = codex.sessions.findLast((s) => s.input.threadId === "t-x2c");
-    assert.ok(codexPendingSession, "pending turn must still open on Codex");
-    assert.ok(codexPendingSession.input.suco!.instructions.includes("```suco-ui"));
-    assert.ok(codexPendingSession.input.suco!.instructions.includes("suco_ui_reference"));
-    assert.deepEqual(tools.identityOf(codexPendingSession.input.suco!.token), {
-      threadId: "t-x2c",
-      provider: "codex",
-    });
-    assert.equal(await hasMcpRef(codexPendingSession.input.suco!.token), true);
-    assert.equal(await callMcpRefOk(codexPendingSession.input.suco!.token), true);
-    codexPendingSession.reply("Codex finished.");
-    await sessions.idle();
-    // Even after completion (while thread.model is Claude), the already-issued Codex token stays bound to Codex!
-    assert.equal(await hasMcpRef(codexPendingSession.input.suco!.token), true);
-    assert.equal(await callMcpRefOk(codexPendingSession.input.suco!.token), true);
-
-    // 3. M1 case 3: Delegated task with fixed `followupModel` whose provider differs from child's `thread.model`:
-    // both Claude followupModel on a Codex child (must NOT get GenUI) and Codex followupModel on a Claude child (MUST get GenUI).
-    run({
-      type: "thread.create",
-      threadId: "t-parent",
-      projectId: null,
-      title: "",
-      model: codexModel,
-      permissionMode: "auto",
-    });
-    run({ type: "thread.sendMessage", threadId: "t-parent", messageId: "m-parent-1", text: "Delegate work" });
-    await sessions.idle();
-
-    // 3a. Child starts on Claude; first task finishes; user chats in child to keep it busy; parent calls task_followup
-    // (locks followupModel = claudeModel); user switches child thread.model to codexModel; user's turn finishes ->
-    // followup turn opens on claudeModel while child.model is codexModel -> NO GenUI!
-    const delClaude = (await tools.call("t-parent", "delegate_task", {
-      task: "Initial Claude task",
-      target: { provider: "claude", model: claudeModel.model },
-    })) as { taskId: string; childThreadId: string };
-    await sessions.idle();
-    claude.sessions.findLast((s) => s.input.threadId === delClaude.childThreadId)!.reply("Initial done.");
-    await sessions.idle();
-    // Keep child busy with a user turn on Codex so task_followup queues with followupModel locked to Claude.
-    run({
-      type: "thread.sendMessage",
-      threadId: delClaude.childThreadId,
-      messageId: "m-child-block-1",
-      text: "Block child temporarily",
-      modelOverride: codexModel,
-    });
-    await sessions.idle();
-    const blockingCodexOnClaudeChild = codex.sessions.findLast((s) => s.input.threadId === delClaude.childThreadId)!;
-    await tools.call("t-parent", "task_followup", { taskId: delClaude.taskId, message: "Followup locked to Claude" });
-    assert.equal(read.task(delClaude.taskId)?.followupModel?.provider, "claude");
-    // Now switch child thread.model to Codex before the followup turn starts.
-    run({ type: "thread.setModel", threadId: delClaude.childThreadId, model: codexModel });
-    assert.equal(read.thread(delClaude.childThreadId)!.model.provider, "codex");
-    const claudeCountBefore = claude.sessions.filter((s) => s.input.threadId === delClaude.childThreadId).length;
-    blockingCodexOnClaudeChild.reply("Unblocked.");
-    await sessions.idle();
-    const claudeFollowupSessions = claude.sessions.filter((s) => s.input.threadId === delClaude.childThreadId);
-    assert.equal(claudeFollowupSessions.length, claudeCountBefore + 1, "followup must open a Claude session");
-    const claudeFollowupSession = claudeFollowupSessions.at(-1)!;
-    assert.equal(claudeFollowupSession.input.suco!.instructions.includes("suco-ui"), false);
-    assert.equal(claudeFollowupSession.input.suco!.instructions.includes("suco_ui_reference"), false);
-    assert.equal(await hasMcpRef(claudeFollowupSession.input.suco!.token), false);
-    claudeFollowupSession.reply("Claude followup done.");
-    await sessions.idle();
-
-    // 3b. Reverse: Child starts on Codex; task_followup locks followupModel = codexModel while blocked by a Claude guest turn;
-    // child thread.model switches to Claude -> followup turn opens on Codex while child.model is Claude -> MUST get GenUI!
-    const delCodex = (await tools.call("t-parent", "delegate_task", {
-      task: "Initial Codex task",
-      target: { provider: "codex", model: codexModel.model },
-    })) as { taskId: string; childThreadId: string };
-    await sessions.idle();
-    codex.sessions.findLast((s) => s.input.threadId === delCodex.childThreadId)!.reply("Initial Codex done.");
-    await sessions.idle();
-    run({
-      type: "thread.sendMessage",
-      threadId: delCodex.childThreadId,
-      messageId: "m-child-block-2",
-      text: "Block Codex child temporarily",
-      modelOverride: claudeModel,
-    });
-    await sessions.idle();
-    const blockingClaudeOnCodexChild = claude.sessions.findLast((s) => s.input.threadId === delCodex.childThreadId)!;
-    await tools.call("t-parent", "task_followup", { taskId: delCodex.taskId, message: "Followup locked to Codex" });
-    assert.equal(read.task(delCodex.taskId)?.followupModel?.provider, "codex");
-    run({ type: "thread.setModel", threadId: delCodex.childThreadId, model: claudeModel });
-    assert.equal(read.thread(delCodex.childThreadId)!.model.provider, "claude");
-    const codexCountBefore = codex.sessions.filter((s) => s.input.threadId === delCodex.childThreadId).length;
-    blockingClaudeOnCodexChild.reply("Unblocked.");
-    await sessions.idle();
-    const codexFollowupSessions = codex.sessions.filter((s) => s.input.threadId === delCodex.childThreadId);
-    assert.equal(codexFollowupSessions.length, codexCountBefore + 1, "followup must open a Codex session");
-    const codexFollowupSession = codexFollowupSessions.at(-1)!;
-    assert.ok(codexFollowupSession.input.suco!.instructions.includes("```suco-ui"));
-    assert.ok(codexFollowupSession.input.suco!.instructions.includes("suco_ui_reference"));
-    assert.equal(await hasMcpRef(codexFollowupSession.input.suco!.token), true);
-    assert.equal(await callMcpRefOk(codexFollowupSession.input.suco!.token), true);
-    codexFollowupSession.reply("Codex followup done.");
-    await sessions.idle();
+    assert.equal(callRes.statusCode, 200);
+    const callBody = callRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    assert.equal(callBody.result.isError, undefined);
+    const parsed = JSON.parse(callBody.result.content[0]!.text) as { topic: string; reference: string };
+    assert.equal(parsed.topic, "flowchart");
+    assert.match(parsed.reference, /"type": "flowchart"/);
   });
 });
