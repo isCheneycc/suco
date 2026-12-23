@@ -22,6 +22,14 @@ test("describeError translates stable reason and code fields in both zh-CN and e
       describeError({ reason: "settings_unsupported_version", message: "raw" }),
       "本地设置版本不受当前版本支持，未覆盖原数据",
     );
+    assert.equal(
+      describeError({ reason: "ui_action_already_submitted", message: "raw duplicate" }),
+      "该交互操作已提交，无需重复发送",
+    );
+    assert.equal(
+      describeError({ reason: "ui_action_invalid", message: "raw invalid source" }),
+      "无法提交该交互操作：源消息不可用",
+    );
     assert.equal(describeError({ reason: "thread_busy" }), "当前会话正在运行，请等待结束后再试");
     assert.equal(
       describeError({ reason: "workspace_in_use", message: "remove managed worktrees before deleting the project" }),
@@ -51,6 +59,14 @@ test("describeError translates stable reason and code fields in both zh-CN and e
     assert.equal(
       describeError({ reason: "settings_unsupported_version", message: "raw" }),
       "Local settings version is not supported by this version. Existing data was not overwritten.",
+    );
+    assert.equal(
+      describeError({ reason: "ui_action_already_submitted", message: "raw duplicate" }),
+      "This action has already been submitted",
+    );
+    assert.equal(
+      describeError({ reason: "ui_action_invalid", message: "raw invalid source" }),
+      "Could not submit this action because its source message is unavailable",
     );
     assert.equal(describeError({ reason: "thread_busy" }), "This session is currently running. Wait for it to finish.");
     assert.equal(

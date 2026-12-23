@@ -39,6 +39,7 @@ type AssistantRowData = {
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
   precompiledUi?: readonly PrecompiledUiEntry[];
+  partialSnapshot?: true;
   streaming: boolean;
   commentary: boolean;
   end?: Turn;
@@ -56,6 +57,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       text: row.live.text,
       blocks: undefined,
       precompiledUi: undefined,
+      partialSnapshot: undefined,
       streaming: true,
       commentary: row.live.phase === "commentary",
       end: undefined,
@@ -68,6 +70,7 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       text: row.item.text,
       blocks: row.item.blocks,
       precompiledUi: row.item.precompiledUi,
+      partialSnapshot: row.item.partialSnapshot,
       streaming: false,
       commentary: row.commentary === true,
       end: row.end,
@@ -238,6 +241,7 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         text={a().text}
         blocks={a().blocks}
         precompiledUi={a().precompiledUi}
+        partialSnapshot={a().partialSnapshot}
         streaming={a().streaming}
         commentary={a().commentary}
         end={a().end}

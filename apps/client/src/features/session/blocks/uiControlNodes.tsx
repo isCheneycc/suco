@@ -14,13 +14,14 @@ import type {
 import { Button, Choice, RADIUS, Toggle } from "../../../components/index.ts";
 import { uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
+import { validateUiActionMessageText } from "../../../stores/uiActions.ts";
 import {
   applyUiButtonStateUpdates,
   clampSliderBounds,
   clampSliderValue,
   evaluateUiDisabled,
   formatSliderValue,
-  formatUiButtonSubmitMessage,
+  formatUiButtonSubmitMessageStrict,
 } from "../../../stores/uiBlockRuntime.ts";
 import type { UiNodeRenderContext } from "./uiNodeContext.ts";
 
@@ -233,13 +234,27 @@ function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
   const baseLabel = () => props.ctx.formatText(props.node.label);
   const submitted = () =>
     props.node.action.kind === "submit" && props.ctx.isActionSubmitted?.(props.node.action.actionId) === true;
-  // M1: read both disabled display and click guard from the same render snapshot (fail-closed on null/error/budget).
-  const disabled = () => submitted() || evaluateUiDisabled(props.node.disabledWhen, props.ctx.snapshot());
+  const pending = () =>
+    props.node.action.kind === "submit" && props.ctx.isActionPending?.(props.node.action.actionId) === true;
+  const unavailable = () => props.node.action.kind === "submit" && !props.ctx.onSubmitAction;
+  const strictMessage = () =>
+    props.node.action.kind === "submit"
+      ? formatUiButtonSubmitMessageStrict(props.node.action, props.ctx.snapshot(), props.ctx.state())
+      : "";
+  const invalidSubmitText = () =>
+    props.node.action.kind === "submit" && validateUiActionMessageText(strictMessage()) !== "ok";
+  // M1 + M3 + M4: read disabled display and click guard from the same render snapshot (fail-closed on blank/slash/null/error/budget).
+  const disabled = () =>
+    submitted() ||
+    pending() ||
+    unavailable() ||
+    invalidSubmitText() ||
+    evaluateUiDisabled(props.node.disabledWhen, props.ctx.snapshot());
   const displayLabel = () => (submitted() ? t("uiBlock.actionSubmittedLabel", { label: baseLabel() }) : baseLabel());
 
   const handlePress = () => {
     const snap = props.ctx.snapshot();
-    if (submitted() || evaluateUiDisabled(props.node.disabledWhen, snap)) return;
+    if (submitted() || pending() || unavailable() || evaluateUiDisabled(props.node.disabledWhen, snap)) return;
     const action = props.node.action;
     if (action.kind === "set_state") {
       const result = applyUiButtonStateUpdates(props.ctx.doc(), props.ctx.state(), EMPTY_TOUCHED, action);
@@ -251,7 +266,8 @@ function UiButtonView(props: { node: UiButtonNode; ctx: UiNodeRenderContext }) {
       props.ctx.setKeys(patch);
       return;
     }
-    const formatted = formatUiButtonSubmitMessage(action, snap, props.ctx.state());
+    const formatted = formatUiButtonSubmitMessageStrict(action, snap, props.ctx.state());
+    if (validateUiActionMessageText(formatted) !== "ok") return;
     props.ctx.onSubmitAction?.(action, formatted);
   };
 

@@ -65,8 +65,9 @@ z.config({ jitless: true });
  * 4-block native budget per message, and passes thread/owner/occurrenceIndex for state isolation.
  */
 function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNodeContext }) {
+  const isStreaming = () => props.ctx.streaming?.() === true;
   const isUnclosed = () =>
-    props.ctx.streaming?.() === true &&
+    isStreaming() &&
     isTrailingUnclosedFence(
       props.ctx.sourceText?.(),
       UI_BLOCK_FENCE_LANGUAGE,
@@ -74,9 +75,10 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
       props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
     );
   const eligible = () => isNativeFenceBudgetEligible(props.block.occurrenceIndex);
+  const isRecordedOnly = () => props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true;
   // M2: only expose file opening when a live source thread is bound and the surface is not `recordedOnly`.
   const fileSourceThreadId = () => {
-    if (props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true) return undefined;
+    if (isRecordedOnly()) return undefined;
     const tid = props.ctx.threadId()?.trim();
     return tid && tid !== "" ? tid : undefined;
   };
@@ -99,10 +101,11 @@ function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNode
         <NativeUiBlock
           input={props.block.code}
           threadId={props.ctx.stateThreadId ? props.ctx.stateThreadId() : props.ctx.threadId()}
-          owner={props.ctx.owner()}
+          owner={isStreaming() ? undefined : props.ctx.owner()}
           source="fence"
           blockIndex={props.block.occurrenceIndex}
           precompiledUi={props.ctx.precompiledUi?.()}
+          actionPort={isStreaming() || isRecordedOnly() ? undefined : props.ctx.uiActionPort?.()}
           onOpenFile={
             fileSourceThreadId()
               ? (path, line) => {

@@ -279,6 +279,19 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
       for (const id of p.promoted) {
         if (next.threads.get(id)?.promotedAt === null) next = updateThread(next, id, { promotedAt: p.rolledBackAt });
       }
+      if (p.clearedQueueUiActionIds && p.clearedQueueUiActionIds.length > 0) {
+        const clearedIds = new Set(p.clearedQueueUiActionIds);
+        const currentQueue = next.queues.get(p.threadId);
+        if (currentQueue && currentQueue.some((e) => clearedIds.has(e.id) && e.uiAction !== undefined)) {
+          next = updateQueue(next, p.threadId, (entries) =>
+            entries.map((e) => {
+              if (!clearedIds.has(e.id) || e.uiAction === undefined) return e;
+              const { uiAction: _dropped, ...rest } = e;
+              return rest;
+            }),
+          );
+        }
+      }
       const gone = [...next.tasks.values()].filter(
         (t) => t.requesterThreadId === p.threadId && t.ordinal >= p.fromOrdinal,
       );

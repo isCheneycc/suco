@@ -612,6 +612,9 @@
       "autoTitle": "Auto-Generate Titles",
       "autoTitleHint": "Summarize after the first reply with the chosen model; otherwise use the first message",
       "titleModel": "Title Model",
+      "replyGroup": "Replies",
+      "generativeUi": "Generative UI",
+      "generativeUiHint": "Allow Codex and Antigravity to render visual and interactive views (flowcharts, charts, controls) inline when helpful",
       "composerGroup": "Composer",
       "sendKey": "Send Key",
       "sendKeyHint": "Press ⇧ Enter for a newline when sending with Enter",
@@ -1039,7 +1042,9 @@
       "provider_update_timeout": "Update timed out after %{seconds} seconds.",
       "permission_mode_changed": "Session permission changed. Message was not sent; review and try again.",
       "settings_corrupt": "Local settings data is corrupted. Existing data was not overwritten; check and try again.",
-      "settings_unsupported_version": "Local settings version is not supported by this version. Existing data was not overwritten."
+      "settings_unsupported_version": "Local settings version is not supported by this version. Existing data was not overwritten.",
+      "ui_action_already_submitted": "This action has already been submitted",
+      "ui_action_invalid": "Could not submit this action because its source message is unavailable"
     },
     "code": {
       "unauthorized": "Unauthorized",
@@ -1726,6 +1731,14 @@
     "sendNowFailed": "Failed to send now",
     "resumeFailed": "Failed to resume",
     "undoFailed": "Failed to undo: %{error}",
+    "undoSkippedUiActions": {
+      "one": "Skipped %{count} card action that was already submitted or is no longer available",
+      "other": "Skipped %{count} card actions that were already submitted or are no longer available"
+    },
+    "undoPartialSkippedUiActions": {
+      "one": "Restored the remaining messages and skipped %{count} already-submitted or unavailable card action",
+      "other": "Restored the remaining messages and skipped %{count} already-submitted or unavailable card actions"
+    },
     "switchModelFailed": "Failed to switch model",
     "switchPermissionFailed": "Failed to switch permissions",
     "forceStopFailed": "Force stop failed: %{error}",

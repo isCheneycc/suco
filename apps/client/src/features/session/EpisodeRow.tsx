@@ -81,6 +81,7 @@ import { cachedDocumentExtensionCount, Markdown } from "../markdown/index.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
 import { Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
+import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
@@ -455,43 +456,50 @@ function EpisodeStepView(props: {
   return (
     <>
       <If when={asStep("commentary")}>
-        {(s) => (
-          <View class="w-full">
-            <Markdown
-              text={s().item.text}
-              threadId={s().item.threadId}
-              owner={s().item.id}
-              precompiledUi={s().item.precompiledUi}
-              searchQuery={props.searchQuery}
-              searchActive={props.searchActive}
-            />
-            <If
-              when={(() => {
-                const blocks = s().item.blocks;
-                return blocks && blocks.length > 0 ? blocks : null;
-              })()}
-            >
-              {(blocks) => (
-                <AssistantContentBlocks
-                  threadId={s().item.threadId}
-                  owner={s().item.id}
-                  blocks={blocks()}
-                  precompiledUi={s().item.precompiledUi}
-                  fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
-                  onOpenFile={
-                    s().item.threadId.trim() !== ""
-                      ? (path, line) => {
-                          const tid = s().item.threadId.trim();
-                          if (!tid) return;
-                          void openResolvedFile(tid, path, { line });
-                        }
-                      : undefined
-                  }
-                />
-              )}
-            </If>
-          </View>
-        )}
+        {(s) => {
+          const actionPort = createThreadUiActionPort(() =>
+            s().item.partialSnapshot === true ? undefined : s().item.threadId,
+          );
+          return (
+            <View class="w-full">
+              <Markdown
+                text={s().item.text}
+                threadId={s().item.threadId}
+                owner={s().item.id}
+                precompiledUi={s().item.precompiledUi}
+                uiActionPort={actionPort()}
+                searchQuery={props.searchQuery}
+                searchActive={props.searchActive}
+              />
+              <If
+                when={(() => {
+                  const blocks = s().item.blocks;
+                  return blocks && blocks.length > 0 ? blocks : null;
+                })()}
+              >
+                {(blocks) => (
+                  <AssistantContentBlocks
+                    threadId={s().item.threadId}
+                    owner={s().item.id}
+                    blocks={blocks()}
+                    precompiledUi={s().item.precompiledUi}
+                    fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
+                    actionPort={actionPort()}
+                    onOpenFile={
+                      s().item.threadId.trim() !== ""
+                        ? (path, line) => {
+                            const tid = s().item.threadId.trim();
+                            if (!tid) return;
+                            void openResolvedFile(tid, path, { line });
+                          }
+                        : undefined
+                    }
+                  />
+                )}
+              </If>
+            </View>
+          );
+        }}
       </If>
       <If when={reasoningStep()}>
         {(r) => <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />}

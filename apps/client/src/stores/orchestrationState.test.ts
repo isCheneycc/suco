@@ -18,6 +18,7 @@ import {
   type OrchestrationState,
 } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
+import { collectSubmittedUiActionsFromQueue, uiSubmittedActionKey } from "./uiActions.ts";
 
 const MODEL = { provider: "claude", model: "m", effort: null, speed: null, ultracode: false } as const;
 
@@ -678,5 +679,132 @@ describe("applyEventWithChange", () => {
     });
     assert.equal(unknown.changed, false);
     assert.equal(unknown.state.sequence, 4);
+  });
+
+  test("Stage 3b (S3): thread.rolledBack strips uiAction from clearedQueueUiActionIds while preserving other fields and invalidating WeakMap projection", () => {
+    const refKept = { sourceItemId: "a1", source: "fence" as const, blockIndex: 0, actionId: "keep_me" };
+    const refCleared = { sourceItemId: "a2", source: "block" as const, blockIndex: 2, actionId: "drop_me" };
+    let state = applyEvent(EMPTY_STATE, {
+      sequence: 1,
+      eventId: "e1",
+      occurredAt: 1,
+      commandId: "c1",
+      type: "thread.created",
+      payload: { thread: thread("t1") },
+    });
+    state = applyEvent(state, {
+      sequence: 2,
+      eventId: "e2",
+      occurredAt: 2,
+      commandId: "c2",
+      type: "queue.added",
+      payload: {
+        entry: {
+          id: "q-keep",
+          threadId: "t1",
+          text: "Keep action",
+          resources: [],
+          position: 1,
+          steering: false,
+          preparing: false,
+          pausedAt: 10,
+          pauseReason: "stopped",
+          origin: "user",
+          taskId: null,
+          generation: null,
+          references: [],
+          guest: null,
+          expectedPermissionMode: "ask",
+          uiAction: refKept,
+          createdAt: 2,
+        },
+      },
+    });
+    state = applyEvent(state, {
+      sequence: 3,
+      eventId: "e3",
+      occurredAt: 3,
+      commandId: "c3",
+      type: "queue.added",
+      payload: {
+        entry: {
+          id: "q-clear",
+          threadId: "t1",
+          text: "Cleared action keeps text",
+          resources: [],
+          position: 2,
+          steering: false,
+          preparing: false,
+          pausedAt: 20,
+          pauseReason: "permission_changed",
+          origin: "user",
+          taskId: null,
+          generation: null,
+          references: [],
+          guest: null,
+          expectedPermissionMode: "plan",
+          uiAction: refCleared,
+          createdAt: 3,
+        },
+      },
+    });
+
+    const queueBefore = state.queues.get("t1")!;
+    const submittedBefore = collectSubmittedUiActionsFromQueue(queueBefore);
+    assert.equal(submittedBefore.has(uiSubmittedActionKey(refKept)), true);
+    assert.equal(submittedBefore.has(uiSubmittedActionKey(refCleared)), true);
+
+    const rolled = applyEvent(state, {
+      sequence: 4,
+      eventId: "e4",
+      occurredAt: 4,
+      commandId: "c4",
+      type: "thread.rolledBack",
+      payload: {
+        threadId: "t1",
+        fromTurnOrdinal: 2,
+        fromOrdinal: 5,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        clearedQueueUiActionIds: ["q-clear"],
+        rolledBackAt: 40,
+      },
+    });
+
+    const queueAfter = rolled.queues.get("t1")!;
+    assert.notEqual(queueAfter, queueBefore, "must allocate a new queue array reference to invalidate WeakMap memo");
+    const [keptEntry, clearedEntry] = queueAfter;
+    assert.deepEqual(keptEntry?.uiAction, refKept);
+    assert.equal(clearedEntry?.uiAction, undefined);
+    assert.equal(Object.hasOwn(clearedEntry!, "uiAction"), false);
+    assert.equal(clearedEntry?.text, "Cleared action keeps text");
+    assert.equal(clearedEntry?.pauseReason, "permission_changed");
+    assert.equal(clearedEntry?.expectedPermissionMode, "plan");
+
+    const submittedAfter = collectSubmittedUiActionsFromQueue(queueAfter);
+    assert.equal(submittedAfter.has(uiSubmittedActionKey(refKept)), true);
+    assert.equal(submittedAfter.has(uiSubmittedActionKey(refCleared)), false);
+
+    // Backward compatibility: omitting clearedQueueUiActionIds leaves queue reference untouched.
+    const unchanged = applyEvent(rolled, {
+      sequence: 5,
+      eventId: "e5",
+      occurredAt: 5,
+      commandId: "c5",
+      type: "thread.rolledBack",
+      payload: {
+        threadId: "t1",
+        fromTurnOrdinal: 3,
+        fromOrdinal: 9,
+        conversations: [],
+        contextClearPending: false,
+        promoted: [],
+        lastTaskNumber: null,
+        rolledBackAt: 50,
+      },
+    });
+    assert.equal(unchanged.queues.get("t1"), queueAfter);
   });
 });

@@ -41,6 +41,8 @@ export interface UiNodeRenderContext {
   readonly onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
   /** Optional reactive DIP port reporting whether a `submit` action ID has already been submitted. */
   readonly isActionSubmitted?: (actionId: string) => boolean;
+  /** Optional reactive DIP port reporting whether a `submit` action ID currently has an in-flight RPC. */
+  readonly isActionPending?: (actionId: string) => boolean;
 }
 
 export type UiNodeRenderer<T extends UiBlockNode = UiBlockNode> = (node: T, ctx: UiNodeRenderContext) => JSX.Element;

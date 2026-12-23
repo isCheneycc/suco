@@ -511,6 +511,7 @@ export function queueRestoreBatches(entries: readonly QueueEntry[]): QueueRestor
       // Sent to another model for one turn: back to that model, never to the conversation's own.
       ...(e.guest?.invitedBy === "user" ? { modelOverride: e.guest.model } : {}),
       ...(e.expectedPermissionMode ? { expectedPermissionMode: e.expectedPermissionMode } : {}),
+      ...(e.uiAction !== undefined ? { uiAction: { ...e.uiAction } } : {}),
     };
     const bytes = JSON.stringify(restore).length * 3;
     const last = batches.at(-1);

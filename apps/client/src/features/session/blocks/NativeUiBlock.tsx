@@ -24,6 +24,7 @@ import { Button, Icon, RADIUS, ThinkingOrb } from "../../../components/index.ts"
 import { codeFont, codeText, uiText } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
 import { describeFailure } from "../../../services/host.ts";
+import { buildUiSubmittedActionRef, type UiBlockActionPort } from "../../../stores/uiActions.ts";
 import {
   compileUiBlockCached,
   deleteUiBlockState,
@@ -144,6 +145,7 @@ function CompiledUiBlockView(props: {
   onOpenFile?: (path: string, line?: number, endLine?: number) => void;
   onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
   isActionSubmitted?: (actionId: string) => boolean;
+  isActionPending?: (actionId: string) => boolean;
 }) {
   const initialKey = untracked(() => props.stateKey);
   const initialDoc = untracked(() => props.doc);
@@ -263,6 +265,10 @@ function CompiledUiBlockView(props: {
         const fn = props.isActionSubmitted;
         return fn ? (actionId: string) => fn(actionId) : undefined;
       },
+      get isActionPending() {
+        const fn = props.isActionPending;
+        return fn ? (actionId: string) => fn(actionId) : undefined;
+      },
     };
     return scopedCtx;
   };
@@ -296,8 +302,10 @@ export function NativeUiBlock(props: {
   blockIndex?: number;
   precompiledUi?: readonly PrecompiledUiEntry[];
   onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  actionPort?: UiBlockActionPort;
   onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
   isActionSubmitted?: (actionId: string) => boolean;
+  isActionPending?: (actionId: string) => boolean;
 }) {
   const source = (): PrecompiledUiSource => props.source ?? (typeof props.input === "string" ? "fence" : "block");
   const blockIndex = () => props.blockIndex ?? 0;
@@ -307,6 +315,48 @@ export function NativeUiBlock(props: {
       compileUiBlockCached(props.input),
   );
   const stateKey = computed(() => uiBlockStateKey(props.threadId, props.owner, source(), blockIndex()));
+  // Block-scoped submit binding anchored to exact `(owner, source, blockIndex)` so sibling fences/blocks never collide.
+  const boundAction = computed(() => {
+    const port = props.actionPort;
+    if (!port) return null;
+    const probe = buildUiSubmittedActionRef({
+      itemId: props.owner,
+      source: source(),
+      blockIndex: blockIndex(),
+      actionId: "a",
+    });
+    if (!probe) return null;
+    return {
+      submit: (action: UiButtonSubmitAction, formattedMessage: string) => {
+        const ref = buildUiSubmittedActionRef({
+          itemId: probe.sourceItemId,
+          source: probe.source,
+          blockIndex: probe.blockIndex,
+          actionId: action.actionId,
+        });
+        if (!ref) return;
+        port.submit(ref, formattedMessage);
+      },
+      isSubmitted: (actionId: string) => {
+        const ref = buildUiSubmittedActionRef({
+          itemId: probe.sourceItemId,
+          source: probe.source,
+          blockIndex: probe.blockIndex,
+          actionId,
+        });
+        return ref ? port.isSubmitted(ref) : false;
+      },
+      isPending: (actionId: string) => {
+        const ref = buildUiSubmittedActionRef({
+          itemId: probe.sourceItemId,
+          source: probe.source,
+          blockIndex: probe.blockIndex,
+          actionId,
+        });
+        return ref ? port.isPending(ref) : false;
+      },
+    };
+  });
   const okDoc = computed(() => {
     const result = compiled();
     return result.ok ? result.doc : null;
@@ -355,8 +405,15 @@ export function NativeUiBlock(props: {
               doc={doc()}
               stateKey={stateKey()}
               onOpenFile={props.onOpenFile}
-              onSubmitAction={props.onSubmitAction}
-              isActionSubmitted={props.isActionSubmitted}
+              onSubmitAction={
+                boundAction()?.submit ?? (props.actionPort === undefined ? props.onSubmitAction : undefined)
+              }
+              isActionSubmitted={
+                boundAction()?.isSubmitted ?? (props.actionPort === undefined ? props.isActionSubmitted : undefined)
+              }
+              isActionPending={
+                boundAction()?.isPending ?? (props.actionPort === undefined ? props.isActionPending : undefined)
+              }
             />
           )}
         </If>
@@ -384,8 +441,10 @@ export function AssistantContentBlocks(props: {
   /** Number of fenced ```` ```suco-ui ```` blocks already rendered in the same message's Markdown body. */
   fencedUiCount: number;
   onOpenFile?: (path: string, line?: number, endLine?: number) => void;
+  actionPort?: UiBlockActionPort;
   onSubmitAction?: (action: UiButtonSubmitAction, formattedMessage: string) => void;
   isActionSubmitted?: (actionId: string) => boolean;
+  isActionPending?: (actionId: string) => boolean;
 }) {
   const planned = computed<readonly PlannedStructuredBlock[]>(() => {
     let remaining = Math.max(0, UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE - props.fencedUiCount);
@@ -420,8 +479,10 @@ export function AssistantContentBlocks(props: {
                   blockIndex={item.blockIndex}
                   precompiledUi={props.precompiledUi}
                   onOpenFile={props.onOpenFile}
+                  actionPort={props.actionPort}
                   onSubmitAction={props.onSubmitAction}
                   isActionSubmitted={props.isActionSubmitted}
+                  isActionPending={props.isActionPending}
                 />
               );
             }

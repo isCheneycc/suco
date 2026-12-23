@@ -919,6 +919,7 @@ export function insertInComposer(threadId: string, text: string): void {
  * queued when the composer has no room for its resources.
  */
 export async function editQueuedInComposer(entry: QueueEntry): Promise<void> {
+  if (entry.uiAction) return;
   const key = entry.threadId;
   const current = deviceCache.capture();
   const release = reserveAttachments(key, entry.resources.length);
@@ -2114,7 +2115,7 @@ function ComposerEditorSlot(props: {
     browse: (direction) => {
       if (direction === "up" && browsing === null && props.thread && empty()) {
         const mine = (orchestration().queues.get(props.thread.id) ?? []).filter(
-          (e) => e.origin === "user" && !e.steering,
+          (e) => e.origin === "user" && !e.steering && !e.uiAction,
         );
         const last = mine.at(-1);
         if (last) return void editQueuedInComposer(last);

@@ -612,6 +612,9 @@
       "autoTitle": "自动生成标题",
       "autoTitleHint": "首轮回复后用指定模型总结，关闭则截取首条消息",
       "titleModel": "标题模型",
+      "replyGroup": "回复",
+      "generativeUi": "智能交互界面",
+      "generativeUiHint": "允许 Codex 与 Antigravity 在合适时生成可视化与交互组件（流程图、图表、参数调节等），并在对话内直接操作",
       "composerGroup": "输入框",
       "sendKey": "发送键",
       "sendKeyHint": "Enter 发送时按 ⇧ Enter 换行",
@@ -1039,7 +1042,9 @@
       "provider_update_timeout": "更新超时（超过 %{seconds} 秒）",
       "permission_mode_changed": "会话权限已变更，消息未发送，请确认后重试",
       "settings_corrupt": "本地设置文件已损坏，未覆盖原数据，请检查后重试",
-      "settings_unsupported_version": "本地设置版本不受当前版本支持，未覆盖原数据"
+      "settings_unsupported_version": "本地设置版本不受当前版本支持，未覆盖原数据",
+      "ui_action_already_submitted": "该交互操作已提交，无需重复发送",
+      "ui_action_invalid": "无法提交该交互操作：源消息不可用"
     },
     "code": {
       "unauthorized": "未授权操作",
@@ -1726,6 +1731,14 @@
     "sendNowFailed": "立即发送失败",
     "resumeFailed": "继续失败",
     "undoFailed": "撤销失败：%{error}",
+    "undoSkippedUiActions": {
+      "one": "有 %{count} 条已提交或失效的交互操作无法恢复，已跳过",
+      "other": "有 %{count} 条已提交或失效的交互操作无法恢复，已跳过"
+    },
+    "undoPartialSkippedUiActions": {
+      "one": "已恢复其余消息，并跳过 %{count} 条已提交或失效的交互操作",
+      "other": "已恢复其余消息，并跳过 %{count} 条已提交或失效的交互操作"
+    },
     "switchModelFailed": "切换模型失败",
     "switchPermissionFailed": "切换权限失败",
     "forceStopFailed": "强制停止失败：%{error}",

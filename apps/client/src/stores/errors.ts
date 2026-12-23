@@ -55,6 +55,8 @@ const FIXED_REASON_KEYS: Readonly<Record<string, string>> = {
   permission_mode_changed: "errors.reason.permission_mode_changed",
   settings_corrupt: "errors.reason.settings_corrupt",
   settings_unsupported_version: "errors.reason.settings_unsupported_version",
+  ui_action_already_submitted: "errors.reason.ui_action_already_submitted",
+  ui_action_invalid: "errors.reason.ui_action_invalid",
 };
 
 /** Parameterized Host reasons with exact 1-to-1 localized sentences; falls back to raw `message` if params are missing. */

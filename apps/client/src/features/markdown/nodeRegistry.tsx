@@ -23,6 +23,7 @@ import { providers } from "../../stores/host.ts";
 import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts";
 import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
+import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
@@ -57,6 +58,8 @@ export interface MarkdownNodeContext {
   readonly recordedOnly?: () => boolean;
   /** Reactive Host-precompiled UI entries for the owning message (omitted while streaming). */
   readonly precompiledUi?: () => readonly PrecompiledUiEntry[] | undefined;
+  /** Reactive DIP port for Mode A Generative UI card submit buttons (omitted while streaming / read-only). */
+  readonly uiActionPort?: () => UiBlockActionPort | undefined;
   readonly external?: (url: string) => void;
   /** Claims a 0-based sequential occurrence index for streaming fenced blocks lacking AST-stamped attributes. */
   readonly claimOccurrenceIndex?: (language: string, code: string) => MarkdownOccurrenceClaim;

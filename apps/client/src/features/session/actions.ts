@@ -1,5 +1,6 @@
 // Conversation actions: each is a command or request to the Host; failures show the Host's message.
 import { randomUUID } from "crypto";
+import { signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import type {
   ResourceRef,
@@ -11,22 +12,34 @@ import type {
   ProviderSnapshot,
   QueueEntry,
   RuntimeAnswer,
+  UiSubmittedActionRef,
 } from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
+import { conversations } from "../../stores/conversations.ts";
 import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol/client";
 import { deviceCache, orchestration, providers } from "../../stores/host.ts";
 import type { HiddenModel } from "../../stores/hiddenModels.ts";
+import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { selectAutoDefaultModel } from "../../stores/providerCache.ts";
 import { providerDirectGoalClear, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
 import { rememberSentDoc } from "../../stores/sentDocs.ts";
+import {
+  buildUiSubmittedActionRef,
+  isThreadWritableForUiAction,
+  isUiActionSubmittedInProjection,
+  PendingUiActionTracker,
+  restoreQueueBatchesWithConflictIsolation,
+  uiSubmittedActionKey,
+  validateUiActionMessageText,
+} from "../../stores/uiActions.ts";
 import { openFrozenRestore } from "./rewindActions.ts";
 import { canCreate, failureMessage } from "../worktrees/access.ts";
 import { acceptsFirstDraft, blockLabels, type createWorktreeIntent, isolatedBinding } from "../../stores/worktrees.ts";
 import { openThread } from "../../stores/ui.ts";
-import { t } from "../../platform/i18n.ts";
+import { t, tp } from "../../platform/i18n.ts";
 
 async function run(command: ClientCommand, failure: string): Promise<boolean> {
   const current = deviceCache.capture();
@@ -144,6 +157,116 @@ export async function sendMessage(
   );
   if (current() && sent && doc !== undefined) rememberSentDoc(messageId, doc, text, references, skillList);
   return sent;
+}
+
+const pendingUiActions = new PendingUiActionTracker();
+const pendingUiActionsVersion = signal(0);
+
+function bumpPendingUiActions(): void {
+  pendingUiActionsVersion.set(untracked(pendingUiActionsVersion) + 1);
+}
+
+registerManagedCache({
+  name: "session.uiPendingActions",
+  estimatedBytes: () => pendingUiActions.size * 160,
+  onThreadDeleted(threadId) {
+    if (pendingUiActions.deleteThread(threadId) > 0) bumpPendingUiActions();
+  },
+  onReset(liveThreadIds) {
+    const changed =
+      liveThreadIds === undefined ? pendingUiActions.clear() : pendingUiActions.retainThreads(liveThreadIds) > 0;
+    if (changed) bumpPendingUiActions();
+  },
+  onClear() {
+    if (pendingUiActions.clear()) bumpPendingUiActions();
+  },
+});
+
+/** Reactive check for whether a Generative UI submit action currently has an in-flight RPC lock. */
+export function isUiActionPending(threadId: string, ref: UiSubmittedActionRef): boolean {
+  pendingUiActionsVersion();
+  return pendingUiActions.has(threadId, uiSubmittedActionKey(ref));
+}
+
+/**
+ * Mode A direct card action submission: validates non-empty visible text, live writable thread, and
+ * projection/in-flight deduplication, then dispatches a standard `thread.sendMessage` (`steer: false`)
+ * carrying `uiAction` under the thread's current `permissionMode`.
+ */
+export async function submitUiBlockAction(
+  threadId: string,
+  uiAction: UiSubmittedActionRef,
+  formattedMessage: string,
+): Promise<boolean> {
+  const textValidation = validateUiActionMessageText(formattedMessage);
+  if (textValidation === "empty") {
+    showToast(t("errors.reason.empty_message"), { tone: "error" });
+    return false;
+  }
+  if (textValidation === "slash_command") {
+    showToast(t("errors.reason.ui_action_invalid"), { tone: "error" });
+    return false;
+  }
+  const validatedRef = buildUiSubmittedActionRef({
+    itemId: uiAction.sourceItemId,
+    source: uiAction.source,
+    blockIndex: uiAction.blockIndex,
+    actionId: uiAction.actionId,
+  });
+  if (!validatedRef) {
+    showToast(t("errors.reason.ui_action_invalid"), { tone: "error" });
+    return false;
+  }
+  const state = untracked(orchestration);
+  const thread = state.threads.get(threadId);
+  if (!isThreadWritableForUiAction(thread)) {
+    showToast(thread ? t("errors.reason.thread_archived") : t("errors.reason.thread_not_found"), { tone: "error" });
+    return false;
+  }
+  const load = untracked(conversations).get(threadId);
+  const items = load?.status === "ready" ? load.state.items : undefined;
+  const queue = state.queues.get(threadId);
+  if (isUiActionSubmittedInProjection(items, queue, validatedRef)) return false;
+
+  const actionKey = uiSubmittedActionKey(validatedRef);
+  if (!pendingUiActions.begin(threadId, actionKey)) return false;
+  bumpPendingUiActions();
+
+  const current = deviceCache.capture();
+  try {
+    await connection.dispatch({
+      type: "thread.sendMessage",
+      threadId,
+      messageId: newId(),
+      text: formattedMessage,
+      resources: [],
+      references: [],
+      skills: [],
+      expectedPermissionMode: thread.permissionMode,
+      uiAction: validatedRef,
+    });
+    return true;
+  } catch (error) {
+    if (current() && error instanceof RequestError && error.reason === "restore_frozen") {
+      void openFrozenRestore(threadId);
+      showToast(t("session.actionFailed", { action: t("session.sendFailed"), error: describeFailure(error) }), {
+        tone: "error",
+      });
+      return false;
+    }
+    if (error instanceof RequestError && error.reason === "ui_action_already_submitted") {
+      showToast(describeFailure(error));
+      return false;
+    }
+    showToast(t("session.actionFailed", { action: t("session.sendFailed"), error: describeFailure(error) }), {
+      tone: "error",
+    });
+    return false;
+  } finally {
+    if (current() && pendingUiActions.end(threadId, actionKey)) {
+      bumpPendingUiActions();
+    }
+  }
 }
 
 /** The model a new conversation starts with: prefers a visible model from the first ready enabled provider. */
@@ -369,21 +492,41 @@ export async function restoreQueued(
 ): Promise<void> {
   const current = deviceCache.capture();
   const batches = queueRestoreBatches(entries);
-  for (const [i, batch] of batches.entries()) {
-    if (!current()) return;
-    try {
-      await connection.dispatch({ type: "queue.restore", threadId, entries: batch, ...(atEnd ? { atEnd } : {}) });
-    } catch (error) {
-      if (!current()) return;
-      // What did not come back can still, placed as decided (what did is left as it is).
-      const rest = new Set(batches.slice(i).flatMap((b) => b.map((e) => e.messageId)));
-      const left = entries.filter((e) => rest.has(e.id));
-      showToast(t("session.undoFailed", { error: describeFailure(error) }), {
-        tone: "error",
-        action: { label: t("common.retry"), run: () => void restoreQueued(threadId, left, atEnd) },
+  const result = await restoreQueueBatchesWithConflictIsolation({
+    batches,
+    atEnd,
+    isCurrent: current,
+    dispatchBatch: async (batch, batchAtEnd) => {
+      await connection.dispatch({
+        type: "queue.restore",
+        threadId,
+        entries: [...batch],
+        ...(batchAtEnd ? { atEnd: batchAtEnd } : {}),
       });
-      return;
-    }
+    },
+    getConflictReason: (error) => (error instanceof RequestError ? error.reason : null),
+  });
+  if (result.status === "aborted") return;
+  if (result.status === "failed") {
+    // What did not come back can still, placed as decided (what did is left as it is).
+    const rest = new Set(result.remainingIds);
+    const left = entries.filter((e) => rest.has(e.id));
+    showToast(t("session.undoFailed", { error: describeFailure(result.error) }), {
+      tone: "error",
+      action: { label: t("common.retry"), run: () => void restoreQueued(threadId, left, result.retryAtEnd) },
+    });
+    return;
+  }
+  if (result.skippedConflictCount > 0) {
+    showToast(
+      result.restoredCount > 0
+        ? tp(
+            "session.undoPartialSkippedUiActions.one",
+            "session.undoPartialSkippedUiActions.other",
+            result.skippedConflictCount,
+          )
+        : tp("session.undoSkippedUiActions.one", "session.undoSkippedUiActions.other", result.skippedConflictCount),
+    );
   }
 }
 

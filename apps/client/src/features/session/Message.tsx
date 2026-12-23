@@ -110,6 +110,7 @@ import {
 } from "../markdown/index.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
+import { createThreadUiActionPort } from "./uiActionPort.ts";
 
 const sideTargetFor = (threadId: string) => {
   const view = mainView();
@@ -684,12 +685,16 @@ export function AssistantRow(props: {
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
   precompiledUi?: readonly PrecompiledUiEntry[];
+  partialSnapshot?: true;
   streaming?: boolean;
   commentary?: boolean;
   end?: Turn;
   searchQuery?: string | null;
   searchActive?: boolean;
 }) {
+  const actionPort = createThreadUiActionPort(() =>
+    props.streaming || props.partialSnapshot === true ? undefined : props.threadId,
+  );
   const fencedUiCount = computed(() =>
     !props.streaming && props.blocks?.length ? cachedDocumentExtensionCount(props.text, UI_BLOCK_FENCE_LANGUAGE) : 0,
   );
@@ -701,6 +706,7 @@ export function AssistantRow(props: {
         owner={props.id}
         precompiledUi={props.streaming ? undefined : props.precompiledUi}
         streaming={props.streaming}
+        uiActionPort={actionPort()}
         searchQuery={props.searchQuery}
         searchActive={props.searchActive}
       />
@@ -712,6 +718,7 @@ export function AssistantRow(props: {
             blocks={blocks()}
             precompiledUi={props.precompiledUi}
             fencedUiCount={fencedUiCount()}
+            actionPort={actionPort()}
             onOpenFile={
               props.threadId.trim() !== ""
                 ? (path, line) => {
@@ -838,6 +845,7 @@ export function ItemRow(props: {
             text={m().text}
             blocks={m().blocks}
             precompiledUi={m().precompiledUi}
+            partialSnapshot={m().partialSnapshot}
             commentary={props.commentary}
             end={props.end}
             searchQuery={props.searchQuery}

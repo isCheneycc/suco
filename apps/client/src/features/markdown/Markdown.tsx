@@ -35,6 +35,7 @@ import { createStreamingFenceIndexTracker } from "../../stores/rowSpecs.ts";
 import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { showToast } from "../../stores/toast.ts";
 import { markdownListFontClasses } from "../../stores/typography.ts";
+import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { codeBlockKey, isToggled, setToggled } from "../session/expanded.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { openResolvedFile } from "../workbench/openFile.ts";
@@ -181,6 +182,8 @@ export interface MarkdownProps extends MarkdownContext {
   folder?: string | null;
   /** Transient Host-precompiled UI entries for this message (consumed once finalized). */
   precompiledUi?: readonly PrecompiledUiEntry[];
+  /** Optional DIP port for Mode A Generative UI card submit buttons (ignored while streaming or recorded-only). */
+  uiActionPort?: UiBlockActionPort;
   /** Active ⌘F query (passed only when find is open AND this row matched, so closed find has zero overhead). */
   searchQuery?: string | null;
   /** True when this row is the currently focused ⌘F match. */
@@ -263,6 +266,7 @@ export function Markdown(props: MarkdownProps) {
     assetContext: context,
     recordedOnly: () => props.recordedOnly === true,
     precompiledUi: () => (props.streaming === true ? undefined : props.precompiledUi),
+    uiActionPort: () => (props.streaming === true || props.recordedOnly === true ? undefined : props.uiActionPort),
     external,
     claimOccurrenceIndex,
   };

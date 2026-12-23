@@ -1281,6 +1281,20 @@ describe("guests (one-turn model)", () => {
     assert.deepEqual(restore?.modelOverride, FABLE);
     assert.equal(queueRestoreBatches([queued("p", 2)])[0]![0]!.modelOverride, undefined);
   });
+
+  test("queueRestoreBatches preserves uiAction metadata on queued card submissions and omits it when absent", () => {
+    const uiAction = {
+      sourceItemId: "item-assistant-1",
+      source: "fence" as const,
+      blockIndex: 1,
+      actionId: "confirm_plan",
+    };
+    const [withAction, plain] = queueRestoreBatches([queued("u-ui", 1, { uiAction }), queued("u-plain", 2)])[0]!;
+    assert.deepEqual(withAction?.uiAction, uiAction);
+    assert.notEqual(withAction?.uiAction, uiAction);
+    assert.equal(plain?.uiAction, undefined);
+    assert.equal(Object.hasOwn(plain!, "uiAction"), false);
+  });
 });
 
 describe("rollback in the loaded record (PRD §7.2 D)", () => {

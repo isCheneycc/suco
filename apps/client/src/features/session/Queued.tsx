@@ -139,14 +139,16 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
             }`}
             focusWithinStyle={{ opacity: 1 }}
           >
-            <IconButton
-              icon="pencil"
-              label={t("queued.edit")}
-              size="xs"
-              iconSize={ACTION_ICON}
-              tooltip
-              onPress={() => void editQueuedInComposer(entry())}
-            />
+            <If when={!entry().uiAction}>
+              <IconButton
+                icon="pencil"
+                label={t("queued.edit")}
+                size="xs"
+                iconSize={ACTION_ICON}
+                tooltip
+                onPress={() => void editQueuedInComposer(entry())}
+              />
+            </If>
             <IconButton
               icon="back"
               label={t("queued.withdraw")}
@@ -209,7 +211,8 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
   const archived = () => (thread()?.archivedAt ?? null) !== null;
   const clearable = () => props.held.filter((e) => e.origin === "user");
   const heldInfo = () => classifyHeldQueue(props.held, thread()?.permissionMode);
-  const firstSkillUnavailableUserEntry = () => heldInfo().skillUnavailable.find((e) => e.origin === "user") ?? null;
+  const firstSkillUnavailableUserEntry = () =>
+    heldInfo().skillUnavailable.find((e) => e.origin === "user" && !e.uiAction) ?? null;
   const clear = async () => {
     const removed: QueueEntry[] = [];
     for (const e of clearable()) if (await removeQueued(props.threadId, e.id)) removed.push(e);
@@ -246,13 +249,15 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
         </If>
         <If when={firstSkillUnavailableUserEntry()}>
           {(blocked) => (
-            <BaseButton
-              accessibilityLabel={t("queued.edit")}
-              onPress={() => void editQueuedInComposer(blocked())}
-              class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
-            >
-              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.edit")}</Text>
-            </BaseButton>
+            <If when={!blocked().uiAction}>
+              <BaseButton
+                accessibilityLabel={t("queued.edit")}
+                onPress={() => void editQueuedInComposer(blocked())}
+                class="min-h-[26px] justify-center rounded-md corner-squircle px-1.5 hover:bg-accent"
+              >
+                <Text class={`${uiText("xs")} text-muted-foreground`}>{t("queued.edit")}</Text>
+              </BaseButton>
+            </If>
           )}
         </If>
         <If when={clearable().length > 0}>
