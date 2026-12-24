@@ -20,7 +20,8 @@ const GENUI_INSTRUCTIONS = [
   '- Nodes: `stack`(`direction?:"vertical"|"horizontal",gap?:"sm"|"md"|"lg",style?,children`), `grid`(`columns?:1|2|3|4,gap?,style?,children`), `box`(`style?,children?`), `card`(`title?,subtitle?,style?,children`), `text`(`content:"..."` [field is `content`],`variant?:"body"|"muted"|"heading"|"code",style?`), `badge`(`label:"..."` [field is `label`],`tone?,color?,style?`), `metric`(`label,value:"...",delta?,tone?,style?`), `callout`(`text:"...",title?,tone?`), `divider`(`label?`), `progress`(`value,max?,label?,valueText?`), `taskList`(`items:[{id,label,status?}]`), `table`(`columns,rows`), `fileRef`(`path,line?`).',
   '- Controls/diagrams: `tabs`(`stateKey,items:[{id,label,children}]`), `toggle`(`stateKey,label`), `slider`(`stateKey,label,min,max,step?,unit?`), `choice`(`stateKey,options:[{id,label}]`), `radioGroup`(`stateKey,options:[{id,label,description?}]`), `button`(`label,variant?,action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}`), `flowchart`(`direction?:"TB"|"LR",nodes:[{id,label,subtitle?,tone?}],edges:[{from,to,label?}]`), `chart`(`kind:"bar"|"line"|"area"|"pie"|"arc"|"sankey"|"treemap"|"radar"`,...), `canvas`(`width,height,primitives:[rect|circle|ellipse|line|polyline|polygon|path|arc|text]`).',
   '- `style`: `background`(color|`linear-gradient(...)`), `color`/`borderColor`(`#hex/rgb()/hsl()`/theme token; reject CSS named colors like `"red"`), `radius`(`"none"|"sm"|"md"|"lg"|"xl"|"full"`), `padding`(`"none"|"sm"|"md"|"lg"`), `borderWidth`(`0|1|2`), `opacity`(`0..1`), `width`/`height`/`minHeight`(number).',
-  "- Unsure about `chart`, `canvas`, `computed` expressions (`hsl/rgb/clamp/fixed/percent/filter/map/sum`), or interactive fields? Call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|canvas|examples`) first so JSON validates on the first try.",
+  "- Canvas vectors: use `sin(rad)` and `cos(rad)` for components with a shared origin. Keep tips clear of dots, other heads and dashed guides.",
+  "- For canvas or unfamiliar fields, call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|canvas|examples`) first so JSON validates on the first try.",
 ].join("\n");
 
 /** Concise positive GenUI instructions (~500-680 tokens) appended uniformly for Suco MCP sessions. */
@@ -122,6 +123,7 @@ Used in \`computed\`, \`visibleWhen\`/\`disabledWhen\` (\`{"expr":"..."}\`), \`{
 
 ## Built-in Functions
 - Math: \`abs(x)\`, \`min(a,b,...)\` (at most 8 direct args; use \`min(arr)\` for >8 values), \`max(a,b,...)\` (at most 8 direct args; use \`max(arr)\` for >8 values), \`round(x, digits?)\`, \`floor(x)\`, \`ceil(x)\`, \`sqrt(x)\`, \`pow(base, exp)\`, \`clamp(v, lo, hi)\`, \`lerp(a, b, t)\`
+- Trigonometry: \`sin(rad)\` and \`cos(rad)\` take radians. Convert degrees with \`angle * 3.141592653589793 / 180\`. Canvas arc angles use degrees.
 - Format & String: \`fixed(n, digits=0)\`, \`percent(ratio, digits=0)\` (multiplies by 100 + \`%\`), \`formatNumber(n, digits?)\` (thousands commas), \`str(v)\`, \`num(v, fallback?)\`, \`lower(s)\`, \`upper(s)\`, \`trim(s)\`
 - Color: \`hsl(h, s, l, a?)\` (\`h\` deg, \`s\`/\`l\` 0..100, \`a\` 0..1 -> \`hsl(...)\`/\`hsla(...)\`), \`rgb(r, g, b, a?)\` (\`r\`/\`g\`/\`b\` 0..255 -> \`#rrggbb\`/\`rgba(...)\`), \`mixColor(c1, c2, t)\` (\`t\` 0..1, parses hex/rgb/rgba/hsl/hsla -> \`#rrggbb\`/\`rgba(...)\`)
 - Collections (\`fn(arr, ...)\` or \`arr.fn(...)\`; \`len(x)\` is function-only):
@@ -254,39 +256,55 @@ Free-form 2D vector drawing surface rendered natively via \`<Canvas>\` + \`Path2
 8. \`arc\`: \`cx, cy, r, startAngle (deg), endAngle (deg), counterclockwise?: boolean, fill?, stroke?, strokeWidth?, dash?\` (requires \`fill\` or \`stroke\`)
 9. \`text\`: \`x, y, content (supports {{expr}}), size?: 9..48 (default 12), weight?: 400|500|600|700, align?: "left"|"center"|"right", baseline?: "top"|"middle"|"bottom"|"alphabetic", color?, maxWidth?: 12..1120\`
 
+## Vectors and projections
+- Keep each vector's tip at its true coordinates. For decomposition draw the vector and both solid components from one origin. Mark that origin once. Reserve head-to-tail placement for showing addition.
+- Give each tip a single arrowhead. Draw lighter, arrowless dashed projections first. Leave 4–6 px of clear space around tips and wings by shortening only the guides. At shallow angles allow more room along the guide so it also clears the sloping shaft. Omit guides too short to fit.
+- Fit the angle arc and its label inside the projections. If the label would touch a line, keep the angle on the slider alone.
+- Use \`sin(rad)\` and \`cos(rad)\` for coordinates, with positive y down. Check the slider endpoints. Hide zero vectors and combine coincident arrows into a single labeled vector.
+
 ## Working Interactive Vector Example
 \`\`\`suco-ui
 {
   "version": 1,
-  "title": "Interactive Vector Force Diagram",
-  "fallbackText": "Interactive force vector canvas with adjustable angle showing resultant force and horizontal/vertical components.",
+  "title": "Force decomposition",
+  "fallbackText": "A force F at angle θ above the horizontal has components Fₓ = F cos θ and Fᵧ = F sin θ.",
   "initialState": { "angle": 35 },
   "computed": {
-    "rad": "angle * 3.14159265 / 180",
-    "tipX": "round(100 + 130 * (1 - rad * rad / 2 + rad * rad * rad * rad / 24), 1)",
-    "tipY": "round(150 - 130 * (rad - rad * rad * rad / 6), 1)"
+    "rad": "angle * 3.141592653589793 / 180",
+    "tipX": "112 + 180 * cos(rad)",
+    "tipY": "204 - 180 * sin(rad)",
+    "split": "angle > 0 && angle < 90",
+    "run": "split ? tipX - 112 : 180",
+    "arcR": "min(36, run / 2)",
+    "labelR": "min(62, (run - 16) / cos(rad / 2))",
+    "guideX": "split ? tipX - max(18, 6 / sin(rad)) : 112",
+    "guideY": "split ? tipY + max(18, 6 / cos(rad)) : 204"
   },
   "root": {
     "type": "stack",
     "direction": "vertical",
     "gap": "sm",
     "children": [
-      { "type": "slider", "stateKey": "angle", "label": "Launch Angle", "min": 10, "max": 75, "step": 5, "unit": "deg" },
+      { "type": "slider", "stateKey": "angle", "label": "Angle above horizontal", "min": 0, "max": 90, "step": 5, "unit": "°" },
       {
         "type": "canvas",
-        "title": "Force Decomposition ({{angle}} deg)",
         "width": 360,
-        "height": 190,
-        "background": "card",
+        "height": 252,
         "primitives": [
-          { "kind": "rect", "x": 60, "y": 134, "width": 40, "height": 32, "radius": 6, "fill": "muted", "stroke": "border", "strokeWidth": 1.5 },
-          { "kind": "line", "x1": 100, "y1": 150, "x2": 280, "y2": 150, "stroke": "border", "strokeWidth": 1, "dash": [4, 4] },
-          { "kind": "arc", "cx": 100, "cy": 150, "r": 34, "startAngle": 0, "endAngle": { "expr": "-angle" }, "counterclockwise": true, "stroke": "chart-2", "strokeWidth": 1.5 },
-          { "kind": "line", "x1": 100, "y1": 150, "x2": { "expr": "tipX" }, "y2": { "expr": "tipY" }, "stroke": "primary", "strokeWidth": 2.5, "arrowEnd": true },
-          { "kind": "line", "x1": { "expr": "tipX" }, "y1": 150, "x2": { "expr": "tipX" }, "y2": { "expr": "tipY" }, "stroke": "chart-3", "strokeWidth": 1.5, "dash": [3, 3] },
-          { "kind": "circle", "cx": { "expr": "tipX" }, "cy": { "expr": "tipY" }, "r": 4, "fill": "primary" },
-          { "kind": "path", "d": "M 32 166 L 328 166", "stroke": "muted-foreground", "strokeWidth": 1 },
-          { "kind": "text", "x": { "expr": "tipX + 10" }, "y": { "expr": "tipY - 6" }, "content": "F ({{angle}}°)", "size": 12, "weight": 600, "color": "primary", "align": "left", "baseline": "middle" }
+          { "kind": "rect", "x": 72, "y": 188, "width": 40, "height": 32, "radius": 6, "fill": "muted", "stroke": "border" },
+          { "kind": "path", "d": "M 20 220 L 340 220", "stroke": "muted-foreground", "strokeWidth": 1 },
+          { "kind": "line", "x1": 119, "y1": "{{tipY}}", "x2": "{{guideX}}", "y2": "{{tipY}}", "stroke": "muted-foreground", "strokeWidth": 1, "dash": [3, 4], "opacity": 0.6, "visibleWhen": { "expr": "guideX >= 123" } },
+          { "kind": "line", "x1": "{{tipX}}", "y1": 197, "x2": "{{tipX}}", "y2": "{{guideY}}", "stroke": "muted-foreground", "strokeWidth": 1, "dash": [3, 4], "opacity": 0.6, "visibleWhen": { "expr": "guideY <= 193" } },
+          { "kind": "line", "x1": 118, "y1": 204, "x2": 292, "y2": 204, "stroke": "muted-foreground", "strokeWidth": 1, "dash": [3, 4], "opacity": 0.6, "visibleWhen": { "expr": "angle === 90" } },
+          { "kind": "arc", "cx": 112, "cy": 204, "r": "{{arcR}}", "startAngle": 0, "endAngle": "{{-angle}}", "counterclockwise": true, "stroke": "chart-2", "visibleWhen": { "expr": "angle > 0" } },
+          { "kind": "line", "x1": 112, "y1": 204, "x2": "{{tipX}}", "y2": 204, "stroke": "chart-3", "arrowEnd": true, "visibleWhen": { "expr": "split" } },
+          { "kind": "line", "x1": 112, "y1": 204, "x2": 112, "y2": "{{tipY}}", "stroke": "chart-4", "arrowEnd": true, "visibleWhen": { "expr": "split" } },
+          { "kind": "line", "x1": 112, "y1": 204, "x2": "{{tipX}}", "y2": "{{tipY}}", "stroke": "primary", "strokeWidth": 2.5, "arrowEnd": true },
+          { "kind": "circle", "cx": 112, "cy": 204, "r": 3, "fill": "foreground" },
+          { "kind": "text", "x": "{{tipX + 10}}", "y": "{{tipY - 8}}", "content": "{{angle === 0 ? 'F = Fₓ' : angle === 90 ? 'F = Fᵧ' : 'F'}}", "size": 14, "weight": 600, "color": "primary", "baseline": "middle" },
+          { "kind": "text", "x": "{{(112 + tipX) / 2}}", "y": 236, "content": "Fₓ = F cos θ", "align": "center", "baseline": "middle", "color": "chart-3", "visibleWhen": { "expr": "split" } },
+          { "kind": "text", "x": 100, "y": "{{min(172, (204 + tipY) / 2)}}", "content": "Fᵧ = F sin θ", "align": "right", "baseline": "middle", "color": "chart-4", "visibleWhen": { "expr": "split" } },
+          { "kind": "text", "x": "{{112 + labelR * cos(rad / 2)}}", "y": "{{204 - labelR * sin(rad / 2)}}", "content": "{{angle}}°", "align": "center", "baseline": "middle", "color": "chart-2", "visibleWhen": { "expr": "angle >= 25 && labelR >= arcR + 14" } }
         ]
       }
     ]

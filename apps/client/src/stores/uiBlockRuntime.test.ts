@@ -37,6 +37,7 @@ import {
   computeCanvasOpenChevron,
   computeChildEffectiveOpacity,
   computeFlowchartArrowTipGap,
+  computeFlowchartBend,
   computeFlowchartOpenChevron,
   computeRadarMetrics,
   computeRadarSpokeLabels,
@@ -1991,6 +1992,86 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(narrow.box.width, 76);
     assert.equal(narrow.box.x + narrow.box.width, 78);
     assert.equal(narrow.box.textMaxWidth, 68);
+  });
+
+  test("four-way branches ease into straight arrow stems on both axes", () => {
+    const nodes = Array.from("01234", (id) => ({ id, label: id, shape: "rect" as const, tone: "neutral" as const }));
+    const edges = nodes.slice(1).map(({ id }) => ({ from: "0", to: id, label: "1 : N" }));
+    for (const dir of ["TB", "LR"] as const) {
+      const along = dir === "TB" ? "y" : "x";
+      const across = dir === "TB" ? "x" : "y";
+      const layout = layoutUiFlowchart(dir, nodes, edges);
+      if (dir === "TB") {
+        const outer = layout.edges[3]!;
+        const inner = layout.edges[2]!;
+        const { box } = resolveFlowchartEdgeLabelPlacement(
+          { ...inner, points: insetFlowchartArrowTip(inner.points) },
+          layout.nodes,
+          32,
+          16,
+          layout,
+          4,
+          [outer.points],
+        );
+        assert.ok(box.width >= 32 && box.y >= outer.points[1]!.y + 2);
+      }
+      for (const edge of layout.edges) {
+        const points = insetFlowchartArrowTip(edge.points);
+        const bend = computeFlowchartBend(points, 2);
+        assert.ok(bend);
+        const { entry, entryControl, innerIn, middle, innerOut, exitControl, exit } = bend;
+        // Three collinear points at each end give zero curvature against the straight legs.
+        for (const p of [entry, entryControl, innerIn]) assert.equal(p[along], points[2]![along]);
+        for (const p of [innerOut, exitControl, exit]) assert.equal(p[across], points[3]![across]);
+        for (const axis of ["x", "y"] as const) {
+          assert.ok(Math.abs(middle[axis] - innerIn[axis] - (innerOut[axis] - middle[axis])) < 1e-6);
+        }
+        assert.ok(exit[along] - points[2]![along] >= 12);
+        assert.ok(points[3]![along] - exit[along] - FLOWCHART_CHEVRON_SIZE >= 3);
+      }
+    }
+  });
+
+  test("consecutive bends share short segments and never turn into the arrow", () => {
+    const points = [
+      { x: 0, y: 0 },
+      { x: 0, y: 20 },
+      { x: 5, y: 20 },
+      { x: 5, y: 30 },
+    ];
+    const first = computeFlowchartBend(points, 1);
+    const last = computeFlowchartBend(points, 2);
+    assert.ok(first && last);
+    assert.ok(first.exit.x <= last.entry.x);
+    assert.ok(last.exit.y <= 30 - FLOWCHART_CHEVRON_SIZE);
+    assert.equal(computeFlowchartBend(insetFlowchartArrowTip(points), 2), null);
+    const scaled = points.map(({ x, y }) => ({ x, y: y + 232.1 }));
+    assert.equal(computeFlowchartBend(insetFlowchartArrowTip(scaled), 2), null);
+    assert.equal(computeFlowchartBend([points[0]!, points[0]!, points[1]!], 1), null);
+  });
+
+  test("short labeled elbows keep the full text clear of the bend, neighboring routes and arrowhead", () => {
+    const points = [
+      { x: 164, y: 40 },
+      { x: 164, y: 68 },
+      { x: 110, y: 68 },
+      { x: 110, y: 84 },
+    ];
+    const edge = { points, labelPoint: { x: 137, y: 68 }, isBackEdge: false };
+    const bounds = { width: 300, height: 150 };
+    const cards = [{ x: 20, y: 88, width: 260, height: 50 }];
+    for (const neighborX of [80, 150]) {
+      const adjacent = [
+        { x: neighborX, y: 60 },
+        { x: neighborX, y: 84 },
+      ];
+      const { box } = resolveFlowchartEdgeLabelPlacement(edge, cards, 52, 16, bounds, 4, [adjacent]);
+      assert.equal(box.textMaxWidth, 44);
+      assert.ok(box.x + box.width < neighborX || box.x > neighborX);
+      assert.ok(box.x + box.width < 105 || box.x > 115);
+      assert.ok(box.y + box.height < cards[0]!.y);
+      assert.ok(box.x + box.width < 110 || box.y > 68);
+    }
   });
 
   test("flowchart edge-label placement avoids parallel/self edge collisions and reserves chevron clearance on compact horizontal inline halos", () => {

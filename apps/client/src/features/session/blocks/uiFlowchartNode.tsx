@@ -22,6 +22,7 @@ import {
   clampFlowchartNodeRect,
   clampFlowchartPoint,
   computeFlowchartArrowTipGap,
+  computeFlowchartBend,
   computeFlowchartOpenChevron,
   cssColorToHex,
   FLOWCHART_CHEVRON_SIZE,
@@ -57,7 +58,7 @@ const NODE_SHAPE_CLASS: Record<UiFlowNode["shape"], string> = {
   diamond: "",
 };
 
-const EDGE_CORNER_RADIUS = 8;
+const EDGE_LINE_WIDTH = 1.25;
 const EDGE_LABEL_FONT = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
 const EDGE_LABEL_HEIGHT = 16;
 const EDGE_LABEL_PAD_X = 4;
@@ -99,21 +100,17 @@ function traceRoundedPolyline(cx: CanvasRenderingContext2D, points: readonly UiF
   cx.beginPath();
   cx.moveTo(points[0]!.x, points[0]!.y);
   for (let i = 1; i < points.length - 1; i++) {
-    const prev = points[i - 1]!;
-    const curr = points[i]!;
-    const next = points[i + 1]!;
-    const len1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    const len2 = Math.hypot(next.x - curr.x, next.y - curr.y);
-    // Reserve full open V chevron length on the terminal segment so extreme scaled corners never bend into the wings.
-    const terminalLegCap = i === points.length - 2 ? Math.max(0, len2 - FLOWCHART_CHEVRON_SIZE) : len2 / 2;
-    const radius = Math.min(EDGE_CORNER_RADIUS, len1 / 2, terminalLegCap);
-    if (radius >= 1.5) {
-      cx.arcTo(curr.x, curr.y, next.x, next.y, radius);
-    } else {
-      cx.lineTo(curr.x, curr.y);
+    const bend = computeFlowchartBend(points, i);
+    if (!bend) {
+      cx.lineTo(points[i]!.x, points[i]!.y);
+      continue;
     }
+    const { entry, entryControl, innerIn, middle, innerOut, exitControl, exit } = bend;
+    cx.lineTo(entry.x, entry.y);
+    cx.bezierCurveTo(entryControl.x, entryControl.y, innerIn.x, innerIn.y, middle.x, middle.y);
+    cx.bezierCurveTo(innerOut.x, innerOut.y, exitControl.x, exitControl.y, exit.x, exit.y);
   }
-  const last = points[points.length - 1]!;
+  const last = trimPolylineForOpenChevron(points, EDGE_LINE_WIDTH).at(-1)!;
   cx.lineTo(last.x, last.y);
 }
 
@@ -239,16 +236,15 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 const displayPoints = allDisplayPolylines[idx]!;
                 if (displayPoints.length < 2) continue;
 
-                const trimmedPoints = trimPolylineForOpenChevron(displayPoints, 1.25);
                 const strokeColor = edgeLayout.isBackEdge ? backStroke : forwardStroke;
                 const dashed = edgeDef?.dashed === true || edgeLayout.isBackEdge;
 
                 cx.strokeStyle = strokeColor;
-                cx.lineWidth = 1.25;
+                cx.lineWidth = EDGE_LINE_WIDTH;
                 cx.lineCap = "round";
                 cx.lineJoin = "round";
                 cx.setLineDash(dashed ? [5, 4] : []);
-                traceRoundedPolyline(cx, trimmedPoints);
+                traceRoundedPolyline(cx, displayPoints);
                 cx.stroke();
 
                 // Sleek open V chevron anchored at the inset terminal tip; shrink gently on ultra-short scaled turns

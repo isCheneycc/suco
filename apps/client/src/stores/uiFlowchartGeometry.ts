@@ -17,6 +17,8 @@ export const FLOWCHART_ARROW_TIP_GAP = 4;
 export const FLOWCHART_EDGE_LABEL_MAX_WIDTH = 160;
 
 const FLOWCHART_CHEVRON_HALF_WIDTH_RATIO = 0.683;
+const FLOWCHART_BEND_REACH = 16;
+const FLOWCHART_STRAIGHT_LEAD = 3;
 const FLOWCHART_MIN_INLINE_LABEL_WIDTH = 14;
 const FLOWCHART_TERMINAL_ARROW_CLEARANCE = FLOWCHART_CHEVRON_SIZE + 2;
 const FLOWCHART_TERMINAL_SOURCE_CLEARANCE = 4;
@@ -105,6 +107,53 @@ export function computeFlowchartOpenChevron(
     clampFlowchartPoint(raw[1], bounds.width, bounds.height),
     clampFlowchartPoint(raw[2], bounds.width, bounds.height),
   ];
+}
+
+function endBendRoom(length: number): number {
+  return Math.max(length / 2, length - FLOWCHART_STRAIGHT_LEAD);
+}
+
+/**
+ * Round an orthogonal turn on the displayed path, before trimming the stroke
+ * at the arrow tip. Only interior legs have to share space with a second bend.
+ */
+export function computeFlowchartBend(points: readonly UiFlowPoint[], index: number) {
+  const prev = points[index - 1];
+  const corner = points[index];
+  const next = points[index + 1];
+  if (!prev || !corner || !next) return null;
+  const dx = prev.x - corner.x;
+  const dy = prev.y - corner.y;
+  const ex = next.x - corner.x;
+  const ey = next.y - corner.y;
+  if (dx * ex + dy * ey !== 0) return null;
+
+  const incoming = Math.hypot(dx, dy);
+  const outgoing = Math.hypot(ex, ey);
+  const reach = Math.min(
+    FLOWCHART_BEND_REACH,
+    index === 1 ? endBendRoom(incoming) : incoming / 2,
+    index === points.length - 2 ? endBendRoom(outgoing - FLOWCHART_CHEVRON_SIZE) : outgoing / 2,
+  );
+  // Below one point the round stroke join already covers the bend.
+  if (reach < 1) return null;
+
+  // Two mirrored cubics. Each straight meets three collinear controls
+  // (zero curvature). The midpoint bisects the two inner controls, so the
+  // curves share a tangent and, by reflection, the same curvature there.
+  const at = (a: number, b: number) => ({
+    x: corner.x + reach * (a * (dx / incoming) + b * (ex / outgoing)),
+    y: corner.y + reach * (a * (dy / incoming) + b * (ey / outgoing)),
+  });
+  return {
+    entry: at(1, 0),
+    entryControl: at(7 / 8, 0),
+    innerIn: at(1 / 2, 0),
+    middle: at(1 / 4, 1 / 4),
+    innerOut: at(0, 1 / 2),
+    exitControl: at(0, 7 / 8),
+    exit: at(0, 1),
+  };
 }
 
 /**
@@ -275,7 +324,7 @@ export function truncateCanvasLabelText(
   return lo > 0 ? `${chars.slice(0, lo).join("")}${ellipsis}` : ellipsis;
 }
 
-export type FlowchartEdgeLabelMode = "above_line" | "inline_halo";
+export type FlowchartEdgeLabelMode = "above_line" | "beside_line" | "inline_halo";
 
 export interface FlowchartEdgeLabelPlacement {
   readonly mode: FlowchartEdgeLabelMode;
@@ -416,7 +465,7 @@ const EMPTY_LABEL_BOX = (anchor: UiFlowPoint): ClampedFlowchartLabelBox => ({
  * - Forward horizontal segments (`|p0.y - p1.y| < 1 && |p1.x - p0.x| >= 12`, `!isBackEdge`) float above the
  *   line (`offsetY = -(boxH / 2 + 5)`) when strictly inside the canvas (`y >= 2`), clear of all node cards
  *   (+2px margin), clear of other edge segments (+2px margin), and clear of previously placed labels.
- * - Vertical, elbow, back-edge, top-clipped, or colliding placements fall back to centered `inline_halo`.
+ * - Short elbows can place the text beside the terminal stem. Other collisions fall back to `inline_halo`.
  * - Terminal horizontal and vertical `inline_halo` boxes reserve chevron clearance (`FLOWCHART_CHEVRON_SIZE + 2`
  *   on the arrow end and `4px` on the source end), shifting vertically when room permits or returning `width: 0`
  *   on ultra-compact segments so labels never obscure the open V chevron.
@@ -607,6 +656,53 @@ export function resolveFlowchartEdgeLabelPlacement(
           return { mode: "above_line", box: candidateBox };
         }
       }
+    }
+  }
+
+  // A halo as wide as the elbow erases the connection between the stems.
+  // Keep the text tucked inside the bend under its bar when possible.
+  const tip = clampedPoints.at(-1);
+  if (
+    closest &&
+    closestHorizontal &&
+    closest.index === clampedPoints.length - 3 &&
+    tip &&
+    tip.x === closest.p1.x &&
+    tip.y > closest.p1.y &&
+    (inlineBox.width < boxW ||
+      (inlineBox.x <= Math.min(closest.p0.x, tip.x) + 2 &&
+        inlineBox.x + inlineBox.width >= Math.max(closest.p0.x, tip.x) - 2))
+  ) {
+    const outside = Math.sign(closest.p1.x - closest.p0.x);
+    for (const side of [-outside, outside]) {
+      const x = tip.x + side * (boxW / 2 + FLOWCHART_TERMINAL_ARROW_CLEARANCE);
+      const y = Math.max((tip.y + closest.p1.y) / 2, closest.p1.y + boxH / 2 + (side === outside ? 0 : 2));
+      const box = clampFlowchartLabelBox({ x, y }, boxW, boxH, bounds.width, bounds.height, 2, padX);
+      if (
+        box.width < boxW ||
+        box.height < boxH ||
+        Math.abs(box.centerX - tip.x) < boxW / 2 + FLOWCHART_TERMINAL_ARROW_CLEARANCE
+      ) {
+        continue;
+      }
+      if (
+        nodes.some((n) => rectsOverlapWithMargin(box, n, 2)) ||
+        occupiedLabelBoxes?.some((other) => rectsOverlapWithMargin(box, other, 2))
+      ) {
+        continue;
+      }
+      const obstructed = (line: readonly UiFlowPoint[], margin: number) =>
+        line.some((p, i) => i > 0 && segmentIntersectsRect(line[i - 1]!, p, box, margin));
+      if (
+        obstructed(clampedPoints, 1) ||
+        otherEdgePolylines?.some((line) => {
+          const arrow = computePolylineArrowBounds(line);
+          return obstructed(line, 2) || (arrow && rectsOverlapWithMargin(box, arrow, 2));
+        })
+      ) {
+        continue;
+      }
+      return { mode: "beside_line", box };
     }
   }
 

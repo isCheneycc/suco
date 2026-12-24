@@ -399,7 +399,7 @@ function UiCanvasView(props: { node: UiCanvasNode; ctx: UiNodeRenderContext }) {
           <Text class={`${uiText(13, 600, 18)} text-foreground`}>{title()}</Text>
         </View>
       </If>
-      <Scroll horizontal class="w-full">
+      <Scroll horizontal class="max-w-full self-center" style={{ width: dims().width }}>
         <Canvas
           style={{
             width: dims().width,

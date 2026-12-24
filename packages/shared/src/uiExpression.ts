@@ -116,6 +116,8 @@ export type UiExprFunctionName =
   | "floor"
   | "ceil"
   | "sqrt"
+  | "sin"
+  | "cos"
   | "pow"
   | "clamp"
   | "lerp"
@@ -298,6 +300,8 @@ const FUNCTION_SPECS: Readonly<Record<UiExprFunctionName, CallableSpec>> = {
   floor: { minArgs: 1, maxArgs: 1 },
   ceil: { minArgs: 1, maxArgs: 1 },
   sqrt: { minArgs: 1, maxArgs: 1 },
+  sin: { minArgs: 1, maxArgs: 1 },
+  cos: { minArgs: 1, maxArgs: 1 },
   pow: { minArgs: 2, maxArgs: 2 },
   clamp: { minArgs: 3, maxArgs: 3 },
   lerp: { minArgs: 3, maxArgs: 3 },
@@ -1887,6 +1891,12 @@ class EvalContext {
         const x = vals[0];
         if (typeof x !== "number" || x < 0) return null;
         return normalizeZero(Math.sqrt(x));
+      }
+      case "sin":
+      case "cos": {
+        const radians = vals[0];
+        if (typeof radians !== "number" || !Number.isFinite(radians)) return null;
+        return normalizeZero(callee === "sin" ? Math.sin(radians) : Math.cos(radians));
       }
       case "pow": {
         const base = vals[0];

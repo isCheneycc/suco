@@ -5,12 +5,16 @@ import {
   compileUiBlock,
   evaluateUiButtonUpdates,
   evaluateUiDocumentRender,
+  evaluateUiSnapshotCondition,
   extractUiBlockSearchText,
   filterUiChartData,
   formatUiButtonSubmitMessage,
   resolveUiColorSpec,
+  resolveUiNumericValue,
   type UiBlockNode,
+  type UiCanvasPrimitive,
   type UiChartNode,
+  type UiNumericSpec,
 } from "@suco/shared";
 import { buildGenUiInstructions, GENUI_REFERENCE_TOPICS, getGenUiReference } from "./uiPrompt.ts";
 import { estimateTokens } from "../sessions/handoff.ts";
@@ -22,6 +26,10 @@ function extractSucoUiFences(markdown: string): string[] {
     blocks.push(match[1]!);
   }
   return blocks;
+}
+
+function distanceToInterval(p: number, a: number, b: number): number {
+  return Math.max(0, Math.min(a, b) - p, p - Math.max(a, b));
 }
 
 function findButtons(root: UiBlockNode): Extract<UiBlockNode, { type: "button" }>[] {
@@ -159,6 +167,76 @@ describe("Generative UI prompt & reference documentation", () => {
     }
     assert.match(exprRef, /min\(a,b,\.\.\.\)` \(at most 8 direct args; use `min\(arr\)`/);
     assert.match(exprRef, /max\(a,b,\.\.\.\)` \(at most 8 direct args; use `max\(arr\)`/);
+  });
+
+  test("canvas reference preserves vector length, direction and component projections over the slider range", () => {
+    const [example] = extractSucoUiFences(getGenUiReference("canvas"));
+    assert.ok(example);
+    const compiled = compileUiBlock(example);
+    if (!compiled.ok) assert.fail(compiled.reason);
+    const { doc } = compiled;
+    assert.ok(doc.root.type === "stack");
+    const slider = doc.root.children.find((node) => node.type === "slider");
+    const canvas = doc.root.children.find((node) => node.type === "canvas");
+    assert.ok(slider && canvas);
+    assert.deepEqual([slider.min, slider.max], [0, 90]);
+    let magnitude: number | undefined;
+    for (let angle = slider.min; angle <= slider.max; angle += slider.step ?? 1) {
+      const snap = evaluateUiDocumentRender(doc, { ...doc.initialState, [slider.stateKey]: angle });
+      assert.equal(snap.failedComputed.size, 0);
+      assert.equal(snap.budgetExceeded, false);
+      const value = (spec: UiNumericSpec) => {
+        const n = resolveUiNumericValue(spec, snap);
+        assert.ok(n !== undefined);
+        return n;
+      };
+      const visible: UiCanvasPrimitive[] = canvas.primitives.filter((p) =>
+        evaluateUiSnapshotCondition(p.visibleWhen, snap, "visible"),
+      );
+      const lines = visible.filter((p) => p.kind === "line");
+      const vectors = lines.filter((line) => line.arrowEnd);
+      const force = vectors.find((v) => value(v.x1) !== value(v.x2) && value(v.y1) !== value(v.y2)) ?? vectors[0];
+      assert.ok(force);
+      const x = value(force.x1);
+      const y = value(force.y1);
+      const dx = value(force.x2) - x;
+      const dy = y - value(force.y2);
+      magnitude ??= Math.hypot(dx, dy);
+      assert.ok(magnitude > 0 && Math.abs(Math.hypot(dx, dy) - magnitude) < 1e-8);
+      assert.ok(Math.abs((Math.atan2(dy, dx) * 180) / Math.PI - angle) < 1e-8);
+      for (const dot of visible.filter((p) => p.kind === "circle")) {
+        assert.deepEqual([value(dot.cx), value(dot.cy)], [x, y]);
+      }
+      if (angle === 0 || angle === 90) {
+        assert.equal(vectors.length, 1);
+        continue;
+      }
+      assert.equal(vectors.length, 3);
+      for (const v of vectors) {
+        assert.deepEqual([value(v.x1), value(v.y1)], [x, y]);
+        assert.equal(v.dash, undefined);
+      }
+      assert.ok(vectors.some((v) => value(v.x2) === x && value(v.y2) === value(force.y2)));
+      assert.ok(vectors.some((v) => value(v.y2) === y && value(v.x2) === value(force.x2)));
+      const arc = visible.find((p) => p.kind === "arc");
+      assert.ok(arc && value(arc.r) < dx, `angle arc crosses the vertical projection at ${angle}°`);
+      for (const p of visible) {
+        if (p.kind === "text" && p.content.endsWith("°")) {
+          assert.ok(value(p.x) + 14 < value(force.x2), `angle label touches the projection at ${angle}°`);
+        }
+      }
+      const guides = lines.filter((line) => line.dash);
+      if (angle === doc.initialState[slider.stateKey]) assert.equal(guides.length, 2);
+      for (const guide of guides) {
+        const [x1, x2] = [value(guide.x1), value(guide.x2)];
+        const [y1, y2] = [value(guide.y1), value(guide.y2)];
+        assert.ok((x1 === x2) !== (y1 === y2), "expected a non-empty axis-aligned projection");
+        for (const v of vectors) {
+          const gap = Math.hypot(distanceToInterval(value(v.x2), x1, x2), distanceToInterval(value(v.y2), y1, y2));
+          assert.ok(gap >= 6, `guide touches an arrow at ${angle}°`);
+        }
+      }
+    }
   });
 
   test("every suco-ui JSON example across all reference topics compiles cleanly, renders without failure, and all chart nodes are initially plotable", () => {

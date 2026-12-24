@@ -141,6 +141,21 @@ describe("uiExpression zero-eval safe AST engine", () => {
     }
   });
 
+  test("sin and cos take one numeric angle in radians without reserving scope keys", () => {
+    assert.equal(evalExpr("sin(-0)"), 0);
+    assert.equal(evalExpr("cos(0)"), 1);
+    assert.equal(evalExpr("round(sin(a), 10)", { a: -Math.PI / 6 }), -0.5);
+    assert.equal(evalExpr("round(cos(a), 10)", { a: (2 * Math.PI) / 3 }), -0.5);
+    assert.equal(evalExpr("cos + sin(0)", { cos: 42 }), 42);
+    for (const fn of ["sin", "cos"]) {
+      assert.equal(evalExpr(`${fn}('0')`), null);
+      assert.equal(evalExpr(`${fn}(angle)`, { angle: Infinity }), null);
+      assert.equal(compileUiExpression(`${fn}()`).ok, false);
+      assert.equal(compileUiExpression(`${fn}(0, 1)`).ok, false);
+      assert.equal(compileUiExpression(`Math.${fn}(0)`).ok, false);
+    }
+  });
+
   test("supports math, zero-Intl formatting, color clamping/mixing, and GenUI scenarios (Amdahl & HSL)", () => {
     // Amdahl's law simulator calculation
     const amdahlScope = { duration: 1200, p: 0.6, cores: 4 };

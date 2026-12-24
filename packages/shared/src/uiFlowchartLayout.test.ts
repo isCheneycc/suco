@@ -173,6 +173,106 @@ describe("uiFlowchartLayout", () => {
     assert.ok(skipLayout.edges[2]!.labelPoint !== undefined);
   });
 
+  test("keeps nearly aligned ports straight on asymmetric forks", () => {
+    const nodes = [
+      makeNode("root", "root"),
+      makeNode("l", "l"),
+      makeNode("m", "m"),
+      makeNode("r", "r", { subtitle: "delegate_task" }),
+    ];
+    const edges = ["l", "m", "r"].map((to) => ({ from: "root", to }));
+    const { edges: paths } = layoutUiFlowchart("TB", nodes, edges);
+    assert.equal(paths[1]!.points.length, 2);
+    assert.equal(paths[1]!.points[0]!.x, paths[1]!.points[1]!.x);
+    assert.equal(paths[0]!.points[1]!.y, paths[2]!.points[1]!.y);
+  });
+
+  test("separates overlapping spans across forks, merges and nested bypasses in either direction", () => {
+    const nodes = ["root", "direct", "invite", "split", "guest", "a", "b", "c", "join", "end"].map((id) =>
+      makeNode(id, id),
+    );
+    const edges = [
+      ...["direct", "invite", "split"].map((to) => ({ from: "root", to })),
+      { from: "invite", to: "guest" },
+      ...["a", "b", "c"].map((to) => ({ from: "split", to })),
+      ...["a", "b", "c"].map((from) => ({ from, to: "join" })),
+      ...["direct", "guest", "join"].map((from) => ({ from, to: "end" })),
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const layout = layoutUiFlowchart(dir, nodes, edges);
+      assertLayoutValidAndRoundTrips(layout, nodes, edges);
+      const cross = dir === "TB" ? "x" : "y";
+      const along = dir === "TB" ? "y" : "x";
+      const bars: { lo: number; hi: number; at: number }[] = [];
+      for (const { points, from, to } of layout.edges) {
+        for (let i = 1; i < points.length; i++) {
+          const a = points[i - 1]!;
+          const b = points[i]!;
+          if (a[cross] === b[cross]) continue;
+          assert.equal(a[along], b[along]);
+          const lo = Math.min(a[cross], b[cross]);
+          const hi = Math.max(a[cross], b[cross]);
+          for (const bar of bars) {
+            if (bar.hi > lo && bar.lo < hi)
+              assert.ok(Math.abs(bar.at - a[along]) >= 6, `${dir} crowded ${from} -> ${to}`);
+          }
+          bars.push({ lo, hi, at: a[along] });
+        }
+      }
+      const left = Math.min(...layout.nodes.map((node) => node[cross]));
+      assert.ok(layout.edges.find((edge) => edge.from === "direct")!.points[2]![cross] < left);
+    }
+  });
+
+  test("a clear source corridor crosses skipped layers before turning, while a labeled merge stays on its axis", () => {
+    const nodes = ["start", "bypass", "a", "b", "c", "merge", "output"].map((id) =>
+      makeNode(id, id, {
+        subtitle: id === "merge" ? "状态查询 · 追问 · 整合" : id === "output" ? "文字 · 代码 · 图表 · 交付物" : "item",
+      }),
+    );
+    const edges = [
+      ...["bypass", "a", "b", "c"].map((to) => ({ from: "start", to })),
+      ...["a", "b", "c"].map((from) => ({ from, to: "merge" })),
+      { from: "start", to: "output" },
+      { from: "bypass", to: "output" },
+      { from: "merge", to: "output", label: "主模型汇总回复" },
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const layout = layoutUiFlowchart(dir, nodes, edges);
+      const cross = dir === "TB" ? "x" : "y";
+      const along = dir === "TB" ? "y" : "x";
+      const merge = layout.nodes.find((n) => n.id === "merge")!;
+      const bypass = layout.edges.find((e) => e.from === "bypass")!;
+      const last = layout.edges.find((e) => e.from === "merge")!;
+      assert.equal(bypass.points.length, 4);
+      assert.equal(bypass.points[0]![cross], bypass.points[1]![cross]);
+      assert.ok(bypass.points[1]![along] > merge[along] + (dir === "TB" ? merge.height : merge.width));
+      assert.equal(last.points.length, 2);
+      assert.equal(last.points[0]![cross], last.points[1]![cross]);
+      assert.equal(last.labelPoint![cross], last.points[0]![cross]);
+    }
+  });
+
+  test("keeps returning edges clear of off-center bypasses and ordinary branches", () => {
+    const nodes = Array.from("0123", (id) => makeNode(id, id, { shape: "rect" }));
+    for (const [dir, pairs] of [
+      ["TB", ["01", "02", "23", "32", "03"]],
+      ["LR", ["01", "02", "13", "31", "20", "03"]],
+    ] as const) {
+      const edges = pairs.map((pair) => ({ from: pair[0]!, to: pair[1]! }));
+      const layout = layoutUiFlowchart(dir, nodes, edges);
+      const along = dir === "TB" ? "y" : "x";
+      const returning = layout.edges[3]!;
+      assert.ok(returning.isBackEdge);
+      const entry = returning.points[3]![along];
+      for (const branch of layout.edges.filter((e) => e.from === "0")) {
+        const distance = Math.abs(entry - branch.points[1]![along]);
+        assert.ok(distance >= 6, `${dir}: return passes within ${distance}px of 0 -> ${branch.to}`);
+      }
+      assert.ok(returning.points[5]![along] - entry >= 20);
+    }
+  });
+
   test("strictly bounds canvas dimensions <= 1120x760 on max-scale 24-node chains, wide fan-outs, and 48-edge graphs", () => {
     const chainNodes = Array.from({ length: UI_FLOWCHART_MAX_NODES }, (_, i) =>
       makeNode(`n${i}`, `阶段节点 ${i + 1}`, { subtitle: `详细说明子标题 ${i + 1}` }),
