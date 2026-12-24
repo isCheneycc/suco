@@ -16,7 +16,7 @@ import {
   Artifact,
   ArtifactDraft,
 } from "./resources.ts";
-import { ProviderId } from "./providers.ts";
+import { ProviderId, ResetCard } from "./providers.ts";
 import {
   MESSAGE_SKILLS_MAX,
   OpaqueSkillIdentity,
@@ -775,6 +775,11 @@ export const RpcMethods = {
     scope: ["read", "write"],
     params: z.object({ provider: ProviderId }),
     result: getRpcResultSchema("providers.refreshQuota"),
+  },
+  "providers.redeemCodexReset": {
+    scope: ["read", "admin"],
+    params: z.strictObject({ key: ResetCard.shape.key, requestId: z.uuid() }),
+    result: getRpcResultSchema("providers.redeemCodexReset"),
   },
   /** Re-checks provider status/models and queries upstream release channels for CLI updates. */
   "providers.checkUpdates": {

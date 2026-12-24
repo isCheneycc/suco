@@ -2029,3 +2029,34 @@ test("same-version Codex symlink retargeting replaces the local command even dur
   assert.equal(checks, 2);
   assert.equal(registry.snapshot("codex")?.update?.hasUpdate, true);
 });
+
+test("Codex sparse quota updates preserve cards, post-redemption read supersedes pending data", async () => {
+  const base = { state: "ok" as const, credits: null, plan: "pro", windows: [], updatedAt: 1 };
+  const before = { ...base, resetCredits: { availableCount: 1, next: null } };
+  const adapter = new FakeAdapter({ provider: "codex", quota: before });
+  const registry = new ProviderRegistry([adapter], { log: quiet, quotaIntervalMs: 0 });
+  try {
+    await registry.refresh("codex");
+    adapter.pushQuota({ ...base, updatedAt: 2 });
+    assert.deepEqual(registry.snapshot("codex")?.quota, { ...before, updatedAt: 2 });
+    const slow = deferred();
+    adapter.readQuota = async () => {
+      await slow.promise;
+      return before;
+    };
+    const poll = registry.refreshQuota("codex");
+    const refresh = registry.refreshAfterReset();
+    adapter.readQuota = async () => base;
+    slow.resolve();
+    await poll;
+    assert.equal(await refresh, true);
+    assert.deepEqual(registry.snapshot("codex")?.quota, base);
+    adapter.readQuota = async () => {
+      throw new Error("offline");
+    };
+    assert.equal(await registry.refreshAfterReset(), false);
+    assert.equal(registry.snapshot("codex")?.quota?.state, "unavailable");
+  } finally {
+    await registry.stop();
+  }
+});

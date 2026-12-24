@@ -315,7 +315,22 @@ export class ProviderRegistry {
         capabilities: adapter.capabilities,
         updatedAt: this.#now(),
       });
-      this.#unsubscribe.push(adapter.onQuotaChanged((quota) => this.#setQuota(adapter.provider, quota)));
+      this.#unsubscribe.push(
+        adapter.onQuotaChanged((quota) => {
+          // Codex rolling notifications carry usage only. A full read replaces (or clears) the card summary.
+          const previous = this.#snapshots.get(adapter.provider)?.quota;
+          if (
+            adapter.provider === "codex" &&
+            quota.state === "ok" &&
+            previous?.state === "ok" &&
+            previous.resetCredits &&
+            !quota.resetCredits
+          ) {
+            quota = { ...quota, resetCredits: previous.resetCredits };
+          }
+          this.#setQuota(adapter.provider, quota);
+        }),
+      );
       if (adapter.onCommandsChanged) {
         this.#unsubscribe.push(adapter.onCommandsChanged((commands) => this.#setCommands(adapter.provider, commands)));
       }
@@ -1185,6 +1200,14 @@ export class ProviderRegistry {
     });
     this.#operations.set(provider, { owner, requestId, abort, pending });
     return pending;
+  }
+
+  async refreshAfterReset() {
+    // Do not join a poll started before the redemption.
+    const pending = this.#refreshQuotaReady.get("codex") ?? this.#quotaInFlight.get("codex")?.promise;
+    if (pending) await pending;
+    const snapshot = await this.refreshQuota("codex");
+    return snapshot?.status.state === "ready" && !this.isUpdating("codex") && snapshot.quota?.state === "ok";
   }
 
   /**

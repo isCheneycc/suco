@@ -10,6 +10,11 @@ import { CodexAdapter } from "./adapter.ts";
 interface FakeCodexConfig {
   pluginMode?: "installed" | "fallback_local" | "fallback_invalid_params" | "installed_error";
   quotaDelayMs?: number;
+  cardId?: string;
+  usedPercent?: number;
+  primaryReset?: number;
+  weeklyReset?: number;
+  outcome?: string;
   exitDelayMs?: number;
 }
 
@@ -178,12 +183,16 @@ rl.on("line", (line) => {
         ],
       });
     }
+    case "account/rateLimitResetCredit/consume":
+      return reply({ outcome: cfg.outcome ?? "reset" });
     case "account/rateLimits/read": {
       const delay = cfg.quotaDelayMs ?? 0;
       const answer = () =>
         reply({
+          rateLimitResetCredits: cfg.cardId ? {availableCount:1,credits:[{id:cfg.cardId,expiresAt:null,resetType:"codexRateLimits",status:"available"}]} : null,
           rateLimits: {
-            primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+            primary: { usedPercent: cfg.usedPercent ?? 12, windowDurationMins: 300, resetsAt: cfg.primaryReset ?? Math.floor(Date.now() / 1000) + 3600 },
+            secondary: cfg.weeklyReset ? { usedPercent: 25, windowDurationMins: 10080, resetsAt: cfg.weeklyReset } : null,
           },
         });
       if (delay > 0) setTimeout(answer, delay);
@@ -211,7 +220,7 @@ rl.on("close", () => beginExit("eof"));
   const adapter = new CodexAdapter({
     processes,
     log: (...parts) => logs.push(parts),
-    path: async () => `${dir}:${process.env.PATH ?? ""}`,
+    path: async () => dir,
     clientVersion: "0.1.0",
     ...(options.idleServerMs !== undefined ? { idleServerMs: options.idleServerMs } : {}),
   });
@@ -452,4 +461,50 @@ describe("CodexAdapter idle app-server recycling (P2)", () => {
     assert.equal(processes.runningCount, 1);
     assert.equal(readEvents().filter((e) => e.type === "exit").length, 0);
   });
+});
+
+test("manual reset requires new confirmation if one cycle rolls over while the week stays eligible", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const cfg = { cardId: "card-a", usedPercent: 95, primaryReset: now + 600, weeklyReset: now + 86400 };
+  const { adapter, readEvents, setConfig } = setupFakeCodex(cfg);
+  assert.equal((await adapter.detect()).state, "ready");
+  const quota = await adapter.readQuota();
+  assert.ok(quota.state === "ok" && quota.resetCredits?.next);
+  setConfig({ ...cfg, usedPercent: 0, primaryReset: now + 18600 });
+  assert.equal(await adapter.redeemReset(quota.resetCredits.next.key, "attempt", () => {}), "changed");
+  assert.ok(!readEvents().some((e) => e.method === "account/rateLimitResetCredit/consume"));
+});
+
+test("manual reset rechecks card and eligibility, authorizes just before consume and serializes submissions", async () => {
+  const cfg = { cardId: "card-a", usedPercent: 45, primaryReset: Math.floor(Date.now() / 1000) + 3600 };
+  const { adapter, readEvents, setConfig } = setupFakeCodex(cfg);
+  assert.equal((await adapter.detect()).state, "ready");
+  const quota = await adapter.readQuota();
+  assert.ok(quota.state === "ok" && quota.resetCredits?.next);
+  const key = quota.resetCredits.next.key;
+  const consume = () => readEvents().filter((e) => e.method === "account/rateLimitResetCredit/consume");
+  const redeem = () => adapter.redeemReset(key, "attempt", () => {});
+  setConfig({ ...cfg, cardId: "card-b" });
+  assert.equal(await redeem(), "changed");
+  setConfig({ ...cfg, usedPercent: 20 });
+  assert.equal(await redeem(), "changed");
+  setConfig(cfg);
+  await assert.rejects(
+    adapter.redeemReset(key, "attempt", () => {
+      throw new Error("revoked");
+    }),
+    /revoked/,
+  );
+  assert.equal(consume().length, 0);
+  assert.deepEqual(await Promise.all([redeem(), redeem()]), ["reset", "changed"]);
+  assert.deepEqual(
+    consume().map((e) => e.params),
+    [{ creditId: "card-a", idempotencyKey: "attempt" }],
+  );
+  for (const outcome of ["nothingToReset", "noCredit", "alreadyRedeemed"]) {
+    setConfig({ ...cfg, outcome });
+    assert.equal(await redeem(), outcome);
+  }
+  setConfig({ ...cfg, outcome: "unexpected" });
+  await assert.rejects(redeem(), /unexpected|Invalid option/);
 });

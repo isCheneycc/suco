@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { resetEligibility } from "./providers.ts";
 import { test } from "node:test";
 import {
   CommandAction,
@@ -523,4 +524,23 @@ test("CLI setup accepts only fixed local actions and a cancellable operation id"
   ]) {
     assert.equal(setup.params.safeParse({ ...request, ...extra }).success, false);
   }
+});
+
+test("manual Codex reset respects strict usage thresholds, expiry and actual windows", () => {
+  const hour = 3600000;
+  const now = Date.now();
+  const state = (usedPercent: number, expiresAt: number | null, id = "codex:primary", resetsAt: number | null = null) =>
+    resetEligibility(
+      { key: "a".repeat(64), expiresAt: expiresAt === null ? null : now + expiresAt },
+      [{ id, usedPercent, durationMins: 10080, scope: null, resetsAt }],
+      now,
+    );
+  assert.equal(state(20, null), "insufficient");
+  assert.equal(state(21, null), "eligible");
+  assert.equal(state(1, 48 * hour + 1), "insufficient");
+  assert.equal(state(1, 48 * hour), "eligible");
+  assert.equal(state(0, 48 * hour), "full");
+  assert.equal(state(95, 0), "expired");
+  assert.equal(state(100, null, "other:primary"), "unavailable");
+  assert.equal(state(100, null, "codex:primary", 0), "unavailable");
 });

@@ -5,7 +5,7 @@ import { uiFont, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { cleanup, computed, reduceMotion, signal, Text, View } from "nsh";
 import { Button as BaseButton, Popover } from "nsh/base";
-import type { ProviderId, ProviderSnapshot } from "@suco/protocol/client";
+import type { ProviderId, ProviderSnapshot, QuotaWindow } from "@suco/protocol/client";
 import {
   HOVER_REVEAL,
   Icon,
@@ -31,12 +31,16 @@ import {
   quotaHeaderMeta,
   remainingPercent,
   resetText,
+  resetSegments,
   windowLabel,
 } from "../../stores/quota.ts";
 import { showToast } from "../../stores/toast.ts";
 import { enabledProviders, providerDisplayName } from "../../stores/providerMeta.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { withShortcut } from "../../platform/shortcuts.ts";
+
+import { exactTime } from "../home/time.ts";
+import { ResetCardButton } from "./ResetCardButton.tsx";
 
 export const quotaOpen = signal(false);
 
@@ -254,6 +258,38 @@ function QuotaContent() {
   );
 }
 
+function ResetClock(props: { window: QuotaWindow; now: number }) {
+  const cells = computed(() => resetSegments(props.window, props.now));
+  const relative = () => resetText(props.window.resetsAt, props.now) ?? "";
+  const tooltip = () =>
+    props.window.resetsAt ? relative() + " · " + exactTime(props.window.resetsAt, props.now) : relative();
+  return (
+    <If
+      when={cells().length > 0}
+      else={<Text class={`line-clamp-1 flex-1 ${uiText(11.5)} tabular-nums text-faint`}>{relative()}</Text>}
+    >
+      <View class="flex-1">
+        <View
+          accessibilityLabel={tooltip()}
+          tooltip={<TooltipText text={tooltip()} placement="top" />}
+          class="flex-row items-center gap-1 text-link self-start"
+        >
+          <Icon name="clock" size={14} />
+          <View class="flex-row gap-0.5">
+            <Each of={cells()} key={(_, index) => index}>
+              {(fraction) => (
+                <View class="h-3 w-1.5 justify-end overflow-hidden rounded-sm bg-link/15">
+                  <View class="bg-link" style={{ height: fraction() * 12 }} />
+                </View>
+              )}
+            </Each>
+          </View>
+        </View>
+      </View>
+    </If>
+  );
+}
+
 function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refreshing: boolean; onRefresh: () => void }) {
   const quota = () => props.snapshot.quota;
   const ok = () => {
@@ -269,7 +305,8 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
   const plan = computed(() => ok()?.plan ?? null);
   const windows = () => ok()?.windows ?? [];
   const credits = () => ok()?.credits ?? null;
-  const hasCredits = computed(() => credits() !== null);
+  const cards = () => (props.snapshot.provider === "codex" ? ok()?.resetCredits : undefined);
+  const hasCards = () => (cards()?.availableCount ?? 0) > 0;
 
   return (
     <View
@@ -325,9 +362,7 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
                       <View class="gap-1.5">
                         <View class="flex-row items-center gap-2">
                           <Text class={`${uiText(12.5, 500)} text-foreground`}>{windowLabel(w())}</Text>
-                          <Text class={`line-clamp-1 flex-1 ${uiText(11.5)} tabular-nums text-faint`}>
-                            {resetText(w().resetsAt, props.now) ?? ""}
-                          </Text>
+                          <ResetClock window={w()} now={props.now} />
                           <Text
                             class={`${uiText(13.5, 600)} tabular-nums ${LEVEL_TEXT[levelOf(w().usedPercent)]}`}
                           >{`${remaining()}%`}</Text>
@@ -348,16 +383,23 @@ function ProviderQuota(props: { snapshot: ProviderSnapshot; now: number; refresh
                     );
                   }}
                 </Each>
-                <If when={hasCredits()}>
-                  <View class="flex-row items-center border-t border-border/70 pt-2">
-                    <Text class={`flex-1 ${uiText(12.5)} text-muted-foreground`}>{t("quota.credits")}</Text>
-                    <Text class={`${uiText(12.5, 600)} tabular-nums text-foreground`}>
-                      {(() => {
-                        const c = credits();
-                        if (!c) return "";
-                        return c.unlimited ? t("quota.unlimited") : formatCredits(c.balance);
-                      })()}
-                    </Text>
+                <If when={credits() !== null || hasCards()}>
+                  <View class="flex-row items-center gap-2 border-t border-border/70 pt-2">
+                    <If when={credits()}>
+                      {(credit) => (
+                        <View class="flex-row items-center gap-1.5 flex-1">
+                          <Text class={`${hasCards() ? "" : "flex-1"} ${uiText(12.5)} text-muted-foreground`}>
+                            {t("quota.credits")}
+                          </Text>
+                          <Text class={`shrink line-clamp-1 ${uiText(12.5, 600)} tabular-nums text-foreground`}>
+                            {credit().unlimited ? t("quota.unlimited") : formatCredits(credit().balance)}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                    <If when={hasCards()}>
+                      <ResetCardButton snapshot={props.snapshot} now={props.now} dismiss={() => quotaOpen.set(false)} />
+                    </If>
                   </View>
                 </If>
               </View>

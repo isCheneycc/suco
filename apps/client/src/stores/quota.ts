@@ -24,6 +24,28 @@ export function windowLabel(w: QuotaWindow): string {
   return w.scope ? tr("quota.windowWithScope", { label, scope: w.scope }) : label;
 }
 
+/** Five hourly cells or seven daily cells. Unknown schedules retain their textual fallback. */
+export function resetSegments(w: QuotaWindow, now: number): number[] {
+  const count = w.durationMins === WEEK ? 7 : w.durationMins === 5 * HOUR ? 5 : 0;
+  if (!count || !w.resetsAt || w.resetsAt <= now) return [];
+  const left = (w.resetsAt - now) / (count === 7 ? 86_400_000 : 3_600_000);
+  return Array.from({ length: count }, (_, i) => Math.min(1, Math.max(0, left - i)));
+}
+
+/** A short duration for the card tooltip, independent of the automatic reset schedule. */
+export function cardTimeLeft(expiresAt: number, now: number): string {
+  const total = Math.max(0, Math.ceil((expiresAt - now) / 60_000));
+  const hours = Math.floor(total / HOUR);
+  const mins = total % HOUR;
+  const duration =
+    hours >= 24
+      ? tr("quota.card.daysLeft", { days: Math.floor(hours / 24), hours: hours % 24 })
+      : hours
+        ? tr("quota.card.hoursLeft", { hours, mins })
+        : tr("quota.card.minsLeft", { mins });
+  return tr("quota.card.remaining", { duration });
+}
+
 /** "2 小时 10 分后重置"; `null` when the provider gave no time. */
 export function resetText(resetsAt: number | null, now: number): string | null {
   if (resetsAt === null) return null;

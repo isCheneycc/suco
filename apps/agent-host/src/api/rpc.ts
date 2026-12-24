@@ -1349,6 +1349,30 @@ export function createRpcHandlers(
       if (!snapshot) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
       return snapshot;
     },
+    "providers.redeemCodexReset": async ({ key, requestId }, ctx) => {
+      const authorize = () => {
+        if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
+          throw new Forbidden("local desktop required");
+        ctx.authorize?.(["read", "admin"]);
+        assertProviderAvailable(providers, "codex");
+        if (providers.snapshot("codex")?.status.state !== "ready") throw new InvalidRequest("Codex is not ready");
+      };
+      authorize();
+      const adapter = providers.adapter("codex");
+      if (!adapter?.redeemReset) throw new InvalidRequest("Codex reset unavailable");
+      try {
+        const outcome = await adapter.redeemReset(key, requestId, authorize);
+        const refreshed = await providers.refreshAfterReset().catch((error) => {
+          extras.log?.("refresh after Codex reset failed", error);
+          return false;
+        });
+        return { outcome, refreshed };
+      } catch (error) {
+        if (error instanceof Forbidden || error instanceof InvalidRequest) throw error;
+        void providers.refreshAfterReset().catch((e) => extras.log?.("refresh after Codex reset failed", e));
+        throw new InvalidRequest(error instanceof Error ? error.message : String(error));
+      }
+    },
     "providers.checkUpdates": async ({ provider }) => {
       if (provider !== undefined && !providers.adapter(provider)) {
         throw new InvalidRequest(`provider ${provider} is not configured on this Host`);

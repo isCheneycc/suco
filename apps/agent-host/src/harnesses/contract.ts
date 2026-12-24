@@ -19,6 +19,7 @@ import type {
   ProviderSetup,
   ProviderSnapshot,
   Quota,
+  ResetOutcome,
   RuleFile,
   RuntimeAnswer,
   RuntimeRequest,
@@ -122,6 +123,7 @@ export interface HarnessAdapter {
   readonly skillDiscovery?: SkillDiscovery<unknown>;
   /** Never throws: failures become `{ state: "unavailable" }`. */
   readQuota(): Promise<Quota>;
+  redeemReset?(key: string, requestId: string, authorize: () => void): Promise<ResetOutcome | "changed">;
   /** Quota pushed by the provider while sessions run (Claude rate_limit_event, Codex rateLimits/updated). */
   onQuotaChanged(listener: (quota: Quota) => void): () => void;
   /** Provider-wide updates only. Never publish session commands here. */

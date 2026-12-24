@@ -11,6 +11,8 @@ import {
   quotaHeaderMeta,
   remainingPercent,
   resetText,
+  resetSegments,
+  cardTimeLeft,
   updatedText,
   windowLabel,
 } from "./quota.ts";
@@ -251,4 +253,15 @@ test("quotaBodyKind preserves existing ok/unavailable bodies during checking and
   assert.equal(quotaBodyKind(providerSnap("antigravity", "not_installed", null)), "disconnected");
   assert.equal(quotaBodyKind(providerSnap("antigravity", "error", unavailableQuota)), "disconnected");
   assert.equal(quotaBodyKind(providerSnap("antigravity", "version_too_old", null)), "disconnected");
+});
+
+test("reset cells express remaining time independently of the quota level", () => {
+  const hour = 3600000;
+  assert.deepEqual(resetSegments(w(300, { resetsAt: 3.5 * hour }), 0), [1, 1, 1, 0.5, 0]);
+  assert.deepEqual(resetSegments(w(10080, { resetsAt: 60 * hour }), 0), [1, 1, 0.5, 0, 0, 0, 0]);
+  assert.deepEqual(resetSegments(w(300, { resetsAt: 10 * hour }), 0), [1, 1, 1, 1, 1]);
+  assert.deepEqual(resetSegments(w(300), 0), []);
+  assert.deepEqual(resetSegments(w(10080, { resetsAt: hour }), hour), []);
+  assert.deepEqual(resetSegments(w(60, { resetsAt: hour }), 0), []);
+  assert.equal(cardTimeLeft(75 * hour, 0), "剩余 3 天 3 小时");
 });

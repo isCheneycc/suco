@@ -144,11 +144,39 @@ export const QuotaWindow = z.object({
 });
 export type QuotaWindow = z.infer<typeof QuotaWindow>;
 
+/** Identifies the specific reset shown for confirmation, without exposing a redeemable provider id. */
+export const ResetCard = z.object({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  expiresAt: Timestamp.nullable(),
+});
+export type ResetCard = z.infer<typeof ResetCard>;
+export const ResetOutcome = z.enum(["reset", "nothingToReset", "noCredit", "alreadyRedeemed"]);
+export type ResetOutcome = z.infer<typeof ResetOutcome>;
+
+export const RESET_EXPIRING_MS = 48 * 60 * 60_000;
+
+/** Only current Codex windows can benefit from a reset. */
+export function currentResetWindows(windows: readonly QuotaWindow[], now: number) {
+  return windows.filter((w) => w.id.startsWith("codex:") && (w.resetsAt === null || w.resetsAt > now));
+}
+
+/** Manual redemption only. Codex decides the actual outcome, even after a fresh eligibility check. */
+export function resetEligibility(card: ResetCard, windows: readonly QuotaWindow[], now: number) {
+  if (card.expiresAt !== null && card.expiresAt <= now) return "expired";
+  const expiring = card.expiresAt !== null && card.expiresAt - now <= RESET_EXPIRING_MS;
+  const current = currentResetWindows(windows, now);
+  if (!current.length) return "unavailable";
+  if (current.some((w) => w.usedPercent > (expiring ? 0 : 20))) return "eligible";
+  return expiring ? "full" : "insufficient";
+}
+
 export const Quota = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("ok"),
     plan: z.string().nullable(),
     windows: z.array(QuotaWindow),
+    /** Missing on sparse notifications and when unsupported. Count may exceed the detail rows returned. */
+    resetCredits: z.object({ availableCount: z.int().nonnegative(), next: ResetCard.nullable() }).optional(),
     credits: z.object({ balance: z.string(), unlimited: z.boolean() }).nullable(),
     updatedAt: Timestamp,
   }),

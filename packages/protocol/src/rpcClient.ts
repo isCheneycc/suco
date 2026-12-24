@@ -25,7 +25,14 @@ import {
   ArtifactRevision,
   UserInputRef,
 } from "./resources.ts";
-import { McpServer, NativeCommand, ProviderId, ProviderSnapshot, StructuredTextParams } from "./providers.ts";
+import {
+  McpServer,
+  NativeCommand,
+  ProviderId,
+  ProviderSnapshot,
+  ResetOutcome,
+  StructuredTextParams,
+} from "./providers.ts";
 import { UiLocale } from "./settings.ts";
 import { text } from "./text.ts";
 
@@ -430,6 +437,8 @@ export const rpcResultFactories = {
   "providers.list": () => z.array(ProviderSnapshot),
   "providers.refresh": () => ProviderSnapshot,
   "providers.refreshQuota": () => ProviderSnapshot,
+  "providers.redeemCodexReset": () =>
+    z.object({ outcome: z.union([ResetOutcome, z.literal("changed")]), refreshed: z.boolean() }),
   "providers.checkUpdates": () => z.array(ProviderSnapshot),
   "providers.installRuntime": () => getRuntimeOperationResultSchema(),
   "providers.updateRuntime": () => getRuntimeOperationResultSchema(),

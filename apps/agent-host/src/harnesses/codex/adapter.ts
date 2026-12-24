@@ -5,6 +5,8 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   parseGoalCommand,
+  resetEligibility,
+  ResetOutcome,
   resolveEffectiveDefaultEffort,
   resolveExecutionEffort,
   type Effort,
@@ -56,7 +58,7 @@ import {
 } from "../contract.ts";
 import { systemPath } from "../../runtimes/manager.ts";
 import { codexPermissionOverrides } from "../permissions.ts";
-import { codexQuota } from "../quota.ts";
+import { codexQuota, codexQuotaRead } from "../quota.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
 import {
   archiveIdle,
@@ -595,10 +597,35 @@ export class CodexAdapter implements HarnessAdapter {
       return await this.#withServerOp(async () => {
         const server = await this.#ensureServer();
         const result = obj(await server.request("account/rateLimits/read", null));
-        return codexQuota(result.rateLimits, this.#now());
+        return codexQuotaRead(result, this.#now()).quota;
       });
     } catch (error) {
       return { state: "unavailable", message: message(error), updatedAt: this.#now() };
+    }
+  }
+
+  #redeeming = false;
+
+  async redeemReset(key: string, requestId: string, authorize: () => void): Promise<ResetOutcome | "changed"> {
+    if (this.#redeeming) return "changed";
+    this.#redeeming = true;
+    try {
+      return await this.#withServerOp(async () => {
+        const server = await this.#ensureServer();
+        const result = obj(await server.request("account/rateLimits/read", null));
+        const { quota, creditId } = codexQuotaRead(result, this.#now());
+        if (quota.state !== "ok") throw new Error(quota.message);
+        const card = quota.resetCredits?.next;
+        if (!creditId || card?.key !== key || resetEligibility(card, quota.windows, this.#now()) !== "eligible")
+          return "changed";
+        authorize();
+        const response = obj(
+          await server.request("account/rateLimitResetCredit/consume", { creditId, idempotencyKey: requestId }),
+        );
+        return ResetOutcome.parse(response.outcome);
+      });
+    } finally {
+      this.#redeeming = false;
     }
   }
 

@@ -315,7 +315,7 @@
     "stashComposer": "暂存输入内容",
     "sidebar": "侧边栏",
     "rightPanel": "右侧栏",
-    "find": "会话内查找",
+    "find": "查找",
     "summon": "全局唤起",
     "stop": "停止",
     "reserved": {
@@ -863,6 +863,7 @@
     "downloadedBytes": "已下载 %{received} MB",
     "downloadFailedTitle": "下载失败",
     "downloadFailedDesc": "Suco %{version} 没有下载完成。",
+    "downloadMissing": "需要重新下载 Suco %{version} 才能安装。",
     "downloadedTitle": "Suco %{version} 已下载",
     "installAndRestart": "立即重启安装",
     "installFailed": "安装失败",
@@ -918,6 +919,40 @@
     "heartbeatTimeout": "后台服务 %{seconds} 秒无响应"
   },
   "quota": {
+    "card": {
+      "cards": {
+        "one": "重置卡 %{count} 张",
+        "other": "重置卡 %{count} 张"
+      },
+      "expires": "%{at} 到期",
+      "noExpiry": "未提供到期时间",
+      "noDetails": "未获取到重置卡明细，请刷新额度。",
+      "remaining": "剩余 %{duration}",
+      "daysLeft": "%{days} 天 %{hours} 小时",
+      "hoursLeft": "%{hours} 小时 %{mins} 分钟",
+      "minsLeft": "%{mins} 分钟",
+      "localOnly": "请在本机连接 Codex 后使用。",
+      "conditions": "剩余额度低于 80% 时可用。\n到期前 48 小时内，剩余低于 100% 即可用。",
+      "full": "当前额度已满。",
+      "expired": "卡片已到期，请刷新额度。",
+      "useHint": "点按查看重置详情。",
+      "unavailable": "请刷新额度后再试。",
+      "busy": "正在使用重置卡…",
+      "confirmTitle": "使用 1 张 Codex 额度重置卡？",
+      "confirmDetail": "%{expiry}。适用额度将恢复至 100%，下次自动重置时间可能改变。",
+      "afterUse": {
+        "one": "使用后剩余 %{count} 张。",
+        "other": "使用后剩余 %{count} 张。"
+      },
+      "confirm": "确认使用",
+      "changed": "重置卡或使用条件已变化，请重新查看额度。",
+      "reset": "Codex 额度已重置。",
+      "nothingToReset": "当前没有符合重置条件的额度。",
+      "noCredit": "没有可用的重置卡。",
+      "alreadyRedeemed": "这张重置卡已使用。",
+      "stale": "未能更新额度，请手动刷新。",
+      "failed": "无法确认重置结果，请刷新额度。%{error}"
+    },
     "label": "额度",
     "labelWithMin": "额度：最低剩余 %{percent}%",
     "loadingLabel": "正在读取额度",
@@ -1607,6 +1642,8 @@
     "binaryCannotDisplay": "二进制文件，无法显示内容",
     "diffTooLargeEditor": "改动太大，无法在这里显示，请在编辑器中查看",
     "noChangesInFile": "这个文件现在没有改动",
+    "findInDiff": "在改动中查找",
+    "jumpToNote": "跳转到行批注",
     "diffTruncated": "改动太大，只显示前一部分",
     "addNote": "添加批注",
     "editNote": "编辑批注",
@@ -2221,6 +2258,7 @@
     "loadOlder": "加载更早的消息"
   },
   "message": {
+    "copyCode": "复制代码",
     "copyLink": "复制链接",
     "copy": "复制",
     "cannotLocateWorkspace": "无法定位该文件所在工作区",

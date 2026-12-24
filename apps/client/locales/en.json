@@ -315,7 +315,7 @@
     "stashComposer": "Stash Composer Input",
     "sidebar": "Sidebar",
     "rightPanel": "Workbench",
-    "find": "Find in Session",
+    "find": "Find",
     "summon": "Global Summon",
     "stop": "Stop",
     "reserved": {
@@ -863,6 +863,7 @@
     "downloadedBytes": "Downloaded %{received} MB",
     "downloadFailedTitle": "Download Failed",
     "downloadFailedDesc": "Suco %{version} could not finish downloading.",
+    "downloadMissing": "Download Suco %{version} again to install it.",
     "downloadedTitle": "Suco %{version} Downloaded",
     "installAndRestart": "Restart to Install",
     "installFailed": "Installation failed",
@@ -918,6 +919,40 @@
     "heartbeatTimeout": "Background host did not respond for %{seconds}s"
   },
   "quota": {
+    "card": {
+      "cards": {
+        "one": "%{count} reset",
+        "other": "%{count} resets"
+      },
+      "expires": "Expires %{at}",
+      "noExpiry": "Expiration date unavailable",
+      "noDetails": "Reset details are unavailable. Refresh usage.",
+      "remaining": "%{duration} left",
+      "daysLeft": "%{days}d %{hours}h",
+      "hoursLeft": "%{hours}h %{mins}m",
+      "minsLeft": "%{mins}m",
+      "localOnly": "Connect to Codex on this Mac to use a reset.",
+      "conditions": "Available below 80% remaining, or below 100%\nin the last 48 hours before expiry.",
+      "full": "Your allowance is full.",
+      "expired": "This reset expired. Refresh usage.",
+      "useHint": "Click to review this reset.",
+      "unavailable": "Refresh usage and try again.",
+      "busy": "Using reset…",
+      "confirmTitle": "Use one Codex reset?",
+      "confirmDetail": "%{expiry}. Covered allowances will return to 100%. The next scheduled reset may change.",
+      "afterUse": {
+        "one": "You’ll have %{count} reset left.",
+        "other": "You’ll have %{count} resets left."
+      },
+      "confirm": "Use reset",
+      "changed": "The reset or eligibility changed. Check your usage again.",
+      "reset": "Codex allowance reset.",
+      "nothingToReset": "No allowance qualifies for a reset.",
+      "noCredit": "No resets available.",
+      "alreadyRedeemed": "This reset has already been used.",
+      "stale": "Usage couldn’t be updated. Refresh manually.",
+      "failed": "Couldn’t confirm the result. Refresh usage. %{error}"
+    },
     "label": "Quota",
     "labelWithMin": "Quota: lowest remaining %{percent}%",
     "loadingLabel": "Loading quota",
@@ -1607,6 +1642,8 @@
     "binaryCannotDisplay": "Binary file; preview unavailable",
     "diffTooLargeEditor": "Diff is too large to display here; open it in your editor",
     "noChangesInFile": "No changes in this file",
+    "findInDiff": "Find in Diff",
+    "jumpToNote": "Go to Line Note",
     "diffTruncated": "Diff is too large; showing the beginning only",
     "addNote": "Add Note",
     "editNote": "Edit Note",
@@ -2221,6 +2258,7 @@
     "loadOlder": "Load earlier messages"
   },
   "message": {
+    "copyCode": "Copy Code",
     "copyLink": "Copy Link",
     "copy": "Copy",
     "cannotLocateWorkspace": "Unable to locate the workspace for this file",
