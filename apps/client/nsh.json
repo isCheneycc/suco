@@ -1,8 +1,8 @@
 {
   "name": "Suco",
   "id": "dev.suco.app",
-  "version": "0.3.10",
-  "build": 16,
+  "version": "0.4.0",
+  "build": 17,
   "nsh": "=0.11.0",
   "updater": {
     "github": "isCheneycc/suco",
