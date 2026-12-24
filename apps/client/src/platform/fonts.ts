@@ -47,6 +47,7 @@ const SYSTEM_SANS_FONT = "font-[family-name:sans-serif]";
 const themeFonts = computed(() => extractThemeTypography(customTheme().theme));
 const textStyle = (role: TextRole) => themedTextStyle(role, typography(), themeFonts());
 const uiStyle = computed(() => textStyle("ui"));
+export const replyStyle = computed(() => textStyle("reply"));
 export const codeStyle = computed(() => codeMetrics(typography(), themeFonts()));
 
 /** Apply at the window and each detached popup. Leave the family unset for the native system font. */

@@ -438,12 +438,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
   const viewerStateKey = computed(() => surfaceStateKey(props.ownerId, id(), JSON.stringify([threadId(), path()])));
   const treeKey = () => `${threadId()}\0${props.thread.workspaceId}`;
   const content = () => (
-    <View
-      class="min-w-0 flex-1"
-      onLayout={({ bounds }) => {
-        if (bounds.size.height > 0) height.set(bounds.size.height);
-      }}
-    >
+    <View class="min-w-0 flex-1">
       <If when={change.error()}>
         {(e) => (
           <Hint
@@ -507,6 +502,7 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
                   threadId={threadId()}
                   stateKey={viewerStateKey()}
                   line={line()}
+                  lineRequestId={line() ? props.tab.lineRequestId : undefined}
                   truncated={data().truncated}
                   pin={pin}
                 />
@@ -517,11 +513,17 @@ function FileArea(props: { thread: Thread; ownerId: string; tab: Tab; resource: 
       >
         {(file) => (
           <>
-            <Scroll class="flex-1" contentClass="p-2">
+            <Scroll
+              class="flex-1"
+              contentClass="p-2"
+              onLayout={({ bounds }) => {
+                if (bounds.size.height > 0) height.set(bounds.size.height);
+              }}
+            >
               <PatchView
                 thread={props.thread}
                 file={file()}
-                maxHeight={Math.max(180, height() - 50)}
+                maxHeight={Math.max(120, height() - 52)}
                 onAnnotate={pin}
               />
             </Scroll>

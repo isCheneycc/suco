@@ -25,7 +25,16 @@ import { onMcpLogin, orchestration, orchestrationSync } from "../stores/host.ts"
 import { scheduleConversationPrune } from "../stores/conversations.ts";
 import { connection } from "../services/host.ts";
 import { showToast } from "../stores/toast.ts";
-import { drawers, layout, mainView, openHome, SIDE_PANEL, SIDEBAR, updateLayout } from "../stores/ui.ts";
+import {
+  drawers,
+  layout,
+  mainView,
+  openHome,
+  SIDE_PANEL,
+  SIDEBAR,
+  updateLayout,
+  updateSessionLayout,
+} from "../stores/ui.ts";
 import { WorkbenchPanel } from "../features/workbench/WorkbenchPanel.tsx";
 import { visibleConversation } from "../stores/workbenchState.ts";
 import { MAIN_MIN } from "../stores/workbenchLayout.ts";
@@ -293,7 +302,7 @@ export function AppShell() {
                         visible={keptRightDocked()}
                         onResize={({ size }) => {
                           if (!sessionShown() || sideFills() || !rightDocked()) return;
-                          updateLayout({ rightWidth: size });
+                          updateSessionLayout(thread().id, { rightWidth: size });
                         }}
                       >
                         <If when={keptWorkbenchMounted()}>

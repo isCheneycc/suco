@@ -1,8 +1,8 @@
 // Unified serializable per-tab surface state store for workbench views that unmount immediately when hidden
-// (PDF page/zoom, image zoom scale, Markdown scroll offset, HTML sandbox mode, and runtime-resolved viewer kind).
+// (PDF page/zoom, image zoom scale, Markdown scroll offset, source line and folds, HTML sandbox mode, and runtime-resolved viewer kind).
 // Replaces both `workbenchMediaState.ts` and the separate `markdownScrollOffsets` Map in `FileViewers.tsx`,
 // and registers with `MemoryGovernor` so tab closes, thread deletions, resets, clears, and pressure trims clean up
-// every entry automatically. Stores ONLY plain numbers/strings — never WebView, Image, Blob URL, or grants.
+// every entry automatically. Stores ONLY serializable view data — never WebView, Image, Blob URL, or grants.
 // Pure TS (no NSH imports) so `node:test` covers every persistence, eviction, and cleanup invariant directly.
 import { registerManagedCache } from "./memoryGovernor.ts";
 import { surfaceStateKindKeyPart, type Tab, type WorkbenchResolvedKind } from "./surfaceSpecs.ts";
@@ -13,12 +13,25 @@ export interface PdfReadingPosition {
   readonly zoom: number;
 }
 
+export interface SourceReadingPosition {
+  readonly topLine: number;
+  readonly folds: readonly { startLine: number; endLine: number }[];
+  readonly handledLineRequestId?: number;
+}
+
+export function sourceReadingTarget(saved: SourceReadingPosition | undefined, requestId: number | undefined) {
+  return requestId !== undefined && requestId !== saved?.handledLineRequestId
+    ? ({ kind: "link", requestId } as const)
+    : ({ kind: "restore", topLine: saved?.topLine ?? 0 } as const);
+}
+
 export type HtmlViewMode = "preview" | "source";
 
 export interface WorkbenchSurfaceState {
   readonly pdf?: PdfReadingPosition;
   readonly imageScale?: number;
   readonly markdownScrollY?: number;
+  readonly source?: SourceReadingPosition;
   readonly htmlMode?: HtmlViewMode;
 }
 
@@ -59,6 +72,7 @@ export interface WorkbenchSurfaceStore {
   savePdfPosition(key: string, pdf: PdfReadingPosition): void;
   saveImageScale(key: string, imageScale: number): void;
   saveMarkdownScrollY(key: string, y: number): void;
+  saveSourcePosition(key: string, source: SourceReadingPosition): void;
   saveHtmlMode(key: string, mode: HtmlViewMode): void;
   reportTabKind(ownerId: string, tab: Tab, kind: WorkbenchResolvedKind): void;
   getTabKind(ownerId: string, tab: Tab): WorkbenchResolvedKind | undefined;
@@ -132,6 +146,11 @@ export function createWorkbenchSurfaceStore(options: WorkbenchSurfaceStoreOption
       touchState(key, { ...states.get(key), markdownScrollY: Math.max(0, y) });
     },
 
+    saveSourcePosition(key, source) {
+      if (!Number.isInteger(source.topLine) || source.topLine < 0) return;
+      touchState(key, { ...states.get(key), source });
+    },
+
     saveHtmlMode(key, htmlMode) {
       touchState(key, { ...states.get(key), htmlMode });
     },
@@ -184,7 +203,9 @@ export function createWorkbenchSurfaceStore(options: WorkbenchSurfaceStoreOption
     },
 
     estimatedBytes() {
-      return states.size * 128 + resolvedKinds.size * 64;
+      let bytes = states.size * 128 + resolvedKinds.size * 64;
+      for (const state of states.values()) bytes += (state.source?.folds.length ?? 0) * 32;
+      return bytes;
     },
 
     clear() {
@@ -218,6 +239,8 @@ export const savePdfReadingPosition = (key: string, pdf: PdfReadingPosition): vo
 export const saveImageZoomScale = (key: string, imageScale: number): void =>
   defaultStore.saveImageScale(key, imageScale);
 export const saveMarkdownScrollY = (key: string, y: number): void => defaultStore.saveMarkdownScrollY(key, y);
+export const saveSourcePosition = (key: string, source: SourceReadingPosition): void =>
+  defaultStore.saveSourcePosition(key, source);
 export const saveHtmlViewMode = (key: string, mode: HtmlViewMode): void => defaultStore.saveHtmlMode(key, mode);
 export const reportWorkbenchTabKind = (ownerId: string, tab: Tab, kind: WorkbenchResolvedKind): void =>
   defaultStore.reportTabKind(ownerId, tab, kind);

@@ -7,7 +7,7 @@ import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode } from "n
 import type { PrecompiledUiEntry, ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
-import { codeFont, codeText, readingFont } from "../../platform/fonts.ts";
+import { codeFont, codeText, readingFont, replyStyle } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { connection } from "../../services/host.ts";
@@ -18,6 +18,9 @@ import {
   FILE_REF_NODE,
   type FileCategory,
   formatFileTargetPath,
+  INLINE_REF_BUBBLE_MAX_WIDTH,
+  INLINE_REF_MAX_WIDTH,
+  WEB_ICON_NODE,
 } from "../../stores/fileLinks.ts";
 import { providers } from "../../stores/host.ts";
 import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts";
@@ -27,6 +30,7 @@ import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
+import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 
 /** Internal custom-node attribute stamped by `documentCache` with the 0-based occurrence index per extension. */
@@ -46,8 +50,10 @@ export interface MarkdownNodeContext {
   readonly stateThreadId?: () => string | undefined;
   readonly owner: () => string | undefined;
   readonly inCard?: () => boolean;
-  /** Compact bordered chip styling used inside user message bubbles. */
+  /** Compact inline styling used inside user message bubbles. */
   readonly inBubble?: boolean;
+  /** Reactive width ceiling (pt) for inline `file-ref` / `asset-chip` attachments. */
+  readonly inlineMaxWidth?: () => number;
   /** Reactive streaming state of the owning reply (M4). */
   readonly streaming?: () => boolean;
   /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, requiring anonymous read-only UI rendering (M3-R2). */
@@ -98,6 +104,7 @@ function FileRefNodeView(props: {
   folder: () => string | null;
   threadId: () => string | undefined;
   inBubble?: boolean;
+  maxWidth?: () => number;
 }) {
   const active = contentVisible();
   let mounted = true;
@@ -110,13 +117,12 @@ function FileRefNodeView(props: {
   const category = (
     attrs.category && Object.hasOwn(FILE_CATEGORY_META, attrs.category) ? attrs.category : "file"
   ) as FileCategory;
-  const meta = FILE_CATEGORY_META[category];
   const base = attrs.base ?? props.node.text ?? path;
   const lineSuffix = attrs.lineSuffix ?? "";
-  const mono = attrs.mono === "1";
   const rawUrl = attrs.rawUrl;
   const displayLabel = `${base}${lineSuffix}`;
   const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
+  const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const open = (event?: PressEvent, pinned = false) => {
     if (rawUrl && isImageUrl(rawUrl) && previewable(rawUrl)) {
       openPreview([{ src: rawUrl, name: fileNameOf(rawUrl) }], 0);
@@ -146,12 +152,8 @@ function FileRefNodeView(props: {
       copyText={displayLabel}
       accessibilityLabel={copyPath}
       tooltip={copyPath ? <TooltipText text={copyPath} /> : undefined}
-      class={
-        props.inBubble
-          ? "group h-[21px] max-w-[240px] min-w-0 cursor-pointer flex-row items-center gap-1 rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
-          : "group cursor-pointer flex-row items-center px-[2px]"
-      }
-      style={props.inBubble ? { verticalAlign: "middle", translate: [0, -1.5] } : undefined}
+      class={inlineFileClass}
+      style={{ maxWidth: widthCap() }}
       onMouseUp={(e) => {
         if (e.button === "left" && e.modifiers.shift) open(undefined, true);
       }}
@@ -162,24 +164,7 @@ function FileRefNodeView(props: {
         void openContextMenu({ x: e.pagePosition.x, y: e.pagePosition.y });
       }}
     >
-      <Icon
-        name={meta.icon}
-        size={12}
-        class={`${meta.color} align-middle ${props.inBubble ? "shrink-0" : "mr-[3px]"}`}
-      />
-      <Text
-        style={{ userSelect: "none" }}
-        class={`cursor-pointer ${
-          props.inBubble
-            ? `line-clamp-1 min-w-0 shrink text-foreground ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-            : `text-file group-hover:text-file-hover ${mono ? `${codeFont()} ${codeText()}` : readingFont()}`
-        }`}
-      >
-        {base}
-        <If when={lineSuffix !== ""}>
-          <Text class="tabular-nums opacity-65">{lineSuffix}</Text>
-        </If>
-      </Text>
+      <InlineFileLabel label={displayLabel} path={path} category={category} maxWidth={widthCap()} />
     </View>
   );
 }
@@ -356,8 +341,20 @@ export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownN
 }
 
 // Built-in core custom node registrations (all read live accessors so `<TextView>` reuse never leaks stale context).
+registerMarkdownCustomNode(WEB_ICON_NODE, () => (
+  <View class="pointer-events-none pr-[3px]" style={{ verticalAlign: "middle", translate: [0, -1.5] }} copyText="">
+    <Icon name="globe" size={replyStyle().size >= 16 ? 16 : 14} class="text-link" />
+  </View>
+));
+
 registerMarkdownCustomNode(FILE_REF_NODE, (node, ctx) => (
-  <FileRefNodeView node={node} folder={ctx.folder} threadId={ctx.threadId} inBubble={ctx.inBubble} />
+  <FileRefNodeView
+    node={node}
+    folder={ctx.folder}
+    threadId={ctx.threadId}
+    inBubble={ctx.inBubble}
+    maxWidth={ctx.inlineMaxWidth}
+  />
 ));
 
 registerMarkdownCustomNode(ASSET_CARD_NODE, (node, ctx) => {
@@ -386,6 +383,7 @@ registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
       label={node.text}
       chip
       inBubble={ctx.inBubble}
+      maxWidth={ctx.inlineMaxWidth}
       context={getContext()}
       external={openExternal}
     />

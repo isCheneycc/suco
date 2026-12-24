@@ -7,7 +7,6 @@ export {
   initMarkdownPrefetch,
 } from "./documentCache.ts";
 export {
-  CODE_ACTIONS,
   CodeBlock,
   fileNameOf,
   Markdown,

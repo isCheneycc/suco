@@ -304,6 +304,10 @@ test("semantic link, file, caution, and hover tokens have readable contrast, sur
     const selectedMenuBg = compositeOver(vars.foreground, 0.1, vars.popover);
     assert.ok(contrast(vars.link, vars.background) >= 4.5, `${scheme} link vs background`);
     assert.ok(contrast(vars["link-hover"], vars.background) >= 4.5, `${scheme} link-hover vs background`);
+    for (const token of ["file-code", "file-doc", "file-folder", "file-config", "file-media"] as const) {
+      assert.ok(contrast(vars[token], vars.background) >= 4.5, `${scheme} ${token} vs background`);
+      assert.ok(contrast(vars[token], vars.secondary) >= 4.5, `${scheme} ${token} vs message bubble`);
+    }
     assert.ok(contrast(vars.file, vars.background) >= 4.5, `${scheme} file vs background`);
     assert.ok(contrast(vars["file-hover"], vars.background) >= 4.5, `${scheme} file-hover vs background`);
     assert.ok(contrast(vars.caution, vars.background) >= 4.5, `${scheme} caution vs background`);

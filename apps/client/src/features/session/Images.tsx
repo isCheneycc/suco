@@ -55,13 +55,17 @@ import {
 import { connection, describeFailure } from "../../services/host.ts";
 import { deferredError } from "../../stores/errors.ts";
 import {
+  constrainPreviewZoom,
   estimatedPreviewRoom,
+  FIT_ZOOM,
   inlineImageSize,
   matchesPreviewRoom,
   type PreviewDrawn,
   previewDrawnSize,
+  previewWheelFactor,
   type Size,
   thumbImageSize,
+  zoomPreviewAt,
 } from "./imagePreviewLayout.ts";
 import { t } from "../../platform/i18n.ts";
 
@@ -708,7 +712,7 @@ export function ImagePreview() {
               onOpenChange={({ open: stays }) => {
                 if (!stays) closePreview();
               }}
-              backdropStyle={{ backgroundColor: "rgba(12, 12, 12, 0.92)" }}
+              backdropStyle={{ backgroundColor: "rgba(12, 12, 12, 0.7)" }}
               class={`h-full w-full ${uiFont()}`}
             >
               <PreviewBody
@@ -796,6 +800,11 @@ function PreviewBody(props: {
     if (!open && untracked(infoOpen)) infoClosedAt = Date.now();
     infoOpen.set(open);
   };
+  const pressBackdrop = () => {
+    // The popover can close before the same click reaches the backdrop. Only dismiss one layer per click.
+    if (infoOpen()) setInfoOpen(false);
+    else if (Date.now() - infoClosedAt >= 200) closePreview();
+  };
   dismissOnNewModal(infoOpen, () => setInfoOpen(false));
   const infoOrigin = popupOriginFor("top", "start", infoOpen);
   // The window's own Escape (the composer stops a turn with it) must not get past the preview: it closes the info
@@ -824,21 +833,7 @@ function PreviewBody(props: {
     <View class="relative h-full w-full">
       {/* Clicking any empty dark backdrop area around the picture and controls closes the preview (or closes the
           info popover first if open). */}
-      <View
-        class="absolute inset-0"
-        focusable={false}
-        accessibilityElementsHidden
-        onPress={() => {
-          if (infoOpen()) {
-            setInfoOpen(false);
-            return;
-          }
-          // Clicking outside the open info popover closes it via `onOpenChange` before the same press lands on the
-          // backdrop: let that first click dismiss only the popover, not the whole preview.
-          if (Date.now() - infoClosedAt < 200) return;
-          closePreview();
-        }}
-      />
+      <View class="absolute inset-0" focusable={false} accessibilityElementsHidden onPress={pressBackdrop} />
       {/* The window's controls stay over the preview at its top left: only the actions, at the right. */}
       <View
         class="min-h-[52px] flex-row items-center justify-end gap-3 pr-3 pt-2.5"
@@ -897,6 +892,8 @@ function PreviewBody(props: {
                 src={url()}
                 image={current()}
                 drawn={drawn()}
+                room={room()}
+                onBackdropPress={pressBackdrop}
                 flightKey={flightKey()}
                 settled={settled()}
                 onMeasured={recordLocalSize}
@@ -981,6 +978,8 @@ function PreviewPicture(props: {
   src: string | null;
   image: PreviewImage;
   drawn: PreviewDrawn | null;
+  room: Size | null;
+  onBackdropPress: () => void;
   flightKey: string | null;
   settled: boolean;
   onMeasured: (key: string, size: Size) => void;
@@ -1006,42 +1005,107 @@ function PreviewPicture(props: {
   return (
     <Each of={[props.src]} key={(src) => src}>
       {(src) => {
-        const shown = signal(false);
         const currentSrc = untracked(src);
         cleanup(() => {
           if (currentSrc !== null && untracked(shownSrc) === currentSrc) shownSrc.set(null);
         });
+        const zoom = signal(FIT_ZOOM);
+        const animate = signal(false);
+        const dragging = signal(false);
+        const view = computed(() =>
+          props.drawn && props.room ? constrainPreviewZoom(zoom(), props.drawn, props.room) : FIT_ZOOM,
+        );
+        const magnify = (factor: number, pointer: { x: number; y: number }) => {
+          if (!loaded() || !props.drawn || !props.room || factor === 1) return;
+          animate.set(false);
+          zoom.set(zoomPreviewAt(view(), view().scale * factor, pointer, props.drawn, props.room));
+        };
+        let start = { x: 0, y: 0 };
+        let moved = false;
         return (
-          <View class="items-center justify-center" onPress={() => {}}>
-            <If when={src()}>
-              {(url) => (
-                <Image
-                  src={url()}
-                  fadeDuration={0}
-                  sharedElement={sharedKey()}
-                  sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
-                  accessibilityLabel={nameOf(props.image)}
-                  onLoad={({ size }) => {
-                    if (!valid()) return;
-                    const k = untracked(key);
-                    props.onMeasured(k, size);
-                    rememberSize(k, size);
-                    shown.set(true);
-                    shownSrc.set(url());
-                  }}
-                  onError={({ message }) => {
-                    if (valid()) props.onImageError(url(), message);
-                  }}
-                  class={shown() ? `${RADIUS.lg} bg-white` : ""}
-                  style={{
-                    width: props.drawn?.width ?? 1,
-                    height: props.drawn?.height ?? 1,
-                    opacity: props.settled ? 1 : 0,
-                    objectFit: props.drawn?.fit ?? "contain",
-                  }}
-                />
-              )}
-            </If>
+          <View
+            class="h-full w-full items-center justify-center overflow-hidden"
+            style={{ pointerEvents: "box-none" }}
+            onPinch={({ delta, position }) => magnify(1 + delta, position)}
+            onWheel={({ delta, deltaMode, position }) => magnify(previewWheelFactor(delta.y, deltaMode), position)}
+          >
+            {/* Keep receiving wheel and pinch events here even when the image shrinks away from the pointer. */}
+            <View
+              class="absolute inset-0"
+              focusable={false}
+              accessibilityElementsHidden
+              onPress={props.onBackdropPress}
+            />
+            <View
+              role="imagebutton"
+              accessibilityLabel={nameOf(props.image)}
+              accessibilityValue={{ text: `${Math.round(view().scale * 100)}%` }}
+              accessibilityHint={view().scale > 1 ? t("workbench.fitWindow") : t("workbench.zoomIn")}
+              class={`shrink-0 items-center justify-center ${animate() ? "transition-transform duration-150 ease-out-strong motion-reduce:transition-none" : ""}`}
+              style={{
+                translate: [view().x, view().y],
+                scale: view().scale,
+                cursor: dragging() ? "grabbing" : view().scale > 1 ? "zoom-out" : "zoom-in",
+              }}
+              onTouchStart={({ pageX, pageY }) => {
+                start = { x: pageX - view().x, y: pageY - view().y };
+                moved = false;
+              }}
+              onTouchMove={({ pageX, pageY }) => {
+                if (!props.drawn || !props.room || view().scale <= 1) return;
+                const x = pageX - start.x;
+                const y = pageY - start.y;
+                if (!moved && Math.hypot(x - view().x, y - view().y) < 4) return;
+                moved = true;
+                dragging.set(true);
+                animate.set(false);
+                zoom.set(constrainPreviewZoom({ scale: view().scale, x, y }, props.drawn, props.room));
+              }}
+              onTouchEnd={() => dragging.set(false)}
+              onTouchCancel={() => dragging.set(false)}
+              onPress={({ position, clickCount }) => {
+                if (!loaded() || !props.drawn || !props.room || (clickCount && moved)) return;
+                animate.set(true);
+                if (view().scale > 1) {
+                  zoom.set(FIT_ZOOM);
+                  return;
+                }
+                // A press is local to the untransformed image. At or below fit it is centered.
+                const pointer = {
+                  x: props.room.width / 2 + (clickCount ? position.x - props.drawn.width / 2 : 0) * view().scale,
+                  y: props.room.height / 2 + (clickCount ? position.y - props.drawn.height / 2 : 0) * view().scale,
+                };
+                zoom.set(zoomPreviewAt(view(), 2, pointer, props.drawn, props.room));
+              }}
+            >
+              <If when={src()}>
+                {(url) => (
+                  <Image
+                    src={url()}
+                    fadeDuration={0}
+                    sharedElement={sharedKey()}
+                    sharedTransition={sharedKey() ? SHARED_IMAGE_TRANSITION : undefined}
+                    accessible={false}
+                    onLoad={({ size }) => {
+                      if (!valid()) return;
+                      const k = untracked(key);
+                      props.onMeasured(k, size);
+                      rememberSize(k, size);
+                      shownSrc.set(url());
+                    }}
+                    onError={({ message }) => {
+                      if (valid()) props.onImageError(url(), message);
+                    }}
+                    style={{
+                      width: props.drawn?.width ?? 1,
+                      height: props.drawn?.height ?? 1,
+                      opacity: props.settled ? 1 : 0,
+                      objectFit: props.drawn?.fit ?? "contain",
+                    }}
+                  />
+                )}
+              </If>
+            </View>
             <If when={showLoading() && waiting()}>
               <View class="absolute inset-0 items-center justify-center">
                 <Text class={`${uiText("sm")} text-white/60`}>{t("images.loading")}</Text>

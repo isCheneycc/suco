@@ -4,7 +4,7 @@ import { addProtectedConversations, scheduleConversationPrune } from "./conversa
 import { deviceCache } from "./host.ts";
 import { notifyTabClosed } from "./memoryGovernor.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
-import { layout, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
+import { layoutForSession, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
 import {
   activeTab,
   conversationId,
@@ -61,16 +61,13 @@ export const shownTabOf = (id: string | null) => {
 };
 export const workbench = computed(() => workbenchOf(ownerId()));
 export const shownTab = computed(() => shownTabOf(ownerId()));
-export const panel = computed(() => {
-  const l = layout();
-  return workbenchLayout(
-    workbench(),
-    windowSize().width,
-    l.sidebarOpen && windowSize().width >= SIDEBAR_DRAWER_BELOW ? l.sidebarWidth : 0,
-    l.rightOpen,
-    l.rightWidth,
-  );
-});
+function panelFor(owner: string | null, stack: Workbench | null) {
+  const l = layoutForSession(owner);
+  const w = windowSize().width;
+  const sidebarW = l.sidebarOpen && w >= SIDEBAR_DRAWER_BELOW ? l.sidebarWidth : 0;
+  return workbenchLayout(stack, w, sidebarW, l.rightOpen, l.rightWidth);
+}
+export const panel = computed(() => panelFor(ownerId(), workbench()));
 
 export const visibleConversation = computed(() => {
   const tab = shownTab();
@@ -145,14 +142,11 @@ addProtectedConversations(() => {
 }, "active");
 
 export function sameWorkbenchFrame(targetThreadId: string): boolean {
-  const l = untracked(layout);
-  const w = untracked(windowSize).width;
-  const sidebarW = l.sidebarOpen && w >= SIDEBAR_DRAWER_BELOW ? l.sidebarWidth : 0;
   const current = untracked(panel);
-  const targetStack = untracked(stacks).get(targetThreadId) ?? null;
-  const target = workbenchLayout(targetStack, w, sidebarW, l.rightOpen, l.rightWidth);
+  const target = untracked(() => panelFor(targetThreadId, workbenchOf(targetThreadId)));
   return (
     current.docked === target.docked &&
+    (!current.docked || current.maximized || current.width === target.width) &&
     current.maximized === target.maximized &&
     current.expanded === target.expanded &&
     current.dockedOverview === target.dockedOverview

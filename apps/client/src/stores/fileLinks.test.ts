@@ -9,9 +9,13 @@ import {
   FILE_CATEGORY_META,
   FILE_LINK_SCHEME,
   FILE_REF_NODE,
+  WEB_ICON_NODE,
   fileCategory,
   fileFormatLabel,
   formatFileTargetPath,
+  INLINE_REF_BUBBLE_MAX_WIDTH,
+  INLINE_REF_MAX_WIDTH,
+  inlineRefMaxWidth,
   isExternalWebUrl,
   isPathLikeLabel,
   linkFilePaths,
@@ -19,8 +23,10 @@ import {
   type MarkdownDocument,
   markdownSummary,
   resourceMetaPath,
+  shouldMiddleTruncateFileLabel,
   splitLineSuffix,
   transformDocument,
+  truncateInlineFileLabel,
 } from "./fileLinks.ts";
 
 test("what reads as a file: folders, known extensions, lines", () => {
@@ -315,6 +321,7 @@ describe("transformDocument AST rewriting", () => {
       type: "link",
       url: "https://example.com/docs",
       content: [
+        { type: "custom", name: WEB_ICON_NODE, text: "" },
         { type: "text", text: "Docs " },
         { type: "code", code: "src/app.ts" },
       ],
@@ -520,7 +527,10 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     assert.equal(imgExt?.type, "link");
     if (imgExt?.type === "link") {
       assert.equal(imgExt.url, "https://example.com/logo.png");
-      assert.deepEqual(imgExt.content, [{ type: "text", text: "外图" }]);
+      assert.deepEqual(imgExt.content, [
+        { type: "custom", name: WEB_ICON_NODE, text: "" },
+        { type: "text", text: "外图" },
+      ]);
     }
     assert.equal(linkedLocal?.type, "custom");
     if (linkedLocal?.type === "custom") {
@@ -532,8 +542,94 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     assert.equal(linkedExt?.type, "link");
     if (linkedExt?.type === "link") {
       assert.equal(linkedExt.url, "https://example.com");
-      assert.deepEqual(linkedExt.content, [{ type: "text", text: "外链图" }]);
+      assert.deepEqual(linkedExt.content, [
+        { type: "custom", name: WEB_ICON_NODE, text: "" },
+        { type: "text", text: "外链图" },
+      ]);
     }
     assert.deepEqual(codeSpan, { type: "code", code: "src/app.ts:12" });
   }
+});
+
+test("inlineRefMaxWidth caps replies and bubbles and shrinks inside narrow containers", () => {
+  assert.equal(inlineRefMaxWidth(), INLINE_REF_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(0), INLINE_REF_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(712), INLINE_REF_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(432), INLINE_REF_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(252.8), 220);
+  assert.equal(inlineRefMaxWidth(140), 120);
+  assert.equal(inlineRefMaxWidth(96), 96);
+  assert.equal(inlineRefMaxWidth(undefined, true), INLINE_REF_BUBBLE_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(520, true), INLINE_REF_BUBBLE_MAX_WIDTH);
+  assert.equal(inlineRefMaxWidth(240, true), 216);
+});
+
+test("shouldMiddleTruncateFileLabel detects ASCII paths, CJK/spaced extensions, and line suffixes", () => {
+  assert.equal(shouldMiddleTruncateFileLabel("~/.loom/task-memory/projects/hash/arrival-reissue.md", true), true);
+  assert.equal(shouldMiddleTruncateFileLabel("采购到货红冲后批量重新开单方案说明.md"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("2026 Q4 Procurement Reissue Specification Report.pdf"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("archive-bundle.7z"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("docs/中文目录/设计说明"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("发布脚本说明:18"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("Makefile"), true);
+  assert.equal(shouldMiddleTruncateFileLabel("采购到货红冲后批量重新开单详细说明文档"), false);
+  assert.equal(shouldMiddleTruncateFileLabel("版本 1.2 说明"), false);
+  assert.equal(shouldMiddleTruncateFileLabel("省略号..."), false);
+});
+
+test("truncateInlineFileLabel preserves basename, extension, and line suffix without over-truncating short names", () => {
+  // Short path fits untouched.
+  assert.equal(
+    truncateInlineFileLabel("src/app.ts", { maxWidth: 420, mono: true, fontSize: 14, lineSuffix: ":12" }),
+    "src/app.ts",
+  );
+
+  // 64-char hash path keeps head prefix + full `/arrival-reissue-20261223.md` basename.
+  const longHash =
+    "~/.loom/task-memory/projects/1d716267aef3c959877a1291e776d6130674e2bd3ff80d801791b69f32840fd6/arrival-reissue-20261223.md";
+  const compactHash = truncateInlineFileLabel(longHash, { maxWidth: 420, mono: true, fontSize: 14 });
+  assert.ok(compactHash.includes("…"));
+  assert.ok(compactHash.startsWith("~/.loom/"));
+  assert.ok(compactHash.endsWith("/arrival-reissue-20261223.md"));
+  assert.ok(compactHash.length < longHash.length);
+
+  // Source path with `:128` reserves line suffix and preserves basename.
+  const longCode =
+    "apps/agent-host/src/orchestration/long-directory-segment-for-verification/deep-nested-module/effectWorker.ts";
+  const compactCode = truncateInlineFileLabel(longCode, {
+    maxWidth: 420,
+    mono: true,
+    fontSize: 14,
+    lineSuffix: ":128",
+  });
+  assert.ok(compactCode.includes("…"));
+  assert.ok(compactCode.startsWith("apps/"));
+  assert.ok(compactCode.endsWith("/effectWorker.ts"));
+
+  // CJK filename with `.md` keeps head + tail + `.md`.
+  const cjkDoc = "采购到货红冲后批量重新开单全栈实现与多场景回归测试验收方案说明.md";
+  const compactCjk = truncateInlineFileLabel(cjkDoc, { maxWidth: 320, mono: false, fontSize: 15 });
+  assert.ok(compactCjk.includes("…"));
+  assert.ok(compactCjk.startsWith("采购"));
+  assert.ok(compactCjk.endsWith(".md"));
+
+  // Spaced English PDF keeps head + tail + `.pdf`.
+  const pdfDoc = "2026 Q4 Procurement Reissue Full Reconciliation Specification Report.pdf";
+  const compactPdf = truncateInlineFileLabel(pdfDoc, { maxWidth: 320, mono: false, fontSize: 15 });
+  assert.ok(compactPdf.includes("…"));
+  assert.ok(compactPdf.startsWith("2026"));
+  assert.ok(compactPdf.endsWith(".pdf"));
+
+  // Natural-language prose anchor without extension truncates at the end.
+  const prose = "采购到货红冲后批量重新开单全栈实现与多场景回归测试验收详细说明文档";
+  const compactProse = truncateInlineFileLabel(prose, { maxWidth: 280, mono: false, fontSize: 15 });
+  assert.ok(compactProse.endsWith("…"));
+  assert.ok(compactProse.startsWith("采购到货"));
+});
+
+test("inline source and test filenames stay distinguishable with a line suffix", () => {
+  const options = { maxWidth: 180, mono: false, fontSize: 15, lineSuffix: ":214" };
+  const name = "ConversationReadingPositionController";
+  assert.match(truncateInlineFileLabel(name + ".test.ts", options), /^Con.*….*\.test\.ts$/);
+  assert.match(truncateInlineFileLabel(name + ".ts", options), /^Con.*….*ler\.ts$/);
 });

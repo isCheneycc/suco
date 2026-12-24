@@ -12,7 +12,7 @@ import { connection } from "../../services/host.ts";
 import { deviceCache } from "../../stores/host.ts";
 import { createClientAssets } from "../../stores/assets.ts";
 import { t } from "../../platform/i18n.ts";
-import { readingFont, uiText } from "../../platform/fonts.ts";
+import { codeFont, codeStyle, codeText, readingFont, replyStyle, uiText } from "../../platform/fonts.ts";
 import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
 import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
@@ -24,10 +24,15 @@ import {
   fileCategory,
   fileFormatLabel,
   formatFileTargetPath,
+  INLINE_REF_BUBBLE_MAX_WIDTH,
+  INLINE_REF_MAX_WIDTH,
+  isPathLikeLabel,
   linkTarget,
   resourceMetaPath,
+  truncateInlineFileLabel,
 } from "../../stores/fileLinks.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
+import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
 
 const assets = createClientAssets((params) => connection.request("assets.resolve", params));
@@ -56,11 +61,23 @@ function UnavailableAsset(props: {
   chip?: boolean;
   image?: boolean;
   inBubble?: boolean;
+  maxWidth?: () => number;
 }) {
   const reasonText = () => t(`resources.reasons.${props.reason}`);
   const title = () => props.label.trim();
   const hasDistinctTitle = () => title() !== "" && title() !== reasonText();
   const tooltipText = () => (hasDistinctTitle() ? `${title()} · ${reasonText()}` : reasonText());
+  const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
+  const rawChipText = () => title() || reasonText();
+  const chipMono = () => isPathLikeLabel(rawChipText(), false);
+  const chipSize = () => (chipMono() ? codeStyle().size : Math.max(12, replyStyle().size - 1));
+  const chipLeading = () => Math.max(20, Math.round(chipSize() * 1.35));
+  const shownChipText = () =>
+    truncateInlineFileLabel(rawChipText(), {
+      maxWidth: widthCap(),
+      mono: chipMono(),
+      fontSize: chipSize(),
+    });
   return (
     <If
       when={props.chip}
@@ -108,19 +125,24 @@ function UnavailableAsset(props: {
       }
     >
       <View
-        tooltip={<TooltipText text={reasonText()} />}
-        class={
-          props.inBubble
-            ? "h-[21px] max-w-[240px] min-w-0 flex-row items-center gap-1 rounded-sm border border-border/75 bg-background/50 px-[6px]"
-            : "flex-row items-center gap-1 px-[2px]"
-        }
+        tooltip={<TooltipText text={tooltipText()} />}
+        style={{ maxWidth: widthCap() }}
+        class="group min-w-0 flex-row items-center gap-1 rounded-sm px-[3px] hover:bg-warning/10"
       >
-        <Icon name="warning" size={12} class="shrink-0 text-faint" />
+        <Icon name="warning" size={12} class="shrink-0 text-warning" />
         <Text
-          style={{ userSelect: "none" }}
-          class={`line-clamp-1 min-w-0 shrink text-muted-foreground ${readingFont()}`}
+          style={{
+            userSelect: "none",
+            lineHeight: chipLeading(),
+            textDecorationLine: "underline",
+            textDecorationStyle: "dotted",
+            textUnderlineOffset: 3,
+          }}
+          class={`line-clamp-1 min-w-0 shrink text-warning decoration-warning/65 ${
+            chipMono() ? `${codeFont()} ${codeText()}` : `${readingFont()} text-[${chipSize()}px]`
+          }`}
         >
-          {title() || reasonText()}
+          {shownChipText()}
         </Text>
       </View>
     </If>
@@ -134,8 +156,10 @@ export function MarkdownAsset(props: {
   chip?: boolean;
   /** True when rendered for Markdown image syntax (`![alt](src)`), sizing the resolving skeleton to match. */
   image?: boolean;
-  /** True when rendered as a compact inline chip inside a user message bubble. */
+  /** True when rendered inside a user message bubble. */
   inBubble?: boolean;
+  /** Reactive width ceiling (pt) for inline chips (`props.chip`). */
+  maxWidth?: () => number;
   external: (url: string) => void;
 }) {
   const result = signal<ResolvedAssetItem | null>(null);
@@ -234,6 +258,7 @@ export function MarkdownAsset(props: {
     }
     return { list, index };
   };
+  const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const chipCopy = () => (props.chip ? (props.label ?? "") : undefined);
   const outsideFallbackKey = () => {
     const tid = resolveThread();
@@ -341,11 +366,7 @@ export function MarkdownAsset(props: {
                   else={
                     <View
                       copyText={chipCopy()}
-                      style={{
-                        userSelect: "none",
-                        verticalAlign: props.chip ? "middle" : undefined,
-                        translate: props.chip && props.inBubble ? [0, -1.5] : undefined,
-                      }}
+                      style={{ userSelect: "none" }}
                       onContextMenu={(e) => {
                         const target = fallbackLocalTarget();
                         if (!target) return;
@@ -375,6 +396,7 @@ export function MarkdownAsset(props: {
                         chip={props.chip}
                         image={props.image}
                         inBubble={props.inBubble}
+                        maxWidth={props.maxWidth}
                       />
                     </View>
                   }
@@ -382,7 +404,8 @@ export function MarkdownAsset(props: {
                   {(target) => {
                     const display = () => props.label?.trim() || target().path.split("/").pop() || target().path;
                     const fullPath = () => formatFileTargetPath(target());
-                    const meta = () => FILE_CATEGORY_META[fileCategory(target().path)];
+                    const category = () => fileCategory(target().path);
+                    const meta = () => FILE_CATEGORY_META[category()];
                     const openTarget = () => {
                       const tid = resolveThread();
                       if (tid) void openResolvedFile(tid, target().path, { line: target().line });
@@ -400,43 +423,50 @@ export function MarkdownAsset(props: {
                       });
                     };
                     return (
-                      <View
-                        copyText={display()}
-                        tooltip={<TooltipText text={fullPath()} />}
-                        style={{
-                          userSelect: "none",
-                          verticalAlign: props.chip ? "middle" : undefined,
-                          translate: props.inBubble ? [0, -1.5] : undefined,
-                        }}
-                        onContextMenu={(e) => openMenu(e.pagePosition)}
-                        class={
-                          props.inBubble
-                            ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
-                            : props.chip
-                              ? "group flex-row items-center px-[2px]"
-                              : `group self-start flex-row items-center ${SURFACE.card} border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent`
+                      <If
+                        when={props.chip}
+                        else={
+                          <View
+                            tooltip={<TooltipText text={fullPath()} />}
+                            style={{ userSelect: "none" }}
+                            onContextMenu={(e) => openMenu(e.pagePosition)}
+                            class={`group max-w-[340px] self-start flex-row items-center ${SURFACE.card} border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent`}
+                          >
+                            <PressSurface
+                              accessibilityLabel={fullPath()}
+                              class="min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
+                              onPress={openTarget}
+                            >
+                              <Icon name={meta().icon} size={16} class={`shrink-0 ${meta().color}`} />
+                              <Text
+                                style={{ userSelect: "none" }}
+                                class={`line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-foreground`}
+                              >
+                                {display()}
+                              </Text>
+                            </PressSurface>
+                          </View>
                         }
                       >
-                        <PressSurface
+                        <View
+                          focusable
+                          role="link"
+                          copyText={display()}
                           accessibilityLabel={fullPath()}
-                          class="min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
+                          tooltip={<TooltipText text={fullPath()} />}
+                          style={{ maxWidth: widthCap() }}
                           onPress={openTarget}
+                          onContextMenu={(e) => openMenu(e.pagePosition)}
+                          class={inlineFileClass}
                         >
-                          <Icon name={meta().icon} size={props.chip ? 12 : 16} class={`shrink-0 ${meta().color}`} />
-                          <Text
-                            style={{ userSelect: "none" }}
-                            class={
-                              props.inBubble
-                                ? `line-clamp-1 min-w-0 shrink text-foreground ${readingFont()}`
-                                : props.chip
-                                  ? `line-clamp-1 min-w-0 shrink text-file group-hover:text-file-hover ${readingFont()}`
-                                  : `line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-foreground`
-                            }
-                          >
-                            {display()}
-                          </Text>
-                        </PressSurface>
-                      </View>
+                          <InlineFileLabel
+                            label={display()}
+                            path={target().path}
+                            category={category()}
+                            maxWidth={widthCap()}
+                          />
+                        </View>
+                      </If>
                     );
                   }}
                 </If>
@@ -461,7 +491,8 @@ export function MarkdownAsset(props: {
         const name = () => resourceName(value().ref);
         const title = () => props.label || name();
         const metaPath = () => resourceMetaPath(value().ref, value().filePath);
-        const meta = () => FILE_CATEGORY_META[fileCategory(metaPath(), value().mime)];
+        const category = () => fileCategory(metaPath(), value().mime);
+        const meta = () => FILE_CATEGORY_META[category()];
         const subtitle = () => {
           const fmt = fileFormatLabel(metaPath(), value().mime);
           const sz = sizeText(value().ref.size);
@@ -506,43 +537,26 @@ export function MarkdownAsset(props: {
                 }
               >
                 <View
+                  focusable
+                  role="link"
                   copyText={title()}
+                  accessibilityLabel={title()}
+                  tooltip={<TooltipText text={title()} />}
                   style={{
-                    userSelect: "none",
-                    verticalAlign: "middle",
-                    translate: props.inBubble ? [0, -1.5] : undefined,
+                    maxWidth: widthCap(),
                   }}
                   onMouseUp={(e) => {
                     if (e.button === "left" && e.modifiers.shift)
                       openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                   }}
+                  onPress={(e) => {
+                    if (!e.modifiers.shift || !e.clickCount)
+                      openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
+                  }}
                   onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
-                  class={
-                    props.inBubble
-                      ? "group h-[21px] max-w-[240px] min-w-0 flex-row items-center rounded-sm border border-border bg-background/75 px-[6px] hover:border-foreground/20 hover:bg-background"
-                      : "group flex-row items-center px-[2px]"
-                  }
+                  class={inlineFileClass}
                 >
-                  <PressSurface
-                    accessibilityLabel={title()}
-                    class="min-w-0 shrink flex-row items-center gap-1 hover:bg-transparent"
-                    onPress={(e) => {
-                      if (!e.modifiers.shift || !e.clickCount)
-                        openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
-                    }}
-                  >
-                    <Icon name={meta().icon} size={12} class={`shrink-0 ${meta().color}`} />
-                    <Text
-                      style={{ userSelect: "none" }}
-                      class={
-                        props.inBubble
-                          ? `line-clamp-1 min-w-0 shrink text-foreground ${readingFont()}`
-                          : `line-clamp-1 min-w-0 shrink text-file group-hover:text-file-hover ${readingFont()}`
-                      }
-                    >
-                      {title()}
-                    </Text>
-                  </PressSurface>
+                  <InlineFileLabel label={title()} path={metaPath()} category={category()} maxWidth={widthCap()} />
                 </View>
               </If>
             }

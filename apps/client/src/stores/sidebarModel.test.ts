@@ -1,21 +1,34 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { Project, QueueEntry, RuntimeRequestRecord, Task, Thread, ThreadGroup, Turn } from "@suco/protocol";
+import type {
+  OrchestrationEvent,
+  Project,
+  QueueEntry,
+  RuntimeRequestRecord,
+  Task,
+  Thread,
+  ThreadGroup,
+  Turn,
+} from "@suco/protocol";
 import { failureKey } from "./liveStrip.ts";
 import { thread } from "./testFixtures.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import {
+  applySidebarOrderEvent,
   archivedEntries,
   buildSidebar,
+  containerThreadIds,
   descendantsOf,
   groupKey,
   isThreadWaiting,
   NO_PROJECT_GROUP,
+  reconcileSidebarOrder,
   type SidebarOptions,
   type SidebarRow,
   topRowOf,
   tasksUnder,
 } from "./sidebarModel.ts";
+import { EMPTY_SIDEBAR_ORDER, type SidebarOrder } from "./sidebarOrder.ts";
 
 const project = (id: string, createdAt: number): Project => ({
   id,
@@ -23,6 +36,19 @@ const project = (id: string, createdAt: number): Project => ({
   defaultWorkspaceId: id,
   createdAt,
 });
+
+const makeOrderEvent = <T extends OrchestrationEvent["type"]>(
+  type: T,
+  payload: Extract<OrchestrationEvent, { type: T }>["payload"],
+): OrchestrationEvent =>
+  ({
+    sequence: 1,
+    eventId: "ev-1",
+    occurredAt: 500,
+    commandId: null,
+    type,
+    payload,
+  }) as OrchestrationEvent;
 
 type RunningSpec = string | { threadId: string; taskId?: string | null; generation?: number | null };
 
@@ -1222,5 +1248,243 @@ describe("sidebar 7-state machine, bubbling & hierarchy metadata", () => {
     const rParentIdle = threadRow(buildSidebar(sParentIdle, optsMixed), "pMixed");
     assert.equal(rParentIdle.status.kind, "failed");
     assert.deepEqual(rParentIdle.childSummary, { running: 1, failed: 1, unread: 1 });
+  });
+
+  test("applies manual order for groups, projects, and per-container threads while keeping unlisted defaults", () => {
+    const s = withGroups(
+      state(
+        [
+          thread("pin1", { projectId: "p1", pinnedAt: 100, createdAt: 100 }),
+          thread("g1-old", { projectId: "p1", groupId: "g1", createdAt: 10 }),
+          thread("g1-new", { projectId: "p1", groupId: "g1", createdAt: 20 }),
+          thread("p1-old", { projectId: "p1", createdAt: 10 }),
+          thread("p1-mid", { projectId: "p1", createdAt: 20 }),
+          thread("p1-fresh", { projectId: "p1", createdAt: 30 }),
+          thread("loose-old", { createdAt: 5 }),
+          thread("loose-new", { createdAt: 15 }),
+        ],
+        [project("p1", 1), project("p2", 2), project("p3-new", 3)],
+      ),
+      [group("g1", 1), group("g2", 2), group("g3-new", 3)],
+    );
+
+    const order = {
+      groups: ["g2", "g1"],
+      projects: ["p2", "p1"],
+      threads: {
+        [groupKey("g1")]: ["g1-old", "g1-new"],
+        p1: ["p1-old", "p1-mid"],
+        [NO_PROJECT_GROUP]: ["loose-old", "loose-new"],
+      },
+    };
+
+    const rows = buildSidebar(s, {
+      ...none,
+      collapsedGroups: new Set(["p2"]),
+      order,
+    });
+    assert.deepEqual(outline(rows), [
+      "# pinned",
+      "  pin1",
+      "## g2",
+      "  (empty group)",
+      "## g1",
+      "  g1-old [P1]",
+      "  g1-new [P1]",
+      "## g3-new",
+      "  (empty group)",
+      "# p2 (collapsed)",
+      "# p1",
+      "  p1-fresh",
+      "  p1-old",
+      "  p1-mid",
+      "# p3-new",
+      "  (empty)",
+      "# none",
+      "  loose-old",
+      "  loose-new",
+    ]);
+
+    const p1Header = rows.find((r) => r.kind === "projectHeader" && r.project.id === "p1");
+    const g1Header = rows.find((r) => r.kind === "groupHeader" && r.group.id === "g1");
+    assert.equal(p1Header?.kind === "projectHeader" ? p1Header.threadCount : -1, 3);
+    assert.equal(g1Header?.kind === "groupHeader" ? g1Header.threadCount : -1, 2);
+
+    // containerThreadIds returns complete ordered top-level ids respecting mode
+    assert.deepEqual(containerThreadIds(s, "p1", { mode: "grouped", order }), ["p1-fresh", "p1-old", "p1-mid"]);
+    assert.deepEqual(containerThreadIds(s, groupKey("g1"), { mode: "grouped", order }), ["g1-old", "g1-new"]);
+    assert.deepEqual(containerThreadIds(s, NO_PROJECT_GROUP, { mode: "grouped", order }), ["loose-old", "loose-new"]);
+    // In byProject mode, g1's p1 threads return under p1 (unlisted -> newest first at top above manual p1 order)
+    assert.deepEqual(containerThreadIds(s, "p1", { mode: "byProject", order }), [
+      "p1-fresh",
+      "g1-new",
+      "g1-old",
+      "p1-old",
+      "p1-mid",
+    ]);
+  });
+
+  test("applySidebarOrderEvent promotes returning threads to top of manually ordered containers and keeps untouched containers sparse", () => {
+    const p1 = project("p1", 1);
+    const g1 = group("g1", 1);
+    const g2 = group("g2", 2);
+
+    // 1. Untouched container stays sparse and preserves native createdAt ordering on unarchive
+    const untouchedState = state(
+      [
+        thread("a", { projectId: "p1", createdAt: 20 }),
+        thread("b", { projectId: "p1", createdAt: 10 }),
+        thread("c-old", { projectId: "p1", createdAt: 1 }),
+      ],
+      [p1],
+    );
+    const untouchedOrder = applySidebarOrderEvent(
+      EMPTY_SIDEBAR_ORDER,
+      makeOrderEvent("thread.unarchived", { threadId: "c-old", updatedAt: 500 }),
+      untouchedState,
+    );
+    assert.equal(untouchedOrder, EMPTY_SIDEBAR_ORDER);
+    assert.deepEqual(outline(buildSidebar(untouchedState, { ...none, order: untouchedOrder })), [
+      "# p1",
+      "  a",
+      "  b",
+      "  c-old",
+    ]);
+
+    // 2. Manually ordered container [b, a] + newer unlisted d: unpinning older c lands c at #1 ([c, d, b, a])
+    const afterUnpinState = state(
+      [
+        thread("a", { projectId: "p1", createdAt: 20 }),
+        thread("b", { projectId: "p1", createdAt: 10 }),
+        thread("d-new", { projectId: "p1", createdAt: 50 }),
+        thread("c-old", { projectId: "p1", createdAt: 1, pinnedAt: null }),
+      ],
+      [p1],
+    );
+    const manualOrder: SidebarOrder = { projects: [], groups: [], threads: { p1: ["b", "a"] } };
+    const afterUnpin = applySidebarOrderEvent(
+      manualOrder,
+      makeOrderEvent("thread.pinSet", { threadId: "c-old", pinnedAt: null, updatedAt: 500 }),
+      afterUnpinState,
+    );
+    assert.deepEqual(outline(buildSidebar(afterUnpinState, { ...none, order: afterUnpin })), [
+      "# p1",
+      "  c-old",
+      "  d-new",
+      "  b",
+      "  a",
+    ]);
+
+    // 3. Unarchiving an older thread into manually ordered container also places it at #1 above newer unlisted threads
+    const afterUnarchive = applySidebarOrderEvent(
+      manualOrder,
+      makeOrderEvent("thread.unarchived", { threadId: "c-old", updatedAt: 500 }),
+      afterUnpinState,
+    );
+    assert.deepEqual(outline(buildSidebar(afterUnpinState, { ...none, order: afterUnarchive })), [
+      "# p1",
+      "  c-old",
+      "  d-new",
+      "  b",
+      "  a",
+    ]);
+
+    // 4. Moving an older thread from g1 into manually ordered g2 places it at #1 in g2 and clears g1
+    const afterMoveState = withGroups(
+      state(
+        [
+          thread("g2-a", { projectId: "p1", groupId: "g2", createdAt: 20 }),
+          thread("g2-b", { projectId: "p1", groupId: "g2", createdAt: 10 }),
+          thread("g2-new", { projectId: "p1", groupId: "g2", createdAt: 50 }),
+          thread("c-moved", { projectId: "p1", groupId: "g2", createdAt: 1 }),
+          thread("g1-stay", { projectId: "p1", groupId: "g1", createdAt: 15 }),
+        ],
+        [p1],
+      ),
+      [g1, g2],
+    );
+    const groupedOrder: SidebarOrder = {
+      projects: [],
+      groups: ["g2", "g1"],
+      threads: {
+        [groupKey("g1")]: ["c-moved", "g1-stay"],
+        [groupKey("g2")]: ["g2-b", "g2-a"],
+      },
+    };
+    const afterMove = applySidebarOrderEvent(
+      groupedOrder,
+      makeOrderEvent("thread.groupChanged", { threadId: "c-moved", groupId: "g2" }),
+      afterMoveState,
+    );
+    assert.deepEqual(afterMove.threads[groupKey("g1")], ["g1-stay"]);
+    assert.deepEqual(outline(buildSidebar(afterMoveState, { ...none, order: afterMove })), [
+      "## g2",
+      "  c-moved [P1]",
+      "  g2-new [P1]",
+      "  g2-b [P1]",
+      "  g2-a [P1]",
+      "## g1",
+      "  g1-stay [P1]",
+      "# p1",
+      "  (empty)",
+    ]);
+
+    // 5. group.deleted removes group order cleanly without creating snapshots for untouched projects
+    const afterGroupDelState = withGroups(
+      state([thread("g1-stay", { projectId: "p1", groupId: null, createdAt: 15 })], [p1]),
+      [g2],
+    );
+    const afterGroupDel = applySidebarOrderEvent(
+      afterMove,
+      makeOrderEvent("group.deleted", { groupId: "g1" }),
+      afterGroupDelState,
+    );
+    assert.deepEqual(afterGroupDel.groups, ["g2"]);
+    assert.equal(groupKey("g1") in afterGroupDel.threads, false);
+    assert.equal("p1" in afterGroupDel.threads, false);
+  });
+
+  test("reconcileSidebarOrder prunes stale entities while preserving valid group orders across modes", () => {
+    const parent = thread("t-parent", { projectId: "p1", createdAt: 20 });
+    const kid = child("t-kid", parent, { createdAt: 21 });
+    const s = withGroups(
+      state(
+        [
+          parent,
+          kid,
+          thread("t-archived", { projectId: "p1", archivedAt: 100, createdAt: 10 }),
+          thread("t-pinned", { projectId: "p1", pinnedAt: 100, createdAt: 15 }),
+          thread("t-g1", { projectId: "p1", groupId: "g1", createdAt: 30 }),
+          thread("t-loose", { projectId: null, createdAt: 5 }),
+        ],
+        [project("p1", 1)],
+      ),
+      [group("g1", 1)],
+    );
+
+    const staleOrder: SidebarOrder = {
+      projects: ["p-gone", "p1"],
+      groups: ["g-gone", "g1"],
+      threads: {
+        "p-gone": ["x"],
+        [groupKey("g-gone")]: ["y"],
+        p1: ["t-gone", "t-archived", "t-pinned", "t-kid", "t-loose", "t-parent"],
+        [groupKey("g1")]: ["t-parent", "t-g1"],
+        [NO_PROJECT_GROUP]: ["t-parent", "t-loose"],
+      },
+    };
+
+    const reconciled = reconcileSidebarOrder(staleOrder, s);
+    assert.deepEqual(reconciled, {
+      projects: ["p1"],
+      groups: ["g1"],
+      threads: {
+        p1: ["t-parent"],
+        [groupKey("g1")]: ["t-g1"],
+        [NO_PROJECT_GROUP]: ["t-loose"],
+      },
+    });
+    // Re-running on clean order returns exact same reference
+    assert.equal(reconcileSidebarOrder(reconciled, s), reconciled);
   });
 });

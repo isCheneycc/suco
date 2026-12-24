@@ -3,7 +3,6 @@ import {
   computed,
   effect,
   type InputRef,
-  keymap,
   Overlay,
   Scroll,
   type ScrollRef,
@@ -13,8 +12,8 @@ import {
   View,
   type Bounds,
 } from "nsh";
-import { DataTable, Editor, type EditorRef, type EditorSelection, Input, TextView } from "nsh/base";
-import { Hint, IconButton, PressSurface } from "../../components/index.ts";
+import { DataTable, Editor, type EditorRef, type EditorSelection, TextView } from "nsh/base";
+import { Hint, PressSurface } from "../../components/index.ts";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { bindShortcuts } from "../../platform/shortcuts.ts";
@@ -27,7 +26,13 @@ import { orchestration } from "../../stores/host.ts";
 import { markdownCopyText } from "../../stores/mentions.ts";
 import { isRichTextPreviewKind, tableDelimiterFor, type PreviewContentKind } from "../../stores/surfaceSpecs.ts";
 import { matchesSide, sideOwner } from "../../stores/workbench.ts";
-import { getSurfaceState, saveMarkdownScrollY } from "../../stores/workbenchSurfaceState.ts";
+import {
+  getSurfaceState,
+  saveMarkdownScrollY,
+  saveSourcePosition,
+  sourceReadingTarget,
+  type SourceReadingPosition,
+} from "../../stores/workbenchSurfaceState.ts";
 import { ownerId } from "../../stores/workbenchState.ts";
 import { showToast } from "../../stores/toast.ts";
 import { revealMain } from "../../layouts/panels.ts";
@@ -35,6 +40,7 @@ import { cachedMarkdownDocument, markdownClasses } from "../markdown/index.ts";
 import { currentPane } from "../session/panes.ts";
 import { openDelegation, taskOfChild } from "../side/side.ts";
 import { openSideChat } from "../side/sideChat.ts";
+import { FileFindBar } from "./FileFindBar.tsx";
 
 interface ViewerProps {
   text: string;
@@ -42,6 +48,7 @@ interface ViewerProps {
   threadId: string;
   pin: () => void;
   line?: number;
+  lineRequestId?: number;
 }
 export type Selection = Quote & { bounds: Bounds };
 
@@ -116,7 +123,14 @@ export function QuoteCapsule(props: {
   );
 }
 
-export function SourceViewer(props: ViewerProps) {
+/** Keyed by the tab and resource so an old editor cannot report its viewport into a different file. */
+export function SourceViewer(props: ViewerProps & { stateKey: string }) {
+  const key = props.stateKey;
+  let position: SourceReadingPosition = getSurfaceState(key)?.source ?? { topLine: 0, folds: [] };
+  const save = (next: SourceReadingPosition) => {
+    position = next;
+    saveSourcePosition(key, next);
+  };
   const shown = contentVisible();
   const active = () => shown() && currentPane() === "workbench" && !modalOpen();
   let editor: EditorRef | undefined;
@@ -125,14 +139,25 @@ export function SourceViewer(props: ViewerProps) {
   const selection = signal<Selection | null>(null);
   const search = signal<string | null>(null);
   const count = signal("");
-  const line = computed(() => Math.max(0, Math.min((props.line ?? 1) - 1, props.text.split("\n").length - 1)));
+  const lastFileLine = computed(() => props.text.split("\n").length - 1);
+  const line = computed(() => Math.max(0, Math.min((props.line ?? 1) - 1, lastFileLine())));
   const dismiss = () => {
     generation++;
     selection.set(null);
   };
   cleanup(() => {
     generation++;
+    editor = undefined;
   });
+  async function rememberTop(view: EditorRef) {
+    try {
+      const { start } = await view.visibleRange();
+      if (editor !== view || start.line === position.topLine) return;
+      save({ ...position, topLine: start.line });
+    } catch (error) {
+      if (editor === view) console.warn("Source viewport", props.path, error);
+    }
+  }
   async function select(s: EditorSelection | undefined) {
     dismiss();
     const request = generation;
@@ -174,81 +199,44 @@ export function SourceViewer(props: ViewerProps) {
   effect(() => {
     if (!shown()) dismiss();
   });
+  let lastText = untracked(() => props.text);
   effect(() => {
-    if (active() && search() !== null) cleanup(keymap.bind("escape", close, keys));
-  });
-  const fileId = computed(() => `${props.threadId}\0${props.path}`);
-  let lastFileId = untracked(fileId);
-  effect(() => {
-    const nextFileId = fileId();
-    if (nextFileId === lastFileId) return;
-    lastFileId = nextFileId;
-    search.set(null);
-    count.set("");
-    dismiss();
-    editor?.revealPosition({ line: untracked(() => (props.line ? line() : 0)), column: 0 }, true);
-  });
-  let lastContentThread = untracked(() => props.threadId);
-  let lastContentPath = untracked(() => props.path);
-  let lastContentText = untracked(() => props.text);
-  effect(() => {
-    const nextThread = props.threadId;
-    const nextPath = props.path;
-    const nextText = props.text;
-    if (nextThread === lastContentThread && nextPath === lastContentPath && nextText === lastContentText) return;
-    lastContentThread = nextThread;
-    lastContentPath = nextPath;
-    lastContentText = nextText;
+    if (props.text === lastText) return;
+    lastText = props.text;
     dismiss();
   });
-  let lastLineThread = untracked(() => props.threadId);
-  let lastLinePath = untracked(() => props.path);
-  let lastLine = untracked(() => props.line);
+  function navigate(view: EditorRef, requestId: number | undefined, mounting: boolean) {
+    const target = sourceReadingTarget(position, requestId);
+    if (target.kind === "link") {
+      view.revealPosition({ line: untracked(line), column: 0 }, true);
+      save({ ...position, handledLineRequestId: target.requestId });
+    } else if (mounting && target.topLine) {
+      view.revealLineAtTop(Math.min(target.topLine, lastFileLine()));
+    }
+  }
   effect(() => {
-    const nextThread = props.threadId;
-    const nextPath = props.path;
-    const nextLine = props.line;
-    if (nextThread === lastLineThread && nextPath === lastLinePath && nextLine === lastLine) return;
-    lastLineThread = nextThread;
-    lastLinePath = nextPath;
-    lastLine = nextLine;
-    if (nextLine) editor?.revealPosition({ line: untracked(line), column: 0 }, true);
+    const requestId = props.lineRequestId;
+    if (editor) navigate(editor, requestId, false);
   });
   return (
     <View class="flex-1">
       <If when={search() !== null}>
-        <View class="h-8 flex-row items-center gap-1 border-b border-border px-2">
-          <Input
-            ref={(r) => (input = r)}
-            autoFocus
-            accessibilityLabel={t("workbench.find")}
-            placeholder={t("workbench.find")}
-            class="min-w-0 flex-1 text-xs text-foreground"
-            value={search() ?? ""}
-            onChange={({ value }) => search.set(value)}
-            returnKeyType="search"
-            onSubmit={() => editor?.run("findNext")}
-          />
-          <Text class="text-xs text-faint">{count()}</Text>
-          <IconButton
-            icon="arrowUp"
-            label={t("workbench.findPrev")}
-            size="xs"
-            onPress={() => editor?.run("findPrevious")}
-          />
-          <IconButton
-            icon="arrowDown"
-            label={t("workbench.findNext")}
-            size="xs"
-            onPress={() => editor?.run("findNext")}
-          />
-          <IconButton icon="close" label={t("workbench.closeFind")} size="xs" onPress={close} />
-        </View>
+        <FileFindBar
+          label={t("workbench.find")}
+          active={active()}
+          fieldRef={(r) => (input = r)}
+          query={search() ?? ""}
+          count={count()}
+          onChange={search.set}
+          onStep={(delta) => editor?.run(delta === 1 ? "findNext" : "findPrevious")}
+          onClose={close}
+        />
       </If>
       <Editor
         ref={(r) => {
           editor = r;
-          if (props.line) r.revealPosition({ line: line(), column: 0 }, true);
+          if (position.folds.length) r.setFolds([...position.folds]);
+          navigate(r, props.lineRequestId, true);
         }}
         class="flex-1"
         value={props.text}
@@ -272,7 +260,11 @@ export function SourceViewer(props: ViewerProps) {
         onSearchChange={({ result }) =>
           count.set(result.current == null ? String(result.count) : `${result.current + 1}/${result.count}`)
         }
-        onScroll={dismiss}
+        onFoldChange={(event) => save({ ...position, folds: event.folds })}
+        onScroll={() => {
+          dismiss();
+          if (editor && shown()) void rememberTop(editor);
+        }}
         onSelectionChange={({ selections }) => void select(selections.at(-1))}
       />
       <If when={selection()}>{(s) => <QuoteCapsule selection={s()} viewer={props} dismiss={dismiss} />}</If>
@@ -376,18 +368,15 @@ export function TableViewer(props: { path: string; text: string; mime?: string |
 }
 
 /** Shared text/Markdown/table renderer used by both `FileArea` and `MediaViewer` (single source of preview dispatch). */
-export function RichTextViewer(props: {
-  contentKind: PreviewContentKind;
-  mode: "preview" | "source";
-  text: string;
-  path: string;
-  mime?: string | null;
-  threadId: string;
-  stateKey: string;
-  line?: number;
-  truncated?: boolean;
-  pin: () => void;
-}) {
+export function RichTextViewer(
+  props: ViewerProps & {
+    contentKind: PreviewContentKind;
+    mode: "preview" | "source";
+    mime?: string | null;
+    stateKey: string;
+    truncated?: boolean;
+  },
+) {
   return (
     <>
       <If when={props.truncated}>
@@ -397,13 +386,19 @@ export function RichTextViewer(props: {
         <If
           when={props.mode === "preview" && isRichTextPreviewKind(props.contentKind)}
           else={
-            <SourceViewer
-              text={props.text}
-              path={props.path}
-              line={props.line}
-              threadId={props.threadId}
-              pin={props.pin}
-            />
+            <Each of={[props.stateKey]} key={(key) => key}>
+              {(key) => (
+                <SourceViewer
+                  stateKey={key()}
+                  text={props.text}
+                  path={props.path}
+                  line={props.line}
+                  lineRequestId={props.lineRequestId}
+                  threadId={props.threadId}
+                  pin={props.pin}
+                />
+              )}
+            </Each>
           }
         >
           <If

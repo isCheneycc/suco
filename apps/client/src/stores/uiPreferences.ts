@@ -8,6 +8,7 @@ import { type AppLocale, DEFAULT_LANGUAGE, type LanguagePreference, parseLanguag
 import { type ModelPickerTab, parseModelPickerTab } from "./modelPickerTab.ts";
 import { parseProviderEfforts, type ProviderEfforts } from "./providerEfforts.ts";
 import type { SidebarMode } from "./sidebarModel.ts";
+import { parseSidebarOrder, serializeSidebarOrder, type SidebarOrder } from "./sidebarOrder.ts";
 import { type AccentId, DEFAULT_ACCENT, parseAccentOverride } from "./theme.ts";
 import {
   DEFAULT_TYPOGRAPHY,
@@ -36,6 +37,10 @@ export interface Layout {
   sidebarWidth: number;
   rightWidth: number;
 }
+
+/** Only these layout choices can override the device layout for a main session. */
+export type SessionLayout = Pick<Layout, "rightWidth">;
+export type SessionLayouts = ReadonlyMap<string, SessionLayout>;
 
 export const SIDEBAR = { size: 260, min: 240, max: 400 } as const;
 export const DEFAULT_LAYOUT: Layout = {
@@ -83,8 +88,10 @@ export interface UiOverrides extends Partial<Omit<UiPreferences, "language" | "d
 
 export interface UiRuntime {
   layout: Partial<Layout>;
+  sessionLayouts: SessionLayouts;
   collapsedGroups: readonly string[];
   expandedThreads: readonly string[];
+  sidebarOrder: SidebarOrder;
   favoriteModels: readonly FavoriteModel[];
   hiddenModels: readonly HiddenModel[];
   modelPickerTab: ModelPickerTab | null;
@@ -196,6 +203,10 @@ function parseOverrides(saved: Record<string, unknown>): UiOverrides {
   return result;
 }
 
+function rightPanelWidth(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(WORKBENCH.min, value) : undefined;
+}
+
 function parseLayout(value: unknown): Partial<Layout> {
   const saved = record(value);
   const layout: Partial<Layout> = {};
@@ -205,11 +216,46 @@ function parseLayout(value: unknown): Partial<Layout> {
     layout.sidebarWidth = Math.min(SIDEBAR.max, Math.max(SIDEBAR.min, saved.sidebarWidth));
   }
   // Older builds stored a separate workbench width. Prefer the overview drag when both exist.
-  const rightWidth = Number.isFinite(saved.rightWidth) ? saved.rightWidth : saved.sideWidth;
-  if (typeof rightWidth === "number" && Number.isFinite(rightWidth)) {
-    layout.rightWidth = Math.max(WORKBENCH.min, rightWidth);
-  }
+  const rightWidth = rightPanelWidth(saved.rightWidth) ?? rightPanelWidth(saved.sideWidth);
+  if (rightWidth !== undefined) layout.rightWidth = rightWidth;
   return layout;
+}
+
+function parseSessionLayouts(value: unknown): SessionLayouts {
+  const layouts = new Map<string, SessionLayout>();
+  for (const [id, entry] of Object.entries(record(value))) {
+    const rightWidth = rightPanelWidth(record(entry).rightWidth);
+    if (id && rightWidth !== undefined) layouts.set(id, { rightWidth });
+  }
+  return layouts;
+}
+
+export function resolveSessionLayout(device: Layout, layouts: SessionLayouts, owner: string | null): Layout {
+  const local = owner === null ? undefined : layouts.get(owner);
+  return local ? { ...device, ...local } : device;
+}
+
+export function changeSessionLayout(
+  device: Layout,
+  layouts: SessionLayouts,
+  owner: string,
+  choice: SessionLayout,
+): SessionLayouts {
+  const rightWidth = rightPanelWidth(choice.rightWidth);
+  if (rightWidth === undefined || rightWidth === resolveSessionLayout(device, layouts, owner).rightWidth)
+    return layouts;
+  const next = new Map(layouts);
+  if (rightWidth === device.rightWidth) next.delete(owner);
+  else next.set(owner, { rightWidth });
+  return next;
+}
+
+export function reconcileSessionLayouts(layouts: SessionLayouts, exists: (id: string) => boolean): SessionLayouts {
+  let next: Map<string, SessionLayout> | undefined;
+  for (const id of layouts.keys()) {
+    if (!exists(id)) (next ??= new Map(layouts)).delete(id);
+  }
+  return next ?? layouts;
 }
 
 export function resolveLayout(changes: Partial<Layout>, defaults = DEFAULT_LAYOUT): Layout {
@@ -238,8 +284,10 @@ export function parseUiState(value: unknown, defaults = UI_DEFAULTS) {
   const overrides = parseOverrides(saved);
   const runtime: UiRuntime = {
     layout: parseLayout(saved.layout),
+    sessionLayouts: parseSessionLayouts(saved.sessionLayouts),
     collapsedGroups: strings(saved.collapsedGroups),
     expandedThreads: strings(saved.expandedThreads),
+    sidebarOrder: parseSidebarOrder(saved.sidebarOrder),
     favoriteModels: parseFavorites(saved.favoriteModels),
     hiddenModels: parseHiddenModels(saved.hiddenModels),
     modelPickerTab: parseModelPickerTab(saved.modelPickerTab),
@@ -300,13 +348,23 @@ export function parseUiStorage(raw: string | null, defaults = UI_DEFAULTS): UiSt
 }
 
 export function serializeUiState(overrides: UiOverrides, runtime: UiRuntime): string {
-  const { layout, collapsedGroups, expandedThreads, favoriteModels, hiddenModels, providerEfforts, customTheme } =
-    runtime;
+  const {
+    layout,
+    collapsedGroups,
+    expandedThreads,
+    sidebarOrder,
+    favoriteModels,
+    hiddenModels,
+    providerEfforts,
+    customTheme,
+  } = runtime;
   return serializeVersionedPayload(CLIENT_STORAGE.ui.version, {
     ...overrides,
     layout: Object.keys(layout).length ? layout : undefined,
+    sessionLayouts: runtime.sessionLayouts.size ? Object.fromEntries(runtime.sessionLayouts) : undefined,
     collapsedGroups: collapsedGroups.length ? collapsedGroups : undefined,
     expandedThreads: expandedThreads.length ? expandedThreads : undefined,
+    sidebarOrder: serializeSidebarOrder(sidebarOrder),
     favoriteModels: favoriteModels.length ? favoriteModels : undefined,
     hiddenModels: hiddenModels.length ? hiddenModels : undefined,
     modelPickerTab: runtime.modelPickerTab ?? undefined,

@@ -1,10 +1,10 @@
 import { WORKBENCH as SIDE_PANEL } from "./workbenchLayout.ts";
 import { openConversation } from "./conversations.ts";
-import { deviceCache } from "./host.ts";
+import { deviceCache, onOrchestrationEvent, orchestration, orchestrationSync } from "./host.ts";
 // Interface state: what the main view shows, panel layout, the session list's folds and the favorite models.
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
-import { batch, untracked, computed, setColorScheme, setTheme, signal, Storage } from "nsh";
+import { batch, untracked, computed, effect, setColorScheme, setTheme, signal, Storage } from "nsh";
 import type { Effort, ProviderId } from "@suco/protocol/client";
 import { resolveHostCommand } from "../services/hostCommand.ts";
 import { createLastThreadStorageController } from "./clientStorage.ts";
@@ -16,7 +16,15 @@ import { tr } from "./i18n.ts";
 import type { AppLocale, LanguagePreference } from "./locale.ts";
 import type { ModelPickerTab } from "./modelPickerTab.ts";
 import { type ProviderEfforts, setProviderEffort } from "./providerEfforts.ts";
-import type { SidebarMode } from "./sidebarModel.ts";
+import { applySidebarOrderEvent, reconcileSidebarOrder, type SidebarMode } from "./sidebarModel.ts";
+import {
+  EMPTY_SIDEBAR_ORDER,
+  type SidebarOrder,
+  type SidebarOrderStore,
+  withGroupOrder,
+  withProjectOrder,
+  withThreadOrder,
+} from "./sidebarOrder.ts";
 import {
   type AccentId,
   composeTheme,
@@ -32,15 +40,20 @@ import {
   type Appearance,
   changeLayout,
   changePreference,
+  changeSessionLayout,
   CONVERSATION_WIDTH_CLASSES,
   type ConversationWidth,
   formatUiStorageError,
   type Layout,
   parseUiState,
   parseUiStorage,
+  reconcileSessionLayouts,
   resolveLayout,
+  resolveSessionLayout,
   resolveUiPreferences,
   serializeUiState,
+  type SessionLayout,
+  type SessionLayouts,
   type SidebarAction,
   sidebarTransition,
   UI_STORAGE_KEY,
@@ -64,7 +77,10 @@ export const mainView = signal<MainView>({ kind: "home" });
 export const homeGreeting = signal(pickHomeGreeting());
 const layoutChanges = signal<Partial<Layout>>({});
 export const layout = computed(() => resolveLayout(layoutChanges()));
+const sessionLayouts = signal<SessionLayouts>(new Map());
+export const layoutForSession = (owner: string | null) => resolveSessionLayout(layout(), sessionLayouts(), owner);
 export const folds = signal<ListFolds>({ collapsedGroups: new Set(), expandedThreads: new Set() });
+export const sidebarOrder = signal<SidebarOrder>(EMPTY_SIDEBAR_ORDER);
 const overrides = signal<UiOverrides>({});
 const preferences = computed(() => resolveUiPreferences(overrides()));
 // Project and group navigation temporarily reveals a mode without replacing the user's choice.
@@ -243,10 +259,13 @@ export async function loadUiState(onPreferencesLoaded?: () => void): Promise<voi
   const state = result ?? parseUiState(undefined);
   const { runtime } = state;
   layoutChanges.set(runtime.layout);
+  sessionLayouts.set(runtime.sessionLayouts);
   folds.set({
     collapsedGroups: new Set(runtime.collapsedGroups),
     expandedThreads: new Set(runtime.expandedThreads),
   });
+  sidebarOrder.set(runtime.sidebarOrder);
+  startUiStateReconciler();
   favoriteModels.set(runtime.favoriteModels);
   hiddenModels.set(runtime.hiddenModels);
   modelPickerTab.set(runtime.modelPickerTab);
@@ -383,8 +402,10 @@ function saveNow(): Promise<void> {
   const f = folds();
   const value = serializeUiState(overrides(), {
     layout: layoutChanges(),
+    sessionLayouts: sessionLayouts(),
     collapsedGroups: [...f.collapsedGroups],
     expandedThreads: [...f.expandedThreads],
+    sidebarOrder: sidebarOrder(),
     favoriteModels: favoriteModels(),
     hiddenModels: hiddenModels(),
     modelPickerTab: modelPickerTab(),
@@ -462,11 +483,21 @@ export function rememberProviderEffortIfMissing(provider: ProviderId, effort: Ef
   rememberProviderEffort(provider, effort);
 }
 
-export function updateLayout(patch: Partial<Layout>) {
+export function updateLayout(patch: Partial<Omit<Layout, keyof SessionLayout>>) {
   const next = changeLayout(layoutChanges(), patch);
   if (next === layoutChanges()) return;
   layoutChanges.set(next);
   save();
+}
+
+function setSessionLayouts(next: SessionLayouts) {
+  if (next === untracked(sessionLayouts)) return;
+  sessionLayouts.set(next);
+  save();
+}
+
+export function updateSessionLayout(owner: string, choice: SessionLayout) {
+  setSessionLayouts(changeSessionLayout(layout(), sessionLayouts(), owner, choice));
 }
 
 const toggled = (set: ReadonlySet<string>, key: string) => {
@@ -587,6 +618,71 @@ export function showHomeView() {
     drawers.set({ ...untracked(drawers), sidebar: false });
   });
 }
+
+/** Device-local `SidebarOrderStore` adapter backed by `suco.ui`. */
+export const sidebarOrderStore: SidebarOrderStore = {
+  read: () => untracked(sidebarOrder),
+  reorderProjects(nextIds) {
+    const current = untracked(sidebarOrder);
+    const next = withProjectOrder(current, nextIds);
+    if (next === current) return;
+    sidebarOrder.set(next);
+    save();
+  },
+  reorderGroups(nextIds) {
+    const current = untracked(sidebarOrder);
+    const next = withGroupOrder(current, nextIds);
+    if (next === current) return;
+    sidebarOrder.set(next);
+    save();
+  },
+  reorderThreads(containerKey, nextIds) {
+    const current = untracked(sidebarOrder);
+    const next = withThreadOrder(current, containerKey, nextIds);
+    if (next === current) return;
+    sidebarOrder.set(next);
+    save();
+  },
+};
+
+let uiStateReconcilerStarted = false;
+/** Prune persisted choices only once the snapshot is complete and preferences have loaded. */
+function startUiStateReconciler() {
+  if (uiStateReconcilerStarted) return;
+  uiStateReconcilerStarted = true;
+  let lastGen = -1;
+  effect(() => {
+    const sync = orchestrationSync();
+    if (!sync.loaded || !sync.caughtUp || sync.generation === lastGen) return;
+    lastGen = sync.generation;
+    untracked(() => {
+      const state = orchestration();
+      setSessionLayouts(reconcileSessionLayouts(sessionLayouts(), (id) => state.threads.has(id)));
+      const current = sidebarOrder();
+      const next = reconcileSidebarOrder(current, state);
+      if (next === current) return;
+      sidebarOrder.set(next);
+      save();
+    });
+  });
+}
+
+onOrchestrationEvent((event) => {
+  if (!untracked(orchestrationSync).loaded) return;
+  if (event.type === "thread.deleted") {
+    const layouts = untracked(sessionLayouts);
+    if (layouts.has(event.payload.threadId)) {
+      const next = new Map(layouts);
+      next.delete(event.payload.threadId);
+      setSessionLayouts(next);
+    }
+  }
+  const current = untracked(sidebarOrder);
+  const next = applySidebarOrderEvent(current, event, untracked(orchestration));
+  if (next === current) return;
+  sidebarOrder.set(next);
+  save();
+});
 
 deviceCache.onClear(() => {
   mainView.set({ kind: "home" });

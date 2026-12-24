@@ -5,12 +5,31 @@
 // their own child conversations indented under them (one level at most), and on each row a 7-state status machine
 // (approval > input > running > failed > waiting > completed > idle) with informational labels for blocking states.
 // Pure, for node:test.
-import type { ModelSelection, Project, RuntimeRequestRecord, Task, Thread, ThreadGroup } from "@suco/protocol/client";
+import type {
+  ModelSelection,
+  OrchestrationEvent,
+  Project,
+  RuntimeRequestRecord,
+  Task,
+  Thread,
+  ThreadGroup,
+  UnknownEvent,
+} from "@suco/protocol/client";
 import { childWasMade } from "./delegations.ts";
 import { tr } from "./i18n.ts";
 import { failureKey } from "./liveStrip.ts";
 import type { OrchestrationState } from "./orchestrationState.ts";
 import { isApprovalRequest, isInputRequest, isPendingBlockingRequest, requestLinkedTaskId } from "./requestSpecs.ts";
+import {
+  EMPTY_SIDEBAR_ORDER,
+  forgetThreadOrder,
+  isSidebarOrderEmpty,
+  promoteThreadInOrderedContainer,
+  removeGroupFromOrder,
+  removeProjectFromOrder,
+  type SidebarOrder,
+  sortByManualOrder,
+} from "./sidebarOrder.ts";
 
 /** Shown for a thread without a title yet (the first message names it). */
 export const UNTITLED = "新对话";
@@ -61,8 +80,8 @@ export interface CollapsedChildSummary {
 export type SidebarRow =
   | { kind: "more"; key: string; groupKey: string; limit: number }
   | { kind: "pinnedHeader"; key: string }
-  | { kind: "groupHeader"; key: string; group: ThreadGroup; collapsed: boolean }
-  | { kind: "projectHeader"; key: string; project: Project; collapsed: boolean }
+  | { kind: "groupHeader"; key: string; group: ThreadGroup; collapsed: boolean; threadCount: number }
+  | { kind: "projectHeader"; key: string; project: Project; collapsed: boolean; threadCount: number }
   | { kind: "noProjectHeader"; key: string; collapsed: boolean }
   /** A project group with no visible thread. */
   | { kind: "empty"; key: string; groupKey: string }
@@ -133,10 +152,14 @@ export interface SidebarOptions {
   seenFailures?: ReadonlySet<string>;
   /** Cutoff timestamp before which delegation task failures count as seen (`SEEN_SINCE`). */
   seenSince?: number;
+  /** Optional device-local manual order for groups, projects, and per-container top-level threads. */
+  order?: SidebarOrder;
 }
 
 const newestFirst = (a: Thread, b: Thread) => b.createdAt - a.createdAt || (a.id < b.id ? -1 : 1);
 const oldestFirst = (a: Thread, b: Thread) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1);
+const oldestSectionFirst = (a: { id: string; createdAt: number }, b: { id: string; createdAt: number }) =>
+  a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1);
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 const NO_ACTIVITY: DelegationActivity = { running: 0, pending: 0, failed: 0 };
@@ -870,40 +893,220 @@ export function buildSidebar(state: OrchestrationState, options: SidebarOptions)
 
   // A top row in a group the client knows; one whose group is gone stays with its project.
   const groups = options.mode === "byProject" ? new Map<string, ThreadGroup>() : state.groups;
-  const grouped = (t: Thread) => t.groupId !== null && groups.has(t.groupId);
-  const unpinned = topLevel.filter((t) => t.pinnedAt === null && !grouped(t));
-  const inGroups = topLevel.filter((t) => t.pinnedAt === null && grouped(t));
   /** Groups with a row of theirs listed, under "pinned" too: not empty, though nothing shows under them. */
-  const occupied = new Set(topLevel.filter(grouped).map((t) => t.groupId));
-  const userGroups = [...groups.values()].toSorted((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+  const occupied = new Set<string>();
+  const byContainer = new Map<string, Thread[]>();
+  for (const t of topLevel) {
+    if (t.groupId !== null && groups.has(t.groupId)) occupied.add(t.groupId);
+    if (t.pinnedAt !== null) continue;
+    const key = threadContainerKey(state, t, groups);
+    const list = byContainer.get(key);
+    if (list) list.push(t);
+    else byContainer.set(key, [t]);
+  }
+
+  const order = options.order;
+  const sortThreads = (key: string, list: readonly Thread[]) =>
+    sortByManualOrder(list, order?.threads[key], newestFirst, "head");
+
+  const userGroups = sortByManualOrder([...groups.values()], order?.groups, oldestSectionFirst, "tail");
   for (const group of userGroups) {
     const key = groupKey(group.id);
     const collapsed = options.collapsedGroups.has(key);
-    rows.push({ kind: "groupHeader", key: `header:${key}`, group, collapsed });
+    const raw = byContainer.get(key) ?? [];
+    rows.push({ kind: "groupHeader", key: `header:${key}`, group, collapsed, threadCount: raw.length });
     if (collapsed) continue;
-    const threads = inGroups.filter((t) => t.groupId === group.id).toSorted(newestFirst);
+    const threads = sortThreads(key, raw);
     if (!occupied.has(group.id)) rows.push({ kind: "groupEmpty", key: `empty:${key}`, groupKey: key });
     pushPage(key, threads, true);
   }
 
-  const projects = [...state.projects.values()].toSorted((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
+  const projects = sortByManualOrder([...state.projects.values()], order?.projects, oldestSectionFirst, "tail");
   for (const project of projects) {
     const collapsed = options.collapsedGroups.has(project.id);
-    rows.push({ kind: "projectHeader", key: `header:${project.id}`, project, collapsed });
+    const raw = byContainer.get(project.id) ?? [];
+    rows.push({ kind: "projectHeader", key: `header:${project.id}`, project, collapsed, threadCount: raw.length });
     if (collapsed) continue;
-    const threads = unpinned.filter((t) => t.projectId === project.id).toSorted(newestFirst);
+    const threads = sortThreads(project.id, raw);
     if (threads.length === 0) rows.push({ kind: "empty", key: `empty:${project.id}`, groupKey: project.id });
     pushPage(project.id, threads);
   }
 
   // Threads without a project, plus any whose project the client does not know (should not happen).
-  const loose = unpinned.filter((t) => t.projectId === null || !state.projects.has(t.projectId)).toSorted(newestFirst);
+  const loose = byContainer.get(NO_PROJECT_GROUP) ?? [];
   if (loose.length > 0) {
     const collapsed = options.collapsedGroups.has(NO_PROJECT_GROUP);
     rows.push({ kind: "noProjectHeader", key: `header:${NO_PROJECT_GROUP}`, collapsed });
-    if (!collapsed) pushPage(NO_PROJECT_GROUP, loose);
+    if (!collapsed) pushPage(NO_PROJECT_GROUP, sortThreads(NO_PROJECT_GROUP, loose));
   }
   return rows;
+}
+
+/** Resolves a thread's project-level container key (`projectId` if known, else `NO_PROJECT_GROUP`). */
+function projectContainerKey(state: OrchestrationState, thread: Thread): string {
+  return thread.projectId !== null && state.projects.has(thread.projectId) ? thread.projectId : NO_PROJECT_GROUP;
+}
+
+/** Resolves the sidebar container key for an unpinned top-level thread under `groups`. */
+function threadContainerKey(
+  state: OrchestrationState,
+  thread: Thread,
+  groups: ReadonlyMap<string, ThreadGroup>,
+): string {
+  if (thread.groupId !== null && groups.has(thread.groupId)) return groupKey(thread.groupId);
+  return projectContainerKey(state, thread);
+}
+
+/**
+ * Returns all unpinned top-level thread ids currently belonging to `containerKey`, in their resolved sidebar order
+ * (including items hidden behind a "Show more" page so drag reordering preserves hidden rows' relative positions).
+ */
+export function containerThreadIds(
+  state: OrchestrationState,
+  containerKey: string,
+  options: Pick<SidebarOptions, "mode" | "order"> = {},
+): string[] {
+  const anchorOf = anchors(state);
+  const groups = options.mode === "byProject" ? new Map<string, ThreadGroup>() : state.groups;
+  const members: Thread[] = [];
+
+  for (const thread of state.threads.values()) {
+    if (!listed(state, thread) || thread.pinnedAt !== null || anchorOf(thread) !== null) continue;
+    if (threadContainerKey(state, thread, groups) === containerKey) members.push(thread);
+  }
+  return sortByManualOrder(members, options.order?.threads[containerKey], newestFirst, "head").map((t) => t.id);
+}
+
+function promoteThreadAtDestination(
+  order: SidebarOrder,
+  state: OrchestrationState,
+  threadId: string,
+  includeByProjectForGrouped: boolean,
+): SidebarOrder {
+  const thread = state.threads.get(threadId);
+  if (!thread || !listed(state, thread) || thread.pinnedAt !== null || anchors(state)(thread) !== null) return order;
+
+  let next = order;
+  const inKnownGroup = thread.groupId !== null && state.groups.has(thread.groupId);
+  if (inKnownGroup) {
+    const gKey = groupKey(thread.groupId!);
+    if (next.threads[gKey] !== undefined) {
+      next = promoteThreadInOrderedContainer(
+        next,
+        gKey,
+        threadId,
+        containerThreadIds(state, gKey, { mode: "grouped", order: next }),
+      );
+    }
+    if (includeByProjectForGrouped) {
+      const pKey = projectContainerKey(state, thread);
+      if (next.threads[pKey] !== undefined) {
+        next = promoteThreadInOrderedContainer(
+          next,
+          pKey,
+          threadId,
+          containerThreadIds(state, pKey, { mode: "byProject", order: next }),
+        );
+      }
+    }
+    return next;
+  }
+
+  const pKey = projectContainerKey(state, thread);
+  if (next.threads[pKey] !== undefined) {
+    next = promoteThreadInOrderedContainer(
+      next,
+      pKey,
+      threadId,
+      containerThreadIds(state, pKey, { mode: "grouped", order: next }),
+    );
+  }
+  return next;
+}
+
+/**
+ * Pure reducer keeping device-local `SidebarOrder` aligned with live orchestration events (post-initial-load):
+ * - Prunes deleted projects, groups, and threads (batch `group.deleted` removes the group order and lets returning
+ *   threads follow their project's existing order).
+ * - Clears a thread's old manual rank on archive, pin/unpin, or group change.
+ * - For unarchive, unpin, and explicit group moves: when the destination container ALREADY has a manual order,
+ *   places the returning thread at index 0 so it never lands behind newer unlisted threads; untouched containers
+ *   remain sparse and keep Suco's native `createdAt` ordering.
+ */
+export function applySidebarOrderEvent(
+  order: SidebarOrder,
+  event: OrchestrationEvent | UnknownEvent,
+  state: OrchestrationState,
+): SidebarOrder {
+  if (isSidebarOrderEmpty(order)) return order;
+  switch (event.type) {
+    case "project.deleted":
+      return removeProjectFromOrder(order, event.payload.projectId);
+    case "group.deleted":
+      return removeGroupFromOrder(order, event.payload.groupId, groupKey(event.payload.groupId));
+    case "thread.deleted":
+    case "thread.archived":
+      return forgetThreadOrder(order, event.payload.threadId);
+    case "thread.pinSet": {
+      const cleaned = forgetThreadOrder(order, event.payload.threadId);
+      if (event.payload.pinnedAt !== null) return cleaned;
+      return promoteThreadAtDestination(cleaned, state, event.payload.threadId, true);
+    }
+    case "thread.unarchived": {
+      const cleaned = forgetThreadOrder(order, event.payload.threadId);
+      return promoteThreadAtDestination(cleaned, state, event.payload.threadId, true);
+    }
+    case "thread.groupChanged": {
+      const cleaned = forgetThreadOrder(order, event.payload.threadId);
+      return promoteThreadAtDestination(cleaned, state, event.payload.threadId, false);
+    }
+    default:
+      return order;
+  }
+}
+
+/**
+ * Reconciles `SidebarOrder` against a caught-up `OrchestrationState` (after initial load or snapshot reset):
+ * prunes deleted projects/groups/threads and threads that are now archived, pinned, non-top-level, or belong to
+ * another container, while preserving valid `group:*` orders regardless of the currently active `SidebarMode`.
+ */
+export function reconcileSidebarOrder(order: SidebarOrder, state: OrchestrationState): SidebarOrder {
+  if (isSidebarOrderEmpty(order)) return order;
+  const projects = order.projects.filter((id) => state.projects.has(id));
+  const groups = order.groups.filter((id) => state.groups.has(id));
+  const anchorOf = anchors(state);
+
+  let changed = projects.length !== order.projects.length || groups.length !== order.groups.length;
+  const threads: Record<string, readonly string[]> = {};
+
+  for (const [key, ids] of Object.entries(order.threads)) {
+    const isGroup = key.startsWith("group:");
+    const groupId = isGroup ? key.slice("group:".length) : null;
+    if (isGroup && !state.groups.has(groupId!)) {
+      changed = true;
+      continue;
+    }
+    if (!isGroup && key !== NO_PROJECT_GROUP && !state.projects.has(key)) {
+      changed = true;
+      continue;
+    }
+    const kept = ids.filter((id) => {
+      const thread = state.threads.get(id);
+      if (!thread || !listed(state, thread) || thread.pinnedAt !== null || anchorOf(thread) !== null) return false;
+      if (isGroup) return thread.groupId === groupId;
+      return projectContainerKey(state, thread) === key;
+    });
+    if (kept.length !== ids.length) changed = true;
+    if (kept.length > 0) threads[key] = kept.length === ids.length ? ids : kept;
+  }
+
+  if (!changed) return order;
+  const next: SidebarOrder = {
+    projects: projects.length === order.projects.length ? order.projects : projects,
+    groups: groups.length === order.groups.length ? order.groups : groups,
+    threads,
+  };
+  return isSidebarOrderEmpty(next) ? EMPTY_SIDEBAR_ORDER : next;
 }
 
 /**

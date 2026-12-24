@@ -1,6 +1,6 @@
 // File paths & links in replies: pressing one opens it in the user's editor. During streaming, inline code
 // spans that read as paths become `suco-file:` links; once finalized, `transformDocument` rewrites local file links and
-// file-path code spans into inline `file-ref` custom nodes (transparent background, category-tinted 12pt icon, muted
+// file-path code spans into inline `file-ref` custom nodes (transparent background, category-tinted icon and label, muted
 // `:line` suffix, native editor/copy-path context menu). Web links retain their Markdown labels.
 // Pure (no NSH imports) so node:test can cover it.
 import { scanMarkdownFences } from "./conversation.ts";
@@ -9,6 +9,7 @@ import { scanMarkdownFences } from "./conversation.ts";
 export const FILE_LINK_SCHEME = "suco-file:";
 
 /** Custom node names produced by `transformDocument` and rendered by `MarkdownCustomNode`. */
+export const WEB_ICON_NODE = "web-icon";
 export const FILE_REF_NODE = "file-ref";
 export const ASSET_CARD_NODE = "asset-card";
 export const ASSET_CHIP_NODE = "asset-chip";
@@ -598,7 +599,7 @@ function makeUserMediaOrLinkChip(url: string, label: string, preferMedia: boolea
     return makeFileRefNode(text, target, isPathLikeLabel(text, codeOnly), url, category);
   }
   if (isExternalWebUrl(url)) {
-    return { type: "link", url, content: [{ type: "text", text }] };
+    return withWebIcon({ type: "link", url, content: [{ type: "text", text }] });
   }
   return { type: "text", text };
 }
@@ -613,6 +614,12 @@ function flattenImagesToText(inlines: readonly DocInline[]): DocInline[] {
     }
     return node;
   });
+}
+
+// Keep the label in the native link for selection, search, wrapping and the URL menu.
+// An empty decorative node contributes no UTF-16 units to the document.
+function withWebIcon(link: Extract<DocInline, { type: "link" }>): DocInline {
+  return { ...link, content: [{ type: "custom", name: WEB_ICON_NODE, text: "" }, ...link.content] };
 }
 
 function transformInlines(inlines: readonly DocInline[], files: boolean, inlineFileLinks: boolean): DocInline[] {
@@ -675,10 +682,12 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
         }
 
         // Preserve link labels, including code spans that would otherwise become file references.
-        if (inlineFileLinks && containsImage(node.content)) {
-          return { ...node, content: flattenImagesToText(node.content) };
-        }
-        return node;
+        if (!inlineFileLinks && containsImage(node.content)) return node;
+        const link =
+          inlineFileLinks && containsImage(node.content)
+            ? { ...node, content: flattenImagesToText(node.content) }
+            : node;
+        return isExternalWebUrl(link.url) && link.content.length ? withWebIcon(link) : link;
       }
       case "strong":
       case "emphasis":
@@ -827,6 +836,173 @@ export function markdownSummary(document: MarkdownDocument): string {
   }
   visit(document.blocks);
   return lines.filter(Boolean).join("\n");
+}
+
+/** Default maximum width (pt) for inline `file-ref` / `asset-chip` attachments inside replies (`!inBubble`). */
+export const INLINE_REF_MAX_WIDTH = 260;
+/** Default maximum width (pt) for inline `file-ref` / `asset-chip` attachments inside user bubbles (`inBubble`). */
+export const INLINE_REF_BUBBLE_MAX_WIDTH = 260;
+const INLINE_REF_MIN_WIDTH = 120;
+const INLINE_REF_TRAILING_RESERVE = 32;
+const INLINE_REF_BUBBLE_RESERVE = 24;
+const INLINE_REF_DEFAULT_CHROME_WIDTH = 26;
+
+const LABEL_FILE_EXTENSION_RE = /[^\s.](?:\.7z|\.[A-Za-z][A-Za-z0-9]{0,9})(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?$/;
+const BASE_FILE_EXTENSION_RE = /[^\s.](?:\.(?:test|spec|d))?(?:\.7z|\.[A-Za-z][A-Za-z0-9]{0,9})$/;
+
+/**
+ * Computes the horizontal width ceiling (pt) for inline `file-ref` / `asset-chip` attachments:
+ * caps at `260pt` in replies and user bubbles and shrinks cleanly inside narrower containers.
+ */
+export function inlineRefMaxWidth(containerWidth?: number, inBubble = false): number {
+  const ceiling = inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH;
+  if (containerWidth === undefined || !Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return ceiling;
+  }
+  const available = Math.floor(containerWidth);
+  if (available <= 0) return ceiling;
+  const reserve = inBubble ? INLINE_REF_BUBBLE_RESERVE : INLINE_REF_TRAILING_RESERVE;
+  const reserved = Math.max(INLINE_REF_MIN_WIDTH, available - reserve);
+  return Math.min(ceiling, available, reserved);
+}
+
+/**
+ * Whether an inline file/asset label should truncate in the middle (`…` preserving head + tail/extension)
+ * rather than at the end: covers ASCII paths, CJK/spaced filenames with extensions, and `:line` / `#L` suffixes.
+ */
+export function shouldMiddleTruncateFileLabel(label: string, mono = false): boolean {
+  if (mono) return true;
+  const trimmed = label.trim();
+  if (trimmed === "") return false;
+  if (LINE_SUFFIX_RE.test(trimmed)) return true;
+  if (trimmed.includes("/") || trimmed.includes("\\")) return true;
+  if (LABEL_FILE_EXTENSION_RE.test(trimmed)) return true;
+  return isPathLikeLabel(trimmed, false);
+}
+
+function isWideCodePoint(code: number): boolean {
+  return (
+    code >= 0x1100 &&
+    (code <= 0x115f ||
+      code === 0x2329 ||
+      code === 0x232a ||
+      (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      code >= 0x1f300)
+  );
+}
+
+function estimateCharWidth(ch: string, mono: boolean, fontSize: number): number {
+  if (ch === "…") return fontSize * (mono ? 0.78 : 0.88);
+  const code = ch.codePointAt(0) ?? 0;
+  if (isWideCodePoint(code)) return fontSize * (mono ? 1.08 : 1.04);
+  // Bundled Katagami Mono advances slightly wider than standard 0.6em (~0.66em); keep conservative so native
+  // `line-clamp-1` never clips the preserved extension or `:line` suffix.
+  if (mono) return fontSize * 0.68;
+  if ("ilI1.,:;'!|/()- ".includes(ch)) return fontSize * 0.36;
+  if ("mwMW@%".includes(ch)) return fontSize * 0.86;
+  if (code >= 0x41 && code <= 0x5a) return fontSize * 0.68;
+  return fontSize * 0.56;
+}
+
+function estimateTextWidth(text: string, mono: boolean, fontSize: number): number {
+  let width = 0;
+  for (const ch of text) width += estimateCharWidth(ch, mono, fontSize);
+  return width;
+}
+
+export interface TruncateInlineFileLabelOptions {
+  /** Total available width (pt) of the inline attachment box (including icon and horizontal padding). */
+  maxWidth: number;
+  /** True when rendered in monospace (`codeFont()`); false when rendered in proportional `readingFont()`. */
+  mono: boolean;
+  /** Font size in pt (e.g. `codeStyle().size` or reply reading size). */
+  fontSize: number;
+  /** Optional trailing `:12` / `#L12` suffix rendered alongside `base` (reserved untouched from the width budget). */
+  lineSuffix?: string;
+  /** Non-text horizontal chrome width in pt (12pt icon + gap + padding; defaults to 24pt). */
+  chromeWidth?: number;
+}
+
+/**
+ * Pre-truncates an inline file/asset display label to fit within `maxWidth` so the rendered `<View>` wraps tightly
+ * around the resulting text (`fit-content`) without CoreText/Taffy leaving dead whitespace on the right edge.
+ * For file paths and filenames with extensions, truncates in the middle while prioritizing the full basename and
+ * document suffix; for natural-language prose anchors without extensions, truncates cleanly at the end.
+ */
+export function truncateInlineFileLabel(base: string, options: TruncateInlineFileLabelOptions): string {
+  const { maxWidth, mono, fontSize, lineSuffix = "", chromeWidth = INLINE_REF_DEFAULT_CHROME_WIDTH } = options;
+  if (!base || !Number.isFinite(maxWidth) || maxWidth <= 0 || !Number.isFinite(fontSize) || fontSize <= 0) {
+    return base;
+  }
+  const suffixWidth = lineSuffix ? estimateTextWidth(lineSuffix, mono, fontSize) : 0;
+  const budget = maxWidth - chromeWidth - suffixWidth;
+  if (budget <= 0) return base;
+  if (estimateTextWidth(base, mono, fontSize) <= budget) return base;
+
+  const middle = shouldMiddleTruncateFileLabel(lineSuffix ? `${base}${lineSuffix}` : base, mono);
+  if (!middle) {
+    const chars = Array.from(base);
+    if (chars.length <= 1) return base;
+    const ellipsisWidth = estimateCharWidth("…", mono, fontSize);
+    let used = ellipsisWidth;
+    let count = 0;
+    for (let i = 0; i < chars.length; i++) {
+      const next = estimateCharWidth(chars[i]!, mono, fontSize);
+      if (count > 0 && used + next > budget) break;
+      used += next;
+      count += 1;
+    }
+    return count >= chars.length ? base : `${chars.slice(0, count).join("")}…`;
+  }
+
+  const extMatch = BASE_FILE_EXTENSION_RE.exec(base);
+  const ext = extMatch ? extMatch[0].slice(1) : "";
+  const stem = ext ? base.slice(0, base.length - ext.length) : base;
+  const chars = Array.from(stem);
+  if (chars.length <= 1) return base;
+
+  const format = (h: number, t: number) =>
+    `${chars.slice(0, h).join("")}…${t > 0 ? chars.slice(chars.length - t).join("") : ""}${ext}`;
+  const fits = (candidate: string) => estimateTextWidth(candidate, mono, fontSize) <= budget;
+
+  let head = 1;
+  let tail = 0;
+
+  // Preserve the entire basename (`/filename.ext`) when it fits before growing the leading directory prefix.
+  const slashIdx = Math.max(chars.lastIndexOf("/"), chars.lastIndexOf("\\"));
+  if (slashIdx >= 0) {
+    const baseTail = chars.length - slashIdx;
+    if (baseTail < chars.length && fits(format(1, baseTail))) {
+      tail = baseTail;
+    }
+  }
+
+  if (!fits(format(head, tail))) {
+    if (ext && fits(`…${ext}`)) return `…${ext}`;
+    return format(1, 0);
+  }
+
+  // Grow both ends with a slight tail bias so filename characters remain legible before early directory characters.
+  while (head + tail < chars.length - 1) {
+    const preferHead = tail > head * 1.35;
+    if (preferHead && fits(format(head + 1, tail))) {
+      head += 1;
+    } else if (fits(format(head, tail + 1))) {
+      tail += 1;
+    } else if (!preferHead && fits(format(head + 1, tail))) {
+      head += 1;
+    } else {
+      break;
+    }
+  }
+
+  return format(head, tail);
 }
 
 /**

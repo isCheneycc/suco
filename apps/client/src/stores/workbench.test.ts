@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import type { RuntimeRequestRecord, Task } from "@suco/protocol";
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
+import { defaultFileModeForKind } from "./surfaceSpecs.ts";
 import {
   activateTab,
   sideOwner,
@@ -281,6 +282,32 @@ test("manual viewer mode belongs to the tab instance, survives activation but ne
   assert.ok(restored && "key" in restored && restored.manualMode === "source");
   const next = activeTab(openTab(saved, file("b.md"), true));
   assert.ok(next && "key" in next && next.manualMode === undefined);
+});
+
+test("activating a pinned source tab preserves its link, reopening the same link issues a new jump", () => {
+  const markdown = file("a.md");
+  assert.ok(markdown.kind === "file");
+  const link = { ...markdown, line: 42 };
+  const opened = openTab(start, link);
+  const first = activeTab(opened);
+  assert.ok(first?.kind === "file" && first.lineRequestId !== undefined);
+  const switched = openTab(opened, file("b.ts"));
+  const back = activateTab(switched, first.id);
+  const restored = activeTab(back);
+  assert.ok(restored?.kind === "file");
+  assert.equal(restored.lineRequestId, first.lineRequestId);
+  assert.equal(restored.line, 42);
+  assert.equal(defaultFileModeForKind("markdown", restored.line), "source");
+
+  const clicked = activeTab(openTab(back, link));
+  assert.notEqual(clicked?.lineRequestId, first.lineRequestId);
+  const preview = saveFileMode(back, first.id, "preview");
+  assert.equal(activeTab(preview)?.lineRequestId, first.lineRequestId);
+  const next = activeTab(openTab(openTab(preview, markdown), link));
+  assert.ok(next?.kind === "file" && next.lineRequestId !== undefined);
+  assert.equal(next.id, first.id);
+  assert.equal(next.manualMode, undefined);
+  assert.notEqual(next.lineRequestId, first.lineRequestId);
 });
 
 test("selecting a file reveals its parents before mount, without undoing later input or changing other workspaces", () => {

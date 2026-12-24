@@ -8,8 +8,10 @@ import {
   computed,
   effect,
   keymap,
+  LayoutAnimation,
   List,
   type ListRef,
+  reduceMotion,
   Scroll,
   signal,
   Text,
@@ -45,6 +47,7 @@ import { SEEN_SINCE, seenFailures } from "../../stores/liveStripState.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import {
   buildSidebar,
+  containerThreadIds,
   groupKey,
   isDelegated,
   NO_PROJECT_GROUP,
@@ -55,15 +58,28 @@ import {
   untitledSession,
 } from "../../stores/sidebarModel.ts";
 import {
+  buildSidebarDragIndex,
+  createSidebarDragController,
+  dragPayloadForRow,
+  IDLE_DRAG_VIEW,
+  isRowDimmedByDrag,
+  sameSidebarDragPayload,
+  type SidebarDragIndex,
+  type SidebarDragViewState,
+} from "../../stores/sidebarDrag.ts";
+import {
   folds,
   mainView,
   openHomeInProject,
   openThread,
   rowDensity,
   sidebarMode,
+  sidebarOrder,
+  sidebarOrderStore,
   toggleGroup,
   toggleThreadChildren,
 } from "../../stores/ui.ts";
+import { DropInsertionLine, SidebarDragPreview } from "./SidebarDragChrome.tsx";
 import { sidebarActivity } from "./activity.ts";
 import {
   archiveThread,
@@ -182,7 +198,13 @@ function GroupMenu(props: { group: ThreadGroup }) {
 }
 
 /** A user group's header: fold, its name on one line, and "…" (rename, delete) on hover or a secondary click. */
-function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?: boolean }) {
+function UserGroupHeader(props: {
+  group: ThreadGroup;
+  collapsed: boolean;
+  first?: boolean;
+  suppressHover?: boolean;
+  settled?: boolean;
+}) {
   const key = () => groupKey(props.group.id);
   const moreOpen = signal(false);
   let lastId = untracked(() => props.group.id);
@@ -192,13 +214,15 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
     lastId = nextId;
     if (untracked(moreOpen)) moreOpen.set(false);
   });
+  const showControls = () => !props.suppressHover;
   return (
     <RowContextMenu
       resetKey={props.group.id}
+      disabled={props.suppressHover}
       trigger={
         <View
           style={headerStyle(props.first)}
-          class={`group flex-row items-center rounded-lg corner-squircle hover:bg-sidebar-accent ${moreOpen() ? "bg-sidebar-accent" : ""}`}
+          class={`group relative flex-row items-center rounded-lg corner-squircle ${showControls() ? "hover:bg-sidebar-accent" : ""} ${moreOpen() ? "bg-sidebar-accent" : ""}`}
         >
           <Button
             accessibilityLabel={props.group.name}
@@ -209,16 +233,19 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
             style={{ minHeight: sidebar().minHeight, paddingRight: 36 }}
           >
             <Text
-              class={`line-clamp-1 shrink ${uiText("xs")} ${moreOpen() ? "text-muted-foreground" : "text-faint group-hover:text-muted-foreground"}`}
+              class={`line-clamp-1 shrink ${uiText("xs")} ${moreOpen() ? "text-muted-foreground" : showControls() ? "text-faint group-hover:text-muted-foreground" : "text-faint"}`}
             >
               {props.group.name}
             </Text>
-            <View class={`pt-0.5 ${moreOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}>
+            <View
+              class={`pt-0.5 ${moreOpen() ? "opacity-100" : showControls() ? "opacity-0 group-hover:opacity-100" : "opacity-0"} ${HOVER_REVEAL}`}
+            >
               <Chevron open={!props.collapsed} size={12} />
             </View>
           </Button>
           <View
-            class={`absolute right-1 flex-row items-center gap-0.5 ${moreOpen() ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
+            style={{ pointerEvents: showControls() ? "auto" : "none" }}
+            class={`absolute right-1 flex-row items-center gap-0.5 ${moreOpen() ? "opacity-100" : showControls() ? "opacity-0 group-hover:opacity-100" : "opacity-0"} ${HOVER_REVEAL}`}
           >
             <MoreButton
               label={t("sidebar.groupMoreActions", { name: props.group.name })}
@@ -228,6 +255,12 @@ function UserGroupHeader(props: { group: ThreadGroup; collapsed: boolean; first?
               <GroupMenu group={props.group} />
             </MoreButton>
           </View>
+          <If when={props.settled}>
+            <View
+              class="absolute inset-0 rounded-lg corner-squircle bg-sidebar-primary/12"
+              style={{ pointerEvents: "none" }}
+            />
+          </If>
         </View>
       }
     >
@@ -290,12 +323,15 @@ function GroupHeaderRow(props: {
   onNew: () => void;
   paddingRight: number;
   moreButton?: JSX.Element;
+  suppressHover?: boolean;
+  settled?: boolean;
 }) {
+  const showControls = () => !props.suppressHover;
   return (
     // The row is the hover target: its highlight stays while the pointer is on its buttons.
     <View
       style={headerStyle(props.first)}
-      class={`group flex-row items-center rounded-lg corner-squircle hover:bg-sidebar-accent ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
+      class={`group relative flex-row items-center rounded-lg corner-squircle ${showControls() ? "hover:bg-sidebar-accent" : ""} ${props.moreOpen ? "bg-sidebar-accent" : ""}`}
     >
       <Button
         accessibilityLabel={props.label}
@@ -306,16 +342,19 @@ function GroupHeaderRow(props: {
         style={{ minHeight: sidebar().minHeight, paddingRight: props.paddingRight }}
       >
         <Text
-          class={`line-clamp-1 shrink ${uiText("xs")} ${props.moreOpen ? "text-muted-foreground" : "text-faint group-hover:text-muted-foreground"}`}
+          class={`line-clamp-1 shrink ${uiText("xs")} ${props.moreOpen ? "text-muted-foreground" : showControls() ? "text-faint group-hover:text-muted-foreground" : "text-faint"}`}
         >
           {props.label}
         </Text>
-        <View class={`pt-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}>
+        <View
+          class={`pt-0.5 ${props.moreOpen ? "opacity-100" : showControls() ? "opacity-0 group-hover:opacity-100" : "opacity-0"} ${HOVER_REVEAL}`}
+        >
           <Chevron open={!props.collapsed} size={12} />
         </View>
       </Button>
       <View
-        class={`absolute right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
+        style={{ pointerEvents: showControls() ? "auto" : "none" }}
+        class={`absolute right-1 flex-row items-center gap-0.5 ${props.moreOpen ? "opacity-100" : showControls() ? "opacity-0 group-hover:opacity-100" : "opacity-0"} ${HOVER_REVEAL}`}
       >
         {props.moreButton}
         <IconButton
@@ -327,11 +366,23 @@ function GroupHeaderRow(props: {
           class="hover:bg-foreground/10 hover:text-muted-foreground"
         />
       </View>
+      <If when={props.settled}>
+        <View
+          class="absolute inset-0 rounded-lg corner-squircle bg-sidebar-primary/12"
+          style={{ pointerEvents: "none" }}
+        />
+      </If>
     </View>
   );
 }
 
-function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first?: boolean }) {
+function ProjectGroupHeader(props: {
+  project: Project;
+  collapsed: boolean;
+  first?: boolean;
+  suppressHover?: boolean;
+  settled?: boolean;
+}) {
   const moreOpen = signal(false);
   let lastId = untracked(() => props.project.id);
   effect(() => {
@@ -343,6 +394,7 @@ function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first
   return (
     <RowContextMenu
       resetKey={props.project.id}
+      disabled={props.suppressHover}
       trigger={
         <GroupHeaderRow
           label={props.project.name}
@@ -353,6 +405,8 @@ function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first
           newLabel={t("sidebar.newSessionInProject")}
           onNew={() => newConversationIn(props.project)}
           paddingRight={62}
+          suppressHover={props.suppressHover}
+          settled={props.settled}
           moreButton={
             <MoreButton
               label={t("sidebar.projectMoreActions", { name: props.project.name })}
@@ -370,7 +424,7 @@ function ProjectGroupHeader(props: { project: Project; collapsed: boolean; first
   );
 }
 
-function NoProjectGroupHeader(props: { collapsed: boolean; first?: boolean }) {
+function NoProjectGroupHeader(props: { collapsed: boolean; first?: boolean; suppressHover?: boolean }) {
   return (
     <GroupHeaderRow
       label={t("common.noProject")}
@@ -381,6 +435,7 @@ function NoProjectGroupHeader(props: { collapsed: boolean; first?: boolean }) {
       newLabel={t("session.new")}
       onNew={() => newConversationIn(null)}
       paddingRight={36}
+      suppressHover={props.suppressHover}
     />
   );
 }
@@ -675,13 +730,20 @@ function isTitleBright(row: ThreadSidebarRow, selected: boolean, menuOpen: boole
   return k === "approval" || k === "input" || k === "failed" || k === "completed";
 }
 
-function RowHoverActions(props: { thread: Thread; title: string; twoLines: boolean; menuOpen: boolean }) {
+function RowHoverActions(props: {
+  thread: Thread;
+  title: string;
+  twoLines: boolean;
+  menuOpen: boolean;
+  suppressHover?: boolean;
+}) {
   const pinned = () => props.thread.pinnedAt !== null;
+  const hidden = () => props.menuOpen || !!props.suppressHover;
   return (
     <View
       // Center on the title, excluding the second line (16pt) and its gap (2pt).
-      style={{ pointerEvents: props.menuOpen ? "none" : "box-none", bottom: props.twoLines ? 18 : 0 }}
-      class={`absolute right-1 top-0 flex-row items-center gap-0.5 ${props.menuOpen ? "opacity-0" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
+      style={{ pointerEvents: hidden() ? "none" : "box-none", bottom: props.twoLines ? 18 : 0 }}
+      class={`absolute right-1 top-0 flex-row items-center gap-0.5 ${hidden() ? "opacity-0" : "opacity-0 group-hover:opacity-100"} ${HOVER_REVEAL}`}
     >
       <IconButton
         label={
@@ -690,7 +752,7 @@ function RowHoverActions(props: { thread: Thread; title: string; twoLines: boole
         icon={pinned() ? "pinOff" : "pin"}
         size="xs"
         iconSize={16}
-        tooltip={props.menuOpen ? undefined : pinned() ? t("sidebar.unpin") : t("sidebar.pin")}
+        tooltip={hidden() ? undefined : pinned() ? t("sidebar.unpin") : t("sidebar.pin")}
         tooltipPlacement="bottom"
         onPress={() => setPinned(props.thread, !pinned())}
         class="hover:bg-foreground/10 hover:text-muted-foreground"
@@ -700,7 +762,7 @@ function RowHoverActions(props: { thread: Thread; title: string; twoLines: boole
         icon="archive"
         size="xs"
         iconSize={16}
-        tooltip={props.menuOpen ? undefined : t("sidebar.archive")}
+        tooltip={hidden() ? undefined : t("sidebar.archive")}
         tooltipPlacement="bottom"
         onPress={() => void archiveThread(props.thread)}
         class="hover:bg-foreground/10 hover:text-muted-foreground"
@@ -793,6 +855,8 @@ function ThreadCard(props: {
   hovered: boolean;
   onHoveredChange: (next: boolean) => void;
   menuOpen: boolean;
+  suppressHover?: boolean;
+  settled?: boolean;
 }) {
   const thread = () => props.row.thread;
   const title = () => thread().title || untitledSession();
@@ -801,12 +865,13 @@ function ThreadCard(props: {
   const parent = () => props.variant === "parent";
   const child = () => props.variant === "child";
   const compact = () => child() || props.variant === "standaloneModel";
+  const showHovered = () => props.hovered && !props.suppressHover;
   const primaryLabel = () =>
     [title(), hasDraft() ? t("sidebar.unsentDraft") : null, props.row.status.badge]
       .filter(Boolean)
       .join(activeLocale() === "en" ? ", " : "，");
   const cardClass = () =>
-    `group relative rounded-lg corner-squircle ${child() ? "ml-[24px]" : ""} ${selected() || props.menuOpen ? "bg-sidebar-accent" : props.hovered ? "bg-sidebar-accent/50" : ""}`;
+    `group relative rounded-lg corner-squircle ${child() ? "ml-[24px]" : ""} ${selected() || props.menuOpen ? "bg-sidebar-accent" : showHovered() ? "bg-sidebar-accent/50" : ""}`;
   const contentInset = () => ({ paddingLeft: child() ? 8 : ROW_START });
   const cardStyle = () => {
     const density = sidebar();
@@ -874,8 +939,8 @@ function ThreadCard(props: {
                 <StatusSlot
                   status={props.row.status}
                   hasDraft={hasDraft()}
-                  hovered={props.hovered}
-                  menuOpen={props.menuOpen}
+                  hovered={showHovered()}
+                  menuOpen={props.menuOpen || !!props.suppressHover}
                 />
               </View>
               {modelLine()}
@@ -886,7 +951,7 @@ function ThreadCard(props: {
                 style={contentInset()}
                 accessibilityLabel={foldButtonLabel(props.row)}
                 expanded={props.row.expanded}
-                tooltip={<SidebarEdgeTooltip text={foldButtonLabel(props.row)} />}
+                tooltip={props.suppressHover ? undefined : <SidebarEdgeTooltip text={foldButtonLabel(props.row)} />}
                 onPress={() => toggleThreadChildren(thread().id)}
               >
                 <ParentSummaryLine row={props.row} />
@@ -897,6 +962,7 @@ function ThreadCard(props: {
               title={title()}
               twoLines={props.variant !== "leaf"}
               menuOpen={props.menuOpen}
+              suppressHover={props.suppressHover}
             />
           </>
         }
@@ -914,11 +980,17 @@ function ThreadCard(props: {
           </If>
         </View>
       </If>
+      <If when={props.settled}>
+        <View
+          class="absolute inset-0 rounded-lg corner-squircle bg-sidebar-primary/12"
+          style={{ pointerEvents: "none" }}
+        />
+      </If>
     </View>
   );
 }
 
-function ThreadRow(props: { row: ThreadSidebarRow }) {
+function ThreadRow(props: { row: ThreadSidebarRow; suppressHover?: boolean; settled?: boolean }) {
   const thread = () => props.row.thread;
   const isEditing = () => renaming() === thread().id;
   const variant = computed<ThreadRowVariant>(() => {
@@ -946,7 +1018,9 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
   // NSH Button's onPressDown has no button or modifiers. Leave navigation on
   // the confirmed press so cancelled and context-menu clicks never switch.
   const hoverTarget = computed(() =>
-    hovered() && !isEditing() && !menuOpen() && !isRowSelected(thread().id) ? thread().id : null,
+    hovered() && !props.suppressHover && !isEditing() && !menuOpen() && !isRowSelected(thread().id)
+      ? thread().id
+      : null,
   );
   effect(() => {
     const id = hoverTarget();
@@ -957,7 +1031,7 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
 
   return (
     <RowContextMenu
-      disabled={isEditing()}
+      disabled={isEditing() || props.suppressHover}
       resetKey={thread().id}
       onOpenChange={menuOpen.set}
       trigger={
@@ -974,6 +1048,8 @@ function ThreadRow(props: { row: ThreadSidebarRow }) {
             hovered={hovered()}
             onHoveredChange={hovered.set}
             menuOpen={menuOpen()}
+            suppressHover={props.suppressHover}
+            settled={props.settled}
           />
           <If when={variant() === "parent" && props.row.expanded}>
             <View
@@ -1021,68 +1097,147 @@ function narrowRow<K extends SidebarRow["kind"]>(
   };
 }
 
-function Row(props: { row: SidebarRow; first: boolean; showMore: (key: string, limit: number) => void }) {
+interface SidebarDragBinding {
+  readonly index: () => SidebarDragIndex;
+  readonly viewState: () => SidebarDragViewState;
+  readonly settledKey: () => string | null;
+  readonly controller: ReturnType<typeof createSidebarDragController>;
+}
+
+function Row(props: {
+  row: SidebarRow;
+  first: boolean;
+  showMore: (key: string, limit: number) => void;
+  drag?: SidebarDragBinding;
+}) {
   const row = () => props.row;
+  const rowKey = () => props.row.key;
   // Recycle cells in place across items of the same kind; per-row transient menu/hover state resets on id change.
   const kind = computed(() => props.row.kind);
+  const drag = props.drag;
+  const dragPayload = drag
+    ? computed(() => dragPayloadForRow(drag.index(), props.row, renaming()), { equals: sameSidebarDragPayload })
+    : undefined;
+  const draggable = dragPayload ? computed(() => dragPayload() !== undefined) : undefined;
+  const isDragging = drag ? computed(() => drag.viewState().active !== null) : undefined;
+  const dimmed = drag
+    ? computed(() => isRowDimmedByDrag(drag.index(), props.row.key, drag.viewState().active))
+    : undefined;
+  const dropLine = drag
+    ? computed(() => {
+        const plan = drag.viewState().plan;
+        return plan && plan.lineRowKey === props.row.key ? plan : null;
+      })
+    : undefined;
+  const settled = drag ? computed(() => drag.settledKey() === props.row.key) : undefined;
+
+  const content = () => {
+    switch (kind()) {
+      case "more": {
+        const r = narrowRow(row, "more");
+        return (
+          <Button
+            accessibilityLabel={t("sidebar.showMore")}
+            class={`flex-row items-center gap-1 rounded-lg corner-squircle px-2.5 text-muted-foreground ${isDragging?.() ? "" : "hover:bg-sidebar-accent hover:text-foreground"}`}
+            style={sidebar().style}
+            onPress={() => props.showMore(r().groupKey, r().limit)}
+          >
+            <Text class={uiText("xs")}>{t("sidebar.showMore")}</Text>
+            <Icon name="chevronDown" size={12} />
+          </Button>
+        );
+      }
+      case "pinnedHeader":
+        return (
+          <View style={headerStyle(props.first)} class="flex-row items-center gap-1 px-2.5">
+            <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.pinned")}</Text>
+            <Icon name="pin" size={12} class="text-faint" />
+          </View>
+        );
+      case "groupHeader": {
+        const r = narrowRow(row, "groupHeader");
+        return (
+          <UserGroupHeader
+            group={r().group}
+            collapsed={r().collapsed}
+            first={props.first}
+            suppressHover={isDragging?.()}
+            settled={settled?.()}
+          />
+        );
+      }
+      case "groupEmpty":
+        return (
+          <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
+            <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{t("sidebar.groupEmpty")}</Text>
+          </View>
+        );
+      case "projectHeader": {
+        const r = narrowRow(row, "projectHeader");
+        return (
+          <ProjectGroupHeader
+            project={r().project}
+            collapsed={r().collapsed}
+            first={props.first}
+            suppressHover={isDragging?.()}
+            settled={settled?.()}
+          />
+        );
+      }
+      case "noProjectHeader": {
+        const r = narrowRow(row, "noProjectHeader");
+        return <NoProjectGroupHeader collapsed={r().collapsed} first={props.first} suppressHover={isDragging?.()} />;
+      }
+      case "empty":
+        return (
+          <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
+            <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.noSessions")}</Text>
+          </View>
+        );
+      case "thread": {
+        const r = narrowRow(row, "thread");
+        return <ThreadRow row={r()} suppressHover={isDragging?.()} settled={settled?.()} />;
+      }
+    }
+  };
+
+  if (!drag) {
+    return <View class="px-2">{content()}</View>;
+  }
+
   return (
-    <View class="px-2">
-      {(() => {
-        switch (kind()) {
-          case "more": {
-            const r = narrowRow(row, "more");
-            return (
-              <Button
-                accessibilityLabel={t("sidebar.showMore")}
-                class="flex-row items-center gap-1 rounded-lg corner-squircle px-2.5 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
-                style={sidebar().style}
-                onPress={() => props.showMore(r().groupKey, r().limit)}
-              >
-                <Text class={uiText("xs")}>{t("sidebar.showMore")}</Text>
-                <Icon name="chevronDown" size={12} />
-              </Button>
-            );
-          }
-          case "pinnedHeader":
-            return (
-              <View style={headerStyle(props.first)} class="flex-row items-center gap-1 px-2.5">
-                <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.pinned")}</Text>
-                <Icon name="pin" size={12} class="text-faint" />
-              </View>
-            );
-          case "groupHeader": {
-            const r = narrowRow(row, "groupHeader");
-            return <UserGroupHeader group={r().group} collapsed={r().collapsed} first={props.first} />;
-          }
-          case "groupEmpty":
-            return (
-              <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
-                <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{t("sidebar.groupEmpty")}</Text>
-              </View>
-            );
-          case "projectHeader": {
-            const r = narrowRow(row, "projectHeader");
-            return <ProjectGroupHeader project={r().project} collapsed={r().collapsed} first={props.first} />;
-          }
-          case "noProjectHeader": {
-            const r = narrowRow(row, "noProjectHeader");
-            return <NoProjectGroupHeader collapsed={r().collapsed} first={props.first} />;
-          }
-          case "empty":
-            return (
-              <View class="justify-center px-2.5" style={{ minHeight: sidebar().minHeight }}>
-                <Text class={`${uiText("xs")} text-faint`}>{t("sidebar.noSessions")}</Text>
-              </View>
-            );
-          case "thread": {
-            const r = narrowRow(row, "thread");
-            return <ThreadRow row={r()} />;
-          }
-        }
-      })()}
+    <View
+      class={`relative px-2 data-dragging:opacity-30 ${dimmed!() ? "opacity-30" : ""}`}
+      dragValue={dragPayload!()}
+      // Pairing a `dragPreview` overlay with every draggable row keeps the source cell pinned in NSH's
+      // `<List>` (`sync_kept`) so edge auto-scroll never recycles and cancels an in-progress drag.
+      dragPreview={draggable!() ? <SidebarDragPreview row={row} /> : undefined}
+      canDrop={(value) => drag.controller.canDropOnRow(untracked(rowKey), value)}
+      onDragEnter={(e) => drag.controller.enterRow(untracked(rowKey), e.value)}
+      onDragOver={(e) => drag.controller.overRow(untracked(rowKey), e.value, e.y, e.height)}
+      onDragLeave={() => drag.controller.leaveRow()}
+      onDrop={(e) => drag.controller.dropOnRow(untracked(rowKey), e.value, e.y, e.height)}
+    >
+      {content()}
+      <If when={dropLine!()}>
+        {(plan) => (
+          <DropInsertionLine
+            edge={plan().lineEdge}
+            sectionEdge={plan().isSectionEdge}
+            first={props.first}
+            headerSpace={sidebar().headerSpace}
+          />
+        )}
+      </If>
     </View>
   );
 }
+
+const SETTLE_HIGHLIGHT_MS = 320;
+const REORDER_ANIMATION = {
+  duration: 200,
+  update: { type: "bezier" as const, bezier: [0.23, 1, 0.32, 1] as [number, number, number, number], duration: 200 },
+};
 
 export function ThreadList() {
   // Same-thread search need not change mainView. A deleted or reset target must not be reopened
@@ -1122,6 +1277,7 @@ export function ThreadList() {
       selectedId: view.kind === "thread" ? view.threadId : null,
       ...folds(),
       mode: sidebarMode(),
+      order: sidebarOrder(),
       unreadCompleted: completed(),
       unreadFailed,
       seenFailures: seenFailures(),
@@ -1134,6 +1290,55 @@ export function ThreadList() {
     }
     return { header: end ? all[0] : undefined, pinned: all.slice(1, end), rows: all.slice(end) };
   });
+
+  const dragIndex = computed(() => buildSidebarDragIndex(sections().rows));
+  const dragViewState = signal<SidebarDragViewState>(IDLE_DRAG_VIEW);
+  const settledKey = signal<string | null>(null);
+  let settledTimer: ReturnType<typeof setTimeout> | null = null;
+  const flashSettled = (rowKey: string) => {
+    if (settledTimer) clearTimeout(settledTimer);
+    settledKey.set(rowKey);
+    settledTimer = setTimeout(() => {
+      settledTimer = null;
+      settledKey.set(null);
+    }, SETTLE_HIGHLIGHT_MS);
+  };
+  cleanup(() => {
+    if (settledTimer) clearTimeout(settledTimer);
+    settledTimer = null;
+  });
+
+  const dragController = createSidebarDragController({
+    getIndex: () => untracked(dragIndex),
+    getAllContainerThreadIds: (containerKey) =>
+      containerThreadIds(untracked(orchestration), containerKey, {
+        mode: untracked(sidebarMode),
+        order: sidebarOrderStore.read(),
+      }),
+    getContainerPageLimit: (containerKey) => untracked(limits).get(containerKey) ?? SIDEBAR_PAGE_SIZE,
+    ensureContainerPageLimit: (containerKey, minLimit) => {
+      const current = untracked(limits);
+      if ((current.get(containerKey) ?? SIDEBAR_PAGE_SIZE) >= minLimit) return;
+      limits.set(new Map(current).set(containerKey, minLimit));
+    },
+    orderStore: sidebarOrderStore,
+    onStateChange: dragViewState.set,
+    onBeforeCommit: (movedRowKey) => {
+      if (!untracked(reduceMotion)) LayoutAnimation.configureNext(REORDER_ANIMATION);
+      flashSettled(movedRowKey);
+    },
+  });
+  cleanup(() => dragController.reset());
+  cleanup(deviceCache.onClear(() => dragController.reset()));
+  cleanup(onOrchestrationReset(() => dragController.reset()));
+
+  const dragBinding: SidebarDragBinding = {
+    index: dragIndex,
+    viewState: dragViewState,
+    settledKey,
+    controller: dragController,
+  };
+
   let list: ListRef | undefined;
   // A row asked for (`revealRow`) is scrolled to the top once it is listed.
   effect(() => {
@@ -1146,7 +1351,14 @@ export function ThreadList() {
     });
   });
   return (
-    <View class="min-h-0 flex-1">
+    <View
+      class="min-h-0 flex-1"
+      canDrop={dragController.canDropOnSurface}
+      onDragEnter={(e) => dragController.enterSurface(e.value)}
+      onDragOver={(e) => dragController.overSurface(e.value)}
+      onDragLeave={() => dragController.leaveSurface()}
+      onDrop={() => dragController.dropOnSurface()}
+    >
       <If when={sections().header}>
         {(header) => (
           <View class="max-h-[40%] shrink-0">
@@ -1167,7 +1379,12 @@ export function ThreadList() {
         style={{ flex: 1 }}
       >
         {(row, index) => (
-          <Row row={row()} first={index() === 0 && sections().pinned.length === 0} showMore={showMore} />
+          <Row
+            row={row()}
+            first={index() === 0 && sections().pinned.length === 0}
+            showMore={showMore}
+            drag={dragBinding}
+          />
         )}
       </List>
     </View>

@@ -9,6 +9,7 @@ import {
   overlapEntries,
   patchLines,
   quoteLines,
+  sameDiffTarget,
   scopeFiles,
   threadConflicts,
   touchAffectsThread,
@@ -186,6 +187,16 @@ describe("changes Tab", () => {
     assert.equal(latest.isLatest("t2", other), true);
     latest.forget("t2");
     assert.equal(latest.isLatest("t2", other), false);
+  });
+
+  test("a Git refresh keeps the diff target only for the same session, workspace and rename pair", () => {
+    const query = { threadId: "a", workspaceId: "w", path: "new.ts", oldPath: "old.ts", revision: 1 };
+    const refresh = { ...query, revision: 2 };
+    assert.ok(sameDiffTarget(query, refresh));
+    assert.ok(!sameDiffTarget(query, { ...refresh, threadId: "b" }));
+    assert.ok(!sameDiffTarget(query, { ...refresh, workspaceId: "other" }));
+    assert.ok(!sameDiffTarget(query, { ...refresh, path: "other.ts" }));
+    assert.ok(!sameDiffTarget(query, { ...refresh, oldPath: null }));
   });
 
   test("a patch's rows and lines by side, for a diff's height and a note's quote", () => {

@@ -48,7 +48,11 @@ type Destination =
   | ResourceDestination;
 
 export type TabRequest = Destination & { sourceThreadId: string };
-export type Tab = TabRequest & { id: number };
+export type Tab = TabRequest & {
+  id: number;
+  /** Increments on explicit line links, including repeat clicks on the same line. */
+  lineRequestId?: number;
+};
 export type TabOf<K extends Tab["kind"]> = Extract<Tab, { kind: K }>;
 export type TabRequestOf<K extends TabRequest["kind"]> = Extract<TabRequest, { kind: K }>;
 

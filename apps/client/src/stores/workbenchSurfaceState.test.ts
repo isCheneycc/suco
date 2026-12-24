@@ -14,6 +14,7 @@ import {
   saveImageZoomScale,
   saveMarkdownScrollY,
   savePdfReadingPosition,
+  sourceReadingTarget,
   surfaceStateKey,
 } from "./workbenchSurfaceState.ts";
 
@@ -83,6 +84,36 @@ describe("workbenchSurfaceState", () => {
 
     clearAllWorkbenchSurfaceState();
     assert.equal(getSurfaceState(otherOwnerKey), undefined);
+  });
+
+  test("source lines and folds stay with the tab and resource, independently of preview scroll", () => {
+    const store = createWorkbenchSurfaceStore();
+    const key = surfaceStateKey("owner", 1, "a.md");
+    const other = surfaceStateKey("owner", 1, "b.md");
+    const source = { topLine: 75, folds: [{ startLine: 3, endLine: 12 }] };
+    store.saveMarkdownScrollY(key, 320);
+    store.saveSourcePosition(key, source);
+    store.saveSourcePosition(key, { topLine: -1, folds: [] });
+    store.saveSourcePosition(other, { topLine: 0, folds: [] });
+    assert.deepEqual(store.getState(key), { markdownScrollY: 320, source });
+    assert.deepEqual(store.getState(other)?.source, { topLine: 0, folds: [] });
+    assert.equal(store.getState(surfaceStateKey("owner", 2, "a.md")), undefined);
+    store.deleteForTab("owner", 1);
+    assert.equal(store.stateCount, 0);
+  });
+
+  test("a handled link restores the latest reading position until another link is opened", () => {
+    const store = createWorkbenchSurfaceStore();
+    const key = surfaceStateKey("owner", 1, "a.md");
+    const target = (requestId?: number) => sourceReadingTarget(store.getState(key)?.source, requestId);
+    assert.deepEqual(target(1), { kind: "link", requestId: 1 });
+    store.saveSourcePosition(key, { topLine: 123, folds: [], handledLineRequestId: 1 });
+    store.saveSourcePosition(surfaceStateKey("owner", 2, "b.ts"), { topLine: 20, folds: [] });
+    assert.deepEqual(target(1), { kind: "restore", topLine: 123 });
+    assert.deepEqual(target(), { kind: "restore", topLine: 123 });
+    assert.deepEqual(target(2), { kind: "link", requestId: 2 });
+    store.saveSourcePosition(key, { topLine: 0, folds: [], handledLineRequestId: 2 });
+    assert.deepEqual(target(2), { kind: "restore", topLine: 0 });
   });
 
   test("R2-S5: isolates runtime-resolved viewer kinds per tab/resource identity and cleans up via MemoryGovernor", () => {

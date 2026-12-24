@@ -1,16 +1,17 @@
 // Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
 // Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `NativeUiBlock`.
-import { computed, effect, type JSX, openUrl, Text, untracked, View } from "nsh";
+import { computed, effect, type JSX, openUrl, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   TextView,
   type TextViewCodeBlock,
   type TextViewCustomNode,
+  type TextViewContextMenuSelectEvent,
   type TextViewMenuItem,
   type TextViewRange,
 } from "nsh/base";
 import type { PrecompiledUiEntry } from "@suco/protocol/client";
-import { RADIUS } from "../../components/index.ts";
+import { HOVER_REVEAL, IconButton, RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
   bulletFont,
@@ -27,7 +28,14 @@ import { t } from "../../platform/i18n.ts";
 import { connection } from "../../services/host.ts";
 import { CODE_FOLD_LINES } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
-import { linkTarget, type MarkdownDocument } from "../../stores/fileLinks.ts";
+import {
+  FILE_LINK_SCHEME,
+  formatFileTargetPath,
+  INLINE_REF_MAX_WIDTH,
+  inlineRefMaxWidth,
+  linkTarget,
+  type MarkdownDocument,
+} from "../../stores/fileLinks.ts";
 import { liveUiOf, orchestration } from "../../stores/host.ts";
 import { CODE_CHUNK_LINES } from "../../stores/mentions.ts";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
@@ -37,7 +45,9 @@ import { showToast } from "../../stores/toast.ts";
 import { markdownListFontClasses } from "../../stores/typography.ts";
 import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { codeBlockKey, isToggled, setToggled } from "../session/expanded.ts";
+import { copyText } from "../session/messageCopy.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
+import { copyPathWithToast } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { cachedMarkdownDocument, documentIdentity } from "./documentCache.ts";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
@@ -47,8 +57,6 @@ import {
   renderMarkdownCodeBlock,
   renderMarkdownCustomNode,
 } from "./nodeRegistry.tsx";
-
-export const CODE_ACTIONS = [{ id: "copy" }];
 
 function chunks(lines: readonly string[]): string[] {
   const out: string[] = [];
@@ -65,42 +73,69 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
   const shown = () => (folded() ? lines().slice(0, CODE_FOLD_LINES) : lines());
   return (
     <View
-      class={
-        props.inCard
-          ? "gap-1 border-t border-border/70 py-2"
-          : `gap-1 ${RADIUS.lg} border border-border bg-muted px-3 py-2`
-      }
+      class={`group flex-row items-start gap-1 py-2 ${props.inCard ? "border-t border-border/70" : `${RADIUS.lg} border border-border bg-muted pl-3 pr-2`}`}
     >
-      <If when={props.block.language}>
-        {(language) => <Text class={`${uiText("xs")} text-faint`}>{language()}</Text>}
-      </If>
-      <Each of={chunks(shown())}>
-        {(chunk) => <Text class={`${codeFont()} ${codeText()} text-foreground`}>{chunk()}</Text>}
-      </Each>
-      <If when={lines().length > CODE_FOLD_LINES}>
-        <BaseButton
-          accessibilityLabel={
-            folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
-          }
-          onPress={() => setToggled(key(), !expanded(), props.threadId)}
-          class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
-        >
-          <Text class={`${uiText("xs")} text-muted-foreground`}>
-            {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
-          </Text>
-        </BaseButton>
-      </If>
+      <View class="min-w-0 grow shrink gap-1">
+        <If when={props.block.language}>
+          {(language) => <Text class={`${uiText("xs")} text-faint`}>{language()}</Text>}
+        </If>
+        <Each of={chunks(shown())}>
+          {(chunk) => <Text class={`${codeFont()} ${codeText()} text-foreground`}>{chunk()}</Text>}
+        </Each>
+        <If when={lines().length > CODE_FOLD_LINES}>
+          <BaseButton
+            accessibilityLabel={
+              folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
+            }
+            onPress={() => setToggled(key(), !expanded(), props.threadId)}
+            class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
+          >
+            <Text class={`${uiText("xs")} text-muted-foreground`}>
+              {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
+            </Text>
+          </BaseButton>
+        </If>
+      </View>
+      <View
+        class={`sticky top-2 shrink-0 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
+        focusWithinStyle={{ opacity: 1 }}
+      >
+        <IconButton
+          icon="copy"
+          label={t("message.copyCode")}
+          size="xs"
+          iconSize={16}
+          tooltip
+          onPress={() => copyText(props.block.code)}
+        />
+      </View>
     </View>
   );
 }
 
-/** Localized context menu for web links and selections inside `TextView`. */
-export function webLinkContextMenu(): TextViewMenuItem[] {
-  return [
-    { id: "openLink", label: t("dock.openLink") },
-    { id: "copyLink", label: t("message.copyLink") },
-    { id: "copy", label: t("message.copy") },
+/** Local links still handled by TextView (e.g. while streaming) use the same press path as a click. */
+export function webLinkContextMenu(includeFiles = false): TextViewMenuItem[] {
+  const web = ["http", "https"];
+  const local = ["path", "file", FILE_LINK_SCHEME.slice(0, -1)];
+  const items: TextViewMenuItem[] = [
+    { id: "openLink", label: t("dock.openLink"), linkSchemes: web },
+    { id: "copyLink", label: t("message.copyLink"), linkSchemes: web },
   ];
+  if (includeFiles) {
+    items.push(
+      { id: "openLink", label: t("common.openFile"), linkSchemes: local },
+      { id: "copyPath", label: t("message.copyPath"), linkSchemes: local },
+    );
+  }
+  items.push({ id: "copy", label: t("message.copy") });
+  return items;
+}
+
+export function onLinkMenuSelect({ id, url }: TextViewContextMenuSelectEvent) {
+  if (id !== "copyPath" || !url) return;
+  const target = linkTarget(url);
+  if (target) copyPathWithToast(formatFileTargetPath(target), false);
+  else showToast(t("resources.copyFailed"), { tone: "error" });
 }
 
 export function threadFolder(threadId: string): string | null {
@@ -168,7 +203,7 @@ export function markdownClasses(bodyFont = uiBodyFont()) {
     listItemContent: replyText(),
     listMarker: replyListMarker(),
     code: `rounded-sm bg-secondary px-[5px] ${codeFont()} ${codeText()}`,
-    link: "cursor-pointer text-link no-underline decoration-dotted underline-offset-5 decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline",
+    link: "cursor-pointer text-link no-underline decoration-dotted decoration-1 underline-offset-[3px] decoration-link hover:text-link-hover hover:decoration-link-hover hover:underline focus-visible:underline",
   };
 }
 
@@ -256,6 +291,11 @@ export function Markdown(props: MarkdownProps) {
 
   // M4/M5: single live reactive context object — custom/fence renderers read accessors on demand,
   // preventing stale turn/workspace leakage on `<TextView>` reuse and enabling reactive streaming closure.
+  const inlineMaxWidth = signal(INLINE_REF_MAX_WIDTH);
+  const updateInlineMaxWidth = (width: number) => {
+    const next = inlineRefMaxWidth(width);
+    if (next !== untracked(inlineMaxWidth)) inlineMaxWidth.set(next);
+  };
   const stateThreadId = () => props.stateThreadId ?? props.previewThreadId ?? props.threadId;
   const nodeContext: MarkdownNodeContext = {
     folder,
@@ -263,6 +303,7 @@ export function Markdown(props: MarkdownProps) {
     stateThreadId,
     owner: () => props.owner,
     inCard: () => props.inCard === true,
+    inlineMaxWidth,
     streaming: () => props.streaming === true,
     liveTruncated: () => props.streaming === true && props.liveTruncated === true,
     sourceText: () => props.text,
@@ -311,7 +352,9 @@ export function Markdown(props: MarkdownProps) {
           currentSearchMatch={currentSearchMatch()}
           selectable
           links="report"
-          contextMenu={webLinkContextMenu()}
+          onLayout={({ bounds }) => updateInlineMaxWidth(bounds.size.width)}
+          contextMenu={webLinkContextMenu(true)}
+          onContextMenuSelect={onLinkMenuSelect}
           onLinkPress={({ url }) =>
             // A linked picture (`[![shot](small.png)](large.png)`) the preview can show opens there, as a picture does.
             isImageUrl(url) && previewable(url)
@@ -326,7 +369,6 @@ export function Markdown(props: MarkdownProps) {
             if (custom !== null && custom !== undefined) return custom;
             return renderMarkdownCustomNode(node, nodeContext);
           }}
-          codeBlockActions={CODE_ACTIONS}
           renderCodeBlock={(block) =>
             renderMarkdownCodeBlock(block, nodeContext) ?? (
               <CodeBlock block={block} owner={props.owner} inCard={props.inCard} threadId={stateThreadId()} />

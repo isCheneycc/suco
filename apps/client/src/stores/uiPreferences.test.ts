@@ -11,13 +11,16 @@ import { bodyTextClass, themedTextStyle, uiTextClass, uiWeight } from "./typogra
 import {
   changeLayout,
   changePreference,
+  changeSessionLayout,
   sidebarTransition,
   CONVERSATION_WIDTH_CLASSES,
   DEFAULT_LAYOUT,
   formatUiStorageError,
   parseUiState,
   parseUiStorage,
+  reconcileSessionLayouts,
   resolveLayout,
+  resolveSessionLayout,
   resolveUiPreferences,
   serializeUiState,
   UI_DEFAULTS,
@@ -115,7 +118,7 @@ test("model picker honors explicit tabs across sessions, falling back only while
   assert.equal(resolve("codex", []), null);
 });
 
-test("the right dock saves one width, accepting a legacy workbench drag as a fallback", () => {
+test("the device default accepts a legacy workbench drag", () => {
   const legacy = parseUiState({ layout: { sideWidth: 417 } }).runtime.layout;
   const both = parseUiState({ layout: { rightWidth: 510, sideWidth: 417 } }).runtime.layout;
   const wide = parseUiState({ layout: { rightWidth: 850 } }).runtime.layout;
@@ -125,6 +128,50 @@ test("the right dock saves one width, accepting a legacy workbench drag as a fal
   assert.deepEqual(wide, { rightWidth: 850 });
   assert.deepEqual(tooNarrow, { rightWidth: 360 });
   assert.deepEqual(changeLayout(legacy, { rightWidth: 820 }), { rightWidth: 820 });
+});
+
+test("session preferences survive restarts and leave the device layout and other sessions alone", () => {
+  const runtime = parseUiState({ layout: { sideWidth: 510, sidebarWidth: 280 } }).runtime;
+  const device = resolveLayout(runtime.layout);
+  const a = changeSessionLayout(device, runtime.sessionLayouts, "a", { rightWidth: 800 });
+  const both = changeSessionLayout(device, a, "b", { rightWidth: 410 });
+  assert.equal(resolveSessionLayout(device, a, "b").rightWidth, 510);
+  const raw = serializeUiState({}, { ...runtime, sessionLayouts: both });
+  const restored = parseUiStorage(raw).runtime;
+  const resized = resolveLayout({ ...restored.layout, sidebarWidth: 340 });
+  const forSession = (id: string | null) => resolveSessionLayout(resized, restored.sessionLayouts, id);
+  assert.deepEqual(forSession("a"), { ...resized, rightWidth: 800 });
+  assert.equal(forSession("b").rightWidth, 410);
+  assert.equal(forSession("new").rightWidth, 510);
+  assert.equal(forSession(null), resized);
+});
+
+test("unchanged sizes cost no entry and resetting or deleting a session drops its override", () => {
+  const set = (rightWidth: number, layouts = empty.sessionLayouts) =>
+    changeSessionLayout(DEFAULT_LAYOUT, layouts, "a", { rightWidth });
+  assert.equal(set(DEFAULT_LAYOUT.rightWidth), empty.sessionLayouts);
+  const changed = set(680);
+  assert.equal(set(680, changed), changed);
+  assert.equal(set(NaN, changed), changed);
+  assert.equal(
+    reconcileSessionLayouts(changed, () => true),
+    changed,
+  );
+  const both = changeSessionLayout(DEFAULT_LAYOUT, changed, "b", { rightWidth: 390 });
+  assert.deepEqual(
+    reconcileSessionLayouts(both, (id) => id === "a"),
+    changed,
+  );
+  const reset = set(DEFAULT_LAYOUT.rightWidth, changed);
+  assert.equal(serializeUiState({}, { ...empty, sessionLayouts: reset }), serializeUiState({}, empty));
+});
+
+test("session layout storage accepts only session-scoped dimensions", () => {
+  const { sessionLayouts } = parseUiState({
+    sessionLayouts: { a: { rightWidth: 210, sidebarOpen: false }, b: { rightWidth: "500" }, c: null },
+  }).runtime;
+  assert.deepEqual(resolveSessionLayout(DEFAULT_LAYOUT, sessionLayouts, "a"), { ...DEFAULT_LAYOUT, rightWidth: 360 });
+  assert.equal(sessionLayouts.size, 1);
 });
 
 test("an explicit operating system or fixed appearance survives a product default change", () => {
@@ -466,4 +513,37 @@ test("parseUiStorage distinguishes missing config from parse/corruption/version 
       "Expected a JSON object",
     );
   }
+});
+
+test("sidebarOrder persists sparsely in suco.ui and ignores malformed entries", () => {
+  const withOrder = {
+    ...empty,
+    sidebarOrder: {
+      projects: ["p2", "p1"],
+      groups: ["g2", "g1"],
+      threads: { p1: ["t2", "t1"] },
+    },
+  };
+  const raw = serializeUiState({}, withOrder);
+  assert.deepEqual(JSON.parse(raw), {
+    schemaVersion: 1,
+    sidebarOrder: {
+      projects: ["p2", "p1"],
+      groups: ["g2", "g1"],
+      threads: { p1: ["t2", "t1"] },
+    },
+  });
+  const parsed = parseUiStorage(raw);
+  assert.equal(parsed.status, "ok");
+  assert.deepEqual(parsed.runtime.sidebarOrder, withOrder.sidebarOrder);
+
+  const malformed = parseUiStorage(
+    JSON.stringify({ schemaVersion: 1, sidebarOrder: { projects: [1, ""], threads: "bad" }, accent: "blue" }),
+  );
+  assert.equal(malformed.status, "ok");
+  assert.deepEqual(malformed.runtime.sidebarOrder, empty.sidebarOrder);
+  assert.deepEqual(JSON.parse(serializeUiState(malformed.overrides, malformed.runtime)), {
+    schemaVersion: 1,
+    accent: "blue",
+  });
 });

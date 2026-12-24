@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  constrainPreviewZoom,
   estimatedPreviewRoom,
+  FIT_ZOOM,
   INLINE_IMAGE_PLACEHOLDER,
   inlineImageSize,
   matchesPreviewRoom,
   PREVIEW_INSET_X,
   PREVIEW_INSET_Y,
   previewDrawnSize,
+  previewWheelFactor,
   thumbImageSize,
+  zoomPreviewAt,
 } from "./imagePreviewLayout.ts";
 
 describe("thumbImageSize", () => {
@@ -132,5 +136,40 @@ describe("previewDrawnSize", () => {
     assert.equal(previewDrawnSize(null, { width: 100, height: 100 }), null);
     assert.equal(previewDrawnSize({ width: 100, height: 100 }, null), null);
     assert.equal(previewDrawnSize({ width: 100, height: 100 }, { width: 0, height: 100 }), null);
+  });
+});
+
+describe("preview zoom geometry", () => {
+  const room = { width: 800, height: 600 };
+  const point = { x: 600, y: 200 };
+
+  it("keeps the same image point under the cursor across successive zooms", () => {
+    const twice = zoomPreviewAt(FIT_ZOOM, 2, point, room, room);
+    assert.deepEqual(twice, { scale: 2, x: -200, y: 100 });
+    const more = zoomPreviewAt(twice, 2.5, point, room, room);
+    assert.deepEqual(more, { scale: 2.5, x: -300, y: 150 });
+    assert.deepEqual(zoomPreviewAt(more, 1, point, room, room), FIT_ZOOM);
+  });
+
+  it("clamps panning to the visible edges, centering a dimension that still fits", () => {
+    const wide = { width: 800, height: 240 };
+    const dragged = { scale: 2, x: -1300, y: 500 };
+    assert.deepEqual(constrainPreviewZoom(dragged, wide, room), { scale: 2, x: -400, y: 0 });
+    assert.deepEqual(constrainPreviewZoom(dragged, wide, { width: 1600, height: 400 }), { scale: 2, x: 0, y: 40 });
+  });
+
+  it("limits extreme deltas and centers a reduced picture", () => {
+    const max = zoomPreviewAt(FIT_ZOOM, 100, point, room, room);
+    assert.equal(max.scale, 8);
+    assert.deepEqual(zoomPreviewAt(max, 0, point, room, room), { scale: 0.25, x: 0, y: 0 });
+  });
+
+  it("keeps precise scrolling continuous and opposite wheel movements reversible", () => {
+    for (const mode of ["lines", "points"] as const) {
+      const up = previewWheelFactor(-1, mode);
+      assert.ok(up > previewWheelFactor(-0.5, mode) && previewWheelFactor(-0.5, mode) > 1);
+      assert.ok(Math.abs(up * previewWheelFactor(1, mode) - 1) < 1e-10);
+      assert.equal(previewWheelFactor(0, mode), 1);
+    }
   });
 });

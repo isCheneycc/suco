@@ -5,7 +5,7 @@ import { t } from "../../platform/i18n.ts";
 import { ModalMark } from "../../platform/modals.ts";
 import { signal, Text, View } from "nsh";
 import { Dialog, Input } from "nsh/base";
-import { Folders } from "suco-native";
+import { FileDialog } from "nsh/desktop";
 import { Button, Icon, IconButton, RADIUS, SURFACE } from "../../components/index.ts";
 import { addProject, addProjectDialog } from "./actions.ts";
 import { pastedPath, pathOfFileUrl } from "./paths.ts";
@@ -39,7 +39,8 @@ export function AddProjectDialog() {
   };
   const pick = async () => {
     try {
-      await add(await Folders.pick(t("projects.addTitle"), t("projects.add")));
+      const folder = await FileDialog.openFolder({ title: t("projects.addTitle"), buttonLabel: t("projects.add") });
+      await add(folder);
     } catch (e) {
       error.set(t("settings.data.pickerFailed", { error: e instanceof Error ? e.message : String(e) }));
     }

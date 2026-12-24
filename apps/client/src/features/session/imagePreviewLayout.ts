@@ -155,3 +155,47 @@ export function previewDrawnSize(room: Size | null, natural: Size | null): Previ
     fit: clamped ? "contain" : "cover",
   };
 }
+
+/** Scale relative to the fitted image, and displacement of its center in viewport points. */
+export interface PreviewZoom {
+  scale: number;
+  x: number;
+  y: number;
+}
+
+export const FIT_ZOOM: PreviewZoom = { scale: 1, x: 0, y: 0 };
+
+/** Keep each axis centered until it overflows, then stop panning at the image's edge. */
+export function constrainPreviewZoom(zoom: PreviewZoom, image: Size, room: Size): PreviewZoom {
+  const limit = (offset: number, length: number, available: number) => {
+    const edge = Math.max(0, (length * zoom.scale - available) / 2);
+    return edge === 0 ? 0 : Math.min(edge, Math.max(-edge, offset));
+  };
+  return { scale: zoom.scale, x: limit(zoom.x, image.width, room.width), y: limit(zoom.y, image.height, room.height) };
+}
+
+/** Keep the pixel under the pointer stationary, subject to the same bounds as a drag. */
+export function zoomPreviewAt(
+  current: PreviewZoom,
+  scale: number,
+  pointer: { x: number; y: number },
+  image: Size,
+  room: Size,
+): PreviewZoom {
+  const next = Math.max(0.25, Math.min(8, scale));
+  const change = 1 - next / current.scale;
+  return constrainPreviewZoom(
+    {
+      scale: next,
+      x: current.x + (pointer.x - room.width / 2 - current.x) * change,
+      y: current.y + (pointer.y - room.height / 2 - current.y) * change,
+    },
+    image,
+    room,
+  );
+}
+
+/** One wheel notch or 40 precise points changes magnification by 15%. */
+export function previewWheelFactor(delta: number, mode: "lines" | "points"): number {
+  return 1.15 ** (-delta / (mode === "lines" ? 1 : 40));
+}

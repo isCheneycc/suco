@@ -9,6 +9,7 @@ import {
   type FileConflict,
 } from "@suco/protocol/client";
 import type { OrchestrationState } from "./orchestrationState.ts";
+import type { DiffQuery } from "./diffData.ts";
 import { tr } from "./i18n.ts";
 
 /** `all`: every uncommitted file of the folder; `thread`: those the open conversation changed; `overlap`: files
@@ -157,6 +158,11 @@ export class LatestRequests {
   }
 }
 
+/** An inventory revision refreshes the same patch. Changing either end of a rename changes the target. */
+export function sameDiffTarget(a: DiffQuery, b: DiffQuery): boolean {
+  return a.threadId === b.threadId && a.workspaceId === b.workspaceId && a.path === b.path && a.oldPath === b.oldPath;
+}
+
 /** The rows a single file's patch shows in a `DiffView`: each hunk's separator and its lines. */
 export function diffRows(patch: string): number {
   let rows = 0;
@@ -178,11 +184,16 @@ export function diffRows(patch: string): number {
 export interface PatchLines {
   old: ReadonlyMap<number, string>;
   new: ReadonlyMap<number, string>;
+  /** Native gutter selections and annotations index the concatenated hunks of each side. */
+  numbers: { old: number[]; new: number[] };
+  /** Unified display order. Context lines are drawn once, on the new side. */
+  rows: { side: "old" | "new"; number: number; text: string }[];
 }
 
 export function patchLines(patch: string): PatchLines {
   const old = new Map<number, string>();
   const added = new Map<number, string>();
+  const rows: PatchLines["rows"] = [];
   let o = 0;
   let n = 0;
   let inHunk = false;
@@ -200,25 +211,28 @@ export function patchLines(patch: string): PatchLines {
     if (!inHunk) continue;
     if (line.startsWith("diff --git ")) {
       inHunk = false;
-    } else if (line.startsWith(" ")) {
-      old.set(o++, line.slice(1));
-      added.set(n++, line.slice(1));
-    } else if (line.startsWith("-")) {
-      old.set(o++, line.slice(1));
-    } else if (line.startsWith("+")) {
-      added.set(n++, line.slice(1));
+      continue;
+    }
+    const text = line.slice(1);
+    if (line.startsWith("-")) {
+      rows.push({ side: "old", number: o, text });
+      old.set(o++, text);
+    } else if (line.startsWith("+") || line.startsWith(" ")) {
+      if (line.startsWith(" ")) old.set(o++, text);
+      rows.push({ side: "new", number: n, text });
+      added.set(n++, text);
     }
   }
-  return { old, new: added };
+  return { old, new: added, numbers: { old: [...old.keys()], new: [...added.keys()] }, rows };
 }
 
 /** Lines `start` to `end` (from 1) of a side, as far as the patch shows them; `null` when it shows none. */
 export function quoteLines(lines: PatchLines, side: "old" | "new", start: number, end: number): string | null {
   const map = side === "old" ? lines.old : lines.new;
   const out: string[] = [];
-  for (let i = start; i <= end; i++) {
-    const line = map.get(i);
-    if (line !== undefined) out.push(line);
+  for (const [number, text] of map) {
+    if (number > end) break;
+    if (number >= start) out.push(text);
   }
   return out.length === 0 ? null : out.join("\n");
 }

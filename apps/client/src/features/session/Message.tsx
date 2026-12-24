@@ -1,20 +1,9 @@
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's end.
 import { iconButtonClass } from "../../components/IconButton.tsx";
 import { contentVisible } from "../../platform/visibility.ts";
+import { onLinkMenuSelect } from "../markdown/Markdown.tsx";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import {
-  cleanup,
-  Clipboard,
-  computed,
-  effect,
-  keymap,
-  lifecycle,
-  reduceMotion,
-  signal,
-  Text,
-  untracked,
-  View,
-} from "nsh";
+import { cleanup, computed, effect, keymap, lifecycle, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, TextView, type TextViewDocument, type TextViewRange } from "nsh/base";
 import {
   type ContentBlockEnvelope,
@@ -66,7 +55,7 @@ import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "../../stores/composerText.ts";
 import { followUpWith } from "../../stores/composerPort.ts";
-import { showToast } from "../../stores/toast.ts";
+import { copyText } from "./messageCopy.ts";
 import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import {
@@ -84,7 +73,12 @@ import { markdownListFontClasses } from "../../stores/typography.ts";
 import { nextTurn, resendModel, turnFinished } from "../../stores/rewind.ts";
 import { openFork, openRollback } from "./rewindActions.ts";
 import { bringBackToMain } from "../side/sideChat.ts";
-import { type MarkdownDocument, transformDocument } from "../../stores/fileLinks.ts";
+import {
+  INLINE_REF_BUBBLE_MAX_WIDTH,
+  inlineRefMaxWidth,
+  type MarkdownDocument,
+  transformDocument,
+} from "../../stores/fileLinks.ts";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { toolRowStatus } from "./requests.ts";
 import { SentAttachments } from "./ComposerAttachments.tsx";
@@ -95,7 +89,6 @@ import { t } from "../../platform/i18n.ts";
 import {
   cachedDocument,
   cachedDocumentExtensionCount,
-  CODE_ACTIONS,
   CodeBlock,
   documentIdentity,
   fileNameOf,
@@ -176,6 +169,7 @@ function MessageText(props: {
   commands: ReadonlySet<string>;
   threadId: string;
   context: MarkdownContext;
+  inlineMaxWidth?: () => number;
   searchQuery?: string | null;
   searchActive?: boolean;
 }) {
@@ -201,6 +195,7 @@ function MessageText(props: {
     threadId: () => props.threadId,
     owner: () => props.owner,
     inBubble: true,
+    inlineMaxWidth: props.inlineMaxWidth,
     commands: () => props.commands,
     assetContext: () => props.context,
     external,
@@ -221,13 +216,13 @@ function MessageText(props: {
           currentSearchMatch={currentSearchMatch()}
           renderCustom={(node) => renderMarkdownCustomNode(node, nodeContext)}
           links="report"
-          contextMenu={webLinkContextMenu()}
+          contextMenu={webLinkContextMenu(true)}
+          onContextMenuSelect={onLinkMenuSelect}
           onLinkPress={({ url }) =>
             isImageUrl(url) && previewable(url)
               ? openPreview([{ src: url, name: fileNameOf(url) }], 0)
               : pressLink(url, folder(), props.threadId)
           }
-          codeBlockActions={CODE_ACTIONS}
           renderCodeBlock={(block) => <CodeBlock block={block} owner={props.owner} inCard threadId={props.threadId} />}
           class={`text-foreground ${readingFont()}`}
           classes={{
@@ -336,10 +331,20 @@ export function UserMessage(props: {
     text: props.text,
     resources: props.resources,
   }));
+  const bubbleInlineMaxWidth = signal(INLINE_REF_BUBBLE_MAX_WIDTH);
+  const updateBubbleInlineMaxWidth = (rowWidth: number) => {
+    if (!Number.isFinite(rowWidth) || rowWidth <= 0) return;
+    // Bubble is `max-w-[78%] px-4` (`32px` horizontal padding inside the bubble).
+    const next = inlineRefMaxWidth(Math.floor(rowWidth * 0.78) - 32, true);
+    if (next !== untracked(bubbleInlineMaxWidth)) bubbleInlineMaxWidth.set(next);
+  };
   const hasText = () => shownText(props.text, props.references) !== "";
   const signedAttachments = () => props.fromParent && !hasText();
   return (
-    <View class="w-full min-w-0 items-end gap-1.5">
+    <View
+      class="w-full min-w-0 items-end gap-1.5"
+      onLayout={({ bounds }) => updateBubbleInlineMaxWidth(bounds.size.width)}
+    >
       <If when={!signedAttachments()}>
         <MessageImages threadId={props.threadId} images={props.resources.filter(showsAsImage)} dim={props.waiting} />
       </If>
@@ -385,6 +390,7 @@ export function UserMessage(props: {
                 commands={commands()}
                 threadId={props.threadId}
                 context={assetContext()}
+                inlineMaxWidth={bubbleInlineMaxWidth}
                 searchQuery={props.searchQuery}
                 searchActive={props.searchActive}
               />
@@ -600,20 +606,6 @@ export function ToolCallRow(props: {
 
 const asKind = <K extends Item["kind"]>(item: Item, kind: K) =>
   item.kind === kind ? (item as Extract<Item, { kind: K }>) : null;
-
-/** Copies a message's text: from Suco's own record, since a selection only reaches the rows shown. */
-/** Copies `text`, or `content` (a sent message's text with the HTML that brings its models back when pasted in the
- * composer, `copyContent`) when given. `quiet`: no "已复制" (⌘C says nothing elsewhere either); a failure always says. */
-function copyText(text: string, content?: { text: string; html: string } | null, quiet = false) {
-  const write = content ? Clipboard.write(content) : Clipboard.writeText(text);
-  write.then(
-    (result) => {
-      if (result === "failed") showToast(t("message.copyFailed"), { tone: "error" });
-      else if (!quiet) showToast(t("message.copied"));
-    },
-    () => showToast(t("message.copyFailed"), { tone: "error" }),
-  );
-}
 
 /** A picked model's name as its bubble shows it after the logo. */
 const shortName = (m: Extract<MessageSegment, { kind: "model" }>) =>

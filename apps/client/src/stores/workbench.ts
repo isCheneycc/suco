@@ -191,10 +191,14 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
   // A singleton tab like `changes` or `side` retires its old instance when rebound to another target/source.
   const reuse = existing !== undefined && surfaceCanReuseInstance(existing, request);
   const id = reuse ? existing.id : s.nextId;
-  const tab =
+  const tab: Tab =
     "key" in request && existing && "key" in existing && !request.line && !request.mode && existing.manualMode
       ? { ...request, id, manualMode: existing.manualMode }
       : { ...request, id };
+  if (tab.kind === "file" && (tab.line || existing?.lineRequestId)) {
+    // Keep the sequence across plain opens so the next link cannot reuse an already handled request.
+    tab.lineRequestId = (existing?.lineRequestId ?? 0) + (tab.line ? 1 : 0);
+  }
   const reset = replace && (!reuse || conversationId(replace) !== conversationId(tab));
   return {
     ...s,

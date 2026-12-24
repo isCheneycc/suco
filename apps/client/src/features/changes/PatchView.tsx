@@ -1,12 +1,24 @@
-import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
-import { Button as BaseButton, DiffView, type DiffLineRange, Input } from "nsh/base";
+import { cleanup, computed, effect, type InputRef, type JSX, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { Button as BaseButton, DiffView, type DiffLineRange, type DiffViewRef, Input } from "nsh/base";
 import type { ChangedFile, GitFileDiff, Thread } from "@suco/protocol/client";
-import { Button, Hint, Icon, IconButton, RADIUS, TooltipText } from "../../components/index.ts";
+import {
+  Button,
+  Hint,
+  Icon,
+  IconButton,
+  IconMenuButton,
+  MenuRow,
+  RADIUS,
+  TooltipText,
+} from "../../components/index.ts";
 import { codeFamily, codeStyle, uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
+import { modalOpen } from "../../platform/modals.ts";
+import { bindShortcuts, withShortcut } from "../../platform/shortcuts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import { describeFailure } from "../../services/host.ts";
-import { diffRows, patchLines, quoteLines } from "../../stores/changes.ts";
+import { diffRows, patchLines, quoteLines, sameDiffTarget } from "../../stores/changes.ts";
+import type { DiffQuery } from "../../stores/diffData.ts";
 import {
   clearNotes,
   type DiffNote,
@@ -17,7 +29,10 @@ import {
   startEditor,
   writeEditor,
 } from "../../stores/diffNotes.ts";
+import { diffSidePaths, findDiffMatches } from "../../stores/diffSearch.ts";
 import { fontSmoothingClass } from "../../stores/ui.ts";
+import { currentPane } from "../session/panes.ts";
+import { FileFindBar } from "../workbench/FileFindBar.tsx";
 import { diffData, fileQuery, noteState, readFailure } from "./data.ts";
 
 let noteCount = 0;
@@ -40,10 +55,20 @@ function begin(
   );
 }
 
-type DiffLoad = { status: "loading" } | { status: "ready"; diff: GitFileDiff } | ReturnType<typeof readFailure>;
+type DiffLoad =
+  | { status: "loading" }
+  | { status: "ready"; query: DiffQuery; diff: GitFileDiff }
+  | ReturnType<typeof readFailure>;
 
 /** The same file renderer and in-memory editors are used in list rows and standalone file views. */
-export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?: number; onAnnotate?: () => void }) {
+export function PatchView(props: {
+  thread: Thread;
+  file: ChangedFile;
+  current?: boolean;
+  onReveal?: () => void;
+  maxHeight?: number;
+  onAnnotate?: () => void;
+}) {
   const visible = contentVisible();
   const threadId = () => props.thread.id;
   const path = () => props.file.path;
@@ -68,7 +93,9 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
       state.set({ status: "loading" });
       return;
     }
-    state.set({ status: "loading" });
+    const current = untracked(state);
+    const previous = current.status === "ready" && sameDiffTarget(current.query, q) ? current.diff : null;
+    if (!previous) state.set({ status: "loading" });
     let active = true;
     let settled = false;
     cleanup(() => {
@@ -84,7 +111,9 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
         settled = true;
         loadedKey = nextKey;
         loadedRetry = nextRetry;
-        state.set({ status: "ready", diff });
+        if (previous?.patch === diff.patch && previous.binary === diff.binary && previous.truncated === diff.truncated)
+          return;
+        state.set({ status: "ready", query: q, diff });
       },
       (error: unknown) => {
         if (!active) return;
@@ -113,6 +142,21 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
   );
   const wholeFileNotes = () => fileNotes().filter((n) => n.start === null);
   const wholeEditors = () => editors().filter((d) => d.start === null);
+  const addNote = () => (
+    <If when={!wholeEditors().some((d) => d.editing === null)}>
+      <BaseButton
+        accessibilityLabel={t("changes.addNote")}
+        onPress={() => {
+          props.onAnnotate?.();
+          begin(threadId(), { path: path(), side: null, start: null, end: null, code: null });
+        }}
+        class="group -mx-1.5 flex-row items-center gap-1 self-start rounded-md corner-squircle px-1.5 py-0.5 hover:bg-accent"
+      >
+        <Icon name="plus" size={12} class="text-faint group-hover:text-foreground" />
+        <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>{t("changes.addNote")}</Text>
+      </BaseButton>
+    </If>
+  );
   return (
     <View class="min-w-0 gap-1.5 overflow-hidden">
       <If when={state().status === "loading"}>
@@ -153,7 +197,11 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
                 editors={editors()}
                 onAnnotate={props.onAnnotate}
                 maxHeight={props.maxHeight ?? 420}
-              />
+                current={props.current ?? true}
+                onReveal={props.onReveal}
+              >
+                {addNote()}
+              </PatchLinesView>
               <If when={diff().truncated}>
                 <Hint text={t("changes.diffTruncated")} class={uiText("xs")} />
               </If>
@@ -167,21 +215,7 @@ export function PatchView(props: { thread: Thread; file: ChangedFile; maxHeight?
       <Each of={wholeEditors()} key={(d) => d.id}>
         {(d) => <NoteForm editor={d()} />}
       </Each>
-      <If when={ready() && !wholeEditors().some((d) => d.editing === null)}>
-        <BaseButton
-          accessibilityLabel={t("changes.addNote")}
-          onPress={() => {
-            props.onAnnotate?.();
-            begin(threadId(), { path: path(), side: null, start: null, end: null, code: null });
-          }}
-          class="group -mx-1.5 flex-row items-center gap-1 self-start rounded-md corner-squircle px-1.5 py-0.5 hover:bg-accent"
-        >
-          <Icon name="plus" size={12} class="text-faint group-hover:text-foreground" />
-          <Text class={`${uiText("xs")} text-muted-foreground group-hover:text-foreground`}>
-            {t("changes.addNote")}
-          </Text>
-        </BaseButton>
-      </If>
+      <If when={ready()?.binary || ready()?.patch === ""}>{addNote()}</If>
     </View>
   );
 }
@@ -191,6 +225,9 @@ function PatchLinesView(props: {
   thread: Thread;
   path: string;
   patch: string;
+  children: JSX.Element;
+  current: boolean;
+  onReveal?: () => void;
   notes: readonly DiffNote[];
   editors: readonly NoteEditor[];
   maxHeight: number;
@@ -203,16 +240,96 @@ function PatchLinesView(props: {
     const { rowHeight } = codeStyle();
     return Math.min(props.maxHeight, Math.max(rowHeight * 2, measured() ?? diffRows(props.patch) * rowHeight + 4));
   };
-  const lines = computed(() => patchLines(props.patch));
-  const annotations = () => {
-    return [...props.notes, ...props.editors]
-      .filter((n) => n.start !== null && n.side !== null)
-      .map((n) => ({ id: n.id, side: n.side!, line: (n.end ?? n.start!) - 1 }));
+  const patch = computed(() => props.patch);
+  const lines = computed(() => patchLines(patch()));
+  const annotated = computed(() =>
+    [...props.notes, ...props.editors].flatMap((note) => {
+      const { side, start, end } = note;
+      if (!side || start === null) return [];
+      const number = end ?? start;
+      const line = lines().numbers[side].indexOf(number);
+      return line < 0 ? [] : [{ note, side, number, line }];
+    }),
+  );
+  const lineNotes = computed(() => annotated().filter(({ note }) => !("threadId" in note)));
+  const visible = contentVisible();
+  const active = () => props.current && visible() && currentPane() === "workbench" && !modalOpen();
+  let root: ViewRef | undefined;
+  const view = signal<DiffViewRef>();
+  let input: InputRef | undefined;
+  // Read the native paths after the patch binding updates, including any prefix outside the project folder.
+  const paths = signal<ReturnType<typeof diffSidePaths>>(null);
+  effect(() => {
+    patch();
+    const ref = view();
+    if (!ref) return;
+    paths.set(null);
+    let current = true;
+    cleanup(() => {
+      current = false;
+    });
+    void ref.files().then(
+      (files) => {
+        if (current) paths.set(diffSidePaths(files));
+      },
+      (error: unknown) => {
+        if (current) console.warn("DiffView.files", props.path, error);
+      },
+    );
+  });
+  const search = signal<string | null>(null);
+  const index = signal(0);
+  const matches = computed(() => {
+    const query = search();
+    return query ? findDiffMatches(lines(), query) : [];
+  });
+  effect(() => {
+    const last = Math.max(0, matches().length - 1);
+    if (untracked(index) > last) index.set(last);
+  });
+  const reveal = () => {
+    if (props.onReveal) props.onReveal();
+    else root?.reveal({ vertical: "start", animated: false });
   };
-  // NSH supplies the selected gutter range, or just the hovered line outside a selection.
+  const jump = (side: "old" | "new", line: number) => {
+    const path = paths()?.[side];
+    if (path === undefined) return;
+    reveal();
+    view()?.revealLine(side, line, { path, vertical: "center", animated: false });
+  };
+  const open = () => {
+    if (search() === null) search.set("");
+    else input?.focus();
+    reveal();
+  };
+  bindShortcuts({ find: open }, { when: "always", overFocused: true }, active);
+  const select = (next: number) => {
+    const all = matches();
+    if (!all.length) return;
+    const current = (next + all.length) % all.length;
+    index.set(current);
+    const match = all[current]!;
+    jump(match.side, match.line);
+  };
+  const decorations = computed(() => {
+    const all = matches();
+    const files = paths();
+    if (!files) return [];
+    // Keep the native decoration payload bounded even for a one-character query in a large patch.
+    const first = Math.max(0, index() - 64);
+    return all.slice(first, first + 128).map(({ side, line, start, end }, offset) => ({
+      side,
+      path: files[side],
+      range: { start: { line, column: start }, end: { line, column: end } },
+      class: first + offset === index() ? "bg-warning/60" : "bg-warning/25",
+    }));
+  });
+  // Gutter ranges index each side's joined patch text, unlike revealLine and decorations.
   const start = (range: DiffLineRange) => {
-    const from = range.start + 1;
-    const to = range.end + 1;
+    const numbers = lines().numbers[range.side];
+    const from = numbers[range.start];
+    const to = numbers[range.end];
+    if (from === undefined || to === undefined) return;
     props.onAnnotate?.();
     begin(threadId(), {
       path: props.path,
@@ -223,39 +340,85 @@ function PatchLinesView(props: {
     });
   };
   return (
-    <DiffView
-      patch={props.patch}
-      layout="unified"
-      fontFamily={codeFamily()}
-      fontSize={codeStyle().size}
-      lineHeight={codeStyle().rowHeight}
-      annotations={annotations()}
-      renderAnnotation={(a) => (
-        <If
-          when={props.editors.find((d) => d.id === a.id)}
-          else={
-            <If when={props.notes.find((n) => n.id === a.id)}>
-              {(note) => <NoteCard threadId={threadId()} note={note()} inline />}
-            </If>
-          }
-        >
-          {(editor) => <NoteForm editor={editor()} inline />}
-        </If>
-      )}
-      renderAddAnnotation={(range) => (
-        <BaseButton
-          accessibilityLabel={t("changes.addNote")}
-          tooltip={<TooltipText text={t("changes.addNote")} />}
-          onPress={() => start(range)}
-          class="h-4 w-4 items-center justify-center rounded bg-action hover:bg-action-hover"
-        >
-          <Icon name="plus" size={12} class="text-action-foreground" />
-        </BaseButton>
-      )}
-      onScroll={({ contentSize }) => measured.set(contentSize.height + 2)}
-      class={`w-full min-w-0 self-stretch overflow-hidden rounded-lg corner-squircle border border-border font-[${codeStyle().weight}] ${fontSmoothingClass()}`}
-      style={{ height: height() }}
-    />
+    <View ref={(node) => (root = node)} class="min-w-0 gap-1">
+      <If when={search() !== null}>
+        <FileFindBar
+          label={t("changes.findInDiff")}
+          active={active()}
+          fieldRef={(r) => (input = r)}
+          query={search() ?? ""}
+          count={matches().length ? `${index() + 1}/${matches().length}` : search() ? "0" : ""}
+          onChange={(value) => {
+            search.set(value);
+            select(0);
+          }}
+          onStep={(delta) => select(index() + delta)}
+          onClose={() => search.set(null)}
+        />
+      </If>
+      <DiffView
+        ref={view.set}
+        patch={patch()}
+        decorations={decorations()}
+        softWrap={search() !== null}
+        layout="unified"
+        fontFamily={codeFamily()}
+        fontSize={codeStyle().size}
+        lineHeight={codeStyle().rowHeight}
+        annotations={annotated().map(({ note, side, line }) => ({ id: note.id, side, line }))}
+        renderAnnotation={(a) => (
+          <If
+            when={props.editors.find((d) => d.id === a.id)}
+            else={
+              <If when={props.notes.find((n) => n.id === a.id)}>
+                {(note) => <NoteCard threadId={threadId()} note={note()} inline />}
+              </If>
+            }
+          >
+            {(editor) => <NoteForm editor={editor()} inline />}
+          </If>
+        )}
+        renderAddAnnotation={(range) => (
+          <BaseButton
+            accessibilityLabel={t("changes.addNote")}
+            tooltip={<TooltipText text={t("changes.addNote")} />}
+            onPress={() => start(range)}
+            class="h-4 w-4 items-center justify-center rounded bg-action hover:bg-action-hover"
+          >
+            <Icon name="plus" size={12} class="text-action-foreground" />
+          </BaseButton>
+        )}
+        onScroll={({ contentSize }) => measured.set(contentSize.height + 2)}
+        class={`w-full min-w-0 self-stretch overflow-hidden rounded-lg corner-squircle border border-border font-[${codeStyle().weight}] ${fontSmoothingClass()}`}
+        style={{ height: height() }}
+      />
+      <If when={search() === null}>
+        <View class="min-h-6 flex-row items-center gap-1">
+          {props.children}
+          <View class="flex-1" />
+          <If when={lineNotes().length > 0}>
+            <IconMenuButton icon="chat" size="xs" label={t("changes.jumpToNote")} tooltip align="end">
+              <Each of={lineNotes()} key={(entry) => entry.note.id}>
+                {(entry) => (
+                  <MenuRow
+                    label={entry().note.body}
+                    value={noteLocation(entry().note)}
+                    onSelect={() => jump(entry().side, entry().number - 1)}
+                  />
+                )}
+              </Each>
+            </IconMenuButton>
+          </If>
+          <IconButton
+            icon="search"
+            size="xs"
+            label={t("changes.findInDiff")}
+            tooltip={withShortcut(t("changes.findInDiff"), "find")}
+            onPress={open}
+          />
+        </View>
+      </If>
+    </View>
   );
 }
 

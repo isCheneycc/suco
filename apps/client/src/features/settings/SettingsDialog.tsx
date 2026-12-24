@@ -35,7 +35,7 @@ import {
   type ViewRef,
 } from "nsh";
 import { Button as BaseButton, Dialog, Input } from "nsh/base";
-import { Application } from "nsh/desktop";
+import { Application, FileDialog } from "nsh/desktop";
 import {
   PROTOCOL_VERSION,
   type Editor,
@@ -44,7 +44,6 @@ import {
   type ProviderId,
   type ProviderSnapshot,
 } from "@suco/protocol/client";
-import { Folders } from "suco-native";
 import {
   Button,
   Choice,
@@ -1540,7 +1539,10 @@ function Data() {
   const exportTo = async () => {
     let folder: string | null;
     try {
-      folder = await Folders.pick(t("settings.data.exportDialogTitle"), t("common.export"));
+      folder = await FileDialog.openFolder({
+        title: t("settings.data.exportDialogTitle"),
+        buttonLabel: t("common.export"),
+      });
     } catch (error) {
       showToast(t("settings.data.pickerFailed", { error: error instanceof Error ? error.message : String(error) }), {
         tone: "error",

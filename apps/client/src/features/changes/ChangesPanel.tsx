@@ -1,7 +1,7 @@
 // The right panel's "改动" Tab: the project folder's uncommitted files (all, or the
 // ones this conversation changed), each opening its diff, parallel edits with other conversations on top, and notes on
 // diff lines that go to the agent as one message.
-import { computed, effect, List, signal, Text, untracked, View } from "nsh";
+import { computed, effect, List, type ListRef, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import type { ChangedFile, Thread } from "@suco/protocol/client";
 import {
@@ -214,6 +214,17 @@ function ChangesBody(props: {
 }) {
   const threadId = () => props.thread.id;
   const load = () => changesOf(threadId());
+  let list: ListRef | undefined;
+  const maxHeight = signal(420);
+  // Keep the search field, diff and file heading inside the list viewport, even above the notes bar.
+  const resize = (height: number) => maxHeight.set(Math.min(420, Math.max(120, height - 100)));
+  const focusedFile = signal<string | null>(null);
+  const currentFile = computed(() => {
+    const open = openFiles().get(threadId());
+    const focused = focusedFile();
+    return focused && open?.has(focused) ? focused : open && [...open].at(-1);
+  });
+  const reveal = (index: number) => list?.scrollToIndex({ index, animated: false });
   return (
     <If
       when={(() => {
@@ -276,6 +287,8 @@ function ChangesBody(props: {
                   }
                 >
                   <List
+                    ref={(node) => (list = node)}
+                    onLayout={({ bounds }) => resize(bounds.size.height)}
                     each={props.files}
                     keyExtractor={(f) => f.path}
                     estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2}
@@ -290,8 +303,16 @@ function ChangesBody(props: {
                       ) : undefined
                     }
                   >
-                    {(file) => (
-                      <FileRow thread={props.thread} file={file()} conflicted={props.conflictPaths.has(file().path)} />
+                    {(file, index) => (
+                      <FileRow
+                        thread={props.thread}
+                        file={file()}
+                        conflicted={props.conflictPaths.has(file().path)}
+                        current={currentFile() === file().path}
+                        activate={() => focusedFile.set(file().path)}
+                        maxHeight={maxHeight()}
+                        reveal={() => reveal(index())}
+                      />
                     )}
                   </List>
                 </If>
@@ -300,13 +321,15 @@ function ChangesBody(props: {
           }
         >
           <List
+            ref={(node) => (list = node)}
+            onLayout={({ bounds }) => resize(bounds.size.height)}
             each={props.overlaps}
             keyExtractor={(entry) => entry.group.path}
             estimatedItemSize={rowDensity("list").minHeight + rowDensity("list").inset * 2 + 24}
             class="flex-1"
             contentStyle={{ paddingVertical: 6 - rowDensity("list").inset }}
           >
-            {(entry) => (
+            {(entry, index) => (
               <If
                 when={entry().file}
                 else={
@@ -321,7 +344,16 @@ function ChangesBody(props: {
                 }
               >
                 {(file) => (
-                  <FileRow thread={props.thread} file={file()} conflicted overlapOthers={entry().group.others} />
+                  <FileRow
+                    thread={props.thread}
+                    file={file()}
+                    conflicted
+                    overlapOthers={entry().group.others}
+                    current={currentFile() === file().path}
+                    activate={() => focusedFile.set(file().path)}
+                    maxHeight={maxHeight()}
+                    reveal={() => reveal(index())}
+                  />
                 )}
               </If>
             )}
@@ -336,6 +368,10 @@ const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 const folderOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 
 function FileRow(props: {
+  current: boolean;
+  maxHeight: number;
+  activate: () => void;
+  reveal: () => void;
   thread: Thread;
   file: ChangedFile;
   conflicted: boolean;
@@ -376,7 +412,7 @@ function FileRow(props: {
           : []),
     ].join(", ");
   return (
-    <View class="mx-2">
+    <View class="mx-2" onPressDown={props.activate} onFocusIn={props.activate}>
       <View class="group rounded-lg corner-squircle hover:bg-accent" style={rowDensity("list").style}>
         <View class="flex-row items-start pr-10">
           <BaseButton
@@ -455,7 +491,13 @@ function FileRow(props: {
       </View>
       <If when={open()}>
         <View class="mb-2 ml-5 mr-1 mt-0.5">
-          <PatchView thread={props.thread} file={file()} />
+          <PatchView
+            thread={props.thread}
+            file={file()}
+            current={props.current}
+            maxHeight={props.maxHeight}
+            onReveal={props.reveal}
+          />
         </View>
       </If>
     </View>
