@@ -3,7 +3,7 @@
   "id": "dev.suco.app",
   "version": "0.3.10",
   "build": 16,
-  "nsh": "=0.10.1",
+  "nsh": "=0.11.0",
   "updater": {
     "github": "isCheneycc/suco",
     "publicKey": "D8AGbr1s6erxVDacjuaPL3/N1fkhSvPKvDYpSjUKUz0="
@@ -16,7 +16,7 @@
   "icon": "assets/icons/Suco.png",
   "capabilities": {
     "process": {
-      "execute": ["node", "/usr/bin/env"]
+      "execute": ["node"]
     },
     "webview": { "hosts": ["suco-preview.invalid"], "runtimeOrigin": true },
     "network": {
@@ -114,8 +114,13 @@
         "warning": "#b2701a",
         "link": "#0b63ce",
         "link-hover": "#084da3",
-        "file": "#216663",
-        "file-hover": "#174c4a"
+        "file": "#195da9",
+        "file-code": "#15776f",
+        "file-config": "#975813",
+        "file-doc": "#7553aa",
+        "file-media": "#a03d6d",
+        "file-folder": "#936011",
+        "file-hover": "#124785"
       },
       "dark": {
         "background": "#1e1e1e",
@@ -166,12 +171,18 @@
         "warning": "#e3a54f",
         "link": "#58a6ff",
         "link-hover": "#82beff",
-        "file": "#7cc4b7",
-        "file-hover": "#9ed8cd"
+        "file": "#88baff",
+        "file-code": "#60c8b8",
+        "file-config": "#ecb26a",
+        "file-doc": "#c0a4f2",
+        "file-media": "#ef9ec8",
+        "file-folder": "#e6b450",
+        "file-hover": "#add0ff"
       }
     }
   },
   "macos": {
+    "assets": [".nsh/host"],
     "infoPlist": {
       "NSDocumentsFolderUsageDescription": "Suco needs access to projects in your Documents folder so Claude Code and Codex can read and edit their files.",
       "NSDesktopFolderUsageDescription": "Suco needs access to projects on your Desktop so Claude Code and Codex can read and edit their files.",

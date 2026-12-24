@@ -333,7 +333,7 @@ function StageView(props: { update: AppUpdate }) {
       <If when={stageOf("downloadFailed")}>
         {(failed) => (
           <CompactFrame
-            title={t("updates.downloadFailedTitle")}
+            title={failed().missing ? t("updates.installFailed") : t("updates.downloadFailedTitle")}
             footer={
               <>
                 <Button label={t("updates.remindLater")} onPress={closeUpdateDialog} />
@@ -342,7 +342,9 @@ function StageView(props: { update: AppUpdate }) {
             }
           >
             <Text class={`${uiText("sm")} text-muted-foreground`}>
-              {t("updates.downloadFailedDesc", { version: props.update.version })}
+              {failed().missing
+                ? t("updates.downloadMissing", { version: props.update.version })
+                : t("updates.downloadFailedDesc", { version: props.update.version })}
             </Text>
             <ErrorText text={failed().error} />
           </CompactFrame>

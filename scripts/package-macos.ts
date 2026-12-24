@@ -1,9 +1,7 @@
-// `pnpm package:macos`: builds Suco.app for this Mac. NSH packages the client; the
-// bundled Host (`dist/host.mjs`) and an official Node 24 binary go into `Contents/Resources/host/` afterwards (NSH
-// has no setting for extra files), then the bundle is signed again from the inside out: node with the hardened
-// runtime and only `allow-jit`, then the app; with a notary profile it is then notarized and stapled. The Liquid Glass
-// icon (`assets/icons/Suco.icon`, Icon Composer) is compiled by Xcode's actool into `Assets.car`: macOS 26 and later
-// show it (`CFBundleIconName`), older ones NSH's `AppIcon.icns` from `Suco.png`.
+// `pnpm package:macos` builds Suco.app for this Mac. NSH packages the client and compiles the Icon Composer
+// document for macOS, including the Host and official Node 24 as desktop assets. This script signs the bundle
+// from the inside out (hardened runtime, only `allow-jit` for Node). With a notary profile, it also notarizes
+// and staples the app.
 //
 // Options (environment):
 //   SUCO_SIGN_ID   codesigning identity; default: the first "Developer ID Application" one in the keychain, else the
@@ -25,19 +23,10 @@
 // A signing step that waits on a keychain prompt is stopped after a while; the app is then signed ad hoc and the
 // script says so (with SUCO_NOTARY_PROFILE it fails instead: allow codesign the key's use, then run again).
 import { spawnSync } from "node:child_process";
-import {
-  chmodSync,
-  copyFileSync,
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { BUNDLED_HOST_DIR, HOST_ASSET_DIR } from "../apps/client/macos/hostAssets.ts";
 import { notarizeAndStaple, releaseArch, releaseZipName, signIdentity } from "./macos-distribution.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -61,11 +50,10 @@ if (verify) {
 }
 const app = join(out, `${config.name}.app`);
 const work = join(client, ".nsh/sign");
-/** The app is made, completed and signed here, and replaces the last one only once it verifies; with an `updater`
- * configured NSH also archives the app it made here, which has no Host yet. */
+/** Replace the last app only after signing and verification. */
 const staging = join(client, verify ? ".nsh/package-staging-verify.noindex" : ".nsh/package-staging.noindex");
 const built = join(staging, `${config.name}.app`);
-const hostDir = join(built, "Contents/Resources/host");
+const bundledNode = join(built, BUNDLED_HOST_DIR, "node");
 /** Signing with a keychain identity can wait on a password prompt: past this it counts as stuck. */
 const SIGN_TIMEOUT_MS = 90_000;
 /** Node.js Foundation's Developer ID team: the official binaries carry it. */
@@ -156,74 +144,58 @@ function sign(path: string, identity: string, extra: string[]): boolean {
   throw new Error(`codesign failed for ${path}`);
 }
 
-// Before anything is built: a machine without a usable node or icon compiler fails fast and keeps its last app.
 const node = nodeBinary();
-
-step("Liquid Glass icon (Xcode's actool)");
-const iconOut = join(work, "icon");
-rmSync(iconOut, { recursive: true, force: true });
-mkdirSync(iconOut, { recursive: true });
-must("xcrun", [
-  "actool",
-  join(client, "assets/icons/Suco.icon"),
-  "--compile",
-  iconOut,
-  "--platform",
-  "macosx",
-  "--minimum-deployment-target",
-  "14.0",
-  "--app-icon",
-  "Suco",
-  "--output-partial-info-plist",
-  join(iconOut, "partial.plist"),
-]);
 
 step("Host bundle");
 must("pnpm", ["--filter", "@suco/agent-host", "build"], { env: { FORCE_COLOR: "0" } });
 
-step("NSH package (the release runner takes a few minutes the first time)");
-rmSync(staging, { recursive: true, force: true });
-// Xcode 27's strip leaves the proc-macro dylibs of a release build unloadable ("mis-aligned LINKEDIT string pool"):
-// the runner's build does not strip (NSH 0.8.1 on macOS 27; the app is stripped by NSH's own linker step).
-const versionArgs = feedVersion ? ["--app-version", feedVersion] : [];
-must(
-  "nsh",
-  [
-    "package",
-    "App.tsx",
-    "--target",
-    "macos",
-    "--sign",
-    "-",
-    "-o",
-    staging,
-    "--name",
-    config.name,
-    "--id",
-    config.id,
-    ...versionArgs,
-  ],
-  {
-    env: { CARGO_PROFILE_RUNNER_STRIP: "none", CARGO_PROFILE_RUNNER_BUILD_OVERRIDE_STRIP: "none" },
-  },
-);
+// macos.assets paths are relative to nsh.json. Keep the inputs in the ignored .nsh tree
+// only for the duration of packaging. An existing directory may belong to another build.
+const hostAssets = join(client, HOST_ASSET_DIR);
+const hostDist = join(root, "apps/agent-host/dist");
+mkdirSync(join(client, ".nsh"), { recursive: true });
+mkdirSync(hostAssets);
+try {
+  const stagedNode = join(hostAssets, "node");
+  copyFileSync(node, stagedNode);
+  chmodSync(stagedNode, 0o755);
+  must("codesign", ["--remove-signature", stagedNode]);
+  if (process.env.SUCO_STRIP_NODE !== "0") must("strip", ["-x", stagedNode]);
+  for (const file of ["host.mjs", "host-meta.json"]) copyFileSync(join(hostDist, file), join(hostAssets, file));
+  cpSync(join(hostDist, "pdf"), join(hostAssets, "pdf"), { recursive: true });
+  process.stderr.write(`node: ${node}\n`);
 
-step("Embed node and the Host");
-// NSH accepts a signed update even when its app id changed. Keep verification builds off the production feed, unless
-// SUCO_VERIFY_FEED asks to test updating from it.
+  step("NSH package (the release runner takes a few minutes the first time)");
+  rmSync(staging, { recursive: true, force: true });
+  // Leave NSH's bundle unsigned: only archive the final app after applying Node's restricted entitlements.
+  // Xcode 27's strip leaves the runner build's proc-macro dylibs unloadable.
+  must(
+    "nsh",
+    [
+      "package",
+      "App.tsx",
+      "--target",
+      "macos",
+      "--icon",
+      "assets/icons/Suco.icon",
+      "-o",
+      staging,
+      "--name",
+      config.name,
+      "--id",
+      config.id,
+      ...(feedVersion ? ["--app-version", feedVersion] : []),
+    ],
+    {
+      env: { CARGO_PROFILE_RUNNER_STRIP: "none", CARGO_PROFILE_RUNNER_BUILD_OVERRIDE_STRIP: "none" },
+    },
+  );
+} finally {
+  rmSync(hostAssets, { recursive: true, force: true });
+}
+
+// Keep verification builds off the production feed unless SUCO_VERIFY_FEED explicitly requests it.
 if (verify && !feedVersion) rmSync(join(built, "Contents/Resources/nsh/assets/nsh-updater.json"), { force: true });
-mkdirSync(hostDir, { recursive: true });
-copyFileSync(node, join(hostDir, "node"));
-chmodSync(join(hostDir, "node"), 0o755);
-must("codesign", ["--remove-signature", join(hostDir, "node")]);
-if (process.env.SUCO_STRIP_NODE !== "0") must("strip", ["-x", join(hostDir, "node")]);
-cpSync(join(root, "apps/agent-host/dist/pdf"), join(hostDir, "pdf"), { recursive: true });
-copyFileSync(join(root, "apps/agent-host/dist/host.mjs"), join(hostDir, "host.mjs"));
-copyFileSync(join(root, "apps/agent-host/dist/host-meta.json"), join(hostDir, "host-meta.json"));
-process.stderr.write(`node: ${node}\n`);
-
-copyFileSync(join(iconOut, "Assets.car"), join(built, "Contents/Resources/Assets.car"));
-must("plutil", ["-replace", "CFBundleIconName", "-string", "Suco", join(built, "Contents/Info.plist")]);
 
 step("Third-party licenses");
 // Others' work the app carries goes with its license (`Contents/Resources/Licenses`): the fonts, and node
@@ -242,17 +214,18 @@ else process.stderr.write(`no LICENSE next to ${node}: Node.js's license is not 
 
 step("Sign");
 mkdirSync(work, { recursive: true });
-// Keep the entitlements NSH signed the app with: the signature below replaces NSH's.
-const appEntitlements = join(work, "app.entitlements");
-const kept = must("codesign", ["-d", "--entitlements", "-", "--xml", built]);
-if (kept && !kept.includes("<plist")) throw new Error("invalid entitlements from the NSH signature");
-if (!kept) process.stderr.write("NSH signed the app without entitlements. Signing with an empty dictionary.\n");
-writeFileSync(
-  appEntitlements,
-  kept.includes("<plist")
-    ? kept
-    : '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict/></plist>\n',
-);
+// For unsigned macOS output NSH writes non-empty entitlements next to the app, named after its executable.
+const executable = must("plutil", [
+  "-extract",
+  "CFBundleExecutable",
+  "raw",
+  "-o",
+  "-",
+  join(built, "Contents/Info.plist"),
+]).trim();
+const appEntitlements = join(staging, `${executable}.entitlements`);
+const appArgs = existsSync(appEntitlements) ? ["--entitlements", appEntitlements] : [];
+must("xattr", ["-cr", join(built, "Contents/Resources/nsh/assets")]);
 let identity = signIdentity();
 const notaryProfile = process.env.SUCO_NOTARY_PROFILE;
 if (notaryProfile && !identityName(identity).startsWith("Developer ID Application:"))
@@ -265,19 +238,20 @@ function keychainStuck(): void {
     `signing with ${identity} waited on a keychain prompt: allow codesign to use the key ("Always Allow"), then run again`,
   );
 }
-if (identity !== "-" && !sign(join(hostDir, "node"), identity, nodeArgs)) {
+if (identity !== "-" && !sign(bundledNode, identity, nodeArgs)) {
   keychainStuck();
   process.stderr.write("signing waited on the keychain too long: signing ad hoc instead\n");
   identity = "-";
 }
-if (identity === "-") sign(join(hostDir, "node"), "-", nodeArgs);
-if (!sign(built, identity, ["--entitlements", appEntitlements])) {
+if (identity === "-") sign(bundledNode, "-", nodeArgs);
+if (!sign(built, identity, appArgs)) {
   keychainStuck();
   process.stderr.write("signing the app waited on the keychain too long: signing ad hoc instead\n");
   identity = "-";
-  sign(join(hostDir, "node"), "-", nodeArgs);
-  sign(built, "-", ["--entitlements", appEntitlements]);
+  sign(bundledNode, "-", nodeArgs);
+  sign(built, "-", appArgs);
 }
+must("codesign", ["--verify", "--strict", bundledNode]);
 must("codesign", ["--verify", "--deep", "--strict", "--verbose=2", built]);
 if (notaryProfile) {
   if (identity === "-") throw new Error("not notarizing an app signed ad hoc");

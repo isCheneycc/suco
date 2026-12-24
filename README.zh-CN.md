@@ -26,7 +26,7 @@ Suco 使用 NSH 和 AppKit 构建原生界面。本地 Node.js Agent Host 调用
 
 ## 本地开发
 
-需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.10.1 和 Rust 工具链。
+需要 Node.js 24.11 及以上的 24.x 版本或 26 及以上版本、pnpm 12.26、NSH 0.11.0 和 Rust 工具链。
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git
@@ -51,7 +51,7 @@ SUCO_VERIFY=1 pnpm package:macos
 
 - **正式打包**：`SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos`（输出到 `apps/client/.nsh/dist.noindex/Suco.app`，读写 `~/.suco/`）
 - **签名与公证变量**：`SUCO_SIGN_ID`（签名证书身份，`-` 为 ad hoc）、`SUCO_NOTARY_PROFILE`（`notarytool` 公证 profile）、`SUCO_ZIP=1`（生成更新用 zip 归档）
-- **正式发版**：`pnpm release:macos <release-notes.md>`（生成已签名并公证的更新 zip、安装用 DMG 与更新清单）
+- `pnpm release:macos <release-notes.md>` 生成已签名并公证的完整 ZIP、安装用 DMG 与签名更新清单。上一正式版有通过校验的同架构 ZIP 且 NSH 能节省至少 10% 下载量时，一并生成差分包。
 
 ```text
 apps/

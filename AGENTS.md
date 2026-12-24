@@ -27,7 +27,7 @@ apps/agent-host/     Node.js Agent Host（Fastify），tsdown 打包为 dist/hos
   src/daemon.ts        独立 loopback 守护进程入口（通过 fd 3 接收 bootstrap secret）
   src/host.ts          Host 核心装配与启动恢复
 apps/client/         NSH 客户端，入口 App.tsx，配置 nsh.json（含设计变量与图标）
-  ext/suco-native/     Rust 原生扩展（nshm）：文件夹选择、用系统应用打开文件等
+  ext/suco-native/     Rust 原生扩展（nshm）：打开和定位文件、读取进程内存占用
   src/components/      Suco 组件库（基于 nsh/base）
   src/layouts/         应用框架：三栏布局、抽屉
   src/features/        功能界面（会话列表、首页、会话、旁聊、委派、改动、概览、资源、命令面板、设置等）
@@ -41,13 +41,14 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 
 ## 环境与命令
 
-- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.10.1`（`nsh.json` 写 `=0.10.1`，版本不符时 `nsh` 直接报错；`nsh upgrade` 升级 CLI 本身，`nsh update` 升级依赖的 nshm 与本地 crate）
+- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.11.0`（`nsh.json` 写 `=0.11.0`，版本不符时 `nsh` 直接报错；`nsh upgrade` 升级 CLI 本身，`nsh update` 升级依赖的 nshm 与本地 crate）
 - `pnpm install`：安装依赖
 - `pnpm dev`：启动 NSH 客户端（`nsh run`；改动客户端源码后窗口顶部出现「Update ready」，按 `⌘R` 或点击重新加载）。客户端按正式运行时路径拉起 Host（每次生成新 secret，开发数据在 `.suco-dev/`；正式打包版数据在 `~/.suco/`，隔离验证版在 `~/.suco-verify/`）。改动 Host 或共享包源码时脚本结束当前 Host，客户端按崩溃恢复流程自动拉起（改动 `PROTOCOL_VERSION` 后需按 `⌘R` 重载客户端）；Ctrl-C 或退出客户端时一并停止
 - `pnpm check`：依次执行 `lint`、`fmt:check`、`typecheck`、`test`、`build`
 - 单项命令：`pnpm lint` / `pnpm fmt`（写入）/ `pnpm fmt:check` / `pnpm typecheck` / `pnpm test` / `pnpm build`
 - 客户端类型检查：`nsh check App.tsx`，同时生成 `apps/client/.nsh/`（tsconfig 继承文件，不提交）并编译 `ext/suco-native`（需 Rust 工具链 `cargo`）
-- `pnpm package:macos`：构建并签名 `apps/client/.nsh/dist.noindex/Suco.app`（内嵌官方 Node 24 与 `host.mjs`，hardened runtime，Node 仅保留 `allow-jit`）。依赖 Rust 工具链、NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+（`actool` 编译 `assets/icons/Suco.icon`）。常用环境变量：
+- `pnpm package:macos`：构建并签名 `apps/client/.nsh/dist.noindex/Suco.app`（通过 `macos.assets` 内嵌官方 Node 24、`host.mjs`、`host-meta.json` 和 PDF 资源，hardened runtime，Node 仅保留 `allow-jit`）。依赖 Rust 工具链、NSH `macos-linker` 组件（`nsh component add macos-linker`）及 Xcode 26+（NSH 通过 `--icon assets/icons/Suco.icon` 编译 Icon Composer 图标，开发时使用 `nsh.json` 中的 PNG）。
+  - 打包期间暂存于 `apps/client/.nsh/host/`，结束时清理。包内路径为 `Contents/Resources/nsh/assets/.nsh/host/`，客户端通过 `asset:/.nsh/host/node` 运行 `asset:/.nsh/host/host.mjs`。开发环境仍使用 PATH 中的 Node。
   - `SUCO_NODE_BIN`：指定内嵌的官方 Node 24 二进制路径（默认检查当前 `process.execPath`）
   - `SUCO_SIGN_ID`：签名身份（默认取钥匙串中首个 `Developer ID Application`，否则 `Apple Development`，`-` 表示 ad hoc）
   - `SUCO_NOTARY_PROFILE`：Apple 公证所用的 `notarytool` 钥匙串 profile，设置后自动提交公证、装订票据并用 `spctl` 校验
@@ -132,8 +133,8 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
   2. 整理并提交本次代码
   3. 核对上一正式版后，在 `apps/client/nsh.json` 中同步提升 `version` 与递增 `build` 并提交
   4. 推送 `main`，确认工作区干净且本地 `HEAD` 与 `origin/main` 一致
-  5. 运行 `pnpm release:macos <release-notes.md>` 生成签名且公证的 zip、DMG 与更新清单，并等待内置发版前/产后只读校验与 Ed25519 验签通过
-  6. 校验通过后，直接执行脚本打印的 `gh release create ... --target <40 位完整 SHA>` 上传发布（如需人工先装 DMG 抽验，则在执行该命令前暂停）
+  5. 运行 `pnpm release:macos <release-notes.md>` 生成签名且公证的 zip、DMG 与签名更新清单，并等待内置校验与 Ed25519 验签通过。脚本从上一正式 Release 下载并验签清单，按签名清单校验同架构 ZIP，交给 `nsh update-manifest --previous`。没有对应 Release、上版缺少该架构或 NSH 判定节省不足 10% 时仅发整包。下载或校验失败会中止发布。
+  6. 校验通过后，直接执行脚本打印的 `gh release create ... --target <40 位完整 SHA>` 上传发布，保留命令中列出的整包和差分附件（如需人工先装 DMG 抽验，则在执行该命令前暂停）
 
 ## 共享代码与审查
 

@@ -299,6 +299,36 @@ test("install: progress, a failed download keeps its error and tries again, then
   assert.deepEqual(h.log.slice(-1), ["installAndRestart"]);
 });
 
+for (const method of ["installOnQuit", "installAndRestart"] as const) {
+  test(`${method}: a missing archive can be downloaded again`, async () => {
+    const h = harness();
+    const update = v("0.2.0");
+    const quiet = method === "installOnQuit";
+    const checking = quiet ? h.flow.start({ skipped: null, auto: true }) : h.flow.checkNow();
+    h.checks[0]!.resolve(update);
+    await checking;
+    if (!quiet) void h.flow.install();
+    h.downloads[0]!.resolve();
+    await settle();
+    if (!quiet) {
+      void h.flow.restart();
+      await settle();
+    }
+    assert.equal(h.log.at(-1), method);
+    h.installs[0]!.reject(Object.assign(new Error("archive missing"), { code: "ERR_NSH_UPDATE_NOT_DOWNLOADED" }));
+    await settle();
+    assert.deepEqual(h.state().stage, { kind: "downloadFailed", update, error: "archive missing", missing: true });
+    assert.equal(h.log.includes("failed:install"), quiet);
+    assert.deepEqual(h.state().dialog, quiet ? null : { kind: "update" });
+
+    const retry = h.flow.install();
+    assert.equal(h.log.at(-1), "download");
+    h.downloads[1]!.resolve();
+    await retry;
+    assert.deepEqual(h.state().stage, { kind: "downloaded", update, error: null });
+  });
+}
+
 test("installing a skipped version un-skips it", async () => {
   const h = harness();
   void h.flow.start({ skipped: "0.2.0", auto: false });

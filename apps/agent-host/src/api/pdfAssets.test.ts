@@ -8,7 +8,10 @@ test("source, bundled Host and relocated macOS application use the same minimal 
   for (const name of pdfFiles().keys()) {
     assert.ok(statSync(pdfPath(name)).isFile());
     assert.equal(pdfPath(name, new URL("./pdfAssets.ts?no-cache=test", import.meta.url).href).href, pdfPath(name).href);
-    for (const dir of ["file:///build/dist/", "file:///Applications/Suco%20Verify.app/Contents/Resources/host/"]) {
+    for (const dir of [
+      "file:///build/dist/",
+      "file:///Applications/Suco%20Verify.app/Contents/Resources/nsh/assets/.nsh/host/",
+    ]) {
       assert.equal(pdfPath(name, dir + "host.mjs").href, dir + "pdf/" + name);
       assert.equal(pdfPath(name, dir + "daemon.mjs").href, dir + "pdf/" + name);
     }

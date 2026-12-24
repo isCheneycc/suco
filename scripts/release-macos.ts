@@ -1,12 +1,13 @@
 // Prepare one notarized release for this Mac's architecture. The printed command publishes those exact files.
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION } from "@suco/protocol";
 import config from "../apps/client/nsh.json" with { type: "json" };
 import { createReleaseDmg, releaseArch, releaseBaseUrl, releaseTag, releaseZipName } from "./macos-distribution.ts";
+import { downloadPreviousZip } from "./previous-release.ts";
 import { prepareReleaseNotes } from "./release-notes.ts";
 import {
   formatPublishCommand,
@@ -86,22 +87,39 @@ const appNotesFile = "app-notes.md";
 const notesFile = "release-notes.md";
 writeFileSync(join(dir, appNotesFile), preparedNotes.appNotes);
 writeFileSync(join(dir, notesFile), preparedNotes.githubNotes);
-execFileSync(
-  "nsh",
-  [
-    "update-manifest",
-    zip,
-    "--entry",
-    client,
-    "--key",
-    key,
-    "--notes",
-    appNotesFile,
-    "--base-url",
-    releaseBaseUrl(repo, tag),
-  ],
-  { cwd: dir, stdio: "inherit" },
-);
+const previousDir = mkdtempSync(join(dir, ".previous-"));
+let previousVersion: string | null = null;
+try {
+  const version = prebuildCheck.previousVersion;
+  const previous =
+    version && prebuildCheck.previousPublished ? downloadPreviousZip(manifest, version, arch, previousDir) : null;
+  if (previous) previousVersion = version;
+  else {
+    const reason = prebuildCheck.previousPublished
+      ? `v${version} 未发布 macos-${arch} 整包`
+      : "上一正式版本没有对应的已发布 GitHub Release";
+    process.stderr.write(`${reason}，本次仅生成整包。\n`);
+  }
+  execFileSync(
+    "nsh",
+    [
+      "update-manifest",
+      zip,
+      ...(previous ? ["--previous", previous] : []),
+      "--entry",
+      client,
+      "--key",
+      key,
+      "--notes",
+      appNotesFile,
+      "--base-url",
+      releaseBaseUrl(repo, tag),
+    ],
+    { cwd: dir, stdio: "inherit" },
+  );
+} finally {
+  rmSync(previousDir, { recursive: true, force: true });
+}
 
 // 2a. Post-build Git integrity check: ensure HEAD === targetCommitSha and worktree remained clean during build.
 const postbuildGit = verifyPostbuildGitState({ cwd: root, expectedCommitSha: targetCommitSha });
@@ -121,6 +139,7 @@ const verification = verifyReleaseArtifacts({
   title: tag,
   manifest,
   arch,
+  previousVersion,
   notesFile,
 });
 

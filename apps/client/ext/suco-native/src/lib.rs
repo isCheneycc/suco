@@ -1,32 +1,14 @@
-//! Suco's own Rust (an nshm of the app's, `nsh.json` `"dependencies"`): desktop abilities the TSX API of NSH 0.8.1
-//! does not have. Its TypeScript declarations are generated into `.nsh/types/suco-native.d.ts`.
+//! Suco's native file operations and process memory telemetry.
+//! TypeScript declarations are generated into `.nsh/types/suco-native.d.ts`.
 
 mod verified;
 
-use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 
 #[native_module("suco-native")]
 fn native(registry: &mut Registry) {
-    registry.module::<Folders>();
     registry.module::<Files>();
     registry.module::<Memory>();
-}
-
-/// Folders on this computer.
-#[module]
-pub struct Folders;
-
-#[module]
-impl Folders {
-    /// Shows the system's folder chooser (NSOpenPanel on macOS) with `title` and the confirm button's `button`:
-    /// the folder picked, `null` when cancelled; fails with the reason when the chooser cannot show.
-    pub async fn pick(title: String, button: String) -> Result<Option<String>, String> {
-        let picked = pick_paths(OpenDialog::folders().title(title).button_label(button)).await?;
-        Ok(picked
-            .and_then(|paths| paths.into_iter().next())
-            .map(|path| path.to_string_lossy().into_owned()))
-    }
 }
 
 /// Files on this computer, opened outside the app.

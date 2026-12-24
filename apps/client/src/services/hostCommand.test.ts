@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { resolveAppEnvironment, resolveHostCommandFrom } from "./hostCommand.ts";
 
@@ -19,11 +20,8 @@ describe("resolveHostCommandFrom", () => {
     assert.deepEqual(cmd, {
       mode: "packaged",
       environment: "production",
-      executable: "/usr/bin/env",
-      args: [
-        "/Applications/Suco.app/Contents/Resources/host/node",
-        "/Applications/Suco.app/Contents/Resources/host/host.mjs",
-      ],
+      executable: "asset:/.nsh/host/node",
+      args: ["asset:/.nsh/host/host.mjs"],
       dataDir: "/Users/alice/.suco",
     });
   });
@@ -46,6 +44,13 @@ describe("resolveHostCommandFrom", () => {
     assert.equal(byAppId.dataDir, "/Users/alice/.suco-verify");
     assert.equal(byAppId.mode, "packaged");
     assert.equal(byAppId.environment, "verify");
+    const config = JSON.parse(readFileSync(new URL("../../nsh.json", import.meta.url), "utf8"));
+    assert.deepEqual(config.capabilities.process.execute, ["node"]);
+    assert.ok(config.macos.assets.includes(".nsh/host"));
+    for (const command of [byBundle, byAppId]) {
+      assert.equal(command.executable, "asset:/.nsh/host/node");
+      assert.deepEqual(command.args, ["asset:/.nsh/host/host.mjs"]);
+    }
   });
 
   test("packaged app throws when home directory is unavailable", () => {

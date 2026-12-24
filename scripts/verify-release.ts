@@ -6,6 +6,8 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { pdfFiles } from "../apps/agent-host/src/api/pdfAssets.ts";
+import { BUNDLED_HOST_DIR } from "../apps/client/macos/hostAssets.ts";
 import {
   type ReleaseArch,
   releaseArch,
@@ -74,6 +76,8 @@ export interface VerifyReleaseArtifactsInput {
   manifest: NormalizedReleaseManifest;
   arch: ReleaseArch;
   notesFile?: string;
+  /** The verified archive passed to NSH, if any. */
+  previousVersion?: string | null;
   expectedProtocolVersion?: number;
   expectedSchemaVersion?: number;
   /** Optional dependency injection for tests. */
@@ -88,6 +92,7 @@ export interface ArtifactVerificationSummary {
   platform: string;
   zipName: string;
   dmgName: string;
+  patchName: string | null;
   zipSize: number | null;
   zipSha256: string | null;
   hostMeta: {
@@ -161,6 +166,7 @@ export interface PrebuildGitAndRemoteResult {
   remoteStatus: RemoteReleaseCheckStatus | "skipped";
   previousTag: string | null;
   previousVersion: string | null;
+  previousPublished?: boolean;
   needsManualPreviousVersionCheck: boolean;
   needsManualBuildCheck: boolean;
   warnings: string[];
@@ -183,11 +189,9 @@ export interface PostbuildGitStateResult {
 
 export type StrictBase64Result = { ok: true; bytes: Buffer; normalized: string } | { ok: false; reason: string };
 
-export interface UpdaterSignatureVerificationResult {
-  performed: boolean;
-  passed: boolean;
-  issue: VerificationIssue | null;
-}
+export type UpdaterSignatureVerificationResult =
+  | { performed: true; passed: true; issue: null }
+  | { performed: boolean; passed: false; issue: VerificationIssue };
 
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
@@ -312,7 +316,7 @@ export function decodeStrictBase64(
 }
 
 /**
- * Verifies an NSH 0.9.0 updater manifest signature (`latest.json.sig`) using Node's built-in Ed25519 crypto.
+ * Verifies an NSH updater manifest signature (`latest.json.sig`) using Node's built-in Ed25519 crypto.
  * Exact signed payload: ASCII `nsh-updater-manifest\0` + raw `latest.json` bytes as stored on disk.
  */
 export function verifyUpdaterManifestSignature(input: {
@@ -1253,6 +1257,7 @@ export function verifyPrebuildGitAndRemote(input: PrebuildGitAndRemoteInput): Pr
     remoteStatus,
     previousTag,
     previousVersion,
+    previousPublished: parsedReleases.releases.some((r) => !r.draft && !r.prerelease && r.tagName === previousTag),
     needsManualPreviousVersionCheck,
     needsManualBuildCheck,
     warnings,
@@ -1674,7 +1679,7 @@ function checkRegularNonEmptyFile(
   filePath: string,
   displayFile: string,
   issues: VerificationIssue[],
-  options: { requireNonWhitespaceText?: boolean; boundaryRoot?: string } = {},
+  options: { requireNonWhitespaceText?: boolean; boundaryRoot?: string; metadataOnly?: "file" | "executable" } = {},
 ): { exists: boolean; size: number; bytes: Buffer | null } {
   if (options.boundaryRoot && !assertContainedWithoutSymlinks(options.boundaryRoot, filePath, displayFile, issues)) {
     return { exists: false, size: 0, bytes: null };
@@ -1707,6 +1712,11 @@ function checkRegularNonEmptyFile(
   if (stat.size === 0) {
     issues.push({ file: displayFile, field: "size", expected: "> 0 bytes", actual: "0 bytes" });
     return { exists: true, size: 0, bytes: null };
+  }
+  if (options.metadataOnly) {
+    if (options.metadataOnly === "executable" && !(stat.mode & 0o100))
+      issues.push({ file: displayFile, field: "mode", expected: "owner executable", actual: stat.mode.toString(8) });
+    return { exists: true, size: stat.size, bytes: null };
   }
   try {
     const bytes = readFileSync(filePath);
@@ -1785,6 +1795,50 @@ function expectPositiveInteger(issues: VerificationIssue[], file: string, field:
   }
 }
 
+/** NSH emits at most one delta for our single --previous and omits it when savings are below 10%. */
+function verifyDelta(deltas: unknown, input: VerifyReleaseArtifactsInput, issues: VerificationIssue[]): string | null {
+  if (deltas === undefined) return null;
+  const { manifest, arch, previousVersion } = input;
+  const field = `platforms.${releasePlatformKey(arch)}.deltas`;
+  const delta = Array.isArray(deltas) && deltas.length === 1 ? deltas[0] : null;
+  if (!previousVersion || !delta || typeof delta !== "object" || Array.isArray(delta)) {
+    issues.push({
+      file: "latest.json",
+      field,
+      expected: previousVersion ? "one desktop delta" : "absent without a verified previous ZIP",
+      actual: JSON.stringify(deltas),
+    });
+    return null;
+  }
+  const zip = releaseZipName(manifest.name, manifest.version, arch);
+  const patch = `${zip.slice(0, -4)}.from-${previousVersion}.patch`;
+  const url = `${releaseBaseUrl(manifest.updater.github, releaseTag(manifest.version))}/${patch}`;
+  expectEqual(issues, "latest.json", `${field}[0].from`, previousVersion, delta.from);
+  expectEqual(issues, "latest.json", `${field}[0].url`, url, delta.url);
+  // NSH hashes the old and reconstructed app trees, not their ZIPs.
+  for (const key of ["base", "result"]) {
+    if (typeof delta[key] !== "string" || !SHA256_HEX_RE.test(delta[key]))
+      issues.push({
+        file: "latest.json",
+        field: `${field}[0].${key}`,
+        expected: "SHA-256 hex",
+        actual: formatValue(delta[key]),
+      });
+  }
+  const { bytes } = checkRegularNonEmptyFile(join(input.releaseDir, patch), patch, issues);
+  if (bytes) {
+    expectEqual(issues, "latest.json", `${field}[0].size`, bytes.length, delta.size);
+    expectEqual(
+      issues,
+      "latest.json",
+      `${field}[0].sha256`,
+      createHash("sha256").update(bytes).digest("hex"),
+      delta.sha256,
+    );
+  }
+  return patch;
+}
+
 /**
  * Post-build read-only consistency check over the explicit release output files only.
  * Never scans for unrelated archives and never modifies any artifact.
@@ -1857,6 +1911,7 @@ export function verifyReleaseArtifacts(input: VerifyReleaseArtifactsInput): Arti
     }
   }
 
+  let patchName: string | null = null;
   if (latestJson) {
     expectEqual(issues, "latest.json", "id", manifest.id, latestJson.id);
     expectEqual(issues, "latest.json", "version", manifest.version, latestJson.version);
@@ -1888,6 +1943,7 @@ export function verifyReleaseArtifacts(input: VerifyReleaseArtifactsInput): Arti
         });
       } else {
         const record = entry as Record<string, unknown>;
+        patchName = verifyDelta(record.deltas, input, issues);
         expectEqual(issues, "latest.json", `platforms.${expectedPlatform}.url`, expectedUrl, record.url);
         if (actualZipSize !== null) {
           expectEqual(issues, "latest.json", `platforms.${expectedPlatform}.size`, actualZipSize, record.size);
@@ -2015,19 +2071,28 @@ export function verifyReleaseArtifacts(input: VerifyReleaseArtifactsInput): Arti
           }
 
           // 4.4 Embedded Host bundle & stable build metadata (bound via hostSha256; no service startup, no regex over JS)
-          const hostMjsRel = `${appName}/Contents/Resources/host/host.mjs`;
-          const hostMjsCheck = checkRegularNonEmptyFile(
-            join(appDir, "Contents/Resources/host/host.mjs"),
-            hostMjsRel,
-            issues,
-            { boundaryRoot: extractDir },
-          );
+          const hostDir = join(appDir, BUNDLED_HOST_DIR);
+          const hostRel = `${appName}/${BUNDLED_HOST_DIR}`;
+          checkRegularNonEmptyFile(join(hostDir, "node"), `${hostRel}/node`, issues, {
+            boundaryRoot: extractDir,
+            metadataOnly: "executable",
+          });
+          for (const name of pdfFiles().keys()) {
+            checkRegularNonEmptyFile(join(hostDir, "pdf", name), `${hostRel}/pdf/${name}`, issues, {
+              boundaryRoot: extractDir,
+              metadataOnly: "file",
+            });
+          }
+          const hostMjsRel = `${hostRel}/host.mjs`;
+          const hostMjsCheck = checkRegularNonEmptyFile(join(hostDir, "host.mjs"), hostMjsRel, issues, {
+            boundaryRoot: extractDir,
+          });
           const actualHostSha256 = hostMjsCheck.bytes
             ? createHash("sha256").update(hostMjsCheck.bytes).digest("hex")
             : null;
 
-          const hostMetaRel = `${appName}/Contents/Resources/host/host-meta.json`;
-          const hostMeta = readJsonObject(join(appDir, "Contents/Resources/host/host-meta.json"), hostMetaRel, issues, {
+          const hostMetaRel = `${hostRel}/host-meta.json`;
+          const hostMeta = readJsonObject(join(hostDir, "host-meta.json"), hostMetaRel, issues, {
             boundaryRoot: extractDir,
           });
           if (hostMeta) {
@@ -2083,6 +2148,7 @@ export function verifyReleaseArtifacts(input: VerifyReleaseArtifactsInput): Arti
       platform: expectedPlatform,
       zipName: input.zipName,
       dmgName: input.dmgName,
+      patchName,
       zipSize: actualZipSize,
       zipSha256: actualZipSha256,
       hostMeta: hostMetaSummary,
@@ -2122,6 +2188,7 @@ export function formatVerificationSummary(result: ArtifactVerificationResult): s
     `${heading} (${summary.tag} / ${summary.platform})`,
     `  ZIP: ${summary.zipName} (${summary.zipSize ?? 0} bytes, sha256=${summary.zipSha256 ?? "n/a"})`,
     `  DMG: ${summary.dmgName}`,
+    `  差分: ${summary.patchName ?? "仅整包"}`,
     `  Host: ${hostInfo}`,
     `  签名校验: ${sigLine}`,
   ].join("\n");
@@ -2170,6 +2237,7 @@ export function formatPublishCommand(input: {
     input.notesFile,
     basename(input.dmgName),
     basename(input.zipName),
+    ...(input.verification.summary.patchName ? [input.verification.summary.patchName] : []),
     "latest.json",
     "latest.json.sig",
   ];
@@ -2248,6 +2316,7 @@ function runCli(): void {
     title: titleArg ?? expectedTag,
     manifest,
     arch: archArg,
+    previousVersion: manifestCheck.previousTag?.slice(1),
     notesFile: notesArg,
   });
 

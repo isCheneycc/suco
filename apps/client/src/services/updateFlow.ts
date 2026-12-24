@@ -253,7 +253,7 @@ export type UpdateStage<U> =
   | { kind: "none" }
   | { kind: "available"; update: U }
   | { kind: "downloading"; update: U; received: number; total: number | null }
-  | { kind: "downloadFailed"; update: U; error: string }
+  | { kind: "downloadFailed"; update: U; error: string; missing?: true }
   /** `error`: the last install that failed (the download is still there to try again). */
   | { kind: "downloaded"; update: U; error: string | null }
   | { kind: "installing"; update: U; restart: boolean }
@@ -320,6 +320,19 @@ export function pendingUpdateAnnouncement(prefs: UpdatePrefs, currentVersion: st
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function installFailure<U>(update: U, error: unknown): UpdateStage<U> {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    error.code === "ERR_NSH_UPDATE_NOT_DOWNLOADED"
+  ) {
+    return { kind: "downloadFailed", update, error: message(error), missing: true };
+  }
+  return { kind: "downloaded", update, error: message(error) };
+}
+
 const pendingKeyOf = (version: string, notes: string | null): string => `${version}\0${notes ?? ""}`;
 
 /** Stages a look may run in: once a download has started, the version it installs stays the last one found. */
@@ -374,7 +387,9 @@ export function updateButtonMeta<U extends UpdateInfo>(stage: UpdateStage<U>): U
     case "downloadFailed":
       return {
         visual: "downloadFailed",
-        tooltip: tr("updates.tooltipDownloadFailed", { version: stage.update.version }),
+        tooltip: stage.missing
+          ? tr("updates.downloadMissing", { version: stage.update.version })
+          : tr("updates.tooltipDownloadFailed", { version: stage.update.version }),
         percent: null,
       };
     case "downloaded":
@@ -492,7 +507,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
       await deps.installOnQuit();
     } catch (error) {
       if (quietly) deps.failed("install", error);
-      set({ stage: { kind: "downloaded", update: s.update, error: message(error) } });
+      set({ stage: installFailure(s.update, error) });
       return;
     }
     set({ stage: { kind: "queued", update: s.update }, dialog: quietly ? state.dialog : null });
@@ -645,7 +660,7 @@ export function updateFlow<U extends UpdateInfo>(deps: UpdateFlowDeps<U>) {
       try {
         await deps.installAndRestart();
       } catch (error) {
-        set({ stage: { kind: "downloaded", update: s.update, error: message(error) } });
+        set({ stage: installFailure(s.update, error) });
       }
     },
     /** "Automatically download and install updates". */

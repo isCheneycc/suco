@@ -42,10 +42,9 @@ import { MAX_PAIR_ATTEMPTS, SESSION_TTL_MS } from "./auth.ts";
 import { CURSOR_TTL_MS } from "./view.ts";
 
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
-async function setup(t: TestContext, databasePath = ":memory:", replayLimit?: number) {
+async function setup(t: TestContext, databasePath = ":memory:", replayLimit?: number, adapter = new FakeAdapter()) {
   const secret = newSecret();
   let now = Date.now();
-  const adapter = new FakeAdapter();
   const host = await startHost({
     secret,
     replayLimit,
@@ -913,6 +912,28 @@ async function local(socket: TestSocket, ref: ResourceRef, intent = "reveal") {
 const missing = { ok: false, reason: "resource_missing" };
 const tampered = { ok: false, reason: "resource_tampered" };
 
+test("local desktop retains a confirmed Codex reset result when the next quota read fails", async (t) => {
+  const params = { key: "a".repeat(64), requestId: randomUUID() };
+  const adapter = Object.assign(new FakeAdapter({ provider: "codex" }), {
+    async redeemReset(key: string, requestId: string, authorize: () => void) {
+      authorize();
+      assert.deepEqual({ key, requestId }, params);
+      adapter.readQuota = async () => {
+        throw new Error("quota offline");
+      };
+      return "reset" as const;
+    },
+  });
+  const { host, secret, now } = await setup(t, ":memory:", undefined, adapter);
+  await host.providers.refresh("codex");
+  const client = await desktop(host, await openSession(host.port, secret, now()));
+  const response = await client.request("providers.redeemCodexReset", params);
+  assert.ok(response.type === "response", JSON.stringify(response));
+  assert.deepEqual(response.result, { outcome: "reset", refreshed: false });
+  const quota = host.providers.snapshot("codex")?.quota;
+  assert.ok(quota?.state === "unavailable" && quota.message === "quota offline");
+});
+
 test("resolveLocal binds live paths to their workspace and verifies historical bytes before opening", async (t) => {
   const dir = makeTempDir("suco-local-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1160,6 +1181,7 @@ test("only a local bootstrap desktop may configure the Antigravity executable", 
       "providers.cancelRuntime",
     ] as const)
       forbidden(await client.request(method, { provider: "codex", requestId: randomUUID() }));
+    forbidden(await client.request("providers.redeemCodexReset", { key: "a".repeat(64), requestId: randomUUID() }));
     forbidden(await dispatch(client, command));
   }
   assert.deepEqual(host.orchestrator.readModel.settings().providerRuntimes, {});

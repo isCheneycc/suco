@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject, sign } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { pdfFiles } from "../apps/agent-host/src/api/pdfAssets.ts";
 import {
   releaseArch,
   releaseBaseUrl,
@@ -12,6 +13,7 @@ import {
   releaseTag,
   releaseZipName,
 } from "./macos-distribution.ts";
+import { downloadPreviousZip } from "./previous-release.ts";
 import {
   type CommandExecResult,
   type CommandRunner,
@@ -90,6 +92,7 @@ interface FixtureOverrides {
   dmgContent?: Buffer | null;
   zipContent?: Buffer;
   sigContent?: string | null;
+  deltas?: unknown;
   latestJson?: Record<string, unknown> | null;
   latestJsonRaw?: string | null;
   plist?: Record<string, unknown> | null;
@@ -153,6 +156,7 @@ function withReleaseFixture(
           url: `${releaseBaseUrl(manifest.updater.github, expectedTag)}/${expectedZipName}`,
           sha256,
           size: zipBytes.length,
+          deltas: overrides.deltas,
         },
       },
     };
@@ -195,7 +199,10 @@ function withReleaseFixture(
       if (overrides.omitAppDir) return;
       const appDir = join(destDir, `${manifest.name}.app`);
       mkdirSync(join(appDir, "Contents/Resources/nsh/assets"), { recursive: true });
-      mkdirSync(join(appDir, "Contents/Resources/host"), { recursive: true });
+      const host = join(appDir, "Contents/Resources/nsh/assets/.nsh/host");
+      mkdirSync(join(host, "pdf/cmaps"), { recursive: true });
+      writeFileSync(join(host, "node"), "node", { mode: 0o755 });
+      for (const name of pdfFiles().keys()) writeFileSync(join(host, "pdf", name), "pdf");
 
       if (plistData !== null) {
         writeFileSync(join(appDir, "Contents/Info.plist"), JSON.stringify(plistData), "utf8");
@@ -231,7 +238,7 @@ function withReleaseFixture(
           ? Buffer.from(overrides.hostMjsContent ?? "// bundled host stub\n", "utf8")
           : null;
       if (hostMjsBytes !== null) {
-        writeFileSync(join(appDir, "Contents/Resources/host/host.mjs"), hostMjsBytes);
+        writeFileSync(join(host, "host.mjs"), hostMjsBytes);
       }
 
       if (overrides.hostMeta !== null) {
@@ -245,7 +252,7 @@ function withReleaseFixture(
           schemaVersion: 38,
           hostSha256,
         };
-        writeFileSync(join(appDir, "Contents/Resources/host/host-meta.json"), JSON.stringify(hostMeta), "utf8");
+        writeFileSync(join(host, "host-meta.json"), JSON.stringify(hostMeta), "utf8");
       }
     };
 
@@ -809,6 +816,25 @@ describe("verifyReleaseArtifacts & Ed25519 cryptographic signature verification"
         );
       },
     );
+  });
+
+  test("requires a runnable Node and the PDF worker inside NSH assets", () => {
+    withReleaseFixture({}, (ctx) => {
+      const result = verifyReleaseArtifacts({
+        ...ctx,
+        releaseDir: ctx.dir,
+        arch: "aarch64",
+        extractZip(zip, dir) {
+          ctx.extractZip(zip, dir);
+          const host = join(dir, "Suco.app/Contents/Resources/nsh/assets/.nsh/host");
+          chmodSync(join(host, "node"), 0o644);
+          rmSync(join(host, "pdf/pdf.worker.mjs"));
+        },
+      });
+      assert.equal(result.ok, false);
+      assert.ok(result.issues.some((i) => i.file.endsWith("/node") && i.field === "mode"));
+      assert.ok(result.issues.some((i) => i.file.endsWith("/pdf/pdf.worker.mjs") && i.actual === "<missing>"));
+    });
   });
 
   test("fails on stale Host version or build in host-meta.json and when host-meta.json is missing", () => {
@@ -1710,6 +1736,14 @@ describe("verifyPrebuildGitAndRemote: local git gates & remote conflict / versio
     assert.equal(formalV020.remoteStatus, "not_found");
     assert.equal(formalV020.previousTag, "v0.1.0");
     assert.equal(formalV020.previousVersion, "0.1.0");
+    assert.equal(formalV020.previousPublished, true);
+    const tagOnly = verifyPrebuildGitAndRemote({
+      cwd: "/mock/repo",
+      manifest: SAMPLE_MANIFEST,
+      exec: createMockExec({ ...mockState, ghReleases: okExec("[]") }).exec,
+    });
+    assert.equal(tagOnly.previousVersion, "0.1.0");
+    assert.equal(tagOnly.previousPublished, false);
 
     // Releasing v0.3.0 itself is still blocked by the v0.3.0 draft release conflict
     const targetDraftV030 = verifyPrebuildGitAndRemote({
@@ -1954,6 +1988,105 @@ describe("verifyPrebuildGitAndRemote: local git gates & remote conflict / versio
       for (const secret of secrets) {
         assert.ok(!formatted.includes(secret), `diagnostic output leaked ${secret}: ${formatted}`);
       }
+    }
+  });
+});
+
+describe("previous release and desktop ZIP deltas", () => {
+  const next = { ...SAMPLE_MANIFEST, version: "0.3.0", build: 3 };
+  test("only fetches an archive listed for this architecture in the verified previous manifest", () => {
+    withReleaseFixture({}, ({ dir, zipName }) => {
+      const downloads: string[] = [];
+      const download = (name: string) => {
+        downloads.push(name);
+      };
+      assert.equal(downloadPreviousZip(next, "0.2.0", "x86_64", dir, download), null);
+      assert.deepEqual(downloads, ["latest.json", "latest.json.sig"]);
+      assert.equal(downloadPreviousZip(next, "0.2.0", "aarch64", dir, download), join(dir, zipName));
+      assert.equal(downloads.at(-1), zipName);
+      assert.throws(() => downloadPreviousZip(next, "0.1.9", "aarch64", dir, download), /版本/);
+      assert.throws(() => downloadPreviousZip({ ...next, id: "other" }, "0.2.0", "aarch64", dir, download), /ID/);
+      writeFileSync(join(dir, zipName), Buffer.alloc(readFileSync(join(dir, zipName)).length));
+      assert.throws(() => downloadPreviousZip(next, "0.2.0", "aarch64", dir, download), /SHA-256/);
+      writeFileSync(join(dir, "latest.json.sig"), "bad");
+      assert.throws(() => downloadPreviousZip(next, "0.2.0", "x86_64", dir, download), /验签/);
+      assert.throws(
+        () =>
+          downloadPreviousZip(next, "0.2.0", "aarch64", dir, () => {
+            throw Error("offline");
+          }),
+        /offline/,
+      );
+    });
+    withReleaseFixture(
+      {
+        latestJson: {
+          id: next.id,
+          version: "0.2.0",
+          platforms: { "macos-aarch64": { url: "https://example.org/other.zip" } },
+        },
+      },
+      ({ dir }) => {
+        assert.throws(() => downloadPreviousZip(next, "0.2.0", "aarch64", dir, () => {}), /URL/);
+      },
+    );
+  });
+
+  const patch = "Suco-0.2.0-macos-aarch64.from-0.1.0.patch";
+  const bytes = Buffer.from("patch");
+  const delta = {
+    from: "0.1.0",
+    base: "a".repeat(64),
+    result: "b".repeat(64),
+    url: `${releaseBaseUrl(SAMPLE_MANIFEST.updater.github, "v0.2.0")}/${patch}`,
+    size: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
+  test("publishes the exact signed patch beside the ZIP and DMG and blocks missing or modified bytes", () => {
+    withReleaseFixture({ deltas: [delta] }, (ctx) => {
+      const input = { ...ctx, releaseDir: ctx.dir, arch: "aarch64" as const, previousVersion: "0.1.0" };
+      const command = (verification: ReturnType<typeof verifyReleaseArtifacts>) =>
+        formatPublishCommand({
+          ...ctx,
+          verification,
+          targetCommitSha: COMMIT_A,
+          repo: ctx.manifest.updater.github,
+          notesFile: "release-notes.md",
+        });
+      assert.equal(command(verifyReleaseArtifacts(input)), null);
+      writeFileSync(join(ctx.dir, patch), bytes);
+      const verification = verifyReleaseArtifacts(input);
+      assert.ok(verification.ok, formatVerificationIssues(verification.issues));
+      const publish = command(verification);
+      for (const attachment of [patch, ctx.zipName, ctx.dmgName, "latest.json", "latest.json.sig"])
+        assert.ok(publish?.includes(`'${attachment}'`));
+      assert.equal(command(verifyReleaseArtifacts({ ...input, previousVersion: null })), null);
+      writeFileSync(join(ctx.dir, patch), "other");
+      assert.equal(command(verifyReleaseArtifacts(input)), null);
+    });
+  });
+
+  test("rejects invalid signed delta coordinates and supports NSH omitting a low-saving patch", () => {
+    for (const deltas of [
+      undefined,
+      [delta, delta],
+      [{ ...delta, from: "0.0.9" }],
+      [{ ...delta, url: "https://example.org/p.patch" }],
+      [{ ...delta, base: "bad" }],
+      [{ ...delta, result: null }],
+      [{ ...delta, size: 99 }],
+    ]) {
+      withReleaseFixture({ deltas }, (ctx) => {
+        writeFileSync(join(ctx.dir, patch), bytes);
+        const verification = verifyReleaseArtifacts({
+          ...ctx,
+          releaseDir: ctx.dir,
+          arch: "aarch64",
+          previousVersion: "0.1.0",
+        });
+        assert.equal(verification.ok, deltas === undefined, formatVerificationIssues(verification.issues));
+        if (!deltas) assert.equal(verification.summary.patchName, null);
+      });
     }
   });
 });

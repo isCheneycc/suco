@@ -1,8 +1,6 @@
-// How this client starts its Agent Host.
-// capabilities.process.execute only takes bare command names or absolute paths fixed at build time, and an app
-// bundle can be moved, so a packaged app starts its embedded node through the granted `/usr/bin/env`, which execs
-// it in place. In development the Host runs from source with the `node` on PATH (Node strips the types).
+// NSH resolves both asset paths inside the installed app. Development uses Node on PATH.
 import { homedir } from "os";
+import { HOST_ASSET_DIR } from "../../macos/hostAssets.ts";
 
 export type AppEnvironment = "production" | "verify" | "dev";
 
@@ -10,7 +8,6 @@ export interface HostCommand {
   mode: "dev" | "packaged";
   /** Product runtime environment derived from mode and bundle/app-id identity (never conflating verify with production). */
   environment: AppEnvironment;
-  /** What NSH launches; granted verbatim in nsh.json. */
   executable: string;
   args: string[];
   /** Where the Host keeps state.sqlite, resources/, worktrees/, scratch/ and host.log. */
@@ -40,9 +37,7 @@ export function resolveHostCommandFrom(
   appDataDir: string | null,
 ): HostCommand {
   const here = decodeURIComponent(new URL(moduleUrl).pathname);
-  const app = here.indexOf(APP_MARKER);
-  if (app >= 0) {
-    const contents = here.slice(0, app + APP_MARKER.length);
+  if (here.includes(APP_MARKER)) {
     const home = homeDir?.replace(/\/+$/, "") ?? "";
     if (!home) throw new Error("the app has no home directory");
     const verify = isVerifyApp(here, appDataDir);
@@ -50,8 +45,8 @@ export function resolveHostCommandFrom(
     return {
       mode: "packaged",
       environment: resolveAppEnvironment("packaged", verify),
-      executable: "/usr/bin/env",
-      args: [`${contents}Resources/host/node`, `${contents}Resources/host/host.mjs`],
+      executable: `asset:/${HOST_ASSET_DIR}/node`,
+      args: [`asset:/${HOST_ASSET_DIR}/host.mjs`],
       dataDir: `${home}/${folder}`,
     };
   }

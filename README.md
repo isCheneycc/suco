@@ -26,7 +26,7 @@ Suco uses NSH and AppKit for its native interface. A local Node.js agent host ru
 
 ## Development
 
-Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.10.1, and Rust.
+Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.11.0, and Rust.
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git
@@ -51,6 +51,7 @@ See [macOS packaging](./scripts/package-macos.ts) and [release tooling](./script
 
 - `SUCO_NODE_BIN=/path/to/official-node-24 pnpm package:macos` builds `apps/client/.nsh/dist.noindex/Suco.app`.
 - `SUCO_SIGN_ID` selects the signing identity. `SUCO_NOTARY_PROFILE` selects the Keychain profile for notarization. Set `SUCO_ZIP=1` to include an update archive.
+- `pnpm release:macos <release-notes.md>` prepares the full ZIP, DMG, and signed update manifest. It also includes a patch when the previous release has a verified ZIP for the same architecture and NSH can save at least 10% of the download.
 
 ```text
 apps/
