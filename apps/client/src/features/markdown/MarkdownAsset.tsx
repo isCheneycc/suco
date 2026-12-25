@@ -15,12 +15,12 @@ import { t } from "../../platform/i18n.ts";
 import { codeFont, codeStyle, codeText, readingFont, replyStyle, uiText } from "../../platform/fonts.ts";
 import { Icon, PressSurface, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
 import { actionsFor, canRetryResource, executeResourceAction, retryResource } from "../resources/executor.ts";
-import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
+import { OutputLabel, OutputActions } from "../resources/OutputLabel.tsx";
+import { outputVersion } from "../resources/outputs.ts";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
 import { invalidateFileMenu, openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
 import { openAttachment, openResolvedFile, resolveThreadFileFresh } from "../workbench/openFile.ts";
 import {
-  FILE_CATEGORY_META,
   fileCategory,
   fileFormatLabel,
   formatFileTargetPath,
@@ -51,7 +51,6 @@ export interface MarkdownContext {
   threadId?: string;
   turnId?: string;
   streaming?: boolean;
-  text: string;
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
 }
@@ -87,22 +86,15 @@ function UnavailableAsset(props: {
           else={
             <View
               tooltip={<TooltipText text={tooltipText()} />}
-              class={`min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 ${SURFACE.card} border border-border bg-secondary/40 px-2 py-1.5`}
+              class="h-8 min-w-0 max-w-full self-start flex-row items-center gap-2"
             >
-              <View class={`h-[30px] w-[30px] shrink-0 items-center justify-center ${RADIUS.md} bg-secondary/80`}>
-                <Icon name="warning" size={16} class="text-faint" />
-              </View>
-              <View class="min-w-0 shrink gap-0.5">
-                <If
-                  when={hasDistinctTitle()}
-                  else={
-                    <Text class={`line-clamp-1 ${uiText(12.5, 400, 17)} text-muted-foreground`}>{reasonText()}</Text>
-                  }
-                >
-                  <Text class={`line-clamp-1 ${uiText(13, 500, 17)} text-muted-foreground`}>{title()}</Text>
-                  <Text class={`line-clamp-1 ${uiText("xs")} text-faint`}>{reasonText()}</Text>
-                </If>
-              </View>
+              <Icon name="warning" size={16} class="shrink-0 text-faint" />
+              <If when={hasDistinctTitle()}>
+                <Text class={`line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-muted-foreground`}>
+                  {title()}
+                </Text>
+              </If>
+              <Text class={`line-clamp-1 shrink-0 ${uiText("xs")} text-muted-foreground`}>{reasonText()}</Text>
             </View>
           }
         >
@@ -209,7 +201,6 @@ export function MarkdownAsset(props: {
         assetTargets,
         raw,
         streaming,
-        text: streaming ? props.context.text : undefined,
       })
       .then((value) => {
         if (active && valid()) result.set(value);
@@ -354,7 +345,7 @@ export function MarkdownAsset(props: {
                   }
                   style={{
                     width: props.chip ? 90 : 220,
-                    height: props.chip ? 20 : props.image ? 140 : 48,
+                    height: props.chip ? 20 : props.image ? 140 : 32,
                     verticalAlign: props.chip ? "middle" : undefined,
                   }}
                 />
@@ -405,7 +396,6 @@ export function MarkdownAsset(props: {
                     const display = () => props.label?.trim() || target().path.split("/").pop() || target().path;
                     const fullPath = () => formatFileTargetPath(target());
                     const category = () => fileCategory(target().path);
-                    const meta = () => FILE_CATEGORY_META[category()];
                     const openTarget = () => {
                       const tid = resolveThread();
                       if (tid) void openResolvedFile(tid, target().path, { line: target().line });
@@ -430,20 +420,14 @@ export function MarkdownAsset(props: {
                             tooltip={<TooltipText text={fullPath()} />}
                             style={{ userSelect: "none" }}
                             onContextMenu={(e) => openMenu(e.pagePosition)}
-                            class={`group max-w-[340px] self-start flex-row items-center ${SURFACE.card} border border-border bg-secondary/80 px-2.5 py-2 hover:border-foreground/15 hover:bg-accent`}
+                            class="group h-8 max-w-full self-start flex-row items-center"
                           >
                             <PressSurface
                               accessibilityLabel={fullPath()}
-                              class="min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
+                              class="h-full min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
                               onPress={openTarget}
                             >
-                              <Icon name={meta().icon} size={16} class={`shrink-0 ${meta().color}`} />
-                              <Text
-                                style={{ userSelect: "none" }}
-                                class={`line-clamp-1 min-w-0 shrink ${uiText(13, 500, 17)} text-foreground`}
-                              >
-                                {display()}
-                              </Text>
+                              <OutputLabel title={display()} path={target().path} />
                             </PressSurface>
                           </View>
                         }
@@ -492,7 +476,6 @@ export function MarkdownAsset(props: {
         const title = () => props.label || name();
         const metaPath = () => resourceMetaPath(value().ref, value().filePath);
         const category = () => fileCategory(metaPath(), value().mime);
-        const meta = () => FILE_CATEGORY_META[category()];
         const subtitle = () => {
           const fmt = fileFormatLabel(metaPath(), value().mime);
           const sz = sizeText(value().ref.size);
@@ -512,27 +495,25 @@ export function MarkdownAsset(props: {
                         openAttachment(previewThread(), value().ref, true, false, live()?.revision);
                     }}
                     onContextMenu={(e) => openResourceContextMenu(value().ref, e.pagePosition)}
-                    class={`group min-w-[220px] max-w-[340px] self-start flex-row items-center gap-2.5 ${SURFACE.card} border border-border bg-secondary/80 px-2 py-1.5 hover:border-foreground/15 hover:bg-accent`}
+                    class="group h-8 max-w-full self-start flex-row items-center gap-1.5"
                   >
                     <PressSurface
                       accessibilityLabel={title()}
-                      class="min-w-0 grow shrink flex-row items-center gap-2.5 hover:bg-transparent"
+                      tooltip={<TooltipText text={`${title()} · ${subtitle()}`} />}
+                      class="h-full min-w-0 shrink flex-row items-center gap-1.5 hover:bg-transparent"
                       onPress={(e) => {
                         if (!e.modifiers.shift || !e.clickCount)
                           openAttachment(previewThread(), value().ref, e.modifiers.shift, false, live()?.revision);
                       }}
                     >
-                      <View
-                        class={`h-[30px] w-[30px] shrink-0 items-center justify-center ${RADIUS.md} ${meta().badgeBg}`}
-                      >
-                        <Icon name={meta().icon} size={16} class={meta().color} />
-                      </View>
-                      <View class="min-w-0 shrink gap-0.5">
-                        <Text class={`line-clamp-1 ${uiText(13, 500, 17)} text-foreground`}>{title()}</Text>
-                        <Text class={`line-clamp-1 ${uiText("xs")} text-muted-foreground`}>{subtitle()}</Text>
-                      </View>
+                      <OutputLabel
+                        title={title()}
+                        path={metaPath()}
+                        mime={value().mime}
+                        version={outputVersion(previewThread(), value().ref)}
+                      />
                     </PressSurface>
-                    <ResourceActionMenu resource={value().ref} live={live()} surface="message_file" />
+                    <OutputActions resource={value().ref} live={live()} />
                   </View>
                 }
               >

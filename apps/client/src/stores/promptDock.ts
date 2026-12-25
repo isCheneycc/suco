@@ -2,6 +2,7 @@
 // non-secret draft management with automatic GC, validation, and dynamic layout sizing.
 // Pure (no NSH imports) so node:test covers every transition and edge case.
 import type {
+  MessageQuestion,
   RuntimeAnswer,
   RuntimeRequest,
   RuntimeRequestRecord,
@@ -24,6 +25,24 @@ import {
 export type UserInputRequest = Extract<RuntimeRequest, { kind: "user_input" }>;
 export type UserInputAnswer = Extract<RuntimeAnswer, { kind: "user_input" }>;
 
+/** Priority below every `RuntimeRequest` (lowest request priority is 90; non-blocking `user_input` is 100). */
+export const EPHEMERAL_DOCK_PRIORITY = 0;
+
+export interface EphemeralMessageQuestionDockItem {
+  source: "ephemeral";
+  kind: "message_question";
+  id: string;
+  /** Source thread that owns the assistant message and receives `thread.replyMessageQuestion`. */
+  threadId: string;
+  sourceItemId: string;
+  turnId: string;
+  questions: readonly MessageQuestion[];
+  delegatedBy?: Task;
+  blocking: false;
+  priority: number;
+  ordinal: number;
+}
+
 export type PromptDockItem =
   | {
       source: "request";
@@ -35,21 +54,18 @@ export type PromptDockItem =
       priority: number;
       ordinal: number;
     }
-  | {
-      /** Reserved low-priority slot for future ephemeral follow-up prompts (e.g. Codex AsyncUserInputQuestion). */
-      source: "ephemeral";
-      id: string;
-      threadId: string;
-      blocking: false;
-      priority: number;
-      ordinal: number;
-    };
+  | EphemeralMessageQuestionDockItem;
+
+/** Stable target identity for one message-attached question group. */
+export function messageQuestionTargetKey(threadId: string, sourceItemId: string): string {
+  return JSON.stringify(["ephemeral", "message_question", threadId, sourceItemId]);
+}
 
 /** Selection tracks a request ID. A responder belongs to just one pending revision of it. */
 export function promptTargetKey(item: PromptDockItem): string {
   return item.source === "request"
     ? JSON.stringify([item.source, item.id, item.record.runtimeInstanceId, item.record.pendingVersion])
-    : JSON.stringify([item.source, item.id]);
+    : messageQuestionTargetKey(item.threadId, item.sourceItemId);
 }
 
 /** Per-(pane, targetKey) key for temporary Layer 4 collapse state (default expanded; resets for new/renewed prompts). */
@@ -74,13 +90,14 @@ export function togglePromptDockCollapsed(
   return next;
 }
 
-/** Drops collapsed entries whose underlying pending request revision is no longer active. */
+/** Drops collapsed entries whose underlying pending request revision or live ephemeral prompt is no longer active. */
 export function prunePromptDockCollapsed(
   collapsed: ReadonlySet<string>,
   pending: ReadonlyMap<string, readonly RuntimeRequestRecord[]>,
+  activeEphemeralTargets?: ReadonlySet<string>,
 ): ReadonlySet<string> {
   if (collapsed.size === 0) return collapsed;
-  const liveTargets = new Set<string>();
+  const liveTargets = new Set<string>(activeEphemeralTargets);
   for (const records of pending.values()) {
     for (const record of records) {
       if (record.status !== "pending" || requestPendingSurface(record) !== "dock") continue;
@@ -192,13 +209,21 @@ export function promptCollapsedSummary(
   }
 }
 
+/** Concise summary rendered when collapsing any Layer 4 dock item (`request` or `ephemeral`). */
+export function promptCollapsedSummaryForItem(item: PromptDockItem, questionStepIndex = 0): PromptCollapsedSummary {
+  if (item.source === "request") return promptCollapsedSummary(item.record, questionStepIndex);
+  const idx = Math.max(0, Math.min(questionStepIndex, Math.max(0, item.questions.length - 1)));
+  const title = item.questions[idx]?.title ?? tr("dock.questionDefaultSingle");
+  return { tone: "primary", badge: tr("dock.collapsedBadge.input"), title };
+}
+
 /**
  * Selects pending dock-surface requests (and optional ephemeral items) and sorts them:
  * `blocking DESC -> dockPriority DESC -> ordinal ASC`.
  */
 export function selectPromptDockQueue(
   pendingRequests: readonly RuntimeRequestRecord[],
-  ephemeralItems: readonly Extract<PromptDockItem, { source: "ephemeral" }>[] = [],
+  ephemeralItems: readonly EphemeralMessageQuestionDockItem[] = [],
 ): PromptDockItem[] {
   const items: PromptDockItem[] = [];
   for (const record of pendingRequests) {
@@ -220,15 +245,29 @@ export function selectPromptDockQueue(
   );
 }
 
-/** A side pane always shows only its own prompts. The main pane may also answer hidden
- * delegated turns, but never a user's conversation with the same child or a listed child. */
+/**
+ * A side pane always shows only its own prompts. The main pane may also answer hidden
+ * delegated turns, but never a user's conversation with the same child or a listed child.
+ * Ephemeral prompts always rank strictly below all `RuntimeRequest` items (own and delegated).
+ */
 export function selectThreadAndDelegatedPrompts(
   state: OrchestrationState,
   threadId: string,
   pane: PromptPane,
+  ephemeralItems: readonly EphemeralMessageQuestionDockItem[] = [],
 ): PromptDockItem[] {
-  const own = selectPromptDockQueue(state.pendingRequests.get(threadId) ?? []);
-  if (pane === "side") return own;
+  const ownRequests = selectPromptDockQueue(state.pendingRequests.get(threadId) ?? []);
+  const ownEphemeral: EphemeralMessageQuestionDockItem[] = [];
+  const delegatedEphemeral: EphemeralMessageQuestionDockItem[] = [];
+  for (const item of ephemeralItems) {
+    if (item.threadId === threadId) ownEphemeral.push(item);
+    else if (pane === "main") delegatedEphemeral.push(item);
+  }
+  const sortEphemeral = (a: EphemeralMessageQuestionDockItem, b: EphemeralMessageQuestionDockItem) =>
+    b.priority - a.priority || a.ordinal - b.ordinal;
+  ownEphemeral.sort(sortEphemeral);
+  delegatedEphemeral.sort(sortEphemeral);
+  if (pane === "side") return ownRequests.concat(ownEphemeral);
   const delegated: RuntimeRequestRecord[] = [];
   const sources = new Map<string, Task>();
   for (const [childId, requests] of state.pendingRequests) {
@@ -241,7 +280,31 @@ export function selectThreadAndDelegatedPrompts(
       sources.set(record.id, task);
     }
   }
-  return own.concat(selectPromptDockQueue(delegated).map((item) => ({ ...item, delegatedBy: sources.get(item.id) })));
+  const delegatedRequests = selectPromptDockQueue(delegated).map((item) => ({
+    ...item,
+    delegatedBy: sources.get(item.id),
+  }));
+  return [...ownRequests, ...delegatedRequests, ...ownEphemeral, ...delegatedEphemeral];
+}
+
+/**
+ * Returns true when a newly arrived `RuntimeRequest` enters the queue while the user had manually
+ * selected a lower-priority ephemeral item, so the dock actively yields to the new request while
+ * keeping ephemeral drafts intact in memory.
+ */
+export function shouldYieldSelectionToNewRequest(
+  prevQueue: readonly PromptDockItem[],
+  nextQueue: readonly PromptDockItem[],
+  selectedId: string | null | undefined,
+): boolean {
+  if (!selectedId) return false;
+  const selected = nextQueue.find((item) => item.id === selectedId);
+  if (!selected || selected.source !== "ephemeral") return false;
+  const prevRequestIds = new Set<string>();
+  for (const item of prevQueue) {
+    if (item.source === "request") prevRequestIds.add(item.id);
+  }
+  return nextQueue.some((item) => item.source === "request" && !prevRequestIds.has(item.id));
 }
 
 /** Resolves the currently displayed dock item & index for a queue and optional manually selected item id. */

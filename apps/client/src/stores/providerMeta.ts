@@ -200,7 +200,7 @@ function hasAllParams(params: Record<string, string | number>, required: readonl
 
 /** Translates a structured upstream version check error when known, preserving raw HTTP/network errors verbatim. */
 export function formatProviderUpdateError(
-  info: Pick<ProviderUpdateInfo, "error" | "errorCode" | "errorParams"> | null | undefined,
+  info: Pick<ProviderUpdateInfo, "error" | "errorCode" | "errorParams" | "recheckError"> | null | undefined,
   providerName: string,
 ): string | null {
   if (!info) return null;
@@ -209,7 +209,7 @@ export function formatProviderUpdateError(
     const merged: Record<string, string | number> = { name: providerName, ...info.errorParams };
     if (hasAllParams(merged, spec.required)) return tr(spec.key, merged);
   }
-  const trimmed = info.error?.trim();
+  const trimmed = (info.recheckError ?? info.error)?.trim();
   return trimmed || null;
 }
 
@@ -357,7 +357,7 @@ export function firstUpdateTargetProvider(
   if (!target) return null;
   return {
     provider: target.provider,
-    expandGuide: target.runtime?.source !== "managed",
+    expandGuide: target.runtime?.source !== "managed" && !target.runtime?.externalUpdate,
   };
 }
 

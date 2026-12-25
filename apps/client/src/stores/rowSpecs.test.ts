@@ -11,6 +11,7 @@ import {
   isNativeFenceBudgetEligible,
   isTrailingUnclosedFence,
   matchesFenceOccurrence,
+  projectStreamingMarkdown,
   ROW_SPECS,
   rowCellKind,
   rowContainsKey,
@@ -18,6 +19,7 @@ import {
   rowOrdinal,
   rowPrefetchMarkdown,
   rowSearchableText,
+  streamingFenceState,
 } from "./rowSpecs.ts";
 
 const MODEL_A = { provider: "codex" as const, model: "gpt-6", effort: null, speed: null, ultracode: false };
@@ -81,8 +83,24 @@ function assistantRow(
 }
 
 describe("ROW_SPECS exhaustive descriptors", () => {
-  test("covers all 16 ConversationRow kinds and resolves cellKind, isEmpty, containsKey, prefetchMarkdown", () => {
-    assert.equal(Object.keys(ROW_SPECS).length, 16);
+  test("covers all ConversationRow kinds and resolves cellKind, isEmpty, containsKey, prefetchMarkdown", () => {
+    assert.equal(Object.keys(ROW_SPECS).length, 17);
+    const activity: ConversationRow = {
+      kind: "activity",
+      key: "c1",
+      turnId: "turn-1",
+      ordinal: 4,
+      innerKeys: ["c1", "c2"],
+      live: false,
+      title: "Viewed",
+      count: "",
+      recent: [],
+      images: [],
+    };
+    assert.equal(rowCellKind(activity), "activity");
+    assert.equal(rowContainsKey(activity, "c2"), true);
+    assert.equal(rowIsEmpty(activity), false);
+    assert.equal(rowPrefetchMarkdown(activity), null);
 
     const aRow = assistantRow("a1", "hello markdown");
     assert.equal(rowCellKind(aRow), "assistant");
@@ -188,6 +206,56 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     );
     const searchable = rowSearchableText(row);
     assert.ok(searchable.includes("Fallback Chart Summary"));
+  });
+
+  test("streaming Markdown keeps a stable UI slot until closure and preserves the real source on handoff", () => {
+    const intro = makeUiBlockFence(0) + "\r\n\r\nNext\r\n";
+    const opener = intro + "```suco-ui";
+    const body = '{"root":{"type":"text","content":"hello"}}';
+    const open = opener + "\r\n" + body + "\r\n``";
+    assert.equal(projectStreamingMarkdown(opener).text, opener);
+    for (const eol of ["\n", "\r", "\r\n"]) {
+      assert.equal(projectStreamingMarkdown(opener + eol + body).text, opener + eol);
+    }
+    const slot = projectStreamingMarkdown(opener + "\r\n");
+    for (let i = slot.text.length; i <= open.length; i++) {
+      assert.equal(projectStreamingMarkdown(open.slice(0, i)).text, slot.text);
+    }
+    const tracker = createStreamingFenceIndexTracker();
+    const first = tracker.claim(slot, "suco-ui", "");
+    assert.equal(first.index, 1);
+    assert.equal(isTrailingUnclosedFence(slot, "suco-ui", "", first.index), true);
+    const closed = open + "`";
+    const next = projectStreamingMarkdown(closed);
+    assert.equal(next.text, closed);
+    assert.equal(tracker.claim(next, "suco-ui", body).index, 1);
+    assert.equal(first.isActive(), false);
+    assert.equal(projectStreamingMarkdown("> ~~~SUCO-UI\n> {").text, "> ~~~SUCO-UI\n");
+    for (const other of [
+      "plain suco-ui",
+      '```json\n{"lang":"suco-ui"',
+      "````md\n```suco-ui\n{}\n```",
+      closed + "\nAfter",
+    ]) {
+      assert.equal(projectStreamingMarkdown(other).text, other);
+    }
+  });
+
+  test("mixed quoted fences keep their slots across every split, including a partial quote marker", () => {
+    const intro = makeUiBlockFence(0) + "\r\n\r\n~~~mermaid\nA-->B\n~~~\r\r";
+    const opener = intro + "> > ~~~SUCO-UI";
+    const open = opener + '\r\n> > {"root":{"type":"text","content":"x"}\n> > }\r> > ~~';
+    const slot = { language: "suco-ui", occurrenceIndex: 1, code: "" };
+    for (let cut = opener.length; cut <= open.length; cut++) {
+      const current = projectStreamingMarkdown(open.slice(0, cut));
+      assert.equal(current.text, open.slice(0, Math.min(cut, opener.length + 2)), `cut=${cut}`);
+      assert.equal(streamingFenceState(current, slot), "open");
+      assert.equal(streamingFenceState(current, { language: "mermaid", occurrenceIndex: 0, code: "A-->B" }), "closed");
+    }
+    const closed = projectStreamingMarkdown(open + "~");
+    assert.equal(closed.text, open + "~");
+    assert.equal(streamingFenceState(closed, slot), "stale");
+    assert.equal(streamingFenceState(closed, { ...slot, code: '{"root":{"type":"text","content":"x"}\n}' }), "closed");
   });
 
   test("M4: isTrailingUnclosedFence handles 0/1/2 partial closing backticks and disambiguates duplicate blocks by occurrenceIndex", () => {

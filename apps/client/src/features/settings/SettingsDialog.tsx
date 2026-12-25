@@ -1019,6 +1019,16 @@ function Conversation(props: { rememberedTitleModel: { current: ModelSelection |
             onChange={(sendKey) => void updateSettings({ sendKey })}
           />
         </Row>
+        <Row
+          label={t("settings.conversation.promptSuggestions")}
+          hint={t("settings.conversation.promptSuggestionsHint")}
+        >
+          <Toggle
+            label={t("settings.conversation.promptSuggestions")}
+            checked={settings().promptSuggestions}
+            onChange={(promptSuggestions) => void updateSettings({ promptSuggestions })}
+          />
+        </Row>
         <Row label={t("settings.conversation.markdownDisplay")}>
           <Segmented
             label={t("settings.conversation.markdownLabel")}
@@ -1453,6 +1463,7 @@ function Permissions() {
           <Choice
             label={t("settings.permissions.defaultPermission")}
             items={PERMISSION_ORDER.map((m) => ({ value: m, title: PERMISSION_LABELS[m] }))}
+            placeholder={PERMISSION_LABELS[settings().defaultPermissionMode]}
             value={settings().defaultPermissionMode}
             onChange={(value) => void updateSettings({ defaultPermissionMode: value as PermissionMode })}
           />
@@ -1488,6 +1499,8 @@ function Permissions() {
                         <Choice
                           label={t("settings.permissions.providerDefaultLabel", { name: name() })}
                           items={providerItems()}
+                          listClass="max-h-56"
+                          placeholder={PERMISSION_LABELS[providerMode(p())]}
                           value={providerPermissionOverride(settings().providerPermissionModes, p()) ?? ""}
                           onChange={(value) =>
                             void updateSettings({

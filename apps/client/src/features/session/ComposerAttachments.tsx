@@ -23,7 +23,7 @@ import { showToast } from "../../stores/toast.ts";
 import { folderName, isFolderUrl } from "../projects/paths.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
 import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
-import { ImageThumb, openPreview, showsAsImage, sizeText, type TakeFlight } from "./Images.tsx";
+import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewOrigin } from "./Images.tsx";
 import { canPopStashAttachments } from "../../stores/composerStash.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
@@ -359,7 +359,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
   const more = () => images().length - IMAGES_SHOWN;
   /** The ones the preview pages through: those kept already, each removable from it. */
   const kept = () => images().flatMap((e) => (e.status === "ready" ? [e] : []));
-  const open = (localId: number, takeFlight?: TakeFlight) =>
+  const open = (localId: number, origin?: PreviewOrigin) =>
     openPreview(
       kept().map((e) => ({
         attachment: e.attachment,
@@ -367,7 +367,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
         remove: () => removeAttachment(props.composerKey, e.localId),
       })),
       kept().findIndex((e) => e.localId === localId),
-      takeFlight,
+      origin,
     );
   return (
     <If when={images().length > 0}>
@@ -396,7 +396,7 @@ export function ComposerImages(props: { composerKey: unknown }) {
                       height={48}
                       square
                       label={t("attachments.previewNamed", { name: e.name })}
-                      onPress={(takeFlight) => open(e.localId, takeFlight)}
+                      onPress={(origin) => open(e.localId, origin)}
                     />
                   );
                 }}
@@ -445,9 +445,15 @@ export function AttachmentBar(props: { composerKey: unknown }) {
         <Each of={list()} key={(e) => e.localId}>
           {(entry) => (
             <View
-              class={`min-h-7 flex-row items-center gap-1.5 rounded-md corner-squircle border pl-2 pr-1 ${
+              class={`min-h-7 max-w-full min-w-0 flex-row items-center gap-1.5 rounded-md corner-squircle border pl-2 pr-1 ${
                 entry().status === "failed" ? "border-destructive" : "border-border"
               }`}
+              tooltip={(() => {
+                const e = entry();
+                return e.status === "failed" ? (
+                  <TooltipText text={t("attachments.failedWithError", { error: describeFailure(e.error) })} />
+                ) : undefined;
+              })()}
             >
               <Icon
                 name={FILE_CATEGORY_META[fileCategory(entry().name)].icon}
@@ -465,8 +471,7 @@ export function AttachmentBar(props: { composerKey: unknown }) {
                 {(() => {
                   const e = entry();
                   if (e.status === "uploading") return t("attachments.uploading");
-                  if (e.status === "failed")
-                    return t("attachments.failedWithError", { error: describeFailure(e.error) });
+                  if (e.status === "failed") return t("attachments.failed");
                   return sizeText(e.attachment.size);
                 })()}
               </Text>

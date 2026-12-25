@@ -50,8 +50,8 @@ describe("composerPort", () => {
     const userMessage = { id: "m1", kind: "user_message", threadId: "t1" } as Extract<Item, { kind: "user_message" }>;
 
     const port: ComposerPort = {
-      insertInComposer(threadId, text) {
-        calls.push(`insert:${threadId}:${text}`);
+      insertInComposer(threadId, text, options) {
+        calls.push(`insert:${threadId}:${text}:${String(options?.focus)}:${String(options?.deferWhileSubmitting)}`);
       },
       focusComposer(threadId) {
         calls.push(`focus:${threadId ?? "home"}`);
@@ -82,6 +82,7 @@ describe("composerPort", () => {
     const unregister = registerComposerPort(port);
 
     insertInComposer("t1", "note");
+    insertInComposer("t1", "quiet", { focus: false, deferWhileSubmitting: true });
     focusComposer(null);
     assert.equal(insertModelTag("t1", tag), true);
     followUpWith("t1", model);
@@ -93,7 +94,8 @@ describe("composerPort", () => {
     assert.equal(mentionableProviders().length, 1);
 
     assert.deepEqual(calls, [
-      "insert:t1:note",
+      "insert:t1:note:undefined:undefined",
+      "insert:t1:quiet:false:true",
       "focus:home",
       "tag:t1:Astra",
       "followUp:t1:gpt-6.3-astra",

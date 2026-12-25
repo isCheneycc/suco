@@ -4,12 +4,17 @@ import type { RuntimeRequestRecord, Task, Turn, UserInputQuestion } from "@suco/
 import { EMPTY_STATE } from "./orchestrationState.ts";
 import { thread } from "./testFixtures.ts";
 import {
+  EPHEMERAL_DOCK_PRIORITY,
+  type EphemeralMessageQuestionDockItem,
+  messageQuestionTargetKey,
   promptCollapsedSummary,
+  promptCollapsedSummaryForItem,
   promptTargetKey,
   createPromptSessions,
   isPromptDockCollapsed,
   prunePromptDockCollapsed,
   selectThreadAndDelegatedPrompts,
+  shouldYieldSelectionToNewRequest,
   togglePromptDockCollapsed,
   beginPauseRequest,
   buildUserInputSubmitAnswer,
@@ -807,6 +812,162 @@ describe("promptDock collapsible Layer 4 state & summary", () => {
       tone: "link",
       badge: "待填写",
       title: "figma 请求信息",
+    });
+  });
+
+  test("ephemeral message questions rank strictly below all RuntimeRequests, yield to new requests, and preserve collapse", () => {
+    const nonBlockingInput = makeRecord("nb-input", 50, {
+      kind: "user_input",
+      blocking: false,
+      questions: [Q_SINGLE],
+    });
+    const blockingApproval: RuntimeRequestRecord = {
+      runtimeInstanceId: null,
+      pendingVersion: 1,
+      id: "req-approve",
+      threadId: "t1",
+      turnId: "turn-1",
+      ordinal: 60,
+      request: {
+        kind: "tool_approval",
+        tool: { kind: "command", command: "ls", cwd: null },
+        reason: null,
+        allowForSession: true,
+      },
+      status: "pending",
+      answer: null,
+      createdAt: 60_000,
+      closedAt: null,
+    };
+    const delegatedApproval: RuntimeRequestRecord = {
+      ...blockingApproval,
+      id: "req-del-approve",
+      threadId: "child",
+      turnId: "turn-child",
+      ordinal: 70,
+    };
+    const liveEph1: EphemeralMessageQuestionDockItem = {
+      source: "ephemeral",
+      kind: "message_question",
+      id: "mq:t1:item-1",
+      threadId: "t1",
+      sourceItemId: "item-1",
+      turnId: "turn-1",
+      questions: [{ title: "Target env?", options: ["Staging", "Prod"] }],
+      blocking: false,
+      priority: EPHEMERAL_DOCK_PRIORITY,
+      ordinal: 1,
+    };
+    const liveEph2: EphemeralMessageQuestionDockItem = {
+      ...liveEph1,
+      id: "mq:t1:item-2",
+      sourceItemId: "item-2",
+      ordinal: 2,
+    };
+
+    // Even with a lower ordinal (1 < 50), ephemeral ranks strictly below non-blocking RuntimeRequest.
+    const queue = selectPromptDockQueue([nonBlockingInput, blockingApproval], [liveEph2, liveEph1]);
+    assert.deepEqual(
+      queue.map((item) => item.id),
+      ["req-approve", "nb-input", "mq:t1:item-1", "mq:t1:item-2"],
+    );
+
+    // Delegated RuntimeRequest also outranks own ephemeral message question in main pane.
+    const mainThread = thread("t1");
+    const childThread = thread("child", { origin: "delegation", parentThreadId: "t1", rootThreadId: "t1", depth: 1 });
+    const runningTask: Task = {
+      id: "task-1",
+      requesterThreadId: "t1",
+      childThreadId: "child",
+      title: "Inspect",
+      task: "Inspect",
+      context: null,
+      projectId: null,
+      target: mainThread.model,
+      contextMode: "task_only",
+      permissionMode: "ask",
+      writeScope: null,
+      scopeCheck: null,
+      source: "agent",
+      status: "running",
+      summary: null,
+      error: null,
+      generation: 1,
+      outerTaskId: null,
+      outerGeneration: null,
+      startedAt: 1,
+      workMs: 0,
+      resultTurnId: null,
+      ordinal: 1,
+      number: 1,
+      waveId: "w1",
+      waveTitle: "w1",
+      waveStartedAt: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      completedAt: null,
+    };
+    const childTurn: Turn = {
+      workspaceId: "ws-1",
+      workspaceVersion: 1,
+      id: "turn-child",
+      threadId: "child",
+      ordinal: 1,
+      status: "running",
+      requestedBy: "agent",
+      model: mainThread.model,
+      freshContext: false,
+      undoneAt: null,
+      handoff: null,
+      checklist: null,
+      taskId: "task-1",
+      generation: 1,
+      guest: null,
+      nativeTurnId: "n1",
+      interruptRequestedAt: null,
+      error: null,
+      usage: null,
+      createdAt: 1,
+      startedAt: 1,
+      completedAt: null,
+    };
+    const state = {
+      ...EMPTY_STATE,
+      threads: new Map([
+        ["t1", mainThread],
+        ["child", childThread],
+      ]),
+      tasks: new Map([["task-1", runningTask]]),
+      activeTurns: new Map([["child", childTurn]]),
+      pendingRequests: new Map<string, readonly RuntimeRequestRecord[]>([["child", [delegatedApproval]]]),
+    };
+    const mainCombined = selectThreadAndDelegatedPrompts(state, "t1", "main", [liveEph1]);
+    assert.deepEqual(
+      mainCombined.map((item) => item.id),
+      ["req-del-approve", "mq:t1:item-1"],
+    );
+
+    // Manual ephemeral selection yields when a brand-new RuntimeRequest enters, but holds when switching manually
+    // after the request was already present.
+    const prevEphemeralOnly = [liveEph1, liveEph2];
+    assert.equal(shouldYieldSelectionToNewRequest(prevEphemeralOnly, queue, liveEph2.id), true);
+    assert.equal(shouldYieldSelectionToNewRequest(queue, queue, liveEph2.id), false);
+    assert.equal(shouldYieldSelectionToNewRequest(prevEphemeralOnly, queue, blockingApproval.id), false);
+
+    // Collapse pruning retains live ephemeral targets when passed and drops closed ones.
+    const collapsed = togglePromptDockCollapsed(new Set(), "main", liveEph1);
+    const activeEphemeralTargets = new Set([messageQuestionTargetKey("t1", "item-1")]);
+    assert.equal(
+      isPromptDockCollapsed(prunePromptDockCollapsed(collapsed, new Map(), activeEphemeralTargets), "main", liveEph1),
+      true,
+    );
+    assert.equal(prunePromptDockCollapsed(collapsed, new Map(), new Set()).size, 0);
+
+    // Collapsed summary for ephemeral message questions uses the live input badge.
+    assert.deepEqual(promptCollapsedSummaryForItem(liveEph1, 0), {
+      tone: "primary",
+      badge: "待回答",
+      title: "Target env?",
     });
   });
 });

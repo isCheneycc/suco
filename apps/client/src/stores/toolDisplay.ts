@@ -64,6 +64,10 @@ function field(input: unknown, ...keys: string[]): string | null {
   return null;
 }
 
+export function isComputerUse(tool: ToolCall): boolean {
+  return tool.kind === "mcp" && tool.server === "cua_repl" && tool.tool === "js";
+}
+
 /** `text` cut to `max` characters, with an ellipsis when cut. */
 export function clip(text: string, max = MAX_PART): string {
   const chars = [...text];
@@ -123,6 +127,8 @@ const SUCO_TOOLS: Record<string, SucoTool> = {
     label: () => tr("tools.suco.taskCancel"),
     icon: "delegate",
   },
+  thread_info: { label: () => tr("tools.suco.threadInfo"), icon: "chat" },
+  thread_send: { label: () => tr("tools.suco.threadSend"), icon: "chat" },
   thread_read: {
     label: () => tr("tools.suco.threadRead"),
     icon: "rules",
@@ -653,6 +659,7 @@ export function toolLabel(tool: ToolCall, options: ToolLabelOptions = {}): strin
       return query === "" ? tr("tools.activity.web") : tr("tools.other.searchWebQuery", { query: clip(query) });
     }
     case "mcp": {
+      if (isComputerUse(tool)) return field(tool.input, "title") ?? tr("tools.computer.action");
       if (isSuco(tool)) {
         return (
           sucoTool(tool)?.label(tool.input, options) ?? tr("tools.suco.fallback", { name: humanizeName(tool.tool) })

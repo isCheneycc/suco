@@ -71,6 +71,7 @@
     "removeFromGroup": "移出分组",
     "removeFromSidebar": "移出侧边栏",
     "promoteToSidebar": "提到侧边栏",
+    "copySessionId": "复制会话 ID",
     "rename": "重命名",
     "pin": "置顶",
     "pinSession": "置顶「%{title}」",
@@ -612,6 +613,8 @@
       "autoTitle": "自动生成标题",
       "autoTitleHint": "首轮回复后用指定模型总结，关闭则截取首条消息",
       "titleModel": "标题模型",
+      "promptSuggestions": "预测下一条消息",
+      "promptSuggestionsHint": "按 Tab 或 → 填入建议。预测可能额外消耗模型额度。",
       "composerGroup": "输入框",
       "sendKey": "发送键",
       "sendKeyHint": "Enter 发送时按 ⇧ Enter 换行",
@@ -636,7 +639,7 @@
       "statusNotInstalled": "未找到 CLI",
       "cliPath": "CLI 路径",
       "cliCustom": "自定义路径",
-      "cliPathHint": "只使用可信的 agy 或 antigravity 文件。自定义路径需要手动更新 CLI。",
+      "cliPathHint": "只使用可信的 agy 或 antigravity 文件。",
       "cliPathInvalid": "请输入 agy 或 antigravity 的完整路径。",
       "cliAuto": "恢复自动检测",
       "cliAutoLabel": "自动检测",
@@ -1063,6 +1066,7 @@
       "antigravity_mcp_login_unsupported": "请在终端运行 agy 后使用 /mcp 登录该服务",
       "provider_disabled": "%{name} 已在设置中停用，请先到「设置 › 提供方」开启",
       "provider_updating": "%{name} 正在更新中，请稍候完成后再试",
+      "provider_install_changed": "CLI 安装已变化，请重新检测后再更新。",
       "provider_update_unavailable": "此 Host 未启用提供方 CLI 更新功能",
       "provider_update_in_progress": "%{name} 正在更新中，请稍候",
       "provider_update_active_sessions": {
@@ -1072,11 +1076,17 @@
       "provider_update_not_installed": "%{name} 尚未安装，无法直接更新",
       "provider_update_unsupported_install": "%{name} 当前安装方式不支持在 Suco 内直接更新",
       "provider_update_timeout": "更新超时（超过 %{seconds} 秒）",
+      "session_unavailable": "会话引用已失效，请重新选择",
       "permission_mode_changed": "会话权限已变更，消息未发送，请确认后重试",
       "settings_corrupt": "本地设置文件已损坏，未覆盖原数据，请检查后重试",
       "settings_unsupported_version": "本地设置版本不受当前版本支持，未覆盖原数据",
       "ui_action_already_submitted": "该交互操作已提交，无需重复发送",
-      "ui_action_invalid": "无法提交该交互操作：源消息不可用"
+      "ui_action_invalid": "无法提交该交互操作：源消息不可用",
+      "question_not_found": "找不到对应的问题消息，无法提交回答",
+      "question_expired": "当前回答窗口已过期，未能直接提交",
+      "question_already_answered": "该问题已确认回答，无需重复提交",
+      "question_in_flight": "该问题的回答正在发送中，请稍候",
+      "question_reply_uncertain": "该问题存在未确认送达的回答，请先解除后再重试"
     },
     "code": {
       "unauthorized": "未授权操作",
@@ -1177,6 +1187,21 @@
     "collapseDelegations": "收起",
     "stopTaskA11y": "停止任务 %{target}"
   },
+  "localPorts": {
+    "title": "本地端口",
+    "ssh": "SSH 隧道",
+    "confirm": "停止 %{name}？",
+    "description": "将结束这条命令，并关闭它的所有端口（%{ports}）。",
+    "stop": "停止",
+    "stopName": "停止 %{name}",
+    "stopFailed": "停止服务失败。%{error}",
+    "failed": "读取本地端口失败。%{error}",
+    "open": "在浏览器中打开端口 %{port}",
+    "count": {
+      "one": "%{count} 个服务",
+      "other": "%{count} 个服务"
+    }
+  },
   "overview": {
     "subAgentFallback": "子 Agent",
     "title": "概览",
@@ -1192,6 +1217,8 @@
     "goalLastCheck": "上次检查：%{reason}",
     "modelsSection": "模型",
     "partialHistoryNote": "仅统计已加载回合，较早记录未计入",
+    "outputsLoadFailed": "无法加载产出：%{error}",
+    "outputsSection": "产出",
     "contextSection": "上下文",
     "compactAction": "压缩会话",
     "contextAfterTurn": "回合结束后显示",
@@ -1266,6 +1293,13 @@
     "modelDelegated": "已委派",
     "modelParticipated": "参与过",
     "modelA11y": "%{name}，%{state}",
+    "openModelChild": "打开子会话 #%{number}",
+    "openUnnumberedChild": "打开子会话",
+    "modelChildCount": {
+      "one": "%{count} 个子会话",
+      "other": "%{count} 个子会话"
+    },
+    "viewModelChildren": "查看 %{sessions}",
     "modelEffort": "推理强度 %{effort}",
     "modelEffortMultiple": "多个强度",
     "modelEffortDefault": "默认",
@@ -1449,6 +1483,16 @@
     "locateTaskNotFound": "对话里找不到 #%{number}"
   },
   "tools": {
+    "computer": {
+      "viewing": "正在查看",
+      "viewed": "已查看",
+      "waiting": "等待确认",
+      "action": "操作电脑",
+      "images": {
+        "one": "%{count} 张",
+        "other": "%{count} 张"
+      }
+    },
     "unnamed": "未命名工具",
     "change": {
       "add": "新建",
@@ -1473,6 +1517,8 @@
       "taskStatus": "查看委派状态",
       "taskFollowup": "继续委派任务",
       "taskCancel": "停止委派任务",
+      "threadInfo": "查询会话信息",
+      "threadSend": "发送会话消息",
       "threadRead": "读取对话记录",
       "inviteReply": "邀请其他模型回复",
       "inviteReplyModel": "邀请 %{model} 回复",
@@ -1901,18 +1947,18 @@
       "ultra": "Ultra"
     },
     "permission": {
-      "plan": "规划",
+      "plan": "只读",
       "ask": "审批",
       "auto": "自动",
       "review": "代审",
       "full": "完全访问"
     },
     "permissionHint": {
-      "plan": "只读取和分析，先给出计划，你确认后才开始改动",
+      "plan": "保留原有只读限制。选择其他档位可更改执行权限",
       "ask": "修改文件、运行命令前都先问你",
       "auto": "项目文件夹内的修改自动通过，越出范围或有风险的操作仍会询问",
       "review": "原本要问你的操作先交给审查模型判断，有风险的会被拦下并转给你",
-      "full": "不再询问，可以读写整台电脑并联网"
+      "full": "可读写整台电脑并联网。子任务按各自的权限执行"
     },
     "enableExtraBillingTitle": "开启 %{label}",
     "enableExtraBillingDesc": "%{label} 会按用量额外计费，不计入订阅额度。",
@@ -1964,9 +2010,15 @@
       "other": "还有 %{count} 张图片，点击预览"
     },
     "uploading": "上传中…",
+    "failed": "添加失败",
     "failedWithError": "失败：%{error}"
   },
   "images": {
+    "copy": "复制图片",
+    "copyShortcut": "复制图片　⌘C",
+    "copied": "图片已复制",
+    "copyFailed": "图片复制失败：%{reason}",
+    "copyTooLarge": "图片超过 %{maxMb} MB，无法复制",
     "noReadPermission": "没有权限读取这个会话",
     "loadFailedWithReason": "图片加载失败：%{reason}",
     "loadFailed": "图片加载失败",
@@ -2008,6 +2060,9 @@
       "one": "权限已变更，%{count} 条待发消息已暂停，请确认后继续",
       "other": "权限已变更，%{count} 条待发消息已暂停，请确认后继续"
     },
+    "awaitingRelease": "等待指令",
+    "releaseMessage": "允许运行",
+    "cancelIncoming": "取消来信",
     "pausedSkillUnavailable": "已暂停 · Skill 不可用",
     "heldSkillUnavailable": {
       "one": "%{count} 条含 Skill 的待发消息已暂停，请编辑重选、切回原模型后继续，或清空",
@@ -2019,7 +2074,10 @@
       "other": "%{count} 条待发消息未能核对 Skill，请检查模型或工作区状态后继续发送，或清空"
     },
     "resumeSending": "继续发送",
-    "clear": "清空"
+    "clear": "清空",
+    "questionReplySteering": "正在将问题回答发送给 %{model}…",
+    "questionReplyUncertain": "不确定模型是否已收到该回答；未标记为已答，也不会自动重发",
+    "dismissUncertain": "解除"
   },
   "delegationBlock": {
     "status": {
@@ -2118,6 +2176,9 @@
     "delegationBillingDetail": "子会话将开启 %{label}，按用量额外计费。后续追加任务沿用子会话的速度设置。",
     "delegationFollowupTitle": "追加委派申请更高权限",
     "delegationTitle": "委派申请更高权限",
+    "permissionAtRequest": "请求时权限为%{mode}",
+    "unknownPermission": "未知",
+    "delegatedInputs": "随任务发送的附件（%{count}）",
     "permissionFrom": "权限：%{mode}",
     "executionPlan": "执行计划",
     "collapsePlanText": "收起计划全文",
@@ -2185,6 +2246,10 @@
     "confirm": "确定",
     "settledMultipleQuestions": "%{first} 等 %{count} 题",
     "questionHeaderPrefix": "%{header}：%{question}",
+    "messageQuestionSending": "正在发送回答，等待模型确认…",
+    "messageQuestionUncertain": "不确定模型是否已收到此题回答；未标记为已答，也不会自动重发。",
+    "messageQuestionSteerRejected": "该回答未被模型接收",
+    "messageQuestionAnswerTooLong": "回答内容不能超过 %{max} 个字符",
     "stop": {
       "restartFailed": "重启 %{name} 失败，会话可能仍在运行",
       "forcing": "停止未确认，正在强制停止…",
@@ -2203,7 +2268,7 @@
     "noModelInstallNames": "没有可用模型，请先安装并登录 %{names}",
     "orJoiner": " 或 ",
     "noModelInstallGeneric": "没有可用模型，请先安装并登录编程 Agent",
-    "fullAccessToast": "完全访问：模型不再询问，可以读写整台电脑并联网",
+    "fullAccessToast": "已开启完全访问，当前会话可读写整台电脑并联网",
     "stop": "停止",
     "stopAllTasks": "停止全部任务",
     "enqueue": "加入排队",
@@ -2211,6 +2276,7 @@
     "inputA11y": "输入框",
     "placeholderRunning": "继续输入，消息会排在当前回合后面",
     "placeholderIdle": "直接说想做什么",
+    "suggestionKey": "Tab",
     "addAttachment": "添加附件",
     "mentionFile": "提及文件",
     "mentionModelOrFile": "提及模型或文件",
@@ -2225,6 +2291,7 @@
     "skillRemove": "移除",
     "skillIssueCount": "（共 %{count} 项）",
     "skillLimitReached": "每条消息最多引用 %{max} 个 Skill",
+    "sessionLimit": "每条消息最多引用 %{max} 个会话",
     "skillTooMany": "当前已引用 %{count} 个 Skill（上限 %{max} 个），请先移除多余项后再发送",
     "skillSendBlocked": "请先处理输入框中的 Skill 提示后再发送"
   },
@@ -2258,6 +2325,7 @@
     "loadOlder": "加载更早的消息"
   },
   "message": {
+    "diagram": "图形",
     "copyCode": "复制代码",
     "copyLink": "复制链接",
     "copy": "复制",
@@ -2269,6 +2337,8 @@
     "fileNotFoundInWorkspace": "当前工作区中未找到该文件",
     "multipleFilesFound": "找到多个同名文件，请在文件树中选择",
     "openLinkNoApp": "打不开链接：没有可以打开它的应用",
+    "sessionFrom": "来自「%{title}」",
+    "sessionReply": "「%{title}」的回复",
     "parentAgent": "父会话 Agent",
     "collapseReasoning": "收起思考过程：%{preview}",
     "expandReasoning": "展开思考过程：%{preview}",
@@ -2288,6 +2358,12 @@
     "stopped": "已停止",
     "failedWithError": "出错了：%{error}",
     "failed": "出错了",
+    "codexWriterConflict": "Codex 会话正被占用。请关闭占用该会话的客户端后重试。",
+    "codexRetryUnknown": "Codex 会话被占用，消息未发出。无法确认当时的权限，请检查当前权限后重新发送。",
+    "codexRetryChanged": "Codex 会话被占用时，消息未发出。模型或权限设置已更改，请恢复原设置后重试，或按当前设置重新发送。",
+    "codexFresh": "使用新上下文继续",
+    "codexFreshTitle": "使用新上下文重试？",
+    "codexFreshDescription": "Suco 会保留聊天记录，将可容纳的历史消息交给新的 Codex 会话，并重新发送这条消息及附件。此操作会替换本次对话使用的 Codex 上下文。",
     "antigravityAuthExpired": "Antigravity 登录状态已失效，请在终端运行 agy login 重新登录",
     "antigravityAuthExpiredWithDetail": "Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（%{detail}）",
     "turnUndone": "已撤销本回合改动",
@@ -2420,6 +2496,10 @@
     "options": "有新版本 %{version}，查看更新方式",
     "view": "更新方式",
     "invalid": "请输入 %{names} 的完整路径。",
+    "checkAndUpdate": "检查并更新",
+    "updating": "正在更新 CLI…",
+    "unverified": "无法确认 CLI 更新结果，请重新检测路径和版本。",
+    "unchanged": "%{name} 版本未变化，仍为 v%{version}。",
     "update": "更新",
     "restore": "恢复至 %{version}",
     "external": "单独安装并保留外部 CLI",

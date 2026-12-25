@@ -1,4 +1,4 @@
-import { speedKey } from "@suco/protocol/client";
+import { displayReferences, threadReference, MESSAGE_REFERENCES_MAX, speedKey } from "@suco/protocol/client";
 import { rememberSpeed } from "./SpeedControl.tsx";
 // The composer: Enter sends, Shift+Enter breaks the line, Enter while an input method composes
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
@@ -23,6 +23,8 @@ import {
   type RichNodeJSON,
   type RichSchema,
   type RichSliceJSON,
+  setNodeSelection,
+  setTextSelection,
   splitListItem,
   StarterKit,
   starterSchema,
@@ -45,9 +47,9 @@ import {
   type Thread,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
-import { orderedEntries } from "../../stores/conversation.ts";
+import { hasOrdinaryQueuedMessages, isQuestionReplyEntry, orderedEntries } from "../../stores/conversation.ts";
 import { conversations, conversationEpoch } from "../../stores/conversations.ts";
-import { canNameModels, registerComposerPort } from "../../stores/composerPort.ts";
+import { canNameModels, type InsertInComposerOptions, registerComposerPort } from "../../stores/composerPort.ts";
 import { effectiveSlotIdleMs, registerManagedCache } from "../../stores/memoryGovernor.ts";
 import {
   hasHiddenBusyMainSlot,
@@ -362,6 +364,8 @@ const markdownPaste = defineExtension({
  * The editor's look: formatted Markdown drawn as the reply's (`Message.tsx`), smaller to fit the box: list numbers
  * of one width, code in the code font.
  */
+const editorCell = { gridColumn: 1, gridRow: 1 };
+const editorTypography = () => `${composerText()} tabular-nums ${readingFont()}`;
 const editorClasses = () => {
   const marker = composerListMarker();
   return {
@@ -664,6 +668,14 @@ export function transferComposerDraft(fromThreadId: string, toThreadId: string):
  */
 const pendingSends = signal<ReadonlyMap<ComposerKey, ComposerSend>>(new Map());
 
+// Keep only the latest dismissed turn per thread, including while its editor is unmounted.
+const dismissedSuggestions = signal<ReadonlyMap<string, string>>(new Map());
+
+function dismissSuggestion(threadId: string, turnId: string) {
+  const current = untracked(dismissedSuggestions);
+  if (current.get(threadId) !== turnId) dismissedSuggestions.set(new Map(current).set(threadId, turnId));
+}
+
 /**
  * The model each conversation's next message goes to instead of its own ("本轮 → X"), until it is sent
  * or cancelled: kept while the user looks elsewhere, not across launches. Each setting is a record of its own, so a
@@ -759,6 +771,14 @@ export function followUpWith(threadId: string, model: ModelSelection): void {
 const preparingSends = new Map<ComposerKey, ComposerSend>();
 const activeStashGuards = new Map<ComposerKey, ComposerSend>();
 
+function flushDeferredInsert(key: ComposerKey, token: ComposerSend) {
+  const deferred = token.drainDeferredInserts();
+  if (!deferred || typeof key !== "string") return;
+  const thread = untracked(orchestration).threads.get(key);
+  if (!thread || thread.archivedAt !== null) return;
+  insertInComposer(key, deferred, { focus: false });
+}
+
 function startPrepare(key: ComposerKey, rev: number | null) {
   const token = new ComposerSend(rev);
   preparingSends.set(key, token);
@@ -770,6 +790,7 @@ function finishPrepare(key: ComposerKey, token: ComposerSend) {
   if (preparingSends.get(key) !== token) return;
   preparingSends.delete(key);
   notifySessionBusyChanged();
+  flushDeferredInsert(key, token);
 }
 
 function startStashGuard(key: ComposerKey, rev: number | null) {
@@ -799,6 +820,7 @@ function finishSend(key: ComposerKey, token: ComposerSend) {
   next.delete(key);
   pendingSends.set(next);
   notifySessionBusyChanged();
+  flushDeferredInsert(key, token);
 }
 
 function clearSent(key: string, token: ComposerSend) {
@@ -878,11 +900,11 @@ interface Recalled {
  * with the models and conversations it picked as tags again, so that sent unchanged it says what it said.
  */
 function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec): DocNode {
-  const remembered = sentDoc(entry.id, entry.text, entry.references, entry.skills);
+  const remembered = sentDoc(entry.id, entry.text, displayReferences(entry), entry.skills);
   if (isComposerDoc(remembered)) return inView(remembered, source, codec);
   const from = messageHoles(
     entry.text,
-    entry.references,
+    displayReferences(entry),
     (p) => providerDisplayName(p, providers()),
     (id) => orchestration().threads.get(id)?.title,
     entry.skills,
@@ -893,15 +915,23 @@ function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec): Do
 /** The composer of each conversation shown now, for "edit" on its queued messages (`editQueuedInComposer`). */
 const queueTakers = new Map<string, (entry: QueueEntry) => void>();
 /** The composer of each conversation shown now, for Markdown put in from elsewhere (`insertInComposer`). */
-const textTakers = new Map<string, (text: string) => void>();
+const textTakers = new Map<string, (text: string, options?: InsertInComposerOptions) => void>();
 
 /**
- * Markdown text (diff notes) after what is typed in the composer of `threadId`, which takes the focus with
- * the caret at the end; into the conversation's draft when its composer is not shown. Nothing is sent.
+ * Markdown text (diff notes or recovered question drafts) after what is typed in the composer of `threadId`,
+ * focusing at the end unless `options.focus === false`; into the conversation's draft when its composer is not shown.
+ * Nothing is sent.
  */
-export function insertInComposer(threadId: string, text: string): void {
+export function insertInComposer(threadId: string, text: string, options?: InsertInComposerOptions): void {
+  if (options?.deferWhileSubmitting) {
+    const activeSubmit = preparingSends.get(threadId) ?? untracked(pendingSends).get(threadId);
+    if (activeSubmit) {
+      activeSubmit.deferInsert(text);
+      return;
+    }
+  }
   const take = textTakers.get(threadId);
-  if (take) return take(text);
+  if (take) return take(text, options);
   const storageKey = threadDraftKey(threadId);
   const draft = draftStore.get(storageKey);
   const source = draft?.doc.source ?? composerSource();
@@ -919,7 +949,7 @@ export function insertInComposer(threadId: string, text: string): void {
  * queued when the composer has no room for its resources.
  */
 export async function editQueuedInComposer(entry: QueueEntry): Promise<void> {
-  if (entry.uiAction) return;
+  if (entry.uiAction || isQuestionReplyEntry(entry)) return;
   const key = entry.threadId;
   const current = deviceCache.capture();
   const release = reserveAttachments(key, entry.resources.length);
@@ -971,6 +1001,7 @@ export function putBackSentInComposer(
       text: message.text,
       resources: message.resources,
       references: message.references,
+      session: message.session,
       ...(message.skills !== undefined ? { skills: message.skills } : {}),
       position: 0,
       steering: false,
@@ -1101,21 +1132,13 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
   const sending = () => pendingSends().has(key());
   const branch = useComposerBranch(() => props.thread, sending);
 
-  // Reply suggestion: grey placeholder text in an empty composer once the turn is over. Typing
+  // Reply suggestion: grey text with a Tab hint in an empty composer once the turn is over. Typing
   // dismisses it for good; Tab or → fills it in without sending. A turn undone takes its suggestion with it.
-  const dismissed = signal<string | null>(null);
-  let lastDismissKey = untracked(key);
-  effect(() => {
-    const next = key();
-    if (next !== lastDismissKey) {
-      lastDismissKey = next;
-      untracked(() => dismissed.set(null));
-    }
-  });
   const suggestion = () => {
-    if (!props.thread || running()) return null;
+    if (!props.thread || running() || sending() || !orchestration().settings.promptSuggestions) return null;
+    if (hasOrdinaryQueuedMessages(orchestration().queues.get(props.thread.id))) return null;
     const s = liveSessions().get(props.thread.id)?.suggestion;
-    if (!s || dismissed() === s.turnId) return null;
+    if (!s || dismissedSuggestions().get(props.thread.id) === s.turnId) return null;
     const loaded = conversations().get(props.thread.id);
     if (loaded?.status === "ready" && (loaded.state.turns.get(s.turnId)?.undoneAt ?? null) !== null) return null;
     return s;
@@ -1350,7 +1373,6 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
       changeModel={changeModel}
       suggestion={suggestion}
       shownSuggestion={shownSuggestion}
-      dismissSuggestion={(turnId) => dismissed.set(turnId)}
       softYield={softYield}
       blockingHint={blockingHint}
       onFocus={() => {
@@ -1577,7 +1599,6 @@ function ComposerEditorSlot(props: {
   changeModel: (next: ModelSelection) => void | Promise<boolean>;
   suggestion: () => { turnId: string; text: string } | null;
   shownSuggestion: () => string | null;
-  dismissSuggestion: (turnId: string) => void;
   softYield: () => boolean;
   blockingHint: () => string | null;
   onFocus: () => void;
@@ -1598,7 +1619,9 @@ function ComposerEditorSlot(props: {
   const mode = () => (props.thread ? props.thread.permissionMode : props.mode());
   const sending = () => pendingSends().has(key);
   const suggestion = () => (props.selected() ? props.suggestion() : null);
-  const shownSuggestion = () => (props.selected() ? props.shownSuggestion() : null);
+  const composingText = signal(false);
+  const activeSuggestion = () => (props.selected() ? props.shownSuggestion() : null);
+  const shownSuggestion = () => (composingText() ? null : activeSuggestion());
   const softYield = () => props.selected() && props.softYield();
   const empty = signal(true);
   const hasText = signal(false);
@@ -1754,6 +1777,10 @@ function ComposerEditorSlot(props: {
         }
       }
       const references = again ? [...again.references] : threadTags(doc);
+      if (references.length > MESSAGE_REFERENCES_MAX) {
+        showToast(t("composer.sessionLimit", { max: MESSAGE_REFERENCES_MAX }), { tone: "error" });
+        return;
+      }
       // Remembered for ↑ only when it has tags: plain text comes back from the text itself.
       const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
       const text = again ? again.text : shown;
@@ -2024,7 +2051,7 @@ function ComposerEditorSlot(props: {
             {
               id: e.item.id,
               text: e.item.text,
-              references: e.item.references,
+              references: displayReferences(e.item),
               ...(e.item.skills !== undefined ? { skills: e.item.skills } : {}),
               originProvider: load.state.turns.get(e.item.turnId)?.model.provider ?? props.thread?.model.provider,
               sentTo: e.item.guest?.invitedBy === "user" ? e.item.guest.model : null,
@@ -2046,7 +2073,7 @@ function ComposerEditorSlot(props: {
     // mentions/skills or show plain text.
     const doc = message ? sentDoc(message.id, message.text, message.references, message.skills) : null;
     if (isComposerDoc(doc)) setTaggedContent(inView(doc, source, codec));
-    else if (message && message.skills && message.skills.length > 0) {
+    else if (message && (message.references.length > 0 || message.skills?.length)) {
       const from = messageHoles(
         message.text,
         message.references,
@@ -2077,7 +2104,7 @@ function ComposerEditorSlot(props: {
     if (!text) return;
     editor.setContent(textInView(text, source, codec) as RichNodeJSON);
     saveDraft();
-    editor.focus();
+    editor.run(focusAt("end"));
   };
 
   const {
@@ -2115,7 +2142,7 @@ function ComposerEditorSlot(props: {
     browse: (direction) => {
       if (direction === "up" && browsing === null && props.thread && empty()) {
         const mine = (orchestration().queues.get(props.thread.id) ?? []).filter(
-          (e) => e.origin === "user" && !e.steering && !e.uiAction,
+          (e) => e.origin === "user" && !e.steering && !e.uiAction && !isQuestionReplyEntry(e),
         );
         const last = mine.at(-1);
         if (last) return void editQueuedInComposer(last);
@@ -2125,6 +2152,23 @@ function ComposerEditorSlot(props: {
     accept,
     pasteAsFile: (text) => addPastedText(key, text),
     pastedMentions: (text, html) => {
+      const id = text.trim();
+      const state = orchestration();
+      const linked = state.threads.get(id);
+      if (linked && linked.id !== props.thread?.id && linked.origin !== "side" && props.thread?.origin !== "side") {
+        const title = linked.title || t("session.untitled");
+        const project = linked.projectId ? state.projects.get(linked.projectId)?.name : undefined;
+        const duplicate = Array.from(state.threads.values()).some(
+          (other) => other.id !== id && other.title === linked.title,
+        );
+        const label = duplicate ? title + " · " + id.slice(-6) : title;
+        const detail = [project, title, id].filter(Boolean).join("\n");
+        return [
+          tagClipboard.bind(
+            tagNode({ kind: "thread", label, detail, threadId: id, text: "「" + label + "」" + threadReference(id) }),
+          ),
+        ];
+      }
       // Each marked name must be a model Suco knows, written as a copy writes it (its name, or `@` and the provider's
       // name before it, as the `@` menu names it); the tag takes the catalog's name, not the mark's.
       const segments = pastedSegments(text, html, ({ provider, model, shown }) => {
@@ -2506,13 +2550,20 @@ function ComposerEditorSlot(props: {
       if (untracked(props.visible)) editor.focus();
     };
     queueTakers.set(key, take);
-    const takeText = (text: string) => {
-      const typed = editor.isEmpty ? [] : ((editor.getJSON() as DocNode).content ?? []);
+    const takeText = (text: string, options?: InsertInComposerOptions) => {
+      const wasEmpty = editor.isEmpty;
+      const prevSelection = !wasEmpty && options?.focus === false ? editor.selection : null;
+      const typed = wasEmpty ? [] : ((editor.getJSON() as DocNode).content ?? []);
       const added = textInView(text, source, codec);
       editor.setContent({ type: "doc", content: [...typed, ...(added.content ?? [])] } as RichNodeJSON);
+      if (prevSelection?.type === "text" && typeof prevSelection.anchor === "number") {
+        editor.run(setTextSelection(prevSelection.anchor, prevSelection.head ?? null));
+      } else if (prevSelection?.type === "node" && typeof prevSelection.anchor === "number") {
+        editor.run(setNodeSelection(prevSelection.anchor));
+      }
       setBrowsing(null);
       saveDraft();
-      if (untracked(props.visible)) editor.run(focusAt("end"));
+      if (options?.focus !== false && untracked(props.visible)) editor.run(focusAt("end"));
     };
     textTakers.set(key, takeText);
     cleanup(() => {
@@ -2526,6 +2577,29 @@ function ComposerEditorSlot(props: {
   // The draft was saved as the recalled message, unchanged: what the editor shows now is that message.
   if (browsing) setBrowsing({ ...browsing, doc: JSON.stringify(editor.getJSON()) });
   syncStored();
+  // Wait for the visible editor to restore its draft. A hidden slot or a background turn costs nothing.
+  let requestedPrediction: string | undefined;
+  effect(() => {
+    if (!props.visible() || !props.selected() || !props.thread || running() || sending()) return;
+    const threadId = props.thread.id;
+    const turnId = liveSessions().get(threadId)?.predictionTurnId;
+    if (
+      !turnId ||
+      !orchestration().settings.promptSuggestions ||
+      hasOrdinaryQueuedMessages(orchestration().queues.get(threadId))
+    )
+      return;
+    if (!empty()) {
+      requestedPrediction = turnId;
+      dismissSuggestion(threadId, turnId);
+      return;
+    }
+    if (requestedPrediction === turnId || dismissedSuggestions().get(threadId) === turnId) return;
+    requestedPrediction = turnId;
+    void connection.request("thread.predictPrompt", { threadId, turnId }).catch((error: unknown) => {
+      console.warn("Requesting a prompt prediction failed", error);
+    });
+  });
   const recordEdit = () => {
     untracked(pendingSends).get(key)?.onEdit();
     preparingSends.get(key)?.onEdit();
@@ -2533,7 +2607,7 @@ function ComposerEditorSlot(props: {
     if (browsing && JSON.stringify(currentDoc()) !== browsing.doc) setBrowsing(null);
     if (!editor.isEmpty) {
       const s = untracked(suggestion);
-      if (s) props.dismissSuggestion(s.turnId);
+      if (s && props.thread) dismissSuggestion(props.thread.id, s.turnId);
     }
     saveDraft();
   };
@@ -3054,40 +3128,67 @@ function ComposerEditorSlot(props: {
           );
         }}
       </If>
-      <RichEditor
-        editor={editor}
-        accessibilityLabel={t("composer.inputA11y")}
-        placeholder={
-          shownSuggestion() ??
-          (softYield()
-            ? props.blockingHint()!
-            : running()
-              ? t("composer.placeholderRunning")
-              : t("composer.placeholderIdle"))
-        }
-        pasteMaxSize={ATTACHMENT_MAX_BYTES}
-        onPasteFiles={({ paste }) => {
-          for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
-          for (const file of paste.tooLarge) tooLarge(file.name);
-          for (const uri of paste.uris) addLocalFile(key, uri);
-        }}
-        // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
-        class={`max-h-48 min-h-[56px] w-full min-w-0 ${composerText()} text-foreground tabular-nums ${readingFont()}`}
-        classes={editorClasses()}
-        // Fill the 56px minimum viewport height so clicking anywhere below line 1 in the empty box focuses the editor.
-        styles={{
-          content: { boxSizing: "border-box", minHeight: 56 },
-          // Center Katagami's bullet on the first line of text without moving the editing baseline.
-          bulletMarker: { top: -2 },
-          orderedMarker: { width: composerOrderedListLayout().markerWidth },
-        }}
-        bubbleMenu={props.visible() ? menus.bubble() : undefined}
-        bubbleMenuPlacement="top"
-        bubbleMenuOffset={8}
-        onFocus={props.onFocus}
-        onBlur={props.onBlur}
-        onCompositionChange={() => notifySessionBusyChanged()}
-      />
+      {/* Share one grid cell so a wrapped suggestion sizes the editor without entering its document. */}
+      <View class="w-full min-w-0" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}>
+        <If when={shownSuggestion()}>
+          {(text) => (
+            <Text
+              style={editorCell}
+              class={`pointer-events-none max-h-48 min-w-0 overflow-hidden p-1 ${editorTypography()} text-muted-foreground`}
+            >
+              {text()}
+              <View class="pointer-events-none pl-1.5" style={{ verticalAlign: "middle" }} copyText="">
+                <Text
+                  class={`${RADIUS.sm} border border-border bg-muted px-[5px] ${uiText(11, 500, 16)} text-muted-foreground`}
+                >
+                  {t("composer.suggestionKey")}
+                </Text>
+              </View>
+            </Text>
+          )}
+        </If>
+        <RichEditor
+          editor={editor}
+          style={editorCell}
+          accessibilityLabel={t("composer.inputA11y")}
+          placeholder={
+            activeSuggestion() !== null
+              ? null
+              : softYield()
+                ? props.blockingHint()!
+                : running()
+                  ? t("composer.placeholderRunning")
+                  : t("composer.placeholderIdle")
+          }
+          pasteMaxSize={ATTACHMENT_MAX_BYTES}
+          onPasteFiles={({ paste }) => {
+            for (const file of paste.files) addBytes(key, file.name, file.mime, file.data);
+            for (const file of paste.tooLarge) tooLarge(file.name);
+            for (const uri of paste.uris) addLocalFile(key, uri);
+          }}
+          // Digits of one width throughout, so a list typed as source (`1.` to `9.`) lines up too.
+          class={`max-h-48 min-h-[56px] w-full min-w-0 ${editorTypography()} text-foreground`}
+          classes={editorClasses()}
+          // The content handles clicks. Fill the viewport even when a wrapped suggestion sets its height.
+          styles={{
+            content: { boxSizing: "border-box", minHeight: "100%" },
+            // Center Katagami's bullet on the first line of text without moving the editing baseline.
+            bulletMarker: { top: -2 },
+            orderedMarker: { width: composerOrderedListLayout().markerWidth },
+          }}
+          bubbleMenu={props.visible() ? menus.bubble() : undefined}
+          bubbleMenuPlacement="top"
+          bubbleMenuOffset={8}
+          onFocus={props.onFocus}
+          onBlur={props.onBlur}
+          onCompositionChange={({ composing }) => {
+            // The native commit can precede the editor's JS update. Read it before revealing a suggestion again.
+            if (!composing) captureEdit();
+            composingText.set(composing);
+            notifySessionBusyChanged();
+          }}
+        />
+      </View>
     </>
   );
 }
@@ -3110,9 +3211,15 @@ registerManagedCache({
   estimatedBytes: () => recalledDrafts.size * 512 + untracked(turnOverrides).size * 128,
   onThreadDeleted(threadId) {
     recalledDrafts.delete(threadId);
+    if (untracked(dismissedSuggestions).has(threadId)) {
+      const next = new Map(untracked(dismissedSuggestions));
+      next.delete(threadId);
+      dismissedSuggestions.set(next);
+    }
     if (untracked(turnOverrides).has(threadId)) setTurnOverride(threadId, null);
   },
   onReset(liveThreadIds) {
+    dismissedSuggestions.set(new Map([...untracked(dismissedSuggestions)].filter(([id]) => liveThreadIds?.has(id))));
     if (!liveThreadIds) {
       recalledDrafts.clear();
       turnOverrides.set(new Map());
@@ -3137,6 +3244,7 @@ registerManagedCache({
   },
   onClear() {
     tagClipboard.clear();
+    dismissedSuggestions.set(new Map());
     pendingSends.set(new Map());
     preparingSends.clear();
     activeStashGuards.clear();

@@ -335,6 +335,8 @@ export type ConversationRow =
       commentary?: boolean;
       /** A user message that joined its turn while it ran (a steer): not the one that started it. */
       steered?: boolean;
+      /** An exceptional tool result kept visible even after the surrounding work settles. */
+      standalone?: boolean;
       /** A tool call's approval, answered, recorded right after it: the tool's row says how it ended. */
       approval?: RuntimeRequestRecord;
     }
@@ -369,6 +371,18 @@ export type ConversationRow =
   | { kind: "queued"; key: string; entry: QueueEntry; status: QueuedStatus }
   /** The queue held after a stop or a Host restart: the messages that wait until the user goes on. */
   | { kind: "queueHeld"; key: string; threadId: string; held: readonly QueueEntry[] }
+  | {
+      kind: "activity";
+      key: string;
+      turnId: string;
+      ordinal: number;
+      innerKeys: readonly string[];
+      live: boolean;
+      title: string;
+      count: string;
+      recent: readonly { key: string; label: string; image: boolean }[];
+      images: readonly { key: string; ref: ResourceRef }[];
+    }
   /**
    * Finished tool calls in a row, with leading/interleaved reasoning, as one line (`groupTools`, toolGroups.ts):
    * what they did, and how many did not go through.
@@ -439,9 +453,25 @@ export type ToolOutcome = { status: "declined" | "interrupted"; n: number };
  */
 export type QueuedStatus = "steering" | "preparing" | "paused" | "next" | "waiting";
 
+/** True when a queue entry is a targeted message-question reply (never an ordinary queued follow-up). */
+export function isQuestionReplyEntry(entry: Pick<QueueEntry, "questionReply">): boolean {
+  return entry.questionReply !== undefined;
+}
+
+/** True when `entries` holds at least one ordinary queued follow-up (excluding targeted message-question replies). */
+export function hasOrdinaryQueuedMessages(entries: readonly QueueEntry[] | undefined): boolean {
+  return entries !== undefined && entries.some((entry) => !isQuestionReplyEntry(entry));
+}
+
 /** Whether a queued entry is held back (not in-flight steering or preparing) and shown in the held banner / resume scope. */
 function isHeldQueueEntry(entry: QueueEntry): boolean {
-  return !entry.steering && !entry.preparing && entry.pausedAt !== null;
+  return (
+    !isQuestionReplyEntry(entry) &&
+    !entry.steering &&
+    !entry.preparing &&
+    entry.pausedAt !== null &&
+    entry.pauseReason !== "awaiting_release"
+  );
 }
 
 /** Queued message rows: each message where it will run, then the held line. */
@@ -451,7 +481,8 @@ export function queueRows(entries: readonly QueueEntry[]): ConversationRow[] {
   const rows: ConversationRow[] = [];
   for (const entry of sorted) {
     let status: QueuedStatus;
-    if (entry.steering) status = "steering";
+    if (isQuestionReplyEntry(entry)) status = entry.steering ? "steering" : "paused";
+    else if (entry.steering) status = "steering";
     else if (entry.preparing) status = "preparing";
     else if (entry.pausedAt !== null) status = "paused";
     else {
@@ -467,6 +498,7 @@ export function queueRows(entries: readonly QueueEntry[]): ConversationRow[] {
 }
 
 export interface ResumeQueuePlan {
+  releaseMessageId?: string;
   entryIds: string[];
   expectedPermissionMode?: PermissionMode;
 }
@@ -499,12 +531,13 @@ export function queueRestoreBatches(entries: readonly QueueEntry[]): QueueRestor
   const budget = MAX_CLIENT_FRAME_BYTES - 64 * 1024;
   const batches: QueueRestoreEntry[][] = [];
   let size = 0;
-  for (const e of entries.toSorted((a, b) => a.position - b.position)) {
+  for (const e of entries.filter((entry) => !isQuestionReplyEntry(entry)).toSorted((a, b) => a.position - b.position)) {
     const restore: QueueRestoreEntry = {
       messageId: e.id,
       text: e.text,
       resources: [...e.resources],
       references: [...e.references],
+      ...(e.session?.kind === "links" ? { sessionIds: e.session.ids } : {}),
       ...(e.skills !== undefined ? { skills: [...e.skills] } : {}),
       position: e.position,
       pauseReason: e.pauseReason,

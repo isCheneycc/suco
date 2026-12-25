@@ -166,6 +166,8 @@ function rowTurnId(row: ConversationRow): string | null {
       return row.request.turnId;
     case "turnEnd":
       return row.turn.id;
+    case "activity":
+      return row.turnId;
     case "tools":
       return row.rows[0]?.item.turnId ?? null;
     case "switch":
@@ -367,7 +369,16 @@ interface DelegationWave {
   settledApprovals: RuntimeRequestRecord[];
 }
 
-type TimelinePiece = WorkChunk | DelegationWave;
+// A standalone row owns its resources and keeps its position across live and collapsed episodes.
+type TimelinePiece =
+  | WorkChunk
+  | DelegationWave
+  | {
+      kind: "visible";
+      row: ConversationRow;
+      stableId: string;
+      turnIds: Set<string>;
+    };
 
 /**
  * Computes wall-clock duration for a single work segment in a delegation-segmented episode by summing each
@@ -442,7 +453,7 @@ function computeChunkDurationMs(
     let hasWorkAfter = false;
     for (let i = chunkIdx + 1; i < pieces.length; i++) {
       const p = pieces[i]!;
-      if (p.kind === "work" && p.turnIds.has(t.id)) {
+      if (p.kind !== "wave" && p.turnIds.has(t.id)) {
         hasWorkAfter = true;
         break;
       }
@@ -706,7 +717,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     (t) => !isTurnActive(t) && t.checklist !== null && t.checklist.steps.length > 0,
   );
   const epTasks: Task[] = [];
-  for (const row of ep.body) if (row.kind === "task") epTasks.push(row.task);
+  for (const [index, row] of ep.body.entries()) {
+    if (row.kind === "task") epTasks.push(row.task);
+    // A steer starts a new episode in the same turn. Only the latest owner can animate its activity.
+    if (row.kind === "activity" && row.live && lastTurnEpisode.get(row.turnId) !== epIndex) {
+      ep.body[index] = { ...row, live: false };
+    }
+  }
 
   const { maxCompletedGen, runningFollowups } = collectFollowupGenerations(ep, ctx.tasksById);
 
@@ -1112,7 +1129,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     const last = pieces.at(-1);
     // Only split visible progress after actual work. Consecutive messages need no empty activity rows,
     // and rebuilding a settled episode must restore the original single chronological fold.
-    let anchor = last?.kind === "wave" ? last.stableId : null;
+    let anchor = last && last.kind !== "work" ? last.stableId : null;
     if (last?.kind === "work") {
       if (collapsed || progressKey === undefined || (!last.steps.length && !last.outsideAfter.length)) return last;
       anchor = `message:${progressKey}`;
@@ -1251,6 +1268,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   };
 
   for (const row of workRows) {
+    if (row.kind === "activity" || (row.kind === "item" && row.standalone)) {
+      const tid = row.kind === "activity" ? row.turnId : row.item.turnId;
+      noteTurn(tid);
+      pieces.push({ kind: "visible", row, stableId: "visible:" + row.key, turnIds: new Set([tid]) });
+      noteTurnPiece(tid);
+      continue;
+    }
     switch (row.kind) {
       case "turnEnd":
         noteTurn(row.turn.id);
@@ -1406,7 +1430,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
 
   // Fast path for one work span, including settled episodes without delegations.
-  if (pieces.length <= 1 && pieces[0]?.kind !== "wave") {
+  if (pieces.length === 0 || (pieces.length === 1 && pieces[0]?.kind === "work")) {
     const single = pieces[0]?.kind === "work" ? pieces[0] : makeWorkChunk(null);
     const outcomes = aggregateOutcomes(single.allCalls);
 
@@ -1654,7 +1678,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           let waveBefore = -1;
           for (let i = anchor; i >= 0; i--) {
             const p = pieces[i]!;
-            if (p.kind === "wave") {
+            if (p.kind !== "work") {
               waveBefore = i;
               break;
             }
@@ -1683,8 +1707,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       const annotation = episodeChecklistAnnotation(checklists);
       const durationMs = computeEpisodeDurationMs(ep, slotTurns);
       const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : (annotation?.suffix ?? "");
-      const wave = waveIdx >= 0 ? (pieces[waveIdx] as DelegationWave) : null;
-      const segId = wave ? `after:${wave.stableId}` : ep.episodeId;
+      // A silent wake can put a work chunk at this same anchor. Keep the checklist's expansion independent.
+      const segId = `checklist-slot:${slotTurns[0]!.id}`;
       out.push({
         kind: "episode",
         key: `episode:${segId}`,
@@ -1704,8 +1728,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     emitSlotChecklistRow(-1);
     for (let i = 0; i < pieces.length; i++) {
       const piece = pieces[i]!;
-      if (piece.kind === "wave") {
-        emitWave(piece, i);
+      if (piece.kind !== "work") {
+        if (piece.kind === "wave") emitWave(piece, i);
+        else out.push(piece.row);
         emitSlotChecklistRow(i);
         continue;
       }
@@ -1761,8 +1786,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   }
 
   // Active (in-progress) segmented episode: ensure a trailing work frontier exists after the final delegation wave.
-  if (pieces.at(-1)?.kind === "wave") {
-    pieces.push(makeWorkChunk((pieces.at(-1) as DelegationWave).stableId));
+  const lastPiece = pieces.at(-1);
+  if (lastPiece?.kind === "wave" || (lastPiece?.kind === "visible" && lastPiece.row.kind === "item")) {
+    pieces.push(makeWorkChunk(lastPiece.stableId));
   }
   const lastIdx = pieces.length - 1;
 
@@ -1810,6 +1836,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
   for (let i = 0; i < pieces.length; i++) {
     const piece = pieces[i]!;
+    if (piece.kind === "visible") {
+      out.push(piece.row);
+      continue;
+    }
     if (piece.kind === "wave") {
       emitWave(piece, i);
       continue;

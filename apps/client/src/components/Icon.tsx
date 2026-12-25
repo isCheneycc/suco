@@ -27,6 +27,8 @@ import bringBack12 from "../../assets/icons/ui/12/bring-back.svg";
 import bringBack16 from "../../assets/icons/ui/16/bring-back.svg";
 import chat12 from "../../assets/icons/ui/12/chat.svg";
 import chat16 from "../../assets/icons/ui/16/chat.svg";
+import sessionLink12 from "../../assets/icons/ui/12/session-link.svg";
+import sessionLink16 from "../../assets/icons/ui/16/session-link.svg";
 import check12 from "../../assets/icons/ui/12/check.svg";
 import check16 from "../../assets/icons/ui/16/check.svg";
 import checkCircle12 from "../../assets/icons/ui/12/check-circle.svg";
@@ -197,6 +199,7 @@ const ICONS_12 = {
   branch: branch12,
   bringBack: bringBack12,
   chat: chat12,
+  sessionLink: sessionLink12,
   check: check12,
   checkCircle: checkCircle12,
   chevronDown: chevronDown12,
@@ -290,6 +293,7 @@ const ICONS_16 = {
   branch: branch16,
   bringBack: bringBack16,
   chat: chat16,
+  sessionLink: sessionLink16,
   check: check16,
   checkCircle: checkCircle16,
   chevronDown: chevronDown16,

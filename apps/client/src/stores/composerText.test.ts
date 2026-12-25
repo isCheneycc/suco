@@ -293,6 +293,15 @@ test("model tags: the message names the exact model for the agent; the user sees
   assert.ok(!hasTags({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] }));
 });
 
+test("pasted session links preserve adjacent targets and nested titles without @", () => {
+  const raw = "读「评审「草案」」" + threadReference("a") + "「接口」" + threadReference("b");
+  const doc = sourceDoc(messageHoles(raw, ["a", "b"], () => ""));
+  assert.deepEqual(threadTags(doc), ["a", "b"]);
+  assert.equal(messageText(doc), raw);
+  assert.equal(shownText(raw, threadTags(doc)), "读「评审「草案」」「接口」");
+  assert.deepEqual(threadTags(sourceDoc(messageHoles(raw, [], () => ""))), []);
+});
+
 test("a message whose document is not remembered gets its picked models and conversations back as tags", () => {
   const luna = modelMention("codex", "gpt-6-luna");
   const raw = `ask @Codex Luna${luna} about @「Plan」${threadReference("t1")} and ${threadReference("x")}`;

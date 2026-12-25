@@ -1,14 +1,19 @@
-// File paths & links in replies: pressing one opens it in the user's editor. During streaming, inline code
-// spans that read as paths become `suco-file:` links; once finalized, `transformDocument` rewrites local file links and
-// file-path code spans into inline `file-ref` custom nodes (transparent background, category-tinted icon and label, muted
-// `:line` suffix, native editor/copy-path context menu). Web links retain their Markdown labels.
+// Both streamed and settled replies use the same file, delivery, port and web link rules.
 // Pure (no NSH imports) so node:test can cover it.
 import { scanMarkdownFences } from "./conversation.ts";
 
-/** The scheme of the links made for code spans during streaming: never a real site's. */
+/** The scheme of the links made by linkFilePaths: never a real site's. */
 export const FILE_LINK_SCHEME = "suco-file:";
 
 /** Custom node names produced by `transformDocument` and rendered by `MarkdownCustomNode`. */
+export const LOCAL_PORT_NODE = "local-port";
+
+export function localPort(url: string): number | null {
+  const match = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5})(?:[/?#]|$)/i.exec(url);
+  const port = Number(match?.[1]);
+  return port > 0 && port <= 65535 ? port : null;
+}
+
 export const WEB_ICON_NODE = "web-icon";
 export const FILE_REF_NODE = "file-ref";
 export const ASSET_CARD_NODE = "asset-card";
@@ -288,7 +293,7 @@ export function asFileTarget(text: string): FileTarget | null {
 
 /**
  * Turns inline code that reads as a path into a link to it, leaving fenced code and code already in a link
- * text alone. Used during streaming; finalized replies use `transformDocument` instead.
+ * text alone. For parsed replies use `transformDocument` instead.
  */
 export function linkFilePaths(markdown: string): string {
   const out: string[] = [];
@@ -467,6 +472,8 @@ export interface TransformDocumentOptions {
    * `suco://` URIs) without promoting them to block cards or rewriting inline code spans.
    */
   inlineFileLinks?: boolean;
+  /** Raw source of the current stream. Only its trailing block may still grow. */
+  streamingSource?: string;
 }
 
 /** True when inline content consists solely of image(s) (matching NSH's `only_images` exemption). */
@@ -622,14 +629,38 @@ function withWebIcon(link: Extract<DocInline, { type: "link" }>): DocInline {
   return { ...link, content: [{ type: "custom", name: WEB_ICON_NODE, text: "" }, ...link.content] };
 }
 
-function transformInlines(inlines: readonly DocInline[], files: boolean, inlineFileLinks: boolean): DocInline[] {
-  return inlines.map((node): DocInline => {
+// NSH displays the label of an unfinished link without its brackets or
+// destination. A code span there is a label, not a target we can open.
+// Once the link is complete NSH supplies a link node with the real URL.
+function pendingCodeLabel(source: string, code: string): boolean {
+  const span = source.lastIndexOf("`" + code + "`");
+  if (span < 0) return false;
+  const open = source.lastIndexOf("[", span);
+  if (open < 0 || open < source.lastIndexOf("]", span)) return false;
+  const close = source.indexOf("]", span + code.length + 2);
+  return close < 0 || close === source.length - 1 || source[close + 1] === "(";
+}
+
+function transformInlines(
+  inlines: readonly DocInline[],
+  files: boolean,
+  inlineFileLinks: boolean,
+  streamingSource?: string,
+): DocInline[] {
+  const labelSource = streamingSource?.includes("[") ? streamingSource : undefined;
+  // A completed link can repeat an earlier, independent file path.
+  const lastLink = labelSource ? inlines.findLastIndex((node) => node.type === "link") : -1;
+  return inlines.map((node, index): DocInline => {
+    const end = index === inlines.length - 1 ? streamingSource : undefined;
     switch (node.type) {
       case "code": {
         if (!files) return node;
+        // NSH repairs an open code span. Its apparent filename can still grow.
+        if (end !== undefined && !end.endsWith("`") && end.trimEnd().endsWith(node.code.trimEnd())) return node;
         const trimmed = node.code.trim();
         const target = asFileTarget(trimmed);
         if (!target) return node;
+        if (labelSource && index > lastLink && pendingCodeLabel(labelSource, node.code)) return node;
         return makeFileRefNode(trimmed, target, true);
       }
       case "image": {
@@ -637,6 +668,9 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
         return makeUserMediaOrLinkChip(node.src, node.alt ?? "", true);
       }
       case "link": {
+        // Bare autolinks can be recognised before the last digit of a port arrives.
+        if (end?.endsWith(node.url) && plainInlineText(node.content) === node.url)
+          return { type: "text", text: node.url };
         // Pure image links (`[![shot](a.png)](b.png)` or `[![shot](a.png)](https://...)`):
         // replies keep them untouched; user bubbles render them as compact inline chips or external links.
         if (isImageOnlyContent(node.content)) {
@@ -687,6 +721,14 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
           inlineFileLinks && containsImage(node.content)
             ? { ...node, content: flattenImagesToText(node.content) }
             : node;
+        const port = files && !inlineFileLinks ? localPort(link.url) : null;
+        if (port !== null)
+          return {
+            type: "custom",
+            name: LOCAL_PORT_NODE,
+            text: plainInlineText(link.content) || link.url,
+            attributes: { rawUrl: link.url, port: String(port) },
+          };
         return isExternalWebUrl(link.url) && link.content.length ? withWebIcon(link) : link;
       }
       case "strong":
@@ -698,19 +740,26 @@ function transformInlines(inlines: readonly DocInline[], files: boolean, inlineF
       case "small":
       case "highlight":
       case "textStyle":
-        return { ...node, content: transformInlines(node.content, files, inlineFileLinks) };
+        return { ...node, content: transformInlines(node.content, files, inlineFileLinks, end) };
       default:
         return node;
     }
   });
 }
 
-function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFileLinks: boolean): DocBlock[] {
-  return blocks.map((block): DocBlock => {
+function transformBlocks(
+  blocks: readonly DocBlock[],
+  files: boolean,
+  inlineFileLinks: boolean,
+  streamingSource?: string,
+): DocBlock[] {
+  return blocks.map((block, index): DocBlock => {
+    const end = index === blocks.length - 1 ? streamingSource : undefined;
     switch (block.type) {
       case "paragraph": {
-        const content = transformInlines(block.content, files, inlineFileLinks);
-        if (files) {
+        const content = transformInlines(block.content, files, inlineFileLinks, end);
+        // A following word or soft break can still make this a sentence.
+        if (files && (end === undefined || /\n[ \t]*\r?\n[ \t]*$/.test(end))) {
           const nonBlank = content.filter((n) => n.type !== "text" || n.text.trim());
           if (nonBlank.length === 1 && nonBlank[0]!.type === "custom" && nonBlank[0]!.name === ASSET_CHIP_NODE)
             return { ...nonBlank[0]!, name: ASSET_CARD_NODE };
@@ -718,28 +767,46 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFile
         return { ...block, content };
       }
       case "heading":
-        return { ...block, content: transformInlines(block.content, files, inlineFileLinks) };
+        return { ...block, content: transformInlines(block.content, files, inlineFileLinks, end) };
       case "blockquote":
-        return { ...block, children: transformBlocks(block.children, files, inlineFileLinks) };
+        return { ...block, children: transformBlocks(block.children, files, inlineFileLinks, end) };
       case "list":
         return {
           ...block,
-          items: block.items.map((item) => ({
+          items: block.items.map((item, i) => ({
             ...item,
-            children: transformBlocks(item.children, files, inlineFileLinks),
+            children: transformBlocks(
+              item.children,
+              files,
+              inlineFileLinks,
+              i === block.items.length - 1 ? end : undefined,
+            ),
           })),
         };
       case "table":
         return {
           ...block,
-          head: block.head.map((cell) => ({
+          head: block.head.map((cell, i) => ({
             ...cell,
-            content: transformInlines(cell.content, files, inlineFileLinks),
+            content: transformInlines(
+              cell.content,
+              files,
+              inlineFileLinks,
+              !block.rows?.length && i === block.head.length - 1 ? end : undefined,
+            ),
           })),
           ...(block.rows
             ? {
-                rows: block.rows.map((row) =>
-                  row.map((cell) => ({ ...cell, content: transformInlines(cell.content, files, inlineFileLinks) })),
+                rows: block.rows.map((row, i, rows) =>
+                  row.map((cell, j) => ({
+                    ...cell,
+                    content: transformInlines(
+                      cell.content,
+                      files,
+                      inlineFileLinks,
+                      i === rows.length - 1 && j === row.length - 1 ? end : undefined,
+                    ),
+                  })),
                 ),
               }
             : {}),
@@ -748,13 +815,13 @@ function transformBlocks(blocks: readonly DocBlock[], files: boolean, inlineFile
         return {
           ...block,
           summary: transformInlines(block.summary, files, inlineFileLinks),
-          children: transformBlocks(block.children, files, inlineFileLinks),
+          children: transformBlocks(block.children, files, inlineFileLinks, end),
         };
       case "custom":
         return {
           ...block,
-          ...(block.content ? { content: transformInlines(block.content, files, inlineFileLinks) } : {}),
-          ...(block.children ? { children: transformBlocks(block.children, files, inlineFileLinks) } : {}),
+          ...(block.content ? { content: transformInlines(block.content, files, inlineFileLinks, end) } : {}),
+          ...(block.children ? { children: transformBlocks(block.children, files, inlineFileLinks, end) } : {}),
         };
       case "codeBlock":
       case "math":
@@ -777,7 +844,7 @@ export function transformDocument<D extends MarkdownDocument>(doc: D, options: T
   if (!files && !inlineFileLinks) return doc;
   return {
     ...doc,
-    blocks: transformBlocks(doc.blocks, files, inlineFileLinks),
+    blocks: transformBlocks(doc.blocks, files, inlineFileLinks, options.streamingSource),
     ...(doc.footnotes
       ? {
           footnotes: doc.footnotes.map((fn) => ({
@@ -854,8 +921,11 @@ const BASE_FILE_EXTENSION_RE = /[^\s.](?:\.(?:test|spec|d))?(?:\.7z|\.[A-Za-z][A
  * Computes the horizontal width ceiling (pt) for inline `file-ref` / `asset-chip` attachments:
  * caps at `260pt` in replies and user bubbles and shrinks cleanly inside narrower containers.
  */
-export function inlineRefMaxWidth(containerWidth?: number, inBubble = false): number {
-  const ceiling = inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH;
+export function inlineRefMaxWidth(
+  containerWidth?: number,
+  inBubble = false,
+  ceiling = inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH,
+): number {
   if (containerWidth === undefined || !Number.isFinite(containerWidth) || containerWidth <= 0) {
     return ceiling;
   }

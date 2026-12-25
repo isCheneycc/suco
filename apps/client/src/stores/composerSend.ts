@@ -3,6 +3,7 @@
 export class ComposerSend {
   private readonly submittedRev: number | null;
   private edited = false;
+  private deferredInserts: string[] = [];
 
   constructor(rev: number | null) {
     this.submittedRev = rev;
@@ -14,6 +15,19 @@ export class ComposerSend {
 
   canClear(currentRev: number | null) {
     return !this.edited && this.submittedRev === currentRev;
+  }
+
+  /** Queues recovered text to append after this prepare/send settles without mutating the active draft mid-flight. */
+  deferInsert(text: string) {
+    if (text.length > 0) this.deferredInserts.push(text);
+  }
+
+  /** Drains deferred text in arrival order when the token settles, or `null` if none. */
+  drainDeferredInserts(): string | null {
+    if (this.deferredInserts.length === 0) return null;
+    const text = this.deferredInserts.join("\n\n");
+    this.deferredInserts = [];
+    return text;
   }
 }
 

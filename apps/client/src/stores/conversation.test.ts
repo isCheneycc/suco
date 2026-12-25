@@ -21,6 +21,8 @@ import {
   conversationRows,
   findRows,
   fromHistory,
+  hasOrdinaryQueuedMessages,
+  isQuestionReplyEntry,
   prependHistory,
   queueRestoreBatches,
   queueRows,
@@ -1622,6 +1624,71 @@ describe("rollback in the loaded record (PRD §7.2 D)", () => {
     assert.equal(
       finalizedRows.some((r) => r.kind === "live"),
       false,
+    );
+  });
+
+  test("questionReply queue entries stay isolated from ordinary queue ordering, held banner, resume, and restore", () => {
+    const steeringReply: QueueEntry = queued("qr-steer", 1, {
+      steering: true,
+      questionReply: { sourceItemId: "item-q1", questionIndices: [0] },
+    });
+    const uncertainReply: QueueEntry = queued("qr-uncertain", 2, {
+      steering: false,
+      pausedAt: 50,
+      pauseReason: "steer_uncertain",
+      questionReply: { sourceItemId: "item-q1", questionIndices: [1] },
+    });
+    const ordinaryNext: QueueEntry = queued("ord-1", 3);
+    const ordinaryWait: QueueEntry = queued("ord-2", 4);
+    const ordinaryHeld: QueueEntry = queued("ord-held", 5, { pausedAt: 60, pauseReason: "stopped" });
+
+    assert.equal(isQuestionReplyEntry(steeringReply), true);
+    assert.equal(isQuestionReplyEntry(uncertainReply), true);
+    assert.equal(isQuestionReplyEntry(ordinaryNext), false);
+    assert.equal(hasOrdinaryQueuedMessages([steeringReply, uncertainReply]), false);
+    assert.equal(hasOrdinaryQueuedMessages([uncertainReply, ordinaryNext]), true);
+
+    // Steering and uncertain question replies must not consume the "next" slot or enter QueueHeld.
+    const rows = queueRows([steeringReply, uncertainReply, ordinaryNext, ordinaryWait]);
+    assert.deepEqual(
+      rows.map((r) => (r.kind === "queued" ? [r.entry.id, r.status] : [r.kind])),
+      [
+        ["qr-steer", "steering"],
+        ["qr-uncertain", "paused"],
+        ["ord-1", "next"],
+        ["ord-2", "waiting"],
+      ],
+    );
+    assert.equal(
+      rows.some((r) => r.kind === "queueHeld"),
+      false,
+      "uncertain questionReply alone must not produce an ordinary queueHeld banner",
+    );
+
+    // Mixed with an ordinary held message: QueueHeld and resumeQueuePlan include ONLY ordinaryHeld.
+    const mixedRows = queueRows([uncertainReply, ordinaryHeld]);
+    const heldRow = mixedRows.find((r) => r.kind === "queueHeld");
+    assert.ok(heldRow && heldRow.kind === "queueHeld");
+    assert.deepEqual(
+      heldRow.held.map((e) => e.id),
+      ["ord-held"],
+    );
+
+    const threads = new Map([["t1", { permissionMode: "ask" as const }]]) as unknown as Parameters<
+      typeof resumeQueuePlan
+    >[0]["threads"];
+    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [uncertainReply]]]) }, "t1"), {
+      entryIds: [],
+    });
+    assert.deepEqual(resumeQueuePlan({ threads, queues: new Map([["t1", [uncertainReply, ordinaryHeld]]]) }, "t1"), {
+      entryIds: ["ord-held"],
+    });
+
+    // queueRestoreBatches strips any questionReply entry so undo can never turn one into a normal queued turn.
+    const batches = queueRestoreBatches([uncertainReply, ordinaryHeld]);
+    assert.deepEqual(
+      batches.flat().map((e) => e.messageId),
+      ["ord-held"],
     );
   });
 });

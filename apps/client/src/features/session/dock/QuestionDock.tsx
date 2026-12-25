@@ -71,10 +71,12 @@ export interface QuestionDockProps {
 
 const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
 
-function OptionMark(props: { index: number; multiple: boolean; selected: boolean }) {
+export function OptionMark(props: { index: number; multiple: boolean; selected: boolean; showIndex?: boolean }) {
   return (
     <View class="h-[18px] shrink-0 flex-row items-center gap-1.5">
-      <Text class={`w-3 text-center ${uiText(11.5)} tabular-nums text-muted-foreground`}>{props.index + 1}</Text>
+      <If when={props.showIndex !== false}>
+        <Text class={`w-3 text-center ${uiText(11.5)} tabular-nums text-muted-foreground`}>{props.index + 1}</Text>
+      </If>
       <View
         class={`size-[14px] items-center justify-center border ${props.multiple ? RADIUS.xs : "rounded-full"} ${props.selected ? "border-primary" : "border-muted-foreground/60"}`}
       >
@@ -85,6 +87,315 @@ function OptionMark(props: { index: number; multiple: boolean; selected: boolean
         </If>
       </View>
     </View>
+  );
+}
+
+export interface QuestionStepDescriptor {
+  readonly key: string;
+  /** 1-based original question number shown on tabs and counters. */
+  readonly number: number;
+  readonly title: string;
+  readonly answered: boolean;
+}
+
+/** Shared multi-question header stepper (horizontal tab strip in main pane; compact counter + arrows in side pane). */
+export function QuestionStepperHeader(props: {
+  pane: Pane;
+  steps: readonly QuestionStepDescriptor[];
+  activeKey: string;
+  /** Total original question count for side-pane `number/total` display (defaults to `steps.length`). */
+  totalCount?: number;
+  disabled: boolean;
+  canPrev: boolean;
+  canNext: boolean;
+  onSelect: (key: string) => void;
+  onPrev: () => void;
+  onNext: () => void;
+}) {
+  const activeStep = () => props.steps.find((s) => s.key === props.activeKey) ?? props.steps[0];
+  const counterTotal = () => props.totalCount ?? props.steps.length;
+
+  return (
+    <If
+      when={props.pane === "side"}
+      else={
+        <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1">
+          <Each of={props.steps} key={(step) => step.key}>
+            {(step) => {
+              const active = () => step().key === props.activeKey;
+              const stepLabel = () => `${step().number}. ${step().title}`;
+              return (
+                <BaseButton
+                  accessibilityLabel={
+                    step().answered ? t("dock.stepAnsweredSuffix", { step: stepLabel() }) : stepLabel()
+                  }
+                  disabled={props.disabled}
+                  onPress={() => props.onSelect(step().key)}
+                  class={`min-h-7 flex-row items-center gap-1 border-b-2 px-2 ${
+                    active() ? "border-primary" : "border-transparent hover:bg-accent"
+                  }`}
+                >
+                  <Text
+                    class={`${uiText(12, active() ? 500 : 400)} tabular-nums ${
+                      active() ? "text-primary" : "text-muted-foreground"
+                    }`}
+                  >
+                    {stepLabel()}
+                  </Text>
+                </BaseButton>
+              );
+            }}
+          </Each>
+        </Scroll>
+      }
+    >
+      <View class="min-w-0 flex-1 flex-row items-center gap-1">
+        <Text class={`shrink-0 ${uiText("xs", 500)} tabular-nums text-muted-foreground`}>
+          {`${activeStep()?.number ?? 1}/${counterTotal()}`}
+        </Text>
+        <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} text-foreground`}>
+          {activeStep()?.title ?? ""}
+        </Text>
+        <IconButton
+          icon="chevronLeft"
+          label={t("dock.previousQuestion")}
+          size="2xs"
+          iconSize={12}
+          disabled={props.disabled || !props.canPrev}
+          onPress={props.onPrev}
+        />
+        <IconButton
+          icon="chevronRight"
+          label={t("dock.nextQuestion")}
+          size="2xs"
+          iconSize={12}
+          disabled={props.disabled || !props.canNext}
+          onPress={props.onNext}
+        />
+      </View>
+    </If>
+  );
+}
+
+/** Shared option list, "其他" custom text input, and free-text / secret input fields reused by both question docks. */
+export function QuestionFields(props: {
+  question: UserInputQuestion;
+  draft: QuestionDraft;
+  disabled: boolean;
+  showOptionIndex?: boolean;
+  autoFocusOther: boolean;
+  autoFocusSecretText?: boolean;
+  revealed?: boolean;
+  onToggleReveal?: () => void;
+  onSelectOption: (optionId: string) => void;
+  onSelectOther: () => void;
+  onChangeOtherText: (value: string) => void;
+  onChangeFreeText: (value: string) => void;
+  onSubmitInput: () => void;
+  onInputRef: (ref: InputRef | undefined) => void;
+  onFocusInput: () => void;
+  onBlurInput: () => void;
+  onCompositionChange: (composing: boolean) => void;
+}) {
+  const q = () => props.question;
+  const qDraft = () => props.draft;
+  const showIdx = () => props.showOptionIndex !== false;
+
+  return (
+    <>
+      {/* Choice list for single / multiple */}
+      <If when={q().mode === "single" || q().mode === "multiple"}>
+        <View class="gap-1">
+          <Each of={q().options} key={(opt) => `${q().id}:${opt.id}`}>
+            {(opt, idx) => {
+              const selected = () =>
+                q().mode === "single"
+                  ? !qDraft().otherSelected && qDraft().optionIds[0] === opt().id
+                  : qDraft().optionIds.includes(opt().id);
+              return (
+                <BaseButton
+                  accessibilityLabel={opt().label}
+                  disabled={props.disabled}
+                  onPress={() => props.onSelectOption(opt().id)}
+                  role={q().mode === "multiple" ? "checkbox" : "radio"}
+                  accessibilityState={{ checked: selected() }}
+                  class="w-full min-h-8 flex-row items-start gap-2 py-[7px] hover:bg-accent/70 disabled:opacity-60"
+                >
+                  <OptionMark
+                    index={idx()}
+                    multiple={q().mode === "multiple"}
+                    selected={selected()}
+                    showIndex={showIdx()}
+                  />
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text class={`${uiText(13, 500, 18)} text-foreground`}>{opt().label}</Text>
+                    <If when={opt().description}>
+                      {(desc) => <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{desc()}</Text>}
+                    </If>
+                    <If when={opt().preview}>
+                      {(preview) => (
+                        <View class="mt-0.5 pl-2">
+                          <Text class={`${codeFont()} ${uiText(11.5, 400, 16)} text-muted-foreground`}>
+                            {preview()}
+                          </Text>
+                        </View>
+                      )}
+                    </If>
+                  </View>
+                </BaseButton>
+              );
+            }}
+          </Each>
+
+          {/* "其他" custom text row */}
+          <If when={q().allowOther}>
+            <View>
+              <BaseButton
+                accessibilityLabel={t("dock.otherOption")}
+                role={q().mode === "multiple" ? "checkbox" : "radio"}
+                accessibilityState={{ checked: qDraft().otherSelected }}
+                disabled={props.disabled}
+                onPress={props.onSelectOther}
+                class="w-full min-h-8 flex-row items-center gap-2 py-[7px] hover:bg-accent/70 disabled:opacity-60"
+              >
+                <OptionMark
+                  index={q().options.length}
+                  multiple={q().mode === "multiple"}
+                  selected={qDraft().otherSelected}
+                  showIndex={showIdx()}
+                />
+                <Text class={`${uiText(13, 500)} text-foreground`}>{t("dock.otherOption")}</Text>
+                <If when={!qDraft().otherSelected}>
+                  <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-faint`}>
+                    {t("dock.customReplyPlaceholder")}
+                  </Text>
+                </If>
+              </BaseButton>
+
+              <If when={qDraft().otherSelected}>
+                <View class={`${showIdx() ? "pl-10" : "pl-6"} pb-2`}>
+                  <If
+                    when={q().isSecret}
+                    else={
+                      <Input
+                        ref={(r) => props.onInputRef(r ?? undefined)}
+                        autoFocus={props.autoFocusOther}
+                        accessibilityLabel={t("dock.customReplyA11y")}
+                        placeholder={t("dock.customReplyInputPlaceholder")}
+                        multiline
+                        submitBehavior="submit"
+                        value={qDraft().otherText}
+                        readonly={props.disabled}
+                        onChange={({ value }) => props.onChangeOtherText(value)}
+                        onSubmit={props.onSubmitInput}
+                        onFocus={props.onFocusInput}
+                        onBlur={props.onBlurInput}
+                        onCompositionChange={({ composing }) => props.onCompositionChange(composing)}
+                        class={`min-h-[44px] max-h-24 border-b border-input focus:border-ring py-1.5 ${uiText(13)} text-foreground`}
+                      />
+                    }
+                  >
+                    <View class="flex-row items-center gap-1.5">
+                      <Input
+                        ref={(r) => props.onInputRef(r ?? undefined)}
+                        autoFocus={props.autoFocusOther}
+                        accessibilityLabel={t("dock.secretReplyA11y")}
+                        placeholder={t("dock.secretPlaceholder")}
+                        masked={!props.revealed}
+                        autoComplete="off"
+                        autoCorrect={false}
+                        autoCapitalize="none"
+                        submitBehavior="submit"
+                        value={qDraft().otherText}
+                        readonly={props.disabled}
+                        onChange={({ value }) => props.onChangeOtherText(value)}
+                        onSubmit={props.onSubmitInput}
+                        onFocus={props.onFocusInput}
+                        onBlur={props.onBlurInput}
+                        onCompositionChange={({ composing }) => props.onCompositionChange(composing)}
+                        class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
+                      />
+                      <BaseButton
+                        accessibilityLabel={props.revealed ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")}
+                        disabled={props.disabled}
+                        onPress={() => props.onToggleReveal?.()}
+                        class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
+                      >
+                        <Text class={`${uiText("xs")} text-muted-foreground`}>
+                          {props.revealed ? t("dock.hide") : t("dock.show")}
+                        </Text>
+                      </BaseButton>
+                    </View>
+                  </If>
+                </View>
+              </If>
+            </View>
+          </If>
+        </View>
+      </If>
+
+      {/* Free text (non-secret) */}
+      <If when={q().mode === "text" && !q().isSecret}>
+        <Input
+          ref={(r) => props.onInputRef(r ?? undefined)}
+          accessibilityLabel={userInputQuestionText(q())}
+          placeholder={t("dock.replyPlaceholder")}
+          multiline
+          submitBehavior="submit"
+          value={qDraft().text}
+          readonly={props.disabled}
+          onChange={({ value }) => props.onChangeFreeText(value)}
+          onSubmit={props.onSubmitInput}
+          onFocus={props.onFocusInput}
+          onBlur={props.onBlurInput}
+          onCompositionChange={({ composing }) => props.onCompositionChange(composing)}
+          class={`min-h-[52px] max-h-28 border-b border-input focus:border-ring py-1.5 ${uiText(13)} text-foreground`}
+        />
+      </If>
+
+      {/* Secret input (single-line masked, strictly local draft, never persisted) */}
+      <If when={q().isSecret}>
+        <View class="gap-1.5">
+          <If when={q().mode === "text"}>
+            <View class="flex-row items-center gap-1.5">
+              <Input
+                ref={(r) => props.onInputRef(r ?? undefined)}
+                autoFocus={props.autoFocusSecretText === true}
+                accessibilityLabel={userInputQuestionText(q())}
+                placeholder={t("dock.secretPlaceholder")}
+                masked={!props.revealed}
+                autoComplete="off"
+                autoCorrect={false}
+                autoCapitalize="none"
+                submitBehavior="submit"
+                value={qDraft().text}
+                readonly={props.disabled}
+                onChange={({ value }) => props.onChangeFreeText(value)}
+                onSubmit={props.onSubmitInput}
+                onFocus={props.onFocusInput}
+                onBlur={props.onBlurInput}
+                onCompositionChange={({ composing }) => props.onCompositionChange(composing)}
+                class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
+              />
+              <BaseButton
+                accessibilityLabel={props.revealed ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")}
+                disabled={props.disabled}
+                onPress={() => props.onToggleReveal?.()}
+                class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
+              >
+                <Text class={`${uiText("xs")} text-muted-foreground`}>
+                  {props.revealed ? t("dock.hide") : t("dock.show")}
+                </Text>
+              </BaseButton>
+            </View>
+          </If>
+          <View class="flex-row items-center gap-1.5">
+            <Icon name="lock" size={12} class="shrink-0 text-faint" />
+            <Text class={`min-w-0 flex-1 ${uiText(11.5, 400, 16)} text-faint`}>{t("dock.secretNotice")}</Text>
+          </View>
+        </View>
+      </If>
+    </>
   );
 }
 
@@ -463,63 +774,25 @@ export function QuestionDock(props: QuestionDockProps) {
             </View>
           }
         >
-          <If
-            when={props.pane === "side"}
-            else={
-              <Scroll horizontal class="min-w-0 flex-1" contentClass="flex-row items-center gap-1">
-                <Each of={questions()} key={(item) => item.id}>
-                  {(item, idx) => {
-                    const active = () => idx() === stepIndex();
-                    const done = () => isQuestionAnswered(item(), getDraft(item().id));
-                    const stepLabel = () => `${idx() + 1}. ${titleFor(item(), idx())}`;
-                    return (
-                      <BaseButton
-                        accessibilityLabel={done() ? t("dock.stepAnsweredSuffix", { step: stepLabel() }) : stepLabel()}
-                        disabled={busy()}
-                        onPress={() => setStepIndex(idx())}
-                        class={`min-h-7 flex-row items-center gap-1 border-b-2 px-2 ${
-                          active() ? "border-primary" : "border-transparent hover:bg-accent"
-                        }`}
-                      >
-                        <Text
-                          class={`${uiText(12, active() ? 500 : 400)} tabular-nums ${
-                            active() ? "text-primary" : "text-muted-foreground"
-                          }`}
-                        >
-                          {stepLabel()}
-                        </Text>
-                      </BaseButton>
-                    );
-                  }}
-                </Each>
-              </Scroll>
-            }
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-1">
-              <Text class={`shrink-0 ${uiText("xs", 500)} tabular-nums text-muted-foreground`}>
-                {`${stepIndex() + 1}/${total()}`}
-              </Text>
-              <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} text-foreground`}>
-                {titleFor(currentQuestion(), stepIndex())}
-              </Text>
-              <IconButton
-                icon="chevronLeft"
-                label={t("dock.previousQuestion")}
-                size="2xs"
-                iconSize={12}
-                disabled={busy() || stepIndex() === 0}
-                onPress={() => setStepIndex(stepIndex() - 1)}
-              />
-              <IconButton
-                icon="chevronRight"
-                label={t("dock.nextQuestion")}
-                size="2xs"
-                iconSize={12}
-                disabled={busy() || stepIndex() >= total() - 1}
-                onPress={() => setStepIndex(stepIndex() + 1)}
-              />
-            </View>
-          </If>
+          <QuestionStepperHeader
+            pane={props.pane}
+            steps={questions().map((item, idx) => ({
+              key: item.id,
+              number: idx + 1,
+              title: titleFor(item, idx),
+              answered: isQuestionAnswered(item, getDraft(item.id)),
+            }))}
+            activeKey={currentQuestion().id}
+            disabled={busy()}
+            canPrev={stepIndex() > 0}
+            canNext={stepIndex() < total() - 1}
+            onSelect={(id) => {
+              const idx = questions().findIndex((item) => item.id === id);
+              if (idx >= 0) setStepIndex(idx);
+            }}
+            onPrev={() => setStepIndex(stepIndex() - 1)}
+            onNext={() => setStepIndex(stepIndex() + 1)}
+          />
         </If>
 
         <If when={countdown()}>
@@ -591,224 +864,33 @@ export function QuestionDock(props: QuestionDockProps) {
                   </View>
                 }
               >
-                {/* Choice list for single / multiple */}
-                <If when={q().mode === "single" || q().mode === "multiple"}>
-                  <View class="gap-1">
-                    <Each of={q().options} key={(opt) => `${q().id}:${opt.id}`}>
-                      {(opt, idx) => {
-                        const selected = () =>
-                          q().mode === "single"
-                            ? !qDraft().otherSelected && qDraft().optionIds[0] === opt().id
-                            : qDraft().optionIds.includes(opt().id);
-                        return (
-                          <BaseButton
-                            accessibilityLabel={opt().label}
-                            disabled={busy()}
-                            onPress={() => choosePresetOption(q(), opt().id, true)}
-                            role={q().mode === "multiple" ? "checkbox" : "radio"}
-                            accessibilityState={{ checked: selected() }}
-                            class="w-full min-h-8 flex-row items-start gap-2 py-[7px] hover:bg-accent/70"
-                          >
-                            <OptionMark index={idx()} multiple={q().mode === "multiple"} selected={selected()} />
-                            <View class="min-w-0 flex-1 gap-0.5">
-                              <Text class={`${uiText(13, 500, 18)} text-foreground`}>{opt().label}</Text>
-                              <If when={opt().description}>
-                                {(desc) => (
-                                  <Text class={`${uiText("xs", 400, 16)} text-muted-foreground`}>{desc()}</Text>
-                                )}
-                              </If>
-                              <If when={opt().preview}>
-                                {(preview) => (
-                                  <View class="mt-0.5 pl-2">
-                                    <Text class={`${codeFont()} ${uiText(11.5, 400, 16)} text-muted-foreground`}>
-                                      {preview()}
-                                    </Text>
-                                  </View>
-                                )}
-                              </If>
-                            </View>
-                          </BaseButton>
-                        );
-                      }}
-                    </Each>
-
-                    {/* "其他" custom text row */}
-                    <If when={q().allowOther}>
-                      <View>
-                        <BaseButton
-                          accessibilityLabel={t("dock.otherOption")}
-                          role={q().mode === "multiple" ? "checkbox" : "radio"}
-                          accessibilityState={{ checked: qDraft().otherSelected }}
-                          disabled={busy()}
-                          onPress={() => chooseOtherOption(q())}
-                          class="w-full min-h-8 flex-row items-center gap-2 py-[7px] hover:bg-accent/70"
-                        >
-                          <OptionMark
-                            index={q().options.length}
-                            multiple={q().mode === "multiple"}
-                            selected={qDraft().otherSelected}
-                          />
-                          <Text class={`${uiText(13, 500)} text-foreground`}>{t("dock.otherOption")}</Text>
-                          <If when={!qDraft().otherSelected}>
-                            <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs")} text-faint`}>
-                              {t("dock.customReplyPlaceholder")}
-                            </Text>
-                          </If>
-                        </BaseButton>
-
-                        <If when={qDraft().otherSelected}>
-                          <View class="pl-10 pb-2">
-                            <If
-                              when={q().isSecret}
-                              else={
-                                <Input
-                                  ref={(r) => {
-                                    activeInputRef = r ?? undefined;
-                                  }}
-                                  autoFocus={pendingFocusQuestionId() === q().id}
-                                  accessibilityLabel={t("dock.customReplyA11y")}
-                                  placeholder={t("dock.customReplyInputPlaceholder")}
-                                  multiline
-                                  submitBehavior="submit"
-                                  value={qDraft().otherText}
-                                  readonly={busy()}
-                                  onChange={({ value }) =>
-                                    updateQuestionDraft(q(), (d) =>
-                                      setOtherText(d, value, q().mode === "multiple" ? "multiple" : "single"),
-                                    )
-                                  }
-                                  onSubmit={handleInputSubmit}
-                                  onFocus={() => focusQuestionInput(q())}
-                                  onBlur={() => {
-                                    inputFocused.set(false);
-                                    composing.set(false);
-                                  }}
-                                  onCompositionChange={({ composing: c }) => composing.set(c)}
-                                  class={`min-h-[44px] max-h-24 border-b border-input focus:border-ring py-1.5 ${uiText(13)} text-foreground`}
-                                />
-                              }
-                            >
-                              <View class="flex-row items-center gap-1.5">
-                                <Input
-                                  ref={(r) => {
-                                    activeInputRef = r ?? undefined;
-                                  }}
-                                  autoFocus={pendingFocusQuestionId() === q().id}
-                                  accessibilityLabel={t("dock.secretReplyA11y")}
-                                  placeholder={t("dock.secretPlaceholder")}
-                                  masked={!isRevealed(q().id)}
-                                  autoComplete="off"
-                                  autoCorrect={false}
-                                  autoCapitalize="none"
-                                  submitBehavior="submit"
-                                  value={qDraft().otherText}
-                                  readonly={busy()}
-                                  onChange={({ value }) =>
-                                    updateQuestionDraft(q(), (d) =>
-                                      setOtherText(d, value, q().mode === "multiple" ? "multiple" : "single"),
-                                    )
-                                  }
-                                  onSubmit={handleInputSubmit}
-                                  onFocus={() => focusQuestionInput(q())}
-                                  onBlur={() => {
-                                    inputFocused.set(false);
-                                    composing.set(false);
-                                  }}
-                                  onCompositionChange={({ composing: c }) => composing.set(c)}
-                                  class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
-                                />
-                                <BaseButton
-                                  accessibilityLabel={
-                                    isRevealed(q().id) ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")
-                                  }
-                                  disabled={busy()}
-                                  onPress={() => toggleReveal(q().id)}
-                                  class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
-                                >
-                                  <Text class={`${uiText("xs")} text-muted-foreground`}>
-                                    {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
-                                  </Text>
-                                </BaseButton>
-                              </View>
-                            </If>
-                          </View>
-                        </If>
-                      </View>
-                    </If>
-                  </View>
-                </If>
-
-                {/* Free text (non-secret) */}
-                <If when={q().mode === "text" && !q().isSecret}>
-                  <Input
-                    ref={(r) => {
-                      activeInputRef = r ?? undefined;
-                    }}
-                    accessibilityLabel={userInputQuestionText(q())}
-                    placeholder={t("dock.replyPlaceholder")}
-                    multiline
-                    submitBehavior="submit"
-                    value={qDraft().text}
-                    readonly={busy()}
-                    onChange={({ value }) => updateQuestionDraft(q(), (d) => setFreeText(d, value))}
-                    onSubmit={handleInputSubmit}
-                    onFocus={() => focusQuestionInput(q())}
-                    onBlur={() => {
-                      inputFocused.set(false);
-                      composing.set(false);
-                    }}
-                    onCompositionChange={({ composing: c }) => composing.set(c)}
-                    class={`min-h-[52px] max-h-28 border-b border-input focus:border-ring py-1.5 ${uiText(13)} text-foreground`}
-                  />
-                </If>
-
-                {/* Secret input (single-line masked, strictly local draft, never persisted) */}
-                <If when={q().isSecret}>
-                  <View class="gap-1.5">
-                    <If when={q().mode === "text"}>
-                      <View class="flex-row items-center gap-1.5">
-                        <Input
-                          ref={(r) => {
-                            activeInputRef = r ?? undefined;
-                          }}
-                          autoFocus={pendingFocusQuestionId() === q().id}
-                          accessibilityLabel={userInputQuestionText(q())}
-                          placeholder={t("dock.secretPlaceholder")}
-                          masked={!isRevealed(q().id)}
-                          autoComplete="off"
-                          autoCorrect={false}
-                          autoCapitalize="none"
-                          submitBehavior="submit"
-                          value={qDraft().text}
-                          readonly={busy()}
-                          onChange={({ value }) => updateQuestionDraft(q(), (d) => setFreeText(d, value))}
-                          onSubmit={handleInputSubmit}
-                          onFocus={() => focusQuestionInput(q())}
-                          onBlur={() => {
-                            inputFocused.set(false);
-                            composing.set(false);
-                          }}
-                          onCompositionChange={({ composing: c }) => composing.set(c)}
-                          class={`min-h-8 min-w-0 flex-1 border-b border-input focus:border-ring ${uiText(13)} text-foreground`}
-                        />
-                        <BaseButton
-                          accessibilityLabel={isRevealed(q().id) ? t("dock.hideSecretA11y") : t("dock.showSecretA11y")}
-                          disabled={busy()}
-                          onPress={() => toggleReveal(q().id)}
-                          class={`h-8 shrink-0 items-center justify-center ${RADIUS.md} px-2 hover:bg-accent`}
-                        >
-                          <Text class={`${uiText("xs")} text-muted-foreground`}>
-                            {isRevealed(q().id) ? t("dock.hide") : t("dock.show")}
-                          </Text>
-                        </BaseButton>
-                      </View>
-                    </If>
-                    <View class="flex-row items-center gap-1.5">
-                      <Icon name="lock" size={12} class="shrink-0 text-faint" />
-                      <Text class={`min-w-0 flex-1 ${uiText(11.5, 400, 16)} text-faint`}>{t("dock.secretNotice")}</Text>
-                    </View>
-                  </View>
-                </If>
+                <QuestionFields
+                  question={q()}
+                  draft={qDraft()}
+                  disabled={busy()}
+                  autoFocusOther={pendingFocusQuestionId() === q().id}
+                  autoFocusSecretText={pendingFocusQuestionId() === q().id}
+                  revealed={isRevealed(q().id)}
+                  onToggleReveal={() => toggleReveal(q().id)}
+                  onSelectOption={(optionId) => choosePresetOption(q(), optionId, true)}
+                  onSelectOther={() => chooseOtherOption(q())}
+                  onChangeOtherText={(value) =>
+                    updateQuestionDraft(q(), (d) =>
+                      setOtherText(d, value, q().mode === "multiple" ? "multiple" : "single"),
+                    )
+                  }
+                  onChangeFreeText={(value) => updateQuestionDraft(q(), (d) => setFreeText(d, value))}
+                  onSubmitInput={handleInputSubmit}
+                  onInputRef={(ref) => {
+                    activeInputRef = ref;
+                  }}
+                  onFocusInput={() => focusQuestionInput(q())}
+                  onBlurInput={() => {
+                    inputFocused.set(false);
+                    composing.set(false);
+                  }}
+                  onCompositionChange={(c) => composing.set(c)}
+                />
               </If>
             );
           }}

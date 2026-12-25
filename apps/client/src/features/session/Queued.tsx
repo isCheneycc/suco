@@ -1,15 +1,15 @@
 // Queued messages, invitations and system notices at the end of the conversation.
 import { uiText } from "../../platform/fonts.ts";
-import { Text, View } from "nsh";
+import { signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import type { QueueEntry } from "@suco/protocol/client";
+import { displayReferences, type QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
-import { classifyHeldQueue, type QueuedStatus } from "../../stores/conversation.ts";
+import { classifyHeldQueue, isQuestionReplyEntry, type QueuedStatus } from "../../stores/conversation.ts";
 import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { showToast } from "../../stores/toast.ts";
-import { removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
+import { dismissUncertainQuestionReply, removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
 import { editQueuedInComposer } from "../../stores/composerPort.ts";
 import { isSlashCommand } from "../../stores/composerText.ts";
 import { ACTION_ICON, childNotice, UserMessage } from "./Message.tsx";
@@ -69,17 +69,92 @@ function QueuedInvite(props: {
   );
 }
 
+function QueuedQuestionReply(props: { entry: QueueEntry; status: QueuedStatus }) {
+  const entry = () => props.entry;
+  const archived = () => (orchestration().threads.get(entry().threadId)?.archivedAt ?? null) !== null;
+  const model = () => workingModel(entry().threadId);
+  const guestModel = () => (entry().guest?.invitedBy === "user" ? entry().guest!.model : null);
+  const threadProvider = () => orchestration().threads.get(entry().threadId)?.model.provider;
+  const steering = () => entry().steering || props.status === "steering";
+  const dismissing = signal(false);
+
+  const dismiss = async () => {
+    if (untracked(dismissing)) return;
+    dismissing.set(true);
+    try {
+      await dismissUncertainQuestionReply(entry().threadId, entry().id);
+    } finally {
+      dismissing.set(false);
+    }
+  };
+
+  return (
+    <View class="w-full min-w-0 gap-2">
+      <UserMessage
+        id={entry().id}
+        threadId={entry().threadId}
+        text={entry().text}
+        references={[]}
+        resources={entry().resources}
+        provider={guestModel()?.provider ?? threadProvider()}
+        waiting
+      />
+      <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
+        <If
+          when={steering()}
+          else={
+            <>
+              <View class="max-w-full flex-row items-center gap-1.5">
+                <Icon name="warning" size={12} class="shrink-0 text-warning" />
+                <Text class={`min-w-0 shrink ${uiText(12.5)} text-warning`}>{t("queued.questionReplyUncertain")}</Text>
+              </View>
+              <If when={!archived()}>
+                <BaseButton
+                  accessibilityLabel={t("queued.dismissUncertain")}
+                  disabled={dismissing()}
+                  busy={dismissing()}
+                  onPress={() => void dismiss()}
+                  class="min-h-[26px] justify-center rounded-md corner-squircle px-2 hover:bg-accent disabled:opacity-60"
+                >
+                  <Text class={`${uiText(12.5, 500)} text-foreground`}>{t("queued.dismissUncertain")}</Text>
+                </BaseButton>
+              </If>
+            </>
+          }
+        >
+          <View class="max-w-full flex-row items-center gap-1.5">
+            <Icon name="steer" size={12} class="shrink-0 text-faint" />
+            <Text class={`min-w-0 shrink ${uiText(12.5)} text-faint`}>
+              {t("queued.questionReplySteering", { model: model() ?? t("queued.modelFallback") })}
+            </Text>
+          </View>
+        </If>
+      </View>
+    </View>
+  );
+}
+
 export function QueuedMessage(props: { entry: QueueEntry; status: QueuedStatus }) {
   return (
     <If
-      when={props.entry.guest?.invitedBy === "agent" ? props.entry.guest : null}
+      when={isQuestionReplyEntry(props.entry)}
       else={
-        <If when={props.entry.origin === "system"} else={<QueuedBubble entry={props.entry} status={props.status} />}>
-          <QueuedNotice entry={props.entry} status={props.status} />
+        <If
+          when={props.entry.guest?.invitedBy === "agent" ? props.entry.guest : null}
+          else={
+            <If
+              when={props.entry.origin === "system"}
+              else={<QueuedBubble entry={props.entry} status={props.status} />}
+            >
+              <QueuedNotice entry={props.entry} status={props.status} />
+            </If>
+          }
+        >
+          {(guest) => <QueuedInvite entry={props.entry} model={guest().model} status={props.status} />}
         </If>
       }
     >
-      {(guest) => <QueuedInvite entry={props.entry} model={guest().model} status={props.status} />}
+      <QueuedQuestionReply entry={props.entry} status={props.status} />
     </If>
   );
 }
@@ -109,27 +184,52 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   const steering = () => props.status === "steering";
   const preparing = () => props.status === "preparing";
   const status = () =>
-    props.status === "steering"
-      ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
-      : props.status === "paused" && skillUnavailable()
-        ? t("queued.pausedSkillUnavailable")
-        : props.status === "paused" && skillCheckFailed()
-          ? t("queued.pausedSkillCheckFailed")
-          : statusText(props.status);
+    entry().pauseReason === "awaiting_release"
+      ? t("queued.awaitingRelease")
+      : props.status === "steering"
+        ? t("queued.steeringNotice", { model: model() ?? t("queued.modelFallback") })
+        : props.status === "paused" && skillUnavailable()
+          ? t("queued.pausedSkillUnavailable")
+          : props.status === "paused" && skillCheckFailed()
+            ? t("queued.pausedSkillCheckFailed")
+            : statusText(props.status);
   return (
     <View class="group w-full min-w-0 gap-2">
       <UserMessage
         id={entry().id}
         threadId={entry().threadId}
         text={entry().text}
-        fromParent={entry().origin === "agent"}
-        references={mine() ? entry().references : []}
+        session={entry().session}
+        fromParent={entry().origin === "agent" && !entry().session}
+        references={mine() ? displayReferences(entry()) : []}
         resources={entry().resources}
         skills={mine() ? entry().skills : undefined}
         provider={guestModel()?.provider ?? threadProvider()}
         waiting
       />
       <View class="w-full min-w-0 min-h-[26px] flex-row flex-wrap items-center justify-end gap-1.5 pr-1">
+        <If when={entry().session?.kind === "incoming" && !archived()}>
+          <If when={entry().pauseReason === "awaiting_release"}>
+            <BaseButton
+              class="min-h-[26px] justify-center rounded-md px-2 hover:bg-accent"
+              onPress={() =>
+                void resumeQueue(entry().threadId, {
+                  entryIds: [entry().id],
+                  releaseMessageId: entry().id,
+                  expectedPermissionMode: orchestration().threads.get(entry().threadId)?.permissionMode,
+                })
+              }
+            >
+              <Text class={uiText(12.5) + " text-primary"}>{t("queued.releaseMessage")}</Text>
+            </BaseButton>
+          </If>
+          <IconButton
+            icon="trash"
+            label={t("queued.cancelIncoming")}
+            size="xs"
+            onPress={() => void removeQueued(entry().threadId, entry().id)}
+          />
+        </If>
         <If when={mine() && !steering() && !preparing() && !archived()}>
           <View
             class={`shrink-0 flex-row gap-1.5 ${

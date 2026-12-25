@@ -71,6 +71,7 @@
     "removeFromGroup": "Remove from Group",
     "removeFromSidebar": "Remove from Sidebar",
     "promoteToSidebar": "Promote to Sidebar",
+    "copySessionId": "Copy Session ID",
     "rename": "Rename",
     "pin": "Pin",
     "pinSession": "Pin \"%{title}\"",
@@ -612,6 +613,8 @@
       "autoTitle": "Auto-Generate Titles",
       "autoTitleHint": "Summarize after the first reply with the chosen model; otherwise use the first message",
       "titleModel": "Title Model",
+      "promptSuggestions": "Predict next message",
+      "promptSuggestionsHint": "Press Tab or → to insert a suggestion. Predictions may use extra quota.",
       "composerGroup": "Composer",
       "sendKey": "Send Key",
       "sendKeyHint": "Press ⇧ Enter for a newline when sending with Enter",
@@ -636,7 +639,7 @@
       "statusNotInstalled": "CLI not found",
       "cliPath": "CLI Path",
       "cliCustom": "Custom Path",
-      "cliPathHint": "Choose a trusted agy or antigravity executable. Update custom installations manually.",
+      "cliPathHint": "Choose a trusted agy or antigravity executable.",
       "cliPathInvalid": "Enter the full path to agy or antigravity.",
       "cliAuto": "Use Auto-Detection",
       "cliAutoLabel": "Auto-detect",
@@ -1063,6 +1066,7 @@
       "antigravity_mcp_login_unsupported": "Run agy in your terminal and use /mcp to sign in to this server.",
       "provider_disabled": "%{name} is disabled in Settings. Enable it in Settings › Providers first.",
       "provider_updating": "%{name} is currently updating. Please wait until it finishes.",
+      "provider_install_changed": "The CLI installation changed. Check it again before updating.",
       "provider_update_unavailable": "Provider CLI updates are not enabled on this Host.",
       "provider_update_in_progress": "%{name} is already updating. Please wait.",
       "provider_update_active_sessions": {
@@ -1072,11 +1076,17 @@
       "provider_update_not_installed": "%{name} is not installed and cannot be updated in-app.",
       "provider_update_unsupported_install": "%{name} cannot be updated in-app with its current installation method.",
       "provider_update_timeout": "Update timed out after %{seconds} seconds.",
+      "session_unavailable": "This session link is unavailable. Select the session again.",
       "permission_mode_changed": "Session permission changed. Message was not sent; review and try again.",
       "settings_corrupt": "Local settings data is corrupted. Existing data was not overwritten; check and try again.",
       "settings_unsupported_version": "Local settings version is not supported by this version. Existing data was not overwritten.",
       "ui_action_already_submitted": "This action has already been submitted",
-      "ui_action_invalid": "Could not submit this action because its source message is unavailable"
+      "ui_action_invalid": "Could not submit this action because its source message is unavailable",
+      "question_not_found": "Could not find the source question message to submit this answer",
+      "question_expired": "This question is no longer active and could not be submitted directly",
+      "question_already_answered": "This question has already been answered",
+      "question_in_flight": "An answer to this question is already being sent",
+      "question_reply_uncertain": "This question has an unconfirmed reply; dismiss it first before replying again"
     },
     "code": {
       "unauthorized": "Unauthorized",
@@ -1177,6 +1187,21 @@
     "collapseDelegations": "Show less",
     "stopTaskA11y": "Stop task %{target}"
   },
+  "localPorts": {
+    "title": "Local Ports",
+    "ssh": "SSH Tunnel",
+    "confirm": "Stop %{name}?",
+    "description": "This ends the command and closes all its ports (%{ports}).",
+    "stop": "Stop",
+    "stopName": "Stop %{name}",
+    "stopFailed": "Couldn’t stop the service. %{error}",
+    "failed": "Couldn’t read local ports. %{error}",
+    "open": "Open port %{port} in your browser",
+    "count": {
+      "one": "%{count} service",
+      "other": "%{count} services"
+    }
+  },
   "overview": {
     "subAgentFallback": "Subagent",
     "title": "Overview",
@@ -1192,6 +1217,8 @@
     "goalLastCheck": "Last check: %{reason}",
     "modelsSection": "Models",
     "partialHistoryNote": "Counts loaded turns only; earlier history is not loaded yet",
+    "outputsLoadFailed": "Could not load artifacts: %{error}",
+    "outputsSection": "Artifacts",
     "contextSection": "Context",
     "compactAction": "Compact",
     "contextAfterTurn": "Shown after turn completes",
@@ -1266,6 +1293,13 @@
     "modelDelegated": "Delegated",
     "modelParticipated": "Participated",
     "modelA11y": "%{name}, %{state}",
+    "openModelChild": "Open Child Session #%{number}",
+    "openUnnumberedChild": "Open Child Session",
+    "modelChildCount": {
+      "one": "%{count} Child Session",
+      "other": "%{count} Child Sessions"
+    },
+    "viewModelChildren": "View %{sessions}",
     "modelEffort": "Reasoning Effort %{effort}",
     "modelEffortMultiple": "Multiple efforts",
     "modelEffortDefault": "Default",
@@ -1449,6 +1483,16 @@
     "locateTaskNotFound": "#%{number} not found in conversation"
   },
   "tools": {
+    "computer": {
+      "viewing": "Viewing",
+      "viewed": "Viewed",
+      "waiting": "Waiting for approval",
+      "action": "Using computer",
+      "images": {
+        "one": "%{count} screenshot",
+        "other": "%{count} screenshots"
+      }
+    },
     "unnamed": "Unnamed tool",
     "change": {
       "add": "Created",
@@ -1473,6 +1517,8 @@
       "taskStatus": "Check delegation status",
       "taskFollowup": "Continue delegation",
       "taskCancel": "Stop delegation",
+      "threadInfo": "Look up session",
+      "threadSend": "Send session message",
       "threadRead": "Read conversation history",
       "inviteReply": "Invite another model to reply",
       "inviteReplyModel": "Invite %{model} to reply",
@@ -1901,18 +1947,18 @@
       "ultra": "Ultra"
     },
     "permission": {
-      "plan": "Plan",
+      "plan": "Read Only",
       "ask": "Ask",
       "auto": "Auto",
       "review": "Review",
       "full": "Full Access"
     },
     "permissionHint": {
-      "plan": "Read and analyze only; present a plan before making changes",
+      "plan": "Keeps the existing read-only restriction until you choose another permission level",
       "ask": "Ask before editing files or running commands",
       "auto": "Auto-approve edits inside the project folder; ask for out-of-scope or risky actions",
       "review": "Route approvals through a reviewer model first; risky actions are escalated to you",
-      "full": "Never ask; can read/write anywhere on your machine and access the network"
+      "full": "Allow access to the entire computer and network. Delegated sessions use their own permissions."
     },
     "enableExtraBillingTitle": "Enable %{label}",
     "enableExtraBillingDesc": "%{label} is billed separately based on usage and is not included in your subscription quota.",
@@ -1964,9 +2010,15 @@
       "other": "%{count} more images, click to preview"
     },
     "uploading": "Uploading…",
+    "failed": "Failed to attach",
     "failedWithError": "Failed: %{error}"
   },
   "images": {
+    "copy": "Copy Image",
+    "copyShortcut": "Copy Image　⌘C",
+    "copied": "Image copied",
+    "copyFailed": "Could not copy image: %{reason}",
+    "copyTooLarge": "Cannot copy images larger than %{maxMb} MB",
     "noReadPermission": "No permission to read this session",
     "loadFailedWithReason": "Failed to load image: %{reason}",
     "loadFailed": "Failed to load image",
@@ -2008,6 +2060,9 @@
       "one": "Permission changed; %{count} queued message paused pending confirmation",
       "other": "Permission changed; %{count} queued messages paused pending confirmation"
     },
+    "awaitingRelease": "Waiting for instructions",
+    "releaseMessage": "Allow to run",
+    "cancelIncoming": "Cancel incoming message",
     "pausedSkillUnavailable": "Paused · Skill unavailable",
     "heldSkillUnavailable": {
       "one": "%{count} queued message with unavailable skills paused — edit to re-select, switch back to resume, or clear",
@@ -2019,7 +2074,10 @@
       "other": "Could not verify skills for %{count} queued messages — check the model or workspace and resume, or clear"
     },
     "resumeSending": "Resume",
-    "clear": "Clear"
+    "clear": "Clear",
+    "questionReplySteering": "Sending question answer to %{model}…",
+    "questionReplyUncertain": "Uncertain whether the model received this answer; not marked answered and will not auto-resend",
+    "dismissUncertain": "Dismiss"
   },
   "delegationBlock": {
     "status": {
@@ -2118,6 +2176,9 @@
     "delegationBillingDetail": "The child session will use %{label}, billed separately based on usage. Follow-ups use the child session’s speed setting.",
     "delegationFollowupTitle": "Follow-Up Delegation Requests Higher Permissions",
     "delegationTitle": "Delegation Requests Higher Permissions",
+    "permissionAtRequest": "Requested under %{mode}",
+    "unknownPermission": "Unknown",
+    "delegatedInputs": "Attachments (%{count})",
     "permissionFrom": "Permissions: %{mode}",
     "executionPlan": "Execution Plan",
     "collapsePlanText": "Collapse full plan",
@@ -2185,6 +2246,10 @@
     "confirm": "Confirm",
     "settledMultipleQuestions": "%{count} questions including %{first}",
     "questionHeaderPrefix": "%{header}: %{question}",
+    "messageQuestionSending": "Sending answer; waiting for model confirmation…",
+    "messageQuestionUncertain": "Uncertain whether the model received this answer; it is not marked answered and will not auto-resend.",
+    "messageQuestionSteerRejected": "The model could not receive your answer",
+    "messageQuestionAnswerTooLong": "Answer must be %{max} characters or fewer",
     "stop": {
       "restartFailed": "Failed to restart %{name}; session may still be running",
       "forcing": "Stop unconfirmed; force stopping…",
@@ -2203,7 +2268,7 @@
     "noModelInstallNames": "No available models. Install and sign in to %{names} first.",
     "orJoiner": " or ",
     "noModelInstallGeneric": "No available models. Install and sign in to a coding agent first.",
-    "fullAccessToast": "Full Access: the model will no longer ask and can read/write anywhere and access the network.",
+    "fullAccessToast": "Full Access is on. This session can read and write files anywhere and access the network.",
     "stop": "Stop",
     "stopAllTasks": "Stop All Tasks",
     "enqueue": "Queue Message",
@@ -2211,6 +2276,7 @@
     "inputA11y": "Message input",
     "placeholderRunning": "Keep typing to queue a message after this turn",
     "placeholderIdle": "Describe what you want to do",
+    "suggestionKey": "Tab",
     "addAttachment": "Attach files",
     "mentionFile": "Mention file",
     "mentionModelOrFile": "Mention model or file",
@@ -2225,6 +2291,7 @@
     "skillRemove": "Remove",
     "skillIssueCount": " (%{count} issues)",
     "skillLimitReached": "Up to %{max} skills per message",
+    "sessionLimit": "Link up to %{max} sessions per message",
     "skillTooMany": "%{count} skills referenced (limit %{max}); remove extras before sending",
     "skillSendBlocked": "Resolve the skill notice in the composer before sending"
   },
@@ -2258,6 +2325,7 @@
     "loadOlder": "Load earlier messages"
   },
   "message": {
+    "diagram": "Diagram",
     "copyCode": "Copy Code",
     "copyLink": "Copy Link",
     "copy": "Copy",
@@ -2269,6 +2337,8 @@
     "fileNotFoundInWorkspace": "File not found in this workspace",
     "multipleFilesFound": "Multiple matching files found — pick one in the file tree",
     "openLinkNoApp": "Could not open link: no app available",
+    "sessionFrom": "From “%{title}”",
+    "sessionReply": "Reply from “%{title}”",
     "parentAgent": "Parent Agent",
     "collapseReasoning": "Collapse reasoning: %{preview}",
     "expandReasoning": "Expand reasoning: %{preview}",
@@ -2288,6 +2358,12 @@
     "stopped": "Stopped",
     "failedWithError": "Error: %{error}",
     "failed": "Error",
+    "codexWriterConflict": "This Codex session is in use. Close the client using it and try again.",
+    "codexRetryUnknown": "The Codex session was in use and the message was not sent. The original permissions are unknown. Check your current permissions before sending again.",
+    "codexRetryChanged": "Codex was busy and the message was not sent. Model or permission settings have changed. Restore the previous settings to retry, or send again with the current settings.",
+    "codexFresh": "Continue with new context",
+    "codexFreshTitle": "Retry with new context?",
+    "codexFreshDescription": "Suco will keep your chat history, pass as much as fits to a new Codex session, and resend this message and its attachments. This replaces the Codex context used for this exchange.",
     "antigravityAuthExpired": "Antigravity sign-in expired. Run agy login in your terminal to sign in again.",
     "antigravityAuthExpiredWithDetail": "Antigravity sign-in expired. Run agy login in your terminal to sign in again (%{detail}).",
     "turnUndone": "Turn changes undone",
@@ -2420,6 +2496,10 @@
     "options": "Version %{version} is available. View update options.",
     "view": "Update…",
     "invalid": "Enter the full path to %{names}.",
+    "checkAndUpdate": "Check and Update",
+    "updating": "Updating CLI…",
+    "unverified": "Couldn’t verify the updated CLI. Check the path and version again.",
+    "unchanged": "%{name} is still on v%{version}.",
     "update": "Update",
     "restore": "Restore %{version}",
     "external": "Install a separate copy and keep external CLI",

@@ -1,3 +1,4 @@
+import { watchOutputs } from "../resources/outputs.ts";
 // The conversation's message stream, oldest first: at its end it follows a reply as it streams; scrolled up
 // it keeps what the user reads where it is (rows growing below or loading above never move it) and offers a way back
 // to the end. Older pages load as the user scrolls up.
@@ -153,6 +154,7 @@ onConversationInvalidated(({ evicted, trimmed }) => {
 /** `pane`: where it shows (the main view, or the side panel); its find bar and keys are its own. */
 export function MessageList(props: { threadId: string; pane: Pane }) {
   const active = contentVisible();
+  watchOutputs(() => props.threadId);
   if (props.pane === "main") registerMainList(props.threadId);
   const liveVersion = signal(0);
   effect(() => {
@@ -957,6 +959,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           class="flex-1"
           contentClass="py-4"
           initialScrollAtEnd
+          smoothWheel
           maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN }}
           scrollEventThrottle={50}
           onScroll={onScroll}

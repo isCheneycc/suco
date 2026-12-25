@@ -1,13 +1,17 @@
+import { useRelativeTimeNow } from "../../platform/relativeTimeClock.ts";
 // The rows of a conversation: user messages, replies (Markdown), reasoning, tool calls and each turn's end.
 import { iconButtonClass } from "../../components/IconButton.tsx";
 import { contentVisible } from "../../platform/visibility.ts";
 import { onLinkMenuSelect } from "../markdown/Markdown.tsx";
 import { WorkspaceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { cleanup, computed, effect, keymap, lifecycle, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, keymap, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton, TextView, type TextViewDocument, type TextViewRange } from "nsh/base";
 import {
   type ContentBlockEnvelope,
   type ResourceRef,
+  canRetryCodex,
+  sameEffectiveModel,
+  isCodexWriterConflict,
   HOST_STOP_REASONS,
   type Item,
   type LiveItem,
@@ -21,6 +25,7 @@ import {
   UI_BLOCK_FENCE_LANGUAGE,
 } from "@suco/protocol/client";
 import {
+  Button,
   Chevron,
   HOVER_REVEAL,
   Icon,
@@ -55,8 +60,10 @@ import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { commandTargetFor, ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
 import { displayMarkdown } from "../../stores/composerText.ts";
 import { followUpWith } from "../../stores/composerPort.ts";
+import { retryCodex } from "./actions.ts";
 import { copyText } from "./messageCopy.ts";
-import { fontSmoothingClass, mainView } from "../../stores/ui.ts";
+import { displayReferences, type SessionContext } from "@suco/protocol/client";
+import { fontSmoothingClass, mainView, openThread } from "../../stores/ui.ts";
 import { resolveSideTarget } from "../../stores/sideChat.ts";
 import {
   bulletFont,
@@ -252,6 +259,7 @@ export function UserMessage(props: {
   /** Queued, not sent yet: dimmed. */
   waiting?: boolean;
   fromParent?: boolean;
+  session?: SessionContext;
   searchQuery?: string | null;
   searchActive?: boolean;
 }) {
@@ -328,7 +336,6 @@ export function UserMessage(props: {
   const assetContext = computed<MarkdownContext>(() => ({
     threadId: props.threadId,
     workspacePath: threadFolder(props.threadId),
-    text: props.text,
     resources: props.resources,
   }));
   const bubbleInlineMaxWidth = signal(INLINE_REF_BUBBLE_MAX_WIDTH);
@@ -352,6 +359,23 @@ export function UserMessage(props: {
         <View
           class={`max-w-[78%] min-w-0 gap-1 ${RADIUS["2xl"]} rounded-br-sm px-4 py-[10.5px] ${props.waiting ? "bg-secondary/55" : "bg-secondary"}`}
         >
+          <If when={props.session?.kind === "incoming" ? props.session : null}>
+            {(sender) => (
+              <BaseButton
+                class="self-start flex-row items-center gap-1 rounded hover:bg-accent"
+                disabled={!orchestration().threads.has(sender().fromId)}
+                tooltip={<TooltipText text={sender().fromId} />}
+                onPress={() => openThread(sender().fromId)}
+              >
+                <Icon name="sessionLink" size={12} class="text-muted-foreground" />
+                <Text class={uiText("xs", 500) + " text-muted-foreground"}>
+                  {t(sender().replyTo ? "message.sessionReply" : "message.sessionFrom", {
+                    title: sender().fromTitle || untitledSession(),
+                  })}
+                </Text>
+              </BaseButton>
+            )}
+          </If>
           <If when={props.fromParent}>
             <View
               class="self-start flex-row items-center gap-1"
@@ -405,10 +429,21 @@ export function UserMessage(props: {
   );
 }
 
+// The preview and expanded steps share a 14pt icon slot + 6pt gap. Details align to the label.
+export const EPISODE_STEP = { slot: "w-3.5", gap: "gap-1.5", icon: 12, detail: "ml-5" } as const;
+const STANDALONE_STEP = { slot: "w-4", gap: "gap-2", icon: 16, detail: "ml-6" } as const;
+
 /**
  * `id`: its item's, so it stays open while the list recycles its row (live or recorded, the same id).
  */
-export function Reasoning(props: { id: string; text: string; streaming?: boolean; threadId?: string }) {
+export function Reasoning(props: {
+  id: string;
+  text: string;
+  streaming?: boolean;
+  threadId?: string;
+  compact?: boolean;
+}) {
+  const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
   const open = () => isToggled(`reasoning:${props.id}`);
   const preview = () => reasoningPreview(props.text, props.streaming === true);
   return (
@@ -421,11 +456,11 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
         }
         expanded={open()}
         onPress={() => setToggled(`reasoning:${props.id}`, !open(), props.threadId)}
-        class={`group -mx-1.5 max-w-full flex-row items-center gap-2 self-start ${RADIUS.md} px-1.5 py-[3px] hover:bg-accent`}
+        class={`group -mx-1.5 max-w-full flex-row items-center ${layout().gap} self-start ${RADIUS.md} px-1.5 py-[3px] hover:bg-accent`}
       >
-        <View class="w-4 shrink-0 items-center justify-center">
+        <View class={`${layout().slot} shrink-0 items-center justify-center`}>
           <If when={props.streaming} else={<Chevron open={open()} size={12} />}>
-            <ThinkingOrb size={16} />
+            <ThinkingOrb size={layout().icon} />
           </If>
         </View>
         {/* Streaming, the orb and a light sweeping across the live summary say it is at work (plain text with reduced motion). */}
@@ -449,7 +484,7 @@ export function Reasoning(props: { id: string; text: string; streaming?: boolean
         </If>
       </BaseButton>
       <If when={open()}>
-        <View class="pl-6 pt-0.5">
+        <View class={`${layout().detail} pt-0.5`}>
           <TextView
             markdown={props.text}
             options={{ streaming: props.streaming ?? false }}
@@ -488,7 +523,9 @@ export function ToolCallRow(props: {
   item: Extract<Item, { kind: "tool_call" }>;
   liveOutput: string | null;
   approval?: RuntimeRequestRecord;
+  compact?: boolean;
 }) {
+  const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
   const open = () => isToggled(`tool:${props.item.id}`);
   const output = () => props.liveOutput ?? props.item.output;
   const running = () => toolRunning(props.item, props.approval);
@@ -506,7 +543,7 @@ export function ToolCallRow(props: {
     return cmd !== "" ? cmd : null;
   };
   // Raw command fallback reads as code; human-readable titles, normalized command actions and other calls use sans font.
-  const mono = () => (toolIsMono(props.item.tool) ? `${codeFont()} ${uiText(12.5)}` : uiText(13));
+  const mono = () => (toolIsMono(props.item.tool) ? `${codeFont()} ${uiText(props.compact ? 13 : 12.5)}` : uiText(13));
   return (
     <View class="gap-1">
       <BaseButton
@@ -519,11 +556,13 @@ export function ToolCallRow(props: {
           .join(t("checklist.listJoiner"))}
         expanded={open()}
         onPress={() => setToggled(`tool:${props.item.id}`, !open(), props.item.threadId)}
-        class={`group -mx-1.5 flex-row items-center gap-2 ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
+        class={`group -mx-1.5 flex-row items-center ${layout().gap} ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
       >
         {/* What kind of tool it is, running or not (the orb is the model thinking's); running, a light sweeping across
             the command says so (the word too with reduced motion). */}
-        <Icon name={toolIcon(props.item.tool)} size={16} class="text-faint" />
+        <View class={`${layout().slot} shrink-0 items-center justify-center`}>
+          <Icon name={toolIcon(props.item.tool)} size={layout().icon} class="text-faint" />
+        </View>
         <If
           when={running() && !reduceMotion()}
           else={
@@ -553,11 +592,11 @@ export function ToolCallRow(props: {
         tool
         images={props.item.resources ?? []}
         align="start"
-        class="ml-6"
+        class={layout().detail}
       />
       {/* Opened, what there is to show: command line (when a command), changed files, and output. */}
       <If when={open() && (files().length > 0 || rawCommand() !== null || output() || !props.item.resources?.length)}>
-        <View class={`ml-6 gap-1.5 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
+        <View class={`${layout().detail} gap-1.5 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
           <If when={rawCommand()}>
             {(cmd) => (
               <Text class="font-mono text-xs leading-[18px] text-foreground">
@@ -769,7 +808,7 @@ export function ItemRow(props: {
               <WakeNotice
                 text={m().text}
                 taskId={m().taskId}
-                references={m().references}
+                references={displayReferences(m())}
                 threadId={m().threadId}
                 turnId={m().turnId}
               />
@@ -777,11 +816,12 @@ export function ItemRow(props: {
           >
             <View>
               <UserMessage
-                fromParent={m().origin === "agent"}
+                session={m().session}
+                fromParent={m().origin === "agent" && !m().session}
                 id={m().id}
                 threadId={m().threadId}
                 text={m().text}
-                references={m().references}
+                references={displayReferences(m())}
                 resources={m().resources}
                 skills={m().skills}
                 provider={turnProvider(m().threadId, m().turnId)}
@@ -800,10 +840,10 @@ export function ItemRow(props: {
               </If>
               {/* A message of resources alone still says when it was sent. */}
               <MessageActions
-                text={shownText(m().text, m().references)}
+                text={shownText(m().text, displayReferences(m()))}
                 align="end"
                 at={m().createdAt}
-                segments={messageSegments(m().text, m().references, new Set())}
+                segments={messageSegments(m().text, displayReferences(m()), new Set())}
               >
                 {/* The message that started a finished turn of the user's: edit and resend from before it. */}
                 <If
@@ -948,22 +988,82 @@ function stoppedText(turn: Turn): string {
  * with, fork, rollback) and how long ago it ended, on hovering the reply (`reply`) or this row.
  */
 export function TurnEnd(props: { turn: Turn; reply?: string }) {
+  const conflict = () => props.turn.model.provider === "codex" && isCodexWriterConflict(props.turn.error);
+  const retrying = signal(false);
+  const retry = async (mode: "resume" | "fresh") => {
+    if (retrying()) return;
+    retrying.set(true);
+    try {
+      await retryCodex(props.turn.threadId, props.turn.id, mode);
+    } finally {
+      retrying.set(false);
+    }
+  };
   // The turn after this one, when loaded: "回滚到此处" keeps this turn and drops it and everything after.
   const after = computed(() => {
     const load = conversations().get(props.turn.threadId);
     return load?.status === "ready" ? nextTurn(load.state.turns, props.turn) : undefined;
   });
+  const recovery = computed(() => {
+    const turn = props.turn;
+    if (!canRetryCodex(turn) || after()) return null;
+    const state = orchestration();
+    const thread = state.threads.get(turn.threadId);
+    if (
+      !thread ||
+      thread.archivedAt !== null ||
+      thread.origin === "side" ||
+      thread.contextClearPending ||
+      state.activeTurns.has(thread.id)
+    )
+      return null;
+    let originalMode = turn.expectedPermissionMode;
+    if (originalMode == null) {
+      const load = conversations().get(turn.threadId);
+      if (load?.status === "ready") {
+        for (const item of load.state.items.values()) {
+          if (item.turnId === turn.id && item.kind === "user_message" && item.codexRetryPermission) {
+            originalMode = item.codexRetryPermission;
+            break;
+          }
+        }
+      }
+    }
+    if (originalMode == null) return "unknown";
+    if ((!turn.guest && !sameEffectiveModel(turn.model, thread.model)) || originalMode !== thread.permissionMode)
+      return "changed";
+    return "ready";
+  });
   return (
     // Its own row hovers by itself; under a reply, the reply's row does.
     <View class={`gap-1 pb-2 ${props.reply === undefined ? "group" : ""}`}>
       <If when={props.turn.status === "failed"}>
-        <View class={`${RADIUS.lg} border border-border px-3 py-2`} selectable>
+        <View
+          class={`${RADIUS.lg} gap-2 border border-border px-3 py-2`}
+          selectable
+          tooltip={conflict() ? <TooltipText text={props.turn.error ?? ""} /> : undefined}
+        >
           <Text class={`${uiText("sm")} text-destructive`}>
             {(() => {
+              if (recovery() === "unknown") return t("message.codexRetryUnknown");
+              if (recovery() === "changed") return t("message.codexRetryChanged");
+              if (conflict()) return t("message.codexWriterConflict");
               const formatted = formatTurnError(props.turn.error, props.turn.model.provider);
               return formatted ? t("message.failedWithError", { error: formatted }) : t("message.failed");
             })()}
           </Text>
+          <If when={recovery() === "ready"}>
+            <View class="flex-row flex-wrap items-center gap-1.5">
+              <Button size="sm" label={t("common.retry")} disabled={retrying()} onPress={() => void retry("resume")} />
+              <Button
+                size="sm"
+                variant="ghost"
+                label={t("message.codexFresh")}
+                disabled={retrying()}
+                onPress={() => void retry("fresh")}
+              />
+            </View>
+          </If>
         </View>
       </If>
       <If when={props.turn.status === "interrupted"}>
@@ -1044,34 +1144,6 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
       </View>
     </View>
   );
-}
-
-/** Reference-counted 30s relative-time clock: ticks only while at least one visible `Ago` is mounted and app is active. */
-const RELATIVE_TIME_TICK_MS = 30_000;
-const relativeTimeNow = signal(Date.now());
-let relativeTimeUsers = 0;
-let relativeTimeTimer: ReturnType<typeof setInterval> | null = null;
-
-function useRelativeTimeNow(): () => number {
-  const visible = contentVisible();
-  effect(() => {
-    if (!visible() || lifecycle() !== "active") return;
-    relativeTimeUsers++;
-    if (relativeTimeTimer === null) {
-      untracked(() => relativeTimeNow.set(Date.now()));
-      relativeTimeTimer = setInterval(() => {
-        relativeTimeNow.set(Date.now());
-      }, RELATIVE_TIME_TICK_MS);
-    }
-    cleanup(() => {
-      relativeTimeUsers--;
-      if (relativeTimeUsers === 0 && relativeTimeTimer !== null) {
-        clearInterval(relativeTimeTimer);
-        relativeTimeTimer = null;
-      }
-    });
-  });
-  return relativeTimeNow;
 }
 
 /** When something happened, as the lists say it ("3 分钟前"); the date and time on hover and for screen readers. */

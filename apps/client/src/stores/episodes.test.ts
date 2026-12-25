@@ -3394,6 +3394,30 @@ describe("foldEpisodes", () => {
     );
   });
 
+  test("a checklist after computer activity and the next wake turn have independent row keys and expansion state", () => {
+    const rows = build(
+      [
+        turn("t1", 1, {
+          checklist: { explanation: null, steps: [{ title: "验收", status: "completed" }], updatedAt: 12_000 },
+        }),
+        turn("t2", 2, { requestedBy: "system" }),
+      ],
+      [
+        userMsg("u1", "t1", 1),
+        toolCall("c1", "t1", 3, { kind: "mcp", server: "cua_repl", tool: "js", input: {} }),
+        userMsg("w1", "t2", 4, { origin: "system", taskId: "k1" }),
+        toolCall("c2", "t2", 5, { kind: "command", command: "ls", cwd: null }),
+        assistant("reply", "t2", 6, "完成", "final"),
+      ],
+      { tasks: [makeTask("k1", 2, { status: "completed", completedAt: 15_000 })] },
+    );
+    const episodes = rows.filter((r) => r.kind === "episode");
+    assert.equal(episodes.length, 2);
+    assert.ok(episodes[0]?.checklists?.length && episodes[1]?.innerKeys.includes("c2"));
+    assert.notEqual(episodes[0]?.episodeId, episodes[1]?.episodeId);
+    assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);
+  });
+
   test("review M4: silent wake turn contributes to existing post-wave work duration and never misplaces its checklist before the delegation", () => {
     // 4a: t1 (10s..30s) delegates at 15s and runs c2 until 30s; t2 (95s..105s) only runs silent task_status + rFinal.
     const t1 = turn("t1", 1, { startedAt: 10_000, completedAt: 30_000 });
@@ -3448,7 +3472,7 @@ describe("foldEpisodes", () => {
     );
     assert.deepEqual(
       rowsChecklist.map((r) => r.key),
-      ["u1", "episode:u1", "delegations:task:k1", "episode:after:task:k1", "rFinal", "thinking"],
+      ["u1", "episode:u1", "delegations:task:k1", "episode:checklist-slot:t2", "rFinal", "thinking"],
     );
     const preWork = rowsChecklist[1]!;
     const postChecklist = rowsChecklist[3]!;

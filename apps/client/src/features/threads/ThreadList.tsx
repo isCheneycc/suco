@@ -1,4 +1,5 @@
 // Virtualized sidebar. Each cell owns the spacing around its card, with the tree line spanning the whole cell.
+import { copyText } from "../session/messageCopy.ts";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { hasThreadTextDraft } from "../../platform/drafts.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
@@ -161,6 +162,7 @@ function ThreadMenuItems(props: { thread: Thread; topRow: boolean }) {
   return (
     <>
       <MenuRow label={t("sidebar.rename")} icon="edit" onSelect={() => renaming.set(props.thread.id)} />
+      <MenuRow label={t("sidebar.copySessionId")} icon="copy" onSelect={() => copyText(props.thread.id)} />
       <If when={props.topRow}>
         <GroupMenuItems thread={props.thread} />
       </If>

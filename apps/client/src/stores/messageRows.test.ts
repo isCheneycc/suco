@@ -3,6 +3,7 @@ import { describe, test } from "node:test";
 import type { Item, LiveItem, Task, ThreadHistory, Turn } from "@suco/protocol";
 import { fromHistory, orderedEntries } from "./conversation.ts";
 import { withFallbackLocale } from "./i18n.ts";
+import { rowContainsKey, rowOrdinal, rowSearchableText } from "./rowSpecs.ts";
 import {
   buildRows,
   createMessageRowCache,
@@ -755,5 +756,196 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
       [],
     );
     assert.equal(newMessageSince(doneRows, markAfterFu1), false);
+  });
+});
+
+const activityInputs = (items: Item[], status: Turn["status"] = "completed") =>
+  inputsOf(
+    fromHistory({
+      ...history(),
+      turns: [{ ...turn("a", 1, status), completedAt: status === "running" ? null : 20 }],
+      items: [user("u", "a", 1), ...items],
+    }),
+  );
+
+describe("computer activity in conversation history", () => {
+  type Call = Extract<Item, { kind: "tool_call" }>;
+  const shot = {
+    kind: "artifact_revision",
+    artifactKind: "image",
+    environmentId: "env",
+    artifactId: "art",
+    revisionId: "img",
+    manifestId: "manifest",
+    entryPath: "shot.png",
+    title: "shot.png",
+    mime: "image/png",
+    size: 64,
+  } as const;
+  const call = (n: number, title: string, patch: Partial<Call> = {}): Call => ({
+    ...base("c" + n, "a", n),
+    kind: "tool_call",
+    tool: { kind: "mcp", server: "cua_repl", tool: "js", input: { title, code: "private code" } },
+    output: null,
+    status: "completed",
+    ...patch,
+  });
+  test("first call and trailing live reasoning share one stable running indicator", () => {
+    for (const status of ["running", "completed"] as const) {
+      const rows = buildRows(
+        activityInputs([call(2, "open", { status })], "running"),
+        status === "running" ? [] : [live("r", "a", "next", "reasoning")],
+      );
+      const activity = rows.find((r) => r.kind === "activity");
+      assert.ok(activity?.live);
+      assert.equal(activity.key, "c2");
+      assert.equal(activity.count, "");
+      assert.ok(!rows.some((r) => (r.kind === "episode" && r.live) || (r.kind === "thinking" && r.turn)));
+    }
+  });
+  test("replay keeps every capture in order and the last three labels across reasoning", () => {
+    const rows = withFallbackLocale("zh-CN", () =>
+      buildRows(
+        activityInputs([
+          call(2, "first", { resources: [shot, shot] }),
+          { ...base("r", "a", 3), kind: "reasoning", text: "next" },
+          call(4, "  second  "),
+          call(5, "  "),
+          call(6, "last", { resources: [shot] }),
+          reply("end", "a", 7),
+        ]),
+        [],
+      ),
+    );
+    assert.deepEqual(
+      rows.map((r) => r.kind),
+      ["item", "activity", "item", "thinking"],
+    );
+    const activity = rows[1];
+    assert.ok(activity?.kind === "activity" && !activity.live);
+    assert.equal(activity.count, "3 张");
+    assert.deepEqual(
+      activity.recent.map((s) => s.label),
+      ["second", "操作电脑", "last"],
+    );
+    assert.deepEqual(
+      activity.images.map((i) => i.key),
+      ["c2:0", "c2:1", "c6:0"],
+    );
+    assert.ok(rowContainsKey(activity, "r") && rowContainsKey(activity, "c5"));
+    assert.equal(rowOrdinal(activity), 6);
+    assert.doesNotMatch(rowSearchableText(activity), /private code|first/);
+  });
+  test("normal work keeps its chronological segments around captures, including other MCP js tools", () => {
+    const rows = buildRows(
+      activityInputs([
+        command("cmd", "a", 2, "completed"),
+        call(3, "open"),
+        call(4, "other", { tool: { kind: "mcp", server: "other", tool: "js", input: {} } }),
+        call(5, "check"),
+        reply("end", "a", 6),
+      ]),
+      [],
+    );
+    assert.deepEqual(
+      rows.map((r) => r.kind),
+      ["item", "episode", "activity", "episode", "activity", "item", "thinking"],
+    );
+    assert.equal(new Set(rows.map((r) => r.key)).size, rows.length);
+  });
+  test("unsuccessful calls stay individually accessible between activities", () => {
+    for (const status of ["declined", "failed", "interrupted"] as const) {
+      const rows = buildRows(
+        activityInputs([call(2, "open"), call(3, "click", { status, output: "diagnostic" }), call(4, "retry")]),
+        [],
+      );
+      assert.deepEqual(
+        rows.filter((r) => r.kind === "activity").map((r) => r.key),
+        ["c2", "c4"],
+      );
+      assert.ok(rows.some((r) => r.kind === "item" && r.item.kind === "tool_call" && r.item.output === "diagnostic"));
+      assert.ok(rows.some((r) => r.kind === "turnEnd"));
+    }
+  });
+  test("visible progress and steered messages separate activities in a live turn", () => {
+    for (const boundary of [
+      { ...reply("progress", "a", 3), phase: "commentary" as const },
+      { ...user("steer", "a", 3), steered: true },
+    ]) {
+      const rows = buildRows(activityInputs([call(2, "open"), boundary, call(4, "inspect")], "running"), []);
+      assert.deepEqual(
+        rows.filter((r) => r.kind === "activity").map((r) => [r.key, r.live]),
+        [
+          ["c2", false],
+          ["c4", true],
+        ],
+      );
+      assert.ok(rows.findIndex((r) => r.key === boundary.id) > rows.findIndex((r) => r.key === "c2"));
+      assert.ok(rows.findIndex((r) => r.key === boundary.id) < rows.findIndex((r) => r.key === "c4"));
+    }
+  });
+  const approval = (tool: Call["tool"], deliveryStatus: "failed" | "uncertain" | "delivered") =>
+    ({
+      id: "p",
+      runtimeInstanceId: null,
+      pendingVersion: 1,
+      threadId: "t1",
+      turnId: "a",
+      ordinal: 3,
+      request: { kind: "tool_approval", tool, reason: null, allowForSession: false },
+      status: "answered",
+      answer: { kind: "approve", scope: "once" },
+      deliveryStatus,
+      createdAt: 3,
+      closedAt: 4,
+    }) as const;
+
+  test("only delivered approvals of nested computer operations can bridge two calls", () => {
+    for (const delivery of ["delivered", "failed", "uncertain"] as const) {
+      const state = fromHistory({
+        ...history(),
+        turns: [turn("a", 1, "completed")],
+        items: [user("u", "a", 1), call(2, "open"), call(4, "inspect")],
+        requests: [approval({ kind: "mcp", server: "cua_repl", tool: "get_app_state", input: {} }, delivery)],
+      });
+      const rows = buildRows(inputsOf(state), []);
+      assert.equal(rows.filter((r) => r.kind === "activity").length, delivery === "delivered" ? 1 : 2);
+      assert.ok(rows.some((r) => rowContainsKey(r, "p")));
+    }
+  });
+  test("an attached approval with a delivery issue remains on its original tool row", () => {
+    for (const delivery of ["failed", "uncertain"] as const) {
+      const first = call(2, "open");
+      const state = fromHistory({
+        ...history(),
+        turns: [turn("a", 1, "completed")],
+        items: [user("u", "a", 1), first, call(4, "inspect")],
+        requests: [approval(first.tool, delivery)],
+      });
+      const rows = buildRows(inputsOf(state), []);
+      assert.ok(rows.some((r) => r.kind === "item" && r.key === first.id && r.approval?.deliveryStatus === delivery));
+      assert.deepEqual(
+        rows.filter((r) => r.kind === "activity").map((r) => r.key),
+        ["c4"],
+      );
+    }
+  });
+  test("only computer approvals pause a running computer action", () => {
+    const current = call(2, "open", { status: "running" });
+    const frame = activityInputs([current], "running");
+    const activity = (tool: Call["tool"]) =>
+      buildRows(
+        { ...frame, pending: [{ ...approval(tool, "delivered"), status: "pending", answer: null, closedAt: null }] },
+        [],
+      ).find((r) => r.kind === "activity");
+    assert.equal(activity(current.tool)?.live, false);
+    assert.equal(activity({ kind: "mcp", server: "cua_repl", tool: "get_app_state", input: {} })?.live, false);
+    assert.equal(activity({ kind: "command", command: "ls", cwd: null })?.live, true);
+  });
+  test("a running call before a steer leaves the indicator to the new episode", () => {
+    const steer = { ...user("steer", "a", 3), steered: true };
+    const rows = buildRows(activityInputs([call(2, "open", { status: "running" }), steer], "running"), []);
+    assert.equal(rows.find((r) => r.kind === "activity")?.live, false);
+    assert.ok(rows.some((r) => r.kind === "episode" && r.episodeId === "steer" && r.spinning));
   });
 });

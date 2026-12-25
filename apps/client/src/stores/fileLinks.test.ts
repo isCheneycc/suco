@@ -20,6 +20,7 @@ import {
   isPathLikeLabel,
   linkFilePaths,
   linkTarget,
+  localPort,
   type MarkdownDocument,
   markdownSummary,
   resourceMetaPath,
@@ -632,4 +633,89 @@ test("inline source and test filenames stay distinguishable with a line suffix",
   const name = "ConversationReadingPositionController";
   assert.match(truncateInlineFileLabel(name + ".test.ts", options), /^Con.*….*\.test\.ts$/);
   assert.match(truncateInlineFileLabel(name + ".ts", options), /^Con.*….*ler\.ts$/);
+});
+
+test("local web links preserve their label and destination, and require an explicit loopback port", () => {
+  for (const url of ["https://[::1]:5173/docs?q=x#start", "http://localhost:5173", "http://127.0.0.1:5173/"]) {
+    const doc: MarkdownDocument = {
+      blocks: [{ type: "paragraph", content: [{ type: "link", url, content: [{ type: "text", text: "Preview" }] }] }],
+    };
+    assert.deepEqual(transformDocument(doc).blocks, [
+      {
+        type: "paragraph",
+        content: [{ type: "custom", name: "local-port", text: "Preview", attributes: { rawUrl: url, port: "5173" } }],
+      },
+    ]);
+  }
+  for (const url of [
+    "http://localhost:5173@remote.example",
+    "https://localhost.example:3000",
+    "http://localhost",
+    "http://127.0.0.1:0/",
+    "http://[::1]:65536",
+    "file://localhost:3000",
+  ]) {
+    assert.equal(localPort(url), null, url);
+  }
+});
+
+const streamBlocks = (streamingSource: string, ...blocks: DocBlock[]) =>
+  transformDocument<MarkdownDocument>({ blocks }, { streamingSource }).blocks[0];
+const streamParagraph = (streamingSource: string, ...content: DocInline[]) =>
+  transformDocument<MarkdownDocument>({ blocks: [{ type: "paragraph", content }] }, { streamingSource }).blocks[0];
+
+test("streaming file links become blocks once the paragraph settles, inline links keep their label", () => {
+  const asset = { ...link("report.html"), title: "Preview" };
+  const raw = '[file](report.html "Preview")';
+  const paragraph: DocBlock = { type: "paragraph", content: [asset] };
+  const chip = { type: "custom", name: ASSET_CHIP_NODE, text: "file", attributes: { rawUrl: "report.html" } };
+  assert.deepEqual(streamBlocks(raw, paragraph), { type: "paragraph", content: [chip] });
+  const rest: DocInline = { type: "text", text: " now" };
+  assert.deepEqual(streamBlocks(raw + " now", { type: "paragraph", content: [asset, rest] }), {
+    type: "paragraph",
+    content: [chip, rest],
+  });
+  const card = transform(asset);
+  assert.deepEqual(streamBlocks(raw + "\r\n\r\n", paragraph), card);
+  assert.deepEqual(streamBlocks(raw + "\n\nNext", paragraph, { type: "paragraph", content: [rest] }), card);
+});
+
+test("repaired path spans and partial ports stay inert at the stream edge only", () => {
+  const path: DocInline = { type: "code", code: "src/app.ts" };
+  assert.deepEqual(streamParagraph("`src/app.ts", path), { type: "paragraph", content: [path] });
+  assert.deepEqual(streamParagraph("`src/app.ts`", path), transform(path));
+  const url = "http://localhost:51";
+  const text: DocInline = { type: "text", text: url };
+  const port: DocInline = { type: "link", url, content: [text] };
+  assert.deepEqual(streamParagraph(url, port), { type: "paragraph", content: [text] });
+  assert.deepEqual(streamParagraph(url + " ", port), transform(port));
+  assert.deepEqual(streamParagraph("[file](" + url + ")", link(url)), transform(link(url)));
+  const both = streamParagraph("`src/app.ts` " + url, path, port);
+  assert.ok(both?.type === "paragraph" && both.content[0]?.type === "custom" && both.content[0].name === FILE_REF_NODE);
+  assert.deepEqual(both.content[1], text);
+});
+
+test("a path in a pending link label never takes over the link destination", () => {
+  const path: DocInline = { type: "code", code: "src/app.ts" };
+  const label = "[`src/app.ts`";
+  for (const suffix of ["", "]", "](", "](docs/rep", '](docs/report.html "preview"']) {
+    assert.deepEqual(streamParagraph(label + suffix, path), { type: "paragraph", content: [path] });
+  }
+  const target = "docs/report.html";
+  const completed: DocInline = { type: "link", url: target, content: [path] };
+  assert.deepEqual(streamParagraph(label + "](" + target + ")", completed), {
+    type: "paragraph",
+    content: [{ type: "custom", name: ASSET_CHIP_NODE, text: path.code, attributes: { rawUrl: target } }],
+  });
+  const words: DocInline = { type: "text", text: " details" };
+  assert.deepEqual(streamParagraph(label + " details](docs/rep", path, words), {
+    type: "paragraph",
+    content: [path, words],
+  });
+  const prefix: DocInline = { type: "text", text: "[note] " };
+  assert.deepEqual(streamParagraph("[note] `src/app.ts`", prefix, path), transform(prefix, path));
+  assert.deepEqual(
+    streamParagraph("`src/app.ts` details[`src/app.ts`](docs/report.html)", path, words, completed),
+    transform(path, words, completed),
+  );
 });

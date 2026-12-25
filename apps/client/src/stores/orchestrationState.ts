@@ -342,6 +342,7 @@ function reduce(state: OrchestrationState, event: OrchestrationEvent | UnknownEv
         patchEntries([event.payload.entryId], {
           text: event.payload.text,
           preparing: false,
+          ...(event.payload.session ? { session: event.payload.session } : {}),
           ...(event.payload.references ? { references: event.payload.references } : {}),
           ...(event.payload.skills !== undefined ? { skills: event.payload.skills } : {}),
         }),

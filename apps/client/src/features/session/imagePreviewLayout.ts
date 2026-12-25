@@ -20,7 +20,7 @@ export interface PreviewDrawn extends Size {
   fit: "cover" | "contain";
 }
 
-function isValidSize(size: Size | null | undefined): size is Size {
+export function isValidSize(size: Size | null | undefined): size is Size {
   return (
     size != null && Number.isFinite(size.width) && Number.isFinite(size.height) && size.width > 0 && size.height > 0
   );

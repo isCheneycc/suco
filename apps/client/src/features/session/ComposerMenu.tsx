@@ -1,6 +1,8 @@
 // The composer's `/` and `@` menus and inline tags: typing a trigger opens a list above the box that
 // filters as the user types, ↑↓ choose, Enter or Tab pick, Esc closes. A picked entry becomes an inline tag that
 // deletes as one; Suco's own commands act at once instead.
+import { openThread } from "../../stores/ui.ts";
+import { orchestration } from "../../stores/host.ts";
 import { randomUUID } from "crypto";
 import { uiFont, uiText } from "../../platform/fonts.ts";
 import { cleanup, effect, signal, Text, untracked, View } from "nsh";
@@ -101,6 +103,9 @@ function TagChip(props: RichNodeViewProps) {
         // A model's logo says its provider; its own menu would sit under the tooltip.
         tooltip={detail() && !model() ? <TagTooltip text={detail()} /> : undefined}
       >
+        <If when={kind() === "thread"}>
+          <Icon name="sessionLink" size={12} class="text-primary" />
+        </If>
         <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
         <Text class={`${uiText("sm")} text-primary`}>{label()}</Text>
         <If when={model() ? mentionModeOf(text()) : null}>
@@ -109,7 +114,23 @@ function TagChip(props: RichNodeViewProps) {
       </View>
     );
   return (
-    <If when={model()} else={chip()}>
+    <If
+      when={model()}
+      else={
+        <If when={kind() === "thread"} else={chip()}>
+          <BaseButton
+            accessibilityLabel={label()}
+            onPress={() => {
+              const id = String(props.node.attrs.threadId);
+              if (orchestration().threads.has(id)) openThread(id);
+              else showToast(t("errors.reason.session_unavailable"), { tone: "error" });
+            }}
+          >
+            {chip()}
+          </BaseButton>
+        </If>
+      }
+    >
       {/* A picked model: pressing it locks how the message involves it. */}
       <PopupMenu
         label={t("composerMenu.tagMenuLabel", {

@@ -9,8 +9,9 @@ import {
   type MarkdownNodeContext,
   registerMarkdownFenceExtension,
 } from "./src/features/markdown/index.ts";
+import { MermaidBlock } from "./src/features/session/blocks/MermaidBlock.tsx";
 import { NativeUiBlock, UiBlockFallbackCard } from "./src/features/session/blocks/NativeUiBlock.tsx";
-import { isNativeFenceBudgetEligible, isTrailingUnclosedFence, matchesFenceOccurrence } from "./src/stores/rowSpecs.ts";
+import { isNativeFenceBudgetEligible } from "./src/stores/rowSpecs.ts";
 import {
   resolveStreamingPartialUiResult,
   resolveUiFenceRenderMode,
@@ -59,7 +60,7 @@ z.config({ jitless: true });
 
 /**
  * Reactive wrapper for fenced ```` ```suco-ui ```` blocks (M2/M4/M5 + Stage 5.2/5b-2):
- * reads live `ctx.streaming()` / `ctx.sourceText()` and Host-precompiled `live.ui` partials so unclosed streaming
+ * reads the Markdown block state and Host-precompiled `live.ui` partials so unclosed streaming
  * fences render progressively in read-only preview mode once valid partial IR arrives (silent with zero grey
  * placeholder / error flash before then), honor immediate Host revocation (`entries: []` / omitted partial, M1),
  * switch seamlessly to strict interactive closed compilation with zero unmount/remount on closing backticks,
@@ -68,30 +69,14 @@ z.config({ jitless: true });
 function UiFenceBlock(props: { block: MarkdownFenceBlockInput; ctx: MarkdownNodeContext }) {
   const isStreaming = () => props.ctx.streaming?.() === true;
   const isLiveTruncated = () => props.ctx.liveTruncated?.() === true;
-  const isUnclosed = () =>
-    isStreaming() &&
-    isTrailingUnclosedFence(
-      props.ctx.sourceText?.(),
-      UI_BLOCK_FENCE_LANGUAGE,
-      props.block.code,
-      props.block.occurrenceIndex >= 0 ? props.block.occurrenceIndex : undefined,
-    );
+  const fenceState = computed(() => (isStreaming() ? props.ctx.streamingFenceState?.(props.block) : "closed"));
+  const isUnclosed = () => fenceState() === "open";
   const hasStreamingClaim = props.block.isClaimActive !== undefined;
   const claimActive = () => props.block.isClaimActive?.() !== false;
   // Suppress displaced streaming snapshots for 1 microtask while `<TextView>` unmounts them on takeover,
   // stream end, or when the fence body has already advanced/closed past this stale `block.code` snapshot.
   const isStaleStreamingSnapshot = () =>
-    hasStreamingClaim &&
-    (!claimActive() ||
-      !isStreaming() ||
-      (!isUnclosed() &&
-        props.block.occurrenceIndex >= 0 &&
-        !matchesFenceOccurrence(
-          props.ctx.sourceText?.(),
-          UI_BLOCK_FENCE_LANGUAGE,
-          props.block.code,
-          props.block.occurrenceIndex,
-        )));
+    hasStreamingClaim && (!claimActive() || !isStreaming() || fenceState() === "stale");
   const eligible = () => claimActive() && isNativeFenceBudgetEligible(props.block.occurrenceIndex);
   const isRecordedOnly = () => props.ctx.recordedOnly?.() === true || props.ctx.assetContext?.().recordedOnly === true;
   const renderMode = () =>
@@ -164,6 +149,11 @@ async function main() {
     name: UI_BLOCK_FENCE_LANGUAGE,
     language: UI_BLOCK_FENCE_LANGUAGE,
     render: (block, ctx) => <UiFenceBlock block={block} ctx={ctx} />,
+  });
+  registerMarkdownFenceExtension({
+    name: "mermaid",
+    language: "mermaid",
+    render: (block, ctx) => <MermaidBlock block={block} ctx={ctx} />,
   });
   initMarkdownPrefetch();
   registerCommands({

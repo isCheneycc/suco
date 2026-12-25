@@ -4,7 +4,13 @@
 // together with their model, reasoning effort, permission mode, and project in `suco.homeDrafts` (`schemaVersion: 1`).
 // Pure (no NSH imports) so node:test covers every transition, LRU eviction, lossless undo, CAS send reset,
 // live catalog reconciliation, and storage write-protection rule.
-import { ModelSelection, PermissionMode, type ProviderId, type ProviderSnapshot } from "@suco/protocol/client";
+import {
+  ModelSelection,
+  PermissionMode,
+  type ProviderId,
+  type ProviderSnapshot,
+  shownText,
+} from "@suco/protocol/client";
 import { visibleCyberPrograms } from "./effortPalette.ts";
 import {
   CLIENT_STORAGE,
@@ -163,7 +169,7 @@ export function hasHomeDraftContent(draft: Pick<HomeDraft, "doc">, hasAttachment
 
 /** Single-line sidebar preview for an unsent draft's text content. */
 export function homeDraftPreviewText(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+  return shownText(text).replace(/\s+/g, " ").trim();
 }
 
 export function modelSelectionEquals(a: ModelSelection | null, b: ModelSelection | null): boolean {

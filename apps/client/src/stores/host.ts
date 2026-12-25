@@ -26,6 +26,8 @@ import { notifyClear, notifyReset, notifyThreadDeleted } from "./memoryGovernor.
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";
 import { applyEventWithChange, EMPTY_STATE, fromSnapshot, type OrchestrationState } from "./orchestrationState.ts";
+import { insertInComposer } from "./composerPort.ts";
+import { createMessageQuestionStore } from "./messageQuestions.ts";
 import { createPromptSessions } from "./promptDock.ts";
 import { type SessionPlugins, withSessionPlugins } from "./sessionPlugins.ts";
 
@@ -266,6 +268,9 @@ export function onGitChanged(listener: (top: string) => void): () => void {
 }
 
 export const promptSessions = createPromptSessions(signal);
+export const messageQuestionSessions = createMessageQuestionStore(signal, {
+  onRecoverDraft: (threadId, text) => insertInComposer(threadId, text, { focus: false, deferWhileSubmitting: true }),
+});
 
 function applyLocal(event: OrchestrationEvent | UnknownEvent) {
   if (event.type === "item.recorded") {
@@ -287,7 +292,8 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
     }
     touchLive(event.payload.threadId);
   }
-  const { state, changed } = applyEventWithChange(untracked(orchestration), event);
+  const prevState = untracked(orchestration);
+  const { state, changed } = applyEventWithChange(prevState, event);
   latestSequence = event.sequence;
   if (
     event.type === "request.answered" ||
@@ -296,6 +302,36 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
     event.type === "thread.rolledBack"
   ) {
     promptSessions.prune(state.pendingRequests);
+  }
+  if (event.type === "turn.steered") {
+    const msg = event.payload.message;
+    if (msg.kind === "user_message" && msg.questionReply) {
+      messageQuestionSessions.onTurnSteered(
+        event.payload.threadId,
+        msg.id,
+        msg.questionReply,
+        untracked(liveSessions),
+        state,
+      );
+    }
+  } else if (event.type === "queue.steerRequested") {
+    messageQuestionSessions.finishDispatch(event.payload.entryId, untracked(liveSessions), state);
+  } else if (event.type === "queue.removed") {
+    const removedEntry = prevState.queues.get(event.payload.threadId)?.find((e) => e.id === event.payload.entryId);
+    messageQuestionSessions.onQueueRemoved(
+      event.payload.threadId,
+      event.payload.entryId,
+      removedEntry,
+      event.payload.reason,
+      untracked(liveSessions),
+      state,
+    );
+  } else if (event.type === "queue.paused" || event.type === "queue.steerFailed" || event.type === "thread.archived") {
+    messageQuestionSessions.reconcile(untracked(liveSessions), state);
+  } else if (event.type === "thread.deleted") {
+    messageQuestionSessions.onThreadDeleted(event.payload.threadId);
+  } else if (event.type === "thread.rolledBack") {
+    messageQuestionSessions.onThreadRolledBack(event.payload.threadId, event.payload.fromOrdinal);
   }
   if (changed) orchestration.set(state);
   for (const listener of eventListeners) listener(event);
@@ -307,6 +343,7 @@ deviceCache.onClear(() => {
   clearSentDocs();
   clearAllLiveUi();
   resetLiveUiSignals();
+  messageQuestionSessions.clear();
   if (liveFlush) clearTimeout(liveFlush);
   liveFlush = null;
   touched.clear();
@@ -324,6 +361,7 @@ export const streamHandlers: StreamHandlers = {
         latestSequence = 0;
         latestCursor = null;
         promptSessions.prune(EMPTY_STATE.pendingRequests);
+        messageQuestionSessions.clear();
         orchestration.set(EMPTY_STATE);
         orchestrationSync.set({
           loaded: false,
@@ -338,12 +376,14 @@ export const streamHandlers: StreamHandlers = {
       });
     },
     reset(snapshot, cursor) {
+      const prevQueues = untracked(orchestration).queues;
       const state = fromSnapshot(snapshot);
       batch(() => {
         latestSequence = state.sequence;
         latestCursor = cursor;
         promptSessions.prune(state.pendingRequests);
         orchestration.set(state);
+        messageQuestionSessions.onOrchestrationReset(untracked(liveSessions), state, prevQueues);
         const sync = untracked(orchestrationSync);
         const caughtUp = cursor === sync.headCursor;
         orchestrationSync.set({
@@ -394,7 +434,9 @@ export const streamHandlers: StreamHandlers = {
         for (const item of state.items) setLiveItem(item);
         clearAllLiveUi();
         resetLiveUiSignals();
-        liveSessions.set(new Map(state.sessions.map((s) => [s.threadId, s])));
+        const nextSessions = new Map(state.sessions.map((s) => [s.threadId, s]));
+        liveSessions.set(nextSessions);
+        messageQuestionSessions.onLiveReset(nextSessions, untracked(orchestration));
         sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
         sessionCommands.set(
           new Map(state.sessions.flatMap((s) => (s.commandNames ? [[s.threadId, s.commandNames] as const] : []))),
@@ -413,6 +455,7 @@ export const streamHandlers: StreamHandlers = {
       if (session.state === "closed" && session.stop === null && session.goal === null) next.delete(session.threadId);
       else next.set(session.threadId, session);
       liveSessions.set(next);
+      messageQuestionSessions.reconcile(next, untracked(orchestration));
       if (session.plugins) sessionPlugins.set(withSessionPlugins(sessionPlugins(), [session]));
       if (session.commandNames) {
         const kept = sessionCommands().get(session.threadId);

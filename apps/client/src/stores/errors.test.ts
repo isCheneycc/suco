@@ -30,6 +30,26 @@ test("describeError translates stable reason and code fields in both zh-CN and e
       describeError({ reason: "ui_action_invalid", message: "raw invalid source" }),
       "无法提交该交互操作：源消息不可用",
     );
+    assert.equal(
+      describeError({ reason: "question_not_found", message: "raw missing" }),
+      "找不到对应的问题消息，无法提交回答",
+    );
+    assert.equal(
+      describeError({ reason: "question_expired", message: "raw expired" }),
+      "当前回答窗口已过期，未能直接提交",
+    );
+    assert.equal(
+      describeError({ reason: "question_already_answered", message: "raw answered" }),
+      "该问题已确认回答，无需重复提交",
+    );
+    assert.equal(
+      describeError({ reason: "question_in_flight", message: "raw in flight" }),
+      "该问题的回答正在发送中，请稍候",
+    );
+    assert.equal(
+      describeError({ reason: "question_reply_uncertain", message: "raw uncertain" }),
+      "该问题存在未确认送达的回答，请先解除后再重试",
+    );
     assert.equal(describeError({ reason: "thread_busy" }), "当前会话正在运行，请等待结束后再试");
     assert.equal(
       describeError({ reason: "workspace_in_use", message: "remove managed worktrees before deleting the project" }),
@@ -67,6 +87,26 @@ test("describeError translates stable reason and code fields in both zh-CN and e
     assert.equal(
       describeError({ reason: "ui_action_invalid", message: "raw invalid source" }),
       "Could not submit this action because its source message is unavailable",
+    );
+    assert.equal(
+      describeError({ reason: "question_not_found", message: "raw missing" }),
+      "Could not find the source question message to submit this answer",
+    );
+    assert.equal(
+      describeError({ reason: "question_expired", message: "raw expired" }),
+      "This question is no longer active and could not be submitted directly",
+    );
+    assert.equal(
+      describeError({ reason: "question_already_answered", message: "raw answered" }),
+      "This question has already been answered",
+    );
+    assert.equal(
+      describeError({ reason: "question_in_flight", message: "raw in flight" }),
+      "An answer to this question is already being sent",
+    );
+    assert.equal(
+      describeError({ reason: "question_reply_uncertain", message: "raw uncertain" }),
+      "This question has an unconfirmed reply; dismiss it first before replying again",
     );
     assert.equal(describeError({ reason: "thread_busy" }), "This session is currently running. Wait for it to finish.");
     assert.equal(

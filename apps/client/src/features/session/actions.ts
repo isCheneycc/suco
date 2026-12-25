@@ -5,6 +5,7 @@ import { AlertDialog } from "nsh/base";
 import type {
   ResourceRef,
   ClientCommand,
+  MessageQuestionAnswerItem,
   MessageSkillMention,
   ModelSelection,
   PermissionMode,
@@ -19,7 +20,7 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { queueRestoreBatches, resumeQueuePlan, type ResumeQueuePlan } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
 import { requestTarget, type RuntimeRequestRecord, ACTIVE_TASK_STATUSES } from "@suco/protocol/client";
-import { deviceCache, orchestration, providers } from "../../stores/host.ts";
+import { deviceCache, liveSessions, messageQuestionSessions, orchestration, providers } from "../../stores/host.ts";
 import type { HiddenModel } from "../../stores/hiddenModels.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { selectAutoDefaultModel } from "../../stores/providerCache.ts";
@@ -119,7 +120,7 @@ export function searchFiles(threadId: string | null, projectId: string | null, q
 }
 
 /**
- * `references`: conversations picked with `@`, which the agent may then read. `doc`: the composer's
+ * `references`: conversations selected by the user, which the agent may then read. `doc`: the composer's
  * document, remembered once sent so ↑ brings its tags back (`stores/sentDocs.ts`). `steer`: into the running turn,
  * rather than after it.
  */
@@ -147,7 +148,7 @@ export async function sendMessage(
       messageId,
       text,
       resources,
-      references,
+      ...(references.length ? { sessionIds: references } : {}),
       skills: skillList,
       ...(steer ? { steer } : {}),
       ...(modelOverride ? { modelOverride } : {}),
@@ -157,6 +158,28 @@ export async function sendMessage(
   );
   if (current() && sent && doc !== undefined) rememberSentDoc(messageId, doc, text, references, skillList);
   return sent;
+}
+
+export async function retryCodex(threadId: string, turnId: string, mode: "resume" | "fresh"): Promise<void> {
+  const current = deviceCache.capture();
+  const thread = orchestration().threads.get(threadId);
+  if (!thread) return;
+  if (mode === "fresh") {
+    const { action } = await AlertDialog.show({
+      title: t("message.codexFreshTitle"),
+      description: t("message.codexFreshDescription"),
+      actions: [
+        { id: "continue", label: t("common.continue") },
+        { id: "cancel", label: t("common.cancel"), role: "cancel" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "continue" || !current()) return;
+  }
+  await run(
+    { type: "thread.retryCodex", threadId, turnId, mode, expectedPermissionMode: thread.permissionMode },
+    t("session.sendFailed"),
+  );
 }
 
 const pendingUiActions = new PendingUiActionTracker();
@@ -457,6 +480,56 @@ export const respond = (record: RuntimeRequestRecord, answer: RuntimeAnswer) =>
     t("session.replyFailed"),
   );
 
+/**
+ * Replies to one or more active structured questions attached to an assistant message (`sourceItemId`).
+ * Strictly dispatches `thread.replyMessageQuestion` using Suco identifiers only — never degrades to
+ * `thread.sendMessage` or overrides the target model.
+ */
+export async function replyMessageQuestion(
+  threadId: string,
+  sourceItemId: string,
+  answers: readonly MessageQuestionAnswerItem[],
+): Promise<boolean> {
+  if (answers.length === 0) return false;
+  const state = untracked(orchestration);
+  const thread = state.threads.get(threadId);
+  if (!thread || thread.archivedAt !== null) {
+    showToast(thread ? t("errors.reason.thread_archived") : t("errors.reason.thread_not_found"), { tone: "error" });
+    return false;
+  }
+  const questionIndices = answers.map((a) => a.questionIndex);
+  const messageId = newId();
+  if (!messageQuestionSessions.beginDispatch({ messageId, threadId, sourceItemId, questionIndices })) {
+    return false;
+  }
+  const current = deviceCache.capture();
+  try {
+    await connection.dispatch({
+      type: "thread.replyMessageQuestion",
+      threadId,
+      sourceItemId,
+      messageId,
+      expectedPermissionMode: thread.permissionMode,
+      answers: [...answers],
+    });
+    return true;
+  } catch (error) {
+    if (current()) {
+      messageQuestionSessions.finishDispatch(messageId, untracked(liveSessions), untracked(orchestration));
+    }
+    if (current() && error instanceof RequestError && error.reason === "restore_frozen") {
+      void openFrozenRestore(threadId);
+    }
+    showToast(t("session.actionFailed", { action: t("session.replyFailed"), error: describeFailure(error) }), {
+      tone: "error",
+    });
+    return false;
+  }
+}
+
+/** Explicitly dismisses an uncertain message-question reply queue entry without undo/restore. */
+export const dismissUncertainQuestionReply = (threadId: string, messageId: string) => removeQueued(threadId, messageId);
+
 /** Pauses the Host's non-blocking auto-resolve countdown on first user interaction (idempotent, silent on race). */
 export async function pauseAutoResolve(threadId: string, requestId: string): Promise<boolean> {
   try {
@@ -477,6 +550,7 @@ export const resumeQueue = (threadId: string, plan: ResumeQueuePlan = resumeQueu
       type: "queue.resume",
       threadId,
       entryIds: plan.entryIds,
+      releaseMessageId: plan.releaseMessageId,
       ...(plan.expectedPermissionMode !== undefined ? { expectedPermissionMode: plan.expectedPermissionMode } : {}),
     },
     t("session.resumeFailed"),

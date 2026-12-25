@@ -10,6 +10,7 @@ import {
   ProviderId,
   shownText,
   THREAD_REFERENCE_PATTERN,
+  threadReference,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
 import type { DocBlock, DocInline, MarkdownDocument } from "./fileLinks.ts";
@@ -24,7 +25,38 @@ export interface DisplaySkillMention {
   description?: string;
 }
 
+/** One grammar for editor recall and inline history, including legacy @-prefixed tags. */
+export function sessionSpans(
+  message: string,
+  references: readonly string[],
+  titleOf?: (id: string) => string | undefined,
+) {
+  const spans: { id: string; label: string; start: number; end: number }[] = [];
+  if (!references.length) return spans;
+  const selected = new Map(references.map((id) => [threadReference(id), id]));
+  for (const m of message.matchAll(THREAD_REFERENCE_PATTERN)) {
+    const id = selected.get(m[0]);
+    if (!id || message[m.index - 1] !== "」") continue;
+    const title = titleOf?.(id);
+    let start = m.index - 2;
+    if (title && message.endsWith("「" + title + "」", m.index)) start = m.index - title.length - 2;
+    else {
+      let depth = 1;
+      for (; start >= 0 && message[start] !== "\n"; start--) {
+        if (message[start] === "」") depth++;
+        if (message[start] === "「" && --depth === 0) break;
+      }
+    }
+    if (message[start] !== "「" || start < (spans.at(-1)?.end ?? 0)) continue;
+    const label = message.slice(start + 1, m.index - 1);
+    if (message[start - 1] === "@") start--;
+    spans.push({ id, label, start, end: m.index + m[0].length });
+  }
+  return spans;
+}
+
 export interface PreparedSkillItem {
+  sessionId?: string;
   raw: string;
   name: string;
   description: string;
@@ -260,19 +292,25 @@ export function prepareSkillMarkdown(
   references: readonly string[],
   skills: readonly DisplaySkillMention[],
 ): { markdown: string; key: string | null; items: PreparedSkillItem[] } {
-  if (skills.length === 0) {
+  const links = sessionSpans(message, references);
+  if (skills.length === 0 && links.length === 0) {
     return { markdown: messageMarkdown(message, references), key: null, items: [] };
   }
   const key = freshSkillKey(message);
   const items: PreparedSkillItem[] = [];
-  const sorted = skills.toSorted((a, b) => a.start - b.start);
+  const sorted = [...skills, ...links].toSorted((a, b) => a.start - b.start);
   let out = "";
   let last = 0;
   for (const s of sorted) {
     if (s.start < last || s.end <= s.start || s.end > message.length) continue;
     if (s.start > last) out += messageMarkdown(message.slice(last, s.start), references);
     const raw = message.slice(s.start, s.end);
-    const idx = items.push({ raw, name: s.name, description: s.description ?? "" }) - 1;
+    const idx =
+      items.push(
+        "id" in s
+          ? { sessionId: s.id, raw: messageMarkdown(raw, references), name: s.label, description: "" }
+          : { raw, name: s.name, description: s.description ?? "" },
+      ) - 1;
     out += `sucoskill${key}x${idx}x`;
     last = s.end;
   }
@@ -329,6 +367,13 @@ export function hydrateSkillNodes(
           const idxStr = inline.attributes?.["1"];
           const item = idxStr !== undefined ? items[Number(idxStr)] : undefined;
           if (item) {
+            if (item.sessionId)
+              return {
+                ...inline,
+                name: "session-link",
+                text: item.raw,
+                attributes: { id: item.sessionId, label: item.name },
+              };
             return {
               ...inline,
               text: item.raw,
@@ -497,11 +542,8 @@ export function pastedSegments(
 
 const listBullet = (depth: number) => (depth === 0 ? "•" : depth === 1 ? "◦" : "▪");
 
-/** Lines per `Text` chunk rendered by `CodeBlock` (`Message.tsx`). */
-export const CODE_CHUNK_LINES = 40;
-
 // Layout constants mirrored from `nsh-core` (`selection.rs:1646`), `nsh-base` (`text_view/view.rs:1580,3079,3081`),
-// and Suco's `CodeBlock` (`Message.tsx:98-111`) so `documentSelectionSegments` matches NSH's `\n` vs `\n\n` breaks.
+// and Suco's `CodeBlock` (`Markdown.tsx`) so `documentSelectionSegments` matches NSH's `\n` vs `\n\n` breaks.
 const BLOCK_BREAK = 8;
 const BLOCK_GAP = 10.5;
 const ITEM_GAP = 3.5;
@@ -624,18 +666,13 @@ function codeBlockEntries(
   const foldable = lines.length > foldLines;
   const expanded = options.isCodeBlockExpanded?.(block) ?? false;
   const folded = foldable && !expanded;
-  const shown = folded ? lines.slice(0, foldLines) : lines;
-  for (let i = 0; i < shown.length; i += CODE_CHUNK_LINES) {
-    const chunk = shown.slice(i, i + CODE_CHUNK_LINES).join("\n");
-    // `CodeBlock` renders `<Each of={chunks(shown())}><Text>{chunk}</Text></Each>`, so even an empty chunk
-    // emits an empty `<Text>` that NSH preserves as a blank line when it sits between two non-empty texts.
-    entries.push({
-      pieces: chunk === "" ? [] : [{ text: chunk, segment: { kind: "text", text: chunk } }],
-      topPad: 0,
-      bottomPad: 0,
-      gapAbove: CODE_INNER_GAP,
-    });
-  }
+  const shown = folded ? lines.slice(0, foldLines).join("\n") : block.code;
+  entries.push({
+    pieces: shown === "" ? [] : [{ text: shown, segment: { kind: "text", text: shown } }],
+    topPad: 0,
+    bottomPad: 0,
+    gapAbove: CODE_INNER_GAP,
+  });
   if (foldable) {
     const label = folded ? tr("session.expandAllLines", { count: lines.length }) : tr("overview.collapse");
     entries.push({

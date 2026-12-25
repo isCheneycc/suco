@@ -16,7 +16,7 @@ const isCall = (row: ItemRow): row is ToolRow => row.item.kind === "tool_call";
 
 /** A row that can go into a fold: a finished non-agent tool call with no image to show, or reasoning. */
 function foldable(row: ConversationRow): row is ItemRow {
-  if (row.kind !== "item") return false;
+  if (row.kind !== "item" || row.standalone) return false;
   const item = row.item;
   if (item.kind === "reasoning") return true;
   return (

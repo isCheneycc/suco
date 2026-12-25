@@ -1,15 +1,17 @@
 // Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
 // Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `NativeUiBlock`.
-import { computed, effect, type JSX, openUrl, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, type JSX, openUrl, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   TextView,
   type TextViewCodeBlock,
+  type TextViewDocument,
   type TextViewCustomNode,
   type TextViewContextMenuSelectEvent,
   type TextViewMenuItem,
   type TextViewRange,
 } from "nsh/base";
+import { ReplyMarkdown } from "suco-native";
 import type { PrecompiledUiEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, IconButton, RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
@@ -35,11 +37,15 @@ import {
   inlineRefMaxWidth,
   linkTarget,
   type MarkdownDocument,
+  transformDocument,
 } from "../../stores/fileLinks.ts";
 import { liveUiOf, orchestration } from "../../stores/host.ts";
-import { CODE_CHUNK_LINES } from "../../stores/mentions.ts";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
-import { createStreamingFenceIndexTracker } from "../../stores/rowSpecs.ts";
+import {
+  createStreamingFenceIndexTracker,
+  projectStreamingMarkdown,
+  streamingFenceState,
+} from "../../stores/rowSpecs.ts";
 import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { showToast } from "../../stores/toast.ts";
 import { markdownListFontClasses } from "../../stores/typography.ts";
@@ -58,19 +64,56 @@ import {
   renderMarkdownCustomNode,
 } from "./nodeRegistry.tsx";
 
-function chunks(lines: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < lines.length; i += CODE_CHUNK_LINES) out.push(lines.slice(i, i + CODE_CHUNK_LINES).join("\n"));
-  return out;
+interface CodeBlockProps {
+  block: TextViewCodeBlock;
+  streaming?: boolean;
+  inCard?: boolean;
+  owner?: string;
+  threadId?: string;
+}
+
+export function CodeBlockContent(props: CodeBlockProps) {
+  const key = () => codeBlockKey(props.owner ?? "", props.block);
+  const expanded = () => isToggled(key());
+  const lines = computed(() => props.block.code.split("\n"));
+  const folded = () => !expanded() && lines().length > CODE_FOLD_LINES;
+  const shown = computed(() => (folded() ? lines().slice(0, CODE_FOLD_LINES).join("\n") : props.block.code));
+  // Keep one native code block, including across the old 40-line boundaries.
+  // NSH owns syntax state, wrapped layout and selection. Suco owns the chrome.
+  const document = computed<TextViewDocument>(() => ({
+    blocks: [{ type: "codeBlock", language: props.block.language, code: shown(), wrap: true }],
+  }));
+  return (
+    <View class="gap-1">
+      <TextView
+        document={document()}
+        options={{ streaming: props.streaming === true }}
+        selectable
+        class="w-full min-w-0 text-foreground"
+        classes={{
+          codeBlock: "bg-transparent border-0 rounded-none",
+          codeBlockCode: `p-0 ${codeFont()} ${codeText()}`,
+        }}
+      />
+      <If when={lines().length > CODE_FOLD_LINES}>
+        <BaseButton
+          accessibilityLabel={
+            folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
+          }
+          onPress={() => setToggled(key(), !expanded(), props.threadId)}
+          class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
+        >
+          <Text class={`${uiText("xs")} text-muted-foreground`}>
+            {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
+          </Text>
+        </BaseButton>
+      </If>
+    </View>
+  );
 }
 
 /** `owner`: the message it is in, so it stays expanded while the list recycles the message's row. */
-export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; owner?: string; threadId?: string }) {
-  const key = () => codeBlockKey(props.owner ?? "", props.block);
-  const expanded = () => isToggled(key());
-  const lines = () => props.block.code.split("\n");
-  const folded = () => !expanded() && lines().length > CODE_FOLD_LINES;
-  const shown = () => (folded() ? lines().slice(0, CODE_FOLD_LINES) : lines());
+export function CodeBlock(props: CodeBlockProps) {
   return (
     <View
       class={`group flex-row items-start gap-1 py-2 ${props.inCard ? "border-t border-border/70" : `${RADIUS.lg} border border-border bg-muted pl-3 pr-2`}`}
@@ -79,22 +122,12 @@ export function CodeBlock(props: { block: TextViewCodeBlock; inCard?: boolean; o
         <If when={props.block.language}>
           {(language) => <Text class={`${uiText("xs")} text-faint`}>{language()}</Text>}
         </If>
-        <Each of={chunks(shown())}>
-          {(chunk) => <Text class={`${codeFont()} ${codeText()} text-foreground`}>{chunk()}</Text>}
-        </Each>
-        <If when={lines().length > CODE_FOLD_LINES}>
-          <BaseButton
-            accessibilityLabel={
-              folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")
-            }
-            onPress={() => setToggled(key(), !expanded(), props.threadId)}
-            class={`self-start ${RADIUS.md} px-1 py-0.5 hover:bg-accent`}
-          >
-            <Text class={`${uiText("xs")} text-muted-foreground`}>
-              {folded() ? t("session.expandAllLines", { count: lines().length }) : t("overview.collapse")}
-            </Text>
-          </BaseButton>
-        </If>
+        <CodeBlockContent
+          block={props.block}
+          streaming={props.streaming}
+          owner={props.owner}
+          threadId={props.threadId}
+        />
       </View>
       <View
         class={`sticky top-2 shrink-0 opacity-0 group-hover:opacity-100 ${HOVER_REVEAL}`}
@@ -210,6 +243,7 @@ export function markdownClasses(bodyFont = uiBodyFont()) {
 const external = (url: string) => pressLink(url, null);
 
 export interface MarkdownProps extends MarkdownContext {
+  text: string;
   owner?: string;
   /** Host conversation thread owning ephemeral UI block / code-fold state when distinct from file-resolution `threadId`. */
   stateThreadId?: string;
@@ -229,7 +263,40 @@ export interface MarkdownProps extends MarkdownContext {
   renderCustomNode?: (node: TextViewCustomNode) => JSX.Element | null;
 }
 
-/** A reply or rich note in Markdown. While streaming, code blocks show as plain text and the view only re-reads the tail. */
+// NSH calls a custom renderer again whenever its input changes. Keep a stable
+// slot for the growing top-level code block so the inner TextView can update
+// its native highlighter in place. The parser revisits this last block before
+// retaining it, so settled blocks always contain their actual source.
+const LIVE_CODE = "suco-streaming-code";
+
+function streamingDocument(source: () => string | undefined, owner: () => string | undefined) {
+  let stream: ReplyMarkdown | undefined;
+  let currentOwner: string | undefined;
+  let blocks: TextViewDocument["blocks"] = [];
+  const reset = () => {
+    stream?.dispose();
+    stream = undefined;
+    blocks = [];
+  };
+  cleanup(reset);
+  return computed(() => {
+    const text = source();
+    const id = owner();
+    if (text === undefined || id !== currentOwner) reset();
+    if (text === undefined) return undefined;
+    currentOwner = id;
+    stream ??= new ReplyMarkdown(getMarkdownBlockExtensions());
+    const { retain, tail } = stream.update(text);
+    const transformed = transformDocument(tail, { streamingSource: text });
+    const last = transformed.blocks.at(-1);
+    const code = last?.type === "codeBlock" ? last : undefined;
+    if (code) transformed.blocks[transformed.blocks.length - 1] = { type: "custom", name: LIVE_CODE };
+    blocks = blocks.slice(0, retain).concat(transformed.blocks);
+    return { document: { ...transformed, blocks }, code };
+  });
+}
+
+/** A reply or rich note in Markdown. */
 export function Markdown(props: MarkdownProps) {
   const folder = () =>
     props.folder !== undefined ? props.folder : props.threadId === undefined ? null : threadFolder(props.threadId);
@@ -248,13 +315,16 @@ export function Markdown(props: MarkdownProps) {
       workspacePath:
         props.workspacePath ?? (workspaceId ? orchestration().workspaces.get(workspaceId)?.path : folder()),
       recordedOnly: props.recordedOnly,
-      text: props.text,
       streaming: props.streaming,
       resources: props.resources ?? message?.resources,
       assetTargets: props.assetTargets ?? message?.assetTargets,
     };
   });
 
+  const projection = computed(() => (props.streaming ? projectStreamingMarkdown(props.text) : undefined));
+  const streamingMarkdown = computed(() => projection()?.text);
+  const sourceText = () => streamingMarkdown() ?? props.text;
+  const live = streamingDocument(streamingMarkdown, () => props.owner);
   const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
@@ -284,17 +354,17 @@ export function Markdown(props: MarkdownProps) {
   });
   const claimOccurrenceIndex = (language: string, code: string) =>
     streamingTracker.claim(
-      untracked(() => props.text),
+      untracked(() => projection() ?? props.text),
       language,
       code,
     );
 
   // M4/M5: single live reactive context object — custom/fence renderers read accessors on demand,
   // preventing stale turn/workspace leakage on `<TextView>` reuse and enabling reactive streaming closure.
-  const inlineMaxWidth = signal(INLINE_REF_MAX_WIDTH);
+  const contentWidth = signal<number | undefined>(undefined);
+  const inlineMaxWidth = (ceiling = INLINE_REF_MAX_WIDTH) => inlineRefMaxWidth(contentWidth(), false, ceiling);
   const updateInlineMaxWidth = (width: number) => {
-    const next = inlineRefMaxWidth(width);
-    if (next !== untracked(inlineMaxWidth)) inlineMaxWidth.set(next);
+    if (width !== untracked(contentWidth)) contentWidth.set(width);
   };
   const stateThreadId = () => props.stateThreadId ?? props.previewThreadId ?? props.threadId;
   const nodeContext: MarkdownNodeContext = {
@@ -306,7 +376,11 @@ export function Markdown(props: MarkdownProps) {
     inlineMaxWidth,
     streaming: () => props.streaming === true,
     liveTruncated: () => props.streaming === true && props.liveTruncated === true,
-    sourceText: () => props.text,
+    sourceText,
+    streamingFenceState: (block) => {
+      const current = projection();
+      return current ? streamingFenceState(current, block) : "closed";
+    },
     assetContext: context,
     recordedOnly: () => props.recordedOnly === true,
     precompiledUi: () =>
@@ -344,10 +418,8 @@ export function Markdown(props: MarkdownProps) {
     <Each of={[searchRenderKey()]} key={(k) => k}>
       {() => (
         <TextView
-          markdown={props.streaming ? props.text : undefined}
-          document={finalizedDoc()}
+          document={live()?.document ?? finalizedDoc()}
           options={{ streaming: props.streaming ?? false }}
-          extensions={props.streaming ? getMarkdownBlockExtensions() : undefined}
           searchMatches={searchMatches()}
           currentSearchMatch={currentSearchMatch()}
           selectable
@@ -365,6 +437,21 @@ export function Markdown(props: MarkdownProps) {
             <MarkdownAsset image raw={image.src} label={image.alt} context={context()} external={external} />
           )}
           renderCustom={(node) => {
+            if (node.name === LIVE_CODE) {
+              return (
+                <If when={live()?.code}>
+                  {(code) => (
+                    <CodeBlock
+                      block={code()}
+                      streaming
+                      owner={props.owner}
+                      inCard={props.inCard}
+                      threadId={stateThreadId()}
+                    />
+                  )}
+                </If>
+              );
+            }
             const custom = props.renderCustomNode?.(node);
             if (custom !== null && custom !== undefined) return custom;
             return renderMarkdownCustomNode(node, nodeContext);

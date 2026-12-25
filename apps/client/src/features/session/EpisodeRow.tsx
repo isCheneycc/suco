@@ -80,7 +80,7 @@ import { MessageImages } from "./Images.tsx";
 import { cachedDocumentExtensionCount, Markdown } from "../markdown/index.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
 import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
-import { Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
+import { EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
@@ -95,7 +95,7 @@ export interface EpisodeRevealTarget {
 
 /**
  * Collapsible work section of a live or settled request episode.
- * Strictly 1 level, flush left with no vertical guide line; header stays a fixed `h-7` across all live/settled
+ * Single-level steps indented to the live headline, without a vertical guide; header stays a fixed `h-7` across all live/settled
  * transitions with zero unmount/remount, and respects manual expansion (never auto-expanded by `⌘F`).
  */
 export function EpisodeRow(props: {
@@ -183,30 +183,31 @@ export function EpisodeRow(props: {
           <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
         </If>
       </BaseButton>
-      {/* Scheme 2: compact non-interactive 1-3 line live preview of recent actions while working and collapsed. */}
-      <If when={props.live && !open() && liveTail().length > 0}>
-        <LiveActivityTail entries={liveTail()} />
+      {/* One shared inset for the preview and timeline, outside the scroll viewport's hover padding. */}
+      <If when={open() || (props.live && liveTail().length > 0)}>
+        <View class="pl-6">
+          <If when={open()} else={<LiveActivityTail entries={liveTail()} />}>
+            {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
+            across episodes, while preserving continuity as the same episode streams and settles. */}
+            <Each of={[props.episodeId]} key={(id) => id}>
+              {() => (
+                <EpisodeBodyScroll
+                  threadId={props.threadId}
+                  live={props.live}
+                  checklists={checklists()}
+                  steps={props.steps}
+                  revealTarget={props.revealTarget ?? null}
+                  searchQuery={props.searchQuery}
+                  renderSwitch={props.renderSwitch}
+                />
+              )}
+            </Each>
+          </If>
+        </View>
       </If>
       {/* Screenshots produced by tools stay visible even while the episode work fold is collapsed. */}
       <If when={!open() && props.images.length > 0}>
         <MessageImages threadId={props.threadId} tool images={props.images} align="start" />
-      </If>
-      <If when={open()}>
-        {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
-            across episodes, while preserving continuity as the same episode streams and settles. */}
-        <Each of={[props.episodeId]} key={(id) => id}>
-          {() => (
-            <EpisodeBodyScroll
-              threadId={props.threadId}
-              live={props.live}
-              checklists={checklists()}
-              steps={props.steps}
-              revealTarget={props.revealTarget ?? null}
-              searchQuery={props.searchQuery}
-              renderSwitch={props.renderSwitch}
-            />
-          )}
-        </Each>
       </If>
     </View>
   );
@@ -278,7 +279,7 @@ export function DelegationsRow(props: {
 
 function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
   return (
-    <View class="gap-0.5 pl-6">
+    <View class="gap-0.5">
       {/* Position-keyed slots (`key="index"`) update text/icons in place across the 3-line sliding window without
           destroying/recreating native views or toggling compositing opacity layers on every step. */}
       <Each of={props.entries} key="index">
@@ -291,11 +292,11 @@ function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
             return "text-faint";
           };
           return (
-            <View class="h-5 flex-row items-center gap-1.5">
-              <View class="w-3.5 shrink-0 items-center justify-center">
-                <Icon name={iconName()} size={12} class={tone()} />
+            <View class={`h-5 flex-row items-center ${EPISODE_STEP.gap}`}>
+              <View class={`${EPISODE_STEP.slot} shrink-0 items-center justify-center`}>
+                <Icon name={iconName()} size={EPISODE_STEP.icon} class={tone()} />
               </View>
-              <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(12.5, 400, 18)} ${tone()}`}>{entry().label}</Text>
+              <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13, 400, 18)} ${tone()}`}>{entry().label}</Text>
             </View>
           );
         }}
@@ -502,10 +503,10 @@ function EpisodeStepView(props: {
         }}
       </If>
       <If when={reasoningStep()}>
-        {(r) => <Reasoning id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />}
+        {(r) => <Reasoning compact id={r().id} text={r().text} streaming={r().streaming} threadId={props.threadId} />}
       </If>
       <If when={asStep("tool")}>
-        {(s) => <ToolCallRow item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
+        {(s) => <ToolCallRow compact item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
       </If>
       <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
       <If when={asStep("wake")}>

@@ -20,6 +20,8 @@ export interface RowDragMeta {
   readonly containerKey: string;
   readonly blockFirstKey: string;
   readonly blockLastKey: string;
+  /** First row key of the immediately following section block (if any), used to canonicalize inter-section seams. */
+  readonly nextBlockFirstKey: string | null;
   readonly indexInBlock: number;
   readonly blockLength: number;
   /** For thread rows: the top-level parent thread id this row belongs to (itself if `level === 0`). */
@@ -84,6 +86,7 @@ export function buildSidebarDragIndex(rows: readonly SidebarRow[]): SidebarDragI
     sectionId: string;
     containerKey: string;
     rowKeys: string[];
+    nextBlockFirstKey: string | null;
   }
 
   let currentBlock: MutableBlock | null = null;
@@ -104,28 +107,34 @@ export function buildSidebarDragIndex(rows: readonly SidebarRow[]): SidebarDragI
     }
     if (row.kind === "groupHeader") {
       groupIds.push(row.group.id);
+      if (currentBlock) currentBlock.nextBlockFirstKey = row.key;
       currentBlock = {
         sectionKind: "group",
         sectionId: row.group.id,
         containerKey: groupKey(row.group.id),
         rowKeys: [],
+        nextBlockFirstKey: null,
       };
       currentAnchorId = null;
     } else if (row.kind === "projectHeader") {
       projectIds.push(row.project.id);
+      if (currentBlock) currentBlock.nextBlockFirstKey = row.key;
       currentBlock = {
         sectionKind: "project",
         sectionId: row.project.id,
         containerKey: row.project.id,
         rowKeys: [],
+        nextBlockFirstKey: null,
       };
       currentAnchorId = null;
     } else if (row.kind === "noProjectHeader") {
+      if (currentBlock) currentBlock.nextBlockFirstKey = row.key;
       currentBlock = {
         sectionKind: "noProject",
         sectionId: NO_PROJECT_GROUP,
         containerKey: NO_PROJECT_GROUP,
         rowKeys: [],
+        nextBlockFirstKey: null,
       };
       currentAnchorId = null;
     }
@@ -164,6 +173,7 @@ export function buildSidebarDragIndex(rows: readonly SidebarRow[]): SidebarDragI
       containerKey: block.containerKey,
       blockFirstKey: block.rowKeys[0]!,
       blockLastKey: block.rowKeys[blockLength - 1]!,
+      nextBlockFirstKey: block.nextBlockFirstKey,
       indexInBlock,
       blockLength,
       anchorId,
@@ -253,12 +263,15 @@ function resolveSectionDrop(
     side = progress < 0.5 ? "before" : "after";
   }
 
+  // Canonicalize inter-section seams onto the following section header's `before` edge (which owns the
+  // `headerSpace` gap) so `after(section[k])` and `before(section[k+1])` share one single visual anchor.
+  const useNextHeader = side === "after" && meta.nextBlockFirstKey !== null;
   return {
     kind,
     targetId,
     side,
-    lineRowKey: side === "before" ? meta.blockFirstKey : meta.blockLastKey,
-    lineEdge: side,
+    lineRowKey: side === "before" ? meta.blockFirstKey : (meta.nextBlockFirstKey ?? meta.blockLastKey),
+    lineEdge: useNextHeader ? "before" : side,
     isSectionEdge: true,
   };
 }
@@ -327,8 +340,27 @@ export function resolveSidebarDrop(
   if (side === "before" && dstIdx === srcIdx + 1) return null;
   if (side === "after" && dstIdx === srcIdx - 1) return null;
 
-  const targetMeta = index.rows.get(`thread:${targetId}`);
-  const lineRowKey = side === "before" ? `thread:${targetId}` : (targetMeta?.clusterLastKey ?? `thread:${targetId}`);
+  // Canonicalize intra-container seams onto the following row's `before` edge when one exists so
+  // `after(thread[k])` and `before(thread[k+1])` mount on the exact same cell and never jump or paint under selection.
+  let lineRowKey: string;
+  let lineEdge: DropSide;
+  if (side === "before") {
+    lineRowKey = `thread:${targetId}`;
+    lineEdge = "before";
+  } else {
+    const nextTopId = visibleTopIds[dstIdx + 1];
+    if (nextTopId !== undefined) {
+      lineRowKey = `thread:${nextTopId}`;
+      lineEdge = "before";
+    } else if (index.rows.has(`more:${payload.containerKey}`)) {
+      lineRowKey = `more:${payload.containerKey}`;
+      lineEdge = "before";
+    } else {
+      const targetMeta = index.rows.get(`thread:${targetId}`);
+      lineRowKey = targetMeta?.clusterLastKey ?? `thread:${targetId}`;
+      lineEdge = "after";
+    }
+  }
 
   return {
     kind: "thread",
@@ -336,7 +368,7 @@ export function resolveSidebarDrop(
     side,
     containerKey: payload.containerKey,
     lineRowKey,
-    lineEdge: side,
+    lineEdge,
     isSectionEdge: false,
   };
 }
@@ -522,14 +554,13 @@ export function createSidebarDragController(deps: SidebarDragControllerDeps) {
     dropOnSurface() {
       reset();
     },
-    enterRow(rowKey: string, value: unknown) {
+    enterRow(_rowKey: string, value: unknown) {
       const payload = parseSidebarDragPayload(value);
       if (!payload) return;
       clearPendingLeave();
-      // Preserve existing plan until the accompanying `overRow` supplies exact `(y, height)`,
-      // clearing if switching to a different drag payload.
-      const keepPlan =
-        sameSidebarDragPayload(state.active, payload) && state.plan?.lineRowKey === rowKey ? state.plan : null;
+      // Preserve existing plan for the same drag payload until the accompanying `overRow`
+      // (dispatched immediately in the same native tick) computes the exact `(y, height)` plan.
+      const keepPlan = sameSidebarDragPayload(state.active, payload) ? state.plan : null;
       setState({ active: payload, plan: keepPlan });
     },
     overRow(rowKey: string, value: unknown, y: number, height: number) {

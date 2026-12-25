@@ -16,6 +16,7 @@ import {
   thinkingTurn,
   toolRunning,
 } from "./conversation.ts";
+import { groupActivities } from "./activityGroups.ts";
 import { foldEpisodes, liveReasoningLabel } from "./episodes.ts";
 import { currentLocale } from "./i18n.ts";
 import { patchLiveActivityHeadline } from "./liveActivity.ts";
@@ -117,13 +118,13 @@ export interface RowInputs {
 export function buildRows(inputs: RowInputs, live: Iterable<LiveItem>): ConversationRow[] {
   const all = conversationRows(inputs.state, live, inputs.entries, inputs.tasks);
   const thinking = thinkingTurn(inputs.state, all, inputs.pending);
-  const grouped = groupTools(attachEnds(all));
+  const grouped = groupTools(groupActivities(attachEnds(all), inputs.state, inputs.pending));
   const shown = foldEpisodes(grouped, inputs.state, inputs.tasks, inputs.pending, {
     labelOptions: inputs.labelOptions,
   });
-  const liveEpisodeShown = shown.some((r) => r.kind === "episode" && r.live);
+  const liveWorkShown = shown.some((r) => (r.kind === "episode" || r.kind === "activity") && r.live);
   // Always last when there is anything (empty when nothing is at work): the end the list follows keeps its rows.
-  if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: liveEpisodeShown ? null : thinking });
+  if (all.length > 0) shown.push({ kind: "thinking", key: "thinking", turn: liveWorkShown ? null : thinking });
   if (inputs.clearPending) shown.push({ kind: "divider", key: "divider:next" });
   // What waits to run comes last, where it will run.
   shown.push(...queueRows(inputs.queue));

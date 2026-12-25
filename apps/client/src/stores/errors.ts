@@ -51,12 +51,19 @@ const FIXED_REASON_KEYS: Readonly<Record<string, string>> = {
   restore_stale: "errors.reason.restore_stale",
   antigravity_mcp_status_unsupported: "errors.reason.antigravity_mcp_status_unsupported",
   antigravity_mcp_login_unsupported: "errors.reason.antigravity_mcp_login_unsupported",
+  provider_install_changed: "errors.reason.provider_install_changed",
   provider_update_unavailable: "errors.reason.provider_update_unavailable",
+  session_unavailable: "errors.reason.session_unavailable",
   permission_mode_changed: "errors.reason.permission_mode_changed",
   settings_corrupt: "errors.reason.settings_corrupt",
   settings_unsupported_version: "errors.reason.settings_unsupported_version",
   ui_action_already_submitted: "errors.reason.ui_action_already_submitted",
   ui_action_invalid: "errors.reason.ui_action_invalid",
+  question_not_found: "errors.reason.question_not_found",
+  question_expired: "errors.reason.question_expired",
+  question_already_answered: "errors.reason.question_already_answered",
+  question_in_flight: "errors.reason.question_in_flight",
+  question_reply_uncertain: "errors.reason.question_reply_uncertain",
 };
 
 /** Parameterized Host reasons with exact 1-to-1 localized sentences; falls back to raw `message` if params are missing. */

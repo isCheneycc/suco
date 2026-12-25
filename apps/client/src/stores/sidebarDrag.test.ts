@@ -228,27 +228,29 @@ describe("sidebarDrag", () => {
     assert.equal(resolveSidebarDrop(index, "header:p1", dragP1, 20, 32), null);
     assert.equal(resolveSidebarDrop(index, "thread:t-top", dragP1, 20, 32), null);
 
-    // Adjacent below (p2): top 20% of header is deadzone, past that targets after entire p2 block (more:p2)
+    // Adjacent below (p2): top 20% of header is deadzone, past that targets after p2, canonicalized onto header:p3
     assert.equal(resolveSidebarDrop(index, "header:p2", dragP1, 2, 32), null);
     assert.deepEqual(resolveSidebarDrop(index, "header:p2", dragP1, 16, 32), {
       kind: "project",
       targetId: "p2",
       side: "after",
-      lineRowKey: "more:p2",
-      lineEdge: "after",
+      lineRowKey: "header:p3",
+      lineEdge: "before",
       isSectionEdge: true,
     });
     assert.deepEqual(resolveSidebarDrop(index, "thread:p2-t3", dragP1, 10, 32), {
       kind: "project",
       targetId: "p2",
       side: "after",
-      lineRowKey: "more:p2",
-      lineEdge: "after",
+      lineRowKey: "header:p3",
+      lineEdge: "before",
       isSectionEdge: true,
     });
 
-    // Non-adjacent collapsed p3: top half -> before, bottom half -> after
-    assert.deepEqual(resolveSidebarDrop(index, "header:p3", dragP1, 5, 32), {
+    // Non-adjacent collapsed p3: top half -> before header:p3 (exact same visual anchor as after p2!),
+    // bottom half -> after p3, canonicalized onto header:no-project so the line sits centered in the gap.
+    const beforeP3 = resolveSidebarDrop(index, "header:p3", dragP1, 5, 32);
+    assert.deepEqual(beforeP3, {
       kind: "project",
       targetId: "p3",
       side: "before",
@@ -256,11 +258,38 @@ describe("sidebarDrag", () => {
       lineEdge: "before",
       isSectionEdge: true,
     });
+    const afterP2 = resolveSidebarDrop(index, "more:p2", dragP1, 20, 32);
+    assert.equal(afterP2?.lineRowKey, beforeP3?.lineRowKey);
+    assert.equal(afterP2?.lineEdge, beforeP3?.lineEdge);
+
     assert.deepEqual(resolveSidebarDrop(index, "header:p3", dragP1, 28, 32), {
       kind: "project",
       targetId: "p3",
       side: "after",
-      lineRowKey: "header:p3",
+      lineRowKey: `header:${NO_PROJECT_GROUP}`,
+      lineEdge: "before",
+      isSectionEdge: true,
+    });
+
+    // Dragging p3 over bottom of p1 vs top of p2 resolves to the exact same visual anchor (no double-snap offset)
+    const dragP3 = { kind: "project" as const, projectId: "p3" };
+    const afterP1 = resolveSidebarDrop(index, "thread:t-bot", dragP3, 28, 32);
+    const beforeP2 = resolveSidebarDrop(index, "header:p2", dragP3, 4, 32);
+    assert.equal(afterP1?.lineRowKey, "header:p2");
+    assert.equal(afterP1?.lineEdge, "before");
+    assert.equal(beforeP2?.lineRowKey, "header:p2");
+    assert.equal(beforeP2?.lineEdge, "before");
+
+    // When no following section exists at the bottom of the list, `after` falls back to the last row's bottom edge
+    const tailOnlyState = makeState([project("p1", 1), project("p2", 2)], [], []);
+    const tailIndex = buildSidebarDragIndex(
+      buildSidebar(tailOnlyState, { collapsedGroups: new Set(), expandedThreads: new Set(), mode: "grouped" }),
+    );
+    assert.deepEqual(resolveSidebarDrop(tailIndex, "empty:p2", dragP1, 28, 32), {
+      kind: "project",
+      targetId: "p2",
+      side: "after",
+      lineRowKey: "empty:p2",
       lineEdge: "after",
       isSectionEdge: true,
     });
@@ -292,14 +321,15 @@ describe("sidebarDrag", () => {
     // Adjacent no-op: t-top before t-parent is already where t-top sits
     assert.equal(resolveSidebarDrop(index, "thread:t-parent", dragTop, 5, 46), null);
 
-    // Hovering bottom half of expanded parent OR any of its child rows snaps after the LAST child (t-c2)
+    // Hovering bottom half of expanded parent OR any of its child rows snaps after the cluster,
+    // canonicalized onto the next top-level thread's `before` edge (same anchor as hovering top half of t-bot)
     assert.deepEqual(resolveSidebarDrop(index, "thread:t-parent", dragTop, 35, 46), {
       kind: "thread",
       targetId: "t-parent",
       side: "after",
       containerKey: "p1",
-      lineRowKey: "thread:t-c2",
-      lineEdge: "after",
+      lineRowKey: "thread:t-bot",
+      lineEdge: "before",
       isSectionEdge: false,
     });
     assert.deepEqual(resolveSidebarDrop(index, "thread:t-c1", dragTop, 5, 42), {
@@ -307,7 +337,26 @@ describe("sidebarDrag", () => {
       targetId: "t-parent",
       side: "after",
       containerKey: "p1",
-      lineRowKey: "thread:t-c2",
+      lineRowKey: "thread:t-bot",
+      lineEdge: "before",
+      isSectionEdge: false,
+    });
+    assert.deepEqual(resolveSidebarDrop(index, "thread:t-bot", dragTop, 4, 32), {
+      kind: "thread",
+      targetId: "t-bot",
+      side: "before",
+      containerKey: "p1",
+      lineRowKey: "thread:t-bot",
+      lineEdge: "before",
+      isSectionEdge: false,
+    });
+    // Dropping after the very last thread in a non-paginated container uses its bottom edge
+    assert.deepEqual(resolveSidebarDrop(index, "thread:t-bot", dragTop, 28, 32), {
+      kind: "thread",
+      targetId: "t-bot",
+      side: "after",
+      containerKey: "p1",
+      lineRowKey: "thread:t-bot",
       lineEdge: "after",
       isSectionEdge: false,
     });
@@ -332,15 +381,15 @@ describe("sidebarDrag", () => {
     // Hovering own children while dragging t-parent is a no-op
     assert.equal(resolveSidebarDrop(index, "thread:t-c1", dragParent, 10, 42), null);
 
-    // Hovering "more:p2" while dragging p2-t0 targets after p2-t9 (last visible item)
+    // Hovering "more:p2" while dragging p2-t0 targets after p2-t9 (canonicalized onto more:p2's top seam)
     const dragP2First = { kind: "thread" as const, threadId: "p2-t0", containerKey: "p2" };
     assert.deepEqual(resolveSidebarDrop(index, "more:p2", dragP2First, 12, 32), {
       kind: "thread",
       targetId: "p2-t9",
       side: "after",
       containerKey: "p2",
-      lineRowKey: "thread:p2-t9",
-      lineEdge: "after",
+      lineRowKey: "more:p2",
+      lineEdge: "before",
       isSectionEdge: false,
     });
   });

@@ -150,11 +150,11 @@ interface StreamCaches {
 /** A missing capability invalidates the corresponding previous subscription, including after reconnect. */
 export function clearUnavailable(caches: StreamCaches, streams?: HostCapabilities["streams"]) {
   if (!streams?.providers) caches.providers(null);
-  if (!streams?.live) caches.live.reset({ sessions: [], items: [] });
   if (!streams?.orchestration) {
     caches.local.clear();
     caches.orchestration.clear();
   }
+  if (!streams?.live) caches.live.reset({ sessions: [], items: [] });
 }
 
 export function invalidateSession(code: number, caches: StreamCaches): boolean {

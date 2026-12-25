@@ -13,13 +13,12 @@ import {
   PICKED_MODEL_PATTERN,
   type ProviderId,
   SKILL_DESCRIPTION_MAX_LENGTH,
-  threadReference,
   validateMessageSkillMentions,
 } from "@suco/protocol/client";
 import { fuzzyFilter, fuzzyScore } from "@suco/shared";
 import type { FavoriteModel } from "./favoriteModels.ts";
 import { tr } from "./i18n.ts";
-import { withoutProvider } from "./mentions.ts";
+import { sessionSpans, withoutProvider } from "./mentions.ts";
 
 /**
  * An inline tag in the composer: a provider command, a skill, a file, a model named for delegation (`@model`), or
@@ -738,24 +737,11 @@ export function messageHoles(
   skills?: readonly MessageSkillMention[],
 ): Holes {
   type Found = { start: number; end: number; tag: ComposerTag };
-  const threads: Found[] = [];
-  for (const threadId of new Set(references)) {
-    const marker = threadReference(threadId);
-    const title = threadTitle(threadId);
-    for (let at = message.indexOf(marker); at !== -1; at = message.indexOf(marker, at + marker.length)) {
-      const before = message.slice(0, at);
-      const open =
-        title !== undefined && before.endsWith(`@「${title}」`) ? at - title.length - 3 : before.lastIndexOf("@「");
-      if (open === -1 || !before.endsWith("」") || at - open < 3 || before.slice(open).includes("\n")) continue;
-      const end = at + marker.length;
-      const label = message.slice(open + 2, at - 1);
-      threads.push({
-        start: open,
-        end,
-        tag: { kind: "thread", text: message.slice(open, end), label, detail: "", threadId },
-      });
-    }
-  }
+  const threads: Found[] = sessionSpans(message, references, threadTitle).map(({ start, end, label, id }) => ({
+    start,
+    end,
+    tag: { kind: "thread", text: message.slice(start, end), label, detail: "", threadId: id },
+  }));
   const overlapsThreads = (start: number, end: number) => threads.some((t) => start < t.end && t.start < end);
   const models: Found[] = [];
   for (const m of message.matchAll(PICKED_MODEL_PATTERN)) {

@@ -38,6 +38,7 @@ import {
 import { WorkbenchPanel } from "../features/workbench/WorkbenchPanel.tsx";
 import { visibleConversation } from "../stores/workbenchState.ts";
 import { MAIN_MIN } from "../stores/workbenchLayout.ts";
+import { watchLocalServices } from "../features/localServices/data.ts";
 import { watchWorkbench } from "../features/side/side.ts";
 import { activePane, bindPaneKeys, dispatchPaneKey } from "../features/session/panes.ts";
 import { QuotaButton, quotaOpen } from "../features/quota/QuotaButton.tsx";
@@ -154,6 +155,7 @@ export function AppShell() {
   // Esc, the permission key and find go to the conversation with the focus (the main one or the side panel's).
   bindPaneKeys();
   watchWorkbench();
+  watchLocalServices(() => [currentThread()?.id, visibleConversation()?.threadId, overviewPinnedThreadId()]);
   // Single app-wide listener for MCP OAuth completion: avoids duplicate toasts when docked and floating overviews
   // coexist, and still notifies if the user closes the floating overview while signing in from the browser.
   cleanup(

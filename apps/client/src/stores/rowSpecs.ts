@@ -7,6 +7,7 @@ import {
   type ModelSelection,
   type PrecompiledUiEntry,
   resourceName,
+  displayReferences,
   shownText,
   type Turn,
   type TurnChecklist,
@@ -199,31 +200,19 @@ function isPartialClosingFenceLine(line: string, fenceChar: "`" | "~", fenceLen:
   return m !== null && m[1]![0] === fenceChar && m[1]!.length < fenceLen;
 }
 
-function openerMarkerOf(seg: Extract<MarkdownFenceSegment, { kind: "fence" }>): {
-  fenceChar: "`" | "~";
-  fenceLen: number;
-} {
-  const first = seg.rawLines[0] ?? "```";
-  const m = /(`{3,}|~{3,})/.exec(first);
-  if (!m) return { fenceChar: "`", fenceLen: 3 };
-  return { fenceChar: m[1]![0] as "`" | "~", fenceLen: m[1]!.length };
-}
+type MarkdownFence = Extract<MarkdownFenceSegment, { kind: "fence" }>;
 
 /**
  * Matches an unclosed trailing fence's body against NSH's streaming `node.text` / `block.code`, tolerating
  * NSH's single trailing-newline strip as well as partial closing backtick/tilde tails (`0`, `1`, or `2` chars)
  * that NSH auto-closes during streaming (M4 / M2-R2).
  */
-export function matchesStreamingFenceBody(
-  seg: Extract<MarkdownFenceSegment, { kind: "fence" }>,
-  code: string,
-): boolean {
+export function matchesStreamingFenceBody(seg: MarkdownFence, code: string): boolean {
   const normalizedTarget = normalizeLineEndings(code);
   if (matchesBodyText(seg.body.join("\n"), normalizedTarget)) return true;
   if (seg.closed || seg.body.length === 0) return false;
-  const { fenceChar, fenceLen } = openerMarkerOf(seg);
   const lastLine = seg.body.at(-1)!;
-  if (!isPartialClosingFenceLine(lastLine, fenceChar, fenceLen)) return false;
+  if (!isPartialClosingFenceLine(lastLine, seg.fenceChar, seg.fenceLen)) return false;
   return matchesBodyText(seg.body.slice(0, -1).join("\n"), normalizedTarget);
 }
 
@@ -239,71 +228,79 @@ export function countUiFences(text: string, language: string = UI_BLOCK_FENCE_LA
   return count;
 }
 
-/**
- * Returns `true` when the fence at `occurrenceIndex` (or matching `code`) is a still-unclosed fenced block of
- * `language` at the end of a streaming Markdown message (M4). Handles partial closing backticks (`0`/`1`/`2` trailing
- * backticks still count as unclosed) and disambiguates duplicate blocks by occurrence index.
- */
+export interface StreamingMarkdown {
+  readonly text: string;
+  /** Present when projection already needed a scan. Other languages are scanned on demand. */
+  readonly fences?: readonly MarkdownFence[];
+}
+
+function streamingFences(source: string | StreamingMarkdown): readonly MarkdownFence[] {
+  if (typeof source !== "string" && source.fences) return source.fences;
+  const text = typeof source === "string" ? source : source.text;
+  return scanMarkdownFences(text, { streaming: true }).filter((seg) => seg.kind === "fence");
+}
+
+/** Project the Markdown and the corresponding fence bodies together so TextView,
+ * occurrence claims and the live preview all see the same snapshot. */
+export function projectStreamingMarkdown(text: string): StreamingMarkdown {
+  if ((!text.includes("```") && !text.includes("~~~")) || !/suco-ui/i.test(text)) return { text };
+  const fences = streamingFences(text);
+  const tail = fences.at(-1);
+  if (!tail || tail.closed || tail.language?.toLowerCase() !== UI_BLOCK_FENCE_LANGUAGE) return { text, fences };
+
+  // NSH holds back an unterminated opening line as a partial language name.
+  // Keep its newline so TextView mounts the slot, leaving body updates to the Host.
+  return {
+    text: text.slice(0, tail.openerEnd),
+    fences: [...fences.slice(0, -1), { ...tail, rawLines: tail.rawLines.slice(0, 1), body: [] }],
+  };
+}
+
 export function isTrailingUnclosedFence(
-  sourceText: string | undefined,
+  source: string | StreamingMarkdown | undefined,
   language: string,
   code: string,
   occurrenceIndex?: number,
 ): boolean {
-  if (!sourceText) return false;
+  if (!source) return false;
+  const fences = streamingFences(source);
+  const last = fences.at(-1);
   const targetLang = language.toLowerCase();
-  if (!sourceText.toLowerCase().includes(targetLang)) return false;
-  const segments = scanMarkdownFences(sourceText);
-  const last = segments.at(-1);
-  if (!last || last.kind !== "fence" || last.closed) return false;
-  if (last.language?.toLowerCase() !== targetLang) return false;
+  if (!last || last.closed || last.language?.toLowerCase() !== targetLang) return false;
+  if (occurrenceIndex !== undefined) return last.occurrenceIndex === occurrenceIndex;
 
-  let targetFencesCount = 0;
-  let earlierMatchingClosed = false;
-  const normalizedTarget = normalizeLineEndings(code);
-
-  for (let i = 0; i < segments.length; i++) {
-    const seg = segments[i]!;
-    if (seg.kind !== "fence" || seg.language?.toLowerCase() !== targetLang) continue;
-    const isLast = i === segments.length - 1;
-    if (!isLast && seg.closed && matchesBodyText(seg.body.join("\n"), normalizedTarget)) {
-      earlierMatchingClosed = true;
-    }
-    targetFencesCount += 1;
-  }
-
-  const trailingOccurrenceIndex = targetFencesCount - 1;
-  if (occurrenceIndex !== undefined) {
-    return occurrenceIndex === trailingOccurrenceIndex;
-  }
-
-  if (!matchesStreamingFenceBody(last, code)) return false;
-  return !earlierMatchingClosed;
+  // Without an index, an earlier identical block makes this match ambiguous.
+  return (
+    matchesStreamingFenceBody(last, code) &&
+    !fences.some(
+      (seg) => seg.closed && seg.language?.toLowerCase() === targetLang && matchesStreamingFenceBody(seg, code),
+    )
+  );
 }
 
-/**
- * Returns `true` when `code` still matches the `occurrenceIndex`-th fenced block of `language` in `sourceText`.
- * Used by `UiFenceBlock` to suppress stale streaming-mounted snapshots for 1 microtask while `<TextView>`
- * replaces an unclosed partial fence with its newly closed body (eliminating spurious `invalid_json` warnings).
- */
 export function matchesFenceOccurrence(
-  sourceText: string | undefined,
+  source: string | StreamingMarkdown | undefined,
   language: string,
   code: string,
   occurrenceIndex: number,
 ): boolean {
-  if (!sourceText || !Number.isInteger(occurrenceIndex) || occurrenceIndex < 0) return false;
+  if (!source || !Number.isInteger(occurrenceIndex) || occurrenceIndex < 0) return false;
   const targetLang = language.toLowerCase();
-  if (!sourceText.toLowerCase().includes(targetLang)) return false;
-  let idx = 0;
-  for (const seg of scanMarkdownFences(sourceText)) {
-    if (seg.kind !== "fence" || seg.language?.toLowerCase() !== targetLang) continue;
-    if (idx === occurrenceIndex) {
-      return matchesStreamingFenceBody(seg, code);
-    }
-    idx += 1;
-  }
-  return false;
+  const fence = streamingFences(source).find(
+    (seg) => seg.occurrenceIndex === occurrenceIndex && seg.language?.toLowerCase() === targetLang,
+  );
+  return !!fence && matchesStreamingFenceBody(fence, code);
+}
+
+/** A displaced claim may briefly outlive its TextView block on takeover. */
+export function streamingFenceState(
+  source: StreamingMarkdown,
+  { language, code, occurrenceIndex }: { language: string; code: string; occurrenceIndex: number },
+): "open" | "closed" | "stale" {
+  if (isTrailingUnclosedFence(source, language, code, occurrenceIndex >= 0 ? occurrenceIndex : undefined))
+    return "open";
+  if (occurrenceIndex >= 0 && !matchesFenceOccurrence(source, language, code, occurrenceIndex)) return "stale";
+  return "closed";
 }
 
 /**
@@ -329,7 +326,7 @@ export interface StreamingFenceClaim {
 }
 
 export interface StreamingFenceIndexTracker {
-  claim(sourceText: string, language: string, code: string): StreamingFenceClaim;
+  claim(source: string | StreamingMarkdown, language: string, code: string): StreamingFenceClaim;
   clear(): void;
 }
 
@@ -373,13 +370,11 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
   const claimsByLang = new Map<string, Map<number, Map<symbol, StreamingFenceClaimEntry>>>();
 
   return {
-    claim(sourceText, language, code) {
+    claim(source, language, code) {
       const langKey = language.toLowerCase();
-      const matchingFences = scanMarkdownFences(sourceText).filter(
-        (seg): seg is Extract<MarkdownFenceSegment, { kind: "fence" }> =>
-          seg.kind === "fence" && seg.language?.toLowerCase() === langKey,
-      );
-      if (matchingFences.length === 0) {
+      const sourceLength = typeof source === "string" ? source.length : source.text.length;
+      const fences = streamingFences(source);
+      if (fences.length === 0) {
         return INACTIVE_STREAMING_FENCE_CLAIM;
       }
 
@@ -389,20 +384,22 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
         claimsByLang.set(langKey, claims);
       }
 
-      // 1. Stale unclosed-slot takeover FIRST: if fence `i` matches `code` and every existing claim on slot `i`
-      // was unclosed in a strictly shorter snapshot whose old body no longer matches fence `i`, synchronously revoke
-      // the displaced claim(s) and hand slot `i` to the new claim so at most one active claim owns slot `i`.
-      let chosen = -1;
+      // Prefer replacing a stale open block over claiming a free slot with identical code.
+      // A claim is stale only if the source grew and its old body no longer matches.
+      let chosen: MarkdownFence | undefined;
       let displaced: StreamingFenceClaimEntry[] | null = null;
-      for (let i = 0; i < matchingFences.length; i++) {
-        const existing = claims.get(i);
-        if (!existing || existing.size === 0) continue;
-        const seg = matchingFences[i]!;
-        if (!matchesStreamingFenceBody(seg, code)) continue;
+      for (const seg of fences) {
+        if (seg.language?.toLowerCase() !== langKey || !matchesStreamingFenceBody(seg, code)) continue;
+        const existing = claims.get(seg.occurrenceIndex);
+        if (!existing || existing.size === 0) {
+          // Keep the first free match unless a mounted slot needs to be replaced.
+          chosen ??= seg;
+          continue;
+        }
         let allStale = true;
         for (const entry of existing.values()) {
           if (
-            sourceText.length <= entry.sourceLength ||
+            sourceLength <= entry.sourceLength ||
             !entry.wasUnclosed ||
             matchesStreamingFenceBody(seg, entry.normalizedCode)
           ) {
@@ -411,23 +408,13 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
           }
         }
         if (allStale) {
-          chosen = i;
+          chosen = seg;
           displaced = Array.from(existing.values());
           break;
         }
       }
 
-      // 2. Otherwise assign the first unclaimed fence matching `code` (handles sequential mount & duplicate blocks).
-      if (chosen < 0) {
-        for (let i = 0; i < matchingFences.length; i++) {
-          if ((claims.get(i)?.size ?? 0) === 0 && matchesStreamingFenceBody(matchingFences[i]!, code)) {
-            chosen = i;
-            break;
-          }
-        }
-      }
-
-      if (chosen < 0) {
+      if (!chosen) {
         return INACTIVE_STREAMING_FENCE_CLAIM;
       }
 
@@ -435,15 +422,16 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
       const entry: StreamingFenceClaimEntry = {
         token,
         normalizedCode: normalizeLineEndings(code),
-        wasUnclosed: !matchingFences[chosen]!.closed,
-        sourceLength: sourceText.length,
+        wasUnclosed: !chosen.closed,
+        sourceLength,
         active: true,
         revokeListeners: new Set(),
       };
-      let map = claims.get(chosen);
+      const claimedIndex = chosen.occurrenceIndex;
+      let map = claims.get(claimedIndex);
       if (!map || displaced !== null) {
         map = new Map();
-        claims.set(chosen, map);
+        claims.set(claimedIndex, map);
       }
       map.set(token, entry);
 
@@ -454,7 +442,6 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
         }
       }
 
-      const claimedIndex = chosen;
       const claimedMap = claims;
       return {
         index: claimedIndex,
@@ -640,6 +627,7 @@ export type CellKind =
   | "thinking"
   | "queued"
   | "queueHeld"
+  | "activity"
   | "tools"
   | "delegations"
   | "episode"
@@ -682,7 +670,7 @@ export const ROW_SPECS = {
       }
       if (item.kind === "user_message") {
         return [
-          foldUserCodeFences(shownText(item.text, item.references), item.id, visibility),
+          foldUserCodeFences(shownText(item.text, displayReferences(item)), item.id, visibility),
           ...item.resources.map(resourceName),
         ].join(" ");
       }
@@ -779,6 +767,13 @@ export const ROW_SPECS = {
     cellKind: () => "queueHeld",
     containsKey: (row, key) => row.key === key,
     searchableText: () => "",
+  },
+  activity: {
+    kind: "activity",
+    cellKind: () => "activity",
+    containsKey: (row, key) => row.innerKeys.includes(key),
+    searchableText: (row) =>
+      [[row.title, row.count].filter(Boolean).join(" "), ...row.recent.map((s) => s.label)].join("\n"),
   },
   tools: {
     kind: "tools",
@@ -878,6 +873,8 @@ export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Tur
       return row.item.ordinal;
     case "request":
       return row.request.ordinal;
+    case "activity":
+      return row.ordinal;
     case "tools": {
       let max: number | undefined;
       for (const r of row.rows) {

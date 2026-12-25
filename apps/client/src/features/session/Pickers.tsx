@@ -21,6 +21,7 @@ import {
 import { Button, Slider } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
+  SelectablePermissionMode,
   type EffectiveDefaultEffortSource,
   type Effort,
   type ModelInfo,
@@ -139,7 +140,7 @@ export const PERMISSION_LABELS: Record<PermissionMode, string> = {
     return t("picker.permission.full");
   },
 };
-export const PERMISSION_ORDER: readonly PermissionMode[] = ["plan", "ask", "auto", "review", "full"];
+export const PERMISSION_ORDER: readonly PermissionMode[] = SelectablePermissionMode.options;
 
 function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | undefined {
   if (!liveOnly) {

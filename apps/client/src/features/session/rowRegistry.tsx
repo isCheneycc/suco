@@ -17,6 +17,7 @@ import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegation
 import { AssistantRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
+import { ActivityRow } from "./ActivityRow.tsx";
 import { ToolGroup } from "./ToolGroup.tsx";
 
 export interface RowRenderContext {
@@ -344,6 +345,10 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
   queueHeld: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "queueHeld"));
     return <QueueHeld threadId={r().threadId} held={r().held} />;
+  },
+  activity: (ctx) => {
+    const r = keepWhile(ctx.row, (value) => rowOf(value, "activity"));
+    return <ActivityRow threadId={ctx.threadId()} row={r()} />;
   },
   tools: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "tools"));

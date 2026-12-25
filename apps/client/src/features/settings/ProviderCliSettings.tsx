@@ -20,7 +20,7 @@ import {
 import { showToast } from "../../stores/toast.ts";
 import { saveSettings, updateSettings } from "./actions.ts";
 import {
-  cancelling,
+  canCancelRuntime,
   clearRuntimeNotice,
   downloadPercent,
   progressText,
@@ -78,7 +78,6 @@ export function ProviderStatusAction(props: RowProps) {
 
 function OperationProgress(props: { snapshot: ProviderSnapshot }) {
   const provider = () => props.snapshot.provider;
-  const phase = () => props.snapshot.runtime?.progress?.phase;
   const percent = () => downloadPercent(provider());
   return (
     <View class={`min-h-10 flex-row items-center gap-2.5 ${RADIUS.lg} bg-primary/10 px-3 py-2`}>
@@ -96,7 +95,7 @@ function OperationProgress(props: { snapshot: ProviderSnapshot }) {
           />
         </If>
       </View>
-      <If when={phase() !== "switch" && phase() !== "refresh" && !cancelling(provider())}>
+      <If when={canCancelRuntime(props.snapshot)}>
         <Button
           size="sm"
           variant="ghost"
@@ -310,23 +309,33 @@ export function ProviderUpdateRow(
                     <Button
                       size="sm"
                       variant="secondary"
-                      label={t("common.retry")}
+                      label={t(failure().retry === "refresh" ? "settings.providers.recheck" : "common.retry")}
                       disabled={locked()}
                       onPress={() => {
                         const retry = failure().retry;
                         if (retry === "refresh") void props.refresh();
-                        else void runRuntime(id(), retry);
+                        else
+                          void runRuntime(
+                            id(),
+                            retry,
+                            retry === "update" ? props.snapshot.runtime?.externalUpdate?.targetId : undefined,
+                          );
                       }}
                     />
                   )}
                 </If>
-                <If when={!notice() && props.snapshot.runtime?.source === "managed"}>
+                <If
+                  when={
+                    !notice() &&
+                    (props.snapshot.runtime?.source === "managed" || !!props.snapshot.runtime?.externalUpdate)
+                  }
+                >
                   <Button
                     size="sm"
                     variant="secondary"
                     label={t("runtime.update")}
                     disabled={locked()}
-                    onPress={() => void runRuntime(id(), "update")}
+                    onPress={() => void runRuntime(id(), "update", props.snapshot.runtime?.externalUpdate?.targetId)}
                   />
                 </If>
               </View>
@@ -491,6 +500,23 @@ export function ProviderCliSettings(
                         label={t("settings.providers.editPath")}
                         disabled={locked()}
                         onPress={() => edit(savedPath())}
+                      />
+                    </If>
+                    <If
+                      when={
+                        runtime().externalUpdate?.mode === "checkAndUpdate" &&
+                        !providerUpdateBanner(props.snapshot) &&
+                        !runtimeNotice(id())
+                      }
+                    >
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label={t("runtime.checkAndUpdate")}
+                        disabled={locked()}
+                        onPress={() =>
+                          void runRuntime(id(), "update", props.snapshot.runtime?.externalUpdate?.targetId)
+                        }
                       />
                     </If>
                     <If when={source() === "managed" && direction()}>

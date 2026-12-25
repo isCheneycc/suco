@@ -175,7 +175,15 @@ test("renegotiating optional streams clears just disabled caches, revocation dro
     ["rollback", "private preview"],
     ["changes", "private changes"],
   ]);
-  local.onClear(() => previews.clear());
+  local.onClear(() => {
+    previews.clear();
+    cleared.push("local");
+  });
+  const baseClear = orchestration.clear.bind(orchestration);
+  orchestration.clear = () => {
+    cleared.push("orchestration");
+    baseClear();
+  };
   const caches = {
     local,
     orchestration,
@@ -197,7 +205,8 @@ test("renegotiating optional streams clears just disabled caches, revocation dro
   assert.equal(invalidateSession(1006, caches), false);
   assert.equal(orchestration.cursor(), "cursor");
   assert.equal(invalidateSession(CloseCode.sessionRevoked, caches), true);
-  assert.deepEqual(cleared, ["providers", "live", "providers", "live"]);
+  // Device/session revocation clears local + orchestration caches before resetting live sessions.
+  assert.deepEqual(cleared, ["providers", "live", "providers", "local", "orchestration", "live"]);
   assert.equal(orchestration.cursor(), null);
   assert.equal(valid(), false);
   if (valid()) previews.set("image", "late response");

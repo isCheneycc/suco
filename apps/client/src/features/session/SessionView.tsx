@@ -4,7 +4,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
 import { Button as BaseButton } from "nsh/base";
-import { Icon, IconButton, TooltipText } from "../../components/index.ts";
+import { Icon, IconButton } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
 import { openThread } from "../../stores/ui.ts";
 import { canPromoteThread, PromoteToggle } from "../threads/PromoteToggle.tsx";
@@ -14,7 +14,7 @@ import { t } from "../../platform/i18n.ts";
 import { ConflictDot } from "../changes/ConflictNotice.tsx";
 import { floatingOverviewThreadId } from "../../stores/workbenchLayout.ts";
 import { PendingRequests, QuickOpen } from "../workbench/WorkbenchTools.tsx";
-import { shownTab, visibleConversation, workbench } from "../../stores/workbenchState.ts";
+import { shownTab, visibleConversation } from "../../stores/workbenchState.ts";
 import { withShortcut } from "../../platform/shortcuts.ts";
 import {
   dockedOverviewOnly,
@@ -77,21 +77,14 @@ export function SessionTools(props: { thread: Thread }) {
         />
       </View>
       <If when={panel().restore}>
-        <BaseButton
-          accessibilityLabel={t("sessionView.expandRightPanel")}
-          tooltip={
-            <TooltipText
-              text={withShortcut(t("sessionView.expandRightPanel"), "rightPanel")}
-              placement="bottom"
-              align="end"
-            />
-          }
+        <IconButton
+          icon="rightPanel"
+          label={t("sessionView.expandRightPanel")}
+          tooltip={withShortcut(t("sessionView.expandRightPanel"), "rightPanel")}
+          tooltipPlacement="bottom"
+          tooltipAlign="end"
           onPress={toggleRightPanel}
-          class="h-7 flex-row items-center gap-1 rounded-md corner-squircle px-1.5 hover:bg-accent"
-        >
-          <Icon name="rightPanel" size={16} class="text-muted-foreground" />
-          <Text class={uiText(12)}>{workbench()?.tabs.length}</Text>
-        </BaseButton>
+        />
       </If>
     </View>
   );

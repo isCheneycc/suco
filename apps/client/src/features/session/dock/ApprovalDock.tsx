@@ -23,6 +23,7 @@ import { modelDisplayName } from "../../../stores/modelNames.ts";
 import {
   delegationApprovalTitle,
   type DockAction,
+  type PromptCollapsedSummary,
   promptCollapsedSummary,
   questionBodyMaxHeight,
 } from "../../../stores/promptDock.ts";
@@ -137,7 +138,8 @@ export function PromptHeaderControls(props: { queueNav?: PromptQueueNav; busy: b
 
 /** High-visibility attached top cap shown when the user temporarily collapses a Layer 4 dock card. */
 export function CollapsedPromptBar(props: {
-  record: RuntimeRequestRecord;
+  record?: RuntimeRequestRecord;
+  summary?: PromptCollapsedSummary;
   questionStepIndex?: number;
   extraMeta?: string | null;
   source?: () => Task | undefined;
@@ -145,7 +147,7 @@ export function CollapsedPromptBar(props: {
   busy: boolean;
   onExpand: () => void;
 }) {
-  const summary = () => promptCollapsedSummary(props.record, props.questionStepIndex ?? 0);
+  const summary = () => props.summary ?? promptCollapsedSummary(props.record!, props.questionStepIndex ?? 0);
   const tone = () => COLLAPSED_TONE[summary().tone];
   const queueText = () =>
     props.queueNav && props.queueNav.total() > 1 ? `${props.queueNav.current()}/${props.queueNav.total()}` : null;
@@ -406,7 +408,13 @@ export function ToolApprovalDock(props: ApprovalDockProps<ToolApprovalRequest>) 
   const tool = () => props.request.tool;
   const meta = () => {
     const current = tool();
-    return current.kind === "mcp" ? current.server : threadProjectName(props.record.threadId);
+    const origin = current.kind === "mcp" ? current.server : threadProjectName(props.record.threadId);
+    const mode = props.request.effectivePermissionMode;
+    if (mode === undefined) return origin;
+    const permission = t("dock.permissionAtRequest", {
+      mode: mode === null ? t("dock.unknownPermission") : PERMISSION_LABELS[mode],
+    });
+    return origin ? permission + " · " + origin : permission;
   };
   const fileChanges = () => {
     const current = tool();
@@ -697,6 +705,20 @@ function DelegationTerms(props: { request: DelegationApprovalRequest }) {
           <Text class={`${uiText(11.5, 500)} text-warning`}>{PERMISSION_LABELS[props.request.permissionMode]}</Text>
         </If>
       </View>
+      <If when={props.request.inputResources?.length ? props.request.inputResources : undefined}>
+        {(files) => (
+          <View selectable class="gap-0.5">
+            <Text class={`${uiText(11.5, 500)} text-muted-foreground`}>
+              {t("dock.delegatedInputs", { count: files().length })}
+            </Text>
+            <Text class={`${uiText(11.5)} text-foreground`}>
+              {files()
+                .map((file, index) => `${index + 1}. ${file.name}  ·  ${file.size} B`)
+                .join("\n")}
+            </Text>
+          </View>
+        )}
+      </If>
     </View>
   );
 }

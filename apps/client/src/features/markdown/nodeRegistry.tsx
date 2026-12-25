@@ -20,9 +20,12 @@ import {
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
+  LOCAL_PORT_NODE,
   WEB_ICON_NODE,
 } from "../../stores/fileLinks.ts";
-import { providers } from "../../stores/host.ts";
+import { Button as BaseButton } from "nsh/base";
+import { openThread } from "../../stores/ui.ts";
+import { orchestration, providers } from "../../stores/host.ts";
 import { commandIn, SKILL_NODE, withoutProvider } from "../../stores/mentions.ts";
 import { providerAccent, providerDisplayName } from "../../stores/providerMeta.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -30,6 +33,7 @@ import type { UiBlockActionPort } from "../../stores/uiActions.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { openInlineFileContextMenu } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
+import { LocalPortLink } from "../localServices/LocalPortLink.tsx";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 
@@ -53,20 +57,22 @@ export interface MarkdownNodeContext {
   /** Compact inline styling used inside user message bubbles. */
   readonly inBubble?: boolean;
   /** Reactive width ceiling (pt) for inline `file-ref` / `asset-chip` attachments. */
-  readonly inlineMaxWidth?: () => number;
+  readonly inlineMaxWidth?: (ceiling?: number) => number;
   /** Reactive streaming state of the owning reply (M4). */
   readonly streaming?: () => boolean;
   /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, requiring anonymous read-only UI rendering (M3-R2). */
   readonly liveTruncated?: () => boolean;
-  /** Reactive full Markdown source of the owning reply (M4: detects trailing unclosed fences while streaming). */
+  /** Markdown as presented to TextView, including the stable opening line of a streaming UI fence. */
   readonly sourceText?: () => string;
+  /** Resolves a mounted block against the same scan used by TextView and occurrence claims. */
+  readonly streamingFenceState?: (block: MarkdownFenceBlockInput) => "open" | "closed" | "stale";
   /** Known plain provider slash/dollar commands for user-message highlighting. */
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
   /** True when rendering a recorded-only summary whose original workspace/worktree is unavailable (M2). */
   readonly recordedOnly?: () => boolean;
-  /** Reactive Host-precompiled UI entries for the owning message (omitted while streaming). */
+  /** Reactive Host-precompiled UI entries for the owning message, including live previews. */
   readonly precompiledUi?: () => readonly PrecompiledUiEntry[] | undefined;
   /** Reactive DIP port for Mode A Generative UI card submit buttons (omitted while streaming / read-only). */
   readonly uiActionPort?: () => UiBlockActionPort | undefined;
@@ -341,6 +347,17 @@ export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownN
 }
 
 // Built-in core custom node registrations (all read live accessors so `<TextView>` reuse never leaks stale context).
+registerMarkdownCustomNode(LOCAL_PORT_NODE, (node, ctx) => (
+  <LocalPortLink
+    label={node.text ?? ""}
+    url={node.attributes?.rawUrl ?? ""}
+    port={Number(node.attributes?.port)}
+    threadId={ctx.threadId()}
+    maxWidth={ctx.inlineMaxWidth?.(420) ?? INLINE_REF_MAX_WIDTH}
+    open={ctx.external}
+  />
+));
+
 registerMarkdownCustomNode(WEB_ICON_NODE, () => (
   <View class="pointer-events-none pr-[3px]" style={{ verticalAlign: "middle", translate: [0, -1.5] }} copyText="">
     <Icon name="globe" size={replyStyle().size >= 16 ? 16 : 14} class="text-link" />
@@ -387,6 +404,24 @@ registerMarkdownCustomNode(ASSET_CHIP_NODE, (node, ctx) => {
       context={getContext()}
       external={openExternal}
     />
+  );
+});
+
+registerMarkdownCustomNode("session-link", (node) => {
+  const id = node.attributes?.id ?? "";
+  const target = () => orchestration().threads.get(id);
+  return (
+    <BaseButton
+      disabled={!target()}
+      tooltip={<TooltipText text={[target()?.title, id].filter(Boolean).join("\n")} />}
+      onPress={() => openThread(id)}
+      class="flex-row items-center gap-1 rounded px-1 bg-primary/10 hover:bg-primary/20"
+    >
+      <Icon name="sessionLink" size={12} class="text-primary" />
+      <Text copyText={node.text} class="text-primary">
+        {node.attributes?.label}
+      </Text>
+    </BaseButton>
   );
 });
 

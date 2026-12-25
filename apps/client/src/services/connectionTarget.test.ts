@@ -18,7 +18,7 @@ const other = "51a87d63-8a5b-4353-8532-5e6aebfdf6e3";
 const welcome = Welcome.parse({
   ...ready,
   type: "welcome",
-  protocolVersion: 46,
+  protocolVersion: 49,
   hostPid: ready.pid,
   capabilities: {
     mode: "hosted",
@@ -204,7 +204,7 @@ test("a v45 Host is rejected before the v46 credential exchange", async () => {
     "host_too_old",
   );
   assert.equal(
-    await binding.checkLaunch({ ...ready, minProtocolVersion: 47, maxProtocolVersion: 47 }, ready.pid),
+    await binding.checkLaunch({ ...ready, minProtocolVersion: 50, maxProtocolVersion: 50 }, ready.pid),
     "client_too_old",
   );
 });

@@ -18,8 +18,18 @@ export interface MentionableProvider {
   readonly models: readonly ModelInfo[];
 }
 
+export interface InsertInComposerOptions {
+  /** Whether to focus the mounted composer at the end after inserting (defaults to `true`). */
+  readonly focus?: boolean;
+  /**
+   * When `true` (used by automatic draft recovery), wait for any in-flight ordinary submit
+   * preparation or send on the same thread to settle before appending.
+   */
+  readonly deferWhileSubmitting?: boolean;
+}
+
 export interface ComposerPort {
-  insertInComposer(threadId: string, text: string): void;
+  insertInComposer(threadId: string, text: string, options?: InsertInComposerOptions): void;
   focusComposer(threadId: string | null): void;
   insertModelTag(threadId: string | null, tag: ComposerTag): boolean;
   followUpWith(threadId: string, model: ModelSelection): void;
@@ -67,8 +77,8 @@ export function canNameModels(thread: Pick<Thread, "depth" | "origin"> | null): 
   return (thread?.depth ?? 0) < MAX_DELEGATION_DEPTH && thread?.origin !== "side";
 }
 
-export function insertInComposer(threadId: string, text: string): void {
-  activePort.insertInComposer(threadId, text);
+export function insertInComposer(threadId: string, text: string, options?: InsertInComposerOptions): void {
+  activePort.insertInComposer(threadId, text, options);
 }
 
 export function focusComposer(threadId: string | null): void {

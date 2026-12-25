@@ -63,13 +63,20 @@ export function progressText(provider: string) {
   const task = pending().get(provider);
   if (!task) return "";
   if (task.cancelling) return t("agySetup.cancelling");
-  const progress = providers()?.find((p) => p.provider === provider)?.runtime?.progress;
+  const runtime = providers()?.find((p) => p.provider === provider)?.runtime;
+  const progress = runtime?.progress;
+  if (task.action === "update" && runtime?.source !== "managed" && !progress) return t("runtime.updating");
   const percent = downloadPercent(provider);
   if (percent !== null) return t("runtime.percent", { percent });
   return t(`runtime.${progress?.phase ?? (task.action === "login" ? "login" : "check")}`);
 }
 
-export async function runRuntime(provider: string, action: Action) {
+export function canCancelRuntime(snapshot: ProviderSnapshot) {
+  const phase = snapshot.runtime?.progress?.phase;
+  return phase !== "switch" && phase !== "refresh" && !cancelling(snapshot.provider);
+}
+
+export async function runRuntime(provider: string, action: Action, targetId?: string) {
   const task = pending().get(provider);
   if (connection.status().phase !== "ready" || task?.cancelling || (action === "cancel" ? !task : !!task)) return;
   const before = providers()?.find((s) => s.provider === provider);
@@ -85,23 +92,35 @@ export async function runRuntime(provider: string, action: Action) {
     ),
   );
   try {
-    const result = await connection.request(methods[action], { provider, requestId: id }, { timeoutMs: 540000 });
-    if (pending().get(provider)?.id !== id || action === "cancel") return;
+    const params = { provider, requestId: id, ...(targetId ? { targetId } : {}) };
+    const result = await connection.request(methods[action], params, { timeoutMs: 540000 });
+    if (pending().get(provider)?.id !== id) return;
+    if (action === "cancel") {
+      if (result.outcome === "failed" && task) pending.set(new Map(pending()).set(provider, task));
+      return;
+    }
     clearRuntimeNotice(provider);
+    const unchanged =
+      action === "update" && result.currentVersion && result.currentVersion === result.previousVersion
+        ? t("runtime.unchanged", { name: result.snapshot.displayName, version: result.currentVersion })
+        : null;
     if (result.outcome !== "success") {
-      const text =
-        result.outcome === "failed"
-          ? t(action === "login" ? "agySetup.loginFailed" : "runtime.failed")
-          : t(`agySetup.${result.outcome}`);
       const status = result.snapshot.status;
+      let text: string;
+      if (result.outcome !== "failed") text = t(`agySetup.${result.outcome}`);
+      else if (status.state === "error") text = status.message;
+      else if (targetId) text = unchanged ?? t("runtime.unverified");
+      else text = t(action === "login" ? "agySetup.loginFailed" : "runtime.failed");
+      // Re-detect before retrying a potentially completed write.
       notices.set(
         new Map(notices()).set(provider, {
           action,
-          // A failed post-activation probe must not replay a rollback in the opposite direction.
-          recheck: result.outcome === "failed" && action !== "login",
-          text: result.outcome === "failed" && status.state === "error" ? status.message : text,
+          text,
+          recheck: !!targetId || (result.outcome === "failed" && action !== "login"),
         }),
       );
+    } else if (unchanged) {
+      showToast(unchanged);
     } else if (action !== "login")
       showToast(
         runtimeSuccessMessage(
@@ -118,6 +137,7 @@ export async function runRuntime(provider: string, action: Action) {
       new Map(notices()).set(provider, {
         action: action === "cancel" ? task!.action : action,
         text: describeFailure(error),
+        recheck: !!targetId,
       }),
     );
   } finally {
@@ -136,6 +156,7 @@ export const antigravitySetup = computed(() => {
   const provider = "antigravity";
   const snap = providers()?.find((p) => p.provider === provider);
   if (!snap || orchestration().settings.disabledProviders.includes(provider)) return null;
+  if (runtimeBusy(provider) && !canCancelRuntime(snap)) return null;
   const action = runtimeBusy(provider)
     ? "cancel"
     : snap.status.state === "not_installed" && snap.runtime?.managedSupported
