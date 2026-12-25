@@ -803,39 +803,39 @@ function isPropertyTruncatedOrUnclosed(propPath: readonly JsonPathSegment[], met
   return false;
 }
 
-interface FrontierBlockStatus {
-  readonly blocked: boolean;
-  readonly securityRevoke: boolean;
-}
-
-function checkFrontierNodeBlockedByMeta(nodePath: readonly JsonPathSegment[], meta: RepairMeta): FrontierBlockStatus {
-  // 1. Dangling fail-closed key dropped on this node (`visibleWhen`, `filterByState`).
-  if (meta.droppedDanglingKey !== null) {
+function frontierGuard(
+  raw: Record<string, unknown>,
+  nodePath: readonly JsonPathSegment[],
+  meta: RepairMeta,
+): "allow" | "hold" | "revoke" {
+  const pending = meta.droppedDanglingKey;
+  if (pending && pathsEqual(pending.containerPath, nodePath) && isFailClosedKeyName(pending.key, pending.unclosedKey)) {
+    // A text or button field can still be either variant or visibleWhen. Publish
+    // nothing new until it resolves. A definite guard prefix revokes immediately.
     if (
-      pathsEqual(meta.droppedDanglingKey.containerPath, nodePath) &&
-      isFailClosedKeyName(meta.droppedDanglingKey.key, meta.droppedDanglingKey.unclosedKey)
-    ) {
-      return { blocked: true, securityRevoke: true };
-    }
+      pending.unclosedKey &&
+      (raw.type === "text" || raw.type === "button") &&
+      "variant".startsWith(pending.key) &&
+      !Object.hasOwn(raw, "variant") &&
+      !Object.hasOwn(raw, "visibleWhen")
+    )
+      return "hold";
+    return "revoke";
   }
 
-  // 2. Any fail-closed nested object (`visibleWhen`, `filterByState`) still unclosed at EOF.
   for (const key of FAIL_CLOSED_NODE_KEYS) {
-    if (isPathUnclosed([...nodePath, key], meta)) {
-      return { blocked: true, securityRevoke: true };
-    }
+    if (isPathUnclosed([...nodePath, key], meta)) return "revoke";
   }
-
-  return { blocked: false, securityRevoke: false };
+  return "allow";
 }
 
-type CanvasPrimitiveBlockKind = "none" | "syntax" | "security_revoke";
+type CanvasPrimitiveBlock = "none" | "syntax" | "security_revoke" | { validate: Record<string, unknown> };
 
 function classifyCanvasPrimitiveBlock(
   primPath: readonly JsonPathSegment[],
   prim: unknown,
   meta: RepairMeta,
-): CanvasPrimitiveBlockKind {
+): CanvasPrimitiveBlock {
   if (!isPlainObject(prim)) return "syntax";
   if (hasForbiddenOwnKey(prim)) return "security_revoke";
   if (
@@ -852,11 +852,15 @@ function classifyCanvasPrimitiveBlock(
   if (keys.length > 0 && keys[keys.length - 1] === "visibleWhen" && hasFrontierUnclosedTemplate(prim.visibleWhen)) {
     return "security_revoke";
   }
-  if (
-    own(prim, "kind") === "path" &&
-    meta.truncatedStringPath !== null &&
-    pathsEqual(meta.truncatedStringPath, [...primPath, "d"])
-  ) {
+  // Never paint a color prefix (#019 in #019928). Visibility fields received
+  // before it in the same delta still apply to an already previewed primitive.
+  const truncated = meta.truncatedStringPath;
+  if (truncated && isPathPrefix(primPath, truncated)) {
+    const field = truncated[primPath.length];
+    if (field === "visibleWhen" || field === "opacity") return "security_revoke";
+    if (typeof field === "string" && (Object.hasOwn(prim, "visibleWhen") || Object.hasOwn(prim, "opacity"))) {
+      return { validate: omitKey(prim, field) };
+    }
     return "syntax";
   }
   return hasFrontierUnclosedTemplate(prim) ? "syntax" : "none";
@@ -864,6 +868,7 @@ function classifyCanvasPrimitiveBlock(
 
 interface FrontierGenerationContext {
   securityRevoke: boolean;
+  validateOnly?: true;
 }
 
 /**
@@ -882,11 +887,20 @@ function generateFrontierNodeVariants(
   const type = own(raw, "type");
   if (typeof type !== "string" || !NODE_TYPES.has(type)) return [];
 
-  const blockStatus = checkFrontierNodeBlockedByMeta(nodePath, meta);
-  if (blockStatus.blocked) {
-    if (blockStatus.securityRevoke) genCtx.securityRevoke = true;
+  const guard = frontierGuard(raw, nodePath, meta);
+  if (guard === "hold" && depth === 1) {
+    // Check the completed fields before retaining a previous preview. A bad style
+    // or action in the same chunk must still revoke it, even during disambiguation.
+    genCtx.validateOnly = true;
+    return [raw];
+  }
+  if (guard !== "allow") {
+    if (guard === "revoke") genCtx.securityRevoke = true;
     return [];
   }
+
+  // Edges and direction can follow the nodes. A partial graph would keep moving already visible nodes.
+  if (type === "flowchart" && isPathUnclosed(nodePath, meta)) return [];
 
   const keys = Object.keys(raw);
   if (keys.length === 0) return [];
@@ -894,12 +908,9 @@ function generateFrontierNodeVariants(
   const lastPropPath: readonly JsonPathSegment[] = [...nodePath, lastKey];
 
   // Fail closed when a visibility/filter guard at the frontier is incomplete or has an unclosed template.
-  if (FAIL_CLOSED_NODE_KEY_SET.has(lastKey)) {
-    if (hasFrontierUnclosedTemplate(raw[lastKey])) {
-      genCtx.securityRevoke = true;
-      return [];
-    }
-    return [raw];
+  if (FAIL_CLOSED_NODE_KEY_SET.has(lastKey) && hasFrontierUnclosedTemplate(raw[lastKey])) {
+    genCtx.securityRevoke = true;
+    return [];
   }
 
   const variants: Record<string, unknown>[] = [];
@@ -986,151 +997,50 @@ function generateFrontierNodeVariants(
     return variants;
   }
 
-  // 2. Collection leaf nodes: prune ONLY the single trailing array entry when incomplete.
-  if (type === "table") {
-    const columns = own(raw, "columns");
-    const rows = own(raw, "rows");
-    if (!Array.isArray(columns) || columns.length === 0 || !Array.isArray(rows)) return [];
-    if (lastKey === "rows" && rows.length > 0 && isPathUnclosed([...nodePath, "rows"], meta)) {
-      const lastRow = rows[rows.length - 1];
-      const rowLooksComplete =
-        Array.isArray(lastRow) && lastRow.length === columns.length && !hasFrontierUnclosedTemplate(lastRow);
-      if (rowLooksComplete) {
+  // A record can pass validation before its last field arrives (a task without its
+  // status, a table row with an empty last cell). Advance on record boundaries.
+  if (type === "table" || type === "taskList" || type === "choice" || type === "radioGroup" || type === "canvas") {
+    const key =
+      type === "table" ? "rows" : type === "taskList" ? "items" : type === "canvas" ? "primitives" : "options";
+    const records = own(raw, key);
+    if (lastKey === key && Array.isArray(records) && isPathUnclosed(lastPropPath, meta)) {
+      if (records.length === 0) return [];
+      const lastIdx = records.length - 1;
+      const record = records[lastIdx];
+      const recordPath = [...lastPropPath, lastIdx];
+      const pending = isPathUnclosed(recordPath, meta);
+      if (type === "canvas") {
+        const block = classifyCanvasPrimitiveBlock(recordPath, record, meta);
+        if (block === "security_revoke") genCtx.securityRevoke = true;
+        // A standalone canvas can preview its first drawable shape early: there
+        // is no shorter prefix to replace it with on a temporary syntax failure.
+        const standaloneFirst = depth === 1 && lastIdx === 0;
+        if (block === "none" && (!pending || standaloneFirst)) pushUnique(raw);
+        if (standaloneFirst && typeof block === "object") {
+          // A visible title alone cannot justify keeping the old shape on screen.
+          genCtx.validateOnly = true;
+          pushUnique({ ...omitKey(raw, "title"), primitives: [block.validate] });
+        }
+      } else if (!pending && !hasFrontierUnclosedTemplate(record)) {
         pushUnique(raw);
       }
-      if (rows.length > 1) {
-        pushUnique({ ...raw, rows: rows.slice(0, rows.length - 1) });
-      }
+      if (pending && lastIdx > 0) pushUnique({ ...raw, [key]: records.slice(0, lastIdx) });
       return variants;
     }
     if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
     return variants;
   }
 
-  if (type === "taskList") {
-    const items = own(raw, "items");
-    if (
-      lastKey === "items" &&
-      Array.isArray(items) &&
-      items.length > 0 &&
-      isPathUnclosed([...nodePath, "items"], meta)
-    ) {
-      if (!hasFrontierUnclosedTemplate(items[items.length - 1])) pushUnique(raw);
-      if (items.length > 1) pushUnique({ ...raw, items: items.slice(0, items.length - 1) });
-      return variants;
-    }
-    if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
-    return variants;
-  }
-
-  if (type === "choice" || type === "radioGroup") {
-    const options = own(raw, "options");
-    if (
-      lastKey === "options" &&
-      Array.isArray(options) &&
-      options.length > 0 &&
-      isPathUnclosed([...nodePath, "options"], meta)
-    ) {
-      if (!hasFrontierUnclosedTemplate(options[options.length - 1])) pushUnique(raw);
-      if (options.length > 1) pushUnique({ ...raw, options: options.slice(0, options.length - 1) });
-      return variants;
-    }
-    if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
-    return variants;
-  }
-
-  if (type === "canvas") {
-    const primitives = own(raw, "primitives");
-    if (
-      lastKey === "primitives" &&
-      Array.isArray(primitives) &&
-      primitives.length > 0 &&
-      isPathUnclosed([...nodePath, "primitives"], meta)
-    ) {
-      const lastIdx = primitives.length - 1;
-      const lastPrim = primitives[lastIdx];
-      const primPath: readonly JsonPathSegment[] = [...nodePath, "primitives", lastIdx];
-      const primBlock = classifyCanvasPrimitiveBlock(primPath, lastPrim, meta);
-      if (primBlock === "none") {
-        pushUnique(raw);
-      } else if (primBlock === "security_revoke") {
-        genCtx.securityRevoke = true;
-      }
-      if (primitives.length > 1) {
-        pushUnique({ ...raw, primitives: primitives.slice(0, lastIdx) });
-      }
-      return variants;
-    }
-    if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
-    return variants;
-  }
-
-  if (type === "flowchart") {
-    const nodes = own(raw, "nodes");
-    const edges = own(raw, "edges");
-    if (
-      lastKey === "edges" &&
-      Array.isArray(edges) &&
-      edges.length > 0 &&
-      isPathUnclosed([...nodePath, "edges"], meta)
-    ) {
-      if (!hasFrontierUnclosedTemplate(edges[edges.length - 1])) pushUnique(raw);
-      pushUnique({ ...raw, edges: edges.slice(0, edges.length - 1) });
-      return variants;
-    }
-    if (
-      lastKey === "nodes" &&
-      Array.isArray(nodes) &&
-      nodes.length > 0 &&
-      isPathUnclosed([...nodePath, "nodes"], meta)
-    ) {
-      if (!hasFrontierUnclosedTemplate(nodes[nodes.length - 1])) pushUnique(raw);
-      if (nodes.length > 1) pushUnique({ ...raw, nodes: nodes.slice(0, nodes.length - 1) });
-      return variants;
-    }
-    if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
-    return variants;
-  }
-
+  // Publish new leaf siblings atomically. A later field (e.g. the "v" of variant or visibleWhen)
+  // can otherwise retract a child that has just become renderable. Standalone text still streams.
+  if (depth > 1 && isPathUnclosed(nodePath, meta)) return [];
   if (type === "chart") {
-    const kind = own(raw, "kind");
-    if (kind === "sankey") {
-      const links = own(raw, "links");
-      if (
-        lastKey === "links" &&
-        Array.isArray(links) &&
-        links.length > 0 &&
-        isPathUnclosed([...nodePath, "links"], meta)
-      ) {
-        if (!hasFrontierUnclosedTemplate(links[links.length - 1])) pushUnique(raw);
-        if (links.length > 1) pushUnique({ ...raw, links: links.slice(0, links.length - 1) });
-        return variants;
-      }
-    } else if (kind === "treemap") {
-      const items = own(raw, "items");
-      if (
-        lastKey === "items" &&
-        Array.isArray(items) &&
-        items.length > 0 &&
-        isPathUnclosed([...nodePath, "items"], meta)
-      ) {
-        if (!hasFrontierUnclosedTemplate(items[items.length - 1])) pushUnique(raw);
-        if (items.length > 1) pushUnique({ ...raw, items: items.slice(0, items.length - 1) });
-        return variants;
-      }
-    } else if (kind !== "arc") {
-      const data = own(raw, "data");
-      if (lastKey === "data" && Array.isArray(data) && data.length > 0 && isPathUnclosed([...nodePath, "data"], meta)) {
-        if (!hasFrontierUnclosedTemplate(data[data.length - 1])) pushUnique(raw);
-        if (data.length > 1) pushUnique({ ...raw, data: data.slice(0, data.length - 1) });
-        return variants;
-      }
-    }
+    // A new sample can rescale every axis. Wait for the data array, not for the surrounding document.
+    if (Array.isArray(raw[lastKey]) && isPathUnclosed(lastPropPath, meta)) return [];
     if (!hasFrontierUnclosedTemplate(raw)) pushUnique(raw);
     return variants;
   }
 
-  // 3. Atomic leaf nodes (`text`, `metric`, `callout`, `badge`, `progress`, `divider`, `toggle`, `slider`, `button`, `fileRef`).
   if (type === "text") {
     const c = own(raw, "content") ?? own(raw, "text");
     if (!isNonEmptyString(c)) return [];
@@ -1224,9 +1134,8 @@ function addStyleTrimVariants(
   }
 }
 
-interface CandidateBuildResult {
+interface CandidateBuildResult extends Readonly<FrontierGenerationContext> {
   readonly candidates: readonly Record<string, unknown>[];
-  readonly securityRevoke: boolean;
 }
 
 function buildPartialDocCandidates(repairedObj: Record<string, unknown>, meta: RepairMeta): CandidateBuildResult {
@@ -1316,7 +1225,7 @@ function buildPartialDocCandidates(repairedObj: Record<string, unknown>, meta: R
     const roots = generateFrontierNodeVariants(docObj, docPrefix, 1, meta, genCtx);
     return {
       candidates: roots.map((r) => wrapCandidate(docObj, r)),
-      securityRevoke: genCtx.securityRevoke,
+      ...genCtx,
     };
   }
 
@@ -1333,7 +1242,7 @@ function buildPartialDocCandidates(repairedObj: Record<string, unknown>, meta: R
     for (const rootVariant of generateFrontierNodeVariants(rawRoot, rootPath, 1, meta, genCtx)) {
       candidates.push(wrapCandidate(docObj, rootVariant));
     }
-    return { candidates, securityRevoke: genCtx.securityRevoke };
+    return { candidates, ...genCtx };
   }
 
   // `root` was already closed and a trailing top-level key (`fallbackText` / `computed` / `initialState`) is streaming.
@@ -1432,9 +1341,9 @@ export function compilePartialUiBlock(partialRaw: string): UiPartialBlockCompile
     return { ok: false, incomplete: true, revokePrevious: true };
   }
 
-  const { candidates, securityRevoke } = buildPartialDocCandidates(repaired.value, repaired.meta);
+  const { candidates, securityRevoke, validateOnly } = buildPartialDocCandidates(repaired.value, repaired.meta);
   const limit = Math.min(candidates.length, MAX_PARTIAL_COMPILE_ATTEMPTS);
-  let shouldRevoke = securityRevoke;
+  let shouldRevoke = securityRevoke || validateOnly === true;
 
   for (let i = 0; i < limit; i++) {
     const compiled = compileUiBlock(candidates[i]!);
@@ -1449,6 +1358,7 @@ export function compilePartialUiBlock(partialRaw: string): UiPartialBlockCompile
       shouldRevoke = true;
       continue;
     }
+    if (validateOnly) return { ok: false, incomplete: true };
     return {
       ok: true,
       doc: compiled.doc,
@@ -1480,11 +1390,10 @@ export function precompileStreamingAssistantUiBlocks(
   if (!/suco-ui/i.test(text)) return [];
 
   const entries: PrecompiledUiBlockEntry[] = [];
-  let fenceIndex = 0;
-
-  for (const seg of scanMarkdownFences(text)) {
+  for (const seg of scanMarkdownFences(text, { streaming: true })) {
     if (seg.kind !== "fence") continue;
     if (seg.language?.toLowerCase() !== UI_FENCE_LANGUAGE) continue;
+    const fenceIndex = seg.occurrenceIndex;
     if (fenceIndex >= UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE) break;
 
     const bodyText = seg.body.join("\n");
@@ -1534,8 +1443,6 @@ export function precompileStreamingAssistantUiBlocks(
         }
       }
     }
-
-    fenceIndex += 1;
   }
 
   return entries;

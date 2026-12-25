@@ -81,6 +81,9 @@ describe("Generative UI prompt & reference documentation", () => {
     );
     assert.match(text, /first-class communication medium alongside Markdown/i);
     assert.match(text, /cognitive effort/i);
+    assert.match(text, /Markdown[^.]*simple numbered steps/i);
+    assert.match(text, /prefer[^.]*`flowchart`[^.]*branches[^.]*merging paths/i);
+    assert.match(text, /ASCII[^.]*Unicode[^.]*only on request/i);
     assert.match(text, /publish_artifact/);
     assert.match(text, /```suco-ui/);
     assert.match(text, /fallbackText/);

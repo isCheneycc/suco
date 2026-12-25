@@ -173,6 +173,73 @@ describe("uiFlowchartLayout", () => {
     assert.ok(skipLayout.edges[2]!.labelPoint !== undefined);
   });
 
+  test("a shared exit leaves the exclusive continuation straight in both directions and either input order", () => {
+    const nodes = [
+      makeNode("check", "condition", { shape: "diamond" }),
+      makeNode("write", "next step"),
+      makeNode("exit", "common", { shape: "pill" }),
+      makeNode("end", "other", { tone: "error" }),
+    ];
+    const edges = [
+      { from: "check", to: "exit", label: "skip" },
+      { from: "check", to: "write" },
+      { from: "write", to: "exit", label: "stop" },
+      { from: "write", to: "end" },
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const cross = dir === "TB" ? "x" : "y";
+      const along = dir === "TB" ? "y" : "x";
+      for (const order of [edges, edges.toReversed()]) {
+        const layout = layoutUiFlowchart(dir, nodes, order);
+        assertLayoutValidAndRoundTrips(layout, nodes, order);
+        const [check, write, exit, end] = layout.nodes;
+        const center = (n: (typeof layout.nodes)[number]) => n[cross] + (dir === "TB" ? n.width : n.height) / 2;
+        assert.equal(center(check!), center(write!));
+        assert.equal(center(check!), center(end!));
+        assert.ok(center(exit!) > center(end!));
+        for (const edge of layout.edges.filter((e) => e.to !== "exit")) {
+          assert.equal(edge.points.length, 2);
+          for (const p of edge.points) assert.equal(p[cross], center(check!));
+        }
+        const bypass = layout.edges.find((e) => e.from === "check" && e.to === "exit")!.points;
+        const stop = layout.edges.find((e) => e.from === "write" && e.to === "exit")!.points;
+        assert.equal(bypass[0]![along], bypass[1]![along]);
+        assert.equal(stop[0]![along], stop[1]![along]);
+        assert.ok(bypass[1]![cross] > stop[1]![cross], "outer route must not cut through the inner branch");
+      }
+    }
+  });
+
+  test("a direct shortcut rejoins from the side, but a longer branch alone cannot claim the spine", () => {
+    const nodes = [
+      makeNode("a", "decision", { shape: "diamond" }),
+      makeNode("b", "b"),
+      makeNode("c", "c"),
+      makeNode("d", "d"),
+    ];
+    for (const dir of ["TB", "LR"] as const) {
+      const cross = dir === "TB" ? "x" : "y";
+      const along = dir === "TB" ? "y" : "x";
+      const bypass = layoutUiFlowchart(dir, nodes.slice(0, 3), [
+        { from: "a", to: "b" },
+        { from: "b", to: "c" },
+        { from: "a", to: "c" },
+      ]);
+      assert.equal(bypass.edges[2]!.arrowDirection, dir === "TB" ? "left" : "up");
+      assert.ok(bypass.edges.slice(0, 2).every((e) => e.points.length === 2));
+      const fork = layoutUiFlowchart(dir, nodes, [
+        { from: "a", to: "b" },
+        { from: "a", to: "c" },
+        { from: "c", to: "d" },
+      ]);
+      const first = fork.nodes[0]!;
+      const [left, right] = fork.edges;
+      assert.equal(left!.points[0]![cross], first[cross]);
+      assert.equal(right!.points[0]![cross], first[cross] + (dir === "TB" ? first.width : first.height));
+      for (const e of [left!, right!]) assert.equal(e.points[0]![along], e.points[1]![along]);
+    }
+  });
+
   test("keeps nearly aligned ports straight on asymmetric forks", () => {
     const nodes = [
       makeNode("root", "root"),
@@ -485,10 +552,7 @@ describe("uiFlowchartLayout", () => {
         Math.abs(boundarySum - 1) < 0.03,
         `expected start (${start.x}, ${start.y}) on diamond boundary, got sum=${boundarySum}`,
       );
-      assert.ok(
-        start.y < check.y + check.height - 4,
-        "multi-port diamond exit must sit on sloped edge, not bottom bbox",
-      );
+      assert.ok(start.y < check.y + check.height - 4, "separate diamond branches must clear the bottom vertex");
     }
     // Opposite-side forks turn at the exact same mid-gap Y coordinate (symmetric branches).
     assert.equal(yesEdge.points[1]!.y, noEdge.points[1]!.y);

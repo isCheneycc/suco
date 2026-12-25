@@ -1,17 +1,175 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import {
   compilePartialUiBlock,
   compileUiBlock,
   fingerprintUiFenceBody,
   isValidPrecompiledUiEntry,
   precompileStreamingAssistantUiBlocks,
+  projectAssistantSearchText,
   repairPartialUiJson,
+  scanMarkdownFences,
   UI_BLOCK_MAX_RAW_BYTES,
   type PrecompiledUiBlockEntry,
 } from "../uiBlockCompiler.ts";
 
 describe("streaming fault-tolerant JSON repair & partial UI compiler", () => {
+  test("an unfinished canvas paint validates earlier fields without publishing a color prefix", () => {
+    const prefix =
+      '{"initialState":{"show":false},"root":{"type":"canvas","title":"Plot","width":200,"height":100,"primitives":[{"kind":"circle","cx":50,"cy":50,"r":10,"fill":"primary",';
+    for (const paint of ['"stroke":"#0', '"stroke":"#019', '"stroke":{"expr":"mixColor(']) {
+      for (const field of ['"visibleWhen":{"stateKey":"show","equals":true}', '"visibleWhen":{}', '"opacity":0']) {
+        assert.deepEqual(compilePartialUiBlock(prefix + field + "," + paint), {
+          ok: false,
+          incomplete: true,
+          revokePrevious: true,
+        });
+      }
+      for (const field of ["", '"visibleWhen":{"stateKey":"show","equals":false},', '"opacity":1,']) {
+        assert.deepEqual(compilePartialUiBlock(prefix + field + paint), { ok: false, incomplete: true });
+      }
+    }
+  });
+
+  test("an unresolved variant cannot publish a candidate or mask a failed guard in the same chunk", () => {
+    const text = '{"type":"text","content":"Hi",';
+    const button = '{"type":"button","label":"Go","action":{"kind":"submit","message":"go","actionId":"go"},';
+    for (const [prefix, invalidField] of [
+      [text, '"style":{"color":"bad"}'],
+      [button, '"disabledWhen":{}'],
+    ] as const) {
+      assert.deepEqual(compilePartialUiBlock(prefix + '"v'), { ok: false, incomplete: true });
+      for (const suffix of ['"vi', '"visibleWhen":', '"visibleWhen":{},"v', invalidField + ',"v']) {
+        assert.deepEqual(
+          compilePartialUiBlock(prefix + suffix),
+          { ok: false, incomplete: true, revokePrevious: true },
+          suffix,
+        );
+      }
+    }
+    assert.deepEqual(compilePartialUiBlock('{"type":"card","title":"Hi","v'), {
+      ok: false,
+      incomplete: true,
+      revokePrevious: true,
+    });
+  });
+
+  test("a partial quote prefix keeps its open fence until the next line determines closure", () => {
+    const first = '{"version":1,"fallbackText":"Summary","root":{"type":"text","content":"Hello"}';
+    for (const eol of ["\n", "\r", "\r\n"]) {
+      const prefix = ["> > ~~~suco-ui", "> > " + first].join(eol);
+      for (const pending of ["", "  ", ">", "> ", ">   ", "> > "]) {
+        const text = prefix + eol + pending;
+        const entries = precompileStreamingAssistantUiBlocks(text);
+        assert.equal(entries[0]?.partial, true, JSON.stringify([eol, pending]));
+        assert.equal(projectAssistantSearchText(text, undefined, { streaming: true }), "");
+      }
+      const ready = prefix + eol + "> > }" + eol;
+      for (const ending of ["> > ~~~", "> outside", "outside", eol]) {
+        const [entry] = precompileStreamingAssistantUiBlocks(ready + ending);
+        assert.ok(entry?.result.ok && !entry.partial, ending);
+      }
+      // A preserved document still treats the final unquoted line as a container exit.
+      const saved = scanMarkdownFences(ready);
+      assert.ok(saved[0]?.kind === "fence" && saved[0].closed);
+    }
+  });
+
+  test("fence offsets refer to the original source and occurrences are per language", () => {
+    const a = "Intro 🗂\r\n```SUCO-UI";
+    const b = a + "\n{}\n```\r\r~~~mermaid";
+    const c = b + "\r\nA-->B\r\n~~~\n\n- > ````suco-ui meta";
+    const source = c + "\r\n  > {";
+    const fences = scanMarkdownFences(source).filter((s) => s.kind === "fence");
+    assert.deepEqual(
+      fences.map((f) => source.slice(0, f.openerEnd)),
+      [a + "\n", b + "\r\n", c + "\r\n"],
+    );
+    assert.deepEqual(
+      fences.map((f) => f.occurrenceIndex),
+      [0, 0, 1],
+    );
+  });
+
+  test("streamed flowcharts appear with their final topology, without delaying surrounding content", () => {
+    const graph = {
+      type: "flowchart",
+      nodes: [
+        { id: "a", label: "Start" },
+        { id: "b", label: "End" },
+      ],
+      edges: [{ from: "a", to: "b" }],
+      direction: "LR",
+    };
+    const json = JSON.stringify(graph);
+    const intro = '{"root":{"type":"stack","children":[{"type":"text","content":"Before"},';
+    for (let cut = 1; cut < json.length; cut++) {
+      const prefix = json.slice(0, cut);
+      const single = compilePartialUiBlock('{"root":' + prefix);
+      assert.equal(single.ok, false, `premature layout at ${cut}`);
+      const nested = compilePartialUiBlock(intro + prefix);
+      assert.ok(nested.ok && nested.doc.root.type === "stack");
+      assert.equal(nested.doc.root.children.length, 1, `unstable sibling count at ${cut}`);
+    }
+    const preview = compilePartialUiBlock(intro + json + ',{"type":"te');
+    const final = compileUiBlock({ version: 1, root: graph, fallbackText: "Start → End" });
+    assert.ok(preview.ok && preview.doc.root.type === "stack" && final.ok);
+    assert.deepEqual(preview.doc.root.children[1], final.doc.root);
+  });
+
+  test("partial collections only advance through complete records, never retract or repaint them", () => {
+    const intro = { type: "text", content: "A" };
+    const graph = {
+      type: "chart",
+      kind: "bar",
+      xKey: "q",
+      series: [{ key: "v" }],
+      data: [
+        { q: "A", v: 122 },
+        { q: "B", v: 630 },
+      ],
+      height: 180,
+    };
+    const inputs = [
+      [{ type: "stack" }, "children", intro, { type: "text", content: "B", variant: "heading" }],
+      [{ type: "stack" }, "children", intro, graph],
+      [
+        { type: "canvas", width: 200, height: 120 },
+        "primitives",
+        { kind: "circle", cx: 20, cy: 20, r: 10, fill: "primary" },
+        { kind: "circle", cx: 60, cy: 20, r: 10, fill: "#019928", stroke: "#abcdef" },
+      ],
+      [{ type: "table", columns: ["A", "B"] }, "rows", ["2026", "A"], ["2027", "Long text"]],
+      [
+        { type: "taskList" },
+        "items",
+        { id: "a", label: "Build", status: "done" },
+        { id: "b", label: "Deploy", status: "in_progress" },
+      ],
+      [{ type: "choice", stateKey: "os" }, "options", { id: "a", label: "macOS" }, { id: "b", label: "Linux" }],
+    ] as const;
+    for (const [base, key, first, second] of inputs) {
+      const root = { ...base, [key]: [first, second] };
+      const json = JSON.stringify({ root });
+      const expected = [[first], [first, second]].map((items) => {
+        const result = compileUiBlock({ version: 1, root: { ...base, [key]: items }, fallbackText: "example" });
+        assert.ok(result.ok);
+        return result.doc.root;
+      });
+      const frames = new Set<number>();
+      for (let cut = 1; cut <= json.length; cut++) {
+        const res = compilePartialUiBlock(json.slice(0, cut));
+        if (!res.ok) continue;
+        const frame = isDeepStrictEqual(res.doc.root, expected[0]) ? 0 : 1;
+        assert.deepEqual(res.doc.root, expected[frame], `${base.type} has an unfinished record at ${cut}`);
+        assert.ok(frame === 1 || !frames.has(1), `${base.type} lost content at ${cut}`);
+        frames.add(frame);
+      }
+      assert.deepEqual([...frames], [0, 1], base.type);
+    }
+  });
+
   test("repairPartialUiJson closes truncated JSON cleanly without altering valid complete JSON", () => {
     const complete = {
       version: 1,

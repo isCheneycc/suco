@@ -3,6 +3,7 @@
 // 100ms per-item leading+trailing throttle, block-level `rawHash` reuse, symmetric partial retention/revocation,
 // authoritative reconnect hydration (`syncSnapshot`), V8 flat-string detachment, and batch deduplication.
 
+import { isDeepStrictEqual } from "node:util";
 import type { LiveDelta, LiveItem, LiveUiUpdate } from "@suco/protocol";
 import { precompileStreamingAssistantUiBlocks, type PrecompiledUiBlockEntry } from "@suco/shared";
 import { detachPrecompiledUiEntry, HOST_UI_SINGLE_ITEM_MAX_BYTES } from "./compiler.ts";
@@ -41,21 +42,23 @@ interface ActiveStreamItem {
   gateTail: string;
   prevByHash: Map<string, PrecompiledUiBlockEntry>;
   prevPartialByIndex: Map<number, PrecompiledUiBlockEntry>;
-  lastEmittedEntries: readonly PrecompiledUiBlockEntry[];
-  lastEmittedSignature: string;
+  latestEntries: readonly PrecompiledUiBlockEntry[];
   lastCompiledAt: number | null;
   timer: unknown;
   dirty: boolean;
 }
 
-function batchSignature(entries: readonly PrecompiledUiBlockEntry[]): string {
-  let out = "";
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i]!;
-    if (i > 0) out += "|";
-    out += `${e.source}:${e.index}:${e.rawHash}:${e.partial ? "p" : "f"}:${e.result.ok ? "1" : "0"}`;
-  }
-  return out;
+/** Partial JSON changes on every token, often without changing the validated document.
+ * Closed fences still need the exact body fingerprint, including the partial → strict handoff. */
+function samePreview(previous: PrecompiledUiBlockEntry, next: PrecompiledUiBlockEntry): boolean {
+  if (previous.index !== next.index || previous.source !== next.source || previous.partial !== next.partial)
+    return false;
+  if (previous.rawHash === next.rawHash) return previous.result.ok === next.result.ok;
+  if (!next.partial || !previous.result.ok || !next.result.ok) return false;
+  // Fallback prose often streams after the root. It isn't displayed in a successful preview.
+  const { fallbackText: _previousFallback, ...before } = previous.result.doc;
+  const { fallbackText: _nextFallback, ...after } = next.result.doc;
+  return isDeepStrictEqual(before, after);
 }
 
 /**
@@ -128,8 +131,7 @@ export class StreamUiPrecompiler {
       gateTail: "",
       prevByHash: new Map(),
       prevPartialByIndex: new Map(),
-      lastEmittedEntries: [],
-      lastEmittedSignature: "",
+      latestEntries: [],
       lastCompiledAt: null,
       timer: null,
       dirty: false,
@@ -159,12 +161,12 @@ export class StreamUiPrecompiler {
         this.#cancelTimer(existing);
         this.#compileAndEmit(existing, this.#now());
       }
-      if (existing.lastEmittedEntries.length > 0) {
+      if (existing.latestEntries.length > 0) {
         return {
           threadId: existing.threadId,
           turnId: existing.turnId,
           itemId: existing.itemId,
-          entries: [...existing.lastEmittedEntries],
+          entries: [...existing.latestEntries],
         };
       }
       return null;
@@ -203,8 +205,7 @@ export class StreamUiPrecompiler {
       gateTail,
       prevByHash: new Map(),
       prevPartialByIndex: new Map(),
-      lastEmittedEntries: [],
-      lastEmittedSignature: "",
+      latestEntries: [],
       lastCompiledAt: null,
       timer: null,
       dirty: false,
@@ -217,8 +218,7 @@ export class StreamUiPrecompiler {
     const bounded = this.#compileEntry(entry, this.#now());
     if (bounded.length === 0) return null;
 
-    entry.lastEmittedEntries = bounded;
-    entry.lastEmittedSignature = batchSignature(bounded);
+    entry.latestEntries = bounded;
     return {
       threadId: entry.threadId,
       turnId: entry.turnId,
@@ -253,8 +253,7 @@ export class StreamUiPrecompiler {
         gateTail: "",
         prevByHash: new Map(),
         prevPartialByIndex: new Map(),
-        lastEmittedEntries: [],
-        lastEmittedSignature: "",
+        latestEntries: [],
         lastCompiledAt: null,
         timer: null,
         dirty: false,
@@ -358,9 +357,8 @@ export class StreamUiPrecompiler {
   }
 
   #revokeIfEmitted(entry: ActiveStreamItem): void {
-    if (entry.lastEmittedSignature === "") return;
-    entry.lastEmittedSignature = "";
-    entry.lastEmittedEntries = [];
+    if (entry.latestEntries.length === 0) return;
+    entry.latestEntries = [];
     this.#emit({
       threadId: entry.threadId,
       turnId: entry.turnId,
@@ -407,10 +405,10 @@ export class StreamUiPrecompiler {
       return;
     }
 
-    const sig = batchSignature(bounded);
-    if (sig === entry.lastEmittedSignature) return;
-    entry.lastEmittedSignature = sig;
-    entry.lastEmittedEntries = bounded;
+    const previous = entry.latestEntries;
+    // Keep the newest hashes for late subscribers even when existing readers need no redraw.
+    entry.latestEntries = bounded;
+    if (previous.length === bounded.length && bounded.every((item, i) => samePreview(previous[i]!, item))) return;
 
     this.#emit({
       threadId: entry.threadId,

@@ -803,6 +803,12 @@ export type MarkdownFenceSegment =
   | { readonly kind: "text"; readonly raw: string }
   | {
       readonly kind: "fence";
+      /** Exclusive UTF-16 offset of the opening line, including its original line ending if received. */
+      readonly openerEnd: number;
+      /** Zero-based among fences of the same case-insensitive language. */
+      readonly occurrenceIndex: number;
+      readonly fenceChar: "`" | "~";
+      readonly fenceLen: number;
       readonly rawLines: readonly string[];
       readonly language: string | undefined;
       readonly body: readonly string[];

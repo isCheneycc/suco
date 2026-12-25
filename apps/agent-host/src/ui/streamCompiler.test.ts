@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { LiveDelta, LiveItem, LiveUiUpdate } from "@suco/protocol";
-import { isValidPrecompiledUiEntry } from "@suco/shared";
+import { fingerprintUiFenceBody, isValidPrecompiledUiEntry } from "@suco/shared";
 import {
   DEFAULT_STREAM_UI_THROTTLE_MS,
   STREAM_UI_MAX_ACTIVE_ITEMS,
@@ -69,6 +69,93 @@ function makeDelta(itemId: string, text: string, overrides: Partial<LiveDelta> =
 }
 
 describe("StreamUiPrecompiler", () => {
+  test("a partial stroke cannot mask a completed canvas visibility condition in the same delta", () => {
+    for (const show of [false, true]) {
+      const emitted: LiveUiUpdate[] = [];
+      const clock = createFakeClock();
+      const compiler = new StreamUiPrecompiler((ui) => emitted.push(ui), clock);
+      const prefix =
+        '```suco-ui\n{"initialState":{"show":' +
+        show +
+        '},"root":{"type":"canvas","width":200,"height":100,"primitives":[{"kind":"circle","cx":50,"cy":50,"r":10,"fill":"primary"';
+      const next = ',"visibleWhen":{"stateKey":"show","equals":true},"stroke":"#019';
+      compiler.onDelta(makeDelta("canvas", prefix));
+      assert.equal(emitted[0]?.entries[0]?.partial, true);
+      clock.advance(DEFAULT_STREAM_UI_THROTTLE_MS);
+      compiler.onDelta(makeDelta("canvas", next));
+      const snapshot = compiler.syncSnapshot({ ...makeDelta("canvas", prefix + next), truncated: false });
+      if (show) {
+        assert.equal(emitted.length, 1, "do not repaint the circle with a temporary color");
+        assert.deepEqual(snapshot, emitted[0]);
+      } else {
+        assert.deepEqual(emitted.at(-1)?.entries, [], "revoke the old circle immediately");
+        assert.equal(snapshot, null);
+      }
+    }
+  });
+
+  test("an ambiguous variant prefix neither publishes new text nor retracts an existing preview", () => {
+    const emitted: LiveUiUpdate[] = [];
+    const clock = createFakeClock();
+    const compiler = new StreamUiPrecompiler((ui) => emitted.push(ui), clock);
+    const prefix = '```suco-ui\n{"version":1,"fallbackText":"summary","root":{"type":"text","content":"A';
+    const ambiguous = 'B","v';
+    const snapshot = { ...makeDelta("live", prefix + ambiguous), truncated: false };
+    compiler.onDelta(makeDelta("live", prefix));
+    clock.advance(120);
+    compiler.onDelta(makeDelta("live", ambiguous));
+    assert.equal(emitted.length, 1);
+    assert.deepEqual(compiler.syncSnapshot(snapshot), emitted[0]);
+    const fresh = new StreamUiPrecompiler(() => assert.fail("no preview until disambiguation"));
+    assert.equal(fresh.syncSnapshot(snapshot), null);
+
+    clock.advance(120);
+    compiler.onDelta(makeDelta("live", 'ariant":"heading"}'));
+    const next = emitted[1]?.entries[0];
+    assert.ok(isValidPrecompiledUiEntry(next) && next.result.ok && next.result.doc.root.type === "text");
+    assert.equal(next.result.doc.root.content, "AB");
+    assert.equal(next.result.doc.root.variant, "heading");
+
+    compiler.onDelta(makeDelta("guard", prefix));
+    clock.advance(120);
+    compiler.onDelta(makeDelta("guard", ambiguous));
+    clock.advance(120);
+    compiler.onDelta(makeDelta("guard", "i"));
+    assert.deepEqual(emitted.at(-1)?.entries, []);
+    assert.equal(compiler.syncSnapshot({ ...snapshot, itemId: "guard", text: snapshot.text + "i" }), null);
+  });
+
+  test("only publishes changed previews, including non-text changes, and always hands off to strict compilation", () => {
+    const emitted: LiveUiUpdate[] = [];
+    const compiler = new StreamUiPrecompiler((ui) => emitted.push(ui), { throttleMs: 0 });
+    let source = "";
+    const send = (text: string) => {
+      source += text;
+      compiler.onDelta(makeDelta("stable", text));
+    };
+    send('```suco-ui\n{"version":1,"root":{"type":"text","content":"hello"');
+    assert.equal(emitted.length, 1);
+    for (const part of [",", '"sty', 'le":']) send(part);
+    assert.equal(emitted.length, 1);
+    send('{"color":"primary"}');
+    assert.equal(emitted.length, 2);
+    send("}");
+    send(',"fallbackText":"alternate');
+    send(' description"}');
+    const hydrated = compiler.syncSnapshot({ ...makeDelta("stable", source), truncated: false });
+    assert.equal(hydrated?.entries[0]?.rawHash, fingerprintUiFenceBody(source.slice(source.indexOf("\n") + 1)));
+    send("\n");
+    assert.equal(emitted.length, 2);
+    send("```");
+    assert.equal(emitted.length, 3);
+    assert.equal(emitted[1]!.entries[0]!.partial, true);
+    const final = emitted[2]!.entries[0];
+    assert.ok(isValidPrecompiledUiEntry(final));
+    assert.equal(final.partial, undefined);
+    assert.ok(final.result.ok);
+    assert.equal(final.result.doc.fallbackText, "alternate description");
+  });
+
   test("O(1) fast gate allocates zero timers and emits nothing for plain prose, non-UI fences, or non-assistant deltas", () => {
     const clock = createFakeClock();
     const emitted: LiveUiUpdate[] = [];
@@ -342,7 +429,7 @@ describe("StreamUiPrecompiler", () => {
     assert.ok(hydrated1 && hydrated1.entries.length === 1);
     assert.equal(hydrated1.entries[0]!.partial, true);
 
-    // Late subscriber with identical snapshot gets cached entries immediately (not blocked by lastEmittedSignature).
+    // Late subscribers with the same snapshot still get cached entries immediately.
     const hydrated2 = m3.syncSnapshot(snapItem);
     assert.ok(hydrated2 && hydrated2.entries.length === 1);
     assert.equal(hydrated2.entries[0]!.rawHash, hydrated1.entries[0]!.rawHash);

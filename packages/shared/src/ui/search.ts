@@ -44,7 +44,7 @@ export function projectAssistantSearchText(
   if (!mayHaveFences) {
     if (text !== "") out.push(text);
   } else {
-    for (const seg of scanMarkdownFences(text)) {
+    for (const seg of scanMarkdownFences(text, { streaming })) {
       if (seg.kind === "text") {
         out.push(seg.raw);
         continue;

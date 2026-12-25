@@ -63,6 +63,7 @@ import {
   hasDynamicFlowchartEdgeLabels,
   hexWithAlpha,
   insetFlowchartArrowTip,
+  insetFlowchartStart,
   isInteractiveOpacityAllowed,
   isLinearGradientColor,
   loadUiBlockStateSnapshot,
@@ -1936,7 +1937,7 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(blockedByNode.mode, "inline_halo");
     assert.equal(blockedByNode.box.centerY, 52);
 
-    // Vertical forward edge, back-edge, and short (< 12px) horizontal edge all use inline_halo.
+    // Leave a clear vertical stroke when there is room beside the shaft.
     const vertical = resolveFlowchartEdgeLabelPlacement(
       {
         points: [
@@ -1952,7 +1953,8 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
       { width: 240, height: 120 },
       4,
     );
-    assert.equal(vertical.mode, "inline_halo");
+    assert.equal(vertical.mode, "beside_line");
+    assert.ok(vertical.box.x > 100);
 
     const backEdge = resolveFlowchartEdgeLabelPlacement(
       {
@@ -1992,6 +1994,53 @@ describe("Stage 2.2b: M1/M3/M4/M5/S2/S4/S5/S6 client convergence regressions", (
     assert.equal(narrow.box.width, 76);
     assert.equal(narrow.box.x + narrow.box.width, 78);
     assert.equal(narrow.box.textMaxWidth, 68);
+  });
+
+  test("side exit labels clear the source even when dynamic text outgrows the first segment", () => {
+    for (const shape of ["diamond", "rect", "rounded"] as const) {
+      for (const label of ["当前条件不满足，直接跳过处理", "短"]) {
+        const layout = layoutUiFlowchart(
+          "TB",
+          ["a", "b", "c"].map((id) => ({ id, label: id, shape: id === "a" ? shape : "rounded", tone: "neutral" })),
+          [
+            { from: "a", to: "b" },
+            { from: "b", to: "c" },
+            { from: "a", to: "c", label },
+          ],
+        );
+        const edge = layout.edges[2]!;
+        const source = layout.nodes[0]!;
+        assert.equal(edge.arrowDirection, "left");
+        const points = insetFlowchartStart(insetFlowchartArrowTip(edge.points), shape === "diamond");
+        const { box } = resolveFlowchartEdgeLabelPlacement({ ...edge, points }, layout.nodes, 160, 16, layout);
+        assert.ok(box.width > 0 && box.x > source.x + source.width);
+        assert.ok(box.x + box.width < points[1]!.x);
+        if (label.length > 1) assert.equal(box.width, 160);
+      }
+    }
+  });
+
+  test("edge insets preserve the arrow on short segments and leave bends unchanged", () => {
+    const start = { x: 8, y: 0 };
+    const vertical = (length: number) => insetFlowchartArrowTip([start, { x: 8, y: length }]);
+    assert.deepEqual(insetFlowchartStart(vertical(48), false), [
+      { x: 8, y: 3 },
+      { x: 8, y: 44 },
+    ]);
+    assert.deepEqual(insetFlowchartStart(vertical(15), false), [
+      { x: 8, y: 1 },
+      { x: 8, y: 11 },
+    ]);
+    assert.deepEqual(insetFlowchartStart(vertical(12), true), vertical(12));
+    const elbow = [
+      { x: 45, y: 12 },
+      { x: 15, y: 12 },
+      { x: 15, y: 50 },
+    ];
+    assert.deepEqual(insetFlowchartStart(elbow, true), [{ x: 41, y: 12 }, ...elbow.slice(1)]);
+    assert.equal(elbow[0]!.x, 45);
+    const short = [{ x: 15, y: 8 }, ...elbow.slice(1)];
+    assert.deepEqual(insetFlowchartStart(short, false), short);
   });
 
   test("four-way branches ease into straight arrow stems on both axes", () => {

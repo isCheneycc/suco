@@ -359,7 +359,7 @@ interface PlacedNode {
   readonly index: number;
   readonly shape: UiFlowNodeShape;
   readonly layer: number;
-  readonly order: number;
+  order: number;
   x: number;
   y: number;
   width: number;
@@ -657,6 +657,129 @@ function placeReturnLanes(
   throw new Error("Flowchart layer gap is too narrow for return lanes");
 }
 
+/**
+ * Reserve side exits before assigning ordinary forward slots. Only move a layer
+ * when the whole fork is known: unrelated siblings keep their crossing order.
+ * Coordinates are transposed for LR so both directions use the same rules.
+ */
+function placeForks(
+  tb: boolean,
+  placed: readonly PlacedNode[],
+  incoming: readonly InternalEdge[][],
+  outgoing: readonly InternalEdge[][],
+  selfLoops: readonly number[],
+  spacing: SpacingSpec,
+) {
+  const axis = tb ? "x" : "y";
+  const size = (n: PlacedNode) => (tb ? n.width : n.height);
+  const center = (n: PlacedNode) => n[axis] + size(n) / 2;
+  const layers: PlacedNode[][] = [];
+  for (const n of placed) (layers[n.layer] ??= []).push(n);
+  const sideExits = new Set<number>();
+  const bypassLanes = new Map<number, number>();
+  const clearance = (e: InternalEdge) => (tb ? e.labelWidth + 18 : e.labelWidth ? 36 : 18);
+
+  // A shortcut and the final step both reach the same exit. Keep the
+  // exclusive continuation on axis even if the shared exit was listed first.
+  for (const exit of placed) {
+    const row = layers[exit.layer]!;
+    const entries = incoming[exit.index]!;
+    if (row.length > 2 || entries.length < 2 || entries.some((e) => e.isBackEdge) || selfLoops[exit.index]) continue;
+    const next = row.find((n) => n !== exit);
+    if (next && (outgoing[exit.index]!.length || incoming[next.index]!.length !== 1 || selfLoops[next.index])) continue;
+    const first = Math.min(...entries.map((e) => placed[e.fromIdx]!.layer));
+    if (first >= exit.layer - 1) continue;
+    const tail = layers[exit.layer - 1]![0]!;
+    if (!entries.some((e) => e.fromIdx === tail.index)) continue;
+    const start = layers[first]![0]!;
+    // Returning to the same spine requires a free side vertex on each end.
+    if (
+      !next &&
+      (entries.length !== 2 || outgoing[exit.index]!.length > 1 || outgoing[exit.index]!.some((e) => e.isBackEdge))
+    )
+      continue;
+    // A singleton chain proves reachability without relying on path length,
+    // node labels, array order, or styling to distinguish the branches.
+    const chain = layers.slice(first, exit.layer);
+    const isolated = chain.every((layer, i) => {
+      const n = layer[0]!;
+      const following = chain[i + 1]?.[0] ?? next ?? exit;
+      const outs = outgoing[n.index]!;
+      const branches = outs.filter((e) => e.toIdx !== following.index);
+      return (
+        layer.length === 1 &&
+        !selfLoops[n.index] &&
+        outs.every((e) => !e.isBackEdge) &&
+        outs.length - branches.length === 1 &&
+        branches.length <= 1 &&
+        branches.every((e) => e.toIdx === exit.index)
+      );
+    });
+    if (!isolated) continue;
+    const mid = center(tail);
+    const reach = Math.max(...chain.map(([n]) => size(n!) / 2));
+    if (!next) {
+      const shortcut = entries.find((e) => e.fromIdx === start.index)!;
+      sideExits.add(shortcut.edgeIndex);
+      bypassLanes.set(shortcut.edgeIndex, mid + Math.max(reach, size(exit) / 2) + clearance(shortcut));
+      continue;
+    }
+    next[axis] = mid - size(next) / 2;
+    next.order = 0;
+    exit.order = 1;
+    const nearPort = portPosition(0, size(exit), 0, entries.length, exit.shape);
+    const run = Math.max(...entries.map(clearance));
+    exit[axis] = mid + Math.max(size(next) / 2 + spacing.nodeGap, reach + run - nearPort);
+    for (const e of entries) sideExits.add(e.edgeIndex);
+  }
+
+  // Without an unambiguous continuation, use opposite vertices for a
+  // balanced binary decision. Leave congested layers to the general router.
+  for (const n of placed) {
+    const outs = outgoing[n.index]!;
+    if (
+      n.shape !== "diamond" ||
+      outs.length !== 2 ||
+      layers[n.layer]!.length !== 1 ||
+      selfLoops[n.index] ||
+      outs.some((e) => e.isBackEdge || sideExits.has(e.edgeIndex))
+    )
+      continue;
+    const children = outs.map((e) => placed[e.toIdx]!).toSorted((a, b) => a.order - b.order);
+    const [left, right] = children;
+    if (
+      !left ||
+      !right ||
+      left === right ||
+      layers[n.layer + 1]?.length !== 2 ||
+      children.some(
+        (child) => child.layer !== n.layer + 1 || selfLoops[child.index] || incoming[child.index]!.length !== 1,
+      )
+    )
+      continue;
+    const offset = Math.max(
+      size(n) / 2 + Math.max(...outs.map(clearance)),
+      (size(left) + size(right)) / 4 + spacing.nodeGap / 2,
+    );
+    left[axis] = center(n) - offset - size(left) / 2;
+    right[axis] = center(n) + offset - size(right) / 2;
+    for (const e of outs) sideExits.add(e.edgeIndex);
+  }
+
+  // Rebase the whole drawing, not the spine, onto its padded bounds.
+  const pad = tb ? spacing.padX : spacing.padY;
+  const min = Math.min(...placed.map((n) => n[axis]));
+  for (const n of placed) n[axis] += pad - min;
+  for (const [idx, lane] of bypassLanes) bypassLanes.set(idx, lane + pad - min);
+  const extent =
+    pad +
+    Math.max(
+      ...bypassLanes.values(),
+      ...placed.map((n) => n[axis] + size(n) + selfLoopClearance(selfLoops[n.index] ?? 0)),
+    );
+  return { sideExits, bypassLanes, extent };
+}
+
 function routeEdges(
   direction: UiFlowDirection,
   placed: readonly PlacedNode[],
@@ -687,7 +810,11 @@ function routeEdges(
   const crossStart = (n: PlacedNode) => (tb ? n.x : n.y);
   const crossSize = (n: PlacedNode) => (tb ? n.width : n.height);
   const center = (n: PlacedNode) => crossStart(n) + crossSize(n) / 2;
-  const crossExtent = tb ? contentWidth : contentHeight;
+  const {
+    sideExits,
+    bypassLanes,
+    extent: crossExtent,
+  } = placeForks(tb, placed, inEdgesByNode, outEdgesByNode, selfLoopCounts, spacing);
   const span = (e: InternalEdge) => placed[e.toIdx]!.layer - placed[e.fromIdx]!.layer;
   const nearSide = (e: InternalEdge) => center(placed[e.fromIdx]!) + center(placed[e.toIdx]!) < crossExtent;
   const portOrder = (e: InternalEdge, opposite: number) => {
@@ -705,11 +832,13 @@ function routeEdges(
   const outSlotMap = new Map<number, { slot: number; total: number }>();
   const inSlotMap = new Map<number, { slot: number; total: number }>();
   for (let i = 0; i < placed.length; i++) {
-    const outs = outEdgesByNode[i]!;
+    const outs = outEdgesByNode[i]!.filter((e) => !sideExits.has(e.edgeIndex));
     for (let s = 0; s < outs.length; s++) {
       outSlotMap.set(outs[s]!.edgeIndex, { slot: s, total: outs.length });
     }
-    const ins = inEdgesByNode[i]!;
+    const ins = inEdgesByNode[i]!.filter((e) => !bypassLanes.has(e.edgeIndex));
+    // Earlier exits travel farther out so that no later branch crosses them.
+    if (ins.length > 1 && ins.every((e) => sideExits.has(e.edgeIndex))) ins.sort((a, b) => span(a) - span(b));
     for (let s = 0; s < ins.length; s++) {
       inSlotMap.set(ins[s]!.edgeIndex, { slot: s, total: ins.length });
     }
@@ -725,8 +854,12 @@ function routeEdges(
     if (bottom > maxNodeBottom) maxNodeBottom = bottom;
   }
 
-  let totalWidth = contentWidth;
-  let totalHeight = contentHeight;
+  for (const lane of bypassLanes.values()) {
+    if (tb) maxNodeRight = Math.max(maxNodeRight, lane);
+    else maxNodeBottom = Math.max(maxNodeBottom, lane);
+  }
+  let totalWidth = tb ? crossExtent : contentWidth;
+  let totalHeight = tb ? contentHeight : crossExtent;
   // Single shared outer lane allocator across BOTH back-edges and detoured skip-layer edges (S2).
   let outerLane = 0;
   const nextOuterCoord = (baseMax: number): number => {
@@ -742,8 +875,7 @@ function routeEdges(
     turnsByGap[layer]!.push(turn);
     return turn;
   };
-  // A lone port can slide along the flat part of a card. Keep shared
-  // slots fixed so that distinct branches never acquire the same anchor.
+  // Ports may slide along a flat card edge, never off its corners.
   const canAnchor = (node: PlacedNode, cross: number) => {
     const inset =
       node.shape === "diamond"
@@ -756,10 +888,34 @@ function routeEdges(
   const forward = new Map<number, { source: number; target: number; turns: FlowTurn[] }>();
   const corridors: { cross: number; first: number; last: number }[] = [];
   let nearLanes = 0;
-  // Shorter routes are known when checking whether a longer route can
-  // cross the intervening layers on either endpoint's axis.
+  const sideRoutes = new Map<number, RawRoutedEdge>();
+  const flowCenter = (n: PlacedNode) => (tb ? n.y + n.height / 2 : n.x + n.width / 2);
+  for (const e of internalEdges) {
+    if (!sideExits.has(e.edgeIndex)) continue;
+    const from = placed[e.fromIdx]!;
+    const to = placed[e.toIdx]!;
+    const lane = bypassLanes.get(e.edgeIndex);
+    const target = lane ?? port(to, inSlotMap.get(e.edgeIndex)!);
+    const source = crossStart(from) + (target > center(from) ? crossSize(from) : 0);
+    const along = flowCenter(from);
+    const end = lane !== undefined ? flowCenter(to) : tb ? nodeTopY(to, target) : nodeLeftX(to, target);
+    const points = [point(source, along), point(target, along), point(target, end)];
+    if (lane !== undefined) points.push(point(crossStart(to) + crossSize(to), end));
+    const labelPoint = point((source + target) / 2, along);
+    sideRoutes.set(e.edgeIndex, {
+      edgeIndex: e.edgeIndex,
+      from: e.from,
+      to: e.to,
+      points,
+      arrowDirection: lane !== undefined ? (tb ? "left" : "up") : tb ? "down" : "right",
+      isBackEdge: false,
+      ...(e.labelWidth ? { labelPoint } : {}),
+    });
+    corridors.push({ cross: target, first: from.layer, last: to.layer - 1 });
+  }
+  // Plan short routes first to keep their corridors clear.
   const ordered = internalEdges
-    .filter((e) => !e.isBackEdge && e.fromIdx !== e.toIdx)
+    .filter((e) => !e.isBackEdge && e.fromIdx !== e.toIdx && !sideExits.has(e.edgeIndex))
     .toSorted((a, b) => span(a) - span(b));
   for (const e of ordered) {
     const from = placed[e.fromIdx]!;
@@ -810,6 +966,23 @@ function routeEdges(
       canAnchor(to, source) &&
       canContinue(from, outInfo) &&
       clear(source, first, last)
+    ) {
+      target = source;
+    }
+
+    // Snap small mismatches between two shared ports only inside a slot's
+    // own third of the pitch, leaving room for adjacent stems and labels.
+    const delta = Math.abs(target - source);
+    if (
+      first === last &&
+      delta > 0 &&
+      delta <= 8 &&
+      outInfo.total > 1 &&
+      inInfo.total > 1 &&
+      canAnchor(to, source) &&
+      canContinue(from, outInfo) &&
+      canContinue(to, inInfo) &&
+      delta * 3 <= port(to, { slot: 1, total: inInfo.total }) - port(to, { slot: 0, total: inInfo.total })
     ) {
       target = source;
     }
@@ -1027,6 +1200,11 @@ function routeEdges(
       continue;
     }
 
+    const sideRoute = sideRoutes.get(edge.edgeIndex);
+    if (sideRoute) {
+      routed.push(sideRoute);
+      continue;
+    }
     const { source, target, turns } = forward.get(edge.edgeIndex)!;
     const [exit, entry] = turns;
     const begin = tb ? nodeBottomY(fromNode, source) : nodeRightX(fromNode, source);

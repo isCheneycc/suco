@@ -14,14 +14,15 @@ export const GENUI_REFERENCE_TOPICS = [
 export type GenUiReferenceTopic = (typeof GENUI_REFERENCE_TOPICS)[number];
 
 const GENUI_INSTRUCTIONS = [
-  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Optimize for cognitive effort, not task complexity: pick Markdown, Visual UI, Interactive UI, or a mix — whichever is clearest.",
-  "- Markdown for prose/code; Visual UI for comparisons, swatches, trends, flows, or vector diagrams; Interactive UI for tweaking, filtering, or decisions. Never decorate, repeat prose, or invent data; prefer local `computed` math. Use `publish_artifact` for custom HTML/CSS/JS.",
+  "- Generative UI (`suco-ui`) is a first-class communication medium alongside Markdown. Minimize cognitive effort. Use Markdown for prose, code and simple numbered steps.",
+  "- Prefer native `flowchart` for branches, merging paths, architecture, dependencies and data flow. Use ASCII or Unicode text diagrams only on request. Use `canvas` for spatial diagrams.",
+  "- Visual UI for comparisons, swatches and trends. Interactive UI for tuning, filtering and decisions. Avoid decoration, repetition and invented data. Prefer local `computed` math. Use `publish_artifact` for custom HTML/CSS/JS.",
   '- Emit ```suco-ui JSON: `{"version":1,"title"?:"...","fallbackText":"...","initialState"?:{...},"computed"?:{...},"root":{...}}` (`fallbackText` required; `{{key}}`/`{{expr}}` interpolates text/labels/style colors/`button.action.message`; `visibleWhen`/`disabledWhen`: `{"stateKey":"k","equals":v}`|`{"expr":"..."}`).',
   '- Nodes: `stack`(`direction?:"vertical"|"horizontal",gap?:"sm"|"md"|"lg",style?,children`), `grid`(`columns?:1|2|3|4,gap?,style?,children`), `box`(`style?,children?`), `card`(`title?,subtitle?,style?,children`), `text`(`content:"..."` [field is `content`],`variant?:"body"|"muted"|"heading"|"code",style?`), `badge`(`label:"..."` [field is `label`],`tone?,color?,style?`), `metric`(`label,value:"...",delta?,tone?,style?`), `callout`(`text:"...",title?,tone?`), `divider`(`label?`), `progress`(`value,max?,label?,valueText?`), `taskList`(`items:[{id,label,status?}]`), `table`(`columns,rows`), `fileRef`(`path,line?`).',
   '- Controls/diagrams: `tabs`(`stateKey,items:[{id,label,children}]`), `toggle`(`stateKey,label`), `slider`(`stateKey,label,min,max,step?,unit?`), `choice`(`stateKey,options:[{id,label}]`), `radioGroup`(`stateKey,options:[{id,label,description?}]`), `button`(`label,variant?,action:{kind:"submit",actionId,message,payloadKeys?}|{kind:"set_state",updates}`), `flowchart`(`direction?:"TB"|"LR",nodes:[{id,label,subtitle?,tone?}],edges:[{from,to,label?}]`), `chart`(`kind:"bar"|"line"|"area"|"pie"|"arc"|"sankey"|"treemap"|"radar"`,...), `canvas`(`width,height,primitives:[rect|circle|ellipse|line|polyline|polygon|path|arc|text]`).',
   '- `style`: `background`(color|`linear-gradient(...)`), `color`/`borderColor`(`#hex/rgb()/hsl()`/theme token; reject CSS named colors like `"red"`), `radius`(`"none"|"sm"|"md"|"lg"|"xl"|"full"`), `padding`(`"none"|"sm"|"md"|"lg"`), `borderWidth`(`0|1|2`), `opacity`(`0..1`), `width`/`height`/`minHeight`(number).',
   "- Canvas vectors: use `sin(rad)` and `cos(rad)` for components with a shared origin. Keep tips clear of dots, other heads and dashed guides.",
-  "- For canvas or unfamiliar fields, call read-only `suco_ui_reference` (`overview|layout|controls|expressions|charts|flowchart|canvas|examples`) first so JSON validates on the first try.",
+  "- For canvas or unfamiliar fields, call read-only `suco_ui_reference` first so JSON validates on the first try.",
 ].join("\n");
 
 /** Concise positive GenUI instructions (~500-680 tokens) appended uniformly for Suco MCP sessions. */

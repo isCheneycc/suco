@@ -245,6 +245,20 @@ export function insetFlowchartArrowTip(
   return [...points.slice(0, -1), insetEnd];
 }
 
+/** Inset only after tip clearance is known. A short line spends its space on the arrow first. */
+export function insetFlowchartStart(points: readonly UiFlowPoint[], diamond: boolean): readonly UiFlowPoint[] {
+  const [start, next] = points;
+  if (!start || !next) return points;
+  const dx = next.x - start.x;
+  const dy = next.y - start.y;
+  const length = Math.hypot(dx, dy);
+  const reserve = points.length === 2 ? FLOWCHART_CHEVRON_SIZE + 4 : 2 * FLOWCHART_STRAIGHT_LEAD;
+  if (!Number.isFinite(length) || length <= reserve) return points;
+  // The canvas diamond stroke extends beyond its vertex, unlike a card's inset border.
+  const inset = Math.min(diamond ? 4 : 3, length - reserve);
+  return [{ x: start.x + (dx / length) * inset, y: start.y + (dy / length) * inset }, ...points.slice(1)];
+}
+
 export interface ClampedFlowchartLabelBox {
   readonly x: number;
   readonly y: number;
@@ -465,7 +479,7 @@ const EMPTY_LABEL_BOX = (anchor: UiFlowPoint): ClampedFlowchartLabelBox => ({
  * - Forward horizontal segments (`|p0.y - p1.y| < 1 && |p1.x - p0.x| >= 12`, `!isBackEdge`) float above the
  *   line (`offsetY = -(boxH / 2 + 5)`) when strictly inside the canvas (`y >= 2`), clear of all node cards
  *   (+2px margin), clear of other edge segments (+2px margin), and clear of previously placed labels.
- * - Short elbows can place the text beside the terminal stem. Other collisions fall back to `inline_halo`.
+ * - Forward vertical segments and short elbows prefer text beside the stem. Other collisions fall back to `inline_halo`.
  * - Terminal horizontal and vertical `inline_halo` boxes reserve chevron clearance (`FLOWCHART_CHEVRON_SIZE + 2`
  *   on the arrow end and `4px` on the source end), shifting vertically when room permits or returning `width: 0`
  *   on ultra-compact segments so labels never obscure the open V chevron.
@@ -545,6 +559,12 @@ export function resolveFlowchartEdgeLabelPlacement(
       centerY = clampFinite(anchor.y, clearMinY + boxH / 2, clearMaxY - boxH / 2);
     }
 
+    // A dynamic label can outgrow its planned side exit. Keep the inline
+    // fallback between the source and the first bend even after scaling.
+    if (closestHorizontal && closest?.index === 0 && !closestIsTerminal && !edgeLayout.isBackEdge) {
+      const room = Math.min(Math.abs(anchor.x - closest.p0.x), Math.abs(closest.p1.x - anchor.x));
+      effectiveW = Math.min(effectiveW, 2 * (room - FLOWCHART_TERMINAL_SOURCE_CLEARANCE));
+    }
     if (closestHorizontal && closestIsTerminal && closest !== null) {
       const distToArrow = Math.abs(closest.p1.x - anchor.x) - FLOWCHART_TERMINAL_ARROW_CLEARANCE;
       const distToStart = Math.abs(anchor.x - closest.p0.x) - FLOWCHART_TERMINAL_SOURCE_CLEARANCE;
@@ -659,6 +679,33 @@ export function resolveFlowchartEdgeLabelPlacement(
     }
   }
 
+  const canPlaceBeside = (box: ClampedFlowchartLabelBox) => {
+    const blocked = (line: readonly UiFlowPoint[]) => {
+      const margin = line === clampedPoints ? 1 : 2;
+      const arrow = computePolylineArrowBounds(line);
+      return (
+        (arrow && rectsOverlapWithMargin(box, arrow, margin)) ||
+        line.some((p, i) => i > 0 && segmentIntersectsRect(line[i - 1]!, p, box, margin))
+      );
+    };
+    return (
+      box.width >= boxW &&
+      box.height >= boxH &&
+      !nodes.some((n) => rectsOverlapWithMargin(box, n, 2)) &&
+      !occupiedLabelBoxes?.some((other) => rectsOverlapWithMargin(box, other, 2)) &&
+      !blocked(clampedPoints) &&
+      !otherEdgePolylines?.some(blocked)
+    );
+  };
+  // Keep vertical labels off the shaft. Prefer the right side, then the left, then the inline halo.
+  if (closestVertical && closest && Math.abs(closest.p1.y - closest.p0.y) >= boxH + 8) {
+    for (const side of [1, -1]) {
+      const x = anchor.x + side * (boxW / 2 + 5);
+      const box = clampFlowchartLabelBox({ x, y: anchor.y }, boxW, boxH, bounds.width, bounds.height, 2, padX);
+      if (Math.abs(box.centerX - x) <= 1 && canPlaceBeside(box)) return { mode: "beside_line", box };
+    }
+  }
+
   // A halo as wide as the elbow erases the connection between the stems.
   // Keep the text tucked inside the bend under its bar when possible.
   const tip = clampedPoints.at(-1);
@@ -678,30 +725,8 @@ export function resolveFlowchartEdgeLabelPlacement(
       const x = tip.x + side * (boxW / 2 + FLOWCHART_TERMINAL_ARROW_CLEARANCE);
       const y = Math.max((tip.y + closest.p1.y) / 2, closest.p1.y + boxH / 2 + (side === outside ? 0 : 2));
       const box = clampFlowchartLabelBox({ x, y }, boxW, boxH, bounds.width, bounds.height, 2, padX);
-      if (
-        box.width < boxW ||
-        box.height < boxH ||
-        Math.abs(box.centerX - tip.x) < boxW / 2 + FLOWCHART_TERMINAL_ARROW_CLEARANCE
-      ) {
+      if (Math.abs(box.centerX - tip.x) < boxW / 2 + FLOWCHART_TERMINAL_ARROW_CLEARANCE || !canPlaceBeside(box))
         continue;
-      }
-      if (
-        nodes.some((n) => rectsOverlapWithMargin(box, n, 2)) ||
-        occupiedLabelBoxes?.some((other) => rectsOverlapWithMargin(box, other, 2))
-      ) {
-        continue;
-      }
-      const obstructed = (line: readonly UiFlowPoint[], margin: number) =>
-        line.some((p, i) => i > 0 && segmentIntersectsRect(line[i - 1]!, p, box, margin));
-      if (
-        obstructed(clampedPoints, 1) ||
-        otherEdgePolylines?.some((line) => {
-          const arrow = computePolylineArrowBounds(line);
-          return obstructed(line, 2) || (arrow && rectsOverlapWithMargin(box, arrow, 2));
-        })
-      ) {
-        continue;
-      }
       return { mode: "beside_line", box };
     }
   }

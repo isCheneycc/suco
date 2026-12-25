@@ -30,6 +30,7 @@ import {
   hasDynamicFlowchartEdgeLabels,
   hexWithAlpha,
   insetFlowchartArrowTip,
+  insetFlowchartStart,
   resolveFlowchartEdgeLabelPlacement,
   trimPolylineForOpenChevron,
   truncateCanvasLabelText,
@@ -120,8 +121,14 @@ interface PositionedFlowNode {
   readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 }
 
-function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContext }) {
-  const title = () => (props.node.title ? props.ctx.formatText(props.node.title) : "");
+export function UiFlowchartView(props: {
+  node: UiFlowchartNode;
+  formatText?: UiNodeRenderContext["formatText"];
+  embedded?: boolean;
+  zoomed?: boolean;
+}) {
+  const formatText = (text: string) => props.formatText?.(text) ?? text;
+  const title = () => (props.node.title ? formatText(props.node.title) : "");
   const stage = computed(() => clampFlowchartCanvasSize(props.node.layout.width, props.node.layout.height));
   // S4: only subscribe `<Canvas draw>` to `ctx.snapshot()` when at least one edge label uses a `{{...}}` template.
   const dynamicEdgeLabels = computed(() => hasDynamicFlowchartEdgeLabels(props.node.edges));
@@ -146,19 +153,23 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
   return (
     <View
       accessibilityLabel={title() || t("uiBlock.flowchartA11y")}
-      class={`w-full gap-2 ${RADIUS.lg} border border-border/80 bg-background/70 p-3`}
+      class={props.embedded ? "w-full" : `w-full gap-2 ${RADIUS.lg} border border-border/80 bg-background/70 p-3`}
     >
       <If when={title() !== ""}>
         <View selectable>
           <Text class={`${uiText(13, 600, 18)} text-foreground`}>{title()}</Text>
         </View>
       </If>
-      <Scroll horizontal class="w-full">
+      <Scroll horizontal class="max-w-full self-center" style={{ width: stage().width * (props.zoomed ? 1.5 : 1) }}>
         <View
           style={{
             width: stage().width,
             height: stage().height,
             position: "relative",
+            // Reserve the transformed bounds in the scroll content around the center anchor.
+            ...(props.zoomed
+              ? { scale: 1.5, marginHorizontal: stage().width / 4, marginVertical: stage().height / 4 }
+              : {}),
           }}
         >
           <Canvas
@@ -228,7 +239,10 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 const gap = endPt
                   ? computeFlowchartArrowTipGap(endPt, e.arrowDirection, nodeMetaById.get(e.to))
                   : undefined;
-                return insetFlowchartArrowTip(clamped, gap);
+                return insetFlowchartStart(
+                  insetFlowchartArrowTip(clamped, gap),
+                  nodeMetaById.get(e.from)?.shape === "diamond",
+                );
               });
               for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
                 const edgeLayout = props.node.layout.edges[idx]!;
@@ -280,7 +294,7 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 const edgeLayout = props.node.layout.edges[idx]!;
                 const rawLabel = props.node.edges[edgeLayout.edgeIndex]?.label;
                 if (!rawLabel || !edgeLayout.labelPoint) continue;
-                const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
+                const text = (dynamicEdgeLabels() ? formatText(rawLabel) : rawLabel).trim();
                 if (text === "") continue;
                 activeLabelAnchors.push({
                   idx,
@@ -300,7 +314,7 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
                 const rawLabel = edgeDef?.label;
                 if (!rawLabel || !edgeLayout.labelPoint) continue;
 
-                const text = (dynamicEdgeLabels() ? props.ctx.formatText(rawLabel) : rawLabel).trim();
+                const text = (dynamicEdgeLabels() ? formatText(rawLabel) : rawLabel).trim();
                 if (text === "") continue;
 
                 cx.font = EDGE_LABEL_FONT;
@@ -349,8 +363,8 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
               const def = () => item().node;
               const rect = () => item().rect;
               const isDiamond = () => def().shape === "diamond";
-              const label = () => props.ctx.formatText(def().label);
-              const subtitle = () => (def().subtitle ? props.ctx.formatText(def().subtitle!) : "");
+              const label = () => formatText(def().label);
+              const subtitle = () => (def().subtitle ? formatText(def().subtitle!) : "");
               const customColor = computed(() =>
                 def().color ? resolveUiColor(def().color, STATIC_EMPTY_SNAPSHOT, false) : undefined,
               );
@@ -404,5 +418,5 @@ function UiFlowchartView(props: { node: UiFlowchartNode; ctx: UiNodeRenderContex
 }
 
 export function renderUiFlowchartNode(node: UiFlowchartNode, ctx: UiNodeRenderContext): JSX.Element {
-  return <UiFlowchartView node={node} ctx={ctx} />;
+  return <UiFlowchartView node={node} formatText={ctx.formatText} />;
 }

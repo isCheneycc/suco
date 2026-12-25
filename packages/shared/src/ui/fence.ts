@@ -23,6 +23,7 @@ type ContainerFrame = { kind: "quote" } | { kind: "list"; indent: number };
 
 interface OpenFence {
   depth: number;
+  openerEnd: number;
   fenceChar: "`" | "~";
   fenceLen: number;
   fenceIndent: number;
@@ -325,20 +326,27 @@ function isFenceCloserAt(line: string, cur: LineCursor, fenceChar: "`" | "~", fe
 /**
  * Splits Markdown into plain lines and CommonMark fenced code blocks (top-level, blockquotes, and lists)
  * in strict O(N) time with cursor advancement and `MAX_MARKDOWN_CONTAINER_DEPTH` container nesting cap (M5).
+ * A live prefix can end partway through the next line's container markers.
  */
-export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
-  // Normalize CRLF and standalone CR line endings identically to NSH `incremental.rs`.
-  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+export function scanMarkdownFences(text: string, { streaming = false } = {}): MarkdownFenceSegment[] {
   const out: MarkdownFenceSegment[] = [];
+  const occurrences = new Map<string, number>();
   const stack: ContainerFrame[] = [];
   let openFence: OpenFence | null = null;
 
   const flushFence = (fence: OpenFence, closed: boolean) => {
-    out.push({ kind: "fence", rawLines: fence.rawLines, language: fence.language, body: fence.body, closed });
+    const { openerEnd, fenceChar, fenceLen, rawLines, language, body } = fence;
+    const key = language?.toLowerCase() ?? "";
+    const occurrenceIndex = occurrences.get(key) ?? 0;
+    occurrences.set(key, occurrenceIndex + 1);
+    out.push({ kind: "fence", openerEnd, occurrenceIndex, fenceChar, fenceLen, rawLines, language, body, closed });
   };
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i]!;
+  // Split like NSH, retaining original offsets even with mixed CRLF, CR and LF.
+  let lineStart = 0;
+  for (const rawLine of text.split(/\r\n?|\n/)) {
+    const lineEnd = lineStart + rawLine.length;
+    lineStart = Math.min(text.length, lineEnd + (text.startsWith("\r\n", lineEnd) ? 2 : 1));
     const cur: LineCursor = { idx: 0, col: 0, pendingSpaces: 0 };
     const tbCache: ThematicBreakCache = { dashDisqualifier: -1, starDisqualifier: -1, underscoreDisqualifier: -1 };
     let matched = 0;
@@ -369,6 +377,9 @@ export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
 
     if (openFence !== null) {
       if (matched < openFence.depth) {
+        // A newline or a partially received quote prefix is not yet a container exit.
+        // Another newline or outside content resolves the ambiguity on the next scan.
+        if (streaming && lineEnd === text.length && isBlankFromCursor(rawLine, cur)) break;
         flushFence(openFence, true);
         openFence = null;
         stack.length = matched;
@@ -419,6 +430,7 @@ export function scanMarkdownFences(text: string): MarkdownFenceSegment[] {
     if (opener) {
       openFence = {
         depth: stack.length,
+        openerEnd: lineStart,
         fenceChar: opener.fenceChar,
         fenceLen: opener.fenceLen,
         fenceIndent: opener.fenceIndent,
@@ -629,7 +641,6 @@ export function precompileAssistantUiBlocks(
     typeof text === "string" && (text.includes("```") || text.includes("~~~")) && /suco-ui/i.test(text);
 
   if (mayHaveUiFence) {
-    let fenceIndex = 0;
     for (const seg of scanMarkdownFences(text)) {
       if (seg.kind !== "fence") continue;
       if (seg.language?.toLowerCase() !== UI_FENCE_LANGUAGE) continue;
@@ -638,11 +649,10 @@ export function precompileAssistantUiBlocks(
       const bodyText = seg.body.join("\n");
       entries.push({
         source: "fence",
-        index: fenceIndex,
+        index: seg.occurrenceIndex,
         rawHash: fingerprintUiFenceBody(bodyText),
         result: compileUiBlock(bodyText),
       });
-      fenceIndex += 1;
     }
   }
 
