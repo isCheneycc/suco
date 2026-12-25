@@ -8,6 +8,7 @@ import {
   contextUsage,
   formatParticipatingEffort,
   mergeSameModels,
+  modelChildTasks,
   sameModelKey,
   nativeAgents,
   orderOverviewAgents,
@@ -1050,6 +1051,35 @@ const overviewTaskStub = (id: string, childThreadId: string, target: ModelSelect
     status: "completed",
   }) as Task;
 
+test("model shortcuts include direct, available children once across aliases, even on the main model", () => {
+  const main = participatingModels(state([turn("main", 1, { model: HAIKU })]), thread("t1", { model: HAIKU }));
+  const running: Task = { ...overviewTaskStub("a", "one", HAIKU), number: 1, status: "running" };
+  const done = { ...overviewTaskStub("b", "two", HAIKU_ID), number: 2 };
+  const models = withDelegatedModels({
+    models: main,
+    threadId: "t1",
+    tasks: [
+      done,
+      running,
+      { ...overviewTaskStub("nested", "three", HAIKU), requesterThreadId: "one" },
+      overviewTaskStub("deleted", "gone", HAIKU),
+    ],
+    hasThread: (id) => id !== "gone",
+    childTurns: (id) =>
+      id === "one"
+        ? [
+            turn("first", 1, { taskId: "a", model: HAIKU }),
+            turn("again", 2, { taskId: "a", model: HAIKU_ID, status: "running" }),
+          ]
+        : [],
+  });
+  const merged = mergeSameModels(models, () => "haiku", HAIKU);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]?.current, true);
+  assert.deepEqual(modelChildTasks(merged[0]!), [running, done]);
+  assert.deepEqual(modelChildTasks(main[0]!), []);
+});
+
 describe("applied effort aggregation across turns and delegations", () => {
   const HYDROGEN: ModelSelection = {
     provider: "antigravity",
@@ -1255,6 +1285,8 @@ describe("applied effort aggregation across turns and delegations", () => {
         { model: "gemini-4-neon", efforts: ["low"], delegated: true },
       ],
     );
+
+    assert.deepEqual(withDel.map(modelChildTasks), [[t1], [t1]]);
 
     // Unloaded child session after restart: resultModel ("gemini-4-neon") owns resultAppliedEffort ("low"), NOT original target Hydrogen.
     const unloadedFollowup: Task = {

@@ -1,8 +1,13 @@
+import { imageCopy } from "../resources/imageCopy.ts";
+import { Menu as DesktopMenu } from "nsh/desktop";
+import { modalOpen } from "../../platform/modals.ts";
 import {
   cleanup,
   computed,
   effect,
   Image,
+  keymap,
+  type ViewRef,
   Scroll,
   type ScrollRef,
   signal,
@@ -363,6 +368,15 @@ function ImageViewer(props: {
   let active = true;
   let initialized = false;
   let objectUrl: string | undefined;
+  let imageArea: ViewRef | undefined;
+  const focused = signal(false);
+  const visible = contentVisible();
+  let original: Blob | undefined;
+  const clipboard = imageCopy(url, () => original, "button");
+  effect(() => {
+    if (visible() && focused() && url() && !modalOpen())
+      cleanup(keymap.bind("mod+c", clipboard.copy, { when: "notEditing" }));
+  });
   cleanup(() => {
     active = false;
     if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -374,6 +388,7 @@ function ImageViewer(props: {
     if (!response.ok) return props.fail("HTTP " + response.status, response.status === 403);
     const blob = await response.blob();
     if (!active) return;
+    original = blob;
     objectUrl = URL.createObjectURL(blob);
     url.set(objectUrl);
   }
@@ -400,8 +415,27 @@ function ImageViewer(props: {
         <ZoomButton label={t("workbench.actualSize")} text={Math.round(scale() * 100) + "%"} press={() => zoom(1)} />
         <ZoomButton label={t("workbench.zoomIn")} text="+" press={() => zoom(scale() * 1.25)} />
         <ZoomButton label={t("workbench.fitWindow")} text={t("workbench.fitWindowShort")} press={() => zoom(fit())} />
+        <IconButton
+          size="xs"
+          icon={clipboard.icon()}
+          label={t("images.copy")}
+          tooltip={t("images.copyShortcut")}
+          disabled={clipboard.disabled()}
+          onPress={clipboard.copy}
+        />
       </View>
-      <View class="relative flex-1 bg-muted" onLayout={({ bounds }) => viewport.set(bounds.size)}>
+      <View
+        class="relative flex-1 bg-muted"
+        onLayout={({ bounds }) => viewport.set(bounds.size)}
+        ref={(node) => (imageArea = node)}
+        focusable
+        onFocus={() => focused.set(true)}
+        onBlur={() => focused.set(false)}
+        onMouseUp={(e) => {
+          if (e.button === "left") imageArea?.focus();
+        }}
+        onContextMenu={(e) => void DesktopMenu.popup([clipboard.menuItem()], e.pagePosition)}
+      >
         <Scroll
           ref={(node) => (scroll = node)}
           class="flex-1"

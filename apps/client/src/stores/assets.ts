@@ -17,7 +17,7 @@ export interface AssetRequest {
   turnId?: string;
   raw: string;
   streaming?: boolean;
-  text?: string;
+
   resources?: readonly ResourceRef[];
   assetTargets?: readonly string[];
 }
@@ -206,10 +206,11 @@ export function createClientAssets(
       pendingRetries.clear();
     },
     async resolve(input) {
-      const { raw, streaming, text, threadId, turnId } = input;
+      const { raw, streaming, threadId, turnId } = input;
       const loc = parseAssetLocator(raw, { streaming });
-      if (loc.kind === "incomplete_stream" || (streaming && !text?.includes(raw + ")") && !text?.includes(raw + ">)")))
-        return null;
+      // NSH supplies a complete link/image node, including titled and reference
+      // links whose destination is not followed immediately by a closing parenthesis.
+      if (loc.kind === "incomplete_stream") return null;
       if (loc.kind === "external_url") return loc;
       const ref = recordedAsset(input);
       if (ref) return { kind: "resolved", ref, mime: ref.mime };

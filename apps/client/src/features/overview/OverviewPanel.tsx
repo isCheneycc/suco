@@ -16,21 +16,34 @@ import {
   View,
   type ViewRef,
 } from "nsh";
-import { AlertDialog, Button as BaseButton } from "nsh/base";
+import { AlertDialog, Button as BaseButton, MenuItem } from "nsh/base";
 import {
   resolveEffectiveDefaultEffort,
   type Effort,
   type McpServer,
   type ModelSelection,
+  type Task,
   type Thread,
   type Turn,
 } from "@suco/protocol/client";
-import { Chevron, DotMatrix, Icon, type IconName, ProviderIcon, Tag, TooltipText } from "../../components/index.ts";
+import {
+  Chevron,
+  DotMatrix,
+  Icon,
+  type IconName,
+  MenuDivider,
+  PopupMenu,
+  SURFACE,
+  ProviderIcon,
+  Tag,
+  TooltipText,
+} from "../../components/index.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { conversations } from "../../stores/conversations.ts";
+import { taskElapsedMs } from "../../stores/delegations.ts";
 import { formatElapsed } from "../../stores/episodes.ts";
 import { liveSessions, orchestration, providers, sessionPlugins } from "../../stores/host.ts";
-import { modelDisplayName, modelLabelOf } from "../../stores/modelNames.ts";
+import { modelDisplayName, modelLabelOf, modelName } from "../../stores/modelNames.ts";
 import { pluginsFor } from "../../stores/sessionPlugins.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -43,18 +56,22 @@ import {
   orderOverviewAgents,
   type ParticipatingModel,
   mergeSameModels,
+  modelChildTasks,
   sameModelKey,
   participatingModels,
   withDelegatedModels,
   writableScope,
 } from "../../stores/overview.ts";
 import { browseFiles } from "../workbench/openFile.ts";
+import { LocalServices } from "../localServices/LocalServices.tsx";
 import { WorktreeSection } from "../worktrees/WorktreeSection.tsx";
 import { changesOf, clearOverlapScope, loadChanges, watchChanges } from "../changes/data.ts";
 import { overviewFocusRequest, showWorkbenchTab } from "../../layouts/panels.ts";
 import { OverviewConflictHint } from "../changes/ConflictNotice.tsx";
 import { exactTime } from "../home/time.ts";
+import { OutputsSection } from "./OutputsSection.tsx";
 import { Line, Section, tokens } from "./parts.tsx";
+import { openDelegation } from "../side/side.ts";
 import { sendMessage } from "../session/actions.ts";
 import { EFFORT_LABELS } from "../session/Pickers.tsx";
 import { providerDisplayName, providerMcpStatusCapability } from "../../stores/providerMeta.ts";
@@ -81,7 +98,7 @@ export function OverviewPanel(props: {
   thread: Thread;
   /** Floating: as tall as its content up to this, then it scrolls (docked, it fills the column). */
   maxHeight?: number;
-  /** A jump away from it (to the changes Tab): the floating overview closes first. */
+  /** A jump away from it: the floating overview closes first. */
   onNavigate?: () => void;
 }) {
   const thread = computed(() => props.thread);
@@ -226,12 +243,15 @@ export function OverviewPanel(props: {
           </Section>
         )}
       </If>
-      {/* Only when more than one model took part: a lone model is the composer's already, and while the records
-          load or fail the context section says so. */}
-      <If when={unavailable() === null && models().length > 1}>
+      {/* A single model still needs an entry point when it also worked in a child session. */}
+      <If when={unavailable() === null && (models().length > 1 || Boolean(models()[0]?.tasks?.length))}>
         <Section title={t("overview.modelsSection")} hint={partial() ? t("overview.partialHistoryNote") : undefined}>
           <View class="flex-row flex-wrap gap-2 pt-0.5">
-            <Each of={models()}>{(m) => <ModelAvatar model={m()} floating={props.maxHeight !== undefined} />}</Each>
+            <Each of={models()} key={(m) => `${threadId()}:${m.selection.provider}:${sameModelName(m.selection)}`}>
+              {(m) => (
+                <ModelAvatar model={m()} floating={props.maxHeight !== undefined} onNavigate={props.onNavigate} />
+              )}
+            </Each>
           </View>
         </Section>
       </If>
@@ -293,6 +313,7 @@ export function OverviewPanel(props: {
         </If>
       </Section>
 
+      <OutputsSection threadId={threadId()} onNavigate={props.onNavigate} />
       <Section title={t("overview.environmentSection")}>
         <BaseButton
           accessibilityLabel={t("overview.browseFiles")}
@@ -315,6 +336,7 @@ export function OverviewPanel(props: {
           <OverviewConflictHint threadId={thread().id} onNavigate={props.onNavigate} />
         </If>
         <Line icon="folderWrite" label={t("overview.writableScope")} value={scope()} />
+        <LocalServices threadId={thread().id} />
       </Section>
 
       <Each of={thread().projectId ? [thread().projectId!] : []} key={(id) => id}>
@@ -824,8 +846,6 @@ function sameModelName(selection: ModelSelection): string {
   return sameModelKey(selection.model, models);
 }
 
-const avatarName = (s: ModelSelection) => `${providerDisplayName(s.provider, providers())} ${modelLabelOf(s)}`;
-
 /** Subtle elevated surface for the active model avatar, distinct from muted past participants. */
 const currentAvatarShadow = () =>
   colorScheme() === "dark"
@@ -834,7 +854,7 @@ const currentAvatarShadow = () =>
 
 /** One model as a round logo: the current one elevated as a card, a running one marked by a bottom-right cutout
  * micro-ring (`DotMatrix`); details on hover. */
-function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean }) {
+function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean; onNavigate?: () => void }) {
   const m = () => props.model;
   const state = () =>
     m().running
@@ -859,22 +879,50 @@ function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean }) {
       defaultLabel: t("overview.modelEffortDefault"),
     });
   };
-  return (
-    <View
-      accessibilityLabel={t("overview.modelA11y", { name: avatarName(m().selection), state: state() })}
-      tooltip={
-        <View class={`gap-0.5 rounded-lg corner-squircle bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
-          <Text class={`${uiText("xs", 500)} text-background`}>{avatarName(m().selection)}</Text>
-          <Text class={`${uiText("xs")} text-background/70`}>
-            {[effortText(), state(), m().turns > 0 ? `${tokens(m().tokens)} tokens` : null]
-              .filter(Boolean)
-              .join(t("checklist.listJoiner"))}
-          </Text>
-        </View>
-      }
-      class={`h-9 w-9 items-center justify-center rounded-full ${m().current ? "bg-card" : "bg-muted"}`}
-      style={m().current ? { boxShadow: currentAvatarShadow() } : undefined}
-    >
+  const tasks = computed(() => modelChildTasks(m()));
+  // Only the open picker needs a live elapsed time, shared by all its rows.
+  const menuOpen = signal(false);
+  effect(() => {
+    if (tasks().length < 2) menuOpen.set(false);
+  });
+  const now = signal(Date.now());
+  const ticking = computed(() => menuOpen() && tasks().some((task) => task.status === "running"));
+  effect(() => {
+    if (!ticking()) return;
+    now.set(Date.now());
+    const timer = setInterval(() => now.set(Date.now()), 1000);
+    cleanup(() => clearInterval(timer));
+  });
+  const count = () => tp("overview.modelChildCount.one", "overview.modelChildCount.other", tasks().length);
+  const action = () => {
+    const first = tasks()[0];
+    if (!first) return null;
+    if (tasks().length > 1) return t("overview.viewModelChildren", { sessions: count() });
+    return first.number > 0
+      ? t("overview.openModelChild", { number: first.number })
+      : t("overview.openUnnumberedChild");
+  };
+  const label = () =>
+    [t("overview.modelA11y", { name: modelName(m().selection), state: state() }), action()]
+      .filter(Boolean)
+      .join(t("checklist.listJoiner"));
+  const open = (task: Task) => {
+    props.onNavigate?.();
+    openDelegation(task);
+  };
+  const tooltip = () => (
+    <View class={`gap-0.5 rounded-lg corner-squircle bg-foreground px-2.5 py-1.5 ${uiFont()}`}>
+      <Text class={`${uiText("xs", 500)} text-background`}>{modelName(m().selection)}</Text>
+      <Text class={`${uiText("xs")} text-background/70`}>
+        {[effortText(), state(), m().turns > 0 ? `${tokens(m().tokens)} tokens` : null]
+          .filter(Boolean)
+          .join(t("checklist.listJoiner"))}
+      </Text>
+      <If when={action()}>{(hint) => <Text class={`${uiText("xs")} text-background/70`}>{hint()}</Text>}</If>
+    </View>
+  );
+  const face = () => (
+    <>
       <ProviderIcon provider={m().selection.provider} size={20} />
       <If when={m().running}>
         <View
@@ -884,7 +932,99 @@ function ModelAvatar(props: { model: ParticipatingModel; floating?: boolean }) {
           <DotMatrix size={12} />
         </View>
       </If>
-    </View>
+    </>
+  );
+  const surface = () =>
+    `h-9 w-9 items-center justify-center rounded-full ${m().current ? "bg-card" : "bg-muted"} ${tasks().length ? "cursor-pointer hover:bg-accent active:bg-foreground/10 focus-visible:outline-2 focus-visible:outline-ring" : ""}`;
+  const shadow = () => (m().current ? { boxShadow: currentAvatarShadow() } : undefined);
+  return (
+    <If
+      when={tasks().length > 1}
+      else={
+        <If
+          when={tasks()[0]}
+          else={
+            <View accessibilityLabel={label()} tooltip={tooltip()} class={surface()} style={shadow()}>
+              {face()}
+            </View>
+          }
+        >
+          {(task) => (
+            <BaseButton
+              accessibilityLabel={label()}
+              tooltip={tooltip()}
+              class={surface()}
+              style={shadow()}
+              onPress={() => open(task())}
+            >
+              {face()}
+            </BaseButton>
+          )}
+        </If>
+      }
+    >
+      <PopupMenu
+        label={label()}
+        open={menuOpen()}
+        onOpenChange={menuOpen.set}
+        wide
+        trigger={
+          <View tooltip={menuOpen() ? undefined : tooltip()} class={surface()} style={shadow()}>
+            {face()}
+          </View>
+        }
+      >
+        <View class="flex-row items-center gap-2 px-2.5 py-2">
+          <ProviderIcon provider={m().selection.provider} size={14} />
+          <Text class={`min-w-0 flex-1 line-clamp-1 ${uiText("xs", 500)} text-muted-foreground`}>
+            {modelLabelOf(m().selection)}
+          </Text>
+          <Text class={`${uiText("xs")} text-muted-foreground`}>{count()}</Text>
+        </View>
+        <MenuDivider />
+        <Scroll class="max-h-80">
+          <Each of={tasks()} key={(task) => task.childThreadId}>
+            {(task) => <ModelChildRow task={task()} now={now()} onSelect={() => open(task())} />}
+          </Each>
+        </Scroll>
+      </PopupMenu>
+    </If>
+  );
+}
+
+function ModelChildRow(props: { task: Task; now: number; onSelect: () => void }) {
+  const task = () => props.task;
+  const number = () => (task().number > 0 ? `#${task().number}` : "");
+  const status = () => {
+    const label = t(`delegationBlock.status.${task().status}`);
+    const ms = taskElapsedMs(task(), props.now);
+    return ms === null ? label : `${label} · ${formatElapsed(ms)}`;
+  };
+  return (
+    <MenuItem
+      accessibilityLabel={`${number()} ${task().title}`}
+      accessibilityDescription={status()}
+      indicatorClass="hidden"
+      onSelect={props.onSelect}
+      class={`${SURFACE.menuItem} flex-row items-center gap-2 px-2.5 py-2 hover:bg-accent focus:bg-accent`}
+    >
+      <View class="min-w-0 flex-1 flex-row gap-2">
+        <If when={number()}>{(n) => <Text class={`${uiText("xs", 400, 20)} tabular-nums text-faint`}>{n()}</Text>}</If>
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text class={`line-clamp-2 ${uiText(13, 400, 20)} text-popover-foreground`}>{task().title}</Text>
+          <View class="flex-row items-center gap-1.5">
+            <If when={task().status === "running"}>
+              <DotMatrix size={12} />
+            </If>
+            <If when={task().status === "completed"}>
+              <Icon name="checkCircle" size={12} class="text-success" />
+            </If>
+            <Text class={`${uiText("xs")} text-muted-foreground`}>{status()}</Text>
+          </View>
+        </View>
+      </View>
+      <Icon name="chevronRight" size={12} class="text-faint" />
+    </MenuItem>
   );
 }
 

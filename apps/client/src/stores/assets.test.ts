@@ -19,10 +19,10 @@ test("closed streaming destinations batch once, recorded images use the snapshot
     return targets.map(() => ({ kind: "resolved", ref, mime: ref.mime }));
   }, 1);
   const ctx = { threadId: "t", streaming: true };
-  assert.equal(await port.resolve({ ...ctx, raw: "suco://artifact/abc", text: "![a](suco://artifact/abc" }), null);
-  assert.equal(await port.resolve({ ...ctx, raw: "a.p", text: "![a](a.p" }), null);
+  assert.equal(await port.resolve({ ...ctx, raw: "suco://artifact/abc" }), null);
+  // Incomplete Markdown destinations are filtered by NSH (suco-native/src/markdown.rs).
   assert.equal(calls.length, 0);
-  await Promise.all(["a.png", "b.png", "a.png"].map((raw) => port.resolve({ ...ctx, raw, text: "![](" + raw + ")" })));
+  await Promise.all(["a.png", "b.png", "a.png"].map((raw) => port.resolve({ ...ctx, raw })));
   assert.deepEqual(calls, [["a.png", "b.png"]]);
   assert.deepEqual(
     await port.resolve({ threadId: "t", raw: "gone.png", assetTargets: ["gone.png"], resources: [ref] }),
@@ -51,7 +51,7 @@ test("workspace paths stay relative on RPC and deleted child snapshots remain ad
     "/work/test2/other.png",
     "/work/test/../other.png",
   ])
-    await port.resolve({ ...ctx, raw, streaming: true, text: "![](" + raw + ")" });
+    await port.resolve({ ...ctx, raw, streaming: true });
   assert.deepEqual(calls, ["docs/a%20b.pdf", "x.png"]);
 });
 test("a summary uses the delivered snapshot without a live child workspace", async () => {

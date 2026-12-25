@@ -37,6 +37,8 @@ export interface ParticipatingModel {
   current: boolean;
   /** Took part only through a task this conversation delegated to it. */
   delegated?: boolean;
+  /** Direct delegations using this model, even when the main conversation uses it too. */
+  tasks?: Task[];
   /** Distinct concrete reasoning efforts observed across this model's turns/delegations. */
   efforts?: readonly Effort[];
   /** True when at least one turn/delegation ran with an unspecified effort. */
@@ -127,10 +129,12 @@ export function withDelegatedModels(args: {
 }): ParticipatingModel[] {
   const out: Array<ParticipatingModel & { effortSet: Set<Effort>; unspecified: boolean }> = args.models.map((m) => ({
     ...m,
+    ...(m.tasks ? { tasks: [...m.tasks] } : {}),
     effortSet: new Set(m.efforts ?? []),
     unspecified: Boolean(m.hasUnspecifiedEffort),
   }));
   const upsertDelegated = (
+    task: Task,
     selection: ModelSelection,
     running: boolean,
     efforts: ReadonlySet<Effort>,
@@ -139,6 +143,7 @@ export function withDelegatedModels(args: {
     const known = out.find((m) => m.selection.provider === selection.provider && m.selection.model === selection.model);
     if (known) {
       known.running ||= running;
+      (known.tasks ??= []).push(task);
       for (const e of efforts) known.effortSet.add(e);
       if (unspecified) known.unspecified = true;
     } else {
@@ -149,6 +154,7 @@ export function withDelegatedModels(args: {
         running,
         current: false,
         delegated: true,
+        tasks: [task],
         effortSet: new Set(efforts),
         unspecified,
       });
@@ -188,7 +194,7 @@ export function withDelegatedModels(args: {
         byModel.set(key, entry);
       }
       for (const entry of byModel.values()) {
-        upsertDelegated(entry.selection, entry.running, entry.effortSet, entry.unspecified);
+        upsertDelegated(task, entry.selection, entry.running, entry.effortSet, entry.unspecified);
       }
       continue;
     }
@@ -216,7 +222,7 @@ export function withDelegatedModels(args: {
       taskUnspecified = true;
     }
 
-    upsertDelegated(modelSelection, task.status === "running", taskEfforts, taskUnspecified);
+    upsertDelegated(task, modelSelection, task.status === "running", taskEfforts, taskUnspecified);
   }
   return out.map(({ effortSet, unspecified, ...model }) => {
     const efforts = sortUniqueEfforts(effortSet);
@@ -332,6 +338,7 @@ export function mergeSameModels(
       running: known.running || model.running,
       current: known.current || model.current,
       ...(delegated ? { delegated } : {}),
+      ...(known.tasks || model.tasks ? { tasks: [...(known.tasks ?? []), ...(model.tasks ?? [])] } : {}),
       ...(mergedEfforts && mergedEfforts.length > 0 ? { efforts: mergedEfforts } : {}),
       ...(hasUnspecifiedEffort ? { hasUnspecifiedEffort: true } : {}),
     });
@@ -342,6 +349,14 @@ export function mergeSameModels(
     key === currentKey
       ? { ...model, selection: { ...model.selection, ...current }, current: true }
       : { ...model, current: false },
+  );
+}
+
+/** A child can have turns under both an alias and its resolved id. Show it once, active work first. */
+export function modelChildTasks(model: ParticipatingModel): Task[] {
+  const byChild = new Map(model.tasks?.map((task) => [task.childThreadId, task]));
+  return [...byChild.values()].toSorted(
+    (a, b) => Number(b.status === "running") - Number(a.status === "running") || b.number - a.number,
   );
 }
 

@@ -1,12 +1,16 @@
 //! Suco's native file operations and process memory telemetry.
 //! TypeScript declarations are generated into `.nsh/types/suco-native.d.ts`.
 
+mod clipboard;
+mod markdown;
 mod verified;
 
 use nsh_core::prelude::*;
 
 #[native_module("suco-native")]
 fn native(registry: &mut Registry) {
+    registry.class::<markdown::ReplyMarkdown>();
+    registry.module::<clipboard::ImageClipboard>();
     registry.module::<Files>();
     registry.module::<Memory>();
 }

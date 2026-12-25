@@ -13,3 +13,15 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "std",
+  "NSBitmapImageRep",
+  "NSImageRep",
+  "NSPasteboard",
+  "NSPasteboardItem",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
