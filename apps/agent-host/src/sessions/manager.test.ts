@@ -1332,7 +1332,10 @@ describe("session manager", () => {
     await h.send("m1");
     const [pending] = h.read.pendingRequests("t1");
     assert.ok(pending);
-    assert.deepEqual(pending.request, request);
+    assert.deepEqual(pending.request, { ...request, effectivePermissionMode: "ask" });
+    h.run({ type: "thread.setPermissionMode", threadId: "t1", permissionMode: "full" });
+    await h.sessions.idle();
+    assert.deepEqual(h.read.request(pending.id)?.request, pending.request);
     assert.equal(pending.turnId, h.read.activeTurn("t1")?.id);
     const respond = (a: Extract<Command, { type: "request.respond" }>["answer"]) =>
       h.run({ type: "request.respond", threadId: "t1", requestId: pending.id, ...requestTarget(pending), answer: a });
@@ -3742,4 +3745,88 @@ test("SessionManager updates originating turn spawn_agent in place when async su
 
   session.reply("done turn 2");
   await h.sessions.idle();
+});
+
+describe("next prompt suggestions", () => {
+  test("one on-demand sample of the completed native turn, never added to history", async () => {
+    const h = await setup({ codex: {} });
+    switchTo(h, CODEX);
+    await h.send("m1");
+    const s = h.codex!.sessions[0]!;
+    const calls: string[] = [];
+    Object.assign(s, {
+      predictPrompt: async (id: string) => {
+        calls.push(id);
+        return "修复类型错误";
+      },
+    });
+    const native = s.turnId;
+    s.reply("Found errors");
+    const live = () => h.sessions.liveState().sessions[0]!;
+    const id = h.read.latestTurn("t1")!.id;
+    assert.equal(live().predictionTurnId, id);
+    h.sessions.predictPrompt("t1", "stale");
+    assert.equal(calls.length, 0);
+    h.sessions.predictPrompt("t1", id);
+    h.sessions.predictPrompt("t1", id);
+    await h.sessions.idle();
+    assert.deepEqual(calls, [native]);
+    assert.deepEqual(live().suggestion, { turnId: id, text: "修复类型错误" });
+    assert.equal(live().predictionTurnId, undefined);
+    assert.equal(h.items().length, 2);
+    await h.send("m2");
+    assert.equal(live().suggestion, null);
+    await h.send("queued");
+    s.reply("queued next");
+    assert.equal(live().predictionTurnId, undefined);
+  });
+
+  for (const action of ["disable", "send", "clear"] as const) {
+    test(`${action} cancels pending sampling and rejects stale replies`, async () => {
+      const h = await setup({ codex: {} });
+      switchTo(h, CODEX);
+      await h.send("m1");
+      const s = h.codex!.sessions[0]!;
+      let release!: (text: string) => void;
+      const result = new Promise<string>((resolve) => (release = resolve));
+      let signal: AbortSignal | undefined;
+      Object.assign(s, {
+        predictPrompt: (_: string, stop: AbortSignal) => {
+          signal = stop;
+          return result;
+        },
+      });
+      s.reply("done");
+      h.sessions.predictPrompt("t1", h.read.latestTurn("t1")!.id);
+      if (action === "disable") h.run({ type: "settings.update", patch: { promptSuggestions: false } });
+      else if (action === "send") await h.send("m2");
+      else h.run({ type: "thread.clearContext", threadId: "t1" });
+      assert.ok(signal?.aborted);
+      release("stale");
+      await h.sessions.idle();
+      assert.equal(h.sessions.liveState().sessions[0]?.suggestion, null);
+    });
+  }
+
+  test("turn off suggestions on the existing push session, clear and ignore late suggestions", async () => {
+    const h = await setup();
+    await h.send("m1");
+    const changes: boolean[] = [];
+    const s = h.session();
+    Object.assign(s, {
+      setPromptSuggestions: async (enabled: boolean) => {
+        changes.push(enabled);
+      },
+    });
+    s.reply("failed check");
+    s.emit({ type: "prompt.suggested", text: "Fix it" });
+    assert.equal(h.sessions.liveState().sessions[0]?.suggestion?.text, "Fix it");
+    h.run({ type: "settings.update", patch: { promptSuggestions: false } });
+    await h.sessions.idle();
+    assert.deepEqual(changes, [false]);
+    await h.send("m2");
+    s.reply("finished");
+    s.emit({ type: "prompt.suggested", text: "stale" });
+    assert.equal(h.sessions.liveState().sessions[0]?.suggestion, null);
+  });
 });

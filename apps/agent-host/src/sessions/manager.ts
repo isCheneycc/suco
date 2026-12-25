@@ -29,6 +29,7 @@ import {
   type McpLoginResult,
   type McpLoginStart,
   type McpServer,
+  type MessageQuestion,
   type ModelSelection,
   type OrchestrationEvent,
   parseContentBlockEnvelope,
@@ -66,11 +67,13 @@ import {
 import { RestoreGate } from "../checkpoints/restoreSafety.ts";
 import { endCheckpoint } from "../checkpoints/checkpoints.ts";
 import { atLeastAsStrict } from "../harnesses/permissions.ts";
+import { turnPermission } from "../orchestration/turnPermissions.ts";
 import { extractCauseNativeIds, redactNativeIds } from "../harnesses/redact.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
 import type { InputPart } from "../skills/contract.ts";
 import type { Log } from "../log.ts";
-import type { Orchestrator } from "../orchestration/orchestrator.ts";
+import type { ResolvedMessageQuestionAnswer } from "../orchestration/messageQuestions.ts";
+import type { CommittedLocalData, Orchestrator } from "../orchestration/orchestrator.ts";
 import { sideAnchorMoved } from "../orchestration/sideDecider.ts";
 import { CommandRejected } from "../orchestration/types.ts";
 import { hasRedactedSecretAnswer } from "../orchestration/userInputValidation.ts";
@@ -265,6 +268,28 @@ interface StopState {
   restartFailed?: boolean;
 }
 
+interface ActiveQuestionBinding {
+  sourceItemId: string;
+  turnId: string;
+  ordinal: number;
+  nativeTurnId: string;
+  nativeItemId: string;
+  runtimeInstanceId: string;
+  provider: ProviderId;
+  guestModel: string | null;
+  questions: MessageQuestion[];
+  answeredIndices: number[];
+}
+
+interface PendingQuestionSteer {
+  nativeTurnId: string;
+  turnId: string;
+  /** True while `runtime.steerTurn(...)` RPC is still awaiting its response. */
+  inFlight: boolean;
+  /** Native turn ended or rotated while `inFlight` was true; settle once the RPC completes. */
+  expired: boolean;
+}
+
 interface ThreadState {
   threadId: string;
   /**
@@ -327,6 +352,8 @@ interface ThreadState {
   /** Last known goal by native thread id, so `/clear`, rollback rebinds, and guest sessions never share stale cache. */
   goalsByNative: Map<string, ThreadGoal>;
   suggestion: { turnId: string; text: string } | null;
+  /** One opportunity per completed turn, consumed by the first visible composer or native push. */
+  prediction?: { turnId: string; nativeTurnId: string; controller?: AbortController };
   idleTimer: NodeJS.Timeout | null;
   stopTimer: NodeJS.Timeout | null;
   steerTimer: NodeJS.Timeout | null;
@@ -337,6 +364,10 @@ interface ThreadState {
   queueGrants: Map<string, () => void>;
   /** The turn each of those steers was sent into. */
   steerTurns: Map<string, string>;
+  /** Deliverable message-attached question groups bound to the currently active native turn, keyed by `sourceItemId`. */
+  activeQuestions: Map<string, ActiveQuestionBinding>;
+  /** Accepted or in-flight targeted message-question steers (separate from ordinary `steersSent`), keyed by `messageId`. */
+  questionSteers: Map<string, PendingQuestionSteer>;
   /** The turn `#startTurn` is preparing (session, model, mode), before the provider has it. */
   starting: string | null;
   /** Native turns of sessions the Host gave up on; resuming the same native thread must not adopt their events. */
@@ -415,8 +446,8 @@ export class SessionManager {
   /** Starts reacting to commits. Run `host.recover` before this, so no stale turn gets started. */
   start(): void {
     this.#stopped = false;
-    this.#unsubscribe = this.#orchestrator.onCommitted((events, authorize) => {
-      for (const event of events) this.#react(event, authorize);
+    this.#unsubscribe = this.#orchestrator.onCommitted((events, authorize, local) => {
+      for (const event of events) this.#react(event, authorize, local);
     });
   }
 
@@ -646,6 +677,48 @@ export class SessionManager {
     this.#threads.get(threadId)?.queueGrants.get(entryId)?.();
   }
 
+  /** Whether `sourceItemId` still has a live, deliverable native question binding on `threadId`'s active session. */
+  hasDeliverableQuestion(threadId: string, sourceItemId: string): boolean {
+    const state = this.#threads.get(threadId);
+    if (!state) return false;
+    return (
+      this.#deliverableQuestionBinding(state, sourceItemId, this.#orchestrator.readModel.activeTurn(threadId)) !== null
+    );
+  }
+
+  /**
+   * Returns the live native question binding if `sourceItemId` is still deliverable on `state`'s active runtime,
+   * native turn, and speaker; otherwise `null`. Single source of truth for RPC pre-check and `#steer` boundaries.
+   */
+  #deliverableQuestionBinding(
+    state: ThreadState,
+    sourceItemId: string,
+    active: Turn | undefined,
+    expected?: ActiveQuestionBinding,
+  ): ActiveQuestionBinding | null {
+    if (!state.runtime?.steerTurn || !state.runtimeInstanceId) return null;
+    const binding = state.activeQuestions.get(sourceItemId);
+    if (!binding || (expected !== undefined && binding !== expected)) return null;
+    if (
+      !active ||
+      active.id !== binding.turnId ||
+      active.status !== "running" ||
+      active.interruptRequestedAt !== null ||
+      state.current !== active.id
+    ) {
+      return null;
+    }
+    if (
+      binding.runtimeInstanceId !== state.runtimeInstanceId ||
+      binding.provider !== state.provider ||
+      binding.guestModel !== state.guestModel ||
+      state.turnsByNative.get(binding.nativeTurnId) !== active.id
+    ) {
+      return null;
+    }
+    return binding;
+  }
+
   /**
    * Ensures the target provider session is open inside the thread's serialized execution chain before queue skill
    * preparation reads a live session overlay (e.g. Antigravity ACP `available_commands_update`), while enforcing
@@ -787,6 +860,83 @@ export class SessionManager {
   #assertProviderAvailable(provider: ProviderId): void {
     if (this.#providers.isDisabled(provider)) throw this.#providers.disabledHostError(provider);
     if (this.#providers.isUpdating(provider)) throw this.#providers.updatingHostError(provider);
+  }
+
+  #clearPrediction(state: ThreadState): void {
+    if (!state.prediction && !state.suggestion) return;
+    state.prediction?.controller?.abort();
+    state.prediction = undefined;
+    state.suggestion = null;
+    this.#emitSession(state);
+  }
+
+  #offerPrediction(state: ThreadState, turnId: string): void {
+    const runtime = state.runtime;
+    if (!runtime || (!runtime.predictPrompt && !runtime.setPromptSuggestions)) return;
+    const read = this.#orchestrator.readModel;
+    const turn = read.latestTurn(state.threadId);
+    if (
+      !turn ||
+      turn.id !== turnId ||
+      turn.status !== "completed" ||
+      !turn.nativeTurnId ||
+      turn.requestedBy !== "user" ||
+      turn.taskId ||
+      turn.guest ||
+      turn.undoneAt !== null ||
+      turn.interruptRequestedAt !== null ||
+      !read.settings().promptSuggestions
+    )
+      return;
+    const thread = read.thread(state.threadId);
+    if (
+      !thread ||
+      thread.archivedAt !== null ||
+      thread.model.provider !== state.provider ||
+      (runtime.predictPrompt && thread.origin === "side") ||
+      read.queue(state.threadId).length
+    )
+      return;
+    const input = read.latestTurnUserMessage(turnId);
+    if (input?.kind !== "user_message" || input.text.trimStart().startsWith("/")) return;
+    state.prediction = { turnId, nativeTurnId: turn.nativeTurnId };
+    if (runtime.predictPrompt) this.#emitSession(state);
+  }
+
+  /** Only a visible empty composer requests a sample. No resume, queue wait or retry. */
+  predictPrompt(threadId: string, turnId: string): void {
+    const state = this.#threads.get(threadId);
+    const prediction = state?.prediction;
+    const runtime = state?.runtime;
+    if (
+      this.#stopped ||
+      !state ||
+      !runtime?.predictPrompt ||
+      !prediction ||
+      prediction.turnId !== turnId ||
+      prediction.controller ||
+      !state.provider
+    )
+      return;
+    this.#assertProviderAvailable(state.provider);
+    const controller = new AbortController();
+    prediction.controller = controller;
+    void runtime
+      .predictPrompt(prediction.nativeTurnId, controller.signal)
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) this.#log(`prompt prediction failed for thread ${threadId}`, error);
+        return null;
+      })
+      .then((text) => {
+        if (state.prediction !== prediction || this.#stopped) return;
+        state.prediction = undefined;
+        if (text) state.suggestion = { turnId, text };
+        this.#emitSession(state);
+      });
+  }
+
+  localServices(threadId: string): SessionRuntime["localServices"] {
+    return this.#threads.get(threadId)?.runtime?.localServices;
   }
 
   /** Live MCP status of the thread's provider session, opening the session if needed. */
@@ -934,10 +1084,35 @@ export class SessionManager {
 
   // ---------- reacting to decisions ----------
 
-  #react(event: OrchestrationEvent, authorize?: () => void): void {
+  #react(event: OrchestrationEvent, authorize?: () => void, local?: CommittedLocalData): void {
     switch (event.type) {
+      case "settings.changed": {
+        const { settings, patch } = event.payload;
+        for (const state of this.#threads.values()) {
+          if (!settings.promptSuggestions || (state.provider && settings.disabledProviders.includes(state.provider))) {
+            this.#clearPrediction(state);
+          }
+          if (
+            (state.opening || state.runtime?.setPromptSuggestions) &&
+            (!patch || patch.promptSuggestions !== undefined)
+          ) {
+            this.#enqueue(state, async () => {
+              await state.runtime?.setPromptSuggestions?.(this.#orchestrator.readModel.settings().promptSuggestions);
+            });
+          }
+        }
+        return;
+      }
+      case "thread.modelSet":
+      case "turn.undone": {
+        const state = this.#threads.get(event.payload.threadId);
+        if (state) this.#clearPrediction(state);
+        return;
+      }
       case "queue.added": {
         const { entry } = event.payload;
+        const state = this.#threads.get(entry.threadId);
+        if (state) this.#clearPrediction(state);
         if (authorize && entry.pausedAt === null) this.#state(entry.threadId).queueGrants.set(entry.id, authorize);
         return;
       }
@@ -961,19 +1136,36 @@ export class SessionManager {
       case "queue.removed":
         this.#threads.get(event.payload.threadId)?.queueGrants.delete(event.payload.entryId);
         return;
-      case "turn.steered":
-        this.#threads.get(event.payload.threadId)?.queueGrants.delete(event.payload.message.id);
+      case "turn.steered": {
+        const state = this.#threads.get(event.payload.threadId);
+        if (!state) return;
+        state.queueGrants.delete(event.payload.message.id);
+        const ref = event.payload.message.kind === "user_message" ? event.payload.message.questionReply : undefined;
+        if (ref) {
+          const binding = state.activeQuestions.get(ref.sourceItemId);
+          if (binding) {
+            const answered = this.#orchestrator.readModel.messageQuestionStates(
+              event.payload.threadId,
+              ref.sourceItemId,
+            ).answered;
+            const answeredIndices = [...answered].toSorted((a, b) => a - b);
+            if (answeredIndices.length >= binding.questions.length) {
+              state.activeQuestions.delete(ref.sourceItemId);
+            } else {
+              binding.answeredIndices = answeredIndices;
+            }
+            this.#emitSession(state);
+          }
+        }
         return;
+      }
       case "turn.requested": {
         const { turn, message } = event.payload;
         const state = this.#state(turn.threadId);
         const grant = state.queueGrants.get(message.id) ?? authorize;
         state.queueGrants.delete(message.id);
         this.#clearIdle(state);
-        if (state.suggestion) {
-          state.suggestion = null;
-          this.#emitSession(state);
-        }
+        this.#clearPrediction(state);
         this.#enqueue(state, () => this.#start(state, turn.id, grant));
         return;
       }
@@ -981,6 +1173,14 @@ export class SessionManager {
         // Not queued behind the thread's other work: stop must work while a session is still opening (the
         // start then sees the request and does not run) or a provider call hangs.
         const state = this.#state(event.payload.threadId);
+        let clearedQuestions = false;
+        for (const [itemId, binding] of state.activeQuestions) {
+          if (binding.turnId === event.payload.turnId) {
+            state.activeQuestions.delete(itemId);
+            clearedQuestions = true;
+          }
+        }
+        if (clearedQuestions) this.#emitSession(state);
         this.#now(state, () => this.#interrupt(state, event.payload.turnId));
         return;
       }
@@ -990,7 +1190,8 @@ export class SessionManager {
         if (authorize) state.queueGrants.set(entryId, authorize);
         // A later pause clears the runnable queue grant, but cannot release this pending steer.
         const grant = state.queueGrants.get(entryId);
-        this.#enqueue(state, () => this.#steer(state, entryId, grant));
+        const questionPayload = local?.questionAnswers?.get(entryId);
+        this.#enqueue(state, () => this.#steer(state, entryId, grant, questionPayload));
         return;
       }
       case "request.answered": {
@@ -1023,7 +1224,7 @@ export class SessionManager {
           // Superseded by a later change (or already applied by a turn start): sending it would loosen a
           // running Claude turn for a moment before the newer mode lands.
           if (this.#orchestrator.readModel.thread(state.threadId)?.permissionMode !== chosen) return;
-          const mode = this.#modeFor(state.threadId, state.current ?? state.expecting?.turnId ?? null, chosen);
+          const mode = this.#modeFor(state.current ?? state.expecting?.turnId ?? state.starting, chosen);
           if (state.modeFor === mode && atLeastAsStrict(state.appliedMode, mode)) return;
           await this.#applyMode(state, mode);
           // A turn already with the provider still runs under a looser mode than the user just chose (refused,
@@ -1049,6 +1250,7 @@ export class SessionManager {
         const state = this.#threads.get(event.payload.threadId);
         if (!state) return;
         const { turnId } = event.payload;
+        this.#expireQuestions(state, (q) => q.turnId === turnId);
         // Ended without output: its package stays pending (the conversation is not resumed again).
         if (state.handoffAwaiting?.turnId === turnId) state.handoffAwaiting = null;
         if (state.current === turnId) state.current = null;
@@ -1063,11 +1265,15 @@ export class SessionManager {
         if (state.stopTimer) clearTimeout(state.stopTimer);
         state.stopTimer = null;
         this.#armIdle(state);
+        if (event.payload.status === "completed") this.#offerPrediction(state, turnId);
         return;
       }
       case "thread.archived": {
         const state = this.#threads.get(event.payload.threadId);
-        if (state) this.#armIdle(state, 0);
+        if (state) {
+          this.#clearPrediction(state);
+          this.#armIdle(state, 0);
+        }
         return;
       }
       case "thread.contextCleared": {
@@ -1075,6 +1281,7 @@ export class SessionManager {
         // the thread, so the next turn opens a new one (the binding to resume is gone).
         const state = this.#threads.get(event.payload.threadId);
         if (!state) return;
+        this.#clearPrediction(state);
         const hadGoal = state.goal !== null || state.goalsByNative.size > 0;
         state.goal = null;
         state.goalNativeId = null;
@@ -1104,6 +1311,7 @@ export class SessionManager {
         // still holds the turns that went. Closed before anything else runs, so the next turn opens what is bound now.
         const state = this.#threads.get(event.payload.threadId);
         if (!state) return;
+        this.#clearPrediction(state);
         const cut = new Set(event.payload.conversations.map((c) => c.from));
         for (const id of cut) state.goalsByNative.delete(id);
         const goalCleared = state.goalNativeId !== null && cut.has(state.goalNativeId);
@@ -1158,22 +1366,11 @@ export class SessionManager {
     }
   }
 
-  /**
-   * The mode a turn runs in: the thread's own, except for a delegated task's turn when the thread was loosened past
-   * both what was allowed for the task and its requester's mode: until the user approves that,
-   * the task's turn runs in what was allowed. The decider asks for approval before such a turn starts; this holds
-   * for a change that lands while it is being handed over or runs.
-   */
-  #modeFor(threadId: string, turnId: string | null, mode: PermissionMode): PermissionMode {
+  /** Read the turn's own grant even if a newer generation is already pending. */
+  #modeFor(turnId: string | null, mode: PermissionMode): PermissionMode {
     const read = this.#orchestrator.readModel;
     const turn = turnId ? read.turn(turnId) : undefined;
-    const task = turn?.taskId ? read.task(turn.taskId) : undefined;
-    if (!task || task.childThreadId !== threadId) return mode;
-    const requester = read.thread(task.requesterThreadId);
-    if (atLeastAsStrict(mode, task.permissionMode) || (requester && atLeastAsStrict(mode, requester.permissionMode))) {
-      return mode;
-    }
-    return task.permissionMode;
+    return turnPermission(read, mode, turn);
   }
 
   async #startTurn(state: ThreadState, turnId: string, authorize?: () => void): Promise<void> {
@@ -1207,7 +1404,10 @@ export class SessionManager {
         );
       }
     };
-    const text = providerText(turn, message.text);
+    const incoming = message.session?.kind === "incoming" ? message.session : null;
+    const text = incoming
+      ? `Message from Suco session ${JSON.stringify(incoming.fromTitle)} (${incoming.fromId}). ${incoming.replyTo ? "This is a reply. Report back to the user; do not reply automatically." : "To answer, call thread_send once with replyTo " + JSON.stringify(message.id) + "."}\n\n${message.text}`
+      : providerText(turn, message.text);
     // From here a failing session ends this turn even before the provider knows about it (session.failed).
     state.starting = turnId;
     try {
@@ -1227,12 +1427,21 @@ export class SessionManager {
       authorize?.();
       // Decided before the session opens: whether the conversation to resume can take the package at all.
       const carries = this.#providers.adapter(turn.model.provider)?.acceptsHandoff?.(text) !== false;
-      const fresh = carries && this.#outgrowsContext(state, thread, turn, message.ordinal, text, cwd);
-      let runtime = await this.#ensureSession(state, thread, turn.model, {
+      // The retry sends the original input itself. Do not inject it and its refusal again as history.
+      const retry = message.codexRetry;
+      const beforeInput = retry?.before ?? message.ordinal;
+      const fresh =
+        retry?.mode === "fresh" || (carries && this.#outgrowsContext(state, thread, turn, beforeInput, text, cwd));
+      const openOptions = {
         authorize,
+        beforeNative: () => {
+          if (!stillWanted()) throw new Error("turn cancelled while opening");
+          checkExpectedPermission();
+        },
         guest,
         fresh,
-      });
+      };
+      let runtime = await this.#ensureSession(state, thread, turn.model, openOptions);
       let generation = state.generation;
       authorize?.();
       // Before the provider can change anything. A checkpoint that cannot be saved does not hold the turn back:
@@ -1267,7 +1476,7 @@ export class SessionManager {
           ? this.#selectHandoff(
               latestThread.id,
               activeRuntime.nativeThreadId,
-              message.ordinal,
+              beforeInput,
               text,
               cwd,
               nextDue ? budget / 2 : budget,
@@ -1317,7 +1526,7 @@ export class SessionManager {
           runtime.canClearEffort !== true
         ) {
           resetForClearEffort = true;
-          runtime = await this.#ensureSession(state, thread, turn.model, { authorize, guest, fresh });
+          runtime = await this.#ensureSession(state, thread, turn.model, openOptions);
           generation = state.generation;
           handedOver = false;
           resolvedSkillKey = null;
@@ -1341,7 +1550,7 @@ export class SessionManager {
           continue;
         }
         checkExpectedPermission();
-        const mode = this.#modeFor(thread.id, turn.id, read.thread(thread.id)?.permissionMode ?? thread.permissionMode);
+        const mode = this.#modeFor(turn.id, read.thread(thread.id)?.permissionMode ?? thread.permissionMode);
         if (state.modeFor !== mode) {
           // One attempt per mode: settled means the next turn runs under it or stricter; otherwise fail.
           await this.#applyMode(state, mode);
@@ -1636,7 +1845,13 @@ export class SessionManager {
     state: ThreadState,
     thread: Thread,
     selection: ModelSelection,
-    options: { fresh?: boolean; guest?: boolean; authorize?: () => void; readOnly?: boolean } = {},
+    options: {
+      fresh?: boolean;
+      guest?: boolean;
+      authorize?: () => void;
+      beforeNative?: () => void;
+      readOnly?: boolean;
+    } = {},
   ): Promise<SessionRuntime> {
     this.#assertProviderAvailable(selection.provider);
     const initialResolved = this.#resolveSelection(selection);
@@ -1693,6 +1908,7 @@ export class SessionManager {
     }
     this.#emitSession(state);
     try {
+      const openingMode = this.#modeFor(state.starting, thread.permissionMode);
       const cwd = await this.#cwd(thread).then((dir) => {
         if (this.#stopped || state.generation !== generation) throw new Error("the session was closed while opening");
         return dir;
@@ -1709,8 +1925,10 @@ export class SessionManager {
           cwd,
           resume: resumeId,
           readOnly: options.readOnly,
+          promptSuggestions: this.#orchestrator.readModel.settings().promptSuggestions,
           authorizeNative: () => {
             options.authorize?.();
+            options.beforeNative?.();
             this.#assertProviderAvailable(selection.provider);
             if (this.#stopped || state.generation !== generation || this.#threads.get(thread.id) !== state)
               throw new Error("the session was closed while opening");
@@ -1718,12 +1936,12 @@ export class SessionManager {
           selection: resolved.applied,
           effortSource: resolved.source,
           effortOverrides: resolved.overrides,
-          permissionMode: thread.permissionMode,
+          permissionMode: openingMode,
           currentPermissionMode: () => {
             if (this.#stopped || state.generation !== generation || state.runtimeInstanceId !== binding) return null;
             const latest = this.#orchestrator.readModel.thread(thread.id);
             if (!latest) return null;
-            return this.#modeFor(thread.id, state.current ?? state.expecting?.turnId ?? null, latest.permissionMode);
+            return this.#modeFor(state.current ?? state.expecting?.turnId ?? state.starting, latest.permissionMode);
           },
           // A side chat delegates nothing: no Suco server.
           suco: side ? null : (this.#sucoServer?.(thread, guestModel === null ? null : selection) ?? null),
@@ -1785,9 +2003,11 @@ export class SessionManager {
         this.#assertProviderAvailable(selection.provider);
         throw new Error("the session was closed while opening");
       }
-      if (options.authorize) {
+      // An interrupt can land while thread/start is in flight, before there is a runtime to stop.
+      if (options.authorize || options.beforeNative) {
         try {
-          options.authorize();
+          options.authorize?.();
+          options.beforeNative?.();
         } catch (error) {
           await runtime
             .close()
@@ -1800,9 +2020,9 @@ export class SessionManager {
       state.appliedSelection = resolved.applied;
       state.appliedEffortSource = resolved.source;
       state.appliedEffortOverrides = resolved.overrides;
-      state.appliedMode = thread.permissionMode;
-      state.nextMode = thread.permissionMode;
-      state.modeFor = thread.permissionMode;
+      state.appliedMode = openingMode;
+      state.nextMode = openingMode;
+      state.modeFor = openingMode;
       state.modeError = null;
       if (guestModel === null && state.goalNativeId !== runtime.nativeThreadId) {
         state.goalNativeId = runtime.nativeThreadId;
@@ -2172,12 +2392,18 @@ export class SessionManager {
     this.#complete(state, turnId, "interrupted", stop.phase === "held" ? PROVIDER_RESTARTED : FORCE_STOPPED);
   }
 
-  async #steer(state: ThreadState, messageId: string, authorize?: () => void): Promise<void> {
+  async #steer(
+    state: ThreadState,
+    messageId: string,
+    authorize?: () => void,
+    questionPayload?: readonly ResolvedMessageQuestionAnswer[],
+  ): Promise<void> {
     const read = this.#orchestrator.readModel;
     const entry = read.queueEntry(messageId);
     if (!entry?.steering) return;
     const runtime = state.runtime;
     const active = read.activeTurn(entry.threadId);
+    const questionRef = entry.questionReply;
     try {
       if (!runtime?.steerTurn || !active || (state.current !== active.id && state.expecting?.turnId !== active.id)) {
         throw new SteerRejected();
@@ -2185,18 +2411,33 @@ export class SessionManager {
       // Only into a turn of the same speaker (the thread's own model, or the same guest): the turn may have changed
       // since the steer was decided (one the provider adopted), and a message never goes to a model not meant for it.
       if (speaker(entry.guest) !== speaker(active.guest)) throw new SteerRejected();
+      const binding = questionRef ? this.#deliverableQuestionBinding(state, questionRef.sourceItemId, active) : null;
+      if (questionRef && (!questionPayload || questionPayload.length === 0 || !binding)) {
+        throw new SteerRejected("question is no longer active for delivery");
+      }
       const checkDelivery = () => {
         const current = read.queueEntry(messageId);
+        const latestTurn = read.activeTurn(entry.threadId);
+        const latestThread = read.thread(entry.threadId);
         if (
           !current?.steering ||
           current.pausedAt !== null ||
-          read.activeTurn(entry.threadId)?.interruptRequestedAt !== null ||
-          (current.expectedPermissionMode != null &&
-            read.thread(entry.threadId)?.permissionMode !== current.expectedPermissionMode)
+          !latestTurn ||
+          latestTurn.id !== active.id ||
+          latestTurn.interruptRequestedAt !== null ||
+          !latestThread ||
+          latestThread.archivedAt !== null ||
+          (current.expectedPermissionMode != null && latestThread.permissionMode !== current.expectedPermissionMode) ||
+          (questionRef &&
+            ((latestTurn.expectedPermissionMode != null &&
+              latestThread.permissionMode !== latestTurn.expectedPermissionMode) ||
+              state.runtime !== runtime ||
+              this.#deliverableQuestionBinding(state, questionRef.sourceItemId, latestTurn, binding!) === null))
         ) {
           throw new SteerRejected();
         }
         try {
+          if (questionRef) this.#assertProviderAvailable(active.model.provider);
           authorize?.();
           threadCwd(read, active);
         } catch (error) {
@@ -2206,7 +2447,12 @@ export class SessionManager {
       };
       checkDelivery();
       let resolvedSteerParts = undefined;
-      if (entry.origin === "user" && entry.skills?.length && this.#providers.skills.has(active.model.provider)) {
+      if (
+        !questionRef &&
+        entry.origin === "user" &&
+        entry.skills?.length &&
+        this.#providers.skills.has(active.model.provider)
+      ) {
         const cwd = threadCwd(read, active);
         let resolved;
         try {
@@ -2225,22 +2471,55 @@ export class SessionManager {
         resolvedSteerParts = resolved.parts;
         checkDelivery();
       }
-      state.steersSent.add(entry.id);
-      state.steerTurns.set(entry.id, active.id);
-      await runtime.steerTurn(
-        {
-          inputId: entry.id,
-          text: entry.text,
-          origin: entry.origin,
-          ...(entry.origin === "user" && entry.skills?.length ? { skills: entry.skills } : {}),
-          ...(resolvedSteerParts ? { parts: resolvedSteerParts } : {}),
-          attachments: this.#turnAttachments(entry.resources),
-        },
-        checkDelivery,
-      );
+      // Targeted question steers stay outside `steersSent` so ordinary `#armSteerSettle` timers never race their RPC.
+      if (questionRef && binding) {
+        state.questionSteers.set(entry.id, {
+          nativeTurnId: binding.nativeTurnId,
+          turnId: active.id,
+          inFlight: true,
+          expired: false,
+        });
+      } else {
+        state.steersSent.add(entry.id);
+        state.steerTurns.set(entry.id, active.id);
+      }
+      try {
+        await runtime.steerTurn(
+          {
+            inputId: entry.id,
+            text: entry.text,
+            origin: entry.origin,
+            ...(!questionRef && entry.origin === "user" && entry.skills?.length ? { skills: entry.skills } : {}),
+            ...(resolvedSteerParts ? { parts: resolvedSteerParts } : {}),
+            attachments: questionRef ? [] : this.#turnAttachments(entry.resources),
+            ...(questionRef && binding && questionPayload
+              ? {
+                  messageQuestionReply: {
+                    targetNativeTurnId: binding.nativeTurnId,
+                    targetNativeItemId: binding.nativeItemId,
+                    answers: questionPayload,
+                  },
+                }
+              : {}),
+          },
+          checkDelivery,
+        );
+      } finally {
+        const pendingQuestion = questionRef ? state.questionSteers.get(entry.id) : undefined;
+        if (pendingQuestion) pendingQuestion.inFlight = false;
+      }
+      const pendingQuestion = questionRef ? state.questionSteers.get(entry.id) : undefined;
+      if (pendingQuestion?.expired) {
+        state.questionSteers.delete(entry.id);
+        this.#settleSteers(state, [entry.id]);
+      }
     } catch (error) {
-      state.steersSent.delete(entry.id);
-      state.steerTurns.delete(entry.id);
+      if (questionRef) {
+        state.questionSteers.delete(entry.id);
+      } else {
+        state.steersSent.delete(entry.id);
+        state.steerTurns.delete(entry.id);
+      }
       if (error instanceof SteerRejected) {
         this.#dispatch({
           type: "queue.markSteerFailed",
@@ -2409,7 +2688,10 @@ export class SessionManager {
       const produced =
         event.type === "turn.completed"
           ? event.status === "completed"
-          : event.type !== "input.steered" && event.type !== "input.steerRejected" && event.type !== "request.opened";
+          : event.type !== "turn.nativeEnded" &&
+            event.type !== "input.steered" &&
+            event.type !== "input.steerRejected" &&
+            event.type !== "request.opened";
       const eventTurnId =
         event.type === "checklist.updated"
           ? state.abandoned.includes(event.turnId)
@@ -2428,6 +2710,7 @@ export class SessionManager {
           state.expecting = null;
           state.current = expected.turnId;
           state.turnsByNative.set(event.turnId, expected.turnId);
+          this.#expireQuestions(state, (q) => q.nativeTurnId !== event.turnId);
           const confirmed = state.runtime?.resolvedEffort?.();
           const appliedEffort = confirmed ? confirmed.effort : expected.appliedEffort;
           const effortSource = confirmed ? confirmed.source : expected.effortSource;
@@ -2479,12 +2762,19 @@ export class SessionManager {
         if (active) {
           state.current = active.id;
           state.turnsByNative.set(event.turnId, active.id);
+          this.#expireQuestions(state, (q) => q.nativeTurnId !== event.turnId);
         }
+        return;
+      }
+      case "turn.nativeEnded": {
+        if (state.abandoned.includes(event.turnId)) return;
+        this.#expireQuestions(state, (q) => q.nativeTurnId === event.turnId);
         return;
       }
       case "turn.completed": {
         const turnId = this.#turnOf(state, event.turnId);
         if (!turnId) return;
+        this.#expireQuestions(state, (q) => q.nativeTurnId === event.turnId || q.turnId === turnId);
         state.turnsByNative.delete(event.turnId);
         const complete = () => {
           this.#dispatch({
@@ -2544,6 +2834,7 @@ export class SessionManager {
           text: capText(event.text),
           ...(event.phase ? { phase: event.phase } : {}),
           ...(blocks ? { blocks } : {}),
+          ...(event.questions?.length ? { questions: event.questions } : {}),
         });
       }
       case "reasoning.completed":
@@ -2581,13 +2872,17 @@ export class SessionManager {
         // The confirmation may come after its turn ended (the native turn's mapping is gone by then): fall back to
         // the turn the steer was sent into. Forget the steer only once the confirmation is committed.
         if (state.abandoned.includes(event.turnId)) return;
+        const pendingQuestion = state.questionSteers.get(event.inputId);
+        if (pendingQuestion && pendingQuestion.nativeTurnId !== event.turnId) return;
         const turnId =
+          pendingQuestion?.turnId ??
           state.turnsByNative.get(event.turnId) ??
           state.steerTurns.get(event.inputId) ??
           this.#turnOf(state, event.turnId);
         if (turnId && this.#dispatch({ type: "turn.markSteered", threadId, turnId, messageId: event.inputId })) {
           state.steersSent.delete(event.inputId);
           state.steerTurns.delete(event.inputId);
+          state.questionSteers.delete(event.inputId);
           this.#splitAtSteer(state, turnId);
         }
         return;
@@ -2596,6 +2891,7 @@ export class SessionManager {
         if (state.abandoned.includes(event.turnId)) return;
         state.steersSent.delete(event.inputId);
         state.steerTurns.delete(event.inputId);
+        state.questionSteers.delete(event.inputId);
         this.#dispatch({ type: "queue.markSteerFailed", threadId, messageId: event.inputId });
         return;
       }
@@ -2616,7 +2912,7 @@ export class SessionManager {
           threadId,
           turnId: (event.turnId && this.#turnOf(state, event.turnId)) ?? state.current,
           requestId,
-          request: capRequest(event.request),
+          request: capRequest(event.request, state.appliedMode),
         });
         return;
       }
@@ -2684,10 +2980,9 @@ export class SessionManager {
         return;
       }
       case "prompt.suggested": {
-        // Suggestions follow the turn's result; one for a turn that is no longer the latest is stale.
-        const latest = this.#orchestrator.readModel.latestTurn(threadId);
-        if (!latest || latest.status === "pending" || latest.status === "running") return;
-        state.suggestion = { turnId: latest.id, text: event.text };
+        if (!state.prediction || state.runtime?.predictPrompt) return;
+        state.suggestion = { turnId: state.prediction.turnId, text: event.text };
+        state.prediction = undefined;
         this.#emitSession(state);
         return;
       }
@@ -2829,6 +3124,7 @@ export class SessionManager {
       state.live.delete(segment.itemId);
       const phase = content.kind === "assistant_message" ? content.phase : undefined;
       const blocks = content.kind === "assistant_message" ? content.blocks : undefined;
+      const questions = content.kind === "assistant_message" ? content.questions : undefined;
       if (phase) {
         for (const prevId of segment.recordedIds) {
           const prev = this.#orchestrator.readModel.item(prevId);
@@ -2843,27 +3139,34 @@ export class SessionManager {
                 text: prev.text,
                 phase,
                 ...(prev.blocks ? { blocks: prev.blocks } : {}),
+                ...(prev.questions ? { questions: prev.questions } : {}),
               },
             });
           }
         }
       }
-      if (!live && !blocks?.length && !this.#orchestrator.readModel.item(segment.itemId)) return;
-      this.#dispatch({
-        type: "item.record",
-        threadId: state.threadId,
-        turnId,
-        itemId: segment.itemId,
-        content:
-          content.kind === "assistant_message"
-            ? {
-                kind: "assistant_message",
-                text: live ? streamedText(live) : "",
-                ...(phase ? { phase } : {}),
-                ...(blocks ? { blocks } : {}),
-              }
-            : { kind: content.kind, text: live ? streamedText(live) : "" },
-      });
+      if (!live && !blocks?.length && !questions?.length && !this.#orchestrator.readModel.item(segment.itemId)) return;
+      const segmentedContent: Extract<Command, { type: "item.record" }>["content"] =
+        content.kind === "assistant_message"
+          ? {
+              kind: "assistant_message",
+              text: live ? streamedText(live) : "",
+              ...(phase ? { phase } : {}),
+              ...(blocks ? { blocks } : {}),
+              ...(questions ? { questions } : {}),
+            }
+          : { kind: content.kind, text: live ? streamedText(live) : "" };
+      if (
+        this.#dispatch({
+          type: "item.record",
+          threadId: state.threadId,
+          turnId,
+          itemId: segment.itemId,
+          content: segmentedContent,
+        })
+      ) {
+        this.#registerActiveQuestions(state, turnId, segment.itemId, nativeTurnId, nativeItemId, segmentedContent);
+      }
       return;
     }
     if (content.kind !== "tool_call" || content.status !== "running") state.live.delete(first);
@@ -2895,15 +3198,76 @@ export class SessionManager {
         this.#log(`turn ${turnId}: unable to establish tool file identities`, error);
       }
     }
-    this.#dispatch({
-      type: "item.record",
-      threadId: state.threadId,
+    if (
+      this.#dispatch({
+        type: "item.record",
+        threadId: state.threadId,
+        turnId,
+        itemId: first,
+        content,
+        ...(physicalKeys ? { physicalKeys } : {}),
+        ...(fileVersions ? { fileVersions } : {}),
+      })
+    ) {
+      this.#registerActiveQuestions(state, turnId, first, nativeTurnId, nativeItemId, content);
+    }
+  }
+
+  #registerActiveQuestions(
+    state: ThreadState,
+    turnId: string,
+    itemId: string,
+    nativeTurnId: string,
+    nativeItemId: string,
+    content: Extract<Command, { type: "item.record" }>["content"],
+  ): void {
+    if (content.kind !== "assistant_message" || !content.questions || content.questions.length === 0) return;
+    if (!nativeTurnId || !nativeItemId || !state.runtime?.steerTurn || !state.runtimeInstanceId || !state.provider) {
+      return;
+    }
+    if (state.current !== turnId || state.turnsByNative.get(nativeTurnId) !== turnId) return;
+    const turn = this.#orchestrator.readModel.turn(turnId);
+    if (!turn || turn.status !== "running" || turn.interruptRequestedAt !== null) return;
+    const item = this.#orchestrator.readModel.item(itemId);
+    if (!item || item.kind !== "assistant_message" || !item.questions || item.questions.length === 0) return;
+    const answered = this.#orchestrator.readModel.messageQuestionStates(state.threadId, itemId).answered;
+    const answeredIndices = [...answered].toSorted((a, b) => a - b);
+    if (answeredIndices.length >= item.questions.length) return;
+    state.activeQuestions.set(itemId, {
+      sourceItemId: itemId,
       turnId,
-      itemId: first,
-      content,
-      ...(physicalKeys ? { physicalKeys } : {}),
-      ...(fileVersions ? { fileVersions } : {}),
+      ordinal: item.ordinal,
+      nativeTurnId,
+      nativeItemId,
+      runtimeInstanceId: state.runtimeInstanceId,
+      provider: state.provider,
+      guestModel: state.guestModel,
+      questions: item.questions,
+      answeredIndices,
     });
+    this.#emitSession(state);
+  }
+
+  #expireQuestions(state: ThreadState, match: (q: { nativeTurnId: string; turnId: string }) => boolean): void {
+    let changed = false;
+    for (const [itemId, binding] of state.activeQuestions) {
+      if (match(binding)) {
+        state.activeQuestions.delete(itemId);
+        changed = true;
+      }
+    }
+    const toSettle: string[] = [];
+    for (const [messageId, pending] of state.questionSteers) {
+      if (!match(pending)) continue;
+      if (pending.inFlight) {
+        pending.expired = true;
+      } else {
+        state.questionSteers.delete(messageId);
+        toSettle.push(messageId);
+      }
+    }
+    if (changed) this.#emitSession(state);
+    if (toSettle.length > 0) this.#settleSteers(state, toSettle);
   }
 
   /**
@@ -3134,6 +3498,8 @@ export class SessionManager {
         steersSent: new Set(),
         queueGrants: new Map(),
         steerTurns: new Map(),
+        activeQuestions: new Map(),
+        questionSteers: new Map(),
         handoffAwaiting: null,
         held: null,
         heldTurnId: null,
@@ -3189,7 +3555,9 @@ export class SessionManager {
     const current = state.current ? this.#orchestrator.readModel.turn(state.current)?.nativeTurnId : null;
     const abandoned = [...state.turnsByNative.keys(), ...(current ? [current] : [])];
     state.abandoned = [...state.abandoned, ...abandoned].slice(-ABANDONED_TURNS_KEPT);
-    const steers = [...state.steersSent];
+    const steers = [...state.steersSent, ...state.questionSteers.keys()];
+    state.prediction?.controller?.abort();
+    state.prediction = undefined;
     state.runtime = null;
     state.runtimeInstanceId = null;
     state.generation++;
@@ -3225,6 +3593,8 @@ export class SessionManager {
     this.#clearThreadPauses(state.threadId);
     state.steersSent.clear();
     state.steerTurns.clear();
+    state.activeQuestions.clear();
+    state.questionSteers.clear();
     state.live.clear();
     state.segments.clear();
     if (state.steerTimer) clearTimeout(state.steerTimer);
@@ -3274,6 +3644,23 @@ export class SessionManager {
       if (read.activeTurn(state.threadId) || read.pendingRequests(state.threadId).length > 0) return;
       this.#enqueue(state, async () => {
         if (read.activeTurn(state.threadId)) return;
+        const runtime = state.runtime;
+        if (runtime?.localServices) {
+          let keep: boolean;
+          try {
+            keep = (await runtime.localServices.list()).services.length > 0;
+          } catch (error) {
+            this.#log("Cannot check local services before idle close", error);
+            keep = true;
+          }
+          if (
+            state.runtime !== runtime ||
+            read.activeTurn(state.threadId) ||
+            read.pendingRequests(state.threadId).length
+          )
+            return;
+          if (keep) return this.#armIdle(state);
+        }
         await this.#drop(state);
       });
     }, delay);
@@ -3294,6 +3681,18 @@ export class SessionManager {
   }
 
   #session(state: ThreadState): LiveSession {
+    const messageQuestions =
+      state.activeQuestions.size > 0
+        ? [...state.activeQuestions.values()]
+            .toSorted((a, b) => a.ordinal - b.ordinal)
+            .map((q) => ({
+              sourceItemId: q.sourceItemId,
+              turnId: q.turnId,
+              ordinal: q.ordinal,
+              questions: q.questions,
+              answeredIndices: q.answeredIndices,
+            }))
+        : undefined;
     return {
       threadId: state.threadId,
       runtimeInstanceId: state.runtimeInstanceId,
@@ -3304,8 +3703,10 @@ export class SessionManager {
       plugins: state.plugins,
       ...(state.commandNames && { commandNames: state.commandNames }),
       goal: state.goal,
+      ...(state.runtime?.predictPrompt && state.prediction && { predictionTurnId: state.prediction.turnId }),
       suggestion: state.suggestion,
       stop: this.#liveStop(state.threadId),
+      ...(messageQuestions ? { messageQuestions } : {}),
     };
   }
 
@@ -3358,11 +3759,13 @@ export function tailBytes(text: string, maxBytes: number): string {
 }
 
 /** Keeps every stored request small enough to travel in one frame whole. */
-function capRequest(request: RuntimeRequest): RuntimeRequest {
+function capRequest(request: RuntimeRequest, effectivePermissionMode: PermissionMode | null): RuntimeRequest {
   switch (request.kind) {
     case "tool_approval":
       return {
         ...request,
+        effectivePermissionMode:
+          request.effectivePermissionMode === undefined ? effectivePermissionMode : request.effectivePermissionMode,
         tool: capTool(request.tool),
         reason: request.reason && capText(request.reason, REQUEST_TEXT_LIMIT),
       };

@@ -57,8 +57,8 @@ test("hello requires a valid range and selects the highest common version", () =
   assert.equal(negotiateProtocol(range(21, 24), range(22, 26)), 24);
   assert.equal(negotiateProtocol(range(22, 26), range(21, 24)), 24);
   assert.equal(negotiateProtocol(range(19, 45)), "client_too_old");
-  assert.equal(negotiateProtocol(range(45, 46)), 46);
-  assert.equal(negotiateProtocol(range(47, 48)), "host_too_old");
+  assert.equal(negotiateProtocol(range(48, 49)), 49);
+  assert.equal(negotiateProtocol(range(50, 51)), "host_too_old");
   assert.ok(!ClientMessage.safeParse({ type: "hello", protocolVersion: 22 }).success);
   assert.ok(!ClientMessage.safeParse({ type: "hello", ...range(24, 22) }).success);
 });

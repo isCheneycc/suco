@@ -924,3 +924,28 @@ test("out-of-turn async subAgentActivity completion bypasses active turn #openTo
     "active turn open tool must not be evicted by out-of-turn subAgentActivity completion",
   );
 });
+
+test("a unified exec launch that outlives a completed turn is not an interruption", () => {
+  const mapper = new CodexThreadMapper("thread");
+  const { events } = replay(
+    [
+      { method: "turn/started", params: { turn: { id: "turn" } } },
+      {
+        method: "item/started",
+        params: {
+          turnId: "turn",
+          item: {
+            type: "commandExecution",
+            id: "cmd",
+            source: "unifiedExecStartup",
+            processId: "123",
+            command: "node server.js",
+          },
+        },
+      },
+      { method: "turn/completed", params: { turn: { id: "turn", status: "completed" } } },
+    ],
+    mapper,
+  );
+  assert.ok(events.some((e) => e.type === "tool.completed" && e.itemId === "cmd" && e.status === "completed"));
+});

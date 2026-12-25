@@ -111,6 +111,7 @@ test("/goal <objective>: thread/goal/set, and the goal's rounds are one turn to 
       "goal active 0",
       "started n1 [in-1]",
       "goal active 1",
+      "turn.nativeEnded",
       "started n2 []",
       "goal active 2",
       "goal none",
@@ -497,3 +498,61 @@ test("R1-5: /compact, read-only /goal, and /goal clear report unspecified effort
   await session.startTurn({ inputId: "g2", text: "/goal clear", attachments: [] });
   assert.deepEqual(session.resolvedEffort(), { effort: null, source: "unspecified" });
 });
+
+test("interrupting a later Codex turn terminates only commands started in it", async () => {
+  let data = [
+    { itemId: "earlier", processId: "1" },
+    { itemId: "current", processId: "2" },
+  ];
+  const { notify, session, requests } = fakeSession({
+    "thread/backgroundTerminals/list": () => ({ data }),
+    "thread/backgroundTerminals/terminate": ({ processId }) => {
+      data = data.filter((t) => t.processId !== processId);
+      return { terminated: true };
+    },
+  });
+  for (const id of ["earlier", "current"]) {
+    notify("turn/started", { turn: turn(id, "inProgress") });
+    notify("item/started", {
+      turnId: id,
+      item: { type: "commandExecution", id, command: "node server.js", status: "inProgress" },
+    });
+    if (id === "earlier") notify("turn/completed", { turn: turn(id) });
+  }
+  await session.interruptTurn();
+  notify("turn/completed", { turn: turn("current", "interrupted") });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(data, [{ itemId: "earlier", processId: "1" }]);
+  assert.ok(!requests.some((r) => r.method.endsWith("/clean")));
+});
+
+for (const rounds of [0, 2]) {
+  test(`stopping /goal after ${rounds} rounds preserves the preceding service and stops only this goal's commands`, async () => {
+    let data: { itemId: string; processId: string }[] = [];
+    const { notify, session, requests, events } = fakeSession({
+      "thread/goal/set": (p) => ({ goal: goal(String(p.status ?? "active")) }),
+      "thread/turns/list": () => ({ data: [] }),
+      "thread/backgroundTerminals/list": () => ({ data }),
+      "thread/backgroundTerminals/terminate": ({ processId }) => {
+        data = data.filter((t) => t.processId !== processId);
+        return { terminated: true };
+      },
+    });
+    const run = (id: string) => {
+      notify("turn/started", { turn: turn(id, "inProgress") });
+      data.push({ itemId: id, processId: "handle-" + id });
+      notify("item/started", {
+        turnId: id,
+        item: { type: "commandExecution", id, command: "node server.js", status: "inProgress" },
+      });
+      notify("turn/completed", { turn: turn(id) });
+    };
+    run("earlier");
+    await session.startTurn({ inputId: "goal", text: "/goal run checks", attachments: [] });
+    for (let i = 0; i < rounds; i++) run("round-" + i);
+    await session.interruptTurn();
+    assert.ok(brief(events).at(-1)?.endsWith(" interrupted"));
+    assert.deepEqual(data, [{ itemId: "earlier", processId: "handle-earlier" }]);
+    assert.ok(!requests.some((r) => r.method.endsWith("/clean")));
+  });
+}

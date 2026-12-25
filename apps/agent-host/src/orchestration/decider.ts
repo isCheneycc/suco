@@ -1,3 +1,4 @@
+import { deliver } from "./communicationDecider.ts";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -279,8 +280,12 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
         ...conversation.pauseQueueForPermissionChange(ctx, nextThread),
       ];
     }
+    case "thread.retryCodex":
+      return conversation.retryCodex(command, ctx);
     case "thread.sendMessage":
       return conversation.sendMessage(command, ctx);
+    case "thread.replyMessageQuestion":
+      return conversation.replyMessageQuestion(command, ctx);
     case "thread.clearContext":
       return conversation.clearContext(command, ctx);
     case "thread.setGeneratedTitle":
@@ -493,6 +498,8 @@ export function decide(command: Command, ctx: DecideContext): EventDraft[] {
       return tasks.recordScopeCheck(command, ctx);
     case "task.cancel":
       return tasks.cancel(command, ctx);
+    case "thread.deliver":
+      return deliver(command, ctx);
     case "thread.reportToParent":
       return tasks.reportToParent(command, ctx);
     case "turn.adopt":

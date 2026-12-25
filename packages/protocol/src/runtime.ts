@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DelegationInputs } from "./resources.ts";
 
 /** One live provider binding. Host-owned delegation approvals have no provider binding. */
 export const RuntimeInstanceId = z.uuid();
@@ -147,6 +148,8 @@ export const RuntimeRequest = z
     /** Run a tool (command, file edit, MCP tool, …). `allowForSession`: the provider can remember the approval. */
     z.object({
       kind: z.literal("tool_approval"),
+      /** At request time, never inferred from the parent thread or a subsequent mode switch. */
+      effectivePermissionMode: PermissionMode.nullable().optional(),
       tool: ToolCall,
       reason: z.string().nullable(),
       allowForSession: z.boolean(),
@@ -159,6 +162,8 @@ export const RuntimeRequest = z
      */
     z.object({
       kind: z.literal("delegation_approval"),
+      /** Selected at submission, retained while pending. Separate from the task's returned deliverables. */
+      inputResources: DelegationInputs.optional(),
       taskId: z.string(),
       title: z.string(),
       task: z.string(),

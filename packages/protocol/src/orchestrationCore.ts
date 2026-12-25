@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   Item,
   MessageReferences,
+  SessionContext,
   MessageSkillMentions,
   PauseReason,
   QueueEntry,
@@ -379,10 +380,20 @@ export const eventSchemaFactories = {
         entryId: Id,
         text: z.string(),
         references: MessageReferences.optional(),
+        session: SessionContext.optional(),
         skills: MessageSkillMentions.optional(),
       }),
     ),
-  "queue.removed": () => event("queue.removed", z.object({ threadId: Id, entryId: Id })),
+  "queue.removed": () =>
+    event(
+      "queue.removed",
+      z.object({
+        threadId: Id,
+        entryId: Id,
+        /** Set when the Host removed a targeted message-question reply after definite provider/pre-delivery refusal. */
+        reason: z.enum(["steer_rejected"]).optional(),
+      }),
+    ),
   "queue.steerRequested": () => event("queue.steerRequested", z.object({ threadId: Id, entryId: Id })),
   /** Front-of-queue entry entered async skill verification before starting a turn. */
   "queue.prepareRequested": () =>

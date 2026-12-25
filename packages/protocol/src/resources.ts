@@ -5,6 +5,7 @@ import { ClientCommandId, Id, Timestamp } from "./ids.ts";
 import { text } from "./text.ts";
 
 export const ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+export const MESSAGE_MAX_ATTACHMENTS = 10;
 export const ResourcePath = RelativeFilePath.refine(
   (path) =>
     !path.includes("\\") &&
@@ -127,6 +128,9 @@ export const UserInputRef = z.strictObject({
   name: Name,
 });
 export type UserInputRef = z.infer<typeof UserInputRef>;
+/** A transfer carries selected immutable files, never an entire artifact manifest or a live workspace path. */
+export const DelegationInputs = z.array(UserInputRef).max(MESSAGE_MAX_ATTACHMENTS);
+export type DelegationInputs = z.infer<typeof DelegationInputs>;
 export const ArtifactRef = z.strictObject({
   ...common,
   kind: z.literal("artifact_revision"),
@@ -198,7 +202,11 @@ export const LocalResourceResolution = z.discriminatedUnion("ok", [
 export type LocalResourceResolution = z.infer<typeof LocalResourceResolution>;
 
 export const resourceName = (ref: ResourceRef) => (ref.kind === "artifact_revision" ? ref.title : ref.name);
-export const resourceKey = (ref: ResourceRef) =>
+type ResourceIdentity =
+  | Pick<UserInputRef, "environmentId" | "kind" | "inputId">
+  | Pick<WorkspaceFileRef, "environmentId" | "kind" | "workspaceId" | "repoPath" | "digest">
+  | Pick<ArtifactRef, "environmentId" | "kind" | "revisionId">;
+export const resourceKey = (ref: ResourceIdentity) =>
   JSON.stringify([
     ref.environmentId,
     ref.kind,

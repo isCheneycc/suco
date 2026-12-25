@@ -3,6 +3,7 @@ import type { Command, NativeCut, ProviderId, Task, Thread, Turn } from "@suco/p
 import { ACTIVE_TASK_STATUSES, ACTIVE_TURN_STATUSES } from "@suco/protocol";
 import { forkTitle } from "@suco/shared";
 import type { DecideContext } from "./decider.ts";
+import { isQuestionReplyEntry } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
 
@@ -147,7 +148,20 @@ export function rollBack(command: Of<"thread.rollBack">, ctx: DecideContext): Ev
       return !sourceItem || sourceItem.threadId !== thread.id || sourceItem.ordinal >= fromOrdinal;
     })
     .map((entry) => entry.id);
+  // Paused uncertain question replies whose source question item is removed by this rollback are discarded.
+  const removedQuestionReplyEvents: EventDraft[] = read
+    .queue(thread.id)
+    .filter((entry) => {
+      if (!isQuestionReplyEntry(entry)) return false;
+      const sourceItem = read.item(entry.questionReply!.sourceItemId);
+      return !sourceItem || sourceItem.threadId !== thread.id || sourceItem.ordinal >= fromOrdinal;
+    })
+    .map((entry) => ({
+      type: "queue.removed",
+      payload: { threadId: thread.id, entryId: entry.id },
+    }));
   return [
+    ...removedQuestionReplyEvents,
     {
       type: "thread.rolledBack",
       payload: {

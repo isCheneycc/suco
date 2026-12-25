@@ -1,5 +1,8 @@
-import { realpathSync } from "node:fs";
-import { codexUpgradeCommand } from "./cliCommands.ts";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { selfUpdate } from "../runtimes/cliUpdate.ts";
+import { codexUpdate } from "./codex/update.ts";
+import { cleanAntigravityEnv } from "./antigravity/acpClient.ts";
 import { antigravityCommand } from "./antigravity/commands.ts";
 import type { ProcessSupervisor } from "../processes/supervisor.ts";
 import type { ProviderRuntimeSpec } from "../runtimes/contract.ts";
@@ -20,6 +23,7 @@ function versionProbe(processes: ProcessSupervisor): ProviderRuntimeSpec["probeV
       args: [...launch.argsPrefix, "--version"],
       env: { ...process.env, ...launch.env },
       label: "CLI --version",
+      signal,
       timeoutMs: 15000,
       maxOutputBytes: 16384,
     });
@@ -34,7 +38,7 @@ export function codexRuntime(processes: ProcessSupervisor): ProviderRuntimeSpec 
     provider: "codex",
     minimumVersion: MINIMUM_VERSIONS.codex,
     systemBinaryNames: ["codex"],
-    manualUpgrade: codexUpgradeCommand,
+    resolveExternalUpdate: (file, resolved) => codexUpdate(processes, file, resolved),
     probeVersion: versionProbe(processes),
     distribution: supported
       ? new NpmPackageDriver(
@@ -53,12 +57,19 @@ export function claudeRuntime(processes: ProcessSupervisor): ProviderRuntimeSpec
     systemBinaryNames: ["claude"],
     probeVersion: versionProbe(processes),
     distribution: null,
+    resolveExternalUpdate(file, resolved) {
+      const home = homedir();
+      return file === join(home, ".local/bin/claude") &&
+        resolved.startsWith(join(home, ".local/share/claude/versions") + "/")
+        ? selfUpdate(processes, file)
+        : {};
+    },
   };
 }
 
 export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeSpec {
   const name = platform + "_" + (arch === "arm64" ? "arm64" : "amd64");
-  const file =
+  const archiveName =
     platform +
     "-" +
     (arch === "arm64" ? "arm" : "x64") +
@@ -68,7 +79,7 @@ export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeS
     arch;
   const url = new RegExp(
     "^https://storage\\.googleapis\\.com/antigravity-public/antigravity-cli/(\\d+\\.\\d+\\.\\d+)-\\d+/" +
-      file +
+      archiveName +
       "\\.tar\\.gz$",
   );
   const probe = async (path?: string) => {
@@ -81,12 +92,9 @@ export function antigravityRuntime(ctx: AntigravityCliContext): ProviderRuntimeS
     minimumVersion: MINIMUM_VERSIONS.antigravity,
     systemBinaryNames: ["agy"],
     customNames: ["agy", "antigravity"],
-    manualUpgrade(executable) {
-      try {
-        return antigravityCommand(executable, "update", realpathSync(executable));
-      } catch {
-        return null;
-      }
+    resolveExternalUpdate(file, resolved) {
+      const manualCommand = antigravityCommand(file, "update", resolved);
+      return manualCommand ? { manualCommand, ...selfUpdate(ctx.processes, file, cleanAntigravityEnv) } : {};
     },
     distribution: supported
       ? new ArchiveManifestDriver(

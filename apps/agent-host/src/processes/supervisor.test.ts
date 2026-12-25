@@ -157,7 +157,11 @@ describe("process supervisor", () => {
     insert.run(leaderless.pid!, deadHost, "/bin/sh", "leaderless", "whatever");
 
     const logs: string[] = [];
-    const reaped = new ProcessSupervisor(db, (...parts) => logs.push(parts.join(" "))).reapOrphans();
+    const supervisor = new ProcessSupervisor(db, (...parts) => logs.push(parts.join(" ")));
+    assert.equal(supervisor.reapOrphans({ pid: orphan.pid!, label: "codex app-server" }), 0);
+    assert.equal(supervisor.reapOrphans({ pid: owned.pid!, label: "orphan" }), 0);
+    assert.ok(alive(orphan.pid!));
+    const reaped = supervisor.reapOrphans();
 
     assert.equal(reaped, 1);
     await until(() => !alive(orphan.pid!) && !alive(orphanGrandchild));

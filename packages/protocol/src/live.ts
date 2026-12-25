@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { getPrecompiledUiEntrySchema, PRECOMPILED_UI_MAX_PER_MESSAGE } from "./contentBlocks.ts";
-import { AssistantMessagePhase } from "./conversation.ts";
+import { AssistantMessagePhase, MESSAGE_QUESTIONS_MAX, MessageQuestions } from "./conversation.ts";
 import { RuntimeInstanceId } from "./runtime.ts";
 import { Id } from "./ids.ts";
 import { McpServer, PermissionMode, Plugin, ProviderId } from "./providers.ts";
@@ -71,6 +71,30 @@ export function parseGoalCommand(text: string): GoalCommand | null {
   return { kind: "set", condition: rest };
 }
 
+/**
+ * Live answerable structured questions emitted by an active native turn (`LiveSession.messageQuestions`).
+ * Holds only Suco identifiers (never native turn/item ids) and disappears automatically when answered,
+ * when the originating native turn ends or rotates (including `/goal`), or when the session closes/restarts.
+ */
+export const ActiveMessageQuestionGroup = z.object({
+  sourceItemId: Id,
+  turnId: Id,
+  ordinal: z.number().int().positive(),
+  questions: MessageQuestions,
+  /** 0-based question indices already confirmed answered for `sourceItemId`. */
+  answeredIndices: z
+    .array(
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .max(MESSAGE_QUESTIONS_MAX - 1),
+    )
+    .max(MESSAGE_QUESTIONS_MAX)
+    .default([]),
+});
+export type ActiveMessageQuestionGroup = z.infer<typeof ActiveMessageQuestionGroup>;
+
 export const LiveSession = z.object({
   runtimeInstanceId: RuntimeInstanceId.nullable(),
   threadId: Id,
@@ -93,8 +117,15 @@ export const LiveSession = z.object({
    * session closes; Codex keeps its own with the conversation, so it is kept after the session closes too.
    */
   goal: ThreadGoal.nullable().default(null),
-  /** Reply suggestion for the thread's latest turn (Claude only). */
+  /** The visible empty composer can request one sample for this completed turn. */
+  predictionTurnId: Id.optional(),
+  /** Reply suggestion for the thread's latest turn. */
   suggestion: z.object({ turnId: Id, text: z.string() }).nullable(),
+  /**
+   * Active non-secret message-attached question groups currently answerable on this live session, ordered by
+   * `ordinal`. Omitted when none are open; clients should derive dock eligibility from here (never history replay).
+   */
+  messageQuestions: z.array(ActiveMessageQuestionGroup).optional(),
   /**
    * The running turn's stop when the provider did not confirm it: `forcing` (Suco is stopping it by
    * force), `restart` (only restarting the provider makes sure, which interrupts other sessions: the user decides,

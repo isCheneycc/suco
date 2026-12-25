@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeTempDir } from "../temp.ts";
-import { codexUpgradeCommand } from "./cliCommands.ts";
+import { codexGlobalNpm } from "./cliCommands.ts";
 import { antigravityCommand } from "./antigravity/commands.ts";
 
 test("a copied update command binds npm, node and the global prefix to the detected Codex", (t) => {
@@ -19,18 +19,18 @@ test("a copied update command binds npm, node and the global prefix to the detec
   mkdirSync(bin, { recursive: true });
   writeFileSync(file, "");
   symlinkSync(file, executable);
-  assert.equal(codexUpgradeCommand(executable), null);
+  assert.equal(codexGlobalNpm(executable), null);
   writeFileSync(join(module, "npm/bin/npm-cli.js"), "");
-  assert.equal(codexUpgradeCommand(executable), null);
+  assert.equal(codexGlobalNpm(executable), null);
   writeFileSync(join(bin, "node"), "", { mode: 0o755 });
   assert.equal(
-    codexUpgradeCommand(executable),
+    codexGlobalNpm(executable)?.command,
     `'${bin}/node' '${module}/npm/bin/npm-cli.js' install --global --prefix '${prefix}' @openai/codex@latest`,
   );
   rmSync(executable);
   writeFileSync(executable, "");
-  assert.equal(codexUpgradeCommand(executable), null);
-  assert.equal(codexUpgradeCommand(file), null);
+  assert.equal(codexGlobalNpm(executable), null);
+  assert.equal(codexGlobalNpm(file), null);
   assert.equal(antigravityCommand("/another/bin/agy", "update", "/another/Cellar/antigravity/1/bin/agy"), null);
   assert.equal(antigravityCommand("/custom bin/agy", "update"), "'/custom bin/agy' update");
 });

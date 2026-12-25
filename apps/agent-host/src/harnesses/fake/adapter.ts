@@ -43,6 +43,8 @@ export interface FakeAdapterOptions {
   capabilities?: Partial<HarnessCapabilities>;
   /** Called for every turn start; drive the turn through the session. */
   onTurn?: (session: FakeSession, input: TurnInput) => void;
+  /** Optional custom handler for steerTurn (defaults to recording and emitting `input.steered` immediately). */
+  onSteer?: (session: FakeSession, input: TurnInput) => void | Promise<void>;
   /** Make openSession fail. */
   openError?: Error;
   /** Awaited at the start of openSession (a slow session start). */
@@ -312,6 +314,10 @@ export class FakeSession implements SessionRuntime {
     if (!this.#steer || !this.turnId) throw new SteerRejected();
     authorize?.();
     this.steers.push(input);
+    if (this.options.onSteer) {
+      await this.options.onSteer(this, input);
+      return;
+    }
     this.emit({ type: "input.steered", turnId: this.turnId, inputId: input.inputId });
   }
 

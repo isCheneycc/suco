@@ -484,10 +484,16 @@ export class ClaudeAdapter implements HarnessAdapter {
       canUseTool: session.canUseTool,
       onElicitation: session.onElicitation,
       includePartialMessages: true,
+      // Keep the SDK channel open. A session-only flag can mute it without losing the conversation.
       promptSuggestions: true,
       // Thinking summaries shown (the CLI omits the text by default): only the display, so each model keeps the
       // thinking it supports, non-adaptive ones included, and the user's own switch for thinking itself still holds.
-      settings: { fastMode: selection.speed === "fast", ultracode: selection.ultracode, showThinkingSummaries: true },
+      settings: {
+        fastMode: selection.speed === "fast",
+        ultracode: selection.ultracode,
+        showThinkingSummaries: true,
+        ...(input.promptSuggestions === false && { promptSuggestionEnabled: false }),
+      },
       // A side chat is never kept: a temporary fork of the main conversation as it is, or a new one.
       ...(input.side
         ? {
@@ -758,6 +764,9 @@ export class ClaudeSession implements SessionRuntime {
   }
 
   async steerTurn(input: TurnInput): Promise<void> {
+    if (input.messageQuestionReply) {
+      throw new SteerRejected("message question replies are not supported by claude");
+    }
     if (!this.#mapper.turnId) throw new SteerRejected();
     this.#mapper.expectSteer(input.inputId);
     const sdkMessage = userMessage(input, "next");
@@ -804,6 +813,11 @@ export class ClaudeSession implements SessionRuntime {
       }
     }
     throw new Error(`could not set any permission mode: ${message(lastError)}`);
+  }
+
+  async setPromptSuggestions(enabled: boolean): Promise<void> {
+    // Remove our override on enable so the user's own Claude setting still wins.
+    await this.#requireQuery().applyFlagSettings({ promptSuggestionEnabled: enabled ? null : false });
   }
 
   async setModel(selection: ModelSelection): Promise<void> {

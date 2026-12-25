@@ -10,7 +10,7 @@ export function shellQuote(arg: string): string {
 
 // Only a matching global npm layout can target this exact installation.
 // Never resolve node or npm via a possibly unrelated interactive PATH.
-export function codexUpgradeCommand(executable: string): string | null {
+export function codexGlobalNpm(executable: string) {
   try {
     const file = realpathSync(executable);
     const suffix = "/lib/node_modules/@openai/codex/bin/codex.js";
@@ -21,7 +21,10 @@ export function codexUpgradeCommand(executable: string): string | null {
     const npm = join(prefix, "lib/node_modules/npm/bin/npm-cli.js");
     checkExecutable(node);
     if (!statSync(npm).isFile()) return null;
-    return [node, npm, "install", "--global", "--prefix", prefix, "@openai/codex@latest"].map(shellQuote).join(" ");
+    const command = [node, npm, "install", "--global", "--prefix", prefix, "@openai/codex@latest"]
+      .map(shellQuote)
+      .join(" ");
+    return { prefix, npm, command };
   } catch {
     return null;
   }

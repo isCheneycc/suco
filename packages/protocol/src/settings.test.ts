@@ -149,3 +149,11 @@ describe("removed legacy setting fields", () => {
     assert.deepEqual(parsedEvent.patch, { sendKey: "mod+enter" });
   });
 });
+
+test("prompt suggestions default on for legacy settings, respect opt-out and fail closed on corruption", () => {
+  assert.equal(parseStoredSettings("{}").settings.promptSuggestions, true);
+  assert.equal(parseStoredSettings('{"promptSuggestions":false}').settings.promptSuggestions, false);
+  assert.equal(parseStoredSettings('{"promptSuggestions":"no"}').settings.promptSuggestions, false);
+  assert.equal(parseStoredSettings("{").settings.promptSuggestions, false);
+  assert.deepEqual(SettingsPatch.parse({ promptSuggestions: false }), { promptSuggestions: false });
+});

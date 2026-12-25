@@ -177,7 +177,10 @@ export class ProcessSupervisor {
    * Runs a short command to completion (version checks, `command -v`) and collects its output, capped at
    * `maxOutputBytes` per stream. On timeout the whole group is stopped and `timedOut` is set.
    */
-  async run(request: SpawnRequest & { timeoutMs: number; maxOutputBytes?: number }): Promise<RunResult> {
+  async run(
+    request: SpawnRequest & { timeoutMs: number; maxOutputBytes?: number; signal?: AbortSignal },
+  ): Promise<RunResult> {
+    request.signal?.throwIfAborted();
     const limit = request.maxOutputBytes ?? 1024 * 1024;
     const managed = this.spawn({ ...request, stdio: ["ignore", "pipe", "pipe"] });
     const collect = (stream: NodeJS.ReadableStream | null) => {
@@ -195,9 +198,16 @@ export class ProcessSupervisor {
       timedOut = true;
       void this.stop(managed, 500);
     }, request.timeoutMs);
-    const { code, signal } = await managed.exited;
-    clearTimeout(timer);
-    return { code, signal, stdout: stdout(), stderr: stderr(), timedOut };
+    const abort = () => void this.stop(managed, 500);
+    request.signal?.addEventListener("abort", abort, { once: true });
+    try {
+      const { code, signal } = await managed.exited;
+      request.signal?.throwIfAborted();
+      return { code, signal, stdout: stdout(), stderr: stderr(), timedOut };
+    } finally {
+      clearTimeout(timer);
+      request.signal?.removeEventListener("abort", abort);
+    }
   }
 
   /** SIGTERM to the whole group, SIGKILL after `graceMs` if the leader is still alive. */
@@ -316,12 +326,13 @@ export class ProcessSupervisor {
    * as ours while its leader is the very process we started: same pid leading the same group, same executable,
    * same start time. Anything that cannot be confirmed is left alone and logged.
    */
-  reapOrphans(): number {
+  reapOrphans(only?: { pid: number; label: string }): number {
     const rows = this.#db
       .prepare("SELECT pgid, host_pid, command, label, leader_start FROM processes")
       .all() as unknown as OrphanRow[];
     let reaped = 0;
     for (const row of rows) {
+      if (only && (row.pgid !== only.pid || row.label !== only.label)) continue;
       if (row.host_pid === process.pid || isAlive(row.host_pid)) continue;
       if (isOurGroup(row)) {
         this.#log(`reaping orphan ${row.label} (pgid ${row.pgid}) left by host ${row.host_pid}`);

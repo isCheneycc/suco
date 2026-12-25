@@ -959,6 +959,10 @@ export const MIGRATIONS: readonly Migration[] = [
   "ALTER TABLE tasks ADD COLUMN followup_model TEXT;",
   // 46: Persist Generative UI submitted action refs on queued user messages for cross-restart deduplication.
   "ALTER TABLE queue_entries ADD COLUMN ui_action TEXT;",
+  // 47: Session links or sender identity, carried through queue recovery.
+  "ALTER TABLE queue_entries ADD COLUMN session_context TEXT;",
+  // 48: Associate in-flight or uncertain message-question replies with their source item and question indices.
+  "ALTER TABLE queue_entries ADD COLUMN question_reply TEXT;",
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

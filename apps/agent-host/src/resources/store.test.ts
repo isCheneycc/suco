@@ -114,6 +114,41 @@ test("input is private while staged, checked on commit, readable from its own di
   assert.equal(db.prepare("SELECT count(*) n FROM blobs").get()?.n, 0);
 });
 
+test("only authorized, intact materialized inputs can be reused by path", async (t) => {
+  const { s, send, complete, drop } = setup(t);
+  const ref = await s.save("image.png", "image/png", PNG);
+  send([ref]);
+  const path = s.pathOf(ref);
+  await assert.rejects(s.importFile(path), /managed/);
+  let authorized = 0;
+  const reuse = () =>
+    s.importFile(path, undefined, "host", () => {
+      authorized++;
+    });
+  assert.deepEqual(await reuse(), ref);
+  assert.equal(authorized, 1);
+  await assert.rejects(
+    s.importFile(path, undefined, "host", () => {
+      throw new Error("denied");
+    }),
+    /denied/,
+  );
+  const wrong = join(path, "..", "other.png");
+  writeFileSync(wrong, PNG);
+  await assert.rejects(
+    s.importFile(wrong, undefined, "host", () => {}),
+    /managed/,
+  );
+  chmodSync(path, 0o600);
+  writeFileSync(path, Buffer.alloc(PNG.length));
+  chmodSync(path, 0o400);
+  await assert.rejects(reuse(), /mismatch/);
+  complete();
+  drop();
+  assert.ok(existsSync(path));
+  await assert.rejects(reuse(), /managed/);
+});
+
 test("import is an independent snapshot, refuses symlinks, folders, unsafe names and oversized content", async (t) => {
   const { s, dir, send } = setup(t);
   const path = join(dir, "report.pdf");
@@ -1817,4 +1852,71 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
     { kind: "error", reason: "outside_scope" },
   );
   assert.ok(loggedError !== null);
+});
+
+test("session outputs keep published images and revision order, excluding tool captures and user inputs", async (t) => {
+  const { s, o, rpc, create, part, send } = setup(t);
+  send([await s.save("input.txt", "text/plain", PNG)]);
+  const threadId = "t";
+  const turnId = o.readModel.activeTurn(threadId)!.id;
+  const outputs = () => rpc["artifacts.outputs"]({ threadId });
+  const capture = s.saveImageSync({ threadId, turnId }, "screen", PNG)!;
+  assert.deepEqual(await outputs(), []);
+  assert.deepEqual(s.read(capture), PNG);
+  const first = await create("one");
+  const image = await rpc["artifacts.create"]({
+    commandId: randomUUID(),
+    threadId,
+    turnId,
+    title: "poster",
+    kind: "image",
+    draft: {
+      entryPath: "poster.png",
+      entries: [{ path: "poster.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
+    },
+  });
+  const next = await rpc["artifacts.revise"]({
+    commandId: randomUUID(),
+    artifactId: first.artifactId,
+    expectedHeadRevisionId: first.revisionId,
+    draft: { entryPath: "index.html", entries: [part("index.html", "two")] },
+  });
+  const rows = await outputs();
+  assert.deepEqual(
+    rows.map((row) => row.revisionIds),
+    [[first.revisionId, next.revisionId], [image.revisionId]],
+  );
+  assert.deepEqual(rows[0]!.ref, next);
+  assert.deepEqual(s.read(rows[1]!.ref), PNG);
+  assert.equal(s.read(first).toString(), "one");
+});
+
+test("outputs in another thread never follow unshared edits or count attached inputs as deliveries", async (t) => {
+  const { run, o, rpc, create, part } = setup(t);
+  const shared = await create("public");
+  const input = await create("context");
+  await rpc["artifacts.revise"]({
+    commandId: randomUUID(),
+    artifactId: shared.artifactId,
+    expectedHeadRevisionId: shared.revisionId,
+    draft: { entryPath: "index.html", entries: [part("index.html", "private")] },
+  });
+  const threadId = "other";
+  run({ type: "thread.create", threadId, projectId: null, title: "", ...THREAD_DEFAULTS });
+  run({ type: "thread.sendMessage", threadId, messageId: "msg", text: "read", resources: [input] });
+  const turnId = o.readModel.activeTurn(threadId)!.id;
+  run({ type: "turn.markStarted", threadId, turnId, nativeTurnId: "n", conversation: "c" });
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "answer",
+    content: { kind: "assistant_message", text: "page", resources: [shared] },
+  });
+  const rows = await rpc["artifacts.outputs"]({ threadId });
+  assert.deepEqual(
+    rows.map((row) => row.ref),
+    [shared],
+  );
+  assert.deepEqual(rows[0]!.revisionIds, [shared.revisionId]);
 });

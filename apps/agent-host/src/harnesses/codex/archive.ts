@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { isCodexWriterConflict } from "@suco/protocol";
 import { ResumeUnavailable } from "../contract.ts";
 import { INVALID_REQUEST } from "./protocol.ts";
 import { type CodexAppServer, RpcError } from "./appServer.ts";
@@ -115,11 +117,27 @@ export async function useConversation(
   method: "thread/resume",
   params: Record<string, unknown>,
   ownership?: ArchiveOwnership,
-  { readOnly, authorizeNative }: { readOnly?: boolean; authorizeNative?: () => void } = {},
+  {
+    readOnly,
+    authorizeNative,
+    onWriterConflict,
+  }: { readOnly?: boolean; authorizeNative?: () => void; onWriterConflict?: () => Promise<void> } = {},
 ) {
-  const request = () => {
-    authorizeNative?.();
-    return server.request(method, params);
+  const request = async () => {
+    // Retry only an explicit refusal before turn/start. Never replay an ambiguous delivery.
+    const waits = [200, 600];
+    for (let attempt = 0; ; attempt++) {
+      authorizeNative?.();
+      try {
+        return await server.request(method, params);
+      } catch (error) {
+        const wait = waits[attempt];
+        if (readOnly || wait === undefined || !(error instanceof RpcError) || !isCodexWriterConflict(error.message))
+          throw error;
+        if (attempt === 0) await onWriterConflict?.();
+        await delay(wait);
+      }
+    }
   };
   if (readOnly) return request();
   if (ownership?.owns(id)) {

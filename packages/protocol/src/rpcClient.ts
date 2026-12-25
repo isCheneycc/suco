@@ -314,6 +314,7 @@ export const rpcResultFactories = {
       }),
       z.object({ outcome: z.literal("failed") }),
     ]),
+  "thread.predictPrompt": () => z.object({}),
   "thread.goal.get": () => z.object({ goal: ThreadGoal.nullable() }),
   "thread.goal.clear": () => z.object({}),
   "mcp.status": () => z.array(McpServer),
@@ -378,6 +379,19 @@ export const rpcResultFactories = {
   "task.changes": () => TaskChanges,
   "git.branchInfo": () =>
     z.strictObject({ branch: z.string().nullable(), head: z.string().nullable(), atRoot: z.boolean() }).nullable(),
+  "localServices.list": () =>
+    z.strictObject({
+      supported: z.boolean(),
+      watch: z.boolean(),
+      services: z.array(
+        z.strictObject({
+          id: Id,
+          name: z.string().min(1).max(128),
+          ports: z.array(z.int().min(1).max(65535)).min(1),
+        }),
+      ),
+    }),
+  "localServices.stop": () => z.strictObject({}),
   "git.status": () => getGitStatusSchema().nullable(),
   "git.watchChanges": () => z.strictObject({ top: z.string().nullable() }),
   "git.fileChange": () => ChangedFile.nullable(),
@@ -413,6 +427,8 @@ export const rpcResultFactories = {
   "preview.createSession": () => PreviewGrant,
   "preview.revokeSession": () => z.strictObject({}),
   "preview.bridgeAction": () => PreviewBridgeResponse,
+  "artifacts.outputs": () =>
+    z.array(z.strictObject({ ref: ArtifactRef, updatedAt: Timestamp, revisionIds: z.array(z.uuid()) })),
   "artifacts.list": () => z.array(Artifact),
   "artifacts.get": () =>
     z.object({

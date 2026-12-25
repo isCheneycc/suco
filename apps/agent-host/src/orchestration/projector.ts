@@ -580,8 +580,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
       db.prepare(
         `INSERT INTO queue_entries
            (id, thread_id, text, resources, position, steering, preparing, prepare_id, paused_at, pause_reason, created_at, origin,
-            task_id, generation, message_references, guest, expected_permission_mode, skill_mentions, ui_action)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            task_id, generation, message_references, guest, expected_permission_mode, skill_mentions, ui_action, session_context, question_reply)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         e.id,
         e.threadId,
@@ -601,6 +601,8 @@ export function project(db: Database, event: OrchestrationEvent): void {
         e.expectedPermissionMode ?? null,
         e.skills === undefined ? null : JSON.stringify(e.skills),
         e.uiAction === undefined ? null : JSON.stringify(e.uiAction),
+        e.session ? JSON.stringify(e.session) : null,
+        e.questionReply === undefined ? null : JSON.stringify(e.questionReply),
       );
       return;
     }
@@ -609,6 +611,12 @@ export function project(db: Database, event: OrchestrationEvent): void {
         event.payload.text,
         event.payload.entryId,
       );
+      if (event.payload.session) {
+        db.prepare("UPDATE queue_entries SET session_context = ? WHERE id = ?").run(
+          JSON.stringify(event.payload.session),
+          event.payload.entryId,
+        );
+      }
       if (event.payload.references) {
         db.prepare("UPDATE queue_entries SET message_references = ? WHERE id = ?").run(
           JSON.stringify(event.payload.references),
@@ -1105,28 +1113,30 @@ function rewriteForkedItemContent(
 ): string {
   if (kind !== "user_message") return rawContent;
   const parsed = JSON.parse(rawContent) as Record<string, unknown>;
-  const uiAction = parsed.uiAction;
-  if (
-    !uiAction ||
-    typeof uiAction !== "object" ||
-    Array.isArray(uiAction) ||
-    typeof (uiAction as { sourceItemId?: unknown }).sourceItemId !== "string"
-  ) {
-    return rawContent;
-  }
-  const ref = uiAction as Record<string, unknown> & { sourceItemId: string };
-  const mappedSourceItemId = copyId(ref.sourceItemId);
-  if (sourceItemExists && !sourceItemExists(mappedSourceItemId)) {
-    const { uiAction: _dropped, ...rest } = parsed;
-    return JSON.stringify(rest);
-  }
-  return JSON.stringify({
-    ...parsed,
-    uiAction: {
-      ...ref,
-      sourceItemId: mappedSourceItemId,
-    },
-  });
+  let next: Record<string, unknown> | null = null;
+  const rewriteRef = (field: "uiAction" | "questionReply") => {
+    const current = (next ?? parsed)[field];
+    if (
+      !current ||
+      typeof current !== "object" ||
+      Array.isArray(current) ||
+      typeof (current as { sourceItemId?: unknown }).sourceItemId !== "string"
+    ) {
+      return;
+    }
+    const ref = current as Record<string, unknown> & { sourceItemId: string };
+    const mappedSourceItemId = copyId(ref.sourceItemId);
+    const base = next ?? { ...parsed };
+    if (sourceItemExists && !sourceItemExists(mappedSourceItemId)) {
+      delete base[field];
+    } else {
+      base[field] = { ...ref, sourceItemId: mappedSourceItemId };
+    }
+    next = base;
+  };
+  rewriteRef("uiAction");
+  rewriteRef("questionReply");
+  return next === null ? rawContent : JSON.stringify(next);
 }
 
 /**

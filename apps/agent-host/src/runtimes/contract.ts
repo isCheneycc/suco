@@ -31,6 +31,19 @@ export interface DistributionDriver {
   stage(release: ReleaseInfo, directory: string, ctx: DriverContext): Promise<StagedEntry>;
 }
 
+/** Bound to one external installation. Resolution and checking never run an update. */
+export interface ExternalUpdate {
+  manualCommand?: string | null;
+  checkLatest?(signal: AbortSignal): Promise<string>;
+  run?(signal: AbortSignal, path: string): Promise<void>;
+}
+
+export interface ExternalTarget {
+  source: "system" | "custom";
+  executable: string;
+  identity: string;
+}
+
 export interface ProviderRuntimeSpec {
   provider: ProviderId;
   systemBinaryNames: readonly string[];
@@ -38,7 +51,7 @@ export interface ProviderRuntimeSpec {
   minimumVersion: string;
   distribution: DistributionDriver | null;
   probeVersion(launch: RuntimeLaunchSpec, signal: AbortSignal): Promise<string>;
-  manualUpgrade?(executable: string): string | null;
+  resolveExternalUpdate?(executable: string, resolved: string): ExternalUpdate;
   resolveSystem?(): Promise<string | null>;
 }
 
@@ -46,6 +59,7 @@ export type RuntimeAction = "install" | "update" | "rollback";
 export interface RuntimeTransaction extends DriverContext {
   action: RuntimeAction;
   currentVersion: string | null;
+  external?: ExternalTarget;
   drain(): Promise<void>;
   authorize(): void;
   activate(): void;

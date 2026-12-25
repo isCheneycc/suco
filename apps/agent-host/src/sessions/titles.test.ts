@@ -79,7 +79,7 @@ function makeRegistry(specs: FakeProviderSpec[]): ProviderRegistry {
   } as unknown as ProviderRegistry;
 }
 
-function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队列暂停的问题，顺便补测试") {
+function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队列暂停的问题，顺便补测试", linked = false) {
   let clock = 1_000;
   const db = openDatabase(":memory:");
   const orchestrator = new Orchestrator(db, { now: () => (clock += 10) });
@@ -94,10 +94,12 @@ function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队
     ...THREAD_DEFAULTS,
     model: { provider: "codex", model: "gpt-6.2-sol", effort: "high", speed: null, ultracode: false },
   });
+  if (linked) run({ type: "thread.create", threadId: "b", projectId: null, title: "设计", ...THREAD_DEFAULTS });
   run({
     type: "thread.sendMessage",
     threadId: "t1",
     messageId: "m1",
+    ...(linked ? { sessionIds: ["b"] } : {}),
     text: userText,
     resources: [],
     references: [],
@@ -124,6 +126,25 @@ function createThreadWithFirstTurn(userText = "请帮我排查 Host 重启后队
 }
 
 describe("titleHandler", () => {
+  test("a linked first request keeps automatic naming and sends only the visible title", async () => {
+    const { orchestrator, turnId } = createThreadWithFirstTurn("读「设计」[suco-thread:b]", true);
+    const registry = makeRegistry([
+      {
+        provider: "codex",
+        status: READY,
+        models: [model("gpt-6-luna", "GPT-6 Luna", ["low"])],
+        complete: async (prompt) => {
+          assert.match(prompt, /读「设计」/);
+          assert.doesNotMatch(prompt, /suco-thread/);
+          return "设计回顾";
+        },
+      },
+    ]);
+    const commands = await titleHandler(orchestrator, registry)({ threadId: "t1", turnId }, {} as never);
+    assert.deepEqual(commands, [
+      { type: "thread.setGeneratedTitle", threadId: "t1", turnId, title: "设计回顾", replaces: "读「设计」" },
+    ]);
+  });
   test("titleModel = off skips generation without calling any adapter", async () => {
     const { orchestrator, run, turnId } = createThreadWithFirstTurn();
     run({ type: "settings.update", patch: { titleModel: "off" } });

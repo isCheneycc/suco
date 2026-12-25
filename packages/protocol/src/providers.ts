@@ -9,9 +9,11 @@ export const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 export const ProviderId = z.string().min(1).max(64).regex(PROVIDER_ID_PATTERN);
 export type ProviderId = z.infer<typeof ProviderId>;
 
-/** Suco's five permission modes; each adapter maps them to its provider's settings. */
+/** The stored/runtime domain also includes plan for read-only side chats, legacy grants and safe recovery. */
 export const PermissionMode = z.enum(["plan", "ask", "auto", "review", "full"]);
 export type PermissionMode = z.infer<typeof PermissionMode>;
+/** Only execution permissions are selectable. Planning a task is an instruction to the agent. */
+export const SelectablePermissionMode = PermissionMode.exclude(["plan"]);
 
 /** Union of reasoning efforts across providers; each model lists the ones it supports. */
 export const Effort = z.enum(["low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -241,6 +243,8 @@ export const ProviderRuntimeSnapshot = z.object({
   managedSupported: z.boolean(),
   /** Bound to the last local detection, independent of the upstream version cache. */
   updateCommand: z.string().nullable(),
+  /** Absent unless the detected external installation supports in-place updates. */
+  externalUpdate: z.object({ mode: z.enum(["direct", "checkAndUpdate"]), targetId: z.string().length(64) }).optional(),
   loginSupported: z.boolean(),
   managedVersion: z.string().nullable(),
   previousVersion: z.string().nullable(),
@@ -262,6 +266,8 @@ export const ProviderUpdateInfo = z.object({
   hasUpdate: z.boolean(),
   canUpdate: z.boolean(),
   checkedAt: Timestamp,
+  /** Last confirmed release is still pending, but the post-update query failed. */
+  recheckError: z.string().optional(),
   /** Raw error from upstream version check when the check failed; never swallowed. */
   error: z.string().nullable().optional(),
   /** Structured error code when upstream version check failed with a known Host-generated error. */

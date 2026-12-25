@@ -1,8 +1,16 @@
 import type { Command, CommandRejectionCode, OrchestrationEvent } from "@suco/protocol";
+import type { ResolvedMessageQuestionAnswer } from "./messageQuestions.ts";
 
-/** An event before the store numbers it. */
+/** An event before the store numbers it. Host-local fields sit outside `payload` and never enter SQLite or WS. */
 export type EventDraft = {
-  [T in OrchestrationEvent["type"]]: { type: T; payload: Extract<OrchestrationEvent, { type: T }>["payload"] };
+  [T in OrchestrationEvent["type"]]: T extends "queue.steerRequested"
+    ? {
+        type: T;
+        payload: Extract<OrchestrationEvent, { type: T }>["payload"];
+        /** Host-local resolved answers passed to post-commit listeners for this batch only (never persisted or broadcast). */
+        questionAnswers?: readonly ResolvedMessageQuestionAnswer[];
+      }
+    : { type: T; payload: Extract<OrchestrationEvent, { type: T }>["payload"] };
 }[OrchestrationEvent["type"]];
 
 /** A side effect to run after the transaction commits. */

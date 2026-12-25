@@ -1,4 +1,11 @@
-import { cutText, type Item, shownText, type Task, TASK_WAVE_TITLE_MAX_LENGTH } from "@suco/protocol";
+import {
+  cutText,
+  displayReferences,
+  type Item,
+  shownText,
+  type Task,
+  TASK_WAVE_TITLE_MAX_LENGTH,
+} from "@suco/protocol";
 
 // Waves (the delegations Tab): the tasks one request of the user's set going, together. A task delegated
 // while working on another task joins that task's wave, so a chain (implement → review → verify) stays in one group;
@@ -27,7 +34,7 @@ export function waveRequestOf(item: Item | undefined): WaveRequest | undefined {
     id: item.id,
     origin: item.origin,
     text: item.text,
-    references: item.references,
+    references: displayReferences(item),
     taskId: item.taskId,
     createdAt: item.createdAt,
   };

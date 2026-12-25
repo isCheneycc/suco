@@ -1,11 +1,13 @@
-import { ArtifactPublication, Annotation } from "./resources.ts";
+import { ArtifactPublication, Annotation, DelegationInputs } from "./resources.ts";
 import { z } from "zod";
 import { UiSubmittedActionRef } from "./contentBlocks.ts";
 import {
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
   ChecklistStep,
+  MESSAGE_QUESTIONS_MAX,
   MessageBody,
+  MessageQuestionAnswerItem,
   MessageReferences,
   MessageResources,
   MessageSkillMentions,
@@ -175,6 +177,7 @@ export const QueueRestoreEntry = z.object({
   text: MessageBody,
   resources: MessageResources,
   references: MessageReferences,
+  sessionIds: MessageReferences.optional(),
   skills: MessageSkillMentions.optional(),
   position: z.number().int(),
   /** Why it was held, when it was. */
@@ -255,6 +258,14 @@ const clientCommandSchemas = [
    * Starts a turn when the thread is idle, otherwise queues the message behind the running turn.
    * `messageId` becomes the queue entry's and then the user message item's id.
    */
+  /** Resubmit the latest user turn refused before Codex acquired its writer lock. */
+  z.strictObject({
+    type: z.literal("thread.retryCodex"),
+    threadId: Id,
+    turnId: Id,
+    mode: z.enum(["resume", "fresh"]),
+    expectedPermissionMode: PermissionMode,
+  }),
   z.strictObject({
     type: z.literal("thread.sendMessage"),
     threadId: Id,
@@ -265,6 +276,7 @@ const clientCommandSchemas = [
     resources: MessageResources.optional(),
     /** Conversations picked with `@`: the agent may read them. */
     references: MessageReferences.optional(),
+    sessionIds: MessageReferences.optional(),
     /** Explicitly selected skill mentions in `text` (UTF-16 offsets). */
     skills: MessageSkillMentions.optional(),
     /**
@@ -285,6 +297,35 @@ const clientCommandSchemas = [
     expectedPermissionMode: PermissionMode.optional(),
     /** Optional Generative UI card action reference; requires visible non-empty text and is deduplicated per thread. */
     uiAction: UiSubmittedActionRef.optional(),
+  }),
+  /**
+   * Replies to one or more structured questions attached to an active assistant message (`sourceItemId`).
+   * Strictly steered into the originating live native turn; never queued as a normal follow-up or new turn.
+   */
+  z.strictObject({
+    type: z.literal("thread.replyMessageQuestion"),
+    threadId: Id,
+    sourceItemId: Id,
+    messageId: Id,
+    expectedPermissionMode: PermissionMode,
+    answers: z
+      .array(MessageQuestionAnswerItem)
+      .min(1)
+      .max(MESSAGE_QUESTIONS_MAX)
+      .superRefine((answers, ctx) => {
+        const seen = new Set<number>();
+        for (let i = 0; i < answers.length; i++) {
+          const idx = answers[i]!.questionIndex;
+          if (seen.has(idx)) {
+            ctx.addIssue({
+              code: "custom",
+              path: [i, "questionIndex"],
+              message: `duplicate questionIndex ${idx}`,
+            });
+          }
+          seen.add(idx);
+        }
+      }),
   }),
   z.object({
     type: z.literal("queue.edit"),
@@ -308,6 +349,7 @@ const clientCommandSchemas = [
   /** Un-pauses entries paused by stop, permission change, archive or a Host restart and starts the first when idle. */
   z.object({
     type: z.literal("queue.resume"),
+    releaseMessageId: Id.optional(),
     threadId: Id,
     /**
      * Optional explicit scope of held entry IDs confirmed by the user. When omitted, the Host refuses cross-mode
@@ -379,6 +421,16 @@ const clientCommandSchemas = [
 
 /** Commands only the Host dispatches: what the provider sessions report, and recovery after a restart. */
 const internalCommandSchemas = [
+  z.strictObject({
+    type: z.literal("thread.deliver"),
+    threadId: Id,
+    turnId: Id,
+    targetId: Id,
+    messageId: Id,
+    replyTo: Id.optional(),
+    text: MessageBody,
+    hold: z.boolean(),
+  }),
   z.object({
     type: z.literal("worktree.commit"),
     action: z.enum(["create", "retain", "deliver", "remove"]),
@@ -453,8 +505,7 @@ const internalCommandSchemas = [
     effortSource: EffortSource.optional(),
   }),
   /**
-   * The thread's agent delegated (Suco MCP `delegate_task`, checked there). `needsApproval`: the user decides first;
-   * otherwise the child starts right away.
+   * The thread's agent delegated (Suco MCP `delegate_task`). The Host decides whether to request approval.
    */
   z.object({
     type: z.literal("task.delegate"),
@@ -468,11 +519,14 @@ const internalCommandSchemas = [
     summary: text().max(TASK_MAX_LENGTH).nullable(),
     contextMode: TaskContextMode,
     target: ModelSelection,
-    permissionMode: PermissionMode,
+    /** Omission inherits at the time the command is decided, including after an async checkout. */
+    permissionMode: PermissionMode.optional(),
+    inputResources: DelegationInputs.optional(),
     projectId: Id.nullable(),
     /** Normalized by the tool (`delegation/writeScope.ts`). */
     writeScope: WriteScope.nullable().optional(),
-    needsApproval: z.boolean(),
+    /** Old producers supplied this hint. Only the decider computes authorization. */
+    needsApproval: z.boolean().optional(),
     /** Only the Host resolves billing from the target provider's speed catalog. */
     extraBillingSpeed: z.string().min(1).optional(),
   }),
@@ -495,6 +549,7 @@ const internalCommandSchemas = [
   /** More work on a task in the same child thread (Suco MCP `task_followup`). */
   z.object({
     type: z.literal("task.followup"),
+    inputResources: DelegationInputs.optional(),
     speed: ModelSelection.shape.speed.optional(),
     extraBillingSpeed: z.string().min(1).optional(),
     taskId: Id,
@@ -746,6 +801,7 @@ export const CommandRejectionCode = z.enum([
   "depth_exceeded",
   /** A task or follow-up names more conversations to pass on than one message holds (`MESSAGE_REFERENCES_MAX`). */
   "too_many_references",
+  "session_unavailable",
   /** A queued message from an agent or from Suco (a task, a wake-up): it is not edited, removed or sent early. */
   "message_locked",
   /**
@@ -813,6 +869,16 @@ export const CommandRejectionCode = z.enum([
   "ui_action_already_submitted",
   /** Generative UI card action references a missing, non-assistant, or cross-thread source item. */
   "ui_action_invalid",
+  /** Message-question reply references a missing, cross-thread, non-assistant, or questionless source item. */
+  "question_not_found",
+  /** Source message-question turn or native turn is no longer active or deliverable. */
+  "question_expired",
+  /** One or more targeted question indices on `sourceItemId` were already confirmed answered. */
+  "question_already_answered",
+  /** One or more targeted question indices on `sourceItemId` already have a reply in flight. */
+  "question_in_flight",
+  /** One or more targeted question indices on `sourceItemId` have an uncertain reply awaiting user dismissal. */
+  "question_reply_uncertain",
 ]);
 export type CommandRejectionCode = z.infer<typeof CommandRejectionCode>;
 

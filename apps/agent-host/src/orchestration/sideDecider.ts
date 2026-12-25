@@ -2,6 +2,7 @@ import type { Command, NativeCut, SideAnchor, Thread } from "@suco/protocol";
 import { createHash } from "node:crypto";
 import { ACTIVE_TASK_STATUSES, ACTIVE_TURN_STATUSES } from "@suco/protocol";
 import type { DecideContext } from "./decider.ts";
+import { isQuestionReplyEntry } from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
 
@@ -205,7 +206,16 @@ export function promoteSide(command: Of<"side.promote">, ctx: DecideContext): Ev
     );
   }
   const running = promotionRunning(read, side, through);
+  // Uncertain message-question replies belong strictly to the temporary side session and must not transfer.
+  const removedQuestionReplyEvents: EventDraft[] = read
+    .queue(side.id)
+    .filter((entry) => isQuestionReplyEntry(entry))
+    .map((entry) => ({
+      type: "queue.removed",
+      payload: { threadId: side.id, entryId: entry.id },
+    }));
   return [
+    ...removedQuestionReplyEvents,
     through
       ? {
           type: "thread.forked",

@@ -1,7 +1,7 @@
 import type { PermissionMode, Settings } from "@suco/protocol";
 import type { PermissionOverrides } from "./codex/protocol.ts";
 
-// Suco's five permission modes per provider.
+// Native mappings also cover the internal and persisted read-only plan mode.
 
 /** Claude Agent SDK permission modes. `full` needs the session launched with allowDangerouslySkipPermissions. */
 export type ClaudePermissionMode = "plan" | "default" | "acceptEdits" | "auto" | "bypassPermissions";
@@ -54,67 +54,57 @@ export function delegatedMode(
  *   `item/commandExecution/requestApproval` prompts in `full` mode while still forwarding form/URL elicitations,
  *   `user_input`, `fileChange`, and managed human checkpoints to the user.
  */
+type CodexExecutionPolicy = Pick<PermissionOverrides, "approvalPolicy" | "approvalsReviewer"> & {
+  sandbox: PermissionOverrides["sandboxPolicy"]["type"];
+};
+
+/** One source for the execution overrides and the native setting displayed to the user. */
+export const CODEX_EXECUTION_POLICIES: Record<PermissionMode, CodexExecutionPolicy> = {
+  plan: { sandbox: "readOnly", approvalPolicy: "on-request", approvalsReviewer: "user" },
+  ask: { sandbox: "readOnly", approvalPolicy: "untrusted", approvalsReviewer: "user" },
+  auto: { sandbox: "workspaceWrite", approvalPolicy: "on-request", approvalsReviewer: "user" },
+  review: { sandbox: "workspaceWrite", approvalPolicy: "on-request", approvalsReviewer: "auto_review" },
+  full: {
+    sandbox: "dangerFullAccess",
+    approvalPolicy: {
+      granular: {
+        sandbox_approval: false,
+        rules: false,
+        skill_approval: false,
+        request_permissions: false,
+        mcp_elicitations: true,
+      },
+    },
+    approvalsReviewer: "user",
+  },
+};
+
 export function codexPermissionOverrides(
   mode: PermissionMode,
   cwd: string,
   model: string,
   effort: string | null,
 ): PermissionOverrides {
-  const collaboration = (kind: "plan" | "default") => ({
-    mode: kind,
-    settings: { model, reasoning_effort: effort, developer_instructions: null },
-  });
-  const workspaceWrite = {
-    type: "workspaceWrite" as const,
-    writableRoots: [cwd],
-    networkAccess: false,
-    excludeTmpdirEnvVar: false,
-    excludeSlashTmp: false,
+  const { sandbox, approvalPolicy, approvalsReviewer } = CODEX_EXECUTION_POLICIES[mode];
+  const sandboxPolicy: PermissionOverrides["sandboxPolicy"] =
+    sandbox === "workspaceWrite"
+      ? {
+          type: sandbox,
+          writableRoots: [cwd],
+          networkAccess: false,
+          excludeTmpdirEnvVar: false,
+          excludeSlashTmp: false,
+        }
+      : sandbox === "readOnly"
+        ? { type: sandbox, networkAccess: false }
+        : { type: sandbox };
+  return {
+    approvalPolicy,
+    approvalsReviewer,
+    sandboxPolicy,
+    collaborationMode: {
+      mode: mode === "plan" ? "plan" : "default",
+      settings: { model, reasoning_effort: effort, developer_instructions: null },
+    },
   };
-  const readOnly = { type: "readOnly" as const, networkAccess: false };
-  switch (mode) {
-    case "plan":
-      return {
-        approvalPolicy: "on-request",
-        approvalsReviewer: "user",
-        sandboxPolicy: readOnly,
-        collaborationMode: collaboration("plan"),
-      };
-    case "ask":
-      return {
-        approvalPolicy: "untrusted",
-        approvalsReviewer: "user",
-        sandboxPolicy: readOnly,
-        collaborationMode: collaboration("default"),
-      };
-    case "auto":
-      return {
-        approvalPolicy: "on-request",
-        approvalsReviewer: "user",
-        sandboxPolicy: workspaceWrite,
-        collaborationMode: collaboration("default"),
-      };
-    case "review":
-      return {
-        approvalPolicy: "on-request",
-        approvalsReviewer: "auto_review",
-        sandboxPolicy: workspaceWrite,
-        collaborationMode: collaboration("default"),
-      };
-    case "full":
-      return {
-        approvalPolicy: {
-          granular: {
-            sandbox_approval: false,
-            rules: false,
-            skill_approval: false,
-            request_permissions: false,
-            mcp_elicitations: true,
-          },
-        },
-        approvalsReviewer: "user",
-        sandboxPolicy: { type: "dangerFullAccess" },
-        collaborationMode: collaboration("default"),
-      };
-  }
 }

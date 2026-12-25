@@ -5,6 +5,8 @@
 import {
   type ContentBlockEnvelope,
   cutText,
+  displayReferences,
+  SessionContext,
   IN_THREAD_SEARCH_DEFAULT_RESULTS,
   isContentBlockEnvelope,
   MessageResources,
@@ -67,7 +69,10 @@ export function shownMessageText(kind: string, content: unknown): string | null 
   if (typeof origin !== "string" || !SHOWN_USER_ORIGINS.has(origin)) return null;
   const guest = c.guest as { invitedBy?: unknown } | undefined;
   if (guest?.invitedBy === "agent") return null;
-  const references = Array.isArray(c.references) ? c.references.filter((r) => typeof r === "string") : [];
+  const references = displayReferences({
+    references: Array.isArray(c.references) ? c.references.filter((r) => typeof r === "string") : [],
+    session: c.session == null ? undefined : SessionContext.parse(c.session),
+  });
   const rawResources = c.resources;
   if (!Array.isArray(rawResources) || rawResources.length === 0) {
     return shownText(c.text, references);

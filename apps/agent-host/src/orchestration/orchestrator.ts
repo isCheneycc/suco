@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   Command,
   type CommandAck,
+  formatAssetUri,
   Id,
   type OrchestrationEvent,
   type ProviderId,
@@ -18,6 +19,7 @@ import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
 import { decide } from "./decider.ts";
 import { EventStore } from "./eventStore.ts";
+import type { ResolvedMessageQuestionAnswer } from "./messageQuestions.ts";
 import { project } from "./projector.ts";
 import { ReadModel } from "./readModel.ts";
 import { CommandRejected, type Reactor } from "./types.ts";
@@ -65,8 +67,17 @@ function canonical(_key: string, value: unknown) {
   );
 }
 
+/** Host-local transient data bound to one committed batch; never enters SQLite, event payloads, or WS. */
+export interface CommittedLocalData {
+  readonly questionAnswers?: ReadonlyMap<string, readonly ResolvedMessageQuestionAnswer[]>;
+}
+
 /** In-memory only. Delayed execution must recheck the issuing device, even after the socket has closed. */
-export type CommittedListener = (events: readonly OrchestrationEvent[], authorize?: () => void) => void;
+export type CommittedListener = (
+  events: readonly OrchestrationEvent[],
+  authorize?: () => void,
+  local?: CommittedLocalData,
+) => void;
 
 /**
  * Command → events → projections + command receipt + outbox, all in one SQLite transaction.
@@ -128,16 +139,18 @@ export class Orchestrator {
     afterCommit?: (acks: CommandAck[]) => void,
   ): CommandAck[] {
     const committed: OrchestrationEvent[] = [];
+    const questionAnswers = new Map<string, readonly ResolvedMessageQuestionAnswer[]>();
     const acks = transaction(this.#db, () => {
-      const results = envelopes.map((envelope) => this.#apply(envelope, committed));
+      const results = envelopes.map((envelope) => this.#apply(envelope, committed, questionAnswers));
       alsoInTransaction?.();
       return results;
     });
     afterCommit?.(acks);
     if (committed.length > 0) {
+      const local: CommittedLocalData | undefined = questionAnswers.size > 0 ? { questionAnswers } : undefined;
       for (const listener of this.#listeners) {
         try {
-          listener(committed, authorize);
+          listener(committed, authorize, local);
         } catch (error) {
           this.#onListenerError(error);
         }
@@ -232,7 +245,11 @@ export class Orchestrator {
   }
 
   /** Runs inside the caller's transaction. */
-  #apply(envelope: Envelope, committed: OrchestrationEvent[]): CommandAck {
+  #apply(
+    envelope: Envelope,
+    committed: OrchestrationEvent[],
+    questionAnswers: Map<string, readonly ResolvedMessageQuestionAnswer[]>,
+  ): CommandAck {
     // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
     // source can store what the protocol forbids (lone surrogates, untrimmed titles, …). Throws, writing nothing.
     const commandId = Id.parse(envelope.commandId);
@@ -264,6 +281,18 @@ export class Orchestrator {
           ? "delivered"
           : "pending"
         : null;
+    if ((command.type === "task.delegate" || command.type === "task.followup") && command.inputResources?.length) {
+      const sourceId =
+        command.type === "task.delegate" ? command.threadId : this.readModel.task(command.taskId)?.requesterThreadId;
+      const source = sourceId && this.readModel.thread(sourceId);
+      if (!source || source.archivedAt !== null)
+        throw new CommandRejected("thread_not_found", "attachment source is unavailable");
+      for (const ref of command.inputResources) {
+        // An input pin may have disappeared since selection (e.g. during a worktree checkout).
+        if (!this.resources.staged(ref)) this.resources.assets.transferSource(formatAssetUri(ref), source);
+        this.resources.commit(ref, `agent:${source.id}`, source.workspaceId, source.id);
+      }
+    }
     if (command.type === "thread.sendMessage" && command.resources?.length) {
       const thread = this.readModel.thread(command.threadId);
       if (thread)
@@ -290,6 +319,14 @@ export class Orchestrator {
     let sequence: number | null = null;
     for (const draft of drafts) {
       // Restoring history can only reuse existing pins. Ignore duplicates exactly as the decider does.
+      if (
+        command.type === "thread.retryCodex" &&
+        draft.type === "turn.requested" &&
+        draft.payload.message.kind === "user_message"
+      ) {
+        for (const ref of draft.payload.message.resources)
+          this.resources.readPinned(ref, draft.payload.turn.workspaceId, command.threadId);
+      }
       if (command.type === "queue.restore" && draft.type === "queue.added") {
         const thread = this.readModel.thread(command.threadId)!;
         for (const ref of draft.payload.entry.resources) this.resources.readPinned(ref, thread.workspaceId, thread.id);
@@ -362,6 +399,9 @@ export class Orchestrator {
           .run(effect.kind, JSON.stringify(effect.payload), event.sequence, effect.availableAt ?? now, now, now);
       }
       committed.push(event);
+      if (draft.type === "queue.steerRequested" && draft.questionAnswers) {
+        questionAnswers.set(draft.payload.entryId, draft.questionAnswers);
+      }
       sequence = event.sequence;
     }
     if (command.type === "host.recover") {

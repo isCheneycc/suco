@@ -47,7 +47,12 @@ import {
   type Envelope,
   type Orchestrator,
 } from "../orchestration/orchestrator.ts";
-import { buildRestoredQueue, nextResumedTurnProvider } from "../orchestration/conversationDecider.ts";
+import {
+  buildRestoredQueue,
+  firstRunnable,
+  nextResumedTurnProvider,
+  validateMessageQuestionSource,
+} from "../orchestration/conversationDecider.ts";
 import {
   checkConfirmed,
   type DeleteCommand,
@@ -218,7 +223,7 @@ export function createRpcHandlers(
   const { resources } = orchestrator;
   const runtimeOperation =
     (action: "install" | "update" | "rollback" | "cancel" | "login") =>
-    async ({ provider, requestId }: RpcParams<"providers.installRuntime">, ctx?: RpcCallContext) => {
+    async ({ provider, requestId, targetId }: RpcParams<"providers.updateRuntime">, ctx?: RpcCallContext) => {
       if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
         throw new Forbidden("local desktop required");
       ctx.authorize?.(["read", "admin"]);
@@ -228,6 +233,7 @@ export function createRpcHandlers(
           provider,
           {
             authorize: () => ctx.authorize?.(["read", "admin"]),
+            targetId,
             activeTurns: () => sessions.activeTurnsForProvider(provider),
             closeIdleSessions: () => sessions.closeIdleProviderSessions(provider),
           },
@@ -1172,6 +1178,7 @@ export function createRpcHandlers(
       const { previews, auth, view, connectionId } = preview(ctx);
       return bridgeAction(orchestrator, previews, auth, view, connectionId, params);
     },
+    "artifacts.outputs": async ({ threadId }) => resources.outputs(requireThread(orchestrator, threadId)),
     "artifacts.list": async ({ threadId }) => resources.list(requireThread(orchestrator, threadId)),
     "artifacts.get": async ({ artifactId }) => resources.get(artifactId),
     "artifacts.create": write("artifacts.create", async (params, ctx, identity) => {
@@ -1185,8 +1192,14 @@ export function createRpcHandlers(
     "resources.import": async ({ path }, ctx) => {
       if (!isAbsolute(path)) throw new InvalidRequest("the path must be absolute");
       try {
-        return await resources.importFile(path, ctx?.authorize, actor(ctx));
+        const authorize = ctx?.authorize;
+        const authorizeReuse =
+          ctx?.localDesktop && ctx.view && authorize && extras.auth?.isBootstrap(ctx.view)
+            ? () => authorize(["read"])
+            : undefined;
+        return await resources.importFile(path, ctx?.authorize, actor(ctx), authorizeReuse);
       } catch (error) {
+        if (error instanceof Forbidden) throw error;
         if (error instanceof AttachmentTooLarge) throw new InvalidRequest(error.message);
         if (error instanceof AttachmentIsFolder) throw new InvalidRequest(error.message, ATTACHMENT_FOLDER_REASON);
         throw new InvalidRequest(`cannot attach ${path}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1475,6 +1488,16 @@ export function createRpcHandlers(
                 }
               }
             }
+            if (prepared.command.type === "thread.replyMessageQuestion") {
+              const cmd = prepared.command;
+              validateMessageQuestionSource(orchestrator.readModel, cmd);
+              if (!sessions.hasDeliverableQuestion(cmd.threadId, cmd.sourceItemId)) {
+                throw new CommandRejected(
+                  "question_expired",
+                  `question group ${cmd.sourceItemId} is no longer deliverable in the active session`,
+                );
+              }
+            }
             if (prepared.command.type === "request.respond") {
               const cmd = prepared.command;
               if (hasClientRedactedFlag(cmd.answer)) {
@@ -1575,7 +1598,35 @@ export function createRpcHandlers(
     "turn.forceStop": write("turn.forceStop", async ({ threadId, turnId, restartInterrupting }, ctx) =>
       forceStop(requireThread(orchestrator, threadId), turnId, restartInterrupting, orchestrator, sessions, ctx),
     ),
+    "localServices.list": async ({ threadId }, ctx) => {
+      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
+        throw new Forbidden("local desktop required");
+      return (
+        sessions.localServices(requireThread(orchestrator, threadId))?.list() ?? {
+          supported: false,
+          watch: false,
+          services: [],
+        }
+      );
+    },
+    "localServices.stop": async ({ threadId, serviceId }, ctx) => {
+      if (!ctx?.localDesktop || !ctx.view || !extras.auth?.isBootstrap(ctx.view))
+        throw new Forbidden("local desktop required");
+      const services = sessions.localServices(requireThread(orchestrator, threadId));
+      if (!services) throw new InvalidRequest("Local services unavailable");
+      await services.stop(serviceId, () => {
+        ctx.authorize?.(["read", "exec"]);
+        if (sessions.localServices(requireThread(orchestrator, threadId)) !== services)
+          throw new InvalidRequest("Session changed");
+      });
+      return {};
+    },
     "mcp.status": async ({ threadId }) => sessions.mcpStatus(requireThread(orchestrator, threadId)),
+    "thread.predictPrompt": async ({ threadId, turnId }, ctx) => {
+      ctx?.authorize?.();
+      sessions.predictPrompt(requireThread(orchestrator, threadId), turnId);
+      return {};
+    },
     "thread.goal.get": async ({ threadId }) => {
       const id = requireThread(orchestrator, threadId);
       assertProviderAvailable(providers, orchestrator.readModel.thread(id)!.model.provider);
@@ -1666,11 +1717,22 @@ function assertCommandProvidersAvailable(
     assertProviderAvailable(providers, command.model.provider);
     return;
   }
+  if (command.type === "thread.retryCodex") {
+    assertProviderAvailable(providers, "codex");
+    return;
+  }
   if (command.type === "thread.sendMessage") {
     const provider = command.modelOverride?.provider ?? read.thread(command.threadId)?.model.provider;
     if (provider && !providers.adapter(provider)) {
       throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
     }
+    if (provider) assertProviderAvailable(providers, provider);
+    return;
+  }
+  if (command.type === "thread.replyMessageQuestion") {
+    const item = read.item(command.sourceItemId);
+    const turn = item?.threadId === command.threadId ? read.turn(item.turnId) : undefined;
+    const provider = turn?.model.provider ?? read.thread(command.threadId)?.model.provider;
     if (provider) assertProviderAvailable(providers, provider);
     return;
   }
@@ -1691,7 +1753,7 @@ function assertCommandProvidersAvailable(
     // Share the exact decider selection logic (`messageIdTaken`, duplicate filtering, position sort) (R1-2).
     const { entries, ordered } = buildRestoredQueue(command, read, thread, Date.now());
     if (entries.length === 0) return;
-    const next = ordered.find((e) => e.pausedAt === null);
+    const next = firstRunnable(ordered);
     if (next) assertProviderAvailable(providers, next.guest?.model.provider ?? thread.model.provider);
   }
 }

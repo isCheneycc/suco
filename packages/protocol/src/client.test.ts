@@ -100,7 +100,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
         mode: "hosted",
         environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
         hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-        protocolVersion: 46,
+        protocolVersion: 49,
         hostPid: 1234,
         capabilities: {
           mode: "hosted",
@@ -129,6 +129,30 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
       },
       { type: "providers", snapshots: [] },
       { type: "live", sessions: [], items: [], final: true },
+      {
+        type: "live.session",
+        session: {
+          runtimeInstanceId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
+          threadId: "t1",
+          state: "open",
+          provider: "codex",
+          appliedPermissionMode: "ask",
+          mcpServers: null,
+          plugins: null,
+          goal: null,
+          suggestion: null,
+          messageQuestions: [
+            {
+              sourceItemId: "turn-1:call_1",
+              turnId: "turn-1",
+              ordinal: 2,
+              questions: [{ title: "Deploy target?", options: ["Staging", "Prod"] }],
+              answeredIndices: [],
+            },
+          ],
+          stop: null,
+        },
+      },
       {
         type: "live.ui",
         ui: {

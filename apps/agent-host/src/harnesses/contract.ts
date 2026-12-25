@@ -2,12 +2,14 @@ import type { ProviderRuntimeSpec, RuntimeLaunchSpec } from "../runtimes/contrac
 import type { DetectionResult } from "./detection.ts";
 import type {
   AssistantMessagePhase,
+  RpcResult,
   ChecklistStep,
   ContentBlockEnvelope,
   Effort,
   EffortSource,
   McpLoginStart,
   McpServer,
+  MessageQuestion,
   MessageSkillMention,
   ModelInfo,
   ModelSelection,
@@ -189,6 +191,7 @@ export interface ForkConversationInput {
 export type ForceStopResult = "stopped" | "restart";
 
 export interface OpenSessionInput {
+  promptSuggestions?: boolean;
   /** Suco thread id, for logs and Suco MCP routing. */
   threadId: string;
   cwd: string;
@@ -266,6 +269,15 @@ export interface AppliedPermissionMode {
   next: PermissionMode | null;
 }
 
+export interface TurnMessageQuestionReply {
+  /** Native turn id captured when the assistant message with questions arrived (never substituted). */
+  targetNativeTurnId: string;
+  /** Native item id captured when the assistant message with questions arrived (never hashed). */
+  targetNativeItemId: string;
+  /** Host-resolved answers ordered by ascending `questionIndex`. */
+  answers: ReadonlyArray<{ questionIndex: number; question: string; answer: string }>;
+}
+
 export interface TurnInput {
   /** Suco's id for this input (message), echoed in events so the Host can match queue items. */
   inputId: string;
@@ -289,6 +301,8 @@ export interface TurnInput {
    * `prepareHandoff`.
    */
   handoff?: HandoffPackage | null;
+  /** Present only on targeted replies to message-attached structured questions (only via `steerTurn`). */
+  messageQuestionReply?: TurnMessageQuestionReply;
 }
 
 /**
@@ -424,6 +438,15 @@ export class RequestDeliveryError extends Error {
 }
 
 export interface SessionRuntime {
+  /** Live processes owned and stoppable by this runtime only. */
+  readonly localServices?: {
+    list(): Promise<RpcResult<"localServices.list">>;
+    stop(id: string, authorize: () => void): Promise<void>;
+  };
+  /** On-demand prediction from an already loaded turn. Never start a conversation for it. */
+  predictPrompt?(nativeTurnId: string, signal: AbortSignal): Promise<string | null>;
+  /** For providers that push suggestions automatically. */
+  setPromptSuggestions?(enabled: boolean): Promise<void>;
   /** The provider's id for this conversation (Claude session id, Codex thread id), stored for resume. */
   readonly nativeThreadId: string;
   /** Starts a turn; resolves once the provider accepted it. Only call when no turn is running.
@@ -526,6 +549,11 @@ export function toolImages(content: unknown): ToolImage[] {
 
 export type HarnessEvent =
   | { type: "turn.started"; turnId: string; inputIds: string[] }
+  /**
+   * A native provider turn ended while the outer Suco turn remains open (e.g. between `/goal` continuation
+   * rounds or while waiting on post-stop cleanup). Any live native-turn-scoped delivery targets expire at once.
+   */
+  | { type: "turn.nativeEnded"; turnId: string }
   | {
       type: "turn.completed";
       turnId: string;
@@ -543,6 +571,7 @@ export type HarnessEvent =
       text: string;
       phase?: AssistantMessagePhase;
       blocks?: ContentBlockEnvelope[];
+      questions?: MessageQuestion[];
     }
   | { type: "reasoning.delta"; turnId: string; itemId: string; text: string }
   | { type: "reasoning.completed"; turnId: string; itemId: string; text: string }

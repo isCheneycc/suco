@@ -1799,6 +1799,7 @@ exit 0
     const writeDuringAskTighten = askWrite();
     const askReq = await waitFor(() => events.find((e) => e.type === "request.opened"));
     assert.equal(fake.instances[0]!.permissionResults.length, 0, "must not auto-approve during full -> ask");
+    assert.equal(askReq.request.kind === "tool_approval" && askReq.request.effectivePermissionMode, "ask");
     await session.respondToRequest(askReq.requestId, { kind: "deny", message: null });
     await writeDuringAskTighten;
     assert.deepEqual(fake.instances[0]!.permissionResults.at(-1)?.result, {

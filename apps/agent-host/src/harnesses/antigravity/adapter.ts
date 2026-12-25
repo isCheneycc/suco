@@ -1089,7 +1089,11 @@ export class AntigravitySession implements SessionRuntime {
         type: "request.opened",
         turnId: this.#mapper.turnId,
         requestId,
-        request: runtimeRequest,
+        // The local guard tightens before ACP acknowledges a mode change.
+        request:
+          runtimeRequest.kind === "tool_approval"
+            ? { ...runtimeRequest, effectivePermissionMode: this.#mode }
+            : runtimeRequest,
       });
     });
   }
@@ -1164,6 +1168,9 @@ export class AntigravitySession implements SessionRuntime {
   }
 
   async steerTurn(input: TurnInput, authorize?: () => void): Promise<void> {
+    if (input.messageQuestionReply) {
+      throw new SteerRejected("message question replies are not supported by antigravity");
+    }
     const turn = this.#activeTurn;
     if (this.#closed || !turn || turn.settled) throw new SteerRejected();
     if (!this.#client.writable) throw new Error("agy acp process is not running");

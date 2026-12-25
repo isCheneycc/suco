@@ -85,6 +85,33 @@ export class AssetResolutionPipeline {
     this.#store.read(ref);
     return { [authorized]: true, kind: "resolved", ref, mime: ref.mime };
   }
+  /** Forward only an exact, immutable selection. A path/URI in generated prose grants no access. */
+  transferSource(uri: string, thread: Thread): ResourceRef {
+    const loc = parseAssetLocator(uri);
+    if (loc.kind === "suco_artifact") {
+      const asset = this.#resolveArtifact(loc, thread);
+      if (asset.kind === "resolved") return asset.ref;
+    } else if (loc.kind === "suco_input" || (loc.kind === "suco_workspace" && loc.digest)) {
+      const environmentId = this.#store.environmentId;
+      const key =
+        loc.kind === "suco_input"
+          ? resourceKey({ environmentId, kind: "user_input", inputId: loc.inputId })
+          : resourceKey({
+              environmentId,
+              kind: "workspace_file",
+              workspaceId: loc.workspaceId,
+              repoPath: loc.path,
+              digest: loc.digest,
+            });
+      const row = this.#db
+        .prepare(
+          "SELECT ref_json FROM resource_pins WHERE thread_id=? AND owner_kind IN ('item','task') AND resource_key=? LIMIT 1",
+        )
+        .get(thread.id, key);
+      if (row) return ResourceRef.parse(JSON.parse(String(row.ref_json)));
+    }
+    return invalid("attachment is unavailable in this conversation or does not select an immutable file");
+  }
   #snapshot(row: Record<string, unknown>) {
     return ResourceRef.parse({
       kind: "workspace_file",

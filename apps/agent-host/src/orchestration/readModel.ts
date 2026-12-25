@@ -1,3 +1,4 @@
+import { displayReferences, shownText } from "@suco/protocol";
 import { extractMentionedPaths } from "../files/resolveFile.ts";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
@@ -20,6 +21,7 @@ import type {
   PermissionMode,
   ProviderId,
   Project,
+  QuestionReplyRef,
   Workspace,
   QueueEntry,
   RuntimeAnswer,
@@ -45,6 +47,7 @@ import type {
 } from "@suco/protocol";
 import {
   assetIdentityOf,
+  isCodexWriterConflict,
   ComposerStash as ComposerStashSchema,
   ResourceRef as RefSchema,
   TurnCapture,
@@ -261,10 +264,12 @@ interface QueueRow {
   task_id: string | null;
   generation: number | null;
   message_references: string;
+  session_context: string | null;
   skill_mentions: string | null;
   guest: string | null;
   expected_permission_mode: string | null;
   ui_action: string | null;
+  question_reply: string | null;
   created_at: number;
 }
 
@@ -415,6 +420,11 @@ const toItem = (r: ItemRow): Item => {
   };
 };
 
+function addQuestionIndices(target: Set<number>, raw: unknown): void {
+  if (raw === null || raw === undefined) return;
+  for (const value of JSON.parse(raw as string) as number[]) target.add(value);
+}
+
 const toQueueEntry = (r: QueueRow): QueueEntry => {
   const pauseReason =
     r.pause_reason === "skill_provider_changed" ? "skill_unavailable" : (r.pause_reason as PauseReason | null);
@@ -433,10 +443,12 @@ const toQueueEntry = (r: QueueRow): QueueEntry => {
     taskId: r.task_id,
     generation: r.generation,
     references: JSON.parse(r.message_references) as string[],
+    ...(r.session_context ? { session: JSON.parse(r.session_context) as QueueEntry["session"] } : {}),
     ...(skills !== undefined ? { skills } : {}),
     guest: r.guest === null ? null : (JSON.parse(r.guest) as GuestTurn),
     ...(r.expected_permission_mode ? { expectedPermissionMode: r.expected_permission_mode as PermissionMode } : {}),
     ...(r.ui_action !== null ? { uiAction: JSON.parse(r.ui_action) as UiSubmittedActionRef } : {}),
+    ...(r.question_reply !== null ? { questionReply: JSON.parse(r.question_reply) as QuestionReplyRef } : {}),
     createdAt: r.created_at,
   };
 };
@@ -1064,6 +1076,40 @@ export class ReadModel {
     );
   }
 
+  /**
+   * Returns confirmed answered, in-flight (`steering`), and uncertain (`steer_uncertain`) 0-based
+   * question indices for `sourceItemId` in `threadId`.
+   */
+  messageQuestionStates(
+    threadId: string,
+    sourceItemId: string,
+  ): { answered: Set<number>; inFlight: Set<number>; uncertain: Set<number> } {
+    const answered = new Set<number>();
+    const inFlight = new Set<number>();
+    const uncertain = new Set<number>();
+    const itemRows = this.#db
+      .prepare(
+        `SELECT json_extract(content, '$.questionReply.questionIndices') AS indices
+         FROM items
+         WHERE thread_id = ?1 AND kind = 'user_message'
+           AND json_extract(content, '$.questionReply.sourceItemId') = ?2`,
+      )
+      .all(threadId, sourceItemId) as Array<{ indices: unknown }>;
+    for (const row of itemRows) addQuestionIndices(answered, row.indices);
+
+    const queueRows = this.#db
+      .prepare(
+        `SELECT steering, json_extract(question_reply, '$.questionIndices') AS indices
+         FROM queue_entries
+         WHERE thread_id = ?1 AND question_reply IS NOT NULL
+           AND json_extract(question_reply, '$.sourceItemId') = ?2`,
+      )
+      .all(threadId, sourceItemId) as Array<{ steering: number; indices: unknown }>;
+    for (const row of queueRows) addQuestionIndices(row.steering === 1 ? inFlight : uncertain, row.indices);
+
+    return { answered, inFlight, uncertain };
+  }
+
   /** Where the thread's current provider context starts: the first ordinal of the last `/clear`ed turn, or 1. */
   contextStart(threadId: string, throughOrdinal?: number): number {
     const row =
@@ -1160,8 +1206,41 @@ export class ReadModel {
     after: number,
     before: number,
     limit: number,
+    purpose: "handoff" | "page" = "handoff",
   ): HandoffSource {
+    const range = { thread: threadId, conversation, after, before };
+    // Failed turns the conversation has not seen, their error placed after the turn's last item.
+    const failures = this.#db
+      .prepare(
+        `SELECT t.*, (SELECT max(i.ordinal) FROM items i WHERE i.turn_id = t.id) AS at FROM turns t
+         WHERE t.thread_id = :thread AND t.status = 'failed' AND t.error IS NOT NULL
+           AND NOT coalesce(t.conversation = :conversation AND t.started_at IS NOT NULL, 0)
+           AND at > :after AND at < :before
+           AND NOT EXISTS (SELECT 1 FROM turns h WHERE h.thread_id = :thread AND h.conversation = :conversation
+             AND h.handoff IS NOT NULL AND at > json_extract(h.handoff, '$.after')
+             AND at <= json_extract(h.handoff, '$.through'))`,
+      )
+      .all(range) as unknown as (TurnRow & { at: number })[];
+    // A retry replaces a refused input in subsequent handoffs, even for another provider.
+    // Inspect the next message within this historical cut, before applying the record budget.
+    // Don't depend on contiguous ordinals: rollback can leave gaps.
+    const superseded: string[] = [];
+    const failed = failures.filter((t) => {
+      if (!isCodexWriterConflict(t.error) || t.started_at !== null) return true;
+      const next = this.#db
+        .prepare(
+          `SELECT json_extract(content, '$.codexRetry.before') AS original FROM items
+         WHERE thread_id = ? AND ordinal > ? AND ordinal < ? AND kind = 'user_message'
+         ORDER BY ordinal LIMIT 1`,
+        )
+        .get(threadId, t.at, before);
+      if (typeof next?.original !== "number" || next.original > t.at) return true;
+      superseded.push(t.id);
+      return false;
+    });
+    const params = { ...range, ...(superseded.length ? { superseded: JSON.stringify(superseded) } : {}) };
     const itemFilter = `${unseen("i")} AND i.kind != 'reasoning'
+      ${superseded.length ? "AND i.turn_id NOT IN (SELECT value FROM json_each(:superseded))" : ""}
       AND NOT (i.kind = 'tool_call' AND json_extract(i.content, '$.tool.kind') = 'other'
         AND (json_extract(i.content, '$.tool.name') IN ('ToolSearch', 'TodoWrite')
           OR (json_extract(i.content, '$.tool.name') = 'update_steps'
@@ -1176,7 +1255,6 @@ export class ReadModel {
     )`;
     const candidates = `SELECT i.ordinal AS o FROM items i WHERE ${itemFilter}
       UNION ALL SELECT r.ordinal AS o FROM runtime_requests r WHERE ${requestFilter}`;
-    const params = { thread: threadId, conversation, after, before };
     // One cut for every kind of record: the newest `limit` candidates are read, everything older is only counted.
     const cut = this.#db
       .prepare(`SELECT o FROM (${candidates}) ORDER BY o DESC LIMIT 1 OFFSET :skip`)
@@ -1187,19 +1265,7 @@ export class ReadModel {
       .all({ ...params, from }) as unknown as ItemRow[];
     const requestRows = this.#db
       .prepare(`SELECT r.* FROM runtime_requests r WHERE ${requestFilter} AND r.ordinal >= :from ORDER BY r.ordinal`)
-      .all({ ...params, from }) as unknown as RequestRow[];
-    // Failed turns the conversation has not seen, their error placed after the turn's last item.
-    const failed = this.#db
-      .prepare(
-        `SELECT t.*, (SELECT max(i.ordinal) FROM items i WHERE i.turn_id = t.id) AS at FROM turns t
-         WHERE t.thread_id = :thread AND t.status = 'failed' AND t.error IS NOT NULL
-           AND NOT coalesce(t.conversation = :conversation AND t.started_at IS NOT NULL, 0)
-           AND at > :after AND at < :before
-           AND NOT EXISTS (SELECT 1 FROM turns h WHERE h.thread_id = :thread AND h.conversation = :conversation
-             AND h.handoff IS NOT NULL AND at > json_extract(h.handoff, '$.after')
-             AND at <= json_extract(h.handoff, '$.through'))`,
-      )
-      .all(params) as unknown as (TurnRow & { at: number })[];
+      .all({ ...range, from }) as unknown as RequestRow[];
     const errors = failed.filter((t) => t.at >= from).map((t) => ({ turn: toTurn(t), at: t.at }));
     let older: HandoffSource["older"] = null;
     if (cut) {
@@ -1222,7 +1288,9 @@ export class ReadModel {
           items: below.n > 0 ? { from: below.first ?? from, to: from - 1 } : null,
           errors: errorRange,
         };
-        // The original request always comes along.
+      }
+      // Pin the first request only in handoffs. History pages must be disjoint.
+      if (older && purpose === "handoff") {
         const firstUser = this.#db
           .prepare(`SELECT i.* FROM items i WHERE ${itemFilter} AND i.kind = 'user_message' ORDER BY i.ordinal LIMIT 1`)
           .get(params) as ItemRow | undefined;
@@ -1521,6 +1589,62 @@ export class ReadModel {
         )
         .get(threadId) !== undefined
     );
+  }
+
+  /** Delivered inputs in display order, including steering messages. Queued messages have no item yet. */
+  inputResources(turnId: string): ResourceRef[] {
+    const rows = this.#db
+      .prepare(`SELECT j.value ref_json FROM items i, json_each(i.content,'$.resources') j
+        WHERE i.turn_id=? AND i.kind='user_message' ORDER BY i.ordinal,j.key`)
+      .all(turnId);
+    return rows.map((row) => RefSchema.parse(JSON.parse(String(row.ref_json))));
+  }
+
+  /** Never inherit grants from copied history. A fresh context starts a new authorization interval. */
+  hasChatLink(owner: string, target: string, turnId?: string): boolean {
+    return !!this.#db
+      .prepare(`SELECT 1 FROM items i JOIN turns t ON i.turn_id=t.id
+      WHERE i.thread_id=:owner AND i.kind='user_message' AND i.content->>'origin'='user'
+      AND i.content->>'$.session.kind'='links' AND i.content->>'$.session.ownerId'=:owner
+      AND (:turn IS NULL OR i.turn_id=:turn)
+      AND t.ordinal >= coalesce((SELECT max(ordinal) FROM turns WHERE thread_id=:owner AND fresh_context=1),0)
+      AND EXISTS (SELECT 1 FROM json_each(i.content,'$.session.ids') WHERE value=:target) LIMIT 1`)
+      .get({ owner, target, turn: turnId ?? null });
+  }
+
+  recordPage(threadId: string, before: number, limit: number) {
+    const source = this.handoffSource(threadId, null, 0, before, limit, "page");
+    const older = source.older;
+    return { ...source, nextBefore: older?.items ? older.items.to + 1 : undefined };
+  }
+
+  /** Apply visibility before pagination, id lookup and chunking. Strip resources and non-chat records. */
+  chatRecords(threadId: string, ids: readonly string[] | undefined, limit: number, before: number) {
+    const rows = this.#db
+      .prepare(`SELECT i.* FROM items i JOIN turns t ON t.id=i.turn_id
+      WHERE i.thread_id=:threadId AND i.ordinal<:before
+      AND ((i.kind='user_message' AND coalesce(i.content->>'origin','user')='user' AND coalesce(i.content->>'$.guest.invitedBy','user')='user')
+      OR (i.kind='assistant_message' AND t.status='completed'
+        AND trim(i.content->>'text', char(9,10,11,12,13,32)) != '' AND i.ordinal=(
+        SELECT max(a.ordinal) FROM items a WHERE a.turn_id=i.turn_id AND a.kind='assistant_message')))
+      AND (:ids IS NULL OR ('r'||i.ordinal) IN (SELECT value FROM json_each(:ids)))
+      ORDER BY i.ordinal DESC LIMIT :limit`)
+      .all({
+        threadId,
+        before,
+        ids: ids ? JSON.stringify(ids) : null,
+        limit: ids?.length ?? limit + 1,
+      }) as unknown as ItemRow[];
+    const hasMore = !ids && rows.length > limit;
+    if (hasMore) rows.pop();
+    const items = rows.toReversed().map((row) => {
+      const item = toItem(row);
+      return item.kind === "user_message"
+        ? { ...item, text: shownText(item.text, displayReferences(item)), resources: [] }
+        : { ...item, resources: [] };
+    });
+    const turns = [...new Set(rows.map((row) => row.turn_id))].flatMap((id) => this.turn(id) ?? []);
+    return { items, turns, requests: [], nextBefore: hasMore ? items[0]?.ordinal : undefined };
   }
 
   outputResources(

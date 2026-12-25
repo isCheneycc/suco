@@ -1,3 +1,4 @@
+import { hasFullSessionAccess } from "../orchestration/sessionAccess.ts";
 import type { Artifact, Thread } from "@suco/protocol";
 import type { ReadModel } from "../orchestration/readModel.ts";
 import type { ResourceCatalog } from "./model.ts";
@@ -24,7 +25,7 @@ export function authorizeArtifactAccess(
     return { mode: "owner", canRevise: true, visibleHeadRevisionId: artifact.headRevisionId };
   }
   const owner = readModel.thread(artifact.threadId);
-  if (owner && (owner.rootThreadId === thread.rootThreadId || readModel.referencedThread(thread.id, owner.id))) {
+  if (owner && hasFullSessionAccess(readModel, thread, owner)) {
     return { mode: "tree", canRevise: false, visibleHeadRevisionId: artifact.headRevisionId };
   }
   const pinnedRevisions = catalog.pinnedRevisionIds(thread.id, artifact.id);

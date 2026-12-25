@@ -726,6 +726,191 @@ test("read-only status cannot create an archive task on a previously unbound arc
   assert.equal(h.count("start") + h.pending().length, 0);
 });
 
+function failWriter(h: Awaited<ReturnType<typeof setup>>, guest = false) {
+  h.run({
+    type: "thread.sendMessage",
+    threadId: "t",
+    messageId: "locked",
+    text: "only once",
+    ...(guest ? { modelOverride: { ...model, model: "guest" } } : {}),
+  });
+  return refuseWriter(h);
+}
+
+function refuseWriter(h: Awaited<ReturnType<typeof setup>>) {
+  const turnId = h.o.readModel.activeTurn("t")!.id;
+  h.run({
+    type: "turn.markCompleted",
+    threadId: "t",
+    turnId,
+    status: "failed",
+    error: "thread/resume failed (-32600): thread [native-thread] already has an active writer",
+    usage: null,
+  });
+  return { type: "thread.retryCodex", threadId: "t", turnId, mode: "fresh", expectedPermissionMode: "ask" } as const;
+}
+
+test("a stopped Codex rebuild discards a late native thread without rebinding or sending", async (t) => {
+  const h = await setup(t);
+  const retry = failWriter(h);
+  const opening = deferred();
+  const release = deferred();
+  h.overrides.set("thread/start", async () => {
+    opening.resolve();
+    await release.promise;
+    return { thread: { id: "too-late" } };
+  });
+  h.sessions.start();
+  h.run(retry);
+  await opening.promise;
+  const turnId = h.o.readModel.activeTurn("t")!.id;
+  h.run({ type: "turn.interrupt", threadId: "t", turnId });
+  release.resolve();
+  await h.sessions.idle();
+  assert.equal(h.o.readModel.turn(turnId)?.status, "interrupted");
+  assert.equal(h.o.readModel.nativeThreadId("t", "codex"), "a");
+  assert.ok(h.calls.some((c) => c.method === "thread/unsubscribe" && c.params.threadId === "too-late"));
+  assert.ok(!h.calls.some((c) => c.method === "turn/start"));
+});
+
+test("a Codex retry checks the current main model and permission at commit", async (t) => {
+  const h = await setup(t);
+  const retry = failWriter(h);
+  for (const next of [TEST_MODEL, { ...model, model: "another" }, { ...model, speed: "priority" }]) {
+    h.run({ type: "thread.setModel", threadId: "t", model: next });
+    assert.throws(() => h.run(retry), /stale/);
+  }
+  h.run({ type: "thread.setModel", threadId: "t", model });
+  h.run({ type: "thread.setPermissionMode", threadId: "t", permissionMode: "full" });
+  assert.throws(() => h.run({ ...retry, expectedPermissionMode: "full" }), /permission mode/);
+  assert.equal(h.o.readModel.latestTurn("t")?.id, retry.turnId);
+});
+
+test("a Codex retry cannot infer a missing legacy permission from the current settings", async (t) => {
+  const h = await setup(t);
+  const retry = failWriter(h);
+  // Simulate a pre-upgrade turn with no snapshot in this in-memory database.
+  h.db
+    .prepare("UPDATE items SET content = json_remove(content, '$.codexRetryPermission') WHERE turn_id = ?")
+    .run(retry.turnId);
+  assert.throws(() => h.run(retry), /permission mode/);
+  assert.equal(h.o.readModel.latestTurn("t")?.id, retry.turnId);
+});
+
+test("a user-selected Codex guest keeps its own conversation after the main model changes", async (t) => {
+  const h = await setup(t);
+  const retry = failWriter(h, true);
+  h.run({ type: "thread.setModel", threadId: "t", model: TEST_MODEL });
+  h.run({ ...retry, mode: "resume" });
+  assert.equal(h.o.readModel.activeTurn("t")?.guest?.model.model, "guest");
+  assert.equal(h.o.readModel.thread("t")?.model.provider, "claude");
+});
+
+test("handoff after multiple writer refusals contains one delivered request and preserves visible attempts", async (t) => {
+  const h = await setup(t);
+  const retry = failWriter(h);
+  h.run({ ...retry, mode: "resume" });
+  const fresh = refuseWriter(h);
+  h.run(fresh);
+  const turnId = h.o.readModel.activeTurn("t")!.id;
+  h.run({ type: "turn.markStarted", threadId: "t", turnId, conversation: "new", nativeTurnId: "sent" });
+  h.finish("t");
+  h.run({ type: "thread.setModel", threadId: "t", model: TEST_MODEL });
+  const read = h.o.readModel;
+  const before = read.nextItemOrdinal("t");
+  const full = read.handoffSource("t", null, 0, before, 100);
+  assert.deepEqual(
+    full.items.map((i) => i.turnId),
+    [turnId],
+  );
+  assert.deepEqual(full.errors, []);
+  assert.deepEqual(read.handoffSource("t", "new", 0, before, 100).items, []);
+  assert.equal(read.history("t", null, 100).turns.length, 3);
+  assert.equal(read.handoffSource("t", null, 0, 2, 100).errors.length, 1);
+});
+
+test("stopping during Codex writer backoff prevents another native attempt", async (t) => {
+  const h = await setup(t);
+  const refused = deferred();
+  h.sessions.start();
+  h.overrides.set("thread/resume", () => {
+    refused.resolve();
+    throw new RpcError("thread/resume", -32600, "thread a already has an active writer");
+  });
+  h.run({ type: "thread.sendMessage", threadId: "t", messageId: "stop", text: "cancel" });
+  await refused.promise;
+  const turnId = h.o.readModel.activeTurn("t")!.id;
+  h.run({ type: "turn.interrupt", threadId: "t", turnId });
+  await h.sessions.idle();
+  assert.equal(h.o.readModel.turn(turnId)?.status, "interrupted");
+  assert.equal(h.count("resume"), 1);
+  assert.ok(!h.calls.some((c) => c.method === "turn/start"));
+});
+
+test("a short Codex writer conflict retries only resume and rechecks authorization", async (t) => {
+  const h = await setup(t);
+  let attempts = 0;
+  let checks = 0;
+  h.overrides.set("thread/resume", () => {
+    if (++attempts === 1) throw new RpcError("thread/resume", -32600, "thread a already has an active writer");
+    return { thread: { id: "a" } };
+  });
+  const runtime = await h.adapter.openSession({
+    ...input,
+    authorizeNative: () => {
+      checks++;
+    },
+  });
+  assert.equal(runtime.nativeThreadId, "a");
+  assert.equal(attempts, 2);
+  assert.ok(checks >= 3);
+  assert.equal(h.count("start"), 0);
+});
+
+for (const mode of ["resume", "fresh"] as const) {
+  test(`only a current failed Codex resume can be retried once in ${mode} mode`, async (t) => {
+    const h = await setup(t);
+    h.run({ type: "thread.sendMessage", threadId: "t", messageId: "earlier", text: "prior context" });
+    const earlier = h.o.readModel.activeTurn("t")!;
+    h.run({ type: "turn.markStarted", threadId: "t", turnId: earlier.id, conversation: "a", nativeTurnId: "n" });
+    h.finish("t");
+    h.sessions.start();
+    h.overrides.set("thread/resume", () => {
+      throw new RpcError("thread/resume", -32600, "thread a already has an active writer");
+    });
+    h.run({ type: "thread.sendMessage", threadId: "t", messageId: "first", text: "keep this request" });
+    await h.sessions.idle();
+    const failed = h.o.readModel.latestTurn("t")!;
+    assert.equal(failed.status, "failed");
+    assert.equal(h.count("resume"), 3);
+    assert.equal(h.count("start"), 0);
+    h.overrides.delete("thread/resume");
+    h.overrides.set("thread/start", () => ({ thread: { id: "new" } }));
+    h.overrides.set("turn/start", () => ({ turn: { id: "reply" } }));
+    const retry = {
+      type: "thread.retryCodex",
+      threadId: "t",
+      turnId: failed.id,
+      mode,
+      expectedPermissionMode: "ask",
+    } as const;
+    assert.throws(() => h.run({ ...retry, turnId: "other" }), /stale/);
+    assert.throws(() => h.run({ ...retry, expectedPermissionMode: "full" }), /permission mode/);
+    h.run(retry);
+    assert.throws(() => h.run(retry), /stale/);
+    await h.sessions.idle();
+    assert.equal(h.count("resume"), mode === "resume" ? 4 : 3);
+    assert.equal(h.count("start"), mode === "fresh" ? 1 : 0);
+    assert.equal(h.o.readModel.nativeThreadId("t", "codex", null), mode === "fresh" ? "new" : "a");
+    const starts = h.calls.filter((c) => c.method === "turn/start");
+    const injections = JSON.stringify(h.calls.filter((c) => c.method === "thread/inject_items"));
+    if (mode === "fresh") assert.match(injections, /prior context/);
+    assert.doesNotMatch(injections, /keep this request/);
+    assert.equal(starts.length, 1);
+    assert.equal(JSON.stringify(starts[0]!.params).split("keep this request").length, 2);
+  });
+}
+
 test("an active writer on another app-server blocks resume and defers archive until the lock is released", async (t) => {
   const h = await setup(t);
   const message = "thread a already has an active writer";

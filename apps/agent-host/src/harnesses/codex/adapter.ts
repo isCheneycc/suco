@@ -1,8 +1,10 @@
+import { samplePrompt } from "./prediction.ts";
 import { createCliLogin } from "../login.ts";
 import { codexRuntime } from "../runtimeSpecs.ts";
 import { accountCheckError, type DetectionResult } from "../detection.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { homedir } from "node:os";
 import {
   parseGoalCommand,
   resetEligibility,
@@ -57,7 +59,7 @@ import {
   type SideSessionInput,
 } from "../contract.ts";
 import { systemPath } from "../../runtimes/manager.ts";
-import { codexPermissionOverrides } from "../permissions.ts";
+import { CODEX_EXECUTION_POLICIES, codexPermissionOverrides } from "../permissions.ts";
 import { codexQuota, codexQuotaRead } from "../quota.ts";
 import { compareVersions, MINIMUM_VERSIONS, readVersionOutput } from "../versions.ts";
 import {
@@ -68,6 +70,7 @@ import {
   type ArchiveIdleOptions,
   type ArchiveOwnership,
 } from "./archive.ts";
+import { CodexTerminals } from "./terminals.ts";
 import { CODEX_SERVER_REQUEST_HANDLED, CodexAppServer, RpcError } from "./appServer.ts";
 import { agentMessagePhaseOf, CODEX_NON_BLOCKING_TIMEOUT_MS, codexGoal, CodexThreadMapper } from "./mapping.ts";
 import {
@@ -105,9 +108,6 @@ async function bounded(call: Promise<unknown>): Promise<void> {
   clearTimeout(timer);
 }
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/** How long the commands a clean ended get to leave Codex's list of running ones. */
-const COMMANDS_GONE_WAIT_MS = 3000;
 
 /** Turn statuses that mean Codex is done with it; anything else (or none) may still be running. */
 const TERMINAL_TURN_STATUSES = new Set(["completed", "interrupted", "failed"]);
@@ -196,18 +196,17 @@ export class CodexAdapter implements HarnessAdapter {
     steer: true,
     planMode: true,
     contextBreakdown: false,
-    promptSuggestions: false,
+    promptSuggestions: true,
     ultracode: false,
     directGoalClear: true,
     accent: "foreground",
     mcpStatus: true,
-    nativeModes: {
-      plan: "read-only + on-request",
-      ask: "untrusted + read-only",
-      auto: "workspace-write + on-request",
-      review: "workspace-write + auto_review",
-      full: "danger-full-access + never",
-    },
+    nativeModes: Object.fromEntries(
+      Object.entries(CODEX_EXECUTION_POLICIES).map(([mode, { sandbox, approvalPolicy, approvalsReviewer }]) => {
+        const approval = typeof approvalPolicy === "string" ? approvalPolicy : "granular";
+        return [mode, SANDBOX_MODES[sandbox] + " + " + (approvalsReviewer === "user" ? approval : approvalsReviewer)];
+      }),
+    ),
   };
   readonly skillDiscovery: CodexSkillDiscovery;
   readonly inputCompiler = new CodexInputCompiler();
@@ -692,6 +691,38 @@ export class CodexAdapter implements HarnessAdapter {
     });
   }
 
+  /** Best-effort diagnostics. Only the supervisor's verified orphan check may signal a process. */
+  async #checkWriter(server: CodexAppServer, id: string, authorize?: () => void): Promise<void> {
+    const { processes, log } = this.#options;
+    if (process.platform !== "darwin" || !/^[0-9a-f-]{36}$/i.test(id)) {
+      log("codex: resume writer conflict, owner unknown");
+      return;
+    }
+    const home = this.#launch?.env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), ".codex");
+    try {
+      const result = await processes.run({
+        command: "/usr/sbin/lsof",
+        args: ["-nP", "-FpR", join(home, "thread-writer-locks", id + ".lock")],
+        label: "Codex writer lookup",
+        timeoutMs: 750,
+        maxOutputBytes: 2048,
+      });
+      const owner = /^p(\d+)\nR(\d+)$/m.exec(result.stdout);
+      if (result.timedOut || result.code !== 0 || !owner || result.stdout.match(/^p/gm)?.length !== 1) {
+        log("codex: resume writer conflict, owner unknown");
+        return;
+      }
+      const pid = Number(owner[1]);
+      log("codex: resume writer conflict", { pid, parentPid: Number(owner[2]), currentServer: server.pid === pid });
+      if (pid !== server.pid && !this.#lifetime.signal.aborted && this.#liveServer === server) {
+        authorize?.();
+        processes.reapOrphans({ pid, label: "codex app-server" });
+      }
+    } catch (error) {
+      log("codex: writer lookup unavailable", error instanceof Error ? error.name : "unknown");
+    }
+  }
+
   async openSession(input: OpenSessionInput): Promise<SessionRuntime> {
     const source = input.side?.mainNativeId ?? input.resume;
     if (source) return this.#serial(source, () => this.#open(input));
@@ -709,16 +740,22 @@ export class CodexAdapter implements HarnessAdapter {
         overrides: input.effortOverrides,
       });
       const common = codexThreadParams(input, settings);
+      if (!input.resume) input.authorizeNative?.();
       if (input.side) return this.#openSide(server, input, common);
       let resumed: unknown;
-      if (input.resume) {
+      const resumeId = input.resume;
+      if (resumeId) {
         resumed = await useConversation(
           server,
-          input.resume,
+          resumeId,
           "thread/resume",
-          { threadId: input.resume, ...common, excludeTurns: true },
+          { threadId: resumeId, ...common, excludeTurns: true },
           this.archiveOwnership,
-          input,
+          {
+            readOnly: input.readOnly,
+            authorizeNative: input.authorizeNative,
+            onWriterConflict: () => this.#checkWriter(server, resumeId, input.authorizeNative),
+          },
         );
       }
       const result = obj(input.resume ? resumed : await server.request("thread/start", common));
@@ -1323,6 +1360,10 @@ interface PendingRequest {
 
 /** Exported for tests (a fake app-server drives it); the adapter makes them. */
 export class CodexSession implements SessionRuntime {
+  readonly localServices: CodexTerminals;
+  readonly #commandTurns = new Map<string, string>();
+  /** One Suco turn may span several native rounds of a goal. */
+  readonly #runTurns = new Set<string>();
   readonly nativeThreadId: string;
   readonly goalPersists = true;
   readonly #adapter: CodexAdapter;
@@ -1393,6 +1434,7 @@ export class CodexSession implements SessionRuntime {
     this.#adapter = adapter;
     this.#server = server;
     this.nativeThreadId = threadId;
+    this.localServices = new CodexTerminals(server, threadId);
     this.#mapper = new CodexThreadMapper(threadId, initialGoal, (...parts) => this.#adapter.log(...parts));
     this.#cwd = input.cwd;
     this.#emit = input.onEvent;
@@ -1408,11 +1450,19 @@ export class CodexSession implements SessionRuntime {
     return this.#lastResolvedEffort;
   }
 
+  async predictPrompt(nativeTurnId: string, signal: AbortSignal): Promise<string | null> {
+    if (this.#closed || this.#mapper.turnId !== null) return null;
+    return samplePrompt(this.#server, this.nativeThreadId, nativeTurnId, signal);
+  }
+
   get server(): CodexAppServer {
     return this.#server;
   }
 
   #emitAndTrack(event: HarnessEvent): void {
+    // Only completions reported to Suco end the run. Between goal rounds the
+    // native completion is held, so its commands still belong to this run.
+    if (event.type === "turn.completed") this.#runTurns.clear();
     if (event.type === "goal.updated") this.#adapter.rememberGoal?.(this.nativeThreadId, event.goal);
     this.#emit(event);
   }
@@ -1512,8 +1562,16 @@ export class CodexSession implements SessionRuntime {
   }
 
   handle(n: Notification): void {
+    if (n.method === "item/started" || n.method === "item/completed") {
+      const item = obj(n.params.item);
+      if (item.type === "commandExecution" && typeof item.id === "string" && typeof n.params.turnId === "string") {
+        if (n.method === "item/started") this.#commandTurns.set(item.id, n.params.turnId);
+        else this.#commandTurns.delete(item.id);
+      }
+    }
     for (const event of this.#mapper.map(n)) {
       if (event.type === "turn.started") {
+        if (!this.#goalStopped || this.#goalStopping) this.#runTurns.add(event.turnId);
         if (this.#goalStart) clearTimeout(this.#goalStart.timer);
         this.#goalStart = null;
         if (this.#handedOver) this.#handedOver.turnId = event.turnId;
@@ -1554,6 +1612,7 @@ export class CodexSession implements SessionRuntime {
           this.#stopping = null;
           this.#turnMode = null;
           this.#turnModeEpoch = null;
+          this.#emitAndTrack({ type: "turn.nativeEnded", turnId: event.turnId });
           if (this.#goalStopping && !this.#goalPauseDone) {
             // Pause has not been confirmed yet: hold this completion until `#stopGoalWait` finishes verifying pause.
             this.#goalStoppedEvent = withAnchor;
@@ -1564,6 +1623,7 @@ export class CodexSession implements SessionRuntime {
         }
         if (event.status === "completed" && this.#mapper.goal?.status === "active" && !this.#goalStopped) {
           // Retain `#turnMode` across goal continuation rounds so tightening permissions interrupts accurately.
+          this.#emitAndTrack({ type: "turn.nativeEnded", turnId: event.turnId });
           this.#scheduleGoalContinue(withAnchor);
           continue;
         }
@@ -1755,7 +1815,7 @@ export class CodexSession implements SessionRuntime {
         }
         return;
       }
-      if (!(await this.#endCommands())) {
+      if (!(await this.#endCommands(fallback.turnId))) {
         this.#adapter.log(`codex thread ${this.nativeThreadId}: commands of the stopped goal are still running`);
         return;
       }
@@ -1780,31 +1840,28 @@ export class CodexSession implements SessionRuntime {
    * end is not reported, and the Host's stop deadline goes on to `forceStop`.
    */
   async #reportStopped(event: Extract<HarnessEvent, { type: "turn.completed" }>): Promise<void> {
-    if (await this.#endCommands()) {
+    if (await this.#endCommands(event.turnId)) {
       this.#goalStopping = false;
       this.#goalPauseDone = false;
       this.#goalStoppedEvent = null;
       this.#handedOver = null;
-      if (!this.#closed) this.#emit(event);
+      if (!this.#closed) this.#emitAndTrack(event);
     } else {
       this.#adapter.log(`codex thread ${this.nativeThreadId}: commands of the stopped turn are still running`);
     }
   }
 
-  /** Ends the thread's commands that are still running; resolves with whether none is left. */
-  async #endCommands(): Promise<boolean> {
+  /** A later interrupt must not take down a service started in a previous turn. */
+  async #endCommands(turnId?: string | null): Promise<boolean> {
     try {
-      await within(this.#server.request("thread/backgroundTerminals/clean", { threadId: this.nativeThreadId }));
-      // clean answers before the commands are gone: they leave the list a moment later.
-      const deadline = Date.now() + COMMANDS_GONE_WAIT_MS;
-      for (;;) {
-        const left = obj(
-          await within(this.#server.request("thread/backgroundTerminals/list", { threadId: this.nativeThreadId })),
-        );
-        if (Array.isArray(left.data) && left.data.length === 0) return true;
-        if (Date.now() >= deadline) return false;
-        await new Promise((resolve) => setTimeout(resolve, 200));
+      const items = turnId && this.#commandTurns.size ? new Set<string>() : undefined;
+      if (items) {
+        for (const [id, turn] of this.#commandTurns) {
+          if (turn === turnId || this.#runTurns.has(turn)) items.add(id);
+        }
       }
+      await this.localServices.endCommands(items);
+      return true;
     } catch (error) {
       this.#adapter.log(`codex thread ${this.nativeThreadId}: ending its commands failed: ${message(error)}`);
       return false;
@@ -2032,6 +2089,7 @@ export class CodexSession implements SessionRuntime {
       : settings && settings.effortSource !== undefined
         ? { effort: settings.effort, source: settings.effortSource }
         : null;
+    this.#runTurns.clear();
     this.#mapper.expectTurn(input.inputId);
     this.#readOnlyOpen = false;
     this.#turnMode = this.#mode;
@@ -2086,6 +2144,30 @@ export class CodexSession implements SessionRuntime {
   }
 
   async steerTurn(input: TurnInput, authorize?: () => void): Promise<void> {
+    if (input.messageQuestionReply) {
+      const reply = input.messageQuestionReply;
+      const targetTurnId = reply.targetNativeTurnId;
+      if (this.#closed || !targetTurnId || this.#mapper.turnId !== targetTurnId) {
+        throw new SteerRejected("target turn is no longer active");
+      }
+      const encoded = formatCodexQuestionReply(reply.targetNativeItemId, reply.answers);
+      authorize?.();
+      this.#mapper.expectTargetedSteer(input.inputId, targetTurnId);
+      try {
+        await this.#server.request("turn/steer", {
+          threadId: this.nativeThreadId,
+          expectedTurnId: targetTurnId,
+          clientUserMessageId: input.inputId,
+          input: [{ type: "text", text: encoded, text_elements: [] }],
+        });
+      } catch (error) {
+        this.#mapper.cancelTargetedSteer(input.inputId);
+        // Any explicit JSON-RPC error from Codex means the targeted steer was definitely rejected.
+        if (error instanceof RpcError) throw new SteerRejected(error.message);
+        throw error;
+      }
+      return;
+    }
     const turnId = this.#mapper.turnId;
     if (!turnId) throw new SteerRejected();
     let compiledInput: UserInput[];
@@ -2105,6 +2187,7 @@ export class CodexSession implements SessionRuntime {
       await this.#server.request("turn/steer", {
         threadId: this.nativeThreadId,
         expectedTurnId: turnId,
+        clientUserMessageId: input.inputId,
         input: compiledInput,
       });
     } catch (error) {
@@ -2179,7 +2262,7 @@ export class CodexSession implements SessionRuntime {
     this.#turnEpoch++;
     const turnId = this.#mapper.turnId ?? this.#handedOver?.turnId ?? this.#stopping;
     try {
-      if (!(await this.#endCommands())) return "restart";
+      if (!(await this.#endCommands(turnId))) return "restart";
       if (this.#goalStopping || this.#mapper.goal?.status === "active") {
         const goalRes = obj(await within(this.#server.request("thread/goal/get", { threadId: this.nativeThreadId })));
         if (codexGoal(goalRes.goal, this.#mapper.goal)?.status === "active") return "restart";
@@ -2368,6 +2451,7 @@ export class CodexSession implements SessionRuntime {
     if (turnId) {
       await bounded(this.#server.request("turn/interrupt", { threadId: this.nativeThreadId, turnId }));
     }
+    if (this.#commandTurns.size) await this.#endCommands();
     await bounded(this.#server.request("thread/unsubscribe", { threadId: this.nativeThreadId }));
   }
 
@@ -2582,6 +2666,61 @@ export function codexHandoffItems(pkg: HandoffPackage): unknown[] {
 
 function responseMessage(role: "user" | "assistant", text: string) {
   return { type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] };
+}
+
+const CODEX_QUESTION_FIELD_MAX_BYTES = 512;
+const CODEX_QUESTION_REPLY_OPEN = "<send_user_message_question_reply>";
+const CODEX_QUESTION_REPLY_CLOSE = "</send_user_message_question_reply>";
+
+/** Truncates `text` to at most `maxBytes` UTF-8 bytes at a valid Unicode scalar boundary. */
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  let bytes = 0;
+  let end = 0;
+  while (end < text.length) {
+    const codePoint = text.codePointAt(end)!;
+    const charBytes = codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+    if (bytes + charBytes > maxBytes) break;
+    bytes += charBytes;
+    end += codePoint > 0xffff ? 2 : 1;
+  }
+  return text.slice(0, end);
+}
+
+function escapeCodexModelJsonField(value: string): string {
+  // Codex core scans raw message text for `$` / `@` mentions; escape model-authored JSON fields only.
+  return JSON.stringify(value).replace(/\$/g, "\\u0024").replace(/@/g, "\\u0040");
+}
+
+function quoteCodexQuestion(question: string): string {
+  const prefix = question.includes("$") || question.includes("@") ? "> Re: " : "> ";
+  const lines = question.replace(/\r\n/g, "\n").split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  return lines.map((line, i) => (i === 0 ? `${prefix}${line}` : line.length > 0 ? `> ${line}` : ">")).join("\n");
+}
+
+/**
+ * Formats one or more answers to Codex 0.180+ `request_user_input_async` questions using the official
+ * `<send_user_message_question_reply>` JSON array envelope (matching `AnsweredQuestion` / `async_question_reply.rs`).
+ * Falls back to Codex's quoted plain-text format if any `questionItemId` exceeds 512 UTF-8 bytes.
+ */
+export function formatCodexQuestionReply(
+  nativeItemId: string,
+  answers: ReadonlyArray<{ questionIndex: number; question: string; answer: string }>,
+): string {
+  const prepared = answers.map((entry) => ({
+    questionId: JSON.stringify(["request_user_input_async", nativeItemId, entry.questionIndex]),
+    question: truncateUtf8Bytes(entry.question, CODEX_QUESTION_FIELD_MAX_BYTES).replace(/[\n\r]/g, " "),
+    answer: entry.answer,
+  }));
+  if (prepared.some((entry) => Buffer.byteLength(entry.questionId, "utf8") > CODEX_QUESTION_FIELD_MAX_BYTES)) {
+    return prepared.map((entry) => `${quoteCodexQuestion(entry.question)}\n\n${entry.answer}`).join("\n\n");
+  }
+  const entries = prepared.map(
+    (entry) =>
+      `{"answer":${JSON.stringify(entry.answer)},"question":${escapeCodexModelJsonField(entry.question)},"questionItemId":${escapeCodexModelJsonField(entry.questionId)}}`,
+  );
+  return `${CODEX_QUESTION_REPLY_OPEN}\n[${entries.join(",")}]\n${CODEX_QUESTION_REPLY_CLOSE}`;
 }
 
 /** The JSON-RPC result Codex expects for an approval, elicitation, or `requestUserInput` answer (0.177.1). */

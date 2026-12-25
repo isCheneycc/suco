@@ -63,6 +63,7 @@ export const Settings = z.object({
   /** Where a new conversation runs; `null`: no project (Suco's scratch folder). */
   defaultProjectId: Id.nullable().default(null),
   sendKey: SendKey.default("enter"),
+  promptSuggestions: z.boolean().default(true),
   /** Closing the window keeps Suco in the menu bar, with its conversations running; off, it quits. */
   stayInMenuBar: z.boolean().default(true),
   defaultPermissionMode: PermissionMode.default("ask"),
@@ -137,6 +138,7 @@ export function failSafeSettings(knownProviders: readonly ProviderId[] = DEFAULT
     delegationPermission: "ask",
     retention: "forever",
     titleModel: "off",
+    promptSuggestions: false,
     disabledProviders: [...known],
     effortOverrides: {},
     speedPreferences: {},
@@ -358,6 +360,7 @@ export function parseStoredSettings(
     defaultModel,
     defaultProjectId,
     sendKey,
+    promptSuggestions: readField("promptSuggestions", z.boolean(), DEFAULT_SETTINGS.promptSuggestions, false),
     stayInMenuBar,
     defaultPermissionMode,
     providerPermissionModes,
@@ -392,6 +395,7 @@ export const SettingsPatch = z
     defaultModel: ModelSelection.nullable(),
     defaultProjectId: Id.nullable(),
     sendKey: SendKey,
+    promptSuggestions: z.boolean(),
     stayInMenuBar: z.boolean(),
     defaultPermissionMode: PermissionMode,
     /** By provider; one left out stays (two quick changes of different providers both hold). */

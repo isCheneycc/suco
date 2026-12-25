@@ -607,7 +607,7 @@ describe("contentBlocks open envelope contract", () => {
   });
 
   test("Stage 5.1 (v46): PrecompiledUiEntry.partial and transient live.ui message validate bounds and stay client/Host symmetric", () => {
-    assert.equal(PROTOCOL_VERSION, 46);
+    assert.equal(PROTOCOL_VERSION, 49);
     const entrySchema = getPrecompiledUiEntrySchema();
 
     const partialEntry = {

@@ -186,7 +186,14 @@ export function handoffRecords(
         }
         // Who wrote it: the user, the agent that delegated the task here, or Suco (a wake-up); never the turn's model.
         const role: AuthorRole = item.origin === "agent" ? "agent" : item.origin === "system" ? "system" : "user";
-        const who = role === "agent" ? "delegating agent" : role === "system" ? "suco" : "user";
+        const who =
+          item.session?.kind === "incoming"
+            ? `session ${item.session.fromTitle} (${item.session.fromId})`
+            : role === "agent"
+              ? "delegating agent"
+              : role === "system"
+                ? "suco"
+                : "user";
         add({
           ordinal: item.ordinal,
           kind: "user",

@@ -159,7 +159,9 @@ export const CommandScopes = {
   "thread.setModel": ["write"],
   "thread.setPermissionMode": ["write", "exec"],
   // Sending, steering and restoring a queue may start a turn in the same commit.
+  "thread.retryCodex": ["read", "write", "exec"],
   "thread.sendMessage": ["write", "exec"],
+  "thread.replyMessageQuestion": ["write", "exec"],
   "queue.edit": ["write"],
   "queue.remove": ["write"],
   "queue.sendNow": ["write", "exec"],
@@ -320,6 +322,12 @@ export const RpcMethods = {
       restartInterrupting: z.number().int().nonnegative().nullable(),
     }),
     result: getRpcResultSchema("turn.forceStop"),
+  },
+  /** Request a prediction for an eligible live turn. The suggestion arrives on the live stream. */
+  "thread.predictPrompt": {
+    scope: ["read", "exec"],
+    params: z.object({ threadId: Id, turnId: Id }),
+    result: getRpcResultSchema("thread.predictPrompt"),
   },
   /** Reads the thread's active goal; opens a persisted Codex session if one is bound. */
   "thread.goal.get": {
@@ -522,6 +530,16 @@ export const RpcMethods = {
     result: getRpcResultSchema("git.branchInfo"),
   },
   /** The overview's Git section, null outside a repository. This read does not subscribe. */
+  "localServices.list": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id }),
+    result: getRpcResultSchema("localServices.list"),
+  },
+  "localServices.stop": {
+    scope: ["read", "exec"],
+    params: z.strictObject({ threadId: Id, serviceId: Id }),
+    result: getRpcResultSchema("localServices.stop"),
+  },
   "git.status": {
     scope: "read",
     params: z.object({ threadId: Id }),
@@ -688,6 +706,11 @@ export const RpcMethods = {
     params: BridgeEnvelope,
     result: getRpcResultSchema("preview.bridgeAction"),
   },
+  "artifacts.outputs": {
+    scope: "read",
+    params: z.strictObject({ threadId: Id }),
+    result: getRpcResultSchema("artifacts.outputs"),
+  },
   "artifacts.list": {
     scope: "read",
     params: z.object({ threadId: Id }),
@@ -789,7 +812,10 @@ export const RpcMethods = {
   },
   /** Local desktop only. No caller-provided program, URL or arguments. */
   "providers.installRuntime": runtimeOperation("providers.installRuntime"),
-  "providers.updateRuntime": runtimeOperation("providers.updateRuntime"),
+  "providers.updateRuntime": {
+    ...runtimeOperation("providers.updateRuntime"),
+    params: runtimeOperationParams.extend({ targetId: z.string().length(64).optional() }),
+  },
   "providers.rollbackRuntime": runtimeOperation("providers.rollbackRuntime"),
   "providers.cancelRuntime": runtimeOperation("providers.cancelRuntime"),
   "providers.login": runtimeOperation("providers.login"),

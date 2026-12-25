@@ -1508,3 +1508,31 @@ test("migration 46 adds nullable queue_entries.ui_action while preserving existi
     db.close();
   }
 });
+
+test("migration 48 adds nullable queue_entries.question_reply while preserving existing queued rows", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 47));
+    db.prepare(
+      `INSERT INTO queue_entries (id, thread_id, text, resources, position, steering, created_at)
+       VALUES ('q-pre48', 't1', 'queued before 48', '[]', 1, 0, 2000)`,
+    ).run();
+
+    migrate(db, MIGRATIONS);
+
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
+    const cols = db.prepare("PRAGMA table_info(queue_entries)").all() as { name: string }[];
+    assert.ok(cols.some((c) => c.name === "question_reply"));
+    const legacy = db.prepare("SELECT id, text, question_reply FROM queue_entries WHERE id = 'q-pre48'").get() as {
+      id: string;
+      text: string;
+      question_reply: string | null;
+    };
+    assert.deepEqual({ ...legacy }, { id: "q-pre48", text: "queued before 48", question_reply: null });
+    // Re-running migrate is idempotent.
+    migrate(db, MIGRATIONS);
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
+  } finally {
+    db.close();
+  }
+});

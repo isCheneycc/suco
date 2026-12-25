@@ -5,6 +5,7 @@ import {
   deliverableOf,
   ACTIVE_TASK_STATUSES,
   type Command,
+  DelegationInputs,
   cutText,
   MAX_DELEGATION_DEPTH,
   MESSAGE_REFERENCES_MAX,
@@ -35,6 +36,7 @@ import {
   turnStaged,
 } from "./staged.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
+import { delegationSource } from "./turnPermissions.ts";
 import { waveFor, waveRequestOf } from "./waves.ts";
 
 // Delegated tasks: a child thread created for the task, a turn per generation (the task,
@@ -107,10 +109,8 @@ function requireFewReferences(ctx: DecideContext, requester: Thread, text: strin
 /** The agent of a thread delegated (Suco MCP `delegate_task`). */
 export function delegate(command: Of<"task.delegate">, ctx: DecideContext): EventDraft[] {
   const requester = requireLiveThread(ctx.readModel, command.threadId);
-  // Delegated while working on a task: the new one belongs to that task's current generation.
-  const turn = ctx.readModel.activeTurn(requester.id);
-  // The settings bound every path that creates a task, not only the tool that usually computes this.
-  const permissionMode = delegatedMode(requester.permissionMode, ctx.readModel.settings(), command.permissionMode);
+  const source = delegationSource(ctx.readModel, requester);
+  const permissionMode = delegatedMode(source.authority, ctx.readModel.settings(), command.permissionMode);
   if (
     command.workspaceMode === "worktree" &&
     (!command.workspaceId || !ctx.readModel.workspace(command.workspaceId)?.managed)
@@ -125,19 +125,18 @@ export function delegate(command: Of<"task.delegate">, ctx: DecideContext): Even
     summary: command.summary,
     contextMode: command.contextMode,
     target: command.target,
+    inputResources: command.inputResources ?? [],
     permissionMode,
     projectId: command.projectId,
     writeScope: command.writeScope ?? null,
     source: mentioned(ctx, requester, command.target) ? "user" : "agent",
-    needsApproval:
-      command.extraBillingSpeed !== undefined || !atLeastAsStrict(permissionMode, requester.permissionMode),
+    ...source,
     extraBillingSpeed: command.extraBillingSpeed,
-    outerTaskId: turn?.taskId ?? null,
-    outerGeneration: turn?.taskId ? turn.generation : null,
   });
 }
 
 interface NewTask {
+  inputResources: DelegationInputs;
   workspaceId?: string | undefined;
   taskId: string;
   childThreadId: string;
@@ -150,7 +149,7 @@ interface NewTask {
   projectId: string | null;
   writeScope: Task["writeScope"];
   source: Task["source"];
-  needsApproval: boolean;
+  authority: Task["permissionMode"];
   extraBillingSpeed: string | undefined;
   outerTaskId: string | null;
   outerGeneration: number | null;
@@ -181,6 +180,8 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
     requestTask: request?.taskId ? taskNow(ctx, request.taskId) : undefined,
     ownTask: ownTask && taskNow(ctx, ownTask.id),
   });
+  const needsApproval =
+    input.extraBillingSpeed !== undefined || !atLeastAsStrict(input.permissionMode, input.authority);
   const task: Task = {
     id: input.taskId,
     ...(input.workspaceId ? { workspaceMode: "worktree", workspaceId: input.workspaceId } : {}),
@@ -197,12 +198,12 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
     scopeCheck: null,
     source: input.source,
     generation: 1,
-    status: input.needsApproval ? "pending_approval" : "running",
+    status: needsApproval ? "pending_approval" : "running",
     summary: null,
     error: null,
     outerTaskId: input.outerTaskId,
     outerGeneration: input.outerGeneration,
-    startedAt: input.needsApproval ? null : now,
+    startedAt: needsApproval ? null : now,
     workMs: 0,
     resultTurnId: null,
     ordinal: takeOrdinal(ctx, requester.id),
@@ -213,11 +214,22 @@ function createTask(ctx: DecideContext, requester: Thread, input: NewTask): Even
     completedAt: null,
   };
   const events: EventDraft[] = [taskEvent(ctx, task, true)];
-  if (input.needsApproval) {
-    events.push(approvalRequest(ctx, task, requester, null, task.target, input.extraBillingSpeed));
+  if (needsApproval) {
+    events.push(
+      approvalRequest(
+        ctx,
+        task,
+        requester,
+        input.authority,
+        null,
+        task.target,
+        input.inputResources,
+        input.extraBillingSpeed,
+      ),
+    );
     return events;
   }
-  events.push(...spawnChild(ctx, task, requester));
+  events.push(...spawnChild(ctx, task, requester, input.inputResources));
   return events;
 }
 
@@ -226,9 +238,12 @@ function approvalRequest(
   ctx: DecideContext,
   task: Task,
   requester: Thread,
+  /** The authority being compared: the originating turn or the grant already held by this generation. */
+  fromMode: Task["permissionMode"],
   pendingFollowup: DelegationRequest["followup"],
   /** The model that will do the work: the child's current one for a follow-up. */
   target: Task["target"],
+  inputResources: DelegationInputs,
   extraBillingSpeed?: string,
 ): EventDraft {
   const { now } = ctx;
@@ -244,12 +259,13 @@ function approvalRequest(
         ordinal: takeOrdinal(ctx, requester.id),
         request: {
           kind: "delegation_approval",
+          ...(inputResources.length ? { inputResources } : {}),
           taskId: task.id,
           title: task.title,
           task: pendingFollowup?.message ?? task.task,
           target,
           permissionMode: task.permissionMode,
-          requesterMode: requester.permissionMode,
+          requesterMode: fromMode,
           ...(extraBillingSpeed ? { extraBillingSpeed } : {}),
           projectId: task.projectId,
           // A new task's are settled now, as counted: approving passes on just these.
@@ -267,7 +283,13 @@ function approvalRequest(
 
 /** Creates the child thread and starts its first turn with the task (and the requester's summary, if any). */
 /** `references`: those its approval settled (absent: worked out now, or as of the task's creation for an old request). */
-function spawnChild(ctx: DecideContext, task: Task, requester: Thread, references?: readonly string[]): EventDraft[] {
+function spawnChild(
+  ctx: DecideContext,
+  task: Task,
+  requester: Thread,
+  inputResources: DelegationInputs,
+  references?: readonly string[],
+): EventDraft[] {
   const { now } = ctx;
   if (task.workspaceMode === "worktree" && !task.workspaceId)
     throw new CommandRejected("invalid_workspace", "missing task worktree");
@@ -302,10 +324,10 @@ function spawnChild(ctx: DecideContext, task: Task, requester: Thread, reference
   const message: TurnMessage = {
     id: ctx.newId(),
     text,
-    resources: [],
+    resources: inputResources,
     origin: "agent",
     taskId: task.id,
-    generation: task.generation,
+    delegated: task,
     // From the task alone: the summary is the requester's own words, not what it asked the child to look at.
     references: references
       ? references.slice(0, MESSAGE_REFERENCES_MAX)
@@ -337,15 +359,10 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     throw new CommandRejected("message_exists", `message ${command.messageId} already exists`);
   }
   requireFewReferences(ctx, requester, command.message);
-  const turn = readModel.activeTurn(requester.id);
+  const { authority, outerTaskId, outerGeneration } = delegationSource(readModel, requester);
   // Still the result its outer task waits for: a follow-up for other work would leave that task waiting forever.
-  const bound = task.outerTaskId ? taskNow(ctx, task.outerTaskId) : undefined;
-  if (
-    bound &&
-    bound.status === "running" &&
-    bound.generation === task.outerGeneration &&
-    (turn?.taskId !== bound.id || turn.generation !== bound.generation)
-  ) {
+  const bound = runningOuter(ctx, task);
+  if (bound && (outerTaskId !== bound.id || outerGeneration !== bound.generation)) {
     throw new CommandRejected(
       "task_bound",
       `task ${task.id} belongs to task ${bound.id}, still in progress: follow it up from that task's work`,
@@ -364,8 +381,8 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     // Keep the approved selection stable across queueing, including implicit follow-ups.
     followupModel: command.speed === undefined ? child.model : { ...child.model, speed: command.speed },
     generation: task.generation + 1,
-    outerTaskId: turn?.taskId ?? null,
-    outerGeneration: turn?.taskId ? turn.generation : null,
+    outerTaskId,
+    outerGeneration,
     // The mode the follow-up may run in: the child's now (approved below when looser than the requester's).
     permissionMode: child.permissionMode,
     summary: null,
@@ -375,18 +392,28 @@ export function followup(command: Of<"task.followup">, ctx: DecideContext): Even
     updatedAt: now,
     completedAt: null,
   };
-  if (command.extraBillingSpeed !== undefined || !atLeastAsStrict(child.permissionMode, requester.permissionMode)) {
+  const inputResources = command.inputResources ?? [];
+  if (command.extraBillingSpeed !== undefined || !atLeastAsStrict(child.permissionMode, authority)) {
     const waiting: Task = { ...next, status: "pending_approval", startedAt: null };
     // What it passes on is settled now, as counted: approving later passes on just these.
     const references = inheritedReferences(ctx, requester, command.message);
     const pending = { messageId: command.messageId, message: command.message, references };
     return [
       taskEvent(ctx, waiting),
-      approvalRequest(ctx, waiting, requester, pending, next.followupModel ?? child.model, command.extraBillingSpeed),
+      approvalRequest(
+        ctx,
+        waiting,
+        requester,
+        authority,
+        pending,
+        next.followupModel ?? child.model,
+        inputResources,
+        command.extraBillingSpeed,
+      ),
     ];
   }
   const references = inheritedReferences(ctx, requester, command.message);
-  return queueFollowup(ctx, next, child, command.messageId, command.message, references);
+  return queueFollowup(ctx, next, child, command.messageId, command.message, references, inputResources);
 }
 
 /**
@@ -400,6 +427,7 @@ function queueFollowup(
   messageId: string,
   message: string,
   references: readonly string[],
+  inputResources: DelegationInputs,
 ) {
   const { now } = ctx;
   // `startedAt` stays null while queued behind another turn in the child; `markTaskStarted` sets it when the turn starts.
@@ -409,7 +437,7 @@ function queueFollowup(
     threadId: child.id,
     // Said again with each follow-up: the child's context may have been cleared since (`/clear`).
     text: next.writeScope ? `${message}\n\n${writeScopeNote(next.writeScope)}` : message,
-    resources: [],
+    resources: inputResources,
     position: (queueNow(ctx, child.id).at(-1)?.position ?? 0) + 1,
     steering: false,
     preparing: false,
@@ -425,19 +453,27 @@ function queueFollowup(
   return [taskEvent(ctx, running), queueAdded(ctx, entry), ...startNext(ctx, child, queueNow(ctx, child.id))];
 }
 
-/**
- * A follow-up about to start in a child whose mode was loosened since it was allowed (beyond the requester's too):
- * it does not start; the user approves the new mode first. `null` when it may start.
- */
-export function followupNeedsApproval(ctx: DecideContext, entry: QueueEntry): EventDraft[] | null {
-  if (entry.origin !== "agent" || !entry.taskId) return null;
+/** Honor a changed selection at dequeue within the originating work's authority.
+ * Otherwise return the events that hold this follow-up for explicit approval. */
+export function authorizeFollowup(
+  ctx: DecideContext,
+  entry: QueueEntry,
+  task: Task,
+  child: Thread,
+): Task | EventDraft[] {
   const { readModel, now } = ctx;
-  const task = taskNow(ctx, entry.taskId);
-  const child = readModel.thread(entry.threadId);
-  const requester = task && readModel.thread(task.requesterThreadId);
-  if (!task || !child || !requester || task.status !== "running" || task.generation !== entry.generation) return null;
   const mode = child.permissionMode;
-  if (atLeastAsStrict(mode, task.permissionMode) || atLeastAsStrict(mode, requester.permissionMode)) return null;
+  if (atLeastAsStrict(mode, task.permissionMode)) return task;
+  const requester = readModel.thread(task.requesterThreadId);
+  if (!requester) return task;
+  // A separate user turn in the requester must not enlarge a nested task's grant.
+  const outer = runningOuter(ctx, task);
+  if (
+    atLeastAsStrict(mode, requester.permissionMode) &&
+    (!task.outerTaskId || (outer && atLeastAsStrict(mode, outer.permissionMode)))
+  ) {
+    return { ...task, permissionMode: mode };
+  }
   const waiting: Task = {
     ...task,
     status: "pending_approval",
@@ -453,8 +489,10 @@ export function followupNeedsApproval(ctx: DecideContext, entry: QueueEntry): Ev
       ctx,
       waiting,
       requester,
+      task.permissionMode,
       { messageId: entry.id, message: entry.text, references: entry.references },
       task.followupModel ?? child.model,
+      DelegationInputs.parse(entry.resources),
     ),
   ];
 }
@@ -631,7 +669,9 @@ export function reportToParent(command: Of<"thread.reportToParent">, ctx: Decide
   const queue = queueNow(ctx, parent.id);
   // Held by the user's stop or a restart: it waits with the rest until the user resumes (a message stuck in an
   // uncertain steer holds only itself).
-  const held = queue.find((e) => e.pausedAt !== null && e.pauseReason !== "steer_uncertain");
+  const held = queue.find(
+    (e) => e.pausedAt !== null && e.pauseReason !== "steer_uncertain" && e.pauseReason !== "awaiting_release",
+  );
   const entry: QueueEntry = {
     id: messageId,
     threadId: parent.id,
@@ -676,10 +716,9 @@ export function parentReportText(
   );
 }
 
-/** Marks a queued task generation as actively started once its child turn is created (`requestTurn`). */
-export function markTaskStarted(ctx: DecideContext, taskId: string, generation: number): EventDraft[] {
-  const task = taskNow(ctx, taskId);
-  if (!task || task.status !== "running" || task.generation !== generation || task.startedAt !== null) return [];
+/** Persist the same grant as the turn input together with this generation's start. */
+export function markTaskStarted(ctx: DecideContext, task: Task): EventDraft[] {
+  if (task.startedAt !== null) return [];
   return [taskEvent(ctx, { ...task, startedAt: ctx.now, updatedAt: ctx.now })];
 }
 
@@ -771,11 +810,17 @@ function waitsOnSubtasks(ctx: DecideContext, task: Task): boolean {
   );
 }
 
+/** The generation that requested this work, only while it is still running. */
+export function runningOuter(ctx: DecideContext, task: Task): Task | undefined {
+  if (!task.outerTaskId) return undefined;
+  const outer = taskNow(ctx, task.outerTaskId);
+  return outer?.status === "running" && outer.generation === task.outerGeneration ? outer : undefined;
+}
+
 /** The requester of `task` is a child working on the task `task` belongs to, with no turn of its own for it. */
 function waitsIdly(ctx: DecideContext, task: Task): boolean {
-  if (!task.outerTaskId) return false;
-  const outer = taskNow(ctx, task.outerTaskId);
-  if (!outer || outer.status !== "running" || outer.generation !== task.outerGeneration) return false;
+  const outer = runningOuter(ctx, task);
+  if (!outer) return false;
   if (turnStaged(ctx, task.requesterThreadId)) return false;
   const turn = ctx.readModel.activeTurn(task.requesterThreadId);
   return !turn || turn.taskId !== outer.id || turn.generation !== outer.generation;
@@ -809,13 +854,30 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
         const waiting: Task = { ...task, permissionMode: child.permissionMode, updatedAt: now };
         return [
           taskEvent(ctx, waiting),
-          approvalRequest(ctx, waiting, requester, asked, task.followupModel ?? child.model, request.extraBillingSpeed),
+          approvalRequest(
+            ctx,
+            waiting,
+            requester,
+            request.permissionMode,
+            asked,
+            task.followupModel ?? child.model,
+            request.inputResources ?? [],
+            request.extraBillingSpeed,
+          ),
         ];
       }
       // A request from before references were kept: as of when it was asked (the task changed last then).
       const references =
         request.followup.references ?? passedReferences(ctx, requester, request.followup.message, task.updatedAt);
-      return queueFollowup(ctx, task, child, request.followup.messageId, request.followup.message, references);
+      return queueFollowup(
+        ctx,
+        task,
+        child,
+        request.followup.messageId,
+        request.followup.message,
+        references,
+        request.inputResources ?? [],
+      );
     }
     const denied: Task = { ...task, status: "denied", updatedAt: now, completedAt: now };
     return [taskEvent(ctx, denied), ...wake(ctx, denied, "followup_denied")];
@@ -836,9 +898,12 @@ export function answerDelegation(ctx: DecideContext, request: DelegationRequest,
     return [taskEvent(ctx, failed), ...wake(ctx, failed, "finished")];
   }
   // The settings may have tightened while the user decided: the child gets what they allow now.
-  const permissionMode = delegatedMode(requester.permissionMode, readModel.settings(), task.permissionMode);
+  const permissionMode = delegatedMode(task.permissionMode, readModel.settings());
   const running: Task = { ...task, permissionMode, status: "running", startedAt: now, updatedAt: now };
-  return [taskEvent(ctx, running), ...spawnChild(ctx, running, requester, request.references)];
+  return [
+    taskEvent(ctx, running),
+    ...spawnChild(ctx, running, requester, request.inputResources ?? [], request.references),
+  ];
 }
 
 /**

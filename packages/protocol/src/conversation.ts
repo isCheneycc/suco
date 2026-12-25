@@ -1,4 +1,5 @@
-import { ResourceRef, ArtifactRef } from "./resources.ts";
+import { ResourceRef, ArtifactRef, MESSAGE_MAX_ATTACHMENTS } from "./resources.ts";
+export { MESSAGE_MAX_ATTACHMENTS } from "./resources.ts";
 import { z } from "zod";
 import {
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
@@ -10,7 +11,7 @@ import {
 import { RequestTarget } from "./runtime.ts";
 import { Id, Timestamp } from "./ids.ts";
 import { Effort, EffortSource, ModelSelection, PermissionMode, ProviderId } from "./providers.ts";
-import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus } from "./runtime.ts";
+import { RuntimeAnswer, RuntimeRequest, TokenUsage, ToolCall, ToolStatus, utf8ByteLength } from "./runtime.ts";
 import { isWellFormedText, text } from "./text.ts";
 
 // What a thread holds besides its metadata: turns, the items inside them (messages, reasoning, tool calls), the
@@ -27,7 +28,6 @@ export const MessageText = text().min(1).max(MESSAGE_MAX_LENGTH);
 export const MessageBody = text().max(MESSAGE_MAX_LENGTH);
 
 /** Larger files are refused; pasted text above 32 KiB becomes an attachment. */
-export const MESSAGE_MAX_ATTACHMENTS = 10;
 export const PASTE_ATTACHMENT_BYTES = 32 * 1024;
 /** `resources.import`'s refusal reason (`RpcError.reason`) for a folder: it is added as a project instead. */
 export const ATTACHMENT_FOLDER_REASON = "folder";
@@ -231,6 +231,37 @@ export const Turn = z.object({
   completedAt: Timestamp.nullable(),
 });
 export type Turn = z.infer<typeof Turn>;
+
+/** Codex refuses the resume before a turn starts. Includes errors saved by earlier Hosts. */
+export function isCodexWriterConflict(error: string | null): boolean {
+  return error !== null && /^thread\/resume failed \(-32600\): thread \S+ already has an active writer$/.test(error);
+}
+
+/** Execution-relevant model settings equality (ignores UI-only `effortInherited` and treats `cyber: null`/`undefined` alike). */
+export function sameEffectiveModel(a: ModelSelection, b: ModelSelection): boolean {
+  return (
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.effort === b.effort &&
+    a.speed === b.speed &&
+    a.ultracode === b.ultracode &&
+    (a.cyber ?? null) === (b.cyber ?? null)
+  );
+}
+
+export function canRetryCodex(turn: Turn): boolean {
+  return (
+    turn.status === "failed" &&
+    turn.model.provider === "codex" &&
+    turn.requestedBy === "user" &&
+    turn.startedAt === null &&
+    turn.nativeTurnId === null &&
+    turn.undoneAt === null &&
+    turn.taskId === null &&
+    (!turn.guest || turn.guest.invitedBy === "user") &&
+    isCodexWriterConflict(turn.error)
+  );
+}
 
 export const ToolItemStatus = z.enum(["running", ...ToolStatus.options]);
 export type ToolItemStatus = z.infer<typeof ToolItemStatus>;
@@ -448,8 +479,125 @@ export function rebaseSkillMentions(
   return rebased;
 }
 
+/** User-selected links and a delivered message have different authority. Neither grants artifact access. */
+export const SessionContext = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("links"), ownerId: Id, ids: MessageReferences }),
+  z.object({ kind: z.literal("incoming"), fromId: Id, fromTitle: z.string(), fromTurnId: Id, replyTo: Id.optional() }),
+]);
+export type SessionContext = z.infer<typeof SessionContext>;
+
+export function displayReferences(message: {
+  references: readonly string[];
+  session?: SessionContext;
+}): readonly string[] {
+  return message.session?.kind === "links" ? message.session.ids : message.references;
+}
+
+/** Limits for provider-agnostic message-attached structured questions (e.g. Codex async agentMessage questions). */
+export const MESSAGE_QUESTIONS_MAX = 16;
+export const MESSAGE_QUESTION_OPTIONS_MAX = 32;
+export const MESSAGE_QUESTION_TITLE_MAX_LENGTH = 4096;
+export const MESSAGE_QUESTION_OPTION_MAX_LENGTH = 512;
+export const MESSAGE_QUESTION_ANSWER_MAX_LENGTH = 8192;
+export const MESSAGE_QUESTIONS_MAX_BYTES = 64 * 1024;
+
+export const MessageQuestionOption = text()
+  .min(1)
+  .max(MESSAGE_QUESTION_OPTION_MAX_LENGTH)
+  .refine((value) => value.trim().length > 0, "question option must not be blank");
+
+export const MessageQuestion = z.object({
+  title: text()
+    .min(1)
+    .max(MESSAGE_QUESTION_TITLE_MAX_LENGTH)
+    .refine((value) => value.trim().length > 0, "question title must not be blank"),
+  /** Suggested answers in display order; empty means free-text only. */
+  options: z.array(MessageQuestionOption).max(MESSAGE_QUESTION_OPTIONS_MAX).default([]),
+});
+export type MessageQuestion = z.infer<typeof MessageQuestion>;
+
+export const MessageQuestions = z
+  .array(MessageQuestion)
+  .min(1)
+  .max(MESSAGE_QUESTIONS_MAX)
+  .superRefine((questions, ctx) => {
+    const bytes = utf8ByteLength(JSON.stringify(questions));
+    if (bytes > MESSAGE_QUESTIONS_MAX_BYTES) {
+      ctx.addIssue({
+        code: "custom",
+        message: `message questions exceed ${MESSAGE_QUESTIONS_MAX_BYTES} byte limit (${bytes} bytes)`,
+      });
+    }
+  });
+export type MessageQuestions = z.infer<typeof MessageQuestions>;
+
+/** Associates a targeted reply message with its source assistant message and answered 0-based question indices. */
+export const QuestionReplyRef = z.strictObject({
+  sourceItemId: Id,
+  questionIndices: z
+    .array(
+      z
+        .number()
+        .int()
+        .nonnegative()
+        .max(MESSAGE_QUESTIONS_MAX - 1),
+    )
+    .min(1)
+    .max(MESSAGE_QUESTIONS_MAX)
+    .superRefine((indices, ctx) => {
+      const seen = new Set<number>();
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i]!;
+        if (seen.has(idx)) {
+          ctx.addIssue({
+            code: "custom",
+            path: [i],
+            message: `duplicate questionIndex ${idx}`,
+          });
+        }
+        seen.add(idx);
+      }
+    }),
+});
+export type QuestionReplyRef = z.infer<typeof QuestionReplyRef>;
+
+export const MessageQuestionAnswerItem = z.discriminatedUnion("kind", [
+  z.strictObject({
+    questionIndex: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MESSAGE_QUESTIONS_MAX - 1),
+    kind: z.literal("option"),
+    optionIndex: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MESSAGE_QUESTION_OPTIONS_MAX - 1),
+  }),
+  z.strictObject({
+    questionIndex: z
+      .number()
+      .int()
+      .nonnegative()
+      .max(MESSAGE_QUESTIONS_MAX - 1),
+    kind: z.literal("text"),
+    text: text()
+      .min(1)
+      .max(MESSAGE_QUESTION_ANSWER_MAX_LENGTH)
+      .refine((value) => value.trim().length > 0, "answer text must not be blank"),
+  }),
+]);
+export type MessageQuestionAnswerItem = z.infer<typeof MessageQuestionAnswerItem>;
+
 const UserMessageContent = z.object({
   kind: z.literal("user_message"),
+  /** Ceiling granted to this generation, independent of later follow-ups. Host-generated only. */
+  delegationGrant: PermissionMode.optional(),
+  /** Permission at request time for a Codex retry when the initial send had no strict precondition. */
+  codexRetryPermission: PermissionMode.optional(),
+  /** Original request position across repeated retries, so handoff never repeats the request itself. */
+  codexRetry: z.object({ mode: z.enum(["resume", "fresh"]), before: z.number().int().positive() }).optional(),
   text: text(),
   resources: MessageResources,
   origin: MessageOrigin.default("user"),
@@ -461,6 +609,7 @@ const UserMessageContent = z.object({
    * has that the task names, never from text alone.
    */
   references: MessageReferences.default([]),
+  session: SessionContext.optional(),
   /**
    * Explicitly selected skill mentions in `text`. Omitted (`undefined`) on legacy records from before
    * skill mentions were persisted; empty array (`[]`) on new user messages with no selected skills.
@@ -472,6 +621,8 @@ const UserMessageContent = z.object({
   guest: GuestTurn.optional(),
   /** Generative UI card action that originated this user message (used for cross-restart submitted-state locking). */
   uiAction: UiSubmittedActionRef.optional(),
+  /** Targeted reply metadata linking this steered user message to its source assistant question message. */
+  questionReply: QuestionReplyRef.optional(),
 });
 
 /** Provider-reported phase of an assistant message (`commentary` for work narration, `final` for final answer). */
@@ -491,6 +642,8 @@ export const PersistedAssistantMessageContent = z.object({
   phase: AssistantMessagePhase.optional(),
   /** Optional structured content blocks (e.g. Intelligent UI envelopes); unknown types/versions degrade to `fallbackText`. */
   blocks: z.array(getContentBlockEnvelopeSchema()).max(CONTENT_BLOCKS_MAX_PER_MESSAGE).optional(),
+  /** Optional non-secret structured questions attached by the provider; original `text` is never rewritten. */
+  questions: MessageQuestions.optional(),
   /** True when synthesized from a running turn's partial stream during `side.promote` (read-only snapshot). */
   partialSnapshot: z.literal(true).optional(),
 });
@@ -559,6 +712,7 @@ export const PauseReason = z.enum([
   "permission_changed",
   "skill_unavailable",
   "skill_check_failed",
+  "awaiting_release",
 ]);
 export type PauseReason = z.infer<typeof PauseReason>;
 
@@ -587,6 +741,7 @@ export const QueueEntry = z.object({
   generation: z.number().int().positive().nullable().default(null),
   /** As the message's `references`. */
   references: MessageReferences.default([]),
+  session: SessionContext.optional(),
   /** Explicitly selected skill mentions; omitted (`undefined`) on legacy entries, `[]` when explicitly empty. */
   skills: MessageSkillMentions.optional(),
   /** For another model to speak in the turn it starts (an `agent` one: queued by `invite_reply`, locked as tasks are). */
@@ -595,6 +750,8 @@ export const QueueEntry = z.object({
   expectedPermissionMode: PermissionMode.nullable().optional(),
   /** Generative UI card action that originated this queued message (preserved across dequeue and restart). */
   uiAction: UiSubmittedActionRef.optional(),
+  /** Targeted reply metadata for an in-flight or uncertain message-question reply (never auto-dispatched as a turn). */
+  questionReply: QuestionReplyRef.optional(),
   createdAt: Timestamp,
 });
 export type QueueEntry = z.infer<typeof QueueEntry>;

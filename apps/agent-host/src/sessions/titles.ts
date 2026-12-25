@@ -1,4 +1,4 @@
-import { resourceName } from "@suco/protocol";
+import { displayReferences, resourceName } from "@suco/protocol";
 // Conversation titles from a small model. Once a conversation's first turn completes, an outbox
 // effect asks a provider for a short title from the first message and reply; it replaces the default title (the
 // start of the first message) unless the user renamed the conversation meanwhile.
@@ -43,10 +43,8 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
     if (!thread || !turn || turn.ordinal !== 1 || thread.origin === "side") return [];
     const message = read.turnInput(turnId);
     if (message?.kind !== "user_message") return [];
-    const replaces = defaultThreadTitle(
-      shownText(message.text, message.references),
-      message.resources.map(resourceName),
-    );
+    const userText = shownText(message.text, displayReferences(message));
+    const replaces = defaultThreadTitle(userText, message.resources.map(resourceName));
     if (thread.title !== replaces) return [];
 
     const titleSetting = read.settings().titleModel;
@@ -133,7 +131,7 @@ export function titleHandler(orchestrator: Orchestrator, providers: ProviderRegi
       "at most 20 characters for Chinese, Japanese or Korean, otherwise at most 6 words.",
       "Answer with the title only, no quotes or punctuation at the end.",
       "",
-      `User: ${excerpt(message.text || message.resources.map(resourceName).join(", "))}`,
+      `User: ${excerpt(userText || message.resources.map(resourceName).join(", "))}`,
       ...(reply && reply.kind === "assistant_message" ? [`Assistant: ${excerpt(reply.text)}`] : []),
     ].join("\n");
     const raw = await adapter.complete(prompt, completeOptions);

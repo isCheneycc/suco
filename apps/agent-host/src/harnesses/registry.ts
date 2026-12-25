@@ -21,24 +21,21 @@ import { SkillCatalog } from "../skills/catalog.ts";
 import type { SkillDescriptor, SkillDiscovery } from "../skills/contract.ts";
 import { hashNativeSkillIdentity } from "../skills/identity.ts";
 import { SkillResolver } from "../skills/resolver.ts";
-import type { RuntimeUpdater, RuntimeResolver, RuntimeLaunchSpec, RuntimeAction } from "../runtimes/contract.ts";
-import { isNewerVersion } from "../runtimes/semver.ts";
+import { inspectExternal } from "../runtimes/cliUpdate.ts";
+import type {
+  ExternalTarget,
+  RuntimeUpdater,
+  RuntimeResolver,
+  RuntimeLaunchSpec,
+  RuntimeAction,
+} from "../runtimes/contract.ts";
+import { compareSemver, isNewerVersion } from "../runtimes/semver.ts";
 import { publicStatus } from "./detection.ts";
 import { DetectionRecovery, type DetectionRecoveryOptions } from "./detectionRecovery.ts";
 import type { HarnessAdapter } from "./contract.ts";
 import { KNOWN_MODEL_DEFAULT_EFFORTS, lookupKnownModelDefault } from "./knownModelDefaults.ts";
 
 const DEFAULT_RUNTIME_PREFERENCE = { mode: "system" } as const;
-
-function detectedCommand(
-  adapter: HarnessAdapter,
-  runtime: NonNullable<ProviderSnapshot["runtime"]>,
-  version: string | null,
-) {
-  return version && runtime.executable && (runtime.source === "system" || runtime.source === "custom")
-    ? (adapter.runtime?.manualUpgrade?.(runtime.executable) ?? null)
-    : null;
-}
 
 export interface ProviderRegistryOptions {
   log: Log;
@@ -68,6 +65,7 @@ export interface ProviderRegistryOptions {
 }
 
 export interface ProviderUpdateGuard {
+  targetId?: string;
   authorize?: () => void;
   activeTurns: () => number;
   closeIdleSessions: () => Promise<void>;
@@ -499,6 +497,7 @@ export class ProviderRegistry {
                 source: null,
                 executable: null,
                 updateCommand: null,
+                externalUpdate: undefined,
               }
             : undefined,
         });
@@ -586,6 +585,26 @@ export class ProviderRegistry {
     return () => this.#listeners.delete(listener);
   }
 
+  #bindUpdate(adapter: HarnessAdapter, runtime: NonNullable<ProviderSnapshot["runtime"]>, version: string | null) {
+    const { source, executable } = runtime;
+    const spec = adapter.runtime;
+    const next: typeof runtime = { ...runtime, externalUpdate: undefined, updateCommand: null };
+    if (!spec || !version || !executable || (source !== "system" && source !== "custom")) return next;
+    try {
+      const entry = inspectExternal(spec, executable, source, version);
+      next.updateCommand = entry?.plan.manualCommand ?? null;
+      if (entry?.plan.run) {
+        next.externalUpdate = {
+          mode: entry.plan.checkLatest || spec.distribution ? "direct" : "checkAndUpdate",
+          targetId: entry.identity,
+        };
+      }
+    } catch (error) {
+      this.#log("CLI update detection failed: " + executable, error);
+    }
+    return next;
+  }
+
   /**
    * Re-detects, then rediscovers models/commands and re-reads quota concurrently.
    * Discovery and quota push independently as soon as each settles so a slow quota call never delays models.
@@ -645,7 +664,9 @@ export class ProviderRegistry {
         if (!silent) {
           this.#update(provider, {
             status: { state: "checking" },
-            ...(before.runtime ? { runtime: { ...before.runtime, updateCommand: null } } : {}),
+            ...(before.runtime
+              ? { runtime: { ...before.runtime, updateCommand: null, externalUpdate: undefined } }
+              : {}),
             discoveryError: null,
             ...(before.models?.length === 0 ? { models: null } : {}),
           });
@@ -705,11 +726,14 @@ export class ProviderRegistry {
         // The visible symlink and CLI version can both stay the same across a Node switch.
         // Rebind locally on every detection, never as part of an async upstream response.
         if (runtime)
-          runtime = {
-            ...runtime,
-            progress: this.snapshot(provider)?.runtime?.progress ?? null,
-            updateCommand: detectedCommand(adapter, runtime, statusVersion(status)),
-          };
+          runtime = this.#bindUpdate(
+            adapter,
+            {
+              ...runtime,
+              progress: this.snapshot(provider)?.runtime?.progress ?? null,
+            },
+            statusVersion(status),
+          );
         if (result.state === "error" && result.transient) {
           this.#recovery.failed(provider, this.#updating.has(provider));
         } else {
@@ -927,12 +951,16 @@ export class ProviderRegistry {
         }
         const local = this.snapshot(provider);
         if (local?.runtime && local.status.state !== "checking") {
-          const command =
-            probe.state === "ok" && probe.executable === local.runtime.executable
-              ? detectedCommand(adapter, local.runtime, probe.version)
-              : null;
-          if (command !== local.runtime.updateCommand)
-            this.#update(provider, { runtime: { ...local.runtime, updateCommand: command } });
+          const runtime = this.#bindUpdate(
+            adapter,
+            local.runtime,
+            probe.state === "ok" && probe.executable === local.runtime.executable ? probe.version : null,
+          );
+          if (
+            runtime.updateCommand !== local.runtime.updateCommand ||
+            !isDeepStrictEqual(runtime.externalUpdate, local.runtime.externalUpdate)
+          )
+            this.#update(provider, { runtime });
         }
         if (probe.state === "error") {
           this.#log(`quiet version probe for ${provider} failed: ${probe.message}`);
@@ -1019,7 +1047,7 @@ export class ProviderRegistry {
           return current;
         }
         if (checkedVersion !== null) this.#autoChecked.add(provider);
-        return this.#update(provider, { update });
+        return this.#recordUpdate(current, update);
       }
       return current;
     })().finally(() => {
@@ -1030,6 +1058,21 @@ export class ProviderRegistry {
     entry.promise = promise;
     this.#updateChecksInFlight.set(provider, entry);
     return promise;
+  }
+
+  /** A failed recheck reports the error without hiding a known, still-applicable external update. */
+  #recordUpdate(snapshot: ProviderSnapshot, update: ProviderUpdateInfo) {
+    const confirmed = snapshot.update;
+    if (
+      update.error &&
+      snapshot.runtime?.externalUpdate &&
+      confirmed?.hasUpdate &&
+      !confirmed.error &&
+      isNewerVersion(statusVersion(snapshot.status), confirmed.latestVersion)
+    ) {
+      return this.#update(snapshot.provider, { update: { ...confirmed, recheckError: update.error } });
+    }
+    return this.#update(snapshot.provider, { update });
   }
 
   /**
@@ -1083,14 +1126,26 @@ export class ProviderRegistry {
     const running = this.#operations.get(provider);
     if (action === "cancel") {
       if (!running || owner !== running.owner || requestId !== running.requestId) return result("failed");
+      const phase = before.runtime?.progress?.phase;
+      if (phase === "switch" || phase === "refresh") return result("failed");
       running.abort.abort("cancelled");
       return running.pending;
     }
     if (this.#disabled.has(provider)) throw this.disabledHostError(provider);
     if (this.isUpdating(provider) || running) throw this.updatingHostError(provider);
+    const runtime = before.runtime;
+    if (action === "update" && guard.targetId !== runtime?.externalUpdate?.targetId)
+      throw new StructuredHostError("provider_install_changed", "CLI installation changed");
+    const external: ExternalTarget | undefined =
+      action === "update" &&
+      runtime?.externalUpdate &&
+      runtime.executable &&
+      (runtime.source === "system" || runtime.source === "custom")
+        ? { source: runtime.source, executable: runtime.executable, identity: runtime.externalUpdate.targetId }
+        : undefined;
     if (
       (action === "login" ? !adapter.login : !this.#updater) ||
-      ((action === "update" || action === "rollback") && before.runtime?.source !== "managed")
+      ((action === "rollback" || (action === "update" && !external)) && before.runtime?.source !== "managed")
     )
       throw new StructuredHostError("provider_update_unavailable", "CLI operation unavailable");
     const abort = new AbortController();
@@ -1099,6 +1154,12 @@ export class ProviderRegistry {
       signal.throwIfAborted();
       guard.authorize?.();
       if (this.#stopped || this.#disabled.has(provider)) throw this.disabledHostError(provider);
+      if (
+        external &&
+        (this.#changing.has(provider) ||
+          this.snapshot(provider)?.runtime?.externalUpdate?.targetId !== external.identity)
+      )
+        throw new StructuredHostError("provider_install_changed", "CLI installation changed");
       const count = guard.activeTurns();
       const name = this.providerName(provider);
       if (count)
@@ -1110,8 +1171,8 @@ export class ProviderRegistry {
     };
     authorize();
     const progress = (value: RuntimeProgress | null) => {
-      const runtime = this.snapshot(provider)?.runtime;
-      if (runtime) this.#update(provider, { runtime: { ...runtime, progress: value } });
+      const current = this.snapshot(provider)?.runtime;
+      if (current) this.#update(provider, { runtime: { ...current, progress: value } });
     };
     let locked = false;
     let rechecked = false;
@@ -1144,7 +1205,9 @@ export class ProviderRegistry {
           await adapter.login!({ executable, signal, authorize });
           authorize();
         } else {
+          if (external) this.#invalidateShellPath?.();
           await this.#updater!.runUpdate(provider, {
+            external,
             action,
             signal,
             currentVersion: previousVersion,
@@ -1168,13 +1231,26 @@ export class ProviderRegistry {
           );
         if (after.status.state !== "ready" && after.status.state !== "not_logged_in") return result("failed");
         const version = statusVersion(after.status);
+        if (
+          external &&
+          (after.runtime?.source !== external.source ||
+            after.executable !== external.executable ||
+            !previousVersion ||
+            !version ||
+            (compareSemver(version, previousVersion) ?? -1) < 0)
+        )
+          return result("failed");
         const update = await this.#updater!.check(
           provider,
           version,
           after.executable ?? null,
           after.runtime?.source ?? null,
         );
-        if (!this.isDisabled(provider) && !this.#stopped) this.#update(provider, { update });
+        const confirmed = before.update;
+        const stillPending =
+          external && confirmed?.hasUpdate && !confirmed.error && isNewerVersion(version, confirmed.latestVersion);
+        if (!this.isDisabled(provider) && !this.#stopped) this.#recordUpdate(after, update);
+        if (external && version === previousVersion && (stillPending || update.hasUpdate)) return result("failed");
         return result("success");
       } catch (error) {
         if (signal.aborted) return result(signal.reason === "timeout" ? "timeout" : "cancelled");
@@ -1288,6 +1364,9 @@ export class ProviderRegistry {
   #update(provider: ProviderId, patch: Partial<ProviderSnapshot>): ProviderSnapshot {
     const previous = this.#snapshots.get(provider)!;
     const next = { ...previous, ...patch, updatedAt: this.#now() };
+    // A delayed release check cannot grant update capability to a different installation.
+    if (next.update && next.runtime?.source && next.runtime.source !== "managed")
+      next.update = { ...next.update, canUpdate: !!next.runtime.externalUpdate };
     if (patch.status && patch.status.state !== previous.status.state) {
       const detail = "message" in patch.status ? `: ${patch.status.message}` : "";
       this.#log(`provider ${provider}: ${patch.status.state}${detail}`);

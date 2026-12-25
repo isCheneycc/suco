@@ -10,6 +10,8 @@ import type {
   RuntimeTransaction,
   RuntimeUpdater,
 } from "./contract.ts";
+import { StructuredHostError } from "../errors.ts";
+import { inspectExternal } from "./cliUpdate.ts";
 import { compareSemver, isNewerVersion } from "./semver.ts";
 import { launchAt, RuntimeStore, type Release } from "./store.ts";
 
@@ -83,10 +85,11 @@ export class ProviderRuntimeManager implements RuntimeResolver, RuntimeUpdater {
   async check(
     provider: string,
     version: string | null,
-    _path: string | null,
+    executable: string | null,
     source: RuntimeLaunchSpec["source"] | null,
   ): Promise<ProviderUpdateInfo> {
-    const driver = this.#slots.get(provider)?.spec.distribution;
+    const spec = this.#slots.get(provider)?.spec;
+    const driver = spec?.distribution;
     const result = {
       canUpdate: source === "managed",
       checkedAt: Date.now(),
@@ -94,9 +97,18 @@ export class ProviderRuntimeManager implements RuntimeResolver, RuntimeUpdater {
       hasUpdate: false,
       error: null,
     };
-    if (!driver) return result;
     try {
-      const { version: latestVersion } = await driver.checkLatest(AbortSignal.timeout(20000));
+      const external =
+        spec && executable && version && (source === "system" || source === "custom")
+          ? inspectExternal(spec, executable, source, version)?.plan
+          : null;
+      if (external?.run) result.canUpdate = true;
+      const signal = AbortSignal.timeout(20000);
+      const latestVersion = external?.checkLatest
+        ? await external.checkLatest(signal)
+        : driver
+          ? (await driver.checkLatest(signal)).version
+          : null;
       return { ...result, latestVersion, hasUpdate: isNewerVersion(version, latestVersion) };
     } catch (error) {
       return { ...result, error: error instanceof Error ? error.message : String(error) };
@@ -106,10 +118,34 @@ export class ProviderRuntimeManager implements RuntimeResolver, RuntimeUpdater {
   async runUpdate(provider: string, tx: RuntimeTransaction) {
     const { spec, store } = this.#slot(provider);
     const driver = spec.distribution;
-    if (!driver) throw new Error("Unsupported runtime");
+
     if (this.#busy.has(provider)) throw new Error("Runtime busy");
     this.#busy.add(provider);
     try {
+      if (tx.external) {
+        const target = tx.external;
+        if (tx.action !== "update" || !tx.currentVersion) throw new Error("Invalid external update");
+        tx.authorize();
+        await tx.drain();
+        const pref =
+          target.source === "system"
+            ? { mode: "system" as const }
+            : { mode: "custom" as const, path: target.executable };
+        const launch = await this.resolve(provider, pref);
+        if (!launch || launch.command !== target.executable)
+          throw new StructuredHostError("provider_install_changed", "CLI path changed: " + target.executable);
+        const path = await this.#path();
+        const entry = inspectExternal(spec, launch.command, target.source, tx.currentVersion);
+        if (!entry?.plan.run || entry.identity !== target.identity)
+          throw new StructuredHostError("provider_install_changed", "CLI installation changed: " + launch.command);
+        tx.authorize();
+        tx.signal.throwIfAborted();
+        await entry.plan.run(tx.signal, path);
+        tx.authorize();
+        // The registry's mandatory re-detection verifies both the original entry and version.
+        return;
+      }
+      if (!driver) throw new Error("Unsupported runtime");
       await store.stage(async (staging) => {
         tx.authorize();
         const active = store.read("active");

@@ -1,4 +1,4 @@
-import { resourceName } from "@suco/protocol";
+import { canRetryCodex, resourceName, sameEffectiveModel } from "@suco/protocol";
 import type {
   ResourceRef,
   Command,
@@ -12,6 +12,7 @@ import type {
   QueueEntry,
   RuntimeAnswer,
   RuntimeRequest,
+  Task,
   Thread,
   Turn,
   TurnRequester,
@@ -29,8 +30,14 @@ import {
   UI_BLOCK_VERSION,
   validateMessageSkillMentions,
 } from "@suco/protocol";
+import { submittedLinks } from "./sessionAccess.ts";
 import { defaultThreadTitle } from "@suco/shared";
 import type { DecideContext } from "./decider.ts";
+import {
+  formatMessageQuestionDisplayText,
+  isQuestionReplyEntry,
+  resolveMessageQuestionAnswers,
+} from "./messageQuestions.ts";
 import type { ReadModel } from "./readModel.ts";
 import {
   queueAdded,
@@ -44,9 +51,10 @@ import {
 } from "./staged.ts";
 import {
   answerDelegation,
+  authorizeFollowup,
   cancelTask,
-  followupNeedsApproval,
   markTaskStarted,
+  runningOuter,
   settleIdleTask,
   taskTurnEnded,
 } from "./taskDecider.ts";
@@ -86,6 +94,53 @@ function requestPrepare(ctx: DecideContext, thread: Thread, entry: QueueEntry): 
   ];
 }
 
+export function retryCodex(command: Of<"thread.retryCodex">, ctx: DecideContext): EventDraft[] {
+  const { readModel } = ctx;
+  const thread = requireLiveThread(readModel, command.threadId);
+  const turn = readModel.latestTurn(thread.id);
+  const input = turn && readModel.turnInput(turn.id);
+  // Check at commit, including double clicks, another device sending and workspace changes.
+  if (
+    !turn ||
+    turn.id !== command.turnId ||
+    !canRetryCodex(turn) ||
+    (!turn.guest && !sameEffectiveModel(turn.model, thread.model)) ||
+    thread.contextClearPending ||
+    thread.origin === "side" ||
+    turn.workspaceId !== thread.workspaceId ||
+    turn.workspaceVersion !== readModel.requireWorkspace(thread.workspaceId).version ||
+    input?.kind !== "user_message" ||
+    input.origin !== "user" ||
+    busy(ctx, thread.id, readModel.queue(thread.id))
+  ) {
+    throw new CommandRejected("turn_stale", "stale Codex retry");
+  }
+  if (
+    thread.permissionMode !== command.expectedPermissionMode ||
+    thread.permissionMode !== (turn.expectedPermissionMode ?? input.codexRetryPermission)
+  ) {
+    throw new CommandRejected("permission_mode_changed", "permission mode changed before retry");
+  }
+  return requestTurn(
+    ctx,
+    thread,
+    {
+      id: ctx.newId(),
+      text: input.text,
+      resources: input.resources,
+      references: input.references,
+      session: input.session,
+      skills: input.skills,
+      guest: turn.guest,
+      expectedPermissionMode: thread.permissionMode,
+      codexRetry: { mode: command.mode, before: input.codexRetry?.before ?? input.ordinal },
+    },
+    "user",
+    ctx.newId(),
+    turn.model,
+  );
+}
+
 export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
@@ -110,7 +165,10 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   // Until a small model names it, a conversation is called by its first message.
   const title =
     thread.title === ""
-      ? defaultThreadTitle(shownText(command.text, command.references ?? []), resources.map(resourceName))
+      ? defaultThreadTitle(
+          shownText(command.text, command.sessionIds ?? command.references ?? []),
+          resources.map(resourceName),
+        )
       : "";
   const named: EventDraft[] =
     title === "" ? [] : [{ type: "thread.renamed", payload: { threadId: thread.id, title, updatedAt: now } }];
@@ -121,6 +179,7 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
     text: command.text,
     resources,
     references: command.references ?? [],
+    ...submittedLinks(readModel, thread.id, command),
     ...(command.skills !== undefined ? { skills: command.skills } : {}),
     guest,
     ...(command.expectedPermissionMode !== undefined ? { expectedPermissionMode: command.expectedPermissionMode } : {}),
@@ -159,6 +218,137 @@ export function sendMessage(command: Of<"thread.sendMessage">, ctx: DecideContex
   return events;
 }
 
+export interface ValidatedMessageQuestionSource {
+  thread: Thread;
+  sourceItem: Extract<Item, { kind: "assistant_message" }> & {
+    questions: NonNullable<Extract<Item, { kind: "assistant_message" }>["questions"]>;
+  };
+  sourceTurn: Turn;
+  activeTurn: Turn;
+}
+
+/**
+ * Validates the persisted ownership, permission, messageId uniqueness, and active-turn eligibility
+ * of `thread.replyMessageQuestion`. Shared by the decider and RPC commit boundary so both enforce
+ * identical conditions and rejection-code precedence.
+ */
+export function validateMessageQuestionSource(
+  readModel: ReadModel,
+  command: Of<"thread.replyMessageQuestion">,
+): ValidatedMessageQuestionSource {
+  const thread = requireLiveThread(readModel, command.threadId);
+  if (thread.permissionMode !== command.expectedPermissionMode) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, expected ${command.expectedPermissionMode}`,
+    );
+  }
+  if (readModel.messageIdTaken(command.messageId)) {
+    throw new CommandRejected("message_exists", `message ${command.messageId} already exists`);
+  }
+  const sourceItem = readModel.item(command.sourceItemId);
+  if (
+    !sourceItem ||
+    sourceItem.threadId !== thread.id ||
+    sourceItem.kind !== "assistant_message" ||
+    sourceItem.partialSnapshot === true ||
+    !sourceItem.questions ||
+    sourceItem.questions.length === 0
+  ) {
+    throw new CommandRejected(
+      "question_not_found",
+      `message question source item ${command.sourceItemId} does not exist in thread ${thread.id}`,
+    );
+  }
+  const sourceTurn = readModel.turn(sourceItem.turnId);
+  const activeTurn = readModel.activeTurn(thread.id);
+  if (
+    !sourceTurn ||
+    sourceTurn.threadId !== thread.id ||
+    !activeTurn ||
+    activeTurn.id !== sourceTurn.id ||
+    activeTurn.status !== "running" ||
+    activeTurn.interruptRequestedAt !== null
+  ) {
+    throw new CommandRejected("question_expired", `question group ${sourceItem.id} is no longer active for delivery`);
+  }
+  if (sourceTurn.expectedPermissionMode != null && sourceTurn.expectedPermissionMode !== thread.permissionMode) {
+    throw new CommandRejected(
+      "permission_mode_changed",
+      `thread ${thread.id} permissionMode is ${thread.permissionMode}, turn requires ${sourceTurn.expectedPermissionMode}`,
+    );
+  }
+  return {
+    thread,
+    sourceItem: sourceItem as ValidatedMessageQuestionSource["sourceItem"],
+    sourceTurn,
+    activeTurn,
+  };
+}
+
+export function replyMessageQuestion(command: Of<"thread.replyMessageQuestion">, ctx: DecideContext): EventDraft[] {
+  const { readModel, now } = ctx;
+  const { thread, sourceItem, sourceTurn } = validateMessageQuestionSource(readModel, command);
+  const { resolved, questionIndices } = resolveMessageQuestionAnswers(sourceItem.questions, command.answers);
+  const states = readModel.messageQuestionStates(thread.id, sourceItem.id);
+  for (const questionIndex of questionIndices) {
+    if (states.answered.has(questionIndex)) {
+      throw new CommandRejected(
+        "question_already_answered",
+        `question #${questionIndex} on item ${sourceItem.id} was already answered`,
+      );
+    }
+    if (states.inFlight.has(questionIndex)) {
+      throw new CommandRejected(
+        "question_in_flight",
+        `question #${questionIndex} on item ${sourceItem.id} already has an in-flight reply`,
+      );
+    }
+    if (states.uncertain.has(questionIndex)) {
+      throw new CommandRejected(
+        "question_reply_uncertain",
+        `question #${questionIndex} on item ${sourceItem.id} has an unconfirmed reply; dismiss it first`,
+      );
+    }
+  }
+  const queue = readModel.queue(thread.id);
+  // Preserve target guest speaker identity (even if thread.model now matches) while recording the user as author.
+  const guest: GuestTurn | null = sourceTurn.guest
+    ? {
+        model: sourceTurn.guest.model,
+        invitedBy: "user",
+        inviter: null,
+        fromTurnId: null,
+        chain: 0,
+        requestId: null,
+        asOf: 0,
+      }
+    : null;
+  const entry: QueueEntry = {
+    id: command.messageId,
+    threadId: thread.id,
+    text: formatMessageQuestionDisplayText(resolved),
+    resources: [],
+    references: [],
+    position: (queue.at(-1)?.position ?? 0) + 1,
+    steering: false,
+    preparing: false,
+    pausedAt: null,
+    pauseReason: null,
+    origin: "user",
+    taskId: null,
+    generation: null,
+    guest,
+    expectedPermissionMode: command.expectedPermissionMode,
+    questionReply: { sourceItemId: sourceItem.id, questionIndices },
+    createdAt: now,
+  };
+  return [
+    { type: "queue.added", payload: { entry } },
+    { type: "queue.steerRequested", payload: { threadId: thread.id, entryId: entry.id }, questionAnswers: resolved },
+  ];
+}
+
 export function clearContext(command: Of<"thread.clearContext">, ctx: DecideContext): EventDraft[] {
   const { readModel, now } = ctx;
   const thread = requireLiveThread(readModel, command.threadId);
@@ -193,8 +383,11 @@ export function markUndone(command: Of<"turn.markUndone">, { readModel, now }: D
 
 export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): EventDraft[] {
   const { readModel } = ctx;
-  const entry = requireUserQueued(readModel, command.threadId, command.messageId);
-  const thread = requireLiveThread(readModel, command.threadId);
+  const { thread, entry } = requireQueued(readModel, command.threadId, command.messageId);
+  requireUserEntry(entry);
+  if (isQuestionReplyEntry(entry)) {
+    throw new CommandRejected("message_locked", `message question reply ${entry.id} cannot be edited`);
+  }
   if (command.skills !== undefined) {
     const skillError = validateMessageSkillMentions(command.text, command.skills, { allowLegacySyntax: true });
     if (skillError !== null) throw new CommandRejected("invalid_skill_mentions", skillError);
@@ -216,6 +409,10 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
     }
   }
   // Editing is plain text: a referenced conversation whose marker is gone is no longer referenced; none is added.
+  const session =
+    entry.session?.kind === "links"
+      ? { ...entry.session, ids: entry.session.ids.filter((id) => command.text.includes(threadReference(id))) }
+      : undefined;
   const references = entry.references.filter((id) => command.text.includes(threadReference(id)));
   const events: EventDraft[] = [
     {
@@ -225,6 +422,7 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
         entryId: entry.id,
         text: command.text,
         references,
+        ...(session ? { session } : {}),
         ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
       },
     },
@@ -236,6 +434,7 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
             ...e,
             text: command.text,
             references,
+            ...(session ? { session } : {}),
             ...(nextSkills !== undefined ? { skills: nextSkills } : {}),
             preparing: false,
           }
@@ -248,14 +447,12 @@ export function editQueued(command: Of<"queue.edit">, ctx: DecideContext): Event
 
 export function removeQueued(command: Of<"queue.remove">, ctx: DecideContext): EventDraft[] {
   const { readModel } = ctx;
-  const entry = requireUserQueued(readModel, command.threadId, command.messageId);
+  const { thread, entry } = requireQueued(readModel, command.threadId, command.messageId);
+  if (entry.session?.kind !== "incoming") requireUserEntry(entry);
   const events: EventDraft[] = [{ type: "queue.removed", payload: { threadId: entry.threadId, entryId: entry.id } }];
   if (entry.preparing) {
-    const thread = readModel.thread(entry.threadId);
-    if (thread && thread.archivedAt === null) {
-      const rest = readModel.queue(thread.id).filter((e) => e.id !== entry.id);
-      events.push(...startNext(ctx, thread, rest));
-    }
+    const rest = readModel.queue(thread.id).filter((e) => e.id !== entry.id);
+    events.push(...startNext(ctx, thread, rest));
   }
   return events;
 }
@@ -269,6 +466,9 @@ export function sendNow(command: Of<"queue.sendNow">, ctx: DecideContext): Event
   }
   if (entry.steering || entry.preparing) return [];
   requireUserEntry(entry);
+  if (isQuestionReplyEntry(entry)) {
+    throw new CommandRejected("message_locked", `message question reply ${entry.id} cannot be sent as a queued turn`);
+  }
   if (entry.expectedPermissionMode != null && entry.expectedPermissionMode !== thread.permissionMode) {
     throw new CommandRejected(
       "permission_mode_changed",
@@ -319,7 +519,30 @@ function planResumeQueue(command: Of<"queue.resume">, readModel: ReadModel): Res
     );
   }
   const queue = readModel.queue(thread.id);
-  const heldEntries = queue.filter((e) => !e.steering && !e.preparing && e.pausedAt !== null);
+  if (command.entryIds !== undefined) {
+    const requested = new Set(command.entryIds);
+    if (queue.some((e) => requested.has(e.id) && isQuestionReplyEntry(e))) {
+      throw new CommandRejected("message_locked", "message question replies cannot be resumed into the queue");
+    }
+  }
+  const heldEntries = queue.filter(
+    (e) =>
+      !isQuestionReplyEntry(e) &&
+      !e.steering &&
+      !e.preparing &&
+      e.pausedAt !== null &&
+      (command.releaseMessageId
+        ? e.id === command.releaseMessageId && e.session?.kind === "incoming" && e.pauseReason === "awaiting_release"
+        : e.pauseReason !== "awaiting_release"),
+  );
+  if (
+    command.releaseMessageId &&
+    (heldEntries.length !== 1 ||
+      command.entryIds?.length !== 1 ||
+      command.entryIds[0] !== command.releaseMessageId ||
+      command.expectedPermissionMode !== thread.permissionMode)
+  )
+    throw new CommandRejected("message_locked", "Select exactly one waiting message to release");
   let pausedEntries: QueueEntry[];
   if (command.entryIds !== undefined) {
     const allowed = new Set(command.entryIds);
@@ -442,6 +665,7 @@ export function buildRestoredQueue(
       text: e.text,
       resources: e.resources,
       references: e.references,
+      ...submittedLinks(readModel, thread.id, e),
       ...(e.skills !== undefined ? { skills: e.skills } : {}),
       position: keepPlaces ? e.position : ++last,
       steering: false,
@@ -528,7 +752,9 @@ export function interrupt(command: Of<"turn.interrupt" | "tasks.interrupt">, ctx
     });
   }
   // Stopping also holds back what was queued behind the turn until the user resumes.
-  const toPause = readModel.queue(thread.id).filter((e) => e.pausedAt === null && !withdrawn.has(e.id));
+  const toPause = readModel
+    .queue(thread.id)
+    .filter((e) => e.pausedAt === null && !withdrawn.has(e.id) && !isQuestionReplyEntry(e));
   if (toPause.length > 0) {
     events.push({
       type: "queue.paused",
@@ -642,7 +868,9 @@ export function recover(ctx: DecideContext): EventDraft[] {
         payload: { threadId, entryIds: uncertain.map((e) => e.id), pausedAt: now, reason: "steer_uncertain" },
       });
     }
-    const toPause = queue.filter((e) => e.pausedAt === null && !e.steering).map((e) => e.id);
+    const toPause = queue
+      .filter((e) => e.pausedAt === null && !e.steering && !isQuestionReplyEntry(e))
+      .map((e) => e.id);
     if (toPause.length > 0) {
       events.push({
         type: "queue.paused",
@@ -802,7 +1030,7 @@ export function adopt(command: Of<"turn.adopt">, ctx: DecideContext): EventDraft
   const thread = requireThread(readModel, command.threadId);
   const entries = command.messageIds
     .map((id) => readModel.queueEntry(id))
-    .filter((e): e is QueueEntry => e !== undefined && e.threadId === thread.id);
+    .filter((e): e is QueueEntry => e !== undefined && e.threadId === thread.id && !isQuestionReplyEntry(e));
   if (entries.length === 0) return [];
   const active = readModel.activeTurn(thread.id);
   const events: EventDraft[] = [];
@@ -839,6 +1067,19 @@ export function markSteered(command: Of<"turn.markSteered">, ctx: DecideContext)
   const turn = requireTurn(readModel, command.threadId, command.turnId);
   const entry = readModel.queueEntry(command.messageId);
   if (!entry || entry.threadId !== turn.threadId) return [];
+  if (isQuestionReplyEntry(entry)) {
+    if (!entry.steering) return [];
+    const sourceItem = readModel.item(entry.questionReply!.sourceItemId);
+    if (
+      !sourceItem ||
+      sourceItem.threadId !== turn.threadId ||
+      sourceItem.turnId !== turn.id ||
+      sourceItem.kind !== "assistant_message" ||
+      !sourceItem.questions?.length
+    ) {
+      return [];
+    }
+  }
   const events: EventDraft[] = [steered(entry, turn.id, takeOrdinal(ctx, turn.threadId), now)];
   // Confirmed after its turn ended: the queue waited for this answer (see `busy`) and can go on now.
   const thread = readModel.thread(turn.threadId);
@@ -880,6 +1121,25 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
   const entry = readModel.queueEntry(command.messageId);
   if (!entry || entry.threadId !== command.threadId || !entry.steering) return [];
   const queue = readModel.queue(entry.threadId);
+  if (isQuestionReplyEntry(entry)) {
+    const events: EventDraft[] = [
+      {
+        type: "queue.removed",
+        payload: { threadId: entry.threadId, entryId: entry.id, reason: "steer_rejected" },
+      },
+    ];
+    const thread = readModel.thread(entry.threadId);
+    if (thread && thread.archivedAt === null) {
+      events.push(
+        ...startNext(
+          ctx,
+          thread,
+          queue.filter((e) => e.id !== entry.id),
+        ),
+      );
+    }
+    return events;
+  }
   const position = Math.min(...queue.map((e) => e.position)) - 1;
   const events: EventDraft[] = [
     { type: "queue.steerFailed", payload: { threadId: entry.threadId, entryId: entry.id, position } },
@@ -929,7 +1189,7 @@ export function markSteerFailed(command: Of<"queue.markSteerFailed">, ctx: Decid
 export function pauseQueueForArchive(readModel: ReadModel, threadId: string, now: number): EventDraft[] {
   const toPause = readModel
     .queue(threadId)
-    .filter((e) => e.pausedAt === null && !e.steering)
+    .filter((e) => e.pausedAt === null && !e.steering && !isQuestionReplyEntry(e))
     .map((e) => e.id);
   if (toPause.length === 0) return [];
   return [
@@ -951,6 +1211,7 @@ export function pauseQueueForPermissionChange(ctx: DecideContext, nextThread: Th
     (e) =>
       e.pausedAt === null &&
       !e.steering &&
+      !isQuestionReplyEntry(e) &&
       e.expectedPermissionMode != null &&
       e.expectedPermissionMode !== nextThread.permissionMode,
   );
@@ -1180,9 +1441,9 @@ export function markRequestDelivery(command: Of<"request.markDelivery">, { readM
 
 // ---------- helpers ----------
 
-/** First queued entry that may start a turn: not paused, not being steered, not already preparing. */
-function firstRunnable(queue: readonly QueueEntry[]): QueueEntry | undefined {
-  return queue.find((e) => e.pausedAt === null && !e.steering && !e.preparing);
+/** First queued entry that may start a turn: not paused, not being steered, not already preparing, not a targeted question reply. */
+export function firstRunnable(queue: readonly QueueEntry[]): QueueEntry | undefined {
+  return queue.find((e) => e.pausedAt === null && !e.steering && !e.preparing && !isQuestionReplyEntry(e));
 }
 
 /**
@@ -1208,31 +1469,27 @@ function selectNextTurn(
   thread: Thread,
   queue: readonly QueueEntry[],
   ending?: string,
-): { events: EventDraft[]; next: QueueEntry | undefined } {
+): { events: EventDraft[]; next: QueueEntry | undefined; delegated?: Task | null } {
   if (busy(ctx, thread.id, queue, ending)) return { events: [], next: undefined };
   const events: EventDraft[] = [];
   let rest = queue;
   for (;;) {
     const next = firstRunnable(rest);
     if (!next) return { events, next: undefined };
-    // A wake-up checked again before it goes: its task moved on (a follow-up, cancelled) meanwhile.
-    if (next.origin === "system" && staleWake(ctx, next)) {
+    let delegated = queuedTask(ctx, next);
+    if (delegated === "stale") {
       events.push(queueRemoved(ctx, next));
       rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
-    // A follow-up of an older generation: a newer one (or a cancel) replaced it.
-    if (next.origin === "agent" && next.taskId && taskNow(ctx, next.taskId)?.generation !== next.generation) {
-      events.push(queueRemoved(ctx, next));
-      rest = rest.filter((e) => e.id !== next.id);
-      continue;
-    }
-    // A follow-up whose child was loosened since it was allowed waits for the user's approval instead.
-    const held = followupNeedsApproval(ctx, next);
-    if (held) {
-      events.push(...held);
-      rest = rest.filter((e) => e.id !== next.id);
-      continue;
+    if (delegated && next.origin === "agent") {
+      const decision = authorizeFollowup(ctx, next, delegated, thread);
+      if (Array.isArray(decision)) {
+        events.push(...decision);
+        rest = rest.filter((e) => e.id !== next.id);
+        continue;
+      }
+      delegated = decision;
     }
     // A queued message constrained to a prior permission mode pauses instead of escalating silently (R1-4).
     if (next.expectedPermissionMode != null && next.expectedPermissionMode !== thread.permissionMode) {
@@ -1243,7 +1500,7 @@ function selectNextTurn(
       rest = rest.filter((e) => e.id !== next.id);
       continue;
     }
-    return { events, next };
+    return { events, next, delegated };
   }
 }
 
@@ -1257,38 +1514,36 @@ export function startNext(
   queue: readonly QueueEntry[],
   ending?: string,
 ): EventDraft[] {
-  const { events, next } = selectNextTurn(ctx, thread, queue, ending);
+  const { events, next, delegated } = selectNextTurn(ctx, thread, queue, ending);
   if (!next) return events;
   if (needsSkillPreparation(next)) {
     return [...events, ...requestPrepare(ctx, thread, next)];
   }
-  return [...events, ...requestTurn(ctx, thread, next, "user")];
+  return [...events, ...requestTurn(ctx, thread, { ...next, delegated }, "user")];
 }
 
 /**
- * An automatic wake-up whose task moved on: a follow-up or a cancel bumped its generation. A message from Suco with no
- * task or generation (a child's report, an old "sync to parent") always goes.
+ * Resolve the turn's owner once, before dequeue. A nested result resumes only the generation
+ * that asked for it. An obsolete result must never start an unrestricted conversation turn.
  */
-function staleWake(ctx: DecideContext, entry: QueueEntry): boolean {
-  if (!entry.taskId || entry.generation === null) return false;
-  return taskNow(ctx, entry.taskId)?.generation !== entry.generation;
+function queuedTask(ctx: DecideContext, entry: QueueEntry): Task | null | "stale" {
+  if (!entry.taskId || entry.origin === "user") return null;
+  if (entry.origin === "system" && entry.generation === null) return null; // Direct reports to a parent.
+  const source = taskNow(ctx, entry.taskId);
+  if (!source || source.generation !== entry.generation) return "stale";
+  let owner = source;
+  if (entry.origin === "system") {
+    if (!source.outerTaskId) return null;
+    const outer = runningOuter(ctx, source);
+    if (!outer) return "stale";
+    owner = outer;
+  }
+  return owner.status === "running" && owner.childThreadId === entry.threadId ? owner : "stale";
 }
 
 /** The same model, whatever its effort or speed: one provider conversation of a thread's guests per model. */
 function sameSpeaker(a: Pick<ModelSelection, "provider" | "model">, b: Pick<ModelSelection, "provider" | "model">) {
   return a.provider === b.provider && a.model === b.model;
-}
-
-/** Execution-relevant model settings equality (ignores UI-only `effortInherited` and treats `cyber: null`/`undefined` alike). */
-function sameEffectiveModel(a: ModelSelection, b: ModelSelection): boolean {
-  return (
-    a.provider === b.provider &&
-    a.model === b.model &&
-    a.effort === b.effort &&
-    a.speed === b.speed &&
-    a.ultracode === b.ultracode &&
-    (a.cyber ?? null) === (b.cyber ?? null)
-  );
 }
 
 /**
@@ -1369,13 +1624,16 @@ function validateUiActionSubmission(
 
 /** A message that starts a turn: the user's, or one carrying a delegated task (`agent`) or a wake-up (`system`). */
 export interface TurnMessage {
+  codexRetry?: Extract<Item, { kind: "user_message" }>["codexRetry"];
   id: string;
   text: string;
   resources: ResourceRef[];
   origin?: MessageOrigin;
   taskId?: string | null;
-  generation?: number | null;
+  /** The work this turn resumes. On a wake-up taskId identifies the reporting child instead. */
+  delegated?: Task | null | undefined;
   references?: readonly string[];
+  session?: QueueEntry["session"];
   skills?: readonly MessageSkillMention[];
   /** Another model speaks in the turn (its `guest`); the turn then runs on `guest.model`. */
   guest?: GuestTurn | null;
@@ -1397,27 +1655,8 @@ export function requestTurn(
   const { now } = ctx;
   const origin = message.origin ?? "user";
   const guest = message.guest ?? null;
-  // The task the turn works on: the one an agent message carries; for an automatic wake-up, the task this thread
-  // was working on when it delegated the one that reported, if that is still the current generation, so finishing
-  // this turn settles it and wakes the next one up.
-  let task: { taskId: string; generation: number } | null = null;
-  if (origin === "agent" && message.taskId && message.generation) {
-    task = { taskId: message.taskId, generation: message.generation };
-  } else if (origin === "system" && message.taskId && message.generation) {
-    const reported = taskNow(ctx, message.taskId);
-    const outer = reported?.outerTaskId ? taskNow(ctx, reported.outerTaskId) : undefined;
-    if (
-      outer &&
-      outer.childThreadId === thread.id &&
-      outer.status === "running" &&
-      outer.generation === reported?.outerGeneration
-    ) {
-      task = { taskId: outer.id, generation: outer.generation };
-    }
-  }
-  // A follow-up override stays with its generation, even while queued or waking from a nested task.
-  const delegated = task && taskNow(ctx, task.taskId);
-  if (delegated?.followupModel && delegated.generation === task?.generation) model = delegated.followupModel;
+  const task = message.delegated;
+  if (task?.followupModel) model = task.followupModel;
   queueTaken(ctx, message.id);
   const turn: Turn = {
     workspaceId: thread.workspaceId,
@@ -1432,7 +1671,7 @@ export function requestTurn(
     undoneAt: null,
     handoff: null,
     checklist: null,
-    taskId: task?.taskId ?? null,
+    taskId: task?.id ?? null,
     generation: task?.generation ?? null,
     guest,
     ...(message.expectedPermissionMode ? { expectedPermissionMode: message.expectedPermissionMode } : {}),
@@ -1456,13 +1695,24 @@ export function requestTurn(
     resources: message.resources,
     origin,
     taskId: message.taskId ?? null,
+    ...(task ? { delegationGrant: task.permissionMode } : {}),
     references: [...(message.references ?? [])],
+    ...(message.session ? { session: message.session } : {}),
     ...(message.skills !== undefined ? { skills: [...message.skills] } : {}),
     ...(guest ? { guest } : {}),
+    // A retry needs the original permission even for ordinary sends without a strict
+    // precondition. The initial delivery can still adopt a tightened permission.
+    ...(model.provider === "codex" &&
+    requestedBy === "user" &&
+    thread.origin !== "side" &&
+    !message.expectedPermissionMode
+      ? { codexRetryPermission: thread.permissionMode }
+      : {}),
+    ...(message.codexRetry ? { codexRetry: message.codexRetry } : {}),
     ...(message.uiAction !== undefined ? { uiAction: message.uiAction } : {}),
   };
   const events: EventDraft[] = [{ type: "turn.requested", payload: { turn, message: item } }];
-  if (task) events.push(...markTaskStarted(ctx, task.taskId, task.generation));
+  if (task) events.push(...markTaskStarted(ctx, task));
   return events;
 }
 
@@ -1480,10 +1730,12 @@ function steered(entry: QueueEntry, turnId: string, ordinal: number, now: number
     origin: entry.origin,
     taskId: entry.taskId,
     references: entry.references,
+    ...(entry.session ? { session: entry.session } : {}),
     ...(entry.skills !== undefined ? { skills: entry.skills } : {}),
     steered: true,
     ...(entry.guest ? { guest: entry.guest } : {}),
     ...(entry.uiAction !== undefined ? { uiAction: entry.uiAction } : {}),
+    ...(entry.questionReply !== undefined ? { questionReply: entry.questionReply } : {}),
   };
   return { type: "turn.steered", payload: { threadId: entry.threadId, turnId, message } };
 }
@@ -1549,16 +1801,15 @@ function requireTurn(readModel: ReadModel, threadId: string, turnId: string): Tu
   return turn;
 }
 
-/** A queued message the user wrote and may still change: on a live thread, and not being sent now. */
-function requireUserQueued(readModel: ReadModel, threadId: string, messageId: string): QueueEntry {
+/** Editing and removal both require a live thread and a message not being sent yet. */
+function requireQueued(readModel: ReadModel, threadId: string, messageId: string) {
   const thread = requireLiveThread(readModel, threadId);
   const entry = readModel.queueEntry(messageId);
   if (!entry || entry.threadId !== thread.id) {
     throw new CommandRejected("message_not_found", `no queued message ${messageId} in ${thread.id}`);
   }
   if (entry.steering) throw new CommandRejected("message_steering", `message ${messageId} is being sent now`);
-  requireUserEntry(entry);
-  return entry;
+  return { thread, entry };
 }
 
 /**

@@ -36,6 +36,7 @@ interface ExportStrings {
   createdLine: (stamp: string) => string;
   parentSessionLine: (title: string) => string;
   parentAgent: string;
+  sessionAgent: (name: string) => string;
   userSelf: string;
   headingWithTime: (who: string, stamp: string) => string;
   attachmentLine: (name: string, version: string | undefined) => string;
@@ -74,6 +75,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     createdLine: (stamp) => `- 创建：${stamp}`,
     parentSessionLine: (title) => `- 父会话：${title}`,
     parentAgent: "父会话的 Agent",
+    sessionAgent: (name) => `会话「${name}」的 Agent`,
     userSelf: "你",
     headingWithTime: (who, stamp) => `## ${who}（${stamp}）`,
     attachmentLine: (name, version) => `- 附件：${name} @${version}`,
@@ -125,6 +127,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     createdLine: (stamp) => `- Created: ${stamp}`,
     parentSessionLine: (title) => `- Parent session: ${title}`,
     parentAgent: "Parent Session Agent",
+    sessionAgent: (name) => `Agent from Session “${name}”`,
     userSelf: "You",
     headingWithTime: (who, stamp) => `## ${who} (${stamp})`,
     attachmentLine: (name, version) => `- Attachment: ${name} @${version}`,
@@ -237,13 +240,16 @@ export function renderConversation(r: ConversationRecord): string {
       case "user_message": {
         // The thread's own agent handing another model the floor (`invite_reply`): named by its model.
         const inviter = item.guest?.invitedBy === "agent" ? item.guest.inviter : null;
-        const who = inviter
-          ? `${providerName(inviter.provider, r.providerNames)} ${inviter.model}`
-          : item.origin === "agent"
-            ? s.parentAgent
-            : item.origin === "system"
-              ? "Suco"
-              : s.userSelf;
+        const who =
+          item.session?.kind === "incoming"
+            ? s.sessionAgent(item.session.fromTitle || s.untitledSession)
+            : inviter
+              ? `${providerName(inviter.provider, r.providerNames)} ${inviter.model}`
+              : item.origin === "agent"
+                ? s.parentAgent
+                : item.origin === "system"
+                  ? "Suco"
+                  : s.userSelf;
         const files = item.resources.map((a) => s.attachmentLine(resourceName(a), resourceVersion(a))).join("\n");
         entries.push({
           ordinal: item.ordinal,

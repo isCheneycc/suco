@@ -1074,6 +1074,22 @@ test("resolveLocal checks every member of the exact old revision and clear remov
   assert.ok(!existsSync(root));
 });
 
+test("only the local bootstrap desktop can import a pinned message attachment by path", async (t) => {
+  const { admin, host, secret, now, pair } = await setup(t);
+  const client = await desktop(host, await openSession(host.port, secret, now()));
+  const remote = await desktop(host, (await pair(["admin", "write", "read"])).sessionToken, false);
+  assert.equal((await dispatch(admin, create)).type, "response");
+  const input = await host.resources.save("image.png", "image/png", png);
+  host.resources.commit(input, "host", "");
+  assert.equal((await dispatch(admin, { ...send, resources: [input] })).type, "response");
+  const path = host.resources.pathOf(input);
+  assert.equal((await remote.request("resources.import", { path })).type, "responseError");
+  assert.equal((await admin.request("resources.import", { path })).type, "responseError");
+  const reused = await client.request("resources.import", { path });
+  assert.equal(reused.type, "response");
+  assert.deepEqual(reused.result, input);
+});
+
 test("resolveLocal requires a live read grant and local bootstrap even when a paired peer claims desktop", async (t) => {
   const { admin, host, secret, now, pair } = await setup(t);
   const input = await host.resources.save("note", "", Buffer.from("note"));
@@ -1197,7 +1213,7 @@ test("only a local bootstrap desktop may configure the Antigravity executable", 
   );
 });
 
-test("refresh reloads PATH, a manual path is exclusive and cannot be updated, and switching to system restores detection", async (t) => {
+test("refresh reloads PATH, an external update targets only the chosen path, and switching to system restores detection", async (t) => {
   const dir = makeTempDir("suco-agy-refresh-");
   const secret = newSecret();
   let path = "";
@@ -1213,9 +1229,11 @@ test("refresh reloads PATH, a manual path is exclusive and cannot be updated, an
       reads++;
       return path;
     },
-    adapters: (processes, get) => [
-      new AntigravityAdapter({ processes, log: () => {}, path: get, clientVersion: "test" }),
-    ],
+    adapters: (processes, get) => {
+      const adapter = new AntigravityAdapter({ processes, log: () => {}, path: get, clientVersion: "test" });
+      adapter.runtime.distribution = null;
+      return [adapter];
+    },
   });
   t.after(async () => {
     await host.close();
@@ -1237,7 +1255,8 @@ test("refresh reloads PATH, a manual path is exclusive and cannot be updated, an
       file,
       `#!/bin/sh
 case "$*" in
-  --version) echo '1.5.32';;
+  --version) if [ -f "$0.updated" ]; then echo '1.6.0'; else echo '1.5.32'; fi;;
+  update) echo updated > "$0.updated";;
   'acp --help') echo 'Usage: agy acp [flags]';;
   'login --status') echo 'Not signed in.';;
   login) echo 'private output'; echo login > "$0.called";;
@@ -1279,7 +1298,22 @@ esac
   assert.ok(existsSync(manual + ".called"));
   assert.ok(!existsSync(systemCli + ".called"));
   assert.equal((await host.providers.adapter(provider)?.probeVersion?.())?.state, "ok");
-  const denied = await client.request("providers.updateRuntime", { provider, requestId: randomUUID() });
+  assert.equal(selected.runtime?.externalUpdate?.mode, "checkAndUpdate");
+  const stale = await client.request("providers.updateRuntime", { provider, requestId: randomUUID() });
+  assert.equal(stale.type === "responseError" && stale.error.reason, "provider_install_changed");
+  const updated = await client.request("providers.updateRuntime", {
+    provider,
+    requestId: randomUUID(),
+    targetId: selected.runtime.externalUpdate.targetId,
+  });
+  assert.ok(updated.type === "response");
+  const result = RpcMethods["providers.updateRuntime"].result.parse(updated.result);
+  assert.equal(result.outcome, "success");
+  assert.equal(result.previousVersion, "1.5.32");
+  assert.equal(result.currentVersion, "1.6.0");
+  assert.equal(result.snapshot.runtime?.source, "custom");
+  assert.ok(!existsSync(systemCli + ".updated"));
+  const denied = await client.request("providers.rollbackRuntime", { provider, requestId: randomUUID() });
   assert.equal(denied.type === "responseError" && denied.error.reason, "provider_update_unavailable");
   const invalid = await dispatch(client, {
     type: "settings.update",
@@ -1366,4 +1400,12 @@ test("desktop installs a provider in isolation, updates, rolls back, and switche
   const restored = await host.providers.refresh(provider);
   assert.equal(restored.status.state, "not_installed");
   assert.equal(restored.runtime?.managedVersion, "1.6.0");
+});
+
+test("paired devices cannot inspect or stop desktop listeners even with exec scope", async (t) => {
+  const { admin, device } = await setup(t);
+  assert.equal((await dispatch(admin, create)).type, "response");
+  const { socket } = await device(["read", "exec"]);
+  forbidden(await socket.request("localServices.list", { threadId: "t" }));
+  forbidden(await socket.request("localServices.stop", { threadId: "t", serviceId: "id" }));
 });

@@ -106,6 +106,14 @@ export class CodexAppServer {
     return server;
   }
 
+  get processes(): ProcessSupervisor {
+    return this.#processes;
+  }
+
+  get pid(): number {
+    return this.#process.pid;
+  }
+
   get alive(): boolean {
     return !this.#exited;
   }
@@ -119,7 +127,12 @@ export class CodexAppServer {
     this.#onRpcChange?.(this.inFlightCount);
   }
 
-  request<T = unknown>(method: string, params: unknown, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  request<T = unknown>(
+    method: string,
+    params: unknown,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    onRequestId?: (id: number) => void,
+  ): Promise<T> {
     if (this.#exited) return Promise.reject(new Error(`codex app-server is not running (${method})`));
     const id = this.#nextId++;
     return new Promise<T>((resolve, reject) => {
@@ -131,6 +144,7 @@ export class CodexAppServer {
       this.#pending.set(id, { method, resolve: resolve as (v: unknown) => void, reject, timer });
       this.#notifyRpcChange();
       this.#send({ id, method, params });
+      onRequestId?.(id);
     });
   }
 

@@ -266,6 +266,34 @@ test("markdown export supports zh-CN, en, and default fallback while preserving 
     }),
   ];
 
+  const incoming = renderConversation({
+    thread: baseThread,
+    project,
+    parent: parentThread,
+    turns: [turn],
+    tasks: [],
+    requests: [],
+    locale: "en",
+    items: [
+      {
+        id: "incoming",
+        turnId: turn.id,
+        threadId: baseThread.id,
+        ordinal: 1,
+        createdAt: at,
+        updatedAt: at,
+        kind: "user_message",
+        origin: "agent",
+        text: "Review this",
+        references: [],
+        resources: [],
+        taskId: null,
+        session: { kind: "incoming", fromId: "b", fromTurnId: "turn-b", fromTitle: "Design" },
+      },
+    ],
+  });
+  assert.match(incoming, /Agent from Session “Design”/);
+  assert.doesNotMatch(incoming, /Parent Session Agent/);
   // English export translates structural headings/labels and Host fallback questions, never user content.
   assert.equal(fileName(baseThread, "en"), "New Session-t-untitled.md");
   assert.equal(fileName(customNamedChineseThread, "en"), "新对话-t-named.md");

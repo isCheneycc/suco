@@ -4,9 +4,10 @@ import {
   ArtifactRevision,
   Manifest,
   type ArtifactPublication,
-  type ArtifactRef,
+  ArtifactRef,
   type ManifestEntry,
   type RpcParams,
+  type RpcResult,
 } from "@suco/protocol";
 import type { Database } from "../storage/db.ts";
 import { CommandRejected } from "../orchestration/types.ts";
@@ -153,6 +154,46 @@ export class ResourceCatalog {
       )
       .all(thread, this.environmentId)
       .map((r) => Artifact.parse(r));
+  }
+  /** Pins track live turns and deliveries independently of conversation pagination.
+   * A borrowed artifact exposes only the revisions actually delivered to this thread. */
+  outputs(threadId: string): RpcResult<"artifacts.outputs"> {
+    const rows = this.db
+      .prepare(`
+      SELECT p.ref_json, r.created_at, p.owner_kind,
+        CASE WHEN p.owner_kind='turn_origin' THEN (
+          SELECT json_group_array(v.id ORDER BY v.rowid)
+          FROM artifact_revisions v WHERE v.artifact_id=r.artifact_id AND v.environment_id=r.environment_id
+        ) END AS history
+      FROM resource_pins p
+      JOIN artifact_revisions r ON r.id=json_extract(p.ref_json,'$.revisionId')
+        AND r.environment_id=p.environment_id AND r.artifact_id=p.artifact_id
+      LEFT JOIN items i ON p.owner_kind='item' AND i.id=p.owner_id AND i.thread_id=p.thread_id
+      WHERE p.environment_id=? AND p.thread_id=?
+        AND (p.owner_kind IN ('turn_origin','task') OR i.kind='assistant_message')
+        AND r.author_kind!='system'
+        -- Older captures predate the system author. A tool-only image isn't a delivery.
+        AND NOT (json_extract(p.ref_json,'$.artifactKind')='image' AND i.kind IS NOT 'assistant_message'
+          AND EXISTS (SELECT 1 FROM resource_pins q JOIN items tool ON tool.id=q.owner_id
+            WHERE q.artifact_id=p.artifact_id AND q.owner_kind='item' AND tool.kind='tool_call'))
+      ORDER BY r.created_at DESC, r.rowid DESC, p.owner_kind='turn_origin' DESC
+    `)
+      .iterate(this.environmentId, threadId);
+    const outputs = new Map<string, RpcResult<"artifacts.outputs">[number]>();
+    for (const row of rows) {
+      const ref = ArtifactRef.parse(JSON.parse(String(row.ref_json)));
+      const current = outputs.get(ref.artifactId);
+      if (!current) {
+        outputs.set(ref.artifactId, {
+          ref,
+          updatedAt: Number(row.created_at),
+          revisionIds: row.history ? JSON.parse(String(row.history)) : [ref.revisionId],
+        });
+      } else if (!current.revisionIds.includes(ref.revisionId)) {
+        current.revisionIds.unshift(ref.revisionId);
+      }
+    }
+    return [...outputs.values()];
   }
   pinnedRevisionIds(threadId: string, artifactId: string): string[] {
     const rows = this.db

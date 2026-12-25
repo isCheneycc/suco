@@ -124,6 +124,8 @@ describe("threads.search", () => {
       references: ["b"],
     });
     s.user("a", `参考 ${threadReference("b")} 的结论`, { references: ["b"] });
+    s.user("a", `读「设计」${threadReference("b")}的讨论`, { session: { kind: "links", ownerId: "a", ids: ["b"] } });
+    assert.equal(searchMessages(s.db, "设计").hits[0]?.snippet, "读「设计」的讨论");
     // Suco's own note (a finished task) and an agent's note to a model it invited are not shown as messages.
     s.user("a", "suco-model 任务完成通知", { origin: "system" });
     s.user("a", "邀请说明 suco-model", {

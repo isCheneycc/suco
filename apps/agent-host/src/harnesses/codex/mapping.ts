@@ -3,6 +3,7 @@ import {
   CHECKLIST_STEP_TITLE_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
   isWellFormedText,
+  MessageQuestions,
   RuntimeRequest,
   type AssistantMessagePhase,
   type ChecklistStep,
@@ -10,6 +11,7 @@ import {
   type CommandAction,
   type GoalStatus,
   type McpServer,
+  type MessageQuestion,
   type TokenUsage,
   type ToolCall,
   type ToolStatus,
@@ -183,6 +185,42 @@ export function agentMessagePhaseOf(raw: unknown): AssistantMessagePhase | undef
   return undefined;
 }
 
+/**
+ * Validates Codex 0.180+ async `agentMessage.questions` into neutral `MessageQuestion[]`.
+ * Only normalizes Codex-native wire differences (`delivery === "async"`, rejecting `isSecret`,
+ * rejecting explicit empty `options: []` while mapping `null`/`undefined` to `[]`) and delegates
+ * all structural/length/Unicode/byte-budget constraints to `MessageQuestions.safeParse`.
+ */
+export function parseCodexMessageQuestions(
+  item: Obj,
+  log?: (...parts: unknown[]) => void,
+  threadId?: string,
+): MessageQuestion[] | undefined {
+  if (item.questions === undefined || item.questions === null) return undefined;
+  const drop = (reason: string): undefined => {
+    log?.(`codex thread ${threadId ?? "?"}: dropping agentMessage.questions (${reason})`);
+    return undefined;
+  };
+  if (item.delivery !== "async") return drop(`delivery is "${String(item.delivery)}", expected "async"`);
+  if (!Array.isArray(item.questions)) return drop("questions must be an array");
+  const normalized: unknown[] = [];
+  for (const rawQ of item.questions) {
+    if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) return drop("question entry is not an object");
+    const q = rawQ as Obj;
+    if (q.isSecret === true) return drop("secret questions are not supported on message questions");
+    if (Array.isArray(q.options) && q.options.length === 0) {
+      return drop("question options must be null or a non-empty array");
+    }
+    normalized.push({
+      title: q.title,
+      options: q.options === undefined || q.options === null ? [] : q.options,
+    });
+  }
+  const parsed = MessageQuestions.safeParse(normalized);
+  if (!parsed.success) return drop(parsed.error.message);
+  return parsed.data;
+}
+
 /** The tool call an item stands for, or `null` for items that are not tools (messages, reasoning…). */
 export function toolOf(item: Obj): ToolCall | null {
   switch (item.type) {
@@ -345,7 +383,9 @@ export class CodexThreadMapper {
   #pendingInputIds: string[] = [];
   #userMessagesInTurn = 0;
   #steeredInputIds: string[] = [];
-  readonly #openTools = new Map<string, { tool: ToolCall; output: string }>();
+  /** Targeted message-question replies awaiting exact `(clientId, turnId)` confirmation (never confirmed by FIFO). */
+  readonly #targetedSteers = new Map<string, string>();
+  readonly #openTools = new Map<string, { tool: ToolCall; output: string; terminalStart: boolean }>();
   /** fileChange items by id: their approval request carries only the item id. */
   readonly #fileChanges = new Map<string, ToolCall>();
   readonly #mcp = new Map<string, McpServer>();
@@ -402,6 +442,16 @@ export class CodexThreadMapper {
     this.#steeredInputIds = this.#steeredInputIds.filter((id) => id !== inputId);
   }
 
+  /** Registers a targeted reply that may only confirm via exact `userMessage.clientId` on `expectedTurnId`. */
+  expectTargetedSteer(inputId: string, expectedTurnId: string): void {
+    this.#targetedSteers.set(inputId, expectedTurnId);
+  }
+
+  /** Removes a targeted reply expectation when `turn/steer` fails or is rejected. */
+  cancelTargetedSteer(inputId: string): void {
+    this.#targetedSteers.delete(inputId);
+  }
+
   /** Normalizes one notification addressed to this thread. */
   map(n: Notification): HarnessEvent[] {
     const p = n.params;
@@ -448,6 +498,7 @@ export class CodexThreadMapper {
         if (!turnId) return [];
         this.#turnId = turnId;
         this.#userMessagesInTurn = 0;
+        this.#targetedSteers.clear();
         this.#usage = null;
         const inputIds = this.#pendingInputIds;
         this.#pendingInputIds = [];
@@ -650,11 +701,33 @@ export class CodexThreadMapper {
     const itemId = str(item.id);
     if (!itemId) return [];
     if (item.type === "userMessage") {
+      const clientId = str(item.clientId);
+      const eventTurnId = turnId ?? this.#turnId ?? "";
+      if (clientId && clientId.length > 0) {
+        const expectedTurnId = this.#targetedSteers.get(clientId);
+        if (expectedTurnId !== undefined) {
+          if (this.#turnId !== null && turnId === expectedTurnId && this.#turnId === expectedTurnId) {
+            this.#targetedSteers.delete(clientId);
+            return [{ type: "input.steered", turnId, inputId: clientId }];
+          }
+          return [];
+        }
+        const ordinaryIdx = this.#steeredInputIds.indexOf(clientId);
+        if (ordinaryIdx !== -1) {
+          this.#steeredInputIds.splice(ordinaryIdx, 1);
+          return [{ type: "input.steered", turnId: eventTurnId, inputId: clientId }];
+        }
+        // Unknown or mismatched clientId must never confirm targeted replies or shift ordinary steers.
+        return [];
+      }
+      // Missing clientId: never confirms targeted replies, and while any targeted reply is awaiting
+      // confirmation do not infer ordinary steer confirmations via FIFO either.
+      if (this.#targetedSteers.size > 0) return [];
       this.#userMessagesInTurn++;
       // The first userMessage is the turn's own input; later ones are steered inputs.
       if (this.#userMessagesInTurn > 1) {
         const inputId = this.#steeredInputIds.shift();
-        if (inputId) return [{ type: "input.steered", turnId: turnId ?? this.#turnId ?? "", inputId }];
+        if (inputId) return [{ type: "input.steered", turnId: eventTurnId, inputId }];
       }
       return [];
     }
@@ -666,7 +739,11 @@ export class CodexThreadMapper {
     const tool = toolOf(item);
     if (!tool) return [];
     if (tool.kind === "file_change") this.#fileChanges.set(itemId, tool);
-    this.#openTools.set(itemId, { tool, output: "" });
+    this.#openTools.set(itemId, {
+      tool,
+      output: "",
+      terminalStart: item.type === "commandExecution" && item.source === "unifiedExecStartup" && !!str(item.processId),
+    });
     return [{ type: "tool.started", turnId: turnId ?? this.#turnId ?? "", itemId, tool }];
   }
 
@@ -678,6 +755,10 @@ export class CodexThreadMapper {
       case "agentMessage": {
         const phase = agentMessagePhaseOf(item.phase) ?? this.#messagePhases.get(itemId);
         this.#messagePhases.delete(itemId);
+        const questions =
+          this.#turnId !== null && turnId === this.#turnId
+            ? parseCodexMessageQuestions(item, this.#log, this.threadId)
+            : undefined;
         return [
           {
             type: "message.completed",
@@ -685,6 +766,7 @@ export class CodexThreadMapper {
             itemId,
             text: str(item.text) ?? "",
             ...(phase ? { phase } : {}),
+            ...(questions ? { questions } : {}),
           },
         ];
       }
@@ -756,13 +838,14 @@ export class CodexThreadMapper {
 
   #turnCompleted(turn: Obj): HarnessEvent[] {
     const turnId = str(turn.id) ?? this.#turnId ?? "";
-    // An interrupted command never gets item/completed: close what is still open.
+    // A successful turn can hand a unified exec terminal back to the user. Its launch
+    // is complete even though Codex sends item/completed only when the process exits.
     const events: HarnessEvent[] = [...this.#openTools.entries()].map(([itemId, open]) => ({
       type: "tool.completed",
       turnId,
       itemId,
       tool: open.tool,
-      status: "interrupted",
+      status: turn.status === "completed" && open.terminalStart ? "completed" : "interrupted",
       output: open.output ? tail(open.output) : null,
     }));
     this.#openTools.clear();
@@ -774,6 +857,7 @@ export class CodexThreadMapper {
     events.push({ type: "turn.completed", turnId, status, error, usage: this.#usage });
     this.#turnId = null;
     this.#steeredInputIds = [];
+    this.#targetedSteers.clear();
     return events;
   }
 

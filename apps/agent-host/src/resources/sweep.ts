@@ -243,8 +243,12 @@ export function assertResourceEnvironment(db: Database, root: string, environmen
 }
 
 function readActiveReferences(db: Database): ResourceRef[] {
+  // A pending delegation has no child message or queue entry yet. Its selected single-file
+  // snapshots stay live until the same transaction hands them off or closes the request.
   return db
-    .prepare("SELECT ref_json ref FROM resource_pins WHERE owner_kind!='turn_origin'")
+    .prepare(`SELECT ref_json ref FROM resource_pins WHERE owner_kind!='turn_origin'
+      UNION ALL SELECT input.value FROM runtime_requests r, json_each(r.request, '$.inputResources') input
+      WHERE r.status='pending' AND r.turn_id IS NULL AND json_extract(r.request,'$.kind')='delegation_approval'`)
     .all()
     .map((row) => ResourceRef.parse(JSON.parse(String(row.ref))));
 }

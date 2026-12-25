@@ -1,7 +1,7 @@
 import { AssetResolutionPipeline } from "./assets.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, rmSync } from "node:fs";
-import { basename, extname, join } from "node:path";
+import { basename, extname, join, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   ATTACHMENT_MAX_BYTES,
@@ -229,9 +229,35 @@ export class ResourceStore extends ResourceCatalog {
     }
     return ref;
   }
-  async importFile(path: string, authorize?: () => void, actorId = "host") {
+  async importFile(path: string, authorize?: () => void, actorId = "host", authorizeReuse?: () => void) {
     this.#open();
     authorize?.();
+    // Only an exact materialized input still referenced by a message can be reattached.
+    // Keep the external-file guard below even if the path changes between checks.
+    if (authorizeReuse && existsSync(this.root)) {
+      const root = realpathSync.native(this.root);
+      const real = realpathSync.native(path);
+      if (inside(root, real)) {
+        authorizeReuse();
+        const [area, id, name, ...rest] = relative(root, real).split(sep);
+        const pin =
+          area === "inputs" && id && name && !rest.length
+            ? this.db
+                .prepare(
+                  "SELECT ref_json FROM resource_pins WHERE environment_id=? AND resource_key=json_array(?,'user_input',?) AND owner_kind='item' LIMIT 1",
+                )
+                .get(this.environmentId, this.environmentId, id)
+            : undefined;
+        if (!pin) invalid("cannot import managed or cleared resources");
+        const ref = UserInputRef.parse(JSON.parse(String(pin.ref_json)));
+        if (ref.inputId !== id || safeName(ref.name) !== name) invalid("cannot import managed or cleared resources");
+        this.read(ref);
+        readRegular(path, { digest: ref.blobDigest, size: ref.size, readOnly: true }, (actual) => {
+          if (actual !== real) invalid("managed attachment changed");
+        });
+        return ref;
+      }
+    }
     return this.save(
       basename(path),
       MIME_BY_EXTENSION[extname(path).toLowerCase()] ?? "",
@@ -631,7 +657,7 @@ export class ResourceStore extends ResourceCatalog {
   publish(
     params: Publication,
     identity: CommandIdentity,
-    kind: "user" | "agent" = "user",
+    kind: ArtifactRevision["authorKind"] = "user",
     authorize?: () => void,
   ): ArtifactRef {
     this.#open();
@@ -692,7 +718,7 @@ export class ResourceStore extends ResourceCatalog {
       manifestId: manifest.id,
       parentRevisionId: "expectedHeadRevisionId" in params ? params.expectedHeadRevisionId : null,
       authorKind: kind,
-      authorId: kind === "agent" ? "agent" : digestOf(identity.actorId),
+      authorId: kind === "user" ? digestOf(identity.actorId) : kind,
       sourceTurnId,
       createdAt: now,
     };
@@ -749,7 +775,7 @@ export class ResourceStore extends ResourceCatalog {
       kind: "image" as const,
       draft: { entryPath: path, entries: [{ path, mime, upload: this.stageArtifact(bytes, "agent") }] },
     };
-    return this.publish(params, this.#host.identity("agent", params), "agent");
+    return this.publish(params, this.#host.identity("agent", params), "system");
   }
   importImageSync(owner: Owner, path: string) {
     try {

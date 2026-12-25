@@ -1,18 +1,31 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  ActiveMessageQuestionGroup,
   CHECKLIST_EXPLANATION_MAX_LENGTH,
   CHECKLIST_STEP_TITLE_MAX_LENGTH,
   CHECKLIST_STEPS_MAX,
   Command,
   CommandEnvelope,
+  CommandRejectionCode,
+  CommandScopes,
   ComposerStash,
   cutText,
   decodeOrchestrationEvent,
   GROUP_NAME_MAX_LENGTH,
   isWellFormedText,
+  LiveSession,
+  MESSAGE_QUESTION_ANSWER_MAX_LENGTH,
+  MESSAGE_QUESTION_OPTION_MAX_LENGTH,
+  MESSAGE_QUESTION_OPTIONS_MAX,
+  MESSAGE_QUESTION_TITLE_MAX_LENGTH,
+  MESSAGE_QUESTIONS_MAX,
+  MessageQuestions,
   OrchestrationSnapshot,
+  PersistedAssistantMessageContent,
   PROTOCOL_VERSION,
+  QuestionReplyRef,
+  QueueEntry,
   RpcMethods,
   RuntimeAnswer,
   RuntimeRequest,
@@ -139,7 +152,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
 });
 
 test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 46);
+  assert.equal(PROTOCOL_VERSION, 49);
 
   const parsed = TurnChecklist.parse({
     steps: [
@@ -231,7 +244,7 @@ test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limit
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 46);
+  assert.equal(PROTOCOL_VERSION, 49);
 
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",
@@ -562,4 +575,207 @@ test("v42 composer stash schemas enforce document structure, byte cap, well-form
   });
   assert.equal(deleted?.type, "stash.deleted");
   assert.equal(deleted?.type === "stash.deleted" && deleted.payload.preserveResources, true);
+});
+
+test("v49 message questions, replyMessageQuestion strict schema, LiveSession.messageQuestions, and queue.removed reason", () => {
+  assert.equal(PROTOCOL_VERSION, 49);
+  assert.deepEqual(CommandScopes["thread.replyMessageQuestion"], ["write", "exec"]);
+  for (const code of [
+    "question_not_found",
+    "question_expired",
+    "question_already_answered",
+    "question_in_flight",
+    "question_reply_uncertain",
+  ] as const) {
+    assert.equal(CommandRejectionCode.parse(code), code);
+  }
+
+  // Neutral questions on assistant_message preserve verbatim text and default options to [].
+  const assistant = PersistedAssistantMessageContent.parse({
+    kind: "assistant_message",
+    text: "Which env?\n- Staging\n- Prod",
+    questions: [{ title: "Which env?", options: ["Staging", "Prod"] }, { title: "Any notes?" }],
+  });
+  assert.deepEqual(assistant.questions, [
+    { title: "Which env?", options: ["Staging", "Prod"] },
+    { title: "Any notes?", options: [] },
+  ]);
+
+  // MessageQuestions rejects empty, blank titles/options, oversized fields, lone surrogates, and >64 KiB payloads.
+  assert.equal(MessageQuestions.safeParse([]).success, false);
+  assert.equal(MessageQuestions.safeParse([{ title: "   " }]).success, false);
+  assert.equal(MessageQuestions.safeParse([{ title: "ok", options: ["  "] }]).success, false);
+  assert.equal(MessageQuestions.safeParse([{ title: "bad\uD800" }]).success, false);
+  assert.equal(
+    MessageQuestions.safeParse([{ title: "a".repeat(MESSAGE_QUESTION_TITLE_MAX_LENGTH + 1) }]).success,
+    false,
+  );
+  assert.equal(
+    MessageQuestions.safeParse([{ title: "ok", options: ["a".repeat(MESSAGE_QUESTION_OPTION_MAX_LENGTH + 1)] }])
+      .success,
+    false,
+  );
+  assert.equal(
+    MessageQuestions.safeParse(Array.from({ length: MESSAGE_QUESTIONS_MAX + 1 }, (_, i) => ({ title: `Q${i}` })))
+      .success,
+    false,
+  );
+  assert.equal(
+    MessageQuestions.safeParse([
+      { title: "ok", options: Array.from({ length: MESSAGE_QUESTION_OPTIONS_MAX + 1 }, (_, i) => `O${i}`) },
+    ]).success,
+    false,
+  );
+  assert.equal(
+    MessageQuestions.safeParse(Array.from({ length: MESSAGE_QUESTIONS_MAX }, () => ({ title: "你".repeat(2000) })))
+      .success,
+    false,
+  );
+
+  // Strict thread.replyMessageQuestion command validation.
+  const validReply = CommandEnvelope.parse({
+    commandId: "cmd-q1",
+    command: {
+      type: "thread.replyMessageQuestion",
+      threadId: "t1",
+      sourceItemId: "item-1",
+      messageId: "m-reply-1",
+      expectedPermissionMode: "ask",
+      answers: [
+        { questionIndex: 0, kind: "option", optionIndex: 1 },
+        { questionIndex: 1, kind: "text", text: "Ship after tests" },
+      ],
+    },
+  });
+  assert.equal(validReply.command.type, "thread.replyMessageQuestion");
+
+  const baseReply = {
+    type: "thread.replyMessageQuestion",
+    threadId: "t1",
+    sourceItemId: "item-1",
+    messageId: "m-reply-2",
+    expectedPermissionMode: "ask",
+    answers: [{ questionIndex: 0, kind: "option", optionIndex: 0 }],
+  };
+  for (const invalid of [
+    // Empty answers
+    { ...baseReply, answers: [] },
+    // Missing expectedPermissionMode
+    {
+      type: "thread.replyMessageQuestion",
+      threadId: "t1",
+      sourceItemId: "item-1",
+      messageId: "m1",
+      answers: baseReply.answers,
+    },
+    // Forged native delivery target or extra fields refused by strictObject
+    { ...baseReply, nativeTurnId: "n1" },
+    { ...baseReply, nativeItemId: "call_1" },
+    { ...baseReply, text: "forged" },
+    // Mutual exclusion between kind=option/optionIndex and kind=text/text
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "option", optionIndex: 0, text: "both" }] },
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "text", text: "hi", optionIndex: 0 }] },
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "option" }] },
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "text", text: "   " }] },
+    {
+      ...baseReply,
+      answers: [{ questionIndex: 0, kind: "text", text: "a".repeat(MESSAGE_QUESTION_ANSWER_MAX_LENGTH + 1) }],
+    },
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "text", text: "bad\uDC00" }] },
+    // Duplicate questionIndex in one submission
+    {
+      ...baseReply,
+      answers: [
+        { questionIndex: 0, kind: "option", optionIndex: 0 },
+        { questionIndex: 0, kind: "text", text: "dup" },
+      ],
+    },
+    // Out-of-range indices
+    { ...baseReply, answers: [{ questionIndex: -1, kind: "option", optionIndex: 0 }] },
+    { ...baseReply, answers: [{ questionIndex: MESSAGE_QUESTIONS_MAX, kind: "option", optionIndex: 0 }] },
+    { ...baseReply, answers: [{ questionIndex: 0, kind: "option", optionIndex: MESSAGE_QUESTION_OPTIONS_MAX }] },
+  ]) {
+    assert.equal(
+      CommandEnvelope.safeParse({ commandId: "cmd-bad", command: invalid }).success,
+      false,
+      `should reject ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  // QuestionReplyRef rejects duplicates and extra keys; attaches cleanly to QueueEntry.
+  assert.deepEqual(QuestionReplyRef.parse({ sourceItemId: "i1", questionIndices: [0, 2] }), {
+    sourceItemId: "i1",
+    questionIndices: [0, 2],
+  });
+  assert.equal(QuestionReplyRef.safeParse({ sourceItemId: "i1", questionIndices: [0, 0] }).success, false);
+  assert.equal(
+    QuestionReplyRef.safeParse({ sourceItemId: "i1", questionIndices: [0], nativeTurnId: "n1" }).success,
+    false,
+  );
+
+  const queuedReply = QueueEntry.parse({
+    id: "m-reply-1",
+    threadId: "t1",
+    text: "> Which env?\n\nProd",
+    resources: [],
+    position: 1,
+    steering: true,
+    pausedAt: null,
+    pauseReason: null,
+    questionReply: { sourceItemId: "item-1", questionIndices: [0] },
+    createdAt: 100,
+  });
+  assert.deepEqual(queuedReply.questionReply, { sourceItemId: "item-1", questionIndices: [0] });
+
+  // ActiveMessageQuestionGroup and LiveSession.messageQuestions
+  const activeGroup = ActiveMessageQuestionGroup.parse({
+    sourceItemId: "item-1",
+    turnId: "turn-1",
+    ordinal: 3,
+    questions: [{ title: "Which env?", options: ["Staging"] }],
+  });
+  assert.deepEqual(activeGroup.answeredIndices, []);
+  const liveSess = LiveSession.parse({
+    runtimeInstanceId: null,
+    threadId: "t1",
+    state: "open",
+    provider: "codex",
+    appliedPermissionMode: "ask",
+    mcpServers: null,
+    plugins: null,
+    suggestion: null,
+    messageQuestions: [activeGroup],
+  });
+  assert.equal(liveSess.messageQuestions?.length, 1);
+
+  // queue.removed supports optional reason: "steer_rejected" while keeping legacy events valid.
+  const removedLegacy = decodeOrchestrationEvent({
+    sequence: 10,
+    eventId: "e10",
+    occurredAt: 100,
+    commandId: "c10",
+    type: "queue.removed",
+    payload: { threadId: "t1", entryId: "m1" },
+  });
+  assert.equal(removedLegacy?.type, "queue.removed");
+  const removedRejected = decodeOrchestrationEvent({
+    sequence: 11,
+    eventId: "e11",
+    occurredAt: 101,
+    commandId: "c11",
+    type: "queue.removed",
+    payload: { threadId: "t1", entryId: "m2", reason: "steer_rejected" },
+  });
+  assert.equal(removedRejected?.type === "queue.removed" ? removedRejected.payload.reason : null, "steer_rejected");
+  assert.equal(
+    decodeOrchestrationEvent({
+      sequence: 12,
+      eventId: "e12",
+      occurredAt: 102,
+      commandId: "c12",
+      type: "queue.removed",
+      payload: { threadId: "t1", entryId: "m3", reason: "other" },
+    }),
+    null,
+  );
 });
