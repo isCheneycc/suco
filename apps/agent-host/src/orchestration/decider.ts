@@ -18,6 +18,7 @@ import * as files from "./fileDecider.ts";
 import * as rewind from "./rewindDecider.ts";
 import * as side from "./sideDecider.ts";
 import * as tasks from "./taskDecider.ts";
+import type { LegacyUiUndoLookup } from "./legacyUiUndo.ts";
 import type { ReadModel } from "./readModel.ts";
 import { CommandRejected, type EventDraft } from "./types.ts";
 
@@ -30,6 +31,8 @@ export interface DecideContext {
   now: number;
   /** Ids for entities the Host creates (turns). Recorded in the events, so replay never calls it. */
   newId: () => string;
+  /** Read-only check for Host-local in-memory undo evidence of recently withdrawn legacy UI queue entries. */
+  legacyUiUndo?: LegacyUiUndoLookup;
 }
 
 /**

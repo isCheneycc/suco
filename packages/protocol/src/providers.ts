@@ -39,9 +39,9 @@ export const ModelSelection = z.object({
   model: z.string().min(1).max(200),
   /** `null`: the model's default effort. */
   effort: Effort.nullable(),
-  /** `null`: standard speed. Otherwise a tier id the model reports (Claude `fast`; Codex `priority`, `ultrafast`). */
+  /** `null`: standard speed. Otherwise a tier id the model reports (Codex `priority`, `ultrafast`). */
   speed: z.string().min(1).max(64).nullable(),
-  /** Provider-specific extended mode; gated by `capabilities.ultracode`. */
+  /** Retired flag retained for stored selections and existing wire readers. New selections always use false. */
   ultracode: z.boolean().default(false),
   /** Optional provider cyber access program (absent / `null` / `"standard"` means standard). */
   cyber: z.string().min(1).max(64).nullable().optional(),
@@ -81,7 +81,7 @@ export const SpeedTier = z.object({
    */
   available: z.boolean().nullable(),
   disabledReason: z.string().nullable(),
-  /** Costs beyond the subscription (Claude fast mode draws on usage credits). */
+  /** Costs beyond the subscription. */
   extraBilling: z.boolean(),
 });
 export type SpeedTier = z.infer<typeof SpeedTier>;
@@ -97,8 +97,7 @@ export const ModelInfo = z.object({
   speeds: z.array(SpeedTier),
   isDefault: z.boolean(),
   /**
-   * The full model id an alias stands for when the provider says (Claude `default` and `opus` both resolve to
-   * `claude-opus-5-5`): the same model under several names. Absent or `null`: not said, the id is the model's own.
+   * The full model id of an alias, when reported by the provider. Otherwise use the model's own id.
    */
   resolvedModel: z.string().nullable().optional(),
   /** Optional cyber access programs advertised by the model (e.g. `["standard", "daybreakBlue", "daybreakRed"]`). */
@@ -212,6 +211,7 @@ export const ProviderCapabilities = z.object({
   planMode: z.boolean(),
   contextBreakdown: z.boolean(),
   promptSuggestions: z.boolean(),
+  /** Reserved for existing wire readers. All providers report false. */
   ultracode: z.boolean(),
   /** Provider supports clearing a persisted goal directly via RPC without sending a `/goal clear` message. */
   directGoalClear: z.boolean().default(false),
@@ -280,7 +280,7 @@ export type ProviderUpdateInfo = z.infer<typeof ProviderUpdateInfo>;
 export const ProviderSnapshot = z.object({
   provider: ProviderId,
   runtime: ProviderRuntimeSnapshot.optional(),
-  /** Human-readable provider name shown across the UI (e.g. `"Codex"`, `"Claude"`). */
+  /** Human-readable provider name shown across the UI (e.g. `"Codex"`, `"Antigravity"`). */
   displayName: z.string().default(""),
   /** Setup commands shown during onboarding; absent or `null` when not applicable. */
   setup: ProviderSetup.nullable().optional(),

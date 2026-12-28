@@ -1,3 +1,4 @@
+import type { SkillTarget } from "../skills/contract.ts";
 import { VisualDelivery } from "../harnesses/visualDelivery.ts";
 import { recordAssets } from "./recordAssets.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,6 +8,7 @@ import { dirname, resolve as resolvePath } from "node:path";
 import { fileKeys, fileVersion, resolveCheckout } from "../workspaces/checkoutIdentity.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
+  canSteerInto,
   type AssistantMessagePhase,
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   type ContentBlockEnvelope,
@@ -126,7 +128,7 @@ const OWN_RECORDS_HEADER =
 
 export type LiveMessage =
   | { type: "live.session"; session: LiveSession }
-  | { type: "live.delta"; delta: LiveDelta; isFirstDelta?: boolean }
+  | { type: "live.delta"; delta: LiveDelta }
   | { type: "live.mcpLogin"; result: McpLoginResult };
 
 export interface SessionManagerOptions {
@@ -178,7 +180,7 @@ const STOP_WAIT_GRACE_MS = 2000;
 const DEFAULT_STEER_SETTLE_MS = 10_000;
 /** Native turn ids of dropped sessions remembered per thread, so their late events are not misfiled. */
 const ABANDONED_TURNS_KEPT = 50;
-/** Tool input kept on an item (Claude's Write carries whole files; MCP calls can be large). */
+/** Tool input kept on an item (file writes and MCP calls can be large). */
 const TOOL_INPUT_LIMIT = 8 * 1024;
 const COMMAND_TEXT_LIMIT = 64 * 1024;
 /** A request's message or reason; an elicitation form's schema. */
@@ -201,9 +203,6 @@ export const FORCE_STOPPED = HOST_STOP_REASONS.forceStopped;
 export const PROVIDER_RESTARTED = HOST_STOP_REASONS.providerRestarted;
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/** Who speaks in a turn: a guest model, or (`null`) the thread's own. */
-const speaker = (guest: Turn["guest"]) => (guest ? `${guest.model.provider}/${guest.model.model}` : null);
 
 /**
  * What the provider gets as the turn's message: the user's words as written; a note the thread's agent left a guest
@@ -300,7 +299,7 @@ interface ThreadState {
   /** The turn whose end snapshot `held` is waiting on; `null` when not holding. */
   heldTurnId: string | null;
   /**
-   * A package that went inline with the turn's message (Claude), confirmed only once the provider shows it has the
+   * A package that went inline with the turn's message, confirmed only once the provider shows it has the
    * message (output for the turn); until then it stays pending, as if the Host stopped before it arrived.
    */
   handoffAwaiting: { turnId: string; confirm: () => void } | null;
@@ -379,7 +378,7 @@ interface ThreadState {
   sideContext: SummaryDue | null;
   /**
    * A side chat's fork of its main conversation: the open session is one (`open`), or one failed after it opened
-   * (`failed`: Claude's fork fails once the CLI runs), so the next session starts a new temporary conversation instead.
+   * (`failed`), so the next session starts a new temporary conversation instead.
    */
   sideFork: "open" | "failed" | null;
 }
@@ -672,6 +671,20 @@ export class SessionManager {
     return state?.provider === provider && state.guestModel === null ? state.runtime?.nativeThreadId : undefined;
   }
 
+  /** Use an existing binding only for its actual recipient. Previews never create a directory or session. */
+  skillTarget(workspace: { path: string; kind: string }, threadId?: string, nativeThreadId?: string): SkillTarget {
+    const state = threadId ? this.#threads.get(threadId) : undefined;
+    return {
+      cwd: workspace.path,
+      scratch: workspace.kind === "scratch",
+      nativeThreadId,
+      runtimeInstanceId:
+        nativeThreadId && state?.runtime?.nativeThreadId === nativeThreadId
+          ? (state.runtimeInstanceId ?? undefined)
+          : undefined,
+    };
+  }
+
   /** Re-verifies that a queued entry's device authorization grant is still valid before dequeueing. */
   verifyQueueGrant(threadId: string, entryId: string): void {
     this.#threads.get(threadId)?.queueGrants.get(entryId)?.();
@@ -717,61 +730,6 @@ export class SessionManager {
       return null;
     }
     return binding;
-  }
-
-  /**
-   * Ensures the target provider session is open inside the thread's serialized execution chain before queue skill
-   * preparation reads a live session overlay (e.g. Antigravity ACP `available_commands_update`), while enforcing
-   * the queued entry's device authorization grant and active `prepareId` across every async boundary.
-   */
-  async prepareCommandSession(
-    threadId: string,
-    selection: ModelSelection,
-    options: { guest: boolean; entryId: string; prepareId: string },
-  ): Promise<string | undefined> {
-    if (this.#stopped) throw new Error("the Host is shutting down");
-    const state = this.#state(threadId);
-    return new Promise((resolve, reject) => {
-      this.#enqueue(state, async () => {
-        try {
-          const verifyPrepare = (): void => {
-            if (this.#stopped || this.#threads.get(threadId) !== state) {
-              throw new Error("the session was closed while preparing");
-            }
-            const currentThread = this.#orchestrator.readModel.thread(threadId);
-            if (!currentThread || currentThread.archivedAt !== null) {
-              throw new Error("thread is no longer available");
-            }
-            if (this.#orchestrator.readModel.activeTurn(threadId) !== undefined) {
-              throw new Error("a turn is already active");
-            }
-            const currentEntry = this.#orchestrator.readModel.queueEntry(options.entryId);
-            if (
-              !currentEntry ||
-              currentEntry.threadId !== threadId ||
-              !currentEntry.preparing ||
-              currentEntry.pausedAt !== null ||
-              currentEntry.steering ||
-              this.#orchestrator.readModel.queuePrepareId(currentEntry.id) !== options.prepareId
-            ) {
-              throw new Error("queue preparation was superseded");
-            }
-            state.queueGrants.get(options.entryId)?.();
-          };
-          verifyPrepare();
-          const currentThread = this.#orchestrator.readModel.thread(threadId)!;
-          const runtime = await this.#ensureSession(state, currentThread, selection, {
-            guest: options.guest,
-            authorize: verifyPrepare,
-          });
-          verifyPrepare();
-          if (!this.#orchestrator.readModel.activeTurn(threadId)) this.#armIdle(state);
-          resolve(runtime.nativeThreadId);
-        } catch (error) {
-          reject(error instanceof Error ? error : new Error(String(error)));
-        }
-      });
-    });
   }
 
   /** Number of active (pending/running) turns currently running on `provider`. */
@@ -872,7 +830,7 @@ export class SessionManager {
 
   #offerPrediction(state: ThreadState, turnId: string): void {
     const runtime = state.runtime;
-    if (!runtime || (!runtime.predictPrompt && !runtime.setPromptSuggestions)) return;
+    if (!runtime?.predictPrompt) return;
     const read = this.#orchestrator.readModel;
     const turn = read.latestTurn(state.threadId);
     if (
@@ -893,14 +851,14 @@ export class SessionManager {
       !thread ||
       thread.archivedAt !== null ||
       thread.model.provider !== state.provider ||
-      (runtime.predictPrompt && thread.origin === "side") ||
+      thread.origin === "side" ||
       read.queue(state.threadId).length
     )
       return;
     const input = read.latestTurnUserMessage(turnId);
     if (input?.kind !== "user_message" || input.text.trimStart().startsWith("/")) return;
     state.prediction = { turnId, nativeTurnId: turn.nativeTurnId };
-    if (runtime.predictPrompt) this.#emitSession(state);
+    this.#emitSession(state);
   }
 
   /** Only a visible empty composer requests a sample. No resume, queue wait or retry. */
@@ -1087,18 +1045,10 @@ export class SessionManager {
   #react(event: OrchestrationEvent, authorize?: () => void, local?: CommittedLocalData): void {
     switch (event.type) {
       case "settings.changed": {
-        const { settings, patch } = event.payload;
+        const { settings } = event.payload;
         for (const state of this.#threads.values()) {
           if (!settings.promptSuggestions || (state.provider && settings.disabledProviders.includes(state.provider))) {
             this.#clearPrediction(state);
-          }
-          if (
-            (state.opening || state.runtime?.setPromptSuggestions) &&
-            (!patch || patch.promptSuggestions !== undefined)
-          ) {
-            this.#enqueue(state, async () => {
-              await state.runtime?.setPromptSuggestions?.(this.#orchestrator.readModel.settings().promptSuggestions);
-            });
           }
         }
         return;
@@ -1222,7 +1172,7 @@ export class SessionManager {
         const chosen = event.payload.permissionMode;
         this.#enqueue(state, async () => {
           // Superseded by a later change (or already applied by a turn start): sending it would loosen a
-          // running Claude turn for a moment before the newer mode lands.
+          // running turn for a moment before the newer mode lands.
           if (this.#orchestrator.readModel.thread(state.threadId)?.permissionMode !== chosen) return;
           const mode = this.#modeFor(state.current ?? state.expecting?.turnId ?? state.starting, chosen);
           if (state.modeFor === mode && atLeastAsStrict(state.appliedMode, mode)) return;
@@ -1580,17 +1530,15 @@ export class SessionManager {
           }
           continue;
         }
-        if (rawUserSkills && this.#providers.skills.has(turn.model.provider)) {
-          const skillKey = `${turn.model.provider}\0${cwd}\0${runtime.nativeThreadId}`;
+        if (rawUserSkills) {
+          const skillKey = `${state.runtimeInstanceId}\0${turn.model.provider}\0${cwd}\0${runtime.nativeThreadId}`;
           if (resolvedSkillKey !== skillKey) {
-            const skillResolution = await this.#providers.skillResolver.resolveMentions(
+            resolvedParts = await this.#providers.skillResolver.resolveMentions(
               turn.model.provider,
-              { cwd, nativeThreadId: runtime.nativeThreadId, fresh: true },
+              this.skillTarget(workspace, thread.id, runtime.nativeThreadId),
               text,
               rawUserSkills,
             );
-            if (!skillResolution.ok) throw new Error(skillResolution.error);
-            resolvedParts = skillResolution.parts;
             resolvedSkillKey = skillKey;
             continue;
           }
@@ -1925,7 +1873,6 @@ export class SessionManager {
           cwd,
           resume: resumeId,
           readOnly: options.readOnly,
-          promptSuggestions: this.#orchestrator.readModel.settings().promptSuggestions,
           authorizeNative: () => {
             options.authorize?.();
             options.beforeNative?.();
@@ -1972,7 +1919,7 @@ export class SessionManager {
           const { context, preface } = side.fallback;
           side.context = context;
           side.forked = false;
-          return open(null, { mainNativeId: null, preface, pendingMessage: null });
+          return open(null, { mainNativeId: null, preface });
         }
         // The old conversation is gone: a new one, which the turn's handoff then gives the whole thread.
         if (!(error instanceof ResumeUnavailable) || resume === null || state.generation !== generation) throw error;
@@ -2085,7 +2032,7 @@ export class SessionManager {
     });
     if (!main) {
       return {
-        input: { mainNativeId: null, preface: anchored, pendingMessage: null },
+        input: { mainNativeId: null, preface: anchored },
         context: null,
         fallback: null,
         forked: false,
@@ -2119,7 +2066,7 @@ export class SessionManager {
         : null;
     if (mainNativeId === null) {
       return {
-        input: { mainNativeId: null, preface: anchored, pendingMessage: null },
+        input: { mainNativeId: null, preface: anchored },
         context: fallback.context,
         fallback: null,
         forked: false,
@@ -2136,13 +2083,7 @@ export class SessionManager {
             running: active ? { prompt: running, partial: currentRunningReply ?? "" } : null,
           });
     return {
-      input: {
-        mainNativeId,
-        preface,
-        // Only a turn the provider has: a pending one's message is unseen by the fork, and handed over (`context`).
-        pendingMessage: active?.status === "running" ? running : null,
-        pendingMessageId: active?.status === "running" && input ? input.id : null,
-      },
+      input: { mainNativeId, preface },
       context: {
         parent: main,
         after: currentAfter,
@@ -2178,7 +2119,7 @@ export class SessionManager {
   }
 
   /**
-   * Opens a side chat's session ahead of its first message (a Claude CLI takes seconds to start), forking
+   * Opens a side chat's session ahead of its first message, forking
    * the main conversation as it is now. A failure is only logged: the first message opens one again.
    */
   prewarmSide(threadId: string, authorize?: () => void): void {
@@ -2339,7 +2280,7 @@ export class SessionManager {
   }
 
   /**
-   * A stop must take effect. Claude's session is its own CLI, ended with its commands; Codex's commands
+   * A stop must take effect. Codex's commands
    * are ended and the turn checked with Codex, and when that cannot make sure, its shared app-server is
    * restarted: at once when nothing else runs on it, otherwise once the user agrees (`restartProvider`).
    */
@@ -2410,7 +2351,7 @@ export class SessionManager {
       }
       // Only into a turn of the same speaker (the thread's own model, or the same guest): the turn may have changed
       // since the steer was decided (one the provider adopted), and a message never goes to a model not meant for it.
-      if (speaker(entry.guest) !== speaker(active.guest)) throw new SteerRejected();
+      if (!canSteerInto(active, entry.guest)) throw new SteerRejected();
       const binding = questionRef ? this.#deliverableQuestionBinding(state, questionRef.sourceItemId, active) : null;
       if (questionRef && (!questionPayload || questionPayload.length === 0 || !binding)) {
         throw new SteerRejected("question is no longer active for delivery");
@@ -2447,28 +2388,22 @@ export class SessionManager {
       };
       checkDelivery();
       let resolvedSteerParts = undefined;
-      if (
-        !questionRef &&
-        entry.origin === "user" &&
-        entry.skills?.length &&
-        this.#providers.skills.has(active.model.provider)
-      ) {
-        const cwd = threadCwd(read, active);
-        let resolved;
+      if (!questionRef && entry.origin === "user" && entry.skills?.length) {
+        const target = this.skillTarget(
+          read.requireWorkspace(active.workspaceId),
+          active.threadId,
+          runtime.nativeThreadId,
+        );
         try {
-          resolved = await this.#providers.skillResolver.resolveMentions(
+          resolvedSteerParts = await this.#providers.skillResolver.resolveMentions(
             active.model.provider,
-            { cwd, nativeThreadId: runtime.nativeThreadId, fresh: true },
+            target,
             entry.text,
             entry.skills,
           );
         } catch (error) {
-          throw new SteerRejected(this.#redactError(state, errorText(error), error) ?? undefined, "skill_check_failed");
+          throw new SteerRejected(this.#redactError(state, errorText(error), error) ?? undefined);
         }
-        if (!resolved.ok) {
-          throw new SteerRejected(resolved.error, resolved.failureKind);
-        }
-        resolvedSteerParts = resolved.parts;
         checkDelivery();
       }
       // Targeted question steers stay outside `steersSent` so ordinary `#armSteerSettle` timers never race their RPC.
@@ -2868,6 +2803,16 @@ export class SessionManager {
           ...(images.length > 0 ? { resources: images } : {}),
         });
       }
+      case "compaction.started":
+        return this.#record(state, event.turnId, event.itemId, {
+          kind: "context_compaction",
+          status: "running",
+        });
+      case "compaction.completed":
+        return this.#record(state, event.turnId, event.itemId, {
+          kind: "context_compaction",
+          status: "completed",
+        });
       case "input.steered": {
         // The confirmation may come after its turn ended (the native turn's mapping is gone by then): fall back to
         // the turn the steer was sent into. Forget the steer only once the confirmation is committed.
@@ -2977,13 +2922,6 @@ export class SessionManager {
           steps: event.steps,
           explanation: event.explanation,
         });
-        return;
-      }
-      case "prompt.suggested": {
-        if (!state.prediction || state.runtime?.predictPrompt) return;
-        state.suggestion = { turnId: state.prediction.turnId, text: event.text };
-        state.prediction = undefined;
-        this.#emitSession(state);
         return;
       }
       case "session.failed": {
@@ -3101,7 +3039,6 @@ export class SessionManager {
         text: clean,
         ...(resolvedPhase ? { phase: resolvedPhase } : {}),
       },
-      isFirstDelta: existing === undefined,
     });
   }
 
@@ -3114,8 +3051,9 @@ export class SessionManager {
     const turnId = this.#turnOf(state, nativeTurnId);
     if (!turnId) return;
     const first = itemIdFor(turnId, nativeItemId);
-    const segment = content.kind === "tool_call" ? undefined : state.segments.get(first);
-    if (segment && content.kind !== "tool_call") {
+    const isTextContent = content.kind === "assistant_message" || content.kind === "reasoning";
+    const segment = isTextContent ? state.segments.get(first) : undefined;
+    if (segment && isTextContent) {
       // Split by a steer: each part holds what streamed into it, as the user saw it. The provider's full text is
       // not cut up to match: it can join the parts differently (Codex puts line breaks between summary parts).
       if (segment.done) return;
@@ -3558,6 +3496,9 @@ export class SessionManager {
     const steers = [...state.steersSent, ...state.questionSteers.keys()];
     state.prediction?.controller?.abort();
     state.prediction = undefined;
+    if (runtime && state.provider)
+      this.#providers.skills.invalidate(state.provider, { nativeThreadId: runtime.nativeThreadId });
+    state.commandNames = undefined;
     state.runtime = null;
     state.runtimeInstanceId = null;
     state.generation++;
@@ -3575,7 +3516,7 @@ export class SessionManager {
     state.nextMode = null;
     state.modeFor = null;
     state.mcpServers = null;
-    // A goal that lived in the main session goes with it (Claude's); Codex keeps its own keyed by native thread id.
+    // A goal that lived in the main session goes with it; Codex keeps its own keyed by native thread id.
     if (!wasGuest && runtime && !runtime.goalPersists) {
       state.goalsByNative.delete(runtime.nativeThreadId);
       if (state.goalNativeId === runtime.nativeThreadId) {

@@ -1,0 +1,1237 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "exact-format-currencies-compact-rounding",
+      "category": "exact",
+      "source": "root = Col([\n  Text(@Format(12, \"currency\", 2, \"CNY\")),\n  Text(@Format(1234.56, \"currency\", 1, \"EUR\")),\n  Text(@Format(1500000, \"compact\", 1, \"USD\")),\n  Text(@Format(999999, \"compact\", 1)),\n  Text(@Format(1.005, \"number\", 2)),\n  Text(@Format(45, \"percent\")),\n  Text(@Format(45.67, \"percent\", 1)),\n  Text(@Format(-1234.56, \"currency\", 2, \"USD\")),\n  Text(@Format(-0, \"number\", 2)),\n  Text(@Format(-0, \"currency\", 2, \"USD\")),\n  Text(@Format(-999999, \"compact\", 1))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "CN¥12.00",
+          "€1,234.6",
+          "$1.5M",
+          "1M",
+          "1.01",
+          "45%",
+          "45.7%",
+          "-$1,234.56",
+          "-0",
+          "-$0.00",
+          "-1M"
+        ],
+        "expectedTexts": [
+          "CN¥12.00",
+          "€1,234.6",
+          "$1.5M",
+          "1M",
+          "1.01",
+          "45%",
+          "45.7%",
+          "-$1,234.56",
+          "-0",
+          "-$0.00",
+          "-1M"
+        ],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "CN¥12.00",
+          "€1,234.6",
+          "$1.5M",
+          "1M",
+          "1.01",
+          "45%",
+          "45.7%",
+          "-$1,234.56",
+          "-0",
+          "-$0.00",
+          "-1M"
+        ],
+        "expectedTexts": [
+          "CN¥12.00",
+          "€1,234.6",
+          "$1.5M",
+          "1M",
+          "1.01",
+          "45%",
+          "45.7%",
+          "-$1,234.56",
+          "-0",
+          "-$0.00",
+          "-1M"
+        ],
+        "forbiddenTexts": [],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-join-strings-field-null-objects",
+      "category": "exact",
+      "source": "names = [\"Alpha\", \"Beta\", \"Gamma\"]\nrows = [{name: \"Alpha\"}, {name: null}, {name: \"Beta\"}]\nobjRows = [{a: 1}, {b: 2}]\nroot = Col([\n  Text(@Join(names, \" · \")),\n  Text(@Join(rows, \" + \", \"name\")),\n  Text(@Join([\"A\", null, \"B\"], \"-\")),\n  Text(@Join(objRows, \" | \"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["Alpha · Beta · Gamma", "Alpha + Beta", "A-B", "{\"a\":1} | {\"b\":2}"],
+        "expectedTexts": ["Alpha · Beta · Gamma", "Alpha + Beta", "A-B", "{\"a\":1} | {\"b\":2}"],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedLines": ["Alpha · Beta · Gamma", "Alpha + Beta", "A-B", "{\"a\":1} | {\"b\":2}"],
+        "expectedTexts": ["Alpha · Beta · Gamma", "Alpha + Beta", "A-B", "{\"a\":1} | {\"b\":2}"],
+        "forbiddenTexts": [],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-split-trim-and-drop-empty",
+      "category": "exact",
+      "source": "parts = @Split(\"A, ,B\", \",\")\nroot = Col([\n  Text(@Count(parts) == 2 ? \"SPLIT_COUNT_2\" : \"SPLIT_COUNT_WRONG\"),\n  Text(@Join(@Split(\" a , , b \", \",\"), \"|\")),\n  Text(@Join(@Split(\"x, , y,,z\"), \"/\")),\n  Text(@Join(@Split(\"a b\", \"\"), \"-\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["SPLIT_COUNT_2", "a|b", "x/y/z", "a-b"],
+        "expectedTexts": ["SPLIT_COUNT_2", "a|b", "x/y/z", "a-b"],
+        "forbiddenTexts": ["SPLIT_COUNT_WRONG"]
+      },
+      "hostProjection": {
+        "expectedLines": ["SPLIT_COUNT_2", "a|b", "x/y/z", "a-b"],
+        "expectedTexts": ["SPLIT_COUNT_2", "a|b", "x/y/z", "a-b"],
+        "forbiddenTexts": ["SPLIT_COUNT_WRONG"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-split-empty-sep-emoji-surrogates",
+      "category": "exact",
+      "source": "parts = @Split(\" a 😀 b \", \"\")\nroot = Col([\n  Text(\"SURROGATE_COUNT=\" + @Count(parts)),\n  Text(@Join(parts, \"-\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["SURROGATE_COUNT=4", "a-\uFFFD-\uFFFD-b"],
+        "expectedTexts": ["SURROGATE_COUNT=4", "a-\uFFFD-\uFFFD-b"],
+        "forbiddenTexts": ["😀"]
+      },
+      "hostProjection": {
+        "expectedLines": ["SURROGATE_COUNT=4", "a-\uFFFD-\uFFFD-b"],
+        "expectedTexts": ["SURROGATE_COUNT=4", "a-\uFFFD-\uFFFD-b"],
+        "forbiddenTexts": ["😀"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-replace-literal-no-js-dollar-expansion",
+      "category": "exact",
+      "source": "root = Col([\n  Text(@Replace(\"aba\", \"a\", \"$$\")),\n  Text(@Replace(\"aba\", \"a\", \"$&\" )),\n  Text(@Replace(\"aba\", \"a\", \"$'\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["$$b$$", "$&b$&", "$'b$'"],
+        "expectedTexts": ["$$b$$", "$&b$&", "$'b$'"],
+        "forbiddenTexts": ["ababa"]
+      },
+      "hostProjection": {
+        "expectedLines": ["$$b$$", "$&b$&", "$'b$'"],
+        "expectedTexts": ["$$b$$", "$&b$&", "$'b$'"],
+        "forbiddenTexts": ["ababa"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-filter-field-and-self",
+      "category": "exact",
+      "source": "rows = [{name: \"Alpha\", score: 85, status: \"open\"}, {name: \"Beta\", score: 40, status: \"closed\"}, {name: \"Gamma\", score: 92, status: \"open\"}]\nroot = Col([\n  Text(@Join(@Filter(rows, \"status\", \"==\", \"open\"), \",\", \"name\")),\n  Text(@Join(@Filter(rows, \"status\", \"!=\", \"open\"), \",\", \"name\")),\n  Text(@Join(@Filter(rows, \"score\", \">\", 80), \",\", \"name\")),\n  Text(@Join(@Filter(rows, \"score\", \"<\", 50), \",\", \"name\")),\n  Text(@Join(@Filter(rows, \"name\", \"contains\", \"am\"), \",\", \"name\")),\n  Text(@Join(@Filter([\"apple\", \"pear\", \"apricot\"], \"\", \"contains\", \"ap\"), \"/\")),\n  Text(@Join(@Filter([1, 5, 10], \"\", \">\", 3), \"/\")),\n  Text(@Join(@Filter([1, 2, 3], \"\", \"!=\", 2), \"/\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["Alpha,Gamma", "Beta", "Alpha,Gamma", "Beta", "Gamma", "apple/apricot", "5/10", "1/3"],
+        "expectedTexts": ["Alpha,Gamma", "Beta", "Gamma", "apple/apricot", "5/10", "1/3"],
+        "forbiddenTexts": ["pear"]
+      },
+      "hostProjection": {
+        "expectedLines": ["Alpha,Gamma", "Beta", "Alpha,Gamma", "Beta", "Gamma", "apple/apricot", "5/10", "1/3"],
+        "expectedTexts": ["Alpha,Gamma", "Beta", "Gamma", "apple/apricot", "5/10", "1/3"],
+        "forbiddenTexts": ["pear"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-includes-unique-structural-equivalence",
+      "category": "exact",
+      "source": "root = Col([\n  Text(@Includes([1, 2], \"1\") ? \"INC_NUM_STR_OK\" : \"INC_NUM_STR_NO\"),\n  Text(@Includes([{a: 1, b: 2}], {b: 2, a: 1}) ? \"INC_OBJ_OK\" : \"INC_OBJ_NO\"),\n  Text(@Count(@Unique([1, \"1\", 2])) == 2 ? \"UNIQ_PRIM_2\" : \"UNIQ_PRIM_WRONG\"),\n  Text(@Count(@Unique([{a: 1, b: 2}, {b: 2, a: 1}, {a: 2}])) == 2 ? \"UNIQ_OBJ_2\" : \"UNIQ_OBJ_WRONG\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["INC_NUM_STR_OK", "INC_OBJ_OK", "UNIQ_PRIM_2", "UNIQ_OBJ_2"],
+        "expectedTexts": ["INC_NUM_STR_OK", "INC_OBJ_OK", "UNIQ_PRIM_2", "UNIQ_OBJ_2"],
+        "forbiddenTexts": ["INC_NUM_STR_NO", "INC_OBJ_NO", "UNIQ_PRIM_WRONG", "UNIQ_OBJ_WRONG"]
+      },
+      "hostProjection": {
+        "expectedLines": ["INC_NUM_STR_OK", "INC_OBJ_OK", "UNIQ_PRIM_2", "UNIQ_OBJ_2"],
+        "expectedTexts": ["INC_NUM_STR_OK", "INC_OBJ_OK", "UNIQ_PRIM_2", "UNIQ_OBJ_2"],
+        "forbiddenTexts": ["INC_NUM_STR_NO", "INC_OBJ_NO", "UNIQ_PRIM_WRONG", "UNIQ_OBJ_WRONG"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-each-identifier-var-and-empty-var",
+      "category": "exact",
+      "source": "root = Col([\n  Col(@Each([1, 2], x, Text(\"Item \" + x))),\n  Col(@Each([1, 2], \"\", Text(\"EMPTY_VAR_SKIP\"))),\n  Text(\"EACH_DONE\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["Item 1", "Item 2", "EACH_DONE"],
+        "expectedTexts": ["Item 1", "Item 2", "EACH_DONE"],
+        "forbiddenTexts": ["EMPTY_VAR_SKIP"]
+      },
+      "hostProjection": {
+        "expectedLines": ["Item 1", "Item 2", "EACH_DONE"],
+        "expectedTexts": ["Item 1", "Item 2", "EACH_DONE"],
+        "forbiddenTexts": ["EMPTY_VAR_SKIP"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-array-member-pluck-positions",
+      "category": "exact",
+      "source": "rows = [{name: \"Alpha\"}, {other: 1}, null, {name: \"Beta\"}]\nnames = rows.name\nroot = Col([\n  Text(\"PLUCK_COUNT=\" + @Count(names)),\n  Text(\"SLOT0=\" + names[0]),\n  Text(\"SLOT1_NULL=\" + (names[1] == null ? \"YES\" : \"NO\")),\n  Text(\"SLOT2_NULL=\" + (names[2] == null ? \"YES\" : \"NO\")),\n  Text(\"SLOT3=\" + names[3]),\n  Text(\"JOINED=\" + @Join(names, \"|\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "PLUCK_COUNT=4",
+          "SLOT0=Alpha",
+          "SLOT1_NULL=YES",
+          "SLOT2_NULL=YES",
+          "SLOT3=Beta",
+          "JOINED=Alpha|Beta"
+        ],
+        "expectedTexts": [
+          "PLUCK_COUNT=4",
+          "SLOT0=Alpha",
+          "SLOT1_NULL=YES",
+          "SLOT2_NULL=YES",
+          "SLOT3=Beta",
+          "JOINED=Alpha|Beta"
+        ],
+        "forbiddenTexts": ["SLOT1_NULL=NO", "SLOT2_NULL=NO"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "PLUCK_COUNT=4",
+          "SLOT0=Alpha",
+          "SLOT1_NULL=YES",
+          "SLOT2_NULL=YES",
+          "SLOT3=Beta",
+          "JOINED=Alpha|Beta"
+        ],
+        "expectedTexts": [
+          "PLUCK_COUNT=4",
+          "SLOT0=Alpha",
+          "SLOT1_NULL=YES",
+          "SLOT2_NULL=YES",
+          "SLOT3=Beta",
+          "JOINED=Alpha|Beta"
+        ],
+        "forbiddenTexts": ["SLOT1_NULL=NO", "SLOT2_NULL=NO"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-state-default-builtins-count-concat",
+      "category": "exact",
+      "source": "$bad = @Range(0, 3)\n$good = @Count([1, 2])\n$cfg = { bad: @Range(0, 3), good: @Count([1, 2, 3]) }\nroot = Col([\n  Text(\"BAD_COUNT=\" + @Count($bad)),\n  Text(\"GOOD_VAL=\" + $good),\n  Text(\"CFG_BAD_NULL=\" + ($cfg.bad == null ? \"YES\" : \"NO\")),\n  Text(\"CFG_GOOD=\" + $cfg.good),\n  Text(\"COUNT_STR=\" + @Count(\"ABC\")),\n  Text(\"COUNT_OBJ=\" + @Count({a: 1, b: 2})),\n  Text(\"CONCAT_2ARGS=\" + @Count(@Concat([1], [2], [3])))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "BAD_COUNT=0",
+          "GOOD_VAL=2",
+          "CFG_BAD_NULL=YES",
+          "CFG_GOOD=3",
+          "COUNT_STR=0",
+          "COUNT_OBJ=0",
+          "CONCAT_2ARGS=2"
+        ],
+        "expectedTexts": [
+          "BAD_COUNT=0",
+          "GOOD_VAL=2",
+          "CFG_BAD_NULL=YES",
+          "CFG_GOOD=3",
+          "COUNT_STR=0",
+          "COUNT_OBJ=0",
+          "CONCAT_2ARGS=2"
+        ],
+        "forbiddenTexts": ["CFG_BAD_NULL=NO"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "BAD_COUNT=0",
+          "GOOD_VAL=2",
+          "CFG_BAD_NULL=YES",
+          "CFG_GOOD=3",
+          "COUNT_STR=0",
+          "COUNT_OBJ=0",
+          "CONCAT_2ARGS=2"
+        ],
+        "expectedTexts": [
+          "BAD_COUNT=0",
+          "GOOD_VAL=2",
+          "CFG_BAD_NULL=YES",
+          "CFG_GOOD=3",
+          "COUNT_STR=0",
+          "COUNT_OBJ=0",
+          "CONCAT_2ARGS=2"
+        ],
+        "forbiddenTexts": ["CFG_BAD_NULL=NO"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-state-default-refs-and-components",
+      "category": "exact",
+      "source": "items = [1, 2, 3]\n$n = @Count(items)\n$copy = items\nlbl = Text(\"STATE_COMP\")\n$c = lbl\n$laterRef = $later\n$later = 9\n$badExtra = @Count([1, 2], @Random(1, 5))\nroot = Col([\n  Text(\"N=\" + $n),\n  Text(\"COPY_COUNT=\" + @Count($copy)),\n  $c,\n  Text(\"LATER_REF_NULL=\" + ($laterRef == null ? \"YES\" : \"NO\")),\n  Text(\"LATER=\" + $later),\n  Text(\"BAD_EXTRA_NULL=\" + ($badExtra == null ? \"YES\" : \"NO\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["N=3", "COPY_COUNT=3", "STATE_COMP", "LATER_REF_NULL=YES", "LATER=9", "BAD_EXTRA_NULL=YES"],
+        "expectedTexts": ["N=3", "COPY_COUNT=3", "STATE_COMP", "LATER_REF_NULL=YES", "LATER=9", "BAD_EXTRA_NULL=YES"],
+        "forbiddenTexts": ["LATER_REF_NULL=NO", "BAD_EXTRA_NULL=NO"]
+      },
+      "hostProjection": {
+        "expectedLines": ["N=3", "COPY_COUNT=3", "STATE_COMP", "LATER_REF_NULL=YES", "LATER=9", "BAD_EXTRA_NULL=YES"],
+        "expectedTexts": ["N=3", "COPY_COUNT=3", "STATE_COMP", "LATER_REF_NULL=YES", "LATER=9", "BAD_EXTRA_NULL=YES"],
+        "forbiddenTexts": ["LATER_REF_NULL=NO", "BAD_EXTRA_NULL=NO"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-state-default-array-null-vs-unresolved",
+      "category": "exact",
+      "source": "emptyRef = null\n$arr = [1, null, missingRef, emptyRef, @NoSuchFn(), UnknownComp(), @Range(0, 3), 2]\nroot = Col([\n  Text(\"ARR_COUNT=\" + @Count($arr)),\n  Text(\"SLOT0=\" + $arr[0]),\n  Text(\"SLOT1_NULL=\" + ($arr[1] == null ? \"YES\" : \"NO\")),\n  Text(\"SLOT2_NULL=\" + ($arr[2] == null ? \"YES\" : \"NO\")),\n  Text(\"SLOT3=\" + $arr[3])\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["ARR_COUNT=4", "SLOT0=1", "SLOT1_NULL=YES", "SLOT2_NULL=YES", "SLOT3=2"],
+        "expectedTexts": ["ARR_COUNT=4", "SLOT0=1", "SLOT1_NULL=YES", "SLOT2_NULL=YES", "SLOT3=2"],
+        "forbiddenTexts": ["SLOT1_NULL=NO", "SLOT2_NULL=NO"]
+      },
+      "hostProjection": {
+        "expectedLines": ["ARR_COUNT=4", "SLOT0=1", "SLOT1_NULL=YES", "SLOT2_NULL=YES", "SLOT3=2"],
+        "expectedTexts": ["ARR_COUNT=4", "SLOT0=1", "SLOT1_NULL=YES", "SLOT2_NULL=YES", "SLOT3=2"],
+        "forbiddenTexts": ["SLOT1_NULL=NO", "SLOT2_NULL=NO"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-each-scope-isolation",
+      "category": "exact",
+      "source": "$x = \"STATE_VAL\"\ntopItem = \"TOP_VAL\"\ntopLabel = Text(topItem)\ntopUnbound = Text(unboundVar == null ? \"UNBOUND_OK\" : \"UNBOUND_LEAK\")\nroot = Col([\n  Col(@Each([\"LOOP_VAL\"], \"$x\", Text($x))),\n  Col(@Each([\"SHADOW_VAL\"], \"topItem\", topLabel)),\n  Col(@Each([\"LEAK_VAL\"], \"unboundVar\", topUnbound))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["STATE_VAL", "TOP_VAL", "UNBOUND_OK"],
+        "expectedTexts": ["STATE_VAL", "TOP_VAL", "UNBOUND_OK"],
+        "forbiddenTexts": ["LOOP_VAL", "SHADOW_VAL", "LEAK_VAL", "UNBOUND_LEAK"]
+      },
+      "hostProjection": {
+        "expectedLines": ["STATE_VAL", "TOP_VAL", "UNBOUND_OK"],
+        "expectedTexts": ["STATE_VAL", "TOP_VAL", "UNBOUND_OK"],
+        "forbiddenTexts": ["LOOP_VAL", "SHADOW_VAL", "LEAK_VAL", "UNBOUND_LEAK"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-builtins-arity-and-coercion",
+      "category": "exact",
+      "source": "root = Col([\n  Text(\"MIN_ARR=\" + @Min([3, 1, 2])),\n  Text(\"MAX_EXTRA=\" + @Max([3, 1, 2], @Random(1, 9))),\n  Text(\"MIN_SCALAR=\" + @Min(3, 1)),\n  Text(\"MAX_EMPTY=\" + @Max([])),\n  Text(\"SUM_EXTRA=\" + @Sum([1, 2], @Random(1, 5))),\n  Text(\"AVG_NULL=\" + @Avg([2, null])),\n  Text(\"CONCAT_EXTRA=\" + @Count(@Concat([1], [2], @Random(1, 2))))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "MIN_ARR=1",
+          "MAX_EXTRA=3",
+          "MIN_SCALAR=0",
+          "MAX_EMPTY=0",
+          "SUM_EXTRA=3",
+          "AVG_NULL=1",
+          "CONCAT_EXTRA=2"
+        ],
+        "expectedTexts": [
+          "MIN_ARR=1",
+          "MAX_EXTRA=3",
+          "MIN_SCALAR=0",
+          "MAX_EMPTY=0",
+          "SUM_EXTRA=3",
+          "AVG_NULL=1",
+          "CONCAT_EXTRA=2"
+        ],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "MIN_ARR=1",
+          "MAX_EXTRA=3",
+          "MIN_SCALAR=0",
+          "MAX_EMPTY=0",
+          "SUM_EXTRA=3",
+          "AVG_NULL=1",
+          "CONCAT_EXTRA=2"
+        ],
+        "expectedTexts": [
+          "MIN_ARR=1",
+          "MAX_EXTRA=3",
+          "MIN_SCALAR=0",
+          "MAX_EMPTY=0",
+          "SUM_EXTRA=3",
+          "AVG_NULL=1",
+          "CONCAT_EXTRA=2"
+        ],
+        "forbiddenTexts": [],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-restricted-slot-scalars",
+      "category": "exact",
+      "source": "root = Col([\n  Svg([\"SVG_RAW\", 123, G([\"G_RAW\", SvgText(\"SVG_TEXT_OK\", 10, 20)])], \"0 0 100 100\"),\n  List([\"LIST_STR\", 42, true, ListItem(\"LIST_ITEM_OK\")])\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["SVG_TEXT_OK", "LIST_STR", "42", "true", "LIST_ITEM_OK"],
+        "expectedTexts": ["SVG_TEXT_OK", "LIST_STR", "42", "true", "LIST_ITEM_OK"],
+        "forbiddenTexts": ["SVG_RAW", "123", "G_RAW"]
+      },
+      "hostProjection": {
+        "expectedLines": ["SVG_TEXT_OK", "LIST_STR", "42", "true", "LIST_ITEM_OK"],
+        "expectedTexts": ["SVG_TEXT_OK", "LIST_STR", "42", "true", "LIST_ITEM_OK"],
+        "forbiddenTexts": ["SVG_RAW", "123", "G_RAW"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-select-quote-chart",
+      "category": "exact",
+      "source": "$pick = \"x\"\n$missing = \"ghost\"\n$empty = \"\"\nchartRows = [{q: \"Q1\", revenue: 100}, {q: \"Q2\", revenue: 150}]\ninferredRows = [{month: \"Jan\", sales: 40, cost: 20}, {month: \"Feb\", sales: 65, cost: 30}]\nroot = Col([\n  Select($pick, [{value: \"x\", label: \"Selected Label\"}, {value: \"y\", label: \"Other\"}], \"Pick One\"),\n  Select($missing, [{value: \"x\", label: \"OnlyX\"}], \"Unmatched Select\"),\n  Select($empty, [{value: \"x\", label: \"OnlyX\"}], \"Empty Select\"),\n  Quote(\"Quoted wisdom\", \"Author Credit\"),\n  Chart(\"bar\", chartRows, \"q\", [\"revenue\"]),\n  Chart(\"bar\", inferredRows)\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "Pick One",
+          "Selected Label",
+          "Unmatched Select",
+          "Empty Select",
+          "Choose…",
+          "Quoted wisdom",
+          "Author Credit",
+          "revenue",
+          "Q1",
+          "Q2",
+          "sales",
+          "cost",
+          "Jan",
+          "Feb"
+        ],
+        "expectedTexts": [
+          "Pick One",
+          "Selected Label",
+          "Unmatched Select",
+          "Empty Select",
+          "Choose…",
+          "Quoted wisdom",
+          "Author Credit",
+          "revenue",
+          "Q1",
+          "Q2",
+          "sales",
+          "cost",
+          "Jan",
+          "Feb"
+        ],
+        "forbiddenTexts": ["ghost"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "Pick One",
+          "Selected Label",
+          "Unmatched Select",
+          "Empty Select",
+          "Choose…",
+          "Quoted wisdom",
+          "Author Credit",
+          "revenue",
+          "Q1",
+          "Q2",
+          "sales",
+          "cost",
+          "Jan",
+          "Feb"
+        ],
+        "expectedTexts": [
+          "Pick One",
+          "Selected Label",
+          "Unmatched Select",
+          "Empty Select",
+          "Choose…",
+          "Quoted wisdom",
+          "Author Credit",
+          "revenue",
+          "Q1",
+          "Q2",
+          "sales",
+          "cost",
+          "Jan",
+          "Feb"
+        ],
+        "forbiddenTexts": ["ghost"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-state-default-sanitized-null-required-props-and-self-cycle",
+      "category": "exact",
+      "source": "a = a ? \"SECOND\" : \"BASE\"\n$x = a\nimgItem = Image(\"test\")\nqItem = Query(\"q\", {})\n$imgRef = [imgItem, \"hello\"]\n$qRef = [qItem, \"hello\"]\n$a = [Image(\"test\"), \"hello\"]\n$exprImg = @Count([Image(\"test\"), \"hello\"])\n$b = [Text(), \"hello\"]\n$c = [null, \"hello\"]\n$d = [Text(null), \"hello\"]\ncycA = {t: true, child: cycB}\ncycB = cycA.t ? \"SECOND\" : \"BASE\"\n$pair1 = [cycA, cycB]\n$pair2 = [cycB, cycA]\nmutA = mutB ? \"AY\" : \"AN\"\nmutB = mutA ? \"BY\" : \"BN\"\n$mutPair = mutA + \"/\" + mutB\nroot = Col([\n  Text($x),\n  Text(\"IMG_REF=\" + @Count($imgRef) + \",Q_REF=\" + @Count($qRef) + \",IMG_LEN=\" + @Count($a) + \",EXPR_IMG=\" + $exprImg),\n  Text(\"EMPTY_TEXT_LEN=\" + @Count($b)),\n  Text(\"NULL_LEN=\" + @Count($c)),\n  Text(\"NULL_TEXT_LEN=\" + @Count($d)),\n  Text(\"PAIR1=\" + $pair1[0].child + \"/\" + $pair1[1]),\n  Text(\"PAIR2=\" + $pair2[1].child + \"/\" + $pair2[0]),\n  Text(\"MUT=\" + $mutPair)\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "BASE",
+          "IMG_REF=1,Q_REF=1,IMG_LEN=2,EXPR_IMG=2",
+          "EMPTY_TEXT_LEN=1",
+          "NULL_LEN=2",
+          "NULL_TEXT_LEN=1",
+          "PAIR1=BASE/SECOND",
+          "PAIR2=BASE/SECOND",
+          "MUT=AY/BY"
+        ],
+        "expectedTexts": [
+          "BASE",
+          "IMG_REF=1,Q_REF=1,IMG_LEN=2,EXPR_IMG=2",
+          "EMPTY_TEXT_LEN=1",
+          "NULL_LEN=2",
+          "NULL_TEXT_LEN=1",
+          "PAIR1=BASE/SECOND",
+          "PAIR2=BASE/SECOND",
+          "MUT=AY/BY"
+        ],
+        "forbiddenTexts": ["PAIR1=BASE/BASE", "PAIR2=SECOND/SECOND", "MUT=AY/BN"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "BASE",
+          "IMG_REF=1,Q_REF=1,IMG_LEN=2,EXPR_IMG=2",
+          "EMPTY_TEXT_LEN=1",
+          "NULL_LEN=2",
+          "NULL_TEXT_LEN=1",
+          "PAIR1=BASE/SECOND",
+          "PAIR2=BASE/SECOND",
+          "MUT=AY/BY"
+        ],
+        "expectedTexts": [
+          "BASE",
+          "IMG_REF=1,Q_REF=1,IMG_LEN=2,EXPR_IMG=2",
+          "EMPTY_TEXT_LEN=1",
+          "NULL_LEN=2",
+          "NULL_TEXT_LEN=1",
+          "PAIR1=BASE/SECOND",
+          "PAIR2=BASE/SECOND",
+          "MUT=AY/BY"
+        ],
+        "forbiddenTexts": ["PAIR1=BASE/BASE", "PAIR2=SECOND/SECOND", "MUT=AY/BN"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-business-market-shift-schedule",
+      "category": "exact",
+      "source": "root = Col([header, controls, scheduleCard, stallGrid, submitRow])\n$weather = \"晴天\"\n$backup = false\nheader = Row([Icon(\"calendar\", \"md\", \"info\"), Title(\"周末市集排班方案（12 摊位 · 9 人）\", \"lg\"), Spacer(), Badge($weather + \"方案\", \"success\")], 2, \"center\")\ncontrols = Row([SegmentedControl($weather, [\"晴天\", \"雨天\"]), Spacer(), Checkbox($backup, \"启用备用物资\")], 2, \"center\")\nsunnyShifts = [\n  {shift: \"早班 09:00-13:00\", staff: \"林岚、周航、陈诺\", zone: \"A/B/C 户外摊位\"},\n  {shift: \"午班 13:00-17:00\", staff: \"许宁、宋远、顾清\", zone: \"A/B/C 户外摊位\"},\n  {shift: \"晚班 17:00-21:00\", staff: \"唐越、何夕、沈川\", zone: \"夜市灯光主通道\"}\n]\nrainyShifts = [\n  {shift: \"雨天早班 09:00-13:00\", staff: \"林岚、周航、陈诺\", zone: \"室内连廊防雨区\"},\n  {shift: \"雨天午班 13:00-17:00\", staff: \"许宁、宋远、顾清\", zone: \"室内连廊防雨区\"},\n  {shift: \"雨天晚班 17:00-21:00\", staff: \"唐越、何夕、沈川\", zone: \"中庭雨棚区\"}\n]\nactiveShifts = $weather == \"晴天\" ? sunnyShifts : rainyShifts\nrows = @Each(activeShifts, \"s\", [s.shift, s.staff, s.zone, $backup ? \"已配备用物资\" : \"常规配置\"])\nscheduleCard = Card([Title($weather + \"三班排班表\", \"md\"), Table([\"班次\", \"值守人员\", \"负责区域\", \"物资状态\"], rows)])\nstalls = [\"01 咖啡\", \"02 烘焙\", \"03 陶瓷\", \"04 胶片\", \"05 绿植\", \"06 插画\", \"07 银饰\", \"08 香薰\", \"09 织物\", \"10 木作\", \"11 甜品\", \"12 唱片\"]\nstallGrid = Card([Title(\"12 摊位清单（共 \" + @Count(stalls) + \" 席）\", \"md\"), Text(@Join(stalls, \" · \"), \"sm\")])\nsubmitRow = Row([SubmitButton(\"确认当前排班\", \"confirm_schedule\", \"确认采用\" + $weather + \"排班方案\"), SubmitButton(\"重排晚班\", \"rebalance_evening\", \"请重新分配晚班人手\", \"outline\")], 2)",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "周末市集排班方案（12 摊位 · 9 人）",
+          "晴天方案",
+          "晴天",
+          "雨天",
+          "启用备用物资",
+          "晴天三班排班表",
+          "班次",
+          "值守人员",
+          "负责区域",
+          "物资状态",
+          "早班 09:00-13:00",
+          "林岚、周航、陈诺",
+          "A/B/C 户外摊位",
+          "常规配置",
+          "午班 13:00-17:00",
+          "许宁、宋远、顾清",
+          "A/B/C 户外摊位",
+          "常规配置",
+          "晚班 17:00-21:00",
+          "唐越、何夕、沈川",
+          "夜市灯光主通道",
+          "常规配置",
+          "12 摊位清单（共 12 席）",
+          "01 咖啡 · 02 烘焙 · 03 陶瓷 · 04 胶片 · 05 绿植 · 06 插画 · 07 银饰 · 08 香薰 · 09 织物 · 10 木作 · 11 甜品 · 12 唱片",
+          "确认当前排班",
+          "重排晚班"
+        ],
+        "expectedTexts": [
+          "周末市集排班方案（12 摊位 · 9 人）",
+          "晴天方案",
+          "晴天三班排班表",
+          "早班 09:00-13:00",
+          "林岚、周航、陈诺",
+          "夜市灯光主通道",
+          "常规配置",
+          "12 摊位清单（共 12 席）",
+          "01 咖啡 · 02 烘焙",
+          "12 唱片",
+          "确认当前排班",
+          "重排晚班"
+        ],
+        "forbiddenTexts": ["室内连廊防雨区", "中庭雨棚区", "已配备用物资", "confirm_schedule", "请重新分配晚班人手"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "周末市集排班方案（12 摊位 · 9 人）",
+          "晴天方案",
+          "晴天",
+          "雨天",
+          "启用备用物资",
+          "晴天三班排班表",
+          "班次",
+          "值守人员",
+          "负责区域",
+          "物资状态",
+          "早班 09:00-13:00",
+          "林岚、周航、陈诺",
+          "A/B/C 户外摊位",
+          "常规配置",
+          "午班 13:00-17:00",
+          "许宁、宋远、顾清",
+          "A/B/C 户外摊位",
+          "常规配置",
+          "晚班 17:00-21:00",
+          "唐越、何夕、沈川",
+          "夜市灯光主通道",
+          "常规配置",
+          "12 摊位清单（共 12 席）",
+          "01 咖啡 · 02 烘焙 · 03 陶瓷 · 04 胶片 · 05 绿植 · 06 插画 · 07 银饰 · 08 香薰 · 09 织物 · 10 木作 · 11 甜品 · 12 唱片",
+          "确认当前排班",
+          "重排晚班"
+        ],
+        "expectedTexts": [
+          "周末市集排班方案（12 摊位 · 9 人）",
+          "晴天方案",
+          "晴天三班排班表",
+          "早班 09:00-13:00",
+          "林岚、周航、陈诺",
+          "夜市灯光主通道",
+          "常规配置",
+          "12 摊位清单（共 12 席）",
+          "01 咖啡 · 02 烘焙",
+          "12 唱片",
+          "确认当前排班",
+          "重排晚班"
+        ],
+        "forbiddenTexts": ["室内连廊防雨区", "中庭雨棚区", "已配备用物资", "confirm_schedule", "请重新分配晚班人手"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": ["confirm_schedule", "rebalance_evening"],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-business-tip-calculator",
+      "category": "exact",
+      "source": "$bill = 100\n$tipPct = 15\n$people = 2\ntipAmount = $bill * $tipPct / 100\ntotalAmount = $bill + tipAmount\nperPerson = totalAmount / $people\nroot = Col([\n  Title(\"小费计算器\", \"md\"),\n  Slider($tipPct, 0, 30, 1, \"小费比例\", \"%\"),\n  Text(\"账单金额：\" + @Format($bill, \"currency\", 2, \"USD\")),\n  Text(\"小费（\" + @Format($tipPct, \"percent\", 0) + \"）：\" + @Format(tipAmount, \"currency\", 2, \"USD\")),\n  Text(\"应付总额：\" + @Format(totalAmount, \"currency\", 2, \"USD\")),\n  Text(\"人均分摊（\" + $people + \" 人）：\" + @Format(perPerson, \"currency\", 2, \"USD\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "小费计算器",
+          "小费比例",
+          "账单金额：$100.00",
+          "小费（15%）：$15.00",
+          "应付总额：$115.00",
+          "人均分摊（2 人）：$57.50"
+        ],
+        "expectedTexts": ["小费计算器", "小费比例", "$100.00", "15%", "$15.00", "$115.00", "$57.50"],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "小费计算器",
+          "小费比例",
+          "账单金额：$100.00",
+          "小费（15%）：$15.00",
+          "应付总额：$115.00",
+          "人均分摊（2 人）：$57.50"
+        ],
+        "expectedTexts": ["小费计算器", "小费比例", "$100.00", "15%", "$15.00", "$115.00", "$57.50"],
+        "forbiddenTexts": [],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-business-plant-watering",
+      "category": "exact",
+      "source": "$plant = \"绿萝\"\n$days = 3\n$soilDry = false\nroot = Col([\n  Title(\"植物浇水助手\", \"md\"),\n  Select($plant, [{value: \"绿萝\", label: \"绿萝（耐阴）\"}, {value: \"龟背竹\", label: \"龟背竹（散射光）\"}], \"选择植物\"),\n  Checkbox($soilDry, \"表土已干透\"),\n  Text($soilDry ? \"建议立即给\" + $plant + \"浇透水\" : $plant + \"状态良好，预计 \" + $days + \" 天后再检查\"),\n  SubmitButton(\"记录本次浇水\", \"log_watering\", \"已为\" + $plant + \"完成浇水记录\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": [
+          "植物浇水助手",
+          "选择植物",
+          "绿萝（耐阴）",
+          "表土已干透",
+          "绿萝状态良好，预计 3 天后再检查",
+          "记录本次浇水"
+        ],
+        "expectedTexts": [
+          "植物浇水助手",
+          "选择植物",
+          "绿萝（耐阴）",
+          "表土已干透",
+          "绿萝状态良好，预计 3 天后再检查",
+          "记录本次浇水"
+        ],
+        "forbiddenTexts": ["建议立即给绿萝浇透水", "log_watering", "已为绿萝完成浇水记录"]
+      },
+      "hostProjection": {
+        "expectedLines": [
+          "植物浇水助手",
+          "选择植物",
+          "绿萝（耐阴）",
+          "表土已干透",
+          "绿萝状态良好，预计 3 天后再检查",
+          "记录本次浇水"
+        ],
+        "expectedTexts": [
+          "植物浇水助手",
+          "选择植物",
+          "绿萝（耐阴）",
+          "表土已干透",
+          "绿萝状态良好，预计 3 天后再检查",
+          "记录本次浇水"
+        ],
+        "forbiddenTexts": ["建议立即给绿萝浇透水", "log_watering", "已为绿萝完成浇水记录"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": ["log_watering"],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "exact-business-water-counter",
+      "category": "exact",
+      "source": "$cups = 0\n$goal = 8\nroot = Col([\n  Title(\"今日喝水计数\", \"md\"),\n  Text(\"已喝 \" + $cups + \" / \" + $goal + \" 杯（\" + @Format(@Percent($cups, $goal), \"percent\", 0) + \"）\"),\n  Text($cups >= $goal ? \"今日饮水目标已达成\" : \"距离目标还差 \" + ($goal - $cups) + \" 杯\"),\n  Row([\n    Button(\"+1 杯\", Action([Set($cups, $cups + 1)])),\n    Button(\"清零\", Action([Reset($cups)]), \"outline\")\n  ], 2)\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedLines": ["今日喝水计数", "已喝 0 / 8 杯（0%）", "距离目标还差 8 杯", "+1 杯", "清零"],
+        "expectedTexts": ["今日喝水计数", "已喝 0 / 8 杯（0%）", "距离目标还差 8 杯", "+1 杯", "清零"],
+        "forbiddenTexts": ["今日饮水目标已达成"]
+      },
+      "hostProjection": {
+        "expectedLines": ["今日喝水计数", "已喝 0 / 8 杯（0%）", "距离目标还差 8 杯", "+1 杯", "清零"],
+        "expectedTexts": ["今日喝水计数", "已喝 0 / 8 杯（0%）", "距离目标还差 8 杯", "+1 杯", "清零"],
+        "forbiddenTexts": ["今日饮水目标已达成"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-range-overflow-no-wrong-branch",
+      "category": "conservative",
+      "source": "nums = @Range(0, 200)\nroot = Col([\n  Text(@Count(nums) == 200 ? \"完整\" : \"不完整\"),\n  Text(\"SAFE_RANGE_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["完整", "SAFE_RANGE_SIBLING"],
+        "forbiddenTexts": ["不完整"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["SAFE_RANGE_SIBLING"],
+        "forbiddenTexts": ["完整", "不完整"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-concat-overflow-no-wrong-branch",
+      "category": "conservative",
+      "source": "merged = @Concat(@Range(0, 80), @Range(80, 160))\nroot = Col([\n  Text(@Count(merged) == 160 ? \"CONCAT_FULL\" : \"CONCAT_SHORT\"),\n  Text(\"SAFE_CONCAT_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["CONCAT_FULL", "SAFE_CONCAT_SIBLING"],
+        "forbiddenTexts": ["CONCAT_SHORT"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["SAFE_CONCAT_SIBLING"],
+        "forbiddenTexts": ["CONCAT_FULL", "CONCAT_SHORT"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-flatten-overflow-no-wrong-branch",
+      "category": "conservative",
+      "source": "flat = @Flatten([@Range(0, 70), @Range(70, 140)])\nroot = Col([\n  Text(@Count(flat) == 140 ? \"FLAT_FULL\" : \"FLAT_SHORT\"),\n  Text(\"SAFE_FLAT_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["FLAT_FULL", "SAFE_FLAT_SIBLING"],
+        "forbiddenTexts": ["FLAT_SHORT"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["SAFE_FLAT_SIBLING"],
+        "forbiddenTexts": ["FLAT_FULL", "FLAT_SHORT"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-each-overflow-identifier-var",
+      "category": "conservative",
+      "source": "mapped = @Each(@Range(0, 200), x, x)\nroot = Col([\n  Text(@Count(mapped) == 0 ? \"EACH_EMPTY\" : \"EACH_NONEMPTY\"),\n  Text(\"SAFE_EACH_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["EACH_NONEMPTY", "SAFE_EACH_SIBLING"],
+        "forbiddenTexts": ["EACH_EMPTY"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["SAFE_EACH_SIBLING"],
+        "forbiddenTexts": ["EACH_EMPTY", "EACH_NONEMPTY"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-array-member-pluck-indeterminate",
+      "category": "conservative",
+      "source": "rows = [{name: \"Alpha\"}, @Range(0, 200), {name: \"Beta\"}]\nplucked = rows.name\nroot = Col([\n  Text(\"PLUCK_LEN=\" + @Count(plucked)),\n  Text(plucked[0]),\n  Text(@Includes(plucked, \"Ghost\") ? \"PLUCK_HAS_GHOST\" : \"PLUCK_NO_GHOST\"),\n  Text(@Join(plucked, \"|\")),\n  Text(\"SAFE_PLUCK_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["PLUCK_LEN=3", "Alpha", "PLUCK_NO_GHOST", "Alpha|Beta", "SAFE_PLUCK_SIBLING"],
+        "forbiddenTexts": ["PLUCK_HAS_GHOST"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["PLUCK_LEN=3", "Alpha", "SAFE_PLUCK_SIBLING"],
+        "forbiddenTexts": ["PLUCK_HAS_GHOST", "PLUCK_NO_GHOST", "Alpha|Beta"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-volatile-nested-container-taint",
+      "category": "conservative",
+      "source": "root = Col([\n  Title(\"DETERMINISTIC_KEEP\", \"md\"),\n  Text(@Includes([{v: @Random(1, 5)}], {v: 3}) ? \"TAINT_INC_YES\" : \"TAINT_INC_NO\"),\n  Text(@Count(@Unique([{v: @Pick([1, 2])}, {v: 2}])) == 2 ? \"TAINT_UNIQ_2\" : \"TAINT_UNIQ_1\"),\n  Text(@Count(@Filter([@Random(1, 5), 2], \"\", \"==\", 2)) > 0 ? \"TAINT_FLT_YES\" : \"TAINT_FLT_NO\"),\n  Text(@Join(@Sort([{k: @Random(1, 5), t: \"TAINT_SORT_TEXT\"}], \"k\"), \",\", \"t\")),\n  Text(@Min([10, @Random(1, 5)]) > 0 ? \"TAINT_MIN_YES\" : \"TAINT_MIN_NO\"),\n  Text(@Max([1, @Random(1, 5)]) > 0 ? \"TAINT_MAX_YES\" : \"TAINT_MAX_NO\"),\n  Text(@Join([{t: @Today()}, {t: @Now()}], \" | \", \"t\")),\n  Text(@Join(@Shuffle([\"SHUF_A\", \"SHUF_B\"]), \"-\"))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["DETERMINISTIC_KEEP"],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedTexts": ["DETERMINISTIC_KEEP"],
+        "forbiddenTexts": [
+          "TAINT_INC_YES",
+          "TAINT_INC_NO",
+          "TAINT_UNIQ_2",
+          "TAINT_UNIQ_1",
+          "TAINT_FLT_YES",
+          "TAINT_FLT_NO",
+          "TAINT_SORT_TEXT",
+          "TAINT_MIN_YES",
+          "TAINT_MIN_NO",
+          "TAINT_MAX_YES",
+          "TAINT_MAX_NO",
+          "SHUF_A",
+          "SHUF_B"
+        ],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-string-budget-replace",
+      "category": "conservative",
+      "source": "seed = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nseed2 = @Replace(seed, \"a\", \"aaaaaaaaaa\")\nbig = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\nexpanded = @Replace(seed2, \"a\", big)\nroot = Col([\n  Text(expanded.length > 0 ? \"REPLACE_EXPANDED\" : \"REPLACE_WRONG_BRANCH\"),\n  Text(expanded),\n  Text(\"REPLACE_BUDGET_SIBLING\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["REPLACE_EXPANDED", "REPLACE_BUDGET_SIBLING"],
+        "forbiddenTexts": ["REPLACE_WRONG_BRANCH"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["REPLACE_BUDGET_SIBLING"],
+        "forbiddenTexts": ["REPLACE_EXPANDED", "REPLACE_WRONG_BRANCH", "bbbbbbbb"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "conservative-string-budget-concat",
+      "category": "conservative",
+      "source": "a = \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\nb = a + a + a + a + a + a + a + a\nc = b + b + b + b + b + b + b + b\nd = c + c + b\nroot = Col([\n  Text(\"CONCAT_BUDGET_BEFORE\"),\n  Text(d),\n  Text(d.length == 0 ? \"CONCAT_WRONG_BRANCH\" : \"CONCAT_NONEMPTY\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["CONCAT_BUDGET_BEFORE", "CONCAT_NONEMPTY"],
+        "forbiddenTexts": ["CONCAT_WRONG_BRANCH"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["CONCAT_BUDGET_BEFORE"],
+        "forbiddenTexts": ["xxxxxxxx", "CONCAT_NONEMPTY", "CONCAT_WRONG_BRANCH"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "policy-dynamic-root-ternary",
+      "category": "policy",
+      "source": "$flag = false\nroot = $flag ? Col([Text(\"Hidden\"), SubmitButton(\"HiddenBtn\", \"hid\", \"H\")]) : Col([Text(\"Default\"), SubmitButton(\"DefaultBtn\", \"def\", \"D\")])",
+      "swift": {
+        "expectRejected": true,
+        "expectedTexts": [],
+        "forbiddenTexts": ["Hidden", "Default"]
+      },
+      "hostProjection": {
+        "expectedTexts": [],
+        "forbiddenTexts": ["Hidden", "Default", "HiddenBtn", "DefaultBtn"],
+        "expectEmpty": true
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": true,
+        "expectedReason": "unsupported_dynamic_root"
+      }
+    },
+    {
+      "id": "policy-dynamic-root-ref-ternary",
+      "category": "policy",
+      "source": "$flag = false\nentry = $flag ? Col([Text(\"BranchA\"), SubmitButton(\"BtnA\", \"act_a\", \"A\")]) : Col([Text(\"BranchB\"), SubmitButton(\"BtnB\", \"act_b\", \"B\")])\nroot = entry",
+      "swift": {
+        "expectRejected": true,
+        "expectedTexts": [],
+        "forbiddenTexts": ["BranchA", "BranchB"]
+      },
+      "hostProjection": {
+        "expectedTexts": [],
+        "forbiddenTexts": ["BranchA", "BranchB"],
+        "expectEmpty": true
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": true,
+        "expectedReason": "unsupported_dynamic_root"
+      }
+    },
+    {
+      "id": "policy-hidden-content-excluded",
+      "category": "policy",
+      "source": "$showAlt = false\nroot = Col([\n  Title(\"可见标题\", \"md\"),\n  $showAlt ? Text(\"HIDDEN_BRANCH_TEXT\") : Text(\"VISIBLE_BRANCH_TEXT\"),\n  Popover(\"查看详情触发器\", [Text(\"HIDDEN_POPOVER_TEXT\")]),\n  Flashcard([Text(\"VISIBLE_CARD_FRONT\")], [Text(\"HIDDEN_CARD_BACK\")]),\n  SubmitButton(\"确认提交\", \"submit_visible\", \"HIDDEN_SUBMIT_PAYLOAD\")\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["可见标题", "VISIBLE_BRANCH_TEXT", "查看详情触发器", "VISIBLE_CARD_FRONT", "确认提交"],
+        "forbiddenTexts": [
+          "HIDDEN_BRANCH_TEXT",
+          "HIDDEN_POPOVER_TEXT",
+          "HIDDEN_CARD_BACK",
+          "HIDDEN_SUBMIT_PAYLOAD",
+          "submit_visible"
+        ]
+      },
+      "hostProjection": {
+        "expectedTexts": ["可见标题", "VISIBLE_BRANCH_TEXT", "查看详情触发器", "VISIBLE_CARD_FRONT", "确认提交"],
+        "forbiddenTexts": [
+          "HIDDEN_BRANCH_TEXT",
+          "HIDDEN_POPOVER_TEXT",
+          "HIDDEN_CARD_BACK",
+          "HIDDEN_SUBMIT_PAYLOAD",
+          "submit_visible"
+        ],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": ["submit_visible"],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "policy-blocked-calls-inline",
+      "category": "policy",
+      "source": "q = Query(\"fetchUsers\", {limit: 5})\nm = Mutation(\"deleteUser\", {id: 1})\nroot = Col([\n  Title(\"安全卡片标题\", \"md\"),\n  Image(\"https://example.invalid/leak.png\", \"LEAK_IMAGE_ALT\"),\n  Text(q.secret),\n  Button(\"普通按钮\", Action([@Run(m), @ToAssistant(\"LEAK_TO_ASSISTANT\")]))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["安全卡片标题", "普通按钮"],
+        "forbiddenTexts": ["leak.png", "LEAK_IMAGE_ALT", "fetchUsers", "deleteUser", "LEAK_TO_ASSISTANT"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["安全卡片标题", "普通按钮"],
+        "forbiddenTexts": ["leak.png", "LEAK_IMAGE_ALT", "fetchUsers", "deleteUser", "LEAK_TO_ASSISTANT"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "policy-blocked-root-image",
+      "category": "policy",
+      "source": "root = Image(\"https://example.invalid/root.png\", \"ROOT_IMAGE_ALT\")",
+      "swift": {
+        "expectRejected": true,
+        "expectedTexts": [],
+        "forbiddenTexts": ["root.png", "ROOT_IMAGE_ALT"]
+      },
+      "hostProjection": {
+        "expectedTexts": [],
+        "forbiddenTexts": ["root.png", "ROOT_IMAGE_ALT"],
+        "expectEmpty": true
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": true,
+        "expectedReason": "blocked_root"
+      }
+    },
+    {
+      "id": "policy-submit-restricted-slots",
+      "category": "policy",
+      "source": "root = Col([\n  Text(\"受限槽位拒绝授权\"),\n  Svg([SubmitButton(\"SvgBtn\", \"svg_id\", \"No\")], \"0 0 100 100\"),\n  List([SubmitButton(\"ListBtn\", \"list_id\", \"No\")])\n], SubmitButton(\"GapBtn\", \"gap_id\", \"No\"))",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["受限槽位拒绝授权"],
+        "forbiddenTexts": ["SvgBtn", "ListBtn", "GapBtn", "svg_id", "list_id", "gap_id"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["受限槽位拒绝授权"],
+        "forbiddenTexts": ["SvgBtn", "ListBtn", "GapBtn", "svg_id", "list_id", "gap_id"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "policy-submit-indirect-expressions",
+      "category": "policy",
+      "source": "$dyn = \"ok\"\nbtns = [SubmitButton(\"Indexed\", $dyn, \"Hijack\")]\nroot = Col([\n  Text(\"间接表达式拒绝授权\"),\n  SubmitButton(\"Static\", \"ok\", \"Go\"),\n  @First([SubmitButton(\"FirstBtn\", \"first_id\", \"No\")]),\n  btns[0]\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["间接表达式拒绝授权"],
+        "forbiddenTexts": []
+      },
+      "hostProjection": {
+        "expectedTexts": ["间接表达式拒绝授权"],
+        "forbiddenTexts": [],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false,
+        "expectedReason": "ambiguous_dynamic_submit"
+      }
+    },
+    {
+      "id": "policy-submit-each-input-and-table-cell",
+      "category": "policy",
+      "source": "root = Col([\n  Text(\"Each 输入列表提交拦截\"),\n  SubmitButton(\"Direct\", \"dup_each_id\", \"Direct msg\"),\n  Col(@Each([SubmitButton(\"FromList\", \"dup_each_id\", \"List msg\")], \"x\", x))\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["Each 输入列表提交拦截", "Direct", "FromList"],
+        "forbiddenTexts": ["dup_each_id", "Direct msg", "List msg"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["Each 输入列表提交拦截", "Direct", "FromList"],
+        "forbiddenTexts": ["dup_each_id", "Direct msg", "List msg"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false,
+        "expectedReason": "ambiguous_dynamic_submit"
+      }
+    },
+    {
+      "id": "policy-submit-table-cell-collision",
+      "category": "policy",
+      "source": "root = Col([\n  Text(\"Table 单元格提交拦截\"),\n  SubmitButton(\"Direct\", \"dup_table_id\", \"Direct msg\"),\n  Table([\"Action\"], [[SubmitButton(\"InCell\", \"dup_table_id\", \"Cell msg\")]])\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["Table 单元格提交拦截", "Direct", "Action", "InCell"],
+        "forbiddenTexts": ["dup_table_id", "Direct msg", "Cell msg"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["Table 单元格提交拦截", "Direct", "Action", "InCell"],
+        "forbiddenTexts": ["dup_table_id", "Direct msg", "Cell msg"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false,
+        "expectedReason": "ambiguous_dynamic_submit"
+      }
+    },
+    {
+      "id": "policy-submit-state-ref-and-set-write",
+      "category": "policy",
+      "source": "$rows = [SubmitButton(\"StateBtn\", \"dup_state\", \"S\")]\nroot = Col([\n  Text(\"StateRef 提交碰撞拦截\"),\n  SubmitButton(\"Direct\", \"dup_state\", \"D\"),\n  Col($rows)\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["StateRef 提交碰撞拦截", "Direct", "StateBtn"],
+        "forbiddenTexts": ["dup_state"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["StateRef 提交碰撞拦截", "Direct", "StateBtn"],
+        "forbiddenTexts": ["dup_state"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false,
+        "expectedReason": "ambiguous_dynamic_submit"
+      }
+    },
+    {
+      "id": "policy-submit-set-write-collision",
+      "category": "policy",
+      "source": "$dyn = null\nroot = Col([\n  Text(\"Set 写入提交拦截\"),\n  SubmitButton(\"Direct\", \"dup_set\", \"D\"),\n  Button(\"Inject\", Action([@Set($dyn, SubmitButton(\"SetBtn\", \"dup_set\", \"W\"))])),\n  $dyn\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["Set 写入提交拦截", "Direct", "Inject"],
+        "forbiddenTexts": ["dup_set"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["Set 写入提交拦截", "Direct", "Inject"],
+        "forbiddenTexts": ["dup_set"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": [],
+        "expectRejected": false,
+        "expectedReason": "ambiguous_dynamic_submit"
+      }
+    },
+    {
+      "id": "policy-submit-normal-state-write-allowed",
+      "category": "policy",
+      "source": "$count = 0\nroot = Col([\n  Text(\"计数：\" + $count),\n  Button(\"+1\", Action([@Set($count, $count + 1)])),\n  SubmitButton(\"确认提交\", \"normal_state_ok\", \"提交计数：\" + $count)\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["计数：0", "+1", "确认提交"],
+        "forbiddenTexts": ["normal_state_ok", "提交计数：0"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["计数：0", "+1", "确认提交"],
+        "forbiddenTexts": ["normal_state_ok", "提交计数：0"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": ["normal_state_ok"],
+        "expectRejected": false
+      }
+    },
+    {
+      "id": "policy-submit-allowed-slots",
+      "category": "policy",
+      "source": "root = Col([\n  Form([SubmitButton(\"表单提交\", \"form_ok\", \"Send form\")]),\n  Popover(\"更多操作\", [SubmitButton(\"弹窗提交\", \"pop_ok\", \"Send popover\")]),\n  List([ListItem(\"列表行\", \"附加说明\", null, [SubmitButton(\"行内提交\", \"list_ok\", \"Send list\")])])\n])",
+      "swift": {
+        "expectRejected": false,
+        "expectedTexts": ["表单提交", "更多操作", "列表行", "附加说明", "行内提交"],
+        "forbiddenTexts": ["弹窗提交", "Send form", "Send popover", "Send list"]
+      },
+      "hostProjection": {
+        "expectedTexts": ["表单提交", "更多操作", "列表行", "附加说明", "行内提交"],
+        "forbiddenTexts": ["弹窗提交", "Send form", "Send popover", "Send list"],
+        "expectEmpty": false
+      },
+      "hostAuth": {
+        "expectedAuthorizedIds": ["form_ok", "list_ok", "pop_ok"],
+        "expectRejected": false
+      }
+    }
+  ]
+}

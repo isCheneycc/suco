@@ -43,7 +43,7 @@ export function openSide(command: Of<"side.open">, ctx: DecideContext): EventDra
     title: "",
     parentThreadId: owner.id,
     // In the owner's task tree: a conversation without a project shares its scratch folder, where the provider
-    // keeps the conversation it forks (Claude by folder).
+    // keeps the conversation it forks.
     rootThreadId: owner.rootThreadId,
     depth: owner.depth,
     origin: "side",

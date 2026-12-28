@@ -1,6 +1,6 @@
 import { requestTarget } from "@suco/protocol";
 // Manual end-to-end smoke test of conversations against the real CLIs (not part of `pnpm test`):
-// `node src/sessions/smoke.ts [--provider antigravity|codex|claude] [handoff] [delegation]`. Goes through the whole Host
+// `node src/sessions/smoke.ts [--provider antigravity|codex] [handoff] [delegation]`. Goes through the whole Host
 // (commands → Orchestrator → Session Manager → adapter) with the cheapest models: a plain turn, an approval denied by
 // the user, stop with a queued message that waits for resume, and a steer.
 import { spawnSync } from "node:child_process";
@@ -11,15 +11,13 @@ import { makeTempDir } from "../temp.ts";
 import { createRpcHandlers } from "../api/rpc.ts";
 import { deletionDigest, deletionTargets } from "../orchestration/decider.ts";
 import { AntigravityAdapter } from "../harnesses/antigravity/adapter.ts";
-import { ClaudeAdapter } from "../harnesses/claude/adapter.ts";
 import { CodexAdapter } from "../harnesses/codex/adapter.ts";
 import { loginShellPath } from "../harnesses/environment.ts";
 import { startHost } from "../host.ts";
 
-type SmokeProvider = "claude" | "codex" | "antigravity";
+type SmokeProvider = "codex" | "antigravity";
 
 const CHEAP: Record<SmokeProvider, ModelSelection> = {
-  claude: { provider: "claude", model: "claude-haiku-5-5", effort: "low", speed: null, ultracode: false },
   codex: { provider: "codex", model: "gpt-6-luna", effort: "low", speed: null, ultracode: false },
   antigravity: { provider: "antigravity", model: "gemini-4-hydrogen", effort: "low", speed: null, ultracode: false },
 };
@@ -35,7 +33,6 @@ const host = await startHost({
     let path: Promise<string> | null = null;
     const shellPath = () => (path ??= loginShellPath(processes));
     return [
-      new ClaudeAdapter({ processes, log: () => {}, path: shellPath }),
       new CodexAdapter({ processes, log: () => {}, path: shellPath, clientVersion: "0.0.0-smoke" }),
       new AntigravityAdapter({ processes, log: () => {}, path: shellPath, clientVersion: "0.0.0-smoke" }),
     ];
@@ -66,7 +63,11 @@ function show(threadId: string, turn: Turn) {
     .history(threadId, null, 500)
     .items.filter((i) => i.turnId === turn.id)
     .map((i) =>
-      i.kind === "tool_call" ? `tool(${i.tool.kind}:${i.status})` : `${i.kind}(${JSON.stringify(i.text.slice(0, 60))})`,
+      i.kind === "tool_call"
+        ? `tool(${i.tool.kind}:${i.status})`
+        : i.kind === "context_compaction"
+          ? `compaction(${i.status})`
+          : `${i.kind}(${JSON.stringify(i.text.slice(0, 60))})`,
     );
   console.log(`  turn ${turn.ordinal}: ${turn.status}${turn.error ? ` [${turn.error}]` : ""} → ${items.join(", ")}`);
 }
@@ -192,12 +193,11 @@ async function smoke(provider: SmokeProvider) {
     model: CHEAP[provider],
     permissionMode: "full",
   });
-  const seconds = provider === "claude" ? 37 : provider === "antigravity" ? 39 : 38;
+  const seconds = provider === "antigravity" ? 39 : 38;
   run({
     type: "thread.sendMessage",
     threadId: doomed,
     messageId: `${provider}-d`,
-    // Claude's Bash tool refuses a bare `sleep` (it points to background runs instead), so wait in python.
     text: `Run exactly this shell command in the foreground: \`python3 -c 'import time; time.sleep(${seconds})'\`. Then reply DONE.`,
   });
   await until("the sleep command to start", () => sleeping(seconds)).catch((error: unknown) => {
@@ -227,17 +227,17 @@ async function smoke(provider: SmokeProvider) {
 }
 
 /**
- * Cross-provider handoff: Claude → a new Codex conversation (whole thread), then back to
- * the resumed Claude conversation (only what it missed). Each answer must come from the handoff.
+ * Cross-provider handoff: Antigravity → a new Codex conversation (whole thread), then back to
+ * the resumed Antigravity conversation (only what it missed). Each answer must come from the handoff.
  */
 async function handoffSmoke() {
   console.log("\n=== handoff");
-  for (const provider of ["claude", "codex"] as const) {
+  for (const provider of ["antigravity", "codex"] as const) {
     const snapshot = await host.providers.refresh(provider);
     if (snapshot.status.state !== "ready") return console.log(`${provider} not ready:`, snapshot.status.state);
   }
   const threadId = "smoke-handoff";
-  run({ type: "thread.create", threadId, projectId: "p", title: "", model: CHEAP.claude, permissionMode: "ask" });
+  run({ type: "thread.create", threadId, projectId: "p", title: "", model: CHEAP.antigravity, permissionMode: "ask" });
   const ask = async (ordinal: number, text: string) => {
     run({ type: "thread.sendMessage", threadId, messageId: `handoff-${ordinal}`, text });
     const turn = await finished(threadId, ordinal);
@@ -252,19 +252,22 @@ async function handoffSmoke() {
     return answer && "text" in answer ? answer.text : "";
   };
   await ask(1, "Remember: the project nickname is MANGO-RIVER. Reply with just OK.");
-  const claudeConversation = read.nativeThreadId(threadId, "claude");
+  const antigravityConversation = read.nativeThreadId(threadId, "antigravity");
   run({ type: "thread.setModel", threadId, model: CHEAP.codex });
   const a2 = await ask(2, "What is the project nickname? Reply with just the nickname, without using any tools.");
   console.log("  codex knows the nickname:", a2.includes("MANGO-RIVER"));
   await ask(3, "Remember also: the release name is BLUE-OTTER. Reply with just NOTED.");
-  run({ type: "thread.setModel", threadId, model: CHEAP.claude });
+  run({ type: "thread.setModel", threadId, model: CHEAP.antigravity });
   const a4 = await ask(
     4,
     "Reply with the project nickname and the release name, comma separated, without using any tools.",
   );
-  console.log("  claude knows both:", a4.includes("MANGO-RIVER") && a4.includes("BLUE-OTTER"));
-  console.log("  claude resumed its own conversation:", read.nativeThreadId(threadId, "claude") === claudeConversation);
-  // Back to Codex: its conversation resumes and gets only Claude's last turn.
+  console.log("  antigravity knows both:", a4.includes("MANGO-RIVER") && a4.includes("BLUE-OTTER"));
+  console.log(
+    "  antigravity resumed its own conversation:",
+    read.nativeThreadId(threadId, "antigravity") === antigravityConversation,
+  );
+  // Back to Codex: its conversation resumes and gets only Antigravity's last turn.
   const codexConversation = read.nativeThreadId(threadId, "codex");
   await ask(5, "Remember also: the port is 6150. Reply with just NOTED.");
   run({ type: "thread.setModel", threadId, model: CHEAP.codex });
@@ -345,28 +348,24 @@ function sleeping(seconds: number): boolean {
 try {
   run({ type: "project.create", projectId: "p", name: "smoke", path: projectDir });
   const args = process.argv.slice(2);
-  const flagProviders: SmokeProvider[] = [];
+  const providers = new Set<SmokeProvider>();
+  const actions = new Set(["handoff", "delegation", "delegation-codex", "delegation-antigravity"]);
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--provider" && i + 1 < args.length) {
-      const value = args[++i];
-      if (value === "claude" || value === "codex" || value === "antigravity") flagProviders.push(value);
-    } else if (args[i]?.startsWith("--provider=")) {
-      const value = args[i]!.slice("--provider=".length);
-      if (value === "claude" || value === "codex" || value === "antigravity") flagProviders.push(value);
-    }
+    const arg = args[i]!;
+    if (actions.has(arg)) continue;
+    const value = arg === "--provider" ? args[++i] : arg.replace(/^--provider=/, "");
+    if (value !== "codex" && value !== "antigravity") throw new Error("Expected codex or antigravity");
+    providers.add(value);
   }
   if (args.includes("handoff")) await handoffSmoke();
-  if (args.includes("delegation")) await delegationSmoke("claude", "codex");
-  if (args.includes("delegation") || args.includes("delegation-codex")) await delegationSmoke("codex", "claude");
-  if (args.includes("delegation-antigravity")) await delegationSmoke("antigravity", "codex");
-  const positionalProviders = args.filter(
-    (a): a is SmokeProvider => a === "claude" || a === "codex" || a === "antigravity",
-  );
-  const providers = [...new Set([...flagProviders, ...positionalProviders])];
-  if (!args.some((a) => a === "handoff" || a.startsWith("delegation")) || providers.length > 0) {
-    for (const provider of providers.length > 0 ? providers : (["codex", "antigravity"] as const))
-      await smoke(provider);
+  if (args.includes("delegation") || args.includes("delegation-antigravity"))
+    await delegationSmoke("antigravity", "codex");
+  if (args.includes("delegation") || args.includes("delegation-codex")) await delegationSmoke("codex", "antigravity");
+  if (args.length === 0) {
+    providers.add("codex");
+    providers.add("antigravity");
   }
+  for (const provider of providers) await smoke(provider);
 } finally {
   await host.close();
   console.log("\nleft running:", host.processes.runningCount);

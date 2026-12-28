@@ -154,7 +154,7 @@ export const RuntimeRequest = z
       reason: z.string().nullable(),
       allowForSession: z.boolean(),
     }),
-    /** Leave plan mode and execute this plan (Claude's ExitPlanMode). */
+    /** Leave plan mode and execute this plan. */
     z.object({ kind: z.literal("plan_approval"), plan: z.string() }),
     /**
      * The delegation requires higher permissions or an extra-billing speed tier.
@@ -206,8 +206,7 @@ export const RuntimeRequest = z
       url: z.string().nullable(),
     }),
     /**
-     * Normalized interactive agent prompt (Codex `item/tool/requestUserInput`, Antigravity native `ask_question`,
-     * future Claude `AskUserQuestion`): 1–16 structured questions with single/multiple choice, free text, or secret input.
+     * Normalized interactive agent prompt (Codex `item/tool/requestUserInput`, Antigravity native `ask_question`): 1–16 structured questions with single/multiple choice, free text, or secret input.
      */
     z.object({
       kind: z.literal("user_input"),
@@ -309,9 +308,7 @@ export const RuntimeAnswer = z
 export type RuntimeAnswer = z.infer<typeof RuntimeAnswer>;
 
 /**
- * One kind of content filling the context window: Claude's `getContextUsage` rows that occupy it. `id`
- * is Claude's stable row id (`messages`, `system_prompt`, `mcp_tools`…), `null` from a CLI without it; `name` its
- * English name.
+ * A provider-reported category of context tokens with an optional stable id.
  */
 export const ContextCategory = z.object({
   id: z.string().max(64).nullable(),
@@ -327,7 +324,7 @@ export const TokenUsage = z.object({
   /** Tokens in the context window after this turn, when the provider reports it. */
   contextTokens: z.number().int().nonnegative().nullable(),
   contextWindow: z.number().int().positive().nullable(),
-  /** What those tokens are, by kind, when the provider says (Claude); absent otherwise and in turns from before. */
+  /** What those tokens are, by kind, when the provider says; absent otherwise and in turns from before. */
   contextCategories: z.array(ContextCategory).max(32).optional(),
 });
 export type TokenUsage = z.infer<typeof TokenUsage>;

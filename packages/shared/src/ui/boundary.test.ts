@@ -6,7 +6,6 @@ import { fileURLToPath } from "node:url";
 
 const uiDir = path.dirname(fileURLToPath(import.meta.url));
 const sharedSrcDir = path.dirname(uiDir);
-const barrelPath = path.join(sharedSrcDir, "uiBlockCompiler.ts");
 
 function listUiRuntimeFiles(): string[] {
   return fs
@@ -72,7 +71,6 @@ interface ParsedImportEdge {
 /** Extracts static `import "..."`, `import ... from "..."`, and `export ... from "..."` specifiers. */
 function parseModuleSpecifiers(codeWithoutComments: string): ParsedImportEdge[] {
   const edges: ParsedImportEdge[] = [];
-  // Match side-effect `import "x";` first and forbid `;` inside clauses so statements never swallow earlier lines.
   const stmtRe =
     /(?:^|\n)\s*import\s+["']([^"']+)["']\s*;|(?:^|\n)\s*(import|export)\s+(type\s+)?([^;]*?)\s+from\s+["']([^"']+)["']\s*;/g;
 
@@ -83,8 +81,6 @@ function parseModuleSpecifiers(codeWithoutComments: string): ParsedImportEdge[] 
     }
     const isTopLevelTypeOnly = Boolean(match[3]);
     const specifier = match[5]!;
-    // Under Node type-stripping, only declaration-level `import type` / `export type` is erased completely;
-    // inline `import { type Foo } from "..."` still executes module loading at runtime.
     edges.push({ specifier, runtime: !isTopLevelTypeOnly });
   }
   return edges;
@@ -122,22 +118,12 @@ function findCycle(graph: ReadonlyMap<string, readonly string[]>): string[] | nu
   return null;
 }
 
-describe("ui modular boundary guard", () => {
-  test("packages/shared/src/ui/*.ts and uiBlockCompiler.ts have 0 runtime cycles and 0 full-graph cycles", () => {
+describe("ui modular boundary guard (Stage 5 retired legacy runtime)", () => {
+  test("packages/shared/src/ui/*.ts contains only pure surviving modules with 0 cycles and 0 retired legacy runtime files", () => {
     const uiFiles = listUiRuntimeFiles();
     assert.deepEqual(
       uiFiles.map((f) => path.basename(f)),
-      [
-        "canvas.ts",
-        "color.ts",
-        "compile.ts",
-        "eval.ts",
-        "fence.ts",
-        "primitives.ts",
-        "search.ts",
-        "streaming.ts",
-        "types.ts",
-      ],
+      ["color.ts", "fence.ts", "search.ts", "types.ts"],
     );
 
     const topLevelSharedFiles = fs
@@ -145,18 +131,30 @@ describe("ui modular boundary guard", () => {
       .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
       .toSorted()
       .map((name) => path.join(sharedSrcDir, name));
+
+    for (const retired of ["uiBlockCompiler.ts", "uiExpression.ts"]) {
+      assert.equal(
+        fs.existsSync(path.join(sharedSrcDir, retired)),
+        false,
+        `retired legacy runtime file should be removed: ${retired}`,
+      );
+    }
+
     const allFiles = [...topLevelSharedFiles, ...uiFiles];
     const trackedSet = new Set(allFiles);
-    const uiScopedSet = new Set([barrelPath, ...uiFiles]);
+    const uiScopedSet = new Set(uiFiles);
     const runtimeGraph = new Map<string, string[]>();
     const fullGraph = new Map<string, string[]>();
 
     const colorFile = path.join(uiDir, "color.ts");
+    const typesFile = path.join(uiDir, "types.ts");
+    const boundedJsonFile = path.join(sharedSrcDir, "boundedJson.ts");
+
     for (const file of allFiles) {
       const code = stripComments(fs.readFileSync(file, "utf8"));
       const edges = parseModuleSpecifiers(code);
-      if (file === colorFile) {
-        assert.deepEqual(edges, [], "ui/color.ts must remain a pure zero-import leaf module");
+      if (file === colorFile || file === typesFile || file === boundedJsonFile) {
+        assert.deepEqual(edges, [], `${path.relative(sharedSrcDir, file)} must remain a pure zero-import leaf module`);
       } else if (uiScopedSet.has(file)) {
         assert.ok(
           edges.length > 0,
@@ -198,19 +196,15 @@ describe("ui modular boundary guard", () => {
       null,
       `Found static circular dependency: ${fullCycle?.map((f) => path.relative(sharedSrcDir, f)).join(" -> ")}`,
     );
-
-    // types.ts must remain pure type-only imports with zero runtime edges.
-    const typesFile = path.join(uiDir, "types.ts");
-    const typesEdges = parseModuleSpecifiers(stripComments(fs.readFileSync(typesFile, "utf8")));
-    assert.deepEqual(
-      typesEdges.filter((e) => e.runtime),
-      [],
-      "ui/types.ts must not contain runtime imports",
-    );
   });
 
-  test("packages/shared/src/ui/*.ts and uiBlockCompiler.ts forbid node: imports, eval(, and new Function", () => {
-    const allFiles = [barrelPath, ...listUiRuntimeFiles()];
+  test("packages/shared/src/ui/*.ts, boundedJson.ts, staticFlowchart.ts, and legacyUiReadOnly.ts forbid node: imports, eval(, and new Function", () => {
+    const allFiles = [
+      ...listUiRuntimeFiles(),
+      path.join(sharedSrcDir, "boundedJson.ts"),
+      path.join(sharedSrcDir, "staticFlowchart.ts"),
+      path.join(sharedSrcDir, "legacyUiReadOnly.ts"),
+    ];
     for (const file of allFiles) {
       const rel = path.relative(sharedSrcDir, file);
       const raw = fs.readFileSync(file, "utf8");
@@ -225,115 +219,46 @@ describe("ui modular boundary guard", () => {
     }
   });
 
-  test("uiBlockCompiler.ts barrel preserves the exact public runtime export surface", async () => {
-    const mod = await import("../uiBlockCompiler.ts");
-    const actual = Object.keys(mod).toSorted();
-    const expected = [
-      "MAX_MARKDOWN_CONTAINER_DEPTH",
-      "UI_BLOCK_CHART_MAX_ABS",
-      "UI_BLOCK_CHART_MIN_NONZERO_ABS",
-      "UI_BLOCK_MAX_BUTTON_PAYLOAD_KEYS",
-      "UI_BLOCK_MAX_BUTTON_UPDATES",
-      "UI_BLOCK_MAX_CANVASES",
-      "UI_BLOCK_MAX_CHART_POINTS",
-      "UI_BLOCK_MAX_CHART_SERIES",
-      "UI_BLOCK_MAX_COMPILED_TEMPLATES",
-      "UI_BLOCK_MAX_COMPUTED_KEYS",
-      "UI_BLOCK_MAX_DEPTH",
-      "UI_BLOCK_MAX_FILE_REF_LINE",
-      "UI_BLOCK_MAX_FILE_REF_PATH_LEN",
-      "UI_BLOCK_MAX_FLOWCHARTS",
-      "UI_BLOCK_MAX_INTERPOLATED_STRING_LEN",
-      "UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE",
-      "UI_BLOCK_MAX_NODES",
-      "UI_BLOCK_MAX_RADAR_AXES",
-      "UI_BLOCK_MAX_RADAR_SERIES",
-      "UI_BLOCK_MAX_RADIO_OPTIONS",
-      "UI_BLOCK_MAX_RAW_BYTES",
-      "UI_BLOCK_MAX_SANKEY_LINKS",
-      "UI_BLOCK_MAX_SANKEY_NODES",
-      "UI_BLOCK_MAX_SEARCH_TEXT_CHARS",
-      "UI_BLOCK_MAX_STATE_KEYS",
-      "UI_BLOCK_MAX_TABLE_COLS",
-      "UI_BLOCK_MAX_TABLE_ROWS",
-      "UI_BLOCK_MAX_TASK_LIST_ITEMS",
-      "UI_BLOCK_MAX_TEMPLATE_PARTS",
-      "UI_BLOCK_MAX_TOTAL_CHART_POINTS",
-      "UI_BLOCK_MAX_TOTAL_FLOWCHART_EDGES",
-      "UI_BLOCK_MAX_TOTAL_FLOWCHART_NODES",
-      "UI_BLOCK_MAX_TOTAL_INTERPOLATED_CHARS",
-      "UI_BLOCK_MAX_TOTAL_TABLE_CELLS",
-      "UI_BLOCK_MAX_TREEMAP_ITEMS",
-      "UI_BLOCK_MIN_RADAR_AXES",
-      "UI_BLOCK_MIN_SANKEY_LINKS",
-      "UI_BLOCK_MIN_SANKEY_NODES",
-      "UI_BLOCK_SLIDER_MAX_ABS",
-      "UI_BLOCK_SLIDER_MAX_STEPS",
-      "UI_CANVAS_MAX_COORD",
-      "UI_CANVAS_MAX_DASH_SEGMENTS",
-      "UI_CANVAS_MAX_HEIGHT",
-      "UI_CANVAS_MAX_PATH_COMMANDS",
-      "UI_CANVAS_MAX_PATH_LENGTH",
-      "UI_CANVAS_MAX_POLY_POINTS",
-      "UI_CANVAS_MAX_PRIMITIVES",
-      "UI_CANVAS_MAX_TOTAL_PRIMITIVES",
-      "UI_CANVAS_MAX_WIDTH",
-      "UI_CANVAS_MIN_HEIGHT",
-      "UI_CANVAS_MIN_WIDTH",
-      "UI_COLOR_TOKEN_KEYS",
-      "UI_INTERACTIVE_MIN_EFFECTIVE_OPACITY",
-      "UI_STYLE_MAX_GRADIENT_STOPS",
-      "UI_STYLE_MAX_HEIGHT",
-      "UI_STYLE_MAX_MIN_HEIGHT",
-      "UI_STYLE_MAX_WIDTH",
-      "checkUiChartPlotable",
-      "compilePartialUiBlock",
+  test("@suco/shared does not re-export retired legacy compiler, evaluator, or precompile helpers", async () => {
+    const mod = await import("../index.ts");
+    for (const retiredExport of [
       "compileUiBlock",
-      "compileUiTemplate",
-      "computeUiPercent",
-      "countUiChartSeriesPoints",
-      "cssColorToHex",
-      "estimateCompiledUiBlockBytes",
-      "estimateUiBlockBytes",
-      "evaluateUiButtonUpdates",
-      "evaluateUiCondition",
-      "evaluateUiDocumentRender",
-      "evaluateUiDocumentScope",
-      "evaluateUiSnapshotCondition",
-      "evaluateUiTemplate",
-      "extractRawUiBlockFallbackText",
-      "extractUiBlockSearchText",
-      "filterUiChartData",
-      "fingerprintUiBlockEnvelope",
-      "fingerprintUiFenceBody",
-      "formatHslCss",
-      "formatRgbCss",
-      "formatUiButtonSubmitMessage",
-      "formatUiButtonSubmitMessageStrict",
-      "formatUiDefaultPercent",
-      "hexWithAlpha",
-      "hslToRgb",
-      "interpolateUiTemplate",
-      "isSafeChartNumber",
-      "isSafeUiKey",
-      "isUiColorToken",
-      "isValidPrecompiledUiEntry",
-      "isValidUiBackgroundValue",
-      "isValidUiColorValue",
-      "normalizeUiBackgroundValue",
-      "normalizeUiColorValue",
-      "parseCssColorToRgba",
+      "compilePartialUiBlock",
       "precompileAssistantUiBlocks",
       "precompileStreamingAssistantUiBlocks",
-      "projectAssistantSearchText",
       "repairPartialUiJson",
-      "resolveUiColorSpec",
-      "resolveUiNumericValue",
-      "scanMarkdownFences",
-      "snapSliderValue",
-      "toHexByte",
+      "evaluateUiDocumentRender",
+      "evaluateUiCondition",
+      "extractUiBlockSearchText",
+      "isValidPrecompiledUiEntry",
+      "parseUiExpression",
+      "evaluateUiExpression",
       "validateSvgPathData",
-    ];
-    assert.deepEqual(actual, expected);
+      "checkUiChartPlotable",
+      "snapSliderValue",
+    ]) {
+      assert.equal(retiredExport in mod, false, `@suco/shared must not export retired helper ${retiredExport}`);
+    }
+    for (const keptExport of [
+      "scanMarkdownFences",
+      "scanMarkdownWithNativeUiCandidates",
+      "scanNativeUiCandidateFences",
+      "countNativeUiCandidateFences",
+      "isCandidateFenceWithinSharedBudget",
+      "planStructuredContentBlocks",
+      "fingerprintOpenUiFenceBody",
+      "parseOpenUiFenceVersion",
+      "projectAssistantSearchText",
+      "parseLegacyStaticFlowchart",
+      "parseLegacyStaticFlowchartSpec",
+      "readLegacyUiBlock",
+      "readLegacyUiSummary",
+      "projectLegacyUiSearchText",
+      "formatLegacyUiRawSource",
+      "layoutUiFlowchart",
+      "normalizeUiColorValue",
+    ]) {
+      assert.equal(keptExport in mod, true, `@suco/shared must keep exporting ${keptExport}`);
+    }
   });
 });

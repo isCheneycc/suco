@@ -3,7 +3,7 @@ import { z } from "zod";
 import { EnvironmentId, HostCapabilities, HostIdentity } from "./host.ts";
 import { DeviceSession } from "./auth.ts";
 import { Id, Timestamp } from "./ids.ts";
-import { LiveDelta, LiveItem, LiveSession, LiveUiUpdate, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
+import { LiveDelta, LiveItem, LiveSession, McpLoginResult, McpLoginStart, ThreadGoal } from "./live.ts";
 import {
   DeletionDigest,
   getDispatchResultSchema,
@@ -34,6 +34,7 @@ import {
   StructuredTextParams,
 } from "./providers.ts";
 import { UiLocale } from "./settings.ts";
+import { utf8ByteLength } from "./runtime.ts";
 import { text } from "./text.ts";
 
 // Client-safe RPC wire constants, result decoders, and HostMessage decoders.
@@ -58,6 +59,9 @@ export type ExportLocale = UiLocale;
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 /** Client → Host frames above this are refused by the Host's WebSocket server. */
 export const MAX_CLIENT_FRAME_BYTES = 1024 * 1024;
+/** Preserve the original diagram source budget in UTF-16 units. Host also checks encoded output bytes. */
+export const MERMAID_MAX_SOURCE_LENGTH = 16_384;
+export const MERMAID_MAX_SVG_BYTES = 512 * 1024;
 export const FILE_PREVIEW_BYTES = 512 * 1024;
 export const FILE_SEARCH_MAX_RESULTS = 200;
 /** The most of a task's diff one response carries, well under the frame limit. */
@@ -96,7 +100,7 @@ const buildRuleFileSchema = () =>
     /** The providers that read it. */
     providers: z.array(ProviderId),
   });
-/** An instruction file a provider reads for the thread: project and user `AGENTS.md` / `CLAUDE.md`. */
+/** An instruction file a provider reads for the thread: project and user `AGENTS.md` / `GEMINI.md`. */
 export const getRuleFileSchema = lazy(buildRuleFileSchema);
 export type RuleFile = z.infer<ReturnType<typeof buildRuleFileSchema>>;
 
@@ -286,6 +290,21 @@ export const rpcResultFactories = {
   "worktree.retain": () => z.object({ workspace: Workspace }),
   "worktree.remove": () => z.object({ workspaceId: Id, removed: z.literal(true), branchDeleted: z.boolean() }),
   "host.ping": () => z.object({}),
+  "mermaid.render": () =>
+    z.discriminatedUnion("ok", [
+      z.strictObject({
+        ok: z.literal(true),
+        svg: text()
+          .startsWith("<svg")
+          .refine((svg) => svg.length <= MERMAID_MAX_SVG_BYTES && utf8ByteLength(svg) <= MERMAID_MAX_SVG_BYTES),
+        width: z.number().positive(),
+        height: z.number().positive(),
+      }),
+      z.strictObject({
+        ok: z.literal(false),
+        reason: z.enum(["invalid", "limit", "busy", "timeout", "failed"]),
+      }),
+    ]),
   "data.clearPreview": () =>
     z.object({
       environmentId: z.uuid(),
@@ -439,15 +458,10 @@ export const rpcResultFactories = {
     }),
   "artifacts.create": () => ArtifactRef,
   "artifacts.revise": () => ArtifactRef,
-  "providers.workspaceCommands": () => z.object({ commands: z.array(NativeCommand), error: z.string().nullable() }),
-  "skills.resolveDraft": () =>
+  "providers.workspaceCommands": () =>
     z.object({
-      results: z.array(
-        z.object({
-          status: z.enum(["resolved", "missing", "ambiguous"]),
-          command: NativeCommand.optional(),
-        }),
-      ),
+      pendingSession: z.boolean().optional(),
+      commands: z.array(NativeCommand),
       error: z.string().nullable(),
     }),
   "providers.list": () => z.array(ProviderSnapshot),
@@ -568,7 +582,6 @@ export const hostMessageVariantFactories = {
     }),
   "live.session": () => z.object({ type: z.literal("live.session"), session: LiveSession }),
   "live.delta": () => z.object({ type: z.literal("live.delta"), delta: LiveDelta }),
-  "live.ui": () => z.object({ type: z.literal("live.ui"), ui: LiveUiUpdate }),
   "live.mcpLogin": () => z.object({ type: z.literal("live.mcpLogin"), result: McpLoginResult }),
   /** A subscribed workspace or its Git metadata changed. Refetch the inventory. */
   "live.gitChanged": () => z.object({ type: z.literal("live.gitChanged"), top: z.string() }),

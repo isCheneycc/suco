@@ -23,11 +23,29 @@
 // A signing step that waits on a keychain prompt is stopped after a while; the app is then signed ad hoc and the
 // script says so (with SUCO_NOTARY_PROFILE it fails instead: allow codesign the key's use, then run again).
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUNDLED_HOST_DIR, HOST_ASSET_DIR } from "../apps/client/macos/hostAssets.ts";
 import { notarizeAndStaple, releaseArch, releaseZipName, signIdentity } from "./macos-distribution.ts";
+import {
+  HOST_NOTICE_FILES,
+  readHostDistNotice,
+  readLucideNotice,
+  readSwiftOpenUiNotice,
+  readSwiftResourceBundleMarker,
+} from "./third-party-notices.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const client = join(root, "apps/client");
@@ -144,6 +162,13 @@ function sign(path: string, identity: string, extra: string[]): boolean {
   throw new Error(`codesign failed for ${path}`);
 }
 
+const swiftConfigEnv = process.env.SUCO_OPENUI_SWIFT_CONFIG;
+if (swiftConfigEnv && swiftConfigEnv !== "release") {
+  throw new Error(
+    `package:macos requires release SwiftPM artifacts; unset SUCO_OPENUI_SWIFT_CONFIG or set it to "release" (got "${swiftConfigEnv}")`,
+  );
+}
+
 const node = nodeBinary();
 
 step("Host bundle");
@@ -187,7 +212,11 @@ try {
       ...(feedVersion ? ["--app-version", feedVersion] : []),
     ],
     {
-      env: { CARGO_PROFILE_RUNNER_STRIP: "none", CARGO_PROFILE_RUNNER_BUILD_OVERRIDE_STRIP: "none" },
+      env: {
+        CARGO_PROFILE_RUNNER_STRIP: "none",
+        CARGO_PROFILE_RUNNER_BUILD_OVERRIDE_STRIP: "none",
+        SUCO_OPENUI_SWIFT_CONFIG: "release",
+      },
     },
   );
 } finally {
@@ -197,11 +226,25 @@ try {
 // Keep verification builds off the production feed unless SUCO_VERIFY_FEED explicitly requests it.
 if (verify && !feedVersion) rmSync(join(built, "Contents/Resources/nsh/assets/nsh-updater.json"), { force: true });
 
+// Bundle OpenUIIntelligentUI's SwiftPM resource bundle (`Bundle.module`) into `Contents/Resources/`
+// so Lucide icon lookup works in signed/packaged `.app` builds.
+const swiftBuildDir = join(client, "ext/suco-native/target/swift-build");
+const openUiBundleSource = readSwiftResourceBundleMarker(swiftBuildDir, "release");
+const bundledOpenUiResources = join(built, "Contents/Resources/openui_OpenUIIntelligentUI.bundle");
+rmSync(bundledOpenUiResources, { recursive: true, force: true });
+cpSync(openUiBundleSource, bundledOpenUiResources, { recursive: true });
+rmSync(join(bundledOpenUiResources, "Contents/_CodeSignature"), { recursive: true, force: true });
+
 step("Third-party licenses");
-// Others' work the app carries goes with its license (`Contents/Resources/Licenses`): the fonts, and node
-// when its distribution's LICENSE is there (an official build's `bin/node` has it one folder up).
+// Others' work the app carries goes with its license (`Contents/Resources/Licenses`): Host JS notices,
+// Swift OpenUI & Lucide notices from actual build outputs, the fonts, and node when its LICENSE is there.
 const licenses = join(built, "Contents/Resources/Licenses");
 mkdirSync(licenses, { recursive: true });
+for (const file of HOST_NOTICE_FILES) {
+  writeFileSync(join(licenses, file), `${readHostDistNotice(hostDist, file)}\n`, "utf8");
+}
+writeFileSync(join(licenses, "OpenUI-Swift.txt"), `${readSwiftOpenUiNotice(swiftBuildDir)}\n`, "utf8");
+writeFileSync(join(licenses, "Lucide-ISC.txt"), `${readLucideNotice(bundledOpenUiResources)}\n`, "utf8");
 for (const [from, to] of [
   ["assets/fonts/figtree/OFL.txt", "Figtree-OFL.txt"],
   ["assets/fonts/katagami-mono/OFL.txt", "Katagami-Mono-OFL.txt"],
@@ -225,12 +268,22 @@ const executable = must("plutil", [
 ]).trim();
 const appEntitlements = join(staging, `${executable}.entitlements`);
 const appArgs = existsSync(appEntitlements) ? ["--entitlements", appEntitlements] : [];
-must("xattr", ["-cr", join(built, "Contents/Resources/nsh/assets")]);
+must("xattr", ["-cr", join(built, "Contents/Resources")]);
 let identity = signIdentity();
 const notaryProfile = process.env.SUCO_NOTARY_PROFILE;
 if (notaryProfile && !identityName(identity).startsWith("Developer ID Application:"))
   throw new Error(`SUCO_NOTARY_PROFILE needs a Developer ID Application identity, not ${identity}`);
 const nodeArgs = ["--identifier", `${config.id}.node`, "--entitlements", join(client, "macos/node.entitlements")];
+/** Signs a resource-only nested bundle (no executable, so no hardened runtime flag). */
+function signResourceBundle(path: string, id: string): boolean {
+  const args = ["--force"];
+  if (id !== "-") args.push("--timestamp");
+  const result = run("codesign", [...args, "--sign", id, path], { timeout: SIGN_TIMEOUT_MS });
+  if (result.code === 0) return true;
+  process.stderr.write(result.stderr);
+  if (result.timedOut) return false;
+  throw new Error(`codesign failed for ${path}`);
+}
 /** A keychain prompt nobody answered: an app meant to be notarized stops here instead of being signed ad hoc. */
 function keychainStuck(): void {
   if (!notaryProfile) return;
@@ -238,21 +291,100 @@ function keychainStuck(): void {
     `signing with ${identity} waited on a keychain prompt: allow codesign to use the key ("Always Allow"), then run again`,
   );
 }
-if (identity !== "-" && !sign(bundledNode, identity, nodeArgs)) {
+if (
+  identity !== "-" &&
+  (!sign(bundledNode, identity, nodeArgs) || !signResourceBundle(bundledOpenUiResources, identity))
+) {
   keychainStuck();
   process.stderr.write("signing waited on the keychain too long: signing ad hoc instead\n");
   identity = "-";
 }
-if (identity === "-") sign(bundledNode, "-", nodeArgs);
+if (identity === "-") {
+  sign(bundledNode, "-", nodeArgs);
+  signResourceBundle(bundledOpenUiResources, "-");
+}
 if (!sign(built, identity, appArgs)) {
   keychainStuck();
   process.stderr.write("signing the app waited on the keychain too long: signing ad hoc instead\n");
   identity = "-";
   sign(bundledNode, "-", nodeArgs);
+  signResourceBundle(bundledOpenUiResources, "-");
   sign(built, "-", appArgs);
 }
 must("codesign", ["--verify", "--strict", bundledNode]);
+must("codesign", ["--verify", "--strict", bundledOpenUiResources]);
 must("codesign", ["--verify", "--deep", "--strict", "--verbose=2", built]);
+
+// S5 / SF-2: Verify the packaged Mach-O executable links only system libraries or relative dependencies
+// that resolve strictly inside `/System/Library/`, `/usr/lib/`, or the packaged `.app` bundle.
+const mainBinary = join(built, "Contents/MacOS", executable);
+const mainBinaryDir = dirname(mainBinary);
+const realBuiltRoot = realpathSync(built);
+
+const parseMachORpaths = (binaryPath: string): string[] => {
+  const output = must("otool", ["-l", binaryPath]);
+  const lines = output.split("\n");
+  const rpaths: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i]?.includes("cmd LC_RPATH")) continue;
+    for (let j = i + 1; j < Math.min(i + 6, lines.length); j++) {
+      const m = /^\s*path\s+(.+?)\s+\(offset\s+\d+\)\s*$/.exec(lines[j] ?? "");
+      if (m?.[1]) {
+        rpaths.push(m[1]);
+        break;
+      }
+    }
+  }
+  return rpaths;
+};
+
+const isAllowedResolvedDylib = (resolvedPath: string): boolean => {
+  if (resolvedPath.startsWith("/System/Library/") || resolvedPath.startsWith("/usr/lib/")) {
+    return true;
+  }
+  if (!existsSync(resolvedPath)) return false;
+  const realTarget = realpathSync(resolvedPath);
+  return realTarget === realBuiltRoot || realTarget.startsWith(`${realBuiltRoot}/`);
+};
+
+const expandLoaderPrefix = (raw: string): string => {
+  if (raw.startsWith("@executable_path/")) return resolve(mainBinaryDir, raw.slice("@executable_path/".length));
+  if (raw.startsWith("@loader_path/")) return resolve(mainBinaryDir, raw.slice("@loader_path/".length));
+  return raw;
+};
+
+const rpathDirs = parseMachORpaths(mainBinary).map(expandLoaderPrefix);
+const linkedLibs = must("otool", ["-L", mainBinary])
+  .split("\n")
+  .slice(1)
+  .map((line) => line.trim().split(" ")[0] ?? "")
+  .filter(Boolean);
+
+const disallowedLibs: string[] = [];
+for (const lib of linkedLibs) {
+  if (lib.startsWith("/System/Library/") || lib.startsWith("/usr/lib/")) {
+    continue;
+  }
+  if (lib.startsWith("@executable_path/") || lib.startsWith("@loader_path/")) {
+    const resolved = expandLoaderPrefix(lib);
+    if (!isAllowedResolvedDylib(resolved)) {
+      disallowedLibs.push(`${lib} -> ${resolved}`);
+    }
+    continue;
+  }
+  if (lib.startsWith("@rpath/")) {
+    const rel = lib.slice("@rpath/".length);
+    const matched = rpathDirs.some((dir) => isAllowedResolvedDylib(resolve(dir, rel)));
+    if (!matched) {
+      disallowedLibs.push(`${lib} (unresolved in LC_RPATH: [${rpathDirs.join(", ")}])`);
+    }
+    continue;
+  }
+  disallowedLibs.push(lib);
+}
+if (disallowedLibs.length > 0) {
+  throw new Error(`Unexpected non-system dynamic libraries linked in ${mainBinary}:\n${disallowedLibs.join("\n")}`);
+}
 if (notaryProfile) {
   if (identity === "-") throw new Error("not notarizing an app signed ad hoc");
   step("Notarize");

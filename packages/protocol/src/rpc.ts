@@ -17,12 +17,6 @@ import {
   ArtifactDraft,
 } from "./resources.ts";
 import { ProviderId, ResetCard } from "./providers.ts";
-import {
-  MESSAGE_SKILLS_MAX,
-  OpaqueSkillIdentity,
-  SKILL_NAME_MAX_LENGTH,
-  SKILL_SOURCE_MAX_LENGTH,
-} from "./conversation.ts";
 import { UiLocale } from "./settings.ts";
 import { isWellFormedText, text } from "./text.ts";
 import {
@@ -50,6 +44,8 @@ import {
   IN_THREAD_SEARCH_MAX_RESULTS,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
+  MERMAID_MAX_SOURCE_LENGTH,
+  MERMAID_MAX_SVG_BYTES,
   parseHostMessage,
   parseRpcResult,
   RpcError,
@@ -81,6 +77,8 @@ export {
   IN_THREAD_SEARCH_MAX_RESULTS,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
+  MERMAID_MAX_SOURCE_LENGTH,
+  MERMAID_MAX_SVG_BYTES,
   parseHostMessage,
   parseRpcResult,
   RpcError,
@@ -243,6 +241,14 @@ export const RpcMethods = {
     params: WorktreeCommand.extend({ deleteBranch: z.boolean().optional(), allowUnmerged: z.boolean().optional() }),
     result: getRpcResultSchema("worktree.remove"),
   },
+  "mermaid.render": {
+    scope: "read",
+    params: z.strictObject({
+      source: text().min(1).max(MERMAID_MAX_SOURCE_LENGTH),
+      theme: z.enum(["light", "dark"]),
+    }),
+    result: getRpcResultSchema("mermaid.render"),
+  },
   /** Answers at once; the client's heartbeat, to tell a hung Host from a quiet one. */
   "host.ping": { scope: "read", params: z.object({}), result: getRpcResultSchema("host.ping") },
   "data.clearPreview": {
@@ -351,7 +357,7 @@ export const RpcMethods = {
     params: z.object({ threadId: Id, server: z.string().min(1).max(200) }),
     result: getRpcResultSchema("mcp.login"),
   },
-  /** The redirect URL the browser landed on, when the sign-in expects it (Claude). Resolves once it is accepted. */
+  /** The redirect URL the browser landed on, when the sign-in expects it. Resolves once it is accepted. */
   "mcp.submitCallback": {
     scope: "admin",
     params: z.object({ threadId: Id, server: z.string().min(1).max(200), callbackUrl: z.string().min(1).max(8192) }),
@@ -685,14 +691,6 @@ export const RpcMethods = {
       revisionId: z.uuid(),
       allowedActions: PreviewActions.optional(),
       frameOrigin: z.string().min(1).max(2048).optional(),
-      inlineScriptHashes: z
-        .array(z.string().regex(/^[0-9a-f]{64}$/))
-        .max(32)
-        .optional(),
-      inlineStyleHashes: z
-        .array(z.string().regex(/^[0-9a-f]{64}$/))
-        .max(32)
-        .optional(),
     }),
     result: getRpcResultSchema("preview.createSession"),
   },
@@ -748,43 +746,15 @@ export const RpcMethods = {
   "providers.workspaceCommands": {
     scope: "read",
     params: z.union([
-      z.strictObject({ provider: ProviderId, threadId: Id }),
-      z.strictObject({ provider: ProviderId, projectId: Id.nullable() }),
+      z.strictObject({
+        provider: ProviderId,
+        fresh: z.boolean().optional(),
+        unbound: z.boolean().optional(),
+        threadId: Id,
+      }),
+      z.strictObject({ provider: ProviderId, fresh: z.boolean().optional(), projectId: Id.nullable() }),
     ]),
     result: getRpcResultSchema("providers.workspaceCommands"),
-  },
-  /** Batch-resolve draft skill selections against a target provider/workspace without leaking host paths. */
-  "skills.resolveDraft": {
-    scope: "read",
-    params: z.union([
-      z.strictObject({
-        provider: ProviderId,
-        threadId: Id,
-        mentions: z
-          .array(
-            z.strictObject({
-              name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
-              identity: OpaqueSkillIdentity.optional(),
-              source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
-            }),
-          )
-          .max(MESSAGE_SKILLS_MAX),
-      }),
-      z.strictObject({
-        provider: ProviderId,
-        projectId: Id.nullable(),
-        mentions: z
-          .array(
-            z.strictObject({
-              name: text().min(1).max(SKILL_NAME_MAX_LENGTH),
-              identity: OpaqueSkillIdentity.optional(),
-              source: text().min(1).max(SKILL_SOURCE_MAX_LENGTH).nullable().optional(),
-            }),
-          )
-          .max(MESSAGE_SKILLS_MAX),
-      }),
-    ]),
-    result: getRpcResultSchema("skills.resolveDraft"),
   },
   "providers.list": { scope: "read", params: z.object({}), result: getRpcResultSchema("providers.list") },
   /** Re-detects the provider (install, version, login), then rediscovers models and commands and re-reads quota. */
@@ -846,7 +816,7 @@ export const ClientMessage = z.discriminatedUnion("type", [
   /**
    * `orchestration`: a missing or null cursor requests a snapshot. Otherwise resume if valid,
    * then stream live batches. `providers`: sends all provider snapshots now and again whenever one changes.
-   * `live`: sends the current live state (`live`), then `live.session`, `live.delta`, `live.ui` and `live.mcpLogin` as they
+   * `live`: sends the current live state (`live`), then `live.session`, `live.delta` and `live.mcpLogin` as they
    * happen.
    */
   z.strictObject({ type: z.literal("subscribe"), stream: Stream, cursor: SyncCursor.nullish() }),

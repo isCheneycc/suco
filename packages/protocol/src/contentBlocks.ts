@@ -9,16 +9,22 @@ import { isWellFormedText, text } from "./text.ts";
 export const UI_BLOCK_TYPE = "suco.ui" as const;
 export const UI_BLOCK_VERSION = 1 as const;
 export const UI_BLOCK_FENCE_LANGUAGE = "suco-ui" as const;
+export const OPENUI_FENCE_LANGUAGE = "openui" as const;
+export const OPENUI_FORMAT_VERSION = 1 as const;
 
 export const CONTENT_BLOCK_TYPE_MAX_LENGTH = 64;
 export const CONTENT_BLOCK_FALLBACK_MAX_LENGTH = 16 * 1024;
 export const CONTENT_BLOCK_MAX_VERSION = 1_000_000;
 export const CONTENT_BLOCKS_MAX_PER_MESSAGE = 8;
 export const CONTENT_BLOCK_MAX_PAYLOAD_BYTES = 64 * 1024;
-/** Maximum number of Host-precompiled native UI blocks carried transiently on one assistant message. */
-export const PRECOMPILED_UI_MAX_PER_MESSAGE = 4;
-/** Maximum length of a `PrecompiledUiEntry.rawHash` content fingerprint. */
-export const PRECOMPILED_UI_RAW_HASH_MAX_LENGTH = 64;
+/** Maximum number of native UI fences per assistant message (shared bound for historical `fence` & `openuiFence` action refs). */
+export const UI_FENCE_MAX_PER_MESSAGE = 4;
+/** Maximum number of transient Host-projected OpenUI search entries carried on one assistant message. */
+export const OPENUI_SEARCH_MAX_PER_MESSAGE = 4;
+/** Maximum UTF-16 character length for one transient OpenUI initial visible search projection. */
+export const OPENUI_SEARCH_MAX_TEXT_CHARS = 64 * 1024;
+/** Maximum length of an `OpenUiSearchEntry.rawHash` content fingerprint. */
+export const OPENUI_SEARCH_RAW_HASH_MAX_LENGTH = 64;
 
 const CONTENT_BLOCK_TYPE_RE = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
 const FORBIDDEN_CONTENT_BLOCK_TYPES = new Set(["__proto__", "constructor", "prototype"]);
@@ -237,23 +243,6 @@ export function getContentBlockEnvelopeSchema(): z.ZodType<ContentBlockEnvelope>
   return cachedEnvelopeSchema;
 }
 
-export type PrecompiledUiSource = "fence" | "block";
-
-/**
- * Lightweight wire-only envelope for a Host-precompiled UI block (`suco-ui` fence or `suco.ui` v1 block).
- * Intentionally keeps `result: unknown` at the Zod layer so `@suco/protocol/client` never bundles recursive AST/IR
- * Zod schemas; outer shape validation uses `@suco/shared`'s zero-Zod O(1) `isValidPrecompiledUiEntry`.
- * Transient on the wire only — never persisted into SQLite `items.content`.
- */
-export interface PrecompiledUiEntry {
-  source: PrecompiledUiSource;
-  index: number;
-  rawHash: string;
-  result: unknown;
-  /** True only when produced by streaming partial compilation of an unclosed `suco-ui` fence; never persisted. */
-  partial?: boolean;
-}
-
 function hasForbiddenOuterKey(obj: Record<string, unknown>): boolean {
   for (const key of Object.keys(obj)) {
     if (FORBIDDEN_CONTENT_BLOCK_TYPES.has(key)) return true;
@@ -261,65 +250,69 @@ function hasForbiddenOuterKey(obj: Record<string, unknown>): boolean {
   return false;
 }
 
-/** Zero-Zod outer structural guard for a wire `PrecompiledUiEntry`. */
-export function isPrecompiledUiEntry(value: unknown): value is PrecompiledUiEntry {
+/**
+ * Lightweight wire-only deterministic initial visible search projection for one ```` ```openui ```` block.
+ * Attached transiently by Host at read/push boundaries (`thread.history`, WS `item.recorded`) so client `⌘F`
+ * matches Host `⌘K` without running a duplicate TS OpenUI evaluator in QuickJS. Never persisted into SQLite.
+ */
+export interface OpenUiSearchEntry {
+  index: number;
+  rawHash: string;
+  text: string;
+}
+
+/** Zero-Zod runtime guard for a wire `OpenUiSearchEntry`. */
+export function isOpenUiSearchEntry(value: unknown): value is OpenUiSearchEntry {
   if (!isPlainRecord(value) || hasForbiddenOuterKey(value)) return false;
-  if (
-    !Object.hasOwn(value, "source") ||
-    !Object.hasOwn(value, "index") ||
-    !Object.hasOwn(value, "rawHash") ||
-    !Object.hasOwn(value, "result")
-  ) {
+  if (!Object.hasOwn(value, "index") || !Object.hasOwn(value, "rawHash") || !Object.hasOwn(value, "text")) {
     return false;
   }
-  const source = value.source;
-  const index = value.index;
-  const rawHash = value.rawHash;
-  if (source !== "fence" && source !== "block") return false;
-  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return false;
-  if (source === "fence" && index >= PRECOMPILED_UI_MAX_PER_MESSAGE) return false;
-  if (source === "block" && index >= CONTENT_BLOCKS_MAX_PER_MESSAGE) return false;
+  const { index, rawHash, text: projectedText } = value;
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= OPENUI_SEARCH_MAX_PER_MESSAGE) {
+    return false;
+  }
   if (
     typeof rawHash !== "string" ||
     rawHash.length < 1 ||
-    rawHash.length > PRECOMPILED_UI_RAW_HASH_MAX_LENGTH ||
+    rawHash.length > OPENUI_SEARCH_RAW_HASH_MAX_LENGTH ||
     !isWellFormedText(rawHash)
   ) {
     return false;
   }
-  const partial = Object.hasOwn(value, "partial") ? value.partial : undefined;
-  if (partial !== undefined && typeof partial !== "boolean") return false;
-  const result = value.result;
-  if (!isPlainRecord(result) || hasForbiddenOuterKey(result)) return false;
-  if (!Object.hasOwn(result, "ok") || typeof result.ok !== "boolean") return false;
-  if (partial === true && (result.ok !== true || source !== "fence")) return false;
+  if (
+    typeof projectedText !== "string" ||
+    projectedText.length > OPENUI_SEARCH_MAX_TEXT_CHARS ||
+    !isWellFormedText(projectedText)
+  ) {
+    return false;
+  }
   return true;
 }
 
-const buildPrecompiledUiEntrySchema = (): z.ZodType<PrecompiledUiEntry> =>
+const buildOpenUiSearchEntrySchema = (): z.ZodType<OpenUiSearchEntry> =>
   z
     .object({
-      source: z.enum(["fence", "block"]),
       index: z
         .number()
         .int()
         .min(0)
-        .max(CONTENT_BLOCKS_MAX_PER_MESSAGE - 1),
-      rawHash: text().min(1).max(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH),
-      result: z.unknown(),
-      partial: z.boolean().optional(),
+        .max(OPENUI_SEARCH_MAX_PER_MESSAGE - 1),
+      rawHash: text().min(1).max(OPENUI_SEARCH_RAW_HASH_MAX_LENGTH),
+      text: text().max(OPENUI_SEARCH_MAX_TEXT_CHARS),
     })
-    .refine(isPrecompiledUiEntry, "must be a valid precompiled UI entry") as z.ZodType<PrecompiledUiEntry>;
+    .refine(isOpenUiSearchEntry, "must be a valid OpenUI search projection entry") as z.ZodType<OpenUiSearchEntry>;
 
-let cachedPrecompiledUiEntrySchema: z.ZodType<PrecompiledUiEntry> | undefined;
+let cachedOpenUiSearchEntrySchema: z.ZodType<OpenUiSearchEntry> | undefined;
 
-/** Lazily constructs the minimal outer zod schema for `PrecompiledUiEntry`. */
-export function getPrecompiledUiEntrySchema(): z.ZodType<PrecompiledUiEntry> {
-  if (cachedPrecompiledUiEntrySchema === undefined) {
-    cachedPrecompiledUiEntrySchema = buildPrecompiledUiEntrySchema();
+/** Lazily constructs the zod schema for `OpenUiSearchEntry`. */
+export function getOpenUiSearchEntrySchema(): z.ZodType<OpenUiSearchEntry> {
+  if (cachedOpenUiSearchEntrySchema === undefined) {
+    cachedOpenUiSearchEntrySchema = buildOpenUiSearchEntrySchema();
   }
-  return cachedPrecompiledUiEntrySchema;
+  return cachedOpenUiSearchEntrySchema;
 }
+
+export type UiSubmittedActionSource = "fence" | "block" | "openuiFence";
 
 const UI_ACTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
@@ -356,6 +349,10 @@ export function isUiActionSlashCommand(value: string): boolean {
   return value.trimStart().startsWith("/");
 }
 
+function actionSourceLimit(source: UiSubmittedActionSource): number {
+  return source === "block" ? CONTENT_BLOCKS_MAX_PER_MESSAGE : UI_FENCE_MAX_PER_MESSAGE;
+}
+
 /** Zero-Zod runtime guard for `UiSubmittedActionRef`, enforcing exact source-specific block index bounds and safe `actionId`. */
 export function isUiSubmittedActionRef(value: unknown): value is UiSubmittedActionRef {
   if (!isPlainRecord(value) || hasForbiddenOuterKey(value)) return false;
@@ -376,25 +373,21 @@ export function isUiSubmittedActionRef(value: unknown): value is UiSubmittedActi
   ) {
     return false;
   }
-  if (source !== "fence" && source !== "block") return false;
+  if (source !== "fence" && source !== "block" && source !== "openuiFence") return false;
   if (typeof blockIndex !== "number" || !Number.isInteger(blockIndex) || blockIndex < 0) return false;
-  const maxIndex = source === "fence" ? PRECOMPILED_UI_MAX_PER_MESSAGE : CONTENT_BLOCKS_MAX_PER_MESSAGE;
-  if (blockIndex >= maxIndex) return false;
+  if (blockIndex >= actionSourceLimit(source)) return false;
   return isSafeUiActionId(actionId);
 }
 
 /**
- * Compact reference to a Generative UI card submit action (`button` with `action.kind === "submit"`),
+ * Compact reference to a Generative UI card submit action (`suco-ui` submit button or OpenUI `SubmitButton`),
  * carried on `thread.sendMessage`, `QueueEntry`, and persisted `user_message` items for cross-restart deduplication.
  */
 export const UiSubmittedActionRef = z
   .object({
     sourceItemId: Id,
-    source: z.enum(["fence", "block"]),
-    blockIndex: z
-      .int()
-      .min(0)
-      .max(CONTENT_BLOCKS_MAX_PER_MESSAGE - 1),
+    source: z.enum(["fence", "block", "openuiFence"]),
+    blockIndex: z.int().min(0),
     actionId: z
       .string()
       .min(1)
@@ -402,9 +395,5 @@ export const UiSubmittedActionRef = z
       .regex(UI_ACTION_ID_RE)
       .refine(isSafeUiActionId, "actionId must not be a reserved prototype key"),
   })
-  .refine(
-    (ref) =>
-      ref.blockIndex < (ref.source === "fence" ? PRECOMPILED_UI_MAX_PER_MESSAGE : CONTENT_BLOCKS_MAX_PER_MESSAGE),
-    "blockIndex out of range for source",
-  );
+  .refine((ref) => ref.blockIndex < actionSourceLimit(ref.source), "blockIndex out of range for source");
 export type UiSubmittedActionRef = z.infer<typeof UiSubmittedActionRef>;

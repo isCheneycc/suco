@@ -157,8 +157,9 @@ export const Task = z.object({
 export type Task = z.infer<typeof Task>;
 
 /**
- * How a message names another conversation the user picked with `@`: the agent reads it with Suco's
- * `thread_read`, which allows it because the user's own message names it. The client hides the marker.
+ * How a message names another conversation the user linked by pasting its copied session ID into the
+ * composer: the agent reads it with Suco's `thread_read`, which allows it because the user's own message
+ * names it. The client hides the marker.
  */
 export function threadReference(threadId: string): string {
   return `[suco-thread:${threadId}]`;
@@ -185,33 +186,41 @@ export type MentionMode = (typeof MENTION_MODES)[number];
  * name (`{suco-model-reply:…}`, `{suco-model-delegate:…}`), so a model id is always the rest, whatever it holds.
  * Braces, not brackets: model ids may have them (`[1m]`). The client hides the marker.
  */
-export function modelMention(provider: ProviderId, model: string, mode: MentionMode | null = null): string {
-  return `{suco-model${mode ? `-${mode}` : ""}:${provider}/${model}}`;
+export function modelMention(
+  provider: ProviderId,
+  model: string,
+  mode: MentionMode | null = null,
+  effort: Effort | null = null,
+): string {
+  return `{suco-model${mode ? `-${mode}` : ""}${effort ? `;effort=${effort}` : ""}:${provider}/${model}}`;
 }
-/** Matches `modelMention` markers, a mode or not (global: for `replace`). */
-export const MODEL_MENTION_PATTERN = /\{suco-model(?:-reply|-delegate)?:[^}\s]+\}/g;
-/** One `modelMention` marker as written, in parts (global: for `matchAll`): mode, provider, model id. */
-const MODEL_MENTION_PARTS = /\{suco-model(?:-(reply|delegate))?:([a-z0-9][a-z0-9_-]*)\/([^}\s]+)\}/g;
-
-/**
- * A picked model as the composer writes it: `@Label` then its marker, a mode or not (global: for `matchAll`). Groups:
- * the label (the text after the last `@` before the marker), the provider, the model id (`modelMentionsIn` reads the
- * mode).
- */
-export const PICKED_MODEL_PATTERN = /@([^@\n{]*?)\{suco-model(?:-reply|-delegate)?:([a-z0-9][a-z0-9_-]*)\/([^}\s]+)\}/g;
+// Keep metadata before the colon. Model ids may themselves contain slashes, brackets or semicolons.
+const efforts = Effort.options.join("|");
+const prefix = String.raw`\{suco-model(?:-reply|-delegate)?(?:;effort=(?:${efforts}))?:`;
+const target = String.raw`([a-z0-9][a-z0-9_-]*)\/([^}\s]+)\}`;
+export const MODEL_MENTION_PATTERN = new RegExp(prefix + String.raw`[^}\s]+\}`, "g");
+// Captures mode, effort, provider, model.
+const MODEL_MENTION_PARTS = new RegExp(
+  String.raw`\{suco-model(?:-(reply|delegate))?(?:;effort=(${efforts}))?:` + target,
+  "g",
+);
+// The native markdown renderer depends on the stable label, provider, model capture order.
+export const PICKED_MODEL_PATTERN = new RegExp(String.raw`@([^@\n{]*?)` + prefix + target, "g");
 
 /** A model a message names (`modelMention`). */
 export interface ModelMention {
   provider: ProviderId;
   model: string;
   mode: MentionMode | null;
+  effort?: Effort;
 }
 
 /** The models `message` names with `modelMention` markers, in order, each time it names one. */
 export function modelMentionsIn(message: string): ModelMention[] {
   return [...message.matchAll(MODEL_MENTION_PARTS)].map((m) => ({
-    provider: m[2] as ProviderId,
-    model: m[3]!,
+    provider: m[3] as ProviderId,
+    model: m[4]!,
+    ...(m[2] ? { effort: m[2] as Effort } : {}),
     mode: (m[1] as MentionMode | undefined) ?? null,
   }));
 }

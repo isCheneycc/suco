@@ -1161,7 +1161,7 @@ test("files.resolve restricts external paths to a local bootstrap desktop while 
     ).type,
     "response",
   );
-  assert.deepEqual(await resolve(client, "outside.txt"), { status: "outside_workspace", absolutePath: outside });
+  assert.deepEqual(await resolve(client, "outside.txt"), { status: "missing" });
   assert.deepEqual(await resolve(remote, "outside.txt"), { status: "missing" });
   assert.deepEqual(await resolve(admin, "outside.txt"), { status: "missing" });
 });

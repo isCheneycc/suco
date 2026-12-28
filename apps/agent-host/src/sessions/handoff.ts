@@ -239,6 +239,7 @@ export function handoffRecords(
         break;
       }
       case "reasoning":
+      case "context_compaction":
         break;
     }
   }
@@ -454,7 +455,7 @@ export function clip(id: string, text: string, head: number, tail: number, threa
   return `${text.slice(0, from)}…[${id}: UTF-16 [${from},${to}) omitted. First missing block: thread_read ${args}.]…${text.slice(to)}`;
 }
 
-/** A leading "/" would run as a slash command once inlined (Claude); "∕" reads the same. */
+/** A leading "/" would run as a slash command once inlined; "∕" reads the same. */
 function escapeSlash(text: string): string {
   return text.replace(/^\//gm, "∕");
 }

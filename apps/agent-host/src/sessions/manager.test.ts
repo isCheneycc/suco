@@ -3808,25 +3808,31 @@ describe("next prompt suggestions", () => {
     });
   }
 
-  test("turn off suggestions on the existing push session, clear and ignore late suggestions", async () => {
-    const h = await setup();
-    await h.send("m1");
-    const changes: boolean[] = [];
-    const s = h.session();
-    Object.assign(s, {
-      setPromptSuggestions: async (enabled: boolean) => {
-        changes.push(enabled);
-      },
-    });
-    s.reply("failed check");
-    s.emit({ type: "prompt.suggested", text: "Fix it" });
-    assert.equal(h.sessions.liveState().sessions[0]?.suggestion?.text, "Fix it");
-    h.run({ type: "settings.update", patch: { promptSuggestions: false } });
+  test("compaction events update in place and steer segmentation only splits text items", async () => {
+    const h = await setup({ codex: {} });
+    switchTo(h, CODEX);
+    await h.send("m1", "work");
+    const s = h.codex!.sessions[0]!;
+    const nativeTurnId = s.turnId!;
+    s.emit({ type: "compaction.started", turnId: nativeTurnId, itemId: "cmp-native" });
+    s.emit({ type: "message.delta", turnId: nativeTurnId, itemId: "msg-1", text: "part 1" });
+    await h.send("m2", "steered note");
+    h.run({ type: "queue.sendNow", threadId: "t1", messageId: "m2" });
     await h.sessions.idle();
-    assert.deepEqual(changes, [false]);
-    await h.send("m2");
-    s.reply("finished");
-    s.emit({ type: "prompt.suggested", text: "stale" });
-    assert.equal(h.sessions.liveState().sessions[0]?.suggestion, null);
+    s.emit({ type: "input.steered", turnId: nativeTurnId, inputId: "m2" });
+    s.emit({ type: "compaction.completed", turnId: nativeTurnId, itemId: "cmp-native" });
+    s.emit({ type: "message.delta", turnId: nativeTurnId, itemId: "msg-1", text: "part 2" });
+    s.emit({ type: "message.completed", turnId: nativeTurnId, itemId: "msg-1", text: "part 1part 2" });
+    s.emit({ type: "turn.completed", turnId: nativeTurnId, status: "completed", error: null, usage: null });
+    await h.sessions.idle();
+
+    const compactions = h.items().filter((i) => i.kind === "context_compaction");
+    assert.equal(compactions.length, 1);
+    assert.equal(compactions[0]!.status, "completed");
+    const replies = h.items().filter((i) => i.kind === "assistant_message");
+    assert.deepEqual(
+      replies.map((r) => r.text),
+      ["part 1", "part 2"],
+    );
   });
 });

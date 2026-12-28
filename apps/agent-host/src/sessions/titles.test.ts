@@ -211,12 +211,12 @@ describe("titleHandler", () => {
     const received: Array<{ provider: ProviderId; options: CompleteOptions | undefined }> = [];
     const registry = makeRegistry([
       {
-        provider: "claude",
+        provider: "disabled",
         status: READY,
         disabled: true,
-        models: [model("claude-haiku-4", "Claude Haiku", ["low", "high"])],
+        models: [model("example-mini", "Example Mini", ["low", "high"])],
         complete: async (_prompt, options) => {
-          received.push({ provider: "claude", options });
+          received.push({ provider: "disabled", options });
           return "已停用";
         },
       },

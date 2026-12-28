@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { getPrecompiledUiEntrySchema, PRECOMPILED_UI_MAX_PER_MESSAGE } from "./contentBlocks.ts";
 import { AssistantMessagePhase, MESSAGE_QUESTIONS_MAX, MessageQuestions } from "./conversation.ts";
 import { RuntimeInstanceId } from "./runtime.ts";
 import { Id } from "./ids.ts";
@@ -40,19 +39,19 @@ export type GoalStatus = z.infer<typeof GoalStatus>;
 /** The thread's goal as its provider reports it. */
 export const ThreadGoal = z.object({
   provider: ProviderId,
-  /** The condition (Claude) or objective (Codex), as the user wrote it. */
+  /** The objective, as the user wrote it. */
   condition: z.string(),
   status: GoalStatus,
-  /** Rounds worked towards it: Claude's checks that found it not met, Codex's turns since it was set. */
+  /** Rounds worked towards it: turns since the objective was set. */
   iterations: z.number().int().nonnegative(),
-  /** Why the last check found it not met (Claude), `null` when none said. */
+  /** Why the last check found it not met, `null` when none said. */
   lastReason: z.string().nullable(),
   /** When it was set, ms since the epoch. */
   setAt: z.number(),
 });
 export type ThreadGoal = z.infer<typeof ThreadGoal>;
 
-/** The words after `/goal` that end the goal rather than set one (Claude Code's own, which Suco takes for Codex too). */
+/** The words after `/goal` that end the goal rather than set one. */
 export const GOAL_CLEAR_WORDS: readonly string[] = ["clear", "stop", "off", "reset", "none", "cancel"];
 
 export type GoalCommand = { kind: "set"; condition: string } | { kind: "clear" } | { kind: "status" };
@@ -106,15 +105,14 @@ export const LiveSession = z.object({
   /** `null`: not reported yet. */
   mcpServers: z.array(McpServer).nullable(),
   /**
-   * The plugins the thread's last session of `provider` loaded (Claude: they follow the project's settings), kept
+   * The plugins the thread's last session of `provider` loaded, kept
    * after it closes. `null`: none reported since the Host started.
    */
   plugins: z.object({ provider: ProviderId, list: z.array(Plugin) }).nullable(),
   /** Names announced by this session, for sent messages only. Never use as a workspace catalog. */
   commandNames: z.object({ provider: ProviderId, names: z.array(z.string()) }).optional(),
   /**
-   * The goal of the thread's provider conversation. Claude's lives in its session and goes when the
-   * session closes; Codex keeps its own with the conversation, so it is kept after the session closes too.
+   * The goal of the thread's provider conversation. Codex keeps this goal after its session closes.
    */
   goal: ThreadGoal.nullable().default(null),
   /** The visible empty composer can request one sample for this completed turn. */
@@ -155,52 +153,6 @@ export const LiveDelta = z.object({
   phase: AssistantMessagePhase.optional(),
 });
 export type LiveDelta = z.infer<typeof LiveDelta>;
-
-/** Transient Host-precompiled UI entries pushed on the `live` stream while an assistant message is streaming. */
-export const LiveUiUpdate = z.object({
-  threadId: Id,
-  turnId: Id,
-  itemId: Id,
-  entries: z
-    .array(getPrecompiledUiEntrySchema())
-    .max(PRECOMPILED_UI_MAX_PER_MESSAGE)
-    .superRefine((entries, ctx) => {
-      let prevIndex = -1;
-      for (let i = 0; i < entries.length; i++) {
-        const entry = entries[i]!;
-        if (entry.source !== "fence") {
-          ctx.addIssue({
-            code: "custom",
-            path: [i, "source"],
-            message: 'live.ui entries must have source "fence"',
-          });
-        }
-        if (entry.index >= PRECOMPILED_UI_MAX_PER_MESSAGE) {
-          ctx.addIssue({
-            code: "custom",
-            path: [i, "index"],
-            message: `live.ui entry index must be < ${PRECOMPILED_UI_MAX_PER_MESSAGE}`,
-          });
-        }
-        if (entry.index <= prevIndex) {
-          ctx.addIssue({
-            code: "custom",
-            path: [i, "index"],
-            message: "live.ui entries must have strictly increasing unique indices",
-          });
-        }
-        prevIndex = entry.index;
-        if (entry.partial === true && i !== entries.length - 1) {
-          ctx.addIssue({
-            code: "custom",
-            path: [i, "partial"],
-            message: "only the final live.ui entry may be partial",
-          });
-        }
-      }
-    }),
-});
-export type LiveUiUpdate = z.infer<typeof LiveUiUpdate>;
 
 /**
  * How an MCP sign-in started: open `authorizationUrl` in the browser, then paste the page it lands on back

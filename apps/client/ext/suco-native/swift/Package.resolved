@@ -1,0 +1,23 @@
+{
+  "originHash" : "d8ed4f3b910392d140b4590e5fe472fbe18d5c4c1ef6b1df15f376e77933ce87",
+  "pins" : [
+    {
+      "identity" : "openui",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/thesysdev/openui.git",
+      "state" : {
+        "revision" : "5b9dc3dbfb762894a98d3fa5a59c6c1405cf5070"
+      }
+    },
+    {
+      "identity" : "swift-syntax",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-syntax.git",
+      "state" : {
+        "revision" : "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",
+        "version" : "604.0.0"
+      }
+    }
+  ],
+  "version" : 3
+}

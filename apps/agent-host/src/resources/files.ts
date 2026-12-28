@@ -27,7 +27,7 @@ const IMAGE_SIGNATURES: { mime: string; test: (b: Uint8Array) => boolean }[] = [
       String.fromCharCode(...b.subarray(0, 4)) === "RIFF" && String.fromCharCode(...b.subarray(8, 12)) === "WEBP",
   },
 ];
-/** Larger images go as files: Claude refuses images above 5 MB. */
+/** Larger images go as files. */
 export const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 
 export const MIME_BY_EXTENSION: Record<string, string> = {

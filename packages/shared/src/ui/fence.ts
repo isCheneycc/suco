@@ -1,19 +1,18 @@
-// O(N) CommonMark fence scanner, raw fallbackText extraction, deterministic pure-TS content fingerprints,
-// and assistant message precompilation for Suco Intelligent UI blocks.
-// Pure TS: no Node built-ins, no DOM, no dynamic code evaluation.
+// O(N) CommonMark fence scanner, deterministic OpenUI content fingerprints, and shared native UI
+// candidate / structured block eligibility rules.
+// Pure TS: no Node built-ins, no DOM, no dynamic code evaluation (QuickJS-safe).
 
-import { compileUiBlock } from "./compile.ts";
-import { normalizeZero, readTopLevelFallback, utf8ByteLength } from "./primitives.ts";
 import {
   MAX_MARKDOWN_CONTAINER_DEPTH,
-  MAX_OBJECT_MEASURE_DEPTH,
+  OPENUI_FENCE_LANGUAGE,
+  OPENUI_FORMAT_VERSION,
   SUPPORTED_BLOCK_TYPE,
   SUPPORTED_BLOCK_VERSION,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
-  UI_BLOCK_MAX_RAW_BYTES,
   UI_FENCE_LANGUAGE,
   type MarkdownFenceSegment,
-  type PrecompiledUiBlockEntry,
+  type NativeUiCandidateFence,
+  type OpenUiFenceVersionStatus,
   type UiContentBlockEnvelopeLike,
 } from "./types.ts";
 
@@ -21,13 +20,28 @@ import {
 
 type ContainerFrame = { kind: "quote" } | { kind: "list"; indent: number };
 
+type RawBlockSpec =
+  | { readonly kind: "html_comment" }
+  | { readonly kind: "html_raw_tag" }
+  | { readonly kind: "html_pi" }
+  | { readonly kind: "html_decl" }
+  | { readonly kind: "html_cdata" }
+  | { readonly kind: "math_flow"; readonly fenceLen: number };
+
+interface OpenRawBlock {
+  readonly depth: number;
+  readonly spec: RawBlockSpec;
+}
+
 interface OpenFence {
   depth: number;
   openerEnd: number;
+  openerTerminated: boolean;
   fenceChar: "`" | "~";
   fenceLen: number;
   fenceIndent: number;
   language: string | undefined;
+  info: string;
   rawLines: string[];
   body: string[];
 }
@@ -265,6 +279,7 @@ function matchFenceOpenerAt(
   fenceLen: number;
   fenceIndent: number;
   language: string | undefined;
+  info: string;
 } | null {
   const probe: LineCursor = { idx: cur.idx, col: cur.col, pendingSpaces: cur.pendingSpaces };
   const leadConsumed = advanceSpaces(line, probe, 3);
@@ -299,12 +314,14 @@ function matchFenceOpenerAt(
     langEnd += 1;
   }
   const language = langEnd === infoStart ? undefined : line.slice(infoStart, langEnd);
+  const info = language === undefined ? "" : line.slice(langEnd).trim();
 
   return {
     fenceChar,
     fenceLen,
     fenceIndent: leadConsumed,
     language,
+    info,
   };
 }
 
@@ -323,23 +340,122 @@ function isFenceCloserAt(line: string, cur: LineCursor, fenceChar: "`" | "~", fe
   return true;
 }
 
+function isMathFlowCloserAt(line: string, cur: LineCursor, fenceLen: number): boolean {
+  const probe: LineCursor = { idx: cur.idx, col: cur.col, pendingSpaces: cur.pendingSpaces };
+  advanceSpaces(line, probe, 3);
+  if (hasLeadingSpaceAt(line, probe) || probe.idx >= line.length) return false;
+  let end = probe.idx;
+  while (end < line.length && line.charCodeAt(end) === 0x24 /* $ */) end += 1;
+  if (end - probe.idx < fenceLen) return false;
+  for (let i = end; i < line.length; i++) {
+    const c = line.charCodeAt(i);
+    if (c !== 0x20 && c !== 0x09) return false;
+  }
+  return true;
+}
+
+const RAW_HTML_OPEN_RE = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const RAW_HTML_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_DECL_OPEN_RE = /^<![A-Za-z]/;
+
+/**
+ * Matches CommonMark HTML blocks Types 1–5 (`<!--`, `<pre/script/style/textarea>`, `<?`, `<!A`, `<![CDATA[`)
+ * and `markdown-rs` block math flow openers (`$$+` without `$` in the trailing info string).
+ * Intentionally excludes `<details>` / `<div>` so Markdown blocks inside `<details>` continue to parse normally.
+ */
+function matchRawBlockOpenerAt(
+  line: string,
+  cur: LineCursor,
+): { readonly spec: RawBlockSpec; readonly closedOnSameLine: boolean } | null {
+  const probe: LineCursor = { idx: cur.idx, col: cur.col, pendingSpaces: cur.pendingSpaces };
+  advanceSpaces(line, probe, 3);
+  if (hasLeadingSpaceAt(line, probe) || probe.idx >= line.length) return null;
+
+  const first = line.charCodeAt(probe.idx);
+  if (first === 0x3c /* < */) {
+    const rest = line.slice(probe.idx);
+    if (rest.startsWith("<!--")) {
+      return { spec: { kind: "html_comment" }, closedOnSameLine: rest.includes("-->") };
+    }
+    if (rest.startsWith("<![CDATA[")) {
+      return { spec: { kind: "html_cdata" }, closedOnSameLine: rest.includes("]]>") };
+    }
+    if (rest.startsWith("<?")) {
+      return { spec: { kind: "html_pi" }, closedOnSameLine: rest.includes("?>") };
+    }
+    if (HTML_DECL_OPEN_RE.test(rest)) {
+      return { spec: { kind: "html_decl" }, closedOnSameLine: rest.includes(">") };
+    }
+    if (RAW_HTML_OPEN_RE.test(rest)) {
+      return { spec: { kind: "html_raw_tag" }, closedOnSameLine: RAW_HTML_CLOSE_RE.test(rest) };
+    }
+    return null;
+  }
+
+  if (first === 0x24 /* $ */) {
+    let end = probe.idx;
+    while (end < line.length && line.charCodeAt(end) === 0x24) end += 1;
+    const fenceLen = end - probe.idx;
+    if (fenceLen < 2) return null;
+    // Matches `markdown-rs` `raw_flow` math construct: opening info string cannot contain `$`
+    // (single-line `$$a + b$$` is inline display math, not a multi-line math flow block).
+    for (let i = end; i < line.length; i++) {
+      if (line.charCodeAt(i) === 0x24) return null;
+    }
+    return { spec: { kind: "math_flow", fenceLen }, closedOnSameLine: false };
+  }
+
+  return null;
+}
+
+function isRawBlockClosedOnLine(line: string, cur: LineCursor, spec: RawBlockSpec): boolean {
+  switch (spec.kind) {
+    case "html_comment":
+      return line.indexOf("-->", cur.idx) !== -1;
+    case "html_raw_tag":
+      return RAW_HTML_CLOSE_RE.test(line.slice(cur.idx));
+    case "html_pi":
+      return line.indexOf("?>", cur.idx) !== -1;
+    case "html_decl":
+      return line.indexOf(">", cur.idx) !== -1;
+    case "html_cdata":
+      return line.indexOf("]]>", cur.idx) !== -1;
+    case "math_flow":
+      return isMathFlowCloserAt(line, cur, spec.fenceLen);
+  }
+}
+
 /**
  * Splits Markdown into plain lines and CommonMark fenced code blocks (top-level, blockquotes, and lists)
- * in strict O(N) time with cursor advancement and `MAX_MARKDOWN_CONTAINER_DEPTH` container nesting cap (M5).
- * A live prefix can end partway through the next line's container markers.
+ * in strict O(N) time with cursor advancement, `MAX_MARKDOWN_CONTAINER_DEPTH` container nesting cap (M5),
+ * and CommonMark Types 1–5 raw HTML / HTML comment / `markdown-rs` math flow exclusion so fences inside
+ * comments, raw HTML tags, or math blocks never consume native UI budgets or produce false slots.
  */
 export function scanMarkdownFences(text: string, { streaming = false } = {}): MarkdownFenceSegment[] {
   const out: MarkdownFenceSegment[] = [];
   const occurrences = new Map<string, number>();
   const stack: ContainerFrame[] = [];
   let openFence: OpenFence | null = null;
+  let openRawBlock: OpenRawBlock | null = null;
 
   const flushFence = (fence: OpenFence, closed: boolean) => {
-    const { openerEnd, fenceChar, fenceLen, rawLines, language, body } = fence;
+    const { openerEnd, openerTerminated, fenceChar, fenceLen, rawLines, language, info, body } = fence;
     const key = language?.toLowerCase() ?? "";
     const occurrenceIndex = occurrences.get(key) ?? 0;
     occurrences.set(key, occurrenceIndex + 1);
-    out.push({ kind: "fence", openerEnd, occurrenceIndex, fenceChar, fenceLen, rawLines, language, body, closed });
+    out.push({
+      kind: "fence",
+      openerEnd,
+      openerTerminated,
+      occurrenceIndex,
+      fenceChar,
+      fenceLen,
+      rawLines,
+      language,
+      info,
+      body,
+      closed,
+    });
   };
 
   // Split like NSH, retaining original offsets even with mixed CRLF, CR and LF.
@@ -394,6 +510,22 @@ export function scanMarkdownFences(text: string, { streaming = false } = {}): Ma
         }
         continue;
       }
+    } else if (openRawBlock !== null) {
+      if (matched < openRawBlock.depth) {
+        if (streaming && lineEnd === text.length && isBlankFromCursor(rawLine, cur)) break;
+        openRawBlock = null;
+        stack.length = matched;
+      } else {
+        out.push(
+          openRawBlock.spec.kind === "html_comment"
+            ? { kind: "text", raw: rawLine, hidden: true }
+            : { kind: "text", raw: rawLine },
+        );
+        if (isRawBlockClosedOnLine(rawLine, cur, openRawBlock.spec)) {
+          openRawBlock = null;
+        }
+        continue;
+      }
     } else {
       stack.length = matched;
     }
@@ -426,15 +558,30 @@ export function scanMarkdownFences(text: string, { streaming = false } = {}): Ma
       continue;
     }
 
+    const rawOpener = matchRawBlockOpenerAt(rawLine, cur);
+    if (rawOpener) {
+      out.push(
+        rawOpener.spec.kind === "html_comment"
+          ? { kind: "text", raw: rawLine, hidden: true }
+          : { kind: "text", raw: rawLine },
+      );
+      if (!rawOpener.closedOnSameLine) {
+        openRawBlock = { depth: stack.length, spec: rawOpener.spec };
+      }
+      continue;
+    }
+
     const opener = matchFenceOpenerAt(rawLine, cur);
     if (opener) {
       openFence = {
         depth: stack.length,
         openerEnd: lineStart,
+        openerTerminated: lineEnd < text.length,
         fenceChar: opener.fenceChar,
         fenceLen: opener.fenceLen,
         fenceIndent: opener.fenceIndent,
         language: opener.language,
+        info: opener.info,
         rawLines: [rawLine],
         body: [],
       };
@@ -448,18 +595,7 @@ export function scanMarkdownFences(text: string, { streaming = false } = {}): Ma
   return out;
 }
 
-/** Extracts only top-level `fallbackText` (or `title`) from a raw `suco-ui` fence string without full IR compilation. */
-export function extractRawUiBlockFallbackText(raw: string): string {
-  if (raw.length > UI_BLOCK_MAX_RAW_BYTES || utf8ByteLength(raw) > UI_BLOCK_MAX_RAW_BYTES) return "";
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return readTopLevelFallback(parsed, "");
-  } catch {
-    return "";
-  }
-}
-
-// ---------- Deterministic Pure-TS Fingerprints (M6, Zero Node Built-ins / QuickJS-safe) ----------
+// ---------- Deterministic Pure-TS OpenUI Fingerprints (Zero Node Built-ins / QuickJS-safe) ----------
 
 function hex8(n: number): string {
   return (n >>> 0).toString(16).padStart(8, "0");
@@ -470,15 +606,6 @@ function createDualHash() {
   let h1 = 0x811c9dc5;
   let h2 = 0x050c5d1f;
   let units = 0;
-
-  const feedCode = (code: number) => {
-    units += 1;
-    h1 ^= code;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= code + 0x9e3779b9;
-    h2 = Math.imul(h2, 0x85ebca6b);
-    h2 ^= h2 >>> 13;
-  };
 
   const feedStr = (s: string) => {
     units += s.length;
@@ -492,7 +619,7 @@ function createDualHash() {
     }
   };
 
-  const finish = (prefix: "f" | "b"): string => {
+  const finish = (prefix: "f"): string => {
     h1 ^= h1 >>> 16;
     h1 = Math.imul(h1, 0x7feb352d);
     h1 ^= h1 >>> 15;
@@ -502,174 +629,175 @@ function createDualHash() {
     return `${prefix}:${units.toString(36)}:${hex8(h1)}${hex8(h2)}`;
   };
 
-  return { feedCode, feedStr, finish };
+  return { feedStr, finish };
+}
+
+// ---------- OpenUI Version Parsing & Shared Native UI Eligibility ----------
+
+/**
+ * Classifies the trailing info string of an ```` ```openui ```` fence:
+ * - While streaming, an unterminated opening line (`openerTerminated === false`) returns `"pending"` so
+ *   ```` ```openui ```` is never prematurely treated as v1 before ` v2` can arrive.
+ * - Empty info or exact `"v1"` (case-insensitive) resolves to Suco OpenUI format version 1.
+ * - Any other version token or extra parameter (`"v2"`, `"v1 extra"`) resolves to `"unsupported"` and degrades.
+ */
+export function parseOpenUiFenceVersion(
+  info: string | undefined,
+  options?: { readonly streaming?: boolean; readonly openerTerminated?: boolean },
+): OpenUiFenceVersionStatus {
+  if (options?.streaming === true && options.openerTerminated === false) {
+    return { kind: "pending" };
+  }
+  const trimmed = (info ?? "").trim();
+  if (trimmed === "" || trimmed.toLowerCase() === `v${OPENUI_FORMAT_VERSION}`) {
+    return { kind: "supported", version: OPENUI_FORMAT_VERSION };
+  }
+  return { kind: "unsupported", info: trimmed };
 }
 
 /**
- * Computes a deterministic compact pure-TS fingerprint for a raw `suco-ui` fence body string
- * (matches between Host precompilation and QuickJS client verification without Node crypto).
+ * Computes a deterministic compact pure-TS fingerprint for an ```` ```openui ```` fence body + format version
+ * (line-ending normalized, matching between Host transient `openUiSearch` and QuickJS client verification).
  */
-export function fingerprintUiFenceBody(raw: string): string {
+export function fingerprintOpenUiFenceBody(raw: string, version: number = OPENUI_FORMAT_VERSION): string {
+  const normalized = raw.replace(/\r\n?/g, "\n");
   const hasher = createDualHash();
-  hasher.feedStr(raw);
+  hasher.feedStr(`v${version}\u0000`);
+  hasher.feedStr(normalized);
   return hasher.finish("f");
 }
 
-/**
- * Computes a deterministic compact pure-TS canonical fingerprint for a structured `suco.ui` envelope
- * (streaming sorted-key walk without `JSON.stringify`, cycle-safe, depth-bounded, QuickJS-safe).
- * Every scalar, key, array, and object writes an explicit type tag + length/end delimiter so adjacent
- * primitives, quotes, empty values, and nested structures never collide (MF-3).
- */
-export function fingerprintUiBlockEnvelope(envelope: unknown): string {
-  const hasher = createDualHash();
-  const active = new Set<object>();
-  type Frame =
-    | { readonly kind: "val"; readonly value: unknown; readonly depth: number }
-    | { readonly kind: "exit"; readonly obj: object; readonly close: string }
-    | { readonly kind: "key"; readonly key: string };
-  const stack: Frame[] = [{ kind: "val", value: envelope, depth: 0 }];
-
-  while (stack.length > 0) {
-    const frame = stack.pop()!;
-    if (frame.kind === "exit") {
-      active.delete(frame.obj);
-      hasher.feedStr(frame.close);
-      continue;
-    }
-    if (frame.kind === "key") {
-      hasher.feedCode(0x6b /* 'k' */);
-      hasher.feedStr(String(frame.key.length));
-      hasher.feedCode(0x3a /* ':' */);
-      hasher.feedStr(frame.key);
-      hasher.feedCode(0x3b /* ';' */);
-      continue;
-    }
-    const { value, depth } = frame;
-    if (value === null) {
-      hasher.feedStr("z;");
-    } else if (value === undefined) {
-      hasher.feedStr("u;");
-    } else if (typeof value === "boolean") {
-      hasher.feedStr(value ? "b1;" : "b0;");
-    } else if (typeof value === "number") {
-      if (Number.isFinite(value)) {
-        const numStr = String(normalizeZero(value));
-        hasher.feedCode(0x6e /* 'n' */);
-        hasher.feedStr(String(numStr.length));
-        hasher.feedCode(0x3a /* ':' */);
-        hasher.feedStr(numStr);
-        hasher.feedCode(0x3b /* ';' */);
-      } else {
-        const numStr = String(value);
-        hasher.feedCode(0x4e /* 'N' */);
-        hasher.feedStr(String(numStr.length));
-        hasher.feedCode(0x3a /* ':' */);
-        hasher.feedStr(numStr);
-        hasher.feedCode(0x3b /* ';' */);
-      }
-    } else if (typeof value === "string") {
-      hasher.feedCode(0x73 /* 's' */);
-      hasher.feedStr(String(value.length));
-      hasher.feedCode(0x3a /* ':' */);
-      hasher.feedStr(value);
-      hasher.feedCode(0x3b /* ';' */);
-    } else if (typeof value === "object") {
-      if (active.has(value)) {
-        hasher.feedStr("C;");
-        continue;
-      }
-      if (depth > MAX_OBJECT_MEASURE_DEPTH) {
-        hasher.feedStr("D;");
-        continue;
-      }
-      active.add(value);
-      if (Array.isArray(value)) {
-        hasher.feedCode(0x61 /* 'a' */);
-        hasher.feedStr(String(value.length));
-        hasher.feedCode(0x5b /* '[' */);
-        stack.push({ kind: "exit", obj: value, close: "];" });
-        for (let i = value.length - 1; i >= 0; i--) {
-          stack.push({ kind: "val", value: value[i], depth: depth + 1 });
-        }
-      } else {
-        const rec = value as Record<string, unknown>;
-        const definedKeys = Object.keys(rec)
-          .filter((k) => rec[k] !== undefined)
-          .toSorted();
-        hasher.feedCode(0x6f /* 'o' */);
-        hasher.feedStr(String(definedKeys.length));
-        hasher.feedCode(0x7b /* '{' */);
-        stack.push({ kind: "exit", obj: value, close: "};" });
-        for (let i = definedKeys.length - 1; i >= 0; i--) {
-          const k = definedKeys[i]!;
-          stack.push({ kind: "val", value: rec[k], depth: depth + 1 });
-          stack.push({ kind: "key", key: k });
-        }
-      }
-    } else {
-      const kindStr = typeof value;
-      hasher.feedCode(0x78 /* 'x' */);
-      hasher.feedStr(String(kindStr.length));
-      hasher.feedCode(0x3a /* ':' */);
-      hasher.feedStr(kindStr);
-      hasher.feedCode(0x3b /* ';' */);
-    }
-  }
-
-  return hasher.finish("b");
+export interface MarkdownNativeUiScanResult {
+  readonly segments: readonly MarkdownFenceSegment[];
+  readonly candidates: readonly NativeUiCandidateFence[];
+  readonly candidateBySegment: ReadonlyMap<Extract<MarkdownFenceSegment, { kind: "fence" }>, NativeUiCandidateFence>;
 }
 
-// ---------- Assistant Message Precompilation & Zero-Zod Wire Guard ----------
+/**
+ * Single-pass CommonMark fence scan paired with shared native UI candidate classification
+ * (`suco-ui` and `openui` sharing the same per-message native budget while preserving language-specific
+ * occurrence indices and unknown/oversized budget occupancy).
+ */
+export function scanMarkdownWithNativeUiCandidates(
+  text: string,
+  options?: { readonly streaming?: boolean; readonly maxNativeBlocks?: number },
+): MarkdownNativeUiScanResult {
+  const maxNativeBlocks = Math.max(0, Math.floor(options?.maxNativeBlocks ?? UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE));
+  const streaming = options?.streaming === true;
+  const segments = scanMarkdownFences(text, { streaming });
+  const candidates: NativeUiCandidateFence[] = [];
+  const candidateBySegment = new Map<Extract<MarkdownFenceSegment, { kind: "fence" }>, NativeUiCandidateFence>();
+  let budgetIndex = 0;
+
+  for (const seg of segments) {
+    if (seg.kind !== "fence") continue;
+    const lang = seg.language?.toLowerCase();
+    if (lang !== UI_FENCE_LANGUAGE && lang !== OPENUI_FENCE_LANGUAGE) continue;
+    const withinBudget = budgetIndex < maxNativeBlocks;
+    const candidate: NativeUiCandidateFence = {
+      kind: lang,
+      budgetIndex,
+      withinBudget,
+      occurrenceIndex: seg.occurrenceIndex,
+      segment: seg,
+      ...(lang === OPENUI_FENCE_LANGUAGE
+        ? {
+            openUiVersion: parseOpenUiFenceVersion(seg.info, {
+              streaming,
+              openerTerminated: seg.openerTerminated,
+            }),
+          }
+        : {}),
+    };
+    candidates.push(candidate);
+    candidateBySegment.set(seg, candidate);
+    budgetIndex += 1;
+  }
+
+  return { segments, candidates, candidateBySegment };
+}
 
 /**
- * Precompiles up to `UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE` (4) native UI blocks in an assistant message,
- * strictly in message appearance order: `suco-ui` Markdown fences (`source: "fence"`) first, followed by
- * structured `suco.ui` v1 envelopes (`source: "block"`), sharing the exact same 4-block budget.
- * Each entry includes a deterministic `rawHash` fingerprint so clients verify exact source parity (M6).
+ * Scans all native UI candidate fences (`suco-ui` and `openui`) in message appearance order, separating:
+ * - shared per-message native budget (`budgetIndex` across both languages; unknown/oversized candidate fences still
+ *   consume a slot so subsequent blocks never shift eligibility), from
+ * - language-specific identity (`occurrenceIndex`: `fence` for `suco-ui`, `openuiFence` for `openui`).
  */
-export function precompileAssistantUiBlocks(
+export function scanNativeUiCandidateFences(
   text: string,
-  blocks?: readonly UiContentBlockEnvelopeLike[],
+  options?: { readonly streaming?: boolean; readonly maxNativeBlocks?: number },
+): NativeUiCandidateFence[] {
+  if (typeof text !== "string" || (!text.includes("```") && !text.includes("~~~"))) return [];
+  const lower = text.toLowerCase();
+  if (!lower.includes(UI_FENCE_LANGUAGE) && !lower.includes(OPENUI_FENCE_LANGUAGE)) return [];
+
+  return [...scanMarkdownWithNativeUiCandidates(text, options).candidates];
+}
+
+/**
+ * Counts all candidate native UI fences (`suco-ui` and `openui`) in Markdown body text using the exact
+ * shared `scanNativeUiCandidateFences` rules (ignoring Mermaid, code blocks, HTML comments, and indented footnotes).
+ */
+export function countNativeUiCandidateFences(
+  text: string,
+  options?: { readonly streaming?: boolean; readonly maxNativeBlocks?: number },
+): number {
+  return scanNativeUiCandidateFences(text, options).length;
+}
+
+/**
+ * Checks whether a native UI candidate fence (`suco-ui` or `openui`) at `occurrenceIndex` falls within
+ * the shared per-message native budget across both fence languages.
+ */
+export function isCandidateFenceWithinSharedBudget(
+  text: string | undefined,
+  kind: "suco-ui" | "openui",
+  occurrenceIndex: number,
+  streaming = false,
   maxNativeBlocks = UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
-): PrecompiledUiBlockEntry[] {
-  let budget = Math.max(0, Math.floor(maxNativeBlocks));
-  if (budget === 0) return [];
+): boolean {
+  if (!Number.isInteger(occurrenceIndex) || occurrenceIndex < 0) return false;
+  const effectiveMax = Number.isFinite(maxNativeBlocks) ? Math.max(0, Math.floor(maxNativeBlocks)) : 0;
+  if (occurrenceIndex >= effectiveMax) return false;
+  if (!text) return true;
+  const candidates = scanNativeUiCandidateFences(text, { streaming, maxNativeBlocks: effectiveMax });
+  const match = candidates.find((entry) => entry.kind === kind && entry.occurrenceIndex === occurrenceIndex);
+  return match ? match.withinBudget : false;
+}
 
-  const entries: PrecompiledUiBlockEntry[] = [];
-  const mayHaveUiFence =
-    typeof text === "string" && (text.includes("```") || text.includes("~~~")) && /suco-ui/i.test(text);
+export type PlannedStructuredContentBlock<T extends UiContentBlockEnvelopeLike = UiContentBlockEnvelopeLike> =
+  | { readonly kind: "legacy_ui_v1"; readonly block: T; readonly blockIndex: number }
+  | { readonly kind: "legacy_ui_v1_over_budget"; readonly block: T; readonly blockIndex: number }
+  | { readonly kind: "unsupported_type"; readonly block: T; readonly blockIndex: number }
+  | { readonly kind: "unsupported_version"; readonly block: T; readonly blockIndex: number };
 
-  if (mayHaveUiFence) {
-    for (const seg of scanMarkdownFences(text)) {
-      if (seg.kind !== "fence") continue;
-      if (seg.language?.toLowerCase() !== UI_FENCE_LANGUAGE) continue;
-      if (budget <= 0) break;
-      budget -= 1;
-      const bodyText = seg.body.join("\n");
-      entries.push({
-        source: "fence",
-        index: seg.occurrenceIndex,
-        rawHash: fingerprintUiFenceBody(bodyText),
-        result: compileUiBlock(bodyText),
-      });
+/**
+ * Plans structured `assistant_message.blocks` appended after Markdown body text in original array order:
+ * - Preserves each entry's original `blockIndex` (`0..blocks.length - 1`) for wire/action parity.
+ * - Only known `suco.ui` v1 entries consume remaining slots of the legacy/OpenUI shared per-message budget.
+ * - Unknown block types and unsupported versions never consume the legacy 4-block budget and degrade to summaries.
+ */
+export function planStructuredContentBlocks<T extends UiContentBlockEnvelopeLike>(
+  blocks: readonly T[] | undefined,
+  usedNativeFenceCount: number,
+  maxNativeBlocks = UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
+): PlannedStructuredContentBlock<T>[] {
+  if (!Array.isArray(blocks) || blocks.length === 0) return [];
+  const cap = Math.max(0, Math.floor(maxNativeBlocks));
+  const used = Math.max(0, Math.floor(usedNativeFenceCount));
+  let remaining = Math.max(0, cap - used);
+
+  return blocks.map((block, blockIndex): PlannedStructuredContentBlock<T> => {
+    if (block.type !== SUPPORTED_BLOCK_TYPE) {
+      return { kind: "unsupported_type", block, blockIndex };
     }
-  }
-
-  if (budget > 0 && Array.isArray(blocks) && blocks.length > 0) {
-    for (let i = 0; i < blocks.length && budget > 0; i++) {
-      const block = blocks[i]!;
-      if (block.type === SUPPORTED_BLOCK_TYPE && block.version === SUPPORTED_BLOCK_VERSION) {
-        budget -= 1;
-        entries.push({
-          source: "block",
-          index: i,
-          rawHash: fingerprintUiBlockEnvelope(block),
-          result: compileUiBlock(block),
-        });
-      }
+    if (block.version !== SUPPORTED_BLOCK_VERSION) {
+      return { kind: "unsupported_version", block, blockIndex };
     }
-  }
-
-  return entries;
+    if (remaining <= 0) {
+      return { kind: "legacy_ui_v1_over_budget", block, blockIndex };
+    }
+    remaining -= 1;
+    return { kind: "legacy_ui_v1", block, blockIndex };
+  });
 }

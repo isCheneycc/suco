@@ -963,6 +963,354 @@ export const MIGRATIONS: readonly Migration[] = [
   "ALTER TABLE queue_entries ADD COLUMN session_context TEXT;",
   // 48: Associate in-flight or uncertain message-question replies with their source item and question indices.
   "ALTER TABLE queue_entries ADD COLUMN question_reply TEXT;",
+  // 49: Project assistant `suco-ui` fences and structured `blocks` to initially visible search text in
+  // sparse `item_search_text` and `items_fts` (leaving user messages and plain assistant messages on the
+  // existing pure-SQL path). Small historical UI sets (<= 200) backfill synchronously; larger sets reuse
+  // the existing `items_fts_backfill` resumable cursor so Host startup never blocks.
+  function migrateAssistantUiSearchIndex(db: DatabaseSync) {
+    const bodyExpr = `CASE WHEN json_valid($COL) THEN coalesce(json_extract($COL, '$.text'), '') ||
+      CASE WHEN json_type($COL, '$.resources') = 'array' THEN ' ' || coalesce((
+        SELECT group_concat(coalesce(CASE WHEN j.value->>'kind' = 'artifact_revision'
+          THEN j.value->>'title' ELSE j.value->>'name' END, ''), ' ')
+        FROM json_each(json_extract($COL, '$.resources')) j), '') ELSE '' END
+    ELSE '' END`;
+    const newBody = bodyExpr.replaceAll("$COL", "NEW.content");
+    db.exec(`
+      CREATE TABLE item_search_text (
+        item_rowid INTEGER PRIMARY KEY,
+        body TEXT NOT NULL
+      ) STRICT;
+      DROP TRIGGER IF EXISTS items_fts_ai;
+      DROP TRIGGER IF EXISTS items_fts_au;
+      DROP TRIGGER IF EXISTS items_fts_ad;
+      CREATE TRIGGER items_fts_ai AFTER INSERT ON items
+      WHEN NEW.kind IN ('user_message', 'assistant_message')
+      BEGIN
+        INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+          SELECT NEW.rowid, suco_assistant_search_text(NEW.content)
+          WHERE NEW.kind = 'assistant_message'
+            AND (NEW.content LIKE '%suco-ui%' OR instr(NEW.content, '"blocks"') > 0);
+        INSERT INTO items_fts(rowid, body) VALUES (
+          NEW.rowid,
+          coalesce(
+            (SELECT body FROM item_search_text WHERE item_rowid = NEW.rowid),
+            ${newBody}
+          )
+        );
+      END;
+      CREATE TRIGGER items_fts_au AFTER UPDATE OF kind, content ON items
+      BEGIN
+        DELETE FROM item_search_text WHERE item_rowid = OLD.rowid;
+        DELETE FROM items_fts WHERE rowid = OLD.rowid;
+        INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+          SELECT NEW.rowid, suco_assistant_search_text(NEW.content)
+          WHERE NEW.kind = 'assistant_message'
+            AND (NEW.content LIKE '%suco-ui%' OR instr(NEW.content, '"blocks"') > 0);
+        INSERT INTO items_fts(rowid, body)
+          SELECT NEW.rowid,
+            coalesce(
+              (SELECT body FROM item_search_text WHERE item_rowid = NEW.rowid),
+              ${newBody}
+            )
+          WHERE NEW.kind IN ('user_message', 'assistant_message');
+      END;
+      CREATE TRIGGER items_fts_ad AFTER DELETE ON items
+      WHEN OLD.kind IN ('user_message', 'assistant_message')
+      BEGIN
+        DELETE FROM item_search_text WHERE item_rowid = OLD.rowid;
+        DELETE FROM items_fts WHERE rowid = OLD.rowid;
+      END;
+    `);
+    const existingBackfill = db.prepare("SELECT value FROM host_meta WHERE key = 'items_fts_backfill'").get() as
+      | { value: string }
+      | undefined;
+    if (existingBackfill) {
+      const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+      let target = maxRow.m;
+      try {
+        const parsed = JSON.parse(existingBackfill.value) as { target?: unknown };
+        if (typeof parsed.target === "number" && Number.isInteger(parsed.target) && parsed.target > target) {
+          target = parsed.target;
+        }
+      } catch {
+        // Keep current max rowid as target.
+      }
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(JSON.stringify({ cursor: 0, target, scope: "all" }));
+      return;
+    }
+    const pending = db
+      .prepare(
+        `SELECT rowid
+         FROM items
+         WHERE kind = 'assistant_message'
+           AND (content LIKE '%suco-ui%' OR instr(content, '"blocks"') > 0)
+         ORDER BY rowid ASC
+         LIMIT 201`,
+      )
+      .all() as { rowid: number }[];
+    if (pending.length === 0) return;
+    if (pending.length <= 200) {
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insSearch = db.prepare(
+        `INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+         SELECT rowid, suco_assistant_search_text(content) FROM items WHERE rowid = ?`,
+      );
+      const insFts = db.prepare(
+        "INSERT INTO items_fts(rowid, body) SELECT item_rowid, body FROM item_search_text WHERE item_rowid = ?",
+      );
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const { rowid } of pending) {
+        delFts.run(rowid);
+        insSearch.run(rowid);
+        insFts.run(rowid);
+      }
+      return;
+    }
+    const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: maxRow.m, scope: "ui" }));
+  },
+  // 50: Compatibility guard for `context_compaction` items (`ItemContent` discriminator added in protocol 51)
+  // so older Hosts reject opening a database that may hold persisted compaction records.
+  function migrateContextCompactionCompatibility() {},
+  // 51: Extend sparse `item_search_text` / `items_fts` triggers and backfill to project assistant `openui` fences
+  // alongside `suco-ui` and structured `blocks`, and guard older 50-migration Hosts from opening protocol 52 DBs
+  // that may hold `openuiFence` action refs.
+  function migrateOpenUiSearchIndex(db: DatabaseSync) {
+    const bodyExpr = `CASE WHEN json_valid($COL) THEN coalesce(json_extract($COL, '$.text'), '') ||
+      CASE WHEN json_type($COL, '$.resources') = 'array' THEN ' ' || coalesce((
+        SELECT group_concat(coalesce(CASE WHEN j.value->>'kind' = 'artifact_revision'
+          THEN j.value->>'title' ELSE j.value->>'name' END, ''), ' ')
+        FROM json_each(json_extract($COL, '$.resources')) j), '') ELSE '' END
+    ELSE '' END`;
+    const newBody = bodyExpr.replaceAll("$COL", "NEW.content");
+    db.exec(`
+      DROP TRIGGER IF EXISTS items_fts_ai;
+      DROP TRIGGER IF EXISTS items_fts_au;
+      CREATE TRIGGER items_fts_ai AFTER INSERT ON items
+      WHEN NEW.kind IN ('user_message', 'assistant_message')
+      BEGIN
+        INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+          SELECT NEW.rowid, suco_assistant_search_text(NEW.content)
+          WHERE NEW.kind = 'assistant_message'
+            AND (NEW.content LIKE '%suco-ui%' OR NEW.content LIKE '%openui%' OR instr(NEW.content, '"blocks"') > 0);
+        INSERT INTO items_fts(rowid, body) VALUES (
+          NEW.rowid,
+          coalesce(
+            (SELECT body FROM item_search_text WHERE item_rowid = NEW.rowid),
+            ${newBody}
+          )
+        );
+      END;
+      CREATE TRIGGER items_fts_au AFTER UPDATE OF kind, content ON items
+      BEGIN
+        DELETE FROM item_search_text WHERE item_rowid = OLD.rowid;
+        DELETE FROM items_fts WHERE rowid = OLD.rowid;
+        INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+          SELECT NEW.rowid, suco_assistant_search_text(NEW.content)
+          WHERE NEW.kind = 'assistant_message'
+            AND (NEW.content LIKE '%suco-ui%' OR NEW.content LIKE '%openui%' OR instr(NEW.content, '"blocks"') > 0);
+        INSERT INTO items_fts(rowid, body)
+          SELECT NEW.rowid,
+            coalesce(
+              (SELECT body FROM item_search_text WHERE item_rowid = NEW.rowid),
+              ${newBody}
+            )
+          WHERE NEW.kind IN ('user_message', 'assistant_message');
+      END;
+    `);
+    const existingBackfill = db.prepare("SELECT value FROM host_meta WHERE key = 'items_fts_backfill'").get() as
+      | { value: string }
+      | undefined;
+    if (existingBackfill) {
+      const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+      let target = maxRow.m;
+      let scope: "all" | "ui" = "all";
+      try {
+        const parsed = JSON.parse(existingBackfill.value) as { target?: unknown; scope?: unknown };
+        if (typeof parsed.target === "number" && Number.isInteger(parsed.target) && parsed.target > target) {
+          target = parsed.target;
+        }
+        if (parsed.scope === "ui") {
+          scope = "ui";
+        }
+      } catch {
+        // Keep current max rowid as target and scope = "all".
+      }
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(JSON.stringify({ cursor: 0, target, scope }));
+      return;
+    }
+    const pending = db
+      .prepare(
+        `SELECT rowid
+         FROM items
+         WHERE kind = 'assistant_message'
+           AND content LIKE '%openui%'
+         ORDER BY rowid ASC
+         LIMIT 201`,
+      )
+      .all() as { rowid: number }[];
+    if (pending.length === 0) return;
+    if (pending.length <= 200) {
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insSearch = db.prepare(
+        `INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+         SELECT rowid, suco_assistant_search_text(content) FROM items WHERE rowid = ?`,
+      );
+      const insFts = db.prepare(
+        "INSERT INTO items_fts(rowid, body) SELECT item_rowid, body FROM item_search_text WHERE item_rowid = ?",
+      );
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const { rowid } of pending) {
+        delFts.run(rowid);
+        insSearch.run(rowid);
+        insFts.run(rowid);
+      }
+      return;
+    }
+    const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: maxRow.m, scope: "ui" }));
+  },
+  // 52: Re-project historical assistant `openui` and `suco-ui` search text after P1 projector semantic fixes
+  // (`@Range`/`@Concat`/`@Flatten`/`@Split` truncation taint propagation, `@Split` trim/drop-empty parity,
+  // dynamic-root rejection parity, and shared fence scanner HTML-comment/raw-HTML/math-block handling)
+  // by reusing `items_fts_backfill` without narrowing an existing `"all"` scope.
+  function migrateOpenUiSearchProjectionV2(db: DatabaseSync) {
+    const existingBackfill = db.prepare("SELECT value FROM host_meta WHERE key = 'items_fts_backfill'").get() as
+      | { value: string }
+      | undefined;
+    if (existingBackfill) {
+      const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+      let target = maxRow.m;
+      let scope: "all" | "ui" = "all";
+      try {
+        const parsed = JSON.parse(existingBackfill.value) as { target?: unknown; scope?: unknown };
+        if (typeof parsed.target === "number" && Number.isInteger(parsed.target) && parsed.target > target) {
+          target = parsed.target;
+        }
+        if (parsed.scope === "ui") {
+          scope = "ui";
+        }
+      } catch {
+        // Keep current max rowid as target and scope = "all".
+      }
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(JSON.stringify({ cursor: 0, target, scope }));
+      return;
+    }
+    const pending = db
+      .prepare(
+        `SELECT rowid
+         FROM items
+         WHERE kind = 'assistant_message'
+           AND (content LIKE '%openui%' OR content LIKE '%suco-ui%' OR instr(content, '"blocks"') > 0)
+         ORDER BY rowid ASC
+         LIMIT 201`,
+      )
+      .all() as { rowid: number }[];
+    if (pending.length === 0) return;
+    if (pending.length <= 200) {
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insSearch = db.prepare(
+        `INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+         SELECT rowid, suco_assistant_search_text(content) FROM items WHERE rowid = ?`,
+      );
+      const insFts = db.prepare(
+        "INSERT INTO items_fts(rowid, body) SELECT item_rowid, body FROM item_search_text WHERE item_rowid = ?",
+      );
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const { rowid } of pending) {
+        delFts.run(rowid);
+        insSearch.run(rowid);
+        insFts.run(rowid);
+      }
+      return;
+    }
+    const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: maxRow.m, scope: "ui" }));
+  },
+  // 53: Re-project historical assistant `suco-ui` fences and structured `blocks` search text after Stage 4
+  // switches legacy UI blocks to the zero-layout read-only summary / static root flowchart reader, reusing
+  // `items_fts_backfill` without narrowing an existing unfinished `"all"` backfill scope or modifying raw items.
+  function migrateLegacyUiReadOnlySearchProjection(db: DatabaseSync) {
+    const existingBackfill = db.prepare("SELECT value FROM host_meta WHERE key = 'items_fts_backfill'").get() as
+      | { value: string }
+      | undefined;
+    if (existingBackfill) {
+      const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+      let target = maxRow.m;
+      let scope: "all" | "ui" = "all";
+      try {
+        const parsed = JSON.parse(existingBackfill.value) as { target?: unknown; scope?: unknown };
+        if (typeof parsed.target === "number" && Number.isInteger(parsed.target) && parsed.target > target) {
+          target = parsed.target;
+        }
+        if (parsed.scope === "ui") {
+          scope = "ui";
+        }
+      } catch {
+        // Keep current max rowid as target and scope = "all".
+      }
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(JSON.stringify({ cursor: 0, target, scope }));
+      return;
+    }
+    const pending = db
+      .prepare(
+        `SELECT rowid
+         FROM items
+         WHERE kind = 'assistant_message'
+           AND (content LIKE '%openui%' OR content LIKE '%suco-ui%' OR instr(content, '"blocks"') > 0)
+         ORDER BY rowid ASC
+         LIMIT 201`,
+      )
+      .all() as { rowid: number }[];
+    if (pending.length === 0) return;
+    if (pending.length <= 200) {
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insSearch = db.prepare(
+        `INSERT OR REPLACE INTO item_search_text(item_rowid, body)
+         SELECT rowid, suco_assistant_search_text(content) FROM items WHERE rowid = ?`,
+      );
+      const insFts = db.prepare(
+        "INSERT INTO items_fts(rowid, body) SELECT item_rowid, body FROM item_search_text WHERE item_rowid = ?",
+      );
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const { rowid } of pending) {
+        delFts.run(rowid);
+        insSearch.run(rowid);
+        insFts.run(rowid);
+      }
+      return;
+    }
+    const maxRow = db.prepare("SELECT coalesce(max(rowid), 0) AS m FROM items").get() as { m: number };
+    db.prepare(
+      `INSERT INTO host_meta (key, value) VALUES ('items_fts_backfill', ?)
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+    ).run(JSON.stringify({ cursor: 0, target: maxRow.m, scope: "ui" }));
+  },
 ];
 
 import { migrateWorkspaces } from "./workspaces.ts";

@@ -1001,10 +1001,10 @@ function markUserMessaged(db: Database, message: Item): void {
 
 function upsertItem(db: Database, item: Item): void {
   const { id, threadId, turnId, ordinal, createdAt, updatedAt, ...rawContent } = item;
-  // Never persist transient wire-only `precompiledUi` payloads into SQLite `items.content`.
+  // Never persist transient wire-only `openUiSearch` payloads into SQLite `items.content`.
   const content =
-    rawContent.kind === "assistant_message" && "precompiledUi" in rawContent
-      ? (({ precompiledUi: _transient, ...persisted }) => persisted)(rawContent)
+    rawContent.kind === "assistant_message" && "openUiSearch" in rawContent
+      ? (({ openUiSearch: _transient, ...persisted }) => persisted)(rawContent)
       : rawContent;
   if (item.kind === "user_message") releaseEditPins(db, threadId, item.resources);
   db.prepare(

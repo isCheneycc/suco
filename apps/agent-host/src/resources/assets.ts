@@ -13,7 +13,6 @@ import {
 } from "@suco/protocol";
 import { CommandRejected } from "../orchestration/types.ts";
 import {
-  disambiguateBareFilename,
   extractWorkspaceRelativePath,
   hasSensitiveSegment,
   normalizeDarwinPath,
@@ -284,7 +283,6 @@ export class AssetResolutionPipeline {
       const workspace = this.#model.requireWorkspace(workspaceId);
       if (workspace.environmentId !== store.environmentId) return refused;
       let files: ReturnType<ResourceStore["workspaceFiles"]["bind"]>;
-      let rootReal: string;
       if (loc.kind === "host_path_candidate") {
         const expanded = loc.path.startsWith("~/")
           ? join(normalizeDarwinPath(tryRealpath(ctx.homeDir ?? homedir())), loc.path.slice(2))
@@ -299,27 +297,17 @@ export class AssetResolutionPipeline {
         }
         if (!ctx.record && !loc.path.startsWith("~/")) return refused;
         files = store.workspaceFiles.bind(workspace);
-        rootReal = files.checkout.workspaceRoot.realpath;
+        const rootReal = files.checkout.workspaceRoot.realpath;
         const extracted = extractWorkspaceRelativePath(rootReal, normalized);
         if (!extracted.inWorkspace || !extracted.rel) return refused;
         loc = { kind: "workspace_rel", path: extracted.rel };
       } else {
         if (loc.kind !== "workspace_rel" && loc.kind !== "suco_workspace") return refused;
         files = store.workspaceFiles.bind(workspace);
-        rootReal = files.checkout.workspaceRoot.realpath;
       }
       const candidatePath = loc.path.normalize("NFC");
       if (hasSensitiveSegment(candidatePath)) return refused;
-      let resolved = files.resolveRegular(candidatePath);
-      if (!resolved && !candidatePath.includes("/")) {
-        const hits = disambiguateBareFilename(
-          files,
-          candidatePath,
-          this.#model.threadFilePaths(ctx.threadId),
-          rootReal,
-        );
-        if (hits.length === 1) resolved = hits[0]!;
-      }
+      const resolved = files.resolveRegular(candidatePath);
       if (!resolved) {
         const parsed = ResourcePath.safeParse(candidatePath);
         if (parsed.success) {

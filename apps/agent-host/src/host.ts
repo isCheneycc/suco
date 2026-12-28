@@ -24,6 +24,7 @@ import { createRpcHandlers } from "./api/rpc.ts";
 import { registerSucoMcp, SUCO_MCP_PATH } from "./api/sucoMcp.ts";
 import { SucoTools } from "./delegation/tools.ts";
 import { WsGateway } from "./api/ws.ts";
+import { MermaidRenderer } from "./mermaid/renderer.ts";
 import { ProviderRuntimeManager } from "./runtimes/manager.ts";
 import type { RuntimeUpdater } from "./runtimes/contract.ts";
 import type { HarnessAdapter } from "./harnesses/contract.ts";
@@ -43,7 +44,7 @@ import { GitChangesReader } from "./git/changes.ts";
 import { TOOL_TOUCHES_EFFECT, TURN_TOUCHES_EFFECT, toolTouchesHandler, touchesReactor } from "./git/touches.ts";
 import { finishClear } from "./api/rpc.ts";
 import { TITLE_EFFECT, titleHandler, titleReactor } from "./sessions/titles.ts";
-import { QUEUE_PREPARE_EFFECT, queuePrepareHandler, queuePrepareReactor } from "./sessions/queuePrepare.ts";
+import { QUEUE_PREPARE_EFFECT, queuePrepareHandler } from "./sessions/queuePrepare.ts";
 import { SCOPE_CHECK_EFFECT, scopeCheckHandler, scopeCheckReactor, type TurnChanges } from "./delegation/writeScope.ts";
 import { FileIndex } from "./files/fileIndex.ts";
 import { ProcessSupervisor } from "./processes/supervisor.ts";
@@ -260,7 +261,6 @@ async function wire(
       ...(options.titles ? titleReactor(event) : []),
       ...scopeCheckReactor(event),
       ...touchesReactor(event),
-      ...queuePrepareReactor(event),
     ],
     onListenerError: (error) => log("commit listener failed", error),
   });
@@ -418,6 +418,7 @@ async function wire(
   });
   const http = createHostServer(auth, () => port, resources, identity);
   registerSucoMcp(http, sucoTools);
+  const mermaid = new MermaidRenderer();
   const gateway = new WsGateway({
     server: http.server,
     identity,
@@ -428,6 +429,7 @@ async function wire(
     sessions,
     previews,
     handlers: createRpcHandlers(orchestrator, providers, sessions, {
+      mermaid,
       auth,
       previews,
       ...(identity.mode === "hosted"
@@ -567,6 +569,7 @@ async function wire(
       previews.close();
       gateway.close();
       git.close();
+      await mermaid.close();
       await sessions.stop();
       await providers.stop();
       await effects.stop();

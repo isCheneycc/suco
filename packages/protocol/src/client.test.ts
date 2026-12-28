@@ -100,7 +100,7 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
         mode: "hosted",
         environmentId: "44d18d09-13ea-4da2-a712-31cf95e4d881",
         hostInstanceId: "d3a87d63-8a5b-4353-8532-5e6aebfdf6e2",
-        protocolVersion: 49,
+        protocolVersion: 51,
         hostPid: 1234,
         capabilities: {
           mode: "hosted",
@@ -153,23 +153,6 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
           stop: null,
         },
       },
-      {
-        type: "live.ui",
-        ui: {
-          threadId: "t1",
-          turnId: "turn-1",
-          itemId: "item-1",
-          entries: [
-            {
-              source: "fence",
-              index: 0,
-              rawHash: "f:a:0123456789abcdef",
-              result: { ok: true, doc: { version: 1 } },
-              partial: true,
-            },
-          ],
-        },
-      },
       { type: "live.gitChanged", top: "/repo" },
       { type: "error", error: { code: "internal", message: "boom" } },
     ];
@@ -209,17 +192,13 @@ describe("@suco/protocol/client equivalence & lazy contract", () => {
       { type: "toString" },
       { type: "__proto__" },
       { type: "response", id: "r1", ok: false, result: null },
-      { type: "live.ui", ui: { threadId: "t1", turnId: "turn-1", itemId: "item-1", entries: "bad" } },
       {
         type: "live.ui",
         ui: {
           threadId: "t1",
           turnId: "turn-1",
           itemId: "item-1",
-          entries: [
-            { source: "fence", index: 0, rawHash: "f:1:0", result: { ok: true }, partial: true },
-            { source: "fence", index: 1, rawHash: "f:2:0", result: { ok: true } },
-          ],
+          entries: [],
         },
       },
       { type: "live.gitChanged" },

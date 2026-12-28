@@ -7,14 +7,15 @@ publish = false
 [workspace]
 
 [dependencies]
-nsh-core = "=0.11.0"
-nsh-base = "=0.11.0"
+nsh-core = "=0.11.1"
+nsh-base = "=0.11.1"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "=0.11.1", default-features = false }
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [

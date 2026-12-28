@@ -1,5 +1,4 @@
 import { displayReferences, shownText } from "@suco/protocol";
-import { extractMentionedPaths } from "../files/resolveFile.ts";
 import { legacyWorkspaceId } from "../workspaces/binding.ts";
 import type {
   ComposerStash,
@@ -900,6 +899,17 @@ export class ReadModel {
     ).map(toItem);
   }
 
+  /** Context compaction items of the turn still marked running. */
+  runningCompactionItems(turnId: string): Item[] {
+    return (
+      this.#db
+        .prepare(
+          "SELECT * FROM items WHERE turn_id = ? AND kind = 'context_compaction' AND json_extract(content, '$.status') = 'running' ORDER BY ordinal",
+        )
+        .all(turnId) as unknown as ItemRow[]
+    ).map(toItem);
+  }
+
   /**
    * Latest provable activity timestamp recorded for `turn` before a Host crash (`host.recover`):
    * if the turn never left `pending` (`startedAt === null`), returns `turn.createdAt`; otherwise the max of
@@ -1239,7 +1249,7 @@ export class ReadModel {
       return false;
     });
     const params = { ...range, ...(superseded.length ? { superseded: JSON.stringify(superseded) } : {}) };
-    const itemFilter = `${unseen("i")} AND i.kind != 'reasoning'
+    const itemFilter = `${unseen("i")} AND i.kind NOT IN ('reasoning', 'context_compaction')
       ${superseded.length ? "AND i.turn_id NOT IN (SELECT value FROM json_each(:superseded))" : ""}
       AND NOT (i.kind = 'tool_call' AND json_extract(i.content, '$.tool.kind') = 'other'
         AND (json_extract(i.content, '$.tool.name') IN ('ToolSearch', 'TodoWrite')
@@ -1551,8 +1561,9 @@ export class ReadModel {
   }
 
   /**
-   * Whether a message in `threadId` references `targetId` (`@` a conversation): the user picked it in a
-   * message there, or a task message there names one its requester could read. That lets the thread's agent read it.
+   * Whether a message in `threadId` references `targetId` (linked by pasting its copied session ID): the user
+   * linked it in a message there, or a task message there names one its requester could read. That lets the
+   * thread's agent read it.
    */
   referencedThread(threadId: string, targetId: string, asOf?: number): boolean {
     const row = this.#db
@@ -1797,66 +1808,6 @@ export class ReadModel {
       | FileTouchRow
       | undefined;
     return row && toFileTouch(row);
-  }
-
-  /** Recent workspace file paths touched or referenced by tool calls in `threadId`, newest first. */
-  threadFilePaths(threadId: string, limit = 200): string[] {
-    const seen = new Set<string>();
-    const add = (value: unknown) => {
-      if (typeof value === "string" && value.length > 0 && value.length <= 4096) seen.add(value);
-    };
-    const touchRows = this.#db
-      .prepare("SELECT path FROM file_touches WHERE thread_id = ? ORDER BY touched_at DESC LIMIT ?")
-      .all(threadId, limit) as { path: string }[];
-    for (const row of touchRows) add(row.path);
-    const toolRows = this.#db
-      .prepare("SELECT * FROM items WHERE thread_id = ? AND kind = 'tool_call' ORDER BY ordinal DESC LIMIT ?")
-      .all(threadId, limit) as unknown as ItemRow[];
-    for (const row of toolRows) {
-      const item = toItem(row);
-      if (item.kind !== "tool_call") continue;
-      if (item.tool.kind === "file_change") {
-        for (const change of item.tool.changes) add(change.path);
-      } else if (item.tool.kind === "command" && item.tool.actions) {
-        for (const action of item.tool.actions) {
-          if (action.type === "read") add(action.path);
-        }
-      } else if (item.tool.kind === "other" && item.tool.input && typeof item.tool.input === "object") {
-        const input = item.tool.input as Record<string, unknown>;
-        for (const key of ["file_path", "path", "filePath", "Path", "TargetFile", "AbsolutePath"]) {
-          add(input[key]);
-        }
-      }
-    }
-    return [...seen];
-  }
-
-  /** Recent explicit absolute/`~/`/`file://` paths mentioned in messages or shell commands of `threadId`, newest first. */
-  threadMentionedPaths(threadId: string, limit = 200): string[] {
-    const seen = new Set<string>();
-    const addFrom = (text: string) => {
-      for (const path of extractMentionedPaths(text)) {
-        seen.add(path);
-        if (seen.size >= 400) return true;
-      }
-      return false;
-    };
-    const rows = this.#db
-      .prepare(
-        `SELECT CASE WHEN kind = 'tool_call' THEN json_extract(content, '$.tool.command')
-                     ELSE json_extract(content, '$.text') END AS body
-         FROM items
-         WHERE thread_id = ?
-           AND (kind IN ('assistant_message', 'user_message')
-                OR (kind = 'tool_call' AND json_extract(content, '$.tool.kind') = 'command'))
-         ORDER BY ordinal DESC
-         LIMIT ?`,
-      )
-      .iterate(threadId, limit) as IterableIterator<{ body: unknown }>;
-    for (const row of rows) {
-      if (typeof row.body === "string" && addFrom(row.body)) break;
-    }
-    return [...seen];
   }
 
   /** Other conversations' latest changes of `path` in the project at `since` or later, latest first. */

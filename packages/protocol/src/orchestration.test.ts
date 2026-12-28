@@ -152,7 +152,7 @@ test("cutText never ends in half a surrogate pair, and counts the ellipsis towar
 });
 
 test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limits, explicit clears, and defaults", () => {
-  assert.equal(PROTOCOL_VERSION, 49);
+  assert.equal(PROTOCOL_VERSION, 54);
 
   const parsed = TurnChecklist.parse({
     steps: [
@@ -244,7 +244,7 @@ test("TurnChecklist, turn.setChecklist, and turn.checklistUpdated validate limit
 });
 
 test("v21 user_input request/answer schemas and request.pauseAutoResolve enforce limits and safety invariants", () => {
-  assert.equal(PROTOCOL_VERSION, 49);
+  assert.equal(PROTOCOL_VERSION, 54);
 
   const parsedReq = RuntimeRequest.parse({
     kind: "user_input",
@@ -578,7 +578,7 @@ test("v42 composer stash schemas enforce document structure, byte cap, well-form
 });
 
 test("v49 message questions, replyMessageQuestion strict schema, LiveSession.messageQuestions, and queue.removed reason", () => {
-  assert.equal(PROTOCOL_VERSION, 49);
+  assert.equal(PROTOCOL_VERSION, 54);
   assert.deepEqual(CommandScopes["thread.replyMessageQuestion"], ["write", "exec"]);
   for (const code of [
     "question_not_found",
@@ -777,5 +777,51 @@ test("v49 message questions, replyMessageQuestion strict schema, LiveSession.mes
       payload: { threadId: "t1", entryId: "m3", reason: "other" },
     }),
     null,
+  );
+});
+
+test("v51 context_compaction ItemContent and ProviderItemContent validate statuses", () => {
+  assert.equal(PROTOCOL_VERSION, 54);
+  for (const status of ["running", "completed", "failed", "interrupted"] as const) {
+    const cmd = Command.parse({
+      type: "item.record",
+      threadId: "t1",
+      turnId: "u1",
+      itemId: `cmp-${status}`,
+      content: { kind: "context_compaction", status },
+    });
+    assert.equal(cmd.type, "item.record");
+    assert.deepEqual(cmd.content, { kind: "context_compaction", status });
+    const ev = decodeOrchestrationEvent({
+      sequence: 1,
+      eventId: "e-cmp",
+      occurredAt: 100,
+      commandId: "c-cmp",
+      type: "item.recorded",
+      payload: {
+        item: {
+          id: `cmp-${status}`,
+          threadId: "t1",
+          turnId: "u1",
+          ordinal: 2,
+          createdAt: 100,
+          updatedAt: 100,
+          kind: "context_compaction",
+          status,
+        },
+      },
+    });
+    assert.ok(ev && ev.type === "item.recorded" && ev.payload.item.kind === "context_compaction");
+    assert.equal(ev.payload.item.status, status);
+  }
+  assert.equal(
+    Command.safeParse({
+      type: "item.record",
+      threadId: "t1",
+      turnId: "u1",
+      itemId: "cmp-bad",
+      content: { kind: "context_compaction", status: "declined" },
+    }).success,
+    false,
   );
 });

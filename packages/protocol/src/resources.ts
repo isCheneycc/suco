@@ -306,7 +306,13 @@ export function previewEnvelope(
   expectedWindow: object,
   event: { source: object | null; origin: string; data: unknown },
 ) {
-  if (!expectedWindow || event.source !== expectedWindow || event.origin !== grant.session.origin) return null;
+  if (
+    grant.session.allowedActions.length === 0 ||
+    !expectedWindow ||
+    event.source !== expectedWindow ||
+    event.origin !== grant.session.origin
+  )
+    return null;
   const parsed = PreviewBridgeRequest.safeParse(event.data);
   if (!parsed.success || parsed.data.previewSessionId !== grant.session.id) return null;
   return { origin: event.origin, channelId: grant.channelId, request: parsed.data };

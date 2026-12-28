@@ -33,7 +33,7 @@ function createOrchestrator(dbPath: string) {
   return { db, orchestrator, readModel: orchestrator.readModel, run };
 }
 
-test("persists explicit skills across restart, distinguishes legacy undefined vs [], rebases queue.edit, and resolves queue preparing", (t) => {
+test("persists explicit skills across restart, distinguishes legacy undefined vs [], rebases queue.edit, and dispatches directly", (t) => {
   const dir = makeTempDir("suco-orch-skills-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "state.sqlite");
@@ -127,7 +127,7 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
     });
     assert.deepEqual(readModel.queue("t1")[0]?.skills, entryToRestore.skills);
 
-    // Complete turn 1 -> front-of-queue skill entry enters `preparing` instead of creating a turn immediately
+    // Complete turn 1 -> the skill entry follows the ordinary dispatch path
     run({
       type: "turn.markCompleted",
       threadId: "t1",
@@ -135,25 +135,6 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
       status: "completed",
       error: null,
       usage: null,
-    });
-    assert.equal(readModel.activeTurn("t1"), undefined, "skill entry must enter preparing before turn.requested");
-    const prepEntry = readModel.queueEntry("m-2")!;
-    assert.equal(prepEntry.preparing, true);
-    const prepareId = readModel.queuePrepareId("m-2")!;
-    assert.ok(prepareId);
-    const thread = readModel.thread("t1")!;
-    const workspace = readModel.requireWorkspace(thread.workspaceId);
-
-    // Resolve preparing as ready -> atomically requests turn 2
-    run({
-      type: "queue.prepareResolved",
-      threadId: "t1",
-      entryId: "m-2",
-      prepareId,
-      targetProvider: "codex",
-      workspaceId: workspace.id,
-      workspaceVersion: workspace.version,
-      outcome: "ready",
     });
     const turn2 = readModel.activeTurn("t1")!;
     assert.equal(readModel.turnInput(turn2.id)?.id, "m-2");
@@ -236,7 +217,7 @@ test("persists explicit skills across restart, distinguishes legacy undefined vs
   }
 });
 
-test("queue preparing supports cross-model pass-through, pauses unavailable skills without failing turns, and rejects stale revisions", (t) => {
+test("queued skills follow the receiving model and preserve order without preflight", (t) => {
   const dir = makeTempDir("suco-orch-skills-prepare-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const { db, readModel, run } = createOrchestrator(join(dir, "state.sqlite"));
@@ -272,12 +253,10 @@ test("queue preparing supports cross-model pass-through, pauses unavailable skil
   });
   run({ type: "thread.sendMessage", threadId: "t-prep", messageId: "m-plain", text: "plain follow-up", skills: [] });
 
-  // Switch thread model to Antigravity while turn 1 runs -> NO static pause! Stays runnable for async preparing.
   run({ type: "thread.setModel", threadId: "t-prep", model: AGY_MODEL });
   assert.equal(readModel.queueEntry("m-skill")?.pauseReason, null);
   assert.equal(readModel.queueEntry("m-skill")?.pausedAt, null);
 
-  // Completing turn 1 moves m-skill into `preparing` for Antigravity
   run({
     type: "turn.markCompleted",
     threadId: "t-prep",
@@ -286,75 +265,20 @@ test("queue preparing supports cross-model pass-through, pauses unavailable skil
     error: null,
     usage: null,
   });
-  assert.equal(readModel.activeTurn("t-prep"), undefined);
-  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
-  const prepId1 = readModel.queuePrepareId("m-skill")!;
-  assert.ok(prepId1);
-  const thread = readModel.thread("t-prep")!;
-  const workspace = readModel.requireWorkspace(thread.workspaceId);
-
-  // Switching model mid-prepare cancels prepId1 and starts a fresh preparing id for Codex
-  run({ type: "thread.setModel", threadId: "t-prep", model: CODEX_MODEL });
-  const prepId2 = readModel.queuePrepareId("m-skill")!;
-  assert.ok(prepId2 && prepId2 !== prepId1, "model switch must generate a new prepareId");
-  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
-
-  // Stale prepId1 resolution for Antigravity MUST be ignored (no-op)
-  run({
-    type: "queue.prepareResolved",
-    threadId: "t-prep",
-    entryId: "m-skill",
-    prepareId: prepId1,
-    targetProvider: "antigravity",
-    workspaceId: workspace.id,
-    workspaceVersion: workspace.version,
-    outcome: "ready",
-  });
-  assert.equal(readModel.activeTurn("t-prep"), undefined, "stale prepareId must not start a turn");
-  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
-
-  // Unavailable outcome on current prepareId pauses m-skill with `skill_unavailable` and advances m-plain
-  run({
-    type: "queue.prepareResolved",
-    threadId: "t-prep",
-    entryId: "m-skill",
-    prepareId: prepId2,
-    targetProvider: "codex",
-    workspaceId: workspace.id,
-    workspaceVersion: workspace.version,
-    outcome: "unavailable",
-  });
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, "skill_unavailable");
-  assert.equal(readModel.queueEntry("m-skill")?.preparing, false);
-  const turn2 = readModel.activeTurn("t-prep")!;
-  assert.equal(readModel.turnInput(turn2.id)?.id, "m-plain");
-
-  // Complete turn 2, then resume m-skill -> re-enters preparing, then resolves ready -> starts turn 3
+  const second = readModel.activeTurn("t-prep")!;
+  const input = readModel.turnInput(second.id);
+  assert.ok(input?.kind === "user_message");
+  assert.deepEqual(input.skills, [sharedSkill]);
+  assert.equal(readModel.queueEntry("m-skill"), undefined);
   run({
     type: "turn.markCompleted",
     threadId: "t-prep",
-    turnId: turn2.id,
+    turnId: second.id,
     status: "completed",
     error: null,
     usage: null,
   });
-  run({ type: "queue.resume", threadId: "t-prep" });
-  assert.equal(readModel.queueEntry("m-skill")?.preparing, true);
-  assert.equal(readModel.queueEntry("m-skill")?.pauseReason, null);
-  const prepId3 = readModel.queuePrepareId("m-skill")!;
-  assert.ok(prepId3 && prepId3 !== prepId2);
-  run({
-    type: "queue.prepareResolved",
-    threadId: "t-prep",
-    entryId: "m-skill",
-    prepareId: prepId3,
-    targetProvider: "codex",
-    workspaceId: workspace.id,
-    workspaceVersion: workspace.version,
-    outcome: "ready",
-  });
-  const turn3 = readModel.activeTurn("t-prep")!;
-  assert.equal(readModel.turnInput(turn3.id)?.id, "m-skill");
+  assert.equal(readModel.turnInput(readModel.activeTurn("t-prep")!.id)?.id, "m-plain");
 });
 
 test("R1-6 & R1-7: permission change cancelling preparing advances next entry, and withdraw+restore never reuses prepareId", (t) => {
@@ -384,6 +308,8 @@ test("R1-6 & R1-7: permission change cancelling preparing advances next entry, a
   });
   run({ type: "thread.sendMessage", threadId: "t-r1", messageId: "m-next", text: "plain next", skills: [] });
 
+  // Simulate a persisted pre-upgrade job.
+  db.prepare("UPDATE queue_entries SET preparing=1, prepare_id=? WHERE id=?").run("old-m-protected", "m-protected");
   run({
     type: "turn.markCompleted",
     threadId: "t-r1",
@@ -409,6 +335,8 @@ test("R1-6 & R1-7: permission change cancelling preparing advances next entry, a
     text: "$first original",
     skills: [skill],
   });
+  // Simulate a persisted pre-upgrade job.
+  db.prepare("UPDATE queue_entries SET preparing=1, prepare_id=? WHERE id=?").run("old-m-reused", "m-reused");
   run({
     type: "turn.markCompleted",
     threadId: "t-r1",
@@ -436,8 +364,10 @@ test("R1-6 & R1-7: permission change cancelling preparing advances next entry, a
       },
     ],
   });
-  const newPrepId = readModel.queuePrepareId("m-reused")!;
-  assert.ok(newPrepId && newPrepId !== oldPrepId, "restored entry with same id must receive a unique prepareId");
+  const restored = readModel.activeTurn("t-r1")!;
+  const input = readModel.turnInput(restored.id);
+  assert.ok(input?.kind === "user_message");
+  assert.deepEqual(input.skills, [otherSkill]);
   const ws = readModel.requireWorkspace(readModel.thread("t-r1")!.workspaceId);
   // Old prepareId resolution MUST be ignored and NEVER dispatch the restored entry!
   run({
@@ -450,25 +380,8 @@ test("R1-6 & R1-7: permission change cancelling preparing advances next entry, a
     workspaceVersion: ws.version,
     outcome: "ready",
   });
-  assert.equal(
-    readModel.activeTurn("t-r1"),
-    undefined,
-    "stale prepareId from withdrawn entry must not start restored entry",
-  );
-  assert.equal(readModel.queueEntry("m-reused")?.preparing, true);
-
-  // R1-15: check_failed pauses with `skill_check_failed` (distinct from `skill_unavailable`)
-  run({
-    type: "queue.prepareResolved",
-    threadId: "t-r1",
-    entryId: "m-reused",
-    prepareId: newPrepId,
-    targetProvider: "codex",
-    workspaceId: ws.id,
-    workspaceVersion: ws.version,
-    outcome: "check_failed",
-  });
-  assert.equal(readModel.queueEntry("m-reused")?.pauseReason, "skill_check_failed");
+  assert.equal(readModel.activeTurn("t-r1")?.id, restored.id);
+  assert.equal(readModel.queueEntry("m-reused"), undefined);
 });
 
 test("queue.markSteerFailed with pauseReason skill_unavailable pauses entry instead of looping auto-dispatch", (t) => {

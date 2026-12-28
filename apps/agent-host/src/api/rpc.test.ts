@@ -28,6 +28,7 @@ import { makeTempDir } from "../temp.ts";
 import { GitChangesReader } from "../git/changes.ts";
 import { ProcessSupervisor } from "../processes/supervisor.ts";
 
+import { CodexSkillDiscovery } from "../harnesses/codex/skills.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
 import { ProviderRegistry } from "../harnesses/registry.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
@@ -68,8 +69,7 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
   const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
     skillDiscovery: {
       provider: "codex" as const,
-      requiresWorkspace: true,
-      async discoverWorkspace(ctx: { cwd: string | null }) {
+      async discover(ctx: { cwd: string | null }) {
         return {
           skills: [
             {
@@ -103,7 +103,7 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
   assert.equal((await lookup({ provider: "codex", projectId: "b" })).commands[0]?.description, b);
   assert.deepEqual(h.providers.snapshot("codex")?.commands, []);
   await assert.rejects(lookup({ provider: "codex", threadId: "missing" }), InvalidRequest);
-  await assert.rejects(lookup({ provider: "codex", projectId: null }), InvalidRequest);
+  assert.equal((await lookup({ provider: "codex", projectId: null })).commands[0]?.name, "publish");
   await assert.rejects(lookup({ provider: "unknown", projectId: "a" }), InvalidRequest);
   const restored = lookup({ provider: "codex", threadId: "t" });
   renameSync(a, a + "-moved");
@@ -116,6 +116,53 @@ test("Codex skills resolve a home project or bound thread and never publish a sh
   await assert.rejects(lookup({ provider: "codex", projectId: "a" }));
 });
 
+test("scratch and home refresh global Codex skills without inheriting the launch repository or creating scratch", async (t) => {
+  let installed = false;
+  const discovery = new CodexSkillDiscovery(async (cwd) => {
+    assert.equal(cwd, null);
+    return {
+      data: [
+        {
+          cwd: "/launch",
+          skills: [
+            { name: "wrong", path: "/launch/wrong", scope: "repo" },
+            ...(installed ? [{ name: "published", path: "/global/published", scope: "user" }] : []),
+          ],
+        },
+      ],
+    };
+  });
+  const h = setup([
+    Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), { skillDiscovery: discovery }),
+  ]);
+  t.after(async () => {
+    await h.providers.stop();
+    h.db.close();
+  });
+  await h.providers.refresh("codex");
+  h.run({ type: "thread.create", threadId: "empty", projectId: null, title: "", ...THREAD_DEFAULTS });
+  const thread = h.orchestrator.readModel.thread("empty")!;
+  const dir = h.sessions.workingPath(thread);
+  assert.equal(existsSync(dir), false);
+  const lookup = h.handlers["providers.workspaceCommands"];
+  for (const target of [
+    { provider: "codex", threadId: thread.id },
+    { provider: "codex", projectId: null },
+  ]) {
+    installed = false;
+    assert.deepEqual((await lookup(target)).commands, []);
+    installed = true;
+    const result = await lookup({ ...target, fresh: true });
+    assert.deepEqual(
+      result.commands.map((c) => c.name),
+      ["published"],
+    );
+    installed = false;
+    assert.deepEqual((await lookup({ ...target, fresh: true })).commands, []);
+  }
+  assert.equal(existsSync(dir), false);
+});
+
 test("slow skill discovery discards a stale listing and retries after sibling churn", async (t) => {
   const root = realpathSync(mkdtempSync(join(scratch, "skills-slow-")));
   let reads = 0;
@@ -123,8 +170,7 @@ test("slow skill discovery discards a stale listing and retries after sibling ch
   const adapter = Object.assign(new FakeAdapter({ provider: "codex", displayName: "Codex" }), {
     skillDiscovery: {
       provider: "codex" as const,
-      requiresWorkspace: true,
-      async discoverWorkspace() {
+      async discover() {
         reads++;
         if (reads === 1 || continuousChurn) {
           t.mock.timers.tick(600);
@@ -170,13 +216,12 @@ test("slow skill discovery discards a stale listing and retries after sibling ch
   assert.equal(reads, 4, "continued churn must not extend the expired retry window");
 });
 
-test("workspace commands and skills.resolveDraft select the requested provider and reject unauthorized or unavailable results", async (t) => {
+test("workspace commands select the requested provider and reject unauthorized or unavailable results", async (t) => {
   const nativeId = `file:${"c".repeat(32)}`;
   const adapter = Object.assign(new FakeAdapter({ provider: "example-acp", displayName: "Example ACP" }), {
     skillDiscovery: {
       provider: "example-acp" as const,
-      requiresWorkspace: false,
-      async discoverWorkspace(ctx: { cwd: string | null }) {
+      async discover(ctx: { cwd: string | null }) {
         return {
           skills: [
             {
@@ -207,16 +252,7 @@ test("workspace commands and skills.resolveDraft select the requested provider a
   const provider = "example-acp";
   assert.equal((await lookup({ provider, projectId: null })).commands[0]?.description, "home");
   assert.equal((await lookup({ provider, threadId: "thread" })).commands[0]?.description, cwd);
-  const draftRes = await h.handlers["skills.resolveDraft"]({
-    provider,
-    threadId: "thread",
-    mentions: [{ name: "native", identity: nativeId }, { name: "missing-skill" }],
-  });
-  assert.deepEqual(
-    draftRes.results.map((r) => r.status),
-    ["resolved", "missing"],
-  );
-  assert.equal(draftRes.results[0]?.command?.name, "native");
+  assert.equal((await lookup({ provider, threadId: "thread" })).commands[0]?.identity, nativeId);
   await assert.rejects(lookup({ provider: "codex", threadId: "thread" }), InvalidRequest);
   await assert.rejects(
     lookup(

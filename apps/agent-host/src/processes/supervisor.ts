@@ -108,7 +108,7 @@ export interface RunResult {
  * - a grandchild that moves itself into a new process group escapes the group signal;
  * - after a Host crash, a group whose leader has also died cannot be attributed with certainty and is left
  * running (logged);
- * - commands a CLI runs in groups of their own (Claude's Bash tool, Codex's commands) need `stopTree`.
+ * - commands a CLI runs in groups of their own (e.g. Codex commands) need `stopTree`.
  */
 export class ProcessSupervisor {
   readonly #db: Database;
@@ -224,7 +224,7 @@ export class ProcessSupervisor {
 
   /**
    * Stops `managed` together with every process group under it: commands a CLI ran in groups of their own
-   * (Claude's Bash tool, Codex's commands), which a signal to the leader's group does not reach. Resolves with
+   * (e.g. Codex commands), which a signal to the leader's group does not reach. Resolves with
    * whether all of them are gone.
    */
   async stopTree(managed: ManagedProcess, graceMs = DEFAULT_GRACE_MS): Promise<boolean> {

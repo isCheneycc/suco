@@ -10,14 +10,15 @@ import {
   type Command,
   type HostMessage,
   MESSAGE_MAX_LENGTH,
+  parseRpcResult,
   SUPPORTED_PROTOCOLS,
   ATTACHMENT_MAX_BYTES,
   MAX_CLIENT_FRAME_BYTES,
   MAX_FRAME_BYTES,
 } from "@suco/protocol";
-import { isValidPrecompiledUiEntry } from "@suco/shared";
 import { makeTempDir } from "../temp.ts";
 import { FakeAdapter } from "../harnesses/fake/adapter.ts";
+import { MermaidRenderer } from "../mermaid/renderer.ts";
 import { type RunningHost, startHost } from "../host.ts";
 import { newSecret, openSession, TestSocket, wsTicket } from "../testing/hostClient.ts";
 import { SESSION_TTL_MS } from "./auth.ts";
@@ -57,7 +58,7 @@ describe("websocket gateway", () => {
     const early = await socket.next();
     assert.equal(early.type === "error" && early.error.code, "not_ready");
 
-    socket.send({ type: "hello", minProtocolVersion: 50, maxProtocolVersion: 50 });
+    socket.send({ type: "hello", minProtocolVersion: 55, maxProtocolVersion: 55 });
     const refusal = await socket.next();
     assert.equal(refusal.type === "error" && refusal.error.code, "host_too_old");
     assert.equal((await socket.closed).code, CloseCode.protocolMismatch);
@@ -65,7 +66,7 @@ describe("websocket gateway", () => {
 
   test("a client outside the range or on another environment cannot replay commands", async () => {
     for (const [hello, code, close] of [
-      [{ minProtocolVersion: 19, maxProtocolVersion: 21 }, "client_too_old", CloseCode.protocolMismatch],
+      [{ minProtocolVersion: 52, maxProtocolVersion: 52 }, "client_too_old", CloseCode.protocolMismatch],
       [
         { ...SUPPORTED_PROTOCOLS, expectedEnvironmentId: "f6907171-e6df-458e-9c05-7b45d7e7e27b" },
         "environment_mismatch",
@@ -99,13 +100,13 @@ describe("websocket gateway", () => {
     socket.send({
       type: "hello",
       minProtocolVersion: 20,
-      maxProtocolVersion: 49,
+      maxProtocolVersion: 54,
       expectedEnvironmentId: host.environmentId,
       clientPlatform: "desktop",
     });
     assert.deepEqual(await socket.next(), {
       type: "welcome",
-      protocolVersion: 49,
+      protocolVersion: 54,
       mode: "hosted",
       hostPid: process.pid,
       environmentId: host.environmentId,
@@ -125,6 +126,63 @@ describe("websocket gateway", () => {
     assert.equal((await socket.next()).type, "error");
     socket.close();
   });
+
+  test("Mermaid renders on demand and a bad diagram leaves the shared socket usable", async () => {
+    const socket = await TestSocket.open(host.port, secret);
+    try {
+      const source = "sequenceDiagram\n用户->>助手: 提交任务";
+      const response = await socket.request("mermaid.render", { source, theme: "light" });
+      assert.equal(response.type, "response");
+      const result = parseRpcResult("mermaid.render", response.result);
+      assert.equal(result.ok, true);
+      assert.match(result.svg, /提交任务/);
+      const bad = await socket.request("mermaid.render", { source: "not a diagram", theme: "dark" });
+      assert.equal(bad.type, "response");
+      assert.equal(parseRpcResult("mermaid.render", bad.result).ok, false);
+      assert.equal((await socket.request("host.ping", {})).type, "response");
+    } finally {
+      socket.close();
+    }
+  });
+
+  for (const code of [CloseCode.streamFailed, CloseCode.frameTooLarge]) {
+    test(
+      `stream failure ${code} cancels connection-scoped work before the close handshake`,
+      { timeout: 6000 },
+      async (t) => {
+        const socket = await TestSocket.open(host.port, secret);
+        t.after(() => socket.close());
+        const render = t.mock.method(MermaidRenderer.prototype, "render");
+        await socket.request("mermaid.render", { source: "flowchart LR\nA-->B", theme: "light" });
+        const signal = render.mock.calls[0]?.arguments[1];
+        assert.ok(signal && !signal.aborted);
+        let abortedBeforeHandshake = false;
+        t.mock.method(host.sessions, "liveState", () => {
+          // Observe the synchronous subscribe turn, before the peer can reply to the close frame.
+          queueMicrotask(() => {
+            abortedBeforeHandshake = signal.aborted;
+          });
+          if (code === CloseCode.streamFailed) throw new Error("snapshot unavailable");
+          return {
+            sessions: [],
+            items: [
+              {
+                threadId: "t",
+                turnId: "r",
+                itemId: "i",
+                kind: "assistant_message",
+                text: "x".repeat(MAX_FRAME_BYTES),
+                truncated: false,
+              },
+            ],
+          };
+        });
+        socket.send({ type: "subscribe", stream: "live" });
+        assert.equal((await socket.closed).code, code);
+        assert.equal(abortedBeforeHandshake, true);
+      },
+    );
+  }
 
   test("upgrade is refused without a ticket, with a reused ticket, and with a browser Origin", async () => {
     const session = await openSession(host.port, secret);
@@ -685,9 +743,9 @@ describe("large state and MCP sign-in over the wire", () => {
     socket.close();
   });
 
-  test("Stage 5.1: streaming assistant_message with suco-ui canvas pushes transient live.ui updates and cleans up on item.recorded without SQLite persistence", async () => {
+  test("streaming suco-ui emits live.delta without legacy live.ui or precompiledUi while OpenUI keeps openUiSearch", async () => {
     const secret = newSecret();
-    const scratchRoot = makeTempDir("suco-ws-live-ui-");
+    const scratchRoot = makeTempDir("suco-ws-stage5-");
     const adapter = new FakeAdapter({ provider: "codex" });
     const host = await startHost({
       secret,
@@ -707,460 +765,78 @@ describe("large state and MCP sign-in over the wire", () => {
     const socket = await TestSocket.open(host.port, secret);
     await socket.snapshot();
     socket.send({ type: "subscribe", stream: "live" });
-    const initialLive = await socket.next();
-    assert.deepEqual(initialLive, { type: "live", sessions: [], items: [], final: true });
+    assert.deepEqual(await socket.next(), { type: "live", sessions: [], items: [], final: true });
 
     const codexThread = { ...THREAD_DEFAULTS, model: { ...THREAD_DEFAULTS.model, provider: "codex" as const } };
     await dispatch(socket, {
       type: "thread.create",
-      threadId: "t-live-ui",
+      threadId: "t-stage5",
       projectId: null,
-      title: "LiveUI",
+      title: "Stage5",
       ...codexThread,
     });
     await dispatch(socket, {
       type: "thread.sendMessage",
-      threadId: "t-live-ui",
+      threadId: "t-stage5",
       messageId: "m-1",
-      text: "draw canvas",
+      text: "render legacy and openui",
     });
     await host.sessions.idle();
     socket.drain();
 
     const session = adapter.sessions[0]!;
     const itemId = `${session.turnId}:reply`;
-    const part1 =
-      'Vector preview:\n```suco-ui\n{"version":1,"title":"Box","root":{"type":"canvas","width":240,"height":120,"primitives":[{"kind":"rect","x":10,"y":10,"width":80,"height":40,"fill":"#2563EB"}';
-    const part2 = ',{"kind":"text","x":50,"y":30,"content":"Ready"}]},"fallbackText":"Vector box diagram"}\n```';
+    const legacyFence =
+      '```suco-ui\n{"version":1,"title":"Legacy","fallbackText":"Legacy summary","root":{"type":"text","content":"old"}}\n```';
+    const openUiFence = '```openui\nroot = Text("Active OpenUI")\n```';
 
-    // Chunk 1: unclosed suco-ui fence triggers leading partial live.ui push.
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: part1 });
-
-    let firstLiveUi: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && !firstLiveUi; i++) {
+    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: legacyFence });
+    let deltaMsg: Extract<HostMessage, { type: "live.delta" }> | undefined;
+    for (let i = 0; i < 10 && !deltaMsg; i++) {
       const msg = await socket.next();
-      if (msg.type === "live.ui") firstLiveUi = msg;
+      assert.notEqual((msg as { type: string }).type, "live.ui");
+      if (msg.type === "live.delta") deltaMsg = msg;
     }
-    assert.ok(firstLiveUi, "expected partial live.ui frame");
-    assert.equal(firstLiveUi.ui.threadId, "t-live-ui");
-    assert.equal(firstLiveUi.ui.itemId.endsWith(`:${itemId}`), true);
-    assert.equal(firstLiveUi.ui.entries.length, 1);
-    assert.equal(firstLiveUi.ui.entries[0]!.partial, true);
-    assert.equal(isValidPrecompiledUiEntry(firstLiveUi.ui.entries[0]), true);
+    assert.ok(deltaMsg, "expected live.delta frame");
+    assert.equal("isFirstDelta" in deltaMsg, false, "internal isFirstDelta must never leak onto WS wire");
 
-    // Chunk 2: closing fence arrives; after throttle window (~120ms) non-partial live.ui is pushed.
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: part2 });
-    let closedLiveUi: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && !closedLiveUi; i++) {
-      const msg = await socket.next();
-      if (msg.type === "live.ui") closedLiveUi = msg;
-    }
-    assert.ok(closedLiveUi, "expected closed live.ui frame");
-    assert.equal(closedLiveUi.ui.itemId, firstLiveUi.ui.itemId);
-    assert.equal(closedLiveUi.ui.entries.length, 1);
-    assert.equal(closedLiveUi.ui.entries[0]!.partial, undefined);
-    assert.equal(isValidPrecompiledUiEntry(closedLiveUi.ui.entries[0]), true);
+    // Reconnect a second live subscriber mid-stream: receives `live` snapshot only (no legacy `live.ui`).
+    const lateSocket = await TestSocket.open(host.port, secret);
+    lateSocket.send({ type: "subscribe", stream: "live" });
+    const lateLive = await lateSocket.next();
+    assert.equal(lateLive.type, "live");
+    assert.equal(lateLive.final, true);
+    assert.equal(lateSocket.drain().length, 0);
 
-    // Finalize reply -> item.recorded carries final precompiledUi and SQLite remains clean.
-    session.reply(part1 + part2);
+    session.reply(`${legacyFence}\n\n${openUiFence}`);
     await host.sessions.idle();
-    let recordedItemId: string | undefined;
-    for (let i = 0; i < 10 && !recordedItemId; i++) {
+
+    let recorded: Record<string, unknown> | undefined;
+    for (let i = 0; i < 10 && !recorded; i++) {
       const msg = await socket.next();
+      assert.notEqual((msg as { type: string }).type, "live.ui");
       if (msg.type !== "eventBatch") continue;
       for (const ev of msg.events) {
-        const typed = ev as {
-          type?: string;
-          payload?: { item?: { id: string; kind: string; precompiledUi?: unknown[] } };
-        };
+        const typed = ev as { type?: string; payload?: { item?: Record<string, unknown> } };
         if (typed.type === "item.recorded" && typed.payload?.item?.kind === "assistant_message") {
-          recordedItemId = typed.payload.item.id;
-          assert.equal(typed.payload.item.precompiledUi?.length, 1);
+          recorded = typed.payload.item;
+          break;
         }
       }
     }
-    assert.equal(recordedItemId, firstLiveUi.ui.itemId);
+    assert.ok(recorded, "expected finalized assistant item.recorded");
+    assert.equal("precompiledUi" in recorded, false, "retired precompiledUi must not be attached");
+    assert.equal(Array.isArray(recorded.openUiSearch) && recorded.openUiSearch.length === 1, true);
 
-    const itemRows = host.db.prepare("SELECT content FROM items WHERE thread_id = ?").all("t-live-ui") as Array<{
+    const itemRows = host.db.prepare("SELECT content FROM items WHERE thread_id = ?").all("t-stage5") as Array<{
       content: string;
     }>;
-    assert.ok(itemRows.length >= 2);
     for (const row of itemRows) {
       assert.equal(row.content.includes("precompiledUi"), false);
-      assert.equal(row.content.includes("live.ui"), false);
+      assert.equal(row.content.includes("openUiSearch"), false);
     }
 
+    lateSocket.close();
     socket.close();
-  });
-
-  test("Stage 5b-1 (M3): reconnect hydrates exact partial/multi-fence indices after offline deltas, late subscribers receive cached partial immediately, and truncated snapshots do not emit misaligned live.ui", async () => {
-    const secret = newSecret();
-    const scratchRoot = makeTempDir("suco-ws-m3-");
-    const adapter = new FakeAdapter({ provider: "codex" });
-    const host = await startHost({
-      secret,
-      databasePath: ":memory:",
-      portBase: randomBase(),
-      log: quiet,
-      adapters: () => [adapter],
-      quotaIntervalMs: 0,
-      scratchRoot,
-    });
-    after(async () => {
-      await host.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
-    });
-    await host.providers.refresh("codex");
-
-    // Helper: connect a live subscriber socket.
-    const openLiveSocket = async () => {
-      const sock = await TestSocket.open(host.port, secret);
-      sock.send({ type: "subscribe", stream: "live" });
-      return sock;
-    };
-
-    const s1 = await openLiveSocket();
-    assert.deepEqual(await s1.next(), { type: "live", sessions: [], items: [], final: true });
-
-    const codexThread = { ...THREAD_DEFAULTS, model: { ...THREAD_DEFAULTS.model, provider: "codex" as const } };
-    await dispatch(s1, { type: "thread.create", threadId: "t-m3", projectId: null, title: "M3", ...codexThread });
-    await dispatch(s1, { type: "thread.sendMessage", threadId: "t-m3", messageId: "m-1", text: "stream" });
-    await host.sessions.idle();
-    s1.drain();
-
-    const session = adapter.sessions[0]!;
-    const itemId = `${session.turnId}:reply`;
-
-    // 1. Stream initial chunk while s1 is online -> s1 receives partial "Total: 12".
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId,
-      text: '```suco-ui\n{"root":{"type":"text","content":"Total: 12',
-    });
-    let liveUi1: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && !liveUi1; i++) {
-      const msg = await s1.next();
-      if (msg.type === "live.ui") liveUi1 = msg;
-    }
-    assert.ok(liveUi1);
-    assert.equal((liveUi1.ui.entries[0]!.result as { searchText: string }).searchText, "Total: 12");
-
-    // 2. Disconnect last live watcher (s1) -> clears Host streamUi buffer; emit delta "34" offline!
-    s1.close();
-    await s1.closed;
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: "34" });
-
-    // 3. Reconnect s2 -> receives `live` final snapshot FOLLOWED immediately by hydrated `live.ui` ("Total: 1234")!
-    const s2 = await openLiveSocket();
-    const s2Frame1 = await s2.next();
-    assert.equal(s2Frame1.type, "live");
-    assert.equal(s2Frame1.final, true);
-    const s2Hydrated = await s2.next();
-    assert.equal(s2Hydrated.type, "live.ui");
-    if (s2Hydrated.type === "live.ui") {
-      assert.equal(s2Hydrated.ui.entries.length, 1);
-      assert.equal(s2Hydrated.ui.entries[0]!.partial, true);
-      assert.equal((s2Hydrated.ui.entries[0]!.result as { searchText: string }).searchText, "Total: 1234");
-    }
-
-    // 4. Subsequent delta "5" appends onto authoritative snapshot -> exact "Total: 12345" (never "Total: 125")!
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: '5"}}' });
-    let liveUiExact: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && !liveUiExact; i++) {
-      const msg = await s2.next();
-      if (msg.type === "live.ui") liveUiExact = msg;
-    }
-    assert.ok(liveUiExact);
-    assert.equal((liveUiExact.ui.entries[0]!.result as { searchText: string }).searchText, "Total: 12345");
-
-    // 5. Late second subscriber s3 while s2 is online -> immediately receives cached partial while s2 gets no duplicate!
-    s2.drain();
-    const s3 = await openLiveSocket();
-    const s3Live = await s3.next();
-    assert.equal(s3Live.type, "live");
-    const s3Hydrated = await s3.next();
-    assert.equal(s3Hydrated.type, "live.ui");
-    if (s3Hydrated.type === "live.ui") {
-      assert.equal((s3Hydrated.ui.entries[0]!.result as { searchText: string }).searchText, "Total: 12345");
-    }
-    assert.equal(s2.drain().filter((m) => m.type === "live.ui").length, 0);
-
-    // 6. Disconnect BOTH s2 and s3; offline close fence 0 and open fence 1 -> reconnect s4 gets exact indices [0, 1]!
-    s2.close();
-    s3.close();
-    await Promise.all([s2.closed, s3.closed]);
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId,
-      text: '\n```\n```suco-ui\n{"root":{"type":"text","content":"Second',
-    });
-
-    const s4 = await openLiveSocket();
-    const s4Live = await s4.next();
-    assert.equal(s4Live.type, "live");
-    const s4Hydrated = await s4.next();
-    assert.equal(s4Hydrated.type, "live.ui");
-    if (s4Hydrated.type === "live.ui") {
-      assert.equal(s4Hydrated.ui.entries.length, 2);
-      assert.equal(s4Hydrated.ui.entries[0]!.index, 0);
-      assert.equal(s4Hydrated.ui.entries[0]!.partial, undefined);
-      assert.equal(s4Hydrated.ui.entries[1]!.index, 1);
-      assert.equal(s4Hydrated.ui.entries[1]!.partial, true);
-    }
-
-    // 7. Disconnect s4; push >64 KiB offline so LiveItem becomes truncated: true -> reconnect s5 must NOT receive misaligned live.ui!
-    s4.close();
-    await s4.closed;
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId,
-      text: `"}}\n\`\`\`\n${"x".repeat(70 * 1024)}\n\`\`\`suco-ui\n{"root":{"type":"text","content":"AfterTrunc"`,
-    });
-
-    const s5 = await openLiveSocket();
-    const s5Live = await s5.next();
-    assert.equal(s5Live.type, "live");
-    if (s5Live.type === "live") {
-      assert.equal(s5Live.items[0]?.truncated, true);
-    }
-    // Subsequent delta after truncated reconnect must NOT emit live.ui either.
-    session.emit({ type: "message.delta", turnId: session.turnId!, itemId, text: "}}" });
-    const s5Delta = await s5.next();
-    assert.equal(s5Delta.type, "live.delta");
-    // Finalize turn to ensure no lingering live.ui arrives.
-    session.reply("done");
-    await host.sessions.idle();
-    assert.equal(s5.drain().filter((m) => m.type === "live.ui").length, 0);
-
-    s5.close();
-  });
-
-  test("Stage 5c-1 (M3-R2): dirty syncSnapshot revokes stale Secret before setting watchesLive and avoids duplicate frames on valid dirty updates", async () => {
-    const secret = newSecret();
-    const scratchRoot = makeTempDir("suco-ws-stage5c1-");
-    const adapter = new FakeAdapter({ provider: "codex" });
-    const host = await startHost({
-      secret,
-      databasePath: ":memory:",
-      portBase: randomBase(),
-      log: quiet,
-      adapters: () => [adapter],
-      quotaIntervalMs: 0,
-      scratchRoot,
-    });
-    after(async () => {
-      await host.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
-    });
-    await host.providers.refresh("codex");
-
-    const openLiveSocket = async () => {
-      const sock = await TestSocket.open(host.port, secret);
-      sock.send({ type: "subscribe", stream: "live" });
-      return sock;
-    };
-
-    const s1 = await openLiveSocket();
-    assert.deepEqual(await s1.next(), { type: "live", sessions: [], items: [], final: true });
-
-    const codexThread = { ...THREAD_DEFAULTS, model: { ...THREAD_DEFAULTS.model, provider: "codex" as const } };
-    await dispatch(s1, { type: "thread.create", threadId: "t-5c1", projectId: null, title: "5c1", ...codexThread });
-    await dispatch(s1, { type: "thread.sendMessage", threadId: "t-5c1", messageId: "m-1", text: "stream" });
-    await host.sessions.idle();
-    s1.drain();
-
-    const session = adapter.sessions[0]!;
-    const itemId = `${session.turnId}:dirty-secret`;
-    const observedFirstFlags: Array<boolean | undefined> = [];
-    const unsubLive = host.sessions.onLive((msg) => {
-      if (msg.type === "live.delta" && msg.delta.itemId.endsWith(itemId)) {
-        observedFirstFlags.push(msg.isFirstDelta);
-      }
-    });
-    after(() => unsubLive());
-
-    // 1. t=0ms: Emit "Secret" -> s1 receives live.ui with "Secret" (leading edge).
-    // Also verify wire `live.delta` has NO internal `isFirstDelta` field (protocol v46 untouched).
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId,
-      text: '```suco-ui\n{"root":{"type":"text","content":"Secret"',
-    });
-    let gotDelta: Extract<HostMessage, { type: "live.delta" }> | undefined;
-    let gotSecretUi: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && (!gotDelta || !gotSecretUi); i++) {
-      const msg = await s1.next();
-      if (msg.type === "live.delta") gotDelta = msg;
-      if (msg.type === "live.ui") gotSecretUi = msg;
-    }
-    assert.ok(gotDelta);
-    assert.equal("isFirstDelta" in gotDelta, false, "internal isFirstDelta must never leak onto WS wire");
-    assert.ok(gotSecretUi);
-    assert.equal((gotSecretUi.ui.entries[0]!.result as { searchText: string }).searchText, "Secret");
-
-    // 2. Immediately (within 100ms throttle window -> dirty=true): emit `,"visibleWhen":` AND connect s2!
-    s1.drain();
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId,
-      text: ',"visibleWhen":',
-    });
-    assert.deepEqual(observedFirstFlags, [true, false]);
-
-    const s2 = await openLiveSocket();
-    const s2Live = await s2.next();
-    assert.equal(s2Live.type, "live");
-    assert.equal(s2Live.final, true);
-
-    // s1 (existing subscriber) MUST receive explicit revocation `entries: []` exactly once!
-    let s1Revoke: Extract<HostMessage, { type: "live.ui" }> | undefined;
-    for (let i = 0; i < 10 && !s1Revoke; i++) {
-      const msg = await s1.next();
-      if (msg.type === "live.ui") s1Revoke = msg;
-    }
-    assert.ok(s1Revoke);
-    assert.deepEqual(s1Revoke.ui.entries, []);
-
-    // Wait past 100ms throttle window and confirm s2 NEVER received stale "Secret" and s1 received no duplicate revocation.
-    await new Promise((r) => setTimeout(r, 150));
-    assert.equal(s2.drain().filter((m) => m.type === "live.ui").length, 0, "s2 must never receive stale Secret");
-    assert.equal(s1.drain().filter((m) => m.type === "live.ui").length, 0, "s1 must not receive duplicate revocation");
-
-    // 3. Valid dirty update: item2 emits "Step 1", then immediately " -> 2" while s3 connects!
-    // s1 & s2 must each get 1 flushed broadcast of "Step 1 -> 2", and s3 must get 1 unicast of "Step 1 -> 2" (zero duplicates!).
-    const item2 = `${session.turnId}:dirty-update`;
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId: item2,
-      text: '```suco-ui\n{"root":{"type":"text","content":"Step 1',
-    });
-    for (const sock of [s1, s2]) {
-      let seen = false;
-      for (let i = 0; i < 10 && !seen; i++) {
-        const msg = await sock.next();
-        if (msg.type === "live.ui") seen = true;
-      }
-      assert.equal(seen, true);
-      sock.drain();
-    }
-
-    session.emit({
-      type: "message.delta",
-      turnId: session.turnId!,
-      itemId: item2,
-      text: ' -> 2"}}',
-    });
-    const s3 = await openLiveSocket();
-    const s3Live = await s3.next();
-    assert.equal(s3Live.type, "live");
-    const s3Hydrated = await s3.next();
-    assert.equal(s3Hydrated.type, "live.ui");
-    if (s3Hydrated.type === "live.ui") {
-      assert.equal((s3Hydrated.ui.entries[0]!.result as { searchText: string }).searchText, "Step 1 -> 2");
-    }
-
-    await new Promise((r) => setTimeout(r, 150));
-    const s1Updates = s1.drain().filter((m): m is Extract<HostMessage, { type: "live.ui" }> => m.type === "live.ui");
-    const s2Updates = s2.drain().filter((m): m is Extract<HostMessage, { type: "live.ui" }> => m.type === "live.ui");
-    const s3Extra = s3.drain().filter((m): m is Extract<HostMessage, { type: "live.ui" }> => m.type === "live.ui");
-    assert.equal(s1Updates.length, 1, "existing watcher s1 must receive exactly 1 flushed update");
-    assert.equal(s2Updates.length, 1, "existing watcher s2 must receive exactly 1 flushed update");
-    assert.equal(s3Extra.length, 0, "newly subscribed watcher s3 must receive zero duplicate frames");
-    assert.equal((s1Updates[0]!.ui.entries[0]!.result as { searchText: string }).searchText, "Step 1 -> 2");
-
-    session.reply("done");
-    await host.sessions.idle();
-    s1.close();
-    s2.close();
-    s3.close();
-  });
-
-  test("Stage 5c-3 (S1-R3): 33-item hydration skips unicasting items evicted mid-batch so no un-revocable partial leaks to new subscriber", async () => {
-    const secret = newSecret();
-    const scratchRoot = makeTempDir("suco-ws-stage5c3-");
-    const adapter = new FakeAdapter({ provider: "codex" });
-    const host = await startHost({
-      secret,
-      databasePath: ":memory:",
-      portBase: randomBase(),
-      log: quiet,
-      adapters: () => [adapter],
-      quotaIntervalMs: 0,
-      scratchRoot,
-    });
-    after(async () => {
-      await host.close();
-      rmSync(scratchRoot, { recursive: true, force: true });
-    });
-    await host.providers.refresh("codex");
-
-    const openLiveSocket = async () => {
-      const sock = await TestSocket.open(host.port, secret);
-      sock.send({ type: "subscribe", stream: "live" });
-      return sock;
-    };
-
-    // Start a turn on one socket, then disconnect so 33 streaming assistant items accumulate offline.
-    const setupSock = await openLiveSocket();
-    assert.deepEqual(await setupSock.next(), { type: "live", sessions: [], items: [], final: true });
-    const codexThread = { ...THREAD_DEFAULTS, model: { ...THREAD_DEFAULTS.model, provider: "codex" as const } };
-    await dispatch(setupSock, {
-      type: "thread.create",
-      threadId: "t-5c3",
-      projectId: null,
-      title: "5c3",
-      ...codexThread,
-    });
-    await dispatch(setupSock, { type: "thread.sendMessage", threadId: "t-5c3", messageId: "m-1", text: "many" });
-    await host.sessions.idle();
-    setupSock.close();
-    await setupSock.closed;
-
-    const session = adapter.sessions[0]!;
-    for (let i = 1; i <= 33; i++) {
-      session.emit({
-        type: "message.delta",
-        turnId: session.turnId!,
-        itemId: `${session.turnId}:bulk-${i}`,
-        text: `\`\`\`suco-ui\n{"root":{"type":"text","content":"Item-${i}`,
-      });
-    }
-
-    // New subscriber receives `live` snapshot frames followed ONLY by the 32 surviving LRU items (#2..#33), never evicted #1!
-    const sNew = await openLiveSocket();
-    let sawFinalLive = false;
-    while (!sawFinalLive) {
-      const frame = await sNew.next();
-      assert.equal(frame.type, "live");
-      if (frame.type === "live" && frame.final) sawFinalLive = true;
-    }
-
-    const hydratedIds: string[] = [];
-    for (let i = 0; i < 32; i++) {
-      const msg = await sNew.next();
-      assert.equal(msg.type, "live.ui");
-      if (msg.type === "live.ui") hydratedIds.push(msg.ui.itemId);
-    }
-    assert.equal(hydratedIds.length, 32);
-    assert.equal(
-      hydratedIds.some((id) => id.endsWith(":bulk-1")),
-      false,
-      "evicted item #1 must not be unicast to new subscriber",
-    );
-    assert.equal(
-      hydratedIds.some((id) => id.endsWith(":bulk-33")),
-      true,
-      "newest item #33 must be unicast to new subscriber",
-    );
-
-    session.reply("done");
-    await host.sessions.idle();
-    sNew.close();
   });
 });

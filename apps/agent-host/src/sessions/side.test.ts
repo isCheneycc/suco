@@ -107,8 +107,7 @@ describe("side chats (旁聊)", () => {
     const seen: (string | undefined)[] = [];
     h.providers.skills.register({
       provider: CODEX.provider,
-      requiresWorkspace: false,
-      async discoverWorkspace(ctx) {
+      async discover(ctx) {
         seen.push(ctx.nativeThreadId);
         return { skills: [], error: null };
       },
@@ -140,7 +139,7 @@ describe("side chats (旁聊)", () => {
     const anchor = h.read.sideAnchor(sideId)!;
     assert.equal(anchor.mainNativeId, main.nativeThreadId);
     assert.equal(anchor.throughTurnId, h.read.turnsFrom("t1")[0]!.id);
-    assert.equal(anchor.claudeMessageUuid, h.read.conversationTurns("t1", main.nativeThreadId)[0]!.anchor);
+    assert.equal(anchor.nativeCut?.anchor, h.read.conversationTurns("t1", main.nativeThreadId)[0]!.anchor);
     assert.equal(anchor.mainTurnRunning, false);
 
     // Opened ahead of the first question: a fork of the main conversation, with no Suco tools.
@@ -149,7 +148,6 @@ describe("side chats (旁聊)", () => {
     assert.equal(fork.input.suco, null, "a side chat delegates nothing");
     assert.equal(fork.input.permissionMode, "plan");
     assert.equal(fork.input.side?.mainNativeId, main.nativeThreadId);
-    assert.equal(fork.input.side?.pendingMessage, null);
     assert.match(fork.input.side?.preface ?? "", /side chat \(旁聊\)[\s\S]*read-only/);
 
     await h.exchange(sideId, "项目代号是什么？");
@@ -169,7 +167,7 @@ describe("side chats (旁聊)", () => {
     assert.equal(await h.open(), sideId);
   });
 
-  test("while the main turn runs: its request and reply so far go before the question; a turn the provider has is checked", async () => {
+  test("while the main turn runs: its request and reply so far go before the question", async () => {
     const h = await setup();
     await h.exchange("t1", "m1");
     await h.send("t1", "跑一个很长的任务");
@@ -183,7 +181,6 @@ describe("side chats (旁聊)", () => {
     const preface = fork.input.side?.preface ?? "";
     assert.match(preface, /still running[\s\S]*跑一个很长的任务[\s\S]*not interrupted/);
     assert.match(preface, /已经完成了一半/);
-    assert.equal(fork.input.side?.pendingMessage, "跑一个很长的任务", "Claude checks its transcript has it (S11 §5)");
     // The main turn is not held up by the side chat.
     await h.exchange(sideId, "它在做什么？");
     await h.reply(main);

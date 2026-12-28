@@ -42,7 +42,6 @@ export async function runHost(mode: HostMode, bootstrap: Omit<HostBootstrap, "la
     adapters: (processes, shellPath) => {
       // Tests that spawn the real entry point must not reach the user's CLIs (AGENTS.md).
       if (process.env.SUCO_DISABLE_PROVIDERS === "1") return [];
-      // ClaudeAdapter stays frozen in harnesses/claude/ and is not registered by default.
       return [
         new CodexAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),
         new AntigravityAdapter({ processes, log, path: shellPath, clientVersion: PRODUCT_VERSION }),

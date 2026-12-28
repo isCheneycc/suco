@@ -1,7 +1,6 @@
 // A delegated task's write scope: paths of the child's project folder it may write in. Suco requests it in
 // the task and checks each of the child's turns once it ended (an outbox effect: `scopeCheckReactor`); nothing
-// blocks a write elsewhere (Claude's `canUseTool` misses Bash, and Codex's writable roots are untested
-// below the project).
+// blocks a write elsewhere (Codex's writable roots are untested below the project).
 import {
   type Command,
   type OrchestrationEvent,

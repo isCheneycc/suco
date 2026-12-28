@@ -1,5 +1,5 @@
 // Single-source pure CSS color & controlled gradient parser, validator, normalizer, and converter
-// shared by `uiExpression.ts`, `ui/primitives.ts`, and client styling/chart helpers.
+// shared by `StaticFlowchartView` and color validation helpers.
 // Pure zero-import leaf module: no Node built-ins, no DOM, no Intl, no dynamic code evaluation.
 
 export const UI_STYLE_MAX_GRADIENT_STOPS = 5;

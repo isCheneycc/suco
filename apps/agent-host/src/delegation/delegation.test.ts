@@ -1234,6 +1234,15 @@ describe("delegation", () => {
     assert.equal(h.read.task(later.taskId)?.source, "agent");
   });
 
+  test("an @ effort applies to the exact delegated model for that request", async () => {
+    const h = await setup();
+    await h.send("@Codex GPT" + modelMention("codex", "gpt", "delegate", "high") + " review");
+    const task = await h.delegate("p", { task: "review", target: CODEX });
+    assert.equal(h.read.task(task.taskId)?.target.effort, "high");
+    const other = await h.delegate("p", { task: "other", target: { ...CODEX, model: "different" } });
+    assert.equal(h.read.task(other.taskId)?.target.effort, null);
+  });
+
   test("a model the user locked to a mode with @ is still theirs to delegate to", async () => {
     const h = await setup();
     await h.send(`@Codex GPT${modelMention("codex", "gpt", "delegate")} 去实现`);
@@ -3678,7 +3687,9 @@ describe("report_to_parent (DESIGN §3)", () => {
 
     const instr = h.tools.instructions(h.read.thread("p")!);
     assert.ok(instr.includes(buildGenUiInstructions()));
-    assert.ok(instr.includes("```suco-ui"));
+    assert.ok(instr.includes("```openui"));
+    assert.ok(instr.includes("```mermaid"));
+    assert.equal(instr.includes("```suco-ui"), false);
     assert.ok(instr.includes("suco_ui_reference"));
 
     const token = h.tools.tokenFor("p");
@@ -3690,13 +3701,25 @@ describe("report_to_parent (DESIGN §3)", () => {
     });
     assert.equal(listRes.statusCode, 200);
     const listed = (
-      listRes.json() as { result: { tools: Array<{ name: string; annotations: { readOnlyHint: boolean } }> } }
+      listRes.json() as {
+        result: {
+          tools: Array<{
+            name: string;
+            description: string;
+            inputSchema: { properties?: { topic?: { enum?: string[] } } };
+            annotations: { readOnlyHint: boolean };
+          }>;
+        };
+      }
     ).result.tools;
     const refTool = listed.find((t) => t.name === "suco_ui_reference");
     assert.ok(refTool);
     assert.equal(refTool.annotations.readOnlyHint, true);
+    assert.equal(refTool.description.includes("suco-ui"), false);
+    assert.equal(refTool.inputSchema.properties?.topic?.enum?.includes("flowchart"), false);
 
-    const callRes = await app.inject({
+    // Default OpenUI mode rejects legacy `flowchart` topic on `suco_ui_reference`.
+    const flowRejectRes = await app.inject({
       method: "POST",
       url: SUCO_MCP_PATH,
       headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
@@ -3707,12 +3730,54 @@ describe("report_to_parent (DESIGN §3)", () => {
         params: { name: "suco_ui_reference", arguments: { topic: "flowchart" } },
       },
     });
-    assert.equal(callRes.statusCode, 200);
-    const callBody = callRes.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
-    assert.equal(callBody.result.isError, undefined);
-    const parsed = JSON.parse(callBody.result.content[0]!.text) as { topic: string; reference: string };
-    assert.equal(parsed.topic, "flowchart");
-    assert.match(parsed.reference, /"type": "flowchart"/);
+    assert.equal(flowRejectRes.statusCode, 200);
+    const flowRejectBody = flowRejectRes.json() as { result: { isError?: boolean } };
+    assert.equal(flowRejectBody.result.isError, true);
+
+    // Stage 4: SUCO_GENUI_ENGINE=v1 rollback switch is retired and no longer re-enables legacy suco-ui or flowchart.
+    const prevEngine = process.env.SUCO_GENUI_ENGINE;
+    try {
+      process.env.SUCO_GENUI_ENGINE = "v1";
+      const v1ListRes = await app.inject({
+        method: "POST",
+        url: SUCO_MCP_PATH,
+        headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
+        payload: { jsonrpc: "2.0", id: 101, method: "tools/list" },
+      });
+      const v1Tools = (
+        v1ListRes.json() as {
+          result: {
+            tools: Array<{
+              name: string;
+              description: string;
+              inputSchema: { properties?: { topic?: { enum?: string[] } } };
+            }>;
+          };
+        }
+      ).result.tools;
+      const v1RefTool = v1Tools.find((t) => t.name === "suco_ui_reference");
+      assert.ok(v1RefTool && v1RefTool.description.includes("`openui`"));
+      assert.equal(v1RefTool.description.includes("suco-ui"), false);
+      assert.equal(v1RefTool.inputSchema.properties?.topic?.enum?.includes("flowchart"), false);
+
+      const v1FlowRes = await app.inject({
+        method: "POST",
+        url: SUCO_MCP_PATH,
+        headers: { host: "127.0.0.1:47123", authorization: `Bearer ${token}` },
+        payload: {
+          jsonrpc: "2.0",
+          id: 102,
+          method: "tools/call",
+          params: { name: "suco_ui_reference", arguments: { topic: "flowchart" } },
+        },
+      });
+      assert.equal(v1FlowRes.statusCode, 200);
+      const v1FlowBody = v1FlowRes.json() as { result: { isError?: boolean } };
+      assert.equal(v1FlowBody.result.isError, true);
+    } finally {
+      if (prevEngine === undefined) delete process.env.SUCO_GENUI_ENGINE;
+      else process.env.SUCO_GENUI_ENGINE = prevEngine;
+    }
 
     const canvasRes = await app.inject({
       method: "POST",
@@ -3735,7 +3800,8 @@ describe("report_to_parent (DESIGN §3)", () => {
     };
     assert.equal(parsedCanvas.topic, "canvas");
     assert.ok(parsedCanvas.availableTopics.includes("canvas"));
-    assert.match(parsedCanvas.reference, /"type": "canvas"/);
+    assert.equal(parsedCanvas.availableTopics.includes("flowchart"), false);
+    assert.match(parsedCanvas.reference, /Svg\(/);
   });
 });
 

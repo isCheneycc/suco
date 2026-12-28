@@ -514,6 +514,79 @@ describe("sidebar groups (DESIGN §3, v0.2 M7)", () => {
     );
   });
 
+  test("an @ effort on the current speaker runs once in its native conversation", () => {
+    const o = setup();
+    const model = { ...THREAD_DEFAULTS.model, effort: "high" as const };
+    o.run({ type: "thread.create", threadId: "effort", projectId: null, title: "", ...THREAD_DEFAULTS, model });
+    o.run({
+      type: "thread.sendMessage",
+      threadId: "effort",
+      messageId: "question",
+      text: "question",
+      resources: [],
+      modelOverride: { ...model, effort: "low" },
+    });
+    const turn = o.orchestrator.readModel.activeTurn("effort")!;
+    assert.equal(turn.guest, null);
+    assert.equal(turn.model.effort, "low");
+    const input = o.orchestrator.readModel.turnInput(turn.id);
+    assert.ok(input?.kind === "user_message");
+    assert.equal(input.oneTurnBase?.effort, "high");
+    o.run({
+      type: "thread.sendMessage",
+      threadId: "effort",
+      messageId: "queued",
+      text: "queued",
+      resources: [],
+      modelOverride: model,
+    });
+    o.run({ type: "thread.setModel", threadId: "effort", model: { ...model, effort: "low" } });
+    o.run({
+      type: "turn.markCompleted",
+      threadId: "effort",
+      turnId: turn.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    const next = o.orchestrator.readModel.activeTurn("effort")!;
+    assert.equal(next.model.effort, "high");
+    assert.equal(next.guest, null);
+    assert.equal(o.orchestrator.readModel.thread("effort")?.model.effort, "low");
+  });
+  test("a native Codex retry keeps the one-turn effort and rechecks the main selection", () => {
+    const o = setup();
+    const model = { ...THREAD_DEFAULTS.model, provider: "codex", model: "astra", effort: "high" as const };
+    const threadId = "retry";
+    o.run({ type: "thread.create", threadId, projectId: null, title: "", model, permissionMode: "ask" });
+    o.run({
+      type: "thread.sendMessage",
+      threadId,
+      messageId: "asked",
+      text: "question",
+      resources: [],
+      modelOverride: { ...model, effort: "low" },
+    });
+    const fail = () => {
+      const turnId = o.orchestrator.readModel.activeTurn(threadId)!.id;
+      o.run({
+        type: "turn.markCompleted",
+        threadId,
+        turnId,
+        status: "failed",
+        usage: null,
+        error: "thread/resume failed (-32600): thread [native-thread] already has an active writer",
+      });
+      return { type: "thread.retryCodex", threadId, turnId, mode: "fresh", expectedPermissionMode: "ask" } as const;
+    };
+    o.run(fail());
+    const retried = o.orchestrator.readModel.activeTurn(threadId)!;
+    assert.equal(retried.model.effort, "low");
+    assert.equal(retried.guest, null);
+    const again = fail();
+    o.run({ type: "thread.setModel", threadId, model: { ...model, effort: "low" } });
+    assert.throws(() => o.run(again), /stale Codex retry/);
+  });
   test("thread.sendMessage with modelOverride matching thread.model ignores UI-only effortInherited metadata (R8-1)", () => {
     const o = setup();
     const baseModel = {
@@ -542,5 +615,160 @@ describe("sidebar groups (DESIGN §3, v0.2 M7)", () => {
     const turn = o.orchestrator.readModel.activeTurn("t-inherited");
     assert.ok(turn, "turn started");
     assert.equal(turn.guest, null, "matching model without effortInherited must not become a guest turn");
+  });
+
+  test("context_compaction updates in place, rejects late/regressing updates without affecting async tools, finalizes via closeTurn, and stays out of handoffSource", () => {
+    const o = setup();
+    o.run({ type: "thread.create", threadId: "t-cmp", projectId: null, title: "", ...THREAD_DEFAULTS });
+
+    // Turn 1: running -> completed in place (same id & ordinal), rejects regression to running, preserved if turn fails later.
+    o.run({ type: "thread.sendMessage", threadId: "t-cmp", messageId: "m1", text: "/compact", resources: [] });
+    const turn1 = o.orchestrator.readModel.activeTurn("t-cmp")!;
+    o.run({ type: "turn.markStarted", threadId: "t-cmp", turnId: turn1.id, nativeTurnId: "n1", conversation: null });
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp1",
+      content: { kind: "context_compaction", status: "running" },
+    });
+    const started = o.orchestrator.readModel.item("cmp1")!;
+    assert.ok(started.kind === "context_compaction" && started.status === "running");
+
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp1",
+      content: { kind: "context_compaction", status: "completed" },
+    });
+    const completed = o.orchestrator.readModel.item("cmp1")!;
+    assert.ok(completed.kind === "context_compaction" && completed.status === "completed");
+    assert.equal(completed.ordinal, started.ordinal);
+
+    // Late regression back to running is rejected.
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp1",
+      content: { kind: "context_compaction", status: "running" },
+    });
+    assert.equal(
+      (o.orchestrator.readModel.item("cmp1") as Extract<typeof completed, { kind: "context_compaction" }>).status,
+      "completed",
+    );
+
+    // Second running compaction in the same turn is finalized as `failed` when the turn fails, while cmp1 stays `completed`.
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp2",
+      content: { kind: "context_compaction", status: "running" },
+    });
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "sub1",
+      content: {
+        kind: "tool_call",
+        tool: { kind: "other", name: "spawn_agent", input: { agentPath: "/root/a" } },
+        status: "completed",
+        output: null,
+      },
+    });
+    o.run({
+      type: "turn.markCompleted",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      status: "failed",
+      error: "upstream error",
+      usage: null,
+    });
+    const cmp1After = o.orchestrator.readModel.item("cmp1")!;
+    const cmp2After = o.orchestrator.readModel.item("cmp2")!;
+    assert.ok(cmp1After.kind === "context_compaction" && cmp1After.status === "completed");
+    assert.ok(cmp2After.kind === "context_compaction" && cmp2After.status === "failed");
+
+    // Late compaction update on closed turn is rejected, while async subagent tool_call update on closed turn still works.
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp2",
+      content: { kind: "context_compaction", status: "completed" },
+    });
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "cmp-late",
+      content: { kind: "context_compaction", status: "completed" },
+    });
+    assert.equal(
+      (o.orchestrator.readModel.item("cmp2") as Extract<typeof cmp2After, { kind: "context_compaction" }>).status,
+      "failed",
+    );
+    assert.equal(o.orchestrator.readModel.item("cmp-late"), undefined);
+
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn1.id,
+      itemId: "sub1",
+      content: {
+        kind: "tool_call",
+        tool: { kind: "other", name: "spawn_agent", input: { agentPath: "/root/a", done: true } },
+        status: "completed",
+        output: "finished async",
+      },
+    });
+    const subAfter = o.orchestrator.readModel.item("sub1")!;
+    assert.ok(subAfter.kind === "tool_call" && subAfter.output === "finished async");
+
+    // Turn 2: running compaction finalized as `interrupted` when turn completes without item/completed, and on host.recover.
+    o.run({ type: "thread.sendMessage", threadId: "t-cmp", messageId: "m2", text: "go", resources: [] });
+    const turn2 = o.orchestrator.readModel.activeTurn("t-cmp")!;
+    o.run({ type: "turn.markStarted", threadId: "t-cmp", turnId: turn2.id, nativeTurnId: "n2", conversation: null });
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn2.id,
+      itemId: "cmp3",
+      content: { kind: "context_compaction", status: "running" },
+    });
+    o.run({
+      type: "turn.markCompleted",
+      threadId: "t-cmp",
+      turnId: turn2.id,
+      status: "completed",
+      error: null,
+      usage: null,
+    });
+    const cmp3After = o.orchestrator.readModel.item("cmp3")!;
+    assert.ok(cmp3After.kind === "context_compaction" && cmp3After.status === "interrupted");
+
+    o.run({ type: "thread.sendMessage", threadId: "t-cmp", messageId: "m3", text: "go3", resources: [] });
+    const turn3 = o.orchestrator.readModel.activeTurn("t-cmp")!;
+    o.run({ type: "turn.markStarted", threadId: "t-cmp", turnId: turn3.id, nativeTurnId: "n3", conversation: null });
+    o.run({
+      type: "item.record",
+      threadId: "t-cmp",
+      turnId: turn3.id,
+      itemId: "cmp4",
+      content: { kind: "context_compaction", status: "running" },
+    });
+    o.run({ type: "host.recover" });
+    const cmp4After = o.orchestrator.readModel.item("cmp4")!;
+    assert.ok(cmp4After.kind === "context_compaction" && cmp4After.status === "interrupted");
+
+    // Handoff source excludes all context_compaction items.
+    const handoff = o.orchestrator.readModel.handoffSource("t-cmp", null, 0, 999, 100);
+    assert.equal(
+      handoff.items.some((i) => i.kind === "context_compaction"),
+      false,
+    );
   });
 });

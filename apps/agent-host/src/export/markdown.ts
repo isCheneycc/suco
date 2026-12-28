@@ -1,12 +1,11 @@
 import {
   type ContentBlockEnvelope,
+  type ContextCompactionStatus,
   HOST_TURN_ERROR_CODES,
   parseHostTurnError,
   formatAssetUri,
   resourceName,
   resourceVersion,
-  UI_BLOCK_TYPE,
-  UI_BLOCK_VERSION,
   type ExportLocale,
   type Item,
   type Project,
@@ -19,8 +18,19 @@ import {
   type Turn,
   type UserInputQuestion,
 } from "@suco/protocol";
-import { compileUiBlock } from "@suco/shared";
+import {
+  formatLegacyUiRawSource,
+  OPENUI_FENCE_LANGUAGE,
+  type MarkdownNativeUiScanResult,
+  planStructuredContentBlocks,
+  type PlannedStructuredContentBlock,
+  projectLegacyUiSearchText,
+  scanMarkdownWithNativeUiCandidates,
+  UI_BLOCK_MAX_RAW_BYTES,
+} from "@suco/shared";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type { ResourceStore } from "../resources/store.ts";
+import { projectOpenUiInitialVisibleText } from "../ui/openuiProjector.ts";
 // "Export all conversations as Markdown": one file per conversation, with its messages, tool calls in
 // brief, and its delegations (what was handed to whom, and what came back). Pure rendering, plus the writer.
 import { mkdir, writeFile } from "node:fs/promises";
@@ -43,6 +53,7 @@ interface ExportStrings {
   fileChangeJoiner: string;
   webSearch: (query: string) => string;
   toolLine: (status: string, what: string) => string;
+  compactionLine: (status: string) => string;
   delegationHeader: (title: string, provider: string, model: string, status: string) => string;
   errorQuote: (error: string) => string;
   userInputHeading: (stamp: string) => string;
@@ -62,9 +73,12 @@ interface ExportStrings {
   questionNumberFallback: (number: number) => string;
   replyPromptFallback: string;
   toolStatus: Readonly<Record<ToolItemStatus, string>>;
+  compactionStatus: Readonly<Record<ContextCompactionStatus, string>>;
   taskStatus: Readonly<Record<TaskStatus, string>>;
   antigravityAuthExpired: string;
   antigravityAuthExpiredWithDetail: (detail: string) => string;
+  openUiSourceSummary: string;
+  legacyUiSourceSummary: string;
 }
 
 const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
@@ -82,6 +96,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     fileChangeJoiner: "，",
     webSearch: (query) => `搜索：${query}`,
     toolLine: (status, what) => `- 工具（${status}）：${what}`,
+    compactionLine: (status) => `- 上下文压缩（${status}）`,
     delegationHeader: (title, provider, model, status) => `> 委派「${title}」给 ${provider} ${model}：${status}`,
     errorQuote: (error) => `> 错误：${error}`,
     userInputHeading: (stamp) => `## 交互提问（${stamp}）`,
@@ -107,6 +122,12 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
       declined: "已拒绝",
       interrupted: "已中断",
     },
+    compactionStatus: {
+      running: "进行中",
+      completed: "已完成",
+      failed: "失败",
+      interrupted: "已中断",
+    },
     taskStatus: {
       pending_approval: "待审批",
       running: "运行中",
@@ -119,6 +140,8 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     antigravityAuthExpired: "Antigravity 登录状态已失效，请在终端运行 agy login 重新登录",
     antigravityAuthExpiredWithDetail: (detail) =>
       `Antigravity 登录状态已失效，请在终端运行 agy login 重新登录（${detail}）`,
+    openUiSourceSummary: "OpenUI 源文",
+    legacyUiSourceSummary: "旧版交互源文",
   },
   en: {
     untitledSession: "New Session",
@@ -134,6 +157,7 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     fileChangeJoiner: ", ",
     webSearch: (query) => `Search: ${query}`,
     toolLine: (status, what) => `- Tool (${status}): ${what}`,
+    compactionLine: (status) => `- Context compaction (${status})`,
     delegationHeader: (title, provider, model, status) => `> Delegated "${title}" to ${provider} ${model}: ${status}`,
     errorQuote: (error) => `> Error: ${error}`,
     userInputHeading: (stamp) => `## Interactive Prompt (${stamp})`,
@@ -159,6 +183,12 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
       declined: "Declined",
       interrupted: "Interrupted",
     },
+    compactionStatus: {
+      running: "Running",
+      completed: "Completed",
+      failed: "Failed",
+      interrupted: "Interrupted",
+    },
     taskStatus: {
       pending_approval: "Pending approval",
       running: "Running",
@@ -171,6 +201,8 @@ const EXPORT_STRINGS: Readonly<Record<ExportLocale, ExportStrings>> = {
     antigravityAuthExpired: "Antigravity sign-in expired. Run agy login in your terminal to sign in again.",
     antigravityAuthExpiredWithDetail: (detail) =>
       `Antigravity sign-in expired. Run agy login in your terminal to sign in again (${detail}).`,
+    openUiSourceSummary: "OpenUI Source",
+    legacyUiSourceSummary: "Legacy UI Source",
   },
 };
 
@@ -215,14 +247,80 @@ export interface ConversationRecord {
 
 const time = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
 
-function blockExportText(block: ContentBlockEnvelope): string {
-  const explicit = block.fallbackText.trim();
-  if (explicit !== "") return explicit;
-  if (block.type === UI_BLOCK_TYPE && block.version === UI_BLOCK_VERSION) {
-    const compiled = compileUiBlock(block);
-    return (compiled.ok ? compiled.searchText : compiled.fallbackText).trim();
+function wrapMarkdownCodeFence(body: string, language: string): string {
+  let maxRun = 2;
+  for (const match of body.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = "`".repeat(maxRun + 1);
+  return `${fence}${language}\n${body}\n${fence}`;
+}
+
+/** Projected text is plain text. A leading fence here must not open a code block around later messages. */
+function escapeProjectedFences(text: string): string {
+  return text.replace(/^( {0,3})(?=`{3}|~{3})/gm, "$1\\");
+}
+
+function blockExportText(planned: PlannedStructuredContentBlock<ContentBlockEnvelope>, s: ExportStrings): string {
+  const explicit = planned.block.fallbackText.trim();
+  if (explicit !== "") return escapeProjectedFences(explicit);
+  if (planned.kind === "legacy_ui_v1" || planned.kind === "legacy_ui_v1_over_budget") {
+    const projected = projectLegacyUiSearchText(planned.block, {
+      allowStaticFlowchart: planned.kind === "legacy_ui_v1",
+    }).trim();
+    if (projected !== "") return escapeProjectedFences(projected);
+    const raw = formatLegacyUiRawSource(planned.block).trim();
+    if (raw !== "") {
+      return `[${planned.block.type} v${planned.block.version}]\n\n<details>\n<summary>${s.legacyUiSourceSummary}</summary>\n\n${wrapMarkdownCodeFence(raw, "json")}\n\n</details>`;
+    }
+    return `[${planned.block.type} v${planned.block.version}]`;
   }
   return "";
+}
+
+function formatAssistantExportText(text: string, s: ExportStrings, scan: MarkdownNativeUiScanResult | null): string {
+  if (!scan) return text;
+  // Chat messages end independently. In a combined Markdown document an unfinished fence
+  // would also capture the source disclosure, appended blocks and subsequent replies.
+  const tail = scan.segments.at(-1);
+  let suffix = "";
+  if (tail?.kind === "fence" && !tail.closed) {
+    // The client scanner and CommonMark disagree on some HTML blocks. Only close a top-level
+    // fence if it actually captures a following paragraph in the exported Markdown.
+    const indent = tail.rawLines[0]?.match(/^[ ]*(?=[~`])/)?.[0];
+    if (indent !== undefined && fromMarkdown(text + "\n\n.").children.at(-1)?.type === "code") {
+      suffix = "\n" + indent + tail.fenceChar.repeat(tail.fenceLen);
+    }
+  }
+  if (!scan.candidates.some((candidate) => candidate.kind === OPENUI_FENCE_LANGUAGE)) return text + suffix;
+  const out: string[] = [];
+  for (const seg of scan.segments) {
+    if (seg.kind === "text") {
+      out.push(seg.raw);
+      continue;
+    }
+    const rawFence = seg.rawLines.join("\n") + (seg === tail ? suffix : "");
+    const candidate = scan.candidateBySegment.get(seg);
+    if (
+      (seg.closed || (seg === tail && suffix !== "")) &&
+      candidate?.kind === OPENUI_FENCE_LANGUAGE &&
+      candidate.withinBudget &&
+      candidate.openUiVersion?.kind === "supported"
+    ) {
+      const code = seg.body.join("\n");
+      if (Buffer.byteLength(code, "utf8") <= UI_BLOCK_MAX_RAW_BYTES) {
+        const readable = projectOpenUiInitialVisibleText(code).trim();
+        if (readable !== "") {
+          out.push(
+            `${escapeProjectedFences(readable)}\n\n<details>\n<summary>${s.openUiSourceSummary}</summary>\n\n${rawFence}\n\n</details>`,
+          );
+          continue;
+        }
+      }
+    }
+    out.push(rawFence);
+  }
+  return out.join("\n");
 }
 
 /** A conversation as Markdown. */
@@ -258,12 +356,15 @@ export function renderConversation(r: ConversationRecord): string {
         break;
       }
       case "assistant_message": {
-        const blockFallbacks = (item.blocks ?? []).map(blockExportText).filter((t) => t !== "");
+        const scan =
+          item.text.includes("```") || item.text.includes("~~~") ? scanMarkdownWithNativeUiCandidates(item.text) : null;
+        const plannedBlocks = planStructuredContentBlocks(item.blocks, scan?.candidates.length ?? 0);
+        const blockFallbacks = plannedBlocks.map((entry) => blockExportText(entry, s)).filter((t) => t !== "");
         const resourceLines = (item.resources ?? []).map(formatAssetUri);
         const hasBlocks = (item.blocks?.length ?? 0) > 0;
         if (item.text.trim() || blockFallbacks.length > 0 || resourceLines.length > 0 || hasBlocks) {
           const parts: string[] = [];
-          if (item.text.trim()) parts.push(item.text);
+          if (item.text.trim()) parts.push(formatAssistantExportText(item.text, s, scan));
           parts.push(...blockFallbacks, ...resourceLines);
           if (parts.length === 0 && hasBlocks) {
             parts.push((item.blocks ?? []).map((b) => `[${b.type} v${b.version}]`).join("\n\n"));
@@ -293,6 +394,13 @@ export function renderConversation(r: ConversationRecord): string {
             s.toolLine(s.toolStatus[item.status] ?? item.status, what),
             ...(item.resources ?? []).map((a) => s.attachmentLine(a.title, a.revisionId)),
           ].join("\n"),
+        });
+        break;
+      }
+      case "context_compaction": {
+        entries.push({
+          ordinal: item.ordinal,
+          text: s.compactionLine(s.compactionStatus[item.status] ?? item.status),
         });
         break;
       }

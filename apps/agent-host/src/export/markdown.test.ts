@@ -12,6 +12,8 @@ import {
   type TaskStatus,
   type ToolItemStatus,
 } from "@suco/protocol";
+import { scanMarkdownFences } from "@suco/shared";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import { makeTempDir } from "../temp.ts";
 import { Orchestrator } from "../orchestration/orchestrator.ts";
 import { openDatabase } from "../storage/db.ts";
@@ -804,7 +806,7 @@ test("M13: markdown export appends fallbackText for assistant_message.blocks inc
   assert.ok(md.includes("## Codex gpt-6.3-astra\n\n纯结构化块摘要"));
 });
 
-test("Stage 2.1: markdown export preserves flowchart/new-node fences and falls back to compiled searchText for empty-fallbackText suco.ui blocks", () => {
+test("Stage 4: markdown export preserves suco-ui fences, projects static root flowchart suco.ui blocks without layout, and preserves raw source when summary is absent", () => {
   const at = Date.UTC(2026, 11, 23, 2, 0);
   const thread = Thread.parse({
     id: "t-stage2-md",
@@ -894,8 +896,9 @@ test("Stage 2.1: markdown export preserves flowchart/new-node fences and falls b
   assert.ok(md.includes("请求接入"));
   assert.ok(md.includes("事件流"));
 
-  // Stage 2.1b (M5): pure progress / arc blocks with empty fallbackText export default percentage,
-  // decorative-only blocks and resources-only assistant messages are never silently dropped.
+  // Stage 4: empty-fallbackText non-flowchart suco.ui blocks never compile legacy defaults or drop raw source:
+  // they emit `[suco.ui v1]` + collapsible raw JSON details, while static-title blocks export their title,
+  // over-budget static flowcharts degrade to fallback/title/raw source, and resources-only messages stay intact.
   const md2 = renderConversation({
     thread,
     project: undefined,
@@ -915,7 +918,7 @@ test("Stage 2.1: markdown export preserves flowchart/new-node fences and falls b
           {
             type: "suco.ui",
             version: 1,
-            payload: { root: { type: "progress", value: 65, max: 100 } },
+            payload: { title: "静态标题导出", root: { type: "progress", value: 65, max: 100 } },
             fallbackText: "",
           },
           {
@@ -968,11 +971,309 @@ test("Stage 2.1: markdown export preserves flowchart/new-node fences and falls b
           },
         ],
       },
+      {
+        id: "i-fenced-legacy-and-openui",
+        threadId: "t-stage2-md",
+        turnId: "turn-s2",
+        ordinal: 4,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message",
+        text: [
+          "前言",
+          '```suco-ui\n{"version":1,"fallbackText":"旧围栏摘要","root":{"type":"text","content":"旧围栏原文"}}\n```',
+          '```openui\nroot = Col([Text("新OpenUI导出正文")])\n```',
+        ].join("\n\n"),
+      },
     ],
     tasks: [],
   });
-  assert.ok(md2.includes("65%"));
-  assert.ok(md2.includes("72%"));
+  assert.ok(md2.includes("静态标题导出"));
+  assert.equal(md2.includes("65%"), false);
+  assert.equal(md2.includes("72%"), false);
   assert.ok(md2.includes("[suco.ui v1]"));
+  assert.ok(md2.includes("<summary>旧版交互源文</summary>"));
+  assert.ok(md2.includes('"value": 72'));
+  assert.ok(md2.includes('"#e76b35"'));
   assert.ok(md2.includes("suco://"));
+  assert.ok(md2.includes("```suco-ui"));
+  assert.ok(md2.includes("旧围栏原文"));
+  assert.ok(md2.includes("新OpenUI导出正文"));
+  assert.ok(md2.includes("<summary>OpenUI 源文</summary>"));
+});
+
+test("markdown export renders context_compaction statuses in zh-CN and en", () => {
+  const at = Date.UTC(2026, 11, 26, 10, 0);
+  const thread = {
+    id: "t-cmp-md",
+    workspaceId: "w-1",
+    workspaceVersion: 1,
+    projectId: null,
+    title: "Compaction Export",
+    parentThreadId: null,
+    rootThreadId: "t-cmp-md",
+    depth: 0,
+    origin: "user" as const,
+    model: { provider: "codex" as const, model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+    permissionMode: "ask" as const,
+    pinnedAt: null,
+    archivedAt: null,
+    archivedWith: null,
+    promotedAt: null,
+    parentSummaryThrough: null,
+    parentSummaryAfter: null,
+    contextClearPending: false,
+    userMessagedAt: at,
+    groupId: null,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const base = { thread, project: undefined, parent: undefined, turns: [], tasks: [] };
+  const items = (["running", "completed", "failed", "interrupted"] as const).map((status, i) => ({
+    id: `cmp-${status}`,
+    threadId: thread.id,
+    turnId: "turn-1",
+    ordinal: i + 1,
+    createdAt: at,
+    updatedAt: at,
+    kind: "context_compaction" as const,
+    status,
+  }));
+  const zh = renderConversation({ ...base, items, locale: "zh-CN" });
+  assert.ok(zh.includes("- 上下文压缩（进行中）"));
+  assert.ok(zh.includes("- 上下文压缩（已完成）"));
+  assert.ok(zh.includes("- 上下文压缩（失败）"));
+  assert.ok(zh.includes("- 上下文压缩（已中断）"));
+  const en = renderConversation({ ...base, items, locale: "en" });
+  assert.ok(en.includes("- Context compaction (Running)"));
+  assert.ok(en.includes("- Context compaction (Completed)"));
+  assert.ok(en.includes("- Context compaction (Failed)"));
+  assert.ok(en.includes("- Context compaction (Interrupted)"));
+});
+
+function openUiExportFixture() {
+  const at = Date.UTC(2026, 11, 27, 10, 0);
+  const thread = {
+    id: "t-openui-md",
+    workspaceId: "w-1",
+    workspaceVersion: 1,
+    projectId: null,
+    title: "OpenUI Export",
+    parentThreadId: null,
+    rootThreadId: "t-openui-md",
+    depth: 0,
+    origin: "user" as const,
+    model: { provider: "codex" as const, model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false },
+    permissionMode: "ask" as const,
+    pinnedAt: null,
+    archivedAt: null,
+    archivedWith: null,
+    promotedAt: null,
+    parentSummaryThrough: null,
+    parentSummaryAfter: null,
+    contextClearPending: false,
+    userMessagedAt: at,
+    groupId: null,
+    createdAt: at,
+    updatedAt: at,
+  };
+  const openUiMsg = [
+    "排班说明：",
+    "```openui",
+    "$rain = false",
+    "root = Card([hdr, body, btn])",
+    'hdr = Title("市集排班卡", "md")',
+    'body = Text($rain ? "HIDDEN_RAIN_TEXT" : "晴天外摆")',
+    'btn = SubmitButton("确认排班", "confirm_shift", "HIDDEN_MSG", "primary")',
+    "```",
+  ].join("\n");
+  const base = {
+    thread,
+    project: undefined,
+    parent: undefined,
+    turns: [],
+    items: [
+      {
+        id: "i-openui-1",
+        threadId: thread.id,
+        turnId: "turn-1",
+        ordinal: 1,
+        createdAt: at,
+        updatedAt: at,
+        kind: "assistant_message" as const,
+        text: openUiMsg,
+      },
+    ],
+    tasks: [],
+  };
+
+  return { base, openUiMsg };
+}
+
+test("markdown export renders OpenUI deterministic visible projection with collapsible original source in zh-CN and en", () => {
+  const { base, openUiMsg } = openUiExportFixture();
+  const zh = renderConversation({ ...base, locale: "zh-CN" });
+  assert.ok(zh.includes("排班说明："));
+  assert.ok(zh.includes("市集排班卡"));
+  assert.ok(zh.includes("晴天外摆"));
+  assert.ok(zh.includes("<details>\n<summary>OpenUI 源文</summary>"));
+  assert.ok(zh.includes("```openui"));
+  // The visible projection outside <details> must not include hidden branch text.
+  const zhBeforeDetails = zh.split("<details>")[0]!;
+  assert.equal(zhBeforeDetails.includes("HIDDEN_RAIN_TEXT"), false);
+  assert.equal(zhBeforeDetails.includes("HIDDEN_MSG"), false);
+
+  const en = renderConversation({ ...base, locale: "en" });
+  assert.ok(en.includes("市集排班卡"));
+  assert.ok(en.includes("<details>\n<summary>OpenUI Source</summary>"));
+
+  const legacy = '~~~suco-ui\n{"version":2,"fallbackText":"旧"}\n~~~\n\n';
+  const diagram = "~~~mermaid\nflowchart LR\nA --> B\n~~~\n\n";
+  const mixed = (prefix: string) =>
+    renderConversation({
+      ...base,
+      locale: "en",
+      items: [{ ...base.items[0]!, text: prefix + openUiMsg }],
+    });
+  const overBudget = mixed(legacy.repeat(4));
+  assert.ok(overBudget.includes(legacy.repeat(4) + openUiMsg));
+  assert.ok(!overBudget.includes("<summary>OpenUI Source</summary>"));
+  const withinBudget = mixed(legacy.repeat(3) + diagram);
+  assert.ok(withinBudget.includes(diagram));
+  assert.ok(withinBudget.includes("<summary>OpenUI Source</summary>"));
+});
+
+test("unfinished assistant fences end before appended blocks and the following message", () => {
+  const { base } = openUiExportFixture();
+  const first = base.items[0]!;
+  for (const text of [
+    '~~~~openui\nroot = Text("Hello")',
+    '```suco-ui\n{"version":1}',
+    "  ~~~~openui v9\n  unfinished",
+    "> ```suco-ui\n> {}",
+    "```mermaid\nflowchart LR",
+    '~~~openui\nroot = Text("Hello")\n~~~\n\n````ts\nexample',
+  ]) {
+    const md = renderConversation({
+      ...base,
+      items: [
+        { ...first, text, blocks: [{ type: "suco.ui", version: 1, payload: {}, fallbackText: "NextSummary" }] },
+        { ...first, id: "next", ordinal: 2, text: "NextMessage" },
+      ],
+    });
+    const segments = scanMarkdownFences(md);
+    const outside = segments.flatMap((seg) => (seg.kind === "text" ? [seg.raw] : [])).join("\n");
+    assert.ok(outside.includes("NextSummary"), text);
+    assert.ok(outside.includes("NextMessage"), text);
+    assert.equal(
+      segments.some((seg) => seg.kind === "fence" && !seg.closed),
+      false,
+      text,
+    );
+    if (md.includes("<details>")) assert.ok(outside.includes("</details>"), text);
+  }
+});
+
+test("export closes interrupted code only when CommonMark treats it as a fence outside HTML", () => {
+  const { base } = openUiExportFixture();
+  const first = base.items[0]!;
+  for (const html of ["<hr>", "<div>abc</div>"]) {
+    for (const opener of ["~~~suco-ui", "```openui v9", "~~~openui"]) {
+      for (const gap of ["\n", "\n\n"]) {
+        const text = html + gap + opener + '\nroot = Text("hi")\n';
+        const md = renderConversation({
+          ...base,
+          items: [
+            {
+              ...first,
+              text,
+              blocks: [
+                {
+                  type: "suco.ui",
+                  version: 1,
+                  payload: { type: "stack", children: [], fallbackText: "NextSummary" },
+                  fallbackText: "",
+                },
+              ],
+            },
+            { ...first, id: "next", ordinal: 2, text: "NextMessage" },
+          ],
+        });
+        const nodes = fromMarkdown(md).children;
+        const paragraphs = nodes.flatMap((node) =>
+          node.type === "paragraph"
+            ? node.children.flatMap((child) => (child.type === "text" ? [child.value] : []))
+            : [],
+        );
+        assert.ok(paragraphs.includes("NextSummary"), md);
+        assert.ok(paragraphs.includes("NextMessage"), md);
+        if (gap === "\n") assert.ok(md.includes(text + "\n\nNextSummary"), md);
+        else assert.ok(md.includes(opener.slice(0, 3) + "\n\n"), md);
+      }
+    }
+  }
+});
+
+test("fence-like UI text stays visible without capturing source disclosures or later replies", () => {
+  const { base } = openUiExportFixture();
+  const first = base.items[0]!;
+  const text = '~~~openui\nroot = Text("```")\n~~~';
+  const md = renderConversation({
+    ...base,
+    items: [
+      { ...first, text, blocks: [{ type: "suco.ui", version: 1, payload: {}, fallbackText: "~~~~" }] },
+      { ...first, id: "next", ordinal: 2, text: "NextMessage" },
+    ],
+  });
+  assert.ok(md.includes(text));
+  const nodes = fromMarkdown(md).children;
+  assert.deepEqual(
+    nodes.flatMap((n) => (n.type === "code" ? [n.lang] : [])),
+    ["openui"],
+  );
+  assert.equal(nodes.at(-1)?.type, "paragraph");
+});
+
+test("M1: markdown export never promotes conditional bare-root title outside details while preserving raw source and unconditional bare-root card titles", () => {
+  const { base } = openUiExportFixture();
+  const first = base.items[0]!;
+  const conditionalBareFlow = {
+    type: "flowchart",
+    title: "已获批准",
+    visibleWhen: { expr: "false" },
+    nodes: [{ id: "A", label: "已付款" }],
+  };
+  const unconditionalBareCard = {
+    type: "card",
+    title: "无条件裸根导出卡片",
+    children: [],
+  };
+
+  const md = renderConversation({
+    ...base,
+    locale: "zh-CN",
+    items: [
+      {
+        ...first,
+        id: "i-m1-export",
+        text: "",
+        blocks: [
+          { type: "suco.ui", version: 1, payload: conditionalBareFlow, fallbackText: "" },
+          { type: "suco.ui", version: 1, payload: unconditionalBareCard, fallbackText: "" },
+        ],
+      },
+    ],
+  });
+
+  // Conditional bare-root block falls back to `[suco.ui v1]` + collapsible raw JSON `<details>` instead of promoting `"已获批准"` as a visible fact.
+  assert.ok(md.includes("[suco.ui v1]"));
+  assert.ok(md.includes("<details>\n<summary>旧版交互源文</summary>"));
+  const [beforeDetails, afterDetails = ""] = md.split("<details>");
+  assert.equal(beforeDetails!.includes("已获批准"), false);
+  assert.equal(beforeDetails!.includes("已付款"), false);
+  assert.ok(afterDetails.includes("已获批准"));
+  assert.ok(afterDetails.includes("已付款"));
+  // Unconditional bare-root card preserves its static title outside `<details>`.
+  const outsideDetails = md.replace(/<details>[\s\S]*?<\/details>/g, "");
+  assert.ok(outsideDetails.includes("无条件裸根导出卡片"));
 });

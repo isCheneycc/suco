@@ -213,7 +213,7 @@ const buildNativeCutSchema = () =>
  * `provider` (`guestModel` null) or a guest's. `from` is the conversation as bound before; `to` the one the thread
  * takes instead, a copy of `from` cut after the last turn kept (the provider's own fork, which leaves `from` as it
  * was), or `null`: none, the next turn starts a new conversation and is handed the records it has not seen.
- * `anchors`: the copy's ids of the kept turns' last entries (Claude renumbers a copy's messages), by Suco turn id.
+ * `anchors`: the copy's ids of the kept turns' last entries, by Suco turn id.
  */
 export const getNativeCutSchema = lazy(buildNativeCutSchema);
 export type NativeCut = z.infer<ReturnType<typeof buildNativeCutSchema>>;

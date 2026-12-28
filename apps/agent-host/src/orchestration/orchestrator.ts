@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { assertDisjointManagedRoots, SessionDrafts } from "../resources/sessionDrafts.ts";
 import { ResourceStore } from "../resources/store.ts";
 import { RestorePlans } from "../checkpoints/restorePlans.ts";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   Command,
   type CommandAck,
@@ -19,6 +19,13 @@ import { defaultScratchRoot } from "../storage/workspaces.ts";
 import { archiveSnapshot, archiveReactor, CODEX_ARCHIVE, CodexArchives } from "./codexArchives.ts";
 import { decide } from "./decider.ts";
 import { EventStore } from "./eventStore.ts";
+import { intentDigest } from "./intentDigest.ts";
+import {
+  isLegacyUiActionSource,
+  LegacyUiUndoStore,
+  type LegacyUiUndoOptions,
+  type LegacyUiUndoTransaction,
+} from "./legacyUiUndo.ts";
 import type { ResolvedMessageQuestionAnswer } from "./messageQuestions.ts";
 import { project } from "./projector.ts";
 import { ReadModel } from "./readModel.ts";
@@ -33,6 +40,8 @@ export interface OrchestratorOptions {
   reactor?: Reactor;
   now?: () => number;
   newId?: () => string;
+  /** Bounds for in-memory undo evidence of actively withdrawn legacy UI queue entries. */
+  legacyUiUndo?: LegacyUiUndoOptions;
   /** A listener threw after a commit; the commit itself stands. */
   onListenerError?: (error: unknown) => void;
 }
@@ -55,16 +64,6 @@ export function assertSameCommand(stored: CommandIdentity, incoming: CommandIden
   if (stored.actorId !== incoming.actorId || stored.digest !== incoming.digest) {
     throw new CommandRejected("command_conflict", "command id belongs to a different actor or intent");
   }
-}
-
-// JSON object order is immaterial. Array order (messages, choices, etc.) is significant.
-function canonical(_key: string, value: unknown) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  return Object.fromEntries(
-    Object.keys(value)
-      .toSorted()
-      .map((key) => [key, (value as Record<string, unknown>)[key]]),
-  );
 }
 
 /** Host-local transient data bound to one committed batch; never enters SQLite, event payloads, or WS. */
@@ -99,6 +98,7 @@ export class Orchestrator {
   readonly #newId: () => string;
   readonly #listeners = new Set<CommittedListener>();
   readonly #onListenerError: (error: unknown) => void;
+  readonly #legacyUiUndo: LegacyUiUndoStore;
 
   constructor(db: Database, options: OrchestratorOptions = {}) {
     this.#db = db;
@@ -107,6 +107,7 @@ export class Orchestrator {
     this.#now = options.now ?? Date.now;
     this.#newId = options.newId ?? randomUUID;
     this.#onListenerError = options.onListenerError ?? ((error) => console.error(error));
+    this.#legacyUiUndo = new LegacyUiUndoStore(options.legacyUiUndo);
     this.readModel = new ReadModel(db, { knownProviders: options.knownProviders });
     this.codexArchives = new CodexArchives(db, this.readModel, this.#now);
     const resourcesRoot = options.resourcesRoot ?? join(this.#scratchRoot, "resources");
@@ -140,11 +141,13 @@ export class Orchestrator {
   ): CommandAck[] {
     const committed: OrchestrationEvent[] = [];
     const questionAnswers = new Map<string, readonly ResolvedMessageQuestionAnswer[]>();
+    const legacyUiUndoTx = this.#legacyUiUndo.beginTransaction();
     const acks = transaction(this.#db, () => {
-      const results = envelopes.map((envelope) => this.#apply(envelope, committed, questionAnswers));
+      const results = envelopes.map((envelope) => this.#apply(envelope, committed, questionAnswers, legacyUiUndoTx));
       alsoInTransaction?.();
       return results;
     });
+    legacyUiUndoTx.commit();
     afterCommit?.(acks);
     if (committed.length > 0) {
       const local: CommittedLocalData | undefined = questionAnswers.size > 0 ? { questionAnswers } : undefined;
@@ -160,9 +163,7 @@ export class Orchestrator {
   }
 
   identity(actorId: string, intent: unknown): CommandIdentity {
-    const digest = createHash("sha256")
-      .update(JSON.stringify([this.environmentId, intent], canonical))
-      .digest("hex");
+    const digest = intentDigest([this.environmentId, intent]);
     return { actorId, digest };
   }
 
@@ -249,6 +250,7 @@ export class Orchestrator {
     envelope: Envelope,
     committed: OrchestrationEvent[],
     questionAnswers: Map<string, readonly ResolvedMessageQuestionAnswer[]>,
+    legacyUiUndoTx: LegacyUiUndoTransaction,
   ): CommandAck {
     // Validated here, the one entry every writer goes through (RPC, effects, later harness events), so no
     // source can store what the protocol forbids (lone surrogates, untrimmed titles, …). Throws, writing nothing.
@@ -309,12 +311,15 @@ export class Orchestrator {
     if (command.type === "stash.restore" && command.stash.resources.length) {
       for (const ref of command.stash.resources) this.resources.read(ref);
     }
+    const removingQueueEntry =
+      command.type === "queue.remove" ? this.readModel.queueEntry(command.messageId) : undefined;
     const drafts = decide(command, {
       environmentId: this.environmentId,
       scratchRoot: this.#scratchRoot,
       readModel: this.readModel,
       now,
       newId: this.#newId,
+      legacyUiUndo: legacyUiUndoTx,
     });
     let sequence: number | null = null;
     for (const draft of drafts) {
@@ -388,6 +393,18 @@ export class Orchestrator {
       const event = this.events.append(draft, now, commandId);
       const snapshot = command.type === "data.clear" ? undefined : archiveSnapshot(this.readModel, event);
       project(this.#db, event);
+      if (event.type === "thread.deleted") {
+        legacyUiUndoTx.stageDeleteThread(event.payload.threadId);
+      } else if (event.type === "thread.rolledBack") {
+        legacyUiUndoTx.stagePruneMissingSources(event.payload.threadId, (sourceItemId) => {
+          const item = this.readModel.item(sourceItemId);
+          return (
+            item?.threadId === event.payload.threadId &&
+            item.kind === "assistant_message" &&
+            item.partialSnapshot !== true
+          );
+        });
+      }
       const archives = archiveReactor(event, snapshot);
       for (const effect of archives) this.codexArchives.supersede(effect.payload);
       for (const effect of [...this.#reactor(event), ...archives]) {
@@ -403,6 +420,31 @@ export class Orchestrator {
         questionAnswers.set(draft.payload.entryId, draft.questionAnswers);
       }
       sequence = event.sequence;
+    }
+    if (command.type === "data.clear") {
+      legacyUiUndoTx.stageClear();
+    } else if (
+      command.type === "queue.remove" &&
+      removingQueueEntry !== undefined &&
+      removingQueueEntry.threadId === command.threadId &&
+      drafts.some(
+        (d) =>
+          d.type === "queue.removed" &&
+          d.payload.threadId === command.threadId &&
+          d.payload.entryId === command.messageId,
+      )
+    ) {
+      legacyUiUndoTx.stageRecord(removingQueueEntry, now);
+    } else if (command.type === "queue.restore") {
+      for (const draft of drafts) {
+        if (
+          draft.type === "queue.added" &&
+          draft.payload.entry.uiAction !== undefined &&
+          isLegacyUiActionSource(draft.payload.entry.uiAction.source)
+        ) {
+          legacyUiUndoTx.stageConsume(draft.payload.entry.threadId, draft.payload.entry.id);
+        }
+      }
     }
     if (command.type === "host.recover") {
       this.#db

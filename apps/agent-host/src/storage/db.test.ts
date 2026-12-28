@@ -1536,3 +1536,917 @@ test("migration 48 adds nullable queue_entries.question_reply while preserving e
     db.close();
   }
 });
+
+test("migration 49 backfills <= 200 historical UI/blocks messages synchronously while preserving plain and user code messages", async () => {
+  const { isItemsFtsReady } = await import("../search/ftsBackfill.ts");
+  const { searchMessages } = await import("../search/messages.ts");
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 48));
+    const model = JSON.stringify({ provider: "codex", model: "gpt", effort: null, speed: null, ultracode: false });
+    db.prepare(
+      `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+       VALUES ('t1', 'w1', NULL, 'Main', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+    ).run(model);
+    const ins = db.prepare(
+      "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+    );
+    ins.run(
+      "plain-1",
+      "t1",
+      "u1",
+      1,
+      "assistant_message",
+      JSON.stringify({ kind: "assistant_message", text: "普通历史回复 plainKeep" }),
+      1001,
+      1001,
+    );
+    ins.run(
+      "ui-1",
+      "t1",
+      "u1",
+      2,
+      "assistant_message",
+      JSON.stringify({
+        kind: "assistant_message",
+        text: '```suco-ui\n{"initialState":{"mode":"fast"},"fallbackText":"LegacyCard Summary","title":"LegacyCard ({{mode}})","root":{"type":"metric","label":"Mem","value":"42 MB"}}\n```',
+      }),
+      1002,
+      1002,
+    );
+    ins.run(
+      "blk-1",
+      "t1",
+      "u1",
+      3,
+      "assistant_message",
+      JSON.stringify({
+        kind: "assistant_message",
+        text: "",
+        blocks: [{ type: "vendor.map", version: 1, payload: { secretHash: "zz99" }, fallbackText: "LegacyBlockText" }],
+      }),
+      1003,
+      1003,
+    );
+    ins.run(
+      "user-code",
+      "t1",
+      "u1",
+      4,
+      "user_message",
+      JSON.stringify({
+        kind: "user_message",
+        text: '```suco-ui\n{"initialState":{"userOnly":"KeepRawCode"}}\n```',
+        resources: [],
+        origin: "user",
+        taskId: null,
+        references: [],
+      }),
+      1004,
+      1004,
+    );
+
+    // Before migration 49, v48 items_fts held raw JSON for ui-1 and missed pure blocks.
+    assert.equal(db.prepare("SELECT count(*) n FROM items_fts WHERE items_fts MATCH '\"initialState\"'").get()?.n, 2);
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM items_fts WHERE items_fts MATCH '\"LegacyBlockText\"'").get()?.n,
+      0,
+    );
+
+    migrate(db, MIGRATIONS);
+
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, MIGRATIONS.length);
+    assert.equal(isItemsFtsReady(db), true);
+    assert.equal((db.prepare("SELECT count(*) n FROM item_search_text").get() as { n: number }).n, 2);
+    // Assistant UI raw JSON key is gone from FTS; only the user code message retains it.
+    assert.equal(db.prepare("SELECT count(*) n FROM items_fts WHERE items_fts MATCH '\"initialState\"'").get()?.n, 1);
+    assert.deepEqual(
+      searchMessages(db, "LegacyCard Summary").hits.map((h) => h.itemId),
+      ["ui-1"],
+    );
+    assert.deepEqual(
+      searchMessages(db, "LegacyBlockText").hits.map((h) => h.itemId),
+      ["blk-1"],
+    );
+    assert.deepEqual(searchMessages(db, "zz99").hits, []);
+    assert.deepEqual(
+      searchMessages(db, "plainKeep").hits.map((h) => h.itemId),
+      ["plain-1"],
+    );
+    assert.deepEqual(
+      searchMessages(db, "KeepRawCode").hits.map((h) => h.itemId),
+      ["user-code"],
+    );
+
+    // Triggers keep item_search_text and items_fts synced on subsequent deletes & updates.
+    db.prepare("DELETE FROM items WHERE id = 'ui-1'").run();
+    assert.equal((db.prepare("SELECT count(*) n FROM item_search_text").get() as { n: number }).n, 1);
+    assert.deepEqual(searchMessages(db, "LegacyCard Summary").hits, []);
+    assert.equal((db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check, "ok");
+  } finally {
+    db.close();
+  }
+});
+
+test("migration 49 defers > 200 historical UI messages via scope:'ui' backfill and resets pending v48 backfill to scope:'all'", async () => {
+  const { isItemsFtsReady, ITEMS_FTS_BACKFILL_META_KEY, runItemsFtsBackfillStep } =
+    await import("../search/ftsBackfill.ts");
+  const { searchMessages } = await import("../search/messages.ts");
+  const model = JSON.stringify({ provider: "codex", model: "gpt", effort: null, speed: null, ultracode: false });
+
+  // Case 1: > 200 historical UI rows -> deferred scope:"ui" backfill (does not block migration).
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 48));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'Main', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+      const ins = db.prepare(
+        "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+      );
+      db.exec("BEGIN IMMEDIATE");
+      ins.run(
+        "plain-before",
+        "t1",
+        "u1",
+        1,
+        "assistant_message",
+        JSON.stringify({ kind: "assistant_message", text: "PlainNeighborBefore" }),
+        1000,
+        1000,
+      );
+      for (let i = 0; i < 205; i++) {
+        ins.run(
+          `ui-${i}`,
+          "t1",
+          "u1",
+          i + 2,
+          "assistant_message",
+          JSON.stringify({
+            kind: "assistant_message",
+            text: `\`\`\`suco-ui\n{"initialState":{"n":${i}},"fallbackText":"MetricVal${i}","root":{"type":"metric","label":"Item","value":"MetricVal${i}"}}\n\`\`\``,
+          }),
+          1001 + i,
+          1001 + i,
+        );
+      }
+      ins.run(
+        "plain-mid",
+        "t1",
+        "u1",
+        300,
+        "assistant_message",
+        JSON.stringify({ kind: "assistant_message", text: "PlainNeighborAfter" }),
+        2000,
+        2000,
+      );
+      db.exec("COMMIT");
+
+      migrate(db, MIGRATIONS);
+
+      assert.equal(isItemsFtsReady(db), false);
+      assert.equal((db.prepare("SELECT count(*) n FROM item_search_text").get() as { n: number }).n, 0);
+      const cursorRow = db.prepare("SELECT value FROM host_meta WHERE key = ?").get(ITEMS_FTS_BACKFILL_META_KEY) as {
+        value: string;
+      };
+      assert.equal(JSON.parse(cursorRow.value).scope, "ui");
+
+      // Search stays accurate even before backfill completes.
+      assert.deepEqual(
+        searchMessages(db, "MetricVal204").hits.map((h) => h.itemId),
+        ["ui-204"],
+      );
+      assert.deepEqual(searchMessages(db, "initialState").hits, []);
+
+      // New UI insert during pending backfill is indexed immediately by trigger.
+      ins.run(
+        "ui-new",
+        "t1",
+        "u1",
+        301,
+        "assistant_message",
+        JSON.stringify({
+          kind: "assistant_message",
+          text: '```suco-ui\n{"fallbackText":"FreshDuringBackfill","root":{"type":"text","content":"FreshDuringBackfill"}}\n```',
+        }),
+        2001,
+        2001,
+      );
+      assert.deepEqual(
+        searchMessages(db, "FreshDuringBackfill").hits.map((h) => h.itemId),
+        ["ui-new"],
+      );
+
+      // Drain UI backfill chunks.
+      let chunks = 0;
+      while (runItemsFtsBackfillStep(db)) chunks++;
+      assert.ok(chunks >= 4);
+      assert.equal(isItemsFtsReady(db), true);
+      assert.equal((db.prepare("SELECT count(*) n FROM item_search_text").get() as { n: number }).n, 206);
+      assert.deepEqual(
+        searchMessages(db, "MetricVal0").hits.map((h) => h.itemId),
+        ["ui-0"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "PlainNeighborBefore").hits.map((h) => h.itemId),
+        ["plain-before"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "PlainNeighborAfter").hits.map((h) => h.itemId),
+        ["plain-mid"],
+      );
+      assert.deepEqual(searchMessages(db, "initialState").hits, []);
+    } finally {
+      db.close();
+    }
+  }
+
+  // Case 2: v48 mid-backfill -> migration 49 resets cursor to 0 with scope:"all" so earlier v43 chunks re-project cleanly.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 48));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'Main', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+      db.prepare(
+        "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('ui-early','t1','u1',1,'assistant_message',?,1000,1000)",
+      ).run(
+        JSON.stringify({
+          kind: "assistant_message",
+          text: '```suco-ui\n{"initialState":{"k":"v"},"fallbackText":"EarlyMidBackfillUi","root":{"type":"text","content":"EarlyMidBackfillUi"}}\n```',
+        }),
+      );
+      db.prepare(
+        "INSERT INTO items(id,thread_id,turn_id,ordinal,kind,content,created_at,updated_at) VALUES ('plain-late','t1','u1',2,'assistant_message',?,1001,1001)",
+      ).run(JSON.stringify({ kind: "assistant_message", text: "LateMidBackfillPlain" }));
+      db.prepare("INSERT OR REPLACE INTO host_meta (key, value) VALUES (?, ?)").run(
+        ITEMS_FTS_BACKFILL_META_KEY,
+        JSON.stringify({ cursor: 1, target: 2 }),
+      );
+
+      migrate(db, MIGRATIONS);
+
+      const cursorRow = db.prepare("SELECT value FROM host_meta WHERE key = ?").get(ITEMS_FTS_BACKFILL_META_KEY) as {
+        value: string;
+      };
+      assert.deepEqual(JSON.parse(cursorRow.value), { cursor: 0, target: 2, scope: "all" });
+
+      while (runItemsFtsBackfillStep(db, 1)) {
+        // drain
+      }
+      assert.equal(isItemsFtsReady(db), true);
+      assert.deepEqual(
+        searchMessages(db, "EarlyMidBackfillUi").hits.map((h) => h.itemId),
+        ["ui-early"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "LateMidBackfillPlain").hits.map((h) => h.itemId),
+        ["plain-late"],
+      );
+      assert.deepEqual(searchMessages(db, "initialState").hits, []);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("migration 50 & 51: advances user_version to 51, projects assistant openui fences into items_fts, and rejects older 50-migration Hosts", async () => {
+  const { searchMessages } = await import("../search/messages.ts");
+  const model = JSON.stringify({ provider: "codex", model: "gpt-6.3-astra" });
+  const db = new DatabaseSync(":memory:");
+  try {
+    migrate(db, MIGRATIONS.slice(0, 50));
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 50);
+    db.prepare(
+      `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+       VALUES ('t1', 'w1', NULL, 'OpenUI', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+    ).run(model);
+    const openUiMsg = JSON.stringify({
+      kind: "assistant_message",
+      text: '说明：\n```openui\nroot = Col([Title("周末市集排班"), $rain ? Text("隐藏雨天文本") : Text("晴天可见文本")])\n$rain = false\n```',
+    });
+    db.prepare(
+      "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES ('i-openui-1', 't1', 'u1', 1, 'assistant_message', ?, 1000, 1000)",
+    ).run(openUiMsg);
+
+    migrate(db, MIGRATIONS.slice(0, 51));
+    assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 51);
+    assert.throws(() => migrate(db, MIGRATIONS.slice(0, 50)), /newer/i);
+
+    assert.deepEqual(
+      searchMessages(db, "晴天可见文本").hits.map((h) => h.itemId),
+      ["i-openui-1"],
+    );
+    assert.deepEqual(searchMessages(db, "隐藏雨天文本").hits, []);
+  } finally {
+    db.close();
+  }
+});
+
+test("migration 52: re-projects stale OpenUI search entries, preserves existing 'all' backfill scope, and advances user_version to 52", async () => {
+  const { searchMessages } = await import("../search/messages.ts");
+  const { ITEMS_FTS_BACKFILL_META_KEY, isItemsFtsReady, runItemsFtsBackfillStep } =
+    await import("../search/ftsBackfill.ts");
+  const model = JSON.stringify({ provider: "codex", model: "gpt-6.3-astra" });
+
+  // 1. Existing `scope: "all"` backfill cursor is NOT narrowed to `"ui"`, cursor resets to 0, target = max(existingTarget, maxRowId).
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 51));
+      assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 51);
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'Backfill', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+      db.prepare(
+        "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES ('i-1', 't1', 'u1', 1, 'assistant_message', ?, 1000, 1000)",
+      ).run(JSON.stringify({ kind: "assistant_message", text: '```openui\nroot = Col([Text("OpenUiKeep")])\n```' }));
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES (?, ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(ITEMS_FTS_BACKFILL_META_KEY, JSON.stringify({ cursor: 10, target: 50, scope: "all" }));
+
+      migrate(db, MIGRATIONS.slice(0, 52));
+      assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 52);
+      assert.throws(() => migrate(db, MIGRATIONS.slice(0, 51)), /newer/i);
+
+      const meta = db.prepare("SELECT value FROM host_meta WHERE key = ?").get(ITEMS_FTS_BACKFILL_META_KEY) as {
+        value: string;
+      };
+      assert.deepEqual(JSON.parse(meta.value), { cursor: 0, target: 50, scope: "all" });
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Existing indexed OpenUI rows (simulating pre-P1 stale projections) are synchronously re-projected on upgrade 51 -> 52.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 51));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'Reproject', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+
+      const rangeAndSplitMsg = JSON.stringify({
+        kind: "assistant_message",
+        text: [
+          "```openui",
+          "root = Col([",
+          '  Text(@Count(@Range(0, 200)) == 200 ? "完整" : "STALE_WRONG_BRANCH"),',
+          '  Text(@Join(@Split(" a , , b ", ","), "|")),',
+          '  Text("KEEP_AFTER_REPROJECT")',
+          "])",
+          "```",
+        ].join("\n"),
+      });
+      const dynamicRootMsg = JSON.stringify({
+        kind: "assistant_message",
+        text: [
+          "```openui",
+          "$flag = false",
+          'root = $flag ? Col([Text("Hidden")]) : Col([Text("STALE_DYNAMIC_ROOT")])',
+          "```",
+        ].join("\n"),
+      });
+      const commentedSucoUiMsg = JSON.stringify({
+        kind: "assistant_message",
+        text: [
+          "正常正文 KEEP_SUCO_OUTSIDE",
+          "<!--",
+          "```suco-ui",
+          '{"version":1,"fallbackText":"STALE_HTML_COMMENT_SUCO_UI","root":{"type":"text","content":"STALE_HTML_COMMENT_SUCO_UI"}}',
+          "```",
+          "-->",
+        ].join("\n"),
+      });
+      // SF-4: Historical assistant message with structured `blocks` + HTML comment prose (no `openui`/`suco-ui` token).
+      const blocksWithCommentMsg = JSON.stringify({
+        kind: "assistant_message",
+        text: "正文块 KEEP_BLOCKS_OUTSIDE\n<!-- STALE_BLOCKS_HTML_COMMENT -->",
+        blocks: [{ type: "vendor.note", version: 1, payload: {}, fallbackText: "KEEP_BLOCKS_FALLBACK" }],
+      });
+
+      const ins = db.prepare(
+        "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, 't1', 'u1', ?, 'assistant_message', ?, 1000, 1000)",
+      );
+      const r1 = Number(ins.run("i-reproj-1", 1, rangeAndSplitMsg).lastInsertRowid);
+      const r2 = Number(ins.run("i-reproj-2", 2, dynamicRootMsg).lastInsertRowid);
+      const r3 = Number(ins.run("i-reproj-3", 3, commentedSucoUiMsg).lastInsertRowid);
+      const r4 = Number(ins.run("i-reproj-4", 4, blocksWithCommentMsg).lastInsertRowid);
+
+      // Overwrite item_search_text + items_fts to simulate stale pre-P1 projector output persisted before upgrade.
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insFts = db.prepare("INSERT INTO items_fts(rowid, body) VALUES (?, ?)");
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const [rowid, staleBody] of [
+        [r1, "STALE_WRONG_BRANCH a| |b KEEP_AFTER_REPROJECT"],
+        [r2, "STALE_DYNAMIC_ROOT"],
+        [r3, "正常正文 KEEP_SUCO_OUTSIDE STALE_HTML_COMMENT_SUCO_UI"],
+        [r4, "正文块 KEEP_BLOCKS_OUTSIDE STALE_BLOCKS_HTML_COMMENT KEEP_BLOCKS_FALLBACK"],
+      ] as const) {
+        db.prepare("INSERT OR REPLACE INTO item_search_text(item_rowid, body) VALUES (?, ?)").run(rowid, staleBody);
+        delFts.run(rowid);
+        insFts.run(rowid, staleBody);
+      }
+
+      // Confirm stale tokens were indexed before migration 52.
+      assert.deepEqual(
+        searchMessages(db, "STALE_WRONG_BRANCH").hits.map((h) => h.itemId),
+        ["i-reproj-1"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "STALE_DYNAMIC_ROOT").hits.map((h) => h.itemId),
+        ["i-reproj-2"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "STALE_HTML_COMMENT_SUCO_UI").hits.map((h) => h.itemId),
+        ["i-reproj-3"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "STALE_BLOCKS_HTML_COMMENT").hits.map((h) => h.itemId),
+        ["i-reproj-4"],
+      );
+
+      migrate(db, MIGRATIONS);
+      assert.equal(isItemsFtsReady(db), true);
+
+      // After migration 52, stale wrong-branch, dynamic-root, HTML-commented suco-ui, & blocks-comment tokens are gone.
+      assert.deepEqual(searchMessages(db, "STALE_WRONG_BRANCH").hits, []);
+      assert.deepEqual(searchMessages(db, "STALE_DYNAMIC_ROOT").hits, []);
+      assert.deepEqual(searchMessages(db, "STALE_HTML_COMMENT_SUCO_UI").hits, []);
+      assert.deepEqual(searchMessages(db, "STALE_BLOCKS_HTML_COMMENT").hits, []);
+      assert.deepEqual(
+        searchMessages(db, "KEEP_AFTER_REPROJECT").hits.map((h) => h.itemId),
+        ["i-reproj-1"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_SUCO_OUTSIDE").hits.map((h) => h.itemId),
+        ["i-reproj-3"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_BLOCKS_OUTSIDE").hits.map((h) => h.itemId),
+        ["i-reproj-4"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_BLOCKS_FALLBACK").hits.map((h) => h.itemId),
+        ["i-reproj-4"],
+      );
+      const refreshedBody = db.prepare("SELECT body FROM item_search_text WHERE item_rowid = ?").get(r1) as {
+        body: string;
+      };
+      assert.ok(refreshedBody.body.includes("a|b"), `expected refreshed @Split text "a|b", got: ${refreshedBody.body}`);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 3. Large DB (> 200 OpenUI rows) defers re-projection into resumable `items_fts_backfill` with `scope: "ui"`.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 51));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'ManyOpenUi', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+      const ins = db.prepare(
+        "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, 't1', 'u1', ?, 'assistant_message', ?, 1000, 1000)",
+      );
+      const payload = JSON.stringify({
+        kind: "assistant_message",
+        text: '```openui\nroot = Col([Text("BatchOpenUiRow")])\n```',
+      });
+      for (let i = 1; i <= 205; i++) {
+        ins.run(`i-bulk-${i}`, i, payload);
+      }
+
+      migrate(db, MIGRATIONS.slice(0, 52));
+      assert.equal(isItemsFtsReady(db), false);
+      const meta = db.prepare("SELECT value FROM host_meta WHERE key = ?").get(ITEMS_FTS_BACKFILL_META_KEY) as {
+        value: string;
+      };
+      const parsed = JSON.parse(meta.value) as { cursor: number; target: number; scope: string };
+      assert.equal(parsed.cursor, 0);
+      assert.equal(parsed.scope, "ui");
+      assert.ok(parsed.target >= 205);
+
+      while (runItemsFtsBackfillStep(db, 100)) {
+        // drain
+      }
+      assert.equal(isItemsFtsReady(db), true);
+    } finally {
+      db.close();
+    }
+  }
+});
+
+test("migration 53: re-projects legacy suco-ui/blocks to read-only summaries & static flowcharts, preserves 'all' backfill scope/target, survives restart, and keeps raw content intact", async () => {
+  const { searchMessages, searchThreadMessages } = await import("../search/messages.ts");
+  const { ITEMS_FTS_BACKFILL_META_KEY, isItemsFtsReady, runItemsFtsBackfillStep } =
+    await import("../search/ftsBackfill.ts");
+  const model = JSON.stringify({ provider: "codex", model: "gpt-6.3-astra" });
+
+  // 1. Fresh DB reaches user_version 53 with ready FTS and rejects older 52-migration Hosts.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS);
+      assert.equal(MIGRATIONS.length, 53);
+      assert.equal((db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 53);
+      assert.equal(isItemsFtsReady(db), true);
+      assert.throws(() => migrate(db, MIGRATIONS.slice(0, 52)), /newer/i);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 2. Existing unfinished `scope: "all"` backfill preserves `"all"` and `max(existingTarget, maxRowId)`, resetting cursor to 0.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 52));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'BackfillAll', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+      const row1 = Number(
+        db
+          .prepare(
+            "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES ('i-1', 't1', 'u1', 1, 'assistant_message', ?, 1000, 1000)",
+          )
+          .run(
+            JSON.stringify({
+              kind: "assistant_message",
+              text: '```suco-ui\n{"version":1,"fallbackText":"保留摘要_新","root":{"type":"text","content":"旧动态正文_旧"}}\n```',
+            }),
+          ).lastInsertRowid,
+      );
+      // Seed stale pre-v53 sparse projection so we verify `scope: "all"` pending range ignores stale s.body.
+      db.prepare("INSERT OR REPLACE INTO item_search_text(item_rowid, body) VALUES (?, ?)").run(row1, "旧动态正文_旧");
+      db.prepare(
+        `INSERT INTO host_meta (key, value) VALUES (?, ?)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
+      ).run(ITEMS_FTS_BACKFILL_META_KEY, JSON.stringify({ cursor: 12, target: 88, scope: "all" }));
+
+      migrate(db, MIGRATIONS);
+      const meta = db.prepare("SELECT value FROM host_meta WHERE key = ?").get(ITEMS_FTS_BACKFILL_META_KEY) as {
+        value: string;
+      };
+      assert.deepEqual(JSON.parse(meta.value), { cursor: 0, target: 88, scope: "all" });
+
+      // Before `scope: "all"` backfill runs, both global ⌘K (long & short queries) and thread.search use live projection.
+      assert.deepEqual(searchMessages(db, "旧动态正文_旧").hits, []);
+      assert.deepEqual(searchMessages(db, "_旧").hits, []);
+      assert.deepEqual(
+        searchMessages(db, "保留摘要_新").hits.map((h) => h.itemId),
+        ["i-1"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "_新").hits.map((h) => h.itemId),
+        ["i-1"],
+      );
+      assert.deepEqual(searchThreadMessages(db, "t1", "旧动态正文_旧").hits, []);
+      assert.deepEqual(
+        searchThreadMessages(db, "t1", "保留摘要_新").hits.map((h) => h.itemId),
+        ["i-1"],
+      );
+
+      while (runItemsFtsBackfillStep(db, 10)) {
+        // finish scope: "all" backfill
+      }
+      assert.equal(isItemsFtsReady(db), true);
+      assert.deepEqual(searchMessages(db, "旧动态正文_旧").hits, []);
+      assert.deepEqual(
+        searchMessages(db, "保留摘要_新").hits.map((h) => h.itemId),
+        ["i-1"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "_新").hits.map((h) => h.itemId),
+        ["i-1"],
+      );
+    } finally {
+      db.close();
+    }
+  }
+
+  // 3. Upgrade 52 -> 53 synchronously re-projects <= 200 legacy rows, preserves raw content byte-for-byte,
+  // and live INSERT/UPDATE/DELETE triggers stay aligned with Stage 4 read-only semantics.
+  {
+    const db = new DatabaseSync(":memory:");
+    try {
+      migrate(db, MIGRATIONS.slice(0, 52));
+      db.prepare(
+        `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+         VALUES ('t1', 'w1', NULL, 'LegacyUpgrade', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+      ).run(model);
+
+      const legacyDynamicContent = JSON.stringify({
+        kind: "assistant_message",
+        text: [
+          "前言 KEEP_PROSE",
+          "```suco-ui",
+          JSON.stringify({
+            version: 1,
+            fallbackText: "KEEP_LEGACY_SUMMARY",
+            initialState: { v: 11 },
+            computed: { d: "v * 3" },
+            root: { type: "metric", label: "STALE_LEGACY_METRIC", value: "{{d}} ops" },
+          }),
+          "```",
+        ].join("\n"),
+      });
+      const legacyStaticFlowContent = JSON.stringify({
+        kind: "assistant_message",
+        text: [
+          "```suco-ui",
+          JSON.stringify({
+            version: 1,
+            fallbackText: "FLOW_FALLBACK",
+            root: {
+              type: "flowchart",
+              title: "KEEP_STATIC_FLOW",
+              nodes: [{ id: "a", label: "KEEP_NODE_ALPHA" }],
+            },
+          }),
+          "```",
+        ].join("\n"),
+      });
+      const legacyBlockContent = JSON.stringify({
+        kind: "assistant_message",
+        text: "",
+        blocks: [
+          {
+            type: "suco.ui",
+            version: 1,
+            payload: { root: { type: "text", content: "STALE_BLOCK_BODY" } },
+            fallbackText: "KEEP_BLOCK_SUMMARY",
+          },
+          {
+            type: "vendor.future",
+            version: 7,
+            payload: { secret: "OPAQUE_FUTURE" },
+            fallbackText: "KEEP_FUTURE_SUMMARY",
+          },
+        ],
+      });
+      const openUiContent = JSON.stringify({
+        kind: "assistant_message",
+        text: '```openui\nroot = Col([Text("KEEP_OPENUI_VISIBLE")])\n```',
+      });
+
+      const ins = db.prepare(
+        "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, 't1', 'u1', ?, 'assistant_message', ?, 1000, 1000)",
+      );
+      const r1 = Number(ins.run("i-dyn", 1, legacyDynamicContent).lastInsertRowid);
+      const r2 = Number(ins.run("i-flow", 2, legacyStaticFlowContent).lastInsertRowid);
+      const r3 = Number(ins.run("i-blk", 3, legacyBlockContent).lastInsertRowid);
+      ins.run("i-openui", 4, openUiContent);
+
+      // Simulate pre-Stage-4 FTS entries containing compiled legacy body tokens.
+      const delFts = db.prepare("DELETE FROM items_fts WHERE rowid = ?");
+      const insFts = db.prepare("INSERT INTO items_fts(rowid, body) VALUES (?, ?)");
+      delFts.setReadBigInts(true);
+      insFts.setReadBigInts(true);
+      for (const [rowid, staleBody] of [
+        [r1, "前言 KEEP_PROSE STALE_LEGACY_METRIC 33 ops"],
+        [r2, "KEEP_STATIC_FLOW KEEP_NODE_ALPHA"],
+        [r3, "STALE_BLOCK_BODY KEEP_FUTURE_SUMMARY"],
+      ] as const) {
+        db.prepare("INSERT OR REPLACE INTO item_search_text(item_rowid, body) VALUES (?, ?)").run(rowid, staleBody);
+        delFts.run(rowid);
+        insFts.run(rowid, staleBody);
+      }
+
+      assert.deepEqual(
+        searchMessages(db, "STALE_LEGACY_METRIC").hits.map((h) => h.itemId),
+        ["i-dyn"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "STALE_BLOCK_BODY").hits.map((h) => h.itemId),
+        ["i-blk"],
+      );
+
+      migrate(db, MIGRATIONS);
+      assert.equal(isItemsFtsReady(db), true);
+
+      // Stale dynamic legacy tokens removed; read-only summaries, static flowchart, unknown block, and OpenUI kept.
+      assert.deepEqual(searchMessages(db, "STALE_LEGACY_METRIC").hits, []);
+      assert.deepEqual(searchMessages(db, "STALE_BLOCK_BODY").hits, []);
+      assert.deepEqual(searchMessages(db, "OPAQUE_FUTURE").hits, []);
+      assert.deepEqual(
+        searchMessages(db, "KEEP_LEGACY_SUMMARY").hits.map((h) => h.itemId),
+        ["i-dyn"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_NODE_ALPHA").hits.map((h) => h.itemId),
+        ["i-flow"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_BLOCK_SUMMARY").hits.map((h) => h.itemId),
+        ["i-blk"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_FUTURE_SUMMARY").hits.map((h) => h.itemId),
+        ["i-blk"],
+      );
+      assert.deepEqual(
+        searchMessages(db, "KEEP_OPENUI_VISIBLE").hits.map((h) => h.itemId),
+        ["i-openui"],
+      );
+
+      // Historical raw items.content must never be modified by migration 53.
+      assert.equal(
+        (db.prepare("SELECT content FROM items WHERE id = 'i-dyn'").get() as { content: string }).content,
+        legacyDynamicContent,
+      );
+      assert.equal(
+        (db.prepare("SELECT content FROM items WHERE id = 'i-blk'").get() as { content: string }).content,
+        legacyBlockContent,
+      );
+
+      // Live INSERT, UPDATE, and DELETE after migration 53 keep index synchronized with zero stale hits.
+      ins.run(
+        "i-live",
+        5,
+        JSON.stringify({
+          kind: "assistant_message",
+          text: '```suco-ui\n{"version":1,"fallbackText":"LIVE_SUMMARY_V1","root":{"type":"text","content":"LIVE_HIDDEN_BODY"}}\n```',
+        }),
+      );
+      assert.deepEqual(
+        searchMessages(db, "LIVE_SUMMARY_V1").hits.map((h) => h.itemId),
+        ["i-live"],
+      );
+      assert.deepEqual(searchMessages(db, "LIVE_HIDDEN_BODY").hits, []);
+
+      db.prepare("UPDATE items SET content = ? WHERE id = 'i-live'").run(
+        JSON.stringify({
+          kind: "assistant_message",
+          text: '```suco-ui\n{"version":1,"fallbackText":"LIVE_SUMMARY_V2","root":{"type":"text","content":"LIVE_HIDDEN_BODY_2"}}\n```',
+        }),
+      );
+      assert.deepEqual(searchMessages(db, "LIVE_SUMMARY_V1").hits, []);
+      assert.deepEqual(
+        searchMessages(db, "LIVE_SUMMARY_V2").hits.map((h) => h.itemId),
+        ["i-live"],
+      );
+
+      db.prepare("DELETE FROM items WHERE id = 'i-live'").run();
+      assert.deepEqual(searchMessages(db, "LIVE_SUMMARY_V2").hits, []);
+    } finally {
+      db.close();
+    }
+  }
+
+  // 4. Large DB (> 200 legacy rows) defers to resumable `items_fts_backfill` (`scope: "ui"`) and resumes cleanly across simulated Host restart.
+  {
+    const dir = makeTempDir("suco-mig53-restart-");
+    const dbPath = join(dir, "state.sqlite");
+    try {
+      const db1 = new DatabaseSync(dbPath);
+      try {
+        migrate(db1, MIGRATIONS.slice(0, 52));
+        db1
+          .prepare(
+            `INSERT INTO threads (id, workspace_id, project_id, title, parent_thread_id, root_thread_id, depth, origin, model, permission_mode, created_at, updated_at)
+             VALUES ('t1', 'w1', NULL, 'ManyLegacy', NULL, 't1', 0, 'user', ?, 'ask', 1000, 1000)`,
+          )
+          .run(model);
+        const ins = db1.prepare(
+          "INSERT INTO items(id, thread_id, turn_id, ordinal, kind, content, created_at, updated_at) VALUES (?, 't1', 'u1', ?, 'assistant_message', ?, 1000, 1000)",
+        );
+        const delFts = db1.prepare("DELETE FROM items_fts WHERE rowid = ?");
+        const insFts = db1.prepare("INSERT INTO items_fts(rowid, body) VALUES (?, ?)");
+        delFts.setReadBigInts(true);
+        insFts.setReadBigInts(true);
+        for (let i = 1; i <= 205; i++) {
+          const pad = String(i).padStart(3, "0");
+          const shortNew = i === 205 ? " 乙5" : "";
+          const shortOld = i === 205 ? " 甲5" : "";
+          const content = JSON.stringify({
+            kind: "assistant_message",
+            text: `\`\`\`suco-ui\n{"version":1,"fallbackText":"BulkSummary_${pad}${shortNew}","root":{"type":"text","content":"BulkStaleBody_${pad}${shortOld}"}}\n\`\`\``,
+          });
+          const rowid = Number(ins.run(`i-bulk-${i}`, i, content).lastInsertRowid);
+          db1
+            .prepare("INSERT OR REPLACE INTO item_search_text(item_rowid, body) VALUES (?, ?)")
+            .run(rowid, `BulkStaleBody_${pad}${shortOld}`);
+          delFts.run(rowid);
+          insFts.run(rowid, `BulkStaleBody_${pad}${shortOld}`);
+        }
+
+        migrate(db1, MIGRATIONS);
+        assert.equal(isItemsFtsReady(db1), false);
+
+        // M2-a: Immediately after v52 -> v53 upgrade (cursor = 0, target = 205), row 205 hits new summary and rejects stale body (long & <3-char short queries), matching thread.search.
+        assert.deepEqual(searchMessages(db1, "BulkStaleBody_205").hits, []);
+        assert.deepEqual(searchMessages(db1, "甲5").hits, []);
+        assert.deepEqual(
+          searchMessages(db1, "BulkSummary_205").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(
+          searchMessages(db1, "乙5").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(searchThreadMessages(db1, "t1", "BulkStaleBody_205").hits, []);
+        assert.deepEqual(
+          searchThreadMessages(db1, "t1", "BulkSummary_205").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+
+        // Process only 1 partial batch (80 rows) and insert a post-upgrade row (> target) before simulating Host restart.
+        assert.equal(runItemsFtsBackfillStep(db1, 80), true);
+        assert.equal(isItemsFtsReady(db1), false);
+        ins.run(
+          "i-bulk-206",
+          206,
+          JSON.stringify({
+            kind: "assistant_message",
+            text: '```suco-ui\n{"version":1,"fallbackText":"PostUpgrade_206 丙6","root":{"type":"text","content":"PostHidden_206"}}\n```',
+          }),
+        );
+
+        // M2-b: After first batch of 80: processed row 1 (<= cursor), pending row 205 (cursor < rowid <= target), and post-upgrade row 206 (> target) all agree.
+        assert.deepEqual(searchMessages(db1, "BulkStaleBody_001").hits, []);
+        assert.deepEqual(
+          searchMessages(db1, "BulkSummary_001").hits.map((h) => h.itemId),
+          ["i-bulk-1"],
+        );
+        assert.deepEqual(searchMessages(db1, "BulkStaleBody_205").hits, []);
+        assert.deepEqual(searchMessages(db1, "甲5").hits, []);
+        assert.deepEqual(
+          searchMessages(db1, "BulkSummary_205").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(
+          searchMessages(db1, "乙5").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(searchMessages(db1, "PostHidden_206").hits, []);
+        assert.deepEqual(
+          searchMessages(db1, "PostUpgrade_206").hits.map((h) => h.itemId),
+          ["i-bulk-206"],
+        );
+        assert.deepEqual(
+          searchMessages(db1, "丙6").hits.map((h) => h.itemId),
+          ["i-bulk-206"],
+        );
+      } finally {
+        db1.close();
+      }
+
+      // Reopen database (simulated restart): migration is a no-op; BEFORE resuming, row 205 still hits new summary and rejects stale body.
+      const db2 = openDatabase(dbPath);
+      try {
+        assert.equal((db2.prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 53);
+        assert.equal(isItemsFtsReady(db2), false);
+
+        // M2-c: Restarted with unfinished backfill (not yet resumed): row 205 remains accurate for long & <3-char short queries.
+        assert.deepEqual(searchMessages(db2, "BulkStaleBody_205").hits, []);
+        assert.deepEqual(searchMessages(db2, "甲5").hits, []);
+        assert.deepEqual(
+          searchMessages(db2, "BulkSummary_205").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(
+          searchMessages(db2, "乙5").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+
+        while (runItemsFtsBackfillStep(db2, 80)) {
+          // resume remaining chunks
+        }
+        assert.equal(isItemsFtsReady(db2), true);
+
+        // M2-d: After completion: FTS + <3-char short-query paths hit new summary and reject stale body.
+        assert.deepEqual(searchMessages(db2, "BulkStaleBody_205").hits, []);
+        assert.deepEqual(searchMessages(db2, "甲5").hits, []);
+        assert.deepEqual(
+          searchMessages(db2, "BulkSummary_205").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(
+          searchMessages(db2, "乙5").hits.map((h) => h.itemId),
+          ["i-bulk-205"],
+        );
+        assert.deepEqual(
+          searchMessages(db2, "PostUpgrade_206").hits.map((h) => h.itemId),
+          ["i-bulk-206"],
+        );
+      } finally {
+        db2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});

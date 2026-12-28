@@ -9,9 +9,9 @@ import {
   decodeOrchestrationEvent,
   FORBIDDEN_UI_ACTION_IDS,
   getContentBlockEnvelopeSchema,
-  getPrecompiledUiEntrySchema,
+  getOpenUiSearchEntrySchema,
   isContentBlockEnvelope,
-  isPrecompiledUiEntry,
+  isOpenUiSearchEntry,
   isSafeUiActionId,
   isUiActionSlashCommand,
   isUiBlockEnvelope,
@@ -20,19 +20,21 @@ import {
   isValidContentBlockType,
   Item,
   ItemContent,
-  LiveUiUpdate,
+  OPENUI_FENCE_LANGUAGE,
+  OPENUI_FORMAT_VERSION,
+  OPENUI_SEARCH_MAX_PER_MESSAGE,
+  OPENUI_SEARCH_RAW_HASH_MAX_LENGTH,
   parseContentBlockEnvelope,
   parseHostMessage,
   parseRpcResult,
   PersistedAssistantMessageContent,
-  PRECOMPILED_UI_MAX_PER_MESSAGE,
-  PRECOMPILED_UI_RAW_HASH_MAX_LENGTH,
   PROTOCOL_VERSION,
   ProviderItemContent,
   QueueEntry,
   UI_BLOCK_FENCE_LANGUAGE,
   UI_BLOCK_TYPE,
   UI_BLOCK_VERSION,
+  UI_FENCE_MAX_PER_MESSAGE,
   UiSubmittedActionRef,
 } from "./client.ts";
 import { Command, CommandRejectionCode, OrchestrationEvent } from "./index.ts";
@@ -244,134 +246,81 @@ describe("contentBlocks open envelope contract", () => {
     );
   });
 
-  test("Stage 1.1: PrecompiledUiEntry & AssistantMessage.precompiledUi stay lightweight, bounded, require rawHash, strip on persistence, and maintain client/Host parity", () => {
-    assert.equal(PRECOMPILED_UI_MAX_PER_MESSAGE, 4);
-    assert.equal(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH, 64);
-    const schema = getPrecompiledUiEntrySchema();
+  test("Stage 5 (v53): removes precompiledUi & live.ui wire fields while preserving openUiSearch, legacy envelopes, and historical action refs", () => {
+    assert.equal(PROTOCOL_VERSION, 54);
+    assert.equal(UI_FENCE_MAX_PER_MESSAGE, 4);
+    assert.equal(OPENUI_SEARCH_RAW_HASH_MAX_LENGTH, 64);
 
-    const validEntries = [
-      {
-        source: "fence" as const,
-        index: 0,
-        rawHash: "f:2:0123456789abcdef",
-        result: { ok: true, doc: { version: 1 }, searchText: "ok", estimatedBytes: 100 },
-      },
-      {
-        source: "block" as const,
-        index: 7,
-        rawHash: "b:a:fedcba9876543210",
-        result: { ok: false, reason: "invalid_json", fallbackText: "fallback" },
-      },
-    ];
-    for (const entry of validEntries) {
-      assert.equal(isPrecompiledUiEntry(entry), true);
-      assert.deepEqual(schema.parse(entry), entry);
-    }
-
-    // Rejects invalid source, out-of-bounds index, missing/oversized/lone-surrogate rawHash, non-plain/missing ok result, and prototype keys.
-    for (const bad of [
-      null,
-      {},
-      { source: "other", index: 0, rawHash: "f:1:0", result: { ok: true } },
-      { source: "fence", index: -1, rawHash: "f:1:0", result: { ok: true } },
-      { source: "fence", index: 4, rawHash: "f:1:0", result: { ok: true } },
-      { source: "block", index: 8, rawHash: "b:1:0", result: { ok: true } },
-      { source: "fence", index: 0.5, rawHash: "f:1:0", result: { ok: true } },
-      { source: "fence", index: 0, result: { ok: true } },
-      { source: "fence", index: 0, rawHash: "", result: { ok: true } },
-      { source: "fence", index: 0, rawHash: "a".repeat(PRECOMPILED_UI_RAW_HASH_MAX_LENGTH + 1), result: { ok: true } },
-      { source: "fence", index: 0, rawHash: "bad\uD800hash", result: { ok: true } },
-      { source: "fence", index: 0, rawHash: "f:1:0", result: null },
-      { source: "fence", index: 0, rawHash: "f:1:0", result: {} },
-      { source: "fence", index: 0, rawHash: "f:1:0", result: { ok: "yes" } },
-      JSON.parse('{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true,"constructor":"pwn"}}'),
-      JSON.parse('{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true,"__proto__":{}}}'),
-    ]) {
-      assert.equal(isPrecompiledUiEntry(bad), false, `guard should reject ${JSON.stringify(bad)}`);
-      assert.equal(schema.safeParse(bad).success, false, `zod should reject ${JSON.stringify(bad)}`);
-    }
-
-    // Direct guard rejects own __proto__ on outer object; zod z.object strips unknown outer keys safely.
-    const outerProto = JSON.parse(
-      '{"source":"fence","index":0,"rawHash":"f:1:0","result":{"ok":true},"__proto__":{}}',
-    ) as Record<string, unknown>;
-    assert.equal(isPrecompiledUiEntry(outerProto), false);
-    const stripped = schema.parse(outerProto);
-    assert.equal(Object.hasOwn(stripped, "__proto__"), false);
-
-    // M7: PersistedAssistantMessageContent / ProviderItemContent / item.record strip transient `precompiledUi`.
-    const persistedParsed = PersistedAssistantMessageContent.parse({
+    // Unknown wire field `precompiledUi` is stripped by AssistantMessageContent / ItemContent / PersistedAssistantMessageContent.
+    const legacyPre = [{ source: "fence", index: 0, rawHash: "f:1:0", result: { ok: true } }];
+    const strippedWire = ItemContent.parse({
+      kind: "assistant_message",
+      text: "```suco-ui\n{}\n```",
+      precompiledUi: legacyPre,
+    });
+    assert.equal("precompiledUi" in strippedWire, false);
+    const strippedPersisted = PersistedAssistantMessageContent.parse({
       kind: "assistant_message",
       text: "hello",
-      precompiledUi: validEntries,
+      precompiledUi: legacyPre,
     });
-    assert.equal("precompiledUi" in persistedParsed, false);
-    const providerParsed = ProviderItemContent.parse({
+    assert.equal("precompiledUi" in strippedPersisted, false);
+    const strippedProvider = ProviderItemContent.parse({
       kind: "assistant_message",
       text: "hello",
-      precompiledUi: validEntries,
+      precompiledUi: legacyPre,
     });
-    assert.equal("precompiledUi" in providerParsed, false);
-    const cmdParsed = Command.parse({
+    assert.equal("precompiledUi" in strippedProvider, false);
+    const strippedCmd = Command.parse({
       type: "item.record",
       threadId: "t1",
       turnId: "turn-1",
       itemId: "i-1",
-      content: { kind: "assistant_message", text: "hello", precompiledUi: validEntries },
+      content: { kind: "assistant_message", text: "hello", precompiledUi: legacyPre },
     });
-    assert.equal(cmdParsed.type === "item.record" && "precompiledUi" in cmdParsed.content, false);
+    assert.equal(strippedCmd.type === "item.record" && "precompiledUi" in strippedCmd.content, false);
 
-    // Legacy assistant message without precompiledUi remains valid with precompiledUi === undefined.
-    const plain = ItemContent.parse({ kind: "assistant_message", text: "plain" });
-    assert.equal(plain.kind === "assistant_message" && plain.precompiledUi, undefined);
+    // Retired `live.ui` HostMessage frame is rejected cleanly on protocol v53.
+    assert.throws(() =>
+      parseHostMessage({
+        type: "live.ui",
+        ui: { threadId: "t1", turnId: "turn-1", itemId: "item-1", entries: [] },
+      }),
+    );
 
-    const itemWithPrecompiled = {
-      id: "i-pre",
+    // Wire `item.recorded` and `thread.history` still round-trip `openUiSearch` symmetrically across Host & client.
+    const itemWithOpenUi = {
+      id: "i-openui",
       threadId: "t1",
       turnId: "turn-1",
       ordinal: 2,
       createdAt: 1000,
       updatedAt: 1000,
       kind: "assistant_message" as const,
-      text: "```suco-ui\n{}\n```",
-      precompiledUi: validEntries,
+      text: '```openui\nroot = Text("hi")\n```',
+      openUiSearch: [{ index: 0, rawHash: "f:a:0123456789abcdef", text: "hi" }],
     };
-
     const rawEvent = {
       sequence: 8,
       eventId: "e8",
       occurredAt: 1000,
       commandId: null,
       type: "item.recorded",
-      payload: { item: itemWithPrecompiled },
+      payload: { item: itemWithOpenUi },
     };
     assert.deepEqual(decodeOrchestrationEvent(rawEvent), OrchestrationEvent.parse(rawEvent));
-
     const historyRes = parseRpcResult("thread.history", {
       threadId: "t1",
       turns: [],
-      items: [itemWithPrecompiled],
+      items: [itemWithOpenUi],
       requests: [],
       hasMore: false,
     });
-    assert.equal(historyRes.items.length, 1);
     const first = historyRes.items[0]!;
     assert.equal(first.kind, "assistant_message");
     if (first.kind === "assistant_message") {
-      assert.deepEqual(first.precompiledUi, validEntries);
+      assert.deepEqual(first.openUiSearch, itemWithOpenUi.openUiSearch);
     }
-
-    // Rejects > 4 precompiledUi entries.
-    const fiveEntries = Array.from({ length: PRECOMPILED_UI_MAX_PER_MESSAGE + 1 }, (_, i) => ({
-      source: "block" as const,
-      index: i,
-      rawHash: `b:1:${i}`,
-      result: { ok: true },
-    }));
-    assert.equal(
-      ItemContent.safeParse({ kind: "assistant_message", text: "x", precompiledUi: fiveEntries }).success,
-      false,
-    );
   });
 
   test("Stage 3.1: UiSubmittedActionRef validates bounds and round-trips across sendMessage, QueueEntry, QueueRestoreEntry, and UserMessage", () => {
@@ -606,96 +555,61 @@ describe("contentBlocks open envelope contract", () => {
     );
   });
 
-  test("Stage 5.1 (v46): PrecompiledUiEntry.partial and transient live.ui message validate bounds and stay client/Host symmetric", () => {
-    assert.equal(PROTOCOL_VERSION, 49);
-    const entrySchema = getPrecompiledUiEntrySchema();
+  test("OpenUI Phase 2 (v52/v53): openuiFence action source and transient openUiSearch validate bounds and strip on persistence", () => {
+    assert.equal(OPENUI_FENCE_LANGUAGE, "openui");
+    assert.equal(OPENUI_FORMAT_VERSION, 1);
+    assert.equal(OPENUI_SEARCH_MAX_PER_MESSAGE, 4);
 
-    const partialEntry = {
-      source: "fence" as const,
-      index: 0,
-      rawHash: "f:5:0123456789abcdef",
-      result: { ok: true, doc: { version: 1 }, searchText: "hi", estimatedBytes: 128 },
-      partial: true,
+    const openUiRef = {
+      sourceItemId: "item-openui-1",
+      source: "openuiFence" as const,
+      blockIndex: 3,
+      actionId: "confirm_shift",
     };
-    assert.equal(isPrecompiledUiEntry(partialEntry), true);
-    assert.deepEqual(entrySchema.parse(partialEntry), partialEntry);
+    assert.equal(isUiSubmittedActionRef(openUiRef), true);
+    assert.deepEqual(UiSubmittedActionRef.parse(openUiRef), openUiRef);
 
-    // Rejects non-boolean partial, partial: true on failed result, or partial: true on non-fence source (S4).
+    // Rejects out-of-range blockIndex (>= 4) for openuiFence
+    const badIndexRef = { ...openUiRef, blockIndex: 4 };
+    assert.equal(isUiSubmittedActionRef(badIndexRef), false);
+    assert.equal(UiSubmittedActionRef.safeParse(badIndexRef).success, false);
+
+    // OpenUiSearchEntry validation and parity between zero-Zod guard and Zod schema
+    const searchSchema = getOpenUiSearchEntrySchema();
+    const validEntry = { index: 0, rawHash: "f:10:0123456789abcdef", text: "Shift Schedule" };
+    assert.equal(isOpenUiSearchEntry(validEntry), true);
+    assert.deepEqual(searchSchema.parse(validEntry), validEntry);
     for (const bad of [
-      { ...partialEntry, partial: "yes" },
-      { ...partialEntry, partial: 1 },
-      { ...partialEntry, source: "block" },
-      {
-        source: "fence",
-        index: 0,
-        rawHash: "f:5:0123456789abcdef",
-        result: { ok: false, reason: "invalid_json", fallbackText: "" },
-        partial: true,
-      },
+      { ...validEntry, index: -1 },
+      { ...validEntry, index: 4 },
+      { ...validEntry, rawHash: "" },
+      { ...validEntry, text: "\ud800" },
+      { ...validEntry, text: 123 },
     ]) {
-      assert.equal(isPrecompiledUiEntry(bad), false, `guard should reject ${JSON.stringify(bad)}`);
-      assert.equal(entrySchema.safeParse(bad).success, false, `zod should reject ${JSON.stringify(bad)}`);
+      assert.equal(isOpenUiSearchEntry(bad), false);
+      assert.equal(searchSchema.safeParse(bad).success, false);
     }
 
-    // PersistedAssistantMessageContent still strips precompiledUi even when entries carry partial: true.
+    // Wire AssistantMessageContent preserves openUiSearch while Persisted/Provider/item.record strip it
+    const wire = ItemContent.parse({
+      kind: "assistant_message",
+      text: '```openui\nroot = Col([Title("Hi")])\n```',
+      openUiSearch: [validEntry],
+    });
+    assert.deepEqual(wire.kind === "assistant_message" ? wire.openUiSearch : null, [validEntry]);
+
     const persisted = PersistedAssistantMessageContent.parse({
       kind: "assistant_message",
-      text: "streaming",
-      precompiledUi: [partialEntry],
+      text: "hi",
+      openUiSearch: [validEntry],
     });
-    assert.equal("precompiledUi" in persisted, false);
+    assert.equal("openUiSearch" in persisted, false);
 
-    // LiveUiUpdate accepts 0..4 entries with strictly increasing fence indices and at most one trailing partial.
-    const closedEntry0 = {
-      source: "fence" as const,
-      index: 0,
-      rawHash: "f:5:0123456789abcdef",
-      result: { ok: true, doc: { version: 1 }, searchText: "a", estimatedBytes: 128 },
-    };
-    const closedEntry1 = {
-      source: "fence" as const,
-      index: 1,
-      rawHash: "f:6:fedcba9876543210",
-      result: { ok: true, doc: { version: 1 }, searchText: "b", estimatedBytes: 128 },
-    };
-    const partialEntry2 = { ...partialEntry, index: 2 };
-
-    const validUpdate = {
-      threadId: "t1",
-      turnId: "turn-1",
-      itemId: "item-1",
-      entries: [partialEntry],
-    };
-    assert.deepEqual(LiveUiUpdate.parse(validUpdate), validUpdate);
-    assert.deepEqual(LiveUiUpdate.parse({ ...validUpdate, entries: [] }), { ...validUpdate, entries: [] });
-    assert.deepEqual(LiveUiUpdate.parse({ ...validUpdate, entries: [closedEntry0, closedEntry1, partialEntry2] }), {
-      ...validUpdate,
-      entries: [closedEntry0, closedEntry1, partialEntry2],
+    const provider = ProviderItemContent.parse({
+      kind: "assistant_message",
+      text: "hi",
+      openUiSearch: [validEntry],
     });
-
-    // S4 batch invariants: reject source:"block", duplicate/descending/out-of-range indices, non-last partial, >4 entries.
-    for (const badEntries of [
-      [{ ...closedEntry0, source: "block" }],
-      [closedEntry0, closedEntry0],
-      [closedEntry1, closedEntry0],
-      [{ ...closedEntry0, index: 4 }],
-      [partialEntry, closedEntry1],
-      [partialEntry, { ...partialEntry, index: 1 }],
-      Array.from({ length: PRECOMPILED_UI_MAX_PER_MESSAGE + 1 }, (_, i) => ({
-        ...closedEntry0,
-        index: i % PRECOMPILED_UI_MAX_PER_MESSAGE,
-      })),
-    ]) {
-      assert.equal(
-        LiveUiUpdate.safeParse({ ...validUpdate, entries: badEntries }).success,
-        false,
-        `LiveUiUpdate should reject ${JSON.stringify(badEntries)}`,
-      );
-    }
-    assert.equal(LiveUiUpdate.safeParse({ ...validUpdate, threadId: "" }).success, false);
-
-    // live.ui HostMessage parses identically on client lazy decoder.
-    const liveUiFrame = { type: "live.ui" as const, ui: validUpdate };
-    assert.deepEqual(parseHostMessage(liveUiFrame), liveUiFrame);
+    assert.equal("openUiSearch" in provider, false);
   });
 });

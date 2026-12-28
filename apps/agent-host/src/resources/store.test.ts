@@ -1854,41 +1854,124 @@ test("artifact URI resolution returns resource_missing for nonexistent targets a
   assert.ok(loggedError !== null);
 });
 
-test("session outputs keep published images and revision order, excluding tool captures and user inputs", async (t) => {
-  const { s, o, rpc, create, part, send } = setup(t);
-  send([await s.save("input.txt", "text/plain", PNG)]);
+test("outputs require a delivered message or successful native generation, regardless of image author", async (t) => {
+  const { s, o, rpc, run, send } = setup(t);
+  send([await s.save("input.png", "image/png", PNG)]);
   const threadId = "t";
   const turnId = o.readModel.activeTurn(threadId)!.id;
-  const outputs = () => rpc["artifacts.outputs"]({ threadId });
-  const capture = s.saveImageSync({ threadId, turnId }, "screen", PNG)!;
-  assert.deepEqual(await outputs(), []);
-  assert.deepEqual(s.read(capture), PNG);
-  const first = await create("one");
-  const image = await rpc["artifacts.create"]({
+  run({ type: "turn.markStarted", threadId, turnId, nativeTurnId: "n", conversation: "c" });
+  const outputs = async () => (await rpc["artifacts.outputs"]({ threadId })).map((row) => row.ref);
+  const preview = await rpc["artifacts.create"]({
     commandId: randomUUID(),
     threadId,
     turnId,
-    title: "poster",
+    title: "preview",
     kind: "image",
     draft: {
-      entryPath: "poster.png",
-      entries: [{ path: "poster.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
+      entryPath: "preview.png",
+      entries: [{ path: "preview.png", upload: s.stageArtifact(PNG, "host"), mime: "image/png" }],
     },
   });
-  const next = await rpc["artifacts.revise"]({
-    commandId: randomUUID(),
-    artifactId: first.artifactId,
-    expectedHeadRevisionId: first.revisionId,
-    draft: { entryPath: "index.html", entries: [part("index.html", "two")] },
+  const tool = (itemId: string, name: string, status: "completed" | "failed") => {
+    const ref = s.saveImageSync({ threadId, turnId }, itemId, PNG)!;
+    run({
+      type: "item.record",
+      threadId,
+      turnId,
+      itemId,
+      content: {
+        kind: "tool_call",
+        tool: { kind: "other", name, category: "image", input: {} },
+        status,
+        output: null,
+        resources: [ref],
+      },
+    });
+    return ref;
+  };
+  const capture = tool("screen", "view_image", "completed");
+  tool("failed", "image_generation", "failed");
+  assert.deepEqual(await outputs(), []);
+  assert.deepEqual(s.read(preview), PNG);
+  const drawing = tool("drawing", "image_generation", "completed");
+  assert.deepEqual(await outputs(), [drawing]);
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "answer",
+    content: { kind: "assistant_message", phase: "commentary", text: "look", resources: [capture, drawing] },
   });
-  const rows = await outputs();
+  assert.deepEqual(await outputs(), [drawing, capture]);
+  run({
+    type: "item.record",
+    threadId,
+    turnId,
+    itemId: "answer",
+    content: { kind: "assistant_message", text: "replaced" },
+  });
+  assert.deepEqual(await outputs(), [drawing]);
+});
+
+test("outputs order by delivery, keep the newest delivered revision and follow rollback", async (t) => {
+  const { o, s, rpc, run, create, part } = setup(t);
+  const threadId = "t";
+  const start = (messageId: string) => {
+    run({ type: "thread.sendMessage", threadId, messageId, text: "go" });
+    const turnId = o.readModel.activeTurn(threadId)!.id;
+    run({ type: "turn.markStarted", threadId, turnId, nativeTurnId: messageId, conversation: "c" });
+    return turnId;
+  };
+  const deliver = (turnId: string, itemId: string, ref: ResourceRef) =>
+    run({
+      type: "item.record",
+      threadId,
+      turnId,
+      itemId,
+      content: { kind: "assistant_message", text: "page", resources: [ref] },
+    });
+  const finish = (turnId: string) =>
+    run({ type: "turn.markCompleted", threadId, turnId, status: "completed", error: null, usage: null });
+  const turn = start("m1");
+  const draft = await create("private draft");
+  const revise = (expectedHeadRevisionId: string) =>
+    rpc["artifacts.revise"]({
+      commandId: randomUUID(),
+      artifactId: draft.artifactId,
+      expectedHeadRevisionId,
+      draft: { entryPath: "index.html", entries: [part("index.html", "page"), part("style.css", "blue")] },
+    });
+  const first = await revise(draft.revisionId);
+  deliver(turn, "member", { ...first, memberPath: "style.css", title: "style.css", mime: "text/plain", size: 4 });
+  finish(turn);
+  const nextTurn = start("m2");
+  const next = await revise(first.revisionId);
   assert.deepEqual(
-    rows.map((row) => row.revisionIds),
-    [[first.revisionId, next.revisionId], [image.revisionId]],
+    s.outputs(threadId).map((r) => r.ref),
+    [first],
   );
-  assert.deepEqual(rows[0]!.ref, next);
-  assert.deepEqual(s.read(rows[1]!.ref), PNG);
-  assert.equal(s.read(first).toString(), "one");
+  deliver(nextTurn, "next", next);
+  const other = await create("another");
+  deliver(nextTurn, "other", other);
+  assert.deepEqual(
+    s.outputs(threadId).map((r) => r.ref),
+    [other, next],
+  );
+  deliver(nextTurn, "compare", first);
+  finish(nextTurn);
+  assert.deepEqual(s.outputs(threadId)[0], {
+    ref: next,
+    updatedAt: o.readModel.item("compare")!.updatedAt,
+    revisionIds: [first.revisionId, next.revisionId],
+  });
+  run({ type: "thread.rollBack", threadId, fromTurnId: nextTurn, scope: null, conversations: [] });
+  assert.deepEqual(s.outputs(threadId), [
+    {
+      ref: first,
+      updatedAt: o.readModel.item("member")!.updatedAt,
+      revisionIds: [first.revisionId],
+    },
+  ]);
 });
 
 test("outputs in another thread never follow unshared edits or count attached inputs as deliveries", async (t) => {

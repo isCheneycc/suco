@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { EnvironmentId } from "@suco/protocol";
 import { DatabaseSync } from "node:sqlite";
+import { registerSearchFunctions } from "../search/projection.ts";
 import { type Migration, MIGRATIONS } from "./migrations.ts";
 
 export type Database = DatabaseSync;
@@ -55,6 +56,7 @@ const PERSISTED_DATA_TABLES = [
   "threads",
   "turns",
   "items",
+  "item_search_text",
   "queue_entries",
   "runtime_requests",
   "tasks",
@@ -169,6 +171,7 @@ export function openDatabase(path: string, scratchRoot?: string): Database {
     db.exec(
       "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
     );
+    registerSearchFunctions(db);
     applyMigrations(db, MIGRATIONS, current, scratchRoot);
     if (current === 0) {
       environmentId(db);
@@ -210,7 +213,9 @@ function schemaVersion(db: Database, migrations: readonly Migration[]): number {
 }
 
 export function migrate(db: Database, migrations: readonly Migration[]): void {
-  applyMigrations(db, migrations, schemaVersion(db, migrations));
+  const current = schemaVersion(db, migrations);
+  registerSearchFunctions(db);
+  applyMigrations(db, migrations, current);
 }
 
 function applyMigrations(db: Database, migrations: readonly Migration[], current: number, scratchRoot?: string): void {

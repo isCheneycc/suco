@@ -199,15 +199,14 @@ describe("Suco MCP artifact tools & session drafts", () => {
     const rec = recordAssets(f.orchestrator.resources.assets, "t1", turn.id, `![leak](${relBPng}) [leak](${relBHtml})`);
     assert.equal(rec.resources, undefined);
 
-    // 4. files.resolve blocks draftsRoot on direct paths AND indexed workspace disambiguation.
+    // 4. files.resolve blocks draftsRoot on direct paths and rejects bare filenames.
     for (const rawPath of [relBHtml, secretHtml, "private.html"]) {
-      const res = await resolveWorkspaceFile({
+      const res = resolveWorkspaceFile({
         bound,
         rawPath,
         allowOutsideWorkspace: true,
         resourcesRoot: f.resourcesRoot,
         protectedRoots: [f.draftsRoot],
-        listWorkspaceFiles: async () => ({ paths: [relBHtml, relAHtml], bound }),
       });
       assert.deepEqual(res, { status: "missing" });
     }

@@ -155,45 +155,52 @@ export class ResourceCatalog {
       .all(thread, this.environmentId)
       .map((r) => Artifact.parse(r));
   }
-  /** Pins track live turns and deliveries independently of conversation pagination.
-   * A borrowed artifact exposes only the revisions actually delivered to this thread. */
+  /** Only deliveries in this conversation count. Ownership, tool captures and task results
+   * keep resources alive independently. A member link delivers the same revision as its entry. */
   outputs(threadId: string): RpcResult<"artifacts.outputs"> {
+    // Revision insertion order follows the single revision chain. Re-sharing an older
+    // revision moves the artifact up the list without changing which version opens.
     const rows = this.db
       .prepare(`
-      SELECT p.ref_json, r.created_at, p.owner_kind,
-        CASE WHEN p.owner_kind='turn_origin' THEN (
-          SELECT json_group_array(v.id ORDER BY v.rowid)
-          FROM artifact_revisions v WHERE v.artifact_id=r.artifact_id AND v.environment_id=r.environment_id
-        ) END AS history
-      FROM resource_pins p
-      JOIN artifact_revisions r ON r.id=json_extract(p.ref_json,'$.revisionId')
-        AND r.environment_id=p.environment_id AND r.artifact_id=p.artifact_id
-      LEFT JOIN items i ON p.owner_kind='item' AND i.id=p.owner_id AND i.thread_id=p.thread_id
-      WHERE p.environment_id=? AND p.thread_id=?
-        AND (p.owner_kind IN ('turn_origin','task') OR i.kind='assistant_message')
-        AND r.author_kind!='system'
-        -- Older captures predate the system author. A tool-only image isn't a delivery.
-        AND NOT (json_extract(p.ref_json,'$.artifactKind')='image' AND i.kind IS NOT 'assistant_message'
-          AND EXISTS (SELECT 1 FROM resource_pins q JOIN items tool ON tool.id=q.owner_id
-            WHERE q.artifact_id=p.artifact_id AND q.owner_kind='item' AND tool.kind='tool_call'))
-      ORDER BY r.created_at DESC, r.rowid DESC, p.owner_kind='turn_origin' DESC
+      WITH delivered AS (
+        SELECT r.artifact_id, r.id, r.rowid AS revision_order,
+          max(i.updated_at) AS delivered_at, max(i.ordinal) AS ordinal
+        FROM resource_pins p
+        JOIN items i ON i.id=p.owner_id AND i.thread_id=p.thread_id
+        JOIN artifact_revisions r ON r.id=json_extract(p.ref_json,'$.revisionId')
+          AND r.environment_id=p.environment_id AND r.artifact_id=p.artifact_id
+        WHERE p.environment_id=? AND p.thread_id=? AND p.owner_kind='item'
+          AND (i.kind='assistant_message' OR (i.kind='tool_call'
+            AND json_extract(i.content,'$.status')='completed'
+            AND json_extract(i.content,'$.tool.kind')='other'
+            AND json_extract(i.content,'$.tool.name')='image_generation'))
+        GROUP BY r.rowid
+      ), outputs AS (
+        SELECT artifact_id, max(revision_order) AS latest,
+          json_group_array(id ORDER BY revision_order) AS history,
+          max(delivered_at) AS updatedAt, max(ordinal) AS ordinal
+        FROM delivered GROUP BY artifact_id
+      )
+      SELECT o.history, o.updatedAt, a.id artifactId, a.environment_id environmentId,
+        a.title, a.kind artifactKind, r.id revisionId, m.id manifestId,
+        m.entry_path entryPath, e.size, e.mime, e.blob_digest digest
+      FROM outputs o
+      JOIN artifact_revisions r ON r.rowid=o.latest
+      JOIN artifacts a ON a.id=o.artifact_id
+      JOIN manifests m ON m.id=r.manifest_id
+      JOIN manifest_entries e ON e.manifest_id=m.id AND e.path=m.entry_path
+      ORDER BY o.updatedAt DESC, o.ordinal DESC, o.latest DESC
     `)
-      .iterate(this.environmentId, threadId);
-    const outputs = new Map<string, RpcResult<"artifacts.outputs">[number]>();
-    for (const row of rows) {
-      const ref = ArtifactRef.parse(JSON.parse(String(row.ref_json)));
-      const current = outputs.get(ref.artifactId);
-      if (!current) {
-        outputs.set(ref.artifactId, {
-          ref,
-          updatedAt: Number(row.created_at),
-          revisionIds: row.history ? JSON.parse(String(row.history)) : [ref.revisionId],
-        });
-      } else if (!current.revisionIds.includes(ref.revisionId)) {
-        current.revisionIds.unshift(ref.revisionId);
-      }
-    }
-    return [...outputs.values()];
+      .all(this.environmentId, threadId);
+    return rows.map(({ history, updatedAt, digest, ...entry }) => ({
+      ref: ArtifactRef.parse({
+        ...entry,
+        kind: "artifact_revision",
+        ...(String(entry.mime).startsWith("image/") ? { blobDigest: digest } : {}),
+      }),
+      updatedAt: Number(updatedAt),
+      revisionIds: JSON.parse(String(history)),
+    }));
   }
   pinnedRevisionIds(threadId: string, artifactId: string): string[] {
     const rows = this.db

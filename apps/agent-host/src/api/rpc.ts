@@ -1,8 +1,8 @@
 import { imageTarget } from "../resources/assets.ts";
-import { fitHistoryPageToBudget, HISTORY_PAGE_BYTES } from "./historyPage.ts";
-import { enrichThreadHistoryWithPrecompiledUi } from "../ui/compiler.ts";
+import { HISTORY_PAGE_BYTES } from "./historyPage.ts";
+import { fitHistoryPageWithOpenUiSearch } from "../ui/openuiSearch.ts";
 import { ResourceIntegrityError } from "../resources/files.ts";
-import { disambiguateBareFilename, resolveWorkspaceFile } from "../files/resolveFile.ts";
+import { resolveWorkspaceFile } from "../files/resolveFile.ts";
 import type { WorkspaceFileAccess } from "../files/workspaceFileAccess.ts";
 import { createAnnotation, listAnnotations } from "../resources/annotations.ts";
 import { bridgeAction } from "../resources/previewBridge.ts";
@@ -23,7 +23,6 @@ import {
   type CommandAck,
   INTERNAL_COMMAND_ID_PREFIX,
   CommandEnvelope,
-  parseAssetLocator,
   RpcMethods,
   type RpcMethod,
   type Scope,
@@ -32,15 +31,13 @@ import {
   type RpcResult,
   type SideAnchor,
   type Thread,
-  type Workspace,
-  workspaceAssetUri,
 } from "@suco/protocol";
 import { StructuredHostError } from "../errors.ts";
 import type { LocalAuth } from "./auth.ts";
 import { Forbidden, viewTurn, type ViewAuthorizer } from "./view.ts";
 import { RequestDeliveryError } from "../harnesses/contract.ts";
 import type { ProviderRegistry } from "../harnesses/registry.ts";
-import { resolveDraftAgainstCommands } from "../skills/index.ts";
+import type { SkillDiscoveryContext } from "../skills/index.ts";
 import {
   assertSameCommand,
   type CommandIdentity,
@@ -180,6 +177,8 @@ const rollbackCommandId = (threadId: string, operationId: string) =>
 // Soft cap lives in `historyPage.ts` (`HISTORY_PAGE_BYTES = 1 MiB`).
 
 export interface RpcCallContext {
+  /** Cancels disposable reads when the socket closes or its authorization expires. */
+  connectionSignal?: AbortSignal;
   setGitWatch?: (threadId: string, subscribe?: (notify: (top: string) => void) => () => void) => void;
   localDesktop?: boolean;
   connectionId: string;
@@ -210,6 +209,9 @@ export function createRpcHandlers(
     worktrees?: Worktrees;
     auth?: LocalAuth;
     previews?: PreviewServer;
+    mermaid?: {
+      render(params: RpcParams<"mermaid.render">, signal?: AbortSignal): Promise<RpcResult<"mermaid.render">>;
+    };
     pickPreviewFile?: (title?: string) => Promise<PreviewFile | null>;
     files?: FileIndex;
 
@@ -270,6 +272,52 @@ export function createRpcHandlers(
     if (thread && verifyManagedBranch) sessions.workingPath(thread);
     return workspace;
   }
+  async function withSkillTarget<T>(
+    target: RpcParams<"providers.workspaceCommands">,
+    ctx: RpcCallContext | undefined,
+    read: (context: SkillDiscoveryContext) => Promise<T>,
+  ) {
+    const { provider, fresh } = target;
+    const check = () => {
+      assertProviderAvailable(providers, provider);
+      if (providers.snapshot(provider)?.status.state !== "ready")
+        throw new InvalidRequest(`${provider} skills are unavailable`);
+    };
+    check();
+    if ("projectId" in target && target.projectId === null) {
+      const result = await read({ cwd: null, fresh });
+      ctx?.authorize?.();
+      check();
+      return result;
+    }
+    const get = () => {
+      check();
+      return "threadId" in target
+        ? composerWorkspace(target.threadId, null)
+        : composerWorkspace(null, target.projectId);
+    };
+    const ws = get();
+    const threadId = "threadId" in target && !target.unbound ? target.threadId : undefined;
+    const binding = () =>
+      sessions.skillTarget(ws, threadId, threadId ? sessions.commandSessionId(threadId, provider) : undefined);
+    const initial = binding();
+    const query = (retry: boolean) => read({ ...initial, fresh: fresh || retry });
+    let result: T;
+    if (ws.kind === "scratch") {
+      result = await query(false);
+      ctx?.authorize?.();
+      const current = get();
+      if (current.id !== ws.id || current.version !== ws.version || current.path !== ws.path)
+        throw new InvalidRequest("workspace binding changed");
+    } else {
+      ({ result } = await searchWorkspace(ws, get, ctx, "skill discovery", (_version, retry) => query(retry)));
+    }
+    const current = binding();
+    if (initial.nativeThreadId !== current.nativeThreadId || initial.runtimeInstanceId !== current.runtimeInstanceId)
+      throw new InvalidRequest("session changed during skill discovery");
+    return result;
+  }
+
   async function searchWorkspace<T>(
     workspace: ReturnType<typeof composerWorkspace>,
     get: () => ReturnType<typeof composerWorkspace>,
@@ -306,7 +354,7 @@ export function createRpcHandlers(
   async function readWorkspace<T>(
     threadId: string,
     ctx: RpcCallContext | undefined,
-    read: (files: ReturnType<WorkspaceFileAccess["bind"]>, workspace: Workspace) => T | Promise<T>,
+    read: (files: ReturnType<WorkspaceFileAccess["bind"]>) => T | Promise<T>,
   ): Promise<T> {
     const model = orchestrator.readModel;
     const thread = model.thread(threadId);
@@ -335,7 +383,7 @@ export function createRpcHandlers(
         currentWorkspace.path !== workspace.path
       )
         throw new InvalidRequest("workspace binding changed");
-      return await read(workspaceFiles.bind(currentWorkspace), currentWorkspace);
+      return await read(workspaceFiles.bind(currentWorkspace));
     } catch (error) {
       if (["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? ""))
         throw new Forbidden((error as Error).message, { cause: error });
@@ -531,6 +579,12 @@ export function createRpcHandlers(
       trees().remove(params, identity, ctx?.authorize),
     ),
     "host.ping": async () => ({}),
+    "mermaid.render": async (params, ctx) => {
+      if (!extras.mermaid) throw new InvalidRequest("Mermaid renderer unavailable");
+      const result = await extras.mermaid.render(params, ctx?.connectionSignal);
+      ctx?.authorize?.();
+      return result;
+    },
     "data.clearPreview": async (_, ctx) => {
       ctx?.authorize?.(["admin"]);
 
@@ -1015,88 +1069,28 @@ export function createRpcHandlers(
       const { view } = ctx;
       const { auth } = extras;
       auth.authorize(view, ["read"]);
-      return Promise.all(
-        targets.map(async (raw) => {
-          let result = resources.assets.resolve(raw, {
-            threadId,
-            turnId,
-            onError: (error) => log("assets.resolve", error),
-          });
-          if (result.kind === "error" && result.reason === "resource_missing" && files) {
-            const loc = parseAssetLocator(raw);
-            const bare =
-              (loc.kind === "workspace_rel" && !loc.path.includes("/") ? loc.path : null) ??
-              (loc.kind === "suco_workspace" && !loc.digest && !loc.path.includes("/") ? loc.path : null);
-            if (bare) {
-              const model = orchestrator.readModel;
-              const thread = model.thread(threadId);
-              const turn = turnId ? model.turn(turnId) : undefined;
-              if (thread && (!turnId || turn?.threadId === thread.id)) {
-                const targetWorkspaceId =
-                  loc.kind === "suco_workspace" ? loc.workspaceId : (turn?.workspaceId ?? thread.workspaceId);
-                const targetWorkspace = model.workspace(targetWorkspaceId);
-                if (
-                  targetWorkspace &&
-                  targetWorkspace.environmentId === resources.environmentId &&
-                  targetWorkspace.deliveryState !== "removed"
-                ) {
-                  try {
-                    const get = () => {
-                      const current = model.workspace(targetWorkspaceId);
-                      if (
-                        !current ||
-                        current.environmentId !== resources.environmentId ||
-                        current.deliveryState === "removed"
-                      )
-                        throw new InvalidRequest("workspace unavailable");
-                      return current;
-                    };
-                    const { result: listing, after } = await searchWorkspace(
-                      targetWorkspace,
-                      get,
-                      ctx,
-                      "file search",
-                      (version, retry) =>
-                        files.list(targetWorkspace.path, targetWorkspace.kind === "scratch", version, retry),
-                    );
-                    auth.authorize(view, ["read"]);
-                    const hits = disambiguateBareFilename(
-                      after,
-                      bare,
-                      listing.paths,
-                      after.checkout.workspaceRoot.realpath,
-                    );
-                    if (hits.length === 1) {
-                      result = resources.assets.resolve(workspaceAssetUri(targetWorkspaceId, hits[0]!.repoPath), {
-                        threadId,
-                        turnId,
-                        onError: (error) => log("assets.resolve", error),
-                      });
-                    }
-                  } catch (error) {
-                    if (error instanceof Forbidden) throw error;
-                  }
-                }
-              }
-            }
+      return targets.map((raw) => {
+        const result = resources.assets.resolve(raw, {
+          threadId,
+          turnId,
+          onError: (error) => log("assets.resolve", error),
+        });
+        if (result.kind !== "resolved" || !includeImageTicket || !result.mime.startsWith("image/")) return result;
+        const target = imageTarget(result);
+        try {
+          resources.content(target);
+        } catch (error) {
+          log("assets.resolve content", error);
+          if (
+            error instanceof ResourceIntegrityError ||
+            (error instanceof CommandRejected && error.code === "resource_invalid")
+          ) {
+            return { kind: "error" as const, reason: "outside_scope" as const };
           }
-          if (result.kind !== "resolved" || !includeImageTicket || !result.mime.startsWith("image/")) return result;
-          const target = imageTarget(result);
-          try {
-            resources.content(target);
-          } catch (error) {
-            log("assets.resolve content", error);
-            if (
-              error instanceof ResourceIntegrityError ||
-              (error instanceof CommandRejected && error.code === "resource_invalid")
-            ) {
-              return { kind: "error" as const, reason: "outside_scope" as const };
-            }
-            return { kind: "error" as const, reason: "resource_io_error" as const };
-          }
-          return { ...result, grant: auth.grantRead(view, target) };
-        }),
-      );
+          return { kind: "error" as const, reason: "resource_io_error" as const };
+        }
+        return { ...result, grant: auth.grantRead(view, target) };
+      });
     },
     "resources.grantRead": async (target, ctx) => {
       if (!ctx?.view || !extras.auth) throw new Forbidden("missing device grant");
@@ -1213,31 +1207,13 @@ export function createRpcHandlers(
       readWorkspace(threadId, ctx, (f) => f.read(path, ifRevision)),
     "files.resolve": async ({ threadId, path }, ctx) => {
       const allowOutsideWorkspace = Boolean(ctx?.localDesktop && ctx.view && extras.auth?.isBootstrap(ctx.view));
-      return readWorkspace(threadId, ctx, (bound, workspace) =>
+      return readWorkspace(threadId, ctx, (bound) =>
         resolveWorkspaceFile({
           bound,
           rawPath: path,
           allowOutsideWorkspace,
           resourcesRoot: resources.root,
           protectedRoots: [orchestrator.drafts.root],
-          threadPaths: () => orchestrator.readModel.threadFilePaths(threadId),
-          ...(allowOutsideWorkspace
-            ? { externalMentionedPaths: () => orchestrator.readModel.threadMentionedPaths(threadId) }
-            : {}),
-          ...(files
-            ? {
-                listWorkspaceFiles: async () => {
-                  const { result, after } = await searchWorkspace(
-                    workspace,
-                    () => composerWorkspace(threadId, null, false),
-                    ctx,
-                    "file search",
-                    (version, retry) => files.list(workspace.path, workspace.kind === "scratch", version, retry),
-                  );
-                  return { paths: result.paths, bound: after };
-                },
-              }
-            : {}),
         }),
       );
     },
@@ -1254,101 +1230,16 @@ export function createRpcHandlers(
       );
       return { ...result, paths: result.paths.filter((path) => after.allowed(path)) };
     },
-    "providers.workspaceCommands": async (target, ctx) => {
-      const { provider } = target;
-      const check = () => {
-        assertProviderAvailable(providers, provider);
-        if (providers.snapshot(provider)?.status.state !== "ready")
-          throw new InvalidRequest(`${provider} commands are unavailable`);
-      };
-      check();
-      const discovery = providers.skills.discovery(provider);
-      if (!discovery) {
-        const snap = providers.snapshot(provider);
-        return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
-      }
-      if ("projectId" in target && target.projectId === null) {
-        if (discovery.requiresWorkspace) {
-          throw new InvalidRequest("project required for command discovery", "project_required");
+    "providers.workspaceCommands": (target, ctx) =>
+      withSkillTarget(target, ctx, async (context) => {
+        const { provider } = target;
+        if (!providers.skills.has(provider)) {
+          const snap = providers.snapshot(provider);
+          return { commands: snap?.commands ?? [], error: snap?.discoveryError ?? null };
         }
-        const { commands, error } = await providers.skills.list(provider, { cwd: null });
-        ctx?.authorize?.();
-        check();
-        return { commands, error };
-      }
-      const get = () => {
-        check();
-        return "threadId" in target
-          ? composerWorkspace(target.threadId, null)
-          : composerWorkspace(null, target.projectId);
-      };
-      const workspace = get();
-      if (workspace.kind === "scratch" && "threadId" in target) {
-        if (discovery.requiresWorkspace) {
-          throw new InvalidRequest("project required for command discovery", "project_required");
-        }
-        await sessions.workingDirectory(orchestrator.readModel.thread(target.threadId)!);
-        ctx?.authorize?.();
-        check();
-      }
-      const nativeId = () => ("threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined);
-      const sessionId = nativeId();
-      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", (_version, retry) =>
-        providers.skills.list(provider, { cwd: workspace.path, nativeThreadId: sessionId, fresh: retry }),
-      );
-      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during command discovery");
-      return { commands: result.commands, error: result.error };
-    },
-    "skills.resolveDraft": async (target, ctx) => {
-      const { provider, mentions } = target;
-      const check = () => {
-        assertProviderAvailable(providers, provider);
-        if (providers.snapshot(provider)?.status.state !== "ready")
-          throw new InvalidRequest(`${provider} skills are unavailable`);
-      };
-      check();
-      if (mentions.length === 0) return { results: [], error: null };
-      const discovery = providers.skills.discovery(provider);
-      if (!discovery) {
-        const snap = providers.snapshot(provider);
-        return resolveDraftAgainstCommands(provider, snap?.commands ?? [], mentions, snap?.discoveryError ?? null);
-      }
-      if ("projectId" in target && target.projectId === null) {
-        if (discovery.requiresWorkspace) {
-          throw new InvalidRequest("project required for skill resolution", "project_required");
-        }
-        const result = await providers.skillResolver.resolveDraft(provider, { cwd: null }, mentions);
-        ctx?.authorize?.();
-        check();
-        return result;
-      }
-      const get = () => {
-        check();
-        return "threadId" in target
-          ? composerWorkspace(target.threadId, null)
-          : composerWorkspace(null, target.projectId);
-      };
-      const workspace = get();
-      if (workspace.kind === "scratch" && "threadId" in target) {
-        if (discovery.requiresWorkspace) {
-          throw new InvalidRequest("project required for skill resolution", "project_required");
-        }
-        await sessions.workingDirectory(orchestrator.readModel.thread(target.threadId)!);
-        ctx?.authorize?.();
-        check();
-      }
-      const nativeId = () => ("threadId" in target ? sessions.commandSessionId(target.threadId, provider) : undefined);
-      const sessionId = nativeId();
-      const { result } = await searchWorkspace(workspace, get, ctx, "skill discovery", (_version, retry) =>
-        providers.skillResolver.resolveDraft(
-          provider,
-          { cwd: workspace.path, nativeThreadId: sessionId, fresh: retry },
-          mentions,
-        ),
-      );
-      if (sessionId !== nativeId()) throw new InvalidRequest("session changed during skill resolution");
-      return result;
-    },
+        const { commands, error, pendingSession } = await providers.skills.list(provider, context);
+        return { commands, error, ...(pendingSession ? { pendingSession } : {}) };
+      }),
     "providers.list": async () => providers.snapshots(),
     "providers.refresh": async ({ provider }) => {
       if (!providers.adapter(provider)) throw new InvalidRequest(`provider ${provider} is not configured on this Host`);
@@ -1586,9 +1477,9 @@ export function createRpcHandlers(
       const nativeIds = read.knownNativeThreadIds(threadId);
       const { sequence: _sequence, ...rawPage } = read.history(threadId, beforeOrdinal, limit);
       rawPage.turns = rawPage.turns.map((turn) => viewTurn(turn, nativeIds));
-      const page = fitHistoryPageToBudget(rawPage, HISTORY_PAGE_BYTES);
+      const page = fitHistoryPageWithOpenUiSearch(rawPage, HISTORY_PAGE_BYTES);
       resources.validate(page.items);
-      return enrichThreadHistoryWithPrecompiledUi(page, HISTORY_PAGE_BYTES);
+      return page;
     },
     "thread.search": async ({ threadId, query, beforeOrdinal, limit }) =>
       orchestrator.readModel.searchThreadMessages(requireThread(orchestrator, threadId), query, {
@@ -1673,7 +1564,7 @@ function sideAnchorOf(read: ReadModel, sessions: SessionManager, owner: Thread):
     mainProvider: provider,
     mainNativeId,
     throughTurnId: finished?.id ?? null,
-    claudeMessageUuid: provider === "claude" ? (kept?.anchor ?? null) : null,
+    claudeMessageUuid: null,
     codexLastTurnId: provider === "codex" ? (kept?.anchor ?? kept?.turn.nativeTurnId ?? null) : null,
     nativeCut: kept ? { nativeTurnId: kept.turn.nativeTurnId, anchor: kept.anchor } : null,
     throughOrdinal,

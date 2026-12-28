@@ -944,12 +944,13 @@ test("workspace file reads stay in their managed worktree while detached HEAD ke
   assert.ok("text" in detachedRead && detachedRead.text === "separate");
   assert.equal((await h.rpc["files.context"]({ threadId: "other" })).checkoutId, workspace.checkoutId);
   assert.ok((await h.rpc["files.listDir"]({ threadId: "other", dir: "" })).entries.some((e) => e.name === "file"));
-  const resolved = await h.rpc["files.resolve"]({ threadId: "other", path: "only.ts" });
+  const resolved = await h.rpc["files.resolve"]({ threadId: "other", path: "nested/only.ts" });
   assert.deepEqual(resolved, {
     status: "resolved",
     repoPath: "nested/only.ts",
     absolutePath: join(workspace.path, "nested", "only.ts"),
   });
+  assert.deepEqual(await h.rpc["files.resolve"]({ threadId: "other", path: "only.ts" }), { status: "missing" });
   assert.deepEqual(
     (await h.rpc["files.search"]({ threadId: "other", projectId: null, query: "only.ts", limit: 10 })).paths,
     ["nested/only.ts"],

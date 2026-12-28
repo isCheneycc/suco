@@ -3,6 +3,8 @@
 
 mod clipboard;
 mod markdown;
+#[cfg(target_os = "macos")]
+mod openui;
 mod verified;
 
 use nsh_core::prelude::*;
@@ -13,6 +15,37 @@ fn native(registry: &mut Registry) {
     registry.module::<clipboard::ImageClipboard>();
     registry.module::<Files>();
     registry.module::<Memory>();
+    registry.module::<OpenUiRuntime>();
+}
+
+#[cfg(target_os = "macos")]
+#[native_components(macos)]
+fn components(components: &nsh_platform_macos::Components) {
+    openui::register(components);
+}
+
+/// Native OpenUI runtime availability and active library spec inspection.
+#[module]
+pub struct OpenUiRuntime;
+
+#[module]
+impl OpenUiRuntime {
+    /// Returns true when the native SwiftUI OpenUI renderer (`suco/openui`) is registered on this platform.
+    pub fn available() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// Returns the active Intelligent UI LibrarySpec JSON (excluding disallowed components), or an empty string when unavailable.
+    pub fn spec_json() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            openui::exported_spec_json()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::new()
+        }
+    }
 }
 
 /// Files on this computer, opened outside the app.

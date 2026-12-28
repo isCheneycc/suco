@@ -91,7 +91,7 @@ export const DEFAULT_SETTINGS: Settings = Settings.parse({});
 export const SETTINGS_SCHEMA_VERSION = 1;
 
 /** Built-in provider ids used as the conservative fallback set when `disabledProviders` or `providerPermissionModes` is malformed. */
-export const DEFAULT_KNOWN_PROVIDERS: readonly ProviderId[] = ["claude", "codex", "antigravity"];
+export const DEFAULT_KNOWN_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity"];
 
 export type SettingsFieldName = keyof Settings;
 

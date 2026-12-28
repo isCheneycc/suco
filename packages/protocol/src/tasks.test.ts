@@ -50,3 +50,13 @@ test("the composer's pattern reads the label, provider and id, a mode or not", (
     ["Claude Opus", "claude", "claude-opus-5-5"],
   ]);
 });
+
+test("effort metadata preserves model ids and the native renderer capture order", () => {
+  const model = "local/v2[1m];effort=low";
+  for (const mode of [null, "delegate", "reply"] as const) {
+    const text = "@A" + modelMention("codex", model, mode, "xhigh");
+    assert.deepEqual(modelMentionsIn(text), [{ provider: "codex", model, mode, effort: "xhigh" }]);
+    assert.deepEqual([...text.matchAll(PICKED_MODEL_PATTERN)][0]?.slice(1), ["A", "codex", model]);
+    assert.equal(shownText(text), "@A");
+  }
+});

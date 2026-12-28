@@ -4,8 +4,8 @@ import { z } from "zod";
 import {
   CONTENT_BLOCKS_MAX_PER_MESSAGE,
   getContentBlockEnvelopeSchema,
-  getPrecompiledUiEntrySchema,
-  PRECOMPILED_UI_MAX_PER_MESSAGE,
+  getOpenUiSearchEntrySchema,
+  OPENUI_SEARCH_MAX_PER_MESSAGE,
   UiSubmittedActionRef,
 } from "./contentBlocks.ts";
 import { RequestTarget } from "./runtime.ts";
@@ -244,9 +244,15 @@ export function sameEffectiveModel(a: ModelSelection, b: ModelSelection): boolea
     a.model === b.model &&
     a.effort === b.effort &&
     a.speed === b.speed &&
-    a.ultracode === b.ultracode &&
     (a.cyber ?? null) === (b.cyber ?? null)
   );
+}
+
+/** Steers cannot change the running model's execution settings. */
+export function canSteerInto(active: Turn | undefined, guest: GuestTurn | null): boolean {
+  if (!active) return false;
+  if (!guest) return !active.guest;
+  return (active.guest !== null || guest.invitedBy === "user") && sameEffectiveModel(active.model, guest.model);
 }
 
 export function canRetryCodex(turn: Turn): boolean {
@@ -265,6 +271,9 @@ export function canRetryCodex(turn: Turn): boolean {
 
 export const ToolItemStatus = z.enum(["running", ...ToolStatus.options]);
 export type ToolItemStatus = z.infer<typeof ToolItemStatus>;
+
+export const ContextCompactionStatus = z.enum(["running", "completed", "failed", "interrupted"]);
+export type ContextCompactionStatus = z.infer<typeof ContextCompactionStatus>;
 
 /**
  * Who wrote a message the thread received: the user; the agent of the thread that delegated to it; or
@@ -594,6 +603,9 @@ const UserMessageContent = z.object({
   kind: z.literal("user_message"),
   /** Ceiling granted to this generation, independent of later follow-ups. Host-generated only. */
   delegationGrant: PermissionMode.optional(),
+  /** Main selection at dispatch when a one-turn pick reused the same native conversation.
+   * Distinguishes an intentional effort override from a later change to the main picker. */
+  oneTurnBase: ModelSelection.optional(),
   /** Permission at request time for a Codex retry when the initial send had no strict precondition. */
   codexRetryPermission: PermissionMode.optional(),
   /** Original request position across repeated retries, so handoff never repeats the request itself. */
@@ -604,9 +616,9 @@ const UserMessageContent = z.object({
   /** The delegated task the message is about: the task itself or a follow-up (`agent`), a finished one (`system`). */
   taskId: Id.nullable().default(null),
   /**
-   * Conversations the user picked with `@` for this message: the thread's agent may read them. Set only
-   * from what the user sent (`thread.sendMessage`), and on a delegated task's message from the ones its requester
-   * has that the task names, never from text alone.
+   * Conversations the user linked for this message (by pasting a copied session ID): the thread's agent may
+   * read them. Set only from what the user sent (`thread.sendMessage`), and on a delegated task's message from
+   * the ones its requester has that the task names, never from text alone.
    */
   references: MessageReferences.default([]),
   session: SessionContext.optional(),
@@ -631,7 +643,7 @@ export type AssistantMessagePhase = z.infer<typeof AssistantMessagePhase>;
 
 /**
  * Persisted assistant message content (stored in SQLite `events` / `items` via `item.record`):
- * intentionally excludes transient wire-only `precompiledUi` so `Command.parse` strips it before persistence (M7).
+ * intentionally excludes transient wire-only `openUiSearch` so `Command.parse` strips it before persistence (M7).
  */
 export const PersistedAssistantMessageContent = z.object({
   resources: z.array(ResourceRef).max(32).optional(),
@@ -640,7 +652,7 @@ export const PersistedAssistantMessageContent = z.object({
   kind: z.literal("assistant_message"),
   text: text(),
   phase: AssistantMessagePhase.optional(),
-  /** Optional structured content blocks (e.g. Intelligent UI envelopes); unknown types/versions degrade to `fallbackText`. */
+  /** Optional structured content blocks (e.g. legacy `suco.ui` or future envelopes); unknown types/versions degrade to `fallbackText`. */
   blocks: z.array(getContentBlockEnvelopeSchema()).max(CONTENT_BLOCKS_MAX_PER_MESSAGE).optional(),
   /** Optional non-secret structured questions attached by the provider; original `text` is never rewritten. */
   questions: MessageQuestions.optional(),
@@ -649,13 +661,13 @@ export const PersistedAssistantMessageContent = z.object({
 });
 export type PersistedAssistantMessageContent = z.infer<typeof PersistedAssistantMessageContent>;
 
-/** Wire-transport assistant message content (`Item`, `thread.history`, WS `item.recorded`): may carry transient `precompiledUi`. */
+/** Wire-transport assistant message content (`Item`, `thread.history`, WS `item.recorded`): may carry transient `openUiSearch`. */
 export const AssistantMessageContent = PersistedAssistantMessageContent.extend({
   /**
-   * Optional transient Host-precompiled UI results (`suco-ui` fences / `suco.ui` v1 blocks, max 4).
-   * Wire-only optimization attached at Host read/push boundaries; never persisted into SQLite.
+   * Optional transient Host-projected initial visible text for ```` ```openui ```` fences (max 4).
+   * Wire-only search projection attached at Host read/push boundaries; never persisted into SQLite.
    */
-  precompiledUi: z.array(getPrecompiledUiEntrySchema()).max(PRECOMPILED_UI_MAX_PER_MESSAGE).optional(),
+  openUiSearch: z.array(getOpenUiSearchEntrySchema()).max(OPENUI_SEARCH_MAX_PER_MESSAGE).optional(),
 });
 export type AssistantMessageContent = z.infer<typeof AssistantMessageContent>;
 const ReasoningContent = z.object({ kind: z.literal("reasoning"), text: text() });
@@ -672,19 +684,27 @@ const ToolCallContent = z.object({
   resources: z.array(ArtifactRef).max(TOOL_IMAGES_MAX).optional(),
 });
 
+export const ContextCompactionContent = z.object({
+  kind: z.literal("context_compaction"),
+  status: ContextCompactionStatus,
+});
+export type ContextCompactionContent = z.infer<typeof ContextCompactionContent>;
+
 /** The part of an item that varies by kind; the Host adds ids, ordering and timestamps. */
 export const ItemContent = z.discriminatedUnion("kind", [
   UserMessageContent,
   AssistantMessageContent,
   ReasoningContent,
   ToolCallContent,
+  ContextCompactionContent,
 ]);
 export type ItemContent = z.infer<typeof ItemContent>;
-/** Content a provider reports for a turn (persisted via `item.record`, never carries transient `precompiledUi`). */
+/** Content a provider reports for a turn (persisted via `item.record`, never carries transient `openUiSearch`). */
 export const ProviderItemContent = z.discriminatedUnion("kind", [
   PersistedAssistantMessageContent,
   ReasoningContent,
   ToolCallContent,
+  ContextCompactionContent,
 ]);
 export type ProviderItemContent = z.infer<typeof ProviderItemContent>;
 

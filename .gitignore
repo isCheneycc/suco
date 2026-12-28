@@ -2,6 +2,7 @@ node_modules/
 dist/
 .nsh/
 target/
+.build/
 .suco-dev/
 *.sqlite
 *.sqlite-*

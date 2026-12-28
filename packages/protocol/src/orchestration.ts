@@ -252,7 +252,7 @@ const clientCommandSchemas = [
   z.object({ type: z.literal("thread.delete"), threadId: Id, confirmed: DeletionConfirmation }),
   /** Takes effect from the next turn. */
   z.object({ type: z.literal("thread.setModel"), threadId: Id, model: ModelSelection }),
-  /** Applied to the open provider session right away when it supports that (Claude), else from the next turn. */
+  /** Applied to the open provider session right away when it supports that, else from the next turn. */
   z.object({ type: z.literal("thread.setPermissionMode"), threadId: Id, permissionMode: PermissionMode }),
   /**
    * Starts a turn when the thread is idle, otherwise queues the message behind the running turn.
@@ -274,7 +274,7 @@ const clientCommandSchemas = [
     text: MessageBody,
     /** Saved on the Host first (`resources.upload` / `resources.import`); the Host checks they are its own. */
     resources: MessageResources.optional(),
-    /** Conversations picked with `@`: the agent may read them. */
+    /** Conversations linked by pasting a copied session ID: the agent may read them. */
     references: MessageReferences.optional(),
     sessionIds: MessageReferences.optional(),
     /** Explicitly selected skill mentions in `text` (UTF-16 offsets). */
@@ -285,9 +285,8 @@ const clientCommandSchemas = [
      */
     steer: z.boolean().optional(),
     /**
-     * Another model answers this one message: the turn runs on it, in a provider conversation of its
-     * own, and `thread.model` stays. Never steered into a turn of another model or of the thread's own (it waits
-     * instead). The thread's own model given here is a plain message.
+     * Pins this message's selection through queueing. A different speaker gets its own provider
+     * conversation. A one-turn effort on the current speaker reuses the main conversation.
      */
     modelOverride: ModelSelection.optional(),
     /**
@@ -595,7 +594,7 @@ const internalCommandSchemas = [
     status: z.enum(["completed", "interrupted", "failed"]),
     error: text().nullable(),
     usage: TokenUsage.nullable(),
-    /** The provider's id of the last entry the turn left in its conversation, to cut it there (Claude). */
+    /** The provider's id of the last entry the turn left in its conversation, to cut it there. */
     nativeAnchor: text().min(1).max(200).nullable().optional(),
   }),
   /** The steer was refused: the message goes back to the front of the queue (optionally paused on skill failure). */
