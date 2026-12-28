@@ -201,12 +201,14 @@ describe("find in a fold", () => {
     assert.deepEqual(findRows(out, "运行命令"), [0]);
     assert.deepEqual(findRows(out, "c2"), []);
     assert.deepEqual(findRows(out, "omega"), []);
-    // Fold expanded, inner tools still collapsed: tool labels match, outputs stay hidden.
+    // Fold expanded, inner generic commands still collapsed: raw shell & outputs stay hidden behind generic label.
     const foldOpen = { isToolsOpen: () => true };
-    assert.deepEqual(findRows(out, "c2", foldOpen), [0]);
+    assert.deepEqual(findRows(out, "运行命令", foldOpen), [0]);
+    assert.deepEqual(findRows(out, "c2", foldOpen), []);
     assert.deepEqual(findRows(out, "omega", foldOpen), []);
-    // Fold + inner tool expanded: output matches, never words across two calls.
+    // Fold + inner tool expanded: raw command and output match, never words across two calls.
     const allOpen = { isToolsOpen: () => true, isToolOpen: () => true };
+    assert.deepEqual(findRows(out, "c2", allOpen), [0]);
     assert.deepEqual(findRows(out, "omega", allOpen), [0]);
     assert.deepEqual(findRows(out, "alpha omega", allOpen), []);
   });

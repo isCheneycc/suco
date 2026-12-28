@@ -5,23 +5,12 @@ import type {
   LiveItem,
   SyncCursor,
   LiveSession,
-  LiveUiUpdate,
   McpLoginResult,
   OrchestrationEvent,
-  PrecompiledUiEntry,
   ProviderSnapshot,
   UnknownEvent,
 } from "@suco/protocol/client";
 import { DeviceCache } from "../services/streams.ts";
-import {
-  clearAllLiveUi,
-  deleteLiveUiItem,
-  deleteLiveUiThread,
-  deleteLiveUiTurn,
-  onLiveUiChange,
-  resolveLiveUiForItem,
-  setLiveUi,
-} from "./liveUi.ts";
 import { notifyClear, notifyReset, notifyThreadDeleted } from "./memoryGovernor.ts";
 import { clearSentDocs } from "./sentDocs.ts";
 import type { StreamHandlers } from "../services/connection.ts";
@@ -59,8 +48,6 @@ export const providers = signal<readonly ProviderSnapshot[] | null>(null);
 export const liveSessions = signal<ReadonlyMap<string, LiveSession>>(new Map());
 /** What each thread's sessions loaded, kept after they close (`sessionPlugins.ts`). */
 export const sessionPlugins = signal<SessionPlugins>(new Map());
-type SessionCommands = NonNullable<LiveSession["commandNames"]>;
-export const sessionCommands = signal<ReadonlyMap<string, SessionCommands>>(new Map());
 
 /**
  * Streaming text by item id. Mutated in place on each delta; each thread's version (`watchLive`) ticks at
@@ -101,112 +88,6 @@ export function liveItemsOf(threadId: string): readonly LiveItem[] {
   return byThread && byThread.size > 0 ? [...byThread.values()] : EMPTY_LIVE_ITEMS;
 }
 
-interface LiveUiItemSignalEntry {
-  readonly rev: Signal<number>;
-  threadId: string | null;
-  turnId: string | null;
-}
-
-const liveUiResetGen = signal(0);
-const liveUiItemSignals = new Map<string, LiveUiItemSignalEntry>();
-
-function bumpLiveUiSignal(entry: LiveUiItemSignalEntry) {
-  entry.rev.set(untracked(entry.rev) + 1);
-}
-
-function resetLiveUiSignals() {
-  const hadSignals = liveUiItemSignals.size > 0;
-  liveUiItemSignals.clear();
-  if (hadSignals) {
-    liveUiResetGen.set(untracked(liveUiResetGen) + 1);
-  }
-}
-
-function dropLiveUiSignalItem(itemId: string) {
-  const entry = liveUiItemSignals.get(itemId);
-  if (!entry) return;
-  liveUiItemSignals.delete(itemId);
-  bumpLiveUiSignal(entry);
-}
-
-function dropLiveUiSignalsTurn(threadId: string, turnId: string) {
-  const toNotify: LiveUiItemSignalEntry[] = [];
-  const byThread = liveItemsByThread.get(threadId);
-  for (const [itemId, entry] of Array.from(liveUiItemSignals.entries())) {
-    const liveItem = byThread?.get(itemId);
-    const matchesOwner = entry.threadId === threadId && entry.turnId === turnId;
-    const matchesLive = liveItem !== undefined && liveItem.turnId === turnId;
-    if (matchesOwner || matchesLive) {
-      liveUiItemSignals.delete(itemId);
-      toNotify.push(entry);
-    }
-  }
-  if (toNotify.length > 0) {
-    batch(() => {
-      for (const entry of toNotify) bumpLiveUiSignal(entry);
-    });
-  }
-}
-
-function dropLiveUiSignalsThread(threadId: string) {
-  const toNotify: LiveUiItemSignalEntry[] = [];
-  const byThread = liveItemsByThread.get(threadId);
-  for (const [itemId, entry] of Array.from(liveUiItemSignals.entries())) {
-    if (entry.threadId === threadId || byThread?.has(itemId)) {
-      liveUiItemSignals.delete(itemId);
-      toNotify.push(entry);
-    }
-  }
-  if (toNotify.length > 0) {
-    batch(() => {
-      for (const entry of toNotify) bumpLiveUiSignal(entry);
-    });
-  }
-}
-
-onLiveUiChange((affectedItemIds) => {
-  if (affectedItemIds === null) {
-    liveUiItemSignals.clear();
-    liveUiResetGen.set(untracked(liveUiResetGen) + 1);
-    return;
-  }
-  batch(() => {
-    for (const itemId of affectedItemIds) {
-      const entry = liveUiItemSignals.get(itemId);
-      if (entry) bumpLiveUiSignal(entry);
-    }
-  });
-});
-
-function subscribeLiveUiItemSignal(itemId: string, liveItem: LiveItem | undefined): void {
-  let entry = liveUiItemSignals.get(itemId);
-  if (!entry) {
-    entry = {
-      rev: signal(0),
-      threadId: liveItem?.threadId ?? null,
-      turnId: liveItem?.turnId ?? null,
-    };
-    liveUiItemSignals.set(itemId, entry);
-  } else if (liveItem) {
-    if (entry.threadId === null) entry.threadId = liveItem.threadId;
-    if (entry.turnId === null) entry.turnId = liveItem.turnId;
-  }
-  entry.rev();
-}
-
-/**
- * Fine-grained reactive lookup of transient Host-precompiled `live.ui` entries for a streaming assistant item (S6).
- * Subscribes only to bulk resets (`liveUiResetGen`) and this `itemId`'s dedicated signal; returns `undefined` for
- * 64 KiB-truncated late-subscriber snapshots where dropped prefix text could shift fence indices (M3).
- */
-export function liveUiOf(itemId: string | undefined): readonly PrecompiledUiEntry[] | undefined {
-  liveUiResetGen();
-  if (!itemId) return undefined;
-  const liveItem = liveItems.get(itemId);
-  if (liveItem?.truncated === true) return undefined;
-  subscribeLiveUiItemSignal(itemId, liveItem);
-  return resolveLiveUiForItem(itemId, liveItem);
-}
 // A hidden native list keeps its rows but drops this subscription. Deltas still accumulate
 // in liveItems so reactivation reads the latest text without replaying every frame.
 const liveVersions = new Map<string, Set<Signal<number>>>();
@@ -273,16 +154,6 @@ export const messageQuestionSessions = createMessageQuestionStore(signal, {
 });
 
 function applyLocal(event: OrchestrationEvent | UnknownEvent) {
-  if (event.type === "item.recorded") {
-    deleteLiveUiItem(event.payload.item.id);
-    dropLiveUiSignalItem(event.payload.item.id);
-  } else if (event.type === "turn.completed") {
-    deleteLiveUiTurn(event.payload.threadId, event.payload.turnId);
-    dropLiveUiSignalsTurn(event.payload.threadId, event.payload.turnId);
-  } else if (event.type === "thread.deleted" || event.type === "thread.rolledBack") {
-    deleteLiveUiThread(event.payload.threadId);
-    dropLiveUiSignalsThread(event.payload.threadId);
-  }
   if (event.type === "turn.completed" || event.type === "thread.deleted") {
     const byThread = liveItemsByThread.get(event.payload.threadId);
     if (byThread) {
@@ -341,8 +212,6 @@ function applyLocal(event: OrchestrationEvent | UnknownEvent) {
 export const deviceCache = new DeviceCache();
 deviceCache.onClear(() => {
   clearSentDocs();
-  clearAllLiveUi();
-  resetLiveUiSignals();
   messageQuestionSessions.clear();
   if (liveFlush) clearTimeout(liveFlush);
   liveFlush = null;
@@ -432,23 +301,14 @@ export const streamHandlers: StreamHandlers = {
       batch(() => {
         clearLiveItems();
         for (const item of state.items) setLiveItem(item);
-        clearAllLiveUi();
-        resetLiveUiSignals();
         const nextSessions = new Map(state.sessions.map((s) => [s.threadId, s]));
         liveSessions.set(nextSessions);
         messageQuestionSessions.onLiveReset(nextSessions, untracked(orchestration));
         sessionPlugins.set(withSessionPlugins(new Map(), state.sessions));
-        sessionCommands.set(
-          new Map(state.sessions.flatMap((s) => (s.commandNames ? [[s.threadId, s.commandNames] as const] : []))),
-        );
       });
       touchLive(null);
     },
     session(session) {
-      if (session.state === "closed") {
-        deleteLiveUiThread(session.threadId);
-        dropLiveUiSignalsThread(session.threadId);
-      }
       const next = new Map(liveSessions());
       // A closed session is gone, unless its turn's forced stop still needs the user or it keeps a goal
       // (Codex keeps one with the conversation).
@@ -457,16 +317,6 @@ export const streamHandlers: StreamHandlers = {
       liveSessions.set(next);
       messageQuestionSessions.reconcile(next, untracked(orchestration));
       if (session.plugins) sessionPlugins.set(withSessionPlugins(sessionPlugins(), [session]));
-      if (session.commandNames) {
-        const kept = sessionCommands().get(session.threadId);
-        const { provider, names } = session.commandNames;
-        if (
-          kept?.provider !== provider ||
-          kept.names.length !== names.length ||
-          names.some((n, i) => n !== kept.names[i])
-        )
-          sessionCommands.set(new Map(sessionCommands()).set(session.threadId, session.commandNames));
-      }
     },
     delta(delta) {
       const item = liveItems.get(delta.itemId);
@@ -476,20 +326,7 @@ export const streamHandlers: StreamHandlers = {
       } else {
         setLiveItem({ ...delta, truncated: false });
       }
-      const sigEntry = liveUiItemSignals.get(delta.itemId);
-      if (sigEntry) {
-        if (sigEntry.threadId === null) sigEntry.threadId = delta.threadId;
-        if (sigEntry.turnId === null) sigEntry.turnId = delta.turnId;
-      }
       touchLive(delta.threadId);
-    },
-    ui(update: LiveUiUpdate) {
-      const sigEntry = liveUiItemSignals.get(update.itemId);
-      if (sigEntry) {
-        if (sigEntry.threadId === null) sigEntry.threadId = update.threadId;
-        if (sigEntry.turnId === null) sigEntry.turnId = update.turnId;
-      }
-      setLiveUi(update);
     },
     mcpLogin(result) {
       for (const listener of mcpLoginListeners) listener(result);

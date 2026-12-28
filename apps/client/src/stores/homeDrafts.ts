@@ -180,7 +180,6 @@ export function modelSelectionEquals(a: ModelSelection | null, b: ModelSelection
     a.model === b.model &&
     a.effort === b.effort &&
     a.speed === b.speed &&
-    a.ultracode === b.ultracode &&
     (a.cyber ?? null) === (b.cyber ?? null) &&
     Boolean(a.effortInherited) === Boolean(b.effortInherited)
   );
@@ -191,7 +190,7 @@ export function modelSelectionEquals(a: ModelSelection | null, b: ModelSelection
  * - While `live === null` or the provider is still `checking`/discovering (`models === null`), keeps `choice` (SWR).
  * - When disabled or rejected by live detection (`not_installed`, `not_logged_in`, `error`, `discoveryError`, empty),
  *   withdraws to `null` so Home falls back to the default model.
- * - When the live catalog is ready, drops selections whose model disappeared and clamps unsupported effort/speed/cyber/ultracode.
+ * - When the live catalog is ready, drops selections whose model disappeared and clamps unsupported effort/speed/cyber.
  */
 export function reconcileHomeModel(
   choice: ModelSelection | null,
@@ -227,14 +226,13 @@ export function reconcileHomeModel(
     choice.cyber !== undefined && choice.cyber !== null && !allowedCyber.includes(choice.cyber)
       ? undefined
       : choice.cyber;
-  const nextUltracode = choice.ultracode && !snapshot.capabilities.ultracode ? false : choice.ultracode;
 
   if (
     nextEffort === choice.effort &&
     nextEffortInherited === Boolean(choice.effortInherited) &&
     nextSpeed === choice.speed &&
     nextCyber === choice.cyber &&
-    nextUltracode === choice.ultracode
+    !choice.ultracode
   ) {
     return choice;
   }
@@ -243,7 +241,7 @@ export function reconcileHomeModel(
     model: choice.model,
     effort: nextEffort,
     speed: nextSpeed,
-    ultracode: nextUltracode,
+    ultracode: false,
     ...(nextCyber !== undefined ? { cyber: nextCyber } : {}),
     ...(nextEffortInherited ? { effortInherited: true } : {}),
   };

@@ -1,4 +1,4 @@
-// Centralized registry and schema-versioned JSON envelope helpers for all 11 device-local client Storage keys.
+// Centralized registry and schema-versioned JSON envelope helpers for device-local client Storage keys.
 // Pure (zero NSH / Node / DOM imports) so stores, services, platform wrappers, and node:test share one source of truth.
 import { tr } from "./i18n.ts";
 
@@ -19,7 +19,6 @@ export const CLIENT_STORAGE = {
   notifications: { key: "suco.notifications", version: 1 },
   updates: { key: "suco.updates", version: 1 },
   modelNames: { key: "suco.modelNames", version: 1 },
-  claudeFastConfirmed: { key: "suco.claudeFastConfirmed", version: 1 },
 } as const satisfies Record<string, StorageSpec>;
 
 export interface ReadableStorage {
@@ -227,29 +226,4 @@ export async function readModelNamesStorage(
   if (parsed.status === "ok") return { names: parsed.names, blocked: false };
   if (parsed.status === "unsupported_version") return { names: {}, blocked: true };
   return { names: {}, blocked: false };
-}
-
-// ---------- suco.claudeFastConfirmed ----------
-
-export function serializeClaudeFastConfirmed(): string {
-  return serializeVersionedPayload(CLIENT_STORAGE.claudeFastConfirmed.version, { confirmed: true });
-}
-
-/**
- * Checks whether extra-billing confirmation can be skipped (`status === "ok" && confirmed === true`).
- * Any legacy value (such as `"1"`), missing/unsupported version, invalid format, or read error prompts again.
- * Cancelling never persists; confirming persists unless an unsupported newer schema version was detected.
- */
-export async function confirmExtraBillingWithStorage(
-  storage: WritableStorage,
-  prompt: () => Promise<boolean>,
-): Promise<boolean> {
-  const read = await readStorageEnvelope(storage, CLIENT_STORAGE.claudeFastConfirmed);
-  if (read.status === "ok" && read.payload.confirmed === true) return true;
-  const agreed = await prompt();
-  if (!agreed) return false;
-  if (read.status !== "unsupported_version" && read.status !== "read_error") {
-    await storage.setItem(CLIENT_STORAGE.claudeFastConfirmed.key, serializeClaudeFastConfirmed()).catch(() => {});
-  }
-  return true;
 }

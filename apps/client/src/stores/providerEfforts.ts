@@ -219,14 +219,12 @@ export function commitPreviewEffort(
  * Default reasoning effort used by one-off title generation (`titles.ts` -> `adapter.complete()`) when
  * `titleModel.effort === null`, isolated from session `effortOverrides`:
  * - Antigravity & Codex prefer the lowest supported tier (`lowestEffort`).
- * - Claude omits `effort` (unspecified).
  */
 export function titleDefaultEffort(
   provider: ProviderId,
   model: Pick<ModelInfo, "efforts" | "defaultEffort"> | undefined,
 ): Effort | null {
   if (!model || model.efforts.length === 0) return null;
-  if (provider === "claude") return null;
   const lowest = EFFORT_ORDER.find((e) => model.efforts.includes(e)) ?? model.efforts[0] ?? null;
   if (lowest !== null) return lowest;
   return provider === "codex" ? model.defaultEffort : null;

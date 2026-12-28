@@ -5,7 +5,7 @@ import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
 import { useRelativeTimeNow } from "../../platform/relativeTimeClock.ts";
 import { describeFailure } from "../../services/host.ts";
-import { resourceMetaPath } from "../../stores/fileLinks.ts";
+import { resourceMetaPath } from "../../stores/filePresentation.ts";
 import { exactTime, relativeTime } from "../home/time.ts";
 import { OutputActions, OutputLabel } from "../resources/OutputLabel.tsx";
 import { outputsOf, refreshOutputs, watchOutputs } from "../resources/outputs.ts";

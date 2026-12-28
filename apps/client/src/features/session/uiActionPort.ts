@@ -2,11 +2,12 @@
 import { conversations } from "../../stores/conversations.ts";
 import { orchestration } from "../../stores/host.ts";
 import {
+  collectSubmittedUiActionIdsForBlock,
   isThreadWritableForUiAction,
   isUiActionSubmittedInProjection,
   type UiBlockActionPort,
 } from "../../stores/uiActions.ts";
-import { isUiActionPending, submitUiBlockAction } from "./actions.ts";
+import { isUiActionPending, listPendingUiActionIds, submitUiBlockAction } from "./actions.ts";
 
 /**
  * Returns a reactive accessor yielding a stable `UiBlockActionPort` while `threadId()` points to an existing,
@@ -35,6 +36,15 @@ export function createThreadUiActionPort(threadId: () => string | undefined): ()
       },
       isPending(ref) {
         return isUiActionPending(tid, ref);
+      },
+      listSubmittedIds(sourceItemId, source, blockIndex) {
+        const load = conversations().get(tid);
+        const items = load?.status === "ready" ? load.state.items : undefined;
+        const queue = orchestration().queues.get(tid);
+        return collectSubmittedUiActionIdsForBlock(items, queue, sourceItemId, source, blockIndex);
+      },
+      listPendingIds(sourceItemId, source, blockIndex) {
+        return listPendingUiActionIds(tid, sourceItemId, source, blockIndex);
       },
     };
     return cachedPort;

@@ -16,7 +16,7 @@ import {
   taskSummaryOwner,
   taskSelection,
 } from "./delegations.ts";
-import { createUiBlockStateStore, uiBlockStateKey } from "./uiBlockRuntime.ts";
+import { createOpenUiBlockStateStore, openUiBlockStateKey } from "./openUiBlockState.ts";
 import { EMPTY_STATE, type OrchestrationState } from "./orchestrationState.ts";
 import { thread, workspace } from "./testFixtures.ts";
 
@@ -401,22 +401,22 @@ test("taskErrorProvider prefers failed result turn provider, then live child thr
   assert.equal(taskErrorProvider(t, undefined, undefined), "codex");
 });
 
-test("Stage 1.2b (S2): taskSummaryOwner isolates delegation summary UI block state per task & generation under requesterThreadId", () => {
+test("Stage 1.2b (S2): taskSummaryOwner isolates delegation summary OpenUI block state per task & generation under requesterThreadId", () => {
   const t1g1 = task(1, "req-1", "wave", { generation: 1 });
   const t1g2 = task(1, "req-1", "wave", { generation: 2 });
   const t2g1 = task(2, "req-1", "wave", { generation: 1 });
 
-  const k1 = uiBlockStateKey(t1g1.requesterThreadId, taskSummaryOwner(t1g1), "fence", 0);
-  const k2 = uiBlockStateKey(t1g2.requesterThreadId, taskSummaryOwner(t1g2), "fence", 0);
-  const k3 = uiBlockStateKey(t2g1.requesterThreadId, taskSummaryOwner(t2g1), "fence", 0);
+  const k1 = openUiBlockStateKey(t1g1.requesterThreadId, taskSummaryOwner(t1g1), "openuiFence", 0);
+  const k2 = openUiBlockStateKey(t1g2.requesterThreadId, taskSummaryOwner(t1g2), "openuiFence", 0);
+  const k3 = openUiBlockStateKey(t2g1.requesterThreadId, taskSummaryOwner(t2g1), "openuiFence", 0);
   assert.ok(k1 && k2 && k3);
   assert.notEqual(k1, k2);
   assert.notEqual(k1, k3);
 
-  const store = createUiBlockStateStore(8);
-  store.set(k1, { tab: "a" }, new Set(["tab"]));
-  store.set(k2, { tab: "b" }, new Set(["tab"]));
-  store.set(k3, { tab: "c" }, new Set(["tab"]));
+  const store = createOpenUiBlockStateStore({ maxEntries: 8 });
+  store.set(k1, JSON.stringify({ tab: "a" }));
+  store.set(k2, JSON.stringify({ tab: "b" }));
+  store.set(k3, JSON.stringify({ tab: "c" }));
   assert.equal(store.size(), 3);
   assert.equal(store.deleteThread("req-1"), 3);
   assert.equal(store.size(), 0);

@@ -1,5 +1,6 @@
 import type { ContentTarget } from "@suco/protocol/client";
 import { classifyAssetRpcError } from "../../stores/assets.ts";
+import { touchMapLru } from "../../stores/boundedCache.ts";
 
 export interface ImageRequest {
   asset: string;
@@ -77,6 +78,9 @@ export interface ImageGrantCache {
   get(request: ImageRequest, failureOf: (url: string) => string | null, now: number): CachedImageGrant | null;
   set(grant: CachedImageGrant): void;
   forget(asset: string, url: string): void;
+  /** Removes only device-invalidated or already-expired grants without evicting valid unexpired entries. */
+  prune(now: number): number;
+  size(): number;
   clear(): void;
 }
 
@@ -92,20 +96,28 @@ export function createImageGrantCache(maxEntries = 128): ImageGrantCache {
         return null;
       }
       if (!canReuseGrant(entry, request, failureOf(entry.url), now)) return null;
+      touchMapLru(entries, request.asset, entry, maxEntries);
       return entry;
     },
     set(grant) {
-      entries.delete(grant.asset);
-      entries.set(grant.asset, grant);
-      while (entries.size > maxEntries) {
-        const oldest = entries.keys().next().value;
-        if (oldest === undefined) break;
-        entries.delete(oldest);
-      }
+      touchMapLru(entries, grant.asset, grant, maxEntries);
     },
     forget(asset, url) {
       const entry = entries.get(asset);
       if (entry?.url === url) entries.delete(asset);
+    },
+    prune(now) {
+      let removed = 0;
+      for (const [asset, entry] of entries) {
+        if (!entry.valid() || entry.expiresAt <= now) {
+          entries.delete(asset);
+          removed++;
+        }
+      }
+      return removed;
+    },
+    size() {
+      return entries.size;
     },
     clear() {
       entries.clear();

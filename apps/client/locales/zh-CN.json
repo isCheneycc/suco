@@ -192,6 +192,7 @@
   },
   "threads": {
     "archivedEmpty": "没有已归档的会话",
+    "archivedBanner": "该会话已归档",
     "openSessionLabel": "打开「%{title}」",
     "archivedAt": "%{time}归档",
     "restore": "恢复",
@@ -1076,6 +1077,7 @@
       "provider_update_not_installed": "%{name} 尚未安装，无法直接更新",
       "provider_update_unsupported_install": "%{name} 当前安装方式不支持在 Suco 内直接更新",
       "provider_update_timeout": "更新超时（超过 %{seconds} 秒）",
+      "resource_invalid": "无法验证此资源",
       "session_unavailable": "会话引用已失效，请重新选择",
       "permission_mode_changed": "会话权限已变更，消息未发送，请确认后重试",
       "settings_corrupt": "本地设置文件已损坏，未覆盖原数据，请检查后重试",
@@ -1152,6 +1154,11 @@
     "thinkingEllipsis": "正在思考…",
     "thinking": "正在思考",
     "thinkingWithLine": "思考：%{line}",
+    "working": "正在处理",
+    "compactingContext": "正在压缩上下文",
+    "contextCompacted": "已压缩上下文",
+    "compactionFailed": "上下文压缩失败",
+    "compactionInterrupted": "上下文压缩已中断",
     "reasoningProcess": "思考过程",
     "workedUnderSecond": "用时不到 1 秒",
     "workedSeconds": {
@@ -1217,8 +1224,8 @@
     "goalLastCheck": "上次检查：%{reason}",
     "modelsSection": "模型",
     "partialHistoryNote": "仅统计已加载回合，较早记录未计入",
-    "outputsLoadFailed": "无法加载产出：%{error}",
-    "outputsSection": "产出",
+    "outputsLoadFailed": "无法加载产物：%{error}",
+    "outputsSection": "产物",
     "contextSection": "上下文",
     "compactAction": "压缩会话",
     "contextAfterTurn": "回合结束后显示",
@@ -1550,6 +1557,81 @@
       "workflowSettled": "运行工作流",
       "tool": "调用工具"
     },
+    "command": {
+      "generic": "运行命令",
+      "ranCount": {
+        "one": "已运行 %{count} 条命令",
+        "other": "已运行 %{count} 条命令"
+      }
+    },
+    "live": {
+      "reading": "正在读取文件",
+      "readingTarget": "正在读取 %{target}",
+      "readingFilesWithFirst": "正在读取 %{target} 等 %{count} 个文件",
+      "readingFilesCount": {
+        "one": "正在读取 %{count} 个文件",
+        "other": "正在读取 %{count} 个文件"
+      },
+      "listingDir": "正在列出目录",
+      "listingDirTarget": "正在列出目录 %{target}",
+      "listingDirsCount": {
+        "one": "正在列出 %{count} 个目录",
+        "other": "正在列出 %{count} 个目录"
+      },
+      "searchingCode": "正在查找代码",
+      "searchingPattern": "正在搜索「%{target}」",
+      "findingFiles": "正在查找文件",
+      "findingFilesTarget": "正在查找文件 %{target}",
+      "searchingPlacesCount": {
+        "one": "正在查找 %{count} 处",
+        "other": "正在查找 %{count} 处"
+      },
+      "searchingWeb": "正在搜索网页",
+      "searchingWebTarget": "正在搜索 %{target}",
+      "visitingWeb": "正在访问网页",
+      "visitingUrl": "正在访问 %{target}",
+      "searchingOnUrl": "正在 %{url} 搜索「%{target}」",
+      "editingFiles": "正在修改文件",
+      "editingFilesCount": {
+        "one": "正在修改 %{count} 个文件",
+        "other": "正在修改 %{count} 个文件"
+      },
+      "editChange": {
+        "add": "正在新建文件",
+        "modify": "正在修改文件",
+        "delete": "正在删除文件",
+        "rename": "正在重命名文件"
+      },
+      "editChangeTarget": {
+        "add": "正在新建 %{target}",
+        "modify": "正在修改 %{target}",
+        "delete": "正在删除 %{target}",
+        "rename": "正在重命名 %{target}"
+      },
+      "editingNotebook": "正在编辑笔记本",
+      "editingNotebookTarget": "正在编辑笔记本 %{target}",
+      "runningCommand": "正在运行命令",
+      "runningCommandNth": "正在运行第 %{count} 条命令",
+      "viewingImage": "正在查看图片",
+      "generatingImage": "正在生成图片",
+      "loadingSkill": "正在加载技能",
+      "usingSkillTarget": "正在使用技能 %{target}",
+      "researching": "正在调研",
+      "researchingTarget": "正在调研：%{target}",
+      "startingSubAgent": "正在启动子 Agent",
+      "startingSubAgentTarget": "正在启动子 Agent：%{target}",
+      "waitingSubAgent": "正在等待子 Agent",
+      "continuingSubAgent": "正在续接子 Agent",
+      "continuingSubAgentTarget": "正在续接子 Agent：%{target}",
+      "stoppingSubAgent": "正在停止子 Agent",
+      "listingSubAgents": "正在查看子 Agent",
+      "subAgentCollab": "正在协作处理子 Agent",
+      "runningWorkflow": "正在运行工作流",
+      "runningWorkflowTarget": "正在运行工作流：%{target}",
+      "loadingTools": "正在加载工具",
+      "updatingTodos": "正在更新待办",
+      "usingTools": "正在调用工具"
+    },
     "summary": {
       "delegationsOnly": {
         "one": "%{count} 个委派",
@@ -1581,7 +1663,6 @@
       "runWorkflow": "运行工作流",
       "researchNamed": "调研：%{topic}",
       "researchDefault": "开展调研",
-      "viewImagePath": "查看图片 %{path}",
       "viewImage": "查看图片",
       "searchPattern": "搜索「%{pattern}」",
       "searchContent": "搜索内容",
@@ -1811,6 +1892,13 @@
     "sendNowFailed": "立即发送失败",
     "resumeFailed": "继续失败",
     "undoFailed": "撤销失败：%{error}",
+    "withdrawUnconfirmed": "无法确认消息是否已撤下",
+    "undoUnconfirmed": "部分消息可能未恢复",
+    "copyWithdrawnText": "复制正文",
+    "undoLegacyText": {
+      "one": "你可以复制 %{count} 条旧版消息的正文。关闭后将无法在此取回。",
+      "other": "你可以复制 %{count} 条旧版消息的正文。关闭后将无法在此取回。"
+    },
     "undoSkippedUiActions": {
       "one": "有 %{count} 条已提交或失效的交互操作无法恢复，已跳过",
       "other": "有 %{count} 条已提交或失效的交互操作无法恢复，已跳过"
@@ -1891,11 +1979,16 @@
     "searchingFiles": "正在搜索文件…",
     "loadingCommands": "正在加载命令…",
     "loadingSkills": "正在加载 Skill…",
+    "noMatchingSkills": "没有匹配的 Skill",
+    "pendingSkills": "会话就绪后可能会显示更多 Skill",
     "emptySkills": "当前没有可用 Skill",
     "commandsUnauthorized": "尚未登录，无法读取命令与 Skill：%{error}",
     "commandsLoadFailed": "命令列表加载失败：%{error}",
     "fileSearchFailed": "文件搜索失败：%{error}",
     "truncatedHint": "只显示部分结果，继续输入可以缩小范围",
+    "backToModels": "返回模型列表",
+    "modelDecides": "默认（由模型决定）",
+    "chooseEffort": "%{model} 推理强度，当前为%{effort}",
     "tabSwitchMode": "Tab 切换模式",
     "tabInsertFile": "Tab 插入文件",
     "enterSelect": "Enter 选中"
@@ -1933,7 +2026,6 @@
     "speed": "速度",
     "speedForModel": "%{name} 的速度",
     "speedUnavailable": {
-      "extra_usage_disabled": "未开启额外用量",
       "fast_mode_disabled": "当前账号未开通",
       "ultrafast_mode_disabled": "当前账号未开通",
       "fallback": "当前账号不可用"
@@ -2117,7 +2209,7 @@
   },
   "sessionView": {
     "sidebarToolbarA11y": "侧栏视图",
-    "expandRightPanel": "展开侧栏",
+    "expandRightPanel": "恢复工作台",
     "backToParent": "回到父会话：%{title}"
   },
   "rewindDialog": {
@@ -2280,20 +2372,9 @@
     "addAttachment": "添加附件",
     "mentionFile": "提及文件",
     "mentionModelOrFile": "提及模型或文件",
-    "skillLoading": "正在核对当前模型的可用 Skill…",
-    "skillLoadFailed": "无法读取当前模型的 Skill 列表：%{error}",
-    "skillUnauthorized": "当前模型尚未登录，无法核对已选 Skill：%{error}",
-    "skillUnavailable": "当前模型不可用，无法核对已选 Skill：%{error}",
-    "skillMissing": "当前模型未找到 Skill「%{name}」（可能不可用或已停用），请重新选择或移除",
-    "skillAmbiguous": "Skill「%{name}」无法确认是否与当前模型一致，请重新选择或移除",
-    "skillReselect": "重新选择",
-    "skillReselectFilter": "筛选 Skill…",
-    "skillRemove": "移除",
-    "skillIssueCount": "（共 %{count} 项）",
     "skillLimitReached": "每条消息最多引用 %{max} 个 Skill",
     "sessionLimit": "每条消息最多引用 %{max} 个会话",
-    "skillTooMany": "当前已引用 %{count} 个 Skill（上限 %{max} 个），请先移除多余项后再发送",
-    "skillSendBlocked": "请先处理输入框中的 Skill 提示后再发送"
+    "skillTooMany": "当前已引用 %{count} 个 Skill（上限 %{max} 个），请先移除多余项后再发送"
   },
   "messageList": {
     "sideEmptyHint": "基于当前对话前文，默认不修改文件",
@@ -2471,9 +2552,7 @@
     "sandboxLoadFailed": "加载交互预览失败",
     "sandboxLoadFailedWithError": "加载交互预览失败：%{error}",
     "sandboxExpired": "预览会话已过期，请刷新重试",
-    "sandboxNavigationBlocked": "沙箱预览已拦截外部跳转",
-    "sandboxInlineLimitNotice": "内联脚本或样式超过沙箱上限（32 块），部分样式或交互可能未生效",
-    "sandboxOversizedInlineNotice": "文件超过 2 MiB，已跳过内联脚本与样式摘要扫描，部分内联效果可能未生效"
+    "sandboxNavigationBlocked": "沙箱预览已拦截外部跳转"
   },
   "runtime": {
     "signIn": "登录",
@@ -2552,26 +2631,11 @@
   "uiBlock": {
     "fallbackNotice": "交互视图未能渲染，已以纯文本显示",
     "fallbackNoticeEmpty": "交互视图未能渲染",
-    "tableA11y": "数据表格",
-    "tabsA11y": "标签页切换",
-    "choiceA11y": "选项",
-    "radioGroupA11y": "单选组",
-    "progressA11y": "进度",
-    "chartA11y": "数据图表",
-    "flowchartA11y": "流程图",
-    "canvasA11y": "矢量画布",
-    "fileRefOpenA11y": "打开文件 %{path}",
-    "actionSubmittedLabel": "%{label}（已提交）",
-    "chartEmpty": "当前筛选条件下暂无数据",
-    "chartUnsafe": "当前数据范围暂不支持图表绘制",
-    "chartCyclic": "当前图表数据存在循环依赖，无法绘制",
-    "chartSinglePoint": "当前筛选仅含 1 个数据点",
-    "sankeyInflow": "流入",
-    "sankeyOutflow": "流出",
-    "taskStatusPending": "待处理",
-    "taskStatusInProgress": "进行中",
-    "taskStatusDone": "已完成",
-    "taskStatusFailed": "失败",
-    "taskStatusSkipped": "已跳过"
+    "legacyReadOnlyLabel": "历史交互内容（只读）",
+    "legacyNoSummary": "未附带可读摘要，可查看或复制原文",
+    "viewSource": "查看原文",
+    "hideSource": "收起原文",
+    "copySource": "复制原文",
+    "flowchartA11y": "流程图"
   }
 }

@@ -4,9 +4,10 @@ import { uiText } from "../../platform/fonts.ts";
 import { cleanup, computed, effect, signal, Text, untracked, View } from "nsh";
 import type { Thread } from "@suco/protocol/client";
 import { Button as BaseButton } from "nsh/base";
-import { Icon, IconButton } from "../../components/index.ts";
+import { Button, Icon, IconButton, SURFACE } from "../../components/index.ts";
 import { orchestration } from "../../stores/host.ts";
-import { openThread } from "../../stores/ui.ts";
+import { conversationWidthClass, openThread } from "../../stores/ui.ts";
+import { unarchiveThread } from "../threads/actions.ts";
 import { canPromoteThread, PromoteToggle } from "../threads/PromoteToggle.tsx";
 import { untitledSession } from "../../stores/sidebarModel.ts";
 import { DelegationsTool } from "../delegations/DelegationsPanel.tsx";
@@ -23,8 +24,9 @@ import {
   pressOverview,
   showTab,
   panel,
-  toggleRightPanel,
+  restoreWorkbench,
 } from "../../layouts/panels.ts";
+import { interruptTurn } from "./actions.ts";
 import { Composer } from "./Composer.tsx";
 import { conversations, conversationEpoch, onConversationInvalidated } from "../../stores/conversations.ts";
 import { effectiveSlotIdleMs } from "../../stores/memoryGovernor.ts";
@@ -52,7 +54,7 @@ export function SessionTools(props: { thread: Thread }) {
       accessibilityLabel={t("sessionView.sidebarToolbarA11y")}
     >
       <PendingRequests thread={props.thread} />
-      <If when={!panel().hasTabs}>
+      <If when={!panel().expanded}>
         <QuickOpen thread={props.thread} />
       </If>
       <DelegationsTool
@@ -80,10 +82,14 @@ export function SessionTools(props: { thread: Thread }) {
         <IconButton
           icon="rightPanel"
           label={t("sessionView.expandRightPanel")}
-          tooltip={withShortcut(t("sessionView.expandRightPanel"), "rightPanel")}
+          tooltip={
+            dockedOverviewOnly() || overviewFloatingShown()
+              ? true
+              : withShortcut(t("sessionView.expandRightPanel"), "rightPanel")
+          }
           tooltipPlacement="bottom"
           tooltipAlign="end"
-          onPress={toggleRightPanel}
+          onPress={restoreWorkbench}
         />
       </If>
     </View>
@@ -256,6 +262,45 @@ function MainMessages(props: { thread: Thread }) {
   );
 }
 
+function ArchivedSessionBar(props: { thread: Thread }) {
+  const restoringId = signal<string | null>(null);
+  const running = () => orchestration().activeTurns.has(props.thread.id);
+  return (
+    <View class={`mx-auto w-full ${conversationWidthClass()} px-6 pb-4`}>
+      <View
+        class={`flex-row items-center gap-3 ${SURFACE.card} border border-border bg-secondary/45 px-3.5 py-2.5 dark:bg-card/70`}
+      >
+        <Icon name="archive" size={16} class="shrink-0 text-muted-foreground" />
+        <Text class={`min-w-0 flex-1 ${uiText("sm")} text-muted-foreground`}>{t("threads.archivedBanner")}</Text>
+        <If when={running()}>
+          <Button
+            label={t("composer.stop")}
+            variant="secondary"
+            size="sm"
+            onPress={() => void interruptTurn(props.thread.id)}
+          />
+        </If>
+        <If when={props.thread.origin !== "side"}>
+          <Button
+            label={t("threads.restore")}
+            icon="undo"
+            variant="secondary"
+            size="sm"
+            busy={restoringId() === props.thread.id}
+            onPress={() => {
+              const target = props.thread;
+              restoringId.set(target.id);
+              void unarchiveThread(target).finally(() => {
+                if (untracked(restoringId) === target.id) restoringId.set(null);
+              });
+            }}
+          />
+        </If>
+      </View>
+    </View>
+  );
+}
+
 /**
  * The message stream and the composer, in the main view or the side panel (`pane`): each keeps its own find bar,
  * editor and keys.
@@ -270,7 +315,9 @@ export function SessionBody(props: { thread: Thread; pane?: Pane }) {
       >
         <MainMessages thread={props.thread} />
       </If>
-      <Composer thread={props.thread} pane={pane()} />
+      <If when={props.thread.archivedAt === null} else={<ArchivedSessionBar thread={props.thread} />}>
+        <Composer thread={props.thread} pane={pane()} />
+      </If>
     </View>
   );
 }

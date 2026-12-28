@@ -140,7 +140,7 @@ export function WorkbenchPanel(props: { thread: Thread; leading?: JSX.Element; b
     if (activeConv) pendingPrunedThreads.delete(activeConv);
     const threads = orchestration().threads;
     const openKeys = new Set<string>();
-    if (stack?.open) {
+    if (stack?.mode === "workbench") {
       for (const tab of stack.tabs) openKeys.add(workbenchSlotKey(owner, tab));
     }
     const next = updateWorkbenchSlots(

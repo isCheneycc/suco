@@ -1510,8 +1510,9 @@ describe("foldEpisodes", () => {
     const segments = packing.filter((row) => row.kind === "episode");
     assert.deepEqual(
       segments.map((row) => row.steps.map((step) => step.key)),
-      [["check", "commit"], ["pack"]],
+      [["cmdgroup:check"], ["pack"]],
     );
+    assert.deepEqual(segments[0]!.innerKeys, ["check", "commit"]);
     assert.equal(segments[0]!.key, initial[2]!.key);
     assert.equal(segments[0]!.live, false);
     assert.ok(segments[1]!.spinning);
@@ -1618,7 +1619,7 @@ describe("foldEpisodes", () => {
       duringTool[2]?.kind === "episode" &&
         duringTool[2].live &&
         duringTool[2].spinning &&
-        duringTool[2].summary === "读取文件" &&
+        duringTool[2].summary === "正在读取 package.json" &&
         duringTool[2].steps.map((s) => s.key).join(",") === "c1",
     );
 
@@ -1689,14 +1690,14 @@ describe("foldEpisodes", () => {
   test("R3-1 & R3-2: recorded final reply never flashes tail thinking row, and folded code blocks in expanded commentary skip hidden lines", () => {
     const runningTurn = turn("t1", 1, { status: "running", completedAt: null });
 
-    // After commentary finishes with no final reply yet, live activity bar shows `正在思考`.
+    // After commentary finishes with no final reply yet, active turn shows `正在处理` (explicit reasoning only for thinking).
     const afterCommentary = build(
       [runningTurn],
       [userMsg("u1", "t1", 1), assistant("cm1", "t1", 2, "先说明一下。", "commentary")],
     );
     assert.ok(
-      afterCommentary.some((r) => r.kind === "episode" && r.live && r.spinning && r.summary === "正在思考"),
-      "waiting after commentary still shows live thinking indicator",
+      afterCommentary.some((r) => r.kind === "episode" && r.live && r.spinning && r.summary === "正在处理"),
+      "waiting after commentary still shows live working indicator",
     );
 
     // Streaming final reply (0 tool steps) -> tail thinking row is empty.
@@ -1759,13 +1760,13 @@ describe("foldEpisodes", () => {
   test("Batch 2b live progression: single-line in-place activity switching never stacks and keeps interactive exclusions outside", () => {
     const runningTurn = turn("t1", 1, { status: "running", completedAt: null });
 
-    // 1) Turn started, nothing yet -> single line `正在思考`, tail thinking row muted (turn: null)
+    // 1) Turn started, nothing yet -> single line `正在处理`, tail thinking row muted (turn: null)
     const step0 = build([runningTurn], [userMsg("u1", "t1", 1)]);
     assert.deepEqual(
       step0.map((r) => r.kind),
       ["item", "episode", "thinking"],
     );
-    assert.ok(step0[1]?.kind === "episode" && step0[1].live && step0[1].spinning && step0[1].summary === "正在思考");
+    assert.ok(step0[1]?.kind === "episode" && step0[1].live && step0[1].spinning && step0[1].summary === "正在处理");
     assert.deepEqual(step0[2], { kind: "thinking", key: "thinking", turn: null });
 
     // 2) Streaming reasoning -> updates in-place on the SAME `episode:u1` key
@@ -1815,7 +1816,11 @@ describe("foldEpisodes", () => {
       stepRead.map((r) => r.key),
       ["u1", "episode:u1", "thinking"],
     );
-    assert.ok(stepRead[1]?.kind === "episode" && stepRead[1].summary === "读取文件" && stepRead[1].steps.length === 2);
+    assert.ok(
+      stepRead[1]?.kind === "episode" &&
+        stepRead[1].summary === "正在读取 package.json" &&
+        stepRead[1].steps.length === 2,
+    );
 
     const stepWeb = build(
       [runningTurn],
@@ -1835,7 +1840,9 @@ describe("foldEpisodes", () => {
       stepWeb.map((r) => r.key),
       ["u1", "episode:u1", "thinking"],
     );
-    assert.ok(stepWeb[1]?.kind === "episode" && stepWeb[1].summary === "搜索网页" && stepWeb[1].steps.length === 3);
+    assert.ok(
+      stepWeb[1]?.kind === "episode" && stepWeb[1].summary === "正在搜索 nsh list" && stepWeb[1].steps.length === 3,
+    );
 
     const stepMcp = build(
       [runningTurn],
@@ -1851,7 +1858,7 @@ describe("foldEpisodes", () => {
         ),
       ],
     );
-    assert.ok(stepMcp[1]?.kind === "episode" && stepMcp[1].summary === "调用工具");
+    assert.ok(stepMcp[1]?.kind === "episode" && stepMcp[1].summary === "正在调用工具");
 
     // 4) Interactive exclusions while live: active DelegationBlock and completed image tool stay outside;
     //    pending dock-surface tool_approval renders exclusively in ComposerDock (zero timeline duplication);
@@ -2451,7 +2458,7 @@ describe("foldEpisodes", () => {
         ["kPend", "pending_approval"],
       ],
     );
-    assert.ok(thinkingEp.kind === "episode" && thinkingEp.live === true && thinkingEp.summary === "正在思考");
+    assert.ok(thinkingEp.kind === "episode" && thinkingEp.live === true && thinkingEp.summary === "正在处理");
 
     // 2) Direct foldEpisodes check with an inline pending request row:
     //    pre-work -> delegation wave -> post-delegation waiting frontier -> pending request card BELOW.
@@ -3084,7 +3091,7 @@ describe("foldEpisodes", () => {
     const p1Pre = phase1[1]!;
     const p1Post = phase1[3]!;
     assert.ok(p1Pre.kind === "episode" && !p1Pre.live && p1Pre.summary === "用时 15 秒");
-    assert.ok(p1Post.kind === "episode" && p1Post.live && p1Post.spinning && p1Post.summary === "运行命令");
+    assert.ok(p1Post.kind === "episode" && p1Post.live && p1Post.spinning && p1Post.summary === "正在运行命令");
 
     // Phase 2: parallel k2 joins wave 1 -> wave key and post-wave episode key stay completely stable!
     const k2Run = makeTask("k2", 3.5, {
@@ -3214,7 +3221,7 @@ describe("foldEpisodes", () => {
       ["u1", "episode:u1", "delegations:task:k1", "thinking"],
     );
     const ep0 = rows[1]!;
-    assert.ok(ep0.kind === "episode" && ep0.live && ep0.spinning && ep0.summary === "运行命令");
+    assert.ok(ep0.kind === "episode" && ep0.live && ep0.spinning && ep0.summary === "正在运行命令");
   });
 
   test("review M1: settled delegation_approval never splits parallel delegation wave or shifts post-wave keys, and retains denied/repeated approvals", () => {
@@ -3528,7 +3535,7 @@ describe("foldEpisodes", () => {
       epPost?.kind === "episode" &&
         epPost.liveActivity?.runningCount === 1 &&
         epPost.spinning === true &&
-        epPost.summary === "运行命令",
+        epPost.summary === "正在运行命令",
       "post-wave running command B is not falsely suppressed by command A's pending approval",
     );
 
@@ -3809,11 +3816,11 @@ describe("foldEpisodes", () => {
     assert.ok(ep.kind === "episode" && ep.live === false);
     assert.ok(finalRow.kind === "item" && finalRow.item.kind === "assistant_message");
 
-    // 4) rowText extracts searchable text from the structured block even though `text === ""`.
-    const searchable = rowText(finalRow);
-    assert.ok(searchable.includes("Release Dashboard"));
-    assert.ok(searchable.includes("Canary Summary"));
-    assert.ok(searchable.includes("Throughput"));
+    // Only the visible legacy summary is searchable. The original card stays available as source.
+    assert.deepEqual(finalRow.item.blocks, parsedContent.blocks);
+    assert.equal(rowText(finalRow), "Throughput 120 req/s");
+    assert.deepEqual(findRows(folded, "Release Dashboard"), []);
+    assert.deepEqual(findRows(folded, "Canary Summary"), []);
     assert.deepEqual(findRows(folded, "Throughput"), [2]);
   });
 });

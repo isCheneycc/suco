@@ -53,6 +53,7 @@ const FIXED_REASON_KEYS: Readonly<Record<string, string>> = {
   antigravity_mcp_login_unsupported: "errors.reason.antigravity_mcp_login_unsupported",
   provider_install_changed: "errors.reason.provider_install_changed",
   provider_update_unavailable: "errors.reason.provider_update_unavailable",
+  resource_invalid: "errors.reason.resource_invalid",
   session_unavailable: "errors.reason.session_unavailable",
   permission_mode_changed: "errors.reason.permission_mode_changed",
   settings_corrupt: "errors.reason.settings_corrupt",

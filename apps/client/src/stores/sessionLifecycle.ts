@@ -1,5 +1,5 @@
 // Unified dependency-inversion lifecycle registry for in-flight Composer / session operations across both
-// main and side/workbench panes (in-flight send, skill verification, stash RPC, IME composition).
+// main and side/workbench panes (in-flight send, stash RPC, IME composition).
 // Allows Composer, WorkbenchPanel, and AppShell to share one single source of truth for busy protection
 // without circular imports or duplicated busy definitions. Pure TS (no NSH imports) for `node:test`.
 

@@ -5,27 +5,34 @@
 // requests, supports background stale-while-revalidate refresh, and discards late responses.
 import { signal, untracked } from "nsh";
 import type { NativeCommand, ProviderId, ProviderSnapshot, RpcParams } from "@suco/protocol/client";
-import { RequestError } from "../services/connection.ts";
+
 import { connection, describeFailure } from "../services/host.ts";
-import { deviceCache, orchestration, providers, sessionCommands } from "./host.ts";
+import { liveSessions, deviceCache, orchestration, providers } from "./host.ts";
 import { isProviderDisabled } from "./providerMeta.ts";
 
 export type CommandCatalogState =
   | { status: "loading"; commands: readonly NativeCommand[] | null; error: null }
-  | { status: "ready"; commands: readonly NativeCommand[]; error: string | null }
+  | { status: "ready"; pendingSession?: boolean; commands: readonly NativeCommand[]; error: string | null }
   | { status: "unauthorized"; commands: null; error: string }
   | { status: "unavailable"; commands: null; error: string }
   | { status: "error"; commands: null; error: string };
+
+/** Ordinary slash commands can remain usable even when every skill root failed. */
+export function skillCatalogState(catalog: CommandCatalogState | null): CommandCatalogState | null {
+  if (catalog?.status === "ready" && catalog.error && !catalog.commands.some((c) => c.kind === "skill")) {
+    return { status: "error", commands: null, error: catalog.error };
+  }
+  return catalog;
+}
 
 interface CacheEntry {
   revision: string;
   requestId: number;
   state: CommandCatalogState;
-  /** True when the Host rejected with `project_required` and reads should track the live global snapshot. */
-  fallbackToSnapshot?: boolean;
 }
 
 interface InFlightRequest {
+  fresh: boolean;
   revision: string;
   requestId: number;
   promise: Promise<CommandCatalogState | null>;
@@ -39,7 +46,7 @@ let nextRequestId = 0;
 
 function targetKey(target: RpcParams<"providers.workspaceCommands">): string {
   return "threadId" in target
-    ? `${target.provider}:thread:${target.threadId}`
+    ? `${target.provider}:thread:${target.threadId}:${!!target.unbound}`
     : `${target.provider}:project:${target.projectId ?? ""}`;
 }
 
@@ -60,20 +67,22 @@ function commandsToken(commands: readonly NativeCommand[] | null): number {
 export function commandTargetFor(
   provider: ProviderId | null | undefined,
   snapshots: readonly ProviderSnapshot[] | null,
-  context: { threadId?: string | null; projectId: string | null },
+  context: { unbound?: boolean; threadId?: string | null; projectId: string | null },
   disabledProviders?: readonly ProviderId[] | null,
 ): RpcParams<"providers.workspaceCommands"> | null {
   if (!provider || isProviderDisabled(provider, disabledProviders)) return null;
   const snapshot = snapshots?.find((p) => p.provider === provider);
   if (!snapshot || snapshot.status.state !== "ready") return null;
-  return context.threadId ? { provider, threadId: context.threadId } : { provider, projectId: context.projectId };
+  return context.threadId
+    ? { provider, threadId: context.threadId, ...(context.unbound ? { unbound: true } : {}) }
+    : { provider, projectId: context.projectId };
 }
 
 /**
  * Authoritative revision for a workspace-commands cache key, reactively derived from:
  * - Provider CLI status & global command catalog generation
  * - Real workspace id / version / path in `orchestration()`
- * - Session-scoped command updates (`sessionCommands()`) when targeting a thread
+ * - Session-scoped command updates (`liveSessions()`) when targeting a thread
  */
 function catalogRevision(target: RpcParams<"providers.workspaceCommands">, snapshot: ProviderSnapshot): string {
   const orch = orchestration();
@@ -90,8 +99,16 @@ function catalogRevision(target: RpcParams<"providers.workspaceCommands">, snaps
   const sessionPart =
     "threadId" in target
       ? (() => {
-          const sc = sessionCommands().get(target.threadId);
-          return sc?.provider === target.provider ? sc.names.join("\0") : "none";
+          if (target.unbound) return "unbound";
+          const session = liveSessions().get(target.threadId);
+          if (!session || session.state === "closed") return "none";
+          const sc = session.commandNames;
+          // Commands can arrive while opening, before the Host can bind a query to the session.
+          return JSON.stringify([
+            session.state,
+            session.runtimeInstanceId,
+            sc?.provider === target.provider ? sc.names : null,
+          ]);
         })()
       : "";
   const statusPart = snapshot.status.state === "ready" ? snapshot.status.version : snapshot.status.state;
@@ -135,39 +152,9 @@ export function snapshotCatalogState(
     return { status: "error", commands: null, error: snapshot.discoveryError };
   }
   if (snapshot.commands === null) {
-    return { status: "loading", commands: null, error: null };
+    return { status: "ready", pendingSession: true, commands: [], error: null };
   }
   return { status: "ready", commands: snapshot.commands, error: null };
-}
-
-/**
- * Pure reactive revision token for `provider` + optional workspace `target`.
- * Changes whenever workspace version, provider status/commands, ACP session commands, or a fresh
- * `providers.workspaceCommands` response lands (even when command count is unchanged).
- */
-export function getCommandCatalogRevision(
-  provider: ProviderId | null | undefined,
-  target: RpcParams<"providers.workspaceCommands"> | null,
-  options: { disabledProviders?: readonly ProviderId[] | null } = {},
-): string {
-  if (!provider) return "none";
-  const snaps = providers();
-  const snapshot = snaps?.find((p) => p.provider === provider);
-  if (
-    !target ||
-    !snapshot ||
-    snapshot.status.state !== "ready" ||
-    isProviderDisabled(provider, options.disabledProviders)
-  ) {
-    const status = snapshot?.status.state ?? "missing";
-    const err = snapshot?.discoveryError ?? "";
-    return `snap:${provider}:${status}:${commandsToken(snapshot?.commands ?? null)}:${err}`;
-  }
-  const key = targetKey(target);
-  const revision = catalogRevision(target, snapshot);
-  const entry = cache().get(key);
-  const reqId = entry && entry.revision === revision ? entry.requestId : 0;
-  return `ws:${revision}:${reqId}`;
 }
 
 /**
@@ -194,18 +181,15 @@ export function getCommandCatalog(
   const revision = catalogRevision(target, snapshot);
   const entry = cache().get(key);
   if (entry && entry.revision === revision) {
-    if (entry.fallbackToSnapshot) {
-      return snapshotCatalogState(provider, snaps, options.disabledProviders);
-    }
     return entry.state;
   }
-  const fallbackCommands = entry?.state.status === "ready" ? entry.state.commands : (snapshot.commands ?? null);
+  const fallbackCommands = snapshot.commands;
   return { status: "loading", commands: fallbackCommands, error: null };
 }
 
 /**
  * Ensures the workspace command catalog for `target` is loaded for the current revision.
- * Reads `providers()`, `orchestration()`, and `sessionCommands()` reactively so callers inside `effect()`
+ * Reads `providers()`, `orchestration()`, and `liveSessions()` reactively so callers inside `effect()`
  * automatically re-fetch on workspace version or ACP session command changes, while keeping internal `cache`
  * updates untracked to prevent reactive loops.
  *
@@ -232,21 +216,19 @@ export function ensureWorkspaceCommands(
   const existing = untracked(cache).get(key);
   const pending = inFlight.get(key);
 
+  const fresh = !!(options.refresh || options.force);
   if (!options.force) {
-    if (pending && pending.revision === revision) return pending.promise;
+    if (pending && pending.revision === revision && (!fresh || pending.fresh)) return pending.promise;
     if (!options.refresh && existing && existing.revision === revision) {
-      if (existing.fallbackToSnapshot) {
-        return Promise.resolve(snapshotCatalogState(target.provider, snaps, options.disabledProviders));
-      }
       return Promise.resolve(existing.state);
     }
   }
 
   const requestId = ++nextRequestId;
   const fallbackCommands =
-    existing?.state.status === "ready"
+    existing?.revision === revision && existing.state.status === "ready"
       ? existing.state.commands
-      : existing?.state.status === "loading" && existing.state.commands
+      : existing?.revision === revision && existing.state.status === "loading" && existing.state.commands
         ? existing.state.commands
         : (snapshot.commands ?? null);
   const next = new Map(untracked(cache));
@@ -258,13 +240,16 @@ export function ensureWorkspaceCommands(
   cache.set(next);
 
   const epoch = deviceCache.capture();
-  const promise = connection.request("providers.workspaceCommands", target).then(
+  const promise = connection.request("providers.workspaceCommands", { ...target, fresh }).then(
     (result): CommandCatalogState | null => {
       if (inFlight.get(key)?.requestId === requestId) inFlight.delete(key);
       if (!epoch()) return null;
       const cur = untracked(cache).get(key);
       if (cur?.requestId !== requestId) return cur?.state ?? null;
-      const state: CommandCatalogState = { status: "ready", commands: result.commands, error: result.error };
+      const state: CommandCatalogState =
+        result.error && !result.commands.length
+          ? { status: "error", commands: null, error: result.error }
+          : { status: "ready", ...result };
       const updated = new Map(untracked(cache));
       updated.set(key, { revision, requestId, state });
       cache.set(updated);
@@ -275,26 +260,18 @@ export function ensureWorkspaceCommands(
       if (!epoch()) return null;
       const cur = untracked(cache).get(key);
       if (cur?.requestId !== requestId) return cur?.state ?? null;
-      const isProjectRequired = error instanceof RequestError && error.reason === "project_required";
-      const state: CommandCatalogState = isProjectRequired
-        ? (snapshotCatalogState(target.provider, untracked(providers), options.disabledProviders) ?? {
-            status: "loading",
-            commands: null,
-            error: null,
-          })
-        : { status: "error", commands: null, error: describeFailure(error) };
+      const state: CommandCatalogState = { status: "error", commands: null, error: describeFailure(error) };
       const updated = new Map(untracked(cache));
       updated.set(key, {
         revision,
         requestId,
         state,
-        ...(isProjectRequired ? { fallbackToSnapshot: true } : {}),
       });
       cache.set(updated);
       return state;
     },
   );
-  inFlight.set(key, { revision, requestId, promise });
+  inFlight.set(key, { fresh, revision, requestId, promise });
   return promise;
 }
 

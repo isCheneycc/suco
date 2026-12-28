@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { activateTab, closeTab, collapse, createWorkbench, openTab, toggleMaximized } from "./workbench.ts";
+import {
+  activateTab,
+  closeTab,
+  collapse,
+  createWorkbench,
+  openTab,
+  setOverview,
+  toggleMaximized,
+} from "./workbench.ts";
 import { floatingOverviewThreadId, overviewThreadId, railOverflow, workbenchLayout } from "./workbenchLayout.ts";
 
 const empty = createWorkbench("m");
@@ -15,10 +23,28 @@ test("wide: overview, workbench, collapse, restore, maximize, last close", () =>
   assert.equal(wide(open).width, 480);
   assert.ok(wide(open).allowPopover);
   const hidden = collapse(open);
-  assert.ok(wide(hidden).restore && !wide(hidden).docked && wide(hidden).allowPopover);
+  assert.ok(wide(hidden).restore && !wide(hidden).docked && !wide(hidden).allowPopover);
   const max = toggleMaximized(activateTab(hidden, open.activeTabId!));
   assert.ok(wide(max).maximized && !wide(max).allowPopover);
   assert.deepEqual(wide(closeTab(max, max.activeTabId!)), wide(empty));
+});
+test("retained tabs leave room for a docked overview without reopening the workbench", () => {
+  const hidden = collapse(open);
+  const dock = setOverview(hidden, true);
+  const layout = workbenchLayout(dock, 1663, 264, false, 549);
+  assert.ok(layout.dockedOverview && layout.restore && !layout.expanded && !layout.allowPopover);
+  assert.equal(layout.width, 549);
+  assert.equal(dock.tabs, open.tabs);
+  assert.equal(dock.activeTabId, open.activeTabId);
+  assert.equal(collapse(dock), dock);
+  assert.ok(narrow(dock).allowPopover);
+  assert.ok(wide(activateTab(dock, dock.activeTabId!)).expanded);
+  assert.ok(!wide(setOverview(dock, false)).docked);
+  assert.ok(!wide(closeTab(hidden, hidden.activeTabId!)).docked);
+  const lastClosed = closeTab(open, open.activeTabId!);
+  assert.ok(workbenchLayout(lastClosed, 1663, 264, false).dockedOverview);
+  assert.equal(setOverview(lastClosed, false).mode, "inherit");
+  assert.equal(collapse(empty), empty);
 });
 test("narrow: the overview floats and only the expanded workbench gets a drawer", () => {
   assert.ok(narrow(empty).allowPopover && !narrow(empty).drawer);

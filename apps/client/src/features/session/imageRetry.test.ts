@@ -136,3 +136,82 @@ test("sameImageRequestIdentity distinguishes live.revision and filePath changes"
   );
   assert.equal(sameImageRequestIdentity(request, { ...request, filePath: "other.png" }), false);
 });
+
+test("a zero grant budget disables reuse", () => {
+  const cache = createImageGrantCache(0);
+  cache.set({ ...granted, expiresAt: 60_000, url: "http://127.0.0.1:4300/a" });
+  assert.equal(cache.size(), 0);
+});
+
+test("grant hits refresh recency and pruning keeps the original expiry", () => {
+  const cache = createImageGrantCache(2);
+  let validA = true;
+  const grantA = { ...request, asset: "env/a", valid: () => validA, expiresAt: 60_000, url: "http://127.0.0.1:4300/a" };
+  const grantB = { ...request, asset: "env/b", valid: () => true, expiresAt: 20_000, url: "http://127.0.0.1:4300/b" };
+  const grantC = { ...request, asset: "env/c", valid: () => true, expiresAt: 80_000, url: "http://127.0.0.1:4300/c" };
+
+  cache.set(grantA);
+  cache.set(grantB);
+  assert.equal(cache.size(), 2);
+
+  // Hitting grantA refreshes its recency, so inserting grantC evicts grantB instead of grantA.
+  assert.equal(cache.get({ ...request, asset: "env/a" }, () => null, 10_000)?.url, grantA.url);
+  cache.set(grantC);
+  assert.equal(
+    cache.get({ ...request, asset: "env/b" }, () => null, 10_000),
+    null,
+  );
+  assert.equal(cache.get({ ...request, asset: "env/a" }, () => null, 10_000)?.url, grantA.url);
+  assert.equal(cache.get({ ...request, asset: "env/c" }, () => null, 10_000)?.url, grantC.url);
+
+  // Prune drops only expired or device-invalidated entries and leaves valid grants untouched without extending expiry.
+  validA = false;
+  assert.equal(cache.prune(10_000), 1);
+  assert.equal(cache.size(), 1);
+  assert.equal(cache.get({ ...request, asset: "env/c" }, () => null, 74_999)?.expiresAt, 80_000);
+  // Still expires strictly at margin / expiry boundary.
+  assert.equal(
+    cache.get({ ...request, asset: "env/c" }, () => null, 75_000),
+    null,
+  );
+  assert.equal(cache.prune(80_000), 1);
+  assert.equal(cache.size(), 0);
+});
+
+test("repeated prune across 0-60s every 5s preserves valid grants so remounts only miss at t=0s and t=55s", () => {
+  const cache = createImageGrantCache();
+  const imgReq: ImageRequest = { ...request, asset: "env/img", attempt: 0 };
+  const expiredReq: ImageRequest = { ...request, asset: "env/expiring", attempt: 1 };
+  cache.set({
+    ...expiredReq,
+    valid: () => true,
+    expiresAt: 60_000,
+    url: "http://127.0.0.1:4300/expiring",
+  });
+
+  const missTimes: number[] = [];
+  let seq = 0;
+
+  for (let t = 0; t <= 60_000; t += 5_000) {
+    cache.prune(t);
+    const hit = cache.get(imgReq, () => null, t);
+    if (!hit) {
+      missTimes.push(t);
+      cache.set({
+        ...imgReq,
+        valid: () => true,
+        expiresAt: t + 60_000,
+        url: `http://127.0.0.1:4300/img-${++seq}`,
+      });
+    }
+  }
+
+  assert.deepEqual(missTimes, [0, 55_000]);
+  // At t=60_000 the older grant is expired and pruned; the refreshed t=55_000 grant remains reusable at t=65_000.
+  assert.equal(
+    cache.get(expiredReq, () => null, 60_000),
+    null,
+  );
+  assert.equal(cache.prune(65_000), 0);
+  assert.equal(cache.get(imgReq, () => null, 65_000)?.url, "http://127.0.0.1:4300/img-2");
+});

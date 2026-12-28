@@ -1,6 +1,6 @@
 // Conversation actions: each is a command or request to the Host; failures show the Host's message.
 import { randomUUID } from "crypto";
-import { signal, untracked } from "nsh";
+import { Clipboard, signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import type {
   ResourceRef,
@@ -35,6 +35,7 @@ import {
   restoreQueueBatchesWithConflictIsolation,
   uiSubmittedActionKey,
   validateUiActionMessageText,
+  withdrawQueueEntries,
 } from "../../stores/uiActions.ts";
 import { openFrozenRestore } from "./rewindActions.ts";
 import { canCreate, failureMessage } from "../worktrees/access.ts";
@@ -42,12 +43,17 @@ import { acceptsFirstDraft, blockLabels, type createWorktreeIntent, isolatedBind
 import { openThread } from "../../stores/ui.ts";
 import { t, tp } from "../../platform/i18n.ts";
 
-async function run(command: ClientCommand, failure: string): Promise<boolean> {
+async function run(
+  command: ClientCommand,
+  failure: string,
+  onRefused?: (reason: string | null) => void,
+): Promise<boolean> {
   const current = deviceCache.capture();
   try {
     await connection.dispatch(command);
     return true;
   } catch (error) {
+    if (error instanceof RequestError && error.code === "command_rejected") onRefused?.(error.reason);
     if (
       current() &&
       error instanceof RequestError &&
@@ -209,6 +215,17 @@ registerManagedCache({
 export function isUiActionPending(threadId: string, ref: UiSubmittedActionRef): boolean {
   pendingUiActionsVersion();
   return pendingUiActions.has(threadId, uiSubmittedActionKey(ref));
+}
+
+/** Reactive list of in-flight submit `actionId`s belonging to one UI block. */
+export function listPendingUiActionIds(
+  threadId: string,
+  sourceItemId: string,
+  source: UiSubmittedActionRef["source"],
+  blockIndex: number,
+): readonly string[] {
+  pendingUiActionsVersion();
+  return pendingUiActions.listIdsForBlock(threadId, sourceItemId, source, blockIndex);
 }
 
 /**
@@ -555,6 +572,50 @@ export const resumeQueue = (threadId: string, plan: ResumeQueuePlan = resumeQueu
     },
     t("session.resumeFailed"),
   );
+
+/** A withdrawn legacy message may only exist in this undo operation. Keep it available until the user decides. */
+async function offerWithdrawnText(message: string, texts: readonly string[], current: () => boolean): Promise<void> {
+  const description = tp("session.undoLegacyText.one", "session.undoLegacyText.other", texts.length);
+  let title = message;
+  while (current()) {
+    const { action } = await AlertDialog.show({
+      title,
+      description,
+      actions: [
+        { id: "copy", label: t("session.copyWithdrawnText") },
+        { id: "close", label: t("common.close"), role: "cancel" },
+      ],
+      closeOnEscape: true,
+    });
+    if (action !== "copy" || !current()) return;
+    const result = await Clipboard.writeText(texts.join("\n\n")).catch(() => "failed");
+    if (result !== "failed") return;
+    title = t("message.copyFailed");
+  }
+}
+
+/** Single withdraw and bulk clear share the same receipt and device boundary. */
+export async function withdrawQueued(entries: readonly QueueEntry[]): Promise<QueueEntry[]> {
+  const current = deviceCache.capture();
+  const { removed, uncertainTexts } = await withdrawQueueEntries(entries, current, async (entry, requireReceipt) => {
+    const command = { type: "queue.remove", threadId: entry.threadId, messageId: entry.id } as const;
+    const failure = t("session.deleteFailed");
+    let refused: string | null = null;
+    const onRefused = (reason: string | null) => {
+      refused = reason;
+    };
+    if (requireReceipt) {
+      const outcome = await runSurely(command, failure, newId(), onRefused);
+      return outcome === "refused" ? { refused } : outcome;
+    }
+    return (await run(command, failure, onRefused)) ? "done" : { refused };
+  });
+  if (current() && uncertainTexts.length) {
+    await offerWithdrawnText(t("session.withdrawUnconfirmed"), uncertainTexts, current);
+  }
+  return current() ? removed : [];
+}
+
 /**
  * Undoes withdrawing or clearing queued messages: back where they were, held ones held (`queue.restore`). An undo
  * too large for one command goes after the others instead, so that its commands cannot decide apart.
@@ -580,7 +641,25 @@ export async function restoreQueued(
     },
     getConflictReason: (error) => (error instanceof RequestError ? error.reason : null),
   });
-  if (result.status === "aborted") return;
+  if (result.status === "aborted" || !current()) return;
+  if (result.recoverableLegacyTexts.length || result.skippedConflictCount > 0) {
+    const message =
+      result.status === "failed"
+        ? t("session.undoUnconfirmed")
+        : result.restoredCount > 0
+          ? tp(
+              "session.undoPartialSkippedUiActions.one",
+              "session.undoPartialSkippedUiActions.other",
+              result.skippedConflictCount,
+            )
+          : tp("session.undoSkippedUiActions.one", "session.undoSkippedUiActions.other", result.skippedConflictCount);
+    if (result.recoverableLegacyTexts.length) {
+      await offerWithdrawnText(message, result.recoverableLegacyTexts, current);
+      if (!current()) return;
+    } else if (result.status === "completed") {
+      showToast(message);
+    }
+  }
   if (result.status === "failed") {
     // What did not come back can still, placed as decided (what did is left as it is).
     const rest = new Set(result.remainingIds);
@@ -589,22 +668,10 @@ export async function restoreQueued(
       tone: "error",
       action: { label: t("common.retry"), run: () => void restoreQueued(threadId, left, result.retryAtEnd) },
     });
-    return;
-  }
-  if (result.skippedConflictCount > 0) {
-    showToast(
-      result.restoredCount > 0
-        ? tp(
-            "session.undoPartialSkippedUiActions.one",
-            "session.undoPartialSkippedUiActions.other",
-            result.skippedConflictCount,
-          )
-        : tp("session.undoSkippedUiActions.one", "session.undoSkippedUiActions.other", result.skippedConflictCount),
-    );
   }
 }
 
-/** Takes a queued message off the queue to edit it: whether it left matters, or the message could be lost. */
+/** Keep the same removal command ID across retries when editing or withdrawing a legacy message. */
 export const takeQueued = (threadId: string, messageId: string) =>
   runSurely({ type: "queue.remove", threadId, messageId }, t("session.deleteFailed"));
 

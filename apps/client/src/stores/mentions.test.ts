@@ -141,12 +141,11 @@ test("a sent message's Markdown: picked conversations go, models and commands st
     messageMarkdown("@「P」[suco-thread:t1] and [suco-thread:t2] @L{suco-model:codex/x}", ["t1"]),
     "@「P」 and [suco-thread:t2] @L{suco-model:codex/x}",
   );
-  assert.deepEqual(messageExtensions(new Set()), [
-    {
-      name: "model",
-      pattern: "@([^@\\n{]*?)\\{suco-model(?:-reply|-delegate)?:([a-z0-9][a-z0-9_-]*)/([^}\\s]+)\\}",
-    },
-  ]);
+  const [model] = messageExtensions(new Set());
+  assert.equal(model?.name, "model");
+  for (const marker of ["{suco-model:codex/x}", "{suco-model-reply;effort=high:codex/x}"]) {
+    assert.deepEqual(new RegExp(model!.pattern).exec("@L" + marker)?.slice(1), ["L", "codex", "x"]);
+  }
   const command = messageExtensions(new Set(["/review", "$deploy", "/a.b"]))[1]!;
   assert.equal(command.pattern, "(^|[\\s，。、：；！？（“‘(\\[])((?:/review|\\$deploy|/a\\.b)[\\p{L}\\p{N}_:./-]*)");
 });
@@ -684,7 +683,7 @@ test("UserMessage inline image/file chips keep skill hydration, image sentinel r
     if (revertedImg?.type === "custom") {
       assert.equal(revertedImg.text, "$deploy");
       assert.equal(revertedImg.attributes?.path, "$deploy.png");
-      assert.equal(revertedImg.attributes?.category, "media");
+      assert.equal(revertedImg.attributes?.media, "1");
     }
   }
 
@@ -699,5 +698,25 @@ test("UserMessage inline image/file chips keep skill hydration, image sentinel r
     { kind: "text", text: "看 应用 和 报告 用 $deploy 给 " },
     { kind: "model", provider: "codex", model: "o3", label: "Codex o3" },
     { kind: "text", text: " $deploy" },
+  ]);
+});
+
+test("a copied @ keeps both its role and effort without exposing metadata in plain text", () => {
+  const segments = messageSegments(
+    "@Claude Sonnet 5.5" + modelMention("claude", "sonnet", "delegate", "high"),
+    [],
+    NONE,
+  );
+  const copy = copyContent(segments, (m) => "@" + m.label)!;
+  assert.equal(copy.text, "@Claude Sonnet 5.5");
+  assert.deepEqual(pastedSegments(copy.text, copy.html, resolve), [
+    {
+      kind: "model",
+      provider: "claude",
+      model: "sonnet",
+      label: "Claude Sonnet 5.5",
+      mode: "delegate",
+      effort: "high",
+    },
   ]);
 });

@@ -1,16 +1,19 @@
-// Request episode work row and chronological delegation wave row (Scheme 2 + bounded scroll):
-// - While working (`live: true`): provider-agnostic header switching cleanly between `ThinkingOrb` (thinking/waiting)
-//   and semantic action icons (reading, searching, web, researching, editing, running commands…), with a non-interactive
-//   1-3 line live action tail beneath when collapsed. Clicking the header expands the bounded 1-level flat timeline.
+// Request episode work row and chronological delegation wave row:
+// - While working (`live: true`): single 28px (`h-7`) expandable header combining continuous-phase shimmer with
+//   localized transitions (same-action target swap ~220ms, action swap + icon fade ~220ms, repeated command count
+//   digit roll ~180ms). Clicking the header expands the bounded 1-level flat timeline.
 // - Once settled (`live: false`): `用时 <时长>` header (falling back to a short summary when duration is
-//   unavailable), expandable to the same borderless bounded 1-level timeline.
+//   unavailable), expandable to the same borderless bounded 1-level timeline (with merged generic command groups).
 // - Delegation waves render as their own chronological timeline rows (`DelegationsRow` / `CompactAgentRow`) at the
 //   exact point they were dispatched, so work always appends downward without inserting above earlier steps.
 import { uiText } from "../../platform/fonts.ts";
 import { contentVisible } from "../../platform/visibility.ts";
 import {
+  Animated,
+  AnimatedValue,
   cleanup,
   computed,
+  Easing,
   effect,
   type JSX,
   reduceMotion,
@@ -31,16 +34,16 @@ import {
   type Task,
   type Turn,
   type TurnChecklist,
-  UI_BLOCK_FENCE_LANGUAGE,
 } from "@suco/protocol/client";
 import {
   PressSurface,
   Chevron,
+  ContinuousShimmer,
   Icon,
   IconButton,
+  isAppForeground,
   ProviderIcon,
   RADIUS,
-  ShimmerText,
   Tag,
   ThinkingOrb,
   TooltipText,
@@ -63,7 +66,14 @@ import {
   formatElapsed,
   nextEpisodeFollowState,
 } from "../../stores/episodes.ts";
-import { type LiveActivityEntry, type LiveEpisodeActivity, liveActivityEntryIcon } from "../../stores/liveActivity.ts";
+import {
+  classifyLiveHeadlineTransition,
+  type LiveEpisodeActivity,
+  type LiveHeadlineDisplay,
+  type LiveHeadlineSnapshot,
+} from "../../stores/liveActivity.ts";
+import { commandGroupLabel, displayCommand, plainHeadlineDisplay } from "../../stores/toolDisplay.ts";
+import { episodeCanExpand } from "../../stores/rowSpecs.ts";
 import { orchestration } from "../../stores/host.ts";
 import { visibleConversation } from "../../stores/workbenchState.ts";
 import { modelLabelOf, taskModel } from "../../stores/modelNames.ts";
@@ -73,19 +83,25 @@ import { TaskSpeed, TASK_STATUS } from "./DelegationBlock.tsx";
 import {
   isEpisodeDelegationsExpanded,
   isEpisodeExpanded,
+  isToggled,
   setEpisodeDelegationsOpen,
   setEpisodeOpen,
+  setToggled,
 } from "./expanded.ts";
 import { MessageImages } from "./Images.tsx";
-import { cachedDocumentExtensionCount, Markdown } from "../markdown/index.ts";
-import { openResolvedFile } from "../workbench/openFile.ts";
-import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
-import { EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
+import { Markdown } from "../markdown/index.ts";
+import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
+import { CompactionRow, EPISODE_STEP, Reasoning, ToolCallRow, WakeNotice } from "./Message.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 import { RequestCard } from "./RequestCard.tsx";
 import { OUTCOME } from "./ToolGroup.tsx";
 import { ChecklistSnapshotCard } from "./dock/ChecklistSnapshotCard.tsx";
 import { t, tp } from "../../platform/i18n.ts";
+
+const LIVE_ACTION_TRANSITION_MS = 220;
+const LIVE_COUNT_TRANSITION_MS = 180;
+const LIVE_ROLL_DISTANCE = 10;
+const LIVE_TRANSITION_EASING = Easing.bezier(0.23, 1, 0.32, 1);
 
 /** Explicit inner step target to reveal inside an expanded episode scroll container. */
 export interface EpisodeRevealTarget {
@@ -95,8 +111,9 @@ export interface EpisodeRevealTarget {
 
 /**
  * Collapsible work section of a live or settled request episode.
- * Single-level steps indented to the live headline, without a vertical guide; header stays a fixed `h-7` across all live/settled
- * transitions with zero unmount/remount, and respects manual expansion (never auto-expanded by `⌘F`).
+ * Default collapsed live view is a single 28px (`h-7`) header with continuous shimmer and localized transitions;
+ * header stays a fixed `h-7` across all live/settled transitions with zero unmount/remount, and respects manual
+ * expansion (never auto-expanded by `⌘F`).
  */
 export function EpisodeRow(props: {
   threadId: string;
@@ -115,16 +132,25 @@ export function EpisodeRow(props: {
   searchQuery?: string | null;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
+  const visible = contentVisible();
   const checklists = () => props.checklists ?? [];
-  const canExpand = () => props.steps.length > 0 || checklists().length > 0;
+  const canExpand = () =>
+    episodeCanExpand({
+      live: props.live,
+      liveActivity: props.liveActivity,
+      steps: props.steps,
+      checklists: props.checklists,
+    });
   const open = () => canExpand() && isEpisodeExpanded(props.episodeId, props.innerKeys);
   const liveActivity = () => (props.live ? props.liveActivity : undefined);
-  const headline = () => liveActivity()?.headline ?? props.summary;
+  const display = computed<LiveHeadlineDisplay>(
+    () => liveActivity()?.display ?? plainHeadlineDisplay("summary", props.summary),
+  );
+  const headline = () => display().text;
   const actionIcon = () => {
     const act = liveActivity();
     return act && act.mode === "working" ? act.icon : null;
   };
-  const liveTail = () => liveActivity()?.tail ?? [];
   const outcomes = () => [
     ...props.outcomes.map((o) => ({ text: OUTCOME[o.status].label(o.n), tone: OUTCOME[o.status].tone })),
     ...((props.checklistFailed ?? 0) > 0
@@ -137,6 +163,168 @@ export function EpisodeRow(props: {
       : []),
   ];
 
+  // Local live header transition state (reset immediately on cell recycling across `episodeId`, reduced motion,
+  // offscreen/background state, or settling; never replays per streaming token on the same `sourceId`).
+  const activeTransition = signal<{ kind: "action" | "target" | "count"; outgoing: string } | null>(null);
+  const transitionKind = computed(() => activeTransition()?.kind ?? "none");
+  const progress = new AnimatedValue(1);
+  const iconOpacity = new AnimatedValue(1);
+  const enterY = progress.interpolate({ inputRange: [0, 1], outputRange: [LIVE_ROLL_DISTANCE, 0] });
+  const exitY = progress.interpolate({ inputRange: [0, 1], outputRange: [0, -LIVE_ROLL_DISTANCE] });
+  const exitOpacity = progress.interpolate({ inputRange: [0, 1], outputRange: [1, 0] });
+
+  let prevSnapshot: LiveHeadlineSnapshot | null = null;
+  let runningAnim: { stop(): void } | null = null;
+  let animGeneration = 0;
+
+  const stopTransition = () => {
+    animGeneration++;
+    runningAnim?.stop();
+    runningAnim = null;
+    progress.set(1);
+    iconOpacity.set(1);
+    if (untracked(activeTransition) !== null) activeTransition.set(null);
+  };
+
+  cleanup(() => {
+    animGeneration++;
+    runningAnim?.stop();
+    runningAnim = null;
+  });
+
+  effect(() => {
+    const act = liveActivity();
+    const next: LiveHeadlineSnapshot = {
+      episodeId: props.episodeId,
+      live: props.live,
+      sourceId: act?.sourceId ?? null,
+      icon: act && act.mode === "working" ? act.icon : null,
+      display: display(),
+    };
+    const canAnimate = props.spinning && !reduceMotion() && visible() && isAppForeground();
+    const prev = prevSnapshot;
+    prevSnapshot = next;
+
+    const transition = classifyLiveHeadlineTransition(prev, next);
+    if (transition.kind === "none" || !canAnimate || prev === null) {
+      if (!canAnimate || prev === null || prev.episodeId !== next.episodeId || !prev.live || !next.live) {
+        stopTransition();
+      }
+      return;
+    }
+
+    const outgoing =
+      transition.kind === "count" && prev.display.kind === "count"
+        ? prev.display.countText
+        : transition.kind === "target" && prev.display.kind === "target"
+          ? prev.display.target
+          : prev.display.text;
+
+    const gen = ++animGeneration;
+    runningAnim?.stop();
+    activeTransition.set({ kind: transition.kind, outgoing });
+    progress.set(0);
+    iconOpacity.set(transition.iconChanged ? 0 : 1);
+
+    const duration = transition.kind === "count" ? LIVE_COUNT_TRANSITION_MS : LIVE_ACTION_TRANSITION_MS;
+    const anim = transition.iconChanged
+      ? Animated.parallel([
+          Animated.timing(progress, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING }),
+          Animated.timing(iconOpacity, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING }),
+        ])
+      : Animated.timing(progress, { toValue: 1, duration, easing: LIVE_TRANSITION_EASING });
+
+    runningAnim = anim;
+    void anim.start().then(() => {
+      if (animGeneration !== gen) return;
+      runningAnim = null;
+      activeTransition.set(null);
+    });
+  });
+
+  const renderHeadline = (textClass: () => string) => (
+    <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
+      {(() => {
+        const kind = transitionKind();
+        if (kind === "count") {
+          const countPart = () => {
+            const d = display();
+            return d.kind === "count" ? d : null;
+          };
+          return (
+            <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
+              <If when={countPart()?.before}>
+                {(before) => <Text class={`shrink-0 ${textClass()}`}>{before()}</Text>}
+              </If>
+              <View class="h-5 shrink-0 justify-center overflow-hidden">
+                <Text
+                  class={`tabular-nums ${textClass()}`}
+                  style={{ opacity: progress, transform: [{ translateY: enterY }] }}
+                >
+                  {countPart()?.countText ?? display().text}
+                </Text>
+                <View
+                  class="absolute inset-0 justify-center overflow-hidden"
+                  style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
+                >
+                  <Text class={`tabular-nums ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
+                </View>
+              </View>
+              <If when={countPart()?.after}>{(after) => <Text class={`shrink-0 ${textClass()}`}>{after()}</Text>}</If>
+            </View>
+          );
+        }
+        if (kind === "target") {
+          const targetPart = () => {
+            const d = display();
+            return d.kind === "target" ? d : null;
+          };
+          return (
+            <View class="h-5 min-w-0 shrink flex-row items-center overflow-hidden">
+              <If when={targetPart()?.before}>
+                {(before) => <Text class={`shrink-0 ${textClass()}`}>{before()}</Text>}
+              </If>
+              <View class="h-5 min-w-0 shrink justify-center overflow-hidden">
+                <Text
+                  class={`line-clamp-1 ${textClass()}`}
+                  style={{ opacity: progress, transform: [{ translateY: enterY }] }}
+                >
+                  {targetPart()?.target ?? display().text}
+                </Text>
+                <View
+                  class="absolute inset-0 justify-center overflow-hidden"
+                  style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
+                >
+                  <Text class={`line-clamp-1 ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
+                </View>
+              </View>
+              <If when={targetPart()?.after}>{(after) => <Text class={`shrink-0 ${textClass()}`}>{after()}</Text>}</If>
+            </View>
+          );
+        }
+        if (kind === "action") {
+          return (
+            <View class="h-5 min-w-0 shrink justify-center overflow-hidden">
+              <Text
+                class={`line-clamp-1 ${textClass()}`}
+                style={{ opacity: progress, transform: [{ translateY: enterY }] }}
+              >
+                {display().text}
+              </Text>
+              <View
+                class="absolute inset-0 justify-center overflow-hidden"
+                style={{ pointerEvents: "none", opacity: exitOpacity, transform: [{ translateY: exitY }] }}
+              >
+                <Text class={`line-clamp-1 ${textClass()}`}>{activeTransition()?.outgoing ?? ""}</Text>
+              </View>
+            </View>
+          );
+        }
+        return <Text class={`line-clamp-1 ${textClass()}`}>{display().text}</Text>;
+      })()}
+    </View>
+  );
+
   return (
     <View class="gap-1.5">
       <BaseButton
@@ -148,61 +336,52 @@ export function EpisodeRow(props: {
         }}
         class={`group h-7 max-w-full flex-row items-center gap-2 self-start ${canExpand() ? "cursor-pointer" : ""}`}
       >
-        <If
-          when={actionIcon()}
-          else={
-            <If when={props.spinning}>
-              <ThinkingOrb size={16} />
-            </If>
-          }
-        >
-          {(icon) => <Icon name={icon()} size={16} class={props.spinning ? "text-muted-foreground" : "text-faint"} />}
-        </If>
-        <If
-          when={props.spinning && !reduceMotion()}
-          else={
-            <Text
-              class={`line-clamp-1 min-w-0 shrink ${uiText("sm", 400, 20)} tabular-nums text-faint ${
-                canExpand() ? "group-hover:text-foreground" : ""
-              }`}
+        <If when={actionIcon() !== null || props.spinning}>
+          <View class="w-4 shrink-0 items-center justify-center" style={{ opacity: iconOpacity }}>
+            <If
+              when={actionIcon()}
+              else={
+                <If when={props.spinning}>
+                  <ThinkingOrb size={16} />
+                </If>
+              }
             >
-              {headline()}
-            </Text>
-          }
-        >
-          <View class="min-w-0 shrink flex-row">
-            <ShimmerText
-              text={headline()}
-              class={`${uiText("sm", 400, 20)} text-faint ${canExpand() ? "group-hover:text-foreground" : ""}`}
-              lightClass={`${uiText("sm", 400, 20)} text-foreground`}
-            />
+              {(icon) => (
+                <Icon name={icon()} size={16} class={props.spinning ? "text-muted-foreground" : "text-faint"} />
+              )}
+            </If>
           </View>
         </If>
+        <ContinuousShimmer
+          active={props.spinning}
+          baseClass={`${uiText("sm", 400, 20)} tabular-nums text-faint ${
+            canExpand() ? "group-hover:text-foreground" : ""
+          }`}
+          lightClass={`${uiText("sm", 400, 20)} tabular-nums text-foreground`}
+          render={renderHeadline}
+        />
         <Each of={outcomes()}>{(o) => <Text class={`shrink-0 ${uiText("xs")} ${o().tone}`}>{o().text}</Text>}</Each>
         <If when={canExpand()}>
           <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
         </If>
       </BaseButton>
-      {/* One shared inset for the preview and timeline, outside the scroll viewport's hover padding. */}
-      <If when={open() || (props.live && liveTail().length > 0)}>
+      <If when={open()}>
         <View class="pl-6">
-          <If when={open()} else={<LiveActivityTail entries={liveTail()} />}>
-            {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
-            across episodes, while preserving continuity as the same episode streams and settles. */}
-            <Each of={[props.episodeId]} key={(id) => id}>
-              {() => (
-                <EpisodeBodyScroll
-                  threadId={props.threadId}
-                  live={props.live}
-                  checklists={checklists()}
-                  steps={props.steps}
-                  revealTarget={props.revealTarget ?? null}
-                  searchQuery={props.searchQuery}
-                  renderSwitch={props.renderSwitch}
-                />
-              )}
-            </Each>
-          </If>
+          {/* Key-isolate the native `<Scroll>` by `episodeId` so virtual `<List>` cell recycling never leaks scroll offset
+          across episodes, while preserving continuity as the same episode streams and settles. */}
+          <Each of={[props.episodeId]} key={(id) => id}>
+            {() => (
+              <EpisodeBodyScroll
+                threadId={props.threadId}
+                live={props.live}
+                checklists={checklists()}
+                steps={props.steps}
+                revealTarget={props.revealTarget ?? null}
+                searchQuery={props.searchQuery}
+                renderSwitch={props.renderSwitch}
+              />
+            )}
+          </Each>
         </View>
       </If>
       {/* Screenshots produced by tools stay visible even while the episode work fold is collapsed. */}
@@ -277,30 +456,87 @@ export function DelegationsRow(props: {
   );
 }
 
-function LiveActivityTail(props: { entries: readonly LiveActivityEntry[] }) {
+/** Merged row of consecutive successful generic shell commands: expands directly to every command and its output. */
+function CommandGroupRow(props: {
+  threadId: string;
+  groupKey: string;
+  items: readonly Extract<EpisodeStep, { kind: "tool" }>[];
+  registerRevealEl?: (key: string, node: ViewRef) => void;
+  unregisterRevealEl?: (key: string, node: ViewRef) => void;
+}) {
+  const open = () => isToggled(props.groupKey);
+  const label = () => commandGroupLabel(props.items.length);
+  const groupKey = untracked(() => props.groupKey);
+  let headerEl: ViewRef | undefined;
+  cleanup(() => {
+    if (headerEl !== undefined) props.unregisterRevealEl?.(groupKey, headerEl);
+  });
   return (
-    <View class="gap-0.5">
-      {/* Position-keyed slots (`key="index"`) update text/icons in place across the 3-line sliding window without
-          destroying/recreating native views or toggling compositing opacity layers on every step. */}
-      <Each of={props.entries} key="index">
-        {(entry) => {
-          const iconName = () => liveActivityEntryIcon(entry());
-          const tone = () => {
-            const s = entry().status;
-            if (s === "running") return "text-muted-foreground";
-            if (s === "failed") return "text-destructive/80";
-            return "text-faint";
-          };
-          return (
-            <View class={`h-5 flex-row items-center ${EPISODE_STEP.gap}`}>
-              <View class={`${EPISODE_STEP.slot} shrink-0 items-center justify-center`}>
-                <Icon name={iconName()} size={EPISODE_STEP.icon} class={tone()} />
-              </View>
-              <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13, 400, 18)} ${tone()}`}>{entry().label}</Text>
-            </View>
-          );
+    <View class="gap-1">
+      <View
+        ref={(node) => {
+          headerEl = node;
+          props.registerRevealEl?.(groupKey, node);
         }}
-      </Each>
+      >
+        <BaseButton
+          accessibilityLabel={t("message.toolCallA11y", { summary: label() })}
+          expanded={open()}
+          onPress={() => setToggled(props.groupKey, !open(), props.threadId)}
+          class={`group -mx-1.5 cursor-pointer flex-row items-center ${EPISODE_STEP.gap} ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
+        >
+          <View class={`${EPISODE_STEP.slot} shrink-0 items-center justify-center`}>
+            <Icon name="terminal" size={EPISODE_STEP.icon} class="text-faint" />
+          </View>
+          <Text
+            class={`line-clamp-1 min-w-0 shrink ${uiText(13)} tabular-nums text-muted-foreground group-hover:text-foreground`}
+          >
+            {label()}
+          </Text>
+          <Chevron open={open()} size={12} tint="text-faint group-hover:text-foreground" class="shrink-0" />
+        </BaseButton>
+      </View>
+      <If when={open()}>
+        <View class={`${EPISODE_STEP.detail} gap-2 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
+          <Each of={props.items} key={(entry) => entry.key}>
+            {(entry, index) => {
+              const entryKey = untracked(() => entry().key);
+              let entryEl: ViewRef | undefined;
+              cleanup(() => {
+                if (entryEl !== undefined) props.unregisterRevealEl?.(entryKey, entryEl);
+              });
+              const rawCommand = () => {
+                const tool = entry().item.tool;
+                if (tool.kind !== "command") return null;
+                const cmd = displayCommand(tool);
+                return cmd !== "" ? cmd : null;
+              };
+              const output = () => entry().liveOutput ?? entry().item.output;
+              return (
+                <View
+                  ref={(node) => {
+                    entryEl = node;
+                    props.registerRevealEl?.(entryKey, node);
+                  }}
+                  class={`gap-1 ${index() > 0 ? "border-t border-border pt-2" : ""}`}
+                >
+                  <If when={rawCommand()}>
+                    {(cmd) => (
+                      <Text class="font-mono text-xs leading-[18px] text-foreground">
+                        <Text class="text-faint">{"$ "}</Text>
+                        {cmd()}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={output()}>
+                    {(text) => <Text class="font-mono text-xs leading-[18px] text-muted-foreground">{text()}</Text>}
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
     </View>
   );
 }
@@ -317,6 +553,7 @@ function EpisodeBodyScroll(props: {
   let follow: EpisodeFollowState = { pinned: untracked(() => props.live), lastOffsetY: 0 };
   let checklistEl: ViewRef | undefined;
   const stepEls = new Map<string, ViewRef>();
+  const followEls = new Map<string, ViewRef>();
   let pendingReveal: EpisodeRevealTarget | null = null;
   let revealedSeq = -1;
   let pendingFollowKey: string | null = null;
@@ -335,8 +572,17 @@ function EpisodeBodyScroll(props: {
     node.reveal({ vertical: "center", animated: false });
   };
 
+  const registerRevealEl = (key: string, node: ViewRef) => {
+    stepEls.set(key, node);
+    if (pendingReveal?.key === key) tryReveal(pendingReveal);
+  };
+
+  const unregisterRevealEl = (key: string, node: ViewRef) => {
+    if (stepEls.get(key) === node) stepEls.delete(key);
+  };
+
   const tryFollow = (stepKey: string) => {
-    const node = stepEls.get(stepKey);
+    const node = followEls.get(stepKey) ?? stepEls.get(stepKey);
     if (!node) {
       pendingFollowKey = stepKey;
       return;
@@ -406,17 +652,21 @@ function EpisodeBodyScroll(props: {
       <Each of={props.steps} key={(step) => step.key}>
         {(step) => {
           const stepKey = untracked(() => step().key);
+          const isCommandGroup = untracked(() => step().kind === "command_group");
           let el: ViewRef | undefined;
           cleanup(() => {
-            if (el !== undefined && stepEls.get(stepKey) === el) stepEls.delete(stepKey);
+            if (el !== undefined) {
+              if (followEls.get(stepKey) === el) followEls.delete(stepKey);
+              if (!isCommandGroup) unregisterRevealEl(stepKey, el);
+            }
           });
           return (
             <View
               ref={(node) => {
                 el = node;
-                stepEls.set(stepKey, node);
-                if (pendingReveal?.key === stepKey) tryReveal(pendingReveal);
-                else if (pendingFollowKey === stepKey && untracked(() => props.live) && follow.pinned) {
+                followEls.set(stepKey, node);
+                if (!isCommandGroup) registerRevealEl(stepKey, node);
+                if (pendingFollowKey === stepKey && untracked(() => props.live) && follow.pinned) {
                   tryFollow(stepKey);
                 }
               }}
@@ -426,6 +676,8 @@ function EpisodeBodyScroll(props: {
                 step={step()}
                 searchQuery={props.searchQuery}
                 searchActive={props.revealTarget?.key === step().key}
+                registerRevealEl={registerRevealEl}
+                unregisterRevealEl={unregisterRevealEl}
                 renderSwitch={props.renderSwitch}
               />
             </View>
@@ -441,6 +693,8 @@ function EpisodeStepView(props: {
   step: EpisodeStep;
   searchQuery?: string | null;
   searchActive?: boolean;
+  registerRevealEl?: (key: string, node: ViewRef) => void;
+  unregisterRevealEl?: (key: string, node: ViewRef) => void;
   renderSwitch: (turn: Turn, from: ModelSelection | null, otherConversation: boolean) => JSX.Element;
 }) {
   const asStep = <K extends EpisodeStep["kind"]>(kind: K) =>
@@ -467,7 +721,7 @@ function EpisodeStepView(props: {
                 text={s().item.text}
                 threadId={s().item.threadId}
                 owner={s().item.id}
-                precompiledUi={s().item.precompiledUi}
+                recordedOnly={s().item.partialSnapshot === true}
                 uiActionPort={actionPort()}
                 searchQuery={props.searchQuery}
                 searchActive={props.searchActive}
@@ -482,19 +736,8 @@ function EpisodeStepView(props: {
                   <AssistantContentBlocks
                     threadId={s().item.threadId}
                     owner={s().item.id}
+                    sourceText={s().item.text}
                     blocks={blocks()}
-                    precompiledUi={s().item.precompiledUi}
-                    fencedUiCount={cachedDocumentExtensionCount(s().item.text, UI_BLOCK_FENCE_LANGUAGE)}
-                    actionPort={actionPort()}
-                    onOpenFile={
-                      s().item.threadId.trim() !== ""
-                        ? (path, line) => {
-                            const tid = s().item.threadId.trim();
-                            if (!tid) return;
-                            void openResolvedFile(tid, path, { line });
-                          }
-                        : undefined
-                    }
                   />
                 )}
               </If>
@@ -508,6 +751,18 @@ function EpisodeStepView(props: {
       <If when={asStep("tool")}>
         {(s) => <ToolCallRow compact item={s().item} liveOutput={s().liveOutput} approval={s().approval} />}
       </If>
+      <If when={asStep("command_group")}>
+        {(s) => (
+          <CommandGroupRow
+            threadId={props.threadId}
+            groupKey={s().key}
+            items={s().items}
+            registerRevealEl={props.registerRevealEl}
+            unregisterRevealEl={props.unregisterRevealEl}
+          />
+        )}
+      </If>
+      <If when={asStep("compaction")}>{(s) => <CompactionRow compact item={s().item} />}</If>
       <If when={asStep("request")}>{(s) => <RequestCard record={s().request} />}</If>
       <If when={asStep("wake")}>
         {(s) => (

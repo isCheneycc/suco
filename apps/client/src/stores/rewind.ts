@@ -1,6 +1,15 @@
 // Rollback, "编辑并重发" and fork: what the actions offer and say, apart from the dialogs that ask.
 // Pure (no NSH imports) so node:test can cover it.
-import type { Scope, FrozenRestore, FileUndo, ModelSelection, Thread, Turn, RpcResult } from "@suco/protocol/client";
+import type {
+  Item,
+  Scope,
+  FrozenRestore,
+  FileUndo,
+  ModelSelection,
+  Thread,
+  Turn,
+  RpcResult,
+} from "@suco/protocol/client";
 import { ACTIVE_TURN_STATUSES } from "@suco/protocol/client";
 import { describeError } from "./errors.ts";
 import { tr, trPlural } from "./i18n.ts";
@@ -141,7 +150,11 @@ export function nextTurn(turns: ReadonlyMap<string, Turn>, turn: Turn): Turn | u
 }
 
 /** The model an edited message goes to again: the one it was sent to for its turn alone, when it was. */
-export function resendModel(turn: Turn | undefined): ModelSelection | null {
+export function resendModel(
+  turn: Turn | undefined,
+  message?: Extract<Item, { kind: "user_message" }>,
+): ModelSelection | null {
+  if (message?.oneTurnBase && turn) return turn.model;
   return turn?.guest?.invitedBy === "user" ? turn.guest.model : null;
 }
 

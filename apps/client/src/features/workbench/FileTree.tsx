@@ -22,7 +22,7 @@ import { rowDensity } from "../../stores/ui.ts";
 import { afterTreeSelection, type TreePlacement } from "../../stores/workbenchLayout.ts";
 import { panel, workbench, updateWorkbench } from "../../stores/workbenchState.ts";
 import { changesOf, readFailure } from "../changes/data.ts";
-import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
+import { fileIcon } from "../../stores/filePresentation.ts";
 import { openFileTreeContextMenu } from "./fileMenu.ts";
 import { fileFocus, openFile } from "./openFile.ts";
 
@@ -248,7 +248,7 @@ export function FileTree(props: { thread: Thread; path: string; placement: TreeP
               </View>
               <If when={row().kind === "file" || row().kind === "directory"}>
                 <Icon
-                  name={row().kind === "directory" ? "folder" : FILE_CATEGORY_META[fileCategory(row().path)].icon}
+                  name={row().kind === "directory" ? "folder" : fileIcon(row().path)}
                   size={12}
                   class="text-muted-foreground"
                 />

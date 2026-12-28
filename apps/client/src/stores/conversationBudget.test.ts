@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Item, OrchestrationEvent, RuntimeRequestRecord, ThreadHistory, Turn } from "@suco/protocol";
-import { estimateCompiledUiBlockBytes, precompileAssistantUiBlocks } from "@suco/shared";
 import { ProtectedLruOrder } from "./boundedCache.ts";
 import {
   applyConversationEvent,
@@ -460,137 +459,33 @@ describe("M1 & S2 regression coverage", () => {
     assert.ok(delta > 500_000, `expected deep 8-block zero payload > 500 KiB, got ${delta}`);
   });
 
-  test("Stage 1.2: estimateConversationBytes accounts for transient assistant_message.precompiledUi entries", () => {
-    const uiDoc = {
-      version: 1,
-      title: "Benchmark Table",
-      initialState: { p: 0.8, cores: 8 },
-      computed: { speedup: "1 / ((1 - p) + p / cores)" },
-      root: {
-        type: "table",
-        columns: ["Row", "Metric", "Detail"],
-        rows: Array.from({ length: 40 }, (_, i) => [`Row-${i}`, "{{fixed(speedup, 2)}}x", "x".repeat(60)]),
-      },
-    };
-    const text = `\`\`\`suco-ui\n${JSON.stringify(uiDoc)}\n\`\`\``;
-    const precompiledUi = precompileAssistantUiBlocks(text);
-    assert.equal(precompiledUi.length, 1);
-
-    const baseItem = makeItem("t-1", "t-1-turn-1", 1, text);
-    const baseState: ConversationState = {
-      threadId: "t-1",
-      sequence: 10,
-      turns: new Map([["t-1-turn-1", makeTurn("t-1-turn-1", 1)]]),
-      items: new Map([[baseItem.id, baseItem]]),
-      requests: new Map(),
-      hasMore: false,
-      oldestOrdinal: 1,
-    };
-    const enrichedItem: Item = {
-      ...(baseItem as Extract<Item, { kind: "assistant_message" }>),
-      precompiledUi,
-    };
-    const enrichedState: ConversationState = {
-      ...baseState,
-      items: new Map([[enrichedItem.id, enrichedItem]]),
-    };
-
-    const delta = estimateConversationBytes(enrichedState) - estimateConversationBytes(baseState);
-    assert.ok(delta > 8_000, `expected precompiledUi bytes delta > 8 KB, got ${delta}`);
-  });
-
-  test("Stage 1.2b (S3): precompiledUi billing uses Host estimatedBytes in O(1) across deep ASTs (>32 JS object levels) and penalizes truncated unknown payloads", () => {
-    // Deep AST expression (11 nested `max(...)` calls: AST depth 12 <= 16, each call adds `call` + `args` array = 2 JS levels,
-    // inside a depth-6 UI node tree -> ~37 JS object nesting levels > 32 generic depth cutoff!).
-    let deepExpr = "n + 1";
-    for (let i = 1; i <= 11; i++) {
-      deepExpr = `max(${i}, ${deepExpr})`;
-    }
-    const deepUiDoc = {
-      version: 1,
-      initialState: { n: 5 },
-      computed: {
-        deepScore: deepExpr,
-      },
-      root: {
-        type: "stack",
-        children: [
-          {
-            type: "card",
-            children: [
-              {
-                type: "stack",
-                children: [
-                  {
-                    type: "card",
-                    children: [
-                      {
-                        type: "stack",
-                        children: [
-                          {
-                            type: "text",
-                            content: "Score={{deepScore}}",
-                            visibleWhen: { expr: `${deepExpr} > 0` },
-                          },
-                        ],
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-    };
-    const deepText = `\`\`\`suco-ui\n${JSON.stringify(deepUiDoc)}\n\`\`\`\n\n\`\`\`suco-ui\n{broken\n\`\`\``;
-    const precompiled = precompileAssistantUiBlocks(deepText);
-    assert.equal(precompiled.length, 2);
-    assert.equal(precompiled[0]!.result.ok, true);
-    assert.equal(precompiled[1]!.result.ok, false);
-
-    const baseItem = makeItem("t-1", "t-1-turn-1", 1, deepText);
-    const baseBytes = estimateConversationBytes(makeSingleItemState(baseItem));
-    const enrichedBytes = estimateConversationBytes(
-      makeSingleItemState({
-        ...(baseItem as Extract<Item, { kind: "assistant_message" }>),
-        precompiledUi: precompiled,
-      }),
-    );
-
-    const okEntry = precompiled[0]!;
-    const errEntry = precompiled[1]!;
-    assert.ok(okEntry.result.ok && !errEntry.result.ok);
-    const expectedOk =
-      128 + okEntry.rawHash.length * 2 + okEntry.result.estimatedBytes + okEntry.result.searchText.length * 2;
-    assert.equal(okEntry.result.estimatedBytes, estimateCompiledUiBlockBytes(okEntry.result.doc));
-    const expectedErr =
-      128 +
-      errEntry.rawHash.length * 2 +
-      128 +
-      errEntry.result.reason.length * 2 +
-      errEntry.result.fallbackText.length * 2;
-    assert.equal(enrichedBytes - baseBytes, expectedOk + expectedErr);
-
-    // Invalid/unknown entry exceeding depth 32 triggers conservative depth-truncation penalty bytes.
+  test("estimateConversationBytes penalizes deeply nested unknown structured block payloads (>32 levels)", () => {
     let nestedUnknown: unknown = { leaf: "deep" };
     for (let d = 0; d < 40; d++) nestedUnknown = { next: nestedUnknown };
-    const invalidDeepBytes = estimateConversationBytes(
+    const baseItem = makeItem("t-1", "t-1-turn-1", 1, "Summary");
+    const baseBytes = estimateConversationBytes(makeSingleItemState(baseItem));
+    const deepBlockBytes = estimateConversationBytes(
       makeSingleItemState({
         ...(baseItem as Extract<Item, { kind: "assistant_message" }>),
-        precompiledUi: [
-          {
-            source: "fence",
-            index: 0,
-            rawHash: "f:0:deadbeef",
-            result: { ok: true, bogus: nestedUnknown },
-          },
-        ],
+        blocks: [{ type: "future.block", version: 1, payload: nestedUnknown, fallbackText: "Deep" }],
       }),
     );
     assert.ok(
-      invalidDeepBytes - baseBytes > 2_500,
-      `expected truncated unknown penalty, got ${invalidDeepBytes - baseBytes}`,
+      deepBlockBytes - baseBytes > 2_500,
+      `expected truncated unknown payload penalty, got ${deepBlockBytes - baseBytes}`,
     );
+  });
+
+  test("estimateConversationBytes accounts for transient assistant_message.openUiSearch entries", () => {
+    const baseItem = makeItem("t-1", "t-1-turn-1", 1, '```openui\nroot = Title("Hi")\n```');
+    const baseBytes = estimateConversationBytes(makeSingleItemState(baseItem));
+    const entry = { index: 0, rawHash: "f:10:abcdef0123456789", text: "排班详情".repeat(500) };
+    const withOpenUiSearchBytes = estimateConversationBytes(
+      makeSingleItemState({
+        ...(baseItem as Extract<Item, { kind: "assistant_message" }>),
+        openUiSearch: [entry],
+      }),
+    );
+    assert.equal(withOpenUiSearchBytes - baseBytes, 64 + entry.rawHash.length * 2 + entry.text.length * 2);
   });
 });

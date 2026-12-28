@@ -4,7 +4,7 @@ import { rememberSpeed } from "./SpeedControl.tsx";
 // does nothing. While a turn runs, a message queues behind it (the Host keeps the queue); the queue shows
 // above the box with edit, delete and "send now". Esc stops the turn; a stop the provider does not confirm shows a
 // notice with "force stop". Also includes the `/` `@` menus, history and resources.
-import { cleanup, Clipboard, computed, effect, Scroll, signal, Text, untracked, View } from "nsh";
+import { cleanup, Clipboard, computed, effect, signal, Text, untracked, View } from "nsh";
 import {
   AlertDialog,
   Button as BaseButton,
@@ -13,7 +13,6 @@ import {
   defineExtension,
   first,
   focus as focusAt,
-  Input,
   insertText,
   liftListItem,
   markdown,
@@ -38,6 +37,7 @@ import {
   MESSAGE_SKILLS_MAX,
   type MessageSkillMention,
   modelMention,
+  modelMentionsIn,
   type ModelSelection,
   type PermissionMode,
   type ProviderId,
@@ -68,19 +68,9 @@ import {
 } from "../../stores/sessionLifecycle.ts";
 import { conversationId } from "../../stores/workbench.ts";
 import { workbenchOf } from "../../stores/workbenchState.ts";
-import {
-  Button,
-  Icon,
-  IconButton,
-  PanelRow,
-  PopupPanel,
-  ProviderIcon,
-  RADIUS,
-  SURFACE,
-  TooltipText,
-} from "../../components/index.ts";
-import { RequestError } from "../../services/connection.ts";
-import { connection, describeFailure } from "../../services/host.ts";
+import { Icon, IconButton, ProviderIcon, RADIUS, SURFACE, TooltipText } from "../../components/index.ts";
+
+import { connection } from "../../services/host.ts";
 import { deviceCache, liveSessions, orchestration, providers } from "../../stores/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import {
@@ -120,24 +110,19 @@ import {
   restoreAttachments,
   tooLarge,
 } from "./ComposerAttachments.tsx";
-import { attachMenus, MenuTriggers, tagClipboard, TagExtension } from "./ComposerMenu.tsx";
+import { tagWithRememberedEffort, attachMenus, MenuTriggers, tagClipboard, TagExtension } from "./ComposerMenu.tsx";
 import {
   browseHistory,
   type ComposerTag,
-  countSkillTags,
   type DocNode,
   type DocSlice,
-  filterEntries,
-  firstUnrecoveredRecalledSkill,
   formattedDoc,
-  hasSkillTags,
   hasTags,
   hasVisibleContent,
   holes,
   consumeWorktreeCommand,
   type MarkdownCodec,
   MENU_LIMIT,
-  type MenuEntry,
   messageHoles,
   messageText,
   modelEntries,
@@ -145,7 +130,6 @@ import {
   oneTurnModel,
   sendableText,
   serializeMessage,
-  skillEntries,
   sliceSkillMentions,
   sourceDoc,
   type SucoAction,
@@ -167,31 +151,16 @@ import { buildStashSource, canPopStashAttachments, shouldWarnCrossWorkspaceFiles
 import { popComposerStash, saveComposerStash } from "./stashActions.ts";
 import { inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
 import { type MessageSegment, pastedSegments, withoutProvider } from "../../stores/mentions.ts";
-import {
-  type DraftResolutionItem,
-  extractDraftSkillQueries,
-  reconcileDraftSkills,
-  removeSkillTags,
-  replaceSkillTag,
-  resolveEffectiveTurnTarget,
-  skillSessionTarget,
-  type SkillDraftIssue,
-} from "./skillDraft.ts";
+import { resolveEffectiveTurnTarget, skillSessionTarget } from "./skillDraft.ts";
 import { sentDoc } from "../../stores/sentDocs.ts";
 import { effectiveModelProviders, isProviderRejectedByLive, resolveHomeModel } from "../../stores/providerCache.ts";
 import {
   enabledProviders,
-  providerCapabilities,
   providerDirectGoalClear,
   providerDisplayName,
   providerPermissionOverride,
 } from "../../stores/providerMeta.ts";
-import {
-  commandTargetFor,
-  ensureWorkspaceCommands,
-  getCommandCatalog,
-  getCommandCatalogRevision,
-} from "../../stores/workspaceCommands.ts";
+import { commandTargetFor } from "../../stores/workspaceCommands.ts";
 import { visibleModelsForProvider } from "../../stores/hiddenModels.ts";
 import {
   composerSource,
@@ -270,6 +239,7 @@ import {
   withPreferredSpeed,
   withModel,
   withSpeed,
+  modelInfo,
 } from "./Pickers.tsx";
 import { t } from "../../platform/i18n.ts";
 
@@ -292,6 +262,8 @@ interface EditorKeys {
   browse: (key: "up" | "down") => void;
   /** Tab / → while a reply suggestion shows. */
   accept: () => void;
+  openEffort: () => void;
+  closeEffort: () => void;
   /** Pasted text long enough to go as a text file. */
   pasteAsFile: (text: string) => void;
   /** Pasted content Suco copied from a sent message, with its models back as tags; `null` for any other. */
@@ -446,6 +418,12 @@ function prepareEditor(source: boolean) {
   const history = new RichEditorPlugin("history").captureKeys(["ArrowUp", "ArrowDown"], (key) => {
     if (!editor.composing) on.browse(key === "ArrowUp" ? "up" : "down");
   });
+  const openEffortKey = new RichEditorPlugin("openMentionEffort").captureKeys(["ArrowRight"], () => {
+    if (!editor.composing) on.openEffort();
+  });
+  const closeEffortKey = new RichEditorPlugin("closeMentionEffort").captureKeys(["ArrowLeft", "Escape"], () => {
+    if (!editor.composing) on.closeEffort();
+  });
   const accept = new RichEditorPlugin("acceptSuggestion").captureKeys(["Tab", "ArrowRight"], () => {
     if (!editor.composing) on.accept();
   });
@@ -481,6 +459,12 @@ function prepareEditor(source: boolean) {
     );
   });
   pastePlain.capturing = true;
+  // Give Esc to the effort submenu before the native suggestion closes the entire @ list.
+  const effortKeys = defineExtension({
+    name: "mentionEffortKeys",
+    priority: 1100,
+    addProseMirrorPlugins: () => [openEffortKey, closeEffortKey],
+  });
   const keys = defineExtension({
     name: "composerKeys",
     priority: 900,
@@ -492,13 +476,14 @@ function prepareEditor(source: boolean) {
       source ? sourceLines : formattedLines,
       ...(source ? [] : [markdownPaste]),
       TagExtension,
+      effortKeys,
       MenuTriggers,
       keys,
     ],
   });
   return (handlers: EditorKeys) => {
     on = handlers;
-    return { editor, history, accept, send, cycle, codec: markdownCodec(editor) };
+    return { editor, history, openEffortKey, closeEffortKey, accept, send, cycle, codec: markdownCodec(editor) };
   };
 }
 
@@ -513,7 +498,7 @@ function mentionNodes(segments: readonly MessageSegment[], codec: MarkdownCodec 
       const name = providerDisplayName(s.provider, providers());
       const tag = {
         kind: "model" as const,
-        text: `@${s.label}${modelMention(s.provider, s.model, s.mode ?? null)}`,
+        text: `@${s.label}${modelMention(s.provider, s.model, s.mode ?? null, s.effort)}`,
         label: withoutProvider(s.label, name),
         detail: name,
         // Pasted, not picked here: its lock never sends the message straight to the model by itself.
@@ -703,13 +688,7 @@ const turnOverrideOf = (thread: Thread): ModelSelection | null =>
   turnOverrideFor(thread.model, turnOverrides().get(thread.id)?.model ?? null);
 
 /** What the catalog says of a model, when it lists it. */
-const catalogEntry = (provider: ProviderId, model: string) =>
-  effectiveModelProviders(providers(), providerCache(), orchestration().settings.disabledProviders)
-    .find((p) => p.provider === provider)
-    ?.models?.find((m) => m.id === model) ??
-  providers()
-    ?.find((p) => p.provider === provider)
-    ?.models?.find((m) => m.id === model);
+const catalogEntry = (provider: ProviderId, model: string) => modelInfo({ provider, model });
 
 /** The providers whose visible (non-hidden) models the `@` list, ⌘K "交给模型", and `/model` menu offer. */
 export const mentionableProviders = () =>
@@ -733,7 +712,10 @@ export function insertModelTag(threadId: string | null, tag: ComposerTag): boole
   const shown = editors.get(threadId ?? activeHomeComposerKey());
   if (!shown || !untracked(shown.visible)) return false;
   shown.editor.focus();
-  const inserted = shown.editor.insertContent([tagClipboard.bind(tagNode(tag)), { type: "text", text: " " }]);
+  const inserted = shown.editor.insertContent([
+    tagClipboard.bind(tagNode(tagWithRememberedEffort(tag))),
+    { type: "text", text: " " },
+  ]);
   if (inserted) shown.recordEdit();
   return inserted;
 }
@@ -767,7 +749,7 @@ export function followUpWith(threadId: string, model: ModelSelection): void {
   if (shown && untracked(shown.visible)) shown.editor.focus();
 }
 
-/** In-flight submit preparation (e.g. skill resolution before `startSend`) and stash RPCs, keyed by thread/home key so ownership survives slot unmounts. */
+/** In-flight submit preparation and stash RPCs, keyed by thread/home key so ownership survives slot unmounts. */
 const preparingSends = new Map<ComposerKey, ComposerSend>();
 const activeStashGuards = new Map<ComposerKey, ComposerSend>();
 
@@ -899,7 +881,7 @@ interface Recalled {
  * A queued message as the composer showing `source` holds it: as it was written when remembered, else from its text
  * with the models and conversations it picked as tags again, so that sent unchanged it says what it said.
  */
-function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec): DocNode {
+function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec, sentTo: ModelSelection | null): DocNode {
   const remembered = sentDoc(entry.id, entry.text, displayReferences(entry), entry.skills);
   if (isComposerDoc(remembered)) return inView(remembered, source, codec);
   const from = messageHoles(
@@ -908,12 +890,13 @@ function queuedDoc(entry: QueueEntry, source: boolean, codec: MarkdownCodec): Do
     (p) => providerDisplayName(p, providers()),
     (id) => orchestration().threads.get(id)?.title,
     entry.skills,
+    sentTo,
   );
   return source ? sourceDoc(from) : formattedDoc(from, codec);
 }
 
 /** The composer of each conversation shown now, for "edit" on its queued messages (`editQueuedInComposer`). */
-const queueTakers = new Map<string, (entry: QueueEntry) => void>();
+const queueTakers = new Map<string, (entry: QueueEntry, sentTo: ModelSelection | null) => void>();
 /** The composer of each conversation shown now, for Markdown put in from elsewhere (`insertInComposer`). */
 const textTakers = new Map<string, (text: string, options?: InsertInComposerOptions) => void>();
 
@@ -976,12 +959,12 @@ function putBack(entry: QueueEntry, sentTo: ModelSelection | null): void {
   restoreAttachments(key, entry.resources);
   if (sentTo) setTurnOverride(key, sentTo);
   const take = queueTakers.get(key);
-  if (take) return take(entry);
+  if (take) return take(entry, sentTo);
   // Read apart from any editor, in the view the draft was left in.
   const storageKey = threadDraftKey(key);
   const draft = draftStore.get(storageKey);
   const source = draft?.doc.source ?? composerSource();
-  const queued = queuedDoc(entry, source, pasteCodec);
+  const queued = queuedDoc(entry, source, pasteCodec, sentTo);
   const json: DocNode = { type: "doc", content: [...(queued.content ?? []), ...(draft?.doc.json.content ?? [])] };
   recalledDrafts.delete(key);
   void draftStore.set(storageKey, { source, json }, messageText(json, source ? undefined : pasteCodec), {
@@ -1282,7 +1265,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
 
   // Retain up to 2 main-pane RichEditor slots (active + 1 warm background slot, decoupled from MainMessages)
   // using native `display: none` to preserve per-thread undo history and IME state across quick switches,
-  // expiring the hidden slot after `MAIN_SLOT_IDLE_MS` unless guarded by an in-flight send, stash, skill check, or IME.
+  // expiring the hidden slot after `MAIN_SLOT_IDLE_MS` unless guarded by an in-flight send, stash, or IME.
   // Temporary busy overflow guarantees an in-flight editor is never evicted when all steady-state slots are busy.
   const editorBusyTick = signal(0);
   const editorExpiryTick = signal(0);
@@ -1306,7 +1289,7 @@ export function Composer(props: { thread: Thread | null; pane?: Pane }) {
       // (in-flight submit preparation, sends, and stashes survive unmount cleanly via module-level tokens).
       (id, createdAt) => {
         if (orchestration().threads.get(id)?.createdAt !== createdAt) return false;
-        if (ownerStack?.open && ownerStack.tabs.some((tab) => conversationId(tab) === id)) return false;
+        if (ownerStack?.mode === "workbench" && ownerStack.tabs.some((tab) => conversationId(tab) === id)) return false;
         return true;
       },
       {
@@ -1585,7 +1568,7 @@ function jsonEquals(a: unknown, b: unknown): boolean {
   return true;
 }
 
-/** The editor slot bound to one draft/mode: owns the RichEditor session, menus, draft persistence and skill status banner. */
+/** The editor slot bound to one draft/mode: owns the RichEditor session, menus, and draft persistence. */
 function ComposerEditorSlot(props: {
   thread: Thread | null;
   homeDraftId: string | null;
@@ -1627,8 +1610,6 @@ function ComposerEditorSlot(props: {
   const hasText = signal(false);
   /** Monotonic revision counter bumped whenever the editor document changes. */
   const docVersion = signal(0);
-  /** Whether the current composer draft contains any inline skill tags. */
-  const draftHasSkills = signal(false);
 
   /** The message ↑ brought back while the editor still shows it unchanged; carried over in the draft. */
   let browsing: Recalled | null = recalledDrafts.get(key) ?? null;
@@ -1645,7 +1626,7 @@ function ComposerEditorSlot(props: {
   const submit = async (steer = false) => {
     if (disposed || sending() || preparingSends.has(key)) return;
     captureEdit();
-    let doc = editor.getJSON() as DocNode;
+    const doc = editor.getJSON() as DocNode;
     const submittedRev = currentDraftRev();
     // Freeze the complete submission context before any `await` so switching to another parked home draft
     // or mutating target project/model/permission mid-check can never cross-contaminate or bypass validation.
@@ -1657,10 +1638,6 @@ function ComposerEditorSlot(props: {
     const initialIsolation = homeDraftId !== null ? untracked(() => homeIsolationOf(homeDraftId)) : null;
     const initialModelRev = initialHomeDraft?.modelRev ?? 0;
     const initialModeRev = initialHomeDraft?.modeRev ?? 0;
-    const initialProvider = untracked(effectiveProvider);
-    const initialTarget = untracked(effectiveCommandTarget);
-    const initialWorkspaceKey = untracked(skillWorkspaceKey);
-    const initialSameWorkspace = draftWorkspaceKey === untracked(effectiveWorkspaceKey);
     const initialTurnOverride = props.thread ? (untracked(turnOverrides).get(props.thread.id) ?? null) : null;
     const initialSideChat = props.thread ? untracked(activeSideChat) : null;
     const initialSideId = initialSideChat?.id ?? null;
@@ -1696,53 +1673,9 @@ function ComposerEditorSlot(props: {
       return true;
     };
     try {
-      if (hasSkillTags(doc)) {
-        const skillCount = countSkillTags(doc);
-        if (skillCount > MESSAGE_SKILLS_MAX) {
-          showToast(t("composer.skillTooMany", { count: skillCount, max: MESSAGE_SKILLS_MAX }), { tone: "error" });
-          return;
-        }
-        let submitResolution: { key: string; state: DraftResolutionState } | null | undefined;
-        if (initialTarget) {
-          await ensureWorkspaceCommands(initialTarget, {
-            refresh: true,
-            disabledProviders: orchestration().settings.disabledProviders,
-          });
-          if (!disposed) captureEdit();
-          if (!isSubmitContextValid()) return;
-          if (!disposed) doc = editor.getJSON() as DocNode;
-          submitResolution = await resolveDraftNow(doc, initialTarget, initialWorkspaceKey);
-          if (!disposed) captureEdit();
-          if (!isSubmitContextValid()) return;
-          if (!disposed) doc = editor.getJSON() as DocNode;
-        }
-        const status = untracked(() =>
-          evaluateSkillStatus({
-            doc,
-            provider: initialProvider,
-            target: initialTarget,
-            workspaceKey: initialWorkspaceKey,
-            sameWorkspace: initialSameWorkspace,
-            resolution: submitResolution,
-          }),
-        );
-        if (status && (status.kind !== "checked" || status.result.issues.length > 0)) {
-          const currentCount = countSkillTags(doc);
-          showToast(
-            currentCount > MESSAGE_SKILLS_MAX
-              ? t("composer.skillTooMany", { count: currentCount, max: MESSAGE_SKILLS_MAX })
-              : t("composer.skillSendBlocked"),
-            { tone: "error" },
-          );
-          return;
-        }
-        if (status?.kind === "checked" && status.result.updatedDoc) {
-          doc = status.result.updatedDoc;
-        }
-      }
       /** What the editor says: the draft and the editor are cleared once a send of it was accepted. */
       const serialized = hasVisibleContent(doc)
-        ? serializeMessage(doc, source ? undefined : codec)
+        ? serializeMessage(doc, source ? undefined : codec, untracked(skillWorkspaceKey))
         : { text: "", skills: [] as MessageSkillMention[], skillTagCount: 0 };
       if (serialized.skillTagCount > MESSAGE_SKILLS_MAX) {
         showToast(t("composer.skillTooMany", { count: serialized.skillTagCount, max: MESSAGE_SKILLS_MAX }), {
@@ -1751,31 +1684,13 @@ function ComposerEditorSlot(props: {
         return;
       }
       const shown = serialized.text;
-      // A message brought back with ↑ and sent unchanged goes as it went the first time: its text, references, and
-      // skills — provided it already satisfies v38 canonical `$name` syntax and targets the same provider.
-      // Legacy v37 `/name` or `@.../SKILL.md` messages re-send using normalized canonical `$name` (`serialized`).
-      // If an unchanged recalled message carried explicit skills that could not be recovered into valid tags, block
-      // sending with an actionable error instead of dropping explicit skill semantics or sending invalid legacy syntax.
+      // Reuse the original spans on unchanged recall. Legacy syntax is normalized by the editor.
       const recalled = browsing;
       const targetInfo = untracked(() => resolveTargetFor(doc, shown, initialModel));
-      const recalledSkills = recalled?.message?.skills;
-      const recalledHasSkills = (recalledSkills?.length ?? 0) > 0;
-      const recalledSameProvider = recalled?.message?.originProvider === targetInfo.model?.provider;
-      const recalledValidV38 =
-        !recalledHasSkills || validateMessageSkillMentions(recalled!.message!.text, recalledSkills!) === null;
       const again =
-        recalled?.message && recalledValidV38 && (!recalledHasSkills || recalledSameProvider)
+        recalled?.message && validateMessageSkillMentions(recalled.message.text, recalled.message.skills ?? []) === null
           ? recalled.message
           : undefined;
-      if (recalledHasSkills && !again) {
-        const missingSkill = firstUnrecoveredRecalledSkill(recalledSkills!, serialized.skills, {
-          sameProvider: recalledSameProvider,
-        });
-        if (missingSkill !== null) {
-          showToast(t("composer.skillAmbiguous", { name: missingSkill }), { tone: "error" });
-          return;
-        }
-      }
       const references = again ? [...again.references] : threadTags(doc);
       if (references.length > MESSAGE_REFERENCES_MAX) {
         showToast(t("composer.sessionLimit", { max: MESSAGE_REFERENCES_MAX }), { tone: "error" });
@@ -1784,7 +1699,10 @@ function ComposerEditorSlot(props: {
       // Remembered for ↑ only when it has tags: plain text comes back from the text itself.
       const tagged: ComposerDoc | undefined = hasTags(doc) ? { source, json: doc } : undefined;
       const text = again ? again.text : shown;
-      const skills: MessageSkillMention[] = again ? [...(again.skills ?? [])] : serialized.skills;
+      // Legacy name-only selections lack a portable identity when recalled onto a different provider.
+      const skills = again
+        ? (again.skills ?? []).filter((skill) => again.originProvider === targetInfo.model?.provider || skill.identity)
+        : serialized.skills;
       if ((!text && attachmentsOf(key).length === 0) || sending()) return;
       if (!props.thread) {
         const rest = consumeWorktreeCommand(doc);
@@ -1933,14 +1851,7 @@ function ComposerEditorSlot(props: {
         }
         // A single `@` tag locked to reply in place: the new conversation's first message goes to that model. (No ↑ on
         // the home page: nothing is brought back here.)
-        const { model: override } = oneTurnModel(
-          model,
-          null,
-          text,
-          modelTagTexts(doc),
-          catalogEntry,
-          (p) => providerCapabilities(p, providers()).ultracode,
-        );
+        const { model: override } = oneTurnModel(model, null, text, modelTagTexts(doc), catalogEntry);
         const draftId = homeDraftId!;
         const draftKeySym = key;
         const submittedDoc: StoredDraftDoc | null = hasVisibleContent(doc) ? { source, json: doc } : null;
@@ -2054,7 +1965,11 @@ function ComposerEditorSlot(props: {
               references: displayReferences(e.item),
               ...(e.item.skills !== undefined ? { skills: e.item.skills } : {}),
               originProvider: load.state.turns.get(e.item.turnId)?.model.provider ?? props.thread?.model.provider,
-              sentTo: e.item.guest?.invitedBy === "user" ? e.item.guest.model : null,
+              sentTo: e.item.oneTurnBase
+                ? (load.state.turns.get(e.item.turnId)?.model ?? null)
+                : e.item.guest?.invitedBy === "user"
+                  ? e.item.guest.model
+                  : null,
             },
           ]
         : [],
@@ -2073,13 +1988,17 @@ function ComposerEditorSlot(props: {
     // mentions/skills or show plain text.
     const doc = message ? sentDoc(message.id, message.text, message.references, message.skills) : null;
     if (isComposerDoc(doc)) setTaggedContent(inView(doc, source, codec));
-    else if (message && (message.references.length > 0 || message.skills?.length)) {
+    else if (
+      message &&
+      (message.references.length > 0 || message.skills?.length || modelMentionsIn(message.text).length)
+    ) {
       const from = messageHoles(
         message.text,
         message.references,
         (p) => providerDisplayName(p, providers()),
         (id) => orchestration().threads.get(id)?.title,
         message.skills,
+        message.sentTo,
       );
       setTaggedContent(source ? sourceDoc(from) : formattedDoc(from, codec));
     }
@@ -2110,6 +2029,8 @@ function ComposerEditorSlot(props: {
   const {
     editor,
     history,
+    openEffortKey,
+    closeEffortKey,
     accept: acceptKeys,
     send: sendKey,
     cycle: cycleKey,
@@ -2150,6 +2071,8 @@ function ComposerEditorSlot(props: {
       browse(direction);
     },
     accept,
+    openEffort: () => menus.openEffort(),
+    closeEffort: () => menus.closeEffort(),
     pasteAsFile: (text) => addPastedText(key, text),
     pastedMentions: (text, html) => {
       const id = text.trim();
@@ -2186,8 +2109,7 @@ function ComposerEditorSlot(props: {
   const textOf = (doc: DocNode) => messageText(doc, source ? undefined : codec);
 
   // Cache `(doc, text)` per `editor.revision` so one keystroke does not repeatedly serialize the whole
-  // ProseMirror document across `revision.changed()`, `recordEdit`, `saveDraft`, `syncStored`, `effectiveTarget`,
-  // and `rawSkillStatus`.
+  // ProseMirror document across `revision.changed()`, `recordEdit`, `saveDraft`, `syncStored` and `effectiveTarget`.
   let docSnapshotCache: { rev: number; doc: DocNode; text: string | null } | null = null;
   const currentDoc = (): DocNode => {
     const rev = editor.revision;
@@ -2231,7 +2153,6 @@ function ComposerEditorSlot(props: {
       text: currentText,
       modelTags: modelTagTexts(doc),
       catalogEntry,
-      supportsUltracode: (p) => providerCapabilities(p, providers()).ultracode,
     });
   };
 
@@ -2253,8 +2174,6 @@ function ComposerEditorSlot(props: {
           workspaceKey: `home:${homeDraftId}:${homeProjectId(homeDraftId!) ?? ""}:${homeIsolationOf(homeDraftId!)?.projectId ?? ""}`,
         };
   // The draft belongs to its composer even when /side or /btw sends the next turn elsewhere.
-  const effectiveWorkspaceKey = () => skillContext(false).workspaceKey;
-  let draftWorkspaceKey = untracked(effectiveWorkspaceKey);
   const skillWorkspaceKey = () => skillContext(effectiveTarget().routedToSide).workspaceKey;
   const setTaggedContent = (doc: DocNode) => {
     // A restored draft can have a different /side prefix from the outgoing editor contents.
@@ -2267,138 +2186,15 @@ function ComposerEditorSlot(props: {
     return commandTargetFor(
       targetInfo.model?.provider ?? null,
       providers(),
-      skillContext(targetInfo.routedToSide),
+      {
+        ...skillContext(targetInfo.routedToSide),
+        unbound: targetInfo.routedToSide
+          ? !activeSideChat()
+          : !!targetInfo.override && (!props.thread || !!turnOverrideFor(props.thread.model, targetInfo.override)),
+      },
       orchestration().settings.disabledProviders,
     );
   };
-
-  type DraftResolutionState =
-    | { kind: "loading" }
-    | { kind: "ready"; results: DraftResolutionItem[]; error: string | null }
-    | { kind: "fallback" }
-    | { kind: "error"; error: string };
-  const draftResolution = signal<{ key: string; state: DraftResolutionState } | null>(null);
-  let draftResolveSeq = 0;
-
-  const draftResolutionKeyFor = (
-    doc: DocNode,
-    target: ReturnType<typeof effectiveCommandTarget>,
-    catalogRevision: string,
-    workspaceKey = skillWorkspaceKey(),
-  ): string => {
-    const queries = extractDraftSkillQueries(doc);
-    const targetStr = target
-      ? "threadId" in target
-        ? `${target.provider}:t:${target.threadId}`
-        : `${target.provider}:p:${target.projectId ?? ""}`
-      : "none";
-    return `${targetStr}|${workspaceKey}|${catalogRevision}|${JSON.stringify(queries)}`;
-  };
-
-  const resolveDraftNow = async (
-    doc: DocNode,
-    target: NonNullable<ReturnType<typeof effectiveCommandTarget>>,
-    workspaceKey?: string,
-  ): Promise<{ key: string; state: DraftResolutionState } | null> => {
-    const queries = extractDraftSkillQueries(doc);
-    if (queries.length === 0) {
-      draftResolveSeq++;
-      draftResolution.set(null);
-      return null;
-    }
-    const disabled = untracked(() => orchestration().settings.disabledProviders);
-    const catRev = untracked(() => getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled }));
-    const resKey = untracked(() => draftResolutionKeyFor(doc, target, catRev, workspaceKey));
-    const seq = ++draftResolveSeq;
-    const epoch = deviceCache.capture();
-    draftResolution.set({ key: resKey, state: { kind: "loading" } });
-    try {
-      const result = await connection.request("skills.resolveDraft", {
-        ...target,
-        mentions: queries,
-      });
-      const resolved: DraftResolutionState = { kind: "ready", results: result.results, error: result.error };
-      if (seq === draftResolveSeq && epoch()) {
-        draftResolution.set({ key: resKey, state: resolved });
-      }
-      return epoch() ? { key: resKey, state: resolved } : null;
-    } catch (error: unknown) {
-      if (error instanceof RequestError && error.reason === "project_required") {
-        const fallback: DraftResolutionState = { kind: "fallback" };
-        if (seq === draftResolveSeq && epoch()) draftResolution.set({ key: resKey, state: fallback });
-        return epoch() ? { key: resKey, state: fallback } : null;
-      }
-      const failed: DraftResolutionState = { kind: "error", error: describeFailure(error) };
-      if (seq === draftResolveSeq && epoch()) draftResolution.set({ key: resKey, state: failed });
-      return epoch() ? { key: resKey, state: failed } : null;
-    }
-  };
-
-  type DraftSkillStatus =
-    | { kind: "loading" }
-    | { kind: "unauthorized"; error: string }
-    | { kind: "unavailable"; error: string }
-    | { kind: "error"; error: string }
-    | { kind: "checked"; result: ReturnType<typeof reconcileDraftSkills>; catalogError: string | null };
-
-  const evaluateSkillStatus = (override?: {
-    doc: DocNode;
-    provider: ProviderId | null;
-    target: ReturnType<typeof effectiveCommandTarget>;
-    workspaceKey: string;
-    sameWorkspace: boolean;
-    resolution?: { key: string; state: DraftResolutionState } | null;
-  }): DraftSkillStatus | null => {
-    if (!override) {
-      docVersion();
-      browsingVersion();
-      if (!draftHasSkills()) return null;
-    } else if (!hasSkillTags(override.doc)) {
-      return null;
-    }
-    const provider = override ? override.provider : effectiveProvider();
-    if (!provider) return { kind: "unavailable", error: t("picker.noAvailableProviders") };
-    const disabled = orchestration().settings.disabledProviders;
-    const target = override ? override.target : effectiveCommandTarget();
-    const workspaceKey = override ? override.workspaceKey : skillWorkspaceKey();
-    const sameWorkspace = override ? override.sameWorkspace : draftWorkspaceKey === effectiveWorkspaceKey();
-    const catalog = getCommandCatalog(provider, target, {
-      disabledProviders: disabled,
-    });
-    if (!catalog || catalog.status === "loading") return { kind: "loading" };
-    if (catalog.status === "unauthorized") return { kind: "unauthorized", error: catalog.error };
-    if (catalog.status === "unavailable") return { kind: "unavailable", error: catalog.error };
-    if (catalog.status === "error") return { kind: "error", error: catalog.error };
-    const doc = override ? override.doc : currentDoc();
-    if (target) {
-      const catRev = getCommandCatalogRevision(provider, target, { disabledProviders: disabled });
-      const expectedKey = draftResolutionKeyFor(doc, target, catRev, workspaceKey);
-      const res = override && override.resolution !== undefined ? override.resolution : draftResolution();
-      const state = res && res.key === expectedKey ? res.state : null;
-      if (!state || state.kind === "loading") {
-        return { kind: "loading" };
-      }
-      if (state.kind === "error") {
-        return { kind: "error", error: state.error };
-      }
-      const result = reconcileDraftSkills(doc, {
-        provider,
-        sameWorkspace,
-        workspaceKey,
-        resolutions: state.kind === "ready" ? state.results : null,
-        commands: catalog.commands,
-      });
-      return { kind: "checked", result, catalogError: state.kind === "ready" ? state.error : catalog.error };
-    }
-    const result = reconcileDraftSkills(doc, {
-      provider,
-      sameWorkspace,
-      workspaceKey,
-      commands: catalog.commands,
-    });
-    return { kind: "checked", result, catalogError: catalog.error };
-  };
-  const rawSkillStatus = computed<DraftSkillStatus | null>(() => (props.visible() ? evaluateSkillStatus() : null));
 
   effect(() => {
     if (!props.visible()) return;
@@ -2485,6 +2281,10 @@ function ComposerEditorSlot(props: {
     act: (action) => void act(action),
   });
 
+  effect(() => {
+    openEffortKey.capturing = menus.canOpenEffort();
+    closeEffortKey.capturing = menus.canCloseEffort();
+  });
   let savedDoc: DocNode | null = null;
   const revision = createDraftRevision(
     () => editor.revision,
@@ -2502,8 +2302,6 @@ function ComposerEditorSlot(props: {
       empty.set(true);
       docVersion.set(untracked(docVersion) + 1);
       hasText.set(false);
-      draftHasSkills.set(false);
-      draftWorkspaceKey = untracked(effectiveWorkspaceKey);
       branch.draft.set("");
       return;
     }
@@ -2514,9 +2312,6 @@ function ComposerEditorSlot(props: {
     empty.set(false);
     docVersion.set(untracked(docVersion) + 1);
     const text = precomputedText ?? (doc ? textOf(doc) : currentDraftText());
-    const skillsPresent = hasSkillTags(json);
-    draftHasSkills.set(skillsPresent);
-    if (!skillsPresent) draftWorkspaceKey = untracked(effectiveWorkspaceKey);
     hasText.set(hasVisibleContent(json) && sendableText(text) !== "");
     if (!props.thread) branch.draft.set(text);
   };
@@ -2541,9 +2336,9 @@ function ComposerEditorSlot(props: {
   // A queued message taken back to edit (`editQueuedInComposer`), before what is typed: that is read first, as the
   // editor reads Markdown by holding it.
   if (typeof key === "string") {
-    const take = (entry: QueueEntry) => {
+    const take = (entry: QueueEntry, sentTo: ModelSelection | null) => {
       const typed = editor.isEmpty ? [] : ((editor.getJSON() as DocNode).content ?? []);
-      const queued = queuedDoc(entry, source, codec);
+      const queued = queuedDoc(entry, source, codec, sentTo);
       setTaggedContent({ type: "doc", content: [...(queued.content ?? []), ...typed] });
       setBrowsing(null);
       saveDraft();
@@ -2618,180 +2413,11 @@ function ComposerEditorSlot(props: {
     if (revision.changed()) recordEdit();
   });
 
-  // Load the effective target's workspace commands and batch-resolve draft skills whenever the draft holds skill tags.
-  effect(() => {
-    if (!props.visible()) return;
-    docVersion();
-    browsingVersion();
-    if (!draftHasSkills()) {
-      draftResolveSeq++;
-      if (untracked(draftResolution) !== null) draftResolution.set(null);
-      return;
-    }
-    const target = effectiveCommandTarget();
-    if (!target) {
-      draftResolveSeq++;
-      if (untracked(draftResolution) !== null) draftResolution.set(null);
-      return;
-    }
-    const disabled = orchestration().settings.disabledProviders;
-    void ensureWorkspaceCommands(target, { disabledProviders: disabled });
-    const catalog = getCommandCatalog(target.provider, target, { disabledProviders: disabled });
-    if (!catalog || catalog.status !== "ready") return;
-    const catRev = getCommandCatalogRevision(target.provider, target, { disabledProviders: disabled });
-    const doc = currentDoc();
-    const resKey = draftResolutionKeyFor(doc, target, catRev);
-    if (untracked(draftResolution)?.key !== resKey) {
-      void resolveDraftNow(doc, target);
-    }
-  });
-
-  // Automatically convert confirmed identical skills when the effective turn target or workspace changes.
-  let applyingReconcile = false;
-  effect(() => {
-    if (!props.visible() || reselectOpen()) return;
-    const status = rawSkillStatus();
-    if (!status || status.kind !== "checked") return;
-    if (status.result.updatedDoc && !applyingReconcile) {
-      applyingReconcile = true;
-      try {
-        untracked(() => {
-          const prevText = textOf(editor.getJSON() as DocNode);
-          const nextText = textOf(status.result.updatedDoc!);
-          const prevRecalled = browsing;
-          setTaggedContent(status.result.updatedDoc!);
-          // Keep unchanged `↑` recall intact whenever automatic reconciliation only refreshed tag metadata
-          // (same text, including across provider switches) so pre-send recalled-skill integrity checks stay active
-          // until the user actually edits the text, removes a skill, or re-selects a skill.
-          if (prevRecalled && prevText === nextText) {
-            setBrowsing({ ...prevRecalled, doc: JSON.stringify(editor.getJSON()) });
-          } else {
-            setBrowsing(null);
-          }
-          if (status.result.issues.length === 0) draftWorkspaceKey = effectiveWorkspaceKey();
-          saveDraft();
-        });
-      } finally {
-        applyingReconcile = false;
-      }
-    } else if (status.result.issues.length === 0) {
-      draftWorkspaceKey = untracked(effectiveWorkspaceKey);
-    }
-  });
-
-  const retrySkillCatalog = () => {
-    draftResolveSeq++;
-    draftResolution.set(null);
-    const target = untracked(effectiveCommandTarget);
-    if (target) {
-      void ensureWorkspaceCommands(target, {
-        force: true,
-        disabledProviders: orchestration().settings.disabledProviders,
-      });
-    } else {
-      const provider = untracked(effectiveProvider);
-      if (provider) void refreshProvider(provider);
-    }
-    if (!untracked(reselectOpen)) editor.focus();
-  };
-
-  const removeProblemSkills = (issues: readonly SkillDraftIssue[]) => {
-    const indices = new Set(issues.map((i) => i.index));
-    const cleaned = removeSkillTags(editor.getJSON() as DocNode, indices);
-    reselectTarget.set(null);
-    reselectQuery.set("");
-    setBrowsing(null);
-    editor.setContent(cleaned as RichNodeJSON);
-    saveDraft();
-    editor.focus();
-  };
-
-  /**
-   * In-place skill replacement picker state decoupled from live `firstIssue()` so background catalog refresh
-   * (`status: "loading"`) never unmounts or closes the open picker. Closes only on explicit cancel/pick,
-   * external draft edit, or confirmed resolution (`status === "checked"` with the target issue gone).
-   */
-  const reselectTarget = signal<{ index: number; name: string; docVersion: number } | null>(null);
-  const reselectOpen = () => reselectTarget() !== null;
-  const reselectQuery = signal("");
-
-  effect(() => {
-    const target = reselectTarget();
-    if (!target) return;
-    // Track document edits synchronously so external text changes close a stale replacement picker.
-    if (docVersion() !== target.docVersion) {
-      reselectTarget.set(null);
-      reselectQuery.set("");
-      return;
-    }
-    const s = rawSkillStatus();
-    if (!s) {
-      reselectTarget.set(null);
-      reselectQuery.set("");
-      return;
-    }
-    if (
-      s.kind === "checked" &&
-      !s.result.issues.some(
-        (i) =>
-          i.index === target.index && i.name === target.name && (i.kind === "missing" || i.kind === "ambiguous_source"),
-      )
-    ) {
-      reselectTarget.set(null);
-      reselectQuery.set("");
-    }
-  });
-
-  const openReselectPicker = () => {
-    reselectQuery.set("");
-    const target = untracked(effectiveCommandTarget);
-    if (target) {
-      void ensureWorkspaceCommands(target, {
-        refresh: true,
-        disabledProviders: orchestration().settings.disabledProviders,
-      });
-    }
-  };
-
-  const replaceProblemSkill = (target: { index: number; name: string }, nextTag: ComposerTag) => {
-    const replaced = replaceSkillTag(editor.getJSON() as DocNode, target.index, nextTag, target.name);
-    reselectTarget.set(null);
-    reselectQuery.set("");
-    if (!replaced) {
-      editor.focus();
-      return;
-    }
-    setBrowsing(null);
-    setTaggedContent(replaced);
-    saveDraft();
-    editor.focus();
-  };
-
-  const reselectCatalog = () =>
-    getCommandCatalog(effectiveProvider(), effectiveCommandTarget(), {
-      disabledProviders: orchestration().settings.disabledProviders,
-    });
-
-  const reselectError = () => {
-    const cat = reselectCatalog();
-    return cat?.status === "error" || cat?.status === "unavailable" ? cat.error : null;
-  };
-
-  const reselectEntries = (): Extract<MenuEntry, { kind: "tag" }>[] => {
-    const provider = effectiveProvider();
-    if (!provider) return [];
-    const list = reselectCatalog()?.commands ?? null;
-    return filterEntries(skillEntries(list), reselectQuery()).filter(
-      (entry): entry is Extract<MenuEntry, { kind: "tag" }> => entry.kind === "tag",
-    );
-  };
   effect(() => {
     if (!props.visible()) {
       untracked(() => {
         editor.blur();
         menus.dismiss();
-        reselectTarget.set(null);
-        reselectQuery.set("");
       });
     }
   });
@@ -2905,7 +2531,6 @@ function ComposerEditorSlot(props: {
   }
   cleanup(() => {
     disposed = true;
-    draftResolveSeq++;
     if (editors.get(key)?.editor !== editor) return;
     captureEdit();
     editors.delete(key);
@@ -2931,203 +2556,8 @@ function ComposerEditorSlot(props: {
     cleanup(props.onSession(sessionHandle));
   });
 
-  const skillLoading = computed(() => rawSkillStatus()?.kind === "loading");
-  // Defer showing the "verifying skills…" banner briefly when no banner is currently open so fast local
-  // `skills.resolveDraft` checks after picking a skill do not flash and bounce composer height.
-  const showSkillLoading = signal(false);
-  const skillBannerStatus = computed<DraftSkillStatus | null>((previous) => {
-    const s = rawSkillStatus();
-    if (reselectOpen()) return s ?? ({ kind: "loading" } as const);
-    if (!s) return null;
-    if (s.kind === "loading") return Boolean(previous) || showSkillLoading() ? s : null;
-    if (s.kind === "checked" && s.result.issues.length === 0) return null;
-    return s;
-  });
-  effect(() => {
-    if (!skillLoading()) {
-      untracked(() => showSkillLoading.set(false));
-      return;
-    }
-    const timer = setTimeout(() => showSkillLoading.set(true), 250);
-    cleanup(() => clearTimeout(timer));
-  });
-
   return (
     <>
-      <If when={skillBannerStatus()}>
-        {(status) => {
-          const allIssues = () => {
-            const s = status();
-            return s.kind === "checked" ? s.result.issues : [];
-          };
-          // While the re-select picker is open, keep banner text and actions pinned to that exact target (R2-5).
-          const firstIssue = () => {
-            const issues = allIssues();
-            const pinned = reselectTarget();
-            if (pinned) {
-              return issues.find((i) => i.index === pinned.index && i.name === pinned.name) ?? null;
-            }
-            return issues[0] ?? null;
-          };
-          const activeReselectTarget = () => {
-            const pinned = reselectTarget();
-            if (pinned) return pinned;
-            const issue = firstIssue();
-            return issue && (issue.kind === "missing" || issue.kind === "ambiguous_source")
-              ? { index: issue.index, name: issue.name }
-              : null;
-          };
-          const message = () => {
-            const s = status();
-            if (s.kind === "loading") return t("composer.skillLoading");
-            if (s.kind === "unauthorized") return t("composer.skillUnauthorized", { error: s.error });
-            if (s.kind === "unavailable") return t("composer.skillUnavailable", { error: s.error });
-            if (s.kind === "error") return t("composer.skillLoadFailed", { error: s.error });
-            const issue = firstIssue();
-            if (!issue) return "";
-            if (issue.kind === "too_many") {
-              const count = countSkillTags(editor.getJSON() as DocNode);
-              return t("composer.skillTooMany", { count, max: MESSAGE_SKILLS_MAX });
-            }
-            const base =
-              issue.kind === "missing"
-                ? t("composer.skillMissing", { name: issue.name })
-                : t("composer.skillAmbiguous", { name: issue.name });
-            const total = allIssues().length;
-            return total > 1 ? `${base}${t("composer.skillIssueCount", { count: total })}` : base;
-          };
-          const isLoading = () => status().kind === "loading";
-          const isCatalogError = () => {
-            const k = status().kind;
-            return k === "unauthorized" || k === "unavailable" || k === "error";
-          };
-          return (
-            <View class={`flex-row flex-wrap items-center gap-1.5 ${RADIUS.lg} bg-muted/70 px-2.5 py-1.5`}>
-              <Text
-                class={`min-w-0 flex-1 ${uiText("xs")} ${isLoading() ? "text-muted-foreground" : "text-destructive"}`}
-              >
-                {message()}
-              </Text>
-              <If when={isCatalogError()}>
-                <Button label={t("common.retry")} variant="ghost" class="min-h-6" onPress={retrySkillCatalog} />
-              </If>
-              <If when={firstIssue() || reselectOpen()}>
-                <View class="flex-row items-center gap-1">
-                  <If when={activeReselectTarget()}>
-                    {(target) => (
-                      <PopupPanel
-                        label={t("composer.skillReselect")}
-                        placement="top"
-                        align="end"
-                        wide
-                        preferredHeight={320}
-                        open={reselectOpen()}
-                        onOpenChange={(next) => {
-                          if (next) {
-                            const current = untracked(firstIssue);
-                            if (current && (current.kind === "missing" || current.kind === "ambiguous_source")) {
-                              reselectTarget.set({
-                                index: current.index,
-                                name: current.name,
-                                docVersion: untracked(docVersion),
-                              });
-                            }
-                          } else {
-                            reselectTarget.set(null);
-                            reselectQuery.set("");
-                            editor.focus();
-                          }
-                        }}
-                        onBeforeOpen={openReselectPicker}
-                        trigger={(bind) => (
-                          <View
-                            ref={(node) => bind(node)}
-                            class={`min-h-6 flex-row items-center justify-center ${RADIUS.lg} px-3 hover:bg-accent ${
-                              reselectOpen() ? "bg-accent" : ""
-                            }`}
-                          >
-                            <Text class={`${uiText("sm", 500)} text-foreground`}>{t("composer.skillReselect")}</Text>
-                          </View>
-                        )}
-                      >
-                        <View class="gap-1 p-1">
-                          <Input
-                            accessibilityLabel={t("composer.skillReselectFilter")}
-                            placeholder={t("composer.skillReselectFilter")}
-                            autoFocus
-                            value={reselectQuery()}
-                            onChange={({ value }) => reselectQuery.set(value)}
-                            onSubmit={() => {
-                              const firstMatch = reselectEntries()[0];
-                              if (firstMatch) replaceProblemSkill(target(), firstMatch.tag);
-                            }}
-                            class={`h-7 ${RADIUS.md} border border-border bg-background px-2 ${uiText("xs")} text-foreground`}
-                          />
-                          <Scroll class="max-h-[240px]">
-                            <If when={reselectEntries().length > 0}>
-                              <Each of={reselectEntries()} key={(e) => e.key}>
-                                {(entry) => (
-                                  <PanelRow
-                                    label={entry().label}
-                                    description={entry().detail || undefined}
-                                    onSelect={() => replaceProblemSkill(target(), entry().tag)}
-                                  />
-                                )}
-                              </Each>
-                            </If>
-                            <If when={!reselectCatalog() || reselectCatalog()?.status === "loading"}>
-                              <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
-                                {t("composerMenu.loadingSkills")}
-                              </Text>
-                            </If>
-                            <If when={reselectCatalog()?.status === "ready" && reselectEntries().length === 0}>
-                              <Text class={`px-2 py-1.5 ${uiText("xs")} text-faint`}>
-                                {t("composerMenu.emptySkills")}
-                              </Text>
-                            </If>
-                            <If when={reselectCatalog()?.status === "unauthorized" ? reselectCatalog()?.error : null}>
-                              {(err) => (
-                                <Text class={`px-2 py-1.5 ${uiText("xs")} text-destructive`}>
-                                  {t("composerMenu.commandsUnauthorized", { error: err() })}
-                                </Text>
-                              )}
-                            </If>
-                            <If when={reselectError()}>
-                              {(err) => (
-                                <View class="flex-row items-center gap-2 px-2 py-1">
-                                  <Text class={`line-clamp-2 flex-1 ${uiText("xs")} text-destructive`}>
-                                    {t("composerMenu.commandsLoadFailed", { error: err() })}
-                                  </Text>
-                                  <Button
-                                    label={t("common.retry")}
-                                    variant="ghost"
-                                    class="min-h-6"
-                                    onPress={retrySkillCatalog}
-                                  />
-                                </View>
-                              )}
-                            </If>
-                          </Scroll>
-                        </View>
-                      </PopupPanel>
-                    )}
-                  </If>
-                  <If when={firstIssue()}>
-                    {(issue) => (
-                      <Button
-                        label={t("composer.skillRemove")}
-                        variant="ghost"
-                        class="min-h-6"
-                        onPress={() => removeProblemSkills([issue()])}
-                      />
-                    )}
-                  </If>
-                </View>
-              </If>
-            </View>
-          );
-        }}
-      </If>
       {/* Share one grid cell so a wrapped suggestion sizes the editor without entering its document. */}
       <View class="w-full min-w-0" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }}>
         <If when={shownSuggestion()}>

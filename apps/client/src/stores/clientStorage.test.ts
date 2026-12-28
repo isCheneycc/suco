@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   CLIENT_STORAGE,
-  confirmExtraBillingWithStorage,
   createLastThreadStorageController,
   formatStorageBlockedReason,
   parseLastThreadStorage,
@@ -38,9 +37,9 @@ function mockStorage(initial?: Record<string, string>, fail?: { get?: Error; set
 }
 
 describe("CLIENT_STORAGE registry and envelope helpers", () => {
-  test("defines all 11 fixed device-local storage keys without version suffixes", () => {
+  test("defines all fixed device-local storage keys without version suffixes", () => {
     const entries = Object.entries(CLIENT_STORAGE);
-    assert.equal(entries.length, 11);
+    assert.equal(entries.length, 10);
     const keys = entries.map(([, spec]) => spec.key);
     assert.deepEqual(keys, [
       "suco.ui",
@@ -53,9 +52,8 @@ describe("CLIENT_STORAGE registry and envelope helpers", () => {
       "suco.notifications",
       "suco.updates",
       "suco.modelNames",
-      "suco.claudeFastConfirmed",
     ]);
-    assert.equal(new Set(keys).size, 11);
+    assert.equal(new Set(keys).size, 10);
     for (const [name, spec] of entries) {
       assert.equal(spec.version, name === "providerCache" ? 2 : 1);
       assert.doesNotMatch(spec.key, /\.v\d+$/);
@@ -255,96 +253,7 @@ describe("suco.modelNames storage", () => {
   });
 });
 
-describe("suco.claudeFastConfirmed storage", () => {
-  test("skips prompt only for schemaVersion 1 with confirmed:true; re-prompts on legacy/invalid/newer/read_error without downgrading", async () => {
-    // 1. Missing + user cancels -> does not persist
-    {
-      const m = mockStorage();
-      let prompted = 0;
-      const ok = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return false;
-      });
-      assert.equal(ok, false);
-      assert.equal(prompted, 1);
-      assert.equal(m.sets(), 0);
-      assert.equal(m.data.has(CLIENT_STORAGE.claudeFastConfirmed.key), false);
-    }
-
-    // 2. Missing + user confirms -> persists { schemaVersion: 1, confirmed: true }; next call skips prompt
-    {
-      const m = mockStorage();
-      let prompted = 0;
-      const first = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return true;
-      });
-      assert.equal(first, true);
-      assert.equal(prompted, 1);
-      assert.deepEqual(JSON.parse(m.data.get(CLIENT_STORAGE.claudeFastConfirmed.key)!), {
-        schemaVersion: 1,
-        confirmed: true,
-      });
-
-      const second = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return false;
-      });
-      assert.equal(second, true);
-      assert.equal(prompted, 1, "valid schemaVersion:1 confirmed:true skips prompt");
-    }
-
-    // 3. Legacy raw `"1"`, `confirmed: false`, non-boolean, missing schemaVersion, or bad JSON all re-prompt
-    for (const raw of [
-      "1",
-      JSON.stringify({ confirmed: true }),
-      JSON.stringify({ schemaVersion: 1, confirmed: false }),
-      JSON.stringify({ schemaVersion: 1, confirmed: 1 }),
-      "{broken",
-    ]) {
-      const m = mockStorage({ [CLIENT_STORAGE.claudeFastConfirmed.key]: raw });
-      let prompted = 0;
-      const agreed = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return true;
-      });
-      assert.equal(agreed, true, raw);
-      assert.equal(prompted, 1, `must re-prompt for ${raw}`);
-      assert.deepEqual(JSON.parse(m.data.get(CLIENT_STORAGE.claudeFastConfirmed.key)!), {
-        schemaVersion: 1,
-        confirmed: true,
-      });
-    }
-
-    // 4. Unsupported newer version -> prompts again; confirming allows this turn WITHOUT downgrading storage
-    {
-      const futureRaw = JSON.stringify({ schemaVersion: 2, confirmed: true, extra: "v2" });
-      const m = mockStorage({ [CLIENT_STORAGE.claudeFastConfirmed.key]: futureRaw });
-      let prompted = 0;
-      const agreed = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return true;
-      });
-      assert.equal(agreed, true);
-      assert.equal(prompted, 1);
-      assert.equal(m.sets(), 0, "must not downgrade unsupported higher-version storage");
-      assert.equal(m.data.get(CLIENT_STORAGE.claudeFastConfirmed.key), futureRaw);
-    }
-
-    // 5. Read error -> prompts again; confirming allows this turn without clobbering unreadable storage
-    {
-      const m = mockStorage({}, { get: new Error("EIO") });
-      let prompted = 0;
-      const agreed = await confirmExtraBillingWithStorage(m.storage, async () => {
-        prompted++;
-        return true;
-      });
-      assert.equal(agreed, true);
-      assert.equal(prompted, 1);
-      assert.equal(m.sets(), 0);
-    }
-  });
-
+describe("storage error localization", () => {
   test("R1-10: formatStorageBlockedReason localizes unsupported version, invalid format, and read errors in zh-CN and en", () => {
     withFallbackLocale("zh-CN", () => {
       assert.equal(

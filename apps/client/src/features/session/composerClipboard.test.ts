@@ -3,12 +3,7 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { createTagClipboard, inlineSkillPaste, plainTagFallback } from "./composerClipboard.ts";
 import { countSkillTags, type DocNode, serializeMessage, TAG_NODE, tagNode } from "../../stores/composerText.ts";
-import {
-  reconcileDraftSkills,
-  resolveEffectiveTurnTarget,
-  type SkillResolutionTarget,
-  skillSessionTarget,
-} from "./skillDraft.ts";
+import { resolveEffectiveTurnTarget, skillSessionTarget } from "./skillDraft.ts";
 
 const fileA = `file:${"a".repeat(32)}`;
 const fileB = `file:${"b".repeat(32)}`;
@@ -46,18 +41,6 @@ const parsed = (node: DocNode, extra: Record<string, unknown> = {}) => {
   const { clipboardRef, kind, text, label } = node.attrs!;
   return { type: TAG_NODE, attrs: { clipboardRef, kind, text, label, ...extra } };
 };
-const target: SkillResolutionTarget = {
-  provider: "codex",
-  sameWorkspace: true, // destination draft was already in B
-  workspaceKey: "B",
-  commands: [],
-};
-const command = { name: "deploy", kind: "skill", source: "repo", description: "Demo B", argumentHint: null } as const;
-const session: SkillResolutionTarget = {
-  ...target,
-  provider: "antigravity",
-};
-
 test("a cold paste retains the source file and workspace until a catalog can confirm it", () => {
   const clipboard = createTagClipboard(randomUUID);
   const copied = clipboard.bind(deploy, "A");
@@ -85,33 +68,7 @@ test("a cold paste retains the source file and workspace until a catalog can con
   assert.equal(message.skills[0]?.description, "Demo A");
   assert.equal(pasted.content?.[0]?.content?.[1]?.attrs?.skillWorkspace, "A");
   assert.equal(plainTagFallback(pasted, { html, text: message.text }), null);
-  assert.equal(reconcileDraftSkills(doc, target).issues[0]?.kind, "missing");
-  for (const candidate of [{ ...command, identity: fileB }, command]) {
-    const unresolved = reconcileDraftSkills(doc, { ...target, commands: [candidate] });
-    assert.equal(unresolved.updatedDoc, null);
-    assert.equal(unresolved.issues[0]?.kind, "ambiguous_source");
-  }
-  const same = reconcileDraftSkills(doc, { ...target, commands: [{ ...command, identity: fileA }] });
-  assert.deepEqual(same.issues, []);
-  assert.equal(same.updatedDoc?.content?.[0]?.content?.[1]?.attrs?.detail, "Demo B");
-  assert.equal(serializeMessage(same.updatedDoc!).skills[0]?.identity, fileA);
-});
-
-test("retargeted file identity cannot silently substitute, including within one workspace", () => {
-  const clipboard = createTagClipboard(randomUUID);
-  const pasted = clipboard.restore({ content: [paragraph(parsed(clipboard.bind(link, "A")))] });
-  const doc = { type: "doc", content: pasted.content };
-  const external = { ...command, source: "project" } as const;
-  for (const workspaceKey of ["A", "B"]) {
-    for (const candidate of [{ ...external, identity: fileB }, external]) {
-      const result = reconcileDraftSkills(doc, { ...session, workspaceKey, commands: [candidate] });
-      assert.equal(result.issues[0]?.kind, "ambiguous_source");
-      assert.equal(result.updatedDoc, null);
-    }
-  }
-  const shared = reconcileDraftSkills(doc, { ...target, commands: [{ ...command, identity: fileA }] });
-  assert.deepEqual(shared.issues, []);
-  assert.equal(serializeMessage(shared.updatedDoc!).text, "$deploy");
+  assert.deepEqual(serializeMessage(doc, undefined, "B"), message);
 });
 
 test("identity-less ACP selections stay local through repeated copies and never adopt a disk identity", () => {
@@ -126,19 +83,16 @@ test("identity-less ACP selections stay local through repeated copies and never 
   assert.equal(message.text, "$quick-note $deploy 检查");
   assert.equal(message.skills[0]?.identity, undefined);
   assert.equal(message.skills[1]?.identity, fileA);
-  const quick = { ...command, name: "quick-note", source: "project" };
+
   const first = pasted.content![0]!.content![0]!;
   const second = clipboard.restore({ content: [parsed(clipboard.bind(first, "B"))] }).content![0]!;
   for (const node of [first, second]) {
     const doc = { type: "doc", content: [paragraph(node)] };
-    const same = reconcileDraftSkills(doc, { ...session, workspaceKey: "A", commands: [quick] });
-    assert.deepEqual(same.issues, []);
-    assert.equal((same.updatedDoc ?? doc).content?.[0]?.content?.[0]?.attrs?.skillIdentity, null);
-    for (const workspaceKey of ["A", "B"]) {
-      const disk = reconcileDraftSkills(doc, { ...session, workspaceKey, commands: [{ ...quick, identity: fileB }] });
-      assert.equal(disk.issues[0]?.kind, "ambiguous_source");
+    for (const key of ["A", "B"]) {
+      const sent = serializeMessage(doc, undefined, key);
+      assert.equal(sent.text, "$quick-note");
+      assert.deepEqual(sent.skills, []);
     }
-    assert.equal(reconcileDraftSkills(doc, { ...session, commands: [quick] }).issues[0]?.kind, "ambiguous_source");
   }
 });
 
@@ -231,7 +185,7 @@ test("/side and /btw keep same-name identity-less skills scoped to the actual re
   const recipient = skillSessionTarget(side, false);
   assert.notEqual(parent.workspaceKey, recipient.workspaceKey);
   const model = { provider: "antigravity", model: "gemini", effort: null, speed: null, ultracode: false } as const;
-  const commands = [{ ...command, name: "quick-note", source: "project" }];
+
   for (const prefix of ["/side ", "/btw "]) {
     const { routedToSide } = resolveEffectiveTurnTarget({
       own: model,
@@ -242,7 +196,6 @@ test("/side and /btw keep same-name identity-less skills scoped to the actual re
       text: prefix + "$quick-note",
       modelTags: [],
       catalogEntry: () => undefined,
-      supportsUltracode: () => false,
     });
     const routed = skillSessionTarget(main, routedToSide, side);
     assert.deepEqual(routed, recipient);
@@ -252,18 +205,11 @@ test("/side and /btw keep same-name identity-less skills scoped to the actual re
       for (const node of [picked, pasted]) {
         const inMain = { type: "doc", content: [paragraph(node)] };
         const inSide = { type: "doc", content: [paragraph(textNode(prefix), node)] };
-        const mainIssues = reconcileDraftSkills(inMain, {
-          ...session,
-          workspaceKey: parent.workspaceKey,
-          commands,
-        }).issues;
-        const sideIssues = reconcileDraftSkills(inSide, {
-          ...session,
-          workspaceKey: routed.workspaceKey,
-          commands,
-        }).issues;
-        assert.deepEqual(source === parent ? mainIssues : sideIssues, []);
-        assert.equal((source === parent ? sideIssues : mainIssues)[0]?.kind, "ambiguous_source");
+        const mainMessage = serializeMessage(inMain, undefined, parent.workspaceKey);
+        const sideMessage = serializeMessage(inSide, undefined, routed.workspaceKey);
+        assert.equal(mainMessage.skills.length, source === parent && node === picked ? 1 : 0);
+        assert.equal(sideMessage.skills.length, source === routed && node === picked ? 1 : 0);
+        assert.equal(sideMessage.text, prefix + "$quick-note");
       }
     }
   }
@@ -278,18 +224,10 @@ test("a closed single-paragraph skill copy joins a side-routing prefix cleanly",
   const inline = inlineSkillPaste(slice);
   assert.ok(inline);
   assert.deepEqual(inline[1], body);
-  const sideTarget = {
-    ...session,
-    workspaceKey: "A",
-    commands: [{ ...command, name: "quick-note", source: "project" }],
-  };
   for (const prefix of ["/btw ", "/side "]) {
     const joined: DocNode = { type: "doc", content: [paragraph(textNode(prefix), ...inline)] };
     assert.equal(serializeMessage(joined).text, prefix + "$quick-note Check");
-    assert.deepEqual(reconcileDraftSkills(joined, sideTarget).issues, []);
-    // Mid-sentence or multi-paragraph skills are valid everywhere now (no leading_only blocking).
-    const standalone: DocNode = { type: "doc", content: [paragraph(textNode(prefix)), paragraph(...inline)] };
-    assert.deepEqual(reconcileDraftSkills(standalone, sideTarget).issues, []);
+    assert.deepEqual(serializeMessage(joined, undefined, "A").skills, []);
   }
   assert.equal(inlineSkillPaste({ ...slice, openStart: 1, openEnd: 1 }), null);
   assert.equal(inlineSkillPaste({ content: [paragraph(...inline), paragraph(textNode("More"))] }), null);

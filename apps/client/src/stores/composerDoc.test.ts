@@ -1,9 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { NativeCommand } from "@suco/protocol";
 import { appendComposerDoc, inView, prepareDocForPop, prepareDocForStash } from "./composerDoc.ts";
-import { type DocNode, type MarkdownCodec, messageText, tagNode } from "./composerText.ts";
-import { reconcileDraftSkills } from "../features/session/skillDraft.ts";
+import { type DocNode, type MarkdownCodec, messageText, serializeMessage, tagNode } from "./composerText.ts";
 
 /** Minimal round-trip codec for unit testing view conversions without NSH runtime. */
 const fakeCodec: MarkdownCodec = {
@@ -110,35 +108,10 @@ describe("composerDoc", () => {
     assert.equal(poppedSkill?.attrs?.skillWorkspace, "thread:a:ws-a:p-a");
     assert.equal(poppedModel?.attrs?.restored, true);
 
-    // Cross-workspace reconciliation: weak skill from ws-a must flag ambiguous_source in ws-b,
-    // while resolving cleanly when popped back into ws-a.
-    const commands: NativeCommand[] = [
-      {
-        kind: "skill",
-        name: "deploy",
-        description: "Deploy app",
-        argumentHint: "",
-        source: "user",
-        identity: "native:abcdef0123456789",
-      },
-    ];
-    const resolutions = [{ status: "resolved" as const, command: commands[0]! }];
-    const sameWs = reconcileDraftSkills(popped, {
-      provider: "claude",
-      sameWorkspace: true,
-      workspaceKey: "thread:a:ws-a:p-a",
-      resolutions,
-      commands,
-    });
-    assert.equal(sameWs.issues.length, 0);
-
-    const otherWs = reconcileDraftSkills(popped, {
-      provider: "claude",
-      sameWorkspace: true,
-      workspaceKey: "thread:b:ws-b:p-b",
-      resolutions,
-      commands,
-    });
-    assert.deepEqual(otherWs.issues, [{ index: 0, name: "deploy", kind: "ambiguous_source" }]);
+    const same = serializeMessage(popped, undefined, "thread:a:ws-a:p-a");
+    const moved = serializeMessage(popped, undefined, "thread:b:ws-b:p-b");
+    assert.equal(same.skills[0]?.identity, "native:abcdef0123456789");
+    assert.deepEqual(moved.skills, []);
+    assert.equal(moved.text, same.text);
   });
 });

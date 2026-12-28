@@ -364,7 +364,6 @@ export function firstUpdateTargetProvider(
 const OFFICIAL_CLI_GUIDES: Readonly<Record<string, string>> = {
   codex: "https://developers.openai.com/codex/cli/",
   antigravity: "https://antigravity.google/cli",
-  claude: "https://code.claude.com/docs/en/setup",
 };
 
 /** Official CLI upgrade/install documentation URL for built-in providers, or `null` for unknown ones. */

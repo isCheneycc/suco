@@ -10,16 +10,16 @@ import {
   type ConversationState,
   conversationRows,
   hasAssistantContent,
+  liveReasoningDisplay,
   orderedEntries,
   queueRows,
   rowContainsKey,
   thinkingTurn,
-  toolRunning,
 } from "./conversation.ts";
 import { groupActivities } from "./activityGroups.ts";
-import { foldEpisodes, liveReasoningLabel } from "./episodes.ts";
+import { foldEpisodes } from "./episodes.ts";
 import { currentLocale } from "./i18n.ts";
-import { patchLiveActivityHeadline } from "./liveActivity.ts";
+import { patchLiveActivityDisplay } from "./liveActivity.ts";
 import type { AppLocale } from "./locale.ts";
 import type { ToolLabelOptions } from "./toolDisplay.ts";
 import { groupTools } from "./toolGroups.ts";
@@ -27,14 +27,23 @@ import { groupTools } from "./toolGroups.ts";
 export type RowSplice = readonly [at: number, removed: number, inserted: number];
 
 const SNAPSHOT_ID = Symbol("MessageRowSnapshotId");
+const SNAPSHOT_META = Symbol("MessageRowSnapshotMeta");
+
+interface SnapshotMeta {
+  readonly threadId: string;
+  readonly locale: AppLocale;
+}
 
 /**
  * Immutable indexed row snapshot compatible with NSH 0.10.0 `ReadonlyListSource<ConversationRow>`.
- * Stores only the prior snapshot's identity symbol (never a strong parent reference chain) so old
- * streaming snapshots are garbage-collected immediately.
+ * Stores only the prior snapshot's identity symbol and `(threadId, locale)` scope (never a strong parent
+ * reference chain) so old streaming snapshots are garbage-collected immediately while skipped or
+ * cache-rebuilt snapshots from the same thread/locale can still reconcile incrementally without clearing
+ * NSH's measured row heights.
  */
 export interface MessageRowSnapshot {
   readonly [SNAPSHOT_ID]: symbol;
+  readonly [SNAPSHOT_META]: SnapshotMeta | null;
   readonly rows: readonly ConversationRow[];
   readonly length: number;
   at(index: number): ConversationRow;
@@ -45,12 +54,14 @@ export interface MessageRowSnapshot {
 
 function createRowSnapshot(
   rows: readonly ConversationRow[],
+  meta: SnapshotMeta | null,
   expectedParentId: symbol | null,
   span: RowSplice | undefined,
 ): MessageRowSnapshot {
   const id = Symbol("rows");
   return {
     [SNAPSHOT_ID]: id,
+    [SNAPSHOT_META]: meta,
     rows,
     get length() {
       return rows.length;
@@ -59,17 +70,29 @@ function createRowSnapshot(
       return rows[index]!;
     },
     spliceFrom(previous) {
-      if (expectedParentId === null || span === undefined || typeof previous !== "object" || previous === null) {
+      if (typeof previous !== "object" || previous === null || !(SNAPSHOT_ID in previous)) {
         return undefined;
       }
-      return SNAPSHOT_ID in previous && (previous as MessageRowSnapshot)[SNAPSHOT_ID] === expectedParentId
-        ? span
-        : undefined;
+      const prev = previous as MessageRowSnapshot;
+      if (prev[SNAPSHOT_ID] === id) return NOOP_SPLICE;
+      if (expectedParentId !== null && prev[SNAPSHOT_ID] === expectedParentId) {
+        return span;
+      }
+      const prevMeta = prev[SNAPSHOT_META];
+      if (
+        meta === null ||
+        prevMeta === null ||
+        prevMeta.threadId !== meta.threadId ||
+        prevMeta.locale !== meta.locale
+      ) {
+        return undefined;
+      }
+      return reconcileRowRebuild(prev.rows, rows);
     },
   };
 }
 
-export const EMPTY_ROW_SNAPSHOT: MessageRowSnapshot = createRowSnapshot([], null, undefined);
+export const EMPTY_ROW_SNAPSHOT: MessageRowSnapshot = createRowSnapshot([], null, null, undefined);
 
 const NOOP_SPLICE: RowSplice = [0, 0, 0];
 
@@ -164,24 +187,14 @@ function slots(rows: readonly ConversationRow[]): Map<string, Slot> {
     else if (row.kind === "item" && row.item.kind === "tool_call") out.set(row.key, { at });
     else if (row.kind === "tools") row.rows.forEach((inner, inFold) => out.set(inner.key, { at, inFold }));
     else if (row.kind === "episode") {
-      const hasRunningTool = row.steps.some((s) => s.kind === "tool" && toolRunning(s.item, s.approval));
-      let lastReasoningIdx = -1;
-      for (let i = row.steps.length - 1; i >= 0; i--) {
-        if (row.steps[i]!.kind === "live_reasoning") {
-          lastReasoningIdx = i;
-          break;
-        }
-      }
+      // Align live reasoning hot-patches strictly by `liveActivity.sourceId` so streaming reasoning
+      // never overwrites an active tool or context compaction headline.
+      const headlineSourceId = row.live && row.liveActivity?.action === "thinking" ? row.liveActivity.sourceId : null;
       row.steps.forEach((step, inEpisode) => {
         if (step.kind === "tool") {
           out.set(step.key, { at, inEpisode });
         } else if (step.kind === "live_reasoning") {
-          const updatesSummary =
-            row.live &&
-            !hasRunningTool &&
-            inEpisode === lastReasoningIdx &&
-            row.summary === liveReasoningLabel(step.live.text);
-          out.set(step.key, { at, inEpisode, updatesSummary });
+          out.set(step.key, { at, inEpisode, updatesSummary: headlineSourceId === step.key });
         }
       });
     }
@@ -217,11 +230,13 @@ function patch(
       } else if (step.kind === "live_reasoning" && item.kind === "reasoning") {
         const steps = row.steps.slice();
         steps[slot.inEpisode] = { ...step, live: item };
-        const summary = slot.updatesSummary ? liveReasoningLabel(item.text) : row.summary;
-        const liveActivity = slot.updatesSummary
-          ? patchLiveActivityHeadline(row.liveActivity, summary)
-          : row.liveActivity;
-        setAt(slot.at, { ...row, summary, liveActivity, steps });
+        if (slot.updatesSummary && row.liveActivity?.sourceId === step.key && row.liveActivity.action === "thinking") {
+          const display = liveReasoningDisplay(item.text);
+          const liveActivity = patchLiveActivityDisplay(row.liveActivity, display);
+          setAt(slot.at, { ...row, summary: display.text, liveActivity, steps });
+        } else {
+          setAt(slot.at, { ...row, steps });
+        }
       }
     } else if (slot.inFold !== undefined) {
       if (row.kind !== "tools" || item.kind !== "tool_output") continue;
@@ -250,6 +265,7 @@ function patch(
 export function createRowSourceMemo() {
   let last: {
     deps: readonly unknown[];
+    threadId: string;
     shape: string;
     locale: AppLocale;
     snapshot: MessageRowSnapshot;
@@ -261,24 +277,27 @@ export function createRowSourceMemo() {
     inputs: () => RowInputs,
     live: readonly LiveItem[],
   ): MessageRowSnapshot => {
+    const threadId = state.threadId;
     const shape = liveShape(state, live);
     const locale = currentLocale();
-    if (last && last.shape === shape && last.locale === locale && sameDeps(last.deps, deps)) {
-      if (!shape) return last.snapshot;
-      const patched = patch(last.snapshot.rows, last.where, live, state.threadId);
-      if (!patched.changed) return last.snapshot;
-      const snapshot = createRowSnapshot(patched.rows, last.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
-      last = { ...last, snapshot };
+    const meta: SnapshotMeta = { threadId, locale };
+    const prev = last && last.threadId === threadId && last.locale === locale ? last : null;
+    if (prev && prev.shape === shape && sameDeps(prev.deps, deps)) {
+      if (!shape) return prev.snapshot;
+      const patched = patch(prev.snapshot.rows, prev.where, live, threadId);
+      if (!patched.changed) return prev.snapshot;
+      const snapshot = createRowSnapshot(patched.rows, meta, prev.snapshot[SNAPSHOT_ID], NOOP_SPLICE);
+      last = { ...prev, snapshot };
       return snapshot;
     }
     const rows = buildRows(inputs(), live);
     const where = slots(rows);
-    const span = last && last.locale === locale ? reconcileRowRebuild(last.snapshot.rows, rows) : undefined;
+    const span = prev ? reconcileRowRebuild(prev.snapshot.rows, rows) : undefined;
     const snapshot =
       rows.length === 0
         ? EMPTY_ROW_SNAPSHOT
-        : createRowSnapshot(rows, last && last.locale === locale ? last.snapshot[SNAPSHOT_ID] : null, span);
-    last = { deps, shape, locale, snapshot, where };
+        : createRowSnapshot(rows, meta, prev ? prev.snapshot[SNAPSHOT_ID] : null, span);
+    last = { deps, threadId, shape, locale, snapshot, where };
     return snapshot;
   };
 }

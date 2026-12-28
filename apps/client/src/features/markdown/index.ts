@@ -1,6 +1,5 @@
 export {
   cachedDocument,
-  cachedDocumentExtensionCount,
   cachedMarkdownDocument,
   documentIdentity,
   hasCachedMarkdownDocument,

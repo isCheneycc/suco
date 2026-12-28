@@ -1,21 +1,24 @@
 // Provider-agnostic tool activity classification: maps any `ToolCall` onto the closed `ActivityActionKind`
-// vocabulary (`ActivityKind | "research"`), keeping `liveActivity.ts` and `EpisodeRow.tsx` decoupled from
-// raw provider tool names. Pure (no NSH imports) so `node:test` covers every classification path.
+// vocabulary (`ActivityKind | "research"`), sharing `describeTool` from `toolDisplay.ts` as the single semantic
+// source of truth so icon, category, label, live structured display, and command-merge eligibility stay aligned.
+// Pure (no NSH imports) so `node:test` covers every classification path.
 import type { ToolCall } from "@suco/protocol/client";
 import { tr } from "./i18n.ts";
 import { formatNativeAgentPath, isGenericNativeToolTitle } from "./nativeAgents.ts";
 import {
   type ActivityKind,
   clip,
+  describeTool,
   isNativeAgentTool,
-  toolActivity,
-  toolIconKind,
+  LIVE_SLOT_MARKER,
+  type LiveHeadlineDisplay,
+  plainHeadlineDisplay,
+  targetHeadlineDisplay,
   type ToolIconKind,
-  toolLabel,
   type ToolLabelOptions,
 } from "./toolDisplay.ts";
 
-/** Closed provider-agnostic semantic action vocabulary for live indicators and activity tails. */
+/** Closed provider-agnostic semantic action vocabulary for live indicators. */
 export type ActivityActionKind = ActivityKind | "research";
 
 export type ToolActionKind = Exclude<ActivityActionKind, "thinking">;
@@ -23,10 +26,14 @@ export type ToolActionKind = Exclude<ActivityActionKind, "thinking">;
 export interface ClassifiedToolAction {
   readonly action: ToolActionKind;
   readonly icon: ToolIconKind;
-  /** Coarse provider-agnostic status phrase for the live single-line header (e.g. "读取文件", "搜索网页", "调研"). */
+  /** Coarse provider-agnostic status phrase (e.g. "读取文件", "搜索网页", "调研"). */
   readonly categoryLabel: string;
-  /** Specific human-readable action + target for the 1-3 line live tail (e.g. "读取 EpisodeRow.tsx"). */
+  /** Specific human-readable action + target for expanded rows (e.g. "读取 EpisodeRow.tsx"). */
   readonly detailLabel: string;
+  /** Single localized structured representation for live single-line header rendering and search. */
+  readonly liveDisplay: LiveHeadlineDisplay;
+  /** True only for opaque/generic shell commands eligible for consecutive command merging & live ordinal counting. */
+  readonly isGenericCommand: boolean;
 }
 
 const RESEARCH_SUBAGENT_TYPES = new Set(["research", "researcher", "explore", "explorer", "codebase_researcher"]);
@@ -70,25 +77,32 @@ function researchTopic(tool: Extract<ToolCall, { kind: "other" }>): string | nul
 }
 
 /**
- * Classifies a `ToolCall` into a provider-agnostic live activity action:
+ * Classifies a `ToolCall` into a provider-agnostic activity descriptor:
  * - Read-only research/exploration subagents map to `"research"`.
- * - Everything else delegates single-pass to `toolDisplay.ts` so live, expanded, and summary semantics stay aligned.
+ * - Everything else delegates directly to `describeTool` in `toolDisplay.ts`.
  */
 export function classifyToolActivity(tool: ToolCall, options?: ToolLabelOptions): ClassifiedToolAction {
   if (tool.kind === "other" && isResearchSubagent(tool)) {
     const topic = researchTopic(tool);
+    const clipped = topic ? clip(topic) : null;
     return {
       action: "research",
       icon: "search",
       categoryLabel: tr("tools.activity.research"),
-      detailLabel: topic ? tr("tools.other.researchNamed", { topic: clip(topic) }) : tr("tools.other.researchDefault"),
+      detailLabel: clipped ? tr("tools.other.researchNamed", { topic: clipped }) : tr("tools.other.researchDefault"),
+      liveDisplay: clipped
+        ? targetHeadlineDisplay("research", tr("tools.live.researchingTarget", { target: LIVE_SLOT_MARKER }), clipped)
+        : plainHeadlineDisplay("research", tr("tools.live.researching")),
+      isGenericCommand: false,
     };
   }
-  const act = toolActivity(tool);
+  const sem = describeTool(tool, options);
   return {
-    action: act.kind,
-    icon: toolIconKind(tool),
-    categoryLabel: act.liveLabel,
-    detailLabel: toolLabel(tool, options),
+    action: sem.activity.kind,
+    icon: sem.icon,
+    categoryLabel: sem.activity.liveLabel,
+    detailLabel: sem.label,
+    liveDisplay: sem.liveDisplay,
+    isGenericCommand: sem.isGenericCommand,
   };
 }

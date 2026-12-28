@@ -63,7 +63,7 @@ export function createMessageScrollTracker(options: TrackerOptions = {}): Messag
   let settling = false;
   let settleFirstScrollAt: number | null = null;
   let dragging = false;
-  let last: { y: number; maxOffset: number; overshot: boolean } | null = null;
+  let last: { y: number; maxOffset: number; overshot: boolean; deferred: boolean } | null = null;
 
   return {
     expectEnd() {
@@ -75,6 +75,7 @@ export function createMessageScrollTracker(options: TrackerOptions = {}): Messag
     release() {
       settling = false;
       settleFirstScrollAt = null;
+      last = null;
     },
     userScrollStart() {
       dragging = true;
@@ -107,7 +108,7 @@ export function createMessageScrollTracker(options: TrackerOptions = {}): Messag
       const overshot = !fits && distance < -EPSILON;
       const atEnd = fits || (distance <= followWithin && !overshot);
       const prev = last;
-      last = { y: sample.y, maxOffset, overshot };
+      last = { y: sample.y, maxOffset, overshot, deferred: false };
 
       if (settling) {
         if (atEnd) {
@@ -139,15 +140,15 @@ export function createMessageScrollTracker(options: TrackerOptions = {}): Messag
 
       const isAway = !fits && distance > followWithin;
       const isFar = !fits && distance > far;
-      const staleGrowth =
-        !currentlyAway &&
-        !dragging &&
-        isAway &&
-        prev !== null &&
-        maxOffset > prev.maxOffset + EPSILON &&
-        sample.y >= prev.y - EPSILON;
-      if (staleGrowth) {
-        return { kind: "defer", away: isAway, far: isFar, offsetY: sample.y };
+      if (!currentlyAway && !dragging && isAway && prev !== null) {
+        const growth = maxOffset > prev.maxOffset + EPSILON && sample.y >= prev.y - EPSILON;
+        // An animated end-follow can span several reports at the same content height.
+        // Renew the caller's short timeout only while the list keeps moving toward the end.
+        const following = prev.deferred && sample.y > prev.y && maxOffset >= prev.maxOffset - EPSILON;
+        if (growth || following) {
+          last.deferred = true;
+          return { kind: "defer", away: isAway, far: isFar, offsetY: sample.y };
+        }
       }
       return { kind: "apply", away: isAway, far: isFar, offsetY: sample.y };
     },

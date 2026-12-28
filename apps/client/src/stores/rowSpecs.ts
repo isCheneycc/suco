@@ -5,28 +5,36 @@ import {
   type ContentBlockEnvelope,
   type Item,
   type ModelSelection,
-  type PrecompiledUiEntry,
+  OPENUI_FENCE_LANGUAGE,
+  type OpenUiSearchEntry,
   resourceName,
   displayReferences,
   shownText,
   type Turn,
   type TurnChecklist,
   UI_BLOCK_FENCE_LANGUAGE,
-  UI_BLOCK_TYPE,
-  UI_BLOCK_VERSION,
 } from "@suco/protocol/client";
 import {
   type MarkdownFenceSegment,
   projectAssistantSearchText,
   scanMarkdownFences,
   UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
-  type UiBlockCompileResult,
 } from "@suco/shared";
 import type { ConversationRow, EpisodeDelegation, EpisodeStep } from "./conversation.ts";
 import { tr, trPlural } from "./i18n.ts";
 import { requestSearchableText } from "./requestSpecs.ts";
-import { displayCommand, toolLabel } from "./toolDisplay.ts";
-import { compileUiBlockCached, resolvePrecompiledUiResult } from "./uiBlockRuntime.ts";
+import {
+  commandGroupLabel,
+  compactionLabel,
+  displayCommand,
+  LIVE_SLOT_MARKER,
+  type LiveHeadlineDisplay,
+  plainHeadlineDisplay,
+  targetHeadlineDisplay,
+  toolHasExpandableDetails,
+  toolLabel,
+} from "./toolDisplay.ts";
+import { resolveOpenUiSearchText } from "./openUiBlockState.ts";
 
 export { scanMarkdownFences, type MarkdownFenceSegment as MarkdownSegment };
 
@@ -143,10 +151,17 @@ export function reasoningPreview(text: string, streaming = false): string {
   return tr("conversation.reasoningProcess");
 }
 
+/** Single localized structured display while reasoning streams: `思考：<latest non-empty line>` or `正在思考`. */
+export function liveReasoningDisplay(text: string): LiveHeadlineDisplay {
+  const line = latestReasoningLine(text);
+  return line === null
+    ? plainHeadlineDisplay("thinking", tr("conversation.thinking"))
+    : targetHeadlineDisplay("thinking_line", tr("conversation.thinkingWithLine", { line: LIVE_SLOT_MARKER }), line);
+}
+
 /** Single-line live activity label while reasoning streams: `思考：<latest non-empty line>` or `正在思考`. */
 export function liveReasoningLabel(text: string): string {
-  const line = latestReasoningLine(text);
-  return line === null ? tr("conversation.thinking") : tr("conversation.thinkingWithLine", { line });
+  return liveReasoningDisplay(text).text;
 }
 
 /** A short hash of a text (FNV-1a), to tell code blocks apart without keeping their text twice. */
@@ -173,6 +188,7 @@ export interface FindVisibility {
   isEpisodeDelegationsOpen?: (groupId: string) => boolean;
   isToolsOpen?: (rowKeys: readonly string[]) => boolean;
   isToolOpen?: (itemId: string) => boolean;
+  isCommandGroupOpen?: (groupKey: string) => boolean;
   isReasoningOpen?: (itemId: string) => boolean;
   isCodeBlockOpen?: (key: string) => boolean;
   /** Standalone `DelegationBlock` cards default to open until folded (`true` when omitted). */
@@ -216,40 +232,37 @@ export function matchesStreamingFenceBody(seg: MarkdownFence, code: string): boo
   return matchesBodyText(seg.body.slice(0, -1).join("\n"), normalizedTarget);
 }
 
-/** Counts total fenced blocks of `language` (default `suco-ui`) in `text`, for shared per-message native budget (M2/M13). */
-export function countUiFences(text: string, language: string = UI_BLOCK_FENCE_LANGUAGE): number {
-  if (!text.includes("```") && !text.includes("~~~")) return 0;
-  const targetLang = language.toLowerCase();
-  if (!text.toLowerCase().includes(targetLang)) return 0;
-  let count = 0;
-  for (const seg of scanMarkdownFences(text)) {
-    if (seg.kind === "fence" && seg.language?.toLowerCase() === targetLang) count += 1;
-  }
-  return count;
-}
-
-export interface StreamingMarkdown {
+export interface MarkdownFenceSnapshot {
   readonly text: string;
-  /** Present when projection already needed a scan. Other languages are scanned on demand. */
-  readonly fences?: readonly MarkdownFence[];
+  readonly fences: readonly MarkdownFence[];
 }
 
-function streamingFences(source: string | StreamingMarkdown): readonly MarkdownFence[] {
-  if (typeof source !== "string" && source.fences) return source.fences;
-  const text = typeof source === "string" ? source : source.text;
-  return scanMarkdownFences(text, { streaming: true }).filter((seg) => seg.kind === "fence");
+/** One lazy scan per immutable message revision, shared by occurrence claims and renderers. */
+export function markdownFenceSnapshot(text: string, streaming: boolean): MarkdownFenceSnapshot {
+  let fences: readonly MarkdownFence[] | undefined;
+  return {
+    text,
+    get fences() {
+      return (fences ??= scanMarkdownFences(text, { streaming }).filter((seg) => seg.kind === "fence"));
+    },
+  };
+}
+
+function streamingFences(source: string | MarkdownFenceSnapshot): readonly MarkdownFence[] {
+  return typeof source === "string" ? markdownFenceSnapshot(source, true).fences : source.fences;
 }
 
 /** Project the Markdown and the corresponding fence bodies together so TextView,
  * occurrence claims and the live preview all see the same snapshot. */
-export function projectStreamingMarkdown(text: string): StreamingMarkdown {
-  if ((!text.includes("```") && !text.includes("~~~")) || !/suco-ui/i.test(text)) return { text };
-  const fences = streamingFences(text);
+export function projectStreamingMarkdown(text: string): MarkdownFenceSnapshot {
+  const snapshot = markdownFenceSnapshot(text, true);
+  if ((!text.includes("```") && !text.includes("~~~")) || !/suco-ui/i.test(text)) return snapshot;
+  const fences = snapshot.fences;
   const tail = fences.at(-1);
   if (!tail || tail.closed || tail.language?.toLowerCase() !== UI_BLOCK_FENCE_LANGUAGE) return { text, fences };
 
   // NSH holds back an unterminated opening line as a partial language name.
-  // Keep its newline so TextView mounts the slot, leaving body updates to the Host.
+  // Keep the slot stable without showing partial legacy JSON. Restore its body when the fence closes.
   return {
     text: text.slice(0, tail.openerEnd),
     fences: [...fences.slice(0, -1), { ...tail, rawLines: tail.rawLines.slice(0, 1), body: [] }],
@@ -257,7 +270,7 @@ export function projectStreamingMarkdown(text: string): StreamingMarkdown {
 }
 
 export function isTrailingUnclosedFence(
-  source: string | StreamingMarkdown | undefined,
+  source: string | MarkdownFenceSnapshot | undefined,
   language: string,
   code: string,
   occurrenceIndex?: number,
@@ -279,7 +292,7 @@ export function isTrailingUnclosedFence(
 }
 
 export function matchesFenceOccurrence(
-  source: string | StreamingMarkdown | undefined,
+  source: string | MarkdownFenceSnapshot | undefined,
   language: string,
   code: string,
   occurrenceIndex: number,
@@ -292,27 +305,23 @@ export function matchesFenceOccurrence(
   return !!fence && matchesStreamingFenceBody(fence, code);
 }
 
-/** A displaced claim may briefly outlive its TextView block on takeover. */
-export function streamingFenceState(
-  source: StreamingMarkdown,
-  { language, code, occurrenceIndex }: { language: string; code: string; occurrenceIndex: number },
-): "open" | "closed" | "stale" {
-  if (isTrailingUnclosedFence(source, language, code, occurrenceIndex >= 0 ? occurrenceIndex : undefined))
-    return "open";
-  if (occurrenceIndex >= 0 && !matchesFenceOccurrence(source, language, code, occurrenceIndex)) return "stale";
-  return "closed";
-}
+export type MarkdownFenceState = "open" | "closed" | "implicit" | "stale";
 
-/**
- * Returns true iff a resolved fence `occurrenceIndex` is eligible for native rendering under the shared per-message
- * budget (R2-M5): negative/unresolved indices (`-1`) MUST degrade to `fallbackText` instead of claiming slot 0.
- */
-export function isNativeFenceBudgetEligible(occurrenceIndex: number): boolean {
-  return (
-    Number.isInteger(occurrenceIndex) &&
-    occurrenceIndex >= 0 &&
-    occurrenceIndex < UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE
+/** A displaced claim may briefly outlive its TextView block on takeover. */
+export function markdownFenceState(
+  source: MarkdownFenceSnapshot,
+  { language, code, occurrenceIndex }: { language: string; code: string; occurrenceIndex: number },
+): MarkdownFenceState {
+  const target = language.toLowerCase();
+  const fence = source.fences.find(
+    (seg) => seg.occurrenceIndex === occurrenceIndex && seg.language?.toLowerCase() === target,
   );
+  if (!fence) return "stale";
+  if (!fence.closed) return "open";
+  if (!matchesStreamingFenceBody(fence, code)) return "stale";
+  // Leaving a quote/list ends the Markdown block. Only an explicit closer
+  // contributes a second delimiter line alongside the opener in rawLines.
+  return fence.rawLines.length === fence.body.length + 2 ? "closed" : "implicit";
 }
 
 export interface StreamingFenceClaim {
@@ -326,7 +335,12 @@ export interface StreamingFenceClaim {
 }
 
 export interface StreamingFenceIndexTracker {
-  claim(source: string | StreamingMarkdown, language: string, code: string): StreamingFenceClaim;
+  claim(
+    source: string | MarkdownFenceSnapshot,
+    language: string,
+    code: string,
+    maxOccurrences?: number,
+  ): StreamingFenceClaim;
   clear(): void;
 }
 
@@ -370,7 +384,7 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
   const claimsByLang = new Map<string, Map<number, Map<symbol, StreamingFenceClaimEntry>>>();
 
   return {
-    claim(source, language, code) {
+    claim(source, language, code, maxOccurrences) {
       const langKey = language.toLowerCase();
       const sourceLength = typeof source === "string" ? source.length : source.text.length;
       const fences = streamingFences(source);
@@ -389,7 +403,10 @@ export function createStreamingFenceIndexTracker(): StreamingFenceIndexTracker {
       let chosen: MarkdownFence | undefined;
       let displaced: StreamingFenceClaimEntry[] | null = null;
       for (const seg of fences) {
-        if (seg.language?.toLowerCase() !== langKey || !matchesStreamingFenceBody(seg, code)) continue;
+        if (seg.language?.toLowerCase() !== langKey) continue;
+        // Occurrence indices increase in source order within each language.
+        if (maxOccurrences !== undefined && seg.occurrenceIndex >= maxOccurrences) break;
+        if (!matchesStreamingFenceBody(seg, code)) continue;
         const existing = claims.get(seg.occurrenceIndex);
         if (!existing || existing.size === 0) {
           // Keep the first free match unless a mounted slot needs to be replaced.
@@ -520,41 +537,15 @@ function visibleAssistantText(
   visibility: FindVisibility,
   blocks?: readonly ContentBlockEnvelope[],
   streaming = false,
-  precompiledUi?: readonly PrecompiledUiEntry[],
+  openUiSearch?: readonly OpenUiSearchEntry[],
 ): string {
-  const hasPrecompiled = !streaming && precompiledUi !== undefined && precompiledUi.length > 0;
-  let fenceIndex = 0;
-  const eligibleBlockIndices: number[] = [];
-  if (hasPrecompiled && blocks && blocks.length > 0) {
-    for (let i = 0; i < blocks.length; i++) {
-      const b = blocks[i]!;
-      if (b.type === UI_BLOCK_TYPE && b.version === UI_BLOCK_VERSION) {
-        eligibleBlockIndices.push(i);
-      }
-    }
-  }
-  let blockCursor = 0;
-
-  const compile = hasPrecompiled
-    ? (input: string | unknown): UiBlockCompileResult => {
-        if (typeof input === "string") {
-          const idx = fenceIndex++;
-          return resolvePrecompiledUiResult(precompiledUi, "fence", idx, input) ?? compileUiBlockCached(input);
-        }
-        const blockIdx = eligibleBlockIndices[blockCursor++];
-        if (blockIdx !== undefined && blocks && blocks[blockIdx] === input) {
-          return resolvePrecompiledUiResult(precompiledUi, "block", blockIdx, input) ?? compileUiBlockCached(input);
-        }
-        return compileUiBlockCached(input);
-      }
-    : compileUiBlockCached;
-
   return projectAssistantSearchText(text, blocks, {
     maxNativeBlocks: UI_BLOCK_MAX_NATIVE_BLOCKS_PER_MESSAGE,
     streaming,
-    compile,
     ...(!streaming
       ? {
+          projectOpenUi: (_code: string, occurrenceIndex: number, rawHash: string) =>
+            resolveOpenUiSearchText(openUiSearch, occurrenceIndex, rawHash),
           formatNonUiCodeFence: (code: string, language: string) =>
             formatFoldedCodeFence(code, language, owner, visibility),
         }
@@ -584,6 +575,38 @@ function checklistVisibleText(checklist: TurnChecklist): string {
   return [...(checklist.explanation ? [checklist.explanation] : []), ...checklist.steps.map((s) => s.title)].join("\n");
 }
 
+/** Visible text of one command item rendered inside an expanded `CommandGroupRow` (unwrapped command + output only). */
+function commandGroupItemVisibleText(entry: Extract<EpisodeStep, { kind: "tool" }>): string {
+  const parts: string[] = [];
+  if (entry.item.tool.kind === "command") {
+    const shown = displayCommand(entry.item.tool);
+    if (shown !== "") parts.push(shown);
+  }
+  const output = entry.liveOutput ?? entry.item.output;
+  if (output) parts.push(output);
+  return parts.join("\n");
+}
+
+/**
+ * Single source of truth for a `command_group` step's visible text & reveal keys in `⌘F`:
+ * - Collapsed: only the group header (`step.key`).
+ * - Expanded: group header (`step.key`), followed by each child item (`inner.key`) with ONLY its rendered
+ *   `displayCommand` and output (never hidden per-item `toolLabel` or raw shell wrapper `item.tool.command`).
+ */
+function commandGroupVisibleEntries(
+  step: Extract<EpisodeStep, { kind: "command_group" }>,
+  visibility: FindVisibility,
+): Array<{ key: string; text: string }> {
+  const entries: Array<{ key: string; text: string }> = [{ key: step.key, text: commandGroupLabel(step.items.length) }];
+  if (visibility.isCommandGroupOpen?.(step.key)) {
+    for (const inner of step.items) {
+      const text = commandGroupItemVisibleText(inner);
+      if (text !== "") entries.push({ key: inner.key, text });
+    }
+  }
+  return entries;
+}
+
 function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string {
   switch (step.kind) {
     case "commentary":
@@ -593,16 +616,22 @@ function episodeStepText(step: EpisodeStep, visibility: FindVisibility): string 
         visibility,
         step.item.blocks,
         false,
-        step.item.precompiledUi,
+        step.item.openUiSearch,
       );
     case "reasoning":
       return reasoningVisibleText(step.item.id, step.item.text, false, visibility);
     case "live_reasoning":
       return reasoningVisibleText(step.live.itemId, step.live.text, true, visibility);
     case "tool":
-      return visibility.isToolOpen?.(step.item.id)
+      return toolHasExpandableDetails(step.item, step.liveOutput) && visibility.isToolOpen?.(step.item.id)
         ? toolItemText(step.item, step.liveOutput)
         : toolLabel(step.item.tool);
+    case "command_group":
+      return commandGroupVisibleEntries(step, visibility)
+        .map((entry) => entry.text)
+        .join("\n");
+    case "compaction":
+      return compactionLabel(step.item.status);
     case "request":
       return requestSearchableText(step.request);
     default:
@@ -616,6 +645,7 @@ export type CellKind =
   | "user"
   | "reasoning"
   | "tool_call"
+  | "compaction"
   | "live"
   | "request"
   | "turnEnd"
@@ -644,6 +674,30 @@ export interface RowSpec<K extends ConversationRow["kind"] = ConversationRow["ki
   readonly prefetchMarkdown?: (row: ConversationRowOf<K>) => string | null;
 }
 
+/**
+ * Whether an episode row has expandable body content beyond its header.
+ * Returns `false` when a live episode contains only a single running `context_compaction` step already represented
+ * by its live activity header (`action === "compaction"` with matching `sourceId`), avoiding a redundant disclosure.
+ */
+export function episodeCanExpand(
+  episode: Pick<Extract<ConversationRow, { kind: "episode" }>, "live" | "liveActivity" | "steps" | "checklists">,
+): boolean {
+  const checklists = episode.checklists ?? [];
+  if (checklists.length > 0) return true;
+  if (episode.steps.length === 0) return false;
+  if (
+    episode.live &&
+    episode.steps.length === 1 &&
+    episode.steps[0]!.kind === "compaction" &&
+    episode.steps[0]!.item.status === "running" &&
+    episode.liveActivity?.action === "compaction" &&
+    episode.liveActivity.sourceId === episode.steps[0]!.key
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export const ROW_SPECS = {
   item: {
     kind: "item",
@@ -657,13 +711,20 @@ export const ROW_SPECS = {
           return "user";
         case "tool_call":
           return "tool_call";
+        case "context_compaction":
+          return "compaction";
       }
     },
     containsKey: (row, key) => row.key === key,
     searchableText(row, visibility) {
       const item = row.item;
       if (item.kind === "tool_call") {
-        return visibility.isToolOpen?.(item.id) ? toolItemText(item, row.liveOutput) : toolLabel(item.tool);
+        return toolHasExpandableDetails(item, row.liveOutput) && visibility.isToolOpen?.(item.id)
+          ? toolItemText(item, row.liveOutput)
+          : toolLabel(item.tool);
+      }
+      if (item.kind === "context_compaction") {
+        return compactionLabel(item.status);
       }
       if (item.kind === "reasoning") {
         return reasoningVisibleText(item.id, item.text, false, visibility);
@@ -674,7 +735,7 @@ export const ROW_SPECS = {
           ...item.resources.map(resourceName),
         ].join(" ");
       }
-      return visibleAssistantText(item.text, item.id, visibility, item.blocks, false, item.precompiledUi);
+      return visibleAssistantText(item.text, item.id, visibility, item.blocks, false, item.openUiSearch);
     },
     prefetchMarkdown(row) {
       return row.item.kind === "assistant_message" && row.item.text.length > 0 ? row.item.text : null;
@@ -699,7 +760,8 @@ export const ROW_SPECS = {
         return reasoningVisibleText(row.live.itemId, row.live.text, true, visibility);
       }
       if (row.live.kind === "assistant_message") {
-        if (row.live.text.toLowerCase().includes(UI_BLOCK_FENCE_LANGUAGE)) {
+        const lower = row.live.text.toLowerCase();
+        if (lower.includes(UI_BLOCK_FENCE_LANGUAGE) || lower.includes(OPENUI_FENCE_LANGUAGE)) {
           return visibleAssistantText(row.live.text, row.live.itemId, visibility, undefined, true);
         }
         return row.live.text;
@@ -801,7 +863,7 @@ export const ROW_SPECS = {
     containsKey: (row, key) => row.key === key || row.innerKeys.includes(key),
     searchableText(row, visibility) {
       const checklists = row.checklists ?? [];
-      const hasBody = row.steps.length > 0 || checklists.length > 0;
+      const hasBody = episodeCanExpand(row);
       const head = row.checklistFailed
         ? `${row.summary}\n${trPlural("checklist.failedSteps.one", "checklist.failedSteps.other", row.checklistFailed)}`
         : row.summary;
@@ -811,9 +873,6 @@ export const ROW_SPECS = {
           ...checklists.map(checklistVisibleText),
           ...row.steps.map((step) => episodeStepText(step, visibility)),
         ].join("\n");
-      }
-      if (row.live && row.liveActivity && row.liveActivity.tail.length > 0) {
-        return [head, ...row.liveActivity.tail.map((entry) => entry.label)].join("\n");
       }
       return head;
     },
@@ -885,8 +944,20 @@ export function rowOrdinal(row: ConversationRow, turns?: ReadonlyMap<string, Tur
     case "episode": {
       let max: number | undefined;
       for (const step of row.steps) {
+        if (step.kind === "command_group") {
+          for (const inner of step.items) {
+            if (max === undefined || inner.item.ordinal > max) max = inner.item.ordinal;
+          }
+          continue;
+        }
         let ord: number | undefined;
-        if (step.kind === "commentary" || step.kind === "reasoning" || step.kind === "tool" || step.kind === "wake") {
+        if (
+          step.kind === "commentary" ||
+          step.kind === "reasoning" ||
+          step.kind === "tool" ||
+          step.kind === "compaction" ||
+          step.kind === "wake"
+        ) {
           ord = step.item.ordinal;
         } else if (step.kind === "request") {
           ord = step.request.ordinal;
@@ -921,16 +992,19 @@ export function findEpisodeMatchKey(
   const q = query.trim().toLowerCase();
   if (q === "") return null;
   const checklists = row.checklists ?? [];
-  if (
-    (row.steps.length === 0 && checklists.length === 0) ||
-    !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)
-  ) {
+  if (!episodeCanExpand(row) || !visibility.isEpisodeOpen?.(row.episodeId, row.innerKeys)) {
     return null;
   }
   for (const checklist of checklists) {
     if (checklistVisibleText(checklist).toLowerCase().includes(q)) return EPISODE_CHECKLIST_REVEAL_KEY;
   }
   for (const step of row.steps) {
+    if (step.kind === "command_group") {
+      for (const entry of commandGroupVisibleEntries(step, visibility)) {
+        if (entry.text.toLowerCase().includes(q)) return entry.key;
+      }
+      continue;
+    }
     if (episodeStepText(step, visibility).toLowerCase().includes(q)) return step.key;
   }
   return null;

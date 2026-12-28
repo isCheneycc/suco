@@ -4,7 +4,7 @@ import { addProtectedConversations, scheduleConversationPrune } from "./conversa
 import { deviceCache } from "./host.ts";
 import { notifyTabClosed } from "./memoryGovernor.ts";
 import { workbenchLayout } from "./workbenchLayout.ts";
-import { layoutForSession, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
+import { layout, layoutForSession, mainView, SIDEBAR_DRAWER_BELOW } from "./ui.ts";
 import {
   activeTab,
   conversationId,
@@ -57,7 +57,7 @@ export const ownerId = computed(() => {
 export const workbenchOf = (id: string | null) => (id === null ? null : (stacks().get(id) ?? null));
 export const shownTabOf = (id: string | null) => {
   const s = workbenchOf(id);
-  return s?.open ? activeTab(s) : undefined;
+  return s?.mode === "workbench" ? activeTab(s) : undefined;
 };
 export const workbench = computed(() => workbenchOf(ownerId()));
 export const shownTab = computed(() => shownTabOf(ownerId()));
@@ -93,7 +93,7 @@ export function updateWorkbench(update: (s: Workbench) => Workbench, owner = unt
     stacks.set(new Map(all).set(owner, revealActiveFile(previous, next)));
     if (
       previous.activeTabId !== next.activeTabId ||
-      previous.open !== next.open ||
+      (previous.mode === "workbench") !== (next.mode === "workbench") ||
       remainingIds.size < previous.tabs.length
     ) {
       scheduleConversationPrune();
@@ -103,6 +103,7 @@ export function updateWorkbench(update: (s: Workbench) => Workbench, owner = unt
 
 export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
   const all = untracked(stacks);
+  const overviewDefault = untracked(layout).rightOpen;
   const next = new Map(all);
   let changed = false;
   for (const [owner, s] of all) {
@@ -112,7 +113,7 @@ export function reconcileWorkbenches(threads: ReadonlyMap<string, unknown>) {
       changed = true;
       continue;
     }
-    const pruned = pruneWorkbench(s, (id) => threads.has(id));
+    const pruned = pruneWorkbench(s, (id) => threads.has(id), overviewDefault);
     if (pruned !== s) {
       const remainingIds = new Set(pruned.tabs.map((tab) => tab.id));
       for (const tab of s.tabs) {

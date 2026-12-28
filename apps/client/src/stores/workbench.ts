@@ -37,7 +37,8 @@ export interface Workbench {
   activeTabId: number | null;
   previewTabId: number | null;
   nextId: number;
-  open: boolean;
+  // A retained tab need not occupy the right column. Only "inherit" follows the device setting.
+  mode: "inherit" | "closed" | "overview" | "workbench";
   maximized: boolean;
   treeOpen: boolean;
   trees: ReadonlyMap<string, TreeView>;
@@ -55,7 +56,7 @@ export function createWorkbench(ownerThreadId: string): Workbench {
     activeTabId: null,
     previewTabId: null,
     nextId: 1,
-    open: false,
+    mode: "inherit",
     maximized: false,
     treeOpen: false,
     trees: new Map(),
@@ -70,7 +71,11 @@ export const activeTab = (s: Workbench) => s.tabs.find((t) => t.id === s.activeT
 // Prepare the shared tree before publishing a new selection. Writing back from a mounting FileTree
 // can re-enter the workbench's keyed tab render in NSH. Leave edits to the visible tree alone.
 export function revealActiveFile(previous: Workbench, next: Workbench): Workbench {
-  if (!next.open || !next.treeOpen || (previous.open && previous.treeOpen && previous.activeTabId === next.activeTabId))
+  if (
+    next.mode !== "workbench" ||
+    !next.treeOpen ||
+    (previous.mode === "workbench" && previous.treeOpen && previous.activeTabId === next.activeTabId)
+  )
     return next;
   const tab = activeTab(next);
   if (!tab || !isLiveWorkspaceFileTab(tab)) return next;
@@ -85,7 +90,7 @@ export function conversationId(tab: Tab | undefined) {
 }
 
 export function activateTab(s: Workbench, id: number): Workbench {
-  return s.tabs.some((t) => t.id === id) ? { ...s, activeTabId: id, open: true } : s;
+  return s.tabs.some((t) => t.id === id) ? { ...s, activeTabId: id, mode: "workbench" } : s;
 }
 
 export function saveFileMode(s: Workbench, id: number, mode: FileMode): Workbench {
@@ -202,7 +207,7 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
   const reset = replace && (!reuse || conversationId(replace) !== conversationId(tab));
   return {
     ...s,
-    open: true,
+    mode: "workbench",
     treeOpen: request.kind === "folder" || s.treeOpen,
     activeTabId: id,
     lastSide: request.kind === "side" ? request : s.lastSide,
@@ -213,14 +218,18 @@ export function openTab(s: Workbench, request: TabRequest, preview = false): Wor
   };
 }
 
-export function closeTab(s: Workbench, id: number): Workbench {
+export function closeTab(s: Workbench, id: number, overviewDefault = false): Workbench {
   const index = s.tabs.findIndex((t) => t.id === id);
   if (index < 0) return s;
   const tabs = s.tabs.filter((t) => t.id !== id);
+  // Return to Overview after the last visible tab, without changing another session's
+  // default or reopening a column that was already collapsed.
+  let mode = s.mode;
+  if (!tabs.length && mode !== "closed") mode = overviewDefault ? "inherit" : "overview";
   return {
     ...s,
     tabs,
-    open: s.open && tabs.length > 0,
+    mode,
     treeOpen: s.treeOpen && tabs.some(surfaceKeepsFileTree),
     maximized: s.maximized && tabs.length > 0,
     activeTabId: s.activeTabId === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? null) : s.activeTabId,
@@ -230,15 +239,21 @@ export function closeTab(s: Workbench, id: number): Workbench {
 }
 
 export function collapse(s: Workbench): Workbench {
-  return { ...s, open: false, maximized: false };
+  return s.mode === "workbench" ? { ...s, mode: "closed", maximized: false } : s;
+}
+
+/** Without tabs the user's explicit overview toggle sets the device default again. */
+export function setOverview(s: Workbench, open: boolean): Workbench {
+  const mode = !s.tabs.length ? "inherit" : open ? "overview" : "closed";
+  return s.mode === mode ? s : { ...s, mode, maximized: false };
 }
 
 export function toggleMaximized(s: Workbench): Workbench {
-  return s.open ? { ...s, maximized: !s.maximized } : s;
+  return s.mode === "workbench" ? { ...s, maximized: !s.maximized } : s;
 }
 
 /** Reconcile hidden tabs as well, without activating or reopening anything. */
-export function pruneWorkbench(s: Workbench, exists: (id: string) => boolean): Workbench {
+export function pruneWorkbench(s: Workbench, exists: (id: string) => boolean, overviewDefault = false): Workbench {
   let next = s.lastSide && !exists(s.lastSide.targetThreadId) ? { ...s, lastSide: null } : s;
   for (const tab of s.tabs) {
     const target = surfacePruneTargetThreadId(tab);
@@ -250,7 +265,7 @@ export function pruneWorkbench(s: Workbench, exists: (id: string) => boolean): W
             tabs: next.tabs.map((t) => (t.id === tab.id ? { ...tab, inspectedChildId: null } : t)),
             positions: withoutPosition(next, tab.id),
           }
-        : closeTab(next, tab.id);
+        : closeTab(next, tab.id, overviewDefault);
   }
   return next;
 }

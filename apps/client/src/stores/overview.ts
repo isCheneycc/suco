@@ -270,18 +270,14 @@ export function formatParticipatingEffort(args: {
   return formatSingle(defaultLabel);
 }
 
-/** An id or a name as one string to compare: `claude-haiku-5-5`, `Haiku 5.5` and `haiku-5.5` all read `haiku-5-5`. */
+/** Compare model ids and display names independently of punctuation and case. */
 const comparable = (text: string) =>
   text
     .toLowerCase()
-    .replace(/^claude-/, "")
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 
-/**
- * The catalog entry a model id is, by its name: its own entry, else one whose id or name the id spells (the catalog
- * lists Claude's `haiku` as "Haiku 5.5", and turns record what it resolves to, `claude-haiku-5-5`). `null` when none.
- */
+/** Prefer an exact catalog id, then match the normalized id or label. */
 export function catalogNameOf(id: string, models: readonly { id: string; label: string }[]): string | null {
   const own = models.find((m) => m.id === id);
   if (own) return own.label;
@@ -289,11 +285,7 @@ export function catalogNameOf(id: string, models: readonly { id: string; label: 
   return models.find((m) => comparable(m.id) === key || comparable(m.label) === key)?.label ?? null;
 }
 
-/**
- * What tells two ids of one model apart from two models: the full model id the catalog says an alias resolves to
- * (Claude's `default`, `opus` and `claude-opus-5-5` are one model, `ModelInfo.resolvedModel`), a full id an alias
- * resolves to, else the catalog's name for it (`catalogNameOf`), else the id itself.
- */
+/** Use the resolved model id to group aliases when the provider supplies one. */
 export function sameModelKey(
   id: string,
   models: readonly { id: string; label: string; resolvedModel?: string | null }[],
@@ -307,7 +299,7 @@ export function sameModelKey(
 }
 
 /**
- * One entry a model, where two ids name the same one (an alias such as `haiku` and the id it stands for, as
+ * One entry a model, where two ids name the same one (an alias and the id it stands for, as
  * `nameOf` shows them): their turns and tokens added up, running or current if either is, delegated only if both
  * are. When `current` is given, only a participating entry matching `current` under `nameOf` is marked `current`
  * (never adding an unused model), adopting `current`'s latest selection.
@@ -376,7 +368,7 @@ export interface ContextPart {
 export const CONTEXT_GROUPS = ["conversation", "tools", "system", "other"] as const;
 export type ContextGroup = (typeof CONTEXT_GROUPS)[number];
 
-/** Claude's row ids by group; a row it does not know (a later CLI's, one without an id) is `other`. */
+/** Context row ids by group; a row it does not know (a later CLI's, one without an id) is `other`. */
 const GROUP_OF: Record<string, ContextGroup> = {
   messages: "conversation",
   system_tools: "tools",
@@ -543,7 +535,6 @@ function resolveCodexReports(reports: readonly Report[]): Report | undefined {
  *   message-less terminal reports retain non-null output from the same execution round.
  * - Antigravity `invoke_subagent`: background launch completion yields `"launched"` (`noFollowUpStatus: true`) rather
  *   than falsely claiming `"completed"`.
- * - Legacy Claude `Task`/`Agent`: retained as-is.
  */
 export function nativeAgents(state: ConversationState | null, thread?: Thread | null): NativeAgent[] {
   if (!state) return [];
@@ -799,15 +790,11 @@ function agentsOf(
     ];
   }
 
-  // Legacy Claude (`Task` / `Agent`) and any other `category: "agent"` tools
   const truncated = isTruncatedToolInput(input);
   const description = truncated ? null : field(input, "description", "Role", "role");
   const prompt = truncated ? null : field(input, "prompt", "Prompt");
   const model = truncated ? null : field(input, "model");
-  const provider: ProviderId | null =
-    toolName === "Task" || toolName === "Agent"
-      ? "claude"
-      : (parentTurn?.model.provider ?? thread?.model.provider ?? null);
+  const provider = parentTurn?.model.provider ?? thread?.model.provider ?? null;
   return [
     {
       itemId: item.id,

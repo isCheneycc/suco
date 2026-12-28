@@ -1,18 +1,23 @@
 // Session-list actions: each one is a command to the Host; failures show the Host's message. A view
 // whose thread disappears goes home by itself (App.tsx).
 import { randomUUID } from "crypto";
-import { signal } from "nsh";
+import { signal, untracked } from "nsh";
 import { AlertDialog } from "nsh/base";
 import type { ClientCommand, Project, Thread, ThreadGroup } from "@suco/protocol/client";
 import { RequestError } from "../../services/connection.ts";
 import { connection, describeFailure } from "../../services/host.ts";
 import { activeLocale, t, tp } from "../../platform/i18n.ts";
+import {
+  archivedSessionToLeaveAfterDispatch,
+  archiveUndoReturnThreadId,
+  shouldReopenAfterArchiveUndo,
+} from "../../stores/archiveNavigation.ts";
 import { shortName, threadsInGroup } from "../../stores/groups.ts";
 import { orchestration, providers } from "../../stores/host.ts";
 import { providerDisplayName } from "../../stores/providerMeta.ts";
 import { descendantsOf, topRowOf } from "../../stores/sidebarModel.ts";
 import { dismissToast, showToast } from "../../stores/toast.ts";
-import { expandThreadChildren, openThread } from "../../stores/ui.ts";
+import { expandThreadChildren, mainView, openHome, openThread } from "../../stores/ui.ts";
 
 /** Why `run` failed: the rejection code for a refused command, else `null`. */
 type Outcome = { ok: true } | { ok: false; reason: string | null };
@@ -89,8 +94,21 @@ export async function archiveThread(thread: Thread) {
     if (action !== "all" && action !== "one") return;
     includeChildren = action === "all";
   }
+  const beforeView = untracked(mainView);
+  const viewingBefore = beforeView.kind === "thread" ? beforeView.threadId : null;
+  const returnThreadId = archiveUndoReturnThreadId(
+    viewingBefore,
+    thread.id,
+    includeChildren,
+    untracked(orchestration).threads,
+  );
   if (!(await run({ type: "thread.archive", threadId: thread.id, includeChildren }, t("threads.archiveFailed"))).ok)
     return;
+  if (
+    archivedSessionToLeaveAfterDispatch(viewingBefore, untracked(mainView), untracked(orchestration).threads) !== null
+  ) {
+    openHome();
+  }
   showToast(
     includeChildren
       ? tp("threads.archivedWithChildrenDone.one", "threads.archivedWithChildrenDone.other", children.length)
@@ -98,11 +116,17 @@ export async function archiveThread(thread: Thread) {
     {
       action: {
         label: t("threads.undo"),
-        run: () =>
+        run: () => {
           void run(
             { type: "thread.unarchive", threadId: thread.id, withArchivedWith: true },
             t("threads.undoArchiveFailed"),
-          ),
+          ).then((outcome) => {
+            if (!outcome.ok) return;
+            if (shouldReopenAfterArchiveUndo(returnThreadId, untracked(mainView), untracked(orchestration).threads)) {
+              openThread(returnThreadId!);
+            }
+          });
+        },
       },
     },
   );

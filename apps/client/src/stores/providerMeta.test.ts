@@ -51,7 +51,7 @@ const SNAPSHOTS: ProviderSnapshot[] = [
       planMode: true,
       contextBreakdown: true,
       promptSuggestions: true,
-      ultracode: true,
+      ultracode: false,
       directGoalClear: false,
       accent: "primary",
       mcpStatus: true,
@@ -129,10 +129,6 @@ test("capability accessors return declared values and safe defaults for unknown 
   assert.equal(providerDirectGoalClear("codex", SNAPSHOTS), true);
   assert.equal(providerDirectGoalClear("claude", SNAPSHOTS), false);
   assert.equal(providerDirectGoalClear("unknown", SNAPSHOTS), false);
-
-  assert.equal(providerCapabilities("claude", SNAPSHOTS).ultracode, true);
-  assert.equal(providerCapabilities("gemini", SNAPSHOTS).ultracode, false);
-  assert.equal(providerCapabilities("unknown", null).ultracode, false);
 
   assert.equal(providerCapabilities("claude", SNAPSHOTS).mcpStatus, true);
   assert.equal(providerCapabilities("codex", SNAPSHOTS).mcpStatus, true);
@@ -467,7 +463,7 @@ test("canShowExternalUpdateGuide keeps external update guidance reachable while 
   // Missing runtime metadata with version_too_old still gets external manual guidance.
   const noRuntimeTooOld: ProviderSnapshot = {
     ...SNAPSHOTS[0]!,
-    status: { state: "version_too_old", version: "1.0.0", minimum: "2.0.0", executable: "/usr/local/bin/claude" },
+    status: { state: "version_too_old", version: "1.0.0", minimum: "2.0.0", executable: "/usr/local/bin/custom" },
   };
   assert.equal(canShowExternalUpdateGuide(noRuntimeTooOld, false), true);
 });
@@ -548,13 +544,14 @@ test("resolveExternalUpdateInfo provides trusted command, executable fallback, o
     managedSupported: true,
   });
 
-  // No updateCommand and no managedSupported (e.g. Claude or custom third-party): still exposes path + guide URL (when known).
-  const claudeManual: ProviderSnapshot = {
+  // An unrecognized provider still exposes the executable without guessing a setup URL.
+  const customManual: ProviderSnapshot = {
     ...SNAPSHOTS[0]!,
+    provider: "custom",
     status: {
       state: "ready",
       version: "2.1.70",
-      executable: "/usr/local/bin/claude",
+      executable: "/usr/local/bin/custom",
       account: { label: null, plan: null, billing: "subscription" },
     },
     runtime: {
@@ -565,15 +562,15 @@ test("resolveExternalUpdateInfo provides trusted command, executable fallback, o
       loginSupported: false,
       managedVersion: null,
       previousVersion: null,
-      executable: "/usr/local/bin/claude",
-      customNames: ["claude"],
+      executable: "/usr/local/bin/custom",
+      customNames: ["custom"],
       progress: null,
     },
   };
-  assert.deepEqual(resolveExternalUpdateInfo(claudeManual), {
+  assert.deepEqual(resolveExternalUpdateInfo(customManual), {
     command: null,
-    executable: "/usr/local/bin/claude",
-    guideUrl: "https://code.claude.com/docs/en/setup",
+    executable: "/usr/local/bin/custom",
+    guideUrl: null,
     managedSupported: false,
   });
 

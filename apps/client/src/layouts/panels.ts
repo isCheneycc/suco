@@ -6,6 +6,7 @@ import {
   closeTab,
   collapse,
   openTab,
+  setOverview,
   toggleMaximized,
   type TabRequest,
   type Workbench,
@@ -74,9 +75,8 @@ export const collapseWorkbench = () => updateWorkbench(collapse);
 export function closeWorkbenchTab(id: number) {
   batch(() => {
     const active = shownTab()?.id === id;
-    updateWorkbench((s) => closeTab(s, id));
+    updateWorkbench((s) => closeTab(s, id, layout().rightOpen));
     if (active && shownTab()) takeWorkbenchFocus();
-    if (!panel().hasTabs && !layout().rightOpen) updateLayout({ rightOpen: true });
   });
 }
 
@@ -86,46 +86,52 @@ export function revealMain() {
   activePane.set("main");
 }
 
+function setDockedOverview(open: boolean) {
+  batch(() => {
+    if (!open) overviewFocusRequest.set(null);
+    updateWorkbench((s) => setOverview(s, open));
+    if (!panel().hasTabs) updateLayout({ rightOpen: open });
+  });
+}
+
 export function pressOverview() {
-  if (!panel().overviewFloats) return updateLayout({ rightOpen: !layout().rightOpen });
+  if (!panel().overviewFloats) return setDockedOverview(!panel().dockedOverview);
   if (overviewPopoverOpen()) closeOverviewPopover();
   else showOverview();
 }
 
-/** Opens Overview (floating when the right workbench holds a tab, else docked) and scrolls once to Subagents. */
+/** Opens Overview and scrolls once to Subagents. */
 export function openOverviewToSubagents(threadId: string) {
   batch(() => {
     overviewFocusRequest.set({ threadId, section: "subagents", seq: ++overviewFocusSeq });
-    if (!panel().overviewFloats) {
-      updateLayout({ rightOpen: true });
-      return;
-    }
-    overviewPinnedThreadId.set(threadId === ownerId() ? null : threadId);
+    showOverview(threadId);
+  });
+}
+
+function showOverview(threadId?: string) {
+  if (!panel().overviewFloats) return setDockedOverview(true);
+  batch(() => {
+    const view = visibleConversation();
+    const target = threadId ?? (view?.kind === "delegation" ? view.threadId : null);
+    overviewPinnedThreadId.set(target === ownerId() ? null : target);
     if (compact()) collapseWorkbench();
     else if (panel().maximized) updateWorkbench(toggleMaximized);
     overviewPopoverOpen.set(true);
   });
 }
 
-function showOverview() {
-  if (!panel().overviewFloats) return updateLayout({ rightOpen: true });
-  batch(() => {
-    if (compact()) {
-      const view = visibleConversation();
-      overviewPinnedThreadId.set(view?.kind === "delegation" ? view.threadId : null);
-      collapseWorkbench();
-    } else if (panel().maximized) updateWorkbench(toggleMaximized);
-    overviewPopoverOpen.set(true);
-  });
+export function restoreWorkbench() {
+  const id = workbench()?.activeTabId;
+  if (id != null) selectTab(id);
 }
 
 export function toggleRightPanel() {
   if (!untracked(ownerId)) return;
   if (overviewPopoverOpen()) return closeOverviewPopover();
   if (panel().expanded) return collapseWorkbench();
-  const id = workbench()?.activeTabId;
-  if (id != null) return selectTab(id);
-  pressOverview();
+  if (panel().dockedOverview) return setDockedOverview(false);
+  if (panel().restore) return restoreWorkbench();
+  showOverview();
 }
 
 export function showTab(tab: RightTab) {

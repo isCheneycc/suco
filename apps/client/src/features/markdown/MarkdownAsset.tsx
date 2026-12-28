@@ -19,18 +19,16 @@ import { OutputLabel, OutputActions } from "../resources/OutputLabel.tsx";
 import { outputVersion } from "../resources/outputs.ts";
 import { resolveAssetFileSource } from "../../stores/fileContextMenu.ts";
 import { invalidateFileMenu, openInlineFileContextMenu, openReadOnlyCopyMenu } from "../workbench/fileMenu.ts";
-import { openAttachment, openResolvedFile, resolveThreadFileFresh } from "../workbench/openFile.ts";
+import { openAttachment, openResolvedFile } from "../workbench/openFile.ts";
 import {
-  fileCategory,
-  fileFormatLabel,
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
-  isPathLikeLabel,
+  isHostFilePath,
   linkTarget,
-  resourceMetaPath,
   truncateInlineFileLabel,
 } from "../../stores/fileLinks.ts";
+import { fileCategory, fileFormatLabel, isPathLikeLabel, resourceMetaPath } from "../../stores/filePresentation.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { InlineFileLabel, inlineFileClass } from "./InlineFileLabel.tsx";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewImage } from "../session/Images.tsx";
@@ -68,7 +66,7 @@ function UnavailableAsset(props: {
   const tooltipText = () => (hasDistinctTitle() ? `${title()} · ${reasonText()}` : reasonText());
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const rawChipText = () => title() || reasonText();
-  const chipMono = () => isPathLikeLabel(rawChipText(), false);
+  const chipMono = () => isPathLikeLabel(rawChipText());
   const chipSize = () => (chipMono() ? codeStyle().size : Math.max(12, replyStyle().size - 1));
   const chipLeading = () => Math.max(20, Math.round(chipSize() * 1.35));
   const shownChipText = () =>
@@ -155,7 +153,6 @@ export function MarkdownAsset(props: {
   external: (url: string) => void;
 }) {
   const result = signal<ResolvedAssetItem | null>(null);
-  const outsideFallback = signal<{ key: string; absolutePath: string } | null>(null);
   const binding = () => resolveAssetFileSource(props.context);
   const previewThread = () => binding().previewThreadId;
   const resolveThread = () => binding().resolveThreadId;
@@ -251,65 +248,13 @@ export function MarkdownAsset(props: {
   };
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const chipCopy = () => (props.chip ? (props.label ?? "") : undefined);
-  const outsideFallbackKey = () => {
-    const tid = resolveThread();
-    if (!tid) return "";
-    return JSON.stringify([
-      tid,
-      props.raw,
-      props.context.workspacePath ?? null,
-      props.context.assetWorkspaceId ?? null,
-      props.context.recordedOnly ?? false,
-    ]);
-  };
-  effect(() => {
-    if (!visible()) return;
-    const err = error();
-    const tid = resolveThread();
-    const key = outsideFallbackKey();
-    const session = connection.resourceSession();
-    const raw = props.raw;
-    const target = !raw.startsWith("suco://") ? linkTarget(raw) : null;
-    if (err !== "resource_missing" || !tid || !key || !session?.sameMachine || !target) {
-      outsideFallback.set(null);
-      return;
-    }
-    let active = true;
-    cleanup(() => {
-      active = false;
-    });
-    const identity = session.identity;
-    const valid = deviceCache.capture();
-    outsideFallback.set(null);
-    void resolveThreadFileFresh(tid, target.path).then(
-      (res) => {
-        if (!active || !valid() || connection.resourceSession()?.identity !== identity) return;
-        if (outsideFallbackKey() !== key || error() !== "resource_missing") return;
-        if (res.status === "outside_workspace") {
-          outsideFallback.set({ key, absolutePath: res.absolutePath });
-        }
-      },
-      () => {
-        /* keep standard resource_missing error pill when fallback resolution fails */
-      },
-    );
-  });
+  const fallbackLocalTarget = () => linkTarget(props.raw);
   const localOutsideTarget = () => {
-    const tid = resolveThread();
-    if (!tid || props.raw.startsWith("suco://")) return null;
-    if (!connection.resourceSession()?.sameMachine) return null;
-    const target = linkTarget(props.raw);
-    if (!target) return null;
-    if (error() === "outside_scope") return target;
-    const matched = outsideFallback();
-    if (error() === "resource_missing" && matched && matched.key === outsideFallbackKey()) {
-      return { path: matched.absolutePath, ...(target.line !== undefined ? { line: target.line } : {}) };
-    }
-    return null;
-  };
-  const fallbackLocalTarget = () => {
-    if (props.raw.startsWith("suco://")) return null;
-    return linkTarget(props.raw);
+    if (error() !== "outside_scope" || !resolveThread()) return null;
+    const session = connection.resourceSession();
+    if (!session?.sameMachine || !session.scopes.includes("read")) return null;
+    const target = fallbackLocalTarget();
+    return target && isHostFilePath(target.path) ? target : null;
   };
   const openResourceContextMenu = (ref: ResourceRef, pagePosition: { x: number; y: number }) => {
     invalidateFileMenu();

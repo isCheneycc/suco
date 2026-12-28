@@ -2,14 +2,21 @@
 import { uiText } from "../../platform/fonts.ts";
 import { signal, Text, untracked, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
-import { displayReferences, type QueueEntry } from "@suco/protocol/client";
+import { canSteerInto, displayReferences, type QueueEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, Icon, IconButton, ProviderIcon, TooltipText } from "../../components/index.ts";
 import { queuedSystemNotice } from "../../stores/childNotice.ts";
 import { classifyHeldQueue, isQuestionReplyEntry, type QueuedStatus } from "../../stores/conversation.ts";
 import { orchestration } from "../../stores/host.ts";
 import { modelDisplayName } from "../../stores/modelNames.ts";
 import { showToast } from "../../stores/toast.ts";
-import { dismissUncertainQuestionReply, removeQueued, restoreQueued, resumeQueue, sendQueuedNow } from "./actions.ts";
+import {
+  dismissUncertainQuestionReply,
+  removeQueued,
+  restoreQueued,
+  resumeQueue,
+  sendQueuedNow,
+  withdrawQueued,
+} from "./actions.ts";
 import { editQueuedInComposer } from "../../stores/composerPort.ts";
 import { isSlashCommand } from "../../stores/composerText.ts";
 import { ACTION_ICON, childNotice, UserMessage } from "./Message.tsx";
@@ -38,8 +45,8 @@ function QueuedNotice(props: { entry: QueueEntry; status: QueuedStatus }) {
 }
 
 function withdraw(entry: QueueEntry) {
-  void removeQueued(entry.threadId, entry.id).then((removed) => {
-    if (removed) {
+  void withdrawQueued([entry]).then((removed) => {
+    if (removed.length) {
       showToast(t("queued.withdrawn"), {
         action: { label: t("queued.undo"), run: () => void restoreQueued(entry.threadId, [entry]) },
       });
@@ -170,17 +177,7 @@ function QueuedBubble(props: { entry: QueueEntry; status: QueuedStatus }) {
   const activeTurn = () => orchestration().activeTurns.get(entry().threadId);
   const skillUnavailable = () => entry().pauseReason === "skill_unavailable";
   const skillCheckFailed = () => entry().pauseReason === "skill_check_failed";
-  const canSteerActiveTurn = () => {
-    const turn = activeTurn();
-    if (!turn) return false;
-    const guest = entry().guest;
-    if (turn.guest === null || guest === null) {
-      if (turn.guest !== null || guest !== null) return false;
-    } else if (turn.guest.model.provider !== guest.model.provider || turn.guest.model.model !== guest.model.model) {
-      return false;
-    }
-    return true;
-  };
+  const canSteerActiveTurn = () => canSteerInto(activeTurn(), entry().guest);
   const steering = () => props.status === "steering";
   const preparing = () => props.status === "preparing";
   const status = () =>
@@ -314,11 +311,11 @@ export function QueueHeld(props: { threadId: string; held: readonly QueueEntry[]
   const firstSkillUnavailableUserEntry = () =>
     heldInfo().skillUnavailable.find((e) => e.origin === "user" && !e.uiAction) ?? null;
   const clear = async () => {
-    const removed: QueueEntry[] = [];
-    for (const e of clearable()) if (await removeQueued(props.threadId, e.id)) removed.push(e);
+    const threadId = props.threadId;
+    const removed = await withdrawQueued(clearable());
     if (removed.length === 0) return;
     showToast(tp("queued.clearedCount.one", "queued.clearedCount.other", removed.length), {
-      action: { label: t("queued.undo"), run: () => void restoreQueued(props.threadId, removed) },
+      action: { label: t("queued.undo"), run: () => void restoreQueued(threadId, removed) },
     });
   };
   const heldText = () => {

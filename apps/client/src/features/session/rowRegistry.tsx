@@ -2,7 +2,7 @@
 // to its Layer 4 row renderer while preserving NSH `<List>` in-place cell recycling (`keepWhile`) and
 // wrapping every row in an isolated `<ErrorBoundary>` that auto-resets on `row.key` / `cellKind` change.
 import { computed, effect, ErrorBoundary, type JSX, reduceMotion, Text, untracked, View } from "nsh";
-import type { ContentBlockEnvelope, ModelSelection, PrecompiledUiEntry, Turn } from "@suco/protocol/client";
+import type { ContentBlockEnvelope, ModelSelection, Turn } from "@suco/protocol/client";
 import { Button, Icon, ProviderIcon, RADIUS, ShimmerText, ThinkingOrb } from "../../components/index.ts";
 import { uiText } from "../../platform/fonts.ts";
 import { t } from "../../platform/i18n.ts";
@@ -14,7 +14,7 @@ import { conversationWidthClass } from "../../stores/ui.ts";
 import { DelegationBlock } from "./DelegationBlock.tsx";
 import { ChecklistSnapshotRow } from "./dock/ChecklistSnapshotCard.tsx";
 import { DelegationsRow, type EpisodeRevealTarget, EpisodeRow, WaitingDelegationsRow } from "./EpisodeRow.tsx";
-import { AssistantRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
+import { AssistantRow, CompactionRow, ItemRow, LiveRow, Reasoning, TurnEnd } from "./Message.tsx";
 import { QueuedMessage, QueueHeld } from "./Queued.tsx";
 import { RequestCard } from "./RequestCard.tsx";
 import { ActivityRow } from "./ActivityRow.tsx";
@@ -39,7 +39,6 @@ type AssistantRowData = {
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
-  precompiledUi?: readonly PrecompiledUiEntry[];
   partialSnapshot?: true;
   streaming: boolean;
   liveTruncated?: boolean;
@@ -58,7 +57,6 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       threadId: row.live.threadId,
       text: row.live.text,
       blocks: undefined,
-      precompiledUi: undefined,
       partialSnapshot: undefined,
       streaming: true,
       liveTruncated: row.live.truncated === true,
@@ -72,7 +70,6 @@ function assistantRowOf(row: ConversationRow): AssistantRowData | null {
       threadId: row.item.threadId,
       text: row.item.text,
       blocks: row.item.blocks,
-      precompiledUi: row.item.precompiledUi,
       partialSnapshot: row.item.partialSnapshot,
       streaming: false,
       liveTruncated: undefined,
@@ -121,10 +118,10 @@ function Thinking() {
       </View>
       <If
         when={!reduceMotion()}
-        else={<Text class={`${uiText("sm", 400, 20)} text-faint`}>{t("conversation.thinking")}</Text>}
+        else={<Text class={`${uiText("sm", 400, 20)} text-faint`}>{t("conversation.working")}</Text>}
       >
         <ShimmerText
-          text={t("conversation.thinking")}
+          text={t("conversation.working")}
           class={`${uiText("sm", 400, 20)} text-faint`}
           lightClass={`${uiText("sm", 400, 20)} text-foreground`}
         />
@@ -244,7 +241,6 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         threadId={a().threadId}
         text={a().text}
         blocks={a().blocks}
-        precompiledUi={a().precompiledUi}
         partialSnapshot={a().partialSnapshot}
         streaming={a().streaming}
         liveTruncated={a().liveTruncated}
@@ -296,6 +292,13 @@ export const ROW_RENDERERS: { [K in CellKind]: RowRenderer } = {
         steered={r().steered === true}
       />
     );
+  },
+  compaction: (ctx) => {
+    const r = keepWhile(ctx.row, (value) => {
+      const item = rowOf(value, "item");
+      return item && item.item.kind === "context_compaction" ? item.item : null;
+    });
+    return <CompactionRow item={r()} />;
   },
   live: (ctx) => {
     const r = keepWhile(ctx.row, (value) => rowOf(value, "live"));

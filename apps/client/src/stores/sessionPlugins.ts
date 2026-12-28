@@ -13,7 +13,7 @@ export function withSessionPlugins(kept: SessionPlugins, sessions: readonly Live
 
 /**
  * The plugins to show for a thread on `provider`: those its last session of that provider loaded, else the
- * provider's own list (`reported`, Claude's from the user's settings alone); `null` when neither is known.
+ * provider's own list (`reported`); `null` when neither is known.
  */
 export function pluginsFor(
   kept: SessionPlugins,

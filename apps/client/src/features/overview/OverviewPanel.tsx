@@ -201,7 +201,7 @@ export function OverviewPanel(props: {
   const snapshot = () => providers()?.find((p) => p.provider === provider());
   const mcpCapability = () => providerMcpStatusCapability(provider(), providers());
   const servers = () => liveSessions().get(thread().id)?.mcpServers ?? null;
-  // What the thread's last session of its provider loaded (Claude follows the project's settings), else what the
+  // What the thread's last session of its provider loaded, else what the
   // provider reported.
   const plugins = () => pluginsFor(sessionPlugins(), thread().id, provider(), snapshot()?.plugins ?? null);
   const checkingThreadId = signal<string | null>(null);
@@ -493,8 +493,7 @@ export function OverviewPanel(props: {
 }
 
 /**
- * Signs in to an MCP server: the provider gives a page to open in the browser; Claude then wants
- * the address the browser lands on pasted back. The end comes on the live stream (`onMcpLogin`).
+ * Signs in to an MCP server: open the provider page and return the redirect URL if requested. The end comes on the live stream (`onMcpLogin`).
  */
 async function signIn(threadId: string, server: string): Promise<void> {
   let start;
@@ -1036,7 +1035,7 @@ const CONTEXT_GROUP_SHADES: Record<ContextGroup, string> = {
   other: "bg-foreground/20",
 };
 
-/** Claude's context by kind: one bar of the window, then a line per kind with its share of the window. */
+/** Context by kind: one bar of the window, then a line per kind with its share of the window. */
 function ContextParts(props: { usage: ContextUsage; window: number }) {
   const share = (n: number) => (n / props.window) * 100;
   return (

@@ -1,47 +1,47 @@
-// Hybrid native architecture/flowchart renderer for `UI_NODE_REGISTRY` (`flowchart`).
+// Native renderer for read-only legacy root flowcharts.
 // Draws smooth orthogonal edges, dashed back-edges, open V chevrons, diamond silhouettes, and borderless edge labels
 // on a bounded `<Canvas>` layer, overlaid with absolutely positioned native `<View>` + `<Text>` node cards
 // for crisp Retina typography and automatic light/dark theme fidelity.
+// Zero dependency on legacy UI compilation, expression evaluation, or OpenUI.
 import {
   Canvas,
   type CanvasRenderingContext2D,
   computed,
-  type JSX,
   Scroll,
   Text,
   token,
+  type Tokens,
   View,
   type ViewStyle,
 } from "nsh";
-import type { UiFlowchartNode, UiFlowNode, UiFlowNodeLayout, UiFlowNodeTone, UiFlowPoint } from "@suco/shared";
+import {
+  cssColorToHex,
+  hexWithAlpha,
+  normalizeUiColorValue,
+  resolveFlowchartDrawing,
+  resolveUiFlowchartDiamondTextBox,
+  type StaticFlowchartDiagram,
+  UI_COLOR_TOKEN_KEYS,
+  type UiFlowNode,
+  type UiFlowNodeLayout,
+  type UiFlowNodeTone,
+  type UiFlowPoint,
+} from "@suco/shared";
 import { RADIUS } from "../../../components/index.ts";
-import { uiText } from "../../../platform/fonts.ts";
+import { uiText, uiTextMetrics } from "../../../platform/fonts.ts";
 import { t } from "../../../platform/i18n.ts";
 import {
   clampFlowchartCanvasSize,
   clampFlowchartNodeRect,
-  clampFlowchartPoint,
-  computeFlowchartArrowTipGap,
   computeFlowchartBend,
   computeFlowchartOpenChevron,
-  cssColorToHex,
   FLOWCHART_CHEVRON_SIZE,
-  FLOWCHART_EDGE_LABEL_MAX_WIDTH,
-  hasDynamicFlowchartEdgeLabels,
-  hexWithAlpha,
-  insetFlowchartArrowTip,
-  insetFlowchartStart,
-  resolveFlowchartEdgeLabelPlacement,
   trimPolylineForOpenChevron,
-  truncateCanvasLabelText,
-} from "../../../stores/uiBlockRuntime.ts";
-import type { UiNodeRenderContext } from "./uiNodeContext.ts";
-import { resolveUiColor } from "./uiStyle.ts";
+} from "../../../stores/uiFlowchartGeometry.ts";
 
-const STATIC_EMPTY_SNAPSHOT = {
-  templates: new Map<string, string>(),
-  exprValues: new Map<string, never>(),
-};
+type ColorTokenKey = {
+  [K in keyof Tokens]: Tokens[K] extends string ? K : never;
+}[keyof Tokens];
 
 const NODE_TONE_CLASS: Record<UiFlowNodeTone, string> = {
   neutral: "border-border bg-card",
@@ -61,8 +61,17 @@ const NODE_SHAPE_CLASS: Record<UiFlowNode["shape"], string> = {
 
 const EDGE_LINE_WIDTH = 1.25;
 const EDGE_LABEL_FONT = "500 11px -apple-system, BlinkMacSystemFont, sans-serif";
-const EDGE_LABEL_HEIGHT = 16;
-const EDGE_LABEL_PAD_X = 4;
+
+function resolveStaticNodeColor(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const normalized = normalizeUiColorValue(raw);
+  if (!normalized) return undefined;
+  if (UI_COLOR_TOKEN_KEYS.has(normalized)) {
+    const val = token(normalized as ColorTokenKey);
+    return typeof val === "string" ? val : undefined;
+  }
+  return normalized;
+}
 
 function resolveToneCanvasColors(
   tone: UiFlowNodeTone,
@@ -121,24 +130,16 @@ interface PositionedFlowNode {
   readonly rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 }
 
-export function UiFlowchartView(props: {
-  node: UiFlowchartNode;
-  formatText?: UiNodeRenderContext["formatText"];
-  embedded?: boolean;
-  zoomed?: boolean;
-}) {
-  const formatText = (text: string) => props.formatText?.(text) ?? text;
-  const title = () => (props.node.title ? formatText(props.node.title) : "");
-  const stage = computed(() => clampFlowchartCanvasSize(props.node.layout.width, props.node.layout.height));
-  // S4: only subscribe `<Canvas draw>` to `ctx.snapshot()` when at least one edge label uses a `{{...}}` template.
-  const dynamicEdgeLabels = computed(() => hasDynamicFlowchartEdgeLabels(props.node.edges));
+export function StaticFlowchartView(props: { diagram: StaticFlowchartDiagram; embedded?: boolean; zoomed?: boolean }) {
+  const title = () => props.diagram.title ?? "";
+  const stage = computed(() => clampFlowchartCanvasSize(props.diagram.layout.width, props.diagram.layout.height));
 
   const positionedNodes = computed<readonly PositionedFlowNode[]>(() => {
     const bounds = stage();
     const byId = new Map<string, UiFlowNode>();
-    for (const n of props.node.nodes) byId.set(n.id, n);
+    for (const n of props.diagram.nodes) byId.set(n.id, n);
     const out: PositionedFlowNode[] = [];
-    for (const layoutNode of props.node.layout.nodes) {
+    for (const layoutNode of props.diagram.layout.nodes) {
       const def = byId.get(layoutNode.id);
       if (!def) continue;
       out.push({
@@ -190,7 +191,6 @@ export function UiFlowchartView(props: {
               const forwardStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.68) : mutedFg;
               const backStroke = mutedHex !== null ? hexWithAlpha(mutedHex, 0.48) : mutedFg;
               const items = positionedNodes();
-              const nodeRects = items.map((item) => item.rect);
 
               cx.clearRect(0, 0, size.width, size.height);
 
@@ -198,9 +198,7 @@ export function UiFlowchartView(props: {
               for (const item of items) {
                 if (item.node.shape !== "diamond") continue;
                 const { x, y, width: w, height: h } = item.rect;
-                const customColor = item.node.color
-                  ? resolveUiColor(item.node.color, STATIC_EMPTY_SNAPSHOT, false)
-                  : undefined;
+                const customColor = resolveStaticNodeColor(item.node.color);
                 const customHex = customColor ? cssColorToHex(customColor) : null;
                 const toneColors = customColor
                   ? {
@@ -230,23 +228,17 @@ export function UiFlowchartView(props: {
               }
 
               // Pass 2: draw refined orthogonal rounded polylines and open V chevrons with breathing gap before target borders.
-              const nodeMetaById = new Map(
-                items.map((item) => [item.node.id, { ...item.rect, shape: item.node.shape }] as const),
+              cx.font = EDGE_LABEL_FONT;
+              const { paths: allDisplayPolylines, labels } = resolveFlowchartDrawing(
+                props.diagram.layout.edges,
+                items.map(({ node, rect }) => ({ ...rect, id: node.id, shape: node.shape })),
+                bounds,
+                (index) => props.diagram.edges[index]?.label,
+                (text) => cx.measureText(text).width,
               );
-              const allDisplayPolylines = props.node.layout.edges.map((e) => {
-                const clamped = e.points.map((pt) => clampFlowchartPoint(pt, bounds.width, bounds.height));
-                const endPt = clamped[clamped.length - 1];
-                const gap = endPt
-                  ? computeFlowchartArrowTipGap(endPt, e.arrowDirection, nodeMetaById.get(e.to))
-                  : undefined;
-                return insetFlowchartStart(
-                  insetFlowchartArrowTip(clamped, gap),
-                  nodeMetaById.get(e.from)?.shape === "diamond",
-                );
-              });
-              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
-                const edgeLayout = props.node.layout.edges[idx]!;
-                const edgeDef = props.node.edges[edgeLayout.edgeIndex];
+              for (let idx = 0; idx < props.diagram.layout.edges.length; idx++) {
+                const edgeLayout = props.diagram.layout.edges[idx]!;
+                const edgeDef = props.diagram.edges[edgeLayout.edgeIndex];
                 const displayPoints = allDisplayPolylines[idx]!;
                 if (displayPoints.length < 2) continue;
 
@@ -289,61 +281,9 @@ export function UiFlowchartView(props: {
               }
 
               // Pass 3: draw borderless edge labels (above-line on forward horizontal edges; soft canvas halo otherwise).
-              const activeLabelAnchors: { readonly idx: number; readonly pt: UiFlowPoint }[] = [];
-              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
-                const edgeLayout = props.node.layout.edges[idx]!;
-                const rawLabel = props.node.edges[edgeLayout.edgeIndex]?.label;
-                if (!rawLabel || !edgeLayout.labelPoint) continue;
-                const text = (dynamicEdgeLabels() ? formatText(rawLabel) : rawLabel).trim();
-                if (text === "") continue;
-                activeLabelAnchors.push({
-                  idx,
-                  pt: clampFlowchartPoint(edgeLayout.labelPoint, bounds.width, bounds.height),
-                });
-              }
-              const placedLabelBoxes: {
-                readonly x: number;
-                readonly y: number;
-                readonly width: number;
-                readonly height: number;
-              }[] = [];
-
-              for (let idx = 0; idx < props.node.layout.edges.length; idx++) {
-                const edgeLayout = props.node.layout.edges[idx]!;
-                const edgeDef = props.node.edges[edgeLayout.edgeIndex];
-                const rawLabel = edgeDef?.label;
-                if (!rawLabel || !edgeLayout.labelPoint) continue;
-
-                const text = (dynamicEdgeLabels() ? formatText(rawLabel) : rawLabel).trim();
-                if (text === "") continue;
-
-                cx.font = EDGE_LABEL_FONT;
-                const measure = (candidate: string) => cx.measureText(candidate).width;
-                const desiredW = Math.min(
-                  FLOWCHART_EDGE_LABEL_MAX_WIDTH,
-                  Math.max(16, Math.ceil(measure(text)) + EDGE_LABEL_PAD_X * 2),
-                );
-                const otherPolylines = allDisplayPolylines.filter((_, otherIdx) => otherIdx !== idx);
-                const peerAnchors = activeLabelAnchors.filter((entry) => entry.idx !== idx).map((entry) => entry.pt);
-                const placement = resolveFlowchartEdgeLabelPlacement(
-                  { ...edgeLayout, points: allDisplayPolylines[idx]! },
-                  nodeRects,
-                  desiredW,
-                  EDGE_LABEL_HEIGHT,
-                  bounds,
-                  EDGE_LABEL_PAD_X,
-                  otherPolylines,
-                  peerAnchors,
-                  placedLabelBoxes,
-                );
-                const { box } = placement;
-                if (box.width <= 0 || box.height <= 0) continue;
-
-                const truncated = truncateCanvasLabelText(text, box.textMaxWidth, measure);
-                if (truncated === "") continue;
-                placedLabelBoxes.push(box);
-
-                if (placement.mode === "inline_halo") {
+              for (const { box, mode, text } of labels) {
+                if (!text) continue;
+                if (mode === "inline_halo") {
                   cx.beginPath();
                   cx.roundRect(box.x, box.y, box.width, box.height, 3);
                   cx.fillStyle = canvasBg;
@@ -353,7 +293,7 @@ export function UiFlowchartView(props: {
                 cx.fillStyle = mutedFg;
                 cx.textAlign = "center";
                 cx.textBaseline = "middle";
-                cx.fillText(truncated, box.centerX, box.centerY + 0.5, box.textMaxWidth);
+                cx.fillText(text, box.centerX, box.centerY + 0.5, box.textMaxWidth);
               }
             }}
           />
@@ -363,11 +303,21 @@ export function UiFlowchartView(props: {
               const def = () => item().node;
               const rect = () => item().rect;
               const isDiamond = () => def().shape === "diamond";
-              const label = () => formatText(def().label);
-              const subtitle = () => (def().subtitle ? formatText(def().subtitle!) : "");
-              const customColor = computed(() =>
-                def().color ? resolveUiColor(def().color, STATIC_EMPTY_SNAPSHOT, false) : undefined,
-              );
+              const label = () => def().label;
+              const subtitle = () => def().subtitle ?? "";
+              const customColor = computed(() => resolveStaticNodeColor(def().color));
+              const diamondTextBox = computed(() => {
+                if (!isDiamond()) return null;
+                const r = rect();
+                const labelMetric = uiTextMetrics(12, 600, 15);
+                const subtitleMetric = uiTextMetrics(10.5, 400, 14);
+                return resolveUiFlowchartDiamondTextBox(r.width, r.height, label(), subtitle(), {
+                  labelLineHeight: labelMetric.lineHeight,
+                  subtitleLineHeight: subtitleMetric.lineHeight,
+                  labelFontSize: labelMetric.size,
+                  subtitleFontSize: subtitleMetric.size,
+                });
+              });
 
               const cardStyle = computed<ViewStyle>(() => {
                 const r = rect();
@@ -378,8 +328,15 @@ export function UiFlowchartView(props: {
                   width: r.width,
                   height: r.height,
                 };
+                const box = diamondTextBox();
+                if (box) {
+                  base.paddingHorizontal = (r.width - box.width) / 2;
+                  base.height = box.height;
+                  base.top = r.y + (r.height - box.height) / 2;
+                  return base;
+                }
                 const c = customColor();
-                if (!isDiamond() && c) {
+                if (c) {
                   const hex = cssColorToHex(c);
                   base.borderColor = hex ?? c;
                   base.borderWidth = 1.5;
@@ -392,17 +349,22 @@ export function UiFlowchartView(props: {
 
               const cardClass = () => {
                 if (isDiamond()) {
-                  return "items-center justify-center px-5 py-1";
+                  return "items-center justify-center overflow-hidden";
                 }
                 return `items-center justify-center border px-2.5 py-1 shadow-2xs ${NODE_SHAPE_CLASS[def().shape]} ${
                   customColor() ? "bg-card" : NODE_TONE_CLASS[def().tone]
                 }`;
               };
 
+              const labelClampClass = () => (diamondTextBox()?.labelMaxLines === 1 ? "line-clamp-1" : "line-clamp-2");
+              const showSubtitle = () => subtitle() !== "" && (diamondTextBox()?.showSubtitle ?? true);
+
               return (
                 <View selectable class={cardClass()} style={cardStyle()}>
-                  <Text class={`line-clamp-2 text-center ${uiText(12, 600, 15)} text-foreground`}>{label()}</Text>
-                  <If when={subtitle() !== ""}>
+                  <Text class={`${labelClampClass()} text-center ${uiText(12, 600, 15)} text-foreground`}>
+                    {label()}
+                  </Text>
+                  <If when={showSubtitle()}>
                     <Text class={`line-clamp-1 text-center ${uiText(10.5, 400, 14)} text-muted-foreground`}>
                       {subtitle()}
                     </Text>
@@ -415,8 +377,4 @@ export function UiFlowchartView(props: {
       </Scroll>
     </View>
   );
-}
-
-export function renderUiFlowchartNode(node: UiFlowchartNode, ctx: UiNodeRenderContext): JSX.Element {
-  return <UiFlowchartView node={node} formatText={ctx.formatText} />;
 }

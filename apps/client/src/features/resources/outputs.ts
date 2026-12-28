@@ -59,15 +59,17 @@ export function watchOutputs(threadId: () => string) {
 
 onOrchestrationEvent((event) => {
   switch (event.type) {
-    case "artifact.published":
-      if (event.payload.revision.authorKind !== "system") void refreshOutputs(event.payload.artifact.threadId);
+    case "item.recorded": {
+      const { item } = event.payload;
+      // A replacement can remove the last reference. The event only carries the new content.
+      if (item.kind === "assistant_message" || (item.kind === "tool_call" && item.resources?.length))
+        void refreshOutputs(item.threadId);
       break;
+    }
     case "thread.rolledBack":
     case "turn.completed":
       void refreshOutputs(event.payload.threadId);
       break;
-    case "task.changed":
-      if (event.payload.task.resources?.length) void refreshOutputs(event.payload.task.requesterThreadId);
   }
 });
 onOrchestrationReset(() => {

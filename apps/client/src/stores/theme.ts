@@ -183,14 +183,25 @@ export const BUILT_THEME = {
       link: "#0b63ce",
       "link-hover": "#084da3",
       file: "#195da9",
+      "file-hover": "#124785",
       "file-slide": "#cf600e",
       "file-generic": "#4e6687",
+      "file-pdf": "#b33235",
+      "file-pdf-hover": "#902226",
       "file-code": "#15776f",
+      "file-code-hover": "#055e57",
       "file-config": "#975813",
+      "file-config-hover": "#794406",
+      "file-data": "#297946",
+      "file-data-hover": "#1a6035",
       "file-doc": "#7553aa",
+      "file-doc-hover": "#5d4089",
       "file-media": "#a03d6d",
+      "file-media-hover": "#802c56",
+      "file-shell": "#516a77",
+      "file-shell-hover": "#3e535e",
       "file-folder": "#936011",
-      "file-hover": "#124785",
+      "file-folder-hover": "#764b04",
     },
     dark: {
       ...builtAccent.dark,
@@ -235,14 +246,25 @@ export const BUILT_THEME = {
       link: "#58a6ff",
       "link-hover": "#82beff",
       file: "#88baff",
+      "file-hover": "#add0ff",
       "file-slide": "#ff9955",
       "file-generic": "#a6bfdd",
+      "file-pdf": "#f7948e",
+      "file-pdf-hover": "#ffb5af",
       "file-code": "#60c8b8",
+      "file-code-hover": "#8fdbce",
       "file-config": "#ecb26a",
+      "file-config-hover": "#fbcc96",
+      "file-data": "#7ecb93",
+      "file-data-hover": "#a3deb2",
       "file-doc": "#c0a4f2",
+      "file-doc-hover": "#d4bffd",
       "file-media": "#ef9ec8",
+      "file-media-hover": "#fdbcdc",
+      "file-shell": "#a0b6c2",
+      "file-shell-hover": "#bbccd6",
       "file-folder": "#e6b450",
-      "file-hover": "#add0ff",
+      "file-folder-hover": "#f5ce85",
     },
   },
 } satisfies ThemeVars;
@@ -673,6 +695,19 @@ function normalizeNshRadius(value: string | number): string | number {
   return trimmed;
 }
 
+const INTERACTIVE_HOVER_BASES = [
+  "link",
+  "file",
+  "file-pdf",
+  "file-code",
+  "file-doc",
+  "file-config",
+  "file-data",
+  "file-media",
+  "file-shell",
+  "file-folder",
+] as const;
+
 /**
  * The app's whole NSH theme: the built one, the accent's colors over it, the user's NSH variables over both (each scope
  * merged on its own, so the variables nobody set keep the built values). Font / font-size tokens live in
@@ -710,7 +745,7 @@ export function composeTheme(
       const effectiveFg = overrides["destructive-foreground"] ?? built[scheme]["destructive-foreground"];
       derivedHovers["destructive-hover"] = destructiveHoverMix(overrides.destructive, effectiveFg, scheme);
     }
-    for (const base of ["link", "file"] as const) {
+    for (const base of INTERACTIVE_HOVER_BASES) {
       const hoverKey = `${base}-hover`;
       if (overrides?.[base] !== undefined && overrides[hoverKey] === undefined) {
         derivedHovers[hoverKey] = hoverMix(overrides[base]!, scheme);

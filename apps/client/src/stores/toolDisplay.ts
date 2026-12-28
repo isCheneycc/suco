@@ -1,10 +1,11 @@
-// How a tool call reads in the message stream: what it did in a few plain words, never the tool's own name
-// (`suco.task_status`, `ToolSearch`, `Read`…). Suco's own tools, Claude's and Codex's built-in ones by what they did,
-// with the file, the pattern or the page they were given; another server's tool by its server and its name in words.
-// The line a fold of calls shows (`toolGroups.ts`) takes its wording for Suco's tools from here too. Pure (no NSH
-// imports) so node:test can cover it; the model names come from the caller.
+// Single semantic source of truth for how tool calls and context compactions display across the message stream:
+// icon, activity category, settled/expanded label, live single-line structured display, monospace hint, generic-command
+// merge eligibility, and expandability all derive from `describeTool` so live, expanded, folded, and search surfaces
+// never drift out of sync. Pure (no NSH imports) so `node:test` covers every branch.
 import {
   type CommandAction,
+  type ContextCompactionStatus,
+  type Item,
   type ModelSelection,
   ProviderId,
   type ToolCall,
@@ -23,7 +24,7 @@ import {
 
 export { unwrapShellCommand };
 
-/** The icons a tool call shows (names of `components/Icon.tsx`). */
+/** The icons a tool call or activity shows (names of `components/Icon.tsx`). */
 export type ToolIconKind =
   | "terminal"
   | "diff"
@@ -31,6 +32,7 @@ export type ToolIconKind =
   | "folder"
   | "globe"
   | "rules"
+  | "fileMedia"
   | "delegate"
   | "subagent"
   | "list"
@@ -43,11 +45,144 @@ export interface ToolLabelOptions {
   modelName?: (selection: Pick<ModelSelection, "provider" | "model">) => string;
 }
 
+/** Private-use sentinel substituted into a localized template so store code splits before/slot/after without UI parsing. */
+export const LIVE_SLOT_MARKER = "\uE000SUCO_SLOT\uE001";
+
+/**
+ * Single localized structured display representation for live activity headlines.
+ * Both visible rendering segments (`before` / `target` or `countText` / `after`) and plain/search text (`text`)
+ * are derived from the exact same localized template.
+ */
+export type LiveHeadlineDisplay =
+  | {
+      readonly kind: "plain";
+      readonly actionKey: string;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "target";
+      readonly actionKey: string;
+      readonly before: string;
+      readonly target: string;
+      readonly after: string;
+      readonly text: string;
+    }
+  | {
+      readonly kind: "count";
+      readonly actionKey: "command_count";
+      readonly before: string;
+      readonly count: number;
+      readonly countText: string;
+      readonly after: string;
+      readonly text: string;
+    };
+
+export function plainHeadlineDisplay(actionKey: string, text: string): LiveHeadlineDisplay {
+  return { kind: "plain", actionKey, text };
+}
+
+export function targetHeadlineDisplay(
+  actionKey: string,
+  renderedWithMarker: string,
+  target: string,
+): LiveHeadlineDisplay {
+  const idx = renderedWithMarker.indexOf(LIVE_SLOT_MARKER);
+  if (idx < 0) return { kind: "plain", actionKey, text: renderedWithMarker };
+  const before = renderedWithMarker.slice(0, idx);
+  const after = renderedWithMarker.slice(idx + LIVE_SLOT_MARKER.length);
+  return {
+    kind: "target",
+    actionKey,
+    before,
+    target,
+    after,
+    text: `${before}${target}${after}`,
+  };
+}
+
+export function countHeadlineDisplay(renderedWithMarker: string, count: number): LiveHeadlineDisplay {
+  const countText = String(count);
+  const idx = renderedWithMarker.indexOf(LIVE_SLOT_MARKER);
+  if (idx < 0) return { kind: "plain", actionKey: "command_count", text: renderedWithMarker };
+  const before = renderedWithMarker.slice(0, idx);
+  const after = renderedWithMarker.slice(idx + LIVE_SLOT_MARKER.length);
+  return {
+    kind: "count",
+    actionKey: "command_count",
+    before,
+    count,
+    countText,
+    after,
+    text: `${before}${countText}${after}`,
+  };
+}
+
+/** Localized label for a persisted `context_compaction` item across standalone rows, episode steps, and search. */
+export function compactionLabel(status: ContextCompactionStatus): string {
+  switch (status) {
+    case "running":
+      return tr("conversation.compactingContext");
+    case "completed":
+      return tr("conversation.contextCompacted");
+    case "failed":
+      return tr("conversation.compactionFailed");
+    case "interrupted":
+      return tr("conversation.compactionInterrupted");
+  }
+}
+
+/** Localized label for a merged run of consecutive successful generic shell commands (N >= 1). */
+export function commandGroupLabel(count: number): string {
+  return trPlural("tools.command.ranCount.one", "tools.command.ranCount.other", count);
+}
+
 /** Longest a pattern, a title or a page shows before it is cut. */
 const MAX_PART = 48;
 
 const changeLabel = (change: "add" | "modify" | "delete" | "rename") => tr(`tools.change.${change}`);
 const changeFileLabel = (change: "add" | "modify" | "delete" | "rename") => tr(`tools.changeFile.${change}`);
+
+function liveEditPlain(change: "add" | "modify" | "delete" | "rename"): string {
+  switch (change) {
+    case "add":
+      return tr("tools.live.editChange.add");
+    case "modify":
+      return tr("tools.live.editChange.modify");
+    case "delete":
+      return tr("tools.live.editChange.delete");
+    case "rename":
+      return tr("tools.live.editChange.rename");
+  }
+}
+
+function liveEditTarget(change: "add" | "modify" | "delete" | "rename", target: string): LiveHeadlineDisplay {
+  switch (change) {
+    case "add":
+      return targetHeadlineDisplay(
+        "edit_add",
+        tr("tools.live.editChangeTarget.add", { target: LIVE_SLOT_MARKER }),
+        target,
+      );
+    case "modify":
+      return targetHeadlineDisplay(
+        "edit_modify",
+        tr("tools.live.editChangeTarget.modify", { target: LIVE_SLOT_MARKER }),
+        target,
+      );
+    case "delete":
+      return targetHeadlineDisplay(
+        "edit_delete",
+        tr("tools.live.editChangeTarget.delete", { target: LIVE_SLOT_MARKER }),
+        target,
+      );
+    case "rename":
+      return targetHeadlineDisplay(
+        "edit_rename",
+        tr("tools.live.editChangeTarget.rename", { target: LIVE_SLOT_MARKER }),
+        target,
+      );
+  }
+}
 
 const record = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
@@ -166,6 +301,8 @@ const sucoTool = (tool: ToolCall): SucoTool | undefined =>
 const READS = new Set(["Read", "NotebookRead"]);
 const SEARCHES = new Set(["Grep", "Glob", "LS"]);
 const WEB_FETCHES = new Set(["WebFetch", "open_page", "find_in_page"]);
+const SEARCH_ICONS = new Set(["Grep", "Glob"]);
+const READ_ICONS = new Set(["Read", "NotebookRead"]);
 
 /** Closed provider-agnostic activity categories used for live single-line status and settled episode titles. */
 export type ActivityKind =
@@ -357,69 +494,27 @@ const ACTIVITIES: Record<
   },
 };
 
-/**
- * Classifies any provider's `ToolCall` into Suco's closed provider-agnostic activity set so live status lines and
- * settled episode titles never leak raw tool or MCP server names.
- */
-export function toolActivity(tool: ToolCall): ToolActivity {
-  switch (tool.kind) {
-    case "command": {
-      const actions = tool.actions;
-      if (actions && actions.length > 0 && !actions.some((a) => a.type === "unknown")) {
-        if (actions.every((a) => a.type === "read")) return ACTIVITIES.read;
-        if (actions.every((a) => a.type === "read" || a.type === "search" || a.type === "list")) {
-          return ACTIVITIES.search;
-        }
-      }
-      return ACTIVITIES.command;
-    }
-    case "file_change":
-      return ACTIVITIES.edit;
-    case "web_search":
-      return ACTIVITIES.web;
-    case "mcp":
-      return isSuco(tool) && tool.tool === "delegate_task" ? ACTIVITIES.delegate : ACTIVITIES.tool;
-    case "other": {
-      if (isNativeWorkflowTool(tool)) return ACTIVITIES.workflow;
-      if (isNativeSubagentSpawn(tool)) return ACTIVITIES.subagent;
-      if (tool.name === "collab_wait") return ACTIVITIES.subagentWait;
-      if (
-        tool.name === "collab_interacted" ||
-        tool.name === "collab_sendInput" ||
-        tool.name === "collab_sendMessage" ||
-        tool.name === "collab_followupTask" ||
-        tool.name === "collab_resumeAgent"
-      ) {
-        return ACTIVITIES.subagentContinue;
-      }
-      if (tool.name.startsWith("collab_")) return ACTIVITIES.subagentCollab;
-      switch (tool.category) {
-        case "read":
-          return ACTIVITIES.read;
-        case "search":
-        case "list":
-          return ACTIVITIES.search;
-        case "web":
-          return WEB_FETCHES.has(tool.name) ? ACTIVITIES.webFetch : ACTIVITIES.web;
-        case "image":
-          return tool.name === "image_generation" ? ACTIVITIES.imageGen : ACTIVITIES.imageView;
-        case "skill":
-          return ACTIVITIES.skill;
-        case "agent":
-          return ACTIVITIES.subagent;
-        case "tool":
-          return ACTIVITIES.tool;
-      }
-      if (READS.has(tool.name)) return ACTIVITIES.read;
-      if (SEARCHES.has(tool.name)) return ACTIVITIES.search;
-      if (WEB_FETCHES.has(tool.name)) return ACTIVITIES.webFetch;
-      if (tool.name === "NotebookEdit") return ACTIVITIES.edit;
-      if (tool.name === "view_image") return ACTIVITIES.imageView;
-      if (tool.name === "image_generation") return ACTIVITIES.imageGen;
-      if (tool.name === "Skill") return ACTIVITIES.skill;
-      return ACTIVITIES.tool;
-    }
-  }
+const CATEGORY_ICONS: Record<ToolCategory, ToolIconKind> = {
+  read: "rules",
+  list: "folder",
+  search: "search",
+  web: "globe",
+  image: "fileMedia",
+  skill: "tool",
+  agent: "subagent",
+  tool: "tool",
+};
+
+/** Unified semantic description for one `ToolCall`, driving icon, category, label, live headline, and command merging. */
+export interface ToolSemantics {
+  readonly activity: ToolActivity;
+  readonly icon: ToolIconKind;
+  readonly label: string;
+  readonly liveDisplay: LiveHeadlineDisplay;
+  /** True only for opaque/technical shell commands without trusted title or structured read-only actions. */
+  readonly isGenericCommand: boolean;
+  /** Whether the primary label displays raw code and should render in monospace. */
+  readonly isMono: boolean;
 }
 
 /** Whether `tool` represents a native provider sub-agent (promoted to a first-class row outside tool batches). */
@@ -434,10 +529,6 @@ function todoProgress(input: unknown): string {
   return tr("tools.other.todoUpdateProgress", { done, total: todos.length });
 }
 
-/** `some(part)` with the part a call was given, `none` without one. */
-const withPart = (part: string | null, some: (part: string) => string, none: string) =>
-  part === null ? none : some(part);
-
 function subAgentDescOf(input: unknown): string | null {
   const collab = parseCodexCollabPayload(input);
   return (
@@ -447,180 +538,778 @@ function subAgentDescOf(input: unknown): string | null {
   );
 }
 
-/** Claude's and Codex's built-in tools that have no kind of their own, by what they did. */
-function otherLabel(name: string, input: unknown, category?: ToolCategory): string {
-  const syntheticTool: ToolCall = { kind: "other", name, input, ...(category ? { category } : {}) };
-  if (READS.has(name))
-    return withPart(
-      field(input, "file_path", "notebook_path", "path"),
-      (p) => tr("tools.other.readPath", { path: shortPath(p) }),
-      tr("tools.other.readFile"),
-    );
-  if (isNativeWorkflowTool(syntheticTool))
-    return withPart(
-      field(input, "Description", "description"),
-      (d) => tr("tools.other.workflowDesc", { desc: clip(d) }),
-      tr("tools.other.runWorkflow"),
-    );
-  if (isNativeSubagentSpawn(syntheticTool))
-    return withPart(
-      subAgentDescOf(input),
-      (d) => tr("tools.other.subAgentDesc", { desc: clip(d) }),
-      tr("tools.other.startSubAgent"),
-    );
-  if (nativeAgentToolKind(syntheticTool) === "collab") {
+/**
+ * Single semantic analyzer for structured read-only `command.actions` (including mixed `read + search` / `read + list`).
+ * Returns `null` when actions are absent or contain any `unknown` command.
+ */
+function describeReadOnlyCommandActions(actions: readonly CommandAction[] | undefined): {
+  activity: ToolActivity;
+  icon: ToolIconKind;
+  label: string;
+  liveDisplay: LiveHeadlineDisplay;
+} | null {
+  if (!actions || actions.length === 0) return null;
+  if (actions.some((a) => a.type === "unknown")) return null;
+
+  if (actions.every((a) => a.type === "read")) {
+    if (actions.length === 1) {
+      const only = actions[0]!;
+      const rawTarget = only.path.trim() || only.name.trim();
+      const target = rawTarget ? shortPath(rawTarget) : null;
+      return {
+        activity: ACTIVITIES.read,
+        icon: "rules",
+        label: target ? tr("tools.other.readPath", { path: target }) : tr("tools.other.readFile"),
+        liveDisplay: target
+          ? targetHeadlineDisplay("read", tr("tools.live.readingTarget", { target: LIVE_SLOT_MARKER }), target)
+          : plainHeadlineDisplay("read", tr("tools.live.reading")),
+      };
+    }
+    const first = actions[0]!;
+    const rawTarget = first.path.trim() || first.name.trim();
+    const target = rawTarget ? shortPath(rawTarget) : null;
+    return {
+      activity: ACTIVITIES.read,
+      icon: "rules",
+      label: target
+        ? tr("tools.other.readFilesWithFirst", { path: target, count: actions.length })
+        : trPlural("tools.other.readFilesCount.one", "tools.other.readFilesCount.other", actions.length),
+      liveDisplay: target
+        ? targetHeadlineDisplay(
+            "read_multi",
+            tr("tools.live.readingFilesWithFirst", { target: LIVE_SLOT_MARKER, count: actions.length }),
+            target,
+          )
+        : plainHeadlineDisplay(
+            "read_multi",
+            trPlural("tools.live.readingFilesCount.one", "tools.live.readingFilesCount.other", actions.length),
+          ),
+    };
+  }
+
+  if (actions.every((a) => a.type === "list")) {
+    if (actions.length === 1) {
+      const only = actions[0]!;
+      const target = only.path?.trim() ? shortPath(only.path) : null;
+      return {
+        activity: ACTIVITIES.search,
+        icon: "folder",
+        label: target ? tr("tools.other.listDirPath", { path: target }) : tr("tools.other.listDir"),
+        liveDisplay: target
+          ? targetHeadlineDisplay("list", tr("tools.live.listingDirTarget", { target: LIVE_SLOT_MARKER }), target)
+          : plainHeadlineDisplay("list", tr("tools.live.listingDir")),
+      };
+    }
+    return {
+      activity: ACTIVITIES.search,
+      icon: "folder",
+      label: trPlural("tools.other.listDirsCount.one", "tools.other.listDirsCount.other", actions.length),
+      liveDisplay: plainHeadlineDisplay(
+        "list_multi",
+        trPlural("tools.live.listingDirsCount.one", "tools.live.listingDirsCount.other", actions.length),
+      ),
+    };
+  }
+
+  // Every remaining pure read-only combination (`search`, `search + list`, `read + search`, `read + list`, `read + search + list`).
+  if (actions.every((a) => a.type === "read" || a.type === "search" || a.type === "list")) {
+    if (actions.length === 1 && actions[0]!.type === "search") {
+      const only = actions[0]!;
+      const query = only.query?.trim() ? clip(only.query.trim()) : null;
+      if (query) {
+        return {
+          activity: ACTIVITIES.search,
+          icon: "search",
+          label: tr("tools.other.searchPattern", { pattern: query }),
+          liveDisplay: targetHeadlineDisplay(
+            "search_pattern",
+            tr("tools.live.searchingPattern", { target: LIVE_SLOT_MARKER }),
+            query,
+          ),
+        };
+      }
+      const path = only.path?.trim() ? shortPath(only.path) : null;
+      if (path) {
+        return {
+          activity: ACTIVITIES.search,
+          icon: "search",
+          label: tr("tools.other.findFilesPattern", { pattern: path }),
+          liveDisplay: targetHeadlineDisplay(
+            "find_files",
+            tr("tools.live.findingFilesTarget", { target: LIVE_SLOT_MARKER }),
+            path,
+          ),
+        };
+      }
+      return {
+        activity: ACTIVITIES.search,
+        icon: "search",
+        label: tr("tools.other.searchContent"),
+        liveDisplay: plainHeadlineDisplay("search", tr("tools.live.searchingCode")),
+      };
+    }
+    return {
+      activity: ACTIVITIES.search,
+      icon: "search",
+      label: trPlural("tools.other.searchedPlacesCount.one", "tools.other.searchedPlacesCount.other", actions.length),
+      liveDisplay: plainHeadlineDisplay(
+        "search_multi",
+        trPlural("tools.live.searchingPlacesCount.one", "tools.live.searchingPlacesCount.other", actions.length),
+      ),
+    };
+  }
+
+  return null;
+}
+
+function defaultLiveForActivity(activity: ToolActivity): LiveHeadlineDisplay {
+  switch (activity.kind) {
+    case "read":
+      return plainHeadlineDisplay("read", tr("tools.live.reading"));
+    case "search":
+      return plainHeadlineDisplay("search", tr("tools.live.searchingCode"));
+    case "web":
+      return activity === ACTIVITIES.webFetch
+        ? plainHeadlineDisplay("web_fetch", tr("tools.live.visitingWeb"))
+        : plainHeadlineDisplay("web_search", tr("tools.live.searchingWeb"));
+    case "edit":
+      return plainHeadlineDisplay("edit", tr("tools.live.editingFiles"));
+    case "command":
+      return plainHeadlineDisplay("command", tr("tools.live.runningCommand"));
+    case "image":
+      return activity === ACTIVITIES.imageGen
+        ? plainHeadlineDisplay("image_gen", tr("tools.live.generatingImage"))
+        : plainHeadlineDisplay("image_view", tr("tools.live.viewingImage"));
+    case "skill":
+      return plainHeadlineDisplay("skill", tr("tools.live.loadingSkill"));
+    case "delegate":
+      return plainHeadlineDisplay("delegate", tr("conversation.waitingDelegation"));
+    case "subagent":
+      return plainHeadlineDisplay("subagent", tr("tools.live.startingSubAgent"));
+    case "workflow":
+      return plainHeadlineDisplay("workflow", tr("tools.live.runningWorkflow"));
+    case "tool":
+      return plainHeadlineDisplay("tool", tr("tools.live.usingTools"));
+  }
+}
+
+function describeOtherTool(tool: Extract<ToolCall, { kind: "other" }>): ToolSemantics {
+  const { name, input, category } = tool;
+  const rawTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
+  const trustedTitle = rawTitle && !isGenericNativeToolTitle(rawTitle, name) ? rawTitle : null;
+
+  // Image viewing always shows clean "查看图片" / "View image" without path suffix and uses the media icon.
+  if (name === "view_image") {
+    return {
+      activity: ACTIVITIES.imageView,
+      icon: "fileMedia",
+      label: tr("tools.other.viewImage"),
+      liveDisplay: plainHeadlineDisplay("image_view", tr("tools.live.viewingImage")),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+  if (name === "image_generation") {
+    return {
+      activity: ACTIVITIES.imageGen,
+      icon: "fileMedia",
+      label: tr("tools.other.generateImage"),
+      liveDisplay: plainHeadlineDisplay("image_gen", tr("tools.live.generatingImage")),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+
+  if (isNativeWorkflowTool(tool)) {
+    const icon: ToolIconKind = category ? CATEGORY_ICONS[category] : "tool";
+    const desc = field(input, "Description", "description");
+    if (trustedTitle) {
+      return {
+        activity: ACTIVITIES.workflow,
+        icon,
+        label: trustedTitle,
+        liveDisplay: plainHeadlineDisplay("titled_workflow", trustedTitle),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    const clipped = desc ? clip(desc) : null;
+    return {
+      activity: ACTIVITIES.workflow,
+      icon,
+      label: clipped ? tr("tools.other.workflowDesc", { desc: clipped }) : tr("tools.other.runWorkflow"),
+      liveDisplay: clipped
+        ? targetHeadlineDisplay(
+            "workflow",
+            tr("tools.live.runningWorkflowTarget", { target: LIVE_SLOT_MARKER }),
+            clipped,
+          )
+        : plainHeadlineDisplay("workflow", tr("tools.live.runningWorkflow")),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+
+  if (isNativeSubagentSpawn(tool)) {
+    const desc = subAgentDescOf(input) ?? trustedTitle;
+    const clipped = desc ? clip(desc) : null;
+    return {
+      activity: ACTIVITIES.subagent,
+      icon: category ? CATEGORY_ICONS[category] : "subagent",
+      label: clipped ? tr("tools.other.subAgentDesc", { desc: clipped }) : tr("tools.other.startSubAgent"),
+      liveDisplay: clipped
+        ? targetHeadlineDisplay(
+            "subagent",
+            tr("tools.live.startingSubAgentTarget", { target: LIVE_SLOT_MARKER }),
+            clipped,
+          )
+        : plainHeadlineDisplay("subagent", tr("tools.live.startingSubAgent")),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+
+  if (nativeAgentToolKind(tool) === "collab") {
     const collab = parseCodexCollabPayload(input);
     const desc = formatNativeAgentPath(collab?.agentPath) ?? collab?.prompt ?? field(input, "prompt");
+    const clipped = desc ? clip(desc) : null;
+    const icon: ToolIconKind = category ? CATEGORY_ICONS[category] : "subagent";
     switch (name) {
       case "collab_wait":
-        return tr("tools.other.waitSubAgent");
-      case "collab_completed":
-        return withPart(
-          desc,
-          (d) => tr("tools.other.subAgentCompletedNamed", { desc: clip(d) }),
-          tr("tools.other.subAgentCompleted"),
-        );
-      case "collab_interrupted":
-        return withPart(
-          desc,
-          (d) => tr("tools.other.subAgentInterruptedNamed", { desc: clip(d) }),
-          tr("tools.other.subAgentInterrupted"),
-        );
+        return {
+          activity: ACTIVITIES.subagentWait,
+          icon,
+          label: trustedTitle ?? tr("tools.other.waitSubAgent"),
+          liveDisplay: trustedTitle
+            ? plainHeadlineDisplay("titled_subagent", trustedTitle)
+            : plainHeadlineDisplay("subagent_wait", tr("tools.live.waitingSubAgent")),
+          isGenericCommand: false,
+          isMono: false,
+        };
       case "collab_interacted":
       case "collab_sendInput":
       case "collab_sendMessage":
       case "collab_followupTask":
       case "collab_resumeAgent":
-        return withPart(
-          desc,
-          (d) => tr("tools.other.continueSubAgentNamed", { desc: clip(d) }),
-          tr("tools.other.continueSubAgent"),
-        );
+        return {
+          activity: ACTIVITIES.subagentContinue,
+          icon,
+          label:
+            trustedTitle ??
+            (clipped ? tr("tools.other.continueSubAgentNamed", { desc: clipped }) : tr("tools.other.continueSubAgent")),
+          liveDisplay: trustedTitle
+            ? plainHeadlineDisplay("titled_subagent", trustedTitle)
+            : clipped
+              ? targetHeadlineDisplay(
+                  "subagent_continue",
+                  tr("tools.live.continuingSubAgentTarget", { target: LIVE_SLOT_MARKER }),
+                  clipped,
+                )
+              : plainHeadlineDisplay("subagent_continue", tr("tools.live.continuingSubAgent")),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      case "collab_completed":
+        return {
+          activity: ACTIVITIES.subagentCollab,
+          icon,
+          label:
+            trustedTitle ??
+            (clipped
+              ? tr("tools.other.subAgentCompletedNamed", { desc: clipped })
+              : tr("tools.other.subAgentCompleted")),
+          liveDisplay: plainHeadlineDisplay("subagent_collab", trustedTitle ?? tr("tools.live.subAgentCollab")),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      case "collab_interrupted":
+        return {
+          activity: ACTIVITIES.subagentCollab,
+          icon,
+          label:
+            trustedTitle ??
+            (clipped
+              ? tr("tools.other.subAgentInterruptedNamed", { desc: clipped })
+              : tr("tools.other.subAgentInterrupted")),
+          liveDisplay: plainHeadlineDisplay("subagent_collab", trustedTitle ?? tr("tools.live.subAgentCollab")),
+          isGenericCommand: false,
+          isMono: false,
+        };
       case "collab_closeAgent":
       case "collab_interruptAgent":
-        return tr("tools.other.stopSubAgent");
+        return {
+          activity: ACTIVITIES.subagentCollab,
+          icon,
+          label: trustedTitle ?? tr("tools.other.stopSubAgent"),
+          liveDisplay: plainHeadlineDisplay("subagent_stop", trustedTitle ?? tr("tools.live.stoppingSubAgent")),
+          isGenericCommand: false,
+          isMono: false,
+        };
       case "collab_listAgents":
-        return tr("tools.other.listSubAgents");
+        return {
+          activity: ACTIVITIES.subagentCollab,
+          icon,
+          label: trustedTitle ?? tr("tools.other.listSubAgents"),
+          liveDisplay: plainHeadlineDisplay("subagent_list", trustedTitle ?? tr("tools.live.listingSubAgents")),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      default:
+        return {
+          activity: ACTIVITIES.subagentCollab,
+          icon,
+          label: trustedTitle ?? humanizeName(name),
+          liveDisplay: plainHeadlineDisplay("subagent_collab", trustedTitle ?? tr("tools.live.subAgentCollab")),
+          isGenericCommand: false,
+          isMono: false,
+        };
     }
   }
+
+  // Resolve base activity and icon once from category + built-in tool name.
+  let activity: ToolActivity;
+  if (category) {
+    switch (category) {
+      case "read":
+        activity = ACTIVITIES.read;
+        break;
+      case "search":
+      case "list":
+        activity = ACTIVITIES.search;
+        break;
+      case "web":
+        activity = WEB_FETCHES.has(name) ? ACTIVITIES.webFetch : ACTIVITIES.web;
+        break;
+      case "image":
+        activity = ACTIVITIES.imageView;
+        break;
+      case "skill":
+        activity = ACTIVITIES.skill;
+        break;
+      case "agent":
+        activity = ACTIVITIES.subagent;
+        break;
+      case "tool":
+        activity = ACTIVITIES.tool;
+        break;
+    }
+  } else if (READS.has(name)) {
+    activity = ACTIVITIES.read;
+  } else if (SEARCHES.has(name)) {
+    activity = ACTIVITIES.search;
+  } else if (WEB_FETCHES.has(name)) {
+    activity = ACTIVITIES.webFetch;
+  } else if (name === "NotebookEdit") {
+    activity = ACTIVITIES.edit;
+  } else if (name === "Skill") {
+    activity = ACTIVITIES.skill;
+  } else {
+    activity = ACTIVITIES.tool;
+  }
+
+  let icon: ToolIconKind;
+  if (category) {
+    icon = CATEGORY_ICONS[category];
+  } else if (name === "LS") {
+    icon = "folder";
+  } else if (SEARCH_ICONS.has(name)) {
+    icon = "search";
+  } else if (READ_ICONS.has(name)) {
+    icon = "rules";
+  } else if (WEB_FETCHES.has(name)) {
+    icon = "globe";
+  } else if (name === "TodoWrite") {
+    icon = "list";
+  } else if (name === "NotebookEdit") {
+    icon = "diff";
+  } else if (name === "AskUserQuestion") {
+    icon = "chat";
+  } else {
+    icon = "tool";
+  }
+
+  if (trustedTitle) {
+    return {
+      activity,
+      icon,
+      label: trustedTitle,
+      liveDisplay: plainHeadlineDisplay(`titled_${activity.kind}`, trustedTitle),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+
+  if (READS.has(name)) {
+    const raw = field(input, "file_path", "notebook_path", "path");
+    const target = raw ? shortPath(raw) : null;
+    return {
+      activity,
+      icon,
+      label: target ? tr("tools.other.readPath", { path: target }) : tr("tools.other.readFile"),
+      liveDisplay: target
+        ? targetHeadlineDisplay("read", tr("tools.live.readingTarget", { target: LIVE_SLOT_MARKER }), target)
+        : plainHeadlineDisplay("read", tr("tools.live.reading")),
+      isGenericCommand: false,
+      isMono: false,
+    };
+  }
+
   switch (name) {
-    case "view_image":
-      return withPart(
-        field(input, "path", "file_path"),
-        (p) => tr("tools.other.viewImagePath", { path: shortPath(p) }),
-        tr("tools.other.viewImage"),
-      );
-    case "Grep":
-      return withPart(
-        field(input, "pattern"),
-        (p) => tr("tools.other.searchPattern", { pattern: clip(p) }),
-        tr("tools.other.searchContent"),
-      );
-    case "Glob":
-      return withPart(
-        field(input, "pattern"),
-        (p) => tr("tools.other.findFilesPattern", { pattern: clip(p) }),
-        tr("tools.other.findFiles"),
-      );
-    case "LS":
-      return withPart(
-        field(input, "path"),
-        (p) => tr("tools.other.listDirPath", { path: shortPath(p) }),
-        tr("tools.other.listDir"),
-      );
+    case "Grep": {
+      const raw = field(input, "pattern");
+      const target = raw ? clip(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.searchPattern", { pattern: target }) : tr("tools.other.searchContent"),
+        liveDisplay: target
+          ? targetHeadlineDisplay(
+              "search_pattern",
+              tr("tools.live.searchingPattern", { target: LIVE_SLOT_MARKER }),
+              target,
+            )
+          : plainHeadlineDisplay("search", tr("tools.live.searchingCode")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "Glob": {
+      const raw = field(input, "pattern");
+      const target = raw ? clip(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.findFilesPattern", { pattern: target }) : tr("tools.other.findFiles"),
+        liveDisplay: target
+          ? targetHeadlineDisplay(
+              "find_files",
+              tr("tools.live.findingFilesTarget", { target: LIVE_SLOT_MARKER }),
+              target,
+            )
+          : plainHeadlineDisplay("find_files", tr("tools.live.findingFiles")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "LS": {
+      const raw = field(input, "path");
+      const target = raw ? shortPath(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.listDirPath", { path: target }) : tr("tools.other.listDir"),
+        liveDisplay: target
+          ? targetHeadlineDisplay("list", tr("tools.live.listingDirTarget", { target: LIVE_SLOT_MARKER }), target)
+          : plainHeadlineDisplay("list", tr("tools.live.listingDir")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
     case "WebFetch":
-    case "open_page":
-      return withPart(
-        field(input, "url"),
-        (u) => tr("tools.other.visitUrl", { url: shortUrl(u) }),
-        tr("tools.other.visitWeb"),
-      );
+    case "open_page": {
+      const raw = field(input, "url");
+      const target = raw ? shortUrl(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.visitUrl", { url: target }) : tr("tools.other.visitWeb"),
+        liveDisplay: target
+          ? targetHeadlineDisplay("web_fetch", tr("tools.live.visitingUrl", { target: LIVE_SLOT_MARKER }), target)
+          : plainHeadlineDisplay("web_fetch", tr("tools.live.visitingWeb")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
     case "find_in_page": {
-      const url = field(input, "url");
-      const pattern = field(input, "pattern");
-      if (url && pattern) return tr("tools.other.searchOnUrl", { url: shortUrl(url), pattern: clip(pattern) });
-      if (url) return tr("tools.other.visitUrl", { url: shortUrl(url) });
-      if (pattern) return tr("tools.other.searchPattern", { pattern: clip(pattern) });
-      return tr("tools.other.visitWeb");
+      const urlRaw = field(input, "url");
+      const patternRaw = field(input, "pattern");
+      const url = urlRaw ? shortUrl(urlRaw) : null;
+      const pattern = patternRaw ? clip(patternRaw) : null;
+      if (url && pattern) {
+        return {
+          activity,
+          icon,
+          label: tr("tools.other.searchOnUrl", { url, pattern }),
+          liveDisplay: targetHeadlineDisplay(
+            "find_in_page",
+            tr("tools.live.searchingOnUrl", { url, target: LIVE_SLOT_MARKER }),
+            pattern,
+          ),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      if (url) {
+        return {
+          activity,
+          icon,
+          label: tr("tools.other.visitUrl", { url }),
+          liveDisplay: targetHeadlineDisplay(
+            "web_fetch",
+            tr("tools.live.visitingUrl", { target: LIVE_SLOT_MARKER }),
+            url,
+          ),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      if (pattern) {
+        return {
+          activity,
+          icon,
+          label: tr("tools.other.searchPattern", { pattern }),
+          liveDisplay: targetHeadlineDisplay(
+            "search_pattern",
+            tr("tools.live.searchingPattern", { target: LIVE_SLOT_MARKER }),
+            pattern,
+          ),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      return {
+        activity,
+        icon,
+        label: tr("tools.other.visitWeb"),
+        liveDisplay: plainHeadlineDisplay("web_fetch", tr("tools.live.visitingWeb")),
+        isGenericCommand: false,
+        isMono: false,
+      };
     }
     case "ToolSearch":
-      return tr("tools.other.loadTools");
+      return {
+        activity,
+        icon,
+        label: tr("tools.other.loadTools"),
+        liveDisplay: plainHeadlineDisplay("load_tools", tr("tools.live.loadingTools")),
+        isGenericCommand: false,
+        isMono: false,
+      };
     case "TodoWrite":
-      return todoProgress(input);
-    case "Skill":
-      return withPart(
-        field(input, "skill", "command", "name"),
-        (s) => tr("tools.other.useSkillNamed", { skill: clip(s) }),
-        tr("tools.other.useSkill"),
-      );
-    case "NotebookEdit":
-      return withPart(
-        field(input, "notebook_path"),
-        (p) => tr("tools.other.editNotebookPath", { path: shortPath(p) }),
-        tr("tools.other.editNotebook"),
-      );
-    case "AskUserQuestion":
-      return tr("tools.other.askUser");
-    case "EnterPlanMode":
-      return tr("tools.other.enterPlanMode");
-    case "ExitPlanMode":
-      return tr("tools.other.exitPlanMode");
-    case "image_generation":
-      return tr("tools.other.generateImage");
-    default:
-      return humanizeName(name);
-  }
-}
-
-/** Human-readable label for semantic `command.actions`, or `null` when actions are absent or contain unknown commands. */
-function commandActionsLabel(actions: readonly CommandAction[] | undefined): string | null {
-  if (!actions || actions.length === 0) return null;
-  if (actions.some((a) => a.type === "unknown")) return null;
-  if (actions.length === 1) {
-    const only = actions[0]!;
-    switch (only.type) {
-      case "read": {
-        const target = only.path.trim() || only.name.trim();
-        return target ? tr("tools.other.readPath", { path: shortPath(target) }) : tr("tools.other.readFile");
-      }
-      case "list":
-        return only.path?.trim()
-          ? tr("tools.other.listDirPath", { path: shortPath(only.path) })
-          : tr("tools.other.listDir");
-      case "search":
-        if (only.query?.trim()) return tr("tools.other.searchPattern", { pattern: clip(only.query.trim()) });
-        if (only.path?.trim()) return tr("tools.other.findFilesPattern", { pattern: shortPath(only.path) });
-        return tr("tools.other.searchContent");
+      return {
+        activity,
+        icon,
+        label: todoProgress(input),
+        liveDisplay: plainHeadlineDisplay("todo", tr("tools.live.updatingTodos")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    case "Skill": {
+      const raw = field(input, "skill", "command", "name");
+      const target = raw ? clip(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.useSkillNamed", { skill: target }) : tr("tools.other.useSkill"),
+        liveDisplay: target
+          ? targetHeadlineDisplay("skill", tr("tools.live.usingSkillTarget", { target: LIVE_SLOT_MARKER }), target)
+          : plainHeadlineDisplay("skill", tr("tools.live.loadingSkill")),
+        isGenericCommand: false,
+        isMono: false,
+      };
     }
+    case "NotebookEdit": {
+      const raw = field(input, "notebook_path");
+      const target = raw ? shortPath(raw) : null;
+      return {
+        activity,
+        icon,
+        label: target ? tr("tools.other.editNotebookPath", { path: target }) : tr("tools.other.editNotebook"),
+        liveDisplay: target
+          ? targetHeadlineDisplay(
+              "edit_notebook",
+              tr("tools.live.editingNotebookTarget", { target: LIVE_SLOT_MARKER }),
+              target,
+            )
+          : plainHeadlineDisplay("edit_notebook", tr("tools.live.editingNotebook")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "AskUserQuestion":
+      return {
+        activity,
+        icon,
+        label: tr("tools.other.askUser"),
+        liveDisplay: plainHeadlineDisplay("ask_user", tr("tools.other.askUser")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    case "EnterPlanMode":
+      return {
+        activity,
+        icon,
+        label: tr("tools.other.enterPlanMode"),
+        liveDisplay: plainHeadlineDisplay("plan_mode", tr("tools.other.enterPlanMode")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    case "ExitPlanMode":
+      return {
+        activity,
+        icon,
+        label: tr("tools.other.exitPlanMode"),
+        liveDisplay: plainHeadlineDisplay("plan_mode", tr("tools.other.exitPlanMode")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    default:
+      return {
+        activity,
+        icon,
+        label: humanizeName(name),
+        liveDisplay: defaultLiveForActivity(activity),
+        isGenericCommand: false,
+        isMono: false,
+      };
   }
-  if (actions.every((a) => a.type === "read")) {
-    const first = actions[0]!;
-    const target = first.path.trim() || first.name.trim();
-    return target
-      ? tr("tools.other.readFilesWithFirst", { path: shortPath(target), count: actions.length })
-      : trPlural("tools.other.readFilesCount.one", "tools.other.readFilesCount.other", actions.length);
-  }
-  if (actions.every((a) => a.type === "list")) {
-    return trPlural("tools.other.listDirsCount.one", "tools.other.listDirsCount.other", actions.length);
-  }
-  if (actions.every((a) => a.type === "search" || a.type === "list")) {
-    return trPlural("tools.other.searchedPlacesCount.one", "tools.other.searchedPlacesCount.other", actions.length);
-  }
-  return null;
 }
 
-const CATEGORY_ICONS: Record<ToolCategory, ToolIconKind> = {
-  read: "rules",
-  list: "folder",
-  search: "search",
-  web: "globe",
-  image: "rules",
-  skill: "tool",
-  agent: "subagent",
-  tool: "tool",
-};
+/**
+ * Single semantic resolver for any `ToolCall`.
+ * Drives `toolActivity`, `toolIconKind`, `toolLabel`, `toolIsMono`, `isGenericCommandTool`, and `classifyToolActivity`.
+ */
+export function describeTool(tool: ToolCall, options: ToolLabelOptions = {}): ToolSemantics {
+  switch (tool.kind) {
+    case "command": {
+      const trustedTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
+      const readOnly = describeReadOnlyCommandActions(tool.actions);
+      if (readOnly) {
+        return {
+          activity: readOnly.activity,
+          icon: readOnly.icon,
+          label: trustedTitle ?? readOnly.label,
+          liveDisplay: trustedTitle
+            ? plainHeadlineDisplay(`titled_${readOnly.activity.kind}`, trustedTitle)
+            : readOnly.liveDisplay,
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      if (trustedTitle) {
+        return {
+          activity: ACTIVITIES.command,
+          icon: "terminal",
+          label: trustedTitle,
+          liveDisplay: plainHeadlineDisplay("titled_command", trustedTitle),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      return {
+        activity: ACTIVITIES.command,
+        icon: "terminal",
+        label: tr("tools.command.generic"),
+        liveDisplay: plainHeadlineDisplay("command", tr("tools.live.runningCommand")),
+        isGenericCommand: true,
+        isMono: false,
+      };
+    }
+    case "file_change": {
+      const [only] = tool.changes;
+      if (tool.changes.length === 1 && only) {
+        const target = only.path.trim() !== "" ? shortPath(only.path) : null;
+        return {
+          activity: ACTIVITIES.edit,
+          icon: "diff",
+          label: target
+            ? tr("tools.changePath", { action: changeLabel(only.change), path: target })
+            : changeFileLabel(only.change),
+          liveDisplay: target
+            ? liveEditTarget(only.change, target)
+            : plainHeadlineDisplay(`edit_${only.change}`, liveEditPlain(only.change)),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      const count = tool.changes.length;
+      return {
+        activity: ACTIVITIES.edit,
+        icon: "diff",
+        label: trPlural("tools.changedFilesCount.one", "tools.changedFilesCount.other", count),
+        liveDisplay:
+          count > 0
+            ? plainHeadlineDisplay(
+                "edit_multi",
+                trPlural("tools.live.editingFilesCount.one", "tools.live.editingFilesCount.other", count),
+              )
+            : plainHeadlineDisplay("edit", tr("tools.live.editingFiles")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "web_search": {
+      const query = tool.query.replace(/\s+/g, " ").trim();
+      const target = query !== "" ? clip(query) : null;
+      return {
+        activity: ACTIVITIES.web,
+        icon: "globe",
+        label: target ? tr("tools.other.searchWebQuery", { query: target }) : tr("tools.activity.web"),
+        liveDisplay: target
+          ? targetHeadlineDisplay(
+              "web_search",
+              tr("tools.live.searchingWebTarget", { target: LIVE_SLOT_MARKER }),
+              target,
+            )
+          : plainHeadlineDisplay("web_search", tr("tools.live.searchingWeb")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "mcp": {
+      if (isComputerUse(tool)) {
+        const label = field(tool.input, "title") ?? tr("tools.computer.action");
+        return {
+          activity: ACTIVITIES.tool,
+          icon: "tool",
+          label,
+          liveDisplay: plainHeadlineDisplay("computer", label),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      if (isSuco(tool)) {
+        const known = sucoTool(tool);
+        const activity = tool.tool === "delegate_task" ? ACTIVITIES.delegate : ACTIVITIES.tool;
+        const label = known?.label(tool.input, options) ?? tr("tools.suco.fallback", { name: humanizeName(tool.tool) });
+        return {
+          activity,
+          icon: known?.icon ?? "tool",
+          label,
+          liveDisplay: plainHeadlineDisplay(
+            tool.tool === "delegate_task" ? "delegate" : `suco_${tool.tool}`,
+            known ? label : tr("tools.live.usingTools"),
+          ),
+          isGenericCommand: false,
+          isMono: false,
+        };
+      }
+      const server = tool.server.trim();
+      const label =
+        server === "" ? humanizeName(tool.tool) : tr("tools.mcpFallback", { server, name: humanizeName(tool.tool) });
+      return {
+        activity: ACTIVITIES.tool,
+        icon: "tool",
+        label,
+        liveDisplay: plainHeadlineDisplay("tool", tr("tools.live.usingTools")),
+        isGenericCommand: false,
+        isMono: false,
+      };
+    }
+    case "other":
+      return describeOtherTool(tool);
+  }
+}
 
-/** Clean command text for display: unwraps shell wrappers (`zsh -lc`), falling back to `actions[0].command` if needed. */
+/**
+ * Classifies any provider's `ToolCall` into Suco's closed provider-agnostic activity set so live status lines and
+ * settled episode titles never leak raw tool or MCP server names.
+ */
+export function toolActivity(tool: ToolCall): ToolActivity {
+  return describeTool(tool).activity;
+}
+
+/** Clean command text for expanded details and search: unwraps shell wrappers (`zsh -lc`), falling back to `actions[0].command`. */
 export function displayCommand(tool: Extract<ToolCall, { kind: "command" }>): string {
   const raw = unwrapShellCommand(tool.command);
   if (raw !== "") return raw;
@@ -629,91 +1318,38 @@ export function displayCommand(tool: Extract<ToolCall, { kind: "command" }>): st
   return "";
 }
 
-/** Whether a tool call falls back to showing its raw shell command and should render in monospace. */
+/** Whether a tool call renders its primary label in monospace (opaque shell commands now degrade to plain localized labels). */
 export function toolIsMono(tool: ToolCall): boolean {
-  if (tool.kind !== "command") return false;
-  if (tool.title?.replace(/\s+/g, " ").trim()) return false;
-  if (commandActionsLabel(tool.actions) !== null) return false;
-  return displayCommand(tool) !== "";
+  return describeTool(tool).isMono;
+}
+
+/** Whether a tool call is an opaque/generic shell command eligible for consecutive command merging and live ordinal counting. */
+export function isGenericCommandTool(tool: ToolCall): boolean {
+  return describeTool(tool).isGenericCommand;
 }
 
 /** A tool call's line in the message stream: what it did, in plain words. */
 export function toolLabel(tool: ToolCall, options: ToolLabelOptions = {}): string {
-  switch (tool.kind) {
-    case "command": {
-      const title = tool.title?.replace(/\s+/g, " ").trim();
-      if (title) return title;
-      return commandActionsLabel(tool.actions) ?? (displayCommand(tool) || tr("tools.activity.command"));
-    }
-    case "file_change": {
-      const [only] = tool.changes;
-      if (tool.changes.length === 1 && only) {
-        return only.path.trim() === ""
-          ? changeFileLabel(only.change)
-          : tr("tools.changePath", { action: changeLabel(only.change), path: shortPath(only.path) });
-      }
-      return trPlural("tools.changedFilesCount.one", "tools.changedFilesCount.other", tool.changes.length);
-    }
-    case "web_search": {
-      const query = tool.query.replace(/\s+/g, " ").trim();
-      return query === "" ? tr("tools.activity.web") : tr("tools.other.searchWebQuery", { query: clip(query) });
-    }
-    case "mcp": {
-      if (isComputerUse(tool)) return field(tool.input, "title") ?? tr("tools.computer.action");
-      if (isSuco(tool)) {
-        return (
-          sucoTool(tool)?.label(tool.input, options) ?? tr("tools.suco.fallback", { name: humanizeName(tool.tool) })
-        );
-      }
-      const server = tool.server.trim();
-      return server === ""
-        ? humanizeName(tool.tool)
-        : tr("tools.mcpFallback", { server, name: humanizeName(tool.tool) });
-    }
-    case "other": {
-      const rawTitle = tool.title?.replace(/\s+/g, " ").trim() || null;
-      const title = rawTitle && !isGenericNativeToolTitle(rawTitle, tool.name) ? rawTitle : null;
-      if (isNativeSubagentSpawn(tool)) {
-        const desc = subAgentDescOf(tool.input) ?? title;
-        return desc !== null ? tr("tools.other.subAgentDesc", { desc: clip(desc) }) : tr("tools.other.startSubAgent");
-      }
-      if (title) return title;
-      return otherLabel(tool.name, tool.input, tool.category);
-    }
-  }
+  return describeTool(tool, options).label;
 }
-
-const SEARCH_ICONS = new Set(["Grep", "Glob"]);
-const READ_ICONS = new Set(["Read", "NotebookRead", "view_image"]);
 
 /** A tool call's icon, by what it does: a command's terminal, a search's magnifier, a page's globe… */
 export function toolIconKind(tool: ToolCall): ToolIconKind {
-  switch (tool.kind) {
-    case "command": {
-      const actions = tool.actions;
-      if (actions && actions.length > 0 && !actions.some((a) => a.type === "unknown")) {
-        if (actions.every((a) => a.type === "read")) return "rules";
-        if (actions.every((a) => a.type === "list")) return "folder";
-        if (actions.every((a) => a.type === "read" || a.type === "search" || a.type === "list")) return "search";
-      }
-      return "terminal";
-    }
-    case "file_change":
-      return "diff";
-    case "web_search":
-      return "globe";
-    case "mcp":
-      return sucoTool(tool)?.icon ?? "tool";
-    case "other":
-      if (tool.category) return CATEGORY_ICONS[tool.category];
-      if (tool.name === "LS") return "folder";
-      if (SEARCH_ICONS.has(tool.name)) return "search";
-      if (READ_ICONS.has(tool.name)) return "rules";
-      if (WEB_FETCHES.has(tool.name)) return "globe";
-      if (nativeAgentToolKind(tool) === "spawn" || nativeAgentToolKind(tool) === "collab") return "subagent";
-      if (tool.name === "TodoWrite") return "list";
-      if (tool.name === "NotebookEdit") return "diff";
-      if (tool.name === "AskUserQuestion") return "chat";
-      return "tool";
-  }
+  return describeTool(tool).icon;
+}
+
+/**
+ * Whether expanding a `ToolCallRow` actually reveals detail content (raw command, changed files, or non-empty
+ * output). Row headers already render failed/declined/interrupted and approval statuses, so empty rows stay
+ * non-expandable instead of opening a blank "no output" box.
+ */
+export function toolHasExpandableDetails(
+  item: Extract<Item, { kind: "tool_call" }>,
+  liveOutput: string | null = null,
+): boolean {
+  if (item.tool.kind === "command" && displayCommand(item.tool) !== "") return true;
+  if (item.tool.kind === "file_change" && item.tool.changes.length > 0) return true;
+  const output = liveOutput ?? item.output;
+  if (output !== null && output.trim() !== "") return true;
+  return false;
 }

@@ -1,88 +1,27 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
-  asFileTarget,
   ASSET_CARD_NODE,
   ASSET_CHIP_NODE,
   type DocBlock,
   type DocInline,
-  FILE_CATEGORY_META,
-  FILE_LINK_SCHEME,
   FILE_REF_NODE,
   WEB_ICON_NODE,
-  fileCategory,
-  fileFormatLabel,
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
   inlineRefMaxWidth,
   isExternalWebUrl,
-  isPathLikeLabel,
-  linkFilePaths,
+  isHostFilePath,
   linkTarget,
   localPort,
   type MarkdownDocument,
   markdownSummary,
-  resourceMetaPath,
-  shouldMiddleTruncateFileLabel,
-  splitLineSuffix,
   transformDocument,
   truncateInlineFileLabel,
 } from "./fileLinks.ts";
 
-test("what reads as a file: folders, known extensions, lines", () => {
-  assert.deepEqual(asFileTarget("src/app.ts"), { path: "src/app.ts" });
-  assert.deepEqual(asFileTarget("src/app.ts:12"), { path: "src/app.ts", line: 12 });
-  assert.deepEqual(asFileTarget("/abs/x.tsx:3:7"), { path: "/abs/x.tsx", line: 3 });
-  assert.deepEqual(asFileTarget("docs/PRD.md#L438"), { path: "docs/PRD.md", line: 438 });
-  assert.deepEqual(asFileTarget("README.md"), { path: "README.md" });
-  assert.deepEqual(asFileTarget("~/notes/a.txt"), { path: "~/notes/a.txt" });
-  for (const text of ["process.env", "e.g.", "v1.2", "foo()", "a b.ts", "pnpm check", "1.5"]) {
-    assert.equal(asFileTarget(text), null, text);
-  }
-});
-
-test("code spans that are paths become links; fences, other code and links stay", () => {
-  const md = [
-    "See `src/app.ts:12` and `pnpm check`.",
-    "Already [`a.ts`](a.ts) linked, and [see `src/app.ts` docs](https://example.org/docs) too.",
-    "```ts",
-    "const x = `src/inside.ts`;",
-    "```",
-    "Then `README.md`.",
-  ].join("\n");
-  const out = linkFilePaths(md).split("\n");
-  assert.equal(out[0], `See [\`src/app.ts:12\`](${FILE_LINK_SCHEME}src%2Fapp.ts%3A12) and \`pnpm check\`.`);
-  assert.equal(out[1], "Already [`a.ts`](a.ts) linked, and [see `src/app.ts` docs](https://example.org/docs) too.");
-  assert.equal(out[3], "const x = `src/inside.ts`;");
-  assert.equal(out[5], `Then [\`README.md\`](${FILE_LINK_SCHEME}README.md).`);
-});
-
-test("R5-1: fenced code blocks inside blockquotes and list items are untouched while surrounding prose is linked", () => {
-  const md = [
-    "> Check `src/prose.ts` before editing:",
-    "> ```js",
-    "> const p = `src/app.ts`;",
-    "> ```",
-    "- ```js",
-    "  const q = `src/list.ts`;",
-    "  ```",
-    "After `docs/PRD.md`.",
-  ].join("\n");
-  const out = linkFilePaths(md).split("\n");
-  assert.equal(out[0], `> Check [\`src/prose.ts\`](${FILE_LINK_SCHEME}src%2Fprose.ts) before editing:`);
-  assert.equal(out[2], "> const p = `src/app.ts`;");
-  assert.equal(out[5], "  const q = `src/list.ts`;");
-  assert.equal(out[7], `After [\`docs/PRD.md\`](${FILE_LINK_SCHEME}docs%2FPRD.md).`);
-});
-
-test("R6-1: large >65,535-line fenced code blocks do not overflow argument limits in linkFilePaths", () => {
-  const md = `\`\`\`txt\n${"a\n".repeat(70_000)}\`\`\``;
-  assert.equal(linkFilePaths(md), md);
-});
-
-test("pressed links: files open in the editor, the rest as URLs", () => {
-  assert.deepEqual(linkTarget(`${FILE_LINK_SCHEME}src%2Fapp.ts%3A12`), { path: "src/app.ts", line: 12 });
+test("pressed links: explicit local paths and file URLs open as files, internal/web/anchor URLs do not", () => {
   assert.deepEqual(linkTarget("file:///Users/me/a.ts"), { path: "/Users/me/a.ts" });
   assert.deepEqual(linkTarget("/Users/me/app/x.ts:4"), { path: "/Users/me/app/x.ts", line: 4 });
   assert.deepEqual(linkTarget("src/a.ts#L9"), { path: "src/a.ts", line: 9 });
@@ -94,139 +33,55 @@ test("pressed links: files open in the editor, the rest as URLs", () => {
   assert.deepEqual(linkTarget("README.md:12"), { path: "README.md", line: 12 });
   assert.deepEqual(linkTarget("Makefile:12"), { path: "Makefile", line: 12 });
   assert.deepEqual(linkTarget("guide.ipynb:4"), { path: "guide.ipynb", line: 4 });
+  assert.deepEqual(linkTarget("~/notes/a.txt:5"), { path: "~/notes/a.txt", line: 5 });
   assert.deepEqual(linkTarget("file://localhost/Users/me/app.ts"), { path: "/Users/me/app.ts" });
   assert.deepEqual(linkTarget("FILE:///Users/me/app.ts:9"), { path: "/Users/me/app.ts", line: 9 });
   assert.deepEqual(linkTarget("FILE://LOCALHOST/Users/me/app.ts"), { path: "/Users/me/app.ts" });
   assert.equal(linkTarget("file://other-host/Users/me/app.ts"), null);
+  assert.equal(linkTarget("file:///bad%ZZ.pdf"), null);
   assert.equal(linkTarget("file:relative.ts"), null);
-  assert.equal(linkTarget(`${FILE_LINK_SCHEME}%ZZ`), null);
+  assert.equal(linkTarget("suco-file:src%2Fapp.ts%3A12"), null);
+  assert.equal(linkTarget("suco://artifact/id/rev"), null);
   assert.equal(linkTarget("localhost:3000"), null);
   assert.equal(linkTarget("https://example.com/a.ts"), null);
   assert.equal(linkTarget("mailto:a@b.c"), null);
   assert.equal(linkTarget("#heading"), null);
 });
 
-describe("fileCategory, line suffix splitting, and label heuristics", () => {
-  test("classifies all 10 file categories including pdf, MIME fallbacks, special basenames, and trailing-slash folders", () => {
-    assert.equal(fileCategory("reports/summary.pdf"), "pdf");
-    assert.equal(fileCategory("REPORT.PDF"), "pdf");
-    assert.equal(fileCategory("blob-without-ext", "application/pdf"), "pdf");
-    assert.equal(fileCategory("blob-without-ext", "image/png"), "media");
-    assert.equal(fileCategory("blob-without-ext", "text/csv; charset=utf-8"), "data");
-    assert.equal(fileCategory("apps/client/App.tsx:42"), "code");
-    assert.equal(fileCategory("main.rs"), "code");
-    assert.equal(fileCategory("docs/PRD.md#L10"), "text");
-    assert.equal(fileCategory("README"), "text");
-    assert.equal(fileCategory("hello-suco.txt"), "text");
-    assert.equal(fileCategory("apps/client/nsh.json"), "config");
-    assert.equal(fileCategory("Dockerfile"), "config");
-    assert.equal(fileCategory("Makefile:12"), "config");
-    assert.equal(fileCategory(".env.local"), "config");
-    assert.equal(fileCategory("migrations/001.sql"), "data");
-    assert.equal(fileCategory("data/users.csv"), "data");
-    assert.equal(fileCategory("assets/logo.png"), "media");
-    assert.equal(fileCategory("demo.mp4"), "media");
-    assert.equal(fileCategory("scripts/release.sh"), "shell");
-    assert.equal(fileCategory("dist/Suco.dmg"), "archive");
-    assert.equal(fileCategory("bundle.tar.gz"), "archive");
-    assert.equal(fileCategory("apps/client/src/"), "folder");
-    assert.equal(fileCategory("unknown.xyz"), "file");
-    assert.equal(fileCategory("bin/mytool"), "file");
+test("only explicit host file paths qualify for local handoff", () => {
+  for (const raw of ["/Users/me/a.pdf", "~/docs/a.pdf", "FILE://LOCALHOST/My%20Docs/a.pdf#L12"]) {
+    assert.ok(isHostFilePath(linkTarget(raw)!.path), raw);
+  }
+  for (const raw of [
+    "a.pdf",
+    "docs/a.pdf",
+    "../a.pdf",
+    "~/../a.pdf",
+    "file:///a/%2e%2e/b.pdf",
+    "/a/",
+    "/a%00.pdf",
+    "/bad%5Cpath",
+  ]) {
+    assert.equal(isHostFilePath(linkTarget(raw)!.path), false, raw);
+  }
+});
 
-    // Every category has an icon, tint class, and soft badge fill.
-    assert.equal(Object.keys(FILE_CATEGORY_META).length, 10);
-    assert.deepEqual(FILE_CATEGORY_META.pdf, {
-      icon: "fileText",
-      color: "text-destructive",
-      badgeBg: "bg-destructive/15",
-    });
-    for (const meta of Object.values(FILE_CATEGORY_META)) {
-      assert.ok(meta.icon && meta.color && meta.badgeBg);
-    }
-  });
+test("formatFileTargetPath retains the line number for copying", () => {
+  assert.equal(formatFileTargetPath({ path: "/abs/a.ts", line: 12 }), "/abs/a.ts:12");
+  assert.equal(formatFileTargetPath({ path: "/abs/a.ts" }), "/abs/a.ts");
+});
 
-  test("fileFormatLabel derives uppercase format labels from extension or MIME", () => {
-    assert.equal(fileFormatLabel("reports/summary.pdf"), "PDF");
-    assert.equal(fileFormatLabel("data/users.csv"), "CSV");
-    assert.equal(fileFormatLabel("docs/index.html#L10"), "HTML");
-    assert.equal(fileFormatLabel("archive.7z"), "7Z");
-    assert.equal(fileFormatLabel("noext", "application/pdf"), "PDF");
-    assert.equal(fileFormatLabel("报告 v2.0", "application/pdf"), "PDF");
-    assert.equal(fileFormatLabel("报告 v2.0"), "");
-    assert.equal(fileFormatLabel("noext", "image/webp"), "WEBP");
-    assert.equal(fileFormatLabel("noext", "application/octet-stream"), "");
-    assert.equal(fileFormatLabel("Makefile"), "");
-    // R1-5: `#` and `?` inside directory segments must not truncate the path before extracting basename.
-    assert.equal(fileFormatLabel("reports.md#1/final.pdf", "application/pdf"), "PDF");
-    assert.equal(fileFormatLabel("reports.md?v=1/final.pdf", "application/pdf"), "PDF");
-    assert.equal(fileCategory("reports.md#1/final.pdf", "application/pdf"), "pdf");
-  });
-
-  test("R1-1: resourceMetaPath uses actual artifact entry/member/filePath instead of customizable display title", () => {
-    const pdfVersionedTitle = {
-      kind: "artifact_revision" as const,
-      entryPath: "reports/final.pdf",
-      title: "报告 v2.0",
-    };
-    const path1 = resourceMetaPath(pdfVersionedTitle);
-    assert.equal(path1, "reports/final.pdf");
-    assert.equal(fileCategory(path1, "application/pdf"), "pdf");
-    assert.equal(fileFormatLabel(path1, "application/pdf"), "PDF");
-
-    const pdfMdTitle = {
-      kind: "artifact_revision" as const,
-      entryPath: "reports/final.pdf",
-      title: "报告.md",
-    };
-    const path2 = resourceMetaPath(pdfMdTitle);
-    assert.equal(path2, "reports/final.pdf");
-    assert.equal(fileCategory(path2, "application/pdf"), "pdf");
-    assert.equal(fileFormatLabel(path2, "application/pdf"), "PDF");
-
-    const bundleMember = {
-      kind: "artifact_revision" as const,
-      entryPath: "index.html",
-      memberPath: "charts/data.csv",
-      title: "Dashboard v1.0",
-    };
-    assert.equal(resourceMetaPath(bundleMember), "charts/data.csv");
-    assert.equal(resourceMetaPath(bundleMember, "assets/cover.png"), "assets/cover.png");
-    assert.equal(
-      resourceMetaPath({ kind: "workspace_file", repoPath: "docs/spec.pdf", name: "spec.pdf" }),
-      "docs/spec.pdf",
-    );
-    assert.equal(resourceMetaPath({ kind: "user_input", name: "报告 v2.0" }), "报告 v2.0");
-  });
-
-  test("splitLineSuffix and formatFileTargetPath", () => {
-    assert.deepEqual(splitLineSuffix("Message.tsx:167"), { base: "Message.tsx", lineSuffix: ":167" });
-    assert.deepEqual(splitLineSuffix("src/app.ts:12:5"), { base: "src/app.ts", lineSuffix: ":12:5" });
-    assert.deepEqual(splitLineSuffix("docs/PRD.md#L42-L50"), { base: "docs/PRD.md", lineSuffix: "#L42-L50" });
-    assert.deepEqual(splitLineSuffix("README.md"), { base: "README.md", lineSuffix: "" });
-    assert.deepEqual(splitLineSuffix(":12"), { base: ":12", lineSuffix: "" });
-    assert.equal(formatFileTargetPath({ path: "/abs/a.ts", line: 12 }), "/abs/a.ts:12");
-    assert.equal(formatFileTargetPath({ path: "/abs/a.ts" }), "/abs/a.ts");
-  });
-
-  test("isPathLikeLabel distinguishes file paths from natural-language anchor prose", () => {
-    assert.equal(isPathLikeLabel("Message.tsx:167", false), true);
-    assert.equal(isPathLikeLabel("hello-suco.txt", false), true);
-    assert.equal(isPathLikeLabel("Makefile", false), true);
-    assert.equal(isPathLikeLabel("src/docs/", false), true);
-    assert.equal(isPathLikeLabel("发布脚本说明", false), false);
-    assert.equal(isPathLikeLabel("see the release script", false), false);
-    assert.equal(isPathLikeLabel("anything", true), true);
-    assert.equal(isExternalWebUrl("https://example.com"), true);
-    assert.equal(isExternalWebUrl("http://example.com"), true);
-    assert.equal(isExternalWebUrl("#heading"), false);
-    assert.equal(isExternalWebUrl("mailto:a@b.c"), false);
-  });
+test("only HTTP(S) links are external web links", () => {
+  assert.equal(isExternalWebUrl("https://example.com"), true);
+  assert.equal(isExternalWebUrl("http://example.com"), true);
+  assert.equal(isExternalWebUrl("#heading"), false);
+  assert.equal(isExternalWebUrl("mailto:a@b.c"), false);
 });
 
 const isFileRef = (node: DocInline | undefined) => node?.type === "custom" && node.name === FILE_REF_NODE;
 
 describe("transformDocument AST rewriting", () => {
-  test("converts local files and preserves ordinary code, web links, pure-image links and anchors", () => {
+  test("converts explicit local file links and leaves all inline code spans, web links, pure-image links and anchors intact", () => {
     const doc: MarkdownDocument = {
       blocks: [
         {
@@ -234,14 +89,21 @@ describe("transformDocument AST rewriting", () => {
           content: [
             { type: "code", code: "src/app.ts:12" },
             { type: "text", text: " and " },
-            { type: "code", code: "pnpm check" },
+            { type: "code", code: "index.html" },
             { type: "text", text: " and " },
-            { type: "code", code: "process.env" },
+            { type: "code", code: "data.json" },
+            { type: "text", text: " and " },
+            { type: "code", code: "pnpm check" },
           ],
         },
         {
           type: "paragraph",
           content: [
+            {
+              type: "link",
+              url: "src/app.ts:12",
+              content: [{ type: "code", code: "src/app.ts:12" }],
+            },
             {
               type: "link",
               url: "file:///Users/me/hello-suco.txt",
@@ -282,43 +144,35 @@ describe("transformDocument AST rewriting", () => {
     };
 
     const out = transformDocument(doc, { files: true });
-    const p0 = (out.blocks[0] as Extract<DocBlock, { type: "paragraph" }>).content;
-    assert.equal(p0[0]!.type, "custom");
-    if (p0[0]!.type === "custom") {
-      assert.equal(p0[0]!.name, FILE_REF_NODE);
-      assert.equal(p0[0]!.text, "src/app.ts:12");
-      assert.equal(p0[0]!.attributes?.path, "src/app.ts");
-      assert.equal(p0[0]!.attributes?.line, "12");
-      assert.equal(p0[0]!.attributes?.base, "src/app.ts");
-      assert.equal(p0[0]!.attributes?.lineSuffix, ":12");
-      assert.equal(p0[0]!.attributes?.category, "code");
-      assert.equal(p0[0]!.attributes?.mono, "1");
-    }
-    assert.deepEqual(p0[2], { type: "code", code: "pnpm check" });
-    assert.deepEqual(p0[4], { type: "code", code: "process.env" });
+    // Inline code spans stay code even when they look like file paths or filenames.
+    assert.deepEqual(out.blocks[0], doc.blocks[0]);
 
     const p1 = (out.blocks[1] as Extract<DocBlock, { type: "paragraph" }>).content;
-    // file:/// link -> file-ref with mono=1
+    // Preserve the label separately from the navigation target.
     assert.equal(p1[0]!.type, "custom");
     if (p1[0]!.type === "custom") {
       assert.equal(p1[0]!.name, FILE_REF_NODE);
-      assert.equal(p1[0]!.attributes?.path, "/Users/me/hello-suco.txt");
-      assert.equal(p1[0]!.attributes?.category, "text");
-      assert.equal(p1[0]!.attributes?.mono, "1");
+      assert.equal(p1[0]!.text, "src/app.ts:12");
+      assert.equal(p1[0]!.attributes?.path, "src/app.ts");
+      assert.equal(p1[0]!.attributes?.line, "12");
     }
-    // Natural-language anchor -> file-ref with mono=0 and line=18, no invented lineSuffix
+    // The decoded path and original file URL serve different actions.
     assert.equal(p1[1]!.type, "custom");
     if (p1[1]!.type === "custom") {
       assert.equal(p1[1]!.name, FILE_REF_NODE);
-      assert.equal(p1[1]!.attributes?.path, "scripts/release.sh");
-      assert.equal(p1[1]!.attributes?.line, "18");
-      assert.equal(p1[1]!.attributes?.category, "shell");
-      assert.equal(p1[1]!.attributes?.base, "发布脚本说明");
-      assert.equal(p1[1]!.attributes?.lineSuffix, "");
-      assert.equal(p1[1]!.attributes?.mono, "0");
+      assert.equal(p1[1]!.attributes?.path, "/Users/me/hello-suco.txt");
+      assert.equal(p1[1]!.attributes?.rawUrl, "file:///Users/me/hello-suco.txt");
+    }
+    // A natural-language anchor does not acquire a line suffix.
+    assert.equal(p1[2]!.type, "custom");
+    if (p1[2]!.type === "custom") {
+      assert.equal(p1[2]!.name, FILE_REF_NODE);
+      assert.equal(p1[2]!.attributes?.path, "scripts/release.sh");
+      assert.equal(p1[2]!.attributes?.line, "18");
+      assert.equal(p1[2]!.text, "发布脚本说明");
     }
     // A web link keeps its exact label, including code that looks like a local file.
-    assert.deepEqual(p1[2], {
+    assert.deepEqual(p1[3], {
       type: "link",
       url: "https://example.com/docs",
       content: [
@@ -328,31 +182,40 @@ describe("transformDocument AST rewriting", () => {
       ],
     });
     // Anchor link -> untouched
-    assert.equal(p1[3]!.type, "link");
-    if (p1[3]!.type === "link") assert.equal(p1[3]!.content.length, 1);
-    // Pure-image links -> untouched
     assert.equal(p1[4]!.type, "link");
     if (p1[4]!.type === "link") assert.equal(p1[4]!.content.length, 1);
+    // Pure-image links -> untouched
     assert.equal(p1[5]!.type, "link");
     if (p1[5]!.type === "link") assert.equal(p1[5]!.content.length, 1);
+    assert.equal(p1[6]!.type, "link");
+    if (p1[6]!.type === "link") assert.equal(p1[6]!.content.length, 1);
   });
 
-  test("recurses through nested containers (heading, blockquote, list, table, details, strong, footnotes) and skips codeBlock", () => {
-    const fileCode: DocInline = { type: "code", code: "nsh.json" };
+  test("recurses explicit file links through nested containers while leaving inline code and codeBlock untouched", () => {
+    const fileLink: DocInline = {
+      type: "link",
+      url: "apps/client/nsh.json",
+      content: [{ type: "code", code: "nsh.json" }],
+    };
+    const bareCode: DocInline = { type: "code", code: "nsh.json" };
     const doc: MarkdownDocument = {
       blocks: [
-        { type: "heading", level: 2, content: [{ type: "strong", content: [fileCode] }] },
-        { type: "blockquote", children: [{ type: "paragraph", content: [fileCode] }] },
-        { type: "list", items: [{ children: [{ type: "paragraph", content: [fileCode] }] }] },
+        { type: "heading", level: 2, content: [{ type: "strong", content: [fileLink, bareCode] }] },
+        { type: "blockquote", children: [{ type: "paragraph", content: [fileLink, bareCode] }] },
+        { type: "list", items: [{ children: [{ type: "paragraph", content: [fileLink, bareCode] }] }] },
         {
           type: "table",
-          head: [{ content: [fileCode] }],
-          rows: [[{ content: [fileCode] }]],
+          head: [{ content: [fileLink, bareCode] }],
+          rows: [[{ content: [fileLink, bareCode] }]],
         },
-        { type: "details", summary: [fileCode], children: [{ type: "paragraph", content: [fileCode] }] },
+        {
+          type: "details",
+          summary: [fileLink, bareCode],
+          children: [{ type: "paragraph", content: [fileLink, bareCode] }],
+        },
         { type: "codeBlock", language: "ts", code: "const p = 'nsh.json';" },
       ],
-      footnotes: [{ label: "1", index: 1, children: [{ type: "paragraph", content: [fileCode] }] }],
+      footnotes: [{ label: "1", index: 1, children: [{ type: "paragraph", content: [fileLink, bareCode] }] }],
     };
 
     const out = transformDocument(doc, { files: true });
@@ -360,18 +223,30 @@ describe("transformDocument AST rewriting", () => {
     const h = out.blocks[0] as Extract<DocBlock, { type: "heading" }>;
     const strong = h.content[0];
     assert.ok(strong && strong.type === "strong" && isFileRef(strong.content[0]));
+    assert.deepEqual(strong && strong.type === "strong" ? strong.content[1] : undefined, bareCode);
     const bq = out.blocks[1] as Extract<DocBlock, { type: "blockquote" }>;
-    assert.ok(isFileRef((bq.children[0] as Extract<DocBlock, { type: "paragraph" }>).content[0]));
+    const bqContent = (bq.children[0] as Extract<DocBlock, { type: "paragraph" }>).content;
+    assert.ok(isFileRef(bqContent[0]));
+    assert.deepEqual(bqContent[1], bareCode);
     const list = out.blocks[2] as Extract<DocBlock, { type: "list" }>;
-    assert.ok(isFileRef((list.items[0]!.children[0] as Extract<DocBlock, { type: "paragraph" }>).content[0]));
+    const listContent = (list.items[0]!.children[0] as Extract<DocBlock, { type: "paragraph" }>).content;
+    assert.ok(isFileRef(listContent[0]));
+    assert.deepEqual(listContent[1], bareCode);
     const table = out.blocks[3] as Extract<DocBlock, { type: "table" }>;
     assert.ok(isFileRef(table.head[0]!.content[0]));
+    assert.deepEqual(table.head[0]!.content[1], bareCode);
     assert.ok(isFileRef(table.rows![0]![0]!.content[0]));
+    assert.deepEqual(table.rows![0]![0]!.content[1], bareCode);
     const details = out.blocks[4] as Extract<DocBlock, { type: "details" }>;
     assert.ok(isFileRef(details.summary[0]));
-    assert.ok(isFileRef((details.children[0] as Extract<DocBlock, { type: "paragraph" }>).content[0]));
+    assert.deepEqual(details.summary[1], bareCode);
+    const detailsContent = (details.children[0] as Extract<DocBlock, { type: "paragraph" }>).content;
+    assert.ok(isFileRef(detailsContent[0]));
+    assert.deepEqual(detailsContent[1], bareCode);
     assert.deepEqual(out.blocks[5], { type: "codeBlock", language: "ts", code: "const p = 'nsh.json';" });
-    assert.ok(isFileRef((out.footnotes![0]!.children[0] as Extract<DocBlock, { type: "paragraph" }>).content[0]));
+    const footnoteContent = (out.footnotes![0]!.children[0] as Extract<DocBlock, { type: "paragraph" }>).content;
+    assert.ok(isFileRef(footnoteContent[0]));
+    assert.deepEqual(footnoteContent[1], bareCode);
   });
 
   test("files: false preserves code and local and external links in release notes", () => {
@@ -474,7 +349,7 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
 
   const out = transformDocument(doc, { files: false, inlineFileLinks: true });
 
-  // Standalone report.pdf stays an inline file-ref with category "pdf" inside paragraph
+  // Standalone report.pdf stays an inline file-ref inside paragraph
   const b0 = out.blocks[0];
   assert.equal(b0?.type, "paragraph");
   if (b0?.type === "paragraph") {
@@ -483,9 +358,7 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     if (n?.type === "custom") {
       assert.equal(n.name, FILE_REF_NODE);
       assert.equal(n.text, "报告");
-      assert.equal(n.attributes?.category, "pdf");
       assert.equal(n.attributes?.path, "report.pdf");
-      assert.equal(n.attributes?.mono, "0");
     }
   }
 
@@ -511,19 +384,19 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
     if (imgLocal?.type === "custom") {
       assert.equal(imgLocal.name, FILE_REF_NODE);
       assert.equal(imgLocal.text, "应用");
-      assert.equal(imgLocal.attributes?.category, "media");
+      assert.equal(imgLocal.attributes?.media, "1");
       assert.equal(imgLocal.attributes?.path, "app.png");
     }
     assert.equal(imgNoAlt?.type, "custom");
     if (imgNoAlt?.type === "custom") {
       assert.equal(imgNoAlt.name, FILE_REF_NODE);
       assert.equal(imgNoAlt.text, "shot.png");
-      assert.equal(imgNoAlt.attributes?.category, "media");
+      assert.equal(imgNoAlt.attributes?.media, "1");
     }
     assert.equal(imgNoExt?.type, "custom");
     if (imgNoExt?.type === "custom") {
       assert.equal(imgNoExt.name, FILE_REF_NODE);
-      assert.equal(imgNoExt.attributes?.category, "media");
+      assert.equal(imgNoExt.attributes?.media, "1");
     }
     assert.equal(imgExt?.type, "link");
     if (imgExt?.type === "link") {
@@ -538,7 +411,7 @@ test("inlineFileLinks mode (UserMessage) converts handwritten images and local f
       assert.equal(linkedLocal.name, FILE_REF_NODE);
       assert.equal(linkedLocal.text, "大图");
       assert.equal(linkedLocal.attributes?.path, "large.png");
-      assert.equal(linkedLocal.attributes?.category, "media");
+      assert.equal(linkedLocal.attributes?.media, "1");
     }
     assert.equal(linkedExt?.type, "link");
     if (linkedExt?.type === "link") {
@@ -563,19 +436,6 @@ test("inlineRefMaxWidth caps replies and bubbles and shrinks inside narrow conta
   assert.equal(inlineRefMaxWidth(undefined, true), INLINE_REF_BUBBLE_MAX_WIDTH);
   assert.equal(inlineRefMaxWidth(520, true), INLINE_REF_BUBBLE_MAX_WIDTH);
   assert.equal(inlineRefMaxWidth(240, true), 216);
-});
-
-test("shouldMiddleTruncateFileLabel detects ASCII paths, CJK/spaced extensions, and line suffixes", () => {
-  assert.equal(shouldMiddleTruncateFileLabel("~/.loom/task-memory/projects/hash/arrival-reissue.md", true), true);
-  assert.equal(shouldMiddleTruncateFileLabel("采购到货红冲后批量重新开单方案说明.md"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("2026 Q4 Procurement Reissue Specification Report.pdf"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("archive-bundle.7z"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("docs/中文目录/设计说明"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("发布脚本说明:18"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("Makefile"), true);
-  assert.equal(shouldMiddleTruncateFileLabel("采购到货红冲后批量重新开单详细说明文档"), false);
-  assert.equal(shouldMiddleTruncateFileLabel("版本 1.2 说明"), false);
-  assert.equal(shouldMiddleTruncateFileLabel("省略号..."), false);
 });
 
 test("truncateInlineFileLabel preserves basename, extension, and line suffix without over-truncating short names", () => {
@@ -680,42 +540,24 @@ test("streaming file links become blocks once the paragraph settles, inline link
   assert.deepEqual(streamBlocks(raw + "\n\nNext", paragraph, { type: "paragraph", content: [rest] }), card);
 });
 
-test("repaired path spans and partial ports stay inert at the stream edge only", () => {
+test("partial ports stay inert at the stream edge while inline code spans always stay code", () => {
   const path: DocInline = { type: "code", code: "src/app.ts" };
   assert.deepEqual(streamParagraph("`src/app.ts", path), { type: "paragraph", content: [path] });
-  assert.deepEqual(streamParagraph("`src/app.ts`", path), transform(path));
+  assert.deepEqual(streamParagraph("`src/app.ts`", path), { type: "paragraph", content: [path] });
   const url = "http://localhost:51";
   const text: DocInline = { type: "text", text: url };
   const port: DocInline = { type: "link", url, content: [text] };
   assert.deepEqual(streamParagraph(url, port), { type: "paragraph", content: [text] });
   assert.deepEqual(streamParagraph(url + " ", port), transform(port));
   assert.deepEqual(streamParagraph("[file](" + url + ")", link(url)), transform(link(url)));
-  const both = streamParagraph("`src/app.ts` " + url, path, port);
-  assert.ok(both?.type === "paragraph" && both.content[0]?.type === "custom" && both.content[0].name === FILE_REF_NODE);
-  assert.deepEqual(both.content[1], text);
-});
-
-test("a path in a pending link label never takes over the link destination", () => {
-  const path: DocInline = { type: "code", code: "src/app.ts" };
-  const label = "[`src/app.ts`";
-  for (const suffix of ["", "]", "](", "](docs/rep", '](docs/report.html "preview"']) {
-    assert.deepEqual(streamParagraph(label + suffix, path), { type: "paragraph", content: [path] });
-  }
+  assert.deepEqual(streamParagraph("`src/app.ts` " + url, path, port), {
+    type: "paragraph",
+    content: [path, text],
+  });
   const target = "docs/report.html";
   const completed: DocInline = { type: "link", url: target, content: [path] };
-  assert.deepEqual(streamParagraph(label + "](" + target + ")", completed), {
+  assert.deepEqual(streamParagraph("[`src/app.ts`](" + target + ")", completed), {
     type: "paragraph",
     content: [{ type: "custom", name: ASSET_CHIP_NODE, text: path.code, attributes: { rawUrl: target } }],
   });
-  const words: DocInline = { type: "text", text: " details" };
-  assert.deepEqual(streamParagraph(label + " details](docs/rep", path, words), {
-    type: "paragraph",
-    content: [path, words],
-  });
-  const prefix: DocInline = { type: "text", text: "[note] " };
-  assert.deepEqual(streamParagraph("[note] `src/app.ts`", prefix, path), transform(prefix, path));
-  assert.deepEqual(
-    streamParagraph("`src/app.ts` details[`src/app.ts`](docs/report.html)", path, words, completed),
-    transform(path, words, completed),
-  );
 });

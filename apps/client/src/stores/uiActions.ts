@@ -1,28 +1,31 @@
-// Pure TS action state derivation, validation, DIP port contract, restore conflict isolation,
-// and in-flight RPC lock tracker for Generative UI card submit buttons (`button` with `action.kind === "submit"`).
-// Zero NSH imports so `node:test` covers every invariant directly and DIP layers stay acyclic.
+// New submissions use OpenUI. Receipts and queue restoration also handle previously accepted legacy actions.
 import {
-  CONTENT_BLOCKS_MAX_PER_MESSAGE,
-  isSafeUiActionId,
   isUiActionSlashCommand,
-  isWellFormedText,
-  PRECOMPILED_UI_MAX_PER_MESSAGE,
+  isUiSubmittedActionRef,
   type Item,
-  type PrecompiledUiSource,
   type QueueEntry,
   type QueueRestoreEntry,
   type Thread,
   type UiSubmittedActionRef,
+  type UiSubmittedActionSource,
 } from "@suco/protocol/client";
 
-/** DIP port handed to UI block renderers for Mode A direct action submission and reactive submission status. */
+/** OpenUI submission and status access for the client renderer. */
 export interface UiBlockActionPort {
   readonly submit: (ref: UiSubmittedActionRef, formattedMessage: string) => void;
   readonly isSubmitted: (ref: UiSubmittedActionRef) => boolean;
   readonly isPending: (ref: UiSubmittedActionRef) => boolean;
+  readonly listSubmittedIds?: (
+    sourceItemId: string,
+    source: UiSubmittedActionSource,
+    blockIndex: number,
+  ) => readonly string[];
+  readonly listPendingIds?: (
+    sourceItemId: string,
+    source: UiSubmittedActionSource,
+    blockIndex: number,
+  ) => readonly string[];
 }
-
-const MAX_SOURCE_ITEM_ID_LENGTH = 128;
 
 const EMPTY_SUBMITTED_SET: ReadonlySet<string> = new Set();
 const submittedItemsMemo = new WeakMap<object, ReadonlySet<string>>();
@@ -86,6 +89,28 @@ export function isUiActionSubmittedInProjection(
   return collectSubmittedUiActionsFromQueue(queue).has(key) || collectSubmittedUiActionsFromItems(items).has(key);
 }
 
+/**
+ * Lists all submitted `actionId`s belonging to one `(sourceItemId, source, blockIndex)` across
+ * persisted conversation `items` and the pending `queue` (sorted, deduplicated) for native OpenUI locking.
+ */
+export function collectSubmittedUiActionIdsForBlock(
+  items: ReadonlyMap<string, Item> | undefined,
+  queue: readonly QueueEntry[] | undefined,
+  sourceItemId: string,
+  source: UiSubmittedActionSource,
+  blockIndex: number,
+): readonly string[] {
+  const prefix = `${sourceItemId}\0${source}\0${blockIndex}\0`;
+  const ids = new Set<string>();
+  for (const key of collectSubmittedUiActionsFromItems(items)) {
+    if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+  }
+  for (const key of collectSubmittedUiActionsFromQueue(queue)) {
+    if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+  }
+  return ids.size === 0 ? [] : Array.from(ids).toSorted();
+}
+
 /** True when the thread exists and is not archived (writable for Mode A card action submission). */
 export function isThreadWritableForUiAction<T extends Pick<Thread, "archivedAt">>(
   thread: T | undefined,
@@ -109,46 +134,57 @@ export function validateUiActionMessageText(text: string): UiActionMessageValida
 
 export interface BuildUiSubmittedActionRefParams {
   readonly itemId?: string;
-  readonly source: PrecompiledUiSource;
+  readonly source: UiSubmittedActionSource;
   readonly blockIndex: number;
   readonly actionId: string;
   readonly streaming?: boolean;
   readonly recordedOnly?: boolean;
 }
 
-/**
- * Builds a protocol-valid `UiSubmittedActionRef`, returning `null` whenever the block is still streaming
- * (closing SF-4 on the submission path), recorded-only, missing a valid `itemId`, outside source block bounds
- * (`fence: 0..3`, `block: 0..7`), or carrying an invalid/reserved `actionId` (excluding all 13 `FORBIDDEN_UI_ACTION_IDS`).
- */
+/** New submissions require a live OpenUI block. Persisted actions from retired sources remain readable. */
 export function buildUiSubmittedActionRef(params: BuildUiSubmittedActionRefParams): UiSubmittedActionRef | null {
-  if (params.streaming === true || params.recordedOnly === true) return null;
+  if (params.streaming || params.recordedOnly || params.source !== "openuiFence") return null;
   if (typeof params.itemId !== "string") return null;
   const sourceItemId = params.itemId.trim();
-  if (
-    sourceItemId === "" ||
-    sourceItemId.length > MAX_SOURCE_ITEM_ID_LENGTH ||
-    sourceItemId.includes("\0") ||
-    !isWellFormedText(sourceItemId)
-  ) {
-    return null;
-  }
-  if (params.source !== "fence" && params.source !== "block") return null;
-  if (!Number.isInteger(params.blockIndex) || params.blockIndex < 0) return null;
-  const maxIndex = params.source === "fence" ? PRECOMPILED_UI_MAX_PER_MESSAGE : CONTENT_BLOCKS_MAX_PER_MESSAGE;
-  if (params.blockIndex >= maxIndex) return null;
-  if (!isSafeUiActionId(params.actionId)) return null;
-  return {
-    sourceItemId,
-    source: params.source,
-    blockIndex: params.blockIndex,
-    actionId: params.actionId,
-  };
+  if (!sourceItemId || sourceItemId.includes("\0")) return null;
+  const ref = { sourceItemId, source: params.source, blockIndex: params.blockIndex, actionId: params.actionId };
+  return isUiSubmittedActionRef(ref) ? ref : null;
 }
 
 /** True when a Host `queue.restore` rejection reason indicates a permanent per-entry UI action conflict. */
 export function isUiActionRestoreConflictReason(reason: string | null | undefined): boolean {
   return reason === "ui_action_already_submitted" || reason === "ui_action_invalid";
+}
+
+function isLegacyAction(entry: Pick<QueueEntry, "uiAction">): boolean {
+  return entry.uiAction?.source === "fence" || entry.uiAction?.source === "block";
+}
+
+/** Only acknowledged withdrawals can be undone. A lost receipt must not discard the last copy of a legacy message. */
+export async function withdrawQueueEntries(
+  entries: readonly QueueEntry[],
+  isCurrent: () => boolean,
+  remove: (entry: QueueEntry, requireReceipt: boolean) => Promise<"done" | "unknown" | { refused: string | null }>,
+): Promise<{ removed: QueueEntry[]; uncertainTexts: string[] }> {
+  const removed: QueueEntry[] = [];
+  const uncertainTexts: string[] = [];
+  for (const entry of entries) {
+    if (!isCurrent()) break;
+    const legacy = isLegacyAction(entry);
+    const outcome = await remove(entry, legacy);
+    if (outcome === "done") {
+      removed.push(entry);
+      continue;
+    }
+    if (outcome === "unknown") {
+      if (legacy) uncertainTexts.push(entry.text);
+      break;
+    }
+    // Only an entry-specific race or lock lets us continue. Repeated timeouts can exhaust the undo window.
+    const reason = outcome.refused;
+    if (reason !== "message_not_found" && reason !== "message_steering" && reason !== "message_locked") break;
+  }
+  return { removed, uncertainTexts };
 }
 
 export interface RestoreQueueBatchesOptions {
@@ -159,101 +195,76 @@ export interface RestoreQueueBatchesOptions {
   readonly getConflictReason: (error: unknown) => string | null | undefined;
 }
 
+interface RestoreQueueProgress {
+  readonly restoredCount: number;
+  readonly skippedConflictCount: number;
+  /** Withdrawn legacy messages may have no other surviving copy. Preserve their text in queue order. */
+  readonly recoverableLegacyTexts: readonly string[];
+}
+
 export type RestoreQueueBatchesResult =
   | { readonly status: "aborted" }
-  | { readonly status: "completed"; readonly restoredCount: number; readonly skippedConflictCount: number }
-  | {
+  | (RestoreQueueProgress & { readonly status: "completed" })
+  | (RestoreQueueProgress & {
       readonly status: "failed";
       readonly error: unknown;
       readonly remainingIds: readonly string[];
-      readonly restoredCount: number;
-      readonly skippedConflictCount: number;
       readonly retryAtEnd: boolean;
-    };
+    });
 
 /**
- * Restores queued message batches while keeping Host `queue.restore` batch atomicity intact:
- * - On `ui_action_already_submitted` / `ui_action_invalid`:
- *   - A 1-entry batch is skipped without retrying and remaining batches proceed.
- *   - A multi-entry batch falls back to per-entry restoration in original order (`atEnd: true` once split
- *     across multiple commands so entries never invert relative order).
- * - Any non-conflict error stops immediately and returns the exact un-restored non-conflict `remainingIds`
- *   for user retry.
+ * Host restores are atomic per command. Split only item-specific rejections, preserving queue order.
+ * Invalid actions are final. Missing links or attachments can recover, so keep these IDs for retry.
+ * A transport or permission failure stops dispatch and retains the entire unconfirmed tail.
  */
 export async function restoreQueueBatchesWithConflictIsolation(
   options: RestoreQueueBatchesOptions,
 ): Promise<RestoreQueueBatchesResult> {
   const { batches, isCurrent, dispatchBatch, getConflictReason } = options;
-  let restoredCount = 0;
-  let skippedConflictCount = 0;
-  let effectiveAtEnd = options.atEnd;
-
-  const remainingFrom = (batchIndex: number, entryIndex: number): string[] => {
-    const ids: string[] = [];
-    const currentBatch = batches[batchIndex];
-    if (currentBatch) {
-      for (let j = entryIndex; j < currentBatch.length; j++) {
-        ids.push(currentBatch[j]!.messageId);
-      }
-    }
-    for (let k = batchIndex + 1; k < batches.length; k++) {
-      for (const entry of batches[k]!) {
-        ids.push(entry.messageId);
-      }
-    }
-    return ids;
+  const pending = batches.toReversed();
+  const progress = { restoredCount: 0, skippedConflictCount: 0, recoverableLegacyTexts: [] as string[] };
+  const remainingIds: string[] = [];
+  let failure: unknown;
+  let atEnd = options.atEnd;
+  const retain = (entry: QueueRestoreEntry, retry: boolean) => {
+    if (retry) remainingIds.push(entry.messageId);
+    else progress.skippedConflictCount++;
+    if (isLegacyAction(entry)) progress.recoverableLegacyTexts.push(entry.text);
   };
 
-  for (let i = 0; i < batches.length; i++) {
+  while (pending.length) {
     if (!isCurrent()) return { status: "aborted" };
-    const batch = batches[i]!;
-    if (batch.length === 0) continue;
+    const batch = pending.pop()!;
+    if (!batch.length) continue;
     try {
-      await dispatchBatch(batch, effectiveAtEnd);
-      restoredCount += batch.length;
+      await dispatchBatch(batch, atEnd);
+      progress.restoredCount += batch.length;
     } catch (error) {
       if (!isCurrent()) return { status: "aborted" };
-      if (!isUiActionRestoreConflictReason(getConflictReason(error))) {
-        return {
-          status: "failed",
-          error,
-          remainingIds: remainingFrom(i, 0),
-          restoredCount,
-          skippedConflictCount,
-          retryAtEnd: effectiveAtEnd,
-        };
-      }
-      if (batch.length === 1) {
-        skippedConflictCount += 1;
+      const reason = getConflictReason(error);
+      const conflict = isUiActionRestoreConflictReason(reason);
+      if (conflict || reason === "session_unavailable" || reason === "resource_invalid") {
+        if (batch.length > 1) {
+          atEnd = true;
+          for (let i = batch.length - 1; i >= 0; i--) pending.push([batch[i]!]);
+        } else {
+          if (!conflict) failure ??= error;
+          retain(batch[0]!, !conflict);
+        }
         continue;
       }
-      effectiveAtEnd = true;
-      for (let j = 0; j < batch.length; j++) {
-        if (!isCurrent()) return { status: "aborted" };
-        const entry = batch[j]!;
-        try {
-          await dispatchBatch([entry], effectiveAtEnd);
-          restoredCount += 1;
-        } catch (entryError) {
-          if (!isCurrent()) return { status: "aborted" };
-          if (isUiActionRestoreConflictReason(getConflictReason(entryError))) {
-            skippedConflictCount += 1;
-            continue;
-          }
-          return {
-            status: "failed",
-            error: entryError,
-            remainingIds: remainingFrom(i, j),
-            restoredCount,
-            skippedConflictCount,
-            retryAtEnd: effectiveAtEnd,
-          };
-        }
+      failure = error;
+      pending.push(batch);
+      for (const rest of pending.toReversed()) {
+        for (const entry of rest) retain(entry, true);
       }
+      break;
     }
   }
-
-  return { status: "completed", restoredCount, skippedConflictCount };
+  if (!isCurrent()) return { status: "aborted" };
+  return remainingIds.length
+    ? { status: "failed", error: failure, remainingIds, ...progress, retryAtEnd: atEnd }
+    : { status: "completed", ...progress };
 }
 
 /**
@@ -273,6 +284,23 @@ export class PendingUiActionTracker {
   /** Whether `(threadId, actionKey)` is currently in flight. */
   has(threadId: string, actionKey: string): boolean {
     return this.#byThread.get(threadId)?.has(actionKey) ?? false;
+  }
+
+  /** Lists all in-flight `actionId`s for one `(threadId, sourceItemId, source, blockIndex)` (sorted). */
+  listIdsForBlock(
+    threadId: string,
+    sourceItemId: string,
+    source: UiSubmittedActionSource,
+    blockIndex: number,
+  ): readonly string[] {
+    const set = this.#byThread.get(threadId);
+    if (!set || set.size === 0) return [];
+    const prefix = `${sourceItemId}\0${source}\0${blockIndex}\0`;
+    const ids: string[] = [];
+    for (const key of set) {
+      if (key.startsWith(prefix)) ids.push(key.slice(prefix.length));
+    }
+    return ids.length === 0 ? [] : ids.toSorted();
   }
 
   /** Acquires the in-flight lock for `(threadId, actionKey)`; returns `false` if already locked or invalid. */

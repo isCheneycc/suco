@@ -194,6 +194,32 @@ describe("createMessageScrollTracker", () => {
     });
   });
 
+  it("keeps native end-follow frames pending until the moving end is reached", () => {
+    const tracker = createMessageScrollTracker();
+    const frame = (y: number, contentHeight: number, time: number) =>
+      tracker.onScroll({ y, contentHeight, viewportHeight: 800 }, false, time);
+    frame(200, 1000, 0);
+    assert.equal(frame(200, 1500, 50).kind, "defer");
+    assert.equal(frame(270, 1500, 100).kind, "defer");
+    assert.equal(frame(500, 1550, 150).kind, "defer");
+    assert.equal(frame(650, 1550, 200).kind, "defer");
+    assert.deepEqual(frame(750, 1550, 250), { kind: "apply", away: false, far: false, offsetY: 750 });
+  });
+
+  it("immediately reports a stopped or interrupted follow", () => {
+    for (const interrupt of ["stop", "up", "drag", "release"]) {
+      const tracker = createMessageScrollTracker();
+      const frame = (y: number, time: number) =>
+        tracker.onScroll({ y, contentHeight: time === 0 ? 1000 : 1500, viewportHeight: 800 }, false, time);
+      frame(200, 0);
+      assert.equal(frame(270, 50).kind, "defer");
+      if (interrupt === "drag") tracker.userScrollStart();
+      if (interrupt === "release") tracker.release();
+      const y = interrupt === "up" ? 220 : interrupt === "stop" ? 270 : 320;
+      assert.deepEqual(frame(y, 100), { kind: "apply", away: true, far: true, offsetY: y }, interrupt);
+    }
+  });
+
   it("never defers while the user is actively dragging", () => {
     const tracker = createMessageScrollTracker();
     tracker.expectEnd();

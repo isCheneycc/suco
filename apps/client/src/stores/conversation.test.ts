@@ -695,8 +695,7 @@ test("R3-2 & R4-1: folded code blocks inside blockquotes and list items hide lin
   assert.deepEqual(findRows(rows, "OUTSIDE_AFTER_NESTED"), [2]);
 });
 
-test("R5-1: blockquote JS fence with backtick path keeps identical codeBlockKey after linkFilePaths", async () => {
-  const { linkFilePaths } = await import("./fileLinks.ts");
+test("R5-1: blockquote JS fence with backtick path keeps identical codeBlockKey", () => {
   const lines = Array.from({ length: CODE_FOLD_LINES + 2 }, (_, i) =>
     i === 0
       ? "const p = `src/app.ts`;"
@@ -705,9 +704,8 @@ test("R5-1: blockquote JS fence with backtick path keeps identical codeBlockKey 
         : `const n${i} = ${i};`,
   );
   const rawMd = ["> ```js", ...lines.map((l) => `> ${l}`), "> ```"].join("\n");
-  const renderedMd = linkFilePaths(rawMd);
-  // Extract the code block body from the rendered Markdown (same text TextView hands to CodeBlock).
-  const renderedFence = scanMarkdownFences(renderedMd).find((s) => s.kind === "fence");
+  // Extract the code block body from the raw Markdown (same text TextView hands to CodeBlock).
+  const renderedFence = scanMarkdownFences(rawMd).find((s) => s.kind === "fence");
   assert.ok(renderedFence && renderedFence.kind === "fence");
   const renderedKey = codeBlockKey("js1", { language: renderedFence.language, code: renderedFence.body.join("\n") });
 

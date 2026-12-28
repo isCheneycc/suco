@@ -106,7 +106,7 @@ function ModelRow(props: { provider: ProviderId; model: ModelInfo; showSpeed: bo
     const model = props.model;
     const provider = props.provider;
     const tier = model.speeds.find((option) => option.id === speed);
-    if (tier?.extraBilling && !(await confirmExtraBilling(provider, tier))) return;
+    if (tier?.extraBilling && !(await confirmExtraBilling(tier))) return;
     if (speed && !props.model.speeds.some((option) => option.id === speed && option.available !== false)) return;
     await rememberSpeed(provider, model.id, speed);
   };

@@ -88,6 +88,17 @@ describe("local workbench", () => {
     assert.equal(activeTab(childChanges)?.sourceThreadId, "child");
     assert.equal(pruneWorkbench(childChanges, (id) => id !== "child").tabs.length, 0);
   });
+  test("closing and pruning the last tab agree on the device default and preserve a collapsed column", () => {
+    const s = openTab(start, child("a"));
+    for (const visible of [true, false]) {
+      const manual = closeTab(s, s.activeTabId!, visible);
+      const pruned = pruneWorkbench(s, () => false, visible);
+      assert.equal(manual.mode, visible ? "inherit" : "overview");
+      assert.equal(pruned.mode, manual.mode);
+      assert.equal(pruneWorkbench(collapse(s), () => false, visible).mode, "closed");
+      assert.equal(closeTab(collapse(s), s.activeTabId!, visible).mode, "closed");
+    }
+  });
   test("inspection and promoted child are exclusive, existing child is reused from the list", () => {
     let s = openTab(start, inspect("a"));
     const list = s.activeTabId!;
@@ -111,11 +122,11 @@ describe("local workbench", () => {
     const a = openTab(openTab(openTab(start, changes), side), child("a"));
     const [first, second, last] = a.tabs;
     const hidden = collapse(toggleMaximized(a));
-    assert.ok(!hidden.maximized && !hidden.open);
+    assert.ok(!hidden.maximized && hidden.mode === "closed");
     assert.equal(hidden.tabs, a.tabs);
     assert.equal(activateTab(hidden, 999), hidden);
     const middle = activateTab(hidden, second!.id);
-    assert.ok(middle.open);
+    assert.equal(middle.mode, "workbench");
     const right = closeTab(middle, second!.id);
     assert.equal(right.activeTabId, last!.id);
     assert.equal(closeTab(right, first!.id).activeTabId, last!.id);
@@ -123,7 +134,7 @@ describe("local workbench", () => {
     assert.equal(left.activeTabId, first!.id);
     assert.ok(left.maximized);
     const empty = closeTab(left, first!.id);
-    assert.ok(!empty.open && !empty.maximized);
+    assert.ok(empty.mode === "overview" && !empty.maximized);
     assert.equal(empty.activeTabId, null);
     assert.equal(closeTab(empty, first!.id), empty);
     assert.equal(toggleMaximized(empty), empty);
@@ -182,7 +193,7 @@ describe("local workbench", () => {
   test("deleting a hidden conversation prunes its tab or returns to the list without reopening", () => {
     const a = collapse(openTab(openTab(openTab(start, side), inspect("a")), child("b")));
     const b = pruneWorkbench(a, () => false);
-    assert.equal(b.open, false);
+    assert.equal(b.mode, "closed");
     assert.equal(b.tabs.length, 1);
     assert.equal(activeTab(b)?.kind, "delegations");
     assert.equal(conversationId(activeTab(b)), null);

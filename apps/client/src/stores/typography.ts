@@ -172,15 +172,38 @@ export function uiWeight(base: number, weight: number): number {
   return Math.min(700, base + weight - UI_DESIGN_BASE.weight);
 }
 
+export interface UiTextMetrics {
+  readonly size: number;
+  readonly lineHeight: number | undefined;
+  readonly weight: number;
+}
+
+export function uiTextMetrics(
+  style: TextStyle,
+  scale: UiSize,
+  weight: number,
+  leading: number,
+): { readonly size: number; readonly lineHeight: number; readonly weight: number };
+export function uiTextMetrics(style: TextStyle, scale: UiSize, weight?: number, leading?: number): UiTextMetrics;
+export function uiTextMetrics(style: TextStyle, scale: UiSize, weight = 400, leading?: number): UiTextMetrics {
+  const delta = style.size - UI_DESIGN_BASE.size;
+  const [baseSize, defaultLeading] = typeof scale === "number" ? [scale, undefined] : UI_SCALES[scale];
+  const size = Math.max(10, baseSize + delta);
+  const baseLine = leading ?? defaultLeading;
+  return {
+    size,
+    lineHeight: baseLine === undefined ? undefined : lineHeight(size, baseLine / baseSize),
+    weight: uiWeight(style.weight, weight),
+  };
+}
+
 /** Keep the original class at the design size, including its native line-height behavior. */
 export function uiTextClass(style: TextStyle, scale: UiSize, weight = 400, leading?: number): string {
   const delta = style.size - UI_DESIGN_BASE.size;
-  const [size, height] = typeof scale === "number" ? [scale, undefined] : UI_SCALES[scale];
-  const adjusted = Math.max(10, size + delta);
-  const text = delta === 0 && typeof scale === "string" ? `text-${scale}` : `text-[${adjusted}px]`;
-  const line = leading ?? (delta === 0 ? undefined : height);
-  const spacing = line === undefined ? "" : ` leading-[${lineHeight(adjusted, line / size)}px]`;
-  const boldness = uiWeight(style.weight, weight);
+  const { size, lineHeight: resolvedLeading, weight: boldness } = uiTextMetrics(style, scale, weight, leading);
+  const text = delta === 0 && typeof scale === "string" ? `text-${scale}` : `text-[${size}px]`;
+  const omitDefaultLeading = delta === 0 && typeof scale === "string" && leading === undefined;
+  const spacing = resolvedLeading === undefined || omitDefaultLeading ? "" : ` leading-[${resolvedLeading}px]`;
   return `${text}${spacing}${boldness === 400 ? "" : ` font-[${boldness}]`}`;
 }
 

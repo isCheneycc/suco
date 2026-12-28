@@ -5,7 +5,7 @@ export { Choice } from "./Choice.tsx";
 export { Drawer } from "./Drawer.tsx";
 export { Icon, type IconName, type IconSize } from "./Icon.tsx";
 export { IconButton, type IconButtonSize } from "./IconButton.tsx";
-export { DotMatrix, ShimmerText, ThinkingOrb } from "./Running.tsx";
+export { ContinuousShimmer, DotMatrix, isAppForeground, ShimmerText, ThinkingOrb } from "./Running.tsx";
 export { TooltipText } from "./Tooltip.tsx";
 export { SucoLogo, SucoMark } from "./SucoMark.tsx";
 export { ProviderIcon } from "./ProviderIcon.tsx";

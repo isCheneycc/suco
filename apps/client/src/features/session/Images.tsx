@@ -3,7 +3,7 @@ import { contentVisible } from "../../platform/visibility.ts";
 import { actionsFor, executeResourceAction } from "../resources/executor.ts";
 import { Menu as DesktopMenu } from "nsh/desktop";
 import { openAttachment } from "../workbench/openFile.ts";
-import { touchMapLru, trimMapLru } from "../../stores/boundedCache.ts";
+import { touchMapLru } from "../../stores/boundedCache.ts";
 import { deviceCache } from "../../stores/host.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 // Images in a conversation: thumbnails, and the preview a
@@ -105,8 +105,8 @@ interface AttemptEntry {
 }
 
 /** Loads asked again by attachment: each a URL of its own, so that no failure the image cache kept answers it.
- * Entries with active subscribers (`refs > 0`) are pinned against LRU eviction / pressure trimming so retry
- * clicks always notify the exact signal mounted effects are subscribed to. */
+ * Entries with active subscribers (`refs > 0`) are pinned against LRU eviction so retry clicks always notify
+ * the exact signal mounted effects are subscribed to. */
 const attempts = new Map<string, AttemptEntry>();
 
 function evictIdleAttempts(limit: number): void {
@@ -1163,7 +1163,7 @@ function PreviewPicture(props: {
 
 registerManagedCache({
   name: "session.images",
-  estimatedBytes: () => (attempts.size + untracked(sizes).size + untracked(failures).size) * 128,
+  estimatedBytes: () => (attempts.size + recentGrants.size() + untracked(sizes).size + untracked(failures).size) * 128,
   onClear() {
     batch(() => {
       preview.set(null);
@@ -1173,32 +1173,9 @@ registerManagedCache({
       failures.set(new Map());
     });
   },
-  trim(level) {
-    if (level === "critical") {
-      batch(() => {
-        evictIdleAttempts(0);
-        recentGrants.clear();
-        if (untracked(sizes).size > 0) sizes.set(new Map());
-        if (untracked(failures).size > 0) failures.set(new Map());
-      });
-      return;
-    }
-    if (level === "high") {
-      batch(() => {
-        evictIdleAttempts(Math.floor(MAX_IMAGE_ATTEMPTS / 2));
-        const currentSizes = untracked(sizes);
-        if (currentSizes.size > Math.floor(MAX_IMAGE_SIZES / 2)) {
-          const next = new Map(currentSizes);
-          trimMapLru(next, Math.floor(MAX_IMAGE_SIZES / 2));
-          sizes.set(next);
-        }
-        const currentFailures = untracked(failures);
-        if (currentFailures.size > Math.floor(MAX_REMEMBERED_FAILURES / 2)) {
-          const next = new Map(currentFailures);
-          trimMapLru(next, Math.floor(MAX_REMEMBERED_FAILURES / 2));
-          failures.set(next);
-        }
-      });
-    }
+  // `attempts`, `sizes`, `failures`, and `recentGrants` are tiny bounded UI-state/metadata maps (256/256/128/128);
+  // keep mounted failure/size/retry state and valid grants intact under pressure, pruning only expired/invalidated grants.
+  trim() {
+    recentGrants.prune(Date.now());
   },
 });

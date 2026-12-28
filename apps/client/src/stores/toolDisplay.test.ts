@@ -4,11 +4,16 @@ import { withFallbackLocale } from "./i18n.ts";
 import type { ToolCall } from "@suco/protocol";
 import {
   clip,
+  commandGroupLabel,
+  compactionLabel,
+  describeTool,
   displayCommand,
   humanizeName,
+  isGenericCommandTool,
   isNativeAgentTool,
   shortPath,
   toolActivity,
+  toolHasExpandableDetails,
   toolIconKind,
   toolIsMono,
   toolLabel,
@@ -75,7 +80,7 @@ describe("toolLabel", () => {
     assert.equal(toolLabel(other("Read", { file_path: "/Users/me/repo/src/app.ts" })), "读取 src/app.ts");
     assert.equal(toolLabel(other("Read", { file_path: "app.ts" })), "读取 app.ts");
     assert.equal(toolLabel(other("NotebookRead", { notebook_path: "a/b/c.ipynb" })), "读取 b/c.ipynb");
-    assert.equal(toolLabel(other("view_image", { path: "/tmp/shot.png" })), "查看图片 tmp/shot.png");
+    assert.equal(toolLabel(other("view_image", { path: "/tmp/shot.png" })), "查看图片");
     assert.equal(toolLabel(other("Grep", { pattern: "toolSummary" })), "搜索「toolSummary」");
     assert.equal(toolLabel(other("Glob", { pattern: "**/*.ts" })), "查找文件 **/*.ts");
     assert.equal(toolLabel(other("LS", { path: "/repo/src" })), "列出目录 repo/src");
@@ -130,9 +135,15 @@ describe("toolLabel", () => {
     }
   });
 
-  test("keeps commands as they are, and names file changes and searches", () => {
-    assert.equal(toolLabel({ kind: "command", command: "  pnpm check ", cwd: null }), "pnpm check");
+  test("degrades untitled opaque shell commands to generic command label, and names file changes and searches", () => {
+    assert.equal(toolLabel({ kind: "command", command: "  pnpm check ", cwd: null }), "运行命令");
+    assert.equal(
+      withFallbackLocale("en", () => toolLabel({ kind: "command", command: "  pnpm check ", cwd: null })),
+      "Run command",
+    );
     assert.equal(toolLabel({ kind: "command", command: "   ", cwd: null }), "运行命令");
+    assert.equal(isGenericCommandTool({ kind: "command", command: "pnpm check", cwd: null }), true);
+    assert.equal(isGenericCommandTool({ kind: "command", command: "pnpm check", cwd: null, title: "检查项目" }), false);
     assert.equal(
       toolLabel({ kind: "file_change", changes: [{ path: "/repo/src/a.ts", change: "add" }] }),
       "新建 src/a.ts",
@@ -370,7 +381,31 @@ describe("semantic normalized tool fields", () => {
         cwd: null,
         actions: [{ type: "unknown", command: "sleep 1" }],
       }),
-      "sleep 1",
+      "运行命令",
+    );
+    assert.equal(
+      toolLabel({
+        kind: "command",
+        command: "rg foo src && cat src/a.ts",
+        cwd: null,
+        actions: [
+          { type: "search", query: "foo", path: "src" },
+          { type: "read", name: "a.ts", path: "src/a.ts" },
+        ],
+      }),
+      "查找了 2 处",
+    );
+    assert.equal(
+      isGenericCommandTool({
+        kind: "command",
+        command: "rg foo src && cat src/a.ts",
+        cwd: null,
+        actions: [
+          { type: "search", query: "foo", path: "src" },
+          { type: "read", name: "a.ts", path: "src/a.ts" },
+        ],
+      }),
+      false,
     );
     assert.equal(
       toolLabel({ kind: "other", name: "gemini_read_file", input: {}, title: "读取配置", category: "read" }),
@@ -399,11 +434,12 @@ describe("semantic normalized tool fields", () => {
     assert.equal(toolIconKind({ kind: "other", name: "LS", input: {} }), "folder");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "list" }), "folder");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "web" }), "globe");
-    assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "image" }), "rules");
+    assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "image" }), "fileMedia");
+    assert.equal(toolIconKind({ kind: "other", name: "view_image", input: { path: "shot.png" } }), "fileMedia");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "skill" }), "tool");
     assert.equal(toolIconKind({ kind: "other", name: "x", input: {}, category: "agent" }), "subagent");
 
-    assert.equal(toolIsMono({ kind: "command", command: "pnpm check", cwd: null }), true);
+    assert.equal(toolIsMono({ kind: "command", command: "pnpm check", cwd: null }), false);
     assert.equal(toolIsMono({ kind: "command", command: "pnpm check", cwd: null, title: "运行全量检查" }), false);
     assert.equal(
       toolIsMono({
@@ -421,7 +457,7 @@ describe("semantic normalized tool fields", () => {
         cwd: null,
         actions: [{ type: "unknown", command: "sleep 1" }],
       }),
-      true,
+      false,
     );
     assert.equal(toolIsMono({ kind: "other", name: "Read", input: {} }), false);
 
@@ -437,6 +473,15 @@ describe("semantic normalized tool fields", () => {
     assert.equal(unwrapShellCommand("bash -c 'git log -1 --oneline'"), "git log -1 --oneline");
     assert.equal(
       toolLabel({
+        kind: "command",
+        command: "/bin/zsh -lc \"printf '%s\\n' suco-verifier\"",
+        cwd: null,
+        actions: [{ type: "unknown", command: "printf '%s\\n' suco-verifier" }],
+      }),
+      "运行命令",
+    );
+    assert.equal(
+      displayCommand({
         kind: "command",
         command: "/bin/zsh -lc \"printf '%s\\n' suco-verifier\"",
         cwd: null,
@@ -502,6 +547,128 @@ describe("semantic normalized tool fields", () => {
     assert.equal(
       withFallbackLocale("en", () => toolLabel(multiRead)),
       "Read 2 files including src/a.ts",
+    );
+  });
+
+  test("toolHasExpandableDetails only enables expand when detail content exists (command, file changes, or non-empty output)", () => {
+    const base = {
+      id: "i1",
+      threadId: "t1",
+      turnId: "u1",
+      ordinal: 1,
+      createdAt: 1,
+      updatedAt: 1,
+      kind: "tool_call" as const,
+    };
+    // Completed view_image with no output -> non-expandable (thumbnail remains clickable separately).
+    assert.equal(
+      toolHasExpandableDetails({
+        ...base,
+        tool: { kind: "other", name: "view_image", input: { path: "shot.png" }, category: "image" },
+        status: "completed",
+        output: null,
+      }),
+      false,
+    );
+    // Failed / declined / interrupted tool with no command, files, or output -> non-expandable (header shows status).
+    for (const status of ["failed", "declined", "interrupted"] as const) {
+      assert.equal(
+        toolHasExpandableDetails({
+          ...base,
+          tool: { kind: "other", name: "open_page", input: { url: "https://www.openui.com" }, category: "web" },
+          status,
+          output: null,
+        }),
+        false,
+      );
+      assert.equal(
+        toolHasExpandableDetails({
+          ...base,
+          tool: { kind: "other", name: "open_page", input: { url: "https://www.openui.com" }, category: "web" },
+          status,
+          output: "   \n  ",
+        }),
+        false,
+      );
+    }
+    // Failed tool or completed tool with actual output -> expandable.
+    assert.equal(
+      toolHasExpandableDetails({
+        ...base,
+        tool: { kind: "other", name: "view_image", input: { path: "shot.png" }, category: "image" },
+        status: "failed",
+        output: "file not found",
+      }),
+      true,
+    );
+    assert.equal(
+      toolHasExpandableDetails({
+        ...base,
+        tool: { kind: "other", name: "view_image", input: { path: "shot.png" }, category: "image" },
+        status: "completed",
+        output: "decoded 1024x768",
+      }),
+      true,
+    );
+    // Live streaming output makes an otherwise empty tool expandable.
+    assert.equal(
+      toolHasExpandableDetails(
+        {
+          ...base,
+          tool: { kind: "mcp", server: "suco", tool: "ping", input: {} },
+          status: "running",
+          output: null,
+        },
+        "pong",
+      ),
+      true,
+    );
+    // Generic command with raw shell -> expandable so user can inspect `$ <command>`.
+    assert.equal(
+      toolHasExpandableDetails({
+        ...base,
+        tool: { kind: "command", command: "pnpm check", cwd: null },
+        status: "completed",
+        output: null,
+      }),
+      true,
+    );
+    // File change with changed paths -> expandable even without text output.
+    assert.equal(
+      toolHasExpandableDetails({
+        ...base,
+        tool: { kind: "file_change", changes: [{ path: "src/a.ts", change: "modify" }] },
+        status: "completed",
+        output: null,
+      }),
+      true,
+    );
+    // Single semantic source & localized structured parts (no middle dots).
+    const readSem = describeTool({ kind: "other", name: "Read", input: { file_path: "src/Message.tsx" } });
+    assert.deepEqual(readSem.liveDisplay, {
+      kind: "target",
+      actionKey: "read",
+      before: "正在读取 ",
+      target: "src/Message.tsx",
+      after: "",
+      text: "正在读取 src/Message.tsx",
+    });
+    assert.equal(commandGroupLabel(3), "已运行 3 条命令");
+    assert.equal(
+      withFallbackLocale("en", () => commandGroupLabel(3)),
+      "Ran 3 commands",
+    );
+    assert.equal(
+      withFallbackLocale("en", () => commandGroupLabel(1)),
+      "Ran 1 command",
+    );
+    assert.equal(compactionLabel("running"), "正在压缩上下文");
+    assert.equal(compactionLabel("completed"), "已压缩上下文");
+    assert.equal(compactionLabel("failed"), "上下文压缩失败");
+    assert.equal(compactionLabel("interrupted"), "上下文压缩已中断");
+    assert.equal(
+      withFallbackLocale("en", () => compactionLabel("completed")),
+      "Context compacted",
     );
   });
 });

@@ -17,7 +17,6 @@ import {
   entryGroup,
   fileEntries,
   filterEntries,
-  firstUnrecoveredRecalledSkill,
   formattedDoc,
   hasTags,
   hasVisibleContent,
@@ -42,6 +41,7 @@ import {
   tagNode,
   threadTags,
   turnOverrideFor,
+  withMentionEffort,
   withMentionMode,
 } from "./composerText.ts";
 
@@ -428,11 +428,16 @@ const picked = (...tags: string[]) => ({ text: `${tags.join(" 和 ")} 你怎么�
 test("one turn's model: the model set for it, else a single @ tag locked to reply; never the conversation's own", () => {
   const go = (m: { text: string; tags: string[] }, set: ModelSelection | null = null) =>
     oneTurnModel(OWN, set, m.text, m.tags, catalog);
-  // A single @ locked to reply goes straight to it, its effort carried over where it has it, no speed it lacks.
+  // A single @ locked to reply goes straight to it, following its own default regardless of the main effort.
   assert.deepEqual(go(picked(luna("reply"))), {
-    model: { provider: "codex", model: "gpt-6-luna", effort: "high", speed: null, ultracode: false },
+    model: { provider: "codex", model: "gpt-6-luna", effort: null, speed: null, ultracode: false },
     conflict: false,
   });
+  const tagged = withMentionMode(withMentionEffort(luna(null), "low"), "reply");
+  assert.equal(go(picked(tagged)).model?.effort, "low");
+  assert.equal(withMentionEffort(tagged, null), luna("reply"));
+  const ownLuna = { ...OWN, provider: "codex", model: "gpt-6-luna" };
+  assert.deepEqual(oneTurnModel(ownLuna, null, tagged, [tagged], catalog).model, { ...ownLuna, effort: "low" });
   // Left to the agent, locked to delegate, or with another model named too: the conversation's model routes it.
   assert.equal(go(picked(luna(null))).model, null);
   assert.equal(go(picked(luna("delegate"))).model, null);
@@ -449,6 +454,7 @@ test("one turn's model: the model set for it, else a single @ tag locked to repl
   // "本轮 → X" wins over a single @ locked to another model, and says so.
   const set: ModelSelection = { provider: "codex", model: "gpt-6.2-sol", effort: null, speed: null, ultracode: false };
   assert.deepEqual(go(picked(luna("reply")), set), { model: set, conflict: true });
+  assert.deepEqual(go(picked(sol("reply")), { ...set, effort: "high" }), { model: set, conflict: false });
   assert.deepEqual(go(picked(sol("reply")), set), { model: set, conflict: false });
   assert.deepEqual(oneTurnModel(OWN, set, "plain", [], catalog), { model: set, conflict: false });
   // Set to the conversation's own model (effort aside): nothing to override.
@@ -477,9 +483,6 @@ test("a model picked for one turn that is the conversation's own is no override;
   const carried = carrySelection(OWN, "codex", "gpt-6-luna", LUNA_INFO);
   assert.deepEqual(turnOverrideFor(OWN, carried), carried);
   assert.deepEqual(carrySelection({ ...OWN, effort: "max" }, "codex", "gpt-6-luna", LUNA_INFO).effort, null);
-  assert.equal(carrySelection(OWN, "claude", "haiku", undefined, true).ultracode, true);
-  assert.equal(carrySelection(OWN, "claude", "haiku", undefined, false).ultracode, false);
-  assert.equal(carrySelection(OWN, "gemini", "gemini-4-pro", undefined, true).ultracode, true);
 
   // Cyber is carried only when the target model offers Cyber choice (>1 tier) and includes it; otherwise reset to null.
   const WITH_CYBER: ModelSelection = { ...OWN, provider: "codex", model: "gpt-6.2-sol", cyber: "daybreakBlue" };
@@ -581,6 +584,14 @@ test("shouldTriggerAt rejects queries containing quotes or non-query punctuation
   for (const query of ['"', '"功能', "a'", "`x", "”", "功能，继续", "Sol）", "a]"]) {
     assert.equal(shouldTriggerAt(" ", query), false, `reject query=${JSON.stringify(query)}`);
   }
+});
+
+test("long skill metadata ends on a Unicode boundary without affecting the message", () => {
+  const prefix = "a".repeat(1023);
+  const tag = tagNode({ kind: "skill", text: "$deploy", label: "deploy", skillName: "deploy", detail: prefix + "🚀" });
+  const msg = serializeMessage({ type: "doc", content: [{ type: "paragraph", content: [tag] }] });
+  assert.equal(msg.text, "$deploy");
+  assert.equal(msg.skills[0]?.description, prefix);
 });
 
 test("serializeMessage tracks exact UTF-16 canonical $name skill spans with emoji, leading blank lines, and ignores hand-typed $name", () => {
@@ -825,10 +836,8 @@ test("R1-8: historical v37 @.../a..b/SKILL.md message restores into a Skill chip
     reserialized.skills.map((m) => [m.start, m.end, m.name]),
     [[6, 9, "ab"]],
   );
-  assert.equal(firstUnrecoveredRecalledSkill(legacySkills, reserialized.skills, { sameProvider: true }), null);
 
   // Multi-skill historical body where the first skill overlaps a model tag and is dropped during restoration:
-  // must be caught by `firstUnrecoveredRecalledSkill` so sending is blocked instead of silently losing the first skill.
   const overlapText = `@.agents/skills/a..b/SKILL.md ${modelMention("codex", "gpt-6-luna")} @.agents/skills/second/SKILL.md`;
   const firstEnd = "@.agents/skills/a..b/SKILL.md".length;
   const secondStart = overlapText.indexOf("@.agents/skills/second/SKILL.md");
@@ -839,7 +848,6 @@ test("R1-8: historical v37 @.../a..b/SKILL.md message restores into a Skill chip
   const partialRestored = messageHoles(overlapText, [], () => "Codex", undefined, overlapSkills);
   const partialSerialized = serializeMessage(sourceDoc(partialRestored));
   assert.equal(partialSerialized.skills.length, 1);
-  assert.equal(firstUnrecoveredRecalledSkill(overlapSkills, partialSerialized.skills, { sameProvider: true }), "ab");
 });
 
 const makeModel = (id: string, label: string): ModelInfo => ({
@@ -1035,4 +1043,16 @@ test("sucoEntries hides models from /model while keeping /fast working for an ac
   );
   const fast = entries.find((e) => e.key === "suco:fast");
   assert.ok(fast, "active hidden model still exposes /fast");
+});
+
+test("editing restored text keeps only a confirmed one-turn @ effort", () => {
+  const own = { ...OWN, provider: "codex", model: "gpt-6-luna", effort: "high" as const };
+  const tag = withMentionEffort(luna("reply"), "low");
+  const restore = (sentTo: ModelSelection | null) =>
+    modelTagTexts(sourceDoc(messageHoles(tag + " new body", [], () => "Codex", undefined, [], sentTo)));
+  assert.deepEqual(restore(null), []);
+  assert.deepEqual(restore(own), []);
+  assert.deepEqual(restore({ ...own, model: "other", effort: "low" }), []);
+  const tags = restore({ ...own, effort: "low" });
+  assert.equal(oneTurnModel(own, null, tag + " edited", tags, catalog).model?.effort, "low");
 });

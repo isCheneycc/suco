@@ -8,10 +8,16 @@ import {
   DOCUMENT_CACHE_MAX_ITEM_CHARS,
 } from "../../stores/boundedCache.ts";
 import { onConversationWarmed } from "../../stores/conversations.ts";
-import { countDocumentCustomBlocks, type MarkdownDocument, transformDocument } from "../../stores/fileLinks.ts";
+import { transformDocument } from "../../stores/fileLinks.ts";
 import { registerManagedCache } from "../../stores/memoryGovernor.ts";
 import { collectTailPrefetchMarkdown } from "../../stores/messagePrefetch.ts";
-import { BLOCK_OCCURRENCE_ATTR, getMarkdownBlockExtensions, markdownExtensionsVersion } from "./nodeRegistry.tsx";
+import {
+  BLOCK_OCCURRENCE_ATTR,
+  getMarkdownBlockExtensions,
+  markdownExtensionsVersion,
+  type MarkdownFenceSource,
+  normalizeMarkdownFences,
+} from "./nodeRegistry.tsx";
 
 /** Bounded memo cache of parsed + transformed `TextViewDocument` instances constrained by entry count and char budget. */
 const documentCache = new CharBudgetLruCache<TextViewDocument>({
@@ -154,26 +160,17 @@ export function cachedMarkdownDocument(text: string, files: boolean): TextViewDo
   });
 }
 
-const documentExtensionCounts = new WeakMap<TextViewDocument, Map<string, number>>();
+// A parsed reply is already keyed by exact text and extension version. Its
+// projection must have the same lifetime and identity for TextView and find.
+const replyDocuments = new WeakMap<TextViewDocument, TextViewDocument>();
 
-/**
- * Exact count of block-level custom extension nodes named `extensionName` in the finalized Markdown AST (R2-M5).
- * Reuses the cached parsed `TextViewDocument` so `item.blocks` budget deduction agrees 1:1 with what `<TextView>`
- * actually parsed and rendered as extension blocks.
- */
-export function cachedDocumentExtensionCount(text: string, extensionName: string): number {
-  if (!text.includes("```") && !text.includes("~~~")) return 0;
-  const doc = cachedMarkdownDocument(text, true);
-  let byName = documentExtensionCounts.get(doc);
-  if (!byName) {
-    byName = new Map();
-    documentExtensionCounts.set(doc, byName);
-  }
-  const cached = byName.get(extensionName);
-  if (cached !== undefined) return cached;
-  const count = countDocumentCustomBlocks(doc as MarkdownDocument, extensionName);
-  byName.set(extensionName, count);
-  return count;
+export function cachedReplyDocument(source: MarkdownFenceSource): TextViewDocument {
+  const raw = cachedMarkdownDocument(source.text, true);
+  const cached = replyDocuments.get(raw);
+  if (cached) return cached;
+  const doc = normalizeMarkdownFences(raw, source);
+  replyDocuments.set(raw, doc);
+  return doc;
 }
 
 let stopPrefetch: (() => void) | null = null;

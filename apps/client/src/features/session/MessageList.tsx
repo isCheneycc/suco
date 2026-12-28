@@ -239,6 +239,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
     isEpisodeDelegationsOpen: isEpisodeDelegationsExpanded,
     isToolsOpen: isToolsExpanded,
     isToolOpen: (id) => isToggled(`tool:${id}`),
+    isCommandGroupOpen: (groupKey) => isToggled(groupKey),
     isReasoningOpen: (id) => isToggled(`reasoning:${id}`),
     isCodeBlockOpen: (key) => isToggled(key),
     isDelegationOpen: isDelegationExpanded,
@@ -960,7 +961,7 @@ export function MessageList(props: { threadId: string; pane: Pane }) {
           contentClass="py-4"
           initialScrollAtEnd
           smoothWheel
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN }}
+          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: FOLLOW_WITHIN, animated: !reduceMotion() }}
           scrollEventThrottle={50}
           onScroll={onScroll}
           onScrollDragStart={() => {

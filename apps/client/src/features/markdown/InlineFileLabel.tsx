@@ -1,32 +1,20 @@
 import { computed, Text } from "nsh";
 import { Icon } from "../../components/index.ts";
 import { readingFont, replyStyle } from "../../platform/fonts.ts";
-import {
-  FILE_CATEGORY_META,
-  type FileCategory,
-  splitLineSuffix,
-  truncateInlineFileLabel,
-} from "../../stores/fileLinks.ts";
+import { truncateInlineFileLabel } from "../../stores/fileLinks.ts";
+import { FILE_CATEGORY_TONE, type FileCategory, fileIcon, splitLineSuffix } from "../../stores/filePresentation.ts";
 
 // The enclosing link owns activation, tooltips and the menu for its specific target.
 export const inlineFileClass = "group min-w-0 cursor-pointer flex-row items-center gap-1";
 
 const size = () => Math.max(12, replyStyle().size - 1);
 
-const colors: Partial<Record<FileCategory, string>> = {
-  code: "text-file-code",
-  config: "text-file-config",
-  archive: "text-file-config",
-  text: "text-file-doc",
-  media: "text-file-media",
-  folder: "text-file-folder",
-};
-
 export function InlineFileLabel(props: { label: string; path: string; category: FileCategory; maxWidth: number }) {
   const parts = computed(() => splitLineSuffix(props.label));
-  const meta = () => FILE_CATEGORY_META[props.category];
-  const tint = () => colors[props.category] ?? meta().color;
-  const icon = () => (props.category === "config" && /\.jsonc?$/i.test(props.path) ? "fileJson" : meta().icon);
+  const tone = () => {
+    const { text, hoverText } = FILE_CATEGORY_TONE[props.category];
+    return `${text} ${hoverText}`;
+  };
   const shown = computed(() =>
     truncateInlineFileLabel(parts().base, {
       maxWidth: props.maxWidth,
@@ -37,7 +25,7 @@ export function InlineFileLabel(props: { label: string; path: string; category: 
   );
   return (
     <>
-      <Icon name={icon()} size={size() >= 16 ? 16 : 14} class={`shrink-0 ${tint()} group-hover:text-foreground`} />
+      <Icon name={fileIcon(props.path, props.category)} size={size() >= 16 ? 16 : 14} class={`shrink-0 ${tone()}`} />
       <Text
         style={{
           userSelect: "none",
@@ -45,7 +33,7 @@ export function InlineFileLabel(props: { label: string; path: string; category: 
           fontSize: size(),
           fontWeight: 500,
         }}
-        class={`line-clamp-1 min-w-0 shrink cursor-pointer ${readingFont()} ${tint()} group-hover:text-foreground`}
+        class={`line-clamp-1 min-w-0 shrink cursor-pointer ${readingFont()} ${tone()}`}
       >
         {shown()}
         <If when={parts().lineSuffix !== ""}>

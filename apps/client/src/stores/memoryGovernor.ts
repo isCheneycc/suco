@@ -19,7 +19,12 @@ export interface MemoryGovernorThresholds {
   readonly highExitBytes: number;
   readonly criticalEnterBytes: number;
   readonly criticalExitBytes: number;
+  /** Minimum interval (ms) between non-escalation trims and base of exponential pressure backoff. */
   readonly trimCooldownMs: number;
+  /** Upper bound (ms) for exponential backoff across repeated same-tier trims before recovery to normal. */
+  readonly trimMaxCooldownMs: number;
+  /** Minimum footprint growth (bytes) above the post-trim low-water mark required to resume trimming without escalating. */
+  readonly trimGrowthBytes: number;
 }
 
 export interface MemoryGovernorCacheSnapshot {
@@ -48,7 +53,11 @@ export const DEFAULT_MEMORY_THRESHOLDS: MemoryGovernorThresholds = {
   highExitBytes: 195 * MIB,
   criticalEnterBytes: 300 * MIB,
   criticalExitBytes: 265 * MIB,
+  // 10s = 2x the 5s foreground sampling cadence; exponential backoff caps at 60s (10s -> 20s -> 40s -> 60s).
   trimCooldownMs: 10_000,
+  trimMaxCooldownMs: 60_000,
+  // 32 MiB sits alongside the 25/35 MiB hysteresis bands, absorbing +/-15 MiB native jitter while catching real growth.
+  trimGrowthBytes: 32 * MIB,
 };
 
 const LEVEL_RANK: Record<MemoryPressureLevel, number> = {
@@ -129,6 +138,7 @@ export function createMemoryGovernor(options: MemoryGovernorOptions = {}): Memor
     ...DEFAULT_MEMORY_THRESHOLDS,
     ...options.thresholds,
   };
+  const maxTrimCooldownMs = Math.max(thresholds.trimCooldownMs, thresholds.trimMaxCooldownMs);
   const onError = options.onError ?? defaultOnError;
 
   const caches = new Set<ManagedCache>();
@@ -137,6 +147,9 @@ export function createMemoryGovernor(options: MemoryGovernorOptions = {}): Memor
   let lastFootprintBytes: number | null = null;
   let lastUpdatedAt: number | null = null;
   let lastTrimAt: number | null = null;
+  let trimCooldownAnchorAt: number | null = null;
+  let trimBaselineBytes: number | null = null;
+  let nextTrimCooldownMs = thresholds.trimCooldownMs;
   let reporting = false;
   let queuedReport: { bytes: number; now: number } | null = null;
 
@@ -148,8 +161,10 @@ export function createMemoryGovernor(options: MemoryGovernorOptions = {}): Memor
     }
   };
 
-  const triggerTrim = (targetLevel: MemoryPressureLevel, now: number) => {
+  const triggerTrim = (targetLevel: MemoryPressureLevel, now: number, footprintBytes: number) => {
     lastTrimAt = now;
+    trimCooldownAnchorAt = now;
+    trimBaselineBytes = footprintBytes;
     for (const cache of Array.from(caches)) {
       if (!cache.trim) continue;
       runSafely(`cache(${cache.name}).trim`, () => cache.trim!(targetLevel));
@@ -196,11 +211,26 @@ export function createMemoryGovernor(options: MemoryGovernorOptions = {}): Memor
             }
           }
 
-          if (next !== "normal") {
-            const escalated = LEVEL_RANK[next] > LEVEL_RANK[previous];
-            const cooldownElapsed = lastTrimAt === null || sample.now - lastTrimAt >= thresholds.trimCooldownMs;
-            if (escalated || cooldownElapsed) {
-              triggerTrim(next, sample.now);
+          if (next === "normal") {
+            trimBaselineBytes = null;
+            nextTrimCooldownMs = thresholds.trimCooldownMs;
+          } else if (LEVEL_RANK[next] > LEVEL_RANK[previous]) {
+            nextTrimCooldownMs = thresholds.trimCooldownMs;
+            triggerTrim(next, sample.now, sample.bytes);
+          } else if (trimBaselineBytes === null) {
+            // Pressure remained active across `notifyClear()`; establish baseline without trimming empty caches.
+            trimBaselineBytes = sample.bytes;
+          } else {
+            if (sample.bytes < trimBaselineBytes) trimBaselineBytes = sample.bytes;
+            if (trimCooldownAnchorAt !== null && sample.now < trimCooldownAnchorAt) {
+              trimCooldownAnchorAt = sample.now;
+            }
+            const cooldownElapsed =
+              trimCooldownAnchorAt === null || sample.now - trimCooldownAnchorAt >= nextTrimCooldownMs;
+            const growthElapsed = sample.bytes - trimBaselineBytes >= thresholds.trimGrowthBytes;
+            if (cooldownElapsed && growthElapsed) {
+              nextTrimCooldownMs = Math.min(maxTrimCooldownMs, nextTrimCooldownMs * 2);
+              triggerTrim(next, sample.now, sample.bytes);
             }
           }
 
@@ -241,6 +271,9 @@ export function createMemoryGovernor(options: MemoryGovernorOptions = {}): Memor
 
     notifyClear() {
       lastTrimAt = null;
+      trimCooldownAnchorAt = null;
+      trimBaselineBytes = null;
+      nextTrimCooldownMs = thresholds.trimCooldownMs;
       for (const cache of Array.from(caches)) {
         if (!cache.onClear) continue;
         runSafely(`cache(${cache.name}).onClear`, () => cache.onClear!());

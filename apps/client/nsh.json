@@ -3,7 +3,7 @@
   "id": "dev.suco.app",
   "version": "0.4.1",
   "build": 18,
-  "nsh": "=0.11.0",
+  "nsh": "=0.11.1",
   "updater": {
     "github": "isCheneycc/suco",
     "publicKey": "D8AGbr1s6erxVDacjuaPL3/N1fkhSvPKvDYpSjUKUz0="
@@ -115,14 +115,25 @@
         "link": "#0b63ce",
         "link-hover": "#084da3",
         "file": "#195da9",
+        "file-hover": "#124785",
         "file-slide": "#cf600e",
         "file-generic": "#4e6687",
+        "file-pdf": "#b33235",
+        "file-pdf-hover": "#902226",
         "file-code": "#15776f",
+        "file-code-hover": "#055e57",
         "file-config": "#975813",
+        "file-config-hover": "#794406",
+        "file-data": "#297946",
+        "file-data-hover": "#1a6035",
         "file-doc": "#7553aa",
+        "file-doc-hover": "#5d4089",
         "file-media": "#a03d6d",
+        "file-media-hover": "#802c56",
+        "file-shell": "#516a77",
+        "file-shell-hover": "#3e535e",
         "file-folder": "#936011",
-        "file-hover": "#124785"
+        "file-folder-hover": "#764b04"
       },
       "dark": {
         "background": "#1e1e1e",
@@ -174,42 +185,53 @@
         "link": "#58a6ff",
         "link-hover": "#82beff",
         "file": "#88baff",
+        "file-hover": "#add0ff",
         "file-slide": "#ff9955",
         "file-generic": "#a6bfdd",
+        "file-pdf": "#f7948e",
+        "file-pdf-hover": "#ffb5af",
         "file-code": "#60c8b8",
+        "file-code-hover": "#8fdbce",
         "file-config": "#ecb26a",
+        "file-config-hover": "#fbcc96",
+        "file-data": "#7ecb93",
+        "file-data-hover": "#a3deb2",
         "file-doc": "#c0a4f2",
+        "file-doc-hover": "#d4bffd",
         "file-media": "#ef9ec8",
+        "file-media-hover": "#fdbcdc",
+        "file-shell": "#a0b6c2",
+        "file-shell-hover": "#bbccd6",
         "file-folder": "#e6b450",
-        "file-hover": "#add0ff"
+        "file-folder-hover": "#f5ce85"
       }
     }
   },
   "macos": {
     "assets": [".nsh/host"],
     "infoPlist": {
-      "NSDocumentsFolderUsageDescription": "Suco needs access to projects in your Documents folder so Claude Code and Codex can read and edit their files.",
-      "NSDesktopFolderUsageDescription": "Suco needs access to projects on your Desktop so Claude Code and Codex can read and edit their files.",
-      "NSDownloadsFolderUsageDescription": "Suco needs access to projects in your Downloads folder so Claude Code and Codex can read and edit their files.",
-      "NSRemovableVolumesUsageDescription": "Suco needs access to projects on external drives so Claude Code and Codex can read and edit their files.",
-      "NSNetworkVolumesUsageDescription": "Suco needs access to projects on network volumes so Claude Code and Codex can read and edit their files."
+      "NSDocumentsFolderUsageDescription": "Suco needs access to projects in your Documents folder so Codex and Antigravity can read and edit their files.",
+      "NSDesktopFolderUsageDescription": "Suco needs access to projects on your Desktop so Codex and Antigravity can read and edit their files.",
+      "NSDownloadsFolderUsageDescription": "Suco needs access to projects in your Downloads folder so Codex and Antigravity can read and edit their files.",
+      "NSRemovableVolumesUsageDescription": "Suco needs access to projects on external drives so Codex and Antigravity can read and edit their files.",
+      "NSNetworkVolumesUsageDescription": "Suco needs access to projects on network volumes so Codex and Antigravity can read and edit their files."
     },
     "infoPlistStrings": {
       "en": {
         "CFBundleDisplayName": "Suco",
-        "NSDocumentsFolderUsageDescription": "Suco needs access to projects in your Documents folder so Claude Code and Codex can read and edit their files.",
-        "NSDesktopFolderUsageDescription": "Suco needs access to projects on your Desktop so Claude Code and Codex can read and edit their files.",
-        "NSDownloadsFolderUsageDescription": "Suco needs access to projects in your Downloads folder so Claude Code and Codex can read and edit their files.",
-        "NSRemovableVolumesUsageDescription": "Suco needs access to projects on external drives so Claude Code and Codex can read and edit their files.",
-        "NSNetworkVolumesUsageDescription": "Suco needs access to projects on network volumes so Claude Code and Codex can read and edit their files."
+        "NSDocumentsFolderUsageDescription": "Suco needs access to projects in your Documents folder so Codex and Antigravity can read and edit their files.",
+        "NSDesktopFolderUsageDescription": "Suco needs access to projects on your Desktop so Codex and Antigravity can read and edit their files.",
+        "NSDownloadsFolderUsageDescription": "Suco needs access to projects in your Downloads folder so Codex and Antigravity can read and edit their files.",
+        "NSRemovableVolumesUsageDescription": "Suco needs access to projects on external drives so Codex and Antigravity can read and edit their files.",
+        "NSNetworkVolumesUsageDescription": "Suco needs access to projects on network volumes so Codex and Antigravity can read and edit their files."
       },
       "zh-Hans": {
         "CFBundleDisplayName": "Suco",
-        "NSDocumentsFolderUsageDescription": "Suco 需要访问你放在“文稿”里的项目，以便 Claude Code 和 Codex 读写其中的文件。",
-        "NSDesktopFolderUsageDescription": "Suco 需要访问你放在“桌面”上的项目，以便 Claude Code 和 Codex 读写其中的文件。",
-        "NSDownloadsFolderUsageDescription": "Suco 需要访问你放在“下载”里的项目，以便 Claude Code 和 Codex 读写其中的文件。",
-        "NSRemovableVolumesUsageDescription": "Suco 需要访问外接磁盘上的项目，以便 Claude Code 和 Codex 读写其中的文件。",
-        "NSNetworkVolumesUsageDescription": "Suco 需要访问网络磁盘上的项目，以便 Claude Code 和 Codex 读写其中的文件。"
+        "NSDocumentsFolderUsageDescription": "Suco 需要访问你放在“文稿”里的项目，以便 Codex 和 Antigravity 读写其中的文件。",
+        "NSDesktopFolderUsageDescription": "Suco 需要访问你放在“桌面”上的项目，以便 Codex 和 Antigravity 读写其中的文件。",
+        "NSDownloadsFolderUsageDescription": "Suco 需要访问你放在“下载”里的项目，以便 Codex 和 Antigravity 读写其中的文件。",
+        "NSRemovableVolumesUsageDescription": "Suco 需要访问外接磁盘上的项目，以便 Codex 和 Antigravity 读写其中的文件。",
+        "NSNetworkVolumesUsageDescription": "Suco 需要访问网络磁盘上的项目，以便 Codex 和 Antigravity 读写其中的文件。"
       }
     }
   }

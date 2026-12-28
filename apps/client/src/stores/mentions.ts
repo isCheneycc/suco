@@ -2,6 +2,7 @@
 // their provider's mark and name, skills and commands as tags; the rest is the text as the user sees it. Pure (no
 // NSH imports) so node:test covers it.
 import {
+  Effort,
   type MentionMode,
   MENTION_MODES,
   type MessageSkillMention,
@@ -65,7 +66,7 @@ export interface PreparedSkillItem {
 export type MessageSegment =
   | { kind: "text"; text: string }
   /** `mode`: what the user locked it to (`;reply`, `;delegate`), when they did. */
-  | { kind: "model"; provider: ProviderId; model: string; label: string; mode?: MentionMode }
+  | { kind: "model"; provider: ProviderId; model: string; label: string; mode?: MentionMode; effort?: Effort }
   | { kind: "skill"; text: string };
 
 /**
@@ -104,13 +105,14 @@ export function messageSegments(
   for (const m of message.matchAll(PICKED_MODEL_PATTERN)) {
     pushText(message.slice(last, m.index));
     const label = m[1]!.trim();
-    const mode = modelMentionsIn(m[0])[0]?.mode;
+    const { mode, effort } = modelMentionsIn(m[0])[0] ?? {};
     out.push({
       kind: "model",
       provider: m[2] as ProviderId,
       model: m[3]!,
       label: label || m[3]!,
       ...(mode ? { mode } : {}),
+      ...(effort ? { effort } : {}),
     });
     last = m.index + m[0].length;
   }
@@ -436,7 +438,7 @@ export function commandIn(run: string, commands: ReadonlySet<string>): { command
   return commands.has(command) ? { command, rest: run.slice(command.length) } : null;
 }
 
-/** A picked model's name without its provider's ("Claude Opus 5.5" → "Opus 5.5"): its logo says that. */
+/** A picked model's name without its provider's ("Codex GPT-6 Luna" → "GPT-6 Luna"): its logo says that. */
 export function withoutProvider(label: string, providerName: string): string {
   const prefix = `${providerName} `;
   return label.startsWith(prefix) ? label.slice(prefix.length) : label;
@@ -455,6 +457,7 @@ interface CopiedModel {
   model: string;
   label: string;
   mode?: MentionMode;
+  effort?: Effort;
 }
 
 const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -481,6 +484,7 @@ export function copyContent(
         model: s.model,
         label: s.label,
         ...(s.mode ? { mode: s.mode } : {}),
+        ...(s.effort ? { effort: s.effort } : {}),
       });
     }
     text += piece;
@@ -499,6 +503,7 @@ const isCopiedModel = (m: unknown): m is CopiedModel => {
     ProviderId.safeParse(v.provider).success &&
     typeof v.model === "string" &&
     typeof v.label === "string" &&
+    (v.effort === undefined || Effort.safeParse(v.effort).success) &&
     (v.mode === undefined || MENTION_MODES.includes(v.mode as MentionMode))
   );
 };
@@ -533,7 +538,14 @@ export function pastedSegments(
     const label = resolve({ provider: m.provider, model: m.model, shown: text.slice(m.from, m.to) });
     if (label === null) return "text";
     if (m.from > last) out.push({ kind: "text", text: text.slice(last, m.from) });
-    out.push({ kind: "model", provider: m.provider, model: m.model, label, ...(m.mode ? { mode: m.mode } : {}) });
+    out.push({
+      kind: "model",
+      provider: m.provider,
+      model: m.model,
+      label,
+      ...(m.mode ? { mode: m.mode } : {}),
+      ...(m.effort ? { effort: m.effort } : {}),
+    });
     last = m.to;
   }
   if (last < text.length) out.push({ kind: "text", text: text.slice(last) });
@@ -628,13 +640,14 @@ function flattenInlines(
           const model = attr("3");
           if (parsedProvider.success && model !== "") {
             const label = attr("1").trim() || model;
-            const mode = inline.text ? modelMentionsIn(inline.text)[0]?.mode : undefined;
+            const { mode, effort } = modelMentionsIn(inline.text ?? "")[0] ?? {};
             const segment: ModelSegment = {
               kind: "model",
               provider: parsedProvider.data,
               model,
               label,
               ...(mode ? { mode } : {}),
+              ...(effort ? { effort } : {}),
             };
             const shown = shortName(segment);
             if (shown !== "") out.push({ text: shown, segment });

@@ -12,12 +12,8 @@ import { openSideChat } from "../side/sideChat.ts";
 import { connection } from "../../services/host.ts";
 import { browseFiles, openFile, pickExternal } from "./openFile.ts";
 import { changesOf, watchChanges } from "../changes/data.ts";
-import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
+import { fileIcon } from "../../stores/filePresentation.ts";
 import { openRequestThread } from "./requests.ts";
-
-function quickOpenFileIcon(path: string) {
-  return /\.json[5c]?$/i.test(path) ? "fileJson" : FILE_CATEGORY_META[fileCategory(path)].icon;
-}
 
 export function QuickOpen(props: { thread: Thread }) {
   watchChanges(() => props.thread);
@@ -54,7 +50,7 @@ export function QuickOpen(props: { thread: Thread }) {
         <Each of={related()} key={(f) => f.path}>
           {(file) => (
             <MenuRow
-              icon={quickOpenFileIcon(file().path)}
+              icon={fileIcon(file().path)}
               label={file().path}
               onSelect={() => openFile(props.thread.id, file().path, undefined, undefined, file().status === "deleted")}
             />

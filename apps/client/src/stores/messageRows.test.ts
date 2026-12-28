@@ -8,6 +8,7 @@ import {
   buildRows,
   createMessageRowCache,
   createRowSourceMemo,
+  EMPTY_ROW_SNAPSHOT,
   endMark,
   newMessageSince,
   type RowInputs,
@@ -358,7 +359,7 @@ test("reopening reuses ordered history and rows until the state changes, evictio
 });
 
 describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
-  test("streaming patch emits [0, 0, 0] with fresh row refs, rejects skipped ancestors, and preserves identity on no-op", () => {
+  test("streaming patch emits [0, 0, 0] with fresh row refs, reconciles skipped ancestors, and preserves identity on no-op", () => {
     const state = fromHistory(history());
     const inputs = inputsOf(state);
     const deps = [state, inputs.entries];
@@ -370,6 +371,7 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     assert.equal(s0.length, s0.rows.length);
     assert.equal(s0.at(0), s0.rows[0]);
     assert.equal(s0.spliceFrom([]), undefined);
+    assert.deepEqual(s0.spliceFrom(s0), [0, 0, 0]);
 
     // Only the streaming reply grows: [0, 0, 0] refreshes changed row ref without structural splice.
     const replyIdx = s0.rows.findIndex((r) => r.key === "r2");
@@ -379,11 +381,11 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     assert.notEqual(s1.at(replyIdx), s0.at(replyIdx));
     assert.equal(s1.at(0), s0.at(0));
 
-    // A skipped ancestor cannot use s2's direct splice span.
+    // A skipped ancestor from the same thread/locale still reconciles structurally instead of clearing sizes.
     text.text += "三";
     const s2 = source(deps, state, () => inputs, [text, output]);
     assert.deepEqual(s2.spliceFrom(s1), [0, 0, 0]);
-    assert.equal(s2.spliceFrom(s0), undefined);
+    assert.deepEqual(s2.spliceFrom(s0), [0, 0, 0]);
 
     // Tool-output-only stream with unchanged text preserves snapshot identity.
     const toolOnly = fromHistory({
@@ -396,6 +398,107 @@ describe("MessageRowSnapshot ReadonlyListSource + spliceFrom", () => {
     const t0 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
     const t1 = toolSource(toolDeps, toolOnly, () => toolInputs, [output]);
     assert.equal(t1, t0);
+  });
+
+  test("reconciles same-thread/same-locale snapshots after cache eviction or skipped structural versions without reusing stale spans", () => {
+    const cache = createMessageRowCache(4);
+    const t2 = turn("b", 2, "completed");
+    const u2 = user("u2", "b", 3);
+    const r2 = reply("r2", "b", 4, "second");
+    const baseState = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t2],
+      items: [u2, r2],
+      requests: [],
+      hasMore: true,
+    });
+    const s0 = cache.get(baseState).source([baseState], baseState, () => inputsOf(baseState), []);
+
+    // 1. Memory-pressure trim drops the cached memo (`expectedParentId === null`), yet a retained List
+    //    holding `s0` still gets exact incremental splices instead of full-list replacement.
+    cache.trim(0);
+    const sSameAfterEvict = cache.get(baseState).source([baseState], baseState, () => inputsOf(baseState), []);
+    assert.deepEqual(sSameAfterEvict.spliceFrom(s0), [0, 0, 0]);
+
+    cache.forget("t1");
+    const t3 = turn("c", 3, "running");
+    const u3 = user("u3", "c", 5);
+    const liveR3 = live("r3", "c", "hello");
+    const appendedState = fromHistory({
+      sequence: 2,
+      threadId: "t1",
+      turns: [t2, t3],
+      items: [u2, r2, u3],
+      requests: [],
+      hasMore: true,
+    });
+    const appendedEntry = cache.get(appendedState);
+    const s1 = appendedEntry.source([appendedState], appendedState, () => inputsOf(appendedState), [liveR3]);
+    assert.deepEqual(s1.spliceFrom(s0), [2, 0, 2]);
+
+    // 2. A streaming patch advances `s1 -> s2` with direct span `[0, 0, 0]`; comparing `s2` against the
+    //    skipped ancestor `s0` recomputes `[2, 0, 2]` rather than reusing `s2`'s stale `[0, 0, 0]`.
+    liveR3.text += " world";
+    const s2 = appendedEntry.source([appendedState], appendedState, () => inputsOf(appendedState), [liveR3]);
+    assert.deepEqual(s2.spliceFrom(s1), [0, 0, 0]);
+    assert.deepEqual(s2.spliceFrom(s0), [2, 0, 2]);
+
+    // 3. Consecutive head prepends (`loadOlder`) combine accurately against skipped ancestors.
+    const t1 = turn("a", 1, "completed");
+    const u1 = user("u1", "a", 1);
+    const r1 = reply("r1", "a", 2, "first");
+    const prepended1 = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t1, t2],
+      items: [u1, r1, u2, r2],
+      requests: [],
+      hasMore: true,
+    });
+    const t0 = turn("z0", 0, "completed");
+    const u0 = user("u0", "z0", -1);
+    const r0 = reply("r0", "z0", 0, "zeroth");
+    const prepended2 = fromHistory({
+      sequence: 1,
+      threadId: "t1",
+      turns: [t0, t1, t2],
+      items: [u0, r0, u1, r1, u2, r2],
+      requests: [],
+      hasMore: false,
+    });
+    const headMemo = createRowSourceMemo();
+    const h0 = headMemo([baseState], baseState, () => inputsOf(baseState), []);
+    const h1 = headMemo([prepended1], prepended1, () => inputsOf(prepended1), []);
+    const h2 = headMemo([prepended2], prepended2, () => inputsOf(prepended2), []);
+    assert.deepEqual(h1.spliceFrom(h0), [0, 0, 2]);
+    assert.deepEqual(h2.spliceFrom(h1), [0, 0, 2]);
+    assert.deepEqual(h2.spliceFrom(h0), [0, 0, 4]);
+
+    // 4. Cross-thread, cross-locale, and empty transitions must still return undefined (full reset).
+    const otherThreadState = fromHistory({
+      sequence: 1,
+      threadId: "t2",
+      turns: [{ ...t2, threadId: "t2" }],
+      items: [
+        { ...u2, threadId: "t2" },
+        { ...r2, threadId: "t2" },
+      ],
+      requests: [],
+      hasMore: false,
+    });
+    const otherSnap = cache
+      .get(otherThreadState)
+      .source([otherThreadState], otherThreadState, () => inputsOf(otherThreadState), []);
+    assert.equal(otherSnap.spliceFrom(s0), undefined);
+    assert.equal(s0.spliceFrom(EMPTY_ROW_SNAPSHOT), undefined);
+    assert.equal(EMPTY_ROW_SNAPSHOT.spliceFrom(s0), undefined);
+
+    cache.forget("t1");
+    const enAfterEvict = withFallbackLocale("en", () =>
+      cache.get(baseState).source([baseState], baseState, () => inputsOf(baseState), []),
+    );
+    assert.equal(enAfterEvict.spliceFrom(s0), undefined);
   });
 
   test("rebuilds compute exact head prepend and tail append splices across state transitions", () => {

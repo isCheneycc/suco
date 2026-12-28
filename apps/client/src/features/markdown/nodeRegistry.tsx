@@ -1,10 +1,10 @@
 // Unified registry for `<TextView>` custom nodes and fenced-block extensions (DIP).
 // Built-in inline/asset/message nodes (`file-ref`, `asset-card`, `asset-chip`, `skill`, `model`, `command`)
-// live here with zero imports from `features/session/Message.tsx` or `NativeUiBlock.tsx`; higher-layer L4 block
-// renderers (e.g. `suco-ui`) register at startup from `App.tsx`.
+// live here with zero imports from `features/session/Message.tsx` or `LegacyUiBlock.tsx`; higher-layer L4 block
+// renderers (e.g. `openui`, `mermaid`, read-only `suco-ui`) register at startup from `App.tsx`.
 import { cleanup, type JSX, type PressEvent, signal, Text, View } from "nsh";
-import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode } from "nsh/base";
-import type { PrecompiledUiEntry, ProviderId } from "@suco/protocol/client";
+import type { MarkdownExtension, TextViewCodeBlock, TextViewCustomNode, TextViewDocument } from "nsh/base";
+import { type Effort, modelMentionsIn, type ProviderId } from "@suco/protocol/client";
 import { Icon, ProviderIcon, SkillChip, TooltipText } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import { codeFont, codeText, readingFont, replyStyle } from "../../platform/fonts.ts";
@@ -14,15 +14,15 @@ import { connection } from "../../services/host.ts";
 import {
   ASSET_CARD_NODE,
   ASSET_CHIP_NODE,
-  FILE_CATEGORY_META,
   FILE_REF_NODE,
-  type FileCategory,
   formatFileTargetPath,
   INLINE_REF_BUBBLE_MAX_WIDTH,
   INLINE_REF_MAX_WIDTH,
   LOCAL_PORT_NODE,
   WEB_ICON_NODE,
 } from "../../stores/fileLinks.ts";
+import { fileCategory } from "../../stores/filePresentation.ts";
+import type { MarkdownFenceState } from "../../stores/rowSpecs.ts";
 import { Button as BaseButton } from "nsh/base";
 import { openThread } from "../../stores/ui.ts";
 import { orchestration, providers } from "../../stores/host.ts";
@@ -62,23 +62,21 @@ export interface MarkdownNodeContext {
   readonly streaming?: () => boolean;
   /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, requiring anonymous read-only UI rendering (M3-R2). */
   readonly liveTruncated?: () => boolean;
-  /** Markdown as presented to TextView, including the stable opening line of a streaming UI fence. */
-  readonly sourceText?: () => string;
-  /** Resolves a mounted block against the same scan used by TextView and occurrence claims. */
-  readonly streamingFenceState?: (block: MarkdownFenceBlockInput) => "open" | "closed" | "stale";
+  /** Check a live or finalized block against its actual Markdown fence. */
+  readonly fenceState?: (block: MarkdownFenceBlockInput) => MarkdownFenceState;
   /** Known plain provider slash/dollar commands for user-message highlighting. */
   readonly commands?: () => ReadonlySet<string>;
   /** Reactive asset resolution context for `asset-card` / `asset-chip` nodes (M5). */
   readonly assetContext?: () => MarkdownContext;
   /** True when rendering a recorded-only summary whose original workspace/worktree is unavailable (M2). */
   readonly recordedOnly?: () => boolean;
-  /** Reactive Host-precompiled UI entries for the owning message, including live previews. */
-  readonly precompiledUi?: () => readonly PrecompiledUiEntry[] | undefined;
-  /** Reactive DIP port for Mode A Generative UI card submit buttons (omitted while streaming / read-only). */
+  /** Reactive DIP port for OpenUI card submit buttons (omitted while streaming / read-only). */
   readonly uiActionPort?: () => UiBlockActionPort | undefined;
+  /** Original message, before the live Markdown parser adjusts incomplete syntax. */
+  readonly fenceSource?: () => MarkdownFenceSource;
   readonly external?: (url: string) => void;
   /** Claims a 0-based sequential occurrence index for streaming fenced blocks lacking AST-stamped attributes. */
-  readonly claimOccurrenceIndex?: (language: string, code: string) => MarkdownOccurrenceClaim;
+  readonly claimOccurrenceIndex?: (language: string, code: string, maxOccurrences?: number) => MarkdownOccurrenceClaim;
 }
 
 export type MarkdownCustomNodeRenderer = (node: TextViewCustomNode, ctx: MarkdownNodeContext) => JSX.Element | null;
@@ -95,10 +93,23 @@ export interface MarkdownFenceBlockInput {
 
 export type MarkdownFenceRenderer = (block: MarkdownFenceBlockInput, ctx: MarkdownNodeContext) => JSX.Element | null;
 
+export interface MarkdownFenceSource {
+  readonly text: string;
+  readonly streaming: boolean;
+}
+
 export interface MarkdownFenceExtensionSpec {
   readonly name: string;
   readonly language: string;
   readonly render: MarkdownFenceRenderer;
+  /** Limit live source matching to the occurrences this renderer can display. */
+  readonly maxStreamingOccurrences?: number;
+  /** Optional source alignment, shared by streaming, final rendering and in-message search. */
+  readonly normalizeDocument?: (
+    doc: TextViewDocument,
+    source: MarkdownFenceSource,
+    previous?: TextViewDocument,
+  ) => TextViewDocument;
 }
 
 const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
@@ -120,13 +131,10 @@ function FileRefNodeView(props: {
   const attrs = props.node.attributes ?? {};
   const path = attrs.path ?? props.node.text ?? "";
   const line = attrs.line && attrs.line !== "" ? Number(attrs.line) : undefined;
-  const category = (
-    attrs.category && Object.hasOwn(FILE_CATEGORY_META, attrs.category) ? attrs.category : "file"
-  ) as FileCategory;
-  const base = attrs.base ?? props.node.text ?? path;
-  const lineSuffix = attrs.lineSuffix ?? "";
+  const inferred = fileCategory(path);
+  const category = attrs.media === "1" && inferred === "file" ? "media" : inferred;
   const rawUrl = attrs.rawUrl;
-  const displayLabel = `${base}${lineSuffix}`;
+  const displayLabel = props.node.text ?? path;
   const copyPath = formatFileTargetPath(line !== undefined ? { path, line } : { path });
   const widthCap = () => props.maxWidth?.() ?? (props.inBubble ? INLINE_REF_BUBBLE_MAX_WIDTH : INLINE_REF_MAX_WIDTH);
   const open = (event?: PressEvent, pinned = false) => {
@@ -176,7 +184,7 @@ function FileRefNodeView(props: {
 }
 
 /** A picked model in a sent message: its provider's mark and its name. */
-function ModelPiece(props: { provider: ProviderId; label: string }) {
+function ModelPiece(props: { provider: ProviderId; label: string; effort?: Effort }) {
   const short = () => withoutProvider(props.label, providerDisplayName(props.provider, providers()));
   return (
     <Text
@@ -191,6 +199,14 @@ function ModelPiece(props: { provider: ProviderId; label: string }) {
       accessibilityLabel={props.label}
     >
       <ProviderIcon provider={props.provider} size={14} /> {short()}
+      <If when={props.effort}>
+        {(effort) => (
+          <Text class="text-xs text-muted-foreground">
+            {"  "}
+            {t(`picker.effort.${effort()}`)}
+          </Text>
+        )}
+      </If>
     </Text>
   );
 }
@@ -214,7 +230,7 @@ function CommandPiece(props: { raw: string; prefix: string; token: string; comma
 }
 
 const customNodeRenderers = new Map<string, MarkdownCustomNodeRenderer>();
-const fenceRenderers = new Map<string, MarkdownFenceRenderer>();
+const fenceRenderers = new Map<string, MarkdownFenceExtensionSpec>();
 const fenceExtensions = new Map<string, MarkdownExtension>();
 let cachedExtensions: MarkdownExtension[] = [];
 let extensionsVersion = 0;
@@ -238,17 +254,20 @@ interface ResolvedBlockOccurrence {
 }
 
 function resolveBlockOccurrence(
-  language: string,
+  spec: MarkdownFenceExtensionSpec,
   code: string,
   attributes: Record<string, string> | undefined,
   ctx: MarkdownNodeContext,
 ): ResolvedBlockOccurrence {
   const rawIdx = attributes?.[BLOCK_OCCURRENCE_ATTR];
+  if (rawIdx === "-1") {
+    return { index: -1, isClaimActive: undefined };
+  }
   if (rawIdx !== undefined && /^\d+$/.test(rawIdx)) {
     return { index: Number(rawIdx), isClaimActive: undefined };
   }
   if (ctx.claimOccurrenceIndex) {
-    const claimed = ctx.claimOccurrenceIndex(language, code);
+    const claimed = ctx.claimOccurrenceIndex(spec.language, code, spec.maxStreamingOccurrences);
     if (claimed.index < 0) return { index: -1, isClaimActive: undefined };
     const active = signal(claimed.isActive());
     const unsubscribe = claimed.subscribeRevoke(() => active.set(false));
@@ -271,7 +290,7 @@ export function registerMarkdownFenceExtension(spec: MarkdownFenceExtensionSpec)
   const ext: MarkdownExtension = { name: spec.name, language: spec.language };
   const customRenderer: MarkdownCustomNodeRenderer = (node, ctx) => {
     const code = node.text ?? "";
-    const resolved = resolveBlockOccurrence(spec.language, code, node.attributes, ctx);
+    const resolved = resolveBlockOccurrence(spec, code, node.attributes, ctx);
     return spec.render(
       {
         language: spec.language,
@@ -285,7 +304,7 @@ export function registerMarkdownFenceExtension(spec: MarkdownFenceExtensionSpec)
   };
 
   fenceExtensions.set(spec.name, ext);
-  fenceRenderers.set(langKey, spec.render);
+  fenceRenderers.set(langKey, spec);
   customNodeRenderers.set(spec.name, customRenderer);
   rebuildExtensions();
 
@@ -295,10 +314,23 @@ export function registerMarkdownFenceExtension(spec: MarkdownFenceExtensionSpec)
       fenceExtensions.delete(spec.name);
       changed = true;
     }
-    if (fenceRenderers.get(langKey) === spec.render) fenceRenderers.delete(langKey);
+    if (fenceRenderers.get(langKey) === spec) fenceRenderers.delete(langKey);
     if (customNodeRenderers.get(spec.name) === customRenderer) customNodeRenderers.delete(spec.name);
     if (changed) rebuildExtensions();
   };
+}
+
+/** Run only registered adapters. The raw document remains reusable by the incremental parser. */
+export function normalizeMarkdownFences(
+  raw: TextViewDocument,
+  source: MarkdownFenceSource,
+  previous?: TextViewDocument,
+): TextViewDocument {
+  let doc = raw;
+  for (const spec of fenceRenderers.values()) {
+    if (spec.normalizeDocument) doc = spec.normalizeDocument(doc, source, previous);
+  }
+  return doc;
 }
 
 /** Returns the active list of registered block-level `<TextView>` Markdown extensions. */
@@ -324,17 +356,16 @@ export function renderMarkdownCustomNode(node: TextViewCustomNode, ctx: Markdown
 /**
  * Dispatches a fenced `TextViewCodeBlock` to a registered fence renderer ONLY during streaming fallback
  * (matching exact ASCII lowercase language without trimming non-breaking spaces). Finalized documents render
- * registered fence extensions exclusively through AST-indexed `renderCustom` so per-message native budgets stay
- * strictly synchronized with `countDocumentCustomBlocks` (R3-M2).
+ * registered fence extensions through AST-indexed `renderCustom`, preserving their original source indices.
  */
 export function renderMarkdownCodeBlock(block: TextViewCodeBlock, ctx: MarkdownNodeContext): JSX.Element | null {
   if (!ctx.streaming?.()) return null;
   const lang = block.language?.toLowerCase();
   if (!lang) return null;
-  const renderer = fenceRenderers.get(lang);
-  if (!renderer) return null;
-  const resolved = resolveBlockOccurrence(lang, block.code, undefined, ctx);
-  return renderer(
+  const spec = fenceRenderers.get(lang);
+  if (!spec) return null;
+  const resolved = resolveBlockOccurrence(spec, block.code, undefined, ctx);
+  return spec.render(
     {
       language: lang,
       code: block.code,
@@ -435,7 +466,13 @@ registerMarkdownCustomNode(SKILL_NODE, (node) => {
 registerMarkdownCustomNode("model", (node) => {
   const attr = (i: string) => node.attributes?.[i] ?? "";
   const provider = attr("2") as ProviderId;
-  return <ModelPiece provider={provider} label={attr("1").trim() || attr("3")} />;
+  return (
+    <ModelPiece
+      provider={provider}
+      effort={modelMentionsIn(node.text ?? "")[0]?.effort}
+      label={attr("1").trim() || attr("3")}
+    />
+  );
 });
 
 registerMarkdownCustomNode("command", (node, ctx) => {

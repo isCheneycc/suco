@@ -27,6 +27,7 @@ import {
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
+  liveReasoningDisplay,
   liveReasoningLabel,
   type MarkdownSegment,
   orderEpisodeDelegations,
@@ -47,6 +48,7 @@ export {
   findEpisodeMatchKey,
   findRows,
   type FindVisibility,
+  liveReasoningDisplay,
   liveReasoningLabel,
   type MarkdownSegment,
   orderEpisodeDelegations,
@@ -307,6 +309,19 @@ export type EpisodeStep =
       approval?: RuntimeRequestRecord;
       nativeAgent?: boolean;
     }
+  | {
+      kind: "command_group";
+      key: string;
+      items: readonly {
+        kind: "tool";
+        key: string;
+        item: Extract<Item, { kind: "tool_call" }>;
+        liveOutput: string | null;
+        approval?: RuntimeRequestRecord;
+        nativeAgent?: boolean;
+      }[];
+    }
+  | { kind: "compaction"; key: string; item: Extract<Item, { kind: "context_compaction" }> }
   | { kind: "request"; key: string; request: RuntimeRequestRecord }
   | { kind: "wake"; key: string; item: Extract<Item, { kind: "user_message" }> }
   | { kind: "switch"; key: string; turn: Turn; from: ModelSelection | null; otherConversation: boolean };
@@ -448,7 +463,7 @@ export type ConversationRow =
 export type ToolOutcome = { status: "declined" | "interrupted"; n: number };
 
 /**
- * `steering`: going into the running turn. `preparing`: verifying selected skills before dispatching the turn.
+ * `steering`: going into the running turn. `preparing`: waiting for a pre-upgrade queue job.
  * `paused`: held until the user goes on. `next`: runs once the turn ends. `waiting`: after another.
  */
 export type QueuedStatus = "steering" | "preparing" | "paused" | "next" | "waiting";
@@ -505,9 +520,7 @@ export interface ResumeQueuePlan {
 
 /**
  * Explicit resume scope (`entryIds`) and optional permission-mode confirmation derived from the exact held entries
- * shown in the banner. Resuming entries paused with `skill_unavailable` re-triggers Host-side `preparing` so they
- * pass through automatically once the user switches back or restores the skill, or pause cleanly again if still
- * unavailable.
+ * shown in the banner. Explicit resume sends even legacy skill pauses through ordinary dispatch.
  */
 export function resumeQueuePlan(
   state: Pick<OrchestrationState, "threads" | "queues">,
@@ -795,6 +808,7 @@ export function thinkingTurn(
       return null;
     case "item":
       if (last.item.kind === "assistant_message" && last.item.phase === "final") return null;
+      if (last.item.kind === "context_compaction" && last.item.status === "running") return null;
       return last.item.kind === "tool_call" && toolRunning(last.item, last.approval) ? null : latest;
     case "task":
       return last.task.status === "running" ? null : latest;

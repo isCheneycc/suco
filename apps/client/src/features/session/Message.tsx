@@ -16,13 +16,11 @@ import {
   type Item,
   type LiveItem,
   type MessageSkillMention,
-  type PrecompiledUiEntry,
   type ProviderId,
   type RuntimeRequestRecord,
   shownText,
   type ToolCall,
   type Turn,
-  UI_BLOCK_FENCE_LANGUAGE,
 } from "@suco/protocol/client";
 import {
   Button,
@@ -38,7 +36,14 @@ import {
 import { formatTurnError } from "../../stores/errors.ts";
 import { modelDisplayName, modelName, taskModelLabel } from "../../stores/modelNames.ts";
 import { childNoticeText } from "../../stores/childNotice.ts";
-import { displayCommand, toolIconKind, toolIsMono, toolLabel } from "../../stores/toolDisplay.ts";
+import {
+  compactionLabel,
+  displayCommand,
+  toolHasExpandableDetails,
+  toolIconKind,
+  toolIsMono,
+  toolLabel,
+} from "../../stores/toolDisplay.ts";
 import { CODE_FOLD_LINES, toolRunning } from "../../stores/conversation.ts";
 import { reasoningPreview } from "../../stores/episodes.ts";
 import { conversations } from "../../stores/conversations.ts";
@@ -95,7 +100,6 @@ import { codeBlockKey, isToggled, setToggled } from "./expanded.ts";
 import { t } from "../../platform/i18n.ts";
 import {
   cachedDocument,
-  cachedDocumentExtensionCount,
   CodeBlock,
   documentIdentity,
   fileNameOf,
@@ -108,8 +112,7 @@ import {
   threadFolder,
   webLinkContextMenu,
 } from "../markdown/index.ts";
-import { openResolvedFile } from "../workbench/openFile.ts";
-import { AssistantContentBlocks } from "./blocks/NativeUiBlock.tsx";
+import { AssistantContentBlocks } from "./blocks/AssistantContentBlocks.tsx";
 import { createThreadUiActionPort } from "./uiActionPort.ts";
 
 const sideTargetFor = (threadId: string) => {
@@ -518,6 +521,37 @@ function turnProvider(threadId: string, turnId: string): ProviderId | undefined 
   return turn?.model.provider ?? orchestration().threads.get(threadId)?.model.provider;
 }
 
+/** Non-interactive status row for persisted `context_compaction` items (standalone or inside an episode). */
+export function CompactionRow(props: { item: Extract<Item, { kind: "context_compaction" }>; compact?: boolean }) {
+  const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
+  const running = () => props.item.status === "running";
+  const failed = () => props.item.status === "failed";
+  const label = () => compactionLabel(props.item.status);
+  return (
+    <View class={`-mx-1.5 flex-row items-center ${layout().gap} px-1.5 py-1`}>
+      <View class={`${layout().slot} shrink-0 items-center justify-center`}>
+        <Icon
+          name={failed() ? "alertCircle" : "contextCompact"}
+          size={layout().icon}
+          class={failed() ? "text-destructive" : "text-faint"}
+        />
+      </View>
+      <If
+        when={running() && !reduceMotion()}
+        else={
+          <Text class={`line-clamp-1 min-w-0 flex-1 ${uiText(13)} ${failed() ? "text-destructive" : "text-faint"}`}>
+            {label()}
+          </Text>
+        }
+      >
+        <View class="min-w-0 flex-1 flex-row">
+          <ShimmerText text={label()} class={`${uiText(13)} text-faint`} lightClass={`${uiText(13)} text-foreground`} />
+        </View>
+      </If>
+    </View>
+  );
+}
+
 /** `approval`: the tool's approval, answered right after it (`conversationRows`): the row says how it ended. */
 export function ToolCallRow(props: {
   item: Extract<Item, { kind: "tool_call" }>;
@@ -526,8 +560,12 @@ export function ToolCallRow(props: {
   compact?: boolean;
 }) {
   const layout = () => (props.compact ? EPISODE_STEP : STANDALONE_STEP);
-  const open = () => isToggled(`tool:${props.item.id}`);
-  const output = () => props.liveOutput ?? props.item.output;
+  const expandable = () => toolHasExpandableDetails(props.item, props.liveOutput);
+  const open = () => expandable() && isToggled(`tool:${props.item.id}`);
+  const output = () => {
+    const text = props.liveOutput ?? props.item.output;
+    return text !== null && text.trim() !== "" ? text : null;
+  };
   const running = () => toolRunning(props.item, props.approval);
   const status = computed(() => toolRowStatus(props.item.status, props.approval));
   const ownerTurn = () => {
@@ -542,50 +580,59 @@ export function ToolCallRow(props: {
     const cmd = displayCommand(props.item.tool);
     return cmd !== "" ? cmd : null;
   };
-  // Raw command fallback reads as code; human-readable titles, normalized command actions and other calls use sans font.
   const mono = () => (toolIsMono(props.item.tool) ? `${codeFont()} ${uiText(props.compact ? 13 : 12.5)}` : uiText(13));
+  const renderRowBody = (interactive: boolean) => (
+    <>
+      <View class={`${layout().slot} shrink-0 items-center justify-center`}>
+        <Icon name={toolIcon(props.item.tool)} size={layout().icon} class="text-faint" />
+      </View>
+      <If
+        when={running() && !reduceMotion()}
+        else={
+          <Text
+            class={`line-clamp-1 min-w-0 flex-1 ${mono()} text-muted-foreground ${
+              interactive ? "group-hover:text-foreground" : ""
+            }`}
+          >
+            {toolSummary(props.item.tool)}
+          </Text>
+        }
+      >
+        <View class="min-w-0 flex-1 flex-row">
+          <ShimmerText
+            text={toolSummary(props.item.tool)}
+            class={`${mono()} text-faint`}
+            lightClass={`${mono()} text-foreground`}
+          />
+        </View>
+      </If>
+      <If when={running() && !reduceMotion() ? null : status().primary}>
+        {(s) => <Text class={`shrink-0 ${uiText("xs")} ${s().tone}`}>{s().label}</Text>}
+      </If>
+      <If when={status().delivery}>{(s) => <Text class={`shrink-0 ${uiText("xs")} ${s().tone}`}>{s().label}</Text>}</If>
+    </>
+  );
   return (
     <View class="gap-1">
-      <BaseButton
-        accessibilityLabel={[
-          t("message.toolCallA11y", { summary: toolSummary(props.item.tool) }),
-          status().primary?.label,
-          status().delivery?.label,
-        ]
-          .filter(Boolean)
-          .join(t("checklist.listJoiner"))}
-        expanded={open()}
-        onPress={() => setToggled(`tool:${props.item.id}`, !open(), props.item.threadId)}
-        class={`group -mx-1.5 flex-row items-center ${layout().gap} ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
+      <If
+        when={expandable()}
+        else={<View class={`-mx-1.5 flex-row items-center ${layout().gap} px-1.5 py-1`}>{renderRowBody(false)}</View>}
       >
-        {/* What kind of tool it is, running or not (the orb is the model thinking's); running, a light sweeping across
-            the command says so (the word too with reduced motion). */}
-        <View class={`${layout().slot} shrink-0 items-center justify-center`}>
-          <Icon name={toolIcon(props.item.tool)} size={layout().icon} class="text-faint" />
-        </View>
-        <If
-          when={running() && !reduceMotion()}
-          else={
-            <Text class={`line-clamp-1 min-w-0 flex-1 ${mono()} text-muted-foreground group-hover:text-foreground`}>
-              {toolSummary(props.item.tool)}
-            </Text>
-          }
+        <BaseButton
+          accessibilityLabel={[
+            t("message.toolCallA11y", { summary: toolSummary(props.item.tool) }),
+            status().primary?.label,
+            status().delivery?.label,
+          ]
+            .filter(Boolean)
+            .join(t("checklist.listJoiner"))}
+          expanded={open()}
+          onPress={() => setToggled(`tool:${props.item.id}`, !open(), props.item.threadId)}
+          class={`group -mx-1.5 cursor-pointer flex-row items-center ${layout().gap} ${RADIUS.md} px-1.5 py-1 hover:bg-accent`}
         >
-          <View class="min-w-0 flex-1 flex-row">
-            <ShimmerText
-              text={toolSummary(props.item.tool)}
-              class={`${mono()} text-faint`}
-              lightClass={`${mono()} text-foreground`}
-            />
-          </View>
-        </If>
-        <If when={running() && !reduceMotion() ? null : status().primary}>
-          {(s) => <Text class={`shrink-0 ${uiText("xs")} ${s().tone}`}>{s().label}</Text>}
-        </If>
-        <If when={status().delivery}>
-          {(s) => <Text class={`shrink-0 ${uiText("xs")} ${s().tone}`}>{s().label}</Text>}
-        </If>
-      </BaseButton>
+          {renderRowBody(true)}
+        </BaseButton>
+      </If>
       {/* What the tool showed the agent (a screenshot, an image it looked at): the user sees it too. */}
       <MessageImages
         threadId={props.item.threadId}
@@ -595,7 +642,7 @@ export function ToolCallRow(props: {
         class={layout().detail}
       />
       {/* Opened, what there is to show: command line (when a command), changed files, and output. */}
-      <If when={open() && (files().length > 0 || rawCommand() !== null || output() || !props.item.resources?.length)}>
+      <If when={open()}>
         <View class={`${layout().detail} gap-1.5 ${RADIUS.lg} bg-muted px-2.5 py-2`} selectable>
           <If when={rawCommand()}>
             {(cmd) => (
@@ -619,24 +666,17 @@ export function ToolCallRow(props: {
               </View>
             )}
           </Each>
-          <View class={rawCommand() !== null || files().length > 0 ? "border-t border-border pt-1.5" : ""}>
-            <If
-              when={output()}
-              else={
-                props.item.resources?.length ? null : (
-                  <Text class={`${uiText("xs")} text-faint`}>{t("overview.agentNoOutput")}</Text>
-                )
-              }
-            >
-              {(text) => (
+          <If when={output()}>
+            {(text) => (
+              <View class={rawCommand() !== null || files().length > 0 ? "border-t border-border pt-1.5" : ""}>
                 <Text
                   class={`font-mono text-xs leading-[18px] ${props.item.status === "failed" ? "text-destructive" : "text-muted-foreground"}`}
                 >
                   {text()}
                 </Text>
-              )}
-            </If>
-          </View>
+              </View>
+            )}
+          </If>
         </View>
       </If>
     </View>
@@ -715,7 +755,6 @@ export function AssistantRow(props: {
   threadId: string;
   text: string;
   blocks?: readonly ContentBlockEnvelope[];
-  precompiledUi?: readonly PrecompiledUiEntry[];
   partialSnapshot?: true;
   streaming?: boolean;
   liveTruncated?: boolean;
@@ -727,16 +766,13 @@ export function AssistantRow(props: {
   const actionPort = createThreadUiActionPort(() =>
     props.streaming || props.partialSnapshot === true ? undefined : props.threadId,
   );
-  const fencedUiCount = computed(() =>
-    !props.streaming && props.blocks?.length ? cachedDocumentExtensionCount(props.text, UI_BLOCK_FENCE_LANGUAGE) : 0,
-  );
   return (
     <View class="group">
       <Markdown
         text={props.text}
         threadId={props.threadId}
         owner={props.id}
-        precompiledUi={props.streaming ? undefined : props.precompiledUi}
+        recordedOnly={props.partialSnapshot === true}
         streaming={props.streaming}
         liveTruncated={props.streaming ? props.liveTruncated : undefined}
         uiActionPort={actionPort()}
@@ -748,19 +784,8 @@ export function AssistantRow(props: {
           <AssistantContentBlocks
             threadId={props.threadId}
             owner={props.id}
+            sourceText={props.text}
             blocks={blocks()}
-            precompiledUi={props.precompiledUi}
-            fencedUiCount={fencedUiCount()}
-            actionPort={actionPort()}
-            onOpenFile={
-              props.threadId.trim() !== ""
-                ? (path, line) => {
-                    const tid = props.threadId.trim();
-                    if (!tid) return;
-                    void openResolvedFile(tid, path, { line });
-                  }
-                : undefined
-            }
           />
         )}
       </If>
@@ -860,7 +885,7 @@ export function ItemRow(props: {
                       onPress={() =>
                         void openRollback(m().threadId, turn().id, {
                           message: m(),
-                          modelOverride: resendModel(turn()),
+                          modelOverride: resendModel(turn(), m()),
                         })
                       }
                     />
@@ -878,7 +903,6 @@ export function ItemRow(props: {
             threadId={m().threadId}
             text={m().text}
             blocks={m().blocks}
-            precompiledUi={m().precompiledUi}
             partialSnapshot={m().partialSnapshot}
             commentary={props.commentary}
             end={props.end}
@@ -893,6 +917,7 @@ export function ItemRow(props: {
       <If when={asKind(props.item, "tool_call")}>
         {(m) => <ToolCallRow item={m()} liveOutput={props.liveOutput} approval={props.approval} />}
       </If>
+      <If when={asKind(props.item, "context_compaction")}>{(m) => <CompactionRow item={m()} />}</If>
     </View>
   );
 }
@@ -1017,20 +1042,20 @@ export function TurnEnd(props: { turn: Turn; reply?: string }) {
       state.activeTurns.has(thread.id)
     )
       return null;
-    let originalMode = turn.expectedPermissionMode;
-    if (originalMode == null) {
-      const load = conversations().get(turn.threadId);
-      if (load?.status === "ready") {
-        for (const item of load.state.items.values()) {
-          if (item.turnId === turn.id && item.kind === "user_message" && item.codexRetryPermission) {
-            originalMode = item.codexRetryPermission;
-            break;
-          }
-        }
-      }
-    }
+    const load = conversations().get(turn.threadId);
+    const input =
+      load?.status === "ready"
+        ? Array.from(load.state.items.values()).find(
+            (item) => item.turnId === turn.id && item.kind === "user_message" && !item.steered,
+          )
+        : undefined;
+    const message = input?.kind === "user_message" ? input : undefined;
+    const originalMode = turn.expectedPermissionMode ?? message?.codexRetryPermission;
     if (originalMode == null) return "unknown";
-    if ((!turn.guest && !sameEffectiveModel(turn.model, thread.model)) || originalMode !== thread.permissionMode)
+    if (
+      (!turn.guest && !sameEffectiveModel(message?.oneTurnBase ?? turn.model, thread.model)) ||
+      originalMode !== thread.permissionMode
+    )
       return "changed";
     return "ready";
   });

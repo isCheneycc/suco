@@ -10,7 +10,7 @@ import type {
 import { tr } from "./i18n.ts";
 import { enabledProviders, isProviderDisabled } from "./providerMeta.ts";
 
-const LIGHTWEIGHT_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite", "haiku"]);
+const LIGHTWEIGHT_TOKENS = new Set(["mini", "luna", "hydrogen", "flash", "lite"]);
 const EFFORT_LOWEST_ORDER: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 function isLightweightModel(model: ModelInfo): boolean {
@@ -28,8 +28,7 @@ function lowestEffort(model: ModelInfo): Effort | null {
 
 /**
  * Picks the fixed default title model when `settings.titleModel` is `null` (or when re-enabling without a
- * remembered explicit choice): prefers a lightweight model (`mini` / `luna` / `hydrogen` / `flash` / `lite` /
- * `haiku`) at its lowest reasoning effort from an enabled ready provider, falling back to the first ready enabled
+ * remembered explicit choice): prefers a lightweight model (`mini` / `luna` / `hydrogen` / `flash` / `lite`) at its lowest reasoning effort from an enabled ready provider, falling back to the first ready enabled
  * provider's default model.
  */
 export function pickInitialTitleModel(
@@ -99,7 +98,7 @@ export function resolveTitleModelAvailability(
 }
 
 /**
- * Strips session-only capabilities (`cyber`, `ultracode`) that one-off title completion ignores so saved settings
+ * Strips session-only and retired flags that one-off title completion ignores so saved settings
  * always match what title generation actually sends.
  */
 export function sanitizeTitleModelSelection(selection: ModelSelection): ModelSelection {

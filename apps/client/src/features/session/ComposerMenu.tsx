@@ -1,11 +1,11 @@
 // The composer's `/` and `@` menus and inline tags: typing a trigger opens a list above the box that
 // filters as the user types, ↑↓ choose, Enter or Tab pick, Esc closes. A picked entry becomes an inline tag that
 // deletes as one; Suco's own commands act at once instead.
-import { openThread } from "../../stores/ui.ts";
+import { mentionEfforts, rememberMentionEffort, openThread } from "../../stores/ui.ts";
 import { orchestration } from "../../stores/host.ts";
 import { randomUUID } from "crypto";
 import { uiFont, uiText } from "../../platform/fonts.ts";
-import { cleanup, effect, signal, Text, untracked, View } from "nsh";
+import { cleanup, effect, signal, Text, untracked, View, windowSize } from "nsh";
 import {
   Button as BaseButton,
   defineExtension,
@@ -16,11 +16,21 @@ import {
   setSuggestionOpen,
   suggestion,
 } from "nsh/base";
-import { Button, Icon, MenuRow, PopupMenu, ProviderIcon, RADIUS, SkillChip, SURFACE } from "../../components/index.ts";
+import {
+  Button,
+  Icon,
+  PanelDivider,
+  PanelRow,
+  PopupPanel,
+  ProviderIcon,
+  RADIUS,
+  SkillChip,
+  SURFACE,
+} from "../../components/index.ts";
 import { dismissOnNewModal } from "../../platform/modals.ts";
 import { showToast } from "../../stores/toast.ts";
 import type { FavoriteModel } from "../../stores/favoriteModels.ts";
-import { ensureWorkspaceCommands, getCommandCatalog } from "../../stores/workspaceCommands.ts";
+import { ensureWorkspaceCommands, getCommandCatalog, skillCatalogState } from "../../stores/workspaceCommands.ts";
 import { createTagClipboard } from "./composerClipboard.ts";
 import {
   atModelEntries,
@@ -37,13 +47,22 @@ import {
   slashEntries,
   TRIGGER_PREFIXES,
   type SucoAction,
-  mentionedModelOf,
-  mentionModeOf,
+  type ComposerTag,
+  withMentionEffort,
   TAG_NODE,
   tagNode,
   withMentionMode,
 } from "../../stores/composerText.ts";
-import { type MentionMode, MESSAGE_SKILLS_MAX, type ProviderId, type RpcParams } from "@suco/protocol/client";
+import { EFFORT_LABELS, EffortSlider, effectiveDefaultFor, modelInfo } from "./Pickers.tsx";
+import {
+  type Effort,
+  effortOverrideKey,
+  modelMentionsIn,
+  type MentionMode,
+  MESSAGE_SKILLS_MAX,
+  type ProviderId,
+  type RpcParams,
+} from "@suco/protocol/client";
 import { t } from "../../platform/i18n.ts";
 
 const TRIGGERS: Record<MenuTrigger, string> = { slash: "/", skill: "$", at: "@" };
@@ -87,12 +106,41 @@ function TagTooltip(props: { text: string }) {
   );
 }
 
+function effortOptions(text: string) {
+  const mention = modelMentionsIn(text)[0];
+  if (!mention) return null;
+  const info = modelInfo(mention);
+  if (!info?.efforts.length) return null;
+  const key = effortOverrideKey(mention.provider, mention.model);
+  const fallback = effectiveDefaultFor(mention.provider, info, mention.model);
+  const saved = mentionEfforts()[key];
+  const remembered = saved && info.efforts.includes(saved) ? saved : null;
+  return { mention, info, key, fallback, remembered, current: remembered ?? fallback.effort };
+}
+
+export function tagWithRememberedEffort(tag: ComposerTag): ComposerTag {
+  if (tag.kind !== "model") return tag;
+  const options = effortOptions(tag.text);
+  if (!options || options.mention.effort) return tag;
+  return options.remembered ? { ...tag, text: withMentionEffort(tag.text, options.remembered) } : tag;
+}
+
 function TagChip(props: RichNodeViewProps) {
   const kind = () => String(props.node.attrs.kind ?? "file");
   const detail = () => String(props.node.attrs.detail ?? "");
   const text = () => String(props.node.attrs.text ?? "");
   /** A model tag's model, from the marker its text carries (`modelMention`). */
-  const model = () => (kind() === "model" ? mentionedModelOf(text()) : null);
+  const model = () => (kind() === "model" ? modelMentionsIn(text())[0] : null);
+  const editEffort = (effort: Effort | null) => {
+    const options = effortOptions(text());
+    if (!options) return;
+    const { provider, model: modelId } = options.mention;
+    const explicit = effort === options.fallback.effort ? null : effort;
+    props.updateAttributes(
+      tagClipboard.bindAttrs({ ...props.node.attrs, text: withMentionEffort(text(), explicit), restored: false }),
+    );
+    rememberMentionEffort(provider, modelId, explicit);
+  };
   const label = () => String(props.node.attrs.label ?? "");
   const chip = () =>
     kind() === "skill" ? (
@@ -108,8 +156,9 @@ function TagChip(props: RichNodeViewProps) {
         </If>
         <If when={model()}>{(m) => <ProviderIcon provider={m().provider} size={13} />}</If>
         <Text class={`${uiText("sm")} text-primary`}>{label()}</Text>
-        <If when={model() ? mentionModeOf(text()) : null}>
-          {(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}
+        <If when={model()?.mode}>{(mode) => <Icon name={TAG_MODE_ICONS[mode()]} size={12} class="text-primary" />}</If>
+        <If when={model()?.effort}>
+          {(effort) => <Text class={`ml-0.5 ${uiText(12)} text-muted-foreground`}>{EFFORT_LABELS[effort()]}</Text>}
         </If>
       </View>
     );
@@ -132,10 +181,10 @@ function TagChip(props: RichNodeViewProps) {
       }
     >
       {/* A picked model: pressing it locks how the message involves it. */}
-      <PopupMenu
+      <PopupPanel
         label={t("composerMenu.tagMenuLabel", {
           label: label(),
-          mode: TAG_MODE_LABELS[mentionModeOf(text()) ?? "auto"],
+          mode: TAG_MODE_LABELS[model()?.mode ?? "auto"],
         })}
         trigger={chip()}
         placement="top"
@@ -144,12 +193,12 @@ function TagChip(props: RichNodeViewProps) {
       >
         <Each of={TAG_MODES}>
           {(mode) => (
-            <MenuRow
+            <PanelRow
               label={TAG_MODE_LABELS[mode()]}
               description={TAG_MODE_HINTS[mode()]}
               icon={TAG_MODE_ICONS[mode()]}
               radio
-              checked={(mentionModeOf(text()) ?? "auto") === mode()}
+              checked={(model()?.mode ?? "auto") === mode()}
               onSelect={() =>
                 // Set here: the user's own pick again, also for a tag made from a message's text.
                 props.updateAttributes(
@@ -163,7 +212,26 @@ function TagChip(props: RichNodeViewProps) {
             />
           )}
         </Each>
-      </PopupMenu>
+        <If when={effortOptions(text())}>
+          {(options) => (
+            <View>
+              <PanelDivider />
+              <EffortSlider
+                model={options().info}
+                modelKey={options().key}
+                effort={options().mention.effort ?? null}
+                defaultEffort={options().fallback.effort}
+                defaultEffortSource={options().fallback.source}
+                onChoose={(next) => {
+                  editEffort(next);
+                  return Promise.resolve("applied" as const);
+                }}
+                onReset={() => editEffort(null)}
+              />
+            </View>
+          )}
+        </If>
+      </PopupPanel>
     </If>
   );
 }
@@ -264,6 +332,7 @@ interface MenuState {
   navigated?: boolean;
   /** Mode applied when picking a model from the `@` list; resets to `"auto"` when the list closes. */
   modelMode: TagMode;
+  effortMenu?: { key: string; index: number };
   /** Files only: the Host's answer is pending, failed, or left files out. */
   loading: boolean;
   error: string | null;
@@ -271,9 +340,18 @@ interface MenuState {
   /** `/` / `$`: catalog state (`ready` | `loading` | `unauthorized` | `error`). */
   commands: "ready" | "loading" | "unauthorized" | "error";
   commandsError: string | null;
+  emptySkillLabel?: string;
 }
 
 const isModelEntry = (entry: MenuEntry | undefined): boolean => entry?.kind === "tag" && entry.tag.kind === "model";
+
+function entryEffort(entry: MenuEntry | undefined) {
+  return entry?.kind === "tag" && entry.tag.kind === "model" ? effortOptions(entry.tag.text) : null;
+}
+
+function effortChoices(options: NonNullable<ReturnType<typeof entryEffort>>): readonly (Effort | null)[] {
+  return options.fallback.effort === null ? [null, ...options.info.efforts] : options.info.efforts;
+}
 
 /** Follows the editor's triggers and keeps the list they show; call it once per editor. */
 export function attachMenus(editor: RichEditorSession, context: MenuContext) {
@@ -285,13 +363,11 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
   const open = (state: MenuState | null) => {
     menu.set(state);
     if (state) {
-      const shows =
+      // Empty skill status bubbles have nothing to select. Let the editor handle Enter normally.
+      const takesKeys =
         state.entries.length > 0 ||
-        state.loading ||
-        state.error !== null ||
-        state.commands !== "ready" ||
-        state.trigger === "skill";
-      editor.run(setSuggestionOpen(shows, state.trigger));
+        (state.trigger !== "skill" && (state.loading || state.error !== null || state.commands !== "ready"));
+      editor.run(setSuggestionOpen(takesKeys, state.trigger));
     }
   };
 
@@ -339,10 +415,11 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       editor.run(replaceSuggestion("", state.trigger));
       context.act(entry.action);
     } else {
+      const base = tagWithRememberedEffort(entry.tag);
       const tag =
-        entry.tag.kind === "model" && state.modelMode !== "auto"
-          ? { ...entry.tag, text: withMentionMode(entry.tag.text, state.modelMode as MentionMode) }
-          : entry.tag;
+        base.kind === "model" && state.modelMode !== "auto"
+          ? { ...base, text: withMentionMode(base.text, state.modelMode) }
+          : base;
       if (tag.kind === "skill" && countSkillTags(editor.getJSON() as DocNode) >= MESSAGE_SKILLS_MAX) {
         showToast(t("composer.skillLimitReached", { max: MESSAGE_SKILLS_MAX }), { tone: "error" });
         dismissMenu();
@@ -358,6 +435,40 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     }
     menu.set(null);
     editor.focus();
+  };
+
+  const selectedEffort = () => {
+    const state = menu();
+    return state ? entryEffort(state.entries[state.index]) : null;
+  };
+  const openEffort = (row?: number) => {
+    const state = menu();
+    if (!state || (row === undefined && state.effortMenu)) return;
+    const index = row ?? state.index;
+    const options = entryEffort(state.entries[index]);
+    if (!options) return;
+    menu.set({
+      ...state,
+      index,
+      effortMenu: { key: options.key, index: effortChoices(options).indexOf(options.current) },
+    });
+    editor.focus();
+  };
+  const closeEffort = () => {
+    const state = menu();
+    if (state) menu.set({ ...state, effortMenu: undefined });
+    editor.focus();
+  };
+  const chooseEffort = (choice: Effort | null) => {
+    const state = menu();
+    const options = selectedEffort();
+    if (!state || !options || state.effortMenu?.key !== options.key || !effortChoices(options).includes(choice)) return;
+    rememberMentionEffort(
+      options.mention.provider,
+      options.mention.model,
+      choice === options.fallback.effort ? null : choice,
+    );
+    pick(state, state.entries[state.index]!);
   };
 
   const searchFiles = (query: string) => {
@@ -444,7 +555,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
 
   /** The `/` or `$` list for `query`, with whether the provider's commands are known. */
   const commandState = (trigger: "slash" | "skill", query: string, from: number): MenuState => {
-    const cat = catalog();
+    const cat = trigger === "skill" ? skillCatalogState(catalog()) : catalog();
     const status: MenuState["commands"] =
       !cat || cat.status === "loading"
         ? "loading"
@@ -465,6 +576,12 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       error: null,
       truncated: false,
       commands: status,
+      emptySkillLabel:
+        cat?.status === "ready" && cat.pendingSession && !cat.commands.length
+          ? t("composerMenu.pendingSkills")
+          : cat?.commands?.some((c) => c.kind === "skill")
+            ? t("composerMenu.noMatchingSkills")
+            : t("composerMenu.emptySkills"),
       // A ready catalog can include diagnostics for skipped skills. Only show failures of the catalog itself.
       commandsError: status === "ready" ? null : (cat?.error ?? null),
     };
@@ -550,6 +667,20 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     }
     if (s.keyCount <= (seen[trigger] ?? 0)) return;
     seen[trigger] = s.keyCount;
+    const sub = current.effortMenu;
+    const options = sub ? entryEffort(current.entries[current.index]) : null;
+    if (sub && options && sub.key === options.key) {
+      const choices = effortChoices(options);
+      if (s.lastKey === "Enter") {
+        const choice = choices[sub.index];
+        if (choice !== undefined) chooseEffort(choice);
+      } else if (s.lastKey === "Tab") cycleModelMode();
+      else if (s.lastKey === "ArrowDown" || s.lastKey === "ArrowUp") {
+        const step = s.lastKey === "ArrowDown" ? 1 : -1;
+        menu.set({ ...current, effortMenu: { ...sub, index: (sub.index + choices.length + step) % choices.length } });
+      }
+      return;
+    }
     const n = current.entries.length;
     if (n === 0) return;
     if (s.lastKey === "ArrowDown" || s.lastKey === "ArrowUp") {
@@ -574,6 +705,50 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
     ) {
       return undefined;
     }
+    const options = entryEffort(state.entries[state.index]);
+    const sub = options && state.effortMenu?.key === options.key ? state.effortMenu : null;
+    const narrow = windowSize().width < 640;
+    const detail =
+      sub && options ? (
+        <View class={`${narrow ? "w-[320px]" : "w-[208px]"} gap-0.5 ${SURFACE.menuPopup} p-1 ${uiFont()}`}>
+          <Each of={effortChoices(options).map((value) => ({ value }))}>
+            {(item, i) => {
+              const value = () => item().value;
+              const name = () => (value() === null ? t("composerMenu.modelDecides") : EFFORT_LABELS[value()!]);
+              return (
+                <BaseButton
+                  role="menuitemradio"
+                  selected={value() === options.current}
+                  accessibilityLabel={name()}
+                  class={`flex-row items-center gap-2 ${SURFACE.menuItem} px-2 py-1.5 ${sub.index === i() ? "bg-accent" : ""}`}
+                  onPress={() => chooseEffort(value())}
+                >
+                  <Text class={`flex-1 ${uiText("sm")} text-foreground`}>{name()}</Text>
+                  <If when={value() !== null && value() === options.fallback.effort}>
+                    <Text class={`${uiText(11)} text-muted-foreground`}>{t("picker.default")}</Text>
+                  </If>
+                  <View class="w-4">
+                    <If when={value() === options.current}>
+                      <Icon name="check" size={14} class="text-primary" />
+                    </If>
+                  </View>
+                </BaseButton>
+              );
+            }}
+          </Each>
+          <If when={narrow}>
+            <BaseButton
+              class="mt-1 flex-row items-center gap-1 border-t border-border px-2 py-1.5 hover:bg-accent"
+              accessibilityLabel={t("composerMenu.backToModels")}
+              onPress={closeEffort}
+            >
+              <Icon name="chevronLeft" size={12} class="text-muted-foreground" />
+              <Text class={`${uiText("xs")} text-muted-foreground`}>{t("composerMenu.backToModels")}</Text>
+            </BaseButton>
+          </If>
+        </View>
+      ) : undefined;
+    if (detail && narrow) return detail;
     const first = Math.max(0, Math.min(state.index - VISIBLE + 1, state.entries.length - VISIBLE));
     const shown = state.entries.slice(first, first + VISIBLE);
     // Models precede files. Keep both headings' space as the visible slice crosses their boundary.
@@ -583,7 +758,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
       !isModelEntry(state.entries.at(-1)) &&
       isModelEntry(shown[0]) === isModelEntry(shown.at(-1));
     const headingClass = `px-2 pb-0.5 pt-1.5 ${uiText("xs")} text-faint`;
-    return (
+    const list = (
       <View class={`w-[320px] gap-0.5 ${SURFACE.menuPopup} p-1 ${uiFont()}`}>
         <Each of={shown} key={(e) => e.key}>
           {(entry, i) => {
@@ -655,6 +830,34 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                         </Text>
                       </BaseButton>
                     </If>
+                    <If when={entryEffort(entry())}>
+                      {(settings) => {
+                        const value = () => settings().current;
+                        const name = () => (value() ? EFFORT_LABELS[value()!] : t("picker.default"));
+                        return (
+                          <BaseButton
+                            accessibilityLabel={t("composerMenu.chooseEffort", {
+                              model: entry().label,
+                              effort: name(),
+                            })}
+                            class="shrink-0 flex-row items-center gap-1 rounded pr-2 py-1.5 hover:bg-accent"
+                            onPress={() => openEffort(first + i())}
+                          >
+                            <If when={selected()}>
+                              <View class="mr-1 h-3 w-px bg-border" />
+                            </If>
+                            <Text
+                              class={`${uiText(12)} ${selected() ? "text-popover-foreground" : "text-muted-foreground"}`}
+                            >
+                              {name()}
+                            </Text>
+                            <If when={selected()}>
+                              <Icon name="chevronRight" size={12} class="text-muted-foreground" />
+                            </If>
+                          </BaseButton>
+                        );
+                      }}
+                    </If>
                   </View>
                 </If>
                 <If when={reserveHeading && i() === shown.length - 1}>
@@ -673,7 +876,7 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
           </Text>
         </If>
         <If when={state.trigger === "skill" && state.commands === "ready" && state.entries.length === 0}>
-          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{t("composerMenu.emptySkills")}</Text>
+          <Text class={`px-2 py-1 ${uiText("xs")} text-faint`}>{state.emptySkillLabel}</Text>
         </If>
         <If when={state.commands === "unauthorized" ? state.commandsError : null}>
           {(error) => (
@@ -727,15 +930,36 @@ export function attachMenus(editor: RichEditorSession, context: MenuContext) {
                 ? t("composerMenu.tabSwitchMode")
                 : t("composerMenu.tabInsertFile")}
             </Text>
+            <If when={options}>
+              <Text class={`mr-4 ${uiText(11)} text-faint`}>
+                {sub ? "←" : "→"} {t("picker.reasoningEffort")}
+              </Text>
+            </If>
             <Text class={`shrink-0 ${uiText(11)} text-faint`}>{t("composerMenu.enterSelect")}</Text>
           </View>
         </If>
       </View>
+    );
+    return detail ? (
+      <View class="flex-row items-start gap-1">
+        {list}
+        {detail}
+      </View>
+    ) : (
+      list
     );
   };
 
   /** Whether a trigger's list is active (Esc then closes it rather than stopping the turn). */
   const active = () => KINDS.some((k) => editor.suggestion(k)?.active);
 
-  return { bubble, active, dismiss: dismissMenu };
+  return {
+    bubble,
+    active,
+    dismiss: dismissMenu,
+    openEffort,
+    closeEffort,
+    canOpenEffort: () => !!selectedEffort(),
+    canCloseEffort: () => !!menu()?.effortMenu,
+  };
 }

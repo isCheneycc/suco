@@ -3,7 +3,7 @@ import { deviceCache } from "../../stores/host.ts";
 // the composer. Each is sent to the Host as soon as it is added; the message carries what the Host kept. They
 // stay with the conversation's draft while the user looks elsewhere.
 import { uiText } from "../../platform/fonts.ts";
-import { Picker, signal, Text, View } from "nsh";
+import { computed, Picker, signal, Text, View } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import {
   ATTACHMENT_FOLDER_REASON,
@@ -22,7 +22,7 @@ import { connection, describeFailure } from "../../services/host.ts";
 import { showToast } from "../../stores/toast.ts";
 import { folderName, isFolderUrl } from "../projects/paths.ts";
 import { ResourceActionMenu } from "../resources/ResourceActionMenu.tsx";
-import { FILE_CATEGORY_META, fileCategory } from "../../stores/fileLinks.ts";
+import { FILE_CATEGORY_TONE, fileCategory, fileIcon, resourceMetaPath } from "../../stores/filePresentation.ts";
 import { ImageThumb, openPreview, showsAsImage, sizeText, type PreviewOrigin } from "./Images.tsx";
 import { canPopStashAttachments } from "../../stores/composerStash.ts";
 import { t, tp } from "../../platform/i18n.ts";
@@ -436,6 +436,23 @@ export function ComposerImages(props: { composerKey: unknown }) {
 // In NSH 0.9, max-width alone clips the text but leaves the chip sized for the unabridged name.
 const attachmentNameClass = () => `line-clamp-1 min-w-0 shrink max-w-[220px] ${uiText("xs")} text-foreground`;
 
+function AttachmentIcon(props: { source: PendingAttachment | ResourceRef }) {
+  const appearance = computed(() => {
+    const source = props.source;
+    if ("status" in source && source.status !== "ready") {
+      return {
+        icon: fileIcon(source.name),
+        color: source.status === "failed" ? "text-destructive" : "text-faint",
+      } as const;
+    }
+    const ref = "status" in source ? source.attachment : source;
+    const path = resourceMetaPath(ref);
+    const category = fileCategory(path, ref.mime);
+    return { icon: fileIcon(path, category), color: FILE_CATEGORY_TONE[category].text } as const;
+  });
+  return <Icon name={appearance().icon} size={12} class={appearance().color} />;
+}
+
 /** The resources above the composer's text that are not images, each with its state and a remove button. */
 export function AttachmentBar(props: { composerKey: unknown }) {
   const list = () => attachmentsOf(props.composerKey).filter((e) => !isImage(e));
@@ -455,17 +472,7 @@ export function AttachmentBar(props: { composerKey: unknown }) {
                 ) : undefined;
               })()}
             >
-              <Icon
-                name={FILE_CATEGORY_META[fileCategory(entry().name)].icon}
-                size={12}
-                class={
-                  entry().status === "uploading"
-                    ? "text-faint"
-                    : entry().status === "failed"
-                      ? "text-destructive"
-                      : FILE_CATEGORY_META[fileCategory(entry().name)].color
-                }
-              />
+              <AttachmentIcon source={entry()} />
               <Text class={attachmentNameClass()}>{entry().name}</Text>
               <Text class={`${uiText("xs")} ${entry().status === "failed" ? "text-destructive" : "text-faint"}`}>
                 {(() => {
@@ -506,11 +513,7 @@ export function SentAttachments(props: { threadId: string; resources: readonly R
                 class="min-w-0 shrink flex-row items-center gap-1.5 rounded-md corner-squircle"
                 onPress={(event) => openAttachment(props.threadId, a(), event.modifiers.shift)}
               >
-                <Icon
-                  name={FILE_CATEGORY_META[fileCategory(resourceName(a()))].icon}
-                  size={12}
-                  class={FILE_CATEGORY_META[fileCategory(resourceName(a()))].color}
-                />
+                <AttachmentIcon source={a()} />
                 <Text class={attachmentNameClass()}>{resourceName(a())}</Text>
                 <Text class={`${uiText("xs")} text-faint`}>{sizeText(a().size)}</Text>
               </PressSurface>

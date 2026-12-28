@@ -6,17 +6,19 @@ export const FLOATING_OVERVIEW_WIDTH = 360;
 export const DRAWER_BELOW = 1100;
 
 export function workbenchLayout(
-  s: Pick<Workbench, "tabs" | "open" | "maximized"> | null,
+  s: Pick<Workbench, "tabs" | "mode" | "maximized"> | null,
   windowWidth: number,
   sidebarWidth: number,
   overviewOpen: boolean,
   preferredWidth = Number(WORKBENCH.size),
 ) {
   const hasTabs = !!s?.tabs.length;
-  const expanded = hasTabs && s.open;
+  const mode = s?.mode ?? "inherit";
+  const expanded = s?.mode === "workbench";
   const maximized = expanded && s.maximized;
   const compact = windowWidth < DRAWER_BELOW;
-  const dockedOverview = !hasTabs && !compact && overviewOpen;
+  const overviewFloats = compact || expanded;
+  const dockedOverview = !overviewFloats && (mode === "inherit" ? overviewOpen : mode === "overview");
   const drawer = expanded && compact && !maximized;
   const bounds = WORKBENCH;
   const available = windowWidth - sidebarWidth - MAIN_MIN;
@@ -30,8 +32,8 @@ export function workbenchLayout(
     dockedOverview,
     restore: hasTabs && !expanded,
     docked: dockedOverview || (expanded && !drawer),
-    overviewFloats: compact || hasTabs,
-    allowPopover: (compact || hasTabs) && !drawer && !maximized,
+    overviewFloats,
+    allowPopover: overviewFloats && !drawer && !maximized,
     width: Math.max(bounds.min, Math.min(preferredWidth, available)),
     bounds,
   };

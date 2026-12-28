@@ -11,6 +11,27 @@ import {
 
 const MIB = 1024 * 1024;
 
+function recordTrims(
+  samples: readonly (readonly [atMs: number, mib: number])[],
+  options?: Parameters<typeof createMemoryGovernor>[0],
+) {
+  const trims: Array<{ level: MemoryPressureLevel; at: number }> = [];
+  let now = 0;
+  const gov = createMemoryGovernor(options);
+  gov.registerManagedCache({
+    name: "probe",
+    trim(level) {
+      trims.push({ level, at: now });
+    },
+  });
+  const levels: MemoryPressureLevel[] = [];
+  for (const [atMs, mib] of samples) {
+    now = atMs;
+    levels.push(gov.reportMemoryFootprint(mib * MIB, atMs));
+  }
+  return { gov, trims, levels };
+}
+
 describe("MemoryGovernor hysteresis and cooldown", () => {
   test("transitions across normal / high / critical with hysteresis bands", () => {
     const levels: MemoryPressureLevel[] = [];
@@ -19,23 +40,20 @@ describe("MemoryGovernor hysteresis and cooldown", () => {
 
     assert.equal(gov.getMemoryPressureLevel(), "normal");
 
-    // Below highEnter (220 MiB) stays normal.
-    assert.equal(gov.reportMemoryFootprint(219 * MIB, 1_000), "normal");
-    // Crosses highEnter -> high.
-    assert.equal(gov.reportMemoryFootprint(220 * MIB, 2_000), "high");
-    // Drops to 200 MiB (still above highExit 195 MiB) -> stays high (hysteresis).
-    assert.equal(gov.reportMemoryFootprint(200 * MIB, 3_000), "high");
-    // Crosses criticalEnter (300 MiB) -> critical.
-    assert.equal(gov.reportMemoryFootprint(300 * MIB, 4_000), "critical");
-    // Drops to 270 MiB (above criticalExit 265 MiB) -> stays critical.
-    assert.equal(gov.reportMemoryFootprint(270 * MIB, 5_000), "critical");
-    // Drops to 265 MiB (<= criticalExit, > highExit) -> high.
-    assert.equal(gov.reportMemoryFootprint(265 * MIB, 6_000), "high");
-    // Drops to 195 MiB (<= highExit) -> normal.
-    assert.equal(gov.reportMemoryFootprint(195 * MIB, 7_000), "normal");
-    // Direct jump normal -> critical and direct drop critical -> normal.
-    assert.equal(gov.reportMemoryFootprint(310 * MIB, 8_000), "critical");
-    assert.equal(gov.reportMemoryFootprint(150 * MIB, 9_000), "normal");
+    const series: readonly [number, number, MemoryPressureLevel][] = [
+      [1_000, 219, "normal"], // below highEnter (220 MiB)
+      [2_000, 220, "high"], // crosses highEnter
+      [3_000, 200, "high"], // stays high above highExit (195 MiB)
+      [4_000, 300, "critical"], // crosses criticalEnter (300 MiB)
+      [5_000, 270, "critical"], // stays critical above criticalExit (265 MiB)
+      [6_000, 265, "high"], // <= criticalExit, > highExit
+      [7_000, 195, "normal"], // <= highExit
+      [8_000, 310, "critical"], // direct jump normal -> critical
+      [9_000, 150, "normal"], // direct drop critical -> normal
+    ];
+    for (const [atMs, mib, expected] of series) {
+      assert.equal(gov.reportMemoryFootprint(mib * MIB, atMs), expected);
+    }
 
     assert.deepEqual(levels, ["high", "critical", "high", "normal", "critical", "normal"]);
 
@@ -44,50 +62,140 @@ describe("MemoryGovernor hysteresis and cooldown", () => {
     assert.equal(levels.length, 6);
   });
 
-  test("enforces trim cooldown while trimming immediately on escalation", () => {
-    const trims: Array<{ level: MemoryPressureLevel; at: number }> = [];
-    let currentNow = 0;
-    const gov = createMemoryGovernor({ thresholds: { trimCooldownMs: 10_000 } });
-    gov.registerManagedCache({
-      name: "test-cache",
-      trim(level) {
-        trims.push({ level, at: currentNow });
-      },
-    });
+  test("enforces minimum interval and growth gate while trimming immediately on escalation", () => {
+    const { trims } = recordTrims(
+      [
+        [1_000, 230], // normal -> high: immediate trim
+        [5_000, 270], // within 10s cooldown: blocked despite +40 MiB
+        [6_000, 310], // high -> critical: escalation bypasses cooldown/growth
+        [16_000, 320], // +10 MiB (< 32 MiB): blocked after cooldown
+        [15_999, 342], // >= 32 MiB growth but within cooldown
+        [16_000, 342], // cooldown elapsed + >= 32 MiB growth: resumes trim
+        [30_000, 150], // recovery to normal never trims
+      ],
+      { thresholds: { trimCooldownMs: 10_000, trimMaxCooldownMs: 60_000, trimGrowthBytes: 32 * MIB } },
+    );
 
-    // Normal -> high triggers immediate trim.
-    currentNow = 1_000;
-    gov.reportMemoryFootprint(230 * MIB, currentNow);
-    assert.deepEqual(trims, [{ level: "high", at: 1_000 }]);
-
-    // Sustained high within cooldown does not trim again.
-    currentNow = 5_000;
-    gov.reportMemoryFootprint(240 * MIB, currentNow);
-    assert.equal(trims.length, 1);
-
-    // Escalation high -> critical bypasses cooldown and trims immediately.
-    currentNow = 6_000;
-    gov.reportMemoryFootprint(310 * MIB, currentNow);
     assert.deepEqual(trims, [
       { level: "high", at: 1_000 },
       { level: "critical", at: 6_000 },
+      { level: "critical", at: 16_000 },
+    ]);
+  });
+
+  test("eliminates periodic 10s re-trims on a steady 380 MiB plateau and small jitter", () => {
+    const plateau: Array<[number, number]> = [];
+    for (let t = 0; t <= 60_000; t += 5_000) plateau.push([t, 380]);
+    const jitter = [368, 392, 370, 395, 372, 390].map((mib, i): [number, number] => [65_000 + i * 5_000, mib]);
+
+    const { trims, levels } = recordTrims([...plateau, ...jitter]);
+    assert.ok(levels.every((level) => level === "critical"));
+    assert.deepEqual(trims, [{ level: "critical", at: 0 }]);
+  });
+
+  test("resumes trimming after drop-then-rise within the same tier or after de-escalation", () => {
+    const { trims, levels } = recordTrims([
+      [0, 380], // enter critical -> trim #1 (baseline 380)
+      [5_000, 320], // drops within critical -> baseline 320
+      [10_000, 351], // +31 MiB (< 32 MiB) -> still quiet
+      [15_000, 352], // +32 MiB above trough 320 (still < 380) -> trim #2, backoff 20s
+      [20_000, 250], // de-escalates critical -> high, baseline 250, no trim
+      [35_000, 282], // +32 MiB inside high after 20s -> trim #3 at high
     ]);
 
-    // Sustained critical within cooldown does not re-trim.
-    currentNow = 15_999;
-    gov.reportMemoryFootprint(320 * MIB, currentNow);
-    assert.equal(trims.length, 2);
+    assert.deepEqual(levels, ["critical", "critical", "critical", "critical", "high", "high"]);
+    assert.deepEqual(trims, [
+      { level: "critical", at: 0 },
+      { level: "critical", at: 15_000 },
+      { level: "high", at: 35_000 },
+    ]);
+  });
 
-    // Once cooldown elapses, sustained critical trims again.
-    currentNow = 16_000;
-    gov.reportMemoryFootprint(320 * MIB, currentNow);
-    assert.equal(trims.length, 3);
-    assert.deepEqual(trims[2], { level: "critical", at: 16_000 });
+  test("backs off exponentially across repeated same-tier growth trims and resets on normal recovery or escalation", () => {
+    const { trims } = recordTrims([
+      [0, 310], // escalation -> trim #1 (next 10s)
+      [10_000, 342], // +32 MiB @ +10s -> trim #2 (next 20s)
+      [29_999, 380], // blocked (< 20s)
+      [30_000, 380], // @ +20s -> trim #3 (next 40s)
+      [69_999, 420], // blocked (< 40s)
+      [70_000, 420], // @ +40s -> trim #4 (caps at 60s)
+      [129_999, 460], // blocked (< 60s)
+      [130_000, 460], // @ +60s -> trim #5
+      [135_000, 150], // normal recovery resets baseline and backoff
+      [140_000, 225], // re-enter high -> trim #6 (fresh 10s)
+      [150_000, 260], // +35 MiB @ +10s -> trim #7 (proves reset from 60s)
+      [152_000, 305], // high -> critical -> trim #8 (resets backoff to 10s)
+      [162_000, 340], // +35 MiB @ +10s -> trim #9
+    ]);
 
-    // Recovery to normal never calls trim.
-    currentNow = 30_000;
-    gov.reportMemoryFootprint(150 * MIB, currentNow);
-    assert.equal(trims.length, 3);
+    assert.deepEqual(
+      trims.map((item) => item.at),
+      [0, 10_000, 30_000, 70_000, 130_000, 140_000, 150_000, 152_000, 162_000],
+    );
+  });
+
+  test("handles notifyClear under active pressure without spurious re-trim and guards backward clock skew", () => {
+    const trims: number[] = [];
+    let currentNow = 0;
+    const gov = createMemoryGovernor();
+    gov.registerManagedCache({
+      name: "clear-cache",
+      trim() {
+        trims.push(currentNow);
+      },
+    });
+
+    currentNow = 10_000;
+    gov.reportMemoryFootprint(320 * MIB, currentNow);
+    gov.notifyClear();
+    assert.equal(gov.getMemoryGovernorSnapshot().lastTrimAt, null);
+
+    // Steady sample after clear only re-anchors baseline; growth resumes; backward clock jump re-anchors cooldown
+    // without mutating diagnostic `lastTrimAt`.
+    const observedAfterClear: Array<readonly [number, number | null]> = [];
+    for (const [atMs, mib] of [
+      [15_000, 320],
+      [20_000, 352],
+      [5_000, 390],
+      [25_000, 390],
+    ] as const) {
+      currentNow = atMs;
+      gov.reportMemoryFootprint(mib * MIB, atMs);
+      observedAfterClear.push([trims.length, gov.getMemoryGovernorSnapshot().lastTrimAt]);
+    }
+    assert.deepEqual(trims, [10_000, 20_000, 25_000]);
+    assert.deepEqual(observedAfterClear, [
+      [1, null],
+      [2, 20_000],
+      [2, 20_000],
+      [3, 25_000],
+    ]);
+
+    // Same-tier backward clock jump on a fresh episode keeps `lastTrimAt` at the last real trim until cooldown elapses.
+    const gov2 = createMemoryGovernor();
+    let trimCount = 0;
+    gov2.registerManagedCache({
+      name: "skew-cache",
+      trim() {
+        trimCount++;
+      },
+    });
+    const observedSkew: Array<readonly [number, number | null]> = [];
+    for (const [atMs, mib] of [
+      [20_000, 380],
+      [5_000, 380],
+      [10_000, 412],
+      [15_000, 412],
+    ] as const) {
+      gov2.reportMemoryFootprint(mib * MIB, atMs);
+      observedSkew.push([trimCount, gov2.getMemoryGovernorSnapshot().lastTrimAt]);
+    }
+    assert.deepEqual(observedSkew, [
+      [1, 20_000],
+      [1, 20_000],
+      [1, 20_000],
+      [2, 15_000],
+    ]);
   });
 
   test("ignores invalid footprint samples without corrupting state", () => {

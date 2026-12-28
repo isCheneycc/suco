@@ -1,10 +1,9 @@
 import { preferredSpeed, availablePreference, speedKey, type ModelInfo, type ProviderId } from "@suco/protocol/client";
-import { Storage, Text, View } from "nsh";
+import { Text, View } from "nsh";
 import { AlertDialog, Button } from "nsh/base";
 import { Choice, Icon, type IconName, SURFACE, TooltipText } from "../../components/index.ts";
 import { t } from "../../platform/i18n.ts";
 import { orchestration } from "../../stores/host.ts";
-import { confirmExtraBillingWithStorage } from "../../stores/clientStorage.ts";
 import { updateSettings } from "../settings/actions.ts";
 
 export function savedSpeed(provider: ProviderId, model: ModelInfo) {
@@ -55,8 +54,6 @@ export function SpeedChoice(props: {
 function speedUnavailableReason(code: string | null | undefined): string {
   if (!code) return t("picker.speedUnavailable.fallback");
   switch (code) {
-    case "extra_usage_disabled":
-      return t("picker.speedUnavailable.extra_usage_disabled");
     case "fast_mode_disabled":
       return t("picker.speedUnavailable.fast_mode_disabled");
     case "ultrafast_mode_disabled":
@@ -66,11 +63,9 @@ function speedUnavailableReason(code: string | null | undefined): string {
   }
 }
 
-/** Speed tiers drawn as an icon before the model's name: Claude's `fast` and Codex's `priority` one bolt, Codex's
- * `ultrafast` two. Other tiers keep their label in the detail. */
+/** Show one bolt for priority and two for ultrafast. */
 export function speedIconFor(speed: string): IconName | null {
   switch (speed) {
-    case "fast":
     case "priority":
       return "bolt";
     case "ultrafast":
@@ -80,23 +75,19 @@ export function speedIconFor(speed: string): IconName | null {
   }
 }
 
-/** Speed tiers billed beyond subscription ask once before turning on. */
-export async function confirmExtraBilling(provider: ProviderId, tier: { id: string; label: string }): Promise<boolean> {
+/** Speed tiers billed beyond subscription ask before turning on. */
+export async function confirmExtraBilling(tier: { label: string }): Promise<boolean> {
   const label = tier.label;
-  const prompt = async () => {
-    const { action } = await AlertDialog.show({
-      title: t("picker.enableExtraBillingTitle", { label }),
-      description: t("picker.enableExtraBillingDesc", { label }),
-      actions: [
-        { id: "on", label: t("picker.enable") },
-        { id: "cancel", label: t("common.cancel"), role: "cancel" },
-      ],
-      closeOnEscape: true,
-    });
-    return action === "on";
-  };
-  // Existing consent only covers Claude Fast, never another provider or a new paid tier.
-  return provider === "claude" && tier.id === "fast" ? confirmExtraBillingWithStorage(Storage, prompt) : prompt();
+  const { action } = await AlertDialog.show({
+    title: t("picker.enableExtraBillingTitle", { label }),
+    description: t("picker.enableExtraBillingDesc", { label }),
+    actions: [
+      { id: "on", label: t("picker.enable") },
+      { id: "cancel", label: t("common.cancel"), role: "cancel" },
+    ],
+    closeOnEscape: true,
+  });
+  return action === "on";
 }
 
 /** Standard and the model's other speed tiers side by side (`Fast Mode`). */

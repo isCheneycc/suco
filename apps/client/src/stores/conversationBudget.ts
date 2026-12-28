@@ -1,7 +1,6 @@
 // Pure byte-budgeting, contiguous-suffix history trimming, and tiered eviction for client conversation caches.
 // No NSH imports so `node:test` verifies every invariant directly.
 import type { Item, RuntimeRequestRecord, Turn } from "@suco/protocol/client";
-import { isValidPrecompiledUiEntry } from "@suco/shared";
 import {
   CONVERSATION_BUDGET_BYTES,
   CONVERSATION_CACHE_LIMIT,
@@ -52,7 +51,6 @@ function stringBytes(value: string | null | undefined): number {
 const MAX_UNKNOWN_PAYLOAD_DEPTH = 32;
 /** Conservative penalty charged per nested subtree truncated at `MAX_UNKNOWN_PAYLOAD_DEPTH` (S3). */
 const DEPTH_TRUNCATION_PENALTY_BYTES = 1024;
-const PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES = 128;
 
 function unknownPayloadBytes(root: unknown): number {
   if (root === null || root === undefined) return 0;
@@ -118,22 +116,6 @@ function unknownPayloadBytes(root: unknown): number {
   return total;
 }
 
-/**
- * Estimates in-memory JS footprint of one `assistant_message.precompiledUi` entry in O(1):
- * - Validated entries reuse Host-computed `result.estimatedBytes` plus `searchText` / `fallbackText` + `reason`.
- * - Unvalidated/unknown entries fall back to bounded traversal with a conservative depth-truncation penalty.
- */
-function estimatePrecompiledUiEntryBytes(entry: unknown): number {
-  if (isValidPrecompiledUiEntry(entry)) {
-    const base = PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES + stringBytes(entry.rawHash);
-    if (entry.result.ok) {
-      return base + entry.result.estimatedBytes + stringBytes(entry.result.searchText);
-    }
-    return base + 128 + stringBytes(entry.result.reason) + stringBytes(entry.result.fallbackText);
-  }
-  return PRECOMPILED_UI_ENTRY_OVERHEAD_BYTES + unknownPayloadBytes(entry);
-}
-
 export function estimateItemBytes(item: Item): number {
   const cached = itemByteMemo.get(item);
   if (cached !== undefined) return cached;
@@ -156,9 +138,9 @@ export function estimateItemBytes(item: Item): number {
           bytes += 96 + stringBytes(block.type) + stringBytes(block.fallbackText) + unknownPayloadBytes(block.payload);
         }
       }
-      if (item.precompiledUi && item.precompiledUi.length > 0) {
-        for (const entry of item.precompiledUi) {
-          bytes += estimatePrecompiledUiEntryBytes(entry);
+      if (item.openUiSearch && item.openUiSearch.length > 0) {
+        for (const entry of item.openUiSearch) {
+          bytes += 64 + stringBytes(entry.rawHash) + stringBytes(entry.text);
         }
       }
       break;
@@ -169,6 +151,8 @@ export function estimateItemBytes(item: Item): number {
       bytes += stringBytes(item.output);
       bytes += unknownPayloadBytes(item.tool);
       if (item.resources && item.resources.length > 0) bytes += unknownPayloadBytes(item.resources);
+      break;
+    case "context_compaction":
       break;
   }
   itemByteMemo.set(item, bytes);

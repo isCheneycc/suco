@@ -20,7 +20,7 @@ export type OnboardingProviderState =
 export type OnboardingProviderTone = "ready" | "checking" | "warning" | "error" | "muted";
 export type OnboardingSummaryKind = "ready" | "login" | "upgrade" | "error" | "disabled" | "checking" | "install";
 
-/** Providers presented and evaluated by onboarding & connect flows (excludes frozen Claude Code). */
+/** Providers presented and evaluated by onboarding & connect flows. */
 export const ONBOARDING_PROVIDERS: readonly ProviderId[] = ["codex", "antigravity"];
 
 export function isOnboardingProvider(provider: ProviderId): boolean {

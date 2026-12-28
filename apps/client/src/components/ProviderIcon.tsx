@@ -1,16 +1,14 @@
-// A provider's logo: known brand marks when bundled (Antigravity's and Anthropic's in their own brand colors,
+// A provider's logo: known brand marks when bundled (Antigravity in its brand colors,
 // OpenAI's tinted to text), gracefully falling back to a generic tinted terminal mark for future or uninstalled providers.
 import type { ProviderId } from "@suco/protocol/client";
 import { Image } from "nsh";
 import antigravity from "../../assets/icons/providers/antigravity.svg";
-import claude from "../../assets/icons/providers/claude.svg";
 import codex from "../../assets/icons/providers/codex.svg";
 import terminal12 from "../../assets/icons/ui/12/terminal.svg";
 import terminal16 from "../../assets/icons/ui/16/terminal.svg";
 
-const BRAND_LOGOS: Record<string, { src: typeof claude; tint?: boolean }> = {
+const BRAND_LOGOS: Record<string, { src: typeof codex; tint?: boolean }> = {
   antigravity: { src: antigravity },
-  claude: { src: claude },
   codex: { src: codex, tint: true },
 };
 

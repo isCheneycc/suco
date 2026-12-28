@@ -84,7 +84,12 @@ export function hasExpandedInner(innerKeys: readonly string[]): boolean {
   const current = toggled();
   if (current.size === 0) return false;
   for (const key of innerKeys) {
-    if (current.has(`reasoning:${key}`) || current.has(`tool:${key}`) || current.has(`tools:${key}`)) {
+    if (
+      current.has(`reasoning:${key}`) ||
+      current.has(`tool:${key}`) ||
+      current.has(`tools:${key}`) ||
+      current.has(`cmdgroup:${key}`)
+    ) {
       return true;
     }
   }

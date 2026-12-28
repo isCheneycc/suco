@@ -73,6 +73,31 @@ describe("activityClassifier", () => {
     assert.equal(toolActivity(mixedReadSearchCmd).kind, "search");
     assert.equal(toolIconKind(mixedReadSearchCmd), "search");
 
+    // Untitled mixed read + search command stays aligned without falling back to raw shell or generic command merging.
+    const untitledMixed: ToolCall = {
+      kind: "command",
+      command: "rg foo src && sed -n '1,20p' src/a.ts",
+      cwd: null,
+      actions: [
+        { type: "search", query: "foo", path: "src" },
+        { type: "read", name: "a.ts", path: "src/a.ts" },
+      ],
+    };
+    const untitledMixedClassified = classifyToolActivity(untitledMixed);
+    assert.equal(untitledMixedClassified.action, "search");
+    assert.equal(untitledMixedClassified.icon, "search");
+    assert.equal(untitledMixedClassified.detailLabel, "查找了 2 处");
+    assert.equal(untitledMixedClassified.liveDisplay.text, "正在查找 2 处");
+    assert.equal(untitledMixedClassified.isGenericCommand, false);
+
+    // Opaque technical shell command degrades cleanly and is flagged for command grouping.
+    const opaqueShell = classifyToolActivity({ kind: "command", command: "pnpm check && git status", cwd: null });
+    assert.equal(opaqueShell.action, "command");
+    assert.equal(opaqueShell.icon, "terminal");
+    assert.equal(opaqueShell.detailLabel, "运行命令");
+    assert.equal(opaqueShell.liveDisplay.text, "正在运行命令");
+    assert.equal(opaqueShell.isGenericCommand, true);
+
     const mcp = classifyToolActivity({ kind: "mcp", server: "figma", tool: "get_design_context", input: {} });
     assert.equal(mcp.action, "tool");
     assert.equal(mcp.icon, "tool");

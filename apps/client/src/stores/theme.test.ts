@@ -299,23 +299,60 @@ test("built radius tokens lock the approved 4pt concentric scale and normalize l
 });
 
 test("semantic link, file, caution, and hover tokens have readable contrast, survive accent switches, and allow custom overrides", () => {
+  const fileCategoryPairs = [
+    ["file", "file-hover"],
+    ["file-pdf", "file-pdf-hover"],
+    ["file-code", "file-code-hover"],
+    ["file-doc", "file-doc-hover"],
+    ["file-config", "file-config-hover"],
+    ["file-data", "file-data-hover"],
+    ["file-media", "file-media-hover"],
+    ["file-shell", "file-shell-hover"],
+    ["file-folder", "file-folder-hover"],
+  ] as const;
   for (const scheme of ["light", "dark"] as const) {
     const vars = BUILT_THEME.cssVars[scheme];
     const selectedMenuBg = compositeOver(vars.foreground, 0.1, vars.popover);
+    // OutputLabel highlights both the title and its muted extension.
+    const paperAlpha = scheme === "light" ? 0.1 : 0.16;
+    for (const [base, title] of [
+      ...fileCategoryPairs,
+      ["file-generic", "file-generic"],
+      ["file-slide", "foreground"],
+    ] as const) {
+      const paper = compositeOver(vars[base], paperAlpha, vars.background);
+      assert.ok(contrast(vars[title], paper) >= 4.5, `${scheme} ${title} vs highlighted ${base} paper`);
+      assert.ok(contrast(vars["muted-foreground"], paper) >= 4.5, `${scheme} suffix vs highlighted ${base} paper`);
+    }
     assert.ok(contrast(vars.link, vars.background) >= 4.5, `${scheme} link vs background`);
     assert.ok(contrast(vars["link-hover"], vars.background) >= 4.5, `${scheme} link-hover vs background`);
-    for (const token of ["file-code", "file-doc", "file-folder", "file-config", "file-media"] as const) {
-      assert.ok(contrast(vars[token], vars.background) >= 4.5, `${scheme} ${token} vs background`);
-      assert.ok(contrast(vars[token], vars.secondary) >= 4.5, `${scheme} ${token} vs message bubble`);
+    for (const [baseKey, hoverKey] of fileCategoryPairs) {
+      const baseHex = vars[baseKey];
+      const hoverHex = vars[hoverKey];
+      assert.ok(contrast(baseHex, vars.background) >= 4.5, `${scheme} ${baseKey} vs background`);
+      assert.ok(contrast(baseHex, vars.secondary) >= 4.5, `${scheme} ${baseKey} vs message bubble`);
+      assert.ok(contrast(hoverHex, vars.background) >= 4.5, `${scheme} ${hoverKey} vs background`);
+      assert.ok(contrast(hoverHex, vars.secondary) >= 4.5, `${scheme} ${hoverKey} vs message bubble`);
+      assert.ok(
+        contrast(hoverHex, vars.background) > contrast(baseHex, vars.background),
+        `${scheme} ${hoverKey} enhances contrast vs background`,
+      );
+      assert.ok(
+        contrast(hoverHex, vars.secondary) > contrast(baseHex, vars.secondary),
+        `${scheme} ${hoverKey} enhances contrast vs secondary`,
+      );
+      if (scheme === "light") {
+        assert.ok(luminance(hoverHex) < luminance(baseHex), `light ${hoverKey} darkens ${baseKey}`);
+      } else {
+        assert.ok(luminance(hoverHex) > luminance(baseHex), `dark ${hoverKey} lightens ${baseKey}`);
+      }
+      assert.notEqual(hoverHex, vars.foreground, `${scheme} ${hoverKey} stays distinct from body text`);
+      assert.notEqual(hoverHex, baseHex, `${scheme} ${hoverKey} differs from ${baseKey}`);
     }
-    assert.ok(contrast(vars.file, vars.background) >= 4.5, `${scheme} file vs background`);
-    assert.ok(contrast(vars["file-hover"], vars.background) >= 4.5, `${scheme} file-hover vs background`);
     assert.ok(contrast(vars.caution, vars.background) >= 4.5, `${scheme} caution vs background`);
     assert.ok(contrast(vars.caution, vars.popover) >= 4.5, `${scheme} caution vs popover`);
     assert.ok(contrast(vars.caution, vars.accent) >= 4.5, `${scheme} caution vs accent (hover/expanded)`);
     assert.ok(contrast(vars.caution, selectedMenuBg) >= 4.5, `${scheme} caution vs selected menu row`);
-    assert.notEqual(vars["file-hover"], vars.foreground, `${scheme} file-hover stays distinct from body text`);
-    assert.notEqual(vars["file-hover"], vars.file, `${scheme} file-hover differs from default file color`);
     assert.notEqual(vars["link-hover"], vars.link, `${scheme} link-hover differs from default link color`);
     // Segmented-control numeric badges (`WorkbenchSubBar`: `bg-warning/20` and `bg-foreground/10` with `text-foreground`)
     // must remain AA readable on selected `control-active` and unselected `control-track` over `background` & `secondary`.
@@ -333,22 +370,22 @@ test("semantic link, file, caution, and hover tokens have readable contrast, sur
   }
   for (const a of ACCENTS) {
     const vars = accentVars(a.id);
-    for (const key of [
+    const preservedKeys = [
       "link",
       "link-hover",
-      "file",
-      "file-hover",
+      ...fileCategoryPairs.flat(),
       "caution",
       "control-track",
       "control-active",
       "scrim",
-    ] as const) {
+    ] as const;
+    for (const key of preservedKeys) {
       assert.equal(key in vars.light, false, `${a.id} light does not override ${key}`);
       assert.equal(key in vars.dark, false, `${a.id} dark does not override ${key}`);
     }
     const composed = composeTheme(a.id, {});
     if (composed) {
-      for (const key of ["link", "link-hover", "file", "file-hover", "caution", "destructive-hover"] as const) {
+      for (const key of ["link", "link-hover", ...fileCategoryPairs.flat(), "caution", "destructive-hover"] as const) {
         assert.equal(composed.cssVars.light?.[key], BUILT_THEME.cssVars.light[key]);
         assert.equal(composed.cssVars.dark?.[key], BUILT_THEME.cssVars.dark[key]);
       }
@@ -356,7 +393,7 @@ test("semantic link, file, caution, and hover tokens have readable contrast, sur
   }
   // Overriding base interactive colors without explicit hover keys derives color-mix hover variants automatically.
   const custom = parseCustomTheme(
-    '{"light":{"link":"#123456","file":"#234567","destructive":"#aa2222"},"dark":{"link":"#88ccff","file":"#66bbaa","file-hover":"#99eedd"}}',
+    '{"light":{"link":"#123456","file":"#234567","file-code":"#116655","file-pdf":"#992233","file-shell":"#445566","destructive":"#aa2222"},"dark":{"link":"#88ccff","file":"#66bbaa","file-hover":"#99eedd","file-code":"#55ddcc","file-data":"#77cc88","file-data-hover":"#aaeebb"}}',
   );
   assert.ok(custom.ok);
   const composed = composeTheme("teal", custom.theme);
@@ -364,11 +401,16 @@ test("semantic link, file, caution, and hover tokens have readable contrast, sur
   assert.equal(composed?.cssVars.light?.["link-hover"], "color-mix(in srgb, #123456 80%, #000000)");
   assert.equal(composed?.cssVars.light?.file, "#234567");
   assert.equal(composed?.cssVars.light?.["file-hover"], "color-mix(in srgb, #234567 80%, #000000)");
+  assert.equal(composed?.cssVars.light?.["file-code-hover"], "color-mix(in srgb, #116655 80%, #000000)");
+  assert.equal(composed?.cssVars.light?.["file-pdf-hover"], "color-mix(in srgb, #992233 80%, #000000)");
+  assert.equal(composed?.cssVars.light?.["file-shell-hover"], "color-mix(in srgb, #445566 80%, #000000)");
   assert.equal(composed?.cssVars.light?.["destructive-hover"], "color-mix(in srgb, #aa2222 80%, #000000)");
   assert.equal(composed?.cssVars.dark?.link, "#88ccff");
   assert.equal(composed?.cssVars.dark?.["link-hover"], "color-mix(in srgb, #88ccff 80%, #ffffff)");
   assert.equal(composed?.cssVars.dark?.file, "#66bbaa");
   assert.equal(composed?.cssVars.dark?.["file-hover"], "#99eedd");
+  assert.equal(composed?.cssVars.dark?.["file-code-hover"], "color-mix(in srgb, #55ddcc 80%, #ffffff)");
+  assert.equal(composed?.cssVars.dark?.["file-data-hover"], "#aaeebb");
   // Destructive hover derivation must follow the effective `destructive-foreground` contrast rather than assuming
   // dark mode always uses dark button text (and vice versa in light mode).
   const invertedDestructive = parseCustomTheme(

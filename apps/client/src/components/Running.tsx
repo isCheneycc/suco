@@ -13,6 +13,7 @@ import {
   computed,
   Easing,
   effect,
+  type JSX,
   lifecycle,
   reduceMotion,
   signal,
@@ -41,7 +42,8 @@ const accent = () => {
 };
 
 /** Whether the app window is open and active in the foreground. */
-const appForeground = () => windowOpen() && lifecycle() === "active";
+export const isAppForeground = () => windowOpen() && lifecycle() === "active";
+const appForeground = isAppForeground;
 
 const TAU = Math.PI * 2;
 const RING_STRETCH_EASING = Easing.bezier(0.42, 0, 0.58, 1);
@@ -142,6 +144,94 @@ const SHIMMER_BAND = 96;
 const SHIMMER_SPEED = 210;
 const SHIMMER_PAUSE = 800;
 const SHIMMER_RETIME_DELTA = 48;
+const SHIMMER_CONTINUOUS_SWEEP_MS = 1600;
+const SHIMMER_MASK = "linear-gradient(90deg, transparent, #000 50%, transparent)";
+
+const shimmerPhase = new AnimatedValue(0);
+let shimmerUsers = 0;
+let shimmerLoop: { start(): Promise<unknown>; stop(): void } | null = null;
+
+function useShimmerPhase(active: () => boolean) {
+  const visible = contentVisible();
+  // Converge playback conditions into a boolean `computed` so high-frequency row updates
+  // (e.g. 16ms `messageRows.patch`) never re-run the loop effect or reset phase while still active.
+  const playing = computed(() => active() && visible() && appForeground() && !reduceMotion());
+  effect(() => {
+    if (!playing()) return;
+    shimmerUsers++;
+    if (shimmerLoop === null) {
+      shimmerPhase.set(0);
+      shimmerLoop = Animated.loop(
+        Animated.sequence([
+          Animated.timing(shimmerPhase, {
+            toValue: 1,
+            duration: SHIMMER_CONTINUOUS_SWEEP_MS,
+            easing: "linear",
+            frameRate: 30,
+          }),
+          Animated.delay(SHIMMER_PAUSE),
+        ]),
+        { resetBeforeIteration: true },
+      );
+      void shimmerLoop.start();
+    }
+    cleanup(() => {
+      shimmerUsers--;
+      if (shimmerUsers === 0 && shimmerLoop !== null) {
+        shimmerLoop.stop();
+        shimmerLoop = null;
+      }
+    });
+  });
+  return playing;
+}
+
+/**
+ * Single-line continuous shimmer surface reusing the exact mask geometry of `ShimmerText`, driven by a shared
+ * continuous phase that never resets when the rendered text or laid-out width changes.
+ */
+export function ContinuousShimmer(props: {
+  active: boolean;
+  baseClass: string;
+  lightClass: string;
+  render: (textClass: () => string) => JSX.Element;
+}) {
+  const width = signal(0);
+  const height = signal(0);
+  const playing = useShimmerPhase(() => props.active);
+  const showLit = computed(() => playing() && width() > 0);
+  const bandX = computed(() => shimmerPhase.mul(width() + SHIMMER_BAND).sub(SHIMMER_BAND));
+  const counterX = computed(() => bandX().mul(-1));
+  return (
+    <View
+      class="min-w-0 shrink overflow-hidden"
+      onLayout={({ bounds }) => {
+        width.set(bounds.size.width);
+        height.set(bounds.size.height);
+      }}
+    >
+      <View class="min-w-0 shrink flex-row items-center">{props.render(() => props.baseClass)}</View>
+      <If when={showLit()}>
+        <View
+          class="absolute bottom-0 left-0 top-0 overflow-hidden"
+          style={{
+            pointerEvents: "none",
+            width: SHIMMER_BAND,
+            transform: [{ translateX: bandX() }],
+            maskImage: SHIMMER_MASK,
+          }}
+        >
+          <View
+            class="flex-row items-center"
+            style={{ width: width(), height: height(), transform: [{ translateX: counterX() }] }}
+          >
+            {props.render(() => props.lightClass)}
+          </View>
+        </View>
+      </If>
+    </View>
+  );
+}
 
 /**
  * One line of text with a light sweeping across it, left to right, again and again: the text in `class`, the light
@@ -199,7 +289,7 @@ export function ShimmerText(props: { text: string; class: string; lightClass: st
             pointerEvents: "none",
             width: SHIMMER_BAND,
             transform: [{ translateX: bandX() }],
-            maskImage: "linear-gradient(90deg, transparent, #000 50%, transparent)",
+            maskImage: SHIMMER_MASK,
           }}
         >
           {/* Held still under the moving band: the lit copy lines up with the text. */}

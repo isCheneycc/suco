@@ -9,6 +9,7 @@ import {
 } from "@suco/protocol";
 import {
   buildUiSubmittedActionRef,
+  collectSubmittedUiActionIdsForBlock,
   collectSubmittedUiActionsFromItems,
   collectSubmittedUiActionsFromQueue,
   isThreadWritableForUiAction,
@@ -18,14 +19,8 @@ import {
   restoreQueueBatchesWithConflictIsolation,
   uiSubmittedActionKey,
   validateUiActionMessageText,
+  withdrawQueueEntries,
 } from "./uiActions.ts";
-import {
-  compileUiBlockCached,
-  createUiBlockStateStore,
-  evaluateUiRenderSnapshot,
-  formatUiButtonSubmitMessageStrict,
-  uiBlockStateKey,
-} from "./uiBlockRuntime.ts";
 
 function userItem(id: string, ordinal: number, uiAction?: UiSubmittedActionRef): Item {
   return {
@@ -194,35 +189,35 @@ describe("uiActions guards", () => {
     assert.deepEqual(
       buildUiSubmittedActionRef({
         itemId: "item-1",
-        source: "fence",
+        source: "openuiFence",
         blockIndex: 0,
         actionId: "apply_plan.v1-ok",
       }),
       {
         sourceItemId: "item-1",
-        source: "fence",
+        source: "openuiFence",
         blockIndex: 0,
         actionId: "apply_plan.v1-ok",
       },
     );
 
-    // Upper boundary checks: fence allows 0..3, block allows 0..7.
+    for (const source of ["fence", "block"] as const) {
+      assert.equal(buildUiSubmittedActionRef({ itemId: "item-1", source, blockIndex: 0, actionId: "a" }), null);
+    }
     assert.notEqual(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 3, actionId: "a" }),
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 3, actionId: "a" }),
       null,
     );
-    assert.equal(buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 4, actionId: "a" }), null);
-    assert.notEqual(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "block", blockIndex: 7, actionId: "a" }),
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 4, actionId: "a" }),
       null,
     );
-    assert.equal(buildUiSubmittedActionRef({ itemId: "item-1", source: "block", blockIndex: 8, actionId: "a" }), null);
 
     // SF-4 & read-only protections: streaming or recordedOnly always return null.
     assert.equal(
       buildUiSubmittedActionRef({
         itemId: "item-1",
-        source: "fence",
+        source: "openuiFence",
         blockIndex: 0,
         actionId: "confirm",
         streaming: true,
@@ -232,7 +227,7 @@ describe("uiActions guards", () => {
     assert.equal(
       buildUiSubmittedActionRef({
         itemId: "item-1",
-        source: "fence",
+        source: "openuiFence",
         blockIndex: 0,
         actionId: "confirm",
         recordedOnly: true,
@@ -244,7 +239,7 @@ describe("uiActions guards", () => {
     assert.equal(FORBIDDEN_UI_ACTION_IDS.size, 13);
     for (const forbidden of FORBIDDEN_UI_ACTION_IDS) {
       assert.equal(
-        buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: forbidden }),
+        buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: forbidden }),
         null,
         `expected reserved actionId "${forbidden}" to be rejected`,
       );
@@ -252,113 +247,99 @@ describe("uiActions guards", () => {
 
     // Invalid itemId / blockIndex / actionId cases.
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: undefined, source: "fence", blockIndex: 0, actionId: "ok" }),
-      null,
-    );
-    assert.equal(buildUiSubmittedActionRef({ itemId: "   ", source: "fence", blockIndex: 0, actionId: "ok" }), null);
-    assert.equal(
-      buildUiSubmittedActionRef({ itemId: "bad\0id", source: "fence", blockIndex: 0, actionId: "ok" }),
+      buildUiSubmittedActionRef({ itemId: undefined, source: "openuiFence", blockIndex: 0, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "x".repeat(129), source: "fence", blockIndex: 0, actionId: "ok" }),
+      buildUiSubmittedActionRef({ itemId: "   ", source: "openuiFence", blockIndex: 0, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: -1, actionId: "ok" }),
+      buildUiSubmittedActionRef({ itemId: "bad\0id", source: "openuiFence", blockIndex: 0, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 1.5, actionId: "ok" }),
+      buildUiSubmittedActionRef({ itemId: "x".repeat(129), source: "openuiFence", blockIndex: 0, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: Number.NaN, actionId: "ok" }),
-      null,
-    );
-    assert.equal(buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: "" }), null);
-    assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: "_leading" }),
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: -1, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: "bad space" }),
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 1.5, actionId: "ok" }),
       null,
     );
     assert.equal(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: "a".repeat(65) }),
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: Number.NaN, actionId: "ok" }),
+      null,
+    );
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: "" }),
+      null,
+    );
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: "_leading" }),
+      null,
+    );
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: "bad space" }),
+      null,
+    );
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: "a".repeat(65) }),
       null,
     );
     assert.notEqual(
-      buildUiSubmittedActionRef({ itemId: "item-1", source: "fence", blockIndex: 0, actionId: "a".repeat(64) }),
+      buildUiSubmittedActionRef({ itemId: "item-1", source: "openuiFence", blockIndex: 0, actionId: "a".repeat(64) }),
       null,
     );
   });
+});
 
-  test("Stage 3b (M3 + S1): strict submit formatting rejects blank templates and streaming owner=undefined stays local with null stateKey", () => {
-    const compiled = compileUiBlockCached(
-      JSON.stringify({
-        version: 1,
-        initialState: { note: "", cmd: "/goal clear", choice: "A" },
-        root: {
-          type: "stack",
-          children: [
-            {
-              type: "button",
-              label: "Blank",
-              action: { kind: "submit", actionId: "blank_act", message: "{{note}}", payloadKeys: ["choice"] },
-            },
-            {
-              type: "button",
-              label: "Slash",
-              action: { kind: "submit", actionId: "slash_act", message: "{{cmd}}" },
-            },
-            {
-              type: "button",
-              label: "Valid",
-              action: { kind: "submit", actionId: "valid_act", message: "采用 /src/{{choice}}.ts 方案" },
-            },
-          ],
-        },
-      }),
-    );
-    assert.equal(compiled.ok, true);
-    if (!compiled.ok) return;
-    assert.equal(compiled.doc.root.type, "stack");
-    if (compiled.doc.root.type !== "stack") return;
-    const [bBlank, bSlash, bValid] = compiled.doc.root.children;
-    assert.equal(bBlank?.type, "button");
-    assert.equal(bSlash?.type, "button");
-    assert.equal(bValid?.type, "button");
-    if (bBlank?.type !== "button" || bSlash?.type !== "button" || bValid?.type !== "button") return;
-    if (bBlank.action.kind !== "submit" || bSlash.action.kind !== "submit" || bValid.action.kind !== "submit") {
-      return;
-    }
+test("withdrawal keeps acknowledged entries for undo and unconfirmed legacy text for recovery", async () => {
+  const legacy = { sourceItemId: "a", source: "fence", blockIndex: 0, actionId: "send" } as const;
+  const plain = queueEntry("plain", 1);
+  const confirmed = queueEntry("confirmed", 2, legacy);
+  const lost = { ...queueEntry("lost", 3, { ...legacy, source: "block" }), text: "  未确认的正文  " };
+  const untouched = queueEntry("untouched", 4, legacy);
+  const result = await withdrawQueueEntries(
+    [plain, confirmed, lost, untouched],
+    () => true,
+    async (entry, requireReceipt) => {
+      assert.notEqual(entry, untouched);
+      assert.equal(requireReceipt, entry !== plain);
+      if (entry === lost) return "unknown";
+      return "done";
+    },
+  );
+  assert.deepEqual(result, { removed: [plain, confirmed], uncertainTexts: [lost.text] });
+});
 
-    const snap = evaluateUiRenderSnapshot(compiled.doc, compiled.doc.initialState);
-    assert.equal(formatUiButtonSubmitMessageStrict(bBlank.action, snap, compiled.doc.initialState), "");
-    assert.equal(
-      validateUiActionMessageText(formatUiButtonSubmitMessageStrict(bBlank.action, snap, compiled.doc.initialState)),
-      "empty",
+test("withdrawal skips only entry-level rejections and stops on permission or transport failure", async () => {
+  const legacy = { sourceItemId: "a", source: "fence", blockIndex: 0, actionId: "send" } as const;
+  for (const refused of [null, "permission_mode_changed", "thread_archived"]) {
+    const entries = [
+      queueEntry("message_not_found", 1),
+      queueEntry("message_steering", 2, legacy),
+      queueEntry("message_locked", 3),
+      queueEntry("confirmed", 4, legacy),
+      queueEntry("blocked", 5, refused === null ? undefined : legacy),
+      queueEntry("untouched", 6),
+    ];
+    const calls: string[] = [];
+    const result = await withdrawQueueEntries(
+      entries,
+      () => true,
+      async (entry) => {
+        calls.push(entry.id);
+        if (entry.id === "confirmed") return "done";
+        return { refused: entry.id === "blocked" ? refused : entry.id };
+      },
     );
-    assert.equal(
-      validateUiActionMessageText(formatUiButtonSubmitMessageStrict(bSlash.action, snap, compiled.doc.initialState)),
-      "slash_command",
-    );
-    const validMsg = formatUiButtonSubmitMessageStrict(bValid.action, snap, compiled.doc.initialState);
-    assert.equal(validMsg, "采用 /src/A.ts 方案");
-    assert.equal(validateUiActionMessageText(validMsg), "ok");
-
-    // S1 (SF-4 closure): streaming fences pass owner=undefined -> stateKey=null, never polluting shared state store.
-    const streamingKey = uiBlockStateKey("t1", undefined, "fence", 0);
-    assert.equal(streamingKey, null);
-    const store = createUiBlockStateStore(8);
-    store.set(streamingKey, { choice: "B" }, new Set(["choice"]));
-    assert.equal(store.size(), 0);
-    const formalKey = uiBlockStateKey("t1", "item-final", "fence", 0);
-    assert.ok(formalKey !== null);
-    assert.deepEqual(store.load(formalKey, compiled.doc), compiled.doc.initialState);
-  });
+    assert.deepEqual(calls, ["message_not_found", "message_steering", "message_locked", "confirmed", "blocked"]);
+    assert.deepEqual(result, { removed: [entries[3]], uncertainTexts: [] });
+  }
 });
 
 describe("restoreQueueBatchesWithConflictIsolation (S4)", () => {
@@ -385,7 +366,12 @@ describe("restoreQueueBatchesWithConflictIsolation (S4)", () => {
       },
       getConflictReason: (err) => (err as { reason?: string }).reason ?? null,
     });
-    assert.deepEqual(result, { status: "completed", restoredCount: 1, skippedConflictCount: 1 });
+    assert.deepEqual(result, {
+      status: "completed",
+      restoredCount: 1,
+      skippedConflictCount: 1,
+      recoverableLegacyTexts: [],
+    });
     assert.deepEqual(dispatched, [
       { ids: ["c1"], atEnd: true },
       { ids: ["ok1"], atEnd: true },
@@ -406,7 +392,12 @@ describe("restoreQueueBatchesWithConflictIsolation (S4)", () => {
       },
       getConflictReason: (err) => (err as { reason?: string }).reason ?? null,
     });
-    assert.deepEqual(result, { status: "completed", restoredCount: 2, skippedConflictCount: 1 });
+    assert.deepEqual(result, {
+      status: "completed",
+      restoredCount: 2,
+      skippedConflictCount: 1,
+      recoverableLegacyTexts: [],
+    });
     assert.deepEqual(dispatched, [
       { ids: ["p1", "conflict", "p2"], atEnd: false },
       { ids: ["p1"], atEnd: true },
@@ -415,10 +406,40 @@ describe("restoreQueueBatchesWithConflictIsolation (S4)", () => {
     ]);
   });
 
+  test("retains only rejected legacy text in queue order across split and single restores", async () => {
+    const legacy = { sourceItemId: "a1", source: "fence", blockIndex: 0, actionId: "send" } as const;
+    const first = { ...restoreEntry("first", 1, legacy), text: "  原文\n第二行  " };
+    const other = restoreEntry("open", 2, { ...legacy, source: "openuiFence" });
+    const last = restoreEntry("last", 4, { ...legacy, source: "block" });
+    const result = await restoreQueueBatchesWithConflictIsolation({
+      batches: [[first, other, restoreEntry("ok", 3, legacy)], [last]],
+      atEnd: true,
+      isCurrent: () => true,
+      dispatchBatch: async (entries) => {
+        if (entries.some((e) => e.messageId !== "ok")) {
+          throw new Error(entries[0] === last ? "ui_action_already_submitted" : "ui_action_invalid");
+        }
+      },
+      getConflictReason: (error) => (error instanceof Error ? error.message : null),
+    });
+    assert.deepEqual(result, {
+      status: "completed",
+      restoredCount: 1,
+      skippedConflictCount: 3,
+      recoverableLegacyTexts: [first.text, last.text],
+    });
+  });
+
   test("stops on non-conflict network errors during split fallback and returns exact un-restored non-conflict remainingIds", async () => {
     const networkErr = new Error("connection lost");
+    const legacy = restoreEntry("conflict", 2, {
+      sourceItemId: "a",
+      source: "block",
+      blockIndex: 1,
+      actionId: "apply",
+    });
     const result = await restoreQueueBatchesWithConflictIsolation({
-      batches: [[restoreEntry("p1", 1), restoreEntry("conflict", 2), restoreEntry("p2", 3)], [restoreEntry("p3", 4)]],
+      batches: [[restoreEntry("p1", 1), legacy, restoreEntry("p2", 3)], [restoreEntry("p3", 4)]],
       atEnd: false,
       isCurrent: () => true,
       dispatchBatch: async (entries) => {
@@ -437,14 +458,106 @@ describe("restoreQueueBatchesWithConflictIsolation (S4)", () => {
       remainingIds: ["p2", "p3"],
       restoredCount: 1,
       skippedConflictCount: 1,
+      recoverableLegacyTexts: [legacy.text],
       retryAtEnd: true,
     });
+  });
+
+  test("a missing ordinary link cannot mask an expired legacy action or block a valid sibling", async () => {
+    const legacy = restoreEntry("expired", 1, { sourceItemId: "a", source: "fence", blockIndex: 0, actionId: "go" });
+    const bad = { ...restoreEntry("missing", 2), sessionIds: ["gone"] };
+    const ok = restoreEntry("ok", 3);
+    const restored: string[] = [];
+    const missing = new Error("session_unavailable");
+    const result = await restoreQueueBatchesWithConflictIsolation({
+      batches: [[legacy, bad, ok]],
+      atEnd: false,
+      isCurrent: () => true,
+      dispatchBatch: async (entries) => {
+        if (entries.includes(bad)) throw missing;
+        if (entries.includes(legacy)) throw new Error("ui_action_invalid");
+        restored.push(...entries.map((e) => e.messageId));
+      },
+      getConflictReason: (e) => (e instanceof Error ? e.message : null),
+    });
+    assert.deepEqual(restored, ["ok"]);
+    assert.deepEqual(result, {
+      status: "failed",
+      error: missing,
+      remainingIds: ["missing"],
+      restoredCount: 1,
+      skippedConflictCount: 1,
+      recoverableLegacyTexts: [legacy.text],
+      retryAtEnd: true,
+    });
+  });
+
+  test("a failed attachment and a lost connection preserve legacy text in order and retry only unresolved entries", async () => {
+    const legacy = { sourceItemId: "a", source: "block", blockIndex: 0, actionId: "go" } as const;
+    const file = restoreEntry("file", 1, legacy);
+    const ok = restoreEntry("ok", 2);
+    const interrupted = restoreEntry("interrupted", 3);
+    const tail = restoreEntry("tail", 4, { ...legacy, actionId: "later" });
+    const lost = new Error("connection_lost");
+    const restored: string[] = [];
+    const all = [file, ok, interrupted, tail];
+    const dispatch = async (entries: readonly QueueRestoreEntry[]) => {
+      restored.push(...entries.map((e) => e.messageId));
+    };
+    const policy = {
+      isCurrent: () => true,
+      getConflictReason: (e: unknown) => (e instanceof Error ? e.message : null),
+    };
+    const result = await restoreQueueBatchesWithConflictIsolation({
+      ...policy,
+      batches: [all.slice(0, 3), [tail]],
+      atEnd: true,
+      dispatchBatch: async (entries) => {
+        if (entries.includes(file)) throw new Error("resource_invalid");
+        if (entries.includes(interrupted)) throw lost;
+        await dispatch(entries);
+      },
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, lost);
+    assert.deepEqual(restored, ["ok"]);
+    assert.deepEqual(result.remainingIds, ["file", "interrupted", "tail"]);
+    assert.deepEqual(result.recoverableLegacyTexts, [file.text, tail.text]);
+    const retry = await restoreQueueBatchesWithConflictIsolation({
+      ...policy,
+      batches: [all.filter((e) => result.remainingIds.includes(e.messageId))],
+      atEnd: result.retryAtEnd,
+      dispatchBatch: dispatch,
+    });
+    assert.equal(retry.status, "completed");
+    assert.deepEqual(restored, ["ok", "file", "interrupted", "tail"]);
+    assert.deepEqual(retry.recoverableLegacyTexts, []);
+  });
+
+  test("a global permission rejection retains the whole batch without isolating or retrying", async () => {
+    const legacy = restoreEntry("legacy", 1, { sourceItemId: "a", source: "block", blockIndex: 0, actionId: "go" });
+    let attempts = 0;
+    const result = await restoreQueueBatchesWithConflictIsolation({
+      batches: [[legacy, restoreEntry("ok", 2)]],
+      atEnd: false,
+      isCurrent: () => true,
+      dispatchBatch: async () => {
+        attempts++;
+        throw new Error("forbidden");
+      },
+      getConflictReason: () => null,
+    });
+    assert.equal(attempts, 1);
+    assert.equal(result.status, "failed");
+    assert.deepEqual(result.remainingIds, ["legacy", "ok"]);
+    assert.deepEqual(result.recoverableLegacyTexts, [legacy.text]);
+    assert.equal(result.retryAtEnd, false);
   });
 
   test("aborts cleanly without failing when isCurrent flips false mid-restore", async () => {
     let alive = true;
     const result = await restoreQueueBatchesWithConflictIsolation({
-      batches: [[restoreEntry("p1", 1)], [restoreEntry("p2", 2)]],
+      batches: [[restoreEntry("p1", 1)]],
       atEnd: true,
       isCurrent: () => alive,
       dispatchBatch: async () => {
@@ -503,5 +616,59 @@ describe("PendingUiActionTracker", () => {
     assert.equal(tracker.clear(), false);
     assert.equal(tracker.size, 0);
     assert.equal(tracker.has("t2", "k1"), false);
+  });
+
+  test("openuiFence refs build within 0..3 bounds and collect submitted/pending actionIds per block", () => {
+    const ref0 = buildUiSubmittedActionRef({
+      itemId: "a1",
+      source: "openuiFence",
+      blockIndex: 0,
+      actionId: "confirm_shift",
+    });
+    assert.deepEqual(ref0, {
+      sourceItemId: "a1",
+      source: "openuiFence",
+      blockIndex: 0,
+      actionId: "confirm_shift",
+    });
+    assert.equal(
+      buildUiSubmittedActionRef({ itemId: "a1", source: "openuiFence", blockIndex: 4, actionId: "confirm_shift" }),
+      null,
+    );
+
+    const items = new Map<string, Item>([
+      ["u1", userItem("u1", 1, ref0!)],
+      [
+        "u2",
+        userItem("u2", 2, {
+          sourceItemId: "a1",
+          source: "fence",
+          blockIndex: 0,
+          actionId: "v1_btn",
+        }),
+      ],
+    ]);
+    const queue: QueueEntry[] = [
+      queueEntry("q1", 1, {
+        sourceItemId: "a1",
+        source: "openuiFence",
+        blockIndex: 0,
+        actionId: "rebalance_shift",
+      }),
+    ];
+    assert.deepEqual(collectSubmittedUiActionIdsForBlock(items, queue, "a1", "openuiFence", 0), [
+      "confirm_shift",
+      "rebalance_shift",
+    ]);
+    assert.deepEqual(collectSubmittedUiActionIdsForBlock(items, queue, "a1", "fence", 0), ["v1_btn"]);
+
+    const tracker = new PendingUiActionTracker();
+    tracker.begin("t1", uiSubmittedActionKey(ref0!));
+    tracker.begin(
+      "t1",
+      uiSubmittedActionKey({ sourceItemId: "a1", source: "openuiFence", blockIndex: 1, actionId: "other_block" }),
+    );
+    assert.deepEqual(tracker.listIdsForBlock("t1", "a1", "openuiFence", 0), ["confirm_shift"]);
+    assert.deepEqual(tracker.listIdsForBlock("t1", "a1", "openuiFence", 1), ["other_block"]);
   });
 });

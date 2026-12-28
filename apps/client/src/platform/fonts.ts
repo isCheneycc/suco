@@ -29,6 +29,7 @@ import {
   type UiSize,
   uiListMarkerClass,
   uiTextClass,
+  uiTextMetrics as computeUiTextMetrics,
   uiWeight,
 } from "../stores/typography.ts";
 import { customTheme, fontSmoothingClass, typography } from "../stores/ui.ts";
@@ -69,6 +70,10 @@ export function bulletFont(): string {
 
 export function uiText(size: UiSize, weight = 400, leading?: number): string {
   return uiTextClass(uiStyle(), size, weight, leading);
+}
+
+export function uiTextMetrics(size: number, weight: number, leading: number) {
+  return computeUiTextMetrics(uiStyle(), size, weight, leading);
 }
 
 /** List markers inside UI-scaled Markdown (`UpdateDialog`, reasoning blocks). */

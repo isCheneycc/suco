@@ -3,7 +3,7 @@ import type { Thread } from "@suco/protocol/client";
 import { OverviewPanel } from "../features/overview/OverviewPanel.tsx";
 import { SessionTools } from "../features/session/SessionView.tsx";
 
-/** With no tabs, the docked overview owns the right-aligned tools. */
+/** The docked overview owns the right-aligned tools. */
 export function RightPanel(props: { thread: Thread }) {
   return (
     <View class="flex-1 bg-background">

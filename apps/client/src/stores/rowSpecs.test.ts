@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import type { ContentBlockEnvelope, PrecompiledUiEntry } from "@suco/protocol/client";
-import { precompileAssistantUiBlocks } from "@suco/shared";
+import type { ContentBlockEnvelope, OpenUiSearchEntry } from "@suco/protocol/client";
+import {
+  countNativeUiCandidateFences,
+  fingerprintOpenUiFenceBody,
+  isCandidateFenceWithinSharedBudget,
+} from "@suco/shared";
 import type { ConversationRow } from "./conversation.ts";
 import { countDocumentCustomBlocks, type MarkdownDocument } from "./fileLinks.ts";
 import {
   CODE_FOLD_LINES,
-  countUiFences,
   createStreamingFenceIndexTracker,
-  isNativeFenceBudgetEligible,
   isTrailingUnclosedFence,
   matchesFenceOccurrence,
   projectStreamingMarkdown,
@@ -19,7 +21,7 @@ import {
   rowOrdinal,
   rowPrefetchMarkdown,
   rowSearchableText,
-  streamingFenceState,
+  markdownFenceState,
 } from "./rowSpecs.ts";
 
 const MODEL_A = { provider: "codex" as const, model: "gpt-6", effort: null, speed: null, ultracode: false };
@@ -56,12 +58,7 @@ function makeTurn(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function assistantRow(
-  id: string,
-  text: string,
-  blocks?: readonly ContentBlockEnvelope[],
-  precompiledUi?: readonly PrecompiledUiEntry[],
-): ConversationRow {
+function assistantRow(id: string, text: string, blocks?: readonly ContentBlockEnvelope[]): ConversationRow {
   return {
     kind: "item",
     key: id,
@@ -75,7 +72,6 @@ function assistantRow(
       kind: "assistant_message",
       text,
       ...(blocks ? { blocks: [...blocks] } : {}),
-      ...(precompiledUi ? { precompiledUi: [...precompiledUi] } : {}),
       createdAt: 2,
       updatedAt: 2,
     },
@@ -155,9 +151,9 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(rowIsEmpty(fullHandoffSwitch), false);
   });
 
-  test("M2 + M13: delegates to projectAssistantSearchText across fenced suco-ui and structured item.blocks with shared 4-block budget", () => {
+  test("M2 + M13: delegates to projectAssistantSearchText across legacy suco-ui fences and structured item.blocks with shared 4-block budget", () => {
     const text = [makeUiBlockFence(1), makeUiBlockFence(2), makeUiBlockFence(3)].join("\n\n");
-    assert.equal(countUiFences(text), 3);
+    assert.equal(countNativeUiCandidateFences(text), 3);
 
     const blocks: ContentBlockEnvelope[] = [
       {
@@ -165,17 +161,23 @@ describe("ROW_SPECS exhaustive descriptors", () => {
         version: 1,
         payload: {
           version: 1,
-          root: { type: "metric", label: "FourthNativeMetric", value: "99%" },
+          root: {
+            type: "flowchart",
+            nodes: [{ id: "n4", label: "FourthStaticFlowNode" }],
+          },
         },
         fallbackText: "Block4Fallback",
       },
-      // 5th native block exceeds the shared 4-block budget -> must degrade to fallbackText only.
+      // 5th native block exceeds the shared 4-block budget -> static flowchart must degrade to fallbackText only.
       {
         type: "suco.ui",
         version: 1,
         payload: {
           version: 1,
-          root: { type: "metric", label: "FifthOverBudgetMetric", value: "100%" },
+          root: {
+            type: "flowchart",
+            nodes: [{ id: "n5", label: "FifthOverBudgetFlowNode" }],
+          },
         },
         fallbackText: "Block5FallbackOnly",
       },
@@ -190,10 +192,14 @@ describe("ROW_SPECS exhaustive descriptors", () => {
 
     const row = assistantRow("a-mixed", text, blocks);
     const searchable = rowSearchableText(row);
-    assert.ok(searchable.includes("FenceCard-1"));
-    assert.ok(searchable.includes("FenceBody-3"));
-    assert.ok(searchable.includes("FourthNativeMetric"));
-    assert.equal(searchable.includes("FifthOverBudgetMetric"), false);
+    // Legacy dynamic fences project read-only fallbackText, not retired card internals.
+    assert.ok(searchable.includes("FenceFallback-1"));
+    assert.ok(searchable.includes("FenceFallback-3"));
+    assert.equal(searchable.includes("FenceBody-3"), false);
+    // 4th block within budget is a compliant static root flowchart -> projects node text.
+    assert.ok(searchable.includes("FourthStaticFlowNode"));
+    // 5th block exceeds shared 4-block budget -> projects fallbackText only.
+    assert.equal(searchable.includes("FifthOverBudgetFlowNode"), false);
     assert.ok(searchable.includes("Block5FallbackOnly"));
     assert.ok(searchable.includes("FutureVendorFallback"));
     assert.equal(searchable.includes("should-not-search"), false);
@@ -249,13 +255,13 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     for (let cut = opener.length; cut <= open.length; cut++) {
       const current = projectStreamingMarkdown(open.slice(0, cut));
       assert.equal(current.text, open.slice(0, Math.min(cut, opener.length + 2)), `cut=${cut}`);
-      assert.equal(streamingFenceState(current, slot), "open");
-      assert.equal(streamingFenceState(current, { language: "mermaid", occurrenceIndex: 0, code: "A-->B" }), "closed");
+      assert.equal(markdownFenceState(current, slot), "open");
+      assert.equal(markdownFenceState(current, { language: "mermaid", occurrenceIndex: 0, code: "A-->B" }), "closed");
     }
     const closed = projectStreamingMarkdown(open + "~");
     assert.equal(closed.text, open + "~");
-    assert.equal(streamingFenceState(closed, slot), "stale");
-    assert.equal(streamingFenceState(closed, { ...slot, code: '{"root":{"type":"text","content":"x"}\n}' }), "closed");
+    assert.equal(markdownFenceState(closed, slot), "stale");
+    assert.equal(markdownFenceState(closed, { ...slot, code: '{"root":{"type":"text","content":"x"}\n}' }), "closed");
   });
 
   test("M4: isTrailingUnclosedFence handles 0/1/2 partial closing backticks and disambiguates duplicate blocks by occurrenceIndex", () => {
@@ -292,10 +298,11 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     // Unmatched payload must return -1 (NEVER 0!) so it cannot bypass the 4-block native budget.
     const unmatched = tracker.claim(src, "suco-ui", '{"version":1,"root":{"type":"text","content":"UNMATCHED"}}');
     assert.equal(unmatched.index, -1);
-    assert.equal(isNativeFenceBudgetEligible(-1), false);
-    assert.equal(isNativeFenceBudgetEligible(0), true);
-    assert.equal(isNativeFenceBudgetEligible(3), true);
-    assert.equal(isNativeFenceBudgetEligible(4), false);
+    assert.equal(isCandidateFenceWithinSharedBudget(src, "suco-ui", unmatched.index, true), false);
+    assert.equal(isCandidateFenceWithinSharedBudget(src, "suco-ui", 0, true), true);
+    const five = Array.from({ length: 5 }, (_, index) => makeUiBlockFence(index)).join("\n\n");
+    assert.equal(isCandidateFenceWithinSharedBudget(five, "suco-ui", 3), true);
+    assert.equal(isCandidateFenceWithinSharedBudget(five, "suco-ui", 4), false);
 
     c0.release();
     c1.release();
@@ -333,17 +340,24 @@ describe("ROW_SPECS exhaustive descriptors", () => {
       "````",
     ].join("\n");
 
-    const fourRealFences = [makeUiBlockFence(1), makeUiBlockFence(2), makeUiBlockFence(3), makeUiBlockFence(4)].join(
-      "\n\n",
-    );
+    const fourRealFences = [
+      makeUiBlockFence(1),
+      makeUiBlockFence(2),
+      makeUiBlockFence(3),
+      `\`\`\`suco-ui\n${JSON.stringify({
+        version: 1,
+        fallbackText: "Flow4Fallback",
+        root: { type: "flowchart", nodes: [{ id: "n4", label: "FlowNode-4" }] },
+      })}\n\`\`\``,
+    ].join("\n\n");
     const row = assistantRow("a-4tick", `${exampleFence}\n\n${fourRealFences}`);
 
     // Folded by default: inner ```suco-ui past line 50 is NOT searchable, and all 4 real fences keep their full budget!
     const collapsed = rowSearchableText(row, { isCodeBlockOpen: () => false });
     assert.equal(collapsed.includes("ExampleCardAfterFold"), false);
     assert.equal(collapsed.includes("HiddenAfterFoldFallback"), false);
-    assert.ok(collapsed.includes("FenceCard-1"));
-    assert.ok(collapsed.includes("FenceCard-4"), "4-backtick markdown example must not steal native block budget");
+    assert.ok(collapsed.includes("FenceFallback-1"));
+    assert.ok(collapsed.includes("FlowNode-4"), "4-backtick markdown example must not steal native block budget");
 
     // Short 4-backtick example stays literal code text (never compiled as UI block or stealing budget).
     const shortExample = [
@@ -359,9 +373,9 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     ].join("\n");
     const shortRow = assistantRow("a-4tick-short", `${shortExample}\n\n${fourRealFences}`);
     const shortText = rowSearchableText(shortRow);
-    // Literal JSON keys remain present (proving it stayed code text, not compiled into searchText-only extraction).
+    // Literal JSON keys remain present (proving it stayed code text, not projected as a UI block).
     assert.ok(shortText.includes('"fallbackText":"ShortExampleFallback"'));
-    assert.ok(shortText.includes("FenceCard-4"), "all 4 real blocks still compile natively");
+    assert.ok(shortText.includes("FlowNode-4"), "all 4 real blocks keep their native budget");
   });
 
   test("R3-M2: streaming tracker never double-claims the same budget slot for duplicate or entity-escaped fences", () => {
@@ -381,7 +395,7 @@ describe("ROW_SPECS exhaustive descriptors", () => {
       claims.map((c) => c.index),
       [0, -1, -1, -1, -1, -1],
     );
-    assert.equal(claims.filter((c) => isNativeFenceBudgetEligible(c.index)).length, 1);
+    assert.equal(claims.filter((c) => isCandidateFenceWithinSharedBudget(source, "suco-ui", c.index, true)).length, 1);
 
     // Releasing the first claim allows a subsequent replacement mount to cleanly reclaim slot 0.
     claims[0]!.release();
@@ -480,7 +494,11 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     const frame2 = `${frame1}\n\`\`\`\n\n\`\`\`suco&#45;ui\n${b3}\n\`\`\``;
     const c5Spoof = tracker1.claim(frame2, "suco-ui", b3);
     assert.equal(c5Spoof.index, -1, "entity-escaped 5th fence must NOT steal slot 3 when fence 3 body did not change");
-    assert.equal([c0, c1, c2, c3, c5Spoof].filter((c) => isNativeFenceBudgetEligible(c.index)).length, 4);
+    assert.equal(
+      [c0, c1, c2, c3, c5Spoof].filter((c) => isCandidateFenceWithinSharedBudget(frame2, "suco-ui", c.index, true))
+        .length,
+      4,
+    );
     c0.release();
     c1.release();
     c2.release();
@@ -560,7 +578,7 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(spoofRevokedEvents, 1);
 
     const activeEligible = [c0, c1, c2, c3Spoof, c4Pending, c3Real].filter(
-      (c) => c.isActive() && isNativeFenceBudgetEligible(c.index),
+      (c) => c.isActive() && isCandidateFenceWithinSharedBudget(frame2, "suco-ui", c.index, true),
     );
     assert.equal(activeEligible.length, 4, "active eligible native blocks must stay strictly capped at 4");
 
@@ -642,9 +660,10 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     partialClaim.release();
   });
 
-  test("Stage 1.2: rowSearchableText consumes valid item.precompiledUi (including computed values) and falls back cleanly on tampered entries", () => {
+  test("Stage 4/5: rowSearchableText projects legacy read-only summaries and static root flowcharts without evaluating legacy expressions", () => {
     const fenceJson = JSON.stringify({
       version: 1,
+      fallbackText: "Amdahl ReadOnly Summary",
       initialState: { p: 0.8, cores: 4 },
       computed: { speedup: "1 / ((1 - p) + p / cores)" },
       root: { type: "metric", label: "Amdahl", value: "{{fixed(speedup, 2)}}x" },
@@ -664,31 +683,14 @@ describe("ROW_SPECS exhaustive descriptors", () => {
         fallbackText: "ProductFallback",
       },
     ];
-    const precompiled = precompileAssistantUiBlocks(text, blocks);
-    assert.equal(precompiled.length, 2);
 
-    // Corrupt the first entry's outer doc shape so it must fall back to local compilation, while entry #2 hits Host IR.
-    const partiallyTampered = structuredClone(precompiled);
-    if (partiallyTampered[0]!.result.ok) {
-      (partiallyTampered[0]!.result.doc as { version: number }).version = 99;
-    }
-
-    const row = assistantRow("a-precompiled", text, blocks, partiallyTampered);
+    const row = assistantRow("a-readonly", text, blocks);
     const searchable = rowSearchableText(row);
-    assert.ok(searchable.includes("2.50x"));
+    assert.ok(searchable.includes("Amdahl ReadOnly Summary"));
+    assert.equal(searchable.includes("2.50x"), false);
     assert.ok(searchable.includes("VendorSkip"));
-    assert.ok(searchable.includes("Product=42"));
-
-    // M6 regression: mismatched rawHash (e.g. shifted fence entry from another block) falls back to local compile!
-    const otherFenceText = `\`\`\`suco-ui\n${JSON.stringify({
-      version: 1,
-      root: { type: "text", content: "WrongShiftedText" },
-    })}\n\`\`\``;
-    const wrongPrecompiled = precompileAssistantUiBlocks(otherFenceText);
-    const misalignedRow = assistantRow("a-misaligned", text, undefined, wrongPrecompiled);
-    const misalignedSearch = rowSearchableText(misalignedRow);
-    assert.ok(misalignedSearch.includes("2.50x"));
-    assert.equal(misalignedSearch.includes("WrongShiftedText"), false);
+    assert.ok(searchable.includes("ProductFallback"));
+    assert.equal(searchable.includes("Product=42"), false);
   });
 
   test("matchesFenceOccurrence suppresses stale truncated streaming snapshots on fence close while keeping in-place & broken-JSON closes active", () => {
@@ -715,5 +717,46 @@ describe("ROW_SPECS exhaustive descriptors", () => {
     assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, 1), false);
     assert.equal(matchesFenceOccurrence(closedSource, "suco-ui", finalCode, -1), false);
     assert.equal(matchesFenceOccurrence(undefined, "suco-ui", finalCode, 0), false);
+  });
+
+  test("OpenUI ⌘F search uses Host transient openUiSearch matching rawHash and hides raw DSL during streaming", () => {
+    const body = '$rain = false\nroot = Card([Title("市集排班"), Text($rain ? "HIDDEN_RAIN" : "晴天外摆")])';
+    const text = `排班摘要：\n\`\`\`openui\n${body}\n\`\`\``;
+    const rawHash = fingerprintOpenUiFenceBody(body);
+    const openUiSearch: OpenUiSearchEntry[] = [{ index: 0, rawHash, text: "市集排班 晴天外摆" }];
+
+    const finalizedRow = assistantRow("a-openui", text);
+    if (finalizedRow.kind === "item" && finalizedRow.item.kind === "assistant_message") {
+      finalizedRow.item.openUiSearch = openUiSearch;
+    }
+    const searchable = rowSearchableText(finalizedRow);
+    assert.ok(searchable.includes("排班摘要"));
+    assert.ok(searchable.includes("市集排班 晴天外摆"));
+    assert.equal(searchable.includes("HIDDEN_RAIN"), false);
+    assert.equal(searchable.includes("$rain"), false);
+
+    // Mismatched rawHash is ignored cleanly instead of leaking stale text.
+    const mismatchedRow = assistantRow("a-openui-stale", text);
+    if (mismatchedRow.kind === "item" && mismatchedRow.item.kind === "assistant_message") {
+      mismatchedRow.item.openUiSearch = [{ index: 0, rawHash: "f:stale", text: "STALE_TEXT" }];
+    }
+    assert.equal(rowSearchableText(mismatchedRow).includes("STALE_TEXT"), false);
+
+    // Streaming live openui message hides raw DSL from ⌘F.
+    const liveRow: ConversationRow = {
+      kind: "live",
+      key: "live-openui",
+      live: {
+        threadId: "t1",
+        turnId: "turn-2",
+        itemId: "live-openui",
+        kind: "assistant_message",
+        text: `说明：\n\`\`\`openui\nroot = Title("STREAMING_RAW_DSL")`,
+        truncated: false,
+      },
+    };
+    const liveText = rowSearchableText(liveRow);
+    assert.ok(liveText.includes("说明"));
+    assert.equal(liveText.includes("STREAMING_RAW_DSL"), false);
   });
 });

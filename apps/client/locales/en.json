@@ -192,6 +192,7 @@
   },
   "threads": {
     "archivedEmpty": "No archived sessions",
+    "archivedBanner": "This session is archived",
     "openSessionLabel": "Open \"%{title}\"",
     "archivedAt": "Archived %{time}",
     "restore": "Restore",
@@ -1076,6 +1077,7 @@
       "provider_update_not_installed": "%{name} is not installed and cannot be updated in-app.",
       "provider_update_unsupported_install": "%{name} cannot be updated in-app with its current installation method.",
       "provider_update_timeout": "Update timed out after %{seconds} seconds.",
+      "resource_invalid": "Could not verify this resource",
       "session_unavailable": "This session link is unavailable. Select the session again.",
       "permission_mode_changed": "Session permission changed. Message was not sent; review and try again.",
       "settings_corrupt": "Local settings data is corrupted. Existing data was not overwritten; check and try again.",
@@ -1152,6 +1154,11 @@
     "thinkingEllipsis": "Thinking…",
     "thinking": "Thinking",
     "thinkingWithLine": "Thinking: %{line}",
+    "working": "Working",
+    "compactingContext": "Compacting context",
+    "contextCompacted": "Context compacted",
+    "compactionFailed": "Context compaction failed",
+    "compactionInterrupted": "Context compaction interrupted",
     "reasoningProcess": "Reasoning",
     "workedUnderSecond": "Worked for < 1s",
     "workedSeconds": {
@@ -1550,6 +1557,81 @@
       "workflowSettled": "Workflow",
       "tool": "Using tools"
     },
+    "command": {
+      "generic": "Run command",
+      "ranCount": {
+        "one": "Ran %{count} command",
+        "other": "Ran %{count} commands"
+      }
+    },
+    "live": {
+      "reading": "Reading files",
+      "readingTarget": "Reading %{target}",
+      "readingFilesWithFirst": "Reading %{count} files including %{target}",
+      "readingFilesCount": {
+        "one": "Reading %{count} file",
+        "other": "Reading %{count} files"
+      },
+      "listingDir": "Listing directory",
+      "listingDirTarget": "Listing %{target}",
+      "listingDirsCount": {
+        "one": "Listing %{count} directory",
+        "other": "Listing %{count} directories"
+      },
+      "searchingCode": "Searching code",
+      "searchingPattern": "Searching \"%{target}\"",
+      "findingFiles": "Finding files",
+      "findingFilesTarget": "Finding files %{target}",
+      "searchingPlacesCount": {
+        "one": "Searching %{count} location",
+        "other": "Searching %{count} locations"
+      },
+      "searchingWeb": "Searching web",
+      "searchingWebTarget": "Searching %{target}",
+      "visitingWeb": "Visiting web page",
+      "visitingUrl": "Visiting %{target}",
+      "searchingOnUrl": "Searching \"%{target}\" on %{url}",
+      "editingFiles": "Editing files",
+      "editingFilesCount": {
+        "one": "Editing %{count} file",
+        "other": "Editing %{count} files"
+      },
+      "editChange": {
+        "add": "Creating file",
+        "modify": "Editing file",
+        "delete": "Deleting file",
+        "rename": "Renaming file"
+      },
+      "editChangeTarget": {
+        "add": "Creating %{target}",
+        "modify": "Editing %{target}",
+        "delete": "Deleting %{target}",
+        "rename": "Renaming %{target}"
+      },
+      "editingNotebook": "Editing notebook",
+      "editingNotebookTarget": "Editing notebook %{target}",
+      "runningCommand": "Running command",
+      "runningCommandNth": "Running command %{count}",
+      "viewingImage": "Viewing image",
+      "generatingImage": "Generating image",
+      "loadingSkill": "Loading skill",
+      "usingSkillTarget": "Using skill %{target}",
+      "researching": "Researching",
+      "researchingTarget": "Researching: %{target}",
+      "startingSubAgent": "Starting subagent",
+      "startingSubAgentTarget": "Starting subagent: %{target}",
+      "waitingSubAgent": "Waiting for subagent",
+      "continuingSubAgent": "Continuing subagent",
+      "continuingSubAgentTarget": "Continuing subagent: %{target}",
+      "stoppingSubAgent": "Stopping subagent",
+      "listingSubAgents": "Listing subagents",
+      "subAgentCollab": "Working with subagent",
+      "runningWorkflow": "Running workflow",
+      "runningWorkflowTarget": "Running workflow: %{target}",
+      "loadingTools": "Loading tools",
+      "updatingTodos": "Updating to-dos",
+      "usingTools": "Using tools"
+    },
     "summary": {
       "delegationsOnly": {
         "one": "%{count} delegation",
@@ -1581,7 +1663,6 @@
       "runWorkflow": "Run workflow",
       "researchNamed": "Research: %{topic}",
       "researchDefault": "Research",
-      "viewImagePath": "View image %{path}",
       "viewImage": "View image",
       "searchPattern": "Search \"%{pattern}\"",
       "searchContent": "Search content",
@@ -1811,6 +1892,13 @@
     "sendNowFailed": "Failed to send now",
     "resumeFailed": "Failed to resume",
     "undoFailed": "Failed to undo: %{error}",
+    "withdrawUnconfirmed": "Could not confirm whether the messages were withdrawn",
+    "undoUnconfirmed": "Some messages may not have been restored",
+    "copyWithdrawnText": "Copy Text",
+    "undoLegacyText": {
+      "one": "You can copy the text of %{count} legacy message before closing this dialog.",
+      "other": "You can copy the text of %{count} legacy messages before closing this dialog."
+    },
     "undoSkippedUiActions": {
       "one": "Skipped %{count} card action that was already submitted or is no longer available",
       "other": "Skipped %{count} card actions that were already submitted or are no longer available"
@@ -1891,11 +1979,16 @@
     "searchingFiles": "Searching files…",
     "loadingCommands": "Loading commands…",
     "loadingSkills": "Loading skills…",
+    "noMatchingSkills": "No matching skills",
+    "pendingSkills": "More skills may appear once the session is ready",
     "emptySkills": "No skills available",
     "commandsUnauthorized": "Sign in to load commands and skills: %{error}",
     "commandsLoadFailed": "Failed to load commands: %{error}",
     "fileSearchFailed": "File search failed: %{error}",
     "truncatedHint": "Showing partial results; keep typing to narrow down",
+    "backToModels": "Back to models",
+    "modelDecides": "Model default",
+    "chooseEffort": "%{model} reasoning effort, currently %{effort}",
     "tabSwitchMode": "Tab to switch mode",
     "tabInsertFile": "Tab to insert file",
     "enterSelect": "Enter to select"
@@ -1933,7 +2026,6 @@
     "speed": "Speed",
     "speedForModel": "Speed for %{name}",
     "speedUnavailable": {
-      "extra_usage_disabled": "Extra usage not enabled",
       "fast_mode_disabled": "Not available on this account",
       "ultrafast_mode_disabled": "Not available on this account",
       "fallback": "Unavailable on this account"
@@ -2117,7 +2209,7 @@
   },
   "sessionView": {
     "sidebarToolbarA11y": "Workbench tools",
-    "expandRightPanel": "Show Workbench",
+    "expandRightPanel": "Restore Workbench",
     "backToParent": "Back to parent session: %{title}"
   },
   "rewindDialog": {
@@ -2280,20 +2372,9 @@
     "addAttachment": "Attach files",
     "mentionFile": "Mention file",
     "mentionModelOrFile": "Mention model or file",
-    "skillLoading": "Checking available skills for the current model…",
-    "skillLoadFailed": "Could not load skills for the current model: %{error}",
-    "skillUnauthorized": "Sign in to the current model to verify selected skills: %{error}",
-    "skillUnavailable": "The current model is unavailable to verify selected skills: %{error}",
-    "skillMissing": "Skill \"%{name}\" is not available for the current model. Re-select or remove it.",
-    "skillAmbiguous": "Could not confirm whether skill \"%{name}\" matches the current model. Re-select or remove it.",
-    "skillReselect": "Re-select",
-    "skillReselectFilter": "Filter skills…",
-    "skillRemove": "Remove",
-    "skillIssueCount": " (%{count} issues)",
     "skillLimitReached": "Up to %{max} skills per message",
     "sessionLimit": "Link up to %{max} sessions per message",
-    "skillTooMany": "%{count} skills referenced (limit %{max}); remove extras before sending",
-    "skillSendBlocked": "Resolve the skill notice in the composer before sending"
+    "skillTooMany": "%{count} skills referenced (limit %{max}); remove extras before sending"
   },
   "messageList": {
     "sideEmptyHint": "Based on this session's history; read-only by default",
@@ -2471,9 +2552,7 @@
     "sandboxLoadFailed": "Failed to load interactive preview",
     "sandboxLoadFailedWithError": "Failed to load interactive preview: %{error}",
     "sandboxExpired": "Preview session expired. Refresh to reload.",
-    "sandboxNavigationBlocked": "External navigation blocked by preview sandbox",
-    "sandboxInlineLimitNotice": "Inline scripts or styles exceed the sandbox limit (32 blocks); some styling or interactivity may not apply",
-    "sandboxOversizedInlineNotice": "File exceeds 2 MiB; skipped inline script/style hashing, so some inline styling or interactivity may not apply"
+    "sandboxNavigationBlocked": "External navigation blocked by preview sandbox"
   },
   "runtime": {
     "signIn": "Sign In",
@@ -2552,26 +2631,11 @@
   "uiBlock": {
     "fallbackNotice": "Interactive view could not be rendered; shown as plain text",
     "fallbackNoticeEmpty": "Interactive view could not be rendered",
-    "tableA11y": "Data table",
-    "tabsA11y": "Tabs",
-    "choiceA11y": "Choice",
-    "radioGroupA11y": "Radio group",
-    "progressA11y": "Progress",
-    "chartA11y": "Data chart",
-    "flowchartA11y": "Flowchart",
-    "canvasA11y": "Vector canvas",
-    "fileRefOpenA11y": "Open file %{path}",
-    "actionSubmittedLabel": "%{label} (Submitted)",
-    "chartEmpty": "No data for the current filter",
-    "chartUnsafe": "Current data range cannot be plotted safely",
-    "chartCyclic": "Chart data contains a cycle and cannot be plotted",
-    "chartSinglePoint": "Filtered data has 1 data point",
-    "sankeyInflow": "Inflow",
-    "sankeyOutflow": "Outflow",
-    "taskStatusPending": "Pending",
-    "taskStatusInProgress": "In progress",
-    "taskStatusDone": "Done",
-    "taskStatusFailed": "Failed",
-    "taskStatusSkipped": "Skipped"
+    "legacyReadOnlyLabel": "Legacy interactive content (read-only)",
+    "legacyNoSummary": "No readable summary included; view or copy the source",
+    "viewSource": "View source",
+    "hideSource": "Hide source",
+    "copySource": "Copy source",
+    "flowchartA11y": "Flowchart"
   }
 }

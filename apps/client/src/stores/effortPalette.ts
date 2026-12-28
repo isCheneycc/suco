@@ -100,7 +100,7 @@ export function effortThumbShadow(tone: EffortTone, mode: PaletteMode, active = 
 
 /**
  * Resolves the concrete effort to display on the slider: returns `null` when both `current` and `fallback`
- * (`model.defaultEffort`) are unset (e.g. Claude's provider-managed default), rather than faking the first tier.
+ * (`model.defaultEffort`) are unset, rather than faking the first tier.
  */
 export function resolvedEffortForDisplay(
   efforts: readonly Effort[],

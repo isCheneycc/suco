@@ -547,3 +547,14 @@ test("sidebarOrder persists sparsely in suco.ui and ignores malformed entries", 
     accent: "blue",
   });
 });
+
+test("only model-specific @ choices survive independently from provider effort", () => {
+  const { runtime, overrides } = parseUiState({
+    providerEfforts: { codex: "high" },
+    mentionEfforts: { codex: "low", "codex/a/b": "medium", "codex/b": "bad" },
+  });
+  assert.deepEqual(runtime.mentionEfforts, { "codex/a/b": "medium" });
+  const restored = parseUiState(JSON.parse(serializeUiState(overrides, runtime))).runtime;
+  assert.deepEqual(restored.mentionEfforts, runtime.mentionEfforts);
+  assert.deepEqual(restored.providerEfforts, { codex: "high" });
+});

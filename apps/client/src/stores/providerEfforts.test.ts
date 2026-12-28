@@ -324,7 +324,6 @@ describe("providerEfforts", () => {
   test("R1-8: titleDefaultEffort mirrors adapter.complete() low-cost strategy isolated from session overrides", () => {
     assert.equal(titleDefaultEffort("antigravity", AG_NEON), "low");
     assert.equal(titleDefaultEffort("codex", CODEX_LUNA), "low");
-    assert.equal(titleDefaultEffort("claude", { efforts: ["low", "medium", "high"], defaultEffort: null }), null);
     assert.equal(titleDefaultEffort("antigravity", NO_EFFORT_MODEL), null);
   });
 });

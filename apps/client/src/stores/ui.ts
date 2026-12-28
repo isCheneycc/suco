@@ -5,8 +5,9 @@ import { deviceCache, onOrchestrationEvent, orchestration, orchestrationSync } f
 // Layout, folds and favorites are remembered across launches (Storage, per device); the view is not.
 import { mkdir, readFile, unlink, writeFile } from "fs/promises";
 import { batch, untracked, computed, effect, setColorScheme, setTheme, signal, Storage } from "nsh";
-import type { Effort, ProviderId } from "@suco/protocol/client";
+import { type Effort, effortOverrideKey, type ProviderId } from "@suco/protocol/client";
 import { resolveHostCommand } from "../services/hostCommand.ts";
+import { shouldLeaveOnArchived } from "./archiveNavigation.ts";
 import { createLastThreadStorageController } from "./clientStorage.ts";
 import { type Density, type DensitySurface, resolveSurfaceDensity, ROW_DENSITY } from "./density.ts";
 import { type FavoriteModel, toggleFavorite } from "./favoriteModels.ts";
@@ -92,6 +93,17 @@ export const favoriteModels = signal<readonly FavoriteModel[]>([]);
 export const hiddenModels = signal<readonly HiddenModel[]>([]);
 export const modelPickerTab = signal<ModelPickerTab | null>(null);
 export const providerEfforts = signal<ProviderEfforts>({});
+// Only new @ tags consult this device preference. The main picker and existing tags never inherit it.
+export const mentionEfforts = signal<Readonly<Record<string, Effort>>>({});
+export function rememberMentionEffort(provider: ProviderId, model: string, effort: Effort | null) {
+  const key = effortOverrideKey(provider, model);
+  if ((mentionEfforts()[key] ?? null) === effort) return;
+  const next = { ...mentionEfforts() };
+  if (effort === null) delete next[key];
+  else next[key] = effort;
+  mentionEfforts.set(next);
+  save();
+}
 export const appearance = computed(() => preferences().appearance);
 export const appearanceCustomized = computed(() => overrides().appearance !== undefined);
 /** Explicit language override (`"zh-CN"` | `"en"`), or `undefined` when following the system language. */
@@ -270,6 +282,7 @@ export async function loadUiState(onPreferencesLoaded?: () => void): Promise<voi
   hiddenModels.set(runtime.hiddenModels);
   modelPickerTab.set(runtime.modelPickerTab);
   providerEfforts.set(runtime.providerEfforts);
+  mentionEfforts.set(runtime.mentionEfforts);
   overrides.set(state.overrides);
   onPreferencesLoaded?.();
   setColorScheme(state.preferences.appearance);
@@ -410,6 +423,7 @@ function saveNow(): Promise<void> {
     hiddenModels: hiddenModels(),
     modelPickerTab: modelPickerTab(),
     providerEfforts: providerEfforts(),
+    mentionEfforts: mentionEfforts(),
     customTheme: themeFilePath() ? undefined : customTheme().text,
   });
   return Storage.setItem(UI_STORAGE_KEY, value);
@@ -669,6 +683,9 @@ function startUiStateReconciler() {
 
 onOrchestrationEvent((event) => {
   if (!untracked(orchestrationSync).loaded) return;
+  if (event.type === "thread.archived" && shouldLeaveOnArchived(untracked(mainView), event.payload.threadId)) {
+    openHome();
+  }
   if (event.type === "thread.deleted") {
     const layouts = untracked(sessionLayouts);
     if (layouts.has(event.payload.threadId)) {

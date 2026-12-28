@@ -166,7 +166,7 @@ describe("participating models", () => {
     assert.deepEqual(
       mergedUnused.map((m) => [m.selection.model, m.turns, m.current]),
       [
-        ["claude-haiku-5-5", 1, false],
+        ["haiku-5-5", 1, false],
         ["gpt", 1, false],
       ],
     );
@@ -190,9 +190,9 @@ describe("participating models", () => {
 });
 
 const HAIKU = { provider: "claude", model: "haiku", effort: null, speed: null, ultracode: false } as const;
-const HAIKU_ID = { ...HAIKU, model: "claude-haiku-5-5" };
+const HAIKU_ID = { ...HAIKU, model: "haiku-5-5" };
 /** Names as the catalog shows them: the alias and its id are one model. */
-const name = (s: { model: string }) => (s.model === "haiku" || s.model === "claude-haiku-5-5" ? "Haiku 5.5" : s.model);
+const name = (s: { model: string }) => (s.model === "haiku" || s.model === "haiku-5-5" ? "Haiku 5.5" : s.model);
 
 // As Claude's catalog lists it: aliases with their display names, not the ids they resolve to.
 const CATALOG = [
@@ -205,12 +205,12 @@ const catalogName = (s: { model: string }) => catalogNameOf(s.model, CATALOG) ??
 describe("catalog name of an id", () => {
   test("its own entry, or the one whose name the id spells", () => {
     assert.equal(catalogNameOf("haiku", CATALOG), "Haiku 5.5");
-    assert.equal(catalogNameOf("claude-haiku-5-5", CATALOG), "Haiku 5.5");
-    assert.equal(catalogNameOf("claude-opus-5-5", CATALOG), "Opus 5.5");
+    assert.equal(catalogNameOf("haiku-5-5", CATALOG), "Haiku 5.5");
+    assert.equal(catalogNameOf("opus-5-5", CATALOG), "Opus 5.5");
     assert.equal(catalogNameOf("gpt-6-luna", CATALOG), "GPT-6-Luna");
   });
   test("none for an id the catalog does not name, nor another version", () => {
-    assert.equal(catalogNameOf("claude-haiku-4-5", CATALOG), null);
+    assert.equal(catalogNameOf("haiku-4-5", CATALOG), null);
     assert.equal(catalogNameOf("sonnet", CATALOG), null);
     assert.equal(catalogNameOf("x", []), null);
   });
@@ -371,7 +371,7 @@ describe("native sub-agents", () => {
       {
         itemId: "y",
         name: "Find callers",
-        provider: "claude",
+        provider: "antigravity",
         model: null,
         effort: null,
         type: "Explore",
@@ -1007,19 +1007,19 @@ test("writable scope by permission mode", () => {
 const OPUS = (model: string) => ({ provider: "claude", model, effort: null, speed: null, ultracode: false }) as const;
 
 describe("the same model under several ids (R2-1)", () => {
-  // As Claude's init lists them (SDK 0.3.337): `default` and `opus` both resolve to `claude-opus-5-5`.
+  // As Claude's init lists them (SDK 0.3.337): `default` and `opus` both resolve to `opus-5-5`.
   const RESOLVED = [
-    { id: "default", label: "Default (recommended)", resolvedModel: "claude-opus-5-5" },
-    { id: "opus", label: "Opus 5.5", resolvedModel: "claude-opus-5-5" },
-    { id: "haiku", label: "Haiku 5.5", resolvedModel: "claude-haiku-5-5" },
+    { id: "default", label: "Default (recommended)", resolvedModel: "opus-5-5" },
+    { id: "opus", label: "Opus 5.5", resolvedModel: "opus-5-5" },
+    { id: "haiku", label: "Haiku 5.5", resolvedModel: "haiku-5-5" },
   ];
   const key = (s: { model: string }) => sameModelKey(s.model, RESOLVED);
 
-  test("default, opus and claude-opus-5-5 are one model; haiku another", () => {
+  test("default, opus and opus-5-5 are one model; haiku another", () => {
     assert.equal(key(OPUS("default")), key(OPUS("opus")));
-    assert.equal(key(OPUS("opus")), key(OPUS("claude-opus-5-5")));
+    assert.equal(key(OPUS("opus")), key(OPUS("opus-5-5")));
     assert.notEqual(key(OPUS("haiku")), key(OPUS("opus")));
-    assert.equal(key(OPUS("haiku")), key(OPUS("claude-haiku-5-5")));
+    assert.equal(key(OPUS("haiku")), key(OPUS("haiku-5-5")));
   });
 
   test("only they took part: one entry, so the overview hides its models section", () => {
@@ -1027,7 +1027,7 @@ describe("the same model under several ids (R2-1)", () => {
       [
         { selection: OPUS("default"), turns: 2, tokens: 10, running: false, current: true },
         { selection: OPUS("opus"), turns: 1, tokens: 5, running: true, current: false },
-        { selection: OPUS("claude-opus-5-5"), turns: 0, tokens: 0, running: false, current: false, delegated: true },
+        { selection: OPUS("opus-5-5"), turns: 0, tokens: 0, running: false, current: false, delegated: true },
       ],
       key,
     );
@@ -1036,7 +1036,7 @@ describe("the same model under several ids (R2-1)", () => {
   });
 
   test("a catalog that does not say what an alias resolves to falls back to its names", () => {
-    assert.equal(sameModelKey("haiku", CATALOG), sameModelKey("claude-haiku-5-5", CATALOG));
+    assert.equal(sameModelKey("haiku", CATALOG), sameModelKey("haiku-5-5", CATALOG));
     assert.notEqual(sameModelKey("default", CATALOG), sameModelKey("opus", CATALOG));
     assert.equal(sameModelKey("x", []), "id:x");
   });

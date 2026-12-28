@@ -3,7 +3,7 @@
 // carry every request and subscription on it. A dead Host is restarted with backoff; a dropped socket to a live
 // Host reconnects with a new ticket. Subscriptions resume from the stores' cursor.
 import { createHmac, randomBytes, randomUUID } from "crypto";
-import { signal, Storage } from "nsh";
+import { batch, signal, Storage } from "nsh";
 import { spawn, type ChildProcess } from "process";
 import {
   type ResourceRef,
@@ -23,7 +23,6 @@ import {
   HttpError,
   type LiveDelta,
   type LiveSession,
-  type LiveUiUpdate,
   type McpLoginResult,
   parseHostMessage,
   parseHostReadyLine,
@@ -89,7 +88,6 @@ export interface StreamHandlers {
     reset(state: LiveState): void;
     session(session: LiveSession): void;
     delta(delta: LiveDelta): void;
-    ui(update: LiveUiUpdate): void;
     mcpLogin(result: McpLoginResult): void;
     /** A repository's `.git` changed (its top folder). */
     gitChanged(top: string): void;
@@ -402,9 +400,11 @@ export class HostConnection {
       log(`Host gen=${generation} exited (${how})`);
       this.#run = null;
       this.#endAttempt();
-      this.#closeSocket(1000, "host exited");
-      if (!run.ready && result.code === LAUNCH_MISMATCH_EXIT_CODE) return this.#incompatible("launch");
-      this.#scheduleRestart(run.failure ?? { kind: "host_exited", how });
+      batch(() => {
+        this.#closeSocket(1000, "host exited");
+        if (!run.ready && result.code === LAUNCH_MISMATCH_EXIT_CODE) return this.#incompatible("launch");
+        this.#scheduleRestart(run.failure ?? { kind: "host_exited", how });
+      });
     });
 
     // The secret only travels over stdin, which stays open: its EOF tells the Host this app is gone.
@@ -606,9 +606,12 @@ export class HostConnection {
     socket.addEventListener("close", (event) => {
       if (this.#connecting?.socket === socket) this.#endAttempt();
       if (this.#socket !== socket) return;
-      this.#closeSocket();
-      const { code, reason } = event as WebSocketCloseEvent;
-      this.#onSocketClosed(run, code, reason);
+      // Publish loss of the session and the new connection phase together.
+      batch(() => {
+        this.#closeSocket();
+        const { code, reason } = event as WebSocketCloseEvent;
+        this.#onSocketClosed(run, code, reason);
+      });
     });
   }
 
@@ -623,9 +626,9 @@ export class HostConnection {
     if (code === CloseCode.sessionRevoked) return this.#incompatible("session_revoked");
     if (code === CloseCode.protocolMismatch) return this.#incompatible("protocol");
     if (code === CloseCode.environmentMismatch) return this.#incompatible("environment_mismatch");
-    // The Host is exiting: its exit event restarts it.
-    if (code === CloseCode.shuttingDown) return;
     this.status.set({ phase: this.#phaseWhileDown(), error: why, errorDetail: detail, retryAt: null });
+    // Publish the disconnect now, but let the Host exit event schedule the restart.
+    if (code === CloseCode.shuttingDown) return;
     this.#clearTimer();
     this.#timer = setTimeout(() => {
       this.#timer = null;
@@ -686,8 +689,6 @@ export class HostConnection {
         return this.#handlers.live.session(parsed.session);
       case "live.delta":
         return this.#handlers.live.delta(parsed.delta);
-      case "live.ui":
-        return this.#handlers.live.ui(parsed.ui);
       case "live.mcpLogin":
         return this.#handlers.live.mcpLogin(parsed.result);
       case "live.gitChanged":

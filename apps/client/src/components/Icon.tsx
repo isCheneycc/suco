@@ -45,6 +45,8 @@ import close12 from "../../assets/icons/ui/12/close.svg";
 import close16 from "../../assets/icons/ui/16/close.svg";
 import closeOthers12 from "../../assets/icons/ui/12/close-others.svg";
 import closeOthers16 from "../../assets/icons/ui/16/close-others.svg";
+import contextCompact12 from "../../assets/icons/ui/12/context-compact.svg";
+import contextCompact16 from "../../assets/icons/ui/16/context-compact.svg";
 import copy12 from "../../assets/icons/ui/12/copy.svg";
 import copy16 from "../../assets/icons/ui/16/copy.svg";
 import delegate12 from "../../assets/icons/ui/12/delegate.svg";
@@ -208,6 +210,7 @@ const ICONS_12 = {
   clock: clock12,
   close: close12,
   closeOthers: closeOthers12,
+  contextCompact: contextCompact12,
   copy: copy12,
   delegate: delegate12,
   diff: diff12,
@@ -302,6 +305,7 @@ const ICONS_16 = {
   clock: clock16,
   close: close16,
   closeOthers: closeOthers16,
+  contextCompact: contextCompact16,
   copy: copy16,
   delegate: delegate16,
   diff: diff16,

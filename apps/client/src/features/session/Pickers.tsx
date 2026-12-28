@@ -59,12 +59,7 @@ import { orchestration, providers } from "../../stores/host.ts";
 import { modelDisplayName, modelNamePending } from "../../stores/modelNames.ts";
 import { FAVORITES_TAB, resolveModelPickerTab } from "../../stores/modelPickerTab.ts";
 import { effectiveModelProviders } from "../../stores/providerCache.ts";
-import {
-  enabledProviders,
-  isProviderDisabled,
-  providerCapabilities,
-  providerDisplayName,
-} from "../../stores/providerMeta.ts";
+import { enabledProviders, isProviderDisabled, providerDisplayName } from "../../stores/providerMeta.ts";
 import {
   commitPreviewEffort,
   referenceModelForProvider,
@@ -142,7 +137,10 @@ export const PERMISSION_LABELS: Record<PermissionMode, string> = {
 };
 export const PERMISSION_ORDER: readonly PermissionMode[] = SelectablePermissionMode.options;
 
-function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | undefined {
+export function modelInfo(
+  selection: Pick<ModelSelection, "provider" | "model">,
+  liveOnly = false,
+): ModelInfo | undefined {
   if (!liveOnly) {
     const fromEffective = activeProviders()
       .find((p) => p.provider === selection.provider)
@@ -154,7 +152,7 @@ function modelInfo(selection: ModelSelection, liveOnly = false): ModelInfo | und
     ?.models?.find((m) => m.id === selection.model);
 }
 
-function effectiveDefaultFor(
+export function effectiveDefaultFor(
   provider: ProviderId,
   info: ModelInfo | undefined,
   modelId: string,
@@ -244,7 +242,7 @@ export function withModel(
   const overrides = independentEffort ? undefined : untracked(() => orchestration().settings.effortOverrides);
   const currentEffort =
     s.effort ?? effectiveDefaultFor(s.provider, currentInfo, s.model, overrides ?? {}, independentEffort).effort;
-  const carried = carrySelection(s, provider, model, next, providerCapabilities(provider, snapshots).ultracode);
+  const carried = carrySelection(s, provider, model, next);
   const targetDefault = effectiveDefaultFor(provider, next, model, overrides ?? {}, independentEffort).effort;
   const switched = resolveModelSwitchEffort({
     fromProvider: s.provider,
@@ -285,7 +283,7 @@ export function withModel(
 /** Asks once before turning on an extra-billing speed tier; `false` when the user declined. */
 async function confirmSpeed(s: ModelSelection, speed: string | null, liveOnly = false): Promise<boolean> {
   const tier = speed ? modelInfo(s, liveOnly)?.speeds.find((x) => x.id === speed) : null;
-  return !tier?.extraBilling || tier.available === false || (await confirmExtraBilling(s.provider, tier));
+  return !tier?.extraBilling || tier.available === false || (await confirmExtraBilling(tier));
 }
 
 /** Another speed tier (`null`: standard); a tier billed extra asks first. `null` when declined or the model changed. */
@@ -408,13 +406,14 @@ const EFFORT_ORB2_HALF_MS = 2800;
 type CommitStatus = "applied" | "noop" | "failed";
 
 /** 18pt thick capsule effort slider with Quiet Luxury mineral silk gradient and ambient glow. */
-function EffortSlider(props: {
+export function EffortSlider(props: {
   model: ModelInfo;
   modelKey: string;
   effort: Effort | null;
   defaultEffort: Effort | null;
   defaultEffortSource: EffectiveDefaultEffortSource;
   onChoose: (effort: Effort) => Promise<CommitStatus>;
+  onReset?: () => void;
 }) {
   const dragEffort = signal<Effort | null>(null);
   const pendingEffort = signal<{ modelKey: string; effort: Effort; seq: number } | null>(null);
@@ -544,7 +543,16 @@ function EffortSlider(props: {
     <View class="gap-1.5 py-2">
       <View class="flex-row items-center justify-between px-2.5">
         <Text class="text-[13px] font-medium text-popover-foreground">{t("picker.reasoningEffort")}</Text>
-        <If when={shownEffort() === null}>
+        <If when={props.onReset && props.effort !== null}>
+          <Button
+            accessibilityLabel={t("common.restoreDefault")}
+            onPress={() => props.onReset?.()}
+            class="rounded px-1 hover:bg-accent"
+          >
+            <Text class="text-xs text-muted-foreground">{t("common.restoreDefault")}</Text>
+          </Button>
+        </If>
+        <If when={shownEffort() === null && !(props.onReset && props.effort !== null)}>
           <Text class="text-xs text-faint">{t("picker.default")}</Text>
         </If>
       </View>
@@ -813,7 +821,7 @@ const newPickerSession = () => ({
 /**
  * The model picker panel: provider icon bar (favorites first), active tab's model list,
  * 18pt silk-gradient effort slider, and data-driven
- * capability rows (Fast Mode, Cyber when >1 option, Ultracode). Choosing a model closes the panel; adjusting effort
+ * capability rows (Fast Mode, Cyber when >1 option). Choosing a model closes the panel; adjusting effort
  * or capabilities keeps it open.
  */
 export function ModelPicker(props: {
@@ -828,7 +836,7 @@ export function ModelPicker(props: {
   scopeKey?: string;
   /** Read live Host snapshots only (never SWR cache); used by Settings › 默认模型 (R2-3). */
   liveOnly?: boolean;
-  /** Hide session-only capabilities (`cyber`, `ultracode`) that do not apply to one-off completions (e.g. titles). */
+  /** Hide session-only capabilities (`cyber`) that do not apply to one-off completions (e.g. titles). */
   hideExtendedCapabilities?: boolean;
   /** Keep effort changes isolated from global per-provider conversation effort memory. */
   independentEffort?: boolean;
@@ -1021,11 +1029,6 @@ export function ModelPicker(props: {
     const { previewCybers } = untracked(displayed);
     previewCybers.set({ ...untracked(previewCybers), [provider]: program });
   };
-  const ultracodeOf = (provider: ProviderId) =>
-    Boolean(
-      (pickerProviders().find((p) => p.provider === provider) ?? providers()?.find((p) => p.provider === provider))
-        ?.capabilities.ultracode,
-    );
   /**
    * Which model the bottom effort slider and capability rows reflect:
    * - Current provider tab or Favorites tab: the active selection's model (`kind: "current"`).
@@ -1090,12 +1093,7 @@ export function ModelPicker(props: {
   };
   const hasSpeeds = () => (panelTarget()?.model.speeds.length ?? 0) > 0;
   const hasCyber = () => !props.hideExtendedCapabilities && targetCyberPrograms().length > 1;
-  const hasUltracode = () => {
-    if (props.hideExtendedCapabilities) return false;
-    const target = panelTarget();
-    return target?.kind === "current" && ultracodeOf(target.provider);
-  };
-  const hasCapabilities = () => hasSpeeds() || hasCyber() || hasUltracode();
+  const hasCapabilities = () => hasSpeeds() || hasCyber();
   const isCurrent = (provider: ProviderId, model: string) =>
     props.selection.provider === provider && props.selection.model === model;
   const setOpen = (value: boolean) => {
@@ -1436,21 +1434,6 @@ export function ModelPicker(props: {
                       } else {
                         chooseCyber(program);
                       }
-                    }}
-                  />
-                </If>
-                <If when={hasUltracode()}>
-                  <PanelRow
-                    fixedTypography
-                    label="Ultracode"
-                    checked={props.selection.ultracode}
-                    onSelect={() => {
-                      const started = props.selection;
-                      void enqueue((current) =>
-                        current.provider === started.provider && current.model === started.model
-                          ? { ...current, ultracode: !current.ultracode }
-                          : null,
-                      );
                     }}
                   />
                 </If>

@@ -2,6 +2,8 @@
 // it: the editor keeps picked entries as inline tags, and a message is its text with each tag written out the way
 // the provider understands it.
 import {
+  cutText,
+  type Effort,
   type MentionMode,
   type MessageSkillMention,
   type ModelInfo,
@@ -22,7 +24,7 @@ import { sessionSpans, withoutProvider } from "./mentions.ts";
 
 /**
  * An inline tag in the composer: a provider command, a skill, a file, a model named for delegation (`@model`), or
- * another conversation for the agent to read (`@` a conversation).
+ * another conversation linked by pasting its copied session ID.
  */
 export interface ComposerTag {
   kind: "command" | "skill" | "file" | "model" | "thread";
@@ -132,7 +134,7 @@ export function shouldTriggerAt(prevChar: string, query: string): boolean {
 
 /**
  * Suco's commands: `/model <name>` for each of the provider's models, `/fast` to choose among the model's
- * available speed tiers, `/goal` (both providers write it as Claude Code does), and in a conversation
+ * available speed tiers, `/goal`, and in a conversation
  * that exists `/compact`, `/clear`, `/fork`, `/side` with `/btw`, and `/goal clear` while it has a goal. A side
  * chat (`side`) has the model's alone.
  */
@@ -367,7 +369,17 @@ export function mentionModeOf(text: string): MentionMode | null {
 export function withMentionMode(text: string, mode: MentionMode | null): string {
   const found = modelMentionsIn(text)[0];
   if (!found) return text;
-  return text.replace(new RegExp(MODEL_MENTION_PATTERN.source), modelMention(found.provider, found.model, mode));
+  return text.replace(new RegExp(MODEL_MENTION_PATTERN.source), () =>
+    modelMention(found.provider, found.model, mode, found.effort),
+  );
+}
+
+export function withMentionEffort(text: string, effort: Effort | null): string {
+  const found = modelMentionsIn(text)[0];
+  if (!found) return text;
+  return text.replace(new RegExp(MODEL_MENTION_PATTERN.source), () =>
+    modelMention(found.provider, found.model, found.mode, effort),
+  );
 }
 
 /** The provider and model a model tag's text names. */
@@ -378,15 +390,13 @@ export function mentionedModelOf(text: string): { provider: ProviderId; model: s
 
 /**
  * `selection` moved to another model (`info`: its catalog entry, when known): effort, speed and cyber are per model,
- * kept only where the new model has them, else its default; Ultracode is kept only when the target provider declares
- * `capabilities.ultracode`.
+ * kept only where the new model has them, else its default.
  */
 export function carrySelection(
   selection: ModelSelection,
   provider: ProviderId,
   model: string,
   info: ModelInfo | undefined,
-  supportsUltracode = false,
 ): ModelSelection {
   const cyber =
     selection.cyber && (info?.cyberPrograms?.length ?? 0) > 1 && info!.cyberPrograms!.includes(selection.cyber)
@@ -403,7 +413,7 @@ export function carrySelection(
       info?.speeds.some((x) => x.id === selection.speed && x.available !== false)
         ? selection.speed
         : null,
-    ultracode: supportsUltracode ? selection.ultracode : false,
+    ultracode: false,
     ...(cyber !== null ? { cyber } : selection.cyber !== undefined ? { cyber: null } : {}),
   };
 }
@@ -437,8 +447,8 @@ export function modelTagTexts(doc: DocNode): string[] {
  * What a message goes to for one turn, `null` for the conversation's own model: the model the user
  * set for this turn (`override`, "本轮 → X"), else the one model it names when the user picked it as a tag (`tags`:
  * the document's model tag texts) locked to reply in place, and the text names no other (a marker typed or pasted
- * as text is no pick); carried over from the conversation's model, and only a model the catalog knows (`info`). A
- * model that is the conversation's own is no other model. `conflict`: both are set and differ; the explicit one
+ * as text is no pick); carried over from the conversation's model, and only a model the catalog knows (`info`). Effort
+ * follows the tag or the target default, independently of the main picker. `conflict`: both are set and differ; the explicit one
  * wins.
  */
 export function oneTurnModel(
@@ -447,18 +457,22 @@ export function oneTurnModel(
   text: string,
   tags: readonly string[],
   info: (provider: ProviderId, model: string) => ModelInfo | undefined,
-  supportsUltracode: (provider: ProviderId) => boolean = () => false,
 ): { model: ModelSelection | null; conflict: boolean } {
   const picked = tags.flatMap((t) => modelMentionsIn(t));
   const sole =
     picked.length === 1 && picked[0]!.mode === "reply" && modelMentionsIn(text).length === 1 ? picked[0]! : null;
   if (override && !sameSpeaker(override, own)) {
-    return { model: override, conflict: sole !== null && !sameSpeaker(sole, override) };
+    return {
+      model: sole && sameSpeaker(sole, override) ? { ...override, effort: sole.effort ?? null } : override,
+      conflict: sole !== null && !sameSpeaker(sole, override),
+    };
   }
   const entry = sole ? info(sole.provider, sole.model) : undefined;
-  if (!sole || !entry || sameSpeaker(sole, own)) return { model: null, conflict: false };
+  if (!sole || !entry) return { model: null, conflict: false };
+  const effort = sole.effort ?? null;
+  if (sameSpeaker(sole, own)) return { model: { ...own, effort }, conflict: false };
   return {
-    model: carrySelection(own, sole.provider, sole.model, entry, supportsUltracode(sole.provider)),
+    model: { ...carrySelection(own, sole.provider, sole.model, entry), effort },
     conflict: false,
   };
 }
@@ -654,11 +668,6 @@ export function hasTags(doc: DocNode): boolean {
   return doc.type === TAG_NODE || (doc.content ?? []).some(hasTags);
 }
 
-/** Whether a document contains at least one inline skill tag. */
-export function hasSkillTags(doc: DocNode): boolean {
-  return (doc.type === TAG_NODE && doc.attrs?.kind === "skill") || (doc.content ?? []).some(hasSkillTags);
-}
-
 /** Whether a document holds any visible text or inline tag (excludes pure whitespace and empty block containers). */
 export function hasVisibleContent(doc: DocNode): boolean {
   if (doc.type === TAG_NODE) return typeof doc.attrs?.text === "string" && doc.attrs.text.trim() !== "";
@@ -723,11 +732,11 @@ export const isSlashCommand = (text: string): boolean => text.trimStart().starts
 
 /**
  * A message's text (its Markdown) as `holes` makes a document of it, for a message whose document is not remembered
- * (`stores/sentDocs.ts`): the conversations of `references` where it names them as the composer does (`@「title」`
- * right before the marker), and the models it picked, are tags again, so that it says what it said; other markers
- * stay text. A conversation goes before a model whose text overlaps it (its reference must not be lost). The title
- * may hold 「」 itself; `threadTitle` (the conversation's title now, when known) marks where it starts when it holds
- * `@「` too. `providerName`: the provider as a model's tag names it.
+ * (`stores/sentDocs.ts`): the conversations of `references` where it names them as the composer does (`「title」` or
+ * legacy `@「title」` right before the marker), and the models it picked, are tags again, so that it says what it
+ * said; other markers stay text. A conversation goes before a model whose text overlaps it (its reference must not
+ * be lost). The title may hold 「」 itself; `threadTitle` (the conversation's title now, when known) marks where it
+ * starts when it holds `「` or legacy `@「` too. `providerName`: the provider as a model's tag names it.
  */
 export function messageHoles(
   message: string,
@@ -735,6 +744,7 @@ export function messageHoles(
   providerName: (provider: ProviderId) => string,
   threadTitle: (threadId: string) => string | undefined = () => undefined,
   skills?: readonly MessageSkillMention[],
+  sentTo?: ModelSelection | null,
 ): Holes {
   type Found = { start: number; end: number; tag: ComposerTag };
   const threads: Found[] = sessionSpans(message, references, threadTitle).map(({ start, end, label, id }) => ({
@@ -743,13 +753,23 @@ export function messageHoles(
     tag: { kind: "thread", text: message.slice(start, end), label, detail: "", threadId: id },
   }));
   const overlapsThreads = (start: number, end: number) => threads.some((t) => start < t.end && t.start < end);
+  // Only revive a reply pick if the persisted one-turn destination confirms the exact tag.
+  // A marker in ordinary text never acquires routing authority through editing or recall.
+  const mentions = sentTo ? modelMentionsIn(message) : [];
+  const sole = mentions.length === 1 ? mentions[0] : undefined;
+  const confirmed = !!(
+    sentTo &&
+    sole?.mode === "reply" &&
+    sameSpeaker(sole, sentTo) &&
+    (sole.effort ?? null) === sentTo.effort
+  );
   const models: Found[] = [];
   for (const m of message.matchAll(PICKED_MODEL_PATTERN)) {
     const end = m.index + m[0].length;
     if (overlapsThreads(m.index, end)) continue;
     const name = providerName(m[2] as ProviderId);
     const label = withoutProvider(m[1]!.trim() || m[3]!, name);
-    models.push({ start: m.index, end, tag: { kind: "model", text: m[0], label, detail: name, restored: true } });
+    models.push({ start: m.index, end, tag: { kind: "model", text: m[0], label, detail: name, restored: !confirmed } });
   }
   const overlapsTaken = (start: number, end: number) =>
     overlapsThreads(start, end) || models.some((m) => start < m.end && m.start < end);
@@ -822,7 +842,10 @@ function needsSpaceAfterSkill(nextChar: string, nextIsHole: boolean, replacement
   return false;
 }
 
-function fillHoles({ text, tags, key }: Holes): {
+function fillHoles(
+  { text, tags, key }: Holes,
+  workspaceKey?: string,
+): {
   text: string;
   rawMentions: MessageSkillMention[];
   skillTagCount: number;
@@ -853,7 +876,7 @@ function fillHoles({ text, tags, key }: Holes): {
     out += replacement;
     const end = out.length;
     if (tag && isSkill) {
-      const mention = skillMentionFromTag(tag, start, end, replacement);
+      const mention = skillMentionFromTag(tag, start, end, replacement, workspaceKey);
       if (mention) rawMentions.push(mention);
       const afterIdx = m.index + m[0].length;
       const nextMatch = matches[idx + 1];
@@ -885,7 +908,13 @@ export function filled(h: Holes): string {
 
 const OPAQUE_IDENTITY_RE = /^(?:file|native|session):[a-f0-9]{16,64}$/;
 
-function skillMentionFromTag(tag: DocNode, start: number, end: number, raw: string): MessageSkillMention | null {
+function skillMentionFromTag(
+  tag: DocNode,
+  start: number,
+  end: number,
+  raw: string,
+  workspaceKey?: string,
+): MessageSkillMention | null {
   const attrs = tag.attrs;
   if (attrs?.kind !== "skill") return null;
   const rawName =
@@ -900,9 +929,17 @@ function skillMentionFromTag(tag: DocNode, start: number, end: number, raw: stri
     typeof attrs.skillIdentity === "string" && OPAQUE_IDENTITY_RE.test(attrs.skillIdentity)
       ? attrs.skillIdentity
       : undefined;
+  // A pasted or moved tag without a portable identity keeps its text. Never rebind it by name.
+  if (
+    workspaceKey !== undefined &&
+    !identity?.startsWith("file:") &&
+    ((attrs.skillWorkspace != null && attrs.skillWorkspace !== workspaceKey) ||
+      (attrs.pastedSkill === true && (!attrs.skillWorkspace || !identity)))
+  )
+    return null;
   const description =
     typeof attrs.detail === "string" && attrs.detail.length > 0
-      ? attrs.detail.slice(0, SKILL_DESCRIPTION_MAX_LENGTH)
+      ? cutText(attrs.detail, SKILL_DESCRIPTION_MAX_LENGTH)
       : undefined;
   return {
     start,
@@ -945,8 +982,9 @@ export function sliceSkillMentions(
 export function serializeMessage(
   doc: DocNode,
   codec?: MarkdownCodec,
+  workspaceKey?: string,
 ): { text: string; skills: MessageSkillMention[]; skillTagCount: number } {
-  const { text: out, rawMentions, skillTagCount } = fillHoles(holes(doc, codec));
+  const { text: out, rawMentions, skillTagCount } = fillHoles(holes(doc, codec), workspaceKey);
   const leadingTrim = /^(?:[ \t]*\r?\n)+/.exec(out)?.[0].length ?? 0;
   const trimmed = out.slice(leadingTrim).trimEnd();
   const skills: MessageSkillMention[] = [];
@@ -1271,32 +1309,4 @@ export function displayMarkdown(text: string): string {
       return breaks && !/ {2}$/.test(line) ? `${line}  ` : line;
     })
     .join("\n");
-}
-
-/**
- * Verifies that an unchanged recalled message's explicit skill mentions were all faithfully restored
- * into `serializedSkills` (same count, same names, and compatible pinned identities/sources in order).
- * Returns the first unrecovered skill name on mismatch, or `null` when all explicit skills are preserved.
- */
-export function firstUnrecoveredRecalledSkill(
-  recalledSkills: readonly MessageSkillMention[],
-  serializedSkills: readonly MessageSkillMention[],
-  options: { sameProvider?: boolean } = {},
-): string | null {
-  for (let i = 0; i < recalledSkills.length; i++) {
-    const expected = recalledSkills[i]!;
-    const actual = serializedSkills[i];
-    if (!actual || actual.name !== expected.name) return expected.name;
-    if (expected.identity?.startsWith("file:") && actual.identity !== expected.identity) {
-      return expected.name;
-    }
-    if (options.sameProvider) {
-      if ((actual.identity ?? null) !== (expected.identity ?? null)) return expected.name;
-      if ((actual.source ?? null) !== (expected.source ?? null)) return expected.name;
-    }
-  }
-  if (serializedSkills.length !== recalledSkills.length) {
-    return recalledSkills[0]?.name ?? serializedSkills[0]?.name ?? "skill";
-  }
-  return null;
 }

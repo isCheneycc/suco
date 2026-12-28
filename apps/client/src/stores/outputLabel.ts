@@ -1,4 +1,4 @@
-import { fileCategory, fileFormatLabel } from "./fileLinks.ts";
+import { fileCategory, fileFormatLabel } from "./filePresentation.ts";
 
 /** The linked file determines the glyph. A custom Markdown title remains the visible label. */
 export function outputLabel(title: string, path: string, mime?: string) {

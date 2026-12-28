@@ -29,8 +29,8 @@ import {
   type ToolOutcome,
   toolRunning,
 } from "./conversation.ts";
-import { matchesPendingApprovalTool, projectLiveEpisodeActivity } from "./liveActivity.ts";
-import { isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
+import { matchesPendingApprovalTool, mergeGenericCommandSteps, projectLiveEpisodeActivity } from "./liveActivity.ts";
+import { compactionLabel, isNativeAgentTool, type ToolLabelOptions } from "./toolDisplay.ts";
 import { callStatus, groupTools, toolCallCounts, toolsOutcome, toolsSummary } from "./toolGroups.ts";
 import { tr, trPlural } from "./i18n.ts";
 
@@ -666,23 +666,33 @@ function isSilentDelegationNoise(
 function summarizeEpisode(steps: readonly EpisodeStep[]): string {
   const tools: ToolCall[] = [];
   let hasAnyTool = false;
+  let lastCompaction: Extract<Item, { kind: "context_compaction" }> | null = null;
+  const collectTool = (step: Extract<EpisodeStep, { kind: "tool" }>) => {
+    hasAnyTool = true;
+    const row: ToolRow = {
+      kind: "item",
+      key: step.key,
+      item: step.item,
+      turn: undefined,
+      liveOutput: step.liveOutput,
+      approval: step.approval,
+    };
+    if (toolCallCounts(row)) tools.push(step.item.tool);
+  };
   for (const step of steps) {
     if (step.kind === "tool") {
-      hasAnyTool = true;
-      const row: ToolRow = {
-        kind: "item",
-        key: step.key,
-        item: step.item,
-        turn: undefined,
-        liveOutput: step.liveOutput,
-        approval: step.approval,
-      };
-      if (toolCallCounts(row)) tools.push(step.item.tool);
+      collectTool(step);
+    } else if (step.kind === "command_group") {
+      for (const inner of step.items) collectTool(inner);
+    } else if (step.kind === "compaction") {
+      lastCompaction = step.item;
     }
   }
   const summary = toolsSummary(tools);
   if (summary !== "") return summary;
-  return hasAnyTool ? tr("tools.activity.tool") : tr("conversation.reasoningProcess");
+  if (hasAnyTool) return tr("tools.activity.tool");
+  if (lastCompaction) return compactionLabel(lastCompaction.status);
+  return tr("conversation.reasoningProcess");
 }
 
 function makeChecklistSnapshotRow(turn: Turn): Extract<ConversationRow, { kind: "checklistSnapshot" }> {
@@ -791,7 +801,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         hasStreamingReply: false,
         hasStreamingCommentary: false,
         hasPendingRequest: false,
-        fallbackSummary: () => tr("conversation.thinking"),
+        fallbackSummary: () => tr("conversation.working"),
         labelOptions: ctx.labelOptions,
       });
       if (activeEpisodeTasks.length > 0) {
@@ -854,6 +864,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
   const hasRunningTool = ep.body.some(
     (r) => r.kind === "item" && r.item.kind === "tool_call" && toolRunning(r.item, r.approval),
   );
+  const hasRunningCompaction = ep.body.some(
+    (r) => r.kind === "item" && r.item.kind === "context_compaction" && r.item.status === "running",
+  );
+  const isCompactionOnlyBody =
+    ep.body.some((r) => r.kind === "item" && r.item.kind === "context_compaction") &&
+    ep.body.every((r) => r.kind === "turnEnd" || (r.kind === "item" && r.item.kind === "context_compaction"));
 
   const tailAssistantIdx =
     tail &&
@@ -873,6 +889,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     !hasOwnedActiveTurn &&
     !hasLive &&
     !hasRunningTool &&
+    !hasRunningCompaction &&
     !hasPending &&
     !hasActiveTask &&
     !hasAbnormalTurn;
@@ -881,20 +898,23 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     finalReplyIdx >= 0 &&
     !hasLive &&
     !hasRunningTool &&
+    !hasRunningCompaction &&
     !hasActiveTask &&
     !hasPending &&
     (!hasActiveTurn || steeredDelegatedEnded) &&
     !hasAbnormalTurn;
 
-  const active = (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool) && !hasAbnormalTurn;
+  const active =
+    (hasOwnedActiveTurn || hasActiveTask || hasLive || hasRunningTool || hasRunningCompaction) && !hasAbnormalTurn;
 
-  const endedIdle = (!hasActiveTurn || steeredDelegatedEnded) && !hasLive && !hasRunningTool && !hasPending;
+  const endedIdle =
+    (!hasActiveTurn || steeredDelegatedEnded) && !hasLive && !hasRunningTool && !hasRunningCompaction && !hasPending;
   const endedSplitIdx = tailAssistantIdx >= 0 ? tailAssistantIdx : tailIdx + 1;
   // Fold work steps of an ended abnormal (`interrupted`/`failed`) episode or a silent tool-only completed episode
   // into a bounded single-level `EpisodeRow` (instead of falling back to legacy `ToolGroup` + loose reasoning),
-  // while keeping terminal replies, commentary (when no trailing reply exists), checklists, and `TurnEnd` visible
-  // outside the fold. Multi-turn episodes with an earlier failed/interrupted/undone turn inside `workRows` stay flat
-  // so earlier errors are never hidden (`R1-1`).
+  // while keeping terminal replies, standalone compaction-only turns, commentary (when no trailing reply exists),
+  // checklists, and `TurnEnd` visible outside the fold. Multi-turn episodes with an earlier failed/interrupted/undone
+  // turn inside `workRows` stay flat so earlier errors are never hidden (`R1-1`).
   const hasAssistantInBody = ep.body.some(
     (r) => r.kind === "item" && r.item.kind === "assistant_message" && hasSubstantiveAssistantContent(r.item),
   );
@@ -902,6 +922,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     !settled &&
     !active &&
     endedIdle &&
+    !isCompactionOnlyBody &&
     !ep.body.slice(0, endedSplitIdx).some(hasRowAbnormalEnd) &&
     (hasAbnormalTurn || steeredDelegatedEnded || (!hasActiveTask && tailAssistantIdx < 0 && !hasAssistantInBody));
 
@@ -1338,6 +1359,14 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           handleToolRow(row as ToolRow);
           continue;
         }
+        if (item.kind === "context_compaction") {
+          const chunk = ensureWorkChunk();
+          chunk.turnIds.add(item.turnId);
+          noteTurnPiece(item.turnId);
+          chunk.steps.push({ kind: "compaction", key: row.key, item });
+          chunk.innerKeys.push(row.key);
+          continue;
+        }
         continue;
       }
       case "tools": {
@@ -1457,12 +1486,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
       if (foldedEnded) {
         for (const row of single.outsideBefore) out.push(row);
+        const mergedSteps = mergeGenericCommandSteps(single.steps);
         const durationMs = computeEpisodeDurationMs(ep, epTurns);
         const summary =
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
-            : single.steps.length > 0
-              ? summarizeEpisode(single.steps)
+            : mergedSteps.length > 0
+              ? summarizeEpisode(mergedSteps)
               : "";
         out.push({
           kind: "episode",
@@ -1472,7 +1502,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           spinning: false,
           summary,
           outcomes,
-          steps: single.steps,
+          steps: mergedSteps,
           images: remaining,
           innerKeys: single.innerKeys,
         });
@@ -1494,12 +1524,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         for (const row of trailingRows) out.push(row);
         return;
       }
+      const mergedSteps = mergeGenericCommandSteps(single.steps);
       const durationMs = computeEpisodeDurationMs(ep, epTurns);
       const baseSummary =
         durationMs !== undefined
           ? formatWorkedLabel(durationMs)
-          : single.steps.length > 0
-            ? summarizeEpisode(single.steps)
+          : mergedSteps.length > 0
+            ? summarizeEpisode(mergedSteps)
             : "";
       const annotation = settledChecklists.length > 0 ? episodeChecklistAnnotation(settledChecklists) : null;
       const summary = baseSummary || (annotation?.suffix ?? "");
@@ -1511,7 +1542,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         spinning: false,
         summary,
         outcomes,
-        steps: single.steps,
+        steps: mergedSteps,
         images: remaining,
         innerKeys: single.innerKeys,
         ...(settledChecklists.length > 0
@@ -1536,9 +1567,10 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       fallbackSummary: () => summarizeEpisode(single.steps),
       labelOptions: ctx.labelOptions,
     });
+    const mergedSteps = mergeGenericCommandSteps(single.steps);
 
     for (const row of single.outsideBefore) out.push(row);
-    if (single.steps.length > 0 || liveActivity.spinning) {
+    if (mergedSteps.length > 0 || liveActivity.spinning) {
       out.push({
         kind: "episode",
         key: `episode:${ep.episodeId}`,
@@ -1548,7 +1580,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
         summary: liveActivity.headline,
         liveActivity,
         outcomes,
-        steps: single.steps,
+        steps: mergedSteps,
         images: [],
         innerKeys: single.innerKeys,
       });
@@ -1737,12 +1769,13 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
       for (const row of piece.outsideBefore) out.push(row);
       const chunkChecklists = checklistsByPiece.get(i) ?? [];
       if (piece.steps.length > 0 || chunkChecklists.length > 0) {
+        const mergedSteps = mergeGenericCommandSteps(piece.steps);
         const durationMs = computeChunkDurationMs(ep, pieces, i, state);
         const baseSummary =
           durationMs !== undefined
             ? formatWorkedLabel(durationMs)
-            : piece.steps.length > 0
-              ? summarizeEpisode(piece.steps)
+            : mergedSteps.length > 0
+              ? summarizeEpisode(mergedSteps)
               : "";
         const annotation = chunkChecklists.length > 0 ? episodeChecklistAnnotation(chunkChecklists) : null;
         const summary = baseSummary || (annotation?.suffix ?? "");
@@ -1755,7 +1788,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           spinning: false,
           summary,
           outcomes: aggregateOutcomes(piece.allCalls),
-          steps: piece.steps,
+          steps: mergedSteps,
           images: dedupImages(piece.images),
           innerKeys: piece.innerKeys,
           ...(chunkChecklists.length > 0
@@ -1799,7 +1832,12 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
     if (piece.kind !== "work") continue;
     const isLocalLive =
       piece.hasStreamingCommentary ||
-      piece.steps.some((s) => s.kind === "live_reasoning" || (s.kind === "tool" && toolRunning(s.item, s.approval)));
+      piece.steps.some(
+        (s) =>
+          s.kind === "live_reasoning" ||
+          (s.kind === "tool" && toolRunning(s.item, s.approval)) ||
+          (s.kind === "compaction" && s.item.status === "running"),
+      );
     if (isLocalLive) {
       earlierLive.add(i);
       liveChunkIndices.push(i);
@@ -1851,8 +1889,9 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
 
     if (i < lastIdx) {
       const liveActivity = earlierActivity.get(i);
+      const mergedSteps = mergeGenericCommandSteps(piece.steps);
       if (liveActivity) {
-        if (piece.steps.length > 0 || liveActivity.spinning) {
+        if (mergedSteps.length > 0 || liveActivity.spinning) {
           out.push({
             kind: "episode",
             key: `episode:${segId}`,
@@ -1862,18 +1901,18 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             summary: liveActivity.headline,
             liveActivity,
             outcomes,
-            steps: piece.steps,
+            steps: mergedSteps,
             images: [],
             innerKeys: piece.innerKeys,
           });
         }
-      } else if (piece.steps.length > 0) {
+      } else if (mergedSteps.length > 0) {
         // Progress messages are not timing boundaries. Use the action summary for adjacent work spans.
         const durationMs =
           pieces[i - 1]?.kind === "work" || pieces[i + 1]?.kind === "work"
             ? undefined
             : computeChunkDurationMs(ep, pieces, i, state);
-        const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(piece.steps);
+        const summary = durationMs !== undefined ? formatWorkedLabel(durationMs) : summarizeEpisode(mergedSteps);
         out.push({
           kind: "episode",
           key: `episode:${segId}`,
@@ -1882,7 +1921,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           spinning: false,
           summary,
           outcomes,
-          steps: piece.steps,
+          steps: mergedSteps,
           images: [],
           innerKeys: piece.innerKeys,
         });
@@ -1907,7 +1946,8 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
           fallbackSummary: () => summarizeEpisode(piece.steps),
           labelOptions: ctx.labelOptions,
         });
-        if (piece.steps.length > 0 || liveActivity.spinning) {
+        const mergedSteps = mergeGenericCommandSteps(piece.steps);
+        if (mergedSteps.length > 0 || liveActivity.spinning) {
           out.push({
             kind: "episode",
             key: `episode:${segId}`,
@@ -1917,7 +1957,7 @@ function flushEpisode(ep: RawEpisode, ctx: EpisodeContext, out: ConversationRow[
             summary: liveActivity.headline,
             liveActivity,
             outcomes,
-            steps: piece.steps,
+            steps: mergedSteps,
             images: [],
             innerKeys: piece.innerKeys,
           });

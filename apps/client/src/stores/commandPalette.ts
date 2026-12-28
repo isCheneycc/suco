@@ -86,7 +86,6 @@ const SETTINGS_KEYWORDS: Record<SettingsSectionId, string[]> = {
     "providers",
     "cli",
     "codex",
-    "claude",
     "antigravity",
     "agy",
     "update",
@@ -198,9 +197,9 @@ export type MessageSearch =
 export interface ModelChoice {
   key: string;
   provider: ProviderId;
-  /** The model's name as the catalog lists it ("Opus 5.5"). */
+  /** The model's name as the catalog lists it ("GPT-6 Luna"). */
   label: string;
-  /** With its provider's ("Claude Opus 5.5"). */
+  /** With its provider's ("Codex GPT-6 Luna"). */
   full: string;
   /** Its id, which the query matches too. */
   id: string;

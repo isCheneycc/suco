@@ -1,9 +1,10 @@
 // Shared Markdown renderer, code block view, link handling, and `<TextView>` search highlighting.
-// Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `NativeUiBlock`.
+// Intentionally zero dependencies on `Composer`, `sideChat`, `DelegationBlock`, `ApprovalDock`, `Message`, or `LegacyUiBlock`.
 import { cleanup, computed, effect, type JSX, openUrl, signal, Text, untracked, View } from "nsh";
 import {
   Button as BaseButton,
   TextView,
+  type TextViewBlock,
   type TextViewCodeBlock,
   type TextViewDocument,
   type TextViewCustomNode,
@@ -12,7 +13,6 @@ import {
   type TextViewRange,
 } from "nsh/base";
 import { ReplyMarkdown } from "suco-native";
-import type { PrecompiledUiEntry } from "@suco/protocol/client";
 import { HOVER_REVEAL, IconButton, RADIUS } from "../../components/index.ts";
 import { openInEditor } from "../../platform/editor.ts";
 import {
@@ -31,7 +31,6 @@ import { connection } from "../../services/host.ts";
 import { CODE_FOLD_LINES } from "../../stores/conversation.ts";
 import { conversations } from "../../stores/conversations.ts";
 import {
-  FILE_LINK_SCHEME,
   formatFileTargetPath,
   INLINE_REF_MAX_WIDTH,
   inlineRefMaxWidth,
@@ -39,12 +38,13 @@ import {
   type MarkdownDocument,
   transformDocument,
 } from "../../stores/fileLinks.ts";
-import { liveUiOf, orchestration } from "../../stores/host.ts";
+import { orchestration } from "../../stores/host.ts";
 import { threadWorkspacePath } from "../../stores/orchestrationState.ts";
 import {
   createStreamingFenceIndexTracker,
   projectStreamingMarkdown,
-  streamingFenceState,
+  markdownFenceSnapshot,
+  markdownFenceState,
 } from "../../stores/rowSpecs.ts";
 import { findDocumentSearchRanges } from "../../stores/textSearchRanges.ts";
 import { showToast } from "../../stores/toast.ts";
@@ -55,9 +55,11 @@ import { copyText } from "../session/messageCopy.ts";
 import { isImageUrl, openPreview, previewable } from "../session/Images.tsx";
 import { copyPathWithToast } from "../workbench/fileMenu.ts";
 import { openResolvedFile } from "../workbench/openFile.ts";
-import { cachedMarkdownDocument, documentIdentity } from "./documentCache.ts";
+import { cachedReplyDocument, documentIdentity } from "./documentCache.ts";
 import { MarkdownAsset, type MarkdownContext } from "./MarkdownAsset.tsx";
 import {
+  type MarkdownFenceSource,
+  normalizeMarkdownFences,
   getMarkdownBlockExtensions,
   type MarkdownNodeContext,
   renderMarkdownCodeBlock,
@@ -149,7 +151,7 @@ export function CodeBlock(props: CodeBlockProps) {
 /** Local links still handled by TextView (e.g. while streaming) use the same press path as a click. */
 export function webLinkContextMenu(includeFiles = false): TextViewMenuItem[] {
   const web = ["http", "https"];
-  const local = ["path", "file", FILE_LINK_SCHEME.slice(0, -1)];
+  const local = ["path", "file"];
   const items: TextViewMenuItem[] = [
     { id: "openLink", label: t("dock.openLink"), linkSchemes: web },
     { id: "copyLink", label: t("message.copyLink"), linkSchemes: web },
@@ -179,7 +181,7 @@ export function threadFolder(threadId: string): string | null {
 export const fileNameOf = (url: string) => url.split(/[?#]/)[0]!.split("/").pop() || url;
 
 /**
- * A press on a reply's link: a file (a path in code, or a link to one) opens in the user's editor, relative paths
+ * A press on a reply's link: a file (a `file:` URL or a link to a local path) opens in the user's editor, relative paths
  * from `folder` (the project the text was written in); anything else opens as a URL.
  */
 export function pressLink(url: string, folder: string | null, threadId?: string): void {
@@ -249,8 +251,6 @@ export interface MarkdownProps extends MarkdownContext {
   stateThreadId?: string;
   inCard?: boolean;
   folder?: string | null;
-  /** Transient Host-precompiled UI entries for this message (consumed once finalized). */
-  precompiledUi?: readonly PrecompiledUiEntry[];
   /** True when the streaming `LiveItem` prefix was truncated at 64 KiB, enforcing anonymous read-only UI cards (M3-R2). */
   liveTruncated?: boolean;
   /** Optional DIP port for Mode A Generative UI card submit buttons (ignored while streaming or recorded-only). */
@@ -263,20 +263,24 @@ export interface MarkdownProps extends MarkdownContext {
   renderCustomNode?: (node: TextViewCustomNode) => JSX.Element | null;
 }
 
-// NSH calls a custom renderer again whenever its input changes. Keep a stable
-// slot for the growing top-level code block so the inner TextView can update
-// its native highlighter in place. The parser revisits this last block before
-// retaining it, so settled blocks always contain their actual source.
+// Keep the changing last code block in a stable slot. Extensions can independently
+// align their slots in the same document used for rendering and search.
 const LIVE_CODE = "suco-streaming-code";
 
-function streamingDocument(source: () => string | undefined, owner: () => string | undefined) {
+function streamingDocument(
+  source: () => string | undefined,
+  owner: () => string | undefined,
+  fenceSource: () => MarkdownFenceSource,
+) {
   let stream: ReplyMarkdown | undefined;
   let currentOwner: string | undefined;
-  let blocks: TextViewDocument["blocks"] = [];
+  let rawBlocks: TextViewBlock[] = [];
+  let previous: TextViewDocument | undefined;
   const reset = () => {
     stream?.dispose();
     stream = undefined;
-    blocks = [];
+    rawBlocks = [];
+    previous = undefined;
   };
   cleanup(reset);
   return computed(() => {
@@ -288,11 +292,27 @@ function streamingDocument(source: () => string | undefined, owner: () => string
     stream ??= new ReplyMarkdown(getMarkdownBlockExtensions());
     const { retain, tail } = stream.update(text);
     const transformed = transformDocument(tail, { streamingSource: text });
-    const last = transformed.blocks.at(-1);
+    // Retained blocks must keep their original source so a partial mismatch can recover on the next frame.
+    rawBlocks = rawBlocks.slice(0, retain).concat(transformed.blocks as TextViewBlock[]);
+    const normalizedDoc = normalizeMarkdownFences(
+      { ...transformed, blocks: rawBlocks } as TextViewDocument,
+      fenceSource(),
+      previous,
+    );
+    previous = normalizedDoc;
+    const normalizedBlocks = normalizedDoc.blocks;
+    const last = normalizedBlocks.at(-1);
     const code = last?.type === "codeBlock" ? last : undefined;
-    if (code) transformed.blocks[transformed.blocks.length - 1] = { type: "custom", name: LIVE_CODE };
-    blocks = blocks.slice(0, retain).concat(transformed.blocks);
-    return { document: { ...transformed, blocks }, code };
+    const renderedBlocks = code
+      ? [...normalizedBlocks.slice(0, -1), { type: "custom" as const, name: LIVE_CODE }]
+      : normalizedBlocks;
+    return {
+      document: {
+        ...normalizedDoc,
+        blocks: renderedBlocks,
+      },
+      code,
+    };
   });
 }
 
@@ -321,11 +341,13 @@ export function Markdown(props: MarkdownProps) {
     };
   });
 
-  const projection = computed(() => (props.streaming ? projectStreamingMarkdown(props.text) : undefined));
-  const streamingMarkdown = computed(() => projection()?.text);
-  const sourceText = () => streamingMarkdown() ?? props.text;
-  const live = streamingDocument(streamingMarkdown, () => props.owner);
-  const finalizedDoc = computed(() => (props.streaming ? undefined : cachedMarkdownDocument(props.text, true)));
+  const projection = computed(() =>
+    props.streaming ? projectStreamingMarkdown(props.text) : markdownFenceSnapshot(props.text, false),
+  );
+  const streamingMarkdown = computed(() => (props.streaming ? projection().text : undefined));
+  const fenceSource = computed(() => ({ text: props.text, streaming: props.streaming === true }));
+  const live = streamingDocument(streamingMarkdown, () => props.owner, fenceSource);
+  const finalizedDoc = computed(() => (props.streaming ? undefined : cachedReplyDocument(fenceSource())));
   const searchMatches = computed<TextViewRange[] | undefined>(() => {
     const query = props.searchQuery?.trim();
     if (!query || props.streaming) return undefined;
@@ -352,12 +374,8 @@ export function Markdown(props: MarkdownProps) {
       streamingTracker.clear();
     }
   });
-  const claimOccurrenceIndex = (language: string, code: string) =>
-    streamingTracker.claim(
-      untracked(() => projection() ?? props.text),
-      language,
-      code,
-    );
+  const claimOccurrenceIndex = (language: string, code: string, maxOccurrences?: number) =>
+    streamingTracker.claim(untracked(projection), language, code, maxOccurrences);
 
   // M4/M5: single live reactive context object — custom/fence renderers read accessors on demand,
   // preventing stale turn/workspace leakage on `<TextView>` reuse and enabling reactive streaming closure.
@@ -376,20 +394,11 @@ export function Markdown(props: MarkdownProps) {
     inlineMaxWidth,
     streaming: () => props.streaming === true,
     liveTruncated: () => props.streaming === true && props.liveTruncated === true,
-    sourceText,
-    streamingFenceState: (block) => {
-      const current = projection();
-      return current ? streamingFenceState(current, block) : "closed";
-    },
+    fenceState: (block) => markdownFenceState(projection(), block),
     assetContext: context,
     recordedOnly: () => props.recordedOnly === true,
-    precompiledUi: () =>
-      props.streaming === true
-        ? props.liveTruncated === true
-          ? undefined
-          : liveUiOf(props.owner)
-        : props.precompiledUi,
     uiActionPort: () => (props.streaming === true || props.recordedOnly === true ? undefined : props.uiActionPort),
+    fenceSource,
     external,
     claimOccurrenceIndex,
   };
