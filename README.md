@@ -20,13 +20,19 @@
 - **Ask for one reply.** Type `@Antigravity` to ask whether a new shortcut conflicts with the editor. Codex stays selected for your next message.
 - **Delegate in parallel.** Have one agent check keyboard shortcuts while another writes tests. Their findings come back to the same conversation.
 
+## Diagrams and interactive replies
+
+A reply can mix Markdown, Mermaid flowcharts and interactive OpenUI views. Ask for a Mermaid flowchart when you want to trace a decision. Suco renders a subset of `flowchart` and `graph` syntax and keeps the source visible for unsupported diagrams.
+
+**Upgrading from legacy cards.** Suco keeps the original messages. Older `suco-ui` cards are read-only. You can view or copy their source, and supported standalone flowcharts still render. Search covers available summaries, titles and static diagram labels. Values that depended on the old controls may no longer appear in results.
+
 ## Native app, local storage
 
 Suco uses NSH and AppKit for its native interface. A local Node.js agent host runs the coding CLIs you’ve signed in to and stores session history in SQLite on your Mac. When you use an online model, its CLI sends requests to that provider.
 
 ## Development
 
-Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.11.0, and Rust.
+Requires Node.js 24.x starting at 24.11 or Node.js 26+, pnpm 12.26, NSH 0.11.1, and Rust.
 
 ```bash
 git clone https://github.com/isCheneycc/suco.git

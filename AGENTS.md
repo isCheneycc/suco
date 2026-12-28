@@ -1,6 +1,6 @@
 # Suco
 
-开源桌面 ADE：NSH（TSX）客户端 + Node.js Agent Host。Host 驱动用户本机已登录的 Claude Code、Codex 与 Antigravity，核心是多模型协作工作流。
+开源桌面 ADE：NSH（TSX）客户端 + Node.js Agent Host。Host 驱动用户本机已登录的 Codex 与 Antigravity，核心是多模型协作工作流。
 
 > 若仓库根目录存在本地私有文件 `AGENTS.local.md`（已被 `.gitignore` 忽略），动手前先读取。
 
@@ -14,11 +14,11 @@ apps/agent-host/     Node.js Agent Host（Fastify），tsdown 打包为 dist/hos
   src/export/          导出全部对话为 Markdown
   src/files/           `@` 文件索引（git ls-files，非 git 目录有上限地遍历）
   src/git/             概览的 Git 状态与 `.git` 监听、「改动」Tab 的变更与单文件 diff、会话级改动记录（file_touches）
-  src/harnesses/       Provider 适配层（Claude Code、Codex、Antigravity）、权限映射、配额与 CLI 版本检测
+  src/harnesses/       Provider 适配层（Codex、Antigravity）、权限映射、配额与 CLI 版本检测
   src/orchestration/   Orchestrator（命令 → 事件 → 投影 + outbox）、Effect Worker
   src/processes/       子进程管理（独立进程组、孤儿回收）
   src/resources/       资源存储、批注、工作区快照与不可变产物修订（消息只带 ResourceRef）
-  src/rules/           规则 tab 列出的 AGENTS.md / CLAUDE.md
+  src/rules/           规则 tab 列出的 AGENTS.md / GEMINI.md
   src/search/          ⌘K 全局消息搜索（`threads.search`）
   src/sessions/        会话生命周期、跨模型交接（handoff）、旁聊、回滚与分叉、自动标题
   src/storage/         SQLite（node:sqlite）与 schema 迁移
@@ -41,7 +41,7 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 
 ## 环境与命令
 
-- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.11.0`（`nsh.json` 写 `=0.11.0`，版本不符时 `nsh` 直接报错；`nsh upgrade` 升级 CLI 本身，`nsh update` 升级依赖的 nshm 与本地 crate）
+- Node `^24.11.0 || >=26.0.0`（与 tsdown 一致，不支持 25；打包时内嵌官方签名的 Node 24 二进制），pnpm `12.26`，NSH 锁定 `=0.11.1`（`nsh.json` 写 `=0.11.1`，版本不符时 `nsh` 直接报错；`nsh upgrade` 升级 CLI 本身，`nsh update` 升级依赖的 nshm 与本地 crate）
 - `pnpm install`：安装依赖
 - `pnpm dev`：启动 NSH 客户端（`nsh run`；改动客户端源码后窗口顶部出现「Update ready」，按 `⌘R` 或点击重新加载）。客户端按正式运行时路径拉起 Host（每次生成新 secret，开发数据在 `.suco-dev/`；正式打包版数据在 `~/.suco/`，隔离验证版在 `~/.suco-verify/`）。改动 Host 或共享包源码时脚本结束当前 Host，客户端按崩溃恢复流程自动拉起（改动 `PROTOCOL_VERSION` 后需按 `⌘R` 重载客户端）；Ctrl-C 或退出客户端时一并停止
 - `pnpm check`：依次执行 `lint`、`fmt:check`、`typecheck`、`test`、`build`
@@ -56,6 +56,12 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
   - `SUCO_VERIFY=1`：构建独立 id（`dev.suco.app.verify`）的验证版到 `.nsh/dist-verify.noindex/`，与已安装版本隔离数据与权限
 - `pnpm release:macos <release-notes.md>`：为本机架构生成已签名且公证的更新 zip、安装用 DMG、更新清单及发布命令；需通过环境变量提供 `SUCO_NOTARY_PROFILE`（以及可选的 `SUCO_UPDATER_KEY`、`SUCO_NODE_BIN`）
 - 性能分析：`nsh run App.tsx --target macos --fps --release` 以及 `--trace`
+
+## 架构与工程决策
+
+- Suco 持续演进。设计功能或调整共享逻辑时，先找同类场景，沿实际链路检查 Provider 适配、Host 编排、协议和客户端各自的职责。判断新增机制的收益、长期成本和不做的后果。
+- 现有边界迫使多处重复判断或维护同一事实时，评估能否从共同根因解决。相关路径一起考虑，可独立推进的重构另列。边界明确的小改动直接处理。
+- 区分内部处理和用户反馈。按操作意图、影响和恢复方式选择静默、就地提示或打断，避免为假设的异常增加兜底和交互负担。
 
 ## 编码约束
 
@@ -82,7 +88,7 @@ scripts/             仓库级脚本（dev.ts、package-macos.ts、release-macos
 - Host 核心逻辑编写 `node:test` 单元测试和集成测试，放在被测文件同目录（`*.test.ts`）
 - 客户端纯逻辑（`stores`、`services` 中不依赖 `nsh` 的模块）同样编写 `node:test`，由 `tsconfig.test.json` 做类型检查，不进 NSH tsconfig
 - Harness 集成测试使用按脚本回放事件的假适配器；真实 CLI 冒烟测试单独标记，仅在本地手动运行
-- 不修改用户的 `~/.claude`、`~/.codex` 等本机 CLI 配置；真实调用模型时优先使用低成本模型
+- 不修改用户的 `~/.gemini`、`~/.codex` 等本机 CLI 配置；真实调用模型时优先使用低成本模型
 - 开发中优先跑受影响模块检查，全量 `pnpm check` 集中在交付前执行，不无意义重复跑全量；沿用不创建/修改/运行 UI 单测、快照与 E2E 测试的规则
 
 ### 三环境隔离与验收分级
